@@ -1,6 +1,6 @@
 # Andante CIM sparse indexer (proposed)
 
-For DeepSeek-V4-Flash prefill layers with 4:1 KV compression, Andante would add a digital SRAM compute-in-memory (CIM) scorer and four selectors to each SM. Its four existing Tensor Cores would execute BF16 sparse attention on the selected positions. The sizing target matches Blackwell's published dense FP4 peak of 16,384 MACs/SM cycle. Blackwell's corresponding dense BF16 peak is 4,096. [NVIDIA Hot Chips 2024](https://hc2024.hotchips.org/assets/program/conference/day1/64_HC2024.NVIDIA.TirumalaWong.pdf)
+Andante uses DeepSeek-V4-Flash CSA prefill to size a digital SRAM compute-in-memory (CIM) scorer and four selectors per SM. Its four existing Tensor Cores would execute BF16 sparse attention on the selected positions. The sizing target matches Blackwell's published dense FP4 peak of 16,384 MACs/SM cycle. Blackwell's corresponding dense BF16 peak is 4,096. [NVIDIA Hot Chips 2024](https://hc2024.hotchips.org/assets/program/conference/day1/64_HC2024.NVIDIA.TirumalaWong.pdf)
 
 | Per-SM design point | Proposed configuration or budget |
 | --- | --- |
@@ -12,7 +12,20 @@ For DeepSeek-V4-Flash prefill layers with 4:1 KV compression, Andante would add 
 | Logical data capacity | 38.5 KiB scorer + 64 KiB selectors = 102.5 KiB. Control, histograms, FIFOs, ECC, CTA staging and physical peripherals are budgeted separately. |
 | Local refill target | 64 B/cycle from SMEM to CIM when four 16 B atoms receive service in distinct groups |
 
-## Workload and data flow
+## Workload coverage and data flow
+
+Review the scorer, selector and KV consumer separately for each prefill workload. The design table and diagram describe the CSA sizing case. The other rows identify candidate reuse and the conditions an extension would have to meet.
+
+| Workload | Fit of the proposed scorer and selector | Selected data and experiment |
+| --- | --- | --- |
+| Qwen QSA | The 512-entry budget fits. Four FP8 index heads require a different scoring path. Test feeding its block scores to the selector and charge the transfer. | Each full block expands to four original KV tokens. Preserve the visible tail and measure address generation and actual transfer bytes. [QSA prefill](https://github.com/vllm-project/vllm/blob/3a0b7f12c15e6f23ca96ba5010bfc79561d1d12d/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py) |
+| MiniMax M3 MSA | The standalone MXFP4 path could reuse dot arithmetic. It needs per-head block maxima, independent GQA group selection and a smaller block budget. The integrated FP8 path needs its own comparison. | A typical budget of 16 blocks covers 16 × 128 tokens. Include forced blocks, conversion to block-to-Query CSR and KV reuse across Queries. [SM100 kernels and CSR](https://github.com/MiniMax-AI/MSA/blob/80434d7f67877c6570ca19cac444b84bc9855dac/python/fmha_sm100/cute/README.md) |
+| SALE | INT4 scoring and per-head threshold masks have no direct path through the MXFP4 scorer or fixed Top-512. Evaluate the existing compute path as a bypass. | A retained tile can serve 64 Queries × 32 Keys in the example. Track variable mask density and stalls. Use a sparse case above 1,024 tokens and validate an SM100 port before comparing against the Ada implementation. [SALE dispatch](https://github.com/BirdChristopher/SALE/blob/4ff3703e0917b7f527ef4026cf4f8150e0a47c6a/int4_flash_attn/flash_attn_int4_skip.py) |
+| DeepSeek-V3.2 DSA | FP8 scoring and exact Top-2,048 exceed the proposed format and per-Query winner capacity. A long row with 2,048 eligible tokens already needs four times the available winners. | Each ID selects one token. Replay scattered IDs to measure bus transactions per useful KV byte. [Model configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json) |
+| DeepSeek-V4-Flash CSA | Direct sizing case for weighted MXFP4 scoring and exact per-Query Top-512. | Each global ID selects one 4:1 compressed KV vector alongside the independently generated local window. Measure refill contention during BF16 attention. |
+| DeepSeek-V4.1-Flash CSA2 | Encoder selection depth fits. With 32 heads, four interleaved Queries and one issue/cycle, a selector gets 512 candidates every 512 cycles. Its 576-cycle full scan would eventually stall scoring. | Each ID selects one 2:1 compressed entry. For layers 2–7 measure one index generation and six attention consumers, including ID retention or reload through the final use. Decoder coarse selection of 2,048 blocks is a separate capacity case. [Layer configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json) |
+
+**CSA data flow**
 
 ```mermaid
 flowchart LR
@@ -51,6 +64,7 @@ Each Key tile requires 128 × 68 B = 8,704 B. Hiding refill within 256 compute c
 
 ## Acceptance and comparisons
 
+- For each workload, replay identical selections to isolate KV transactions, useful and transferred bytes, and wait cycles. Then run each variant against its own baseline with identical inputs, precision, visibility and layout. Check the selected set or mask and attention output before reporting end-to-end latency, throughput and energy, including conversion and index traffic.
 - Check scaled head dots and weighted row scores against a numerical reference. Exercise 511/512/513 valid Keys, boundary ties, causal tails and partial four-Query groups.
 - Stall the selector across the four 128-score bursts and contend for SMEM during refill. Check lossless drain, source and bank reuse, and final ID visibility before attention consumes a row.
 - Measure achieved K64 issue interval and complete scores/SM cycle with attention active. At a 128 Ki-token tail, 32,768 compressed Keys at an assumed 1.6 scores/cycle give 20,480 cycles/row. BF16 QK and PV over 640 positions, 64 heads and 512 dimensions at an assumed 2,048 MACs/cycle give the same amortized service time. Measure single-group latency and end-to-end throughput separately, including selection, KV gather and softmax.
