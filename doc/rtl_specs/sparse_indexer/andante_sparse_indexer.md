@@ -1,71 +1,47 @@
-# Andante CIM sparse indexer (proposed)
+# Andante sparse indexer SM (proposed)
 
-Andante uses DeepSeek-V4-Flash CSA prefill to size a digital SRAM compute-in-memory (CIM) scorer and four selectors per SM. Its four existing Tensor Cores would execute BF16 sparse attention on the selected positions. The sizing target matches Blackwell's published dense FP4 peak of 16,384 MACs/SM cycle. Blackwell's corresponding dense BF16 peak is 4,096. [NVIDIA Hot Chips 2024](https://hc2024.hotchips.org/assets/program/conference/day1/64_HC2024.NVIDIA.TirumalaWong.pdf)
+The SM can score candidates on its existing Tensor Core/SIMT path or on a new digital SRAM compute-in-memory (CIM) array. Both producers submit **one reduced score per logical candidate** to a shared exact Top-K engine. A second path accepts previously selected IDs or a tile mask directly. All six prefill workloads share result delivery and execute attention on the existing compute path.
 
-| Per-SM design point | Proposed configuration or budget |
-| --- | --- |
-| CIM array | 4 partitions × 32 distinct Keys × 2 K64 lanes = 256 K64 dots per issue |
-| Tile | 4 adjacent Queries share 128 compressed Keys. Each Query has 64 index heads of dimension 128. |
-| Scoring rate | 512 position scores per 256 issues, averaging 2 scores/cycle at one issue/cycle |
-| Scorer storage | Double-buffered Keys (16 KiB FP4 elements + 1 KiB scales), Queries with scales (17 KiB), BF16 head weights (0.5 KiB), two FP32 accumulation/drain buffers (4 KiB total) |
-| Selector storage | 4 Queries × 4 pages × 512 records × 8 B (FP32 score and 32-bit ID) = 64 KiB |
-| Logical data capacity | 38.5 KiB scorer + 64 KiB selectors = 102.5 KiB. Control, histograms, FIFOs, ECC, CTA staging and physical peripherals are budgeted separately. |
-| Local refill target | 64 B/cycle from SMEM to CIM when four 16 B atoms receive service in distinct groups |
-
-## Workload coverage and data flow
-
-Review the scorer, selector and KV consumer separately for each prefill workload. The design table and diagram describe the CSA sizing case. The other rows identify candidate reuse and the conditions an extension would have to meet.
-
-| Workload | Fit of the proposed scorer and selector | Selected data and experiment |
-| --- | --- | --- |
-| Qwen QSA | The 512-entry budget fits. Four FP8 index heads require a different scoring path. Test feeding its block scores to the selector and charge the transfer. | Each full block expands to four original KV tokens. Preserve the visible tail and measure address generation and actual transfer bytes. [QSA prefill](https://github.com/vllm-project/vllm/blob/3a0b7f12c15e6f23ca96ba5010bfc79561d1d12d/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py) |
-| MiniMax M3 MSA | The standalone MXFP4 path could reuse dot arithmetic. It needs per-head block maxima, independent GQA group selection and a smaller block budget. The integrated FP8 path needs its own comparison. | A typical budget of 16 blocks covers 16 × 128 tokens. Include forced blocks, conversion to block-to-Query CSR and KV reuse across Queries. [SM100 kernels and CSR](https://github.com/MiniMax-AI/MSA/blob/80434d7f67877c6570ca19cac444b84bc9855dac/python/fmha_sm100/cute/README.md) |
-| SALE | INT4 scoring and per-head threshold masks have no direct path through the MXFP4 scorer or fixed Top-512. Evaluate the existing compute path as a bypass. | A retained tile can serve 64 Queries × 32 Keys in the example. Track variable mask density and stalls. Use a sparse case above 1,024 tokens and validate an SM100 port before comparing against the Ada implementation. [SALE dispatch](https://github.com/BirdChristopher/SALE/blob/4ff3703e0917b7f527ef4026cf4f8150e0a47c6a/int4_flash_attn/flash_attn_int4_skip.py) |
-| DeepSeek-V3.2 DSA | FP8 scoring and exact Top-2,048 exceed the proposed format and per-Query winner capacity. A long row with 2,048 eligible tokens already needs four times the available winners. | Each ID selects one token. Replay scattered IDs to measure bus transactions per useful KV byte. [Model configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json) |
-| DeepSeek-V4-Flash CSA | Direct sizing case for weighted MXFP4 scoring and exact per-Query Top-512. | Each global ID selects one 4:1 compressed KV vector alongside the independently generated local window. Measure refill contention during BF16 attention. |
-| DeepSeek-V4.1-Flash CSA2 | Encoder selection depth fits. With 32 heads, four interleaved Queries and one issue/cycle, a selector gets 512 candidates every 512 cycles. Its 576-cycle full scan would eventually stall scoring. | Each ID selects one 2:1 compressed entry. For layers 2–7 measure one index generation and six attention consumers, including ID retention or reload through the final use. Decoder coarse selection of 2,048 blocks is a separate capacity case. [Layer configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json) |
-
-**CSA data flow**
+## SM architecture
 
 ```mermaid
-flowchart LR
-    TMA --> SMEM["CTA shared memory"] --> CIM["MXFP4 index scoring"]
-    CIM --> SEL["Exact Top-512 per Query"] --> IDS["Global compressed KV IDs"]
-    IDS --> ATT["BF16 QK and PV on Tensor Cores, online softmax on SIMT"]
-    WIN["Local 128-token window indices"] --> ATT
-    KV["Visible main KV"] --> ATT
+flowchart TB
+    MEM["Global memory: Q, index Keys and main KV"] --> TMA["Existing TMA"]
+    TMA --> SMEM["CTA SMEM and shared arbitration"]
+    SMEM --> COMPUTE["Existing compute: 4 Tensor Cores, TMEM and SIMT"]
+    SMEM --> LOAD["New CIM loader: Query buffer and double-buffered Keys"]
+    LOAD --> CIM["Digital SRAM-CIM and local score reduction"]
+    CIM -->|Reduced scores| SELECT["Shared exact Top-K: independent contexts and pooled winner pages"]
+    COMPUTE -->|Reduced scores| SELECT
+    SELECT -->|Selected IDs| PUB["Shared result buffer and publication"]
+    COMPUTE -->|Preselected IDs or tile mask| PUB
+    PUB -->|Save IDs| SAVED["Reusable index list in memory"]
+    SAVED -->|Reload for another layer| PUB
+    PUB -->|IDs or mask guide main KV accesses| COMPUTE
 ```
 
-Projection and compression run on the existing compute path. The index Key is shared across heads. Each selected global ID addresses one compressed main KV entry. Generate local window positions independently. The target schedule scores Query group g+1 while attention consumes group g. Specify how each row's causal length and cache offset map the IDs to the reference kernel. [Model configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/config.json) · [Reference indexer and attention](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/model.py)
+- **Scoring.** The CIM loader competes for SMEM service alongside the existing clients. Scale application and head reduction stay near the dot products. Existing compute can instead perform the workload's native scoring and reduction, then submit the resulting scores. CIM scoring for one Query group can overlap attention for a previous group when SMEM and main KV service permit. [SMEM fabric](../smem/blackwell_smem_fabric.md)
+- **Selection.** Each logical context owns one candidate stream for a Query or a Query and KV-head group. Contexts share the selection datapath and draw winner pages from one pool. Model small K, 512 and 2,048. A deeper row can trade concurrent contexts for more pages.
+- **Delivery.** Preserve the owner, index meaning and valid range for each list or mask. Attention consumes it once both the result and its main KV are visible. SMEM staging can be reused after input capture, a CIM bank after its last scoring use, and result storage after consumption or a completed copy for later use.
 
-## CIM scoring and storage
+## Prefill data flows
 
-Broadcast one Query head across all 128 Keys per issue. Combine four K32 partial sums with their respective Query and Key scales before ReLU, then apply the head weight and accumulate across heads. Issue Q0 through Q3 for each head in turn. Peak issue requires the periphery to accept 128 head dots each cycle and the same Query's accumulator to accept its next update four cycles later.
-
-Specify rounding at the scale, reduction and accumulation steps, feedback timing, and result-buffer handoff. The final four issues complete 128 scores per Query on successive pipeline outputs. One 2 KiB buffer must drain those results while the other accumulates the next tile.
-
-## Rolling Top-512
-
-Each Query merges up to 512 old winners and 512 new candidates. Eight 4-bit radix scans locate the FP32 score threshold and count scores above it. The ninth scan compacts winners in ascending ID order, using the remaining quota for threshold ties. With 511 scores above threshold, keep only the smallest tied ID even when several ties arrive before the higher scores. Treat signed zeros as equal and mask invalid positions per Query.
-
-At 16 records/cycle, nine full scans take 576 cycles. At peak tile throughput each Query receives 512 new records every 1,024 cycles, leaving 448 cycles for overhead and stalls. Specify page ownership under backpressure, non-finite score handling, short rows, final partial batches and consumer-visible ID order.
-
-## Integration and resource release
-
-| Event | Producer → consumer | Proposed meaning |
+| Workload | Score producer and selection | Published result and KV consumption |
 | --- | --- | --- |
-| `input_ready` | TMA completion via mbarrier → CIM loader | The identified CTA input tile is visible to the loader. |
-| `bank_free` | CIM scorer → loader | All active Queries have finished using this Key bank. The loader may refill it. |
-| `ids_ready` | Selector/output writer → attention | The row's final IDs and valid length are visible. Attention also needs the corresponding main KV. |
+| Qwen QSA | Existing compute scores FP8 Q/K, applies ReLU and sums four head scores per complete block. Shared Top-K selects up to 512 blocks per Query. | Expand each block ID to four original KV tokens and append the visible tail of 0–3 tokens for BF16 attention. [QSA scoring and expansion](https://github.com/vllm-project/vllm/blob/3a0b7f12c15e6f23ca96ba5010bfc79561d1d12d/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py) |
+| MiniMax M3 MSA | Use the integrated FP8 scoring path on existing compute. The standalone FP4 path is a CIM experiment. Preserve per-head block maxima and select independently per GQA group, reserving forced blocks within the typical 16-block budget. | Publish Query-to-block IDs. Software builds block-to-Query CSR so BF16 attention can service multiple Queries from a 128-token KV block. [MSA scoring and CSR](https://github.com/MiniMax-AI/MSA/blob/80434d7f67877c6570ca19cac444b84bc9855dac/python/fmha_sm100/cute/README.md) |
+| SALE | Compute INT4 QK estimates and apply the per-head threshold on the compute path. Publish the resulting tile mask directly. | FP16 attention visits retained tiles and preserves the local window. Mask density determines work per Query tile. Use a sparse case above 1,024 tokens and validate the SM100 port. [SALE dispatch](https://github.com/BirdChristopher/SALE/blob/4ff3703e0917b7f527ef4026cf4f8150e0a47c6a/int4_flash_attn/flash_attn_int4_skip.py) |
+| DeepSeek-V3.2 DSA | Existing compute reduces FP8 index scores over 64 heads. Shared Top-2,048 allocates pages to the same Query across the whole row. | Each ID selects one original token for BF16 sparse attention. Preserve this granularity when coalescing gathers. [DSA configuration](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/config.json) |
+| DeepSeek-V4-Flash CSA | CIM combines scaled FP4 partial dots per head, applies ReLU and sums 64 weighted heads. Shared Top-512 selects global IDs per Query. | Each ID selects one 4:1 compressed KV vector. BF16 attention also consumes its separate 128-token local window. [CSA indexer and attention](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/model.py) |
+| DeepSeek-V4.1-Flash CSA2 encoder | In layer 2, model FP4 CIM scoring with 32 index heads and shared Top-512. Publish and save that row's IDs. Layers 3–7 reload them through the direct path. | Each of the six layers uses the IDs for 2:1 compressed KV entries plus its local window. Count one selection, six attention uses and the index traffic between them. [CSA2 layer configuration](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json) |
 
-Define separate release points for TMA to overwrite the SMEM source after safe read capture, the loader to overwrite a CIM bank, and the selector to reuse ID storage after consumption. Specify event identity, sampling edges, channel encoding and arbitration in the detailed contract.
+## Configuration decisions for experiments
 
-Each Key tile requires 128 × 68 B = 8,704 B. Hiding refill within 256 compute cycles requires 34 B/cycle of Key writes into SMEM and 34 B/cycle of reads out. The ideal local transfer takes 136 cycles at 64 B/cycle. Quantify service during concurrent attention using the fabric's per-group grants and return credits. [SMEM fabric](../smem/blackwell_smem_fabric.md)
+| Decision | Starting comparison | Evidence needed |
+| --- | --- | --- |
+| CIM precision and reduction | Start with MXFP4 and head sums with optional weights. Compare native FP8 against FP8 scoring on existing compute. Evaluate NVFP4 and a block maximum for MSA, and native INT4 for SALE. | Match reference scores and selected sets near the selection boundary. Measure score transfer, scale traffic, contention and end-to-end time at matched area or power. |
+| Array and refill size | CSA reference point: four partitions × 32 Keys × two K64 lanes, four interleaved Queries, 128 Keys per tile and a 64 B/cycle local refill target. The MXFP4 scorer budgets 38.5 KiB including double buffering. | Measure sustained complete scores and SMEM service with attention active. Compare CIM with ordinary SRAM and the same dot lanes, capacity and schedule. |
+| Winner capacity and selection throughput | Start with four logical contexts and a 64 KiB page pool. Compare a small-K winner table, four 512-winner rows and one 2,048-winner row. Physical scan width and concurrency are open. | Replay native score bursts and measure page occupancy and backpressure. At one head issue per cycle the reference tile delivers 512 candidates per row every 1,024 cycles for CSA or 512 for CSA2. The candidate nine-pass scan takes 576 cycles at 16 records/cycle. |
+| KV access and index lifetime | Start with native ID lists or masks, software CSR for MSA and memory-backed reuse for CSA2. Compare gather coalescing, CSR acceleration or on-chip ID retention where traces show a cost. | Replay fixed selections and compare useful KV bytes, transferred bytes, transactions and stalls. QSA and MSA can both cover 2,048 tokens with very different access patterns. |
 
-## Acceptance and comparisons
-
-- For each workload, replay identical selections to isolate KV transactions, useful and transferred bytes, and wait cycles. Then run each variant against its own baseline with identical inputs, precision, visibility and layout. Check the selected set or mask and attention output before reporting end-to-end latency, throughput and energy, including conversion and index traffic.
-- Check scaled head dots and weighted row scores against a numerical reference. Exercise 511/512/513 valid Keys, boundary ties, causal tails and partial four-Query groups.
-- Stall the selector across the four 128-score bursts and contend for SMEM during refill. Check lossless drain, source and bank reuse, and final ID visibility before attention consumes a row.
-- Measure achieved K64 issue interval and complete scores/SM cycle with attention active. At a 128 Ki-token tail, 32,768 compressed Keys at an assumed 1.6 scores/cycle give 20,480 cycles/row. BF16 QK and PV over 640 positions, 64 heads and 512 dimensions at an assumed 2,048 MACs/cycle give the same amortized service time. Measure single-group latency and end-to-end throughput separately, including selection, KV gather and softmax.
-- Compare scoring and selection with SM100 cuDNN combined MXFP4 indexer + Top-K on matching inputs, causal masks and tie policy. For CIM area and energy, compare ordinary SRAM plus 256 K64 units at matched capacity, scheduling, selectors and implementation conditions. [cuDNN sparse attention](https://docs.nvidia.com/cudnn/operations/sparse_attention/dsa)
+For each workload, compare its native baseline, shared selection/publication on the existing compute path, and the applicable CIM configuration. Check selected IDs or masks and attention outputs before comparing whole-operator latency, throughput and energy. Include quantization, layout conversion and index traffic. For CSA, use SM100 combined MXFP4 scoring and Top-K as the GPU baseline. [cuDNN sparse attention](https://docs.nvidia.com/cudnn/operations/sparse_attention/dsa)

@@ -9,4 +9,4 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Subsystem RTL](rtl/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
 | [Cross-MMA design record](doc/proposals/mma_inter_instruction_pipeline.md) | Instruction sequences, descriptor addresses, and cycle-by-cycle schedules for two FA4 kernels. |
 | [Verification](test/README.md) | Module testbenches and workload replays that check arithmetic results, memory visibility, and handshake timing. |
-| [Andante CIM sparse indexer (proposed)](doc/rtl_specs/sparse_indexer/andante_sparse_indexer.md) | Per-SM scorer and selector sized for CSA, with an architecture review across six sparse prefill workloads. |
+| [Andante CIM sparse indexer (proposed)](doc/rtl_specs/sparse_indexer/andante_sparse_indexer.md) | Two score producers share selection and result delivery across six sparse prefill workloads. |
