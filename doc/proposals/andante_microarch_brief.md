@@ -1,16 +1,11 @@
-# Andante SM v1 (proposed)
+# Andante SM v1 Microarch Brief (proposed)
 
-Andante reallocates the area budget of Allegro's native K64 FP4 lanes to an independent sparse indexer. Its four Tensor Cores retain BF16/FP16 attention and the K32 mixed-format paths, including E2M1 inputs. Net SM area depends on the implemented macro and its peripherals.
+Andante reallocates the area budget of Allegro's native K64 FP4 lanes to an independent sparse indexer. Its four Tensor Cores retain BF16/FP16 attention and the K32 mixed-format paths, including E2M1 inputs. Net SM area depends on the implemented macro and its peripherals. The baseline organization and instruction forms are described in the [Allegro Microarch Brief](microarch_brief.md) and [Supported PTX](supported_ptx.md#dense-mma).
 
-| Change from Allegro | Add | Remove |
-| --- | --- | --- |
-| Hardware | SMEM loader, digital SRAM-CIM with resident Keys and local score reduction, shared exact Top-K with pooled winner pages, and an ID/mask result buffer. | 64 native K64 FP4 dot lanes per Tensor Core (256 per SM). |
-| Instructions | Three proposed Andante operations. `idx.score_select` scores Q/Keys in CIM and publishes selected IDs. `idx.select` selects from supplied candidate scores and publishes IDs. `idx.publish` delivers preselected IDs or a tile mask directly. | Both native K64 `tcgen05.mma` kinds, `kind::mxf4` and `kind::mxf4nvf4`, across all supported operand and scale variants. Kernels using either kind need an alternative compute path. |
-
-Baseline definitions: [Tensor Core dot array](../tensor_core/blackwell_tc_dot_array.md) · [Allegro MMA instruction table](../../proposals/supported_ptx.md#dense-mma).
+## 1. Top-level organization and resources
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph INDEX["Independent sparse indexer"]
         CIM["CIM loader, FP4 scoring and local reduction"] --> SEL["Shared exact Top-K"]
         SEL --> OUT["Result buffer"]
@@ -23,7 +18,20 @@ flowchart TB
     KV["Main KV"] --> ATT
 ```
 
-## Prefill data flows
+### Changes from Allegro
+
+| Change from Allegro | Add | Remove |
+| --- | --- | --- |
+| Hardware | SMEM loader, digital SRAM-CIM with resident Keys and local score reduction, shared exact Top-K with pooled winner pages, and an ID/mask result buffer. | 64 native K64 FP4 dot lanes per Tensor Core (256 per SM). |
+| Instructions | Three proposed Andante operations. `idx.score_select` scores Q/Keys in CIM and publishes selected IDs. `idx.select` selects from supplied candidate scores and publishes IDs. `idx.publish` delivers preselected IDs or a tile mask directly. | Both native K64 `tcgen05.mma` kinds, `kind::mxf4` and `kind::mxf4nvf4`, across all supported operand and scale variants. Kernels using either kind need an alternative compute path. |
+
+The selector shares winner pages across active queries. At fixed capacity, larger K reduces row concurrency. The CIM loader competes with attention for SMEM service. [Baseline dot array](../rtl_specs/tensor_core/blackwell_tc_dot_array.md) · [SMEM fabric](../rtl_specs/smem/blackwell_smem_fabric.md)
+
+## 2. Instruction scheduling
+
+The indexer can select from supplied scores or score resident Keys while selecting. Attention on the Tensor Cores and SIMT units can overlap indexing for a later query group once its own selection and KV operands are available.
+
+### 2.1 Prefill data flows
 
 | Workload | Index operation and expected benefit | Cost to include |
 | --- | --- | --- |
@@ -34,6 +42,6 @@ flowchart TB
 | [CSA](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/model.py) | `idx.score_select` reduces weighted FP4 head scores over resident Keys and selects 512 global IDs. Scoring can overlap the previous group's BF16 attention. | Shared bandwidth for Key refill and attention over compressed KV plus the local window. |
 | [CSA2 encoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json) | Layer 2 uses `idx.score_select` for Top-512. Layers 3–7 use `idx.publish` to reuse its IDs across attention passes. | Measure one selection, six attention passes and the cost of saving and reloading IDs. |
 
-## Evaluation
+### 2.2 Evaluation
 
 Compare the original SM, relocated FP4 arithmetic beside ordinary SRAM, and digital SRAM-CIM. Match Key capacity, selector, scheduling and instruction coverage between the two relocation designs. Sweep array width, winner storage and concurrent Queries. Check selected IDs or masks and attention outputs for each workload, then measure whole-operator time and energy, including replacement of any removed K64 MMA in other stages. Compare total SM area under matched implementation conditions.
