@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="748" viewBox="0 0 840 748" role="img" aria-labelledby="title desc">
+  <title id="title">Andante 稀疏 Attention 四层实验体系</title>
+  <desc id="desc">从 RTX 5080 实测收益空间出发，并行建立 RTL 和时序模型。用 RTL 的索引交付事件校准模型，再比较完整算子和层的耗时，最后评估请求延迟与吞吐。</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
+    .card { fill: #20262d; stroke: #48535f; }
+    .level { font-size: 14px; font-weight: 600; fill: #a8c9e8; }
+    .heading { font-size: 21px; font-weight: 600; fill: #f6f8fa; }
+    .detail { font-size: 16px; fill: #d4dbe2; }
+    .wire { fill: none; stroke: #96abc0; stroke-width: 1.6; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1 7 4 1 7" fill="none" stroke="#96abc0" stroke-width="1.5"/>
+    </marker>
+  </defs>
+  <rect width="840" height="748" rx="14" fill="#14191f"/>
+
+  <!-- The measured workload and handoff target inform both hardware and model. -->
+  <rect class="card" x="16" y="16" width="808" height="108" rx="10"/>
+  <text class="level" x="34" y="42">Level 1 · 收益空间</text>
+  <text class="heading" x="34" y="71">RTX 5080 真机 · 索引提前交付能省多少时间？</text>
+  <text class="detail" x="34" y="100">对比最佳软件基线与同索引回放，扫描逐组交付间隔，测完整算子耗时。</text>
+  <path class="wire" d="M420 124v12 M215 136h410"/>
+  <path class="wire" d="M625 136v11" marker-end="url(#arrow)"/>
+  <path class="wire" d="M215 136v11" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="16" y="152" width="398" height="133" rx="10"/>
+  <text class="level" x="34" y="179">Level 2A · RTL</text>
+  <text class="heading" x="34" y="209">Allegro-Lite / Andante</text>
+  <text class="detail" x="34" y="238">在端口竞争和消费者反压下，测首组延迟、</text>
+  <text class="detail" x="34" y="262">稳态交付间隔与可同时在途的组数。</text>
+
+  <rect class="card" x="426" y="152" width="398" height="133" rx="10"/>
+  <text class="level" x="444" y="179">Level 2B · 时序模型</text>
+  <text class="heading" x="444" y="209">SM 与内存系统</text>
+  <text class="detail" x="444" y="238">保留指令依赖、队列和端口约束，由模型</text>
+  <text class="detail" x="444" y="262">决定 warp 发射和访存完成时刻。</text>
+
+  <path class="wire" d="M215 285v15" marker-end="url(#arrow)"/>
+  <path class="wire" d="M625 285v15" marker-end="url(#arrow)"/>
+  <rect x="16" y="304" width="808" height="89" rx="10" fill="#192e32" stroke="#437279"/>
+  <text class="heading" x="34" y="336">子系统校准 · 同一组索引何时对消费者可读？</text>
+  <text class="detail" x="34" y="366">逐组对齐 RTL 与模型的交付时刻，用留出的组大小和反压模式检验预测误差。</text>
+  <path class="wire" d="M420 393v24" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="16" y="422" width="808" height="133" rx="10"/>
+  <text class="level" x="34" y="449">Level 3 · 算子与层</text>
+  <text class="heading" x="34" y="479">独立评分、流式 TopK 和跨组重叠各贡献多少？</text>
+  <text class="detail" x="34" y="508">同输入比较软件基线、仅独立评分、仅流式 TopK、完整 Andante。核对索引及最终输出。</text>
+  <text class="detail" x="34" y="532">开关跨组重叠，测算子周期、等待与 KV 流量。计入层内其余操作及依赖，得到完整层耗时。</text>
+  <path class="wire" d="M420 555v24" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="16" y="584" width="808" height="148" rx="10"/>
+  <text class="level" x="34" y="613">Level 4 · 请求与服务</text>
+  <text class="heading" x="34" y="644">算子节省的时间能否缩短首 token 等待？</text>
+  <text class="detail" x="34" y="674">按上下文长度、批大小和 prefill 分块，把层耗时带入请求回放。</text>
+  <text class="detail" x="34" y="700">固定到达率比较 P50 / P95 TTFT，固定 P95 TTFT 目标比较每秒处理的输入 token 数。</text>
+</svg>
