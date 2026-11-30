@@ -1,0 +1,9 @@
+rtl/dot/blackwell_dot_pkg.sv
+rtl/dot/blackwell_dot_emax_tree.sv
+rtl/dot/blackwell_dot_signed_reduce_tree.sv
+rtl/dot/blackwell_dot_fp32_pack.sv
+rtl/dot/blackwell_fp_dot_front.sv
+rtl/dot/blackwell_fp_dot_control.sv
+rtl/dot/blackwell_fp_dot_lane.sv
+rtl/dot/blackwell_f16tf32_dot.sv
+rtl/allegro_lite/allegro_lite_bf16_mma.sv

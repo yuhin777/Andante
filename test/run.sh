@@ -50,6 +50,7 @@ if [[ $mode == unit || $mode == all ]]; then
         esac
     done
     test/dot/run.sh
+    test/allegro_lite/run.sh
     make -C test/tma SIM_BUILD="$build/tma_cocotb" COCOTB_RESULTS_FILE="$build/tma.xml" BUILD_ARGS="-j$jobs"
     test/tma/run_assertions.sh "$build/tma_cocotb"
 fi

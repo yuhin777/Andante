@@ -1,0 +1,139 @@
+--- a/generators/chipyard/src/main/scala/config/RadianceConfigs.scala
++++ b/generators/chipyard/src/main/scala/config/RadianceConfigs.scala
+@@ -26,6 +26,10 @@
+ class VirgoConfig extends RadianceClusterConfig
+ class VirgoFP16Config extends RadianceFP16ClusterConfig
+ class VirgoHopperConfig extends Radiance4CFP16ClusterConfig
++// Keep the Hopper suffix to select the matching four-core Vortex preprocessor configuration.
++class AllegroLiteBF16HopperConfig extends Config(
++  new Config((_, _, _) => { case radiance.tile.AllegroLiteEnabled => true }) ++
++  new VirgoHopperConfig)
+ class VirgoFlashConfig extends RadianceClusterConfig
+ class VirgoSynConfig extends RadianceClusterSynConfig
+ class VirgoFP16SynConfig extends RadianceFP16ClusterSynConfig
+--- a/generators/radiance/src/main/scala/radiance/tile/RadianceCluster.scala
++++ b/generators/radiance/src/main/scala/radiance/tile/RadianceCluster.scala
+@@ -36,8 +36,10 @@
+   val gemminiTiles = leafTiles.values.filter(_.isInstanceOf[GemminiTile]).toSeq.asInstanceOf[Seq[GemminiTile]]
+   val radianceTiles = leafTiles.values.filter(_.isInstanceOf[RadianceTile]).toSeq.asInstanceOf[Seq[RadianceTile]]
+ 
++  val allegroLite = Option.when(p(AllegroLiteEnabled))(LazyModule(new AllegroLite))
++
+   // TODO: this probably needs to be instantiated inside the radiance shared mem module
+-  def virgoSharedMemComponentsGen() = new VirgoSharedMemComponents(thisClusterParams, gemminiTiles, radianceTiles)
++  def virgoSharedMemComponentsGen() = new VirgoSharedMemComponents(thisClusterParams, gemminiTiles, radianceTiles, allegroLite)
+   def virgoSharedMemComponentsImpGen(outer: VirgoSharedMemComponents) = new VirgoSharedMemComponentsImp(outer)
+   LazyModule(new RadianceSharedMem(
+     virgoSharedMemComponentsGen, Some(virgoSharedMemComponentsImpGen(_)), clbus)).suggestName("shared_mem")
+@@ -95,12 +97,28 @@
+     val active = coreAccs.map(acc => acc.cmd.valid && (acc.dest() === gi.U))
+     val selected = PriorityEncoder(active)
+     g.cmd.bits := VecInit(coreAccs.map(_.cmd.bits))(selected) & g.mask
+-    g.cmd.valid := VecInit(active).reduceTree(_ || _)
++    val selectedValid = VecInit(active).reduceTree(_ || _)
++    // The BF16 configuration routes all high-level matrix compute through
++    // destination 1. Gemmini's programming and transfer commands remain usable.
++    if (outer.allegroLite.isDefined) {
++      val oldCompute = g.cmd.bits(4, 0) <= 2.U
++      assert(!selectedValid || !oldCompute, "use destination 1 for BF16 MMA")
++      g.cmd.valid := selectedValid && !oldCompute
++    } else {
++      g.cmd.valid := selectedValid
++    }
+   }
+ 
+-  if (gemminiAccs.nonEmpty) {
+-    // this might need some more tweaking (e.g. bitmask instead of or)
+-    coreAccs.foreach(_.status := VecInit(gemminiAccs.map(_.status)).reduceTree(_ | _))
++  val bf16Busy = outer.allegroLite.map { endpoint =>
++    val active = VecInit(coreAccs.map(a => a.cmd.valid && a.dest() === 1.U))
++    assert(PopCount(active) <= 1.U, "multiple issuers on the BF16 command port")
++    endpoint.module.cmd.valid := active.asUInt.orR
++    endpoint.module.cmd.bits := Mux1H(active, coreAccs.map(_.cmd.bits))
++    endpoint.module.busy
++  }
++  val statuses = gemminiAccs.map(_.status) ++ bf16Busy.toSeq
++  if (statuses.nonEmpty) {
++    coreAccs.foreach(_.status := VecInit(statuses).reduceTree(_ | _))
+   }
+ 
+   (outer.traceTLNode.in.map(_._1) zip outer.traceTLNode.out.map(_._1)).foreach { case (i, o) =>
+--- a/generators/radiance/src/main/scala/radiance/tile/VirgoSharedMemComponents.scala
++++ b/generators/radiance/src/main/scala/radiance/tile/VirgoSharedMemComponents.scala
+@@ -19,6 +19,7 @@
+   clusterParams: BaseClusterParams,
+   gemminiTiles: Seq[GemminiTile],
+   radianceTiles: Seq[RadianceTile],
++  allegroLite: Option[AllegroLite] = None,
+ )(implicit p: Parameters) extends RadianceSmemNodeProvider  {
+   val smemKey = p(RadianceSharedMemKey).get
+   val wordSize = smemKey.wordSize
+@@ -220,7 +221,13 @@
+       }
+ 
+       // all to all xbar
+-      val Seq(nonuniformRNodes, nonuniformWNodes) = fUnaligned
++      val Seq(coreReads, coreWrites) = fUnaligned
++      def bf16Fanout(node: TLNode, name: String): TLNexusNode = {
++        val buffered = connectOne(node, () => TLBuffer())
++        connectXbarName(buffered, Some(name))
++      }
++      val nonuniformRNodes = coreReads ++ allegroLite.map(a => bf16Fanout(a.reads, "bf16_smem_read"))
++      val nonuniformWNodes = coreWrites ++ allegroLite.map(a => bf16Fanout(a.writes, "bf16_smem_write"))
+ 
+       (uniformRNodes, uniformWNodes, nonuniformRNodes, nonuniformWNodes)
+     } else {
+--- a/generators/radiance/src/main/scala/radiance/subsystem/Configs.scala
++++ b/generators/radiance/src/main/scala/radiance/subsystem/Configs.scala
+@@ -177,9 +177,11 @@
+             (t: Float, u: Float) => {t},
+             1, Float(8, 24), -1, identity = "1.0", c_str = "((x))"
+           )),
++          // BF16 input tiles are raw 16-bit words, including encodings that
++          // would be signaling NaNs if interpreted by the FP16 scaler.
+           mvin_scale_args = Some(ScaleArguments(
+-            (t: Float, u: Float) => t * u,
+-            1, Float(5, 11), -1, identity = "0x3c00", c_str="((x) * (scale))"
++            (t: Float, u: Float) => if (site(AllegroLiteEnabled)) t else t * u,
++            1, Float(5, 11), -1, identity = "0x3c00", c_str = if (site(AllegroLiteEnabled)) "((x))" else "((x) * (scale))"
+           )),
+           mvin_scale_acc_args = None,
+           has_training_convs = false,
+--- a/generators/radiance/radiance.mk
++++ b/generators/radiance/radiance.mk
+@@ -23,6 +23,9 @@
+ ifeq ($(shell echo $(CONFIG) | grep -E "HopperConfig$$"),$(CONFIG))
+     EXTRA_SIM_PREPROC_DEFINES += +define+NUM_CORES=4 +define+EXT_T_HOPPER
+ endif
++ifeq ($(CONFIG),AllegroLiteBF16HopperConfig)
++    EXTRA_SIM_PREPROC_DEFINES += +define+ALLEGRO_LITE_BF16
++endif
+ ifeq ($(shell echo $(CONFIG) | grep -E "FlashConfig$$"),$(CONFIG))
+     EXTRA_SIM_PREPROC_DEFINES += +define+NUM_CORES=4
+ endif
+--- a/generators/radiance/src/main/resources/vsrc/vortex/hw/rtl/core/VX_csr_unit.sv
++++ b/generators/radiance/src/main/resources/vsrc/vortex/hw/rtl/core/VX_csr_unit.sv
+@@ -73,6 +73,14 @@
+ 
+     wire csr_write_enable = (execute_if.data.op_type == `INST_SFU_CSRRW);
+ 
++    // The accelerator command port has no ready. Pulse a command only on the
++    // accepted CSR transaction, even when its commit response is backpressured.
++`ifdef ALLEGRO_LITE_BF16
++    wire acc_side_effect_ready = (csr_addr != `VX_CSR_ACCEL_CISC) || csr_req_ready;
++`else
++    wire acc_side_effect_ready = 1'b1;
++`endif
++
+     VX_csr_data #(
+         .CORE_ID (CORE_ID)
+     ) csr_data (
+@@ -102,7 +110,7 @@
+         .read_data_ro   (csr_read_data_ro),
+         .read_data_rw   (csr_read_data_rw),
+ 
+-        .write_enable   (csr_req_valid && csr_wr_enable),
++        .write_enable   (csr_req_valid && csr_wr_enable && acc_side_effect_ready),
+         .write_uuid     (execute_if.data.uuid),
+         .write_wid      (execute_if.data.wid),
+         .write_addr     (csr_addr),
