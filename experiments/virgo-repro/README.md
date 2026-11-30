@@ -82,3 +82,14 @@ python3 "$repro/compare-signature.py" flash-pv O.hex "$flash/O_after_PV.bin"
 ```
 
 在本次复现使用的 5080 主机上，可先执行 `source ~/virgo-runs/repro-20261130-a/env-rtl.sh` 加载宿主构建工具。首次构建需要为每个配置编译完整的 C++ 仿真器；之后同配置的不同 ELF 可以直接复用。
+
+要比较论文表 3 的第一个数据点，可用同一仿真器运行另一组输入，核对 256³ GEMM 的标记区间和 MAC 利用率。
+
+```bash
+bash "$repro/build-small-kernels.sh" "$artifact" "$PWD/table3" 256
+run_kernel VirgoHopperConfig "$PWD/table3/gemm/kernels/sgemm_gemmini_dma/kernel.radiance.elf" > gemm256.log 2>&1
+grep -E 'instr=(0xbe90a013|0xe0d0a013)' gemm256.log > gemm256-markers.log
+python3 "$artifact/chipyard/sims/vcs/scripts/runtime_fast.py" gemm256-markers.log
+```
+
+定位 FlashAttention 中间值时，可在 `build-readback.py` 后加参数 `--flash-triage`，运行生成的 `flash_attention-triage/kernel.radiance.elf`，指定 4 字节 signature 粒度。返回的 48 个 FP32 值按 QK、P、PV 排列，每组为第 0 行的前 16 列，分别对应 `S_expected.bin`、`P_expected.bin`、`O_after_PV.bin`。

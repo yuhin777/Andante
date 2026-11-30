@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Usage: build-small-kernels.sh /path/to/virgo-artifact-full /fresh/output
+# Usage: build-small-kernels.sh /path/to/virgo-artifact-full /fresh/output [128|256]
 set -eo pipefail
 artifact=$(realpath "$1")
 mkdir -p "$2"
 out=$(realpath "$2")
+gemm_size=${3:-128}
+case "$gemm_size" in
+    128|256) ;;
+    *) echo "Expected GEMM size 128 or 256" >&2; exit 2 ;;
+esac
 source "$artifact/virgo-kernels/scripts/toolchain_env.sh"
 set -u
 for which in gemm flash; do
@@ -19,9 +24,9 @@ for which in gemm flash; do
     cd "$out/$which/kernels/$kernel"
     if [[ $which == gemm ]]; then
         python3 generate_operands.py
-        cp args/128 args.bin
+        cp "args/$gemm_size" args.bin
         for op in a b; do
-            cp "input.$op.rand01.fp16.m128n128k128.row.bin" "input.$op.bin"
+            cp "input.$op.rand01.fp16.m${gemm_size}n${gemm_size}k${gemm_size}.row.bin" "input.$op.bin"
         done
         touch input.c.bin
     else
