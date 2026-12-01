@@ -15,11 +15,12 @@ cd "$sim"
 source setup_environment
 cd "$output"
 cp "$preset"/{gpgpusim.config,config_ampere_islip.icnt,sass_primary_hints.rules} .
-# The two MXFP4-specific settings exist only in the integration and are unused here.
+# Reproduce the pre-correction controls across the three pinned builds.
 sed -i -e 's/^-gpgpu_n_clusters 84$/-gpgpu_n_clusters 1/' \
        -e 's/^-gpgpu_ptx_reorder 1$/-gpgpu_ptx_reorder 0/' \
        -e 's/^-gpgpu_ptx_reorder_sass_guided 1$/-gpgpu_ptx_reorder_sass_guided 0/' \
        -e "s/^-gpgpu_shmem_bytes_per_cycle 63$/-gpgpu_shmem_bytes_per_cycle $budget/" \
+       -e '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' \
        -e '/^-ptx_opcode_.*_mxf4 /d' gpgpusim.config
 grep -Fxq -- '-gpgpu_n_clusters 1' gpgpusim.config
 grep -Fxq -- "-gpgpu_shmem_bytes_per_cycle $budget" gpgpusim.config

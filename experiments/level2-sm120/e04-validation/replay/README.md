@@ -15,7 +15,7 @@ The indexer and attention code instantiate upstream kernels with their original 
 
 ## Run on the RTX 5080 host
 
-Create both seeds with the [native capture driver](../native/). Use the same frozen [SM120 preset](../../../../model/rtx5080/) and patched simulator build for both. Supply the CUDA 13.2 toolkit with nvcc, ptxas, fatbinary and nvdisasm. The run verifies the capture manifest and the packaged module and executable hashes.
+Create both seeds with the [native capture driver](../native/). Use Andante revision `827901d` to reproduce the frozen timing results. Use the same [SM120 preset](../../../../model/rtx5080/) and patched simulator build for both. Supply the CUDA 13.2 toolkit with nvcc, ptxas, fatbinary and nvdisasm. The run verifies the capture manifest and the packaged module and executable hashes.
 
 ```bash
 bash build.sh "$flashinfer" "$captures/seed-713" "$bin"

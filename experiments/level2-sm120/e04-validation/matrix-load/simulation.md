@@ -2,7 +2,7 @@
 
 All three checkouts use FlashGPU-Sim commit `b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd`. The upstream checkout is clean. The patched checkout carries the [E4 integration](../../../../model/flashgpu-sm120.patch). The diagnostic checkout carries the [six-line grant bypass](diagnostic-handshake.patch) on top of upstream. It skips the byte request only for local PTX x4 matrix loads at a zero byte budget after dispatch completes. Both positive budgets and all other instructions follow the original path.
 
-Use the compiler dependencies and CUDA 13.2 toolkit from the [model build instructions](../../../../model/README.md). In a Bash shell, set `repo` to the Andante checkout and `scratch` to an empty working directory. Set `binary` to the absolute path of the native executable [built for this comparison](native/). On ProArt the inventory identified GCC 13.3.0. `CUDA_INSTALL_PATH` below denotes the augmented CUDA toolkit, and `DEPS_PREFIX` denotes its sibling extracted Ubuntu dependency tree.
+Use the compiler dependencies and CUDA 13.2 toolkit from the [model build instructions](../../../../model/README.md). For the recorded build hashes, use Andante revision `827901d`. In a Bash shell, set `repo` to that checkout and `scratch` to an empty working directory. Set `binary` to the absolute path of the native executable [built for this comparison](native/). On ProArt the inventory identified GCC 13.3.0. `CUDA_INSTALL_PATH` below denotes the augmented CUDA toolkit, and `DEPS_PREFIX` denotes its sibling extracted Ubuntu dependency tree.
 
 ```bash
 export CUDA_INSTALL_PATH="$HOME/.local/share/remote-rtx5080/envs/andante-csa-sim-b3378cb/toolkit"

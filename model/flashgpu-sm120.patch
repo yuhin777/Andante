@@ -1686,6 +1686,23 @@ index d857dd0..018885e 100644
  
    unsigned size() const { return m_config.get_num_lines(); }
    cache_block_t *get_block(unsigned idx) { return m_lines[idx]; }
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index c3d4165..9cbf01f 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -719,6 +719,12 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+       "Per-SM shared-memory service byte budget (0=unlimited; local LSU, "
+       "TMA landing, and DSM ingress share it)",
+       "0");
++  option_parser_register(
++      opp, "-gpgpu_shmem_ldmatrix_bytes_per_cycle", OPT_UINT32,
++      &gpgpu_shmem_ldmatrix_bytes_per_cycle,
++      "Per-SM shared byte ceiling with local ldmatrix.x4 service during "
++      "dispatch. Other clients also share the ordinary byte budget "
++      "(0 selects serial service for all operations)", "0");
+   option_parser_register(
+       opp, "-gpgpu_shmem_limited_broadcast", OPT_BOOL, &shmem_limited_broadcast,
+       "Limit shared memory to do one broadcast per cycle (default on)", "1");
 diff --git a/src/gpgpu-sim/mem_fetch.cc b/src/gpgpu-sim/mem_fetch.cc
 index 1333fec..b6bcc96 100644
 --- a/src/gpgpu-sim/mem_fetch.cc
@@ -1720,7 +1737,7 @@ index 9d3851b..e5d180b 100644
    unsigned m_data_size;  // how much data is being written
    unsigned
 diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
-index ac96e5a..dc66708 100644
+index ac96e5a..e7d5850 100644
 --- a/src/gpgpu-sim/shader.cc
 +++ b/src/gpgpu-sim/shader.cc
 @@ -31,6 +31,9 @@
@@ -1733,10 +1750,13 @@ index ac96e5a..dc66708 100644
  #include "flash/cluster_fatal.h"
  #include <float.h>
  #include <limits.h>
-@@ -859,6 +862,19 @@ shader_core_ctx::shader_core_ctx(class gpgpu_sim *gpu,
+@@ -858,7 +861,21 @@ shader_core_ctx::shader_core_ctx(class gpgpu_sim *gpu,
+ 
    m_sid = shader_id;
    m_tpc = tpc_id;
-   m_smem.set_budget(config->gpgpu_shmem_bytes_per_cycle);
+-  m_smem.set_budget(config->gpgpu_shmem_bytes_per_cycle);
++  m_smem.set_budget(config->gpgpu_shmem_bytes_per_cycle,
++                    config->gpgpu_shmem_ldmatrix_bytes_per_cycle);
 +  if (std::getenv("ANDANTE_GROUPS") || std::getenv("ANDANTE_PRODUCER")) {
 +    andante::Config cfg;
 +    cfg.auto_stage = !std::getenv("ANDANTE_PRODUCER");
@@ -1753,7 +1773,7 @@ index ac96e5a..dc66708 100644
  
    m_native_register_files.reserve(config->gpgpu_num_sched_per_core);
    for (unsigned scheduler = 0; scheduler < config->gpgpu_num_sched_per_core;
-@@ -2607,6 +2623,132 @@ void shader_core_ctx::native_register_file_cycle() {
+@@ -2607,6 +2624,128 @@ void shader_core_ctx::native_register_file_cycle() {
      register_file.cycle();
  }
  
@@ -1781,14 +1801,10 @@ index ac96e5a..dc66708 100644
 +}
 +
 +void shader_core_ctx::smem_cycle() {
-+  if (!m_andante) {
-+    m_smem.cycle();
-+    return;
-+  }
-+  // Expose at the previous edge, arbitrate all clients together, then advance
-+  // the unit with exactly its grant. An issue later this edge is sampled next
-+  // cycle. No client can see another client's unconsumed grant.
-+  m_smem.cycle();
++  // Sample the LSU dispatch register once per SM core edge. Both a direct
++  // issue and a queue promotion on the previous edge are now eligible.
++  m_smem.cycle(m_ldst_unit->matrix_load_demand());
++  if (!m_andante) return;
 +  auto r = m_andante->request();
 +  m_andante->tick(m_smem.take(shared_memory_service_t::INDEX, r.bytes));
 +  m_smem.expose(shared_memory_service_t::INDEX, m_andante->request().bytes);
@@ -1886,7 +1902,7 @@ index ac96e5a..dc66708 100644
  void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
                                   const warp_inst_t *next_inst,
                                   const active_mask_t &active_mask,
-@@ -2614,6 +2756,7 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
+@@ -2614,6 +2753,7 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
    warp_inst_t **pipe_reg =
        pipe_reg_set.get_free(m_config->sub_core_model, sch_id);
    assert(pipe_reg);
@@ -1894,7 +1910,7 @@ index ac96e5a..dc66708 100644
    mark_scheduler_issued(sch_id);
  
    m_warp[warp_id]->ibuffer_free();
-@@ -3258,6 +3401,7 @@ void scheduler_unit::cycle() {
+@@ -3258,6 +3398,7 @@ void scheduler_unit::cycle() {
            warp(warp_id).ibuffer_flush();
          } else {
            valid_inst = true;
@@ -1902,25 +1918,60 @@ index ac96e5a..dc66708 100644
            if (pI->op == ASYNC_COPY_OP &&
                m_shader->m_config->gpgpu_num_cp_async_units == 0) {
              fprintf(
-@@ -4531,21 +4675,17 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+@@ -4506,6 +4647,23 @@ void shader_core_ctx::writeback() {
+     ++m_stats->native_rf_writeback_bank_stall_cycles;
+ }
+ 
++bool ldst_unit::uses_wide_matrix_service(const warp_inst_t &inst) const {
++  return m_config->gpgpu_shmem_ldmatrix_bytes_per_cycle && !inst.empty() &&
++         inst.op == TENSOR_CORE_LOAD_OP && inst.shared_mem_dispatch_cycles == 4 &&
++         inst.space.get_type() == shared_space && !inst.is_dsm_remote() &&
++         inst.active_count() != 0;
++}
++
++unsigned ldst_unit::matrix_load_demand() {
++  warp_inst_t &inst = *m_dispatch_reg;
++  if (!uses_wide_matrix_service(inst)) return 0;
++  if (!inst.m_smem_exposed) {
++    inst.m_smem_remaining = inst.shared_transfer_bytes();
++    inst.m_smem_exposed = true;
++  }
++  return inst.m_smem_remaining;
++}
++
+ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+                              mem_stage_access_type &fail_type) {
+   const unsigned long long cycle = m_core->get_gpu()->gpu_sim_cycle +
+@@ -4525,32 +4683,36 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+     m_stats->gpgpu_n_shmem_bank_access[m_sid]++;
+   }
+ 
+-  bool stall = inst.dispatch_delay();
++  const bool dispatch_stall = inst.dispatch_delay();
++  bool stall = dispatch_stall;
+   if (!stall && !inst.empty() && inst.is_dsm_remote() &&
+       m_core->get_config()->gpgpu_dsm_enable && m_core->get_cluster() &&
        m_core->get_cluster()->dsm_warp_busy(m_core->get_sid(), inst.warp_id()))
      stall = true;
-   if (!stall && !inst.empty() && !inst.is_dsm_remote()) {
+-  if (!stall && !inst.empty() && !inst.is_dsm_remote()) {
 -    unsigned bytes =
 -        inst.active_count() * (inst.data_size ? inst.data_size : 4u);
 -    if (!bytes) bytes = 4;
++  const bool wide_matrix = uses_wide_matrix_service(inst);
++  if (wide_matrix) {
++    // An LSU subcycle can promote a younger head after arbitration. It
++    // waits for its own first grant at the next core edge.
++    if (inst.m_smem_exposed)
++      inst.m_smem_remaining -= m_core->smem_service().take(
++          shared_memory_service_t::LSU, inst.m_smem_remaining);
++    stall |= !inst.m_smem_exposed || inst.m_smem_remaining != 0;
++  } else if (!stall && !inst.empty() && !inst.is_dsm_remote()) {
      auto &svc = m_core->smem_service();
      if (!inst.m_smem_exposed) {
 -      svc.expose(shared_memory_service_t::LSU, bytes);
 +      inst.m_smem_remaining = inst.shared_transfer_bytes();
        inst.m_smem_exposed = true;
-+    } else if (inst.m_smem_remaining) {
-+      inst.m_smem_remaining -=
-+          svc.take(shared_memory_service_t::LSU, inst.m_smem_remaining);
-+    }
-+    if (inst.m_smem_remaining) {
-+      svc.expose(shared_memory_service_t::LSU, inst.m_smem_remaining);
-       stall = true;
+-      stall = true;
 -    } else {
 -      unsigned need = bytes - inst.m_smem_got;
 -      inst.m_smem_got += svc.take(shared_memory_service_t::LSU, need);
@@ -1928,10 +1979,22 @@ index ac96e5a..dc66708 100644
 -        svc.expose(shared_memory_service_t::LSU, bytes - inst.m_smem_got);
 -        stall = true;
 -      }
++    } else if (inst.m_smem_remaining) {
++      inst.m_smem_remaining -=
++          svc.take(shared_memory_service_t::LSU, inst.m_smem_remaining);
      }
++    svc.expose(shared_memory_service_t::LSU, inst.m_smem_remaining);
++    if (inst.m_smem_remaining) stall = true;
    }
    if (stall) {
-@@ -6776,6 +6916,8 @@ void shader_core_config::set_pipeline_latency() {
+     fail_type = S_MEM;
+-    if (inst.shared_dispatch_delay_is_bank_conflict()) {
++    if ((!wide_matrix || dispatch_stall) &&
++        inst.shared_dispatch_delay_is_bank_conflict()) {
+       rc_fail = BK_CONF;
+       m_stats->gpgpu_n_shmem_bkconflict++;
+     } else {
+@@ -6776,6 +6938,8 @@ void shader_core_config::set_pipeline_latency() {
      sscanf(gpgpu_ctx->instruction_timing.opcode_latency_tensor, "%u",
             &tensor_latency_max);
    }
@@ -1941,7 +2004,7 @@ index ac96e5a..dc66708 100644
               &wgmma_latency[0], &wgmma_latency[1], &wgmma_latency[2],
               &wgmma_latency[3]) == 4) {
 diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
-index d48db3a..8a8f3b5 100644
+index d48db3a..bef8b42 100644
 --- a/src/gpgpu-sim/shader.h
 +++ b/src/gpgpu-sim/shader.h
 @@ -57,6 +57,8 @@
@@ -1953,7 +2016,39 @@ index d48db3a..8a8f3b5 100644
  
  // #include "../cuda-sim/ptx.tab.h"
  
-@@ -3347,7 +3349,8 @@ class shader_core_ctx : public core_t {
+@@ -1977,6 +1979,7 @@ class ldst_unit : public pipelined_simd_unit {
+   virtual void issue(register_set &inst);
+   bool is_issue_partitioned() { return false; }
+   virtual void cycle();
++  unsigned matrix_load_demand();
+   void end_memory_transport_cycle();
+ 
+   void fill(mem_fetch *mf);
+@@ -2023,6 +2026,7 @@ class ldst_unit : public pipelined_simd_unit {
+ 
+  protected:
+   bool ldsm_queue_enabled_for(const warp_inst_t &inst) const;
++  bool uses_wide_matrix_service(const warp_inst_t &inst) const;
+ 
+   bool shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+                     mem_stage_access_type &fail_type);
+@@ -2169,6 +2173,7 @@ class shader_core_config : public core_config {
+     gpgpu_tma_cluster_load_completion_base_cycles = 0;
+     gpgpu_tma_cluster_load_completion_cycles_per_kib = 0;
+     gpgpu_shmem_bytes_per_cycle = 0;
++    gpgpu_shmem_ldmatrix_bytes_per_cycle = 0;
+   }
+ 
+   void apply_gpc_knob_aliases();
+@@ -2634,6 +2639,7 @@ class shader_core_config : public core_config {
+   unsigned int gpgpu_tma_cluster_load_completion_base_cycles;
+   unsigned int gpgpu_tma_cluster_load_completion_cycles_per_kib;
+   unsigned int gpgpu_shmem_bytes_per_cycle;
++  unsigned int gpgpu_shmem_ldmatrix_bytes_per_cycle;
+   unsigned int gpgpu_mbarrier_trywait_predicate_latency;
+   char *gpgpu_wgmma_issue_chain_ss;
+   char *gpgpu_wgmma_issue_chain_rs;
+@@ -3347,7 +3353,8 @@ class shader_core_ctx : public core_t {
    void dsm_note_lane_op(flash_gpgpu_sim::dsm_lane_op_t op);
    void dsm_issue_lane_ops(warp_inst_t &inst);
    shared_memory_service_t &smem_service() { return m_smem; }
@@ -1963,7 +2058,7 @@ index d48db3a..8a8f3b5 100644
  
    // Complete pending mbarrier tx on this SM's CTA if armed (cluster peer path).
    void try_complete_cluster_peer_mbarrier(unsigned hw_cta_id,
-@@ -3923,6 +3926,9 @@ class shader_core_ctx : public core_t {
+@@ -3923,6 +3930,9 @@ class shader_core_ctx : public core_t {
    // TMA support.
    flash_gpgpu_sim::tma_unit_t *m_tma = nullptr;
    shared_memory_service_t m_smem;
@@ -1974,10 +2069,18 @@ index d48db3a..8a8f3b5 100644
    // used for local address mapping with single kernel launch
    unsigned kernel_max_cta_per_shader;
 diff --git a/src/gpgpu-sim/smem_service.h b/src/gpgpu-sim/smem_service.h
-index 2be2d9b..1251f0d 100644
+index 2be2d9b..b1d4087 100644
 --- a/src/gpgpu-sim/smem_service.h
 +++ b/src/gpgpu-sim/smem_service.h
-@@ -9,11 +9,12 @@
+@@ -2,6 +2,7 @@
+ #define GPGPU_SIM_SMEM_SERVICE_H
+ 
+ #include <algorithm>
++#include <cassert>
+ #include <cstring>
+ 
+ // Per-SM shared-memory byte grant. Clients expose demand, then cycle()
+@@ -9,16 +10,27 @@
  // this cycle's grant. budget 0 = unlimited bytes (still one-cycle delayed).
  class shared_memory_service_t {
   public:
@@ -1987,13 +2090,42 @@ index 2be2d9b..1251f0d 100644
    explicit shared_memory_service_t(unsigned bytes_per_cycle = 0)
        : m_budget(bytes_per_cycle) {}
  
+-  void set_budget(unsigned bytes_per_cycle) { m_budget = bytes_per_cycle; }
 +  void enable_index_client() { m_clients = NCLIENT; }
-   void set_budget(unsigned bytes_per_cycle) { m_budget = bytes_per_cycle; }
++  void set_budget(unsigned bytes_per_cycle, unsigned matrix_bytes_per_cycle = 0) {
++    m_matrix_budget = matrix_bytes_per_cycle;
++    m_budget = bytes_per_cycle;
++    if (m_matrix_budget && (!m_budget || m_budget > m_matrix_budget))
++      m_budget = m_matrix_budget;
++  }
    unsigned budget() const { return m_budget; }
  
-@@ -31,13 +32,14 @@ class shared_memory_service_t {
-   void cycle() {
-     unsigned remaining = m_budget ? m_budget : ~0u;
+   void expose(unsigned client, unsigned bytes) {
+-    if (client < NCLIENT) m_exposed[client] += bytes;
++    // One LSU dispatch register can publish the same remaining bytes on
++    // multiple subcycles of a core tick. TMA and DSM aggregate requests.
++    if (client == LSU && m_matrix_budget)
++      m_exposed[LSU] = bytes;
++    else if (client < NCLIENT)
++      m_exposed[client] += bytes;
+   }
+ 
+   unsigned take(unsigned client, unsigned bytes) {
+@@ -28,16 +40,28 @@ class shared_memory_service_t {
+     return g;
+   }
+ 
+-  void cycle() {
+-    unsigned remaining = m_budget ? m_budget : ~0u;
++  void cycle(unsigned matrix_load_bytes = 0) {
++    // The single LSU head is either the sampled x4 load or an ordinary
++    // requester. All grants use the same physical bytes and rotation.
++    if (matrix_load_bytes) {
++      assert(m_matrix_budget && !m_exposed[LSU]);
++      m_exposed[LSU] = matrix_load_bytes;
++    }
++    unsigned ordinary = m_budget ? m_budget : ~0u;
++    unsigned remaining = m_matrix_budget ? m_matrix_budget : ordinary;
      unsigned granted[NCLIENT] = {};
 -    for (unsigned k = 0; k < NCLIENT && remaining; k++) {
 -      unsigned c = (m_rr + k) % NCLIENT;
@@ -2001,6 +2133,10 @@ index 2be2d9b..1251f0d 100644
 +    for (unsigned k = 0; k < clients && remaining; k++) {
 +      unsigned c = (m_rr + k) % clients;
        unsigned g = std::min(m_exposed[c], remaining);
++      if (c != LSU || !matrix_load_bytes) {
++        g = std::min(g, ordinary);
++        ordinary -= g;
++      }
        granted[c] = g;
        remaining -= g;
      }
@@ -2009,11 +2145,89 @@ index 2be2d9b..1251f0d 100644
      std::memcpy(m_granted, granted, sizeof m_granted);
      std::memset(m_exposed, 0, sizeof m_exposed);
    }
-@@ -52,6 +54,7 @@ class shared_memory_service_t {
+@@ -51,7 +75,9 @@ class shared_memory_service_t {
+ 
   private:
    unsigned m_budget = 0;
++  unsigned m_matrix_budget = 0;
    unsigned m_rr = 0;
 +  unsigned m_clients = 3;
    unsigned m_exposed[NCLIENT] = {};
    unsigned m_granted[NCLIENT] = {};
  };
+diff --git a/tests/src/unit/smem_service_test.cc b/tests/src/unit/smem_service_test.cc
+index 80f9124..41d9c82 100644
+--- a/tests/src/unit/smem_service_test.cc
++++ b/tests/src/unit/smem_service_test.cc
+@@ -54,3 +54,71 @@ TEST(SmemService, UnlimitedStillDelaysOneCycle) {
+   s.cycle();
+   EXPECT_EQ(s.take(shared_memory_service_t::TMA, 256), 256u);
+ }
++
++TEST(SmemService, MatrixLoadPaysAllFourBeats) {
++  shared_memory_service_t s;
++  s.set_budget(63, 128);
++  unsigned remaining = 512;
++  for (unsigned cycle = 0; cycle < 4; ++cycle) {
++    s.cycle(remaining);
++    EXPECT_EQ(s.take(shared_memory_service_t::LSU, remaining), 128u);
++    EXPECT_EQ(s.take(shared_memory_service_t::LSU, remaining), 0u);
++    remaining -= 128;
++  }
++  s.cycle(remaining);
++  EXPECT_EQ(s.take(shared_memory_service_t::LSU, 512), 0u);
++}
++
++TEST(SmemService, MatrixAndOrdinaryRequestsSharePhysicalBytes) {
++  using service = shared_memory_service_t;
++  service s;
++  s.set_budget(63, 128);
++  s.enable_index_client();
++  unsigned total[service::NCLIENT] = {};
++  for (unsigned edge = 0; edge < service::NCLIENT; ++edge) {
++    for (unsigned client = service::TMA; client < service::NCLIENT; ++client)
++      s.expose(client, 128);
++    s.cycle(512);
++    const unsigned matrix = s.take(service::LSU, 512);
++    total[service::LSU] += matrix;
++    unsigned ordinary = 0;
++    for (unsigned client = service::TMA; client < service::NCLIENT; ++client) {
++      const unsigned bytes = s.take(client, 128);
++      ordinary += bytes;
++      total[client] += bytes;
++    }
++    EXPECT_LE(ordinary, 63u);
++    EXPECT_EQ(matrix + ordinary, 128u);
++  }
++  for (unsigned bytes : total) EXPECT_GT(bytes, 0u);
++
++  // A scalar LSU competes at the ordinary rate even on the wider preset.
++  for (unsigned client = 0; client < service::NCLIENT; ++client)
++    s.expose(client, 128);
++  s.cycle();
++  unsigned ordinary = 0;
++  for (unsigned client = 0; client < service::NCLIENT; ++client)
++    ordinary += s.take(client, 128);
++  EXPECT_EQ(ordinary, 63u);
++}
++
++TEST(SmemService, PhysicalLimitAlsoBoundsUnlimitedOrdinaryTraffic) {
++  shared_memory_service_t s;
++  s.set_budget(0, 128);
++  EXPECT_EQ(s.budget(), 128u);
++  s.expose(shared_memory_service_t::TMA, 512);
++  s.cycle();
++  EXPECT_EQ(s.take(shared_memory_service_t::TMA, 512), 128u);
++}
++
++TEST(SmemService, OrdinaryLsuRetriesPublishOneHeadPerCoreTick) {
++  using service = shared_memory_service_t;
++  service s;
++  s.set_budget(63, 128);
++  s.expose(service::LSU, 2);
++  s.expose(service::LSU, 2);
++  s.expose(service::TMA, 63);
++  s.cycle();
++  EXPECT_EQ(s.take(service::LSU, 4), 2u);
++  EXPECT_EQ(s.take(service::TMA, 63), 61u);
++}

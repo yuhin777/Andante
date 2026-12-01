@@ -8,6 +8,8 @@ fixture=$(realpath "${2:?pass the predecessor fixture directory}")
 mkdir "${3:?pass a new run directory}"
 out=$(realpath "$3")
 cp "$here/../../../../model/rtx5080/"* "$out/"
+# The reference cycle counts were collected before overlapping matrix dispatch and grants.
+sed -i '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' "$out/gpgpusim.config"
 export CUDA_INSTALL_PATH=${CUDA_INSTALL_PATH:-/usr/local/cuda-13.2}
 export PATH="$CUDA_INSTALL_PATH/bin:$PATH" OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 unset ANDANTE_GROUPS ANDANTE_PRODUCER
