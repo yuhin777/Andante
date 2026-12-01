@@ -32,10 +32,13 @@ Build a separate calibration dataset from dependent instruction chains and indep
 
 Use execution-driven simulation so the TopK results produced by a kernel determine its subsequent KV gather addresses. Implement both the functional meaning and timing of each new operation. The upstream simulator includes TMA, TMEM, `tcgen05`, and `mbarrier` support. Its authors report 5.24% mean absolute percentage error (MAPE) in cycles across 131 workload configurations on RTX 5090, H100, and B200. Establish accuracy separately for Andante's kernels and extensions. [FlashGPU-Sim](https://github.com/FlashGPU-Sim/FlashGPU-Sim) · [Validation study](https://arxiv.org/abs/2609.15311)
 
-| Configuration | How to establish accuracy | Use |
-| --- | --- | --- |
-| SM120, RTX 5080 | Adapt the `SM120_RTX5090` preset to the 5080 resources and Level 1 measurements. Reserve kernels and shapes for validation. Plot predicted against measured cycles and report held-out MAPE. | Reproduce observed bottlenecks and contention on the available GPU. |
-| SM100-style research baseline | Start from `SM100_B200`, document the modeled SIMT, Tensor Core, TMA, TMEM, and memory resources, and check the asynchronous operations used by the workload. Use published B200 validation and the matched RTL tests in Level 3. | Compare baseline and Andante under common service conditions. The 5080 measurements validate only the SM120 configuration. |
+### E4. Validate the SM120 model on the RTX 5080
+
+Adapt the `SM120_RTX5090` preset to the RTX 5080 resource counts and calibrate its timing with the E3 microbenchmarks. Reserve full-batch kernel shapes from E1 for validation. For each held-out shape, use the same inputs and timing boundaries on hardware and in simulation. Plot predicted against measured cycles, report MAPE, and check whether the model reproduces the observed bottleneck as context length and batch size change. This error estimate applies to the tested RTX 5080 workloads.
+
+### E5. Predict kernel performance on an SM100-style baseline
+
+Use the existing `SM100_B200` preset as the starting configuration for the baseline and Andante. Document the assumed compute, memory, and asynchronous subsystem resources. Report baseline and Andante kernel cycles and their ratio as predictions under those assumptions. E11 checks the shared asynchronous mechanisms against RTL at a matched scale.
 
 Model Indexer QK latency, peak throughput, and initiation interval. Give indexer SRAM a capacity, bank organization, and read/write bandwidth. Model TopK input rate and the delay until final indices are readable. Implement finite dispatch queues, completion, barriers, dependency checks, and arbitration between indexer transfers and KV gathers. A blocked consumer must exert backpressure through this path. Use implementation-derived timing to refine the simulator, as in the SoL evaluation. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
@@ -103,8 +106,8 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 | E1 | Full-batch software baseline profiling | RTX 5080 | P0 |
 | E2 | Resource contention | RTX 5080 | P0 |
 | E3 | Microarchitecture measurements | RTX 5080 | P0 |
-| E4 | Simulator validation | FlashGPU-Sim and RTX 5080 | P0 |
-| E5 | Kernel performance | FlashGPU-Sim | P0 |
+| E4 | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
+| E5 | Predicted SM100-style kernel performance | FlashGPU-Sim | P0 |
 | E6 | Architecture ablations | FlashGPU-Sim | P0 |
 | E7 | Design-space exploration | FlashGPU-Sim | P0 |
 | E8 | Sensitivity analysis | FlashGPU-Sim | P1 |
@@ -119,7 +122,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 ## Development order
 
 1. Profile the full-batch software baseline on the RTX 5080 and identify the candidate bottleneck.
-2. Validate the baseline simulator and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
+2. Validate the SM120 model against the RTX 5080 and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
 3. Explore Andante configurations in the execution-driven model and choose a design for RTL.
 4. Implement that design, verify its outputs, synthesize it, and evaluate the FPGA prototype at the chosen priority.
 5. Refine simulator timing and area-matched controls from RTL results. Repeat the comparisons and export the final workload-dependent latency profiles.
