@@ -1,6 +1,6 @@
 # Andante evaluation methodology
 
-Andante adds a dedicated query-key scoring unit (Indexer QK), streaming TopK selection, and an asynchronous pipeline to a Blackwell-style GPU. The experiments below test whether these additions shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. All experiments and sweep points below are planned.
+Andante removes the Tensor Cores' native K64 FP4 dot-product units and reallocates their area budget to a dedicated query-key scoring unit (Indexer QK). Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. All experiments and sweep points below are planned.
 
 ![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
@@ -30,7 +30,7 @@ Build a separate calibration dataset from dependent instruction chains and indep
 
 ## Level 2. Evaluate Andante on an RTX 5080-calibrated SM120 model
 
-Use the same SM120 baseline throughout E4–E8. E4 compares the baseline with physical hardware. E5–E8 predict what changes when dedicated scoring, selection, and asynchronous execution are added to that model. Keep warp scheduling, memory service, and other shared resources fixed except for the resource explicitly varied in a comparison. [FlashGPU-Sim](https://github.com/FlashGPU-Sim/FlashGPU-Sim) · [Upstream validation study](https://arxiv.org/abs/2609.15311)
+Use the same SM120 baseline throughout E4–E8. E4 compares the baseline with physical hardware. E5–E8 predict the effect of reallocating the modeled native K64 FP4 resources to the indexer, then enabling hardware selection and overlap. Document the SM120 resource mapping and its area assumptions. Keep warp scheduling, memory service, and other shared resources fixed except for the resource explicitly varied in a comparison. [FlashGPU-Sim](https://github.com/FlashGPU-Sim/FlashGPU-Sim) · [Upstream validation study](https://arxiv.org/abs/2609.15311)
 
 ### E4. Calibrate and test timing
 
@@ -40,21 +40,31 @@ Pin the simulator revision, kernel, and compiler output. Start with an input tha
 
 ### E5. Compare complete operator performance
 
-Compare the optimized full-batch software baseline (B1) with the full modeled Andante extension (P3) on the same inputs. Model Indexer QK service rate, banked SRAM bandwidth, TopK acceptance and publication, finite queues, and contention with attention for memory. Generate KV gather addresses from the indices selected during execution. Check the indices and attention output for each design. For each context length and batch size with complete path coverage, report both cycle counts from query and KV preparation through the final output write and the speedup B1 cycles / P3 cycles. Label results for modeled extensions as predictions.
+Compare the optimized full-batch software baseline (B1) with the full modeled Andante extension (P3) on the same inputs. Model Indexer QK service rate, banked SRAM bandwidth, TopK acceptance and publication, finite queues, and contention with attention for memory. Generate KV gather addresses from the indices selected during execution. Check the indices and attention output for each design. For each covered shape, record three timestamps in the same execution of each design: the start of query/KV preparation, the start of Indexer QK for the first query group, and completion of the final attention output write for the batch.
+
+| Measurement in E5 and E12 | Elapsed time | Use |
+| --- | --- | --- |
+| Complete operator | Start of query/KV preparation to final output write | Primary end-to-end comparison, including preparation and compression where used |
+| Sparse path | Start of Indexer QK to the same final output write | Speedup of the scoring, selection, gather, and attention interval used in E15 |
+
+Report both elapsed intervals for B1 and P3 and compute a separate B1/P3 ratio for each. Preserve the timeline when preparation for later groups overlaps the sparse interval. Label E5 results as model predictions.
 
 ### E6. Attribute gains to scoring, selection, and overlap
 
 | ID | Configuration | Question |
 | --- | --- | --- |
 | B0 | Calibrated SM120 baseline, original kernel | How fast is the starting implementation? |
-| B1 | Same hardware, optimized software with warp specialization and legal overlap | How much can software recover? Use B1 as the primary speedup denominator. |
+| B1 | Same hardware, optimized software with warp specialization and legal overlap | How fast is the best full-batch software path? Use B1 as the reference for P3. |
+| B1 (matched schedule) | Same B1 hardware and software scoring/TopK, run with P1 group boundaries, group order, and scheduling constraints, including cross-group overlap disabled | What is the software time under the schedule used for the scoring ablation? |
 | B2 | B1 with additional Tensor Core capacity | Would the same area be better spent on shared compute? |
 | B3 | B1 with higher on-chip memory bandwidth | Would extra bandwidth deliver the same benefit? |
-| P1 | Baseline plus dedicated Indexer QK, software TopK | What does moving scoring off the shared Tensor Cores buy? |
+| P1 | Native K64 FP4 budget reassigned to Indexer QK, software TopK, cross-group overlap disabled | What is the net effect of moving the FP4 budget to scoring under the matched schedule? |
 | P2 | P1 plus streaming TopK | What does hardware selection add with cross-group asynchronous overlap disabled? |
-| P3 | P2 with the full asynchronous pipeline | What does overlap across independent query groups add? |
+| P3 | Same P2 hardware with cross-group asynchronous overlap enabled | What does overlap across independent query groups add? |
 
-Use the same inputs, precision, candidate rules, tie-breaking, KV layout, and output boundary within each comparison. Match P1 and P2 scheduling when isolating TopK. Use Level 3 area estimates to set budgets for B2 and B3 after accounting for differences in unit counts and SRAM organization. Report the area assumptions and residual differences. Check selected indices and attention outputs before reporting whole-kernel speedup, unit utilization, queue stalls, or memory traffic.
+Use the same inputs, precision, selection and tie rules, KV layout, and batch output boundary for every pair. Use the fastest full-batch B1 for the headline B1/P3 result. For attribution on representative shapes, compare matched-schedule B1 with P1 for scoring reallocation, P1 with P2 under that same schedule for streaming TopK, and P2 with P3 on identical hardware for overlap.
+
+P1 through P3 all remove the native K64 FP4 units. Charge any affected work elsewhere in the kernel for execution on the remaining supported paths. For each design, record the resources removed and the area of the indexer, SRAM and peripherals, selector, and control actually present. Compare total SM areas under matched implementation conditions. For B2 and B3, use the net P3 area above B1 as the allowance for extra shared compute or bandwidth. If P3 is the same size or smaller, any positive-area expansion is an over-budget sensitivity point. Report the residual area difference for each control. [Andante SM v1 resource changes](https://github.com/yuhin777/Andante/blob/3ac8268757d1fa94be5d2ded7a093a4ce2863d27/doc/proposals/andante_microarch_brief.md#changes-from-allegro)
 
 ### E7. Explore the design space
 
@@ -77,7 +87,7 @@ Vary uncertain parameters such as sustained indexer input bandwidth and TopK ser
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
-Integrate the target operations into Vortex and compare two synthesizable configurations. In the baseline, Vortex supplies SIMT execution, warp scheduling, and the register file. Allegro supplies the Blackwell-style asynchronous Tensor Core subsystem. The proposed configuration adds Andante's indexer, selector, and controller. Expose the operations and synchronization needed by the representative kernel through RISC-V instructions or intrinsics. Run RTL development checks on the RTX 5080 host. [Vortex](https://github.com/vortexgpgpu/vortex) · [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
+Integrate the target operations into Vortex and compare two synthesizable configurations. In the baseline, Vortex supplies SIMT execution, warp scheduling, and the register file. Allegro supplies the Blackwell-style asynchronous Tensor Core subsystem. In the proposed RTL configuration, P3 removes 64 native K64 FP4 dot lanes per Tensor Core (256 per SM) and redirects their budget to an indexer targeting 128 FP4 K64 dot products per SM cycle. BF16/FP16 attention and K32 mixed-format paths remain available. Include the selector, loader, and asynchronous controller in the implemented area. Expose the operations and synchronization needed by the representative kernel through RISC-V instructions or intrinsics. Run RTL development checks on the RTX 5080 host. [Vortex](https://github.com/vortexgpgpu/vortex) · [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
 
 Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
@@ -89,7 +99,7 @@ Use an independent Blackwell-style Vortex/Allegro baseline for the RTL compariso
 | --- | --- |
 | Functional verification | Compare modules with Python or C++ golden models. Exercise barrier phase changes, full queues, read-after-write hazards, backpressure, and concurrent operations in randomized subsystem tests. Check final indices and complete kernel outputs against PyTorch or CUDA. |
 | RTL subsystem timing | Under a specified memory service rate, exercise command acceptance, index publication, barrier release, and slot reuse with an available or stalled consumer. Check event order and cycle counts against the subsystem contract. Record queue occupancy, backpressure, and unit utilization to explain E12 timing. |
-| Kernel performance | Run representative complete kernels in Verilator. Report cycle speedup as baseline cycles divided by Andante cycles. When clocks differ, also report each design's runtime as cycles divided by its achieved frequency. |
+| Kernel performance | Use the three E5 timestamps in each representative Verilator kernel run. Report complete-operator and sparse-path cycles for both RTL designs, with a separate baseline/Andante speedup for each interval. Convert each duration to time using that design's stated clock. Use achieved frequencies for implementation-time comparisons. |
 | ASIC power, performance, and area | Match the process, target clock, SRAM macros, and activity workload. Report total SM area and incremental area, critical path and maximum frequency, dynamic and leakage power, energy per kernel, throughput/mm², and throughput/W. An SRAM-CIM variant needs macro area, delay, and access energy in addition to synthesized control logic. |
 | U250 FPGA prototype | Scale the design to fit while preserving the ratios among indexer throughput, Tensor Core throughput, shared-memory bandwidth, and external bandwidth. Verify results, asynchronous overlap, and cycle counts on the board. Report resource use, post-route frequency, and runtime for both designs. |
 
@@ -104,7 +114,7 @@ Use LLMServingSim 2.0 to replay a fixed long-context DeepSeek-style workload wit
 1. **Measure the baseline prefill share.** At 1.00×, sum GPU time attributable to prefill across prefill-only iterations and the prefill portion of mixed iterations. Within that time, measure the sparse attention interval from Indexer QK through TopK and KV gather to attention output. Count overlap within the interval once. Report sparse attention time, total prefill GPU time, and their ratio for each prompt length. Query/KV preparation and compression contribute to the prefill denominator. Report mixed work that the profile cannot attribute separately.
 2. **Sweep the prefill sparse attention speedup.** Use the PAWS factors of 1.00×, 1.05×, 1.11×, 1.18×, and 1.25×. For factor *s*, divide the baseline duration of the prefill sparse attention interval by *s*, including its contribution in mixed iterations. Keep decode and all other component timings at baseline. Replay the same requests under the same scheduling policy at each point, allowing batch composition and queueing to respond to the shorter durations.
 
-Plot mean and P99 time to first token (TTFT) and mean time per output token (TPOT) against the assumed speedup. Report absolute latency and percentage change from 1.00×. The curve shows serving sensitivity at the selected load. When E5 or E12 yields a speedup for the same operator boundary, workload shape, and hardware scale, mark it separately and label its source as SM120 simulation or RTL.
+Plot mean and P99 time to first token (TTFT) and mean time per output token (TPOT) against the assumed speedup. Report absolute latency and percentage change from 1.00×. The curve shows serving sensitivity at the selected load. For a matching workload shape and hardware scale, mark the E5 or E12 sparse-path elapsed-time speedup on the curve and label its source as SM120 simulation or RTL. Check that the measured interval matches the prefill work scaled in the replay, including how overlap with preparation is accounted for.
 
 ## Experiment inventory
 
