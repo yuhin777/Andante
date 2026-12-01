@@ -1,0 +1,27 @@
+GPGPU-Sim PTX: pushing kernel '_ZN10flashinfer17sm120_dsa_indexer11rows_kernelENS0_10RowsParamsE' to stream 0, gridDim= (4,1,1) blockDim = (256,1,1)
+gpu_kernel_sim_cycle[1] = 5360
+gpu_tot_sim_cycle = 5362
+GPGPU-Sim PTX: pushing kernel '_ZN10flashinfer17sm120_dsa_indexer12score_kernelILi64ELNS0_4ModeE3ELb1ELi4EEEvNS0_11ScoreParamsE14CUtensorMap_stS4_S4_S4_S4_' to stream 0, gridDim= (84,1,1) blockDim = (384,1,1)
+gpu_kernel_sim_cycle[2] = 3410
+gpu_tot_sim_cycle = 8774
+GPGPU-Sim PTX: pushing kernel '_ZN10flashinfer17sm120_dsa_indexer12score_kernelILi64ELNS0_4ModeE3ELb1ELi2EEEvNS0_11ScoreParamsE14CUtensorMap_stS4_S4_S4_S4_' to stream 0, gridDim= (84,1,1) blockDim = (384,1,1)
+gpu_kernel_sim_cycle[3] = 3984766
+gpu_tot_sim_cycle = 3993542
+GPGPU-Sim PTX: pushing kernel 'count_ids' to stream 0, gridDim= (1024,1,1) blockDim = (128,1,1)
+gpu_kernel_sim_cycle[4] = 4132
+gpu_tot_sim_cycle = 3997676
+GPGPU-Sim PTX: pushing kernel 'map_batch' to stream 0, gridDim= (1024,1,1) blockDim = (128,1,1)
+gpu_kernel_sim_cycle[5] = 8526
+gpu_tot_sim_cycle = 4006204
+GPGPU-Sim PTX: pushing kernel '_Z33sparse_mla_prefill_mg_dual_kernelIL9ModelType1EL13QkComputeMode1ELi64ELi0ELi0ELi2EEvPK13__nv_bfloat16PKhPKiS6_S8_PS2_PfPKf17PrefillColdParams' to stream 0, gridDim= (2048,1,1) blockDim = (384,1,1)
+gpu_kernel_sim_cycle[6] = 8299414
+INTERVAL mode=full phase=cold device_event_ms=4.30718231
+PASS 1024 causal row bounds and 4 resident class masks
+PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-714/ids.bin (524288 elements)
+PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-714/counts.bin (1024 elements)
+PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-714/lens.bin (1024 elements)
+gpu_tot_sim_cycle = 12305917
+PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-714/local.bin (131072 elements)
+PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-714/extra.bin (524288 elements)
+Attention BF16 elements=33554432 unequal_bits=22084 max_abs=0.00146484375 relative_rms=0.00011533606 outside_tolerance=0
+PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-714/out.bin (33554432 elements)

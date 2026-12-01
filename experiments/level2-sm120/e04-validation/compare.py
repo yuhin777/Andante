@@ -37,26 +37,31 @@ def compare(native, log, mode, config):
         expected = ["ids", *expected, "out"]
         metric = "sparse"
 
-    observed, checks = [], {}
-    elapsed = None
+    observed, checks, kernel_cycles = [], {}, []
+    event_ms = None
     total = 0
     opener = gzip.open if log.suffix == ".gz" else open
     with opener(log, "rt") as stream:
         for line in stream:
             launch = LAUNCH.match(line)
             if launch:
-                if elapsed is not None:
+                if event_ms is not None:
                     break
                 name, stream_id, *geometry = launch.groups()
                 observed.append((name, stream_id, list(map(int, geometry))))
+            elif (active := re.match(r"^gpu_kernel_sim_cycle\[(\d+)\] = (\d+)$", line)):
+                if int(active[1]) != len(kernel_cycles) + 1:
+                    raise ValueError("Unexpected per-kernel cycle counter order")
+                kernel_cycles.append(int(active[2]))
             elif counter := TOTAL.match(line):
                 total = int(counter[1])
             elif line.startswith(f"INTERVAL mode={mode} phase=cold "):
-                elapsed = total
-            elif elapsed is not None and (check := CHECK.match(line)):
+                event_ms = float(line.split("device_event_ms=")[1])
+            elif event_ms is not None and (check := CHECK.match(line)):
                 checks[Path(check[1]).stem] = int(check[2])
     required = [(x["symbol"], "0", [*x["grid"], *x["block"]]) for x in launches]
-    if observed != required or not elapsed:
+    elapsed = total
+    if observed != required or event_ms is None or elapsed < sum(kernel_cycles) or len(kernel_cycles) != len(launches):
         raise ValueError("First-pass simulated launch sequence, geometry or interval is incomplete")
     for name in expected:
         n = math.prod(manifest["tensors"][name]["shape"])
@@ -67,11 +72,20 @@ def compare(native, log, mode, config):
     predicted = elapsed / float(clock)
     spans = json.loads((native / "profile-intervals.json").read_text())
     span_us = spans[metric][metric]["median_ns"] / 1000
+    labels = (["count", "map_after_count"] if mode == "mapping" else
+              ["rows", "inactive_resident_score", "streamed_score",
+               "count_after_selection", "map_after_selection", "attention"])
+    per_kernel = [
+        dict(kernel=x["kernel"], predicted_active_cycles=cycles,
+             native_kernel_us=spans[metric][label]["median_ns"] / 1000)
+        for x, cycles, label in zip(launches, kernel_cycles, labels, strict=True)
+    ]
     return dict(shape=manifest["shape"], interval=metric, hardware_l2_sweep_bytes=timings["sweep_bytes"],
                 native_event_us=median, native_kernel_span_us=span_us, predicted_cycles=elapsed,
-                core_mhz=float(clock), predicted_us=predicted,
+                core_mhz=float(clock), predicted_us=predicted, simulator_event_us=event_ms * 1000,
                 error_vs_event_pct=100 * (predicted / median - 1),
-                error_vs_kernel_span_pct=100 * (predicted / span_us - 1))
+                error_vs_kernel_span_pct=100 * (predicted / span_us - 1),
+                per_kernel=per_kernel, launch_and_drain_cycles=elapsed - sum(kernel_cycles))
 
 
 if __name__ == "__main__":

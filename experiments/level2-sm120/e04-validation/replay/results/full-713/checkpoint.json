@@ -1,0 +1,7 @@
+{
+  "checked_log_bytes": 12703249,
+  "checked_log_prefix_sha256": "4e953e3bd5b2e3a1c322a3f140046557ea22f54f8028aec51e8918352f934b83",
+  "end_record": "PASS /home/lyx/work/andante-e4-sparse-20261201/captures/seed-713/out.bin (33554432 elements)",
+  "cold_numerical_pass": true,
+  "cold_inst_stats_sha256": "ea67c399f834c06c563a0812a7afebe8d8f3eaa2bde4681cd10971fc8bef4626"
+}

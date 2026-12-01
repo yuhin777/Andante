@@ -2,13 +2,15 @@
 
 The prefill batch contains one request with a final context of 131,072 tokens and 1,024 incoming queries. The first input is the held-out E1 fixture (seed 713). Seed 714 changes the TopK winner set at every query position. The two seeds replace 516,056 of the 524,288 row-wise selections. Both native references and the CUDA standalone replay agree bit-for-bit on every selected ID, physical slot and BF16 output. The numerical simulation reference is the native BF16 output for the corresponding seed.
 
+Both six-kernel cold replays passed. Every ID, count, length and physical slot matched its native reference. All 33,554,432 BF16 values per seed were finite and within tolerance. Relative RMS error was 0.000107 and 0.000115 for seeds 713 and 714. The frozen model took 51.0% and 51.3% longer than the native CUDA-event medians. Attention accounts for most of the difference. Its active interval was 2.905 ms on the model and 1.562 ms on hardware for both seeds. The elapsed times in the table include simulator drain. The seed 714 simulator event completed 0.104 µs before the final elapsed counter. [Seed 713 comparison](full-713.json) · [Seed 714 comparison](full-714.json) · [Executed PTX for seed 713](full-713-opcodes.csv) · [Seed 714](full-714-opcodes.csv)
+
 ## Hardware reference and partial-path validation
 
 | First-pass interval | Native median kernel span, µs (713 / 714) | Native median CUDA events, µs (713 / 714) | Simulated cycles (713 / 714) | Predicted µs (713 / 714) |
 | --- | ---: | ---: | ---: | ---: |
 | Row setup through inactive scorer | 2.112 / 2.112 | — | 8,777 / 8,777 | 3.072 / 3.072 |
 | Isolated count → physical-slot mapping | 7.519 / 7.391 | 9.824 / 9.824 | 17,495 / 17,506 | 6.124 / 6.127 |
-| All six kernels, row setup → final attention write | 2,815.521 / 2,816.945 | 2,847.264 / 2,847.232 | Pending | Pending |
+| All six kernels, row setup → final attention write | 2,815.521 / 2,816.945 | 2,847.264 / 2,847.232 | 12,282,178 / 12,305,917 | 4,298.977 / 4,307.286 |
 
 Each physical measurement follows a 192 MiB L2 sweep. Times are medians of 21 observations per seed and measurement method. The fresh simulator process starts with empty modeled caches, preserves their state across launches, and uses 2,857 MHz to convert cycles to time. The thresholds for simulated BF16 versus native BF16 are elementwise absolute plus relative tolerance (0.005 + 0.03 × magnitude of reference), finite outputs and relative RMS below 0.05. The FP32 comparison in the native record is a separate check. [Native measurements](../native/README.md) · [Model configuration](../../../../model/README.md)
 
@@ -17,3 +19,7 @@ Each physical measurement follows a 192 MiB L2 sweep. Times are medians of 21 ob
 - A diagnostic with the two attention CTAs for query zero read each seed's actual slot lists and caches, including its attention sink. Of 32,768 BF16 outputs for each seed, six and 27 differed bitwise respectively, all within tolerance. Both maximum absolute errors were 0.0000610352. These two launches supply numerical evidence for one query per seed. [Seed 713 log](../replay/results/attention-row-713/) · [Seed 714 log](../replay/results/attention-row-714/)
 
 The full-grid run uses device-generated IDs from the active resident scorer, two Triton kernels, and 2,048 attention CTAs. The working directories on ProArt are `~/work/andante-e4-sparse-20261201/full-sink-713` and `full-sink-714`. The native fixture hashes, simulator patch, preset and reproducer identify this run. [Fixture manifests](../native/results/) · [Standalone replay](../replay/) · [Dispatch held out from E1](held-out-dispatch.json)
+
+## Instruction and timing coverage
+
+The baseline executes the FlashInfer kernels from their compiled PTX and the captured Triton count/map modules. Source-level scheduling uses SASS guidance where the compiler supplies unambiguous anchors. The loader reports plain reordering for row setup, the selector helper and `map_batch`, and ignores the `.minnctapersm` and `.reqntid` directives and some compiler pragmas. The replay checks the actual launch geometry against the measured kernel trace. The shared baseline implements `redux.sync` with shuffle-class timing. Its scaled K64 model rounds the host-accumulated dot product to FP32. These inherited timing and arithmetic choices were frozen for both seeds. [Model source changes](../../../../model/flashgpu-sm120.patch)

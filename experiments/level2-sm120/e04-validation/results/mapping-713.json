@@ -13,6 +13,20 @@
   "predicted_cycles": 17495,
   "core_mhz": 2857.0,
   "predicted_us": 6.12355617780889,
+  "simulator_event_us": 6.12355629,
   "error_vs_event_pct": -37.667386080529575,
-  "error_vs_kernel_span_pct": -18.558901744794653
+  "error_vs_kernel_span_pct": -18.558901744794653,
+  "per_kernel": [
+    {
+      "kernel": "count_ids",
+      "predicted_active_cycles": 9290,
+      "native_kernel_us": 4.223
+    },
+    {
+      "kernel": "map_batch",
+      "predicted_active_cycles": 8201,
+      "native_kernel_us": 3.168
+    }
+  ],
+  "launch_and_drain_cycles": 4
 }

@@ -1,0 +1,52 @@
+{
+  "shape": {
+    "batch": 1,
+    "length": 131072,
+    "rows": 1024,
+    "top_k": 512,
+    "seed": 713
+  },
+  "interval": "sparse",
+  "hardware_l2_sweep_bytes": 201326592,
+  "native_event_us": 2847.264051437378,
+  "native_kernel_span_us": 2815.521,
+  "predicted_cycles": 12282178,
+  "core_mhz": 2857.0,
+  "predicted_us": 4298.977248862443,
+  "simulator_event_us": 4298.97738,
+  "error_vs_event_pct": 50.986251053610566,
+  "error_vs_kernel_span_pct": 52.68851657872353,
+  "per_kernel": [
+    {
+      "kernel": "rows_kernel",
+      "predicted_active_cycles": 5360,
+      "native_kernel_us": 1.407
+    },
+    {
+      "kernel": "score_kernel",
+      "predicted_active_cycles": 3410,
+      "native_kernel_us": 1.568
+    },
+    {
+      "kernel": "score_kernel",
+      "predicted_active_cycles": 3962478,
+      "native_kernel_us": 1247.386
+    },
+    {
+      "kernel": "count_ids",
+      "predicted_active_cycles": 4122,
+      "native_kernel_us": 1.151
+    },
+    {
+      "kernel": "map_batch",
+      "predicted_active_cycles": 7054,
+      "native_kernel_us": 2.368
+    },
+    {
+      "kernel": "sparse_mla_prefill_mg_dual_kernel",
+      "predicted_active_cycles": 8299431,
+      "native_kernel_us": 1561.768
+    }
+  ],
+  "launch_and_drain_cycles": 323
+}
