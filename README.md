@@ -6,7 +6,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 
 | Repository content | Description |
 | --- | --- |
-| [Experiment roadmap](experiments/README.md) | Workloads, comparison criteria, and the first Virgo reproduction milestone. |
+| [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Supported PTX](doc/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Microarchitecture](doc/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
 | [Subsystem RTL](rtl/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |

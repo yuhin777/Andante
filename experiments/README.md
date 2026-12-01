@@ -116,27 +116,41 @@ Use LLMServingSim 2.0 to replay a fixed long-context DeepSeek-style workload wit
 
 Plot mean and P99 time to first token (TTFT) and mean time per output token (TPOT) against the assumed speedup. Report absolute latency and percentage change from 1.00×. The curve shows serving sensitivity at the selected load. For a matching workload shape and hardware scale, mark the E5 or E12 sparse-path elapsed-time speedup on the curve and label its source as SM120 simulation or RTL. Check that the measured interval matches the prefill work scaled in the replay, including how overlap with preparation is accounted for.
 
+## Repository layout
+
+Each experiment ID in the inventory links to its implementation directory. Keep workload-specific drivers, configurations, and analysis beside that experiment's README. Reuse an earlier experiment's implementation by linking to it from the consuming run.
+
+| Directory | Contents |
+| --- | --- |
+| [level1-rtx5080/](level1-rtx5080/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
+| [level2-sm120/](level2-sm120/) | E4–E8 simulator configuration, modeled extensions, replay, and sweeps |
+| [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
+| [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
+| [virgo-repro/](virgo-repro/README.md) | Existing Virgo platform reproduction |
+
+The shared [RTL](../rtl/), [test suites](../test/README.md), and [workload descriptions](../doc/workloads.md) live at the repository root under their respective directories. Run RTL development verification on the RTX 5080 host. For a completed experiment, place a [run record](run-record.md) under its `results/<run-id>.md` and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
+
 ## Experiment inventory
 
 P0 covers the core architecture and implementation claims. P1 extends the study to sensitivity, a board prototype, and serving. Promote E14 to P0 if the FPGA demonstration becomes a required deliverable.
 
 | ID | Experiment | Platform | Priority |
 | --- | --- | --- | --- |
-| E1 | Full-batch software baseline profiling | RTX 5080 | P0 |
-| E2 | Resource contention | RTX 5080 | P0 |
-| E3 | Microarchitecture measurements | RTX 5080 | P0 |
-| E4 | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
-| E5 | Full-operator speedup on the calibrated SM120 baseline | FlashGPU-Sim | P0 |
-| E6 | SM120 model ablations | FlashGPU-Sim | P0 |
-| E7 | SM120 design-space exploration | FlashGPU-Sim | P0 |
-| E8 | SM120 timing sensitivity | FlashGPU-Sim | P1 |
-| E9 | Baseline and Andante RTL integration | Vortex and Allegro | P0 |
-| E10 | Functional verification | Verilator | P0 |
-| E11 | RTL subsystem timing and backpressure | Verilator | P0 |
-| E12 | RTL kernel performance | Verilator | P0 |
-| E13 | Power, performance, and area | ASIC synthesis and macro models | P0 |
-| E14 | FPGA prototype | Xilinx U250 | P1 |
-| E15 | Prefill sparse attention share and TTFT/TPOT sensitivity | LLMServingSim 2.0 | P1 |
+| [E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5080 | P0 |
+| [E2](level1-rtx5080/e02-contention/README.md) | Resource contention | RTX 5080 | P0 |
+| [E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5080 | P0 |
+| [E4](level2-sm120/e04-validation/README.md) | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
+| [E5](level2-sm120/e05-operator/README.md) | Full-operator speedup on the calibrated SM120 baseline | FlashGPU-Sim | P0 |
+| [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | FlashGPU-Sim | P0 |
+| [E7](level2-sm120/e07-design-space/README.md) | SM120 design-space exploration | FlashGPU-Sim | P0 |
+| [E8](level2-sm120/e08-sensitivity/README.md) | SM120 timing sensitivity | FlashGPU-Sim | P1 |
+| [E9](level3-rtl/e09-integration/README.md) | Baseline and Andante RTL integration | Vortex and Allegro | P0 |
+| [E10](level3-rtl/e10-verification/README.md) | Functional verification | Verilator | P0 |
+| [E11](level3-rtl/e11-subsystem-timing/README.md) | RTL subsystem timing and backpressure | Verilator | P0 |
+| [E12](level3-rtl/e12-kernel-performance/README.md) | RTL kernel performance | Verilator | P0 |
+| [E13](level3-rtl/e13-ppa/README.md) | Power, performance, and area | ASIC synthesis and macro models | P0 |
+| [E14](level3-rtl/e14-fpga/README.md) | FPGA prototype | Xilinx U250 | P1 |
+| [E15](level4-serving/e15-prefill-sensitivity/README.md) | Prefill sparse attention share and TTFT/TPOT sensitivity | LLMServingSim 2.0 | P1 |
 
 ## Development order
 
