@@ -8,7 +8,7 @@ Andante removes the Tensor Cores' native K64 FP4 dot-product units and reallocat
 
 ### E1. Profile the full-batch software baseline
 
-Run the optimized full-batch software implementation at each selected context length and batch size. Report elapsed GPU time from the start of query and KV preparation through the final attention output write. Use Nsight Systems to identify stage boundaries and overlap in the full-batch execution. Report fused stages together when they share a timing boundary. Use Nsight Compute counters to explain the bottleneck.
+Run the optimized full-batch software implementation at batches 1 and 32, final contexts of 32K, 64K, 128K, 256K, 512K and 1M, and cached-prefill chunks of 1K and 2K new tokens per request. These factors form 24 configurations (K = 1,024). Report elapsed GPU time from the start of query and KV preparation through the final attention output write. Use Nsight Systems to identify stage boundaries and overlap in the full-batch execution. Report fused stages together when they share a timing boundary. Use Nsight Compute counters to explain the bottleneck.
 
 | Kernel stage | What to measure |
 | --- | --- |
@@ -22,11 +22,11 @@ Run the optimized full-batch software implementation at each selected context le
 
 Follow the stress-warp approach in PAWS to distinguish issue contention from competition for an execution unit. [PAWS](https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf)
 
-Run Indexer QK and sparse attention separately and concurrently. Pair TopK with MMA to test instruction issue pressure, then pair gather with MMA to test shared-memory and cache bandwidth. Record each participant's slowdown and the elapsed time for both to finish. Control CTA placement and resource allocation, and check SM residency before attributing a slowdown to contention within one SM.
+Use the same 24 configurations for isolated and concurrent production paths. Include the length-specific scoring and selection kernels. Freeze the verified attention input slots before timing to expose independent work. Pair TopK with MMA to test instruction issue pressure, then pair gather with MMA to test shared-memory and cache bandwidth. Record each participant's slowdown and the elapsed time for both to finish. Control CTA placement and resource allocation, and check SM residency before attributing a slowdown to contention within one SM.
 
 ### E3. Measure microarchitecture parameters
 
-Build a separate calibration dataset from dependent instruction chains and independent streams. Measure Tensor Core latency and throughput, SIMT instruction latency, shared-memory bandwidth and bank conflicts, cache latency, DRAM bandwidth, and asynchronous copy overhead. Carry the measurements and the conditions under which they were collected into Level 2.
+Build a separate calibration dataset from dependent instruction chains and independent streams. Measure Tensor Core latency and throughput, SIMT instruction latency, shared-memory bandwidth and bank conflicts, cache latency, DRAM bandwidth, and asynchronous copy overhead. Carry the measurements and the conditions under which they were collected into Level 2. Check the long-context selection instruction mix against the calibrated operations. Use measured gather addresses to test the memory model under independent page reads.
 
 ## Level 2. Evaluate Andante on an RTX 5080-calibrated SM120 model
 

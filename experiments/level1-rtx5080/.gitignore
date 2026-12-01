@@ -1,0 +1,8 @@
+results/
+data/
+diagnostics/
+build/
+__pycache__/
+/e01-full-batch/figures/*.pdf
+/e01-full-batch/figures/*.png
+/e03-microarchitecture/calibration
