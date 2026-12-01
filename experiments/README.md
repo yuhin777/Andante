@@ -6,7 +6,9 @@ Andante adds a dedicated query-key scoring unit (Indexer QK), streaming TopK sel
 
 ## Level 1. Characterize sparse attention on the RTX 5080
 
-Use CUDA, Nsight Systems, and Nsight Compute to find which work lies on the critical path as context length and batch size change. Use the timeline for elapsed time and overlap, and kernel counters to explain the bottleneck. Follow the stress-warp approach in PAWS to distinguish issue contention from competition for an execution unit. [PAWS](https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf)
+### E1. Profile the full-batch software baseline
+
+Run the optimized full-batch software implementation at each selected context length and batch size. Report elapsed GPU time from the start of query and KV preparation through the final attention output write. Use Nsight Systems to identify stage boundaries and overlap in the full-batch execution. Report fused stages together when they share a timing boundary. Use Nsight Compute counters to explain the bottleneck.
 
 | Kernel stage | What to measure |
 | --- | --- |
@@ -16,7 +18,13 @@ Use CUDA, Nsight Systems, and Nsight Compute to find which work lies on the crit
 | TopK | Time and SIMT instructions spent on selection, sorting, and reductions |
 | Sparse attention | KV gather traffic, Tensor Core utilization, and time to the final output write |
 
+### E2. Measure resource contention
+
+Follow the stress-warp approach in PAWS to distinguish issue contention from competition for an execution unit. [PAWS](https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf)
+
 Run Indexer QK and sparse attention separately and concurrently. Pair TopK with MMA to test instruction issue pressure, then pair gather with MMA to test shared-memory and cache bandwidth. Record each participant's slowdown and the elapsed time for both to finish. Control CTA placement and resource allocation, and check SM residency before attributing a slowdown to contention within one SM.
+
+### E3. Measure microarchitecture parameters
 
 Build a separate calibration dataset from dependent instruction chains and independent streams. Measure Tensor Core latency and throughput, SIMT instruction latency, shared-memory bandwidth and bank conflicts, cache latency, DRAM bandwidth, and asynchronous copy overhead. Carry the measurements and the conditions under which they were collected into Level 2.
 
@@ -92,7 +100,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 | ID | Experiment | Platform | Priority |
 | --- | --- | --- | --- |
-| E1 | Workload characterization | RTX 5080 | P0 |
+| E1 | Full-batch software baseline profiling | RTX 5080 | P0 |
 | E2 | Resource contention | RTX 5080 | P0 |
 | E3 | Microarchitecture measurements | RTX 5080 | P0 |
 | E4 | Simulator validation | FlashGPU-Sim and RTX 5080 | P0 |
@@ -110,7 +118,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 ## Development order
 
-1. Profile the workload on the RTX 5080 and identify the candidate bottleneck.
+1. Profile the full-batch software baseline on the RTX 5080 and identify the candidate bottleneck.
 2. Validate the baseline simulator and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
 3. Explore Andante configurations in the execution-driven model and choose a design for RTL.
 4. Implement that design, verify its outputs, synthesize it, and evaluate the FPGA prototype at the chosen priority.
