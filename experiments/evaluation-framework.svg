@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="700" viewBox="0 0 840 700" role="img" aria-labelledby="title desc">
   <title id="title">Andante evaluation methodology</title>
-  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. Instruction coverage and reference outputs establish which paths FlashGPU-Sim can evaluate. Blackwell-style architecture comparisons use paired RTL runs, which supply operator latencies for serving.</desc>
+  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim uses this baseline for operator speedups, ablations, and design-space exploration. Blackwell-style architecture comparisons use paired RTL runs, which supply operator latencies for serving.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .card { fill: #20262d; stroke: #48535f; }
@@ -25,16 +25,16 @@
   <text class="handoff" x="89" y="145">SM120 hardware calibration dataset</text>
 
   <rect class="card" x="16" y="163" width="808" height="143" rx="10"/>
-  <text class="level" x="36" y="190">Level 2 · SM120 software model validation</text>
+  <text class="level" x="36" y="190">Level 2 · SM120 architecture evaluation</text>
   <text class="heading" x="36" y="219">FlashGPU-Sim</text>
   <path class="line" d="M410 234v53" opacity=".45"/>
-  <text class="level" x="36" y="253">SM120 validation</text>
-  <text class="body" x="36" y="280">Tune and test the RTX 5080 model.</text>
-  <text class="level" x="432" y="253">Target-kernel coverage</text>
-  <text class="body" x="432" y="280">Check instructions, outputs, and timing.</text>
+  <text class="level" x="36" y="253">E4 · Validate the baseline</text>
+  <text class="body" x="36" y="280">Check coverage and timing against RTX 5080.</text>
+  <text class="level" x="432" y="253">E5–E8 · Evaluate Andante extensions</text>
+  <text class="body" x="432" y="280">Measure speedup, isolate gains, sweep designs.</text>
 
   <path class="line" d="M72 311v53" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="342">Representative workloads and contention cases from the RTX 5080 study</text>
+  <text class="handoff" x="89" y="342">Representative designs and workloads for the Blackwell-style RTL comparison</text>
 
   <rect class="card" x="16" y="370" width="808" height="127" rx="10"/>
   <text class="level" x="36" y="397">Level 3 · Blackwell-style RTL architecture comparison</text>
