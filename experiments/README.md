@@ -2,7 +2,7 @@
 
 Andante adds a dedicated query-key scoring unit (Indexer QK), streaming TopK selection, and an asynchronous pipeline to a Blackwell-style GPU. The experiments below test whether these additions shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. All experiments and sweep points below are planned.
 
-![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim compares SM100-style designs, RTL checks their shared timing behavior, and workload-specific latency profiles drive serving simulations.](evaluation-framework.svg)
+![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. Target-kernel coverage determines the scope of FlashGPU-Sim comparisons. RTL checks timing, and validated kernel latencies feed serving simulations.](evaluation-framework.svg)
 
 ## Level 1. Characterize sparse attention on the RTX 5080
 
@@ -36,9 +36,17 @@ Use execution-driven simulation so the TopK results produced by a kernel determi
 
 Adapt the `SM120_RTX5090` preset to the RTX 5080 resource counts and calibrate its timing with the E3 microbenchmarks. Reserve full-batch kernel shapes from E1 for validation. For each held-out shape, use the same inputs and timing boundaries on hardware and in simulation. Plot predicted against measured cycles, report MAPE, and check whether the model reproduces the observed bottleneck as context length and batch size change. This error estimate applies to the tested RTX 5080 workloads.
 
-### E5. Predict kernel performance on an SM100-style baseline
+### E5. Establish which kernel paths the simulator can evaluate
 
-Use the existing `SM100_B200` preset as the starting configuration for the baseline and Andante. Document the assumed compute, memory, and asynchronous subsystem resources. Report baseline and Andante kernel cycles and their ratio as predictions under those assumptions. E11 checks the shared asynchronous mechanisms against RTL at a matched scale.
+Pin the simulator revision, target kernel, compiler output, input, and launch configuration for each design. Start with a small input that actually takes the sparse path. Apply the same coverage check to the kernels used for E4 timing validation.
+
+| Check | Evidence to collect |
+| --- | --- |
+| Executed instructions | Inventory the PTX operations reached on each tested path, including shapes, data types, operand forms, predicates, and synchronization variants. Map each to its functional implementation and timing model. Record skipped operations, substitutions, and generic timing fallbacks explicitly. |
+| Functional behavior | Run the same inputs against an independent reference. Compare selected IDs under the kernel's tie rule, the resulting KV addresses, and final attention outputs within the specified numerical tolerance. Vary inputs to exercise different winners and boundary paths. |
+| Timing behavior | For SM120 paths, compare held-out execution time and contention trends with the 5080. For the proposed baseline and Andante, use matched-scale RTL runs to compare index visibility, barrier release, traffic and stalls under backpressure (E11), then compare full-kernel cycles where E12 covers the same workload. |
+
+Use the Vortex/Allegro and Andante resource configurations as the points of comparison. Report whole-kernel speedup only for paths with verified functional execution and a timing comparison covering the claimed scope. If a critical instruction or timing dependency is missing, identify it and limit simulation results to the verified fragment. Base representative full-kernel comparisons on E12 when both RTL designs execute the workload correctly. Preserve the scope of that RTL configuration in the result.
 
 Model Indexer QK latency, peak throughput, and initiation interval. Give indexer SRAM a capacity, bank organization, and read/write bandwidth. Model TopK input rate and the delay until final indices are readable. Implement finite dispatch queues, completion, barriers, dependency checks, and arbitration between indexer transfers and KV gathers. A blocked consumer must exert backpressure through this path. Use implementation-derived timing to refine the simulator, as in the SoL evaluation. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
@@ -87,7 +95,7 @@ Use the RTL timing differences to refine Level 2, then check the revised model o
 
 ## Level 4. Evaluate end-to-end inference serving
 
-Export paired baseline and Andante latencies from the RTL-calibrated Level 2 model. Key each pair by model, phase (prefill or decode), batch size, context length, query length or prefill chunk, TopK, precision, and parallel configuration. Time the full interval from Indexer QK through TopK and KV gather to the sparse attention output. Count that interval once so that overlapping stages contribute their actual elapsed time. Use baseline timings for phases outside the implemented optimization.
+Export paired baseline and Andante latencies for complete operator paths supported by E5 and the timing checks in Level 3. Mark uncovered shapes or phases as missing. A fragment timing cannot supply a complete operator profile. Key each pair by model, phase (prefill or decode), batch size, context length, query length or prefill chunk, TopK, precision, and parallel configuration. Time the full interval from Indexer QK through TopK and KV gather to the sparse attention output. Count that interval once so that overlapping stages contribute their actual elapsed time. Use baseline timings for phases outside the implemented optimization.
 
 Feed the profiles into LLMServingSim 2.0. First check whether the target DeepSeek profile supports ordinary scheduled serving or only explicit duration-trace replay. Exercise the model catalog, latency lookup, and KV-cache capacity accounting with a small request. Extend missing support before drawing conclusions about scheduling or saturation. [LLMServingSim 2.0](https://github.com/casys-kaist/LLMServingSim) · [Profile bundle contract](https://llmservingsim.ai/docs/profiler/output-bundle)
 
@@ -107,7 +115,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 | E2 | Resource contention | RTX 5080 | P0 |
 | E3 | Microarchitecture measurements | RTX 5080 | P0 |
 | E4 | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
-| E5 | Predicted SM100-style kernel performance | FlashGPU-Sim | P0 |
+| E5 | Target-kernel coverage and validated performance comparisons | FlashGPU-Sim | P0 |
 | E6 | Architecture ablations | FlashGPU-Sim | P0 |
 | E7 | Design-space exploration | FlashGPU-Sim | P0 |
 | E8 | Sensitivity analysis | FlashGPU-Sim | P1 |
@@ -123,7 +131,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 1. Profile the full-batch software baseline on the RTX 5080 and identify the candidate bottleneck.
 2. Validate the SM120 model against the RTX 5080 and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
-3. Explore Andante configurations in the execution-driven model and choose a design for RTL.
+3. Explore supported workload paths and Andante configurations in the execution-driven model and choose a design for RTL.
 4. Implement that design, verify its outputs, synthesize it, and evaluate the FPGA prototype at the chosen priority.
 5. Refine simulator timing and area-matched controls from RTL results. Repeat the comparisons and export the final workload-dependent latency profiles.
 6. Run the paired serving experiments across request lengths and offered loads.
