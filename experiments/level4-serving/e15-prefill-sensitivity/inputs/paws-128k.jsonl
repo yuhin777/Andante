@@ -1,0 +1,10 @@
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 1}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 1000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 2000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 3000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 4000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 5000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 6000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 7000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 8000000001}
+{"input_toks": 131072, "output_toks": 512, "arrival_time_ns": 9000000001}
