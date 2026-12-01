@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="700" viewBox="0 0 840 700" role="img" aria-labelledby="title desc">
   <title id="title">Andante evaluation methodology</title>
-  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. Instruction coverage and reference outputs establish which paths FlashGPU-Sim can evaluate. Matched RTL tests refine the model before its kernel latencies are used for serving simulations.</desc>
+  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. Instruction coverage and reference outputs establish which paths FlashGPU-Sim can evaluate. Blackwell-style architecture comparisons use paired RTL runs, which supply operator latencies for serving.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .card { fill: #20262d; stroke: #48535f; }
@@ -25,7 +25,7 @@
   <text class="handoff" x="89" y="145">SM120 hardware calibration dataset</text>
 
   <rect class="card" x="16" y="163" width="808" height="143" rx="10"/>
-  <text class="level" x="36" y="190">Level 2 · Cycle-level architecture evaluation</text>
+  <text class="level" x="36" y="190">Level 2 · SM120 software model validation</text>
   <text class="heading" x="36" y="219">FlashGPU-Sim</text>
   <path class="line" d="M410 234v53" opacity=".45"/>
   <text class="level" x="36" y="253">SM120 validation</text>
@@ -33,16 +33,16 @@
   <text class="level" x="432" y="253">Target-kernel coverage</text>
   <text class="body" x="432" y="280">Check instructions, outputs, and timing.</text>
 
-  <path class="line" d="M72 311v53" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="342">Matched RTL and model tests · latency, throughput, queue capacity, and backpressure</text>
+  <path class="line" d="M72 311v53" marker-end="url(#arrow)"/>
+  <text class="handoff" x="89" y="342">Representative workloads and contention cases from the RTX 5080 study</text>
 
   <rect class="card" x="16" y="370" width="808" height="127" rx="10"/>
-  <text class="level" x="36" y="397">Level 3 · RTL implementation and hardware evaluation</text>
+  <text class="level" x="36" y="397">Level 3 · Blackwell-style RTL architecture comparison</text>
   <text class="heading" x="36" y="426">Vortex + Allegro baseline and Andante extensions</text>
-  <text class="body" x="36" y="455">Verilator checks selected indices, kernel outputs, and asynchronous timing.</text>
+  <text class="body" x="36" y="455">Compare baseline and Andante cycles, stalls, and utilization on matched RTL workloads.</text>
   <text class="body" x="36" y="479">ASIC synthesis estimates cost. A scaled Xilinx U250 prototype tests execution on hardware.</text>
   <path class="line" d="M72 497v49" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="528">Validated full-operator latencies for each supported workload</text>
+  <text class="handoff" x="89" y="528">Paired full-operator RTL latencies at the tested hardware scale</text>
 
   <rect class="card" x="16" y="552" width="808" height="132" rx="10"/>
   <text class="level" x="36" y="580">Level 4 · End-to-end serving evaluation</text>
