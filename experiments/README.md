@@ -118,17 +118,17 @@ Plot mean and P99 time to first token (TTFT) and mean time per output token (TPO
 
 ## Repository layout
 
-Each experiment ID in the inventory links to its implementation directory. Keep workload-specific drivers, configurations, and analysis beside that experiment's README. Reuse an earlier experiment's implementation by linking to it from the consuming run.
+Each experiment ID in the inventory links to its experiment directory. Keep workload-specific drivers, configurations, and analysis beside that experiment's README. Reuse an earlier experiment's implementation by linking to it from the consuming run.
 
 | Directory | Contents |
 | --- | --- |
 | [level1-rtx5080/](level1-rtx5080/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
-| [level2-sm120/](level2-sm120/) | E4–E8 simulator configuration, modeled extensions, replay, and sweeps |
+| [level2-sm120/](level2-sm120/) | E4–E8 calibration, replay drivers, experiment-specific configurations, sweeps, and analysis |
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
 | [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
 | [virgo-repro/](virgo-repro/README.md) | Existing Virgo platform reproduction |
 
-The shared [RTL](../rtl/), [test suites](../test/README.md), and [workload descriptions](../doc/workloads.md) live at the repository root under their respective directories. Run RTL development verification on the RTX 5080 host. For a completed experiment, place a [run record](run-record.md) under its `results/<run-id>.md` and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
+The [Level 2 model](../model/README.md) and [Level 3 RTL](../rtl/) live alongside this directory at the repository root. Experiments reference those implementations by revision. Shared [test suites](../test/README.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. Run RTL development verification on the RTX 5080 host. For a completed experiment, place a [run record](run-record.md) under its `results/<run-id>.md` and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
 
 ## Experiment inventory
 
