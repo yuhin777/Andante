@@ -1,0 +1,20 @@
+Launching real DSv4 kernel: grid=2048 block=384 shared=97936
+INTERVAL mode=full phase=cold device_event_ms=4.15231991
+PASS 1024 causal row bounds and 4 resident class masks
+PASS captures/seed-714/ids.bin (524288 elements)
+PASS captures/seed-714/counts.bin (1024 elements)
+PASS captures/seed-714/lens.bin (1024 elements)
+PASS captures/seed-714/local.bin (131072 elements)
+PASS captures/seed-714/extra.bin (524288 elements)
+Attention BF16 elements=33554432 unequal_bits=0 max_abs=0 relative_rms=0 outside_tolerance=0
+PASS captures/seed-714/out.bin (33554432 elements)
+Launching real DSv4 kernel: grid=2048 block=384 shared=97936
+INTERVAL mode=full phase=warm device_event_ms=2.82617593
+PASS 1024 causal row bounds and 4 resident class masks
+PASS captures/seed-714/ids.bin (524288 elements)
+PASS captures/seed-714/counts.bin (1024 elements)
+PASS captures/seed-714/lens.bin (1024 elements)
+PASS captures/seed-714/local.bin (131072 elements)
+PASS captures/seed-714/extra.bin (524288 elements)
+Attention BF16 elements=33554432 unequal_bits=0 max_abs=0 relative_rms=0 outside_tolerance=0
+PASS captures/seed-714/out.bin (33554432 elements)

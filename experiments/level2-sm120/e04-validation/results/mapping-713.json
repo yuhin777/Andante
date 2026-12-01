@@ -1,0 +1,18 @@
+{
+  "shape": {
+    "batch": 1,
+    "length": 131072,
+    "rows": 1024,
+    "top_k": 512,
+    "seed": 713
+  },
+  "interval": "count_map",
+  "hardware_l2_sweep_bytes": 201326592,
+  "native_event_us": 9.824000298976898,
+  "native_kernel_span_us": 7.519,
+  "predicted_cycles": 17495,
+  "core_mhz": 2857.0,
+  "predicted_us": 6.12355617780889,
+  "error_vs_event_pct": -37.667386080529575,
+  "error_vs_kernel_span_pct": -18.558901744794653
+}
