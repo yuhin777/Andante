@@ -1,0 +1,22 @@
+kernel_name = _ZN10flashinfer17sm120_dsa_indexer11rows_kernelENS0_10RowsParamsE
+gpu_sim_cycle = 4057
+gpu_tot_sim_cycle = 4057
+kernel_name = _ZN10flashinfer17sm120_dsa_indexer12score_kernelILi64ELNS0_4ModeE3ELb1ELi4EEEvNS0_11ScoreParamsE14CUtensorMap_stS4_S4_S4_S4_
+gpu_sim_cycle = 135298
+gpu_tot_sim_cycle = 139355
+kernel_name = count_ids
+gpu_sim_cycle = 2487
+gpu_tot_sim_cycle = 141842
+kernel_name = map_ids
+gpu_sim_cycle = 4053
+gpu_tot_sim_cycle = 145895
+Launching real DSv4 kernel: grid=256 block=384 shared=97936
+kernel_name = _Z33sparse_mla_prefill_mg_dual_kernelIL9ModelType1EL13QkComputeMode1ELi64ELi0ELi0ELi2EEvPK13__nv_bfloat16PKhPKiS6_S8_PS2_PfPKf17PrefillColdParams
+gpu_sim_cycle = 1329131
+gpu_tot_sim_cycle = 1475026
+PASS ids.bin (65536 elements)
+PASS counts.bin (128 elements)
+PASS local_slots.bin (16384 elements)
+PASS global_slots.bin (65536 elements)
+Attention BF16 elements=4194304 unequal_bits=1718 max_abs=0.000122070312 relative_rms=8.28564047e-05 outside_tolerance=0
+PASS expected.bin (4194304 elements)
