@@ -2,7 +2,7 @@
 
 Andante adds a dedicated query-key scoring unit (Indexer QK), streaming TopK selection, and an asynchronous pipeline to a Blackwell-style GPU. The experiments below test whether these additions shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. All experiments and sweep points below are planned.
 
-![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Matched Blackwell-style RTL designs supply architecture comparisons and paired operator latencies for serving.](evaluation-framework.svg)
+![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
 ## Level 1. Characterize sparse attention on the RTX 5080
 
@@ -97,15 +97,14 @@ Attribute speedup to scoring, selection, or overlap using the matched RTL config
 
 ## Level 4. Evaluate end-to-end inference serving
 
-Use paired complete-operator timings from the E12 baseline and Andante RTL runs. Convert cycles to time using each design's stated clock and identify whether that clock is assumed or achieved. A profile applies to the measured hardware scale and workload shape. Mark other points as uncovered and restrict the serving comparison to supported inputs. Key each pair by model, phase (prefill or decode), batch size, context length, query length or prefill chunk, TopK, precision, and parallel configuration. Time the full interval from Indexer QK through TopK and KV gather to the sparse attention output. Count that interval once so that overlapping stages contribute their actual elapsed time. Use baseline timings for phases outside the implemented optimization.
+### E15. How does faster prefill sparse attention affect TTFT and TPOT?
 
-Feed the profiles into LLMServingSim 2.0. First check whether the target DeepSeek profile supports ordinary scheduled serving or only explicit duration-trace replay. Exercise the model catalog, latency lookup, and KV-cache capacity accounting with a small request. Extend missing support before drawing conclusions about scheduling or saturation. [LLMServingSim 2.0](https://github.com/casys-kaist/LLMServingSim) · [Profile bundle contract](https://llmservingsim.ai/docs/profiler/output-bundle)
+Use LLMServingSim 2.0 to replay a fixed long-context DeepSeek-style workload with continuous batching and chunked prefill. Record the model, request lengths and arrival times, parallel layout, and token budget per iteration. Check that the target profile supports scheduled serving and identifies the prefill work in mixed iterations. Follow the phase breakdown and speedup sweep in PAWS. [LLMServingSim profile contract](https://llmservingsim.ai/docs/profiler/output-bundle) · [PAWS §VI-F, Tables V–VI](https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf#page=12)
 
-| Serving experiment | Paired comparison |
-| --- | --- |
-| Workload and scheduling | Use identical request streams, memory capacity, continuous batching, chunked prefill, and tensor/expert parallel settings. Change only the affected latency and resource models. |
-| Load sweep | Use input lengths of 4K, 16K, 32K, 64K, and 128K tokens and output lengths of 128, 512, and 1,024. Increase the arrival rate from light load to saturation. |
-| User latency and capacity | Report time to first token (TTFT), time per output token (TPOT), the request-latency CDF and P99, and throughput. State the service-level objective (SLO) and count requests meeting it per second as goodput. Report energy per token when energy estimates cover the serving workload. |
+1. **Measure the baseline prefill share.** At 1.00×, sum GPU time attributable to prefill across prefill-only iterations and the prefill portion of mixed iterations. Within that time, measure the sparse attention interval from Indexer QK through TopK and KV gather to attention output. Count overlap within the interval once. Report sparse attention time, total prefill GPU time, and their ratio for each prompt length. Query/KV preparation and compression contribute to the prefill denominator. Report mixed work that the profile cannot attribute separately.
+2. **Sweep the prefill sparse attention speedup.** Use the PAWS factors of 1.00×, 1.05×, 1.11×, 1.18×, and 1.25×. For factor *s*, divide the baseline duration of the prefill sparse attention interval by *s*, including its contribution in mixed iterations. Keep decode and all other component timings at baseline. Replay the same requests under the same scheduling policy at each point, allowing batch composition and queueing to respond to the shorter durations.
+
+Plot mean and P99 time to first token (TTFT) and mean time per output token (TPOT) against the assumed speedup. Report absolute latency and percentage change from 1.00×. The curve shows serving sensitivity at the selected load. When E5 or E12 yields a speedup for the same operator boundary, workload shape, and hardware scale, mark it separately and label its source as SM120 simulation or RTL.
 
 ## Experiment inventory
 
@@ -127,7 +126,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 | E12 | RTL kernel performance | Verilator | P0 |
 | E13 | Power, performance, and area | ASIC synthesis and macro models | P0 |
 | E14 | FPGA prototype | Xilinx U250 | P1 |
-| E15 | End-to-end serving | LLMServingSim 2.0 | P1 |
+| E15 | Prefill sparse attention share and TTFT/TPOT sensitivity | LLMServingSim 2.0 | P1 |
 
 ## Development order
 
@@ -136,4 +135,4 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 3. Compare full operators and ablations on the calibrated SM120 model. Use the design-space and sensitivity results to select representative configurations and workloads for RTL.
 4. Implement both designs, verify their outputs and subsystem timing, and run the paired kernel and ablation tests in Verilator.
 5. Synthesize the RTL and use its resource costs and unit timing to revisit the Level 2 controls and timing assumptions. Evaluate the U250 prototype at the chosen priority.
-6. Export paired complete-operator timings from RTL and run the serving comparisons for the workload shapes and hardware scale they cover.
+6. Measure the prefill sparse attention share and sweep its assumed speedup in serving. Add comparable architecture results to the latency curves as they become available.

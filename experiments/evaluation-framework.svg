@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="700" viewBox="0 0 840 700" role="img" aria-labelledby="title desc">
   <title id="title">Andante evaluation methodology</title>
-  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim uses this baseline for operator speedups, ablations, and design-space exploration. Blackwell-style architecture comparisons use paired RTL runs, which supply operator latencies for serving.</desc>
+  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim uses this baseline for operator speedups, ablations, and design-space exploration. RTL compares Blackwell-style designs. E15 measures the prefill sparse attention share and sweeps its assumed speedup to estimate TTFT and TPOT.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .card { fill: #20262d; stroke: #48535f; }
@@ -42,11 +42,11 @@
   <text class="body" x="36" y="455">Compare baseline and Andante cycles, stalls, and utilization on matched RTL workloads.</text>
   <text class="body" x="36" y="479">ASIC synthesis estimates cost. A scaled Xilinx U250 prototype tests execution on hardware.</text>
   <path class="line" d="M72 497v49" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="528">Paired full-operator RTL latencies at the tested hardware scale</text>
+  <text class="handoff" x="89" y="528">Optional curve markers from E5 or E12 at matching shapes, scope, and scale</text>
 
   <rect class="card" x="16" y="552" width="808" height="132" rx="10"/>
   <text class="level" x="36" y="580">Level 4 · End-to-end serving evaluation</text>
   <text class="heading" x="36" y="609">LLMServingSim 2.0</text>
-  <text class="body" x="36" y="639">Replay identical arrivals with baseline and Andante prefill and decode profiles.</text>
-  <text class="body" x="36" y="663">Compare TTFT, TPOT, P99 request latency, throughput, and SLO goodput.</text>
+  <text class="body" x="36" y="639">Measure sparse attention time as a share of total prefill GPU time.</text>
+  <text class="body" x="36" y="663">Sweep prefill sparse attention speedup and plot mean/P99 TTFT and mean TPOT.</text>
 </svg>
