@@ -1,0 +1,2 @@
+index, name, uuid, pci.bus_id, driver_version
+0, NVIDIA GeForce RTX 5080, GPU-4cef5ba9-8906-ed7d-9ef2-217d35a99a4b, 00000000:01:00.0, 610.88

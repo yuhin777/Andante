@@ -1,0 +1,2 @@
+name, uuid, driver_version, pci.bus_id, clocks.max.sm [MHz], power.limit [W]
+NVIDIA GeForce RTX 5080, GPU-4cef5ba9-8906-ed7d-9ef2-217d35a99a4b, 610.88, 00000000:01:00.0, 3090 MHz, 360.00 W

@@ -41,3 +41,15 @@ done
 ```
 
 `capture.py` saves contiguous little-endian tensor files for the packed index queries, keys, scales, head weights, ragged bounds, causal offset, both page tables, both DSv4 cache pools, BF16 attention query and sink. Native expected results include selected IDs and scores, valid counts, local and compressed physical slots and BF16 attention output. Scores come from a separate diagnostic dispatch checked against the timed dispatch's IDs. Each tensor's manifest entry gives its dtype, shape, byte count and SHA-256. The two seeds produced identical Triton binaries. The kernels directory retains the exact count and map PTX and cubins, including compiler debug paths. Each manifest records the corresponding launch metadata and digests. [Captured kernel images](kernels) Large tensor binaries can be regenerated with the commands above. [Seed 713 records](results/seed-713) · [Seed 714 records](results/seed-714)
+
+## Isolated full-grid attention on another SM120 GPU
+
+Use the two saved fixture directories and the attention object built by [the full replay](../replay/build.sh). The standalone runner uploads the captured BF16 query, both KV pools, local and compressed slot IDs, lengths, counts and sink. It launches the replay object's DSv4 specialization with 2,048 CTAs, 384 threads per CTA and 97,936 bytes of dynamic shared memory. Selection, counting and mapping finish before this boundary in the production graph.
+
+```bash
+./run_attention_only.sh /path/to/replay-build/attention.o /path/to/captures /path/to/results
+```
+
+The runner verifies both manifests against the archived copies and checks all captured files. Each graph replay streams 192 MiB through L2, then records CUDA events immediately before and after the attention kernel. The runner verifies sweep checksums, warms the graph for one second plus five replays and reports all 21 measured event durations per seed. It compares all 33,554,432 BF16 output elements with the saved result and reports unequal bit patterns, maximum absolute error, relative RMS error and the replay's elementwise tolerance check. The clock logs contain UTC timestamps, GPU UUIDs and observed clocks. The sample window in each run log uses Unix microseconds. Keep the compiled attention object across boards and compare its recorded SHA-256 digest.
+
+On the RTX 5080, both seeds had a median isolated attention time of 1,549.920 µs. All BF16 output bits matched for both seeds. Four SM clock observations fell inside each measurement window, all at 2,857 MHz. The board identity, launch, raw timing series and capture digests accompany the [RTX 5080 measurements](results/attention-only-5080/).

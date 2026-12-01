@@ -1,0 +1,346 @@
+{
+  "4": {
+    "sqlite_sha256": "126ebb7a20a96578fe13e6a6e25769ff0bc4e1134a026f76b09fde429280759c",
+    "session_epoch_ns": 1796134972589922012,
+    "samples": [
+      {
+        "grid_id": 79587,
+        "correlation_id": 318479,
+        "start_ns": 3279812746,
+        "end_ns": 3279817962,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79588,
+        "correlation_id": 318486,
+        "start_ns": 3279854379,
+        "end_ns": 3279859595,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79589,
+        "correlation_id": 318493,
+        "start_ns": 3279892555,
+        "end_ns": 3279897771,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79590,
+        "correlation_id": 318500,
+        "start_ns": 3279947660,
+        "end_ns": 3279952876,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79591,
+        "correlation_id": 318507,
+        "start_ns": 3279984684,
+        "end_ns": 3279989900,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79592,
+        "correlation_id": 318514,
+        "start_ns": 3280026316,
+        "end_ns": 3280031532,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79593,
+        "correlation_id": 318521,
+        "start_ns": 3280081581,
+        "end_ns": 3280086765,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79594,
+        "correlation_id": 318528,
+        "start_ns": 3280108077,
+        "end_ns": 3280113261,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79595,
+        "correlation_id": 318535,
+        "start_ns": 3280136718,
+        "end_ns": 3280141902,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      },
+      {
+        "grid_id": 79596,
+        "correlation_id": 318542,
+        "start_ns": 3280195342,
+        "end_ns": 3280200558,
+        "nearest_clock_epoch_s": 1796134975.878,
+        "sm_mhz": 2872
+      }
+    ]
+  },
+  "16": {
+    "sqlite_sha256": "e95ae130eba5f2519f5f8ca0c7a7ed37b22306d5a43db48f58025064c4b599ec",
+    "session_epoch_ns": 1796134979201894230,
+    "samples": [
+      {
+        "grid_id": 63185,
+        "correlation_id": 252871,
+        "start_ns": 3199438871,
+        "end_ns": 3199457207,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63186,
+        "correlation_id": 252878,
+        "start_ns": 3199480503,
+        "end_ns": 3199498839,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63187,
+        "correlation_id": 252885,
+        "start_ns": 3199530743,
+        "end_ns": 3199549080,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63188,
+        "correlation_id": 252892,
+        "start_ns": 3199570680,
+        "end_ns": 3199588984,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63189,
+        "correlation_id": 252899,
+        "start_ns": 3199610936,
+        "end_ns": 3199629240,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63190,
+        "correlation_id": 252906,
+        "start_ns": 3199654904,
+        "end_ns": 3199673241,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63191,
+        "correlation_id": 252913,
+        "start_ns": 3199699289,
+        "end_ns": 3199717625,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63192,
+        "correlation_id": 252920,
+        "start_ns": 3199742937,
+        "end_ns": 3199761273,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63193,
+        "correlation_id": 252927,
+        "start_ns": 3199787066,
+        "end_ns": 3199805402,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      },
+      {
+        "grid_id": 63194,
+        "correlation_id": 252934,
+        "start_ns": 3199830490,
+        "end_ns": 3199848826,
+        "nearest_clock_epoch_s": 1796134982.409,
+        "sm_mhz": 2850
+      }
+    ]
+  },
+  "128": {
+    "sqlite_sha256": "808eeb6a459cefe80dab74673b204d713fcce83416abc330ad240361190b9a9e",
+    "session_epoch_ns": 1796134985063885419,
+    "samples": [
+      {
+        "grid_id": 14300,
+        "correlation_id": 57331,
+        "start_ns": 3186995549,
+        "end_ns": 3187134686,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14301,
+        "correlation_id": 57338,
+        "start_ns": 3187178367,
+        "end_ns": 3187317568,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14302,
+        "correlation_id": 57345,
+        "start_ns": 3187385377,
+        "end_ns": 3187524675,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14303,
+        "correlation_id": 57352,
+        "start_ns": 3187568163,
+        "end_ns": 3187707397,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14304,
+        "correlation_id": 57359,
+        "start_ns": 3187750533,
+        "end_ns": 3187889671,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14305,
+        "correlation_id": 57366,
+        "start_ns": 3187938151,
+        "end_ns": 3188077385,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14306,
+        "correlation_id": 57373,
+        "start_ns": 3188138889,
+        "end_ns": 3188278251,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14307,
+        "correlation_id": 57380,
+        "start_ns": 3188343884,
+        "end_ns": 3188483245,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14308,
+        "correlation_id": 57387,
+        "start_ns": 3188540750,
+        "end_ns": 3188679983,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 14309,
+        "correlation_id": 57394,
+        "start_ns": 3188751568,
+        "end_ns": 3188890802,
+        "nearest_clock_epoch_s": 1796134988.251,
+        "sm_mhz": 2865
+      }
+    ]
+  },
+  "256": {
+    "sqlite_sha256": "fc9fb206e371f3299771fa7a7f43e671ab5d207e2c1174f0085d8199856941ab",
+    "session_epoch_ns": 1796134990034918084,
+    "samples": [
+      {
+        "grid_id": 7940,
+        "correlation_id": 31891,
+        "start_ns": 3206892164,
+        "end_ns": 3207169511,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7941,
+        "correlation_id": 31898,
+        "start_ns": 3207212775,
+        "end_ns": 3207490090,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7942,
+        "correlation_id": 31905,
+        "start_ns": 3207535530,
+        "end_ns": 3207812780,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7943,
+        "correlation_id": 31912,
+        "start_ns": 3207853581,
+        "end_ns": 3208130831,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7944,
+        "correlation_id": 31919,
+        "start_ns": 3208177871,
+        "end_ns": 3208455154,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7945,
+        "correlation_id": 31926,
+        "start_ns": 3208500882,
+        "end_ns": 3208778261,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7946,
+        "correlation_id": 31933,
+        "start_ns": 3208821429,
+        "end_ns": 3209098679,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7947,
+        "correlation_id": 31940,
+        "start_ns": 3209145464,
+        "end_ns": 3209422618,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7948,
+        "correlation_id": 31947,
+        "start_ns": 3209491099,
+        "end_ns": 3209768221,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      },
+      {
+        "grid_id": 7949,
+        "correlation_id": 31954,
+        "start_ns": 3209804318,
+        "end_ns": 3210081440,
+        "nearest_clock_epoch_s": 1796134993.236,
+        "sm_mhz": 2865
+      }
+    ]
+  }
+}

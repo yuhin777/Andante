@@ -1,0 +1,2 @@
+threads_per_cta=256 dynamic_smem_bytes=0 registers_per_thread=45 static_smem_bytes=4096 max_resident_ctas_per_sm=5
+72ddb5fd188cf7c72335dce7c8baae7303d9841c06267cac3baa349c9fa51e69  bw2.2.sm_120a.cubin

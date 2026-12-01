@@ -26,3 +26,5 @@ python3 executed_ptx.py "$run" > executed-opcodes.csv
 The instruction audit joins positive per-source-line execution counts to the exact PTX source saved by the simulator. Each CSV identifies its module by SHA-256 and retains the opcode modifiers, including precision and synchronization forms. Counts use FlashGPU-Sim's PTX line statistic. The two standalone diagnostics produced identical per-opcode counts on both seeds. [Row setup and inactive score](results/metadata-opcodes.csv) · [Count and map](results/mapping-opcodes.csv)
 
 [Validation results for the held-out sparse path](results/held-out-sparse.md)
+
+The [matrix-load comparison](matrix-load/README.md) tests how the frozen model accounts for `ldmatrix.x4` by running the same microbenchmark on the RTX 5080 and on two simulator builds with matched per-SM work.

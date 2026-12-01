@@ -1,0 +1,28 @@
+GPU NVIDIA GeForce RTX 5080 SMs=84 cc=12.0 uuid=4cef5ba98906ed7d9ef2217d35a99a4b
+Launching real DSv4 kernel: grid=2048 block=384 shared=97936
+samples_begin_unix_us=1796134912680603
+sample=1 event_us=1549.952026
+sample=2 event_us=1551.872070
+sample=3 event_us=1550.112061
+sample=4 event_us=1549.823975
+sample=5 event_us=1549.888062
+sample=6 event_us=1547.871948
+sample=7 event_us=1549.952026
+sample=8 event_us=1550.143921
+sample=9 event_us=1545.855957
+sample=10 event_us=1549.952026
+sample=11 event_us=1547.904053
+sample=12 event_us=1549.888062
+sample=13 event_us=1549.919922
+sample=14 event_us=1550.047974
+sample=15 event_us=1549.888062
+sample=16 event_us=1547.871948
+sample=17 event_us=1549.919922
+sample=18 event_us=1549.823975
+sample=19 event_us=1550.079956
+sample=20 event_us=1549.919922
+sample=21 event_us=1549.952026
+samples_end_unix_us=1796134912719077
+median_event_us=1549.919922 sweep_bytes=201326592
+BF16 elements=33554432 unequal_bits=0 outside_tolerance=0 max_abs=0 relative_rms=0
+PASS sweep checksums and BF16 output
