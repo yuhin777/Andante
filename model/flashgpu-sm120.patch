@@ -1,0 +1,2019 @@
+diff --git a/configs/SM120_RTX5090/sass_primary_hints.rules b/configs/SM120_RTX5090/sass_primary_hints.rules
+index 7cb0121..58b7693 100644
+--- a/configs/SM120_RTX5090/sass_primary_hints.rules
++++ b/configs/SM120_RTX5090/sass_primary_hints.rules
+@@ -20,7 +20,7 @@ ex2.approx.ftz.f32 = MUFU.EX2
+ rcp.approx.ftz.f32 = MUFU.RCP
+ lg2.approx.ftz.f32 = MUFU.LG2
+ add.ftz.f32 = FADD.FTZ, FFMA.FTZ
+-mul.ftz.f32 = FMUL.FTZ, FFMA.FTZ
++mul.ftz.f32 = FMUL.FTZ, UFMUL.FTZ, FFMA.FTZ
+ sub.ftz.f32 = FADD.FTZ, FFMA.FTZ
+ fma.rn.ftz.f32 = FFMA.FTZ
+ cvt.rn.f16x2.f32 = F2FP.F16.F32.PACK_AB
+diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
+index bcd3b8e..9673b09 100644
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -1026,6 +1026,7 @@ public:
+     uint16_t cta_mask = 0xFFFF;
+     bool has_cta_mask = false;
+     bool mapped_cluster_copy = false;
++    bool evict_first = false;
+     bool is_valid() const {
+       return mbar_addr != (uint32_t)-1 || size_in_bytes > 0;
+     }
+@@ -1301,7 +1302,7 @@ class warp_inst_t : public inst_t {
+     m_depbar_group_no = 0;
+     m_dsm_remote = false;
+     m_smem_exposed = false;
+-    m_smem_got = 0;
++    m_smem_remaining = 0;
+     m_current_lane = 0;
+     m_dsm_atomic_lanes.reset();
+   }
+@@ -1335,7 +1336,7 @@ class warp_inst_t : public inst_t {
+     m_depbar_group_no = 0;
+     m_dsm_remote = false;
+     m_smem_exposed = false;
+-    m_smem_got = 0;
++    m_smem_remaining = 0;
+     m_current_lane = 0;
+     m_dsm_atomic_lanes.reset();
+   }
+@@ -1521,6 +1522,22 @@ class warp_inst_t : public inst_t {
+     return cycles > 0;
+   }
+ 
++  unsigned shared_transfer_bytes() const {
++    // The PTX matrix path supplies x1/x2/x4 packed 32-bit results per lane.
++    if (shared_mem_dispatch_cycles)
++      return active_count() * shared_mem_dispatch_cycles * data_size;
++    assert(m_per_scalar_thread_valid);
++    unsigned bytes = 0;
++    for (unsigned lane = 0; lane < warp_size(); ++lane) {
++      if (!active(lane)) continue;
++      const auto &access = m_per_scalar_thread[lane];
++      const unsigned width = access.memory_access_size_valid
++                                 ? access.memory_access_size : data_size;
++      bytes += width * access.memreqaddr_count;
++    }
++    return bytes;
++  }
++
+   bool has_dispatch_delay() { return cycles > 0; }
+   bool shared_dispatch_delay_is_bank_conflict() const {
+     return m_shared_dispatch_bank_conflict;
+@@ -1609,7 +1626,7 @@ class warp_inst_t : public inst_t {
+   // Remote shared accesses are tracked by the DSM endpoint.
+   bool m_dsm_remote;
+   bool m_smem_exposed;
+-  unsigned m_smem_got;
++  unsigned m_smem_remaining;
+   bool is_dsm_remote() const { return m_dsm_remote; }
+   void set_dsm_remote(bool remote) { m_dsm_remote = remote; }
+ };
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+index 2b28b0e..29ff448 100644
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -379,6 +379,8 @@ void function_info::alloc_dyn_shared_mem(int shared_mem_size) {
+         (shared_mem_size & (shared_mem_size - 1)) == 0) {
+       alignto = shared_mem_size;
+     }
++    const int declared = m_local_dyn_shared_mem_symbol->type()->get_key().get_alignment_spec();
++    if (declared > 0) alignto = std::max(alignto, static_cast<unsigned>(declared));
+     addr_t addr_pad = alignto ? ((alignto - (addr % alignto)) % alignto) : 0;
+         printf("GPGPU-Sim PTX: Allocating local dyn shared mem symbol %s from "
+           "0x%llx to 0x%llx (size %d)\n",
+@@ -1654,8 +1656,9 @@ void ptx_instruction::set_opcode_and_latency() {
+               shape_idx = 4;
+             else
+               shape_idx = 3; // m16n8k8 fp16
+-          } else if (shape == flash_gpgpu_sim::MMA_M16N8K32) {
+-            shape_idx = 2; // m16n8k32 int8
++          } else if (shape == flash_gpgpu_sim::MMA_M16N8K32 ||
++                     shape == flash_gpgpu_sim::MMA_M16N8K64) {
++            shape_idx = 2; // packed tensor pipeline
+           } else if (shape == flash_gpgpu_sim::MMA_M16N8K4) {
+             shape_idx = 5; // m16n8k4 tf32
+           }
+@@ -1663,9 +1666,21 @@ void ptx_instruction::set_opcode_and_latency() {
+ 
+         latency = tensor_latency[shape_idx];
+         initiation_interval = tensor_init[shape_idx];
++        if (m_opcode == TENSOR_MMA_OP &&
++            get_mma_shape() == flash_gpgpu_sim::MMA_M16N8K64) {
++          const auto &timing = gpgpu_ctx->instruction_timing;
++          if (timing.opcode_latency_mxf4) latency = timing.opcode_latency_mxf4;
++          if (timing.opcode_initiation_mxf4)
++            initiation_interval = timing.opcode_initiation_mxf4;
++          if (initiation_interval > latency) {
++            fprintf(stderr, "MXFP4 initiation interval exceeds result latency\n");
++            exit(1);
++          }
++        }
+         op = TENSOR_CORE_OP;
+       }
+       break;
++    case REDUX_OP:
+     case SHFL_OP:
+       latency = int_latency[5];
+       initiation_interval = int_init[5];
+@@ -2956,7 +2971,8 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
+             // Sparse vectors retain their original element offsets. Reuse
+             // the existing multi-address coalescer instead of representing
+             // sinks as zero-filled data or counting their bytes as accessed.
+-            inst.set_addr(lane_id, addresses, MAX_ACCESSES_PER_INSN_PER_THREAD);
++            inst.set_addr(lane_id, addresses, insn_space == shared_space
++                ? live_elements : MAX_ACCESSES_PER_INSN_PER_THREAD);
+             inst.set_per_thread_memory_access_size(
+                 lane_id, live_elements ? insn_data_size : 0);
+           } else {
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index 527cb4b..91cab8a 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -2149,41 +2149,17 @@ void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+ 
+   const ptx_reg_t src1_data =
+       thread->get_operand_value(src1, dst, i_type, thread, 1);
+-  const int msb = (i_type == U32_TYPE || i_type == S32_TYPE) ? 31 : 63;
+-
+-  unsigned long a = 0;
+-  switch (i_type) {
+-    case S32_TYPE:
+-      a = src1_data.s32;
+-      break;
+-    case U32_TYPE:
+-      a = src1_data.u32;
+-      break;
+-    case S64_TYPE:
+-      a = src1_data.s64;
+-      break;
+-    case U64_TYPE:
+-      a = src1_data.u64;
+-      break;
+-    default:
+-      assert(false);
+-      abort();
++  const bool narrow = i_type == U32_TYPE || i_type == S32_TYPE;
++  uint64_t value = narrow ? src1_data.u32 : src1_data.u64;
++  if (i_type == S32_TYPE && src1_data.s32 < 0) value = uint32_t(~value);
++  if (i_type == S64_TYPE && src1_data.s64 < 0) value = ~value;
++  // All sign bits, including zero for unsigned operands, return 0xffffffff.
++  uint32_t d_data = UINT32_MAX;
++  if (value) {
++    const unsigned bit = 63u - __builtin_clzll(value);
++    d_data = pI->shiftamt() ? (narrow ? 31u : 63u) - bit : bit;
+   }
+ 
+-  // negate negative signed inputs
+-  if ((i_type == S32_TYPE || i_type == S64_TYPE) && (a & (1 << msb))) {
+-    a = ~a;
+-  }
+-  uint32_t d_data = 0xffffffff;
+-  for (uint32_t i = msb; i >= 0; i--) {
+-    if (a & (1 << i)) {
+-      d_data = i;
+-      break;
+-    }
+-  }
+-
+-  // if (.shiftamt && d != 0xffffffff)  { d = msb - d; }
+-
+   // store d
+   thread->set_operand_value(dst, d_data, U32_TYPE, thread, pI);
+ }
+@@ -3456,6 +3432,49 @@ void ptx_saturate(ptx_reg_t &data, int saturation_mode, int type) {
+   }
+ }
+ 
++// PTX cache policies are opaque 64-bit values. This specialization records
++// the fraction in the low word and identifies L2 evict-first in the high word.
++void createpolicy_first_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
++  const auto &src = pI->src1();
++  ptx_reg_t f = thread->get_operand_value(src, pI->dst(), F32_TYPE, thread, 1);
++  if (src.get_type() == double_op_t) f.f32 = static_cast<float>(f.f64);
++  assert(f.f32 == 1.0f && "only full-fraction evict-first is modeled");
++  ptx_reg_t policy;
++  policy.u64 = (uint64_t{1} << 32) | f.u32;
++  thread->set_operand_value(pI->dst(), policy, B64_TYPE, thread, pI);
++}
++
++static uint16_t e4m3_to_f16(uint8_t bits) {
++  const unsigned mag = bits & 127;
++  const unsigned sign = (bits & 128) << 8;
++  if (mag == 127) return 0x7fff;
++  if (mag < 8) {
++    if (!mag) return sign;
++    const unsigned shift = mag >= 4 ? 2 : mag >= 2 ? 1 : 0;
++    return sign | ((6 + shift) << 10) | ((mag - (1u << shift)) << (10 - shift));
++  }
++  return sign | (((mag >> 3) + 8) << 10) | ((mag & 7) << 7);
++}
++
++static uint8_t f32_to_e4m3_sat(float value) {
++  if (std::isnan(value)) return 0x7f;
++  const uint8_t sign = std::signbit(value) ? 0x80 : 0;
++  const float mag = std::fabs(value);
++  if (mag >= 448.0f) return sign | 126;
++  if (mag < std::ldexp(1.0f, -10)) return sign;
++  const int exp = std::max(-6, std::ilogb(mag));
++  const float scaled = std::ldexp(mag, 3 - exp);
++  unsigned n = static_cast<unsigned>(scaled);
++  const float fraction = scaled - n;
++  n += fraction > 0.5f || (fraction == 0.5f && (n & 1));
++  return sign | static_cast<unsigned>((exp + 6) * 8 + n);
++}
++
++static uint16_t f32_to_bf16_rn(uint32_t bits) {
++  if ((bits & 0x7fffffff) > 0x7f800000) return 0x7fff;
++  return (bits + 0x7fffu + ((bits >> 16) & 1)) >> 16;
++}
++
+ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   const operand_info &dst = pI->dst();
+   const operand_info &src1 = pI->src1();
+@@ -3471,6 +3490,42 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+       type_info_key::type_decode(from_type, from_width, from_sign);
+   unsigned dst_fmt = type_info_key::type_decode(to_type, to_width, to_sign);
+ 
++  if (from_type == BF16_TYPE && to_type == F32_TYPE) {
++    ptx_reg_t result;
++    result.u32 = uint32_t(thread->get_operand_value(src1, dst, B16_TYPE, thread, 1).u16) << 16;
++    thread->set_operand_value(dst, result, F32_TYPE, thread, pI);
++    return;
++  }
++  if (from_type == F32_TYPE && to_type == BF16_TYPE) {
++    assert(rounding_mode == RN_OPTION);
++    ptx_reg_t result;
++    result.u32 = f32_to_bf16_rn(thread->get_operand_value(src1, dst, F32_TYPE, thread, 1).u32);
++    thread->set_operand_value(dst, result, B16_TYPE, thread, pI);
++    return;
++  }
++  if (to_type == F16X2_TYPE && from_type == E4M3X2_TYPE) {
++    assert(rounding_mode == RN_OPTION);
++    const uint16_t bits = thread->get_operand_value(src1, dst, B16_TYPE, thread, 1).u16;
++    ptx_reg_t result;
++    result.u32 = e4m3_to_f16(bits) | (uint32_t(e4m3_to_f16(bits >> 8)) << 16);
++    thread->set_operand_value(dst, result, B32_TYPE, thread, pI);
++    return;
++  }
++  if ((to_type == BF16X2_TYPE || to_type == E4M3X2_TYPE) && from_type == F32_TYPE) {
++    assert(rounding_mode == RN_OPTION && pI->get_num_operands() == 3);
++    const ptx_reg_t hi = thread->get_operand_value(src1, dst, F32_TYPE, thread, 1);
++    const ptx_reg_t lo = thread->get_operand_value(pI->src2(), dst, F32_TYPE, thread, 1);
++    ptx_reg_t result;
++    if (to_type == BF16X2_TYPE) {
++      result.u32 = (uint32_t(f32_to_bf16_rn(hi.u32)) << 16) | f32_to_bf16_rn(lo.u32);
++    } else {
++      assert(saturation_mode);
++      result.u32 = (uint32_t(f32_to_e4m3_sat(hi.f32)) << 8) | f32_to_e4m3_sat(lo.f32);
++    }
++    thread->set_operand_value(dst, result, to_type == BF16X2_TYPE ? B32_TYPE : B16_TYPE, thread, pI);
++    return;
++  }
++
+   // Special handling for cvt.f16x2.f32: convert two f32 sources to one f16x2 destination
+   if (to_type == F16X2_TYPE && from_type == F32_TYPE) {
+ 
+@@ -4866,6 +4921,7 @@ void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+       break;
+     case S32_TYPE:
+       d.s32 = MY_MIN_I(a.s32, b.s32);
++      if (pI->relu() && d.s32 < 0) d.s32 = 0;
+       break;
+     case S64_TYPE:
+       d.s64 = MY_MIN_I(a.s64, b.s64);
+@@ -5455,7 +5511,7 @@ int prmt_mode_present(int mode) {
+   }
+   return returnval;
+ }
+-int read_byte(int mode, int control, int d_sel_index, signed long long value) {
++uint32_t read_byte(int mode, int control, int d_sel_index, uint64_t value) {
+   int returnval = 0;
+   int prmt_f4e_mode[4][4] = {
+       {0, 1, 2, 3}, {1, 2, 3, 4}, {2, 3, 4, 5}, {3, 4, 5, 6}};
+@@ -5472,7 +5528,7 @@ int read_byte(int mode, int control, int d_sel_index, signed long long value) {
+ 
+   if (!prmt_mode_present(mode)) {
+     if (control & 0x8) {
+-      returnval = 0xff;
++      returnval = ((value >> (8 * (control & 7) + 7)) & 1) ? 0xff : 0;
+     } else {
+       returnval = (value >> (8 * control)) & 0xff;
+     }
+@@ -5501,7 +5557,7 @@ int read_byte(int mode, int control, int d_sel_index, signed long long value) {
+         assert(false);
+     }
+   }
+-  return (returnval << 8 * d_sel_index);
++  return uint32_t(returnval) << (8 * d_sel_index);
+ }
+ 
+ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+@@ -5518,7 +5574,7 @@ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   src2_data = thread->get_operand_value(src2, dst, i_type, thread, 1);
+   src3_data = thread->get_operand_value(src3, dst, i_type, thread, 1);
+ 
+-  tmpdata.s64 = src1_data.s32 | (src2_data.s64 << 32);
++  tmpdata.u64 = uint64_t(src1_data.u32) | (uint64_t(src2_data.u32) << 32);
+   int ctl[4];
+ 
+   if (!prmt_mode_present(mode)) {
+@@ -5531,14 +5587,14 @@ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   }
+ 
+   data.s32 = 0;
+-  data.s32 = data.s32 | read_byte(mode, ctl[0], 0, tmpdata.s64);  // First
++  data.s32 = data.s32 | read_byte(mode, ctl[0], 0, tmpdata.u64);  // First
+                                                                   // byte-0
+   data.s32 =
+-      data.s32 | read_byte(mode, ctl[1], 1, tmpdata.s64);  // Second byte-1
+-  data.s32 = data.s32 | read_byte(mode, ctl[2], 2, tmpdata.s64);  // Third
++      data.s32 | read_byte(mode, ctl[1], 1, tmpdata.u64);  // Second byte-1
++  data.s32 = data.s32 | read_byte(mode, ctl[2], 2, tmpdata.u64);  // Third
+                                                                   // byte-2
+   data.s32 =
+-      data.s32 | read_byte(mode, ctl[3], 3, tmpdata.s64);  // Fourth byte-3
++      data.s32 | read_byte(mode, ctl[3], 3, tmpdata.u64);  // Fourth byte-3
+ 
+   thread->set_operand_value(dst, data, i_type, thread, pI);
+ }
+@@ -6192,6 +6248,59 @@ void set_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
+ }
+ 
++// Simulate each member-mask subgroup once. All inputs must be read before
++// broadcasting because the destination may alias the source or member mask.
++void redux_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
++  const unsigned lane = inst.current_lane();
++  const unsigned warp = core->get_gpu()->is_functional_sim()
++                            ? inst.warp_id_func() : inst.warp_id();
++  auto **threads = core->get_thread_info() + warp * core->get_warp_size();
++  const operand_info &dst = pI->dst();
++  const unsigned type = pI->get_type();
++  // Dispatch at the last executing lane, when lanewise guard evaluation has
++  // finished. Partition the executing lanes using their supplied member masks.
++  unsigned active = static_cast<unsigned>(inst.get_active_mask().to_ulong());
++  for (unsigned i = lane + 1; i < 32; ++i)
++    if ((active >> i & 1u) && threads[i]->predicate_allows(*pI)) return;
++  unsigned remaining = active & (0xffffffffu >> (31u - lane));
++  while (remaining) {
++    const unsigned first = __builtin_ctz(remaining);
++    auto *thread = threads[first];
++    const unsigned members =
++        thread->get_operand_value(pI->src2(), dst, U32_TYPE, thread, 1).u32;
++    const unsigned group = members & remaining;
++    assert(group & (1u << first));
++    unsigned value = 0;
++    for (unsigned pending = group; pending; pending &= pending - 1) {
++      const unsigned i = __builtin_ctz(pending);
++      thread = threads[i];
++      const unsigned x =
++          thread->get_operand_value(pI->src1(), dst, type, thread, 1).u32;
++      if (i == first) { value = x; continue; }
++      switch (pI->get_atomic()) {
++        case ATOMIC_OR: value |= x; break;
++        case ATOMIC_XOR: value ^= x; break;
++        case ATOMIC_AND: value &= x; break;
++        case ATOMIC_ADD: value += x; break;
++        case ATOMIC_MIN:
++          if (type == S32_TYPE ? int32_t(x) < int32_t(value) : x < value) value = x;
++          break;
++        case ATOMIC_MAX:
++          if (type == S32_TYPE ? int32_t(x) > int32_t(value) : x > value) value = x;
++          break;
++        default: abort();
++      }
++    }
++    ptx_reg_t result;
++    result.u32 = value;
++    for (unsigned pending = group; pending; pending &= pending - 1) {
++      thread = threads[__builtin_ctz(pending)];
++      thread->set_operand_value(dst, result, type, thread, pI);
++    }
++    remaining &= ~group;
++  }
++}
++
+ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+   unsigned i_type = pI->get_type();
+   int tid;
+diff --git a/src/cuda-sim/opcodes.def b/src/cuda-sim/opcodes.def
+index 6ee0d36..e113ade 100644
+--- a/src/cuda-sim/opcodes.def
++++ b/src/cuda-sim/opcodes.def
+@@ -141,6 +141,7 @@ OP_DEF(VSET_OP,vset_impl,"vset",0,11)
+ OP_DEF(VSHL_OP,vshl_impl,"vshl",0,11)
+ OP_DEF(VSHR_OP,vshr_impl,"vshr",0,11)
+ OP_DEF(VSUB_OP,vsub_impl,"vsub",0,11)
++OP_W_DEF(REDUX_OP,redux_impl,"redux",1,3)
+ OP_DEF(VOTE_OP,vote_impl,"vote",1,3)
+ OP_DEF(ACTIVEMASK_OP,activemask_impl,"activemask",1,3)
+ OP_DEF(XOR_OP,xor_impl,"xor",1,1)
+@@ -171,4 +172,5 @@ OP_DEF(TCGEN05_ST_OP,tcgen05_st_impl,"tcgen05.st",0,5)
+ OP_DEF(TCGEN05_WAIT_OP,tcgen05_wait_impl,"tcgen05.wait::st",0,10)
+ OP_DEF(TCGEN05_CP_OP,tcgen05_cp_impl,"tcgen05.cp",0,10)
+ OP_DEF(TCGEN05_SHIFT_OP,tcgen05_shift_impl,"tcgen05.shift",0,10)
++OP_DEF(CREATEPOLICY_FIRST_OP,createpolicy_first_impl,"createpolicy.fractional.L2::evict_first",1,1)
+ OP_DEF(TCGEN05_FENCE_OP,tcgen05_fence_impl,"tcgen05.fence",0,10)
+diff --git a/src/cuda-sim/ptx.l b/src/cuda-sim/ptx.l
+index 7022fd7..452c881 100644
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -80,6 +80,7 @@ static int parse_wgmma_shape_option(const char *text) {
+ %x IN_DEBUG_SECTION
+ %%
+ 
++createpolicy\.fractional\.L2::evict_first TC; yylval->int_value = CREATEPOLICY_FIRST_OP; return OPCODE;
+ abs	TC; yylval->int_value = ABS_OP; return OPCODE;
+ add	TC; yylval->int_value = ADD_OP; return OPCODE;
+ addp	TC; yylval->int_value = ADDP_OP; return OPCODE;
+@@ -216,6 +217,7 @@ vset    TC; yylval->int_value = VSET_OP; return OPCODE;
+ vshl    TC; yylval->int_value = VSHL_OP; return OPCODE;
+ vshr    TC; yylval->int_value = VSHR_OP; return OPCODE;
+ vsub    TC; yylval->int_value = VSUB_OP; return OPCODE;
++redux	TC; yylval->int_value = REDUX_OP; return OPCODE;
+ vote	TC; yylval->int_value = VOTE_OP; return OPCODE;
+ activemask TC; yylval->int_value = ACTIVEMASK_OP; return OPCODE;
+ xor     TC; yylval->int_value = XOR_OP; return OPCODE;
+@@ -250,6 +252,10 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ \.m16n8k4 TC; yylval->int_value = MMA_M16N8K4; return CONFIGURATION;
+ \.m16n8k16 TC; yylval->int_value = MMA_M16N8K16; return CONFIGURATION;
+ \.m16n8k32 TC; yylval->int_value = MMA_M16N8K32; return CONFIGURATION;
++\.block_scale TC; return MMA_BLOCK_SCALE_OPTION;
++\.scale_vec::2X TC; return MMA_SCALE_VEC_2X_OPTION;
++\.e2m1 TC; return E2M1_TYPE;
++\.ue8m0 TC; return UE8M0_TYPE;
+ \.m16n8k64 TC; yylval->int_value = MMA_M16N8K64; return CONFIGURATION;
+ \.m8n8k4 TC; yylval->int_value = MMA_M8N8K4; return CONFIGURATION;
+ \.m8n8k16 TC; yylval->int_value = MMA_M8N8K16; return CONFIGURATION;
+@@ -355,7 +361,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ 
+ [0-9]+\.[0-9]+ 	 TC; sscanf(yytext,"%lf", &yylval->double_value); return DOUBLE_OPERAND;
+ 	
+-0[xX][0-9a-fA-F]+U? TC; CHECK_UNSIGNED; yylval->int_value = (long long)strtoull(yytext, NULL, 0); return INT_OPERAND;
++0[xX][0-9a-fA-F]+U? TC; yylval->int_value = (long long)strtoull(yytext, NULL, 0); return INT_OPERAND;
+ 0[0-7]+U?   	TC; printf("GPGPU-Sim: ERROR ** parsing octal not (yet) implemented\n"); abort(); return INT_OPERAND;
+ 0[bB][01]+U?  	TC; printf("GPGPU-Sim: ERROR ** parsing binary not (yet) implemented\n"); abort(); return INT_OPERAND;
+ [-]?[0-9]+U?    TC; CHECK_UNSIGNED; yylval->int_value = strtoll(yytext, NULL, 10); return INT_OPERAND;
+@@ -372,6 +378,8 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ \.u32  TC;  return U32_TYPE;
+ \.u64  TC;  return U64_TYPE;
+ \.f16  TC;  return F16_TYPE;
++\.e4m3x2 TC; return E4M3X2_TYPE;
++\.bf16x2 TC; return BF16X2_TYPE;
+ \.f16x2  TC;  return F16X2_TYPE;
+ \.bf16  TC;  return BF16_TYPE;
+ \.tf32  TC;  return TF32_TYPE;
+@@ -443,6 +451,8 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ \.rm	TC; return RM_OPTION;
+ \.rp	TC; return RP_OPTION;
+ 
++\.shiftamt TC; return SHIFTAMT_OPTION;
++\.relu TC; return RELU_OPTION;
+ \.ftz	TC; return FTZ_OPTION;
+ 
+ \.neg	TC; return NEG_OPTION;
+diff --git a/src/cuda-sim/ptx.y b/src/cuda-sim/ptx.y
+index c84a032..8fddf6c 100644
+--- a/src/cuda-sim/ptx.y
++++ b/src/cuda-sim/ptx.y
+@@ -104,6 +104,8 @@ class ptx_recognizer;
+ %token  U32_TYPE
+ %token  U64_TYPE
+ %token  F16_TYPE
++%token  BF16X2_TYPE
++%token  E4M3X2_TYPE
+ %token  F16X2_TYPE
+ %token  BF16_TYPE
+ %token  TF32_TYPE
+@@ -184,6 +186,7 @@ class ptx_recognizer;
+ %token GEOM_MODIFIER_3D
+ %token SAT_OPTION
+ %token SATFINITE_OPTION
++%token SHIFTAMT_OPTION RELU_OPTION
+ %token FTZ_OPTION
+ %token NEG_OPTION
+ %token SYNC_OPTION
+@@ -323,6 +326,7 @@ class ptx_recognizer;
+ %token	TCGEN05_AFTER_THREAD_SYNC_OPTION;
+ %token	TCGEN05_WAIT_LD_OPTION;
+ %token	TCGEN05_WAIT_ST_OPTION;
++%token MMA_BLOCK_SCALE_OPTION MMA_SCALE_VEC_2X_OPTION E2M1_TYPE UE8M0_TYPE
+ %type <int_value> function_decl_header
+ %type <ptr_value> function_decl
+ 
+@@ -547,9 +551,13 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
+ 	| U32_TYPE   { recognizer->add_scalar_type_spec( U32_TYPE ); }
+ 	| U64_TYPE   { recognizer->add_scalar_type_spec( U64_TYPE ); }
+ 	| F16_TYPE   { recognizer->add_scalar_type_spec( F16_TYPE ); }
++	| BF16X2_TYPE { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
++	| E4M3X2_TYPE { recognizer->add_scalar_type_spec( E4M3X2_TYPE ); }
+ 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
+ 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
+ 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
++	| E2M1_TYPE  { recognizer->add_scalar_type_spec( E2M1_TYPE ); }
++	| UE8M0_TYPE { recognizer->add_scalar_type_spec( UE8M0_TYPE ); }
+ 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
+ 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
+ 	| F32_TYPE   { recognizer->add_scalar_type_spec( F32_TYPE ); }
+@@ -644,6 +652,8 @@ option: type_spec
+ 	| rounding_mode
+ 	| wmma_spec
+ 	| mma_spec
++	| MMA_BLOCK_SCALE_OPTION { recognizer->add_option(MMA_BLOCK_SCALE_OPTION); }
++	| MMA_SCALE_VEC_2X_OPTION { recognizer->add_option(MMA_SCALE_VEC_2X_OPTION); }
+ 	| prmt_spec 
+ 	| SYNC_OPTION { recognizer->add_option(SYNC_OPTION); }
+ 	| ARRIVE_OPTION { recognizer->add_option(ARRIVE_OPTION); }
+@@ -674,6 +684,8 @@ option: type_spec
+ 	| SAT_OPTION { recognizer->add_option(SAT_OPTION); }
+ 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
+ 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
++	| SHIFTAMT_OPTION { recognizer->add_option(SHIFTAMT_OPTION); }
++	| RELU_OPTION { recognizer->add_option(RELU_OPTION); }
+ 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
+ 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }
+ 	| APPROX_OPTION { recognizer->add_option(APPROX_OPTION); }
+@@ -835,7 +847,7 @@ wmma_spec: WMMA_DIRECTIVE LAYOUT CONFIGURATION{recognizer->add_space_spec(global
+ 	| WMMA_DIRECTIVE LAYOUT LAYOUT CONFIGURATION{recognizer->add_wmma_option($1);recognizer->add_wmma_option($2);recognizer->add_wmma_option($3);recognizer->add_wmma_option($4);}
+ 	;
+ 
+-mma_spec: CONFIGURATION LAYOUT LAYOUT scalar_type scalar_type scalar_type scalar_type{recognizer->add_mma_option($1);recognizer->add_mma_option($2);recognizer->add_mma_option($3);}
++mma_spec: CONFIGURATION LAYOUT LAYOUT {recognizer->add_mma_option($1);recognizer->add_mma_option($2);recognizer->add_mma_option($3);}
+ 	;
+ 
+ vp_spec: WMMA_DIRECTIVE LAYOUT CONFIGURATION{recognizer->add_space_spec(global_space,0);recognizer->add_ptr_spec(global_space);recognizer->add_wmma_option($1);recognizer->add_wmma_option($2);recognizer->add_wmma_option($3);}
+diff --git a/src/cuda-sim/ptx_ir.cc b/src/cuda-sim/ptx_ir.cc
+index 1aada84..2da5fb8 100644
+--- a/src/cuda-sim/ptx_ir.cc
++++ b/src/cuda-sim/ptx_ir.cc
+@@ -1166,6 +1166,14 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
+       size = 16;
+       basic_type = -1;
+       return 20;
++    case BF16X2_TYPE:
++      size = 32;
++      basic_type = -1;
++      return 24;
++    case E4M3X2_TYPE:
++      size = 16;
++      basic_type = -1;
++      return 25;
+     case F16X2_TYPE:
+       size = 32;  // Two f16 values packed in 32 bits
+       basic_type = -1;
+@@ -1683,6 +1691,14 @@ ptx_instruction::ptx_instruction(
+       case SC_OPTION:
+         // fence.sc.* : sequential-consistency order; scope is a later option.
+         break;
++      case SHIFTAMT_OPTION:
++        assert(m_opcode == BFIND_OP);
++        m_shiftamt = true;
++        break;
++      case RELU_OPTION:
++        assert(m_opcode == MIN_OP && !scalar_type.empty() && scalar_type.front() == S32_TYPE);
++        m_relu = true;
++        break;
+       case FTZ_OPTION:
+         break;
+       case EXIT_OPTION:
+@@ -1779,6 +1795,8 @@ ptx_instruction::ptx_instruction(
+       case TCGEN05_KIND_F8F6F4_OPTION:
+       case TCGEN05_KIND_MXF8F6F4_OPTION:
+       case TCGEN05_KIND_MXF4_OPTION:
++      case MMA_BLOCK_SCALE_OPTION:
++      case MMA_SCALE_VEC_2X_OPTION:
+       case TCGEN05_KIND_MXF4NVF4_OPTION:
+       case TCGEN05_MBARRIER_ARRIVE_ONE_OPTION:
+       case TCGEN05_32X32B_OPTION:
+diff --git a/src/cuda-sim/ptx_ir.h b/src/cuda-sim/ptx_ir.h
+index 4f32c7d..963ae87 100644
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1299,6 +1299,8 @@ class ptx_instruction : public warp_inst_t {
+     }
+     return false;
+   }
++  bool shiftamt() const { return m_shiftamt; }
++  bool relu() const { return m_relu; }
+   bool is_hi() const { return m_hi; }
+   bool is_lo() const { return m_lo; }
+   bool is_wide() const { return m_wide; }
+@@ -1378,6 +1380,8 @@ class ptx_instruction : public warp_inst_t {
+   std::list<int> m_wmma_options;
+   std::list<int> m_wgmma_options;
+   bool m_wide;
++  bool m_shiftamt = false;
++  bool m_relu = false;
+   bool m_hi;
+   bool m_lo;
+   bool m_exit;
+diff --git a/src/cuda-sim/ptx_parser.cc b/src/cuda-sim/ptx_parser.cc
+index 0f596fd..fdc27d7 100644
+--- a/src/cuda-sim/ptx_parser.cc
++++ b/src/cuda-sim/ptx_parser.cc
+@@ -630,6 +630,7 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
+     case S16_TYPE:
+     case U16_TYPE:
+     case F16_TYPE:
++    case E4M3X2_TYPE:
+     case BF16_TYPE:
+       g_size = 2;
+       break;
+@@ -637,6 +638,7 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
+     case S32_TYPE:
+     case U32_TYPE:
+     case F32_TYPE:
++    case BF16X2_TYPE:
+     case TF32_TYPE:
+       g_size = 4;
+       break;
+@@ -910,11 +912,20 @@ void ptx_recognizer::end_vector_operand() {
+         g_opcode == ST_OP && g_vector_operand_start == 1;
+     const bool is_mov_pack = g_opcode == MOV_OP && g_vector_operand_start == 1 &&
+                              g_scalar_type_spec == B64_TYPE;
+-    parse_assert(is_store_source || is_mov_pack,
++    const bool is_scale_selector =
++        g_opcode == TENSOR_MMA_OP && g_scalar_type_spec == UE8M0_TYPE &&
++        (g_vector_operand_start == 5 || g_vector_operand_start == 7);
++    parse_assert(is_store_source || is_mov_pack || is_scale_selector,
+                  "literal vector operands are only valid as store sources "
+                  "or mov.b64 pack sources.");
+ 
+-    if (is_mov_pack) {
++    if (is_scale_selector) {
++      parse_assert(components.size() == 2,
++                   "block scale selector requires a byte and thread index");
++      for (const auto &c : components)
++        parse_assert(c.is_reg() || c.get_type() == int_t ||
++                     c.get_type() == unsigned_t, "expected integer selector");
++    } else if (is_mov_pack) {
+       parse_assert(components.size() == 2,
+                    "mov.b64 pack source requires two 32-bit components.");
+       for (const operand_info &component : components) {
+diff --git a/src/gpgpu-sim/flash/andante_layout.h b/src/gpgpu-sim/flash/andante_layout.h
+new file mode 100644
+index 0000000..d64ad8f
+--- /dev/null
++++ b/src/gpgpu-sim/flash/andante_layout.h
+@@ -0,0 +1,22 @@
++// Shared-memory command layout used by the CUDA producer and its simulator.
++#pragma once
++#include <cstdint>
++
++namespace andante_csa {
++constexpr unsigned rows = 4, heads = 64, keys_per_tile = 128, k = 512;
++constexpr unsigned signature = 0x41500000u;
++enum Command : unsigned { Submit = 1, AcquireSource, StageTile, Publish, Release };
++struct Tile {
++  uint32_t key[keys_per_tile][16];
++  uint32_t scale[keys_per_tile];
++};
++struct Shared {
++  uint32_t query[rows][heads][16];
++  uint32_t scale[rows][heads];
++  float weight[rows][heads];
++  Tile tile[2];
++  int32_t count[rows];
++  int32_t ids[rows][k];
++};
++static_assert(sizeof(Shared) == 44048, "producer shared-memory ABI");
++} // namespace andante_csa
+diff --git a/src/gpgpu-sim/flash/andante_producer.cc b/src/gpgpu-sim/flash/andante_producer.cc
+new file mode 100644
+index 0000000..5ad803a
+--- /dev/null
++++ b/src/gpgpu-sim/flash/andante_producer.cc
+@@ -0,0 +1,105 @@
++#include "andante_producer.h"
++#include "../../cuda-sim/memory.h"
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <functional>
++#include <stdexcept>
++
++namespace andante_csa {
++namespace {
++Decoded decode(const uint32_t (&data)[16], uint32_t scale) {
++  static constexpr int8_t twice_e2m1[] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
++  Decoded out;
++  for (unsigned i = 0; i < 128; ++i)
++    out.value[i] = twice_e2m1[(data[i/8] >> (4*(i%8))) & 15];
++  for (unsigned g = 0; g < 4; ++g) {
++    const auto e = (scale >> (8*g)) & 255;
++    if (e == 255) throw std::runtime_error("CSA index input contains NaN scale");
++    out.exponent[g] = int(e) - 127;
++  }
++  return out;
++}
++float dot(const Decoded &a, const Decoded &b) {
++  float acc = 0;
++  for (unsigned step = 0; step < 2; ++step) {
++    double next = acc;
++    for (unsigned g = 2*step; g < 2*step+2; ++g) {
++      int sum = 0;
++      for (unsigned j = 32*g; j < 32*g + 32; ++j)
++        sum += int(a.value[j]) * int(b.value[j]);
++      next += std::ldexp(double(sum), a.exponent[g] + b.exponent[g] - 2);
++    }
++    acc = static_cast<float>(next);
++  }
++  return acc;
++}
++float score(const Decoded (&q)[heads], const float (&w)[heads], const Decoded &key) {
++  float partial[4]{};
++  for (unsigned h = 0; h < heads; h += 2) {
++    const float lo = std::max(0.f, dot(q[h], key));
++    const float hi = std::max(0.f, dot(q[h+1], key));
++    partial[(h/2)%4] += std::fma(lo, w[h], hi * w[h+1]);
++  }
++  return (partial[0] + partial[1]) + (partial[2] + partial[3]);
++}
++}
++
++Group::Group(memory_space *smem, unsigned base, const std::vector<unsigned> &extents)
++    : memory(smem), address(base), visible(extents) {
++  uint32_t packed[rows][heads][16], scales[rows][heads];
++  memory->read(address + offsetof(Shared,query), sizeof(packed), packed);
++  memory->read(address + offsetof(Shared,scale), sizeof(scales), scales);
++  memory->read(address + offsetof(Shared,weight), sizeof(weights), weights);
++  for (unsigned r = 0; r < rows; ++r) {
++    if (visible[r] > 32768) throw std::runtime_error("invalid resident row extent");
++    for (unsigned h = 0; h < heads; ++h) {
++      if (!std::isfinite(weights[r][h])) throw std::runtime_error("nonfinite CSA head weight");
++      queries[r][h] = decode(packed[r][h], scales[r][h]);
++    }
++    winners[r].reserve(k);
++  }
++}
++
++void Group::stage() {
++  const unsigned start = tile_number * keys_per_tile;
++  const unsigned max_visible = *std::max_element(visible.begin(),visible.end());
++  if (start >= max_visible) throw std::runtime_error("posting extra CSA tile");
++  const unsigned count = std::min(keys_per_tile, max_visible - start);
++  const unsigned addr = address + offsetof(Shared,tile) + (tile_number%2) * sizeof(Tile);
++  Tile tile;
++  memory->read(addr + offsetof(Tile,key), count * sizeof(tile.key[0]), tile.key);
++  memory->read(addr + offsetof(Tile,scale), count * sizeof(tile.scale[0]), tile.scale);
++  for (unsigned i = 0; i < count; ++i) {
++    auto key = decode(tile.key[i], tile.scale[i]);
++    for (unsigned r = 0; r < rows; ++r) {
++      if (start+i >= visible[r]) continue;
++      const Candidate c{score(queries[r], weights[r], key), start+i};
++      auto &heap = winners[r];
++      if (heap.size() == k) {
++        if (c <= heap.front()) continue;
++        std::pop_heap(heap.begin(), heap.end(),std::greater<Candidate>());
++        heap.pop_back();
++      }
++      heap.push_back(c);
++      std::push_heap(heap.begin(), heap.end(),std::greater<Candidate>());
++    }
++  }
++  ++tile_number;
++}
++
++void Group::publish() {
++  for (unsigned r = 0; r < rows; ++r) {
++    auto &heap = winners[r];
++    const unsigned count = heap.size();
++    if (count != std::min(k,visible[r])) throw std::runtime_error("CSA result incomplete");
++    int32_t ids[k];
++    for (unsigned i = 0; i < count; ++i) ids[i] = heap[i].second;
++    std::sort(ids, ids+count);
++    if (count) memory->write(address + offsetof(Shared,ids) + r*k*sizeof(int32_t),
++                             count*sizeof(int32_t), ids, nullptr, nullptr);
++    memory->write(address + offsetof(Shared,count) + r*sizeof(int32_t), sizeof(int32_t),
++                  &count, nullptr, nullptr);
++  }
++}
++} // namespace andante_csa
+diff --git a/src/gpgpu-sim/flash/andante_producer.h b/src/gpgpu-sim/flash/andante_producer.h
+new file mode 100644
+index 0000000..6ed1381
+--- /dev/null
++++ b/src/gpgpu-sim/flash/andante_producer.h
+@@ -0,0 +1,30 @@
++#pragma once
++#include "andante_layout.h"
++#include <array>
++#include <utility>
++#include <vector>
++class memory_space;
++
++namespace andante_csa {
++struct Decoded {
++  // Twice the E2M1 value fits in signed 8 bits, including -6 and +6.
++  std::array<int8_t,128> value;
++  std::array<int,4> exponent;
++};
++class Group {
++ public:
++  Group(memory_space *smem, unsigned base, const std::vector<unsigned> &extents);
++  const std::vector<unsigned>& extent() const { return visible; }
++  unsigned posted() const { return tile_number; }
++  void stage();
++  void publish();
++ private:
++  memory_space *memory;
++  unsigned address, tile_number = 0;
++  std::vector<unsigned> visible;
++  Decoded queries[rows][heads];
++  float weights[rows][heads];
++  using Candidate = std::pair<float,unsigned>;
++  std::vector<Candidate> winners[rows]; // min-heap, larger logical ID wins a tie
++};
++} // namespace andante_csa
+diff --git a/src/gpgpu-sim/flash/index_unit.cc b/src/gpgpu-sim/flash/index_unit.cc
+new file mode 100644
+index 0000000..8f3f30e
+--- /dev/null
++++ b/src/gpgpu-sim/flash/index_unit.cc
+@@ -0,0 +1,211 @@
++#include "index_unit.h"
++
++#include <algorithm>
++#include <deque>
++#include <limits>
++#include <map>
++#include <stdexcept>
++
++namespace andante {
++namespace {
++using Count = std::uint64_t;
++Count ceil_div(Count n, Count d) { return n / d + (n % d != 0); }
++enum class BankState { Empty, Loading, Resident };
++struct Bank {
++  BankState state = BankState::Empty;
++  unsigned tile = 0;
++  Count bytes_left = 0, pairs_left = 0;
++};
++} // namespace
++
++struct IndexUnit::Impl {
++  explicit Impl(const Config& cfg) : c(cfg), banks(cfg.key_banks) {
++    if (!c.heads || !c.tile_keys || !c.key_banks || !c.source_slots || !c.batch_scores ||
++        !c.k64_dots_per_cycle || !c.fifo_batches || !c.select_scores_per_cycle ||
++        !c.smem_bytes_per_cycle || !c.max_rows || !c.result_slots || !c.winner_page_ids ||
++        !c.winner_pages || Count(c.max_rows) * c.heads > std::numeric_limits<Count>::max() / 72 ||
++        Count(c.batch_scores) * c.heads > std::numeric_limits<Count>::max() / 2)
++      throw std::invalid_argument("invalid index unit configuration");
++  }
++  Config c;
++  std::vector<Bank> banks;
++  std::map<unsigned, GroupStats> records;
++  Count now = 0;
++  bool active = false;
++  unsigned tag = 0;
++  std::vector<unsigned> visible;
++  unsigned max_visible = 0, total_tiles = 0, staged = 0, next_load = 0;
++  int loading_bank = -1;
++  Count query_left = 0, write_left = 0, batch_cycles_left = 0;
++  unsigned batch_size = 0, rows_to_sort = 0;
++  Count drain_left = 0;
++  enum Phase { Scoring, Draining, Writing } phase = Scoring;
++  std::deque<unsigned> score_fifo;
++
++  unsigned available_slots() const {
++    return c.source_slots - (staged - records.at(tag).source_releases);
++  }
++
++  // One ordered refill port. A source slot stays live until the last byte
++  // reaches the bank. A resident bank stays live through the last score enqueue.
++  void prepare_refill() {
++    if (c.auto_stage) staged += std::min(total_tiles - staged, available_slots());
++    if (loading_bank >= 0 || next_load == staged) return;
++    for (std::size_t i = 0; i < banks.size(); ++i) {
++      Bank& b = banks[i];
++      if (b.state != BankState::Empty) continue;
++      b.state = BankState::Loading;
++      b.tile = next_load++;
++      const Count begin = Count(b.tile) * c.tile_keys;
++      const Count span = std::min<Count>(max_visible - begin, c.tile_keys);
++      b.bytes_left = span * 68; // 64 packed E2M1 bytes + four UE8M0 bytes.
++      b.pairs_left = 0;
++      for (unsigned n : visible)
++        if (n > begin) b.pairs_left += std::min<Count>(n - begin, span);
++      loading_bank = static_cast<int>(i);
++      break;
++    }
++  }
++
++  ServiceRequest request() const {
++    Count bytes = 0;
++    Transfer kind = Transfer::None;
++    if (active) {
++      if (phase == Writing) { kind = Transfer::Result; bytes = write_left; }
++      else if (query_left) { kind = Transfer::Query; bytes = query_left; }
++      else if (loading_bank >= 0) { kind = Transfer::Key; bytes = banks[loading_bank].bytes_left; }
++    }
++    return {static_cast<unsigned>(std::min<Count>(bytes, c.smem_bytes_per_cycle)),
++            kind == Transfer::Result, tag, kind};
++  }
++
++  void score(bool fifo_full, GroupStats& s) {
++    Bank* oldest = nullptr;
++    for (Bank& b : banks)
++      if (b.state == BankState::Resident && (!oldest || b.tile < oldest->tile)) oldest = &b;
++    if (!oldest) return;
++    if (!batch_size) {
++      batch_size = static_cast<unsigned>(std::min<Count>(c.batch_scores, oldest->pairs_left));
++      // One D=128 head dot uses two K64 dots. A reduced batch enters the FIFO
++      // only after all its rows, keys and heads have consumed their work budget.
++      batch_cycles_left = ceil_div(Count(batch_size) * c.heads * 2, c.k64_dots_per_cycle);
++    }
++    // There is no output skid entry. The final operand read and reduced-score
++    // enqueue share an edge. Hold that read when the selector FIFO is full.
++    if (batch_cycles_left == 1 && fifo_full) { ++s.fifo_stall_cycles; return; }
++    if (--batch_cycles_left) return;
++    score_fifo.push_back(batch_size);
++    oldest->pairs_left -= batch_size;
++    s.candidates += batch_size;
++    batch_size = 0;
++    if (!oldest->pairs_left) {
++      oldest->state = BankState::Empty;
++      ++s.bank_releases;
++      if (s.bank_releases == total_tiles) s.last_score_batch = now;
++    }
++  }
++
++  void tick(unsigned granted) {
++    const ServiceRequest req = request();
++    if (granted > req.bytes) throw std::invalid_argument("grant exceeds SMEM request");
++    ++now;
++    if (!active) return;
++    GroupStats& s = records.at(tag);
++    if (granted < req.bytes) ++s.smem_wait_cycles;
++
++    if (phase == Writing) {
++      s.result_bytes += granted;
++      write_left -= granted;
++      if (!write_left) { s.ids_visible = now; active = false; }
++      return;
++    }
++    if (phase == Draining) {
++      if (!--drain_left) phase = Writing;
++      return;
++    }
++
++    // Producers sample pre-edge availability. A full FIFO reclaimed by the
++    // selector and a newly filled bank become usable by scoring on the next edge.
++    const bool fifo_full = score_fifo.size() == c.fifo_batches;
++    if (!score_fifo.empty()) {
++      const unsigned n = std::min(score_fifo.front(), c.select_scores_per_cycle);
++      s.selected_candidates += n;
++      score_fifo.front() -= n;
++      if (!score_fifo.front()) score_fifo.pop_front();
++    }
++    score(fifo_full, s);
++    if (req.kind == Transfer::Query) { query_left -= granted; s.query_bytes += granted; }
++    if (req.kind == Transfer::Key) {
++      Bank& b = banks[loading_bank];
++      b.bytes_left -= granted;
++      s.key_bytes += granted;
++      if (!b.bytes_left) {
++        if (!s.source_releases) s.first_key_loaded = now;
++        ++s.source_releases;
++        b.state = BankState::Resident;
++        loading_bank = -1;
++      }
++    }
++    prepare_refill();
++    if (!query_left && s.bank_releases == total_tiles && score_fifo.empty()) {
++      drain_left = c.drain_cycles + Count(rows_to_sort) * c.id_sort_cycles_per_row;
++      phase = drain_left ? Draining : Writing;
++    }
++  }
++};
++
++IndexUnit::IndexUnit(const Config& cfg) : p_(new Impl(cfg)) {}
++IndexUnit::~IndexUnit() = default;
++bool IndexUnit::can_submit(unsigned tag, const std::vector<unsigned>& visible, unsigned k) const {
++  const Impl& u = *p_;
++  if (visible.empty() || visible.size() > u.c.max_rows ||
++      visible.size() * ceil_div(k, u.c.winner_page_ids) > u.c.winner_pages)
++    throw std::invalid_argument("group exceeds row or private winner capacity");
++  return !u.active && !u.records.count(tag) && u.records.size() < u.c.result_slots;
++}
++bool IndexUnit::submit(unsigned tag, const std::vector<unsigned>& visible, unsigned k) {
++  if (!can_submit(tag, visible, k)) return false;
++  Impl& u = *p_;
++  u.tag = tag;
++  u.active = true;
++  GroupStats& s = u.records[tag];
++  s.submitted = u.now;
++  u.visible = visible;
++  u.max_visible = *std::max_element(visible.begin(), visible.end());
++  u.total_tiles = static_cast<unsigned>(ceil_div(u.max_visible, u.c.tile_keys));
++  u.staged = u.next_load = 0;
++  u.query_left = Count(visible.size()) * u.c.heads * 72; // MXFP4 vector plus FP32 weight.
++  u.write_left = visible.size() * Count(4);              // Valid count for every row.
++  u.rows_to_sort = 0;
++  for (unsigned n : visible) {
++    const unsigned count = std::min(k, n);
++    u.write_left += Count(count) * 4;
++    if (count > 1) ++u.rows_to_sort;
++  }
++  u.phase = Impl::Scoring;
++  u.prepare_refill();
++  return true;
++}
++bool IndexUnit::stage_key_tile(unsigned tag) {
++  Impl& u = *p_;
++  if (!u.active || u.tag != tag || u.c.auto_stage || u.staged == u.total_tiles ||
++      !u.available_slots()) return false;
++  ++u.staged;
++  u.prepare_refill();
++  return true;
++}
++ServiceRequest IndexUnit::request() const { return p_->request(); }
++void IndexUnit::tick(unsigned granted) { p_->tick(granted); }
++bool IndexUnit::ready(unsigned tag) const {
++  auto it = p_->records.find(tag);
++  return it != p_->records.end() && it->second.ids_visible != 0;
++}
++bool IndexUnit::release(unsigned tag) {
++  if (!ready(tag)) return false;
++  p_->records.erase(tag);
++  return true;
++}
++bool IndexUnit::idle() const { return p_->records.empty(); }
++std::uint64_t IndexUnit::cycle() const { return p_->now; }
++const GroupStats& IndexUnit::stats(unsigned tag) const { return p_->records.at(tag); }
++} // namespace andante
+diff --git a/src/gpgpu-sim/flash/index_unit.h b/src/gpgpu-sim/flash/index_unit.h
+new file mode 100644
+index 0000000..6e5755b
+--- /dev/null
++++ b/src/gpgpu-sim/flash/index_unit.h
+@@ -0,0 +1,71 @@
++#ifndef ANDANTE_INDEX_UNIT_H
++#define ANDANTE_INDEX_UNIT_H
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++namespace andante {
++
++// Dimension is fixed at 128. Rates are experiment inputs in SM clock cycles.
++struct Config {
++  unsigned heads = 64;
++  unsigned tile_keys = 128;
++  unsigned key_banks = 2;
++  unsigned source_slots = 2;
++  bool auto_stage = true;  // Keys already available at CTA SMEM, refill a freed slot at next edge.
++  unsigned batch_scores = 16;
++  unsigned k64_dots_per_cycle = 256;
++  unsigned fifo_batches = 2;
++  unsigned select_scores_per_cycle = 16;
++  unsigned drain_cycles = 1;
++  unsigned id_sort_cycles_per_row = 1; // Final ID ordering for each row with two or more winners.
++  unsigned smem_bytes_per_cycle = 128;
++  unsigned max_rows = 4;
++  unsigned result_slots = 2;       // Each slot holds one group, through its last caller read.
++  unsigned winner_page_ids = 32;   // Private selector store, rounded per row.
++  unsigned winner_pages = 64;
++};
++
++enum class Transfer { None, Query, Key, Result };
++struct ServiceRequest {
++  unsigned bytes;
++  bool write;
++  unsigned tag;
++  Transfer kind;
++};
++
++struct GroupStats {
++  std::uint64_t submitted = 0, first_key_loaded = 0, last_score_batch = 0, ids_visible = 0;
++  std::uint64_t query_bytes = 0, key_bytes = 0, result_bytes = 0, smem_wait_cycles = 0;
++  std::uint64_t candidates = 0, selected_candidates = 0, fifo_stall_cycles = 0;
++  unsigned source_releases = 0, bank_releases = 0;
++};
++
++class IndexUnit {
++ public:
++  explicit IndexUnit(const Config& cfg = Config());
++  ~IndexUnit();
++  // A tag names a live CTA result destination. One group scores at a time.
++  // False for a live tag, busy indexer, or no free destination. Unsupported shapes throw.
++  bool can_submit(unsigned tag, const std::vector<unsigned>& visible, unsigned k) const;
++  bool submit(unsigned tag, const std::vector<unsigned>& visible, unsigned k);
++  // With auto_stage=false the simulator calls stage_key_tile after each ordered
++  // tile's upstream copy into CTA SMEM completes. False if all slots are occupied.
++  bool stage_key_tile(unsigned tag);
++  ServiceRequest request() const;
++  // Grant a prefix of the current request. State produced during tick is
++  // observable on return. The enclosing simulator owns the shared SMEM arbiter.
++  void tick(unsigned granted_bytes);
++  bool ready(unsigned tag) const;
++  bool release(unsigned tag);      // Only after last caller read of the IDs/counts.
++  bool idle() const;               // No active scoring or live result destination.
++  std::uint64_t cycle() const;
++  const GroupStats& stats(unsigned tag) const;  // Valid through release.
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> p_;
++};
++
++} // namespace andante
++#endif
+diff --git a/src/gpgpu-sim/flash/instruction_timing_config.cc b/src/gpgpu-sim/flash/instruction_timing_config.cc
+index b474d69..13567ab 100644
+--- a/src/gpgpu-sim/flash/instruction_timing_config.cc
++++ b/src/gpgpu-sim/flash/instruction_timing_config.cc
+@@ -59,6 +59,12 @@ void instruction_timing_config::reg_options(option_parser_t opp) {
+   option_parser_register(opp, "-ptx_opcode_initiation_cvt_f16x2_f32",
+                          OPT_UINT32, &opcode_initiation_cvt_f16x2_f32,
+                          "Packed f32 to f16x2 conversion initiation", "1");
++  option_parser_register(opp, "-ptx_opcode_latency_mxf4", OPT_UINT32,
++                         &opcode_latency_mxf4, "m16n8k64 MXFP4 result latency "
++                         "in cycles (0 inherits the K32 packed tensor latency)", "0");
++  option_parser_register(opp, "-ptx_opcode_initiation_mxf4", OPT_UINT32,
++                         &opcode_initiation_mxf4, "m16n8k64 MXFP4 initiation "
++                         "interval per tensor pipe (0 inherits K32 packed timing)", "0");
+   option_parser_register(opp, "-ptx_opcode_latency_tensor", OPT_CSTR,
+                          &opcode_latency_tensor,
+                          "Opcode latencies for Tensor instructions"
+diff --git a/src/gpgpu-sim/flash/instruction_timing_config.h b/src/gpgpu-sim/flash/instruction_timing_config.h
+index f885f65..0f57c03 100644
+--- a/src/gpgpu-sim/flash/instruction_timing_config.h
++++ b/src/gpgpu-sim/flash/instruction_timing_config.h
+@@ -24,6 +24,8 @@ struct instruction_timing_config {
+   unsigned opcode_initiation_f32x2 = 0;
+   unsigned opcode_latency_cvt_f16x2_f32 = 0;
+   unsigned opcode_initiation_cvt_f16x2_f32 = 0;
++  unsigned opcode_latency_mxf4 = 0;
++  unsigned opcode_initiation_mxf4 = 0;
+   char *opcode_latency_tensor = nullptr;
+   char *opcode_latency_wgmma_ss = nullptr;
+   char *opcode_latency_wgmma_rs = nullptr;
+diff --git a/src/gpgpu-sim/flash/mma/fp8_decode.h b/src/gpgpu-sim/flash/mma/fp8_decode.h
+new file mode 100644
+index 0000000..ecc7df8
+--- /dev/null
++++ b/src/gpgpu-sim/flash/mma/fp8_decode.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <cmath>
++#include <cstdint>
++
++namespace flash_gpgpu_sim {
++
++inline float e4m3_to_f32(uint8_t bits) {
++  const int sign = (bits >> 7) & 0x1;
++  const int exp = (bits >> 3) & 0xF;
++  const int mant = bits & 0x7;
++
++  float value = 0.0f;
++  if (exp == 0) {
++    value = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant) / 8.0f, -6);
++  } else if (exp == 0xF && mant == 0x7) {
++    value = NAN;
++  } else {
++    value = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
++  }
++
++  return sign ? -value : value;
++}
++
++} // namespace flash_gpgpu_sim
+diff --git a/src/gpgpu-sim/flash/mma/mma_low_precision.cc b/src/gpgpu-sim/flash/mma/mma_low_precision.cc
+new file mode 100644
+index 0000000..bc72e26
+--- /dev/null
++++ b/src/gpgpu-sim/flash/mma/mma_low_precision.cc
+@@ -0,0 +1,155 @@
++#include "tensor_mma.h"
++#include "fp8_decode.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++
++#include "../../../abstract_hardware_model.h"
++#include "../../../cuda-sim/ptx_ir.h"
++class ptx_recognizer;
++typedef void *yyscan_t;
++#include "ptx.tab.h"
++
++namespace flash_gpgpu_sim {
++namespace {
++
++void require(bool valid, const char *reason) {
++  if (!valid) {
++    fprintf(stderr, "GPGPU-Sim: unsupported warp MMA: %s\n", reason);
++    exit(1);
++  }
++}
++
++void read_fragment(const ptx_instruction *inst, ptx_thread_info *thread,
++                   unsigned operand, unsigned width, ptx_reg_t *values) {
++  const auto &op = inst->operand_lookup(operand);
++  require(op.is_vector() && op.get_vect_nelem() == width, "fragment width");
++  thread->get_vector_operand_values(op, values, width);
++}
++
++uint32_t scale_word(const ptx_instruction *inst, ptx_thread_info *thread,
++                    unsigned operand) {
++  const auto &op = inst->operand_lookup(operand);
++  if (op.is_vector()) {
++    ptx_reg_t value;
++    read_fragment(inst, thread, operand, 1, &value);
++    return value.u32;
++  }
++  return thread->get_operand_value(op, op, B32_TYPE, thread, 1).u32;
++}
++
++// PTX 9.2 "Block Scaling": for a 2X vector the selected pair of bytes
++// supplies consecutive K=32 blocks. Each quad supplies two A rows and one B column.
++double ue8m0(uint32_t word, unsigned byte) {
++  const unsigned exponent = (word >> (byte * 8)) & 255;
++  return exponent == 255 ? NAN : std::ldexp(1.0, int(exponent) - 127);
++}
++
++struct Selectors {
++  unsigned byte_a, thread_a, byte_b, thread_b;
++};
++
++Selectors selectors(const ptx_instruction *inst, ptx_thread_info *thread) {
++  ptx_reg_t a[2], b[2];
++  read_fragment(inst, thread, 5, 2, a);
++  read_fragment(inst, thread, 7, 2, b);
++  Selectors s{a[0].u16, a[1].u16, b[0].u16, b[1].u16};
++  require((s.byte_a == 0 || s.byte_a == 2) && s.thread_a < 2 &&
++          (s.byte_b == 0 || s.byte_b == 2) && s.thread_b < 4,
++          "illegal MXFP4 scale selector");
++  return s;
++}
++
++float unpack(uint32_t reg, int elem, bool mxf4) {
++  if (mxf4) {
++    static constexpr float values[16] = {
++        0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6};
++    return values[(reg >> (4 * elem)) & 15];
++  }
++  static const auto values = [] {
++    std::array<float, 256> lut;
++    for (unsigned i = 0; i < lut.size(); ++i) lut[i] = e4m3_to_f32(i);
++    return lut;
++  }();
++  return values[(reg >> (8 * elem)) & 255];
++}
++
++} // namespace
++
++void tensor_mma_low_precision(const ptx_instruction *inst, core_t *core,
++                              warp_inst_t warp, unsigned tid, int k, bool mxf4) {
++  const auto types = inst->get_scalar_type();
++  const auto options = inst->get_options();
++  const auto has = [&](int option) {
++    return std::find(options.begin(), options.end(), option) != options.end();
++  };
++  mma_layout_mode layout_a, layout_b;
++  inst->get_mma_layout(layout_a, layout_b);
++  require(warp.active_count() == 32 && layout_a == MMA_ROW_COL, "warp/layout");
++  if (mxf4) {
++    require(k == 64 && inst->get_num_operands() == 8 &&
++            types == std::list<int>{F32_TYPE,E2M1_TYPE,E2M1_TYPE,F32_TYPE,UE8M0_TYPE} &&
++            has(MMA_BLOCK_SCALE_OPTION) && has(MMA_SCALE_VEC_2X_OPTION) &&
++            (has(TCGEN05_KIND_MXF4NVF4_OPTION) || has(TCGEN05_KIND_MXF4_OPTION)),
++            "expected block-scaled E2M1/UE8M0 2X m16n8k64");
++  } else {
++    require(k == 32 && inst->get_num_operands() == 4 &&
++            types == std::list<int>{F32_TYPE,E4M3_TYPE,E4M3_TYPE,F32_TYPE} &&
++            !has(MMA_BLOCK_SCALE_OPTION), "expected E4M3 m16n8k32");
++  }
++
++  const int packed = k / 8; // Eight 4-bit or four 8-bit elements per register.
++  float a[16][64], b[8][64];
++  ptx_reg_t accum[32][4];
++  uint32_t scale_a[32], scale_b[32];
++  Selectors sel{};
++  if (mxf4) sel = selectors(inst, core->get_thread_info()[tid]);
++  for (unsigned lane = 0; lane < 32; ++lane) {
++    auto *thread = core->get_thread_info()[tid + lane];
++    ptx_reg_t ra[4], rb[2];
++    read_fragment(inst, thread, 1, 4, ra);
++    read_fragment(inst, thread, 2, 2, rb);
++    read_fragment(inst, thread, 3, 4, accum[lane]);
++    const int group = lane / 4, kk = (lane % 4) * packed;
++    for (int i = 0; i < packed; ++i) {
++      for (int r = 0; r < 4; ++r)
++        a[group + 8 * (r % 2)][kk + (k / 2) * (r / 2) + i] = unpack(ra[r].u32, i, mxf4);
++      for (int r = 0; r < 2; ++r)
++        b[group][kk + (k / 2) * r + i] = unpack(rb[r].u32, i, mxf4);
++    }
++    if (mxf4) {
++      scale_a[lane] = scale_word(inst, thread, 4);
++      scale_b[lane] = scale_word(inst, thread, 6);
++    }
++  }
++
++  // Read all source fragments before writing any D register. D and C can alias.
++  const auto &dst = inst->dst();
++  require(dst.is_vector() && dst.get_vect_nelem() == 4, "destination width");
++  for (unsigned lane = 0; lane < 32; ++lane) {
++    for (int reg = 0; reg < 4; ++reg) {
++      const int row = lane / 4 + 8 * (reg / 2);
++      const int col = (lane % 4) * 2 + reg % 2;
++      double result = accum[lane][reg].f32;
++      for (int block = 0; block < k / 32; ++block) {
++        double dot = 0;
++        for (int kk = block * 32; kk < (block + 1) * 32; ++kk)
++          dot += a[row][kk] * b[col][kk];
++        if (mxf4) {
++          const unsigned a_lane = 4 * (row % 8) + 2 * sel.thread_a + row / 8;
++          const unsigned b_lane = 4 * col + sel.thread_b;
++          dot *= ue8m0(scale_a[a_lane], sel.byte_a + block) *
++                 ue8m0(scale_b[b_lane], sel.byte_b + block);
++        }
++        result += dot;
++      }
++      accum[lane][reg].f32 = static_cast<float>(result);
++    }
++    core->get_thread_info()[tid + lane]->set_vector_operand_values(dst, accum[lane], 4);
++  }
++}
++
++} // namespace flash_gpgpu_sim
+diff --git a/src/gpgpu-sim/flash/mma/tensor_mma.cc b/src/gpgpu-sim/flash/mma/tensor_mma.cc
+index 581854d..8848fd5 100644
+--- a/src/gpgpu-sim/flash/mma/tensor_mma.cc
++++ b/src/gpgpu-sim/flash/mma/tensor_mma.cc
+@@ -369,6 +369,11 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
+     N = 8;
+     K = 32;
+     break;
++  case MMA_M16N8K64:
++    M = 16;
++    N = 8;
++    K = 64;
++    break;
+   case MMA_M8N8K4:
+     M = 8;
+     N = 8;
+@@ -414,6 +419,11 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
+ 
+   const operand_info &dst = pI->operand_lookup(0);
+ 
++  if (input_type == E2M1_TYPE || input_type == E4M3_TYPE) {
++    tensor_mma_low_precision(pI, core, inst, tid, K, input_type == E2M1_TYPE);
++    return;
++  }
++
+   // Dispatch to type-specific implementation based on data type
+   if (is_s8_type) {
+     // S8/U8 M8N8K16 requires specialized implementation due to smaller M
+diff --git a/src/gpgpu-sim/flash/mma/tensor_mma.h b/src/gpgpu-sim/flash/mma/tensor_mma.h
+index ddf5ba8..81f1746 100644
+--- a/src/gpgpu-sim/flash/mma/tensor_mma.h
++++ b/src/gpgpu-sim/flash/mma/tensor_mma.h
+@@ -63,6 +63,9 @@ enum mma_layout_mode {
+   MMA_COL_COL  // A: column-major, B: column-major
+ };
+ 
++void tensor_mma_low_precision(const ptx_instruction *inst, core_t *core,
++                              warp_inst_t warp, unsigned tid, int k, bool mxf4);
++
+ // Main MMA instruction implementations
+ // These functions implement the PTX MMA (Matrix Multiply-Accumulate)
+ // instructions Separate from existing WMMA implementations to maintain clear
+diff --git a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
+index 163bf57..aa85814 100644
+--- a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
++++ b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
+@@ -3919,21 +3919,20 @@ void run_ptx_reorder(function_info *func) {
+     bool ambiguous_local = false;
+     const sass_ptxline_function_t *sass_func =
+         select_sass_ptxline_function(guides, func->m_name, &ambiguous_local);
+-    if (sass_func == NULL) {
+-      if (ambiguous_local) {
+-        ptx_reorder_fatal(
+-            "auto full SASS guide '%s' has multiple local SASS functions "
+-            "matching PTX function '%s'",
+-            func->gpgpu_ctx->ptx_reorder_sass_ptxline_file.c_str(),
+-            func->m_name.c_str());
+-      }
++    if (sass_func != NULL) {
++      sass_ptxline_guide_storage = build_sass_ptxline_guide(
++          func->m_name, func->m_instructions, *sass_func, rules);
++    } else if (ambiguous_local) {
++      // One PTX device function can have a separately scheduled local copy in
++      // each caller's SASS section. No one copy guides every caller.
++      printf("GPGPU-Sim PTX: multiple local SASS copies of '%s'; using plain reorder\n",
++             func->m_name.c_str());
++    } else {
+       ptx_reorder_fatal(
+           "auto full SASS guide '%s' has no .text section for function '%s'",
+           func->gpgpu_ctx->ptx_reorder_sass_ptxline_file.c_str(),
+           func->m_name.c_str());
+     }
+-    sass_ptxline_guide_storage = build_sass_ptxline_guide(
+-        func->m_name, func->m_instructions, *sass_func, rules);
+     if (sass_ptxline_guide_storage.items.empty()) {
+       printf("GPGPU-Sim PTX: SASS PTX-line guide function '%s': no "
+              "rule-covered anchors; using plain reorder\n",
+diff --git a/src/gpgpu-sim/flash/tma.cc b/src/gpgpu-sim/flash/tma.cc
+index 9edda95..67180d4 100644
+--- a/src/gpgpu-sim/flash/tma.cc
++++ b/src/gpgpu-sim/flash/tma.cc
+@@ -11,6 +11,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <map>
++#include <memory>
+ #include <set>
+ #include <unordered_map>
+ #include <utility>
+@@ -917,6 +918,10 @@ private:
+     }
+   };
+   std::unordered_map<unsigned, tma_transaction_t> m_transactions;
++  // One warp instruction may describe more distinct linear copies than
++  // transaction slots. Retain its unadmitted suffix at the SM front end.
++  std::unique_ptr<warp_inst_t> m_pending_warp;
++  unsigned m_pending_cta = 0, m_pending_wid = 0, m_pending_lane = 0;
+ 
+   std::list<unsigned> issue_queue;
+   std::unordered_map<unsigned, unsigned> m_mf_to_tx;
+@@ -1353,13 +1358,18 @@ private:
+   }
+ 
+ public:
+-  bool can_accept_transaction() const {
++  bool transaction_slot_available() const {
+     const unsigned slots =
+         m_shader_ctx->get_config()->gpgpu_tma_transaction_slots;
+     return slots == 0 || m_transactions.size() < slots;
+   }
+ 
+-  void warp_reaches_tma(unsigned cta_id, unsigned warp_id, warp_inst_t *inst) {
++  bool can_accept_transaction() const {
++    return !m_pending_warp && transaction_slot_available();
++  }
++
++  void warp_reaches_tma(unsigned cta_id, unsigned warp_id, warp_inst_t *inst,
++                        unsigned first_lane = 0) {
+     assert(can_accept_transaction() &&
+            "TMA transaction reached a full front-end slot table");
+     const auto &tma_static_info = inst->get_tma_static_info();
+@@ -1369,9 +1379,14 @@ public:
+     // SM100/FA4 execution can record equivalent dynamic TMA state on multiple
+     // lanes. Coalesce only equivalent records; divergent lane state cannot be
+     // represented by one TMA transaction and remains unsupported.
++    // PTX linear global-to-CTA bulk loads are per-thread operations. In
++    // particular 32 different destinations owe 32 separate byte completions.
++    const bool per_lane = tma_static_info.tma_type == inst_t::tma_static_info_t::TMA_NORMAL &&
++        tma_static_info.src_space == inst_t::tma_static_info_t::TMA_GLOBAL &&
++        tma_static_info.dst_space == inst_t::tma_static_info_t::TMA_SHARED_CTA;
+     int canonical_lane = -1;
+     const inst_t::tma_dyn_info_t *canonical_tma_dyn_info = nullptr;
+-    for (unsigned laneid = 0; laneid < warp_size; laneid++) {
++    for (unsigned laneid = 0; !per_lane && laneid < warp_size; laneid++) {
+       const auto &tma_dyn_info = inst->get_tma_dyn_info(laneid);
+       if (!tma_dyn_info.is_valid())
+         continue;
+@@ -1409,12 +1424,19 @@ public:
+       }
+     }
+ 
+-    for (unsigned laneid = 0; laneid < warp_size; laneid++) {
++    for (unsigned laneid = first_lane; laneid < warp_size; laneid++) {
+       if (canonical_lane >= 0 && (int)laneid != canonical_lane)
+         continue;
+ 
+       const auto &tma_dyn_info = inst->get_tma_dyn_info(laneid);
+       if (tma_dyn_info.is_valid()) {
++        if (!transaction_slot_available()) {
++          m_pending_warp.reset(new warp_inst_t(*inst));
++          m_pending_cta = cta_id;
++          m_pending_wid = warp_id;
++          m_pending_lane = laneid;
++          break;
++        }
+         unsigned tid = warp_size * warp_id + laneid;
+ 
+         // shared::cluster <- shared::cta is a DSM transfer, not a global
+@@ -1713,6 +1735,10 @@ public:
+   }
+ 
+   void cycle() {
++    if (m_pending_warp && transaction_slot_available()) {
++      auto pending = std::move(m_pending_warp);
++      warp_reaches_tma(m_pending_cta, m_pending_wid, pending.get(), m_pending_lane);
++    }
+     const unsigned long long now = current_cycle();
+     std::vector<unsigned> completed_arch_transactions;
+     for (auto &entry : m_transactions) {
+@@ -1801,12 +1827,13 @@ public:
+         if (m_pending_arrives[i].remaining == 0) {
+           auto &entry = m_pending_arrives[i];
+           unsigned bytes = entry.size_in_bytes ? entry.size_in_bytes : 4;
+-          // SRAM-service park is for cluster/DSM landing only. Unicast TMA
+-          // on DSM-off configs must complete after arrive_latency.
++          // With a finite local budget, also charge unicast global-to-shared
++          // landing before the barrier can release its consumers.
+           const bool use_smem_service =
+               !entry.is_cluster_read &&
+               (entry.mapped_cluster_copy ||
+-               m_shader_ctx->get_config()->gpgpu_dsm_enable);
++               m_shader_ctx->get_config()->gpgpu_dsm_enable ||
++               (!entry.is_write && m_shader_ctx->smem_service().budget()));
+           if (use_smem_service) {
+             auto &svc = m_shader_ctx->smem_service();
+             if (!entry.sram_armed) {
+@@ -2209,6 +2236,7 @@ public:
+                     m_shader_ctx->get_gpu()->gpu_tot_sim_cycle,
+                 (unsigned long long)-1);
+ 
++            mf->set_evict_first(tx.m_dyn_info.evict_first);
+             m_mf_to_tx.emplace(mf->get_request_uid(), tx_uid);
+             m_mf_pending_bytes.emplace(mf->get_request_uid(), size);
+ 
+@@ -3187,6 +3215,12 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
+         .cta_mask = cta_mask,
+         .has_cta_mask = has_cta_mask,
+     };
++    if (std::find(options.begin(), options.end(), L2_CACHE_HINT_OPTION) != options.end()) {
++      const auto &ops = pI->get_operands();
++      assert(ops.size() == (multicast_cluster ? 6u : 5u));
++      const auto policy = get_operand_u64(thread, ops.back());
++      tma_dyn_info.evict_first = policy == ((uint64_t{1} << 32) | 0x3f800000u);
++    }
+     pI->set_tma_dyn_info(thread->get_laneid(), tma_dyn_info);
+ 
+     auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+diff --git a/src/gpgpu-sim/flash/wgmma/wgmma_fp8.cc b/src/gpgpu-sim/flash/wgmma/wgmma_fp8.cc
+index 11282de..8d5577c 100644
+--- a/src/gpgpu-sim/flash/wgmma/wgmma_fp8.cc
++++ b/src/gpgpu-sim/flash/wgmma/wgmma_fp8.cc
+@@ -1,4 +1,5 @@
+ #include "tensor_wgmma.h"
++#include "../mma/fp8_decode.h"
+ 
+ #include <cmath>
+ #include <cstdint>
+@@ -19,23 +20,6 @@ uint8_t packed_u8(const ptx_reg_t &reg, int byte_index) {
+   return static_cast<uint8_t>((reg.u32 >> (byte_index * 8)) & 0xFFu);
+ }
+ 
+-float e4m3_to_f32(uint8_t bits) {
+-  const int sign = (bits >> 7) & 0x1;
+-  const int exp = (bits >> 3) & 0xF;
+-  const int mant = bits & 0x7;
+-
+-  float value = 0.0f;
+-  if (exp == 0) {
+-    value = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant) / 8.0f, -6);
+-  } else if (exp == 0xF && mant == 0x7) {
+-    value = NAN;
+-  } else {
+-    value = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
+-  }
+-
+-  return sign ? -value : value;
+-}
+-
+ float e5m2_to_f32(uint8_t bits) {
+   const int sign = (bits >> 7) & 0x1;
+   const int exp = (bits >> 2) & 0x1F;
+diff --git a/src/gpgpu-sim/gpu-cache.cc b/src/gpgpu-sim/gpu-cache.cc
+index 9087c54..f642a55 100644
+--- a/src/gpgpu-sim/gpu-cache.cc
++++ b/src/gpgpu-sim/gpu-cache.cc
+@@ -299,17 +299,15 @@ enum cache_request_status tag_array::probe(new_addr_type addr, unsigned &idx,
+         if (line->is_invalid_line()) {
+           invalid_line = index;
+         } else {
+-          // valid line : keep track of most appropriate replacement candidate
+-          if (m_config.m_replacement_policy == LRU) {
+-            if (line->get_last_access_time() < valid_timestamp) {
+-              valid_timestamp = line->get_last_access_time();
+-              valid_line = index;
+-            }
+-          } else if (m_config.m_replacement_policy == FIFO) {
+-            if (line->get_alloc_time() < valid_timestamp) {
+-              valid_timestamp = line->get_alloc_time();
+-              valid_line = index;
+-            }
++          const auto timestamp = m_config.m_replacement_policy == LRU
++                                     ? line->get_last_access_time()
++                                     : line->get_alloc_time();
++          if (valid_line == (unsigned)-1 ||
++              (line->evict_first && !m_lines[valid_line]->evict_first) ||
++              (line->evict_first == m_lines[valid_line]->evict_first &&
++               timestamp < valid_timestamp)) {
++            valid_timestamp = timestamp;
++            valid_line = index;
+           }
+         }
+       }
+@@ -354,6 +352,7 @@ enum cache_request_status tag_array::access(new_addr_type addr, unsigned time,
+     case HIT_RESERVED:
+       m_pending_hit++;
+     case HIT:
++      m_lines[idx]->evict_first = mf->evict_first();
+       m_lines[idx]->set_last_access_time(time, mf->get_access_sector_mask());
+       break;
+     case MISS:
+@@ -371,6 +370,7 @@ enum cache_request_status tag_array::access(new_addr_type addr, unsigned time,
+         }
+         m_lines[idx]->allocate(m_config.tag(addr), m_config.block_addr(addr),
+                                time, mf->get_access_sector_mask());
++        m_lines[idx]->evict_first = mf->evict_first();
+       }
+       break;
+     case SECTOR_MISS:
+@@ -381,6 +381,7 @@ enum cache_request_status tag_array::access(new_addr_type addr, unsigned time,
+         bool before = m_lines[idx]->is_modified_line();
+         ((sector_cache_block *)m_lines[idx])
+             ->allocate_sector(time, mf->get_access_sector_mask());
++        m_lines[idx]->evict_first = mf->evict_first();
+         if (before && !m_lines[idx]->is_modified_line()) {
+           m_dirty--;
+         }
+@@ -403,12 +404,12 @@ enum cache_request_status tag_array::access(new_addr_type addr, unsigned time,
+ void tag_array::fill(new_addr_type addr, unsigned time, mem_fetch *mf,
+                      bool is_write) {
+   fill(addr, time, mf->get_access_sector_mask(), mf->get_access_byte_mask(),
+-       is_write);
++       is_write, mf->evict_first());
+ }
+ 
+ void tag_array::fill(new_addr_type addr, unsigned time,
+                      mem_access_sector_mask_t mask,
+-                     mem_access_byte_mask_t byte_mask, bool is_write) {
++                     mem_access_byte_mask_t byte_mask, bool is_write, bool evict_first) {
+   // assert( m_config.m_alloc_policy == ON_FILL );
+   unsigned idx;
+   enum cache_request_status status = probe(addr, idx, mask, is_write);
+@@ -427,6 +428,7 @@ void tag_array::fill(new_addr_type addr, unsigned time,
+     assert(m_config.m_cache_type == SECTOR);
+     ((sector_cache_block *)m_lines[idx])->allocate_sector(time, mask);
+   }
++  m_lines[idx]->evict_first = evict_first;
+   if (before && !m_lines[idx]->is_modified_line()) {
+     m_dirty--;
+   }
+diff --git a/src/gpgpu-sim/gpu-cache.h b/src/gpgpu-sim/gpu-cache.h
+index d857dd0..018885e 100644
+--- a/src/gpgpu-sim/gpu-cache.h
++++ b/src/gpgpu-sim/gpu-cache.h
+@@ -165,6 +165,7 @@ struct cache_block_t {
+   virtual void print_status() = 0;
+   virtual ~cache_block_t() {}
+ 
++  bool evict_first = false;
+   new_addr_type m_tag;
+   new_addr_type m_block_addr;
+ };
+@@ -970,7 +971,7 @@ class tag_array {
+   void fill(new_addr_type addr, unsigned time, mem_fetch *mf, bool is_write);
+   void fill(unsigned idx, unsigned time, mem_fetch *mf);
+   void fill(new_addr_type addr, unsigned time, mem_access_sector_mask_t mask,
+-            mem_access_byte_mask_t byte_mask, bool is_write);
++            mem_access_byte_mask_t byte_mask, bool is_write, bool evict_first = false);
+ 
+   unsigned size() const { return m_config.get_num_lines(); }
+   cache_block_t *get_block(unsigned idx) { return m_lines[idx]; }
+diff --git a/src/gpgpu-sim/mem_fetch.cc b/src/gpgpu-sim/mem_fetch.cc
+index 1333fec..b6bcc96 100644
+--- a/src/gpgpu-sim/mem_fetch.cc
++++ b/src/gpgpu-sim/mem_fetch.cc
+@@ -78,6 +78,7 @@ mem_fetch::mem_fetch(const mem_access_t &access, const warp_inst_t *inst,
+   original_mf = m_original_mf;
+   original_wr_mf = m_original_wr_mf;
+   if (m_original_mf) {
++    m_evict_first = m_original_mf->evict_first();
+     m_raw_addr.chip = m_original_mf->get_tlx_addr().chip;
+     m_raw_addr.sub_partition = m_original_mf->get_tlx_addr().sub_partition;
+   }
+diff --git a/src/gpgpu-sim/mem_fetch.h b/src/gpgpu-sim/mem_fetch.h
+index 9d3851b..e5d180b 100644
+--- a/src/gpgpu-sim/mem_fetch.h
++++ b/src/gpgpu-sim/mem_fetch.h
+@@ -87,6 +87,8 @@ class mem_fetch {
+   void set_data_size(unsigned size) { m_data_size = size; }
+   unsigned get_ctrl_size() const { return m_ctrl_size; }
+   unsigned size() const { return m_data_size + m_ctrl_size; }
++  bool evict_first() const { return m_evict_first; }
++  void set_evict_first(bool value) { m_evict_first = value; }
+   bool is_write() { return m_access.is_write(); }
+   void set_addr(new_addr_type addr) { m_access.set_addr(addr); }
+   new_addr_type get_addr() const { return m_access.get_addr(); }
+@@ -168,6 +170,7 @@ class mem_fetch {
+   unsigned long long m_status_change;
+ 
+   // request type, address, size, mask
++  bool m_evict_first = false;
+   mem_access_t m_access;
+   unsigned m_data_size;  // how much data is being written
+   unsigned
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index ac96e5a..dc66708 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -31,6 +31,9 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "shader.h"
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
+ #include "flash/cluster_fatal.h"
+ #include <float.h>
+ #include <limits.h>
+@@ -859,6 +862,19 @@ shader_core_ctx::shader_core_ctx(class gpgpu_sim *gpu,
+   m_sid = shader_id;
+   m_tpc = tpc_id;
+   m_smem.set_budget(config->gpgpu_shmem_bytes_per_cycle);
++  if (std::getenv("ANDANTE_GROUPS") || std::getenv("ANDANTE_PRODUCER")) {
++    andante::Config cfg;
++    cfg.auto_stage = !std::getenv("ANDANTE_PRODUCER");
++    cfg.smem_bytes_per_cycle = m_smem.budget();
++    if (!cfg.smem_bytes_per_cycle)
++      throw std::runtime_error("Andante requires a finite shared memory budget");
++    if (const char *rate = std::getenv("ANDANTE_K64_DOTS_PER_CYCLE"))
++      cfg.k64_dots_per_cycle = std::stoul(rate);
++    if (const char *sort = std::getenv("ANDANTE_ID_SORT_CYCLES_PER_ROW"))
++      cfg.id_sort_cycles_per_row = std::stoul(sort);
++    m_andante.reset(new andante::IndexUnit(cfg));
++    m_smem.enable_index_client();
++  }
+ 
+   m_native_register_files.reserve(config->gpgpu_num_sched_per_core);
+   for (unsigned scheduler = 0; scheduler < config->gpgpu_num_sched_per_core;
+@@ -2607,6 +2623,132 @@ void shader_core_ctx::native_register_file_cycle() {
+     register_file.cycle();
+ }
+ 
++// The demonstrator issues unpredicated markers from one converged warp per CTA.
++// The final ADD source is a bounded group ID encoded with its operation. A real
++// register dependency on the other ADD source preserves consume/release order.
++static const std::vector<std::vector<unsigned>> &andante_groups() {
++  static const auto groups = [] {
++    std::ifstream in(std::getenv("ANDANTE_GROUPS"));
++    if (!in) throw std::runtime_error("cannot read ANDANTE_GROUPS");
++    std::vector<std::vector<unsigned>> rows;
++    std::string line;
++    while (std::getline(in, line)) {
++      std::istringstream row(line);
++      std::vector<unsigned> visible;
++      unsigned v;
++      while (row >> v) visible.push_back(v);
++      if (!row.eof() || visible.empty() || visible.size() > 4)
++        throw std::runtime_error("expected 1..4 visible counts per group");
++      rows.push_back(visible);
++    }
++    return rows;
++  }();
++  return groups;
++}
++
++void shader_core_ctx::smem_cycle() {
++  if (!m_andante) {
++    m_smem.cycle();
++    return;
++  }
++  // Expose at the previous edge, arbitrate all clients together, then advance
++  // the unit with exactly its grant. An issue later this edge is sampled next
++  // cycle. No client can see another client's unconsumed grant.
++  m_smem.cycle();
++  auto r = m_andante->request();
++  m_andante->tick(m_smem.take(shared_memory_service_t::INDEX, r.bytes));
++  m_smem.expose(shared_memory_service_t::INDEX, m_andante->request().bytes);
++}
++
++bool shader_core_ctx::index_marker(const warp_inst_t *inst, unsigned warp_id,
++                                   bool commit) {
++  if (!m_andante) return true;
++  auto p = dynamic_cast<const ptx_instruction *>(inst);
++  if (!p || p->get_opcode() != ADD_OP || p->has_pred() ||
++      p->get_num_operands() != 3)
++    return true;
++  const auto &op = p->operand_lookup(2);
++  if (!op.is_literal()) return true;
++  const unsigned marker = op.get_literal_value().u32;
++  if ((marker & 0xffff0000u) == andante_csa::signature) {
++    using namespace andante_csa;
++    const unsigned tag = m_warp[warp_id]->get_cta_id();
++    const unsigned op = marker & 0xffff;
++    if (!std::getenv("ANDANTE_PRODUCER"))
++      throw std::runtime_error("workload producer requires ANDANTE_PRODUCER");
++    if (op == Submit) {
++      // Admission depends only on shape, destination and current capacity.
++      if (!commit) return m_andante->can_submit(tag, {0,0,0,0}, k);
++      auto **warp = &m_thread[warp_id * m_config->warp_size];
++      const auto &operand = p->operand_lookup(1);
++      auto descriptor = [&](unsigned lane) {
++        return warp[lane]->get_operand_value(operand, p->dst(), U32_TYPE, warp[lane], 1).u32;
++      };
++      std::vector<unsigned> extents(rows);
++      for (unsigned lane = 0; lane < rows; ++lane) extents[lane] = descriptor(lane);
++      const unsigned base = descriptor(rows);
++      auto group = m_csa_groups.emplace(std::piecewise_construct,
++                       std::forward_as_tuple(tag),
++                       std::forward_as_tuple(warp[0]->m_shared_mem, base, extents));
++      if (!group.second || !m_andante->submit(tag, group.first->second.extent(), k))
++        throw std::logic_error("CSA lost producer admission");
++    } else {
++      auto &group = m_csa_groups.at(tag);
++      const auto &stats = m_andante->stats(tag);
++      if (op == AcquireSource) {
++        return group.posted() - stats.source_releases < 2;
++      } else if (op == StageTile && commit) {
++        if (!m_andante->stage_key_tile(tag)) throw std::logic_error("CSA stage without a free slot");
++        group.stage();
++      } else if (op == Publish || op == Release) {
++        if (!m_andante->ready(tag)) return false;
++        if (commit && op == Publish) group.publish();
++        if (commit && op == Release) {
++          printf("ANDANTE_CSA sm=%u cta=%u tiles=%u query=%llu key=%llu result=%llu "
++                 "candidates=%llu submit=%llu ids=%llu release=%llu smem_wait=%llu\n",
++                 m_sid, tag, group.posted(), (unsigned long long)stats.query_bytes,
++                 (unsigned long long)stats.key_bytes, (unsigned long long)stats.result_bytes,
++                 (unsigned long long)stats.candidates, (unsigned long long)stats.submitted,
++                 (unsigned long long)stats.ids_visible, (unsigned long long)m_andante->cycle(),
++                 (unsigned long long)stats.smem_wait_cycles);
++          m_andante->release(tag);
++          m_csa_groups.erase(tag);
++        }
++      } else if (op != StageTile) throw std::runtime_error("unknown CSA producer command");
++    }
++    return true;
++  }
++  if ((marker >> 16) != 0x414e) return true;
++  const unsigned action = (marker >> 8) & 255;
++  const unsigned group = marker & 255;
++  const unsigned cta = m_warp[warp_id]->get_cta_id();
++  const unsigned tag = 256 * cta + group;
++  const auto &visible = andante_groups().at(group);
++  if (action == 1) {
++    if (!commit) return m_andante->can_submit(tag, visible, 512);
++    if (!m_andante->submit(tag, visible, 512)) throw std::logic_error("lost admission");
++  } else if (action == 2 || action == 3) {
++    if (!m_andante->ready(tag)) {
++      if (commit) throw std::logic_error("issued marker before IDs ready");
++      ++m_index_waits[tag];
++      return false;
++    }
++    if (commit && action == 3) {
++      const auto &s = m_andante->stats(tag);
++      std::printf("ANDANTE sm=%u cta=%u group=%u submit=%llu first_key=%llu last_score=%llu ids=%llu release=%llu smem_wait=%llu issue_wait=%llu\n",
++                  m_sid, cta, group, (unsigned long long)s.submitted,
++                  (unsigned long long)s.first_key_loaded, (unsigned long long)s.last_score_batch,
++                  (unsigned long long)s.ids_visible, (unsigned long long)m_andante->cycle(),
++                  (unsigned long long)s.smem_wait_cycles, m_index_waits[tag]);
++      m_index_waits.erase(tag);
++      m_andante->release(tag);
++    }
++  } else {
++    throw std::runtime_error("unknown Andante marker");
++  }
++  return true;
++}
++
+ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
+                                  const warp_inst_t *next_inst,
+                                  const active_mask_t &active_mask,
+@@ -2614,6 +2756,7 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
+   warp_inst_t **pipe_reg =
+       pipe_reg_set.get_free(m_config->sub_core_model, sch_id);
+   assert(pipe_reg);
++  if (active_mask.any()) index_marker(next_inst, warp_id, true);
+   mark_scheduler_issued(sch_id);
+ 
+   m_warp[warp_id]->ibuffer_free();
+@@ -3258,6 +3401,7 @@ void scheduler_unit::cycle() {
+           warp(warp_id).ibuffer_flush();
+         } else {
+           valid_inst = true;
++          if (!m_shader->index_marker(pI, warp_id, false)) break;
+           if (pI->op == ASYNC_COPY_OP &&
+               m_shader->m_config->gpgpu_num_cp_async_units == 0) {
+             fprintf(
+@@ -4531,21 +4675,17 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+       m_core->get_cluster()->dsm_warp_busy(m_core->get_sid(), inst.warp_id()))
+     stall = true;
+   if (!stall && !inst.empty() && !inst.is_dsm_remote()) {
+-    unsigned bytes =
+-        inst.active_count() * (inst.data_size ? inst.data_size : 4u);
+-    if (!bytes) bytes = 4;
+     auto &svc = m_core->smem_service();
+     if (!inst.m_smem_exposed) {
+-      svc.expose(shared_memory_service_t::LSU, bytes);
++      inst.m_smem_remaining = inst.shared_transfer_bytes();
+       inst.m_smem_exposed = true;
++    } else if (inst.m_smem_remaining) {
++      inst.m_smem_remaining -=
++          svc.take(shared_memory_service_t::LSU, inst.m_smem_remaining);
++    }
++    if (inst.m_smem_remaining) {
++      svc.expose(shared_memory_service_t::LSU, inst.m_smem_remaining);
+       stall = true;
+-    } else {
+-      unsigned need = bytes - inst.m_smem_got;
+-      inst.m_smem_got += svc.take(shared_memory_service_t::LSU, need);
+-      if (inst.m_smem_got < bytes) {
+-        svc.expose(shared_memory_service_t::LSU, bytes - inst.m_smem_got);
+-        stall = true;
+-      }
+     }
+   }
+   if (stall) {
+@@ -6776,6 +6916,8 @@ void shader_core_config::set_pipeline_latency() {
+     sscanf(gpgpu_ctx->instruction_timing.opcode_latency_tensor, "%u",
+            &tensor_latency_max);
+   }
++  tensor_latency_max = std::max(tensor_latency_max,
++                                gpgpu_ctx->instruction_timing.opcode_latency_mxf4);
+   if (sscanf(gpgpu_ctx->instruction_timing.opcode_latency_wgmma_ss, "%u,%u,%u,%u",
+              &wgmma_latency[0], &wgmma_latency[1], &wgmma_latency[2],
+              &wgmma_latency[3]) == 4) {
+diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
+index d48db3a..8a8f3b5 100644
+--- a/src/gpgpu-sim/shader.h
++++ b/src/gpgpu-sim/shader.h
+@@ -57,6 +57,8 @@
+ #include "flash/tb_cluster.h"
+ #include "gpu_topology.h"
+ #include "smem_service.h"
++#include "flash/index_unit.h"
++#include "flash/andante_producer.h"
+ 
+ // #include "../cuda-sim/ptx.tab.h"
+ 
+@@ -3347,7 +3349,8 @@ class shader_core_ctx : public core_t {
+   void dsm_note_lane_op(flash_gpgpu_sim::dsm_lane_op_t op);
+   void dsm_issue_lane_ops(warp_inst_t &inst);
+   shared_memory_service_t &smem_service() { return m_smem; }
+-  void smem_cycle() { m_smem.cycle(); }
++  void smem_cycle();
++  bool index_marker(const warp_inst_t *inst, unsigned warp_id, bool commit);
+ 
+   // Complete pending mbarrier tx on this SM's CTA if armed (cluster peer path).
+   void try_complete_cluster_peer_mbarrier(unsigned hw_cta_id,
+@@ -3923,6 +3926,9 @@ class shader_core_ctx : public core_t {
+   // TMA support.
+   flash_gpgpu_sim::tma_unit_t *m_tma = nullptr;
+   shared_memory_service_t m_smem;
++  std::unique_ptr<andante::IndexUnit> m_andante;
++  std::map<unsigned, andante_csa::Group> m_csa_groups;
++  std::map<unsigned, unsigned long long> m_index_waits;
+ 
+   // used for local address mapping with single kernel launch
+   unsigned kernel_max_cta_per_shader;
+diff --git a/src/gpgpu-sim/smem_service.h b/src/gpgpu-sim/smem_service.h
+index 2be2d9b..1251f0d 100644
+--- a/src/gpgpu-sim/smem_service.h
++++ b/src/gpgpu-sim/smem_service.h
+@@ -9,11 +9,12 @@
+ // this cycle's grant. budget 0 = unlimited bytes (still one-cycle delayed).
+ class shared_memory_service_t {
+  public:
+-  enum client { LSU = 0, TMA = 1, DSM = 2, NCLIENT = 3 };
++  enum client { LSU = 0, TMA = 1, DSM = 2, INDEX = 3, NCLIENT = 4 };
+ 
+   explicit shared_memory_service_t(unsigned bytes_per_cycle = 0)
+       : m_budget(bytes_per_cycle) {}
+ 
++  void enable_index_client() { m_clients = NCLIENT; }
+   void set_budget(unsigned bytes_per_cycle) { m_budget = bytes_per_cycle; }
+   unsigned budget() const { return m_budget; }
+ 
+@@ -31,13 +32,14 @@ class shared_memory_service_t {
+   void cycle() {
+     unsigned remaining = m_budget ? m_budget : ~0u;
+     unsigned granted[NCLIENT] = {};
+-    for (unsigned k = 0; k < NCLIENT && remaining; k++) {
+-      unsigned c = (m_rr + k) % NCLIENT;
++    const unsigned clients = m_exposed[INDEX] ? m_clients : 3;
++    for (unsigned k = 0; k < clients && remaining; k++) {
++      unsigned c = (m_rr + k) % clients;
+       unsigned g = std::min(m_exposed[c], remaining);
+       granted[c] = g;
+       remaining -= g;
+     }
+-    m_rr = (m_rr + 1) % NCLIENT;
++    m_rr = (m_rr + 1) % clients;
+     std::memcpy(m_granted, granted, sizeof m_granted);
+     std::memset(m_exposed, 0, sizeof m_exposed);
+   }
+@@ -52,6 +54,7 @@ class shared_memory_service_t {
+  private:
+   unsigned m_budget = 0;
+   unsigned m_rr = 0;
++  unsigned m_clients = 3;
+   unsigned m_exposed[NCLIENT] = {};
+   unsigned m_granted[NCLIENT] = {};
+ };
