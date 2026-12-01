@@ -1,0 +1,294 @@
+{
+  "shape": {
+    "batch": 1,
+    "length": 131072,
+    "rows": 1024,
+    "top_k": 512,
+    "seed": 713
+  },
+  "first": 130048,
+  "endian": "little",
+  "fixture_sha256": {
+    "model_sha256": "b2732b70b76990b8583e7d9f57869f69284c483888bd278851b97a749ad0b2c0",
+    "request0_hidden_sha256": "03a628aae07aa12affe2d0a4f00c2d3c2266837bb672c1124bd4b7b2dfbbdd48",
+    "request0_previous_hidden_sha256": "6c6920f3f707b2b2b072ddef215df27fef08b984aaabccfeef80d881b51850ea",
+    "request0_historical_index_sha256": "ab0b4c19bceb1b567b03360ca67fba7cd4bd06e9f3425e91c0e0ac56379c762a",
+    "request0_kv_sha256": "546cc3e2ee82e01b63446af66d81b8b34dd2c895d54aea05f0d0bf15d72f22df"
+  },
+  "environment": {
+    "flashinfer_revision": "4f3c43cf9029a5028fb0b8e039e91f75b44d6fee",
+    "verified_sources": {
+      "dsa_indexer.py": "f84b94b53b0a10c773bb9fd2a747e9e86f2d127293c21e5517770c0cbaa5628a",
+      "experimental/sm120_dsa_indexer/_api.py": "38fcc235f65578aaf500101fbc4f0ff30d12bf0d3dd09f3bd446aed487550e86",
+      "experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh": "94d4f8eaffed51dd165b0c9dcc1f62c5e565691d673974ac982408deca752361",
+      "mla/_core.py": "fb1bf80b172718fc7fc25ec0c0d4cb292e6847923e88c1df84339e39b0348524"
+    },
+    "flashinfer_path": "/home/lyx/.local/share/remote-rtx5080/envs/andante-csa-4f3c43c/src/flashinfer/flashinfer",
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "sms": 84,
+    "sm": [
+      12,
+      0
+    ],
+    "torch": "2.11.0+cu130",
+    "cuda": "13.0",
+    "triton": "3.6.0",
+    "python": "3.12.3",
+    "driver": "610.88"
+  },
+  "kernels": {
+    "count_ids": {
+      "ptx": {
+        "file": "count_ids.ptx",
+        "sha256": "2e63324cf24015420e3597d5457fd0f3c04a6723ee7e55db1127005ac931218e"
+      },
+      "cubin": {
+        "file": "count_ids.cubin",
+        "sha256": "fb5eb571a408efd87184f75cafe20fe0e277aca2ee1e243930100c855870a818"
+      },
+      "grid": [
+        1024
+      ],
+      "threads_per_block": 128,
+      "shared_bytes": 16,
+      "registers_per_thread": 13,
+      "spill_count": 0,
+      "triton_hash": "cf5d46d83712ed4a3450ff17b6a0d4b8ed7fa4b034193534ad7c16b2b5a7142b"
+    },
+    "map_batch": {
+      "ptx": {
+        "file": "map_batch.ptx",
+        "sha256": "cfdccc9777e9e063ea53c1f4a74eaf607b052f1ab25dffab76e707823eeded27"
+      },
+      "cubin": {
+        "file": "map_batch.cubin",
+        "sha256": "53ce2ca5169da6ad853d9f6372b82a356ea06b34add402349e0c473f312ecb9b"
+      },
+      "grid": [
+        1024
+      ],
+      "threads_per_block": 128,
+      "shared_bytes": 0,
+      "registers_per_thread": 32,
+      "spill_count": 0,
+      "triton_hash": "c47af10305013da0ba019066bf89b20272b8f633d0a51b736480cc5a5adc8ab7"
+    }
+  },
+  "platform": "Linux",
+  "tensors": {
+    "q_index": {
+      "file": "q_index.bin",
+      "shape": [
+        1024,
+        64,
+        64
+      ],
+      "dtype": "uint8",
+      "bytes": 4194304,
+      "sha256": "ef39afc7fd7a37c2d0bd50829ee2701c1c07721fd8eccdb83d31597688d054e7"
+    },
+    "qs": {
+      "file": "qs.bin",
+      "shape": [
+        1024,
+        64,
+        4
+      ],
+      "dtype": "uint8",
+      "bytes": 262144,
+      "sha256": "166e6c541ef3f8d3b8611cc87568bc1a9073b8fc42e4d30334ded47e8b276dd9"
+    },
+    "k": {
+      "file": "k.bin",
+      "shape": [
+        32768,
+        64
+      ],
+      "dtype": "uint8",
+      "bytes": 2097152,
+      "sha256": "0acc4f332a9e03eec0e0d30e8549dc1c04af43896e12a093353994218fc1774b"
+    },
+    "ks": {
+      "file": "ks.bin",
+      "shape": [
+        32768,
+        4
+      ],
+      "dtype": "uint8",
+      "bytes": 131072,
+      "sha256": "3874a7567020675cbbd54adb4305ec706d9b373f001622efb55ff70be0ad8e2b"
+    },
+    "weights": {
+      "file": "weights.bin",
+      "shape": [
+        1024,
+        64
+      ],
+      "dtype": "float32",
+      "bytes": 262144,
+      "sha256": "4bbb885d33e560e5c095348f9bc8a9d4407b7516bb36dceecc9466caca59a25e"
+    },
+    "qb": {
+      "file": "qb.bin",
+      "shape": [
+        2
+      ],
+      "dtype": "int32",
+      "bytes": 8,
+      "sha256": "ba4c2184969f64b5ae56cb8dc6e006847a035b05ca46cf40d7f87297cd21ee5c"
+    },
+    "kb": {
+      "file": "kb.bin",
+      "shape": [
+        2
+      ],
+      "dtype": "int32",
+      "bytes": 8,
+      "sha256": "763cb06a4315ce67ad6ee034881011a548eedb0305b72fa0196cc012b4b834e0"
+    },
+    "offset": {
+      "file": "offset.bin",
+      "shape": [
+        1
+      ],
+      "dtype": "int64",
+      "bytes": 8,
+      "sha256": "0fba6a228a8600af4a7793fdbf85021699b8566b080ee1cc71347969809f9ce1"
+    },
+    "table_main": {
+      "file": "table_main.bin",
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "int32",
+      "bytes": 8192,
+      "sha256": "f59095348eac6b4c282b99c623776ade9d6e9109d4f8967469d4737a4989183b"
+    },
+    "table_extra": {
+      "file": "table_extra.bin",
+      "shape": [
+        1,
+        512
+      ],
+      "dtype": "int32",
+      "bytes": 2048,
+      "sha256": "2a9b9685c6054338b8caf1f99f68051106e338b8f9b101d79344bdd65d6665c8"
+    },
+    "pool_main": {
+      "file": "pool_main.bin",
+      "shape": [
+        18,
+        1,
+        64,
+        584
+      ],
+      "dtype": "uint8",
+      "bytes": 672768,
+      "sha256": "c518a2a9b673a7460134334b2aec03090dd98a9069470ff33251777772aa64b3"
+    },
+    "pool_extra": {
+      "file": "pool_extra.bin",
+      "shape": [
+        512,
+        1,
+        64,
+        584
+      ],
+      "dtype": "uint8",
+      "bytes": 19136512,
+      "sha256": "3d7aeb7a4887b996a5f285c3aea108982a5bd63abee976cd63e048256ac8a70c"
+    },
+    "query": {
+      "file": "query.bin",
+      "shape": [
+        1024,
+        1,
+        64,
+        512
+      ],
+      "dtype": "bfloat16",
+      "bytes": 67108864,
+      "sha256": "557cef2684b11b087f9605a8cbb77670d3516774e548fe72416fa33b4a7d12b8"
+    },
+    "sink": {
+      "file": "sink.bin",
+      "shape": [
+        64
+      ],
+      "dtype": "float32",
+      "bytes": 256,
+      "sha256": "6e53037aa3ff756e4876718f10a53d106c889c995f9f37135f24bc78f3d7618b"
+    },
+    "scores": {
+      "file": "scores.bin",
+      "shape": [
+        1024,
+        512
+      ],
+      "dtype": "float32",
+      "bytes": 2097152,
+      "sha256": "85eeb1bbb3964ef88456365f60a2fb99db77f1f51175879d31405cdd55917036"
+    },
+    "ids": {
+      "file": "ids.bin",
+      "shape": [
+        1024,
+        512
+      ],
+      "dtype": "int32",
+      "bytes": 2097152,
+      "sha256": "d4ac91617006e3fdbdd56b54f25a1bf35732a7f263901318aabbcffd6448f052"
+    },
+    "counts": {
+      "file": "counts.bin",
+      "shape": [
+        1024
+      ],
+      "dtype": "int32",
+      "bytes": 4096,
+      "sha256": "aa72b8e1bba270c1d9beb6691aa238b279055dac175384cc6d56dba61a9a1a9b"
+    },
+    "local": {
+      "file": "local.bin",
+      "shape": [
+        1024,
+        128
+      ],
+      "dtype": "int32",
+      "bytes": 524288,
+      "sha256": "32ca6ab9831408b8d32c1b378a1cec0602313ccb13daf2f83b399cd81c364ab2"
+    },
+    "extra": {
+      "file": "extra.bin",
+      "shape": [
+        1024,
+        512
+      ],
+      "dtype": "int32",
+      "bytes": 2097152,
+      "sha256": "7688c9de794f9085c9400d2a10ef0486507a4f78c0383a15614a5b66e2351984"
+    },
+    "lens": {
+      "file": "lens.bin",
+      "shape": [
+        1024
+      ],
+      "dtype": "int32",
+      "bytes": 4096,
+      "sha256": "48b800c8a4ba1dbe6b97e9940560d679b924626d55eaff9c48aa3ab62dfa2b0f"
+    },
+    "out": {
+      "file": "out.bin",
+      "shape": [
+        1024,
+        1,
+        64,
+        512
+      ],
+      "dtype": "bfloat16",
+      "bytes": 67108864,
+      "sha256": "c932a3cdc3f189f1724bcf3b283a333c1c38a959ec9e98640a16205f185c4d61"
+    }
+  }
+}

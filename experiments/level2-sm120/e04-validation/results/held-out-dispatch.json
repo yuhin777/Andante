@@ -1,0 +1,127 @@
+{
+  "source": "e1-b1-h128k-q1024.sqlite.gz",
+  "sqlite_sha256": "50f003eafc760fd3c25a25da77a352f80b0e253b5363626ba7eaf35b21a39afd",
+  "interval_ns": 2837711,
+  "launches": [
+    {
+      "kernel": "rows_kernel",
+      "specialization": "flashinfer::sm120_dsa_indexer::rows_kernel(flashinfer::sm120_dsa_indexer::RowsParams)",
+      "start_ns": 0,
+      "end_ns": 1357,
+      "grid": [
+        4,
+        1,
+        1
+      ],
+      "block": [
+        256,
+        1,
+        1
+      ],
+      "static_shared_bytes": 1024,
+      "dynamic_shared_bytes": 0,
+      "registers_per_thread": 28,
+      "symbol": "_ZN10flashinfer17sm120_dsa_indexer11rows_kernelENS0_10RowsParamsE"
+    },
+    {
+      "kernel": "score_kernel",
+      "specialization": "void flashinfer::sm120_dsa_indexer::score_kernel<(int)64, (flashinfer::sm120_dsa_indexer::Mode)3, (bool)1, (int)4>(flashinfer::sm120_dsa_indexer::ScoreParams, CUtensorMap_st, CUtensorMap_st, CUtensorMap_st, CUtensorMap_st, CUtensorMap_st)",
+      "start_ns": 484,
+      "end_ns": 1938,
+      "grid": [
+        84,
+        1,
+        1
+      ],
+      "block": [
+        384,
+        1,
+        1
+      ],
+      "static_shared_bytes": 2048,
+      "dynamic_shared_bytes": 86640,
+      "registers_per_thread": 168,
+      "symbol": "_ZN10flashinfer17sm120_dsa_indexer12score_kernelILi64ELNS0_4ModeE3ELb1ELi4EEEvNS0_11ScoreParamsE14CUtensorMap_stS4_S4_S4_S4_"
+    },
+    {
+      "kernel": "score_kernel",
+      "specialization": "void flashinfer::sm120_dsa_indexer::score_kernel<(int)64, (flashinfer::sm120_dsa_indexer::Mode)3, (bool)1, (int)2>(flashinfer::sm120_dsa_indexer::ScoreParams, CUtensorMap_st, CUtensorMap_st, CUtensorMap_st, CUtensorMap_st, CUtensorMap_st)",
+      "start_ns": 2067,
+      "end_ns": 1256291,
+      "grid": [
+        84,
+        1,
+        1
+      ],
+      "block": [
+        384,
+        1,
+        1
+      ],
+      "static_shared_bytes": 2048,
+      "dynamic_shared_bytes": 86640,
+      "registers_per_thread": 168,
+      "symbol": "_ZN10flashinfer17sm120_dsa_indexer12score_kernelILi64ELNS0_4ModeE3ELb1ELi2EEEvNS0_11ScoreParamsE14CUtensorMap_stS4_S4_S4_S4_"
+    },
+    {
+      "kernel": "count_ids",
+      "specialization": "count_ids",
+      "start_ns": 1256484,
+      "end_ns": 1257712,
+      "grid": [
+        1024,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "static_shared_bytes": 0,
+      "dynamic_shared_bytes": 16,
+      "registers_per_thread": 16,
+      "symbol": "count_ids"
+    },
+    {
+      "kernel": "map_batch",
+      "specialization": "map_batch",
+      "start_ns": 1257906,
+      "end_ns": 1260232,
+      "grid": [
+        1024,
+        1,
+        1
+      ],
+      "block": [
+        128,
+        1,
+        1
+      ],
+      "static_shared_bytes": 0,
+      "dynamic_shared_bytes": 0,
+      "registers_per_thread": 32,
+      "symbol": "map_batch"
+    },
+    {
+      "kernel": "sparse_mla_prefill_mg_dual_kernel",
+      "specialization": "void sparse_mla_prefill_mg_dual_kernel<(ModelType)1, (QkComputeMode)1, (int)64, (int)0, (int)0, (int)2>(const __nv_bfloat16 *, const unsigned char *, const int *, const unsigned char *, const int *, __nv_bfloat16 *, float *, const float *, PrefillColdParams)",
+      "start_ns": 1260426,
+      "end_ns": 2837711,
+      "grid": [
+        2048,
+        1,
+        1
+      ],
+      "block": [
+        384,
+        1,
+        1
+      ],
+      "static_shared_bytes": 0,
+      "dynamic_shared_bytes": 97936,
+      "registers_per_thread": 168,
+      "symbol": "_Z33sparse_mla_prefill_mg_dual_kernelIL9ModelType1EL13QkComputeMode1ELi64ELi0ELi0ELi2EEvPK13__nv_bfloat16PKhPKiS6_S8_PS2_PfPKf17PrefillColdParams"
+    }
+  ]
+}
