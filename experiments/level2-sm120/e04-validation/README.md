@@ -10,7 +10,7 @@ The B1/128K/Q1024 cached-prefill case starts with 130,048 historical tokens. Eac
 
 The [held-out E1 launch trace](results/held-out-dispatch.json) records six kernels. The two resident scorer specializations both launch 84 CTAs of 384 threads. Every query in this shape belongs to the second class. The first score launch checks its class mask and returns. The active scorer produces IDs, Triton counts them and computes physical slots through the page tables, and the 2,048-CTA FlashInfer attention kernel reads both caches. The standalone harness keeps those data dependencies on the device.
 
-1. Build the [frozen 84-SM model](../../../model/README.md) and check the [128-query predecessor](smoke/).
+1. Build the [frozen 84-SM model](../../../model/README.md) from revision `827901d` to reproduce the original measurements. Check the [128-query predecessor](smoke/).
 2. Reproduce the [5080 reference](native/README.md) for seeds 713 and 714. The native run saves packed inputs, exact integer references, BF16 output, both compiled Triton modules and a manifest of hashes.
 3. Run the [sparse-path replay](replay/) against the same captures. The metadata diagnostic stops after the inactive score launch. The separate count/map diagnostic starts from saved native IDs. The full run computes the IDs it consumes.
 
@@ -28,3 +28,9 @@ The instruction audit joins positive per-source-line execution counts to the exa
 [Validation results for the held-out sparse path](results/held-out-sparse.md)
 
 The [matrix-load comparison](matrix-load/README.md) tests how the frozen model accounts for `ldmatrix.x4` by running the same microbenchmark on the RTX 5080 and on two simulator builds with matched per-SM work.
+
+The [matrix-load service correction](matrix-fix/) measures the effect of overlapping dispatch and shared-memory service on the calibration loop and on captured FlashInfer attention.
+
+In the original six-kernel replay, the attention kernel accounted for 1.343 ms of the 1.483 ms difference between simulated elapsed time and native kernel span on seed 713 (90.5%). The active scorer contributed 0.140 ms (9.4%). For seed 714 the corresponding shares were 90.1% and 9.8%. These shares compare absolute time differences. A large relative error on a microsecond-scale launch contributes little to the total. [Seed 713](results/full-713.json) · [Seed 714](results/full-714.json)
+
+At 1,596 completed attention CTAs on seed 713, the frozen and corrected isolated replays had reached 6.32 and 5.09 million cycles respectively, a 19.5% reduction. Each progress sample spans 10,000 cycles. The completed two-CTA first-query control showed an 18.9% reduction. Applying the matched-progress ratio to the historical 2.905 ms attention interval gives about 2.34 ms, around 50% above the 1.550 ms isolated native reference. This estimate assumes similar speedup in the remaining waves and across the isolated and joined intervals. At its final snapshot the corrected run had already consumed 5.78 million cycles (2.023 ms) with 1,764 of 2,048 CTAs retired. This gives a lower bound of 30.5% overprediction relative to the complete native interval, independent of extrapolation. The corrected full-grid time and output check remain unmeasured. The executed attention PTX includes both BF16 and FP8 MMA, x4 matrix loads and asynchronous copies. The available timing comparisons do not resolve the individual contributions of instruction dependencies, copy completion and shared-memory contention to the residual. [Executed PTX](results/full-713-opcodes.csv) · [Validation and controls](matrix-fix/)

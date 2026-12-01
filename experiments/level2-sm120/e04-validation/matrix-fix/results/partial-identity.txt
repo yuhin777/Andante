@@ -1,0 +1,20 @@
+frozen-omp6
+2026-12-02 00:11:59.437187354 +0800
+405c9b95ba6fc93e01c00e7cedd3276e6bbb235c3e1dd896c30fb9bf69027e32  frozen-omp6/simulation.log
+ProArt
+b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd
+3948be81b0643d3f5f87c76917b9453e216604b86ca77aa00794d62fac56af96  /home/lyx/work/e4-matrix-fix-verify-20261201/attention_only
+97abc4854a9581fa4d0c7e2cfc9067ba4c928e6614a5e086a01298bbc45e5bfe  /home/lyx/work/andante-e4-sparse-20261201/sim/lib/gcc-13.3.0/cuda-13020/release/libcudart.so.13
+d5285b9990b53105b1228b6d7b7e8b739087f2b4f352af98328ad73b967d9741  gpgpusim.config
+3796695c663983ca84dd3f1bc8cc0326a5330206afa09cb2d399777c6310d99c  config_ampere_islip.icnt
+6f617f87038b2516024f1102778a1ac960fdffbf8c6a600585fe0110fd17126c  sass_primary_hints.rules
+final-713
+2026-12-02 00:12:03.113161572 +0800
+c1f74e5c1268d6d43a3dc887fa125daa1402edff2fd5468e95f7489af7bdc412  final-713/simulation.log
+ProArt
+b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd
+3948be81b0643d3f5f87c76917b9453e216604b86ca77aa00794d62fac56af96  /home/lyx/work/e4-matrix-fix-verify-20261201/attention_only
+d174163c2a4032d9e4aa4a598feb32bd3b6cfff0f5cfe0776107cedf45ad225c  /home/lyx/work/e4-matrix-overlap-final-20261201/sim/lib/gcc-13.3.0/cuda-13020/release/libcudart.so.13
+6d0cfca63f4700fce2e95c95872fc9d8d0b4f2e4487d8435928bdee341211ae2  gpgpusim.config
+3796695c663983ca84dd3f1bc8cc0326a5330206afa09cb2d399777c6310d99c  config_ampere_islip.icnt
+6f617f87038b2516024f1102778a1ac960fdffbf8c6a600585fe0110fd17126c  sass_primary_hints.rules

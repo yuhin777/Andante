@@ -1,0 +1,71 @@
+{
+  "terminal_samples": {
+    "frozen": {
+      "last_sample_cycle": 6560000,
+      "issued_ctas": 1680,
+      "completed_ctas": 1596,
+      "completed_tma_reads": 1067477,
+      "elapsed_lower_bound_us": 2296.114805740287
+    },
+    "corrected": {
+      "last_sample_cycle": 5780000,
+      "issued_ctas": 1848,
+      "completed_ctas": 1764,
+      "completed_tma_reads": 1166592,
+      "elapsed_lower_bound_us": 2023.101155057753
+    }
+  },
+  "milestones": [
+    {
+      "completed_ctas": 84,
+      "cycle_intervals_open_closed": {
+        "frozen": [
+          340000,
+          350000
+        ],
+        "corrected": [
+          280000,
+          290000
+        ]
+      },
+      "reduction_pct_bounds": [
+        14.70588235294118,
+        19.999999999999996
+      ]
+    },
+    {
+      "completed_ctas": 840,
+      "cycle_intervals_open_closed": {
+        "frozen": [
+          3330000,
+          3340000
+        ],
+        "corrected": [
+          2680000,
+          2690000
+        ]
+      },
+      "reduction_pct_bounds": [
+        19.21921921921922,
+        19.760479041916167
+      ]
+    },
+    {
+      "completed_ctas": 1596,
+      "cycle_intervals_open_closed": {
+        "frozen": [
+          6310000,
+          6320000
+        ],
+        "corrected": [
+          5080000,
+          5090000
+        ]
+      },
+      "reduction_pct_bounds": [
+        19.33438985736925,
+        19.620253164556967
+      ]
+    }
+  ]
+}

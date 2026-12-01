@@ -28,3 +28,5 @@ On ProArt, a fresh build of the pinned model reproduced all five predecessor ker
 | Rebuilt simulator library used by the run | `97abc4854a9581fa4d0c7e2cfc9067ba4c928e6614a5e086a01298bbc45e5bfe` |
 | Frozen `gpgpusim.config` | `d5285b9990b53105b1228b6d7b7e8b739087f2b4f352af98328ad73b967d9741` |
 | Fresh uncompressed simulation log | `d2555806ab0d4b64f1d9aa482af65ad45c2859eb9bff3e1264e4adc81df01ec6` |
+
+The corrected runtime from Andante revision `cad35f7` also reproduced the frozen comparison with matrix overlap disabled and two OpenMP threads. All five kernel cycle counts and all output checks matched the predecessor excerpt byte for byte, including 1,475,026 total cycles. The resulting `checks.txt` has SHA-256 `c16fdab9d812471350a2d1ea079d2265e83938ab3f0fe2b98cfd9f7a404aada6`. The run is retained on ProArt under `$HOME/work/e4-matrix-fix-smoke-20261201/final-checked`.
