@@ -1,0 +1,9 @@
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 231458 (/home/lyx/work/e4-query-calibration-20261202-attn/current-713/attention_row)
+Launching real DSv4 kernel: grid=2048 block=384 shared=97936
+==PROF== Profiling "void sparse_mla_prefill_mg_dual_kernel<(ModelType)1, (QkComputeMode)1, (int)64, (int)0, (int)0, (int)2>(const __nv_bfloat16 *, const unsigned char *, const int *, const unsigned char *, const int *, __nv_bfloat16 *, float *, const float *, PrefillColdParams)": 0%....50%....100% - 5 passes
+First-query probe launches 2 of 2048 CTAs with the original cold descriptor
+First query BF16 elements=32768 unequal_bits=0 max_abs=0 relative_rms=0 outside_tolerance=0
+PASS all 64 heads of the first query
+==PROF== Disconnected from process 231458
+==PROF== Report: /home/lyx/work/e4-sched-hardware/hardware/row.ncu-rep
