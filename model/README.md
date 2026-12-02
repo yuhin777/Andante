@@ -12,6 +12,14 @@ The model uses FlashGPU-Sim `b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd` with the 
 
 The preset models 84 SMs, eight memory channels, 64 MiB L2 and 16 active TMA transactions per SM. Its core/interconnect/L2/DRAM clocks are 2,857/2,857/2,317/14,801 MHz. Kernel launch latency is zero. The MXFP4 K64 tensor instruction uses a 25-cycle result latency and a 17-cycle initiation interval. The host implementation evaluates the scaled dot products in double precision and rounds the accumulator to FP32. Execution uses PTX with SASS-guided reordering. [Preset](rtx5080/gpgpusim.config) · [Opcode hints](rtx5080/sass_primary_hints.rules)
 
+### SASS-guided instruction order
+
+The RTX 5080 preset recognizes the production spelling of the x4 matrix load, BF16 K16 MMA and E4M3 K32 MMA. These map to `LDSM.16.M88.4`, `HMMA.16816.F32.BF16` and `QMMA.16832.F32.E4M3.E4M3` in the CUDA 13.2 SM120a attention cubin. The rule file retains the upstream CUDA 12.8 metadata for its original mappings. [Opcode hints](rtx5080/sass_primary_hints.rules) · [Production instruction comparison](../experiments/level2-sm120/e04-validation/schedule-check/hotloop/)
+
+The optional `[shared_load_crossing]` rules let a scalar shared load issue before adjacent independent register arithmetic when its matched SASS instruction appears first. Both PTX lines must map unambiguously to the configured native opcodes in the same straight-line region. A native label, synchronization or unrecognized instruction separates regions. The pass checks register aliases, load addresses, destinations and predicates. It preserves the order and number of all PTX memory accesses, including volatile reads. A missing or ambiguous match keeps the load on its original side of that instruction. Omitting the rule section disables this step.
+
+On ProArt all 27 focused scheduler tests passed, including address and result hazards, volatile load order, PTX synchronization, ambiguous native mappings, and native branch and target boundaries. [Query replays and scheduler controls](../experiments/level2-sm120/e04-validation/schedule-check/)
+
 ### Shared-memory service
 
 The preset models a single 128 B/SM-cycle physical budget. An independent full-warp stream of `ldmatrix.sync.aligned.m8n8.x4.shared.b16` sustained 127.29 B/SM-cycle on the RTX 5080. The ordinary-load calibration uses separate streams of scalar and four-element 32-bit PTX shared loads. These throughput probes measure independent instructions. Dependent-load latency and concurrent TMA arbitration require separate measurements. [Matrix measurements](../experiments/level2-sm120/e04-validation/matrix-load/README.md) · [Ordinary-load measurements](../experiments/level2-sm120/e04-validation/shared-load-fix/)

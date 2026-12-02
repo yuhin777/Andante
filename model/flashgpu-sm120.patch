@@ -1,8 +1,18 @@
 diff --git a/configs/SM120_RTX5090/sass_primary_hints.rules b/configs/SM120_RTX5090/sass_primary_hints.rules
-index 7cb0121..58b7693 100644
+index 7cb0121..90cced5 100644
 --- a/configs/SM120_RTX5090/sass_primary_hints.rules
 +++ b/configs/SM120_RTX5090/sass_primary_hints.rules
-@@ -20,7 +20,7 @@ ex2.approx.ftz.f32 = MUFU.EX2
+@@ -10,6 +10,9 @@ nvcc_version = 12.8.93
+ nvdisasm_version = 12.8.90
+ 
+ [primary_opcode]
++ldmatrix.sync.aligned.m8n8.x4.shared.b16 = LDSM.16.M88.4
++mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 = HMMA.16816.F32.BF16
++mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 = QMMA.16832.F32.E4M3.E4M3
+ ldmatrix.sync.aligned.x4.m8n8.shared.b16 = LDSM.16.M88.4
+ ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 = LDSM.16.MT88.4
+ mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 = HMMA.16816.F32
+@@ -20,7 +23,7 @@ ex2.approx.ftz.f32 = MUFU.EX2
  rcp.approx.ftz.f32 = MUFU.RCP
  lg2.approx.ftz.f32 = MUFU.LG2
  add.ftz.f32 = FADD.FTZ, FFMA.FTZ
@@ -11,6 +21,22 @@ index 7cb0121..58b7693 100644
  sub.ftz.f32 = FADD.FTZ, FFMA.FTZ
  fma.rn.ftz.f32 = FFMA.FTZ
  cvt.rn.f16x2.f32 = F2FP.F16.F32.PACK_AB
+@@ -43,6 +46,15 @@ fma.rn.ftz.f32 = LDC, MOV, BSSY.RECONVERGENT
+ cvt.rn.f16x2.f32 = MOV, STL, LDL.LU, UIADD3
+ shfl.sync.bfly.b32 = STL
+ 
++# Crossings require one matching native instruction on each PTX source line.
++[shared_load_crossing]
++ld.shared.b16 = LDS.U16
++ld.shared.b32 = LDS
++ld.volatile.shared.u32 = LDS
++prmt.b32 = PRMT
++rcp.approx.ftz.f32 = MUFU.RCP
++add.s32 = IADD3
++
+ [policy]
+ unknown_arch = fatal
+ toolchain_mismatch = fatal
 diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
 index bcd3b8e..f7aade8 100644
 --- a/src/abstract_hardware_model.h
@@ -1406,13 +1432,235 @@ index ddf5ba8..81f1746 100644
  // These functions implement the PTX MMA (Matrix Multiply-Accumulate)
  // instructions Separate from existing WMMA implementations to maintain clear
 diff --git a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
-index 163bf57..aa85814 100644
+index 163bf57..45b585a 100644
 --- a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
 +++ b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
-@@ -3919,21 +3919,20 @@ void run_ptx_reorder(function_info *func) {
+@@ -17,6 +17,7 @@
+ #include <dirent.h>
+ #include <fstream>
+ #include <functional>
++#include <iterator>
+ #include <limits>
+ #include <map>
+ #include <set>
+@@ -162,6 +163,7 @@ struct sass_primary_rules_t {
+   std::string toolchain;
+   std::string error;
+   std::map<std::string, std::set<std::string>> primary_opcode;
++  std::map<std::string, std::set<std::string>> shared_load_crossing;
+   std::map<std::string, std::set<std::string>> attached_opcode_allowlist;
+   std::map<std::string, std::string> policy;
+ 
+@@ -170,6 +172,7 @@ struct sass_primary_rules_t {
+ 
+ struct sass_ptxline_inst_t {
+   unsigned sass_index;
++  unsigned straight_line_region;
+   unsigned sass_offset;
+   unsigned ptx_line;
+   std::string opcode;
+@@ -177,7 +180,7 @@ struct sass_ptxline_inst_t {
+   char token;
+ 
+   sass_ptxline_inst_t()
+-      : sass_index(0), sass_offset(0), ptx_line(0), cls(inst_class_t::other),
++      : sass_index(0), straight_line_region(0), sass_offset(0), ptx_line(0), cls(inst_class_t::other),
+         token(0) {}
+ };
+ 
+@@ -688,10 +691,12 @@ sass_primary_rules_t parse_sass_primary_rules_from_file(const char *path) {
+         rules.gpu = value;
+       else if (key == "toolchain")
+         rules.toolchain = value;
+-    } else if (section == "primary_opcode") {
++    } else if (section == "primary_opcode" || section == "shared_load_crossing") {
+       const std::string ptx_opcode = normalize_ptx_opcode_key(key);
+       const std::vector<std::string> values = split_csv_values(value, true);
+-      rules.primary_opcode[ptx_opcode].insert(values.begin(), values.end());
++      auto &opcodes = section == "primary_opcode" ? rules.primary_opcode
++                                                   : rules.shared_load_crossing;
++      opcodes[ptx_opcode].insert(values.begin(), values.end());
+     } else if (section == "attached_opcode_allowlist") {
+       const std::string ptx_opcode = normalize_ptx_opcode_key(key);
+       const std::vector<std::string> values = split_csv_values(value, true);
+@@ -765,6 +770,17 @@ const sass_primary_rules_t &get_sass_primary_rules(const char *path) {
+   return inserted.first->second;
+ }
+ 
++// Restrict shared-load crossings to straight-line native code. Unknown
++// instructions (including control transfers, clocks and synchronization)
++// delimit regions. A label also starts a region at a possible branch target.
++bool is_native_data_instruction(const std::string &opcode) {
++  static const std::set<std::string> data_ops = {
++      "F2FP", "FADD", "FFMA", "FMUL", "HMMA", "IADD", "IADD3", "IMAD",
++      "ISETP", "LDS", "LDSM", "LOP3", "MOV", "MUFU", "PRMT", "QMMA",
++      "STS", "UMOV"};
++  return data_ops.count(opcode.substr(0, opcode.find('.'))) != 0;
++}
++
+ sass_ptxline_file_t parse_sass_ptxline_file(const char *path) {
+   sass_ptxline_file_t result;
+   result.parsed = true;
+@@ -783,6 +799,7 @@ sass_ptxline_file_t parse_sass_ptxline_file(const char *path) {
+   sass_ptxline_function_t current;
+   bool have_function = false;
+   unsigned current_ptx_line = 0;
++  unsigned straight_line_region = 0;
+   std::string line;
+   while (std::getline(in, line)) {
+     std::string function_name;
+@@ -816,6 +833,11 @@ sass_ptxline_file_t parse_sass_ptxline_file(const char *path) {
+       continue;
+     }
+ 
++    const std::string trimmed = trim_copy(line);
++    if (!trimmed.empty() && trimmed.back() == ':') {
++      ++straight_line_region;
++      continue;
++    }
+     unsigned marked_line = 0;
+     if (parse_sass_ptxline_marker(line, &marked_line)) {
+       current_ptx_line = marked_line;
+@@ -830,11 +852,14 @@ sass_ptxline_file_t parse_sass_ptxline_file(const char *path) {
+     unsigned sass_offset = 0;
+     if (!parse_sass_offset(line, &sass_offset))
+       continue;
++    if (!is_native_data_instruction(opcode))
++      ++straight_line_region;
+     if (current_ptx_line == 0)
+       continue;
+ 
+     sass_ptxline_inst_t inst;
+     inst.sass_index = current.insts.size();
++    inst.straight_line_region = straight_line_region;
+     inst.sass_offset = sass_offset;
+     inst.ptx_line = current_ptx_line;
+     inst.opcode = normalize_sass_opcode_key(opcode);
+@@ -2516,6 +2541,87 @@ void canonicalize_compiler_view_regs(const function_info *func,
+   regs.swap(canonical);
+ }
+ 
++// Move a scalar shared load earlier only across independent register arithmetic
++// that the compiler places after it. Looking at adjacent pairs keeps the exact
++// order and multiplicity of all memory accesses, including volatile loads.
++unsigned hoist_guided_shared_loads(
++    function_info *func, std::list<ptx_instruction *> &scheduled,
++    const sass_ptxline_function_t &sass, const sass_primary_rules_t &rules) {
++  if (rules.shared_load_crossing.empty())
++    return 0;
++
++  const auto refs = build_ptxline_inst_refs(scheduled);
++  // A second matching native PC makes the source line ambiguous.
++  std::map<const ptx_instruction *, const sass_ptxline_inst_t *> anchors;
++  for (const auto &native : sass.insts) {
++    const auto line = refs.find(native.ptx_line);
++    if (line == refs.end() || line->second.size() != 1)
++      continue;
++    const auto &ref = line->second.front();
++    const auto rule = rules.shared_load_crossing.find(ref.ptx_opcode);
++    if (rule != rules.shared_load_crossing.end() &&
++        opcode_set_contains(rule->second, native.opcode)) {
++      auto entry = anchors.emplace(ref.inst, &native);
++      if (!entry.second)
++        entry.first->second = NULL;
++    }
++  }
++
++  unsigned moved = 0;
++  for (auto next = scheduled.begin(); next != scheduled.end();) {
++    auto load = next++;
++    const auto *inst = *load;
++    const auto load_anchor = anchors.find(inst);
++    if (load_anchor == anchors.end() || !load_anchor->second ||
++        inst->get_opcode() != LD_OP || inst->get_space().get_type() != shared_space)
++      continue;
++    const auto &ops = inst->get_operands();
++    if (ops.size() != 2 || !ops[0].is_reg() || !ops[1].is_memory_operand() ||
++        ops[1].is_memory_operand2() || ops[1].get_double_operand_type() != 0)
++      continue;
++    reg_set_t load_uses, load_defs;
++    collect_inst_regs(inst, load_uses, load_defs);
++    canonicalize_compiler_view_regs(func, load_uses);
++    canonicalize_compiler_view_regs(func, load_defs);
++
++    auto before = load;
++    while (before != scheduled.begin()) {
++      auto prior = std::prev(before);
++      const auto *reg = *prior;
++      const auto reg_anchor = anchors.find(reg);
++      if (reg_anchor == anchors.end() || !reg_anchor->second ||
++          reg_anchor->second->straight_line_region !=
++              load_anchor->second->straight_line_region ||
++          reg_anchor->second->sass_offset <= load_anchor->second->sass_offset)
++        break;
++      // These scalar PTX operations have only explicit register dependencies.
++      const auto opcode = reg->get_opcode();
++      const auto &args = reg->get_operands();
++      if ((opcode != ADD_OP && opcode != PRMT_OP && opcode != RCP_OP) ||
++          !std::all_of(args.begin(), args.end(), [](const operand_info &op) {
++            return op.is_reg() || op.is_literal();
++          }))
++        break;
++      reg_set_t uses, defs;
++      collect_inst_regs(reg, uses, defs);
++      canonicalize_compiler_view_regs(func, uses);
++      canonicalize_compiler_view_regs(func, defs);
++      const bool write_hazard = std::any_of(defs.begin(), defs.end(),
++          [&](const symbol *r) { return load_defs.count(r) || load_uses.count(r); });
++      const bool read_hazard = std::any_of(uses.begin(), uses.end(),
++          [&](const symbol *r) { return load_defs.count(r) != 0; });
++      if (write_hazard || read_hazard)
++        break;
++      before = prior;
++    }
++    if (before != load) {
++      scheduled.splice(before, scheduled, load);
++      ++moved;
++    }
++  }
++  return moved;
++}
++
+ bool is_memory_like(inst_class_t cls) {
+   return cls == inst_class_t::mem || cls == inst_class_t::ldmatrix;
+ }
+@@ -3762,19 +3868,8 @@ void flush_segment(std::vector<sched_inst_t> &segment,
+     advance_timing_in_order(scheduled, timing_state);
+   }
+ 
+-  for (unsigned i = 0; i < scheduled.size(); ++i) {
+-    const unsigned scheduled_original = scheduled[i].original_index;
+-    const unsigned slot_original = segment[i].original_index;
+-    const unsigned distance = scheduled_original > slot_original
+-                                  ? scheduled_original - slot_original
+-                                  : slot_original - scheduled_original;
+-    if (distance != 0) {
+-      ++stats.moved_slots;
+-      stats.moved_distance += distance;
+-      stats.max_moved_distance = std::max(stats.max_moved_distance, distance);
+-    }
+-    out.push_back(scheduled[i].inst);
+-  }
++  for (const auto &entry : scheduled)
++    out.push_back(entry.inst);
+   segment.clear();
+ }
+ 
+@@ -3798,6 +3893,8 @@ void run_ptx_reorder(function_info *func) {
+   const sass_function_guide_t *sass_guide = NULL;
+   ptxline_guide_t sass_ptxline_guide_storage;
+   const ptxline_guide_t *sass_ptxline_guide = NULL;
++  const sass_ptxline_function_t *sass_func = NULL;
++  const sass_primary_rules_t *crossing_rules = NULL;
+   unsigned sass_guide_cursor = 0;
+   const int ready_slack = 0;
+   const bool sass_ptxline_guided =
+@@ -3917,23 +4014,22 @@ void run_ptx_reorder(function_info *func) {
+                         guides.error.c_str());
+     }
      bool ambiguous_local = false;
-     const sass_ptxline_function_t *sass_func =
-         select_sass_ptxline_function(guides, func->m_name, &ambiguous_local);
+-    const sass_ptxline_function_t *sass_func =
+-        select_sass_ptxline_function(guides, func->m_name, &ambiguous_local);
 -    if (sass_func == NULL) {
 -      if (ambiguous_local) {
 -        ptx_reorder_fatal(
@@ -1421,7 +1669,9 @@ index 163bf57..aa85814 100644
 -            func->gpgpu_ctx->ptx_reorder_sass_ptxline_file.c_str(),
 -            func->m_name.c_str());
 -      }
++    sass_func = select_sass_ptxline_function(guides, func->m_name, &ambiguous_local);
 +    if (sass_func != NULL) {
++      crossing_rules = &rules;
 +      sass_ptxline_guide_storage = build_sass_ptxline_guide(
 +          func->m_name, func->m_instructions, *sass_func, rules);
 +    } else if (ambiguous_local) {
@@ -1440,6 +1690,29 @@ index 163bf57..aa85814 100644
      if (sass_ptxline_guide_storage.items.empty()) {
        printf("GPGPU-Sim PTX: SASS PTX-line guide function '%s': no "
               "rule-covered anchors; using plain reorder\n",
+@@ -4034,6 +4130,22 @@ void run_ptx_reorder(function_info *func) {
+         func->m_name.c_str(), reordered.size(), func->m_instructions.size());
+   }
+ 
++  if (crossing_rules != NULL && !crossing_rules->shared_load_crossing.empty()) {
++    const unsigned hoisted =
++        hoist_guided_shared_loads(func, reordered, *sass_func, *crossing_rules);
++    printf("GPGPU-Sim PTX: function '%s' SASS-guided shared loads hoisted=%u\n",
++           func->m_name.c_str(), hoisted);
++  }
++  // Report the permutation actually passed to instruction assembly.
++  unsigned slot = 0;
++  for (auto *inst : reordered) {
++    const unsigned source = original_indices.at(inst);
++    const unsigned distance = source > slot ? source - slot : slot - source;
++    stats.moved_slots += distance != 0;
++    stats.moved_distance += distance;
++    stats.max_moved_distance = std::max(stats.max_moved_distance, distance);
++    ++slot;
++  }
+   func->m_instructions.swap(reordered);
+   func->m_ptx_reorder_completed = true;
+ 
 diff --git a/src/gpgpu-sim/flash/tma.cc b/src/gpgpu-sim/flash/tma.cc
 index 9edda95..67180d4 100644
 --- a/src/gpgpu-sim/flash/tma.cc
@@ -2241,6 +2514,109 @@ index 2be2d9b..46c33ed 100644
    unsigned m_exposed[NCLIENT] = {};
    unsigned m_granted[NCLIENT] = {};
  };
+diff --git a/tests/src/unit/ptx_scheduler_test.cc b/tests/src/unit/ptx_scheduler_test.cc
+index e1bf580..0d584a1 100644
+--- a/tests/src/unit/ptx_scheduler_test.cc
++++ b/tests/src/unit/ptx_scheduler_test.cc
+@@ -163,6 +163,59 @@ class PtxSchedulerGuidedTest : public ::testing::Test {
+   std::filesystem::path cwd, work;
+ };
+ 
++struct SharedLoadCrossingCase {
++  const char *name;
++  const char *body;
++  std::vector<unsigned> native_order;
++  std::vector<std::string> native_ops;
++  std::vector<unsigned> expected_order;
++};
++
++class GuidedSharedLoadTest : public PtxSchedulerGuidedTest,
++    public ::testing::WithParamInterface<SharedLoadCrossingCase> {};
++
++TEST_P(GuidedSharedLoadTest, PreservesDependenciesAndObservableAccessOrder) {
++  std::ofstream(rules_path, std::ios::app)
++      << "[shared_load_crossing]\nadd.u32 = IADD3\n"
++         "ld.shared.b32 = LDS\nld.volatile.shared.u32 = LDS\n";
++  const auto &c = GetParam();
++  EXPECT_EQ(schedule(c.name, c.body, c.native_order, c.native_ops),
++            c.expected_order);
++}
++
++INSTANTIATE_TEST_SUITE_P(PtxScheduler, GuidedSharedLoadTest, ::testing::Values(
++    SharedLoadCrossingCase{"independent",
++      "add.u32 %a, %b, 1;\nld.shared.b32 %c, [%b];\n",
++      {9, 8}, {"LDS", "IADD3"}, {9, 8}},
++    SharedLoadCrossingCase{"address_raw",
++      "add.u32 %a, %b, 1;\nld.shared.b32 %c, [%a];\n",
++      {9, 8}, {"LDS", "IADD3"}, {8, 9}},
++    SharedLoadCrossingCase{"result_war",
++      "add.u32 %a, %c, 1;\nld.shared.b32 %c, [%b];\n",
++      {9, 8}, {"LDS", "IADD3"}, {8, 9}},
++    SharedLoadCrossingCase{"result_waw",
++      "add.u32 %c, %b, 1;\nld.shared.b32 %c, [%b];\n",
++      {9, 8}, {"LDS", "IADD3"}, {8, 9}},
++    SharedLoadCrossingCase{"synchronize",
++      "add.u32 %a, %b, 1;\nbar.sync 0;\nld.shared.b32 %c, [%b];\n",
++      {10, 8}, {"LDS", "IADD3"}, {8, 9, 10}},
++    SharedLoadCrossingCase{"volatile_order",
++      "ld.volatile.shared.u32 %a, [%b];\nadd.u32 %a, %a, 1;\n"
++      "ld.volatile.shared.u32 %c, [%b];\n",
++      {10, 8, 9}, {"LDS", "LDS", "IADD3"}, {8, 10, 9}},
++    SharedLoadCrossingCase{"native_control",
++      "add.u32 %a, %b, 1;\nld.shared.b32 %c, [%b];\n",
++      {9, 42, 8}, {"LDS", "BRA target", "IADD3"}, {8, 9}},
++    SharedLoadCrossingCase{"native_target",
++      "add.u32 %a, %b, 1;\nld.shared.b32 %c, [%b];\n",
++      {9, 8}, {"LDS;\ntarget:\n", "IADD3"}, {8, 9}},
++    SharedLoadCrossingCase{"ambiguous_load",
++      "add.u32 %a, %b, 1;\nld.shared.b32 %c, [%b];\n",
++      {9, 9, 8}, {"LDS", "LDS", "IADD3"}, {8, 9}}),
++    [](const ::testing::TestParamInfo<SharedLoadCrossingCase> &info) {
++      return info.param.name;
++    });
++
+ TEST_F(PtxSchedulerGuidedTest, WideTmemOperandsKeepTailDependencies) {
+   ctx->ptx_reorder_enabled = false;
+   for (unsigned width : {16u, 32u}) {
+@@ -313,7 +366,7 @@ TEST_F(PtxSchedulerGuidedTest,
+   EXPECT_EQ(first->source_line(), 6u);
+ }
+ 
+-TEST_F(PtxSchedulerGuidedTest, AmbiguousCompilerLocalFunctionsRemainFatal) {
++TEST_F(PtxSchedulerGuidedTest, AmbiguousCompilerLocalFunctionsUsePlainOrder) {
+   std::ofstream("input.ptx") <<
+       ".version 8.0\n.target sm_90\n.address_size 64\n"
+       ".func helper() {\n.reg .b32 %a, %b;\n"
+@@ -326,17 +379,18 @@ TEST_F(PtxSchedulerGuidedTest, AmbiguousCompilerLocalFunctionsRemainFatal) {
+       ".type $second$helper,@function\n"
+       "//## File \"input.ptx\", line 6\n/*10*/ IADD3 R0, R1, 1;\n";
+ 
+-  EXPECT_DEATH(
+-      {
+-        auto *symbols =
+-            ctx->gpgpu_ptx_sim_load_ptx_from_filename("input.ptx");
+-        if (symbols != nullptr) {
+-          auto *helper = symbols->lookup_function("helper");
+-          if (helper != nullptr)
+-            helper->do_pdom();
+-        }
+-      },
+-      "multiple local SASS functions");
++  ::testing::internal::CaptureStdout();
++  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("input.ptx");
++  const auto output = ::testing::internal::GetCapturedStdout();
++  ASSERT_NE(symbols, nullptr);
++  auto *helper = symbols->lookup_function("helper");
++  ASSERT_NE(helper, nullptr);
++  EXPECT_NE(output.find("multiple local SASS copies of 'helper'; using plain reorder"),
++            std::string::npos);
++  helper->do_pdom();
++  const auto *first = helper->get_dyn_inst(helper->get_start_PC());
++  ASSERT_NE(first, nullptr);
++  EXPECT_EQ(first->source_line(), 6u);
+ }
+ 
+ TEST_F(PtxSchedulerGuidedTest, PlainFallbackWhenFunctionHasNoCoveredAnchor) {
 diff --git a/tests/src/unit/smem_service_test.cc b/tests/src/unit/smem_service_test.cc
 index 80f9124..fc7b5f5 100644
 --- a/tests/src/unit/smem_service_test.cc
