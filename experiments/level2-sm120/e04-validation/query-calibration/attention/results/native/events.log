@@ -1,0 +1,29 @@
+Launching real DSv4 kernel: grid=2048 block=384 shared=97936
+First-query probe launches 2 of 2048 CTAs with the original cold descriptor
+samples_begin_unix_us=1796178522425666
+sample=1 event_us=65.087997
+sample=2 event_us=65.119995
+sample=3 event_us=65.152000
+sample=4 event_us=65.119995
+sample=5 event_us=65.119995
+sample=6 event_us=65.183998
+sample=7 event_us=65.152000
+sample=8 event_us=65.311996
+sample=9 event_us=64.832001
+sample=10 event_us=65.152000
+sample=11 event_us=65.119995
+sample=12 event_us=65.152000
+sample=13 event_us=64.992004
+sample=14 event_us=65.087997
+sample=15 event_us=65.119995
+sample=16 event_us=65.152000
+sample=17 event_us=64.960007
+sample=18 event_us=65.024002
+sample=19 event_us=65.087997
+sample=20 event_us=65.119995
+sample=21 event_us=64.896004
+samples_end_unix_us=1796178522432709
+median_event_us=65.119995 sweep_bytes=201326592
+PASS L2 sweep checksums
+First query BF16 elements=32768 unequal_bits=0 max_abs=0 relative_rms=0 outside_tolerance=0
+PASS all 64 heads of the first query
