@@ -69,7 +69,7 @@ For E2M1 0x3×0x2 with every other term and C zero, the result must be 0x3fc0000
 
 P=6. Edge l captures S0. S5 is visible after l+5 and the earliest output transfer is l+6. II=1. Each occupied stage holds its payload during a stall. Synchronous reset invalidates in-flight microtiles. The [array protocol](../tensor_core/blackwell_tc_dot_array.md#issue-order-result-selection-and-backpressure) defines retirement across families. Adjacent inputs may change dtype and MX mode. S0 captures the microtile's products, special classifications, and scale exponent. Later stages use only the in-flight fields.
 
-RTL: [blackwell_f4f6f8_dot.sv](../../../../rtl/dot/blackwell_f4f6f8_dot.sv).
+RTL: [blackwell_f4f6f8_dot.sv](../../../../rtl/allegro/dot/blackwell_f4f6f8_dot.sv).
 
 ## Submodules
 
@@ -80,6 +80,6 @@ Instance counts are per dot unless specified otherwise.
 | [dot_emax_tree](blackwell_dot_emax_tree.md) | 4 local + 1 global | S0 compares eight exponents per group. S1 combines groups and C. |
 | [dot_signed_reduce_tree](blackwell_dot_signed_reduce_tree.md) | 16 pairs + 4 groups + 1 tail | S2 pairs aligned terms, S3 captures signed31 group sums, S4 includes C. |
 | [dot_fp32_pack](blackwell_dot_fp32_pack.md) | 1 | S5 captures the result. |
-| [FP stage control](../../../../rtl/dot/blackwell_fp_dot_control.sv) | 1 per K32-capable path per core | Drives stage enables and K32 result retirement. |
+| [FP stage control](../../../../rtl/allegro/dot/blackwell_fp_dot_control.sv) | 1 per K32-capable path per core | Drives stage enables and K32 result retirement. |
 
-The [low front end](../../../../rtl/dot/blackwell_fp_dot_front.sv) and the [configurable lane](../../../../rtl/dot/blackwell_fp_dot_lane.sv) implement these stages.
+The [low front end](../../../../rtl/allegro/dot/blackwell_fp_dot_front.sv) and the [configurable lane](../../../../rtl/allegro/dot/blackwell_fp_dot_lane.sv) implement these stages.

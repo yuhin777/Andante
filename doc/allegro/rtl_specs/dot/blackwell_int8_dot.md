@@ -43,7 +43,7 @@ Input fire at l captures S0. R_DOT is visible after l+2 and first transfers at l
 
 Apply S32 wrap or saturation only to the final sum.
 
-RTL: [blackwell_int8_dot.sv](../../../../rtl/dot/blackwell_int8_dot.sv).
+RTL: [blackwell_int8_dot.sv](../../../../rtl/allegro/dot/blackwell_int8_dot.sv).
 
 ## Submodules
 

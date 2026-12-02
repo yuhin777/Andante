@@ -11,7 +11,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
 | [Architecture model](model/README.md) | Shared FlashGPU-Sim integration, calibrated SM120 configuration, and modeled Andante units for Level 2. |
-| [Allegro subsystem RTL](rtl/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/allegro/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
+| [Allegro subsystem RTL](rtl/allegro/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/allegro/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
 | [Allegro cross-MMA design record](doc/allegro/proposals/mma_inter_instruction_pipeline.md) | Instruction sequences, descriptor addresses, and cycle-by-cycle schedules for two FA4 kernels. |
 | [Verification](test/README.md) | Module testbenches and workload replays that check arithmetic results, memory visibility, and handshake timing. |
 
@@ -24,19 +24,21 @@ Andante/
 ├── README.md
 ├── model/                                # Level 2 architecture model scaffold
 │   └── README.md                         # Scope of the FlashGPU-Sim integration and SM120 model
-├── rtl/                                  # Level 3 synthesizable Allegro baseline
-│   ├── files.f                           # RTL source list
-│   ├── common/                           # Shared types, FIFOs, banked SRAM, pipeline registers
-│   ├── dot/                              # Floating-point and integer dot-product datapaths
-│   ├── tensor_core/                      # MMA engines, operand loading, completion tracking
-│   ├── tma/                              # DMA descriptors, requests, transfers, completion
-│   ├── tmem/                             # Tensor memory allocation, access, and arbitration
-│   ├── smem/                             # Shared memory fabric and types
-│   ├── mbarrier/                         # Barrier state, phases, and waits
-│   └── top/
-│       ├── blackwell_async_subsystem_top.sv
-│       ├── blackwell_smem_subsystem.sv
-│       └── blackwell_tmem_subsystem.sv
+├── rtl/                                  # Level 3 synthesizable RTL
+│   ├── allegro/                          # Allegro multi-TC baseline
+│   │   ├── files.f                       # Allegro RTL source list
+│   │   ├── common/                       # Shared types, FIFOs, banked SRAM, pipeline registers
+│   │   ├── dot/                          # Floating-point and integer dot-product datapaths
+│   │   ├── tensor_core/                  # MMA engines, operand loading, completion tracking
+│   │   ├── tma/                          # DMA descriptors, requests, transfers, completion
+│   │   ├── tmem/                         # Tensor memory allocation, access, and arbitration
+│   │   ├── smem/                         # Shared memory fabric and types
+│   │   ├── mbarrier/                     # Barrier state, phases, and waits
+│   │   └── top/
+│   │       ├── blackwell_async_subsystem_top.sv
+│   │       ├── blackwell_smem_subsystem.sv
+│   │       └── blackwell_tmem_subsystem.sv
+│   └── vortex_blackwell/                 # Single-TC Vortex Blackwell subsystem
 ├── experiments/                          # Experiment drivers, configurations, and analysis
 │   ├── README.md                         # Evaluation plan and experiment index
 │   ├── evaluation-framework.svg          # Four-level overview
