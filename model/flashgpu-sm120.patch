@@ -38,7 +38,7 @@ index 7cb0121..90cced5 100644
  unknown_arch = fatal
  toolchain_mismatch = fatal
 diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
-index bcd3b8e..f7aade8 100644
+index bcd3b8e..6a92ac5 100644
 --- a/src/abstract_hardware_model.h
 +++ b/src/abstract_hardware_model.h
 @@ -1026,6 +1026,7 @@ public:
@@ -49,15 +49,16 @@ index bcd3b8e..f7aade8 100644
      bool is_valid() const {
        return mbar_addr != (uint32_t)-1 || size_in_bytes > 0;
      }
-@@ -1264,6 +1265,7 @@ public:
+@@ -1264,6 +1265,8 @@ public:
    // is separate from collective matrix width, which uses the fixed dispatch
    // field above.
    unsigned vector_elements;
++  bool ptx_unsigned_halfword_load = false;
 +  bool ptx_word_load = false;  // Ordinary PTX ld with one or four 32-bit elements.
    memory_space_t space;
    cache_operator_type cache_op;
  
-@@ -1301,7 +1303,7 @@ class warp_inst_t : public inst_t {
+@@ -1301,7 +1304,7 @@ class warp_inst_t : public inst_t {
      m_depbar_group_no = 0;
      m_dsm_remote = false;
      m_smem_exposed = false;
@@ -66,7 +67,7 @@ index bcd3b8e..f7aade8 100644
      m_current_lane = 0;
      m_dsm_atomic_lanes.reset();
    }
-@@ -1335,7 +1337,7 @@ class warp_inst_t : public inst_t {
+@@ -1335,7 +1338,7 @@ class warp_inst_t : public inst_t {
      m_depbar_group_no = 0;
      m_dsm_remote = false;
      m_smem_exposed = false;
@@ -75,7 +76,7 @@ index bcd3b8e..f7aade8 100644
      m_current_lane = 0;
      m_dsm_atomic_lanes.reset();
    }
-@@ -1521,6 +1523,22 @@ class warp_inst_t : public inst_t {
+@@ -1521,6 +1524,22 @@ class warp_inst_t : public inst_t {
      return cycles > 0;
    }
  
@@ -98,7 +99,7 @@ index bcd3b8e..f7aade8 100644
    bool has_dispatch_delay() { return cycles > 0; }
    bool shared_dispatch_delay_is_bank_conflict() const {
      return m_shared_dispatch_bank_conflict;
-@@ -1609,7 +1627,7 @@ class warp_inst_t : public inst_t {
+@@ -1609,7 +1628,7 @@ class warp_inst_t : public inst_t {
    // Remote shared accesses are tracked by the DSM endpoint.
    bool m_dsm_remote;
    bool m_smem_exposed;
@@ -108,7 +109,7 @@ index bcd3b8e..f7aade8 100644
    void set_dsm_remote(bool remote) { m_dsm_remote = remote; }
  };
 diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
-index 2b28b0e..fae805b 100644
+index 2b28b0e..5d7c8b1 100644
 --- a/src/cuda-sim/cuda-sim.cc
 +++ b/src/cuda-sim/cuda-sim.cc
 @@ -379,6 +379,8 @@ void function_info::alloc_dyn_shared_mem(int shared_mem_size) {
@@ -154,16 +155,18 @@ index 2b28b0e..fae805b 100644
      case SHFL_OP:
        latency = int_latency[5];
        initiation_interval = int_init[5];
-@@ -1837,6 +1852,8 @@ void ptx_instruction::pre_decode() {
+@@ -1837,6 +1852,10 @@ void ptx_instruction::pre_decode() {
      data_size = datatype2size(to_type);
      memory_op = has_memory_read() ? memory_load : memory_store;
    }
++  ptx_unsigned_halfword_load = m_opcode == LD_OP && get_vector() == 0 &&
++                               (get_type() == U16_TYPE || get_type() == B16_TYPE);
 +  ptx_word_load = m_opcode == LD_OP && data_size == 4 &&
 +                  (get_vector() == 0 || get_vector() == V4_TYPE);
    if (m_opcode == LDMATRIX_OP || m_opcode == STMATRIX_OP) {
      // PTX encodes `.shared` as a matrix opcode modifier instead of a generic
      // load/store address-space operand.  Make the timing-space explicit.
-@@ -2956,7 +2973,8 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
+@@ -2956,7 +2975,8 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
              // Sparse vectors retain their original element offsets. Reuse
              // the existing multi-address coalescer instead of representing
              // sinks as zero-filled data or counting their bytes as accessed.
@@ -1977,13 +1980,18 @@ index d857dd0..018885e 100644
    unsigned size() const { return m_config.get_num_lines(); }
    cache_block_t *get_block(unsigned idx) { return m_lines[idx]; }
 diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
-index c3d4165..6069461 100644
+index c3d4165..7c76d6e 100644
 --- a/src/gpgpu-sim/gpu-sim.cc
 +++ b/src/gpgpu-sim/gpu-sim.cc
-@@ -503,6 +503,15 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+@@ -503,6 +503,20 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                           &m_L1D_config.l1_latency, "L1 Hit Latency", "1");
    option_parser_register(opp, "-gpgpu_smem_latency", OPT_UINT32, &smem_latency,
                           "smem Latency", "3");
++  option_parser_register(
++      opp, "-gpgpu_smem_unsigned_halfword_latency", OPT_UINT32,
++      &smem_unsigned_halfword_latency,
++      "Return depth for scalar local PTX ld.shared.{b16,u16} "
++      "(0 inherits gpgpu_smem_latency)", "0");
 +  option_parser_register(
 +      opp, "-gpgpu_smem_scalar_word_latency", OPT_UINT32,
 +      &smem_scalar_word_latency,
@@ -1996,7 +2004,7 @@ index c3d4165..6069461 100644
    option_parser_register(opp, "-gpgpu_smem_store_visibility_latency",
                           OPT_UINT32, &gpgpu_smem_store_visibility_latency,
                           "Shared-store dispatch completion to named-barrier "
-@@ -719,6 +728,18 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+@@ -719,6 +733,18 @@ void shader_core_config::reg_options(class OptionParser *opp) {
        "Per-SM shared-memory service byte budget (0=unlimited; local LSU, "
        "TMA landing, and DSM ingress share it)",
        "0");
@@ -2049,7 +2057,7 @@ index 9d3851b..e5d180b 100644
    unsigned m_data_size;  // how much data is being written
    unsigned
 diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
-index ac96e5a..268e3a7 100644
+index ac96e5a..5013b78 100644
 --- a/src/gpgpu-sim/shader.cc
 +++ b/src/gpgpu-sim/shader.cc
 @@ -31,6 +31,9 @@
@@ -2319,12 +2327,12 @@ index ac96e5a..268e3a7 100644
 -    : pipelined_simd_unit(NULL, config, config->smem_latency, core, 0),
 +    : pipelined_simd_unit(NULL, config,
 +                          std::max({config->smem_latency, config->smem_scalar_word_latency,
-+                                    config->smem_v4_word_latency}),
++                                    config->smem_v4_word_latency, config->smem_unsigned_halfword_latency}),
 +                          core, 0),
        m_next_wb(config),
        m_gpu(gpu) {
    assert(config->smem_latency > 1);
-@@ -5933,8 +6104,16 @@ void ldst_unit::cycle() {
+@@ -5933,8 +6104,19 @@ void ldst_unit::cycle() {
      unsigned warp_id = pipe_reg.warp_id();
      if (pipe_reg.is_load()) {
        if (pipe_reg.space.get_type() == shared_space) {
@@ -2335,6 +2343,9 @@ index ac96e5a..268e3a7 100644
 +          const unsigned override_latency = pipe_reg.vector_elements == 1
 +              ? m_config->smem_scalar_word_latency : m_config->smem_v4_word_latency;
 +          if (override_latency) latency = override_latency;
++        } else if (pipe_reg.ptx_unsigned_halfword_load && !pipe_reg.is_dsm_remote() &&
++                   m_config->smem_unsigned_halfword_latency) {
++          latency = m_config->smem_unsigned_halfword_latency;
 +        }
 +        // Older returns advance first. A blocked insertion retries with the
 +        // dispatch register intact, including any previously granted bytes.
@@ -2343,7 +2354,7 @@ index ac96e5a..268e3a7 100644
            m_dispatch_reg->clear();
          }
        } else {
-@@ -6776,6 +6955,8 @@ void shader_core_config::set_pipeline_latency() {
+@@ -6776,6 +6958,8 @@ void shader_core_config::set_pipeline_latency() {
      sscanf(gpgpu_ctx->instruction_timing.opcode_latency_tensor, "%u",
             &tensor_latency_max);
    }
@@ -2353,7 +2364,7 @@ index ac96e5a..268e3a7 100644
               &wgmma_latency[0], &wgmma_latency[1], &wgmma_latency[2],
               &wgmma_latency[3]) == 4) {
 diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
-index d48db3a..274bd49 100644
+index d48db3a..0d4e362 100644
 --- a/src/gpgpu-sim/shader.h
 +++ b/src/gpgpu-sim/shader.h
 @@ -57,6 +57,8 @@
@@ -2398,16 +2409,17 @@ index d48db3a..274bd49 100644
    unsigned int gpgpu_mbarrier_trywait_predicate_latency;
    char *gpgpu_wgmma_issue_chain_ss;
    char *gpgpu_wgmma_issue_chain_rs;
-@@ -2707,6 +2714,8 @@ class shader_core_config : public core_config {
+@@ -2707,6 +2714,9 @@ class shader_core_config : public core_config {
    int simt_core_sim_order;
  
    unsigned smem_latency;
++  unsigned smem_unsigned_halfword_latency = 0;
 +  unsigned smem_scalar_word_latency = 0;
 +  unsigned smem_v4_word_latency = 0;
    unsigned gpgpu_smem_store_visibility_latency;
    unsigned gpgpu_barrier_release_latency;
    unsigned gpgpu_named_barrier_arrive_latency;
-@@ -3347,7 +3356,8 @@ class shader_core_ctx : public core_t {
+@@ -3347,7 +3357,8 @@ class shader_core_ctx : public core_t {
    void dsm_note_lane_op(flash_gpgpu_sim::dsm_lane_op_t op);
    void dsm_issue_lane_ops(warp_inst_t &inst);
    shared_memory_service_t &smem_service() { return m_smem; }
@@ -2417,7 +2429,7 @@ index d48db3a..274bd49 100644
  
    // Complete pending mbarrier tx on this SM's CTA if armed (cluster peer path).
    void try_complete_cluster_peer_mbarrier(unsigned hw_cta_id,
-@@ -3923,6 +3933,9 @@ class shader_core_ctx : public core_t {
+@@ -3923,6 +3934,9 @@ class shader_core_ctx : public core_t {
    // TMA support.
    flash_gpgpu_sim::tma_unit_t *m_tma = nullptr;
    shared_memory_service_t m_smem;

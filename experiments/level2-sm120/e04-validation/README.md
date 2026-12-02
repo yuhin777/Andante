@@ -4,6 +4,8 @@ Keep the calibration drivers, held-out cases, and validation reports here. Recor
 
 Record instruction coverage and substitutions, reference index/output checks, and measured versus predicted cycles and slowdowns by shape. Identify the paths covered by E5.
 
+The current RTX 5080 calibration uses IPoly partition indexing. The query-zero case remains 33% slower in simulation on both measured seeds. [Final small-scale calibration](final-calibration/)
+
 ## First sparse-path replay
 
 The B1/128K/Q1024 cached-prefill case starts with 130,048 historical tokens. Each of the 1,024 new queries scores up to 32,768 compressed keys, selects 512 entries and attends to those entries and its 128-token local window. E4 starts from the actual E1 prepared operands. The timed interval begins with indexer row setup and ends with the final BF16 attention write. The E1 4.30032 ms full-operator time includes projection, compression and cache preparation.

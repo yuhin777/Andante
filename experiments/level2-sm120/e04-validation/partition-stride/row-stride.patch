@@ -1,0 +1,120 @@
+--- a/launchers/kernel_tma_gemm_launch1_harness.cu
++++ b/launchers/kernel_tma_gemm_launch1_harness.cu
+@@ -16,7 +16,7 @@
+ 
+ // Helper function to load tensor from binary file
+ void* load_tensor_arg(const char* exe_path, const char* rel_path, size_t size, int arg_idx,
+-                      const char* dtype, const char* shape) {
++                      const char* dtype, const char* shape, int stride = 1024) {
+     // Handle zero-size tensors (e.g., dummy bias when HAS_BIAS=False)
+     if (size == 0) {
+         printf("  Loaded arg[%d]: tensor shape=%s, dtype=%s, size=0 bytes (zero-size, using NULL)\n", arg_idx, shape, dtype);
+@@ -24,7 +24,8 @@
+     }
+ 
+     void* d_ptr;
+-    cudaMalloc(&d_ptr, size);
++    size_t allocation = arg_idx < 2 ? (size / 2048) * (1088 * 2) : size;
++    if (cudaMalloc(&d_ptr, allocation) != cudaSuccess) exit(3);
+ 
+     char data_path[2048];
+     snprintf(data_path, sizeof(data_path), "%s/%s", exe_path, rel_path);
+@@ -34,10 +35,16 @@
+         return NULL;
+     }
+ 
+-    void* h_ptr = malloc(size);
+-    fread(h_ptr, 1, size, fp);
++    unsigned char* h_ptr = (unsigned char*)calloc(1, allocation);
++    if (arg_idx < 2) {
++        for (size_t row = 0; row < size/2048; ++row) {
++            if (fread(h_ptr + row * stride * 2, 1, 2048, fp) != 2048) exit(4);
++        }
++    } else {
++        memset(h_ptr, 0xff, allocation);
++    }
+     fclose(fp);
+-    cudaMemcpy(d_ptr, h_ptr, size, cudaMemcpyHostToDevice);
++    if (cudaMemcpy(d_ptr, h_ptr, allocation, cudaMemcpyHostToDevice) != cudaSuccess) exit(3);
+     free(h_ptr);
+ 
+     printf("  Loaded arg[%d]: tensor shape=%s, dtype=%s, size=%zu bytes\n", arg_idx, shape, dtype, size);
+@@ -91,9 +98,10 @@
+ 
+     void* h_expected = malloc(size);
+     void* h_actual = malloc(size);
+-    fread(h_expected, 1, size, fp);
++    if (fread(h_expected, 1, size, fp) != size) exit(4);
+     fclose(fp);
+-    cudaMemcpy(h_actual, d_actual, size, cudaMemcpyDeviceToHost);
++    if (cudaMemcpy(h_actual, d_actual, size, cudaMemcpyDeviceToHost) != cudaSuccess) exit(3);
++    printf("Byte-exact reference: %s\n", memcmp(h_expected, h_actual, size) ? "different" : "identical");
+ 
+     // Determine data type
+     int is_fp16 = (strstr(dtype, "float16") != NULL || strstr(dtype, "fp16") != NULL);
+@@ -347,6 +355,9 @@
+ 
+ 
+ int main(int argc, char** argv) {{
++    if (argc != 2) return 1;
++    int stride = atoi(argv[1]);
++    if (stride < 1024 || stride > 1088 || stride % 8) return 1;
+     printf("=== Standalone Harness for Triton Kernel ===\n");
+     printf("Kernel: kernel_tma_gemm\n");
+     printf("Launch ID: 1\n");
+@@ -429,9 +440,9 @@
+     int32_t arg4 = 16;
+     int32_t arg5 = 1024;
+ 
+-    d_arg0 = load_tensor_arg(exe_path, "../data/kernel_tma_gemm_launch1_arg0.bin", arg0_size, 0, "float16", "[3072, 1024]");
++    d_arg0 = load_tensor_arg(exe_path, "../data/kernel_tma_gemm_launch1_arg0.bin", arg0_size, 0, "float16", "[3072, 1024]", stride);
+     if (!d_arg0) return 1;
+-    d_arg1 = load_tensor_arg(exe_path, "../data/kernel_tma_gemm_launch1_arg1.bin", arg1_size, 1, "float16", "[16, 1024]");
++    d_arg1 = load_tensor_arg(exe_path, "../data/kernel_tma_gemm_launch1_arg1.bin", arg1_size, 1, "float16", "[16, 1024]", stride);
+     if (!d_arg1) return 1;
+     d_arg2 = load_tensor_arg(exe_path, "../data/kernel_tma_gemm_launch1_arg2.bin", arg2_size, 2, "float16", "[3072, 16]");
+     if (!d_arg2) return 1;
+@@ -442,14 +453,14 @@
+     // Allocate Triton runtime scratch buffers based on metadata
+     // Note: These pointers may differ from Triton's original allocation, but are functionally equivalent
+     void* global_scratch = NULL;
+-    void* profile_scratch = NULL;
++    uint64_t row_bytes = 2ull * stride;
+ 
+     // Total size = per_cta_size * grid_size * num_ctas = per_cta * 48
+     cudaMalloc(&global_scratch, 18432);
+     printf("  Allocated global_scratch: %zu bytes (alignment: %zu)\n",
+            (size_t)18432, (size_t)128);
+     // Setup kernel arguments (user args + triton runtime args)
+-    void* args[] = { &d_arg0, &d_arg1, &d_arg2, &arg3, &arg4, &arg5, &global_scratch, &profile_scratch };
++    void* args[] = { &d_arg0, &d_arg1, &d_arg2, &arg3, &arg4, &arg5, &global_scratch, &row_bytes };
+ 
+     // Launch kernel
+     printf("\nLaunching kernel...\n");
+@@ -466,12 +477,12 @@
+         return 1;
+     }}
+ 
+-    cuCtxSynchronize();
++    if (cuCtxSynchronize() != CUDA_SUCCESS) return 5;
+     printf("Kernel execution completed successfully\n");
+ 
+     // Validate outputs
+     printf("\nValidating outputs...\n");
+-    validate_tensor_output(d_arg2, exe_path, "../data/kernel_tma_gemm_launch1_arg2_output.bin", arg2_size, 2, "float16");
++    int validation = validate_tensor_output(d_arg2, exe_path, "../data/kernel_tma_gemm_launch1_arg2_output.bin", arg2_size, 2, "float16");
+ 
+     // Cleanup
+     printf("\nCleaning up...\n");
+@@ -485,5 +496,5 @@
+     cuCtxDestroy(context);
+ 
+     printf("Done!\n");
+-    return 0;
++    return validation;
+ }}
+--- a/launchers/kernel_tma_gemm_launch1_kernel.ptx
++++ b/launchers/kernel_tma_gemm_launch1_kernel.ptx
+@@ -88 +88 @@
+-	mul.wide.s32 	%rd30, %r139, 2;
++	ld.param.b64 	%rd30, [kernel_tma_gemm_param_7];

@@ -38,7 +38,9 @@ Omitting the scalar option or setting it to zero restores the matrix-only behavi
 
 ### Load result latency
 
-After dispatch and byte service, a local scalar 32-bit PTX load enters the shared return pipeline at depth 23 (`-gpgpu_smem_scalar_word_latency`). A local four-element 32-bit PTX load enters at depth 32 (`-gpgpu_smem_v4_word_latency`). The common depth is 29 for the other shared-load forms, including matrix loads. A zero override inherits the common depth. The per-warp dependent-load interval also includes issue and writeback. The calibration uses a single warp chasing addresses through shared memory. [Latency measurement](../experiments/level2-sm120/e04-validation/query-calibration/latency/)
+After dispatch and byte service, a local scalar 32-bit PTX load enters the shared return pipeline at depth 23 (`-gpgpu_smem_scalar_word_latency`). A local four-element 32-bit PTX load enters at depth 32 (`-gpgpu_smem_v4_word_latency`). The common depth is 29 for other shared-load forms, including matrix loads. The optional `-gpgpu_smem_unsigned_halfword_latency 21` matches the measured 28-cycle dependent-chain slope for scalar local `b16` and `u16` loads. The preset leaves this override disabled because it increased both query-zero replay times. A zero override inherits the common depth. The per-warp dependent-load interval also includes issue and writeback. The calibration uses a single warp chasing addresses through shared memory. [Latency measurement](../experiments/level2-sm120/e04-validation/query-calibration/latency/)
+
+The memory decoder uses IPoly across 32 subpartitions. A fixed-work GEMM stride sweep on RTX 5080 supported this choice over consecutive mapping. The physical address hash remains unknown. [Stride measurements](../experiments/level2-sm120/e04-validation/partition-stride/) · [Halfword latency and E4 validation](../experiments/level2-sm120/e04-validation/final-calibration/)
 
 ### Frozen E4 replay
 
