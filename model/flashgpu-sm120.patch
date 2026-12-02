@@ -12,7 +12,7 @@ index 7cb0121..58b7693 100644
  fma.rn.ftz.f32 = FFMA.FTZ
  cvt.rn.f16x2.f32 = F2FP.F16.F32.PACK_AB
 diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
-index bcd3b8e..9673b09 100644
+index bcd3b8e..f7aade8 100644
 --- a/src/abstract_hardware_model.h
 +++ b/src/abstract_hardware_model.h
 @@ -1026,6 +1026,7 @@ public:
@@ -23,7 +23,15 @@ index bcd3b8e..9673b09 100644
      bool is_valid() const {
        return mbar_addr != (uint32_t)-1 || size_in_bytes > 0;
      }
-@@ -1301,7 +1302,7 @@ class warp_inst_t : public inst_t {
+@@ -1264,6 +1265,7 @@ public:
+   // is separate from collective matrix width, which uses the fixed dispatch
+   // field above.
+   unsigned vector_elements;
++  bool ptx_word_load = false;  // Ordinary PTX ld with one or four 32-bit elements.
+   memory_space_t space;
+   cache_operator_type cache_op;
+ 
+@@ -1301,7 +1303,7 @@ class warp_inst_t : public inst_t {
      m_depbar_group_no = 0;
      m_dsm_remote = false;
      m_smem_exposed = false;
@@ -32,7 +40,7 @@ index bcd3b8e..9673b09 100644
      m_current_lane = 0;
      m_dsm_atomic_lanes.reset();
    }
-@@ -1335,7 +1336,7 @@ class warp_inst_t : public inst_t {
+@@ -1335,7 +1337,7 @@ class warp_inst_t : public inst_t {
      m_depbar_group_no = 0;
      m_dsm_remote = false;
      m_smem_exposed = false;
@@ -41,7 +49,7 @@ index bcd3b8e..9673b09 100644
      m_current_lane = 0;
      m_dsm_atomic_lanes.reset();
    }
-@@ -1521,6 +1522,22 @@ class warp_inst_t : public inst_t {
+@@ -1521,6 +1523,22 @@ class warp_inst_t : public inst_t {
      return cycles > 0;
    }
  
@@ -64,7 +72,7 @@ index bcd3b8e..9673b09 100644
    bool has_dispatch_delay() { return cycles > 0; }
    bool shared_dispatch_delay_is_bank_conflict() const {
      return m_shared_dispatch_bank_conflict;
-@@ -1609,7 +1626,7 @@ class warp_inst_t : public inst_t {
+@@ -1609,7 +1627,7 @@ class warp_inst_t : public inst_t {
    // Remote shared accesses are tracked by the DSM endpoint.
    bool m_dsm_remote;
    bool m_smem_exposed;
@@ -74,7 +82,7 @@ index bcd3b8e..9673b09 100644
    void set_dsm_remote(bool remote) { m_dsm_remote = remote; }
  };
 diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
-index 2b28b0e..29ff448 100644
+index 2b28b0e..fae805b 100644
 --- a/src/cuda-sim/cuda-sim.cc
 +++ b/src/cuda-sim/cuda-sim.cc
 @@ -379,6 +379,8 @@ void function_info::alloc_dyn_shared_mem(int shared_mem_size) {
@@ -120,7 +128,16 @@ index 2b28b0e..29ff448 100644
      case SHFL_OP:
        latency = int_latency[5];
        initiation_interval = int_init[5];
-@@ -2956,7 +2971,8 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
+@@ -1837,6 +1852,8 @@ void ptx_instruction::pre_decode() {
+     data_size = datatype2size(to_type);
+     memory_op = has_memory_read() ? memory_load : memory_store;
+   }
++  ptx_word_load = m_opcode == LD_OP && data_size == 4 &&
++                  (get_vector() == 0 || get_vector() == V4_TYPE);
+   if (m_opcode == LDMATRIX_OP || m_opcode == STMATRIX_OP) {
+     // PTX encodes `.shared` as a matrix opcode modifier instead of a generic
+     // load/store address-space operand.  Make the timing-space explicit.
+@@ -2956,7 +2973,8 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
              // Sparse vectors retain their original element offsets. Reuse
              // the existing multi-address coalescer instead of representing
              // sinks as zero-filled data or counting their bytes as accessed.
@@ -1687,10 +1704,10 @@ index d857dd0..018885e 100644
    unsigned size() const { return m_config.get_num_lines(); }
    cache_block_t *get_block(unsigned idx) { return m_lines[idx]; }
 diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
-index c3d4165..9cbf01f 100644
+index c3d4165..9b99316 100644
 --- a/src/gpgpu-sim/gpu-sim.cc
 +++ b/src/gpgpu-sim/gpu-sim.cc
-@@ -719,6 +719,12 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+@@ -719,6 +719,18 @@ void shader_core_config::reg_options(class OptionParser *opp) {
        "Per-SM shared-memory service byte budget (0=unlimited; local LSU, "
        "TMA landing, and DSM ingress share it)",
        "0");
@@ -1700,6 +1717,12 @@ index c3d4165..9cbf01f 100644
 +      "Per-SM shared byte ceiling with local ldmatrix.x4 service during "
 +      "dispatch. Other clients also share the ordinary byte budget "
 +      "(0 selects serial service for all operations)", "0");
++  option_parser_register(
++      opp, "-gpgpu_shmem_scalar_load_bytes_per_cycle", OPT_UINT32,
++      &gpgpu_shmem_scalar_load_bytes_per_cycle,
++      "Scalar 32-bit PTX shared-load ceiling; enables overlapping scalar "
++      "and v4 word loads when the physical ldmatrix budget is nonzero "
++      "(0 keeps the serial ordinary LSU path)", "0");
    option_parser_register(
        opp, "-gpgpu_shmem_limited_broadcast", OPT_BOOL, &shmem_limited_broadcast,
        "Limit shared memory to do one broadcast per cycle (default on)", "1");
@@ -1737,7 +1760,7 @@ index 9d3851b..e5d180b 100644
    unsigned m_data_size;  // how much data is being written
    unsigned
 diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
-index ac96e5a..e7d5850 100644
+index ac96e5a..f316baf 100644
 --- a/src/gpgpu-sim/shader.cc
 +++ b/src/gpgpu-sim/shader.cc
 @@ -31,6 +31,9 @@
@@ -1803,7 +1826,7 @@ index ac96e5a..e7d5850 100644
 +void shader_core_ctx::smem_cycle() {
 +  // Sample the LSU dispatch register once per SM core edge. Both a direct
 +  // issue and a queue promotion on the previous edge are now eligible.
-+  m_smem.cycle(m_ldst_unit->matrix_load_demand());
++  m_smem.cycle(m_ldst_unit->sample_shared_load_demand());
 +  if (!m_andante) return;
 +  auto r = m_andante->request();
 +  m_andante->tick(m_smem.take(shared_memory_service_t::INDEX, r.bytes));
@@ -1918,31 +1941,37 @@ index ac96e5a..e7d5850 100644
            if (pI->op == ASYNC_COPY_OP &&
                m_shader->m_config->gpgpu_num_cp_async_units == 0) {
              fprintf(
-@@ -4506,6 +4647,23 @@ void shader_core_ctx::writeback() {
+@@ -4506,6 +4647,29 @@ void shader_core_ctx::writeback() {
      ++m_stats->native_rf_writeback_bank_stall_cycles;
  }
  
-+bool ldst_unit::uses_wide_matrix_service(const warp_inst_t &inst) const {
-+  return m_config->gpgpu_shmem_ldmatrix_bytes_per_cycle && !inst.empty() &&
-+         inst.op == TENSOR_CORE_LOAD_OP && inst.shared_mem_dispatch_cycles == 4 &&
-+         inst.space.get_type() == shared_space && !inst.is_dsm_remote() &&
-+         inst.active_count() != 0;
++unsigned ldst_unit::overlapping_load_limit(const warp_inst_t &inst) const {
++  const unsigned physical = m_config->gpgpu_shmem_ldmatrix_bytes_per_cycle;
++  if (!physical || inst.empty() || inst.space.get_type() != shared_space ||
++      inst.is_dsm_remote() || !inst.active_count())
++    return 0;
++  if (inst.op == TENSOR_CORE_LOAD_OP && inst.shared_mem_dispatch_cycles == 4)
++    return physical;
++  const unsigned scalar = m_config->gpgpu_shmem_scalar_load_bytes_per_cycle;
++  if (!scalar || !inst.ptx_word_load) return 0;
++  return inst.vector_elements == 1 ? std::min(scalar, physical) : physical;
 +}
 +
-+unsigned ldst_unit::matrix_load_demand() {
++unsigned ldst_unit::sample_shared_load_demand() {
 +  warp_inst_t &inst = *m_dispatch_reg;
-+  if (!uses_wide_matrix_service(inst)) return 0;
++  const unsigned limit = overlapping_load_limit(inst);
++  if (!limit) return 0;
 +  if (!inst.m_smem_exposed) {
 +    inst.m_smem_remaining = inst.shared_transfer_bytes();
 +    inst.m_smem_exposed = true;
 +  }
-+  return inst.m_smem_remaining;
++  return std::min(inst.m_smem_remaining, limit);
 +}
 +
  bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
                               mem_stage_access_type &fail_type) {
    const unsigned long long cycle = m_core->get_gpu()->gpu_sim_cycle +
-@@ -4525,32 +4683,36 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
+@@ -4525,32 +4689,36 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
      m_stats->gpgpu_n_shmem_bank_access[m_sid]++;
    }
  
@@ -1957,8 +1986,8 @@ index ac96e5a..e7d5850 100644
 -    unsigned bytes =
 -        inst.active_count() * (inst.data_size ? inst.data_size : 4u);
 -    if (!bytes) bytes = 4;
-+  const bool wide_matrix = uses_wide_matrix_service(inst);
-+  if (wide_matrix) {
++  const bool overlaps_dispatch = overlapping_load_limit(inst) != 0;
++  if (overlaps_dispatch) {
 +    // An LSU subcycle can promote a younger head after arbitration. It
 +    // waits for its own first grant at the next core edge.
 +    if (inst.m_smem_exposed)
@@ -1989,12 +2018,12 @@ index ac96e5a..e7d5850 100644
    if (stall) {
      fail_type = S_MEM;
 -    if (inst.shared_dispatch_delay_is_bank_conflict()) {
-+    if ((!wide_matrix || dispatch_stall) &&
++    if ((!overlaps_dispatch || dispatch_stall) &&
 +        inst.shared_dispatch_delay_is_bank_conflict()) {
        rc_fail = BK_CONF;
        m_stats->gpgpu_n_shmem_bkconflict++;
      } else {
-@@ -6776,6 +6938,8 @@ void shader_core_config::set_pipeline_latency() {
+@@ -6776,6 +6944,8 @@ void shader_core_config::set_pipeline_latency() {
      sscanf(gpgpu_ctx->instruction_timing.opcode_latency_tensor, "%u",
             &tensor_latency_max);
    }
@@ -2004,7 +2033,7 @@ index ac96e5a..e7d5850 100644
               &wgmma_latency[0], &wgmma_latency[1], &wgmma_latency[2],
               &wgmma_latency[3]) == 4) {
 diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
-index d48db3a..bef8b42 100644
+index d48db3a..c9fd158 100644
 --- a/src/gpgpu-sim/shader.h
 +++ b/src/gpgpu-sim/shader.h
 @@ -57,6 +57,8 @@
@@ -2020,7 +2049,7 @@ index d48db3a..bef8b42 100644
    virtual void issue(register_set &inst);
    bool is_issue_partitioned() { return false; }
    virtual void cycle();
-+  unsigned matrix_load_demand();
++  unsigned sample_shared_load_demand();
    void end_memory_transport_cycle();
  
    void fill(mem_fetch *mf);
@@ -2028,7 +2057,7 @@ index d48db3a..bef8b42 100644
  
   protected:
    bool ldsm_queue_enabled_for(const warp_inst_t &inst) const;
-+  bool uses_wide_matrix_service(const warp_inst_t &inst) const;
++  unsigned overlapping_load_limit(const warp_inst_t &inst) const;
  
    bool shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
                      mem_stage_access_type &fail_type);
@@ -2040,15 +2069,16 @@ index d48db3a..bef8b42 100644
    }
  
    void apply_gpc_knob_aliases();
-@@ -2634,6 +2639,7 @@ class shader_core_config : public core_config {
+@@ -2634,6 +2639,8 @@ class shader_core_config : public core_config {
    unsigned int gpgpu_tma_cluster_load_completion_base_cycles;
    unsigned int gpgpu_tma_cluster_load_completion_cycles_per_kib;
    unsigned int gpgpu_shmem_bytes_per_cycle;
 +  unsigned int gpgpu_shmem_ldmatrix_bytes_per_cycle;
++  unsigned int gpgpu_shmem_scalar_load_bytes_per_cycle = 0;
    unsigned int gpgpu_mbarrier_trywait_predicate_latency;
    char *gpgpu_wgmma_issue_chain_ss;
    char *gpgpu_wgmma_issue_chain_rs;
-@@ -3347,7 +3353,8 @@ class shader_core_ctx : public core_t {
+@@ -3347,7 +3354,8 @@ class shader_core_ctx : public core_t {
    void dsm_note_lane_op(flash_gpgpu_sim::dsm_lane_op_t op);
    void dsm_issue_lane_ops(warp_inst_t &inst);
    shared_memory_service_t &smem_service() { return m_smem; }
@@ -2058,7 +2088,7 @@ index d48db3a..bef8b42 100644
  
    // Complete pending mbarrier tx on this SM's CTA if armed (cluster peer path).
    void try_complete_cluster_peer_mbarrier(unsigned hw_cta_id,
-@@ -3923,6 +3930,9 @@ class shader_core_ctx : public core_t {
+@@ -3923,6 +3931,9 @@ class shader_core_ctx : public core_t {
    // TMA support.
    flash_gpgpu_sim::tma_unit_t *m_tma = nullptr;
    shared_memory_service_t m_smem;
@@ -2069,7 +2099,7 @@ index d48db3a..bef8b42 100644
    // used for local address mapping with single kernel launch
    unsigned kernel_max_cta_per_shader;
 diff --git a/src/gpgpu-sim/smem_service.h b/src/gpgpu-sim/smem_service.h
-index 2be2d9b..b1d4087 100644
+index 2be2d9b..46c33ed 100644
 --- a/src/gpgpu-sim/smem_service.h
 +++ b/src/gpgpu-sim/smem_service.h
 @@ -2,6 +2,7 @@
@@ -2117,12 +2147,12 @@ index 2be2d9b..b1d4087 100644
  
 -  void cycle() {
 -    unsigned remaining = m_budget ? m_budget : ~0u;
-+  void cycle(unsigned matrix_load_bytes = 0) {
-+    // The single LSU head is either the sampled x4 load or an ordinary
-+    // requester. All grants use the same physical bytes and rotation.
-+    if (matrix_load_bytes) {
++  void cycle(unsigned sampled_load_bytes = 0) {
++    // The single LSU head is either a sampled load or a serial
++    // requester. Sampled demand already includes the instruction width limit.
++    if (sampled_load_bytes) {
 +      assert(m_matrix_budget && !m_exposed[LSU]);
-+      m_exposed[LSU] = matrix_load_bytes;
++      m_exposed[LSU] = sampled_load_bytes;
 +    }
 +    unsigned ordinary = m_budget ? m_budget : ~0u;
 +    unsigned remaining = m_matrix_budget ? m_matrix_budget : ordinary;
@@ -2133,7 +2163,7 @@ index 2be2d9b..b1d4087 100644
 +    for (unsigned k = 0; k < clients && remaining; k++) {
 +      unsigned c = (m_rr + k) % clients;
        unsigned g = std::min(m_exposed[c], remaining);
-+      if (c != LSU || !matrix_load_bytes) {
++      if (c != LSU || !sampled_load_bytes) {
 +        g = std::min(g, ordinary);
 +        ordinary -= g;
 +      }
@@ -2156,10 +2186,10 @@ index 2be2d9b..b1d4087 100644
    unsigned m_granted[NCLIENT] = {};
  };
 diff --git a/tests/src/unit/smem_service_test.cc b/tests/src/unit/smem_service_test.cc
-index 80f9124..41d9c82 100644
+index 80f9124..fc7b5f5 100644
 --- a/tests/src/unit/smem_service_test.cc
 +++ b/tests/src/unit/smem_service_test.cc
-@@ -54,3 +54,71 @@ TEST(SmemService, UnlimitedStillDelaysOneCycle) {
+@@ -54,3 +54,89 @@ TEST(SmemService, UnlimitedStillDelaysOneCycle) {
    s.cycle();
    EXPECT_EQ(s.take(shared_memory_service_t::TMA, 256), 256u);
  }
@@ -2230,4 +2260,22 @@ index 80f9124..41d9c82 100644
 +  s.cycle();
 +  EXPECT_EQ(s.take(service::LSU, 4), 2u);
 +  EXPECT_EQ(s.take(service::TMA, 63), 61u);
++}
++
++TEST(SmemService, ScalarWordGrantsLeaveCapacityForTma) {
++  using service = shared_memory_service_t;
++  service s;
++  s.set_budget(63, 128);
++  // Full warp at the scalar rate, then a short partial warp. Rotate through
++  // both LSU-before-TMA and TMA-before-LSU priority.
++  for (unsigned demand : {64u, 64u, 12u}) {
++    s.expose(service::TMA, 128);
++    s.cycle(demand);
++    EXPECT_EQ(s.take(service::LSU, 128), demand);
++    EXPECT_EQ(s.take(service::TMA, 128), 63u);
++    EXPECT_EQ(s.take(service::LSU, 128), 0u);
++  }
++  // An entirely predicated-off or fully paid head requests no more bytes.
++  s.cycle();
++  EXPECT_EQ(s.take(service::LSU, 128), 0u);
 +}

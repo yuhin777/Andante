@@ -39,7 +39,7 @@ All eight pinned FlashGPU-Sim integration cases in `tests/src/integration/ldst_m
 
 ## Reproduction on the RTX 5080 host
 
-Use the [model build environment](../../../../model/README.md) for both simulator checkouts. The frozen run uses Andante revision `827901dde2bae2ab08bfc33113e50982316de6ac` for the patch and 5080 preset. The corrected run uses the patch and preset in this checkout. Both apply to FlashGPU-Sim `b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd`. Build the sink-enabled attention object with the [E4 replay build script](../replay/build.sh) and validate the [seed-713 capture](../replay/verify_capture.py). The original raw results are on ProArt under `/home/lyx/work/e4-matrix-fix-verify-20261201/`.
+Use the [model build environment](../../../../model/README.md) for both simulator checkouts. The frozen run uses Andante revision `827901dde2bae2ab08bfc33113e50982316de6ac` for the patch and 5080 preset. The matrix-corrected run uses the patch and preset at Andante revision `632be9e`. Both apply to FlashGPU-Sim `b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd`. Build the sink-enabled attention object with the [E4 replay build script](../replay/build.sh) and validate the [seed-713 capture](../replay/verify_capture.py). The original raw results are on ProArt under `/home/lyx/work/e4-matrix-fix-verify-20261201/`.
 
 Set `here` to this directory, `output` to an empty results directory, `bin` to the E4 replay build directory and `capture` to the seed-713 capture directory. Supply the corresponding simulator and preset directories for each model. The measured runs used the CUDA 13.2 toolkit, six OpenMP threads per full-grid process and distinct six-core CPU sets for the two concurrent jobs.
 

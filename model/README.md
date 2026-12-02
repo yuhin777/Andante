@@ -14,11 +14,19 @@ The preset models 84 SMs, eight memory channels, 64 MiB L2 and 16 active TMA tra
 
 ### Shared-memory service
 
-The physical RTX 5080 sustained 127.29 B/SM-cycle on a stream of independent full-warp `ldmatrix.sync.aligned.m8n8.x4.shared.b16` instructions. The preset rounds this measurement to 128 B/SM-cycle, equivalent to four 128 B grants for a full 512 B load. This calibration measures throughput. It does not establish dependent-load latency or the hardware policy for concurrent TMA and matrix traffic. [Paired hardware and simulator measurements](../experiments/level2-sm120/e04-validation/matrix-load/README.md)
+The preset models a single 128 B/SM-cycle physical budget. An independent full-warp stream of `ldmatrix.sync.aligned.m8n8.x4.shared.b16` sustained 127.29 B/SM-cycle on the RTX 5080. The ordinary-load calibration uses separate streams of scalar and four-element 32-bit PTX shared loads. These throughput probes measure independent instructions. Dependent-load latency and concurrent TMA arbitration require separate measurements. [Matrix measurements](../experiments/level2-sm120/e04-validation/matrix-load/README.md) · [Ordinary-load measurements](../experiments/level2-sm120/e04-validation/shared-load-fix/)
 
-At each SM core edge the arbiter samples a local x4 matrix load in the LSU dispatch register alongside outstanding requests from other clients. A load promoted from the LDSM queue is eligible starting at the next edge. Grants advance the byte count during the existing dispatch delay. The instruction can leave once both its dispatch delay and remaining bytes reach zero and the output stage accepts it. A stalled output retains the paid transfer.
+| Request on the RTX 5080 preset | Maximum grant per SM core edge | When byte service starts |
+| --- | ---: | --- |
+| Local ordinary PTX `ld` with one 32-bit word per lane | 64 B | During dispatch |
+| Local ordinary PTX `ld` with four 32-bit words per lane, or local `ldmatrix.x4` | 128 B | During dispatch |
+| Other LSU operations using the local byte service, TMA landing, DSM ingress and the optional index unit | 63 B in aggregate | LSU requests after dispatch, other clients on their existing request paths |
 
-`-gpgpu_shmem_ldmatrix_bytes_per_cycle 128` sets the physical aggregate budget. The existing rotating arbiter accounts for every granted byte. `-gpgpu_shmem_bytes_per_cycle 63` caps aggregate service for ordinary LSU operations, TMA landing, DSM ingress and the optional index unit. With the preset, if a TMA landing receives 63 B, the matrix load can receive at most 65 B on that edge. The x1 and x2 forms, matrix stores and other local transfers use the ordinary LSU path. Setting the matrix option to zero or omitting it restores the serial dispatch and grant timing of the frozen model.
+At each core edge the rotating arbiter samples the LSU dispatch register and outstanding client requests. A head promoted during an LSU subcycle becomes eligible at the next core edge. The grant reduces that instruction's remaining bytes while its existing dispatch delay counts down. Bank conflicts can keep the instruction in dispatch after all bytes are paid. Downstream backpressure retains the paid transfer. Active lanes and live vector components determine the returned payload. A broadcast charges its returned payload while the existing bank calculation handles repeated addresses.
+
+`-gpgpu_shmem_ldmatrix_bytes_per_cycle 128` sets the physical ceiling. `-gpgpu_shmem_scalar_load_bytes_per_cycle 64` enables overlap for the two ordinary forms and sets the scalar ceiling. The four-element form can use the entire physical grant. Signed, unsigned, bit and floating-point 32-bit elements use the same service. Other element counts and widths retain their prior timing pending calibration. `-gpgpu_shmem_bytes_per_cycle 63` sets the aggregate serial-client cap. For example, a TMA grant of 63 B leaves up to 65 B for a vector or matrix load, or 64 B for a scalar load.
+
+Omitting the scalar option or setting it to zero restores the matrix-only behavior. Omitting the physical option or setting it to zero restores serial byte service for every local load. The historical E4 runtime and preset can also be extracted together as described below.
 
 ### Frozen E4 replay
 
@@ -44,7 +52,7 @@ For the frozen build, invoke `bash "$frozen/model/build.sh" "$sim"` and use the 
 
 ### Shared-memory regression checks
 
-All nine `SmemService` Google Tests passed with GCC 13.3 on ProArt. They include the four-grant 512 B transfer, the two aggregate caps under contention, progress for competing clients and repeated ordinary LSU requests within one core cycle. From the repository root, set `gtest` to the GoogleTest source directory containing `include/gtest` and `src/gtest-all.cc`, then run the focused suite.
+The `SmemService` suite covers the four-grant 512 B transfer, both aggregate caps under contention, progress for competing clients, repeated LSU requests within one core cycle and simultaneous scalar and TMA grants. From the repository root, set `gtest` to the GoogleTest source directory containing `include/gtest` and `src/gtest-all.cc`, then run the focused suite.
 
 ```bash
 scratch=$(mktemp -d)
@@ -54,7 +62,7 @@ g++ -std=c++17 -O2 -pthread -I"$gtest" -I"$gtest/include" \
 "$scratch/smem_service_test"
 ```
 
-For a configuration with two LSU subcycles per core cycle and eight LDSM queue entries, the 4- and 16-iteration x4 probes completed in 17,344 and 54,461 core cycles. Both runs checked every component on all 3,072 lanes. Their differential throughput was 127.13 B/SM-cycle. This configuration exercises LSU retries and queue admission outside the primary RTX 5080 preset. Set `bw2` to the SM120a probe executable. [Probe build instructions](../experiments/level2-sm120/e04-validation/matrix-load/native/) · [One-SM runner](../experiments/level2-sm120/e04-validation/matrix-fix/run-bandwidth.sh)
+For the matrix-only configuration with two LSU subcycles per core cycle and eight LDSM queue entries, the 4- and 16-iteration x4 probes completed in 17,344 and 54,461 core cycles. Both runs checked every component on all 3,072 lanes. Their differential throughput was 127.13 B/SM-cycle. This configuration exercises LSU retries and queue admission outside the primary RTX 5080 preset. Set `bw2` to the SM120a probe executable. [Probe build instructions](../experiments/level2-sm120/e04-validation/matrix-load/native/) · [One-SM runner](../experiments/level2-sm120/e04-validation/matrix-fix/run-bandwidth.sh)
 
 ```bash
 cp -R model/rtx5080 "$scratch/ports2"

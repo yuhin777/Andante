@@ -6,6 +6,11 @@ preset=$(realpath "${2:?preset}")
 binary=$(realpath "${3:?bw0, bw1 or bw2 executable}")
 width=${4:?matrix service bytes per cycle, or frozen}
 loops=${5:?loop count}
+load_mode=${7:-matrix-only}
+case "$load_mode" in
+    matrix-only|preset-loads) ;;
+    *) echo "Expected matrix-only or preset-loads as the seventh argument." >&2; exit 2 ;;
+esac
 mkdir "${6:?fresh output directory}"
 out=$(realpath "$6")
 export CUDA_INSTALL_PATH=${CUDA_INSTALL_PATH:-/usr/local/cuda-13.2}
@@ -23,6 +28,10 @@ grep -Fxq -- '-gpgpu_shmem_bytes_per_cycle 63' gpgpusim.config
 grep -Fxq -- '-gpgpu_n_clusters 1' gpgpusim.config
 grep -Fxq -- '-gpgpu_ptx_reorder 0' gpgpusim.config
 grep -Fxq -- '-gpgpu_ptx_reorder_sass_guided 0' gpgpusim.config
+# The archived matrix-only comparison predates ordinary-load overlap.
+if [[ $load_mode == matrix-only ]]; then
+    sed -i '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' gpgpusim.config
+fi
 if [[ $width == frozen ]]; then
     sed -i '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' gpgpusim.config
 else
