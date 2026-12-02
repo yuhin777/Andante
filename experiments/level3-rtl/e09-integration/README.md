@@ -4,4 +4,4 @@ Use this directory for integration experiment configurations, kernel drivers, an
 
 Identify the integration revision, enabled resources, software interface, and one transaction traced from issue to visible result for each design.
 
-The [single-command Vortex MMA pipeline specification](../../../doc/rtl_specs/tensor_core/vortex_blackwell_mma_pipeline.md) defines the overlap witness and acceptance tests for native 8×4 slices.
+For Vortex, use the [Tensor Core proposal](../../../doc/vortex_blackwell/proposal.md) to check overlap between fetch, dot issue, and writeback on native 8×4 slices. The [supported instructions](../../../doc/vortex_blackwell/supported_instructions.md) define the software interface.
