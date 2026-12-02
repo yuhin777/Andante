@@ -1,17 +1,18 @@
 # Andante
 
-Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The planned comparison uses Allegro-Lite as the Blackwell-style baseline. The existing Allegro RTL provides the asynchronous subsystem described below.
+Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The proposed Vortex Blackwell-style baseline uses one asynchronous MMA per core for sparse attention prefill. The existing Allegro RTL provides the reference asynchronous subsystem described below.
 
 Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM100a in SystemVerilog. Four Tensor Cores share tensor memory (TMEM), shared memory (SMEM), the Tensor Memory Accelerator (TMA), and memory barriers. The surrounding system provides warp scheduling, register-file access, global memory, and visibility services.
 
 | Repository content | Description |
 | --- | --- |
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
-| [Supported PTX](doc/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
-| [Microarchitecture](doc/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
+| [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Single-command MMA pipeline, operand storage, and Vortex instruction encodings. |
+| [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
+| [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
 | [Architecture model](model/README.md) | Shared FlashGPU-Sim integration, calibrated SM120 configuration, and modeled Andante units for Level 2. |
-| [Subsystem RTL](rtl/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
-| [Cross-MMA design record](doc/proposals/mma_inter_instruction_pipeline.md) | Instruction sequences, descriptor addresses, and cycle-by-cycle schedules for two FA4 kernels. |
+| [Allegro subsystem RTL](rtl/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/allegro/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
+| [Allegro cross-MMA design record](doc/allegro/proposals/mma_inter_instruction_pipeline.md) | Instruction sequences, descriptor addresses, and cycle-by-cycle schedules for two FA4 kernels. |
 | [Verification](test/README.md) | Module testbenches and workload replays that check arithmetic results, memory visibility, and handshake timing. |
 
 ## Repository layout
@@ -61,7 +62,10 @@ Andante/
 │   │   └── e15-prefill-sensitivity/      # Prefill sparse attention share and TTFT/TPOT sensitivity
 │   └── virgo-repro/
 │       └── README.md                     # Virgo reproduction guide
-├── doc/                                  # Workloads, proposals, and RTL specifications
+├── doc/
+│   ├── workloads.md                      # Shared workload descriptions
+│   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
+│   └── vortex_blackwell/                 # Vortex Tensor Core proposal and instruction interface
 ├── test/                                 # Testbenches, kernel replay, and synthesis checks
 ├── .gitattributes
 └── .gitignore
