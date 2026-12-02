@@ -28,6 +28,10 @@ At each core edge the rotating arbiter samples the LSU dispatch register and out
 
 Omitting the scalar option or setting it to zero restores the matrix-only behavior. Omitting the physical option or setting it to zero restores serial byte service for every local load. The historical E4 runtime and preset can also be extracted together as described below.
 
+### Load result latency
+
+After dispatch and byte service, a local scalar 32-bit PTX load enters the shared return pipeline at depth 23 (`-gpgpu_smem_scalar_word_latency`). The common depth remains 29. A zero override inherits the common depth. The per-warp dependent-load interval also includes issue and writeback. The calibration uses a single warp chasing addresses through shared memory. [Latency measurement](../experiments/level2-sm120/e04-validation/query-calibration/latency/)
+
 ### Frozen E4 replay
 
 Andante revision `827901dde2bae2ab08bfc33113e50982316de6ac` contains the historical integration and 63 B/SM-cycle preset used for the original E4 tables. Extract the matching patch, build script and all preset files together to reproduce that runtime.

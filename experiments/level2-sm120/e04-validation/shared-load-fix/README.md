@@ -22,7 +22,7 @@ The [predicated-load checks](bank/) compare contiguous, broadcast, conflicting a
 
 ## Reproduction
 
-Run from this directory on ProArt with the CUDA 13.2 toolkit. Set `sim` to the checkout built with the [model build script](../../../../model/build.sh), `preset` to the model's `rtx5080` directory and `work` to a scratch directory. Run `python3 verify.py` alone to regenerate the table from the included archives. The three compressed executables preserve the historical build identities. The simulator run archives include complete kernel logs, effective configurations, PTX, instruction statistics and SHA-256 identities of the executable, runtime and configuration.
+Run from this directory on ProArt with the CUDA 13.2 toolkit. Use the patch and preset from Andante revision `a8fe4d8` to reproduce the recorded return latency. Set `sim` to the checkout built with the [model build script](../../../../model/build.sh), `preset` to the model's `rtx5080` directory and `work` to a scratch directory. Run `python3 verify.py` alone to regenerate the table from the included archives. The three compressed executables preserve the historical build identities. The simulator run archives include complete kernel logs, effective configurations, PTX, instruction statistics and SHA-256 identities of the executable, runtime and configuration.
 
 ```bash
 mkdir -p "$work/bin"

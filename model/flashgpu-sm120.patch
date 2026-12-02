@@ -1704,10 +1704,22 @@ index d857dd0..018885e 100644
    unsigned size() const { return m_config.get_num_lines(); }
    cache_block_t *get_block(unsigned idx) { return m_lines[idx]; }
 diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
-index c3d4165..9b99316 100644
+index c3d4165..f30139e 100644
 --- a/src/gpgpu-sim/gpu-sim.cc
 +++ b/src/gpgpu-sim/gpu-sim.cc
-@@ -719,6 +719,18 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+@@ -503,6 +503,11 @@ void shader_core_config::reg_options(class OptionParser *opp) {
+                          &m_L1D_config.l1_latency, "L1 Hit Latency", "1");
+   option_parser_register(opp, "-gpgpu_smem_latency", OPT_UINT32, &smem_latency,
+                          "smem Latency", "3");
++  option_parser_register(
++      opp, "-gpgpu_smem_scalar_word_latency", OPT_UINT32,
++      &smem_scalar_word_latency,
++      "Return-pipeline depth for local scalar 32-bit PTX shared loads "
++      "(0 inherits gpgpu_smem_latency)", "0");
+   option_parser_register(opp, "-gpgpu_smem_store_visibility_latency",
+                          OPT_UINT32, &gpgpu_smem_store_visibility_latency,
+                          "Shared-store dispatch completion to named-barrier "
+@@ -719,6 +724,18 @@ void shader_core_config::reg_options(class OptionParser *opp) {
        "Per-SM shared-memory service byte budget (0=unlimited; local LSU, "
        "TMA landing, and DSM ingress share it)",
        "0");
@@ -1760,7 +1772,7 @@ index 9d3851b..e5d180b 100644
    unsigned m_data_size;  // how much data is being written
    unsigned
 diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
-index ac96e5a..f316baf 100644
+index ac96e5a..606aa57 100644
 --- a/src/gpgpu-sim/shader.cc
 +++ b/src/gpgpu-sim/shader.cc
 @@ -31,6 +31,9 @@
@@ -2023,7 +2035,36 @@ index ac96e5a..f316baf 100644
        rc_fail = BK_CONF;
        m_stats->gpgpu_n_shmem_bkconflict++;
      } else {
-@@ -6776,6 +6944,8 @@ void shader_core_config::set_pipeline_latency() {
+@@ -5460,7 +5628,10 @@ ldst_unit::ldst_unit(mem_fetch_interface *icnt,
+                      Scoreboard *scoreboard, const shader_core_config *config,
+                      const memory_config *mem_config, shader_core_stats *stats,
+                      unsigned sid, unsigned tpc, gpgpu_sim *gpu)
+-    : pipelined_simd_unit(NULL, config, config->smem_latency, core, 0),
++    : pipelined_simd_unit(NULL, config,
++                          std::max(config->smem_latency,
++                                   config->smem_scalar_word_latency),
++                          core, 0),
+       m_next_wb(config),
+       m_gpu(gpu) {
+   assert(config->smem_latency > 1);
+@@ -5933,8 +6104,14 @@ void ldst_unit::cycle() {
+     unsigned warp_id = pipe_reg.warp_id();
+     if (pipe_reg.is_load()) {
+       if (pipe_reg.space.get_type() == shared_space) {
+-        if (m_pipeline_reg[m_config->smem_latency - 1]->empty()) {
+-          move_warp(m_pipeline_reg[m_config->smem_latency - 1], m_dispatch_reg);
++        unsigned latency = m_config->smem_latency;
++        if (m_config->smem_scalar_word_latency && pipe_reg.ptx_word_load &&
++            pipe_reg.vector_elements == 1 && !pipe_reg.is_dsm_remote())
++          latency = m_config->smem_scalar_word_latency;
++        // Older returns advance first. A blocked insertion retries with the
++        // dispatch register intact, including any previously granted bytes.
++        if (m_pipeline_reg[latency - 1]->empty()) {
++          move_warp(m_pipeline_reg[latency - 1], m_dispatch_reg);
+           m_dispatch_reg->clear();
+         }
+       } else {
+@@ -6776,6 +6953,8 @@ void shader_core_config::set_pipeline_latency() {
      sscanf(gpgpu_ctx->instruction_timing.opcode_latency_tensor, "%u",
             &tensor_latency_max);
    }
@@ -2033,7 +2074,7 @@ index ac96e5a..f316baf 100644
               &wgmma_latency[0], &wgmma_latency[1], &wgmma_latency[2],
               &wgmma_latency[3]) == 4) {
 diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
-index d48db3a..c9fd158 100644
+index d48db3a..927463f 100644
 --- a/src/gpgpu-sim/shader.h
 +++ b/src/gpgpu-sim/shader.h
 @@ -57,6 +57,8 @@
@@ -2078,7 +2119,15 @@ index d48db3a..c9fd158 100644
    unsigned int gpgpu_mbarrier_trywait_predicate_latency;
    char *gpgpu_wgmma_issue_chain_ss;
    char *gpgpu_wgmma_issue_chain_rs;
-@@ -3347,7 +3354,8 @@ class shader_core_ctx : public core_t {
+@@ -2707,6 +2714,7 @@ class shader_core_config : public core_config {
+   int simt_core_sim_order;
+ 
+   unsigned smem_latency;
++  unsigned smem_scalar_word_latency = 0;
+   unsigned gpgpu_smem_store_visibility_latency;
+   unsigned gpgpu_barrier_release_latency;
+   unsigned gpgpu_named_barrier_arrive_latency;
+@@ -3347,7 +3355,8 @@ class shader_core_ctx : public core_t {
    void dsm_note_lane_op(flash_gpgpu_sim::dsm_lane_op_t op);
    void dsm_issue_lane_ops(warp_inst_t &inst);
    shared_memory_service_t &smem_service() { return m_smem; }
@@ -2088,7 +2137,7 @@ index d48db3a..c9fd158 100644
  
    // Complete pending mbarrier tx on this SM's CTA if armed (cluster peer path).
    void try_complete_cluster_peer_mbarrier(unsigned hw_cta_id,
-@@ -3923,6 +3931,9 @@ class shader_core_ctx : public core_t {
+@@ -3923,6 +3932,9 @@ class shader_core_ctx : public core_t {
    // TMA support.
    flash_gpgpu_sim::tma_unit_t *m_tma = nullptr;
    shared_memory_service_t m_smem;

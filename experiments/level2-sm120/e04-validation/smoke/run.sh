@@ -9,7 +9,7 @@ mkdir "${3:?pass a new run directory}"
 out=$(realpath "$3")
 cp "$here/../../../../model/rtx5080/"* "$out/"
 # The reference cycle counts were collected with serial dispatch and grants.
-sed -i -e '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' -e '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' "$out/gpgpusim.config"
+sed -i -e '/^-gpgpu_smem_scalar_word_latency /d' -e '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' -e '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' "$out/gpgpusim.config"
 export CUDA_INSTALL_PATH=${CUDA_INSTALL_PATH:-/usr/local/cuda-13.2}
 export PATH="$CUDA_INSTALL_PATH/bin:$PATH" OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 unset ANDANTE_GROUPS ANDANTE_PRODUCER
