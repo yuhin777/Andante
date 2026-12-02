@@ -30,7 +30,7 @@ Omitting the scalar option or setting it to zero restores the matrix-only behavi
 
 ### Load result latency
 
-After dispatch and byte service, a local scalar 32-bit PTX load enters the shared return pipeline at depth 23 (`-gpgpu_smem_scalar_word_latency`). The common depth remains 29. A zero override inherits the common depth. The per-warp dependent-load interval also includes issue and writeback. The calibration uses a single warp chasing addresses through shared memory. [Latency measurement](../experiments/level2-sm120/e04-validation/query-calibration/latency/)
+After dispatch and byte service, a local scalar 32-bit PTX load enters the shared return pipeline at depth 23 (`-gpgpu_smem_scalar_word_latency`). A local four-element 32-bit PTX load enters at depth 32 (`-gpgpu_smem_v4_word_latency`). The common depth is 29 for the other shared-load forms, including matrix loads. A zero override inherits the common depth. The per-warp dependent-load interval also includes issue and writeback. The calibration uses a single warp chasing addresses through shared memory. [Latency measurement](../experiments/level2-sm120/e04-validation/query-calibration/latency/)
 
 ### Frozen E4 replay
 

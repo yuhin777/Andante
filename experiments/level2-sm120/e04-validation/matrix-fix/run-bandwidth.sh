@@ -30,7 +30,7 @@ grep -Fxq -- '-gpgpu_ptx_reorder 0' gpgpusim.config
 grep -Fxq -- '-gpgpu_ptx_reorder_sass_guided 0' gpgpusim.config
 # The archived matrix-only comparison predates ordinary-load overlap.
 if [[ $load_mode == matrix-only ]]; then
-    sed -i -e '/^-gpgpu_smem_scalar_word_latency /d' -e '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' gpgpusim.config
+    sed -i -e '/^-gpgpu_smem_\(scalar\|v4\)_word_latency /d' -e '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' gpgpusim.config
 fi
 if [[ $width == frozen ]]; then
     sed -i '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' gpgpusim.config

@@ -20,7 +20,7 @@ sed -i -e 's/^-gpgpu_n_clusters 84$/-gpgpu_n_clusters 1/' \
        -e 's/^-gpgpu_ptx_reorder 1$/-gpgpu_ptx_reorder 0/' \
        -e 's/^-gpgpu_ptx_reorder_sass_guided 1$/-gpgpu_ptx_reorder_sass_guided 0/' \
        -e "s/^-gpgpu_shmem_bytes_per_cycle 63$/-gpgpu_shmem_bytes_per_cycle $budget/" \
-       -e '/^-gpgpu_smem_scalar_word_latency /d' -e '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' \
+       -e '/^-gpgpu_smem_\(scalar\|v4\)_word_latency /d' -e '/^-gpgpu_shmem_scalar_load_bytes_per_cycle /d' \
        -e '/^-gpgpu_shmem_ldmatrix_bytes_per_cycle /d' \
        -e '/^-ptx_opcode_.*_mxf4 /d' gpgpusim.config
 grep -Fxq -- '-gpgpu_n_clusters 1' gpgpusim.config
