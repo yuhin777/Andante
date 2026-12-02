@@ -29,7 +29,7 @@ The instruction audit joins positive per-source-line execution counts to the exa
 
 The [matrix-load comparison](matrix-load/README.md) tests how the frozen model accounts for `ldmatrix.x4` by running the same microbenchmark on the RTX 5080 and on two simulator builds with matched per-SM work.
 
-The [matrix-load service correction](matrix-fix/) measures the effect of overlapping dispatch and shared-memory service on the calibration loop and on captured FlashInfer attention.
+The [matrix-load service correction](matrix-fix/) measures the effect of overlapping dispatch and shared-memory service on the calibration loop and on captured FlashInfer attention. The subsequent [ordinary shared-load calibration](shared-load-fix/) tests scalar and four-word vector reads with single-SM microbenchmarks.
 
 In the original six-kernel replay, the attention kernel accounted for 1.343 ms of the 1.483 ms difference between simulated elapsed time and native kernel span on seed 713 (90.5%). The active scorer contributed 0.140 ms (9.4%). For seed 714 the corresponding shares were 90.1% and 9.8%. These shares compare absolute time differences. A large relative error on a microsecond-scale launch contributes little to the total. [Seed 713](results/full-713.json) · [Seed 714](results/full-714.json)
 

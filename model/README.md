@@ -52,7 +52,7 @@ For the frozen build, invoke `bash "$frozen/model/build.sh" "$sim"` and use the 
 
 ### Shared-memory regression checks
 
-The `SmemService` suite covers the four-grant 512 B transfer, both aggregate caps under contention, progress for competing clients, repeated LSU requests within one core cycle and simultaneous scalar and TMA grants. From the repository root, set `gtest` to the GoogleTest source directory containing `include/gtest` and `src/gtest-all.cc`, then run the focused suite.
+All 10 `SmemService` Google Tests passed with GCC 13.3 on ProArt. The suite covers the four-grant 512 B transfer, both aggregate caps under contention, progress for competing clients, repeated LSU requests within one core cycle and simultaneous scalar and TMA grants. From the repository root, set `gtest` to the GoogleTest source directory containing `include/gtest` and `src/gtest-all.cc`, then run the focused suite.
 
 ```bash
 scratch=$(mktemp -d)
@@ -62,7 +62,15 @@ g++ -std=c++17 -O2 -pthread -I"$gtest" -I"$gtest/include" \
 "$scratch/smem_service_test"
 ```
 
-For the matrix-only configuration with two LSU subcycles per core cycle and eight LDSM queue entries, the 4- and 16-iteration x4 probes completed in 17,344 and 54,461 core cycles. Both runs checked every component on all 3,072 lanes. Their differential throughput was 127.13 B/SM-cycle. This configuration exercises LSU retries and queue admission outside the primary RTX 5080 preset. Set `bw2` to the SM120a probe executable. [Probe build instructions](../experiments/level2-sm120/e04-validation/matrix-load/native/) · [One-SM runner](../experiments/level2-sm120/e04-validation/matrix-fix/run-bandwidth.sh)
+A secondary configuration uses two LSU subcycles per core cycle and eight LDSM queue entries. The 4→16 loop check tests the grant limit across LSU subcycles. Each launch checked the outputs of all 3,072 lanes.
+
+| Instruction and timing mode | 4-loop core cycles | 16-loop core cycles | Payload B/SM-cycle |
+| --- | ---: | ---: | ---: |
+| Scalar 32-bit, current preset | 9,703 | 28,206 | 63.75 |
+| Four 32-bit words, current preset | 16,827 | 54,067 | 126.71 |
+| Matrix x4, matrix-only control | 17,344 | 54,461 | 127.13 |
+
+Set `bw_dir` to the directory containing the SM120a probe executables `bw0`, `bw1` and `bw2`. [Probe source](../experiments/level2-sm120/e04-validation/matrix-load/attention_bandwidth.cu) · [Ordinary-load replay](../experiments/level2-sm120/e04-validation/shared-load-fix/) · [Matrix-only replay](../experiments/level2-sm120/e04-validation/matrix-fix/run-bandwidth.sh)
 
 ```bash
 cp -R model/rtx5080 "$scratch/ports2"
@@ -71,7 +79,12 @@ cat >> "$scratch/ports2/gpgpusim.config" <<'CFG'
 -gpgpu_mio_ldsm_queue_depth 8
 CFG
 for loops in 4 16; do
-    bash experiments/level2-sm120/e04-validation/matrix-fix/run-bandwidth.sh \
-        "$sim" "$scratch/ports2" "$bw2" 128 "$loops" "$scratch/result-$loops"
+    for form in 0 1 2; do
+        mode=preset-loads
+        if [[ $form == 2 ]]; then mode=matrix-only; fi
+        bash experiments/level2-sm120/e04-validation/matrix-fix/run-bandwidth.sh \
+            "$sim" "$scratch/ports2" "$bw_dir/bw$form" 128 "$loops" \
+            "$scratch/result-$form-$loops" "$mode"
+    done
 done
 ```
