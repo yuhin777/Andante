@@ -1,0 +1,4 @@
+access,cycles_128,cycles_256,payload_B_per_SM_cycle
+ld.volatile.shared.b32,200749,397832,63.8458
+ld.volatile.shared.v4.b32,398515,791603,128.0417
+ldmatrix.sync.aligned.m8n8.x4.shared.b16,398648,791818,128.0150

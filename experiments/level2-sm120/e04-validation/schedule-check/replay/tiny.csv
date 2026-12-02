@@ -1,0 +1,7 @@
+access,loops,baseline_cycles,candidate_cycles,changed_positions,changed_unique_executed,checked_load_site_threads
+ld.volatile.shared.b32,4,10153,10153,0,0,98304
+ld.volatile.shared.b32,16,28620,28620,0,0,393216
+ld.volatile.shared.v4.b32,4,17738,17738,0,0,98304
+ld.volatile.shared.v4.b32,16,54400,54400,0,0,393216
+ldmatrix.sync.aligned.m8n8.x4.shared.b16,4,17402,17538,43,43,98304
+ldmatrix.sync.aligned.m8n8.x4.shared.b16,16,54185,54760,43,43,393216

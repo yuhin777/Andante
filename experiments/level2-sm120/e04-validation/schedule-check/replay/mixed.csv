@@ -1,0 +1,13 @@
+setting,mode,window_cycles,error_vs_native_pct,changed_positions,changed_unique_executed_in_probe,producer_cycles,reader_cycles
+baseline-mix-guide,copy,15051,-0.90,0,0,15051,
+baseline-mix-guide,load,29632,76.70,0,0,,29632
+baseline-mix-guide,mixed,28900,74.94,0,0,15165,28880
+baseline-mix-guide,serial,43898,36.76,0,0,15049,28805
+combined-mix-guide,copy,15051,-0.90,0,0,15051,
+combined-mix-guide,load,29632,76.70,0,0,,29632
+combined-mix-guide,mixed,28900,74.94,0,0,15165,28880
+combined-mix-guide,serial,43898,36.76,0,0,15049,28805
+full-mix-guide,copy,15051,-0.90,6,6,15051,
+full-mix-guide,load,20973,25.06,6,6,,20973
+full-mix-guide,mixed,20372,23.32,6,6,15205,20352
+full-mix-guide,serial,35173,9.58,6,6,15055,20074
