@@ -9,4 +9,11 @@ export THREADS=${THREADS:-2}
 make -C "$source_dir/third_party" softfloat ramulator
 make -C "$build_dir/hw" all
 make -C "$build_dir/tests/regression/vortex_blackwell_smoke" all
-make -C "$build_dir/tests/regression/vortex_blackwell_smoke" run-rtlsim
+smoke_dir="$build_dir/tests/regression/vortex_blackwell_smoke"
+if [[ " $CONFIGS " == *" -DVX_BLACKWELL_TRACE "* && " $CONFIGS " == *" -DVX_BLACKWELL_METRICS "* ]]; then
+    make -C "$smoke_dir" run-rtlsim | tee "$build_dir/blackwell-smoke-trace.log"
+    python3 "$ANDANTE_ROOT/integration/vortex/checks/smoke_trace.py" "$build_dir/blackwell-smoke-trace.log"
+    make -C "$build_dir/sim/rtlsim" -f Makefile -f "$ANDANTE_ROOT/integration/vortex/checks/window.mk" window-fairness
+else
+    make -C "$smoke_dir" run-rtlsim
+fi

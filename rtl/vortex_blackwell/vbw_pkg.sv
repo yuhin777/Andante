@@ -214,6 +214,7 @@ package vbw_pkg;
   } vbw_perf_t;
 
   typedef struct packed {
+    logic          legal_mma_live; // A legal record is resident before the sampling edge.
     logic          dot_issue_valid;
     logic          dot_issue_rec;
     logic [5:0]    dot_issue_slice;

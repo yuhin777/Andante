@@ -485,6 +485,49 @@ module VX_blackwell_unit
 `endif
 
   // ---------------------------------------------------------------------------
+  // Simulation edge trace. All ticks use the shared rtlsim clock.
+  // ---------------------------------------------------------------------------
+`ifdef VX_BLACKWELL_TRACE
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) begin
+    if (rst_n) begin
+      if (cmd_req_valid && cmd_req_ready)
+        $display("VBW_EDGE tick=%0d event=cmd wid=%0d a=%0d b=%0d d=%0d flags=%0h bar=%0d status=%0h live=%0d",
+                 $time, commit_wid, inst_q.rs1_desc[0], inst_q.rs1_desc[1], inst_q.rs1_desc[2],
+                 inst_q.rs1_desc[3], barrier_addr, cmd_rsp_status, sub_trace.legal_mma_live);
+      if (cmd_req_valid && !cmd_req_ready)
+        $display("VBW_EDGE tick=%0d event=cmd_stall wid=%0d", $time, commit_wid);
+      if (smem_dma_req_fire)
+        $display("VBW_EDGE tick=%0d event=smem rec=%0d b=%0d line=%0d",
+                 $time, smem_rd_req_tag.rec_id, smem_rd_req_tag.is_b, smem_rd_req_line);
+      if (smem_dma_rsp_fire)
+        $display("VBW_EDGE tick=%0d event=smem_rsp rec=%0d b=%0d slot=%0d",
+                 $time, smem_rd_rsp_tag.rec_id, smem_rd_rsp_tag.is_b, smem_rd_rsp_tag.slot_idx);
+      if (sub_trace.dot_issue_valid)
+        $display("VBW_EDGE tick=%0d event=dot rec=%0d slice=%0d",
+                 $time, sub_trace.dot_issue_rec, sub_trace.dot_issue_slice);
+      if (|sub_trace.tmem_rd_grant_mask)
+        $display("VBW_EDGE tick=%0d event=tmem_rd c=%0h a=%0h sa=%0h sb=%0h win=%0h",
+                 $time, sub_trace.tc_c_rd_grant_mask, sub_trace.tc_a_rd_grant_mask,
+                 sub_trace.tc_sa_rd_grant_mask, sub_trace.tc_sb_rd_grant_mask, sub_trace.win_rd_grant_mask);
+      if (|sub_trace.d_wr_grant_mask)
+        $display("VBW_EDGE tick=%0d event=d_write mask=%0h", $time, sub_trace.d_wr_grant_mask);
+      if (|sub_trace.d_wr_ack_mask)
+        $display("VBW_EDGE tick=%0d event=ack mask=%0h", $time, sub_trace.d_wr_ack_mask);
+      if (sub_trace.bar_ev_fire)
+        $display("VBW_EDGE tick=%0d event=bar rec=%0d addr=%0d", $time, sub_trace.bar_ev_rec, bar_ev_addr);
+      if (win_req_valid[0] && win_req_ready[0])
+        $display("VBW_EDGE tick=%0d event=window wid=%0d store=%0d base=%0d",
+                 $time, commit_wid, win_req_is_store[0], win_req_base[0]);
+      if ((win_ld_beat_valid[0] && win_ld_beat_ready[0]) || (win_st_beat_valid[0] && win_st_beat_ready[0]))
+        $display("VBW_EDGE tick=%0d event=win_beat wid=%0d store=%0d beat=%0d",
+                 $time, commit_wid, win_req_is_store[0], rf_beat);
+    end
+  end
+`endif
+`endif
+
+  // ---------------------------------------------------------------------------
   // Optional per-CTA simulation metrics
   // ---------------------------------------------------------------------------
 `ifdef VX_BLACKWELL_METRICS
@@ -552,7 +595,7 @@ module VX_blackwell_unit
           mma_rejected_q <= mma_rejected_q + 32'd1;
         end
       end
-      if (sub_cta_busy) begin
+      if (sub_trace.legal_mma_live) begin
         if (dxa_issue)     dxa_issues_during_mma_q   <= dxa_issues_during_mma_q + 32'd1;
         if (dxa_release)   dxa_releases_during_mma_q <= dxa_releases_during_mma_q + 32'd1;
         if (tcu_beats_dxa) tcu_dxa_wins_q            <= tcu_dxa_wins_q + 32'd1;

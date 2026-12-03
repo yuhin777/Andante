@@ -700,6 +700,23 @@ void run_cta3(uint8_t* local, uint32_t* output, cta_status& status,
     mma_done2.wait(mma_phase2);
 
     if (warp == 0u) store_tile_from_tmem(4u, 7u, output, row);
+    __syncthreads();
+
+    // Cover the overlap counters with a DXA transfer during an explicit
+    // window and no accepted MMA. Each copy writes its own scratch panel.
+    if (warp == 0u) copy_done.expect_tx(3);
+    copy_phase = copy_done.arrive();
+    __syncthreads();
+    from_issuer([&] {
+        for (uint32_t i = 0; i < 3; ++i)
+            vx_dxa_issue_1d_wg(0, copy_done.id(), local + i * panel_bytes, 0);
+    });
+    if (warp == 1u) {
+        vx_blackwell_window_t win;
+        vx_blackwell_tmem_ld(4u, &win);
+        vx_blackwell_tmem_ld(20u, &win);
+    }
+    copy_done.wait(copy_phase);
     status.window_errors[warp * rows + lane] = errors;
 }
 

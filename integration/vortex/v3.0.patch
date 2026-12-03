@@ -368,7 +368,7 @@ index b827b1e..d1cec6a 100644
          .fu_release     (fu_release),
          .writeback_if   (writeback_if),
 diff --git a/hw/rtl/core/VX_mem_unit.sv b/hw/rtl/core/VX_mem_unit.sv
-index 28e7b51..b5796bd 100644
+index 28e7b51..3c010db 100644
 --- a/hw/rtl/core/VX_mem_unit.sv
 +++ b/hw/rtl/core/VX_mem_unit.sv
 @@ -34,6 +34,12 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
@@ -384,13 +384,46 @@ index 28e7b51..b5796bd 100644
      output wire             empty,
  
      VX_lsu_mem_if.slave     lsu_mem_if [`VX_CFG_NUM_LSU_BLOCKS],
-@@ -182,6 +188,33 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+@@ -127,6 +133,22 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+         end
+     end
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    for (genvar b = 0; b < `VX_CFG_NUM_LSU_BLOCKS; ++b) begin : g_trace_global_store
++        for (genvar l = 0; l < `VX_CFG_NUM_LSU_LANES; ++l) begin : g_lane
++            always_ff @(posedge clk) begin
++                if (!reset && lsu_dcache_if[b].req_valid && lsu_dcache_if[b].req_ready
++                 && lsu_dcache_if[b].req_data.rw && lsu_dcache_if[b].req_data.mask[l])
++                    $display("VBW_EDGE tick=%0d event=lsu_write addr=%0h be=%0h",
++                             $time, {lsu_dcache_if[b].req_data.addr[l], {$clog2(LSU_WORD_SIZE){1'b0}}},
++                             lsu_dcache_if[b].req_data.byteen[l]);
++            end
++        end
++    end
++`endif
++`endif
++
+     // DMA arbiter: merge DXA writes and/or TCU reads onto single DMA port.
+ 
+     VX_mem_bus_if #(
+@@ -182,6 +204,43 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
  
          `ASSIGN_VX_MEM_BUS_IF (lmem_dma_if, dma_arb_out_if[0]);
  
 +    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
 +        `ifdef VX_CFG_EXT_DXA_ENABLE
 +            `ifdef VX_CFG_TCU_WGMMA_ENABLE
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++                always_ff @(posedge clk) begin
++                    if (!reset && dxa_lmem_bus_if.req_valid && dxa_lmem_bus_if.req_ready)
++                        $display("VBW_EDGE tick=%0d event=dxa_stage line=%0d be=%0h",
++                                 $time, dxa_lmem_bus_if.req_data.addr, dxa_lmem_bus_if.req_data.byteen);
++                end
++`endif
++`endif
++
 +                `RUNTIME_ASSERT(
 +                    ~(tcu_lmem_if.req_valid && dxa_lmem_bus_if.req_valid && dxa_lmem_bus_if.req_ready),
 +                    ("%t: %s-lmem-dma: DXA beat TCU during simultaneous LMEM DMA contention", $time, INSTANCE_ID))
@@ -418,7 +451,7 @@ index 28e7b51..b5796bd 100644
      `ifdef VX_CFG_EXT_DXA_ENABLE
          wire [`VX_CFG_LMEM_NUM_BANKS-1:0] dxa_bank_wr_fire;
          for (genvar i = 0; i < `VX_CFG_LMEM_NUM_BANKS; ++i) begin : g_dxa_bank_wr_fire
-@@ -223,6 +256,11 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+@@ -223,6 +282,11 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
          `UNUSED_VAR (lmem_dma_if.rsp_valid)
          `UNUSED_VAR (lmem_dma_if.rsp_data)
          assign lmem_dma_if.rsp_ready = 1'b0;
@@ -430,7 +463,7 @@ index 28e7b51..b5796bd 100644
  
      end
  
-@@ -257,6 +295,11 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+@@ -257,6 +321,11 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
  `ifdef PERF_ENABLE
      assign lmem_perf = '0;
  `endif
@@ -549,7 +582,7 @@ index 66e0212..bcc490c 100644
      assign sched_csr_if.active_warps = active_warps;
      assign sched_csr_if.thread_masks = thread_masks;
 diff --git a/hw/rtl/core/VX_scoreboard.sv b/hw/rtl/core/VX_scoreboard.sv
-index 54f9f1e..f577d5f 100644
+index 54f9f1e..01cfd04 100644
 --- a/hw/rtl/core/VX_scoreboard.sv
 +++ b/hw/rtl/core/VX_scoreboard.sv
 @@ -24,6 +24,10 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
@@ -594,7 +627,8 @@ index 54f9f1e..f577d5f 100644
  
      VX_ibuffer_if staging_if [PER_ISSUE_WARPS]();
      wire [PER_ISSUE_WARPS-1:0] operands_ready;
-@@ -277,8 +291,39 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+@@ -276,10 +290,41 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+     // holder is requested while it holds the lock.
      reg [PER_ISSUE_WARPS-1:0] fu_locked;
  
 +`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
@@ -635,8 +669,24 @@ index 54f9f1e..f577d5f 100644
  
          assign arb_data_in[w] = {
              staging_if[w].data.uuid,
+@@ -352,6 +397,15 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+ 
+     wire [EX_BITS-1:0] issue_ex = staging_ex_vec[arb_index];
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    always_ff @(posedge clk) begin
++        if (!reset && issue_fire && issue_ex == EX_ALU)
++            $display("VBW_EDGE tick=%0d event=alu_issue wid=%0d", $time, arb_index);
++    end
++`endif
++`endif
++
+     for (genvar e = 0; e < NUM_EX_UNITS; ++e) begin : g_fu_issue
+         assign fu_issue[e] = issue_fire && (issue_ex == EX_BITS'(e));
+     end
 diff --git a/hw/rtl/core/VX_sfu_unit.sv b/hw/rtl/core/VX_sfu_unit.sv
-index 660303e..922ac8a 100644
+index 660303e..66a53aa 100644
 --- a/hw/rtl/core/VX_sfu_unit.sv
 +++ b/hw/rtl/core/VX_sfu_unit.sv
 @@ -21,6 +21,9 @@ import VX_raster_pkg::*;
@@ -649,7 +699,7 @@ index 660303e..922ac8a 100644
      input wire              clk,
      input wire              reset,
  
-@@ -214,10 +217,29 @@ import VX_raster_pkg::*;
+@@ -214,10 +217,44 @@ import VX_raster_pkg::*;
          .dxa_req_bus_if (dxa_req_bus_if)
      );
  
@@ -668,6 +718,21 @@ index 660303e..922ac8a 100644
 +    assign release_if[1].valid = mma_txbar_bus_if.valid;
 +    assign release_if[1].data  = mma_txbar_bus_if.data;
 +    assign mma_txbar_bus_if.ready = release_if[1].ready;
++
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    // Observe the consumer of the unbuffered arbiter as well as its winning source.
++    always_ff @(posedge clk) begin
++        if (!reset && txbar_bus_if.valid && txbar_bus_if.ready)
++            $display("VBW_EDGE tick=%0d event=txbar mma=%0d addr=%0d",
++                     $time, mma_txbar_bus_if.valid && mma_txbar_bus_if.ready, txbar_bus_if.data.addr);
++        if (!reset && dxa_req_bus_if.req_valid && dxa_req_bus_if.req_ready)
++            $display("VBW_EDGE tick=%0d event=dxa_issue wid=%0d coord=%0d dest=%0h",
++                     $time, dxa_req_bus_if.req_data.wid, dxa_req_bus_if.req_data.coords[0],
++                     dxa_req_bus_if.req_data.smem_addr);
++    end
++`endif
++`endif
 +
 +    VX_txbar_arb #(.NUM_REQS(2), .OUT_BUF(0)) release_arb (
 +        .clk, .reset, .bus_in_if(release_if), .bus_out_if(txbar_bus_if)
@@ -727,8 +792,29 @@ index 2684501..9ae22cd 100644
  `endif
  
  `ifdef EXT_GFX_ANY_ENABLE
+diff --git a/hw/rtl/dxa/VX_dxa_worker.sv b/hw/rtl/dxa/VX_dxa_worker.sv
+index 8f2a950..90a29c0 100644
+--- a/hw/rtl/dxa/VX_dxa_worker.sv
++++ b/hw/rtl/dxa/VX_dxa_worker.sv
+@@ -42,6 +42,16 @@ module VX_dxa_worker import VX_gpu_pkg::*, VX_dxa_pkg::*; #(
+     localparam SMEM_BYTES      = DXA_LMEM_WORD_SIZE;
+     localparam SMEM_ADDR_WIDTH = DXA_LMEM_ADDR_W;
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    always_ff @(posedge clk) begin
++        if (!reset && gmem_bus_if.req_valid && gmem_bus_if.req_ready)
++            $display("VBW_EDGE tick=%0d event=dxa_read addr=%0h bytes=%0d",
++                     $time, {gmem_bus_if.req_data.addr, {GMEM_OFF_BITS{1'b0}}}, GMEM_BYTES);
++    end
++`endif
++`endif
++
+     localparam MAX_OUTSTANDING = `VX_CFG_DXA_MAX_INFLIGHT;
+     localparam TAG_W = `CLOG2(MAX_OUTSTANDING);
+     localparam SEQ_W = `CLOG2(MAX_OUTSTANDING + 1);
 diff --git a/sim/rtlsim/Makefile b/sim/rtlsim/Makefile
-index 9856159..12e133d 100644
+index 9856159..b3338c8 100644
 --- a/sim/rtlsim/Makefile
 +++ b/sim/rtlsim/Makefile
 @@ -122,6 +122,16 @@ ifneq (,$(filter -DVX_CFG_EXT_RTU_ENABLE, $(XCONFIGS)))

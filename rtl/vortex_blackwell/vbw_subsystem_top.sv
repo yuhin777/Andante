@@ -498,6 +498,8 @@ module vbw_subsystem_top
   assign no_issue_cycle = exec_valid && !dot_issue_fire;
 
   always_comb begin
+    trace_o.legal_mma_live            = (cmd_rec[0].valid && !cmd_rec[0].is_malformed) ||
+                                        (cmd_rec[1].valid && !cmd_rec[1].is_malformed);
     trace_o.dot_issue_valid           = dot_issue_fire;
     trace_o.dot_issue_rec             = exec_rec;
     trace_o.dot_issue_slice           = exec_slice;
