@@ -194,12 +194,14 @@ module vbw_dep_tracker
     logic [NUM_RECORDS-1:0][9:0] ack_cnt_q, ack_cnt_d;
 
     always_comb begin
-      logic                        ack_rec_id;
+      vbw_tc_wr_tag_t              ack_tag;
       logic [NUM_RECORDS-1:0][4:0] rec_ack_inc;
+      logic                        _unused_ack_tag;
 
-      ack_rec_id  = 1'b0;
-      rec_ack_inc = '0;
-      ack_cnt_d   = ack_cnt_q;
+      ack_tag         = '0;
+      rec_ack_inc     = '0;
+      ack_cnt_d       = ack_cnt_q;
+      _unused_ack_tag = 1'b0;
 
       if (rec_retire_valid_i) begin
         ack_cnt_d[rec_retire_id_i] = 10'd0;
@@ -210,8 +212,9 @@ module vbw_dep_tracker
 
       for (int b = 0; b < TMEM_BANKS; b++) begin
         if (tc_wr_ack_valid_i[b]) begin
-          ack_rec_id = tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1];
-          rec_ack_inc[ack_rec_id] = rec_ack_inc[ack_rec_id] + 5'd1;
+          ack_tag = vbw_tc_wr_tag_t'(tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1:0]);
+          rec_ack_inc[ack_tag.rec_id] = rec_ack_inc[ack_tag.rec_id] + 5'd1;
+          _unused_ack_tag |= &{1'b0, ack_tag};
         end
       end
 

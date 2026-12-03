@@ -9,8 +9,10 @@ build=$(cd "$build" && pwd)
 jobs=${JOBS:-4}
 
 if [[ ${VBW_SKIP_LINT:-0} != 1 ]]; then
-    echo "=== Verilator strict lint (-Wall, zero waivers): vbw_subsystem_top ==="
+    echo "=== Verilator strict lint (-Wall, zero waivers): vbw_subsystem_top (ENABLE_TEST_STALLS=0 & 1) ==="
     verilator --lint-only --assert -Wall \
+        --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
+    verilator --lint-only --assert -Wall -GENABLE_TEST_STALLS="1'b1" \
         --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
     echo "PASS lint vbw_subsystem_top"
 fi

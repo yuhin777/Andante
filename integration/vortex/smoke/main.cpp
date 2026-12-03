@@ -404,6 +404,32 @@ int main() {
         }
     }
 
+    // Verify all four cross-command RAW pairs were accepted back-to-back within
+    // < 64 cycles (shorter than 1 MMA's 64-slice execution), proving live
+    // simultaneous 2-record queue overlap rather than serialized execution.
+    {
+        const struct {
+            const char* name;
+            uint32_t t0;
+            uint32_t t1;
+        } raw_pairs[4] = {
+            {"CTA 1 Phase 2a (delta=0)",        markers[1].raw_launch_cycles[0], markers[1].raw_launch_cycles[1]},
+            {"CTA 1 Phase 2b (delta=+4)",       markers[1].raw_launch_cycles[2], markers[1].raw_launch_cycles[3]},
+            {"CTA 2 Tile 4 (scale-in-older-D)", markers[2].raw_launch_cycles[0], markers[2].raw_launch_cycles[1]},
+            {"CTA 3 Part 3b (TMEM-A-in-D)",     markers[3].raw_launch_cycles[0], markers[3].raw_launch_cycles[1]},
+        };
+        for (const auto& p : raw_pairs) {
+            const uint32_t span = p.t1 - p.t0;
+            std::printf("Cross-command RAW pair %s launch span: %u cycles ([%u..%u])\n",
+                        p.name, span, p.t0, p.t1);
+            if (p.t1 <= p.t0 || span >= 64u) {
+                std::fprintf(stderr, "%s: back-to-back MMAs did not overlap in 2-record queue (span=%u cycles >= 64)!\n",
+                             p.name, span);
+                ++errors;
+            }
+        }
+    }
+
     // Precompute intermediate tiles needed for cross-command RAW verifications:
     // - CTA 2 Tile 4: scale_a[r] produced by Panel 6 BF16 at column 0
     // - CTA 3 Tile 6: TMEM A [r][0..7] produced by Panel 4 BF16 at columns [8..15]

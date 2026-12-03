@@ -21,6 +21,54 @@ __attribute__((noinline)) void from_lane1_only(Operation operation) {
         operation();
 }
 
+struct mma_desc {
+    uint32_t a, b, d, flags, scale_a, scale_b, bar_id;
+};
+
+// Register-only 2-MMA launch helper: loads all descriptor words and executes
+// all four WGATHERs into caller-saved x31/x30 (m0) and x29/x28 (m1) BEFORE
+// issuing m0 and m1 back-to-back inside a single 32-byte-aligned block within
+// one 64-byte I-cache line. Eliminates inter-launch DRAM stores and I-cache
+// misses so both MMAs overlap live in the 2-record queue.
+__attribute__((noinline)) void launch_2_mmas(
+    const mma_desc& m0, const mma_desc& m1,
+    uint32_t* out0, uint32_t* out1, uint32_t* cyc_out) {
+    if (get_sub_group_id() == 0 && vx_thread_id() == 0) {
+        register uint32_t d1_0 __asm__("x31") = m0.a;
+        register uint32_t d2_0 __asm__("x30") = m0.scale_a;
+        register uint32_t d1_1 __asm__("x29") = m1.a;
+        register uint32_t d2_1 __asm__("x28") = m1.scale_a;
+        const uint32_t b0 = m0.b, d0 = m0.d, f0 = m0.flags, sb0 = m0.scale_b, bar0 = m0.bar_id;
+        const uint32_t b1 = m1.b, d1 = m1.d, f1 = m1.flags, sb1 = m1.scale_b, bar1 = m1.bar_id;
+        uint32_t s0, s1, t0, t1;
+        __asm__ volatile (
+            ".insn r4 0x2b, 0, 0, %[d1_0], %[b0], %[d0], %[f0]\n\t"
+            ".insn r4 0x2b, 0, 0, %[d2_0], %[sb0], %[bar0], x0\n\t"
+            ".insn r4 0x2b, 0, 0, %[d1_1], %[b1], %[d1], %[f1]\n\t"
+            ".insn r4 0x2b, 0, 0, %[d2_1], %[sb1], %[bar1], x0\n\t"
+            ".balign 32\n\t"
+            "csrr %[t0], mcycle\n\t"
+            ".insn r 0x0b, 3, 0x35, %[s0], %[d1_0], %[d2_0]\n\t"
+            ".insn r 0x0b, 3, 0x35, %[s1], %[d1_1], %[d2_1]\n\t"
+            "beqz %[s1], 1f\n\t"
+            "1:\n\t"
+            "csrr %[t1], mcycle\n\t"
+            : [d1_0] "+&r"(d1_0), [d2_0] "+&r"(d2_0),
+              [d1_1] "+&r"(d1_1), [d2_1] "+&r"(d2_1),
+              [s0] "=&r"(s0), [s1] "=&r"(s1),
+              [t0] "=&r"(t0), [t1] "=&r"(t1)
+            : [b0] "r"(b0), [d0] "r"(d0), [f0] "r"(f0), [sb0] "r"(sb0), [bar0] "r"(bar0),
+              [b1] "r"(b1), [d1] "r"(d1), [f1] "r"(f1), [sb1] "r"(sb1), [bar1] "r"(bar1)
+            : "memory");
+        *out0 = s0;
+        *out1 = s1;
+        if (cyc_out) {
+            cyc_out[0] = t0;
+            cyc_out[1] = t1;
+        }
+    }
+}
+
 // Register-only 3-MMA launch helper for CTA 1 Phase 4 (no stack/DRAM traffic
 // between L1, L2, and stalled L3). Reuses the WGATHER descriptor pair across
 // all three launches so L3 enters ST_MMA_ISSUE ~10 cycles after L1 starts and
@@ -245,11 +293,11 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
         from_issuer([&] {
             vx_dxa_issue_1d_wg(0, copy_done.id(), local + panel_bytes, 2u * (panel_bytes / 4u));
             vx_dxa_issue_1d_wg(0, copy_done.id(), local + 2u * panel_bytes, 1u * (panel_bytes / 4u));
-            status.mma_ok[0] = vx_blackwell_mma(
-                a0, b0, 0, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0, 0, warmup_done.id());
-            status.mma_ok[1] = vx_blackwell_mma(
-                a0, b0, 128, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0, 0, warmup_done.id());
         });
+        launch_2_mmas(
+            {a0, b0, 0u,   VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, warmup_done.id()},
+            {a0, b0, 128u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, warmup_done.id()},
+            &status.mma_ok[0], &status.mma_ok[1], nullptr);
         copy_done.wait(copy_phase);
         warmup_done.wait(warmup_phase);
     }
@@ -260,13 +308,11 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
         vortex::barrier mma_done(2);
         if (warp == 0u) mma_done.expect_tx(2);
         const uint32_t mma_phase = mma_done.arrive();
-        from_issuer([&] {
-            status.mma_ok[2] = vx_blackwell_mma(
-                a0, b0, d_hi, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0, 0, mma_done.id());
-            status.mma_ok[3] = vx_blackwell_mma(
-                a1, b1, d_hi, VX_BLACKWELL_BF16 | VX_BLACKWELL_ACCUMULATE | VX_BLACKWELL_N64,
-                0, 0, mma_done.id());
-        });
+        launch_2_mmas(
+            {a0, b0, d_hi, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, mma_done.id()},
+            {a1, b1, d_hi, VX_BLACKWELL_BF16 | VX_BLACKWELL_ACCUMULATE | VX_BLACKWELL_N64,
+             0u, 0u, mma_done.id()},
+            &status.mma_ok[2], &status.mma_ok[3], &status.raw_launch_cycles[0]);
         mma_done.wait(mma_phase);
 
         if (warp == 0u) store_tile_from_tmem(d_hi, 1u, output, row);
@@ -286,13 +332,11 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
         vortex::barrier mma_done(2);
         if (warp == 0u) mma_done.expect_tx(2);
         const uint32_t mma_phase = mma_done.arrive();
-        from_issuer([&] {
-            status.mma_ok[4] = vx_blackwell_mma(
-                a0, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0, 0, mma_done.id());
-            status.mma_ok[5] = vx_blackwell_mma(
-                a1, b1, 4u, VX_BLACKWELL_BF16 | VX_BLACKWELL_ACCUMULATE | VX_BLACKWELL_N64,
-                0, 0, mma_done.id());
-        });
+        launch_2_mmas(
+            {a0, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, mma_done.id()},
+            {a1, b1, 4u, VX_BLACKWELL_BF16 | VX_BLACKWELL_ACCUMULATE | VX_BLACKWELL_N64,
+             0u, 0u, mma_done.id()},
+            &status.mma_ok[4], &status.mma_ok[5], &status.raw_launch_cycles[2]);
         mma_done.wait(mma_phase);
 
         if (warp == 0u) store_tile_from_tmem(4u, 2u, output, row);
@@ -314,14 +358,14 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
         const uint32_t p_l2 = b_l2.arrive();
 
         if (warp == 0u) {
+            launch_2_mmas(
+                {a0, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, b_l1.id()},
+                {a0 + 64u, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, b_m.id()},
+                &status.mma_ok[6], &status.mma_rej[0], nullptr);
             from_issuer([&] {
-                status.mma_ok[6] = vx_blackwell_mma(
-                    a0, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0, 0, b_l1.id());
-                status.mma_rej[0] = vx_blackwell_mma(
-                    a0 + 64u, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0, 0, b_m.id());
                 status.mma_ok[7] = vx_blackwell_mma(
                     a1, b1, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_ACCUMULATE | VX_BLACKWELL_N64,
-                    0, 0, b_l2.id());
+                    0u, 0u, b_l2.id());
             });
             b_l2.wait(p_l2);
         } else if (warp == 1u) {
@@ -393,11 +437,11 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
                     }
                 }
             } else if (warp == 1u) {
-                // Straight-line dependent ALU delay (~26 ops) so Warp 1 reaches
+                // Straight-line dependent ALU delay (~28 ops) so Warp 1 reaches
                 // vx_blackwell_tmem_ld shortly after Warp 0's L3 enters ST_MMA_ISSUE.
                 uint32_t d = lane + 1u;
                 __asm__ volatile (
-                    ".rept 26\n\taddi %0, %0, 1\n\t.endr\n\t"
+                    ".rept 28\n\taddi %0, %0, 1\n\t.endr\n\t"
                     : "+r"(d));
                 const uint32_t t_win_start = static_cast<uint32_t>(csr_read(VX_CSR_MCYCLE));
                 vx_blackwell_window_t win;
@@ -413,18 +457,16 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
                 }
             } else {
                 // Single-register straight-line ALU work (zero stack spills):
-                // 29 dependent ops place Warp 2's measurement window well after
-                // Warp 1's tmem_ld beat 0 reaches the scoreboard (~25 cycles
-                // after t_win_start), followed by 2 dependent ALU ops serialized
-                // before t_alu that must still complete while L3 is stalled and
-                // Warp 1 is held at beat 0.
+                // 30 dependent ops place Warp 2's measurement window well after
+                // Warp 1's tmem_ld beat 0 reaches VX_scoreboard, followed by a
+                // 32-byte-aligned dependent ALU sequence serialized before t_alu
+                // that must complete while L3 is stalled and Warp 1 is held.
                 uint32_t a = lane + 1u;
                 uint32_t t_alu_start, t_alu;
                 __asm__ volatile (
                     ".rept 29\n\taddi %[a], %[a], 1\n\t.endr\n\t"
                     "csrr %[t0], mcycle\n\t"
                     "addi %[a], %[a], 3\n\t"
-                    "addi %[a], %[a], 5\n\t"
                     "beqz %[a], 1f\n\t"
                     "1:\n\t"
                     "csrr %[t1], mcycle\n\t"
@@ -539,13 +581,11 @@ void run_cta2(uint8_t* local, uint32_t* output, cta_status& status,
     // Younger MXFP4 consumes scale_a = 64 (overlapping older D!) and writes D = [128, 192).
     if (warp == 0u) raw_done.expect_tx(2);
     const uint32_t raw_phase = raw_done.arrive();
-    from_issuer([&] {
-        status.mma_ok[1] = vx_blackwell_mma(
-            a_sc, b_sc, 64u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, raw_done.id());
-        status.mma_ok[2] = vx_blackwell_mma(
-            a_fp4, b_fp4, 128u, VX_BLACKWELL_MXFP4 | VX_BLACKWELL_N64,
-            64u, scale_b, raw_done.id());
-    });
+    launch_2_mmas(
+        {a_sc, b_sc, 64u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, raw_done.id()},
+        {a_fp4, b_fp4, 128u, VX_BLACKWELL_MXFP4 | VX_BLACKWELL_N64,
+         64u, scale_b, raw_done.id()},
+        &status.mma_ok[1], &status.mma_ok[2], &status.raw_launch_cycles[0]);
     raw_done.wait(raw_phase);
 
     if (warp == 0u) store_tile_from_tmem(128u, 4u, output, row);
@@ -608,12 +648,10 @@ void run_cta3(uint8_t* local, uint32_t* output, cta_status& status,
     // directly from older D and writes D = [128, 192).
     if (warp == 0u) mma_done.expect_tx(2);
     mma_phase = mma_done.arrive();
-    from_issuer([&] {
-        status.mma_ok[1] = vx_blackwell_mma(
-            a_smem, b, 64u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, mma_done.id());
-        status.mma_ok[2] = vx_blackwell_mma(
-            72u, b, 128u, flags_bf16, 0u, 0u, mma_done.id());
-    });
+    launch_2_mmas(
+        {a_smem, b, 64u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, mma_done.id()},
+        {72u, b, 128u, flags_bf16, 0u, 0u, mma_done.id()},
+        &status.mma_ok[1], &status.mma_ok[2], &status.raw_launch_cycles[0]);
     mma_done.wait(mma_phase);
 
     if (warp == 0u) store_tile_from_tmem(128u, 6u, output, row);

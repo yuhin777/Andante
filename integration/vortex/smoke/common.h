@@ -26,6 +26,7 @@ struct cta_status {
     uint32_t window_errors[cta_threads];
     uint32_t order_cycles[4];
     uint32_t stall_cycles[6];
+    uint32_t raw_launch_cycles[4];
 };
 
 // Packed pair of unequal K32 E8M0 scales: bits [7:0] for K=0..31, bits [15:8] for K=32..63.

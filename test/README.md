@@ -6,7 +6,7 @@ Run these commands from the repository root on the RTX 5080 verification host. T
 
 | Command | What it checks |
 | --- | --- |
-| `test/run.sh lint` | Verilator elaboration and lint of `blackwell_async_subsystem_top` (`rtl/allegro/files.f`) and waiver-free `--assert -Wall` lint of `vbw_subsystem_top` (`rtl/vortex_blackwell/files.f`). |
+| `test/run.sh lint` | Verilator elaboration and lint of `blackwell_async_subsystem_top` (`rtl/allegro/files.f`) and waiver-free `--assert -Wall` lint of `vbw_subsystem_top` (`rtl/vortex_blackwell/files.f`, both `ENABLE_TEST_STALLS=0` and `ENABLE_TEST_STALLS=1`). |
 | `test/run.sh unit` | Self-checking Allegro SystemVerilog benches, both dot configurations, simulation-assertion cases, SMEM/TMA/mbarrier cocotb integration tests, and the standalone Vortex Blackwell acceptance suite. |
 | `test/run.sh vortex_blackwell` | Waiver-free `--assert -Wall` lint, independent `reference.py` golden vector generation, all 5 standalone Vortex Blackwell acceptance benches (`tb_row_group_transition`, `tb_layout_arithmetic`, `tb_arbitration_stress`, `tb_cross_cmd_handoff`, `tb_delayed_completion`), and the `+CORRUPT_VEC` negative check. |
 | `test/run.sh workloads` | One top-level model shared by linear replay, commit ordering, accumulation, FA4 timing and FA4 replay. |

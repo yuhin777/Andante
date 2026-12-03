@@ -14,6 +14,8 @@ if [[ $mode == lint || $mode == all ]]; then
     verilator --lint-only --assert -Wno-fatal --top-module "$top" -f rtl/allegro/files.f
     verilator --lint-only --assert -Wall \
         --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
+    verilator --lint-only --assert -Wall -GENABLE_TEST_STALLS="1'b1" \
+        --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
 fi
 # Each negative case must stop at its designated simulation assertion.
 expect_assertion() {
