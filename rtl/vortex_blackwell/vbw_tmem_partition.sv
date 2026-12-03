@@ -516,6 +516,7 @@ module vbw_tmem_partition
     end
 
     assign rd_grant              = rd_win_valid;
+    // Asserted on bank gb whenever any requesting read client targets the bank word granted for write on that edge.
     assign same_word_defer_o[gb] = |(rd_raw_cand_vld & rd_same_word);
 
     // SRAM read metadata pipeline
@@ -773,6 +774,9 @@ module vbw_tmem_partition
   initial begin
     assert (L_ACK >= 2)
       else $fatal(1, "vbw_tmem_partition: L_ACK must be >= 2");
+    // Ensure ACK credits cover the un-stalled L_ACK pipeline so ENABLE_TEST_STALLS=1 matches =0 when no stalls are injected.
+    assert (L_ACK <= ACK_FIFO_DEPTH)
+      else $fatal(1, "vbw_tmem_partition: L_ACK must be <= ACK_FIFO_DEPTH");
     assert (NUM_WIN_PORTS >= 1)
       else $fatal(1, "vbw_tmem_partition: NUM_WIN_PORTS must be >= 1");
     assert (TC_RD_TAG_W >= 1 && TC_WR_TAG_W >= 1 && WIN_RD_TAG_W >= 1 && WIN_WR_TAG_W >= 1)

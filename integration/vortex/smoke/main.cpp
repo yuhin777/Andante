@@ -385,19 +385,18 @@ int main() {
                          m1.stall_cycles[1] - m1.stall_cycles[0]);
             ++errors;
         }
-        if (!(m1.stall_cycles[2] >= m1.stall_cycles[0]
-              && m1.stall_cycles[2] < m1.stall_cycles[1]
+        if (!(m1.stall_cycles[2] < m1.stall_cycles[1]
               && m1.stall_cycles[1] < m1.stall_cycles[3])) {
-            std::fprintf(stderr, "CTA 1: Warp 1 TMEM window [%u..%u] did not block behind L3 stall [%u..%u]!\n",
+            std::fprintf(stderr, "CTA 1: Warp 1 TMEM window [%u..%u] did not queue before and finish after L3 stall [%u..%u]!\n",
                          m1.stall_cycles[2], m1.stall_cycles[3],
                          m1.stall_cycles[0], m1.stall_cycles[1]);
             ++errors;
         }
-        if (!(m1.stall_cycles[5] >= m1.stall_cycles[2] + 10u
+        if (!(m1.stall_cycles[5] >= m1.stall_cycles[2]
               && m1.stall_cycles[4] > m1.stall_cycles[5]
               && m1.stall_cycles[4] < m1.stall_cycles[1]
               && m1.stall_cycles[4] < m1.stall_cycles[3])) {
-            std::fprintf(stderr, "CTA 1: Warp 2 ALU [%u..%u] did not run after Warp 1 window queued (%u) and finish before L3 (%u) / window (%u)!\n",
+            std::fprintf(stderr, "CTA 1: Warp 2 ALU [%u..%u] did not start after Warp 1 window queued (%u) and finish strictly before L3 (%u) / window (%u)!\n",
                          m1.stall_cycles[5], m1.stall_cycles[4], m1.stall_cycles[2],
                          m1.stall_cycles[1], m1.stall_cycles[3]);
             ++errors;

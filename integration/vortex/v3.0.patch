@@ -594,19 +594,38 @@ index 54f9f1e..f577d5f 100644
  
      VX_ibuffer_if staging_if [PER_ISSUE_WARPS]();
      wire [PER_ISSUE_WARPS-1:0] operands_ready;
-@@ -279,7 +293,18 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+@@ -277,8 +291,36 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+     reg [PER_ISSUE_WARPS-1:0] fu_locked;
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    // Hold a TMEM window burst's lock-acquiring beat 0 until the TC queue is
++    // empty and VX_blackwell_unit is idle, preventing a stalled 3rd MMA from
++    // letting another warp's window hold fu_locked across unrelated warps.
++    // While any ready window beat 0 is waiting here, yield new single-beat
++    // TC ops (MMAs) so a continuous MMA stream cannot starve the window.
++    wire [PER_ISSUE_WARPS-1:0] win_start_blocked;
++    for (genvar w = 0; w < PER_ISSUE_WARPS; ++w) begin : g_win_start_blocked
++        assign win_start_blocked[w] = staging_if[w].valid
++                                   && operands_ready[w]
++                                   && fu_locked[w]
++                                   && (staging_if[w].data.ex_type == EX_TCU)
++                                   && staging_if[w].data.fu_lock
++                                   && ~staging_if[w].data.fu_unlock
++                                   && (~fu_empty[EX_TCU] || ~blackwell_unit_idle);
++    end
++    wire any_win_start_blocked = |win_start_blocked;
++`endif
++
      for (genvar w = 0; w < PER_ISSUE_WARPS; ++w) begin : g_arb_data_in
          // operands_ready carries data-hazard + FU-congestion; fu_locked adds the
          // FU-lock gate so only the lock holder is requested during a sequence.
 +    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
-+        // Hold a TMEM window burst's lock-acquiring beat 0 until the TC queue is
-+        // empty and VX_blackwell_unit is idle, preventing a stalled 3rd MMA from
-+        // letting another warp's window hold fu_locked across unrelated warps.
-+        wire win_start_blocked = (staging_if[w].data.ex_type == EX_TCU)
-+                              && staging_if[w].data.fu_lock
-+                              && ~staging_if[w].data.fu_unlock
-+                              && (~fu_empty[EX_TCU] || ~blackwell_unit_idle);
-+        assign arb_valid_in[w] = staging_if[w].valid && operands_ready[w] && fu_locked[w] && ~win_start_blocked;
++        wire tcu_yield_to_win = any_win_start_blocked
++                             && (staging_if[w].data.ex_type == EX_TCU)
++                             && staging_if[w].data.fu_lock
++                             && staging_if[w].data.fu_unlock;
++        assign arb_valid_in[w] = staging_if[w].valid && operands_ready[w] && fu_locked[w]
++                              && ~win_start_blocked[w] && ~tcu_yield_to_win;
 +    `else
          assign arb_valid_in[w] = staging_if[w].valid && operands_ready[w] && fu_locked[w];
 +    `endif
@@ -726,7 +745,7 @@ index 9856159..12e133d 100644
  RTL_PKGS += $(RTL_DIR)/VX_trace_pkg.sv
  
  SRCS = $(SW_COMMON_DIR)/util.cpp $(SIM_COMMON_DIR)/mem.cpp $(SW_COMMON_DIR)/softfloat_ext.cpp $(SW_COMMON_DIR)/rvfloats.cpp $(SIM_COMMON_DIR)/dram_sim.cpp $(SIM_COMMON_DIR)/elf_loader.cpp $(SIM_COMMON_DIR)/host_monitor.cpp $(SIM_COMMON_DIR)/cout_drainer.cpp
-@@ -136,7 +146,11 @@ VL_FLAGS += --language 1800-2012 --assert -Wall -Wpedantic
+@@ -136,7 +146,10 @@ VL_FLAGS += --language 1800-2012 --assert -Wall -Wpedantic
  # UNUSED*/PINCONNECTEMPTY warnings in existing IP that older releases did not.
  VL_FLAGS += -Wno-DECLFILENAME -Wno-REDEFMACRO -Wno-fatal
  VL_FLAGS += --x-initial unique --x-assign unique
@@ -734,12 +753,11 @@ index 9856159..12e133d 100644
 +VL_FLAGS += $(CURDIR)/verilator.vlt
 +ifneq (,$(filter -DVX_CFG_VORTEX_BLACKWELL_ENABLE, $(XCONFIGS)))
 +    VL_FLAGS += --hierarchical --output-split 12000 $(ANDANTE_ROOT)/integration/vortex/vortex_blackwell.vlt
-+    VL_HIER := 1
 +endif
  VL_FLAGS += -DVX_CFG_XLEN=$(XLEN) -DVX_CFG_XLEN_$(XLEN)
  # Scalar config values come from the included VX_config.vh; passing the full
  # resolved XCONFIGS here would fight the header and break parameter constancy.
-@@ -148,7 +162,7 @@ VL_FLAGS += $(CONFIGS) $(filter -DVX_CFG_TCU_TYPE_% -DVX_CFG_FPU_TYPE_%,$(XCONFI
+@@ -148,7 +161,7 @@ VL_FLAGS += $(CONFIGS) $(filter -DVX_CFG_TCU_TYPE_% -DVX_CFG_FPU_TYPE_%,$(XCONFI
  VL_FLAGS += $(RTL_INCLUDE)
  VL_FLAGS += $(RTL_PKGS)
  VL_FLAGS += $(RTL_PRE_SRCS)
@@ -748,7 +766,7 @@ index 9856159..12e133d 100644
  
  # Extract RTL directories from include directories
  RTL_DIRS := $(patsubst -I%,%,$(filter -I%,$(RTL_INCLUDE)))
-@@ -156,7 +170,7 @@ RTL_DIRS := $(patsubst -I%,%,$(filter -I%,$(RTL_INCLUDE)))
+@@ -156,7 +169,7 @@ RTL_DIRS := $(patsubst -I%,%,$(filter -I%,$(RTL_INCLUDE)))
  # Discover RTL source files from source directories. Prune synthesis/bitstream
  # output trees (hw/syn/...): those are not rtlsim RTL sources, and their churning
  # Vivado scratch files (.Xil) otherwise race the build with dangling prerequisites.
@@ -757,11 +775,11 @@ index 9856159..12e133d 100644
  
  # Enable Verilator multithreaded simulation
  THREADS ?= $(shell python3 -c 'import multiprocessing as mp; print(mp.cpu_count())')
-@@ -201,11 +215,27 @@ PROJECT := rtlsim
+@@ -201,11 +214,27 @@ PROJECT := rtlsim
  
  all: $(DESTDIR)/$(PROJECT)
  
-+ifdef VL_HIER
++ifneq (,$(filter -DVX_CFG_VORTEX_BLACKWELL_ENABLE, $(XCONFIGS)))
 +ifndef DEBUG
 +VL_HIER_MAKEFLAGS := OPT_FAST=-O2 OPT_GLOBAL=-O2
 +endif

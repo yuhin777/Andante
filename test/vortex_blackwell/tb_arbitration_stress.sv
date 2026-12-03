@@ -13,7 +13,7 @@
 
 `default_nettype none
 
-module tb_arbitration_stress;
+module tb_arbitration_stress #(parameter bit ENABLE_TEST_STALLS = 1'b1);
   import vbw_pkg::*;
 
   localparam int LOCAL_MEM_BYTES = 65536;
@@ -91,7 +91,7 @@ module tb_arbitration_stress;
     .L_ACK             (L_ACK),
     .LOCAL_MEM_BYTES   (LOCAL_MEM_BYTES),
     .BAR_ADDR_W        (BAR_ADDR_W),
-    .ENABLE_TEST_STALLS(1'b1)
+    .ENABLE_TEST_STALLS(ENABLE_TEST_STALLS)
   ) dut (
     .clk                     (clk),
     .rst_n                   (rst_n),
@@ -326,9 +326,9 @@ module tb_arbitration_stress;
       end
 
       // 2) Active-ownership A / B / scale release-timing check (>= last_consuming_issue + 1)
-      //    Grants are checked BEFORE applying releases from the current edge, so any refill
-      //    before release OR on the release edge e itself sees busy=1 with the previous owner
-      //    and fails immediately.
+      //    3C1 grant monitor: grants are checked BEFORE same-edge releases update *_busy
+      //    and *_rel_edge, so the active-ownership *_busy check catches premature and
+      //    same-edge-e refills before *_busy/*_rel_edge update on edge e.
       begin
         vbw_tc_rd_tag_t rtag;
         // SMEM A / B refill grants
@@ -1288,6 +1288,14 @@ module tb_arbitration_stress;
     end
     win_store_p0(300);
 
+    for (int s = 0; s < A_SLOTS; s++) begin
+      a_rel_edge[s]  = -1;
+      sa_rel_edge[s] = -1;
+    end
+    for (int j = 0; j < B_SLOTS; j++) begin
+      b_rel_edge[j]  = -1;
+      sb_rel_edge[j] = -1;
+    end
     smem_a_repl_checked = 0;
     tmem_a_repl_checked = 0;
     sa_repl_checked     = 0;
@@ -1343,9 +1351,10 @@ module tb_arbitration_stress;
              smem_a_repl_checked, tmem_a_repl_checked, sa_repl_checked,
              smem_b_repl_checked, sb_repl_checked);
 
-    // =========================================================================
-    // Sub-test C2: EXACT proposal.md Section 2.6 credit-stall table (edges 0..17)
-    // =========================================================================
+    if (ENABLE_TEST_STALLS) begin
+      // =========================================================================
+      // Sub-test C2: EXACT proposal.md Section 2.6 credit-stall table (edges 0..17)
+      // =========================================================================
     $display("=== Test 3C2: Exact Section 2.6 credit-stall table (edges 0..17) ===");
     load_smem_a(0, bf16_a);
     load_smem_b(1024, bf16_b);
@@ -1543,8 +1552,9 @@ module tb_arbitration_stress;
       $fatal(1, "Test 3C4 count mismatch iss=%0d enq=%0d wr_words=%0d",
              c_table_iss_cnt, c_table_enq_cnt, c_table_wr_word_cnt);
     end
-    verify_tile_d("Test 3C4 full_8_entry_fifo", 0, bf16_d_ovw);
-    $display("  PASS Test 3C4: D FIFO reached exact occupancy=8 (0 inflight, 0 credits) and drained bit-exact");
+      verify_tile_d("Test 3C4 full_8_entry_fifo", 0, bf16_d_ovw);
+      $display("  PASS Test 3C4: D FIFO reached exact occupancy=8 (0 inflight, 0 credits) and drained bit-exact");
+    end
   endtask
 
   initial begin
@@ -1613,7 +1623,9 @@ module tb_arbitration_stress;
     repeat (2) @(negedge clk);
 
     run_test_3a();
-    run_test_3b();
+    if (ENABLE_TEST_STALLS == 1'b1) begin
+      run_test_3b();
+    end
     run_test_3c();
 
     $display("PASS tb_arbitration_stress");

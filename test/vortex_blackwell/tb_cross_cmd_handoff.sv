@@ -24,7 +24,7 @@
 
 `default_nettype none
 
-module tb_cross_cmd_handoff;
+module tb_cross_cmd_handoff #(parameter bit ENABLE_TEST_STALLS = 1'b1);
   import vbw_pkg::*;
 
   localparam int LOCAL_MEM_BYTES = 65536;
@@ -101,7 +101,7 @@ module tb_cross_cmd_handoff;
     .L_ACK             (L_ACK),
     .LOCAL_MEM_BYTES   (LOCAL_MEM_BYTES),
     .BAR_ADDR_W        (BAR_ADDR_W),
-    .ENABLE_TEST_STALLS(1'b1)
+    .ENABLE_TEST_STALLS(ENABLE_TEST_STALLS)
   ) dut (
     .clk                     (clk),
     .rst_n                   (rst_n),
@@ -968,43 +968,55 @@ module tb_cross_cmd_handoff;
     // =========================================================================
     // Sub-test D1b: delta=0 accumulate with delayed older ACKs
     // =========================================================================
-    $display("=== Test 4D1b: delta=0 accumulate with delayed older ACKs ===");
-    @(negedge clk);
-    bar_ev_ready = 1'b1;
-    launch_cmd_now(32'd0,    32'd1024, 32'd64, 32'b00000, 32'd0, 32'd0, 8'hD9, rec_x);
-    launch_cmd_now(32'd3072, 32'd4096, 32'd64, 32'b00010, 32'd0, 32'd0, 8'hDA, rec_y);
+    if (ENABLE_TEST_STALLS) begin
+      $display("=== Test 4D1b: delta=0 accumulate with delayed older ACKs ===");
+      @(negedge clk);
+      bar_ev_ready = 1'b1;
+      launch_cmd_now(32'd0,    32'd1024, 32'd64, 32'b00000, 32'd0, 32'd0, 8'hD9, rec_x);
+      launch_cmd_now(32'd3072, 32'd4096, 32'd64, 32'b00010, 32'd0, 32'd0, 8'hDA, rec_y);
 
-    // Phase 1: Stall ACKs for 10 cycles starting as soon as X0 write grants -> holds X0 ACK & Y0 C
-    do @(negedge clk); while (rec_wr_grant_edge[rec_x][0] < 0);
-    test_tmem_wr_ack_stall_i = 16'hFFFF;
-    repeat (10) @(negedge clk);
-    if (rec_c_gr_edge[rec_y][0] >= 0) begin
-      $fatal(1, "Test 4D1b: Y0 C granted early while X0 ACK was stalled!");
-    end
-    test_tmem_wr_ack_stall_i = 16'h0000;
-
-    // Phase 2: Stall ACKs for 10 cycles once X15 ACKs -> delays X16 ACK & holds Y16 C
-    do @(negedge clk); while (rec_ack_edge[rec_x][15] < 0);
-    test_tmem_wr_ack_stall_i = 16'hFFFF;
-    repeat (10) @(negedge clk);
-    if (rec_c_gr_edge[rec_y][16] >= 0) begin
-      $fatal(1, "Test 4D1b: Y16 C granted early while X16 ACK was stalled!");
-    end
-    test_tmem_wr_ack_stall_i = 16'h0000;
-    wait_idle();
-
-    for (int s = 0; s < 64; s++) begin
-      if (rec_c_gr_edge[rec_y][s] < rec_ack_edge[rec_x][s] + 1) begin
-        $fatal(1, "Test 4D1b: Y[%0d] C granted at %0d < X[%0d] ack %0d + 1",
-               s, rec_c_gr_edge[rec_y][s], s, rec_ack_edge[rec_x][s]);
+      // Phase 1: Stall ACKs for 10 cycles starting as soon as X0 write grants -> holds X0 ACK & Y0 C
+      do @(negedge clk); while (rec_wr_grant_edge[rec_x][0] < 0);
+      test_tmem_wr_ack_stall_i = 16'hFFFF;
+      repeat (10) @(negedge clk);
+      if (rec_c_gr_edge[rec_y][0] >= 0) begin
+        $fatal(1, "Test 4D1b: Y0 C granted early while X0 ACK was stalled!");
       end
+      test_tmem_wr_ack_stall_i = 16'h0000;
+
+      // Phase 2: Wait for X1 ACK (X0 and X1 drain in parallel from groups 0 and 1
+      // on the first unstalled edge), then stall group 1 (banks 8..15) so X2 ACKs
+      // in group 0 while X3 stays stalled in group 1. Y0..Y2 fill 3 of 4 C FIFO
+      // entries, leaving entry 3 free and Y3 actively blocked by X3's stalled ACK.
+      do @(negedge clk); while (rec_ack_edge[rec_x][1] < 0);
+      test_tmem_wr_ack_stall_i = 16'hFF00;
+      repeat (10) @(negedge clk);
+      if (rec_c_gr_edge[rec_y][2] < 0) begin
+        $fatal(1, "Test 4D1b: Y2 C failed to progress while only X3 ACK was stalled!");
+      end
+      if (rec_c_gr_edge[rec_y][3] >= 0) begin
+        $fatal(1, "Test 4D1b: Y3 C granted early while X3 ACK was stalled!");
+      end
+      test_tmem_wr_ack_stall_i = 16'h0000;
+      wait_idle();
+
+      for (int s = 0; s < 64; s++) begin
+        if (rec_c_gr_edge[rec_y][s] < rec_ack_edge[rec_x][s] + 1) begin
+          $fatal(1, "Test 4D1b: Y[%0d] C granted at %0d < X[%0d] ack %0d + 1",
+                 s, rec_c_gr_edge[rec_y][s], s, rec_ack_edge[rec_x][s]);
+        end
+      end
+      if (rec_c_gr_edge[rec_y][0] != rec_ack_edge[rec_x][0] + 1) begin
+        $fatal(1, "Test 4D1b: Y0 C granted at %0d (expected exact X0 ack %0d + 1)",
+               rec_c_gr_edge[rec_y][0], rec_ack_edge[rec_x][0]);
+      end
+      if (rec_c_gr_edge[rec_y][3] != rec_ack_edge[rec_x][3] + 1) begin
+        $fatal(1, "Test 4D1b: Y3 C granted at %0d (expected exact X3 ack %0d + 1)",
+               rec_c_gr_edge[rec_y][3], rec_ack_edge[rec_x][3]);
+      end
+      verify_tile_d("Test 4D1b delta0_delayed_ack", 64, d0_ovw_dy);
+      $display("  PASS Test 4D1b: delta=0 delayed ACKs verified (Y0==ack(X0)+1, Y3==ack(X3)+1, all 64 slices >= ack+1, bit-exact D)");
     end
-    if (rec_c_gr_edge[rec_y][0] != rec_ack_edge[rec_x][0] + 1) begin
-      $fatal(1, "Test 4D1b: Y0 C granted at %0d (expected exact X0 ack %0d + 1)",
-             rec_c_gr_edge[rec_y][0], rec_ack_edge[rec_x][0]);
-    end
-    verify_tile_d("Test 4D1b delta0_delayed_ack", 64, d0_ovw_dy);
-    $display("  PASS Test 4D1b: delta=0 delayed ACKs verified (Y0==ack(X0)+1, all 64 slices >= ack+1, bit-exact D)");
 
     // =========================================================================
     // Sub-test D2: Offset delta=+16 accumulate with delayed older ACKs
@@ -1024,32 +1036,34 @@ module tb_cross_cmd_handoff;
     launch_cmd_now(32'd0, 32'd1024, 32'd64, 32'b00000, 32'd0, 32'd0, 8'hD3, rec_x);
     launch_cmd_now(32'd3072, 32'd4096, 32'd80, 32'b00010, 32'd0, 32'd0, 8'hD4, rec_y);
 
-    // Phase 1: Stall ACKs for 10 cycles once X3 has ACKed (delays X4 ACK -> holds Y0 C)
-    do @(negedge clk); while (rec_ack_edge[rec_x][3] < 0);
-    test_tmem_wr_ack_stall_i = 16'hFFFF;
-    repeat (10) @(negedge clk);
-    if (rec_c_gr_edge[rec_y][0] >= 0) begin
-      $fatal(1, "Test 4D2: Y0 C granted early while X4 ACK was stalled!");
-    end
-    test_tmem_wr_ack_stall_i = 16'h0000;
-
-    // Phase 2: Freeze ACKs once X59 has ACKed (X60..63 = 2 writes/bank; Y0..11 = 6 writes/bank,
-    // total 8 < 16 ACK FIFO depth!). Disjoint Y12..15 MUST get C granted while X60..63 are un-ACKed!
-    do @(negedge clk); while (rec_ack_edge[rec_x][59] < 0);
-    test_tmem_wr_ack_stall_i = 16'hFFFF;
-    begin
-      int wait_c;
-      wait_c = 0;
-      while (rec_c_gr_edge[rec_y][15] < 0) begin
-        @(negedge clk);
-        wait_c++;
-        if (wait_c > 300) $fatal(1, "Test 4D2: disjoint Y12..15 failed to progress under X60 ACK stall");
+    if (ENABLE_TEST_STALLS) begin
+      // Phase 1: Stall ACKs for 10 cycles once X3 has ACKed (delays X4 ACK -> holds Y0 C)
+      do @(negedge clk); while (rec_ack_edge[rec_x][3] < 0);
+      test_tmem_wr_ack_stall_i = 16'hFFFF;
+      repeat (10) @(negedge clk);
+      if (rec_c_gr_edge[rec_y][0] >= 0) begin
+        $fatal(1, "Test 4D2: Y0 C granted early while X4 ACK was stalled!");
       end
+      test_tmem_wr_ack_stall_i = 16'h0000;
+
+      // Phase 2: Freeze ACKs once X59 has ACKed (X60..63 = 2 writes/bank; Y0..11 = 6 writes/bank,
+      // total 8 < 16 ACK FIFO depth!). Disjoint Y12..15 MUST get C granted while X60..63 are un-ACKed!
+      do @(negedge clk); while (rec_ack_edge[rec_x][59] < 0);
+      test_tmem_wr_ack_stall_i = 16'hFFFF;
+      begin
+        int wait_c;
+        wait_c = 0;
+        while (rec_c_gr_edge[rec_y][15] < 0) begin
+          @(negedge clk);
+          wait_c++;
+          if (wait_c > 300) $fatal(1, "Test 4D2: disjoint Y12..15 failed to progress under X60 ACK stall");
+        end
+      end
+      test_tmem_wr_ack_stall_i = 16'h0000;
     end
-    test_tmem_wr_ack_stall_i = 16'h0000;
     wait_idle();
 
-    // Check EVERY overlapping Y C slice waits >= ack(k) + 1, and disjoint Y12..15 did NOT wait for X60
+    // Check EVERY overlapping Y C slice waits >= ack(k) + 1, and (under ACK stall) disjoint Y12..15 did NOT wait for X60
     for (int g = 0; g < 4; g++) begin
       for (int j = 0; j < 12; j++) begin
         int ys, xk;
@@ -1065,14 +1079,20 @@ module tb_cross_cmd_handoff;
       $fatal(1, "Test 4D2: Y0 C granted at %0d (expected exact X4 ack %0d + 1)",
              rec_c_gr_edge[rec_y][0], rec_ack_edge[rec_x][4]);
     end
-    for (int ys = 12; ys <= 15; ys++) begin
-      if (rec_c_gr_edge[rec_y][ys] >= rec_ack_edge[rec_x][60]) begin
-        $fatal(1, "Test 4D2: disjoint Y[%0d] waited for X60 ACK (%0d >= %0d)",
-               ys, rec_c_gr_edge[rec_y][ys], rec_ack_edge[rec_x][60]);
+    if (ENABLE_TEST_STALLS) begin
+      for (int ys = 12; ys <= 15; ys++) begin
+        if (rec_c_gr_edge[rec_y][ys] >= rec_ack_edge[rec_x][60]) begin
+          $fatal(1, "Test 4D2: disjoint Y[%0d] waited for X60 ACK (%0d >= %0d)",
+                 ys, rec_c_gr_edge[rec_y][ys], rec_ack_edge[rec_x][60]);
+        end
       end
     end
     verify_tile_d("Test 4D2 offset_delta16", 80, off_dy);
-    $display("  PASS Test 4D2: Y0 waited exact ack(4)+1, all 48 overlapping C >= ack+1, disjoint Y12..15 proceeded");
+    if (ENABLE_TEST_STALLS) begin
+      $display("  PASS Test 4D2: Y0 waited exact ack(4)+1, all 48 overlapping C >= ack+1, disjoint Y12..15 proceeded");
+    end else begin
+      $display("  PASS Test 4D2: Y0 waited exact ack(4)+1, all 48 overlapping C >= ack+1 (ENABLE_TEST_STALLS=0)");
+    end
 
     // =========================================================================
     // Sub-test D3: Younger TMEM A overlap (a_y = d_x + 8 AND a_y = d_x + 56)
@@ -1089,10 +1109,12 @@ module tb_cross_cmd_handoff;
     launch_cmd_now(32'd0, 32'd1024, 32'd64, 32'b00000, 32'd0, 32'd0, 8'hD5, rec_x);
     launch_cmd_now(32'd72, 32'd4096, 32'd128, 32'b10000, 32'd0, 32'd0, 8'hD6, rec_y);
 
-    do @(negedge clk); while (rec_ack_edge[rec_x][1] < 0);
-    test_tmem_wr_ack_stall_i = 16'hFFFF;
-    repeat (8) @(negedge clk);
-    test_tmem_wr_ack_stall_i = 16'h0000;
+    if (ENABLE_TEST_STALLS) begin
+      do @(negedge clk); while (rec_ack_edge[rec_x][1] < 0);
+      test_tmem_wr_ack_stall_i = 16'hFFFF;
+      repeat (8) @(negedge clk);
+      test_tmem_wr_ack_stall_i = 16'h0000;
+    end
     wait_idle();
 
     for (int g = 0; g < 4; g++) begin
@@ -1111,45 +1133,49 @@ module tb_cross_cmd_handoff;
     // Freeze group-1 ACKs right after X14 ACKs: X15..X45 fills <=16 ACK FIFO entries so
     // X47 issues freely, Y claims rg=0 on X48, h0 grants IMMEDIATELY (< ack(X15)) while
     // h1 stays HELD until exact ack(X15) + 1!
-    @(negedge clk);
-    bar_ev_ready = 1'b1;
-    launch_cmd_now(32'd0, 32'd1024, 32'd64, 32'b00000, 32'd0, 32'd0, 8'hD7, rec_x);
-    launch_cmd_now(32'd120, 32'd4096, 32'd192, 32'b10000, 32'd0, 32'd0, 8'hD8, rec_y);
+    if (ENABLE_TEST_STALLS) begin
+      @(negedge clk);
+      bar_ev_ready = 1'b1;
+      launch_cmd_now(32'd0, 32'd1024, 32'd64, 32'b00000, 32'd0, 32'd0, 8'hD7, rec_x);
+      launch_cmd_now(32'd120, 32'd4096, 32'd192, 32'b10000, 32'd0, 32'd0, 8'hD8, rec_y);
 
-    do @(negedge clk); while (rec_ack_edge[rec_x][14] < 0);
-    test_tmem_wr_ack_stall_i = 16'hFF00; // Stall group 1 (X15) while X14 already ACKed
-    begin
-      int wait_c;
-      wait_c = 0;
-      while (rec_tma_gr_edge[rec_y][0][0] < 0) begin
-        @(negedge clk);
-        wait_c++;
-        if (wait_c > 200) $fatal(1, "Test 4D3b: Y rg=0 h0 did not grant while X14 was ACKed");
+      do @(negedge clk); while (rec_ack_edge[rec_x][14] < 0);
+      test_tmem_wr_ack_stall_i = 16'hFF00; // Stall group 1 (X15) while X14 already ACKed
+      begin
+        int wait_c;
+        wait_c = 0;
+        while (rec_tma_gr_edge[rec_y][0][0] < 0) begin
+          @(negedge clk);
+          wait_c++;
+          if (wait_c > 200) $fatal(1, "Test 4D3b: Y rg=0 h0 did not grant while X14 was ACKed");
+        end
       end
-    end
-    repeat (6) @(negedge clk);
-    if (rec_tma_gr_edge[rec_y][0][1] >= 0) begin
-      $fatal(1, "Test 4D3b: Y rg=0 h1 granted early while overlapping X15 ACK was stalled!");
-    end
-    test_tmem_wr_ack_stall_i = 16'h0000;
-    wait_idle();
+      repeat (6) @(negedge clk);
+      if (rec_tma_gr_edge[rec_y][0][1] >= 0) begin
+        $fatal(1, "Test 4D3b: Y rg=0 h1 granted early while overlapping X15 ACK was stalled!");
+      end
+      test_tmem_wr_ack_stall_i = 16'h0000;
+      wait_idle();
 
-    if (rec_tma_gr_edge[rec_y][0][0] >= rec_ack_edge[rec_x][15]) begin
-      $fatal(1, "Test 4D3b: Y rg=0 h0 waited unnecessarily for X15 ACK (%0d >= %0d)",
-             rec_tma_gr_edge[rec_y][0][0], rec_ack_edge[rec_x][15]);
-    end
-    if (rec_tma_gr_edge[rec_y][0][1] != rec_ack_edge[rec_x][15] + 1) begin
-      $fatal(1, "Test 4D3b: Y rg=0 h1 granted at %0d (expected exact X15 ack %0d + 1)",
-             rec_tma_gr_edge[rec_y][0][1], rec_ack_edge[rec_x][15]);
-    end
-    for (int g = 0; g < 4; g++) begin
-      if (rec_tma_gr_edge[rec_y][g][0] < rec_ack_edge[rec_x][16*g + 14] + 1 ||
-          rec_tma_gr_edge[rec_y][g][1] < rec_ack_edge[rec_x][16*g + 15] + 1) begin
-        $fatal(1, "Test 4D3b: Y rg=%0d violated slice-level ACK dependency", g);
+      if (rec_tma_gr_edge[rec_y][0][0] >= rec_ack_edge[rec_x][15]) begin
+        $fatal(1, "Test 4D3b: Y rg=0 h0 waited unnecessarily for X15 ACK (%0d >= %0d)",
+               rec_tma_gr_edge[rec_y][0][0], rec_ack_edge[rec_x][15]);
       end
+      if (rec_tma_gr_edge[rec_y][0][1] != rec_ack_edge[rec_x][15] + 1) begin
+        $fatal(1, "Test 4D3b: Y rg=0 h1 granted at %0d (expected exact X15 ack %0d + 1)",
+               rec_tma_gr_edge[rec_y][0][1], rec_ack_edge[rec_x][15]);
+      end
+      for (int g = 0; g < 4; g++) begin
+        if (rec_tma_gr_edge[rec_y][g][0] < rec_ack_edge[rec_x][16*g + 14] + 1 ||
+            rec_tma_gr_edge[rec_y][g][1] < rec_ack_edge[rec_x][16*g + 15] + 1) begin
+          $fatal(1, "Test 4D3b: Y rg=%0d violated slice-level ACK dependency", g);
+        end
+      end
+      verify_tile_d("Test 4D3b tmem_a_d_plus_56", 192, tma_dy_b);
+      $display("  PASS Test 4D3: a_y=d+8 & a_y=d+56 bit-exact + h0<ack(15), h1==ack(15)+1");
+    end else begin
+      $display("  PASS Test 4D3a: a_y=d+8 bit-exact (4D3b skipped with ENABLE_TEST_STALLS=0)");
     end
-    verify_tile_d("Test 4D3b tmem_a_d_plus_56", 192, tma_dy_b);
-    $display("  PASS Test 4D3: a_y=d+8 & a_y=d+56 bit-exact + h0<ack(15), h1==ack(15)+1");
 
     // =========================================================================
     // Sub-test E1: Exact Section 2.2 MXFP4 scale_a in older D full-drain rule
@@ -1195,6 +1221,10 @@ module tb_cross_cmd_handoff;
     if (rec_stall_dep[rec_y] == 0) begin
       $fatal(1, "Test 4E1: expected stall_cross_cmd_dep > 0 while waiting for full drain");
     end
+    if (rec_sb_first_gr[rec_y][0] < 0 || rec_sb_first_gr[rec_y][0] >= rec_ack_edge[rec_x][63]) begin
+      $fatal(1, "Test 4E1: disjoint Y B-scale[0] waited for X63 ACK (%0d >= %0d)",
+             rec_sb_first_gr[rec_y][0], rec_ack_edge[rec_x][63]);
+    end
     verify_tile_d("Test 4E1 scale_in_older_d", 128, sc_dy);
     $display("  PASS Test 4E1: X63(enq=+68 wr=+69 ack=+72) Y_sa=+73 Y0=+76 Y_sb0=+%0d dep_stalls=%0d",
              rec_sb_first_gr[rec_y][0] - x0, rec_stall_dep[rec_y]);
@@ -1213,6 +1243,12 @@ module tb_cross_cmd_handoff;
     for (int j = 0; j < 8; j++) begin
       if (rec_sb_first_gr[rec_y][j] < rec_ack_edge[rec_x][63] + 1) begin
         $fatal(1, "Test 4E2: overlapping B-scale slot %0d granted at %0d < final_ack %0d + 1",
+               j, rec_sb_first_gr[rec_y][j], rec_ack_edge[rec_x][63]);
+      end
+    end
+    for (int j = 8; j < 16; j++) begin
+      if (rec_sb_first_gr[rec_y][j] < 0 || rec_sb_first_gr[rec_y][j] >= rec_ack_edge[rec_x][63]) begin
+        $fatal(1, "Test 4E2: disjoint B-scale slot %0d waited for X63 ACK (%0d >= %0d)",
                j, rec_sb_first_gr[rec_y][j], rec_ack_edge[rec_x][63]);
       end
     end

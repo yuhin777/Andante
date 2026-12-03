@@ -36,6 +36,15 @@ for tb in "${benches[@]}"; do
     "$build/$tb/V$tb" "+VEC_DIR=$build/vectors"
 done
 
+for tb in tb_arbitration_stress tb_cross_cmd_handoff; do
+    echo "=== Building and running $tb (ENABLE_TEST_STALLS=0 production path) ==="
+    verilator --binary --timing --assert -j "$jobs" \
+        -GENABLE_TEST_STALLS="1'b0" \
+        --top-module "$tb" --Mdir "$build/${tb}_prod" \
+        -f rtl/vortex_blackwell/files.f "test/vortex_blackwell/$tb.sv"
+    "$build/${tb}_prod/V$tb" "+VEC_DIR=$build/vectors"
+done
+
 echo "=== Negative vector-corruption check: tb_layout_arithmetic +CORRUPT_VEC ==="
 corrupt_log="$build/tb_layout_arithmetic/corrupt_vec.log"
 if (ulimit -c 0 && "$build/tb_layout_arithmetic/Vtb_layout_arithmetic" \

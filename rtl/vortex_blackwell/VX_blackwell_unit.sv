@@ -31,7 +31,8 @@ module VX_blackwell_unit
 );
   localparam int LOCAL_MEM_BYTES   = (1 << `VX_CFG_LMEM_LOG_SIZE);
   localparam int SMEM_TAG_W        = $bits(vbw_smem_tag_t);
-  localparam int SMEM_TAG_DEPTH    = 4;
+  // Depth 8 covers LMEM latencies up to 7 cycles without throttling 1/cycle TC refills.
+  localparam int SMEM_TAG_DEPTH    = 8;
   localparam int SMEM_TAG_COUNT_W  = $clog2(SMEM_TAG_DEPTH + 1);
 
 `ifndef SYNTHESIS
