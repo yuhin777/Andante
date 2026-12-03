@@ -102,6 +102,7 @@ module blackwell_fp4_dot
   assign d1.special = q0.special, d1.c = q0.c;
   assign exps[4] = q0.c.e;
   assign eligible[4] = |q0.c.sig;
+  logic emax_vld_unused;
   blackwell_dot_emax_tree #(
     .TERM_N(5),
     .EXP_W (10)
@@ -109,8 +110,10 @@ module blackwell_fp4_dot
     .term_vld_i(eligible),
     .term_exp_flat_i(exps),
     .emax_o(d1.emax),
-    .emax_vld_o()
+    .emax_vld_o(emax_vld_unused)
   );
+  logic _unused_ok;
+  assign _unused_ok = &{1'b0, emax_vld_unused};
   blackwell_dot_align_fixed_rz #(
     .MAG_W(36),
     .EXP_W(10)

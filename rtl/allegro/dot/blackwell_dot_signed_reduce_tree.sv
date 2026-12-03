@@ -42,12 +42,16 @@ module blackwell_dot_signed_reduce_tree #(
         end
       end else begin : g_binary
         for (genvar i = 0; i < COUNT; i++) begin : g_pair
-          if (2 * i + 1 < PREV)
+          if (2 * i + 1 < PREV) begin : g_add
             assign terms[i] = g_level[level-1].terms[2*i] + g_level[level-1].terms[2*i+1];
-          else assign terms[i] = g_level[level-1].terms[2*i];
+          end else begin : g_fwd
+            assign terms[i] = g_level[level-1].terms[2*i];
+          end
         end
       end
     end
-    if (COUNT == 1) assign sum_o = terms[0];
+    if (COUNT == 1) begin : g_out
+      assign sum_o = terms[0];
+    end
   end
 endmodule

@@ -34,16 +34,20 @@ module blackwell_fp_dot_control #(
   assign req_ready = ready[0];
   for (genvar s = 0; s < 4; s++) begin : g_stage
     logic incoming, incoming_low;
-    if (s == 0) begin
+    if (s == 0) begin : g_s0
       assign incoming = req_valid, incoming_low = req_low;
-    end else begin
+    end else begin : g_sn
       assign incoming = valid[s-1], incoming_low = low_mode[s-1];
     end
     assign ready[s] = !(&valid[3:s]) || tail_ready;
     assign advance[s] = rst_n && ready[s] && incoming;
-    if (HAS_LOW && HAS_WIDE) begin
+    if (HAS_LOW && HAS_WIDE) begin : g_dual_mode
       always_ff @(posedge clk) if (advance[s]) low_mode[s] <= incoming_low;
-    end else assign low_mode[s] = HAS_LOW;
+    end else begin : g_single_mode
+      logic _unused_incoming_low;
+      assign low_mode[s] = HAS_LOW;
+      assign _unused_incoming_low = &{1'b0, incoming_low};
+    end
     always_ff @(posedge clk) begin
       if (!rst_n) valid[s] <= 0;
       else if (ready[s]) valid[s] <= incoming;
@@ -66,4 +70,7 @@ module blackwell_fp_dot_control #(
       if (low_pack_space) low_pack_full <= advance[6];
     end
   end
+
+  logic _unused_ok;
+  assign _unused_ok = &{1'b0, req_low, allow_spill, low_ready};
 endmodule

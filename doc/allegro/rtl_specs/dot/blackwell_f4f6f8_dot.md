@@ -82,4 +82,4 @@ Instance counts are per dot unless specified otherwise.
 | [dot_fp32_pack](blackwell_dot_fp32_pack.md) | 1 | S5 captures the result. |
 | [FP stage control](../../../../rtl/allegro/dot/blackwell_fp_dot_control.sv) | 1 per K32-capable path per core | Drives stage enables and K32 result retirement. |
 
-The [low front end](../../../../rtl/allegro/dot/blackwell_fp_dot_front.sv) and the [configurable lane](../../../../rtl/allegro/dot/blackwell_fp_dot_lane.sv) implement these stages.
+The [low front end](../../../../rtl/allegro/dot/blackwell_low_dot_front.sv) and the [configurable lane](../../../../rtl/allegro/dot/blackwell_fp_dot_lane.sv) implement these stages.

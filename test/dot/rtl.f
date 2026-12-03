@@ -7,7 +7,8 @@ rtl/allegro/dot/blackwell_dot_align_fixed_rz.sv
 rtl/allegro/dot/blackwell_dot_emax_tree.sv
 rtl/allegro/dot/blackwell_dot_signed_reduce_tree.sv
 rtl/allegro/dot/blackwell_dot_fp32_pack.sv
-rtl/allegro/dot/blackwell_fp_dot_front.sv
+rtl/allegro/dot/blackwell_wide_dot_front.sv
+rtl/allegro/dot/blackwell_low_dot_front.sv
 rtl/allegro/dot/blackwell_fp_dot_control.sv
 rtl/allegro/dot/blackwell_fp_dot_lane.sv
 rtl/allegro/dot/blackwell_f16tf32_dot.sv

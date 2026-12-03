@@ -79,4 +79,4 @@ Instance counts are per dot unless specified otherwise.
 | [dot_fp32_pack](blackwell_dot_fp32_pack.md) | 1 | Encode with the extended base_exp and capture in S4. |
 | [FP stage control](../../../../rtl/allegro/dot/blackwell_fp_dot_control.sv) | 1 per wide-capable path per core | Drives stage enables and wide result retirement. |
 
-The [wide front end](../../../../rtl/allegro/dot/blackwell_fp_dot_front.sv) supplies the products and shift distances. The [configurable lane](../../../../rtl/allegro/dot/blackwell_fp_dot_lane.sv) aligns the 16 products and C inline using the [RZ alignment rules](blackwell_dot_align_fixed_rz.md).
+The [wide front end](../../../../rtl/allegro/dot/blackwell_wide_dot_front.sv) supplies the products and shift distances. The [configurable lane](../../../../rtl/allegro/dot/blackwell_fp_dot_lane.sv) aligns the 16 products and C inline using the [RZ alignment rules](blackwell_dot_align_fixed_rz.md).
