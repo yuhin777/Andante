@@ -23,6 +23,12 @@ static inline uint32_t vx_blackwell_columns(void) {
 // The issuing warp must register one completion event with expect_tx and
 // arrive on the CTA barrier before lane 0 issues. Completion settles that
 // event in acceptance order.
+//
+// ABI note: WGATHER writes inactive lanes of x30 (t5) and x31 (t6). When
+// calling vx_blackwell_mma from divergent warp code (for example, lane 0 only),
+// wrap the call in a __attribute__((noinline)) helper so no live caller values
+// occupy t5/t6 in inactive lanes across the call boundary.
+//
 // a_ref is a 128-byte-aligned local-memory byte offset or, with A_TMEM, a
 // 4-column-aligned TMEM base column (a + 8 <= 512).
 // b_offset is a 128-byte-aligned local-memory byte offset.

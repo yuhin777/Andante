@@ -15,10 +15,12 @@ module VX_blackwell_unit
   input  logic                reset,
   input  logic                blackwell_cta_retired,
   output logic                blackwell_backend_busy,
+  output logic                blackwell_unit_idle,
   VX_txbar_bus_if.master      mma_txbar_bus_if,
 `ifdef VX_BLACKWELL_METRICS
   input  logic                dxa_issue,
   input  logic                dxa_release,
+  input  logic                tcu_beats_dxa,
 `endif
   VX_dispatch_if.slave        dispatch_if,
   VX_commit_if.master         commit_if,
@@ -60,12 +62,36 @@ module VX_blackwell_unit
     ST_COMMIT      = 3'd6
   } state_e;
 
+  // Compact latched instruction state: drops unused rs3_data (1,024 flops) and
+  // rs1_data[4..31] (896 flops) by checking window base uniformity at capture.
+  typedef struct packed {
+    logic [UUID_WIDTH-1:0]                  uuid;
+    logic [ISSUE_WIS_W-1:0]                 wis;
+    logic [NCTA_WIDTH-1:0]                  cta_id;
+    logic [SIMD_IDX_W-1:0]                  sid;
+    logic [`VX_CFG_SIMD_WIDTH-1:0]          tmask;
+    logic [PC_BITS-1:0]                     PC;
+    logic                                   wb;
+    logic [NUM_XREGS-1:0]                   wr_xregs;
+    logic [NUM_REGS_BITS-1:0]               rd;
+    logic [BYTESEL_BITS-1:0]                bytesel;
+    logic [INST_OP_BITS-1:0]                op_type;
+    logic [3:0]                             step_m;
+    logic                                   sop;
+    logic                                   eop;
+    logic                                   base_uniform;
+    logic [3:0][TMEM_CELL_W-1:0]            rs1_desc;
+    logic [TMEM_ROWS-1:0][TMEM_CELL_W-1:0]  rs2_data;
+  } vbw_inst_t;
+
   state_e                                 state_q, state_d;
-  dispatch_t                              inst_q, inst_d;
+  vbw_inst_t                              inst_q, inst_d;
   logic [TMEM_ROWS-1:0][TMEM_CELL_W-1:0]  result_q, result_d;
   logic                                   cta_active_q, cta_active_d;
   logic [NCTA_WIDTH-1:0]                  cta_owner_q, cta_owner_d;
   logic                                   retire_pending_q, retire_pending_d;
+
+  assign blackwell_unit_idle = (state_q == ST_IDLE);
 
   // ---------------------------------------------------------------------------
   // Subsystem interconnect signals
@@ -193,10 +219,10 @@ module VX_blackwell_unit
     .cmd_req_valid           (cmd_req_valid),
     .cmd_req_ready           (cmd_req_ready),
     .cmd_tmask0              (inst_q.tmask[0]),
-    .cmd_a                   (inst_q.rs1_data[0]),
-    .cmd_b                   (inst_q.rs1_data[1]),
-    .cmd_d                   (inst_q.rs1_data[2]),
-    .cmd_flags               (inst_q.rs1_data[3]),
+    .cmd_a                   (inst_q.rs1_desc[0]),
+    .cmd_b                   (inst_q.rs1_desc[1]),
+    .cmd_d                   (inst_q.rs1_desc[2]),
+    .cmd_flags               (inst_q.rs1_desc[3]),
     .cmd_scale_a             (inst_q.rs2_data[0]),
     .cmd_scale_b             (inst_q.rs2_data[1]),
     .cmd_rs2_reserved        (inst_q.rs2_data[3]),
@@ -244,17 +270,17 @@ module VX_blackwell_unit
   logic [NW_WIDTH-1:0] commit_wid;
   logic [3:0]          rf_beat;
   logic                rf_last;
-  logic                base_uniform;
+  logic                dispatch_base_uniform;
 
   assign commit_wid = wis_to_wid(inst_q.wis, ISSUE_ISW_W'(0));
-  assign rf_beat    = inst_q.op_args.tcu.step_m;
+  assign rf_beat    = inst_q.step_m;
   assign rf_last    = (rf_beat == 4'd15);
 
   always_comb begin
-    base_uniform = 1'b1;
+    dispatch_base_uniform = 1'b1;
     for (int lane = 1; lane < TMEM_ROWS; lane++) begin
-      if (inst_q.rs1_data[lane] != inst_q.rs1_data[0]) begin
-        base_uniform = 1'b0;
+      if (dispatch_if.data.rs1_data[lane] != dispatch_if.data.rs1_data[0]) begin
+        dispatch_base_uniform = 1'b0;
       end
     end
   end
@@ -285,8 +311,8 @@ module VX_blackwell_unit
     win_req_valid[0]        = 1'b0;
     win_req_is_store[0]     = (inst_q.op_type == INST_BLACKWELL_ST);
     win_req_tmask[0]        = inst_q.tmask;
-    win_req_base[0]         = inst_q.rs1_data[0];
-    win_req_base_uniform[0] = base_uniform;
+    win_req_base[0]         = inst_q.rs1_desc[0];
+    win_req_base_uniform[0] = inst_q.base_uniform;
     win_st_beat_valid[0]    = 1'b0;
     win_st_beat_data[0]     = inst_q.rs2_data;
     win_st_done_ready[0]    = 1'b0;
@@ -323,7 +349,25 @@ module VX_blackwell_unit
     case (state_q)
       ST_IDLE: begin
         if (dispatch_if.valid && dispatch_if.ready) begin
-          inst_d   = dispatch_if.data;
+          inst_d = '{
+            uuid:         dispatch_if.data.uuid,
+            wis:          dispatch_if.data.wis,
+            cta_id:       dispatch_if.data.cta_id,
+            sid:          dispatch_if.data.sid,
+            tmask:        dispatch_if.data.tmask,
+            PC:           dispatch_if.data.PC,
+            wb:           dispatch_if.data.wb,
+            wr_xregs:     dispatch_if.data.wr_xregs,
+            rd:           dispatch_if.data.rd,
+            bytesel:      dispatch_if.data.bytesel,
+            op_type:      dispatch_if.data.op_type,
+            step_m:       dispatch_if.data.op_args.tcu.step_m,
+            sop:          dispatch_if.data.sop,
+            eop:          dispatch_if.data.eop,
+            base_uniform: dispatch_base_uniform,
+            rs1_desc:     dispatch_if.data.rs1_data[3:0],
+            rs2_data:     dispatch_if.data.rs2_data
+          };
           result_d = '0;
           if (!cta_active_q) begin
             cta_active_d = 1'b1;
@@ -352,9 +396,8 @@ module VX_blackwell_unit
 
       ST_MMA_ISSUE: begin
         if (cmd_req_ready) begin
-          result_d    = '0;
-          result_d[0] = cmd_rsp_status;
-          state_d     = ST_COMMIT;
+          result_d = {TMEM_ROWS{cmd_rsp_status}};
+          state_d  = ST_COMMIT;
         end
       end
 
@@ -451,6 +494,7 @@ module VX_blackwell_unit
   logic [31:0] mma_rejected_q;
   logic [31:0] dxa_issues_during_mma_q;
   logic [31:0] dxa_releases_during_mma_q;
+  logic [31:0] tcu_dxa_wins_q;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -460,10 +504,11 @@ module VX_blackwell_unit
       mma_rejected_q            <= 32'd0;
       dxa_issues_during_mma_q   <= 32'd0;
       dxa_releases_during_mma_q <= 32'd0;
+      tcu_dxa_wins_q            <= 32'd0;
     end else if (cta_retire_fire) begin
       if (cta_active_q) begin
         $display(
-          "VBW_CTA epoch=%0d cta=%0d elapsed_cycles=%0d mma_ok=%0d mma_rej=%0d dot_beats=%0d active_cy=%0d no_issue_cy=%0d stall_op=%0d stall_dep=%0d stall_cred=%0d smem_a=%0d smem_b=%0d tmem_rd_c=%0d tmem_rd_a=%0d tmem_rd_sa=%0d tmem_rd_sb=%0d tmem_rd_win=%0d tmem_wr_d=%0d tmem_wr_win=%0d rw_defer=%0d dxa_iss=%0d dxa_rel=%0d",
+          "VBW_CTA epoch=%0d cta=%0d elapsed_cycles=%0d mma_ok=%0d mma_rej=%0d dot_beats=%0d active_cy=%0d no_issue_cy=%0d stall_op=%0d stall_dep=%0d stall_cred=%0d smem_a=%0d smem_b=%0d tmem_rd_c=%0d tmem_rd_a=%0d tmem_rd_sa=%0d tmem_rd_sb=%0d tmem_rd_win=%0d tmem_wr_d=%0d tmem_wr_win=%0d rw_defer=%0d dxa_iss=%0d dxa_rel=%0d tcu_dxa_wins=%0d",
           cta_epoch_q,
           cta_owner_q,
           cta_cycles_q + 32'd1,
@@ -486,7 +531,8 @@ module VX_blackwell_unit
           sub_perf.tmem_wr_grants_win,
           sub_perf.tmem_rw_same_word_defers,
           dxa_issues_during_mma_q,
-          dxa_releases_during_mma_q
+          dxa_releases_during_mma_q,
+          tcu_dxa_wins_q
         );
         cta_epoch_q <= cta_epoch_q + 32'd1;
       end
@@ -495,6 +541,7 @@ module VX_blackwell_unit
       mma_rejected_q            <= 32'd0;
       dxa_issues_during_mma_q   <= 32'd0;
       dxa_releases_during_mma_q <= 32'd0;
+      tcu_dxa_wins_q            <= 32'd0;
     end else if (cta_active_q || (state_q == ST_IDLE && dispatch_if.valid && dispatch_if.ready)) begin
       cta_cycles_q <= cta_cycles_q + 32'd1;
       if (cmd_req_valid && cmd_req_ready) begin
@@ -505,8 +552,9 @@ module VX_blackwell_unit
         end
       end
       if (sub_cta_busy) begin
-        if (dxa_issue)   dxa_issues_during_mma_q   <= dxa_issues_during_mma_q + 32'd1;
-        if (dxa_release) dxa_releases_during_mma_q <= dxa_releases_during_mma_q + 32'd1;
+        if (dxa_issue)     dxa_issues_during_mma_q   <= dxa_issues_during_mma_q + 32'd1;
+        if (dxa_release)   dxa_releases_during_mma_q <= dxa_releases_during_mma_q + 32'd1;
+        if (tcu_beats_dxa) tcu_dxa_wins_q            <= tcu_dxa_wins_q + 32'd1;
       end
     end
   end
@@ -523,14 +571,15 @@ module VX_blackwell_unit
     smem_rd_req_line,
     smem_tag_in_ready,
     tcu_lmem_if.rsp_data.tag,
-    inst_q.op_args,
-    inst_q.rs3_data,
+    dispatch_if.data.op_args,
+    dispatch_if.data.rs1_data,
+    dispatch_if.data.rs3_data,
     cta_owner_q,
     sub_perf,
     sub_trace
 `ifdef VX_BLACKWELL_METRICS
 `ifdef SYNTHESIS
-    , dxa_issue, dxa_release
+    , dxa_issue, dxa_release, tcu_beats_dxa
 `endif
 `endif
   };
