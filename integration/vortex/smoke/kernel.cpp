@@ -343,8 +343,11 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
     }
     __syncthreads();
 
-    // Phase 3: L1 -> M (malformed) -> L2 using THREE separate barriers so Warp 1
-    // observes strict in-order barrier settlement: cyc(L1) <= cyc(M) < cyc(L2).
+    // Phase 3: L1 -> M (malformed) -> L2 using THREE separate barriers.
+    // Warp 0 records L1's launch cycle (order_cycles[3]), Warp 1 waits on L1
+    // then L2 (order_cycles[0], order_cycles[2]), and Warp 2 independently
+    // waits on M then joins L2 (order_cycles[1]), proving L1 and M both wait
+    // at least 64 cycles after L1 launch and L2 waits at least 64 cycles after M.
     {
         vortex::barrier b_l1(1), b_m(2), b_l2(3);
         if (warp == 0u) {
@@ -358,30 +361,34 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
         const uint32_t p_l2 = b_l2.arrive();
 
         if (warp == 0u) {
+            uint32_t l1_cyc[2]{};
             launch_2_mmas(
                 {a0, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, b_l1.id()},
                 {a0 + 64u, b0, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_N64, 0u, 0u, b_m.id()},
-                &status.mma_ok[6], &status.mma_rej[0], nullptr);
+                &status.mma_ok[6], &status.mma_rej[0], l1_cyc);
             from_issuer([&] {
                 status.mma_ok[7] = vx_blackwell_mma(
                     a1, b1, 0u, VX_BLACKWELL_BF16 | VX_BLACKWELL_ACCUMULATE | VX_BLACKWELL_N64,
                     0u, 0u, b_l2.id());
             });
             b_l2.wait(p_l2);
+            if (lane == 0u) status.order_cycles[3] = l1_cyc[0];
         } else if (warp == 1u) {
             b_l1.wait(p_l1);
             const uint32_t c1 = static_cast<uint32_t>(csr_read(VX_CSR_MCYCLE));
-            b_m.wait(p_m);
-            const uint32_t c2 = static_cast<uint32_t>(csr_read(VX_CSR_MCYCLE));
             b_l2.wait(p_l2);
             const uint32_t c3 = static_cast<uint32_t>(csr_read(VX_CSR_MCYCLE));
             if (lane == 0u) {
                 status.order_cycles[0] = c1;
-                status.order_cycles[1] = c2;
                 status.order_cycles[2] = c3;
             }
         } else {
+            b_m.wait(p_m);
+            const uint32_t c2 = static_cast<uint32_t>(csr_read(VX_CSR_MCYCLE));
             b_l2.wait(p_l2);
+            if (lane == 0u) {
+                status.order_cycles[1] = c2;
+            }
         }
         __syncthreads();
 
@@ -456,15 +463,18 @@ void run_cta1(uint8_t* local, uint32_t* output, cta_status& status,
                     status.stall_cycles[3] = t_win_end;
                 }
             } else {
-                // Single-register straight-line ALU work (zero stack spills):
-                // 30 dependent ops place Warp 2's measurement window well after
-                // Warp 1's tmem_ld beat 0 reaches VX_scoreboard, followed by a
-                // 32-byte-aligned dependent ALU sequence serialized before t_alu
-                // that must complete while L3 is stalled and Warp 1 is held.
+                // Single-register straight-line ALU work (zero SMEM traffic):
+                // 29 dependent ops place Warp 2's measurement window after Warp 1's
+                // tmem_ld beat 0 reaches VX_scoreboard; `j 0f` skips any `.balign 32`
+                // padding NOPs so the aligned 16-byte measurement sequence finishes
+                // well before L3 retires.
                 uint32_t a = lane + 1u;
                 uint32_t t_alu_start, t_alu;
                 __asm__ volatile (
                     ".rept 29\n\taddi %[a], %[a], 1\n\t.endr\n\t"
+                    "j 0f\n\t"
+                    ".balign 32\n\t"
+                    "0:\n\t"
                     "csrr %[t0], mcycle\n\t"
                     "addi %[a], %[a], 3\n\t"
                     "beqz %[a], 1f\n\t"

@@ -594,33 +594,36 @@ index 54f9f1e..f577d5f 100644
  
      VX_ibuffer_if staging_if [PER_ISSUE_WARPS]();
      wire [PER_ISSUE_WARPS-1:0] operands_ready;
-@@ -277,8 +291,36 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+@@ -277,8 +291,39 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
      reg [PER_ISSUE_WARPS-1:0] fu_locked;
  
 +`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
 +    // Hold a TMEM window burst's lock-acquiring beat 0 until the TC queue is
 +    // empty and VX_blackwell_unit is idle, preventing a stalled 3rd MMA from
 +    // letting another warp's window hold fu_locked across unrelated warps.
-+    // While any ready window beat 0 is waiting here, yield new single-beat
-+    // TC ops (MMAs) so a continuous MMA stream cannot starve the window.
++    // Keep single-beat TC ops (MMAs) yielded whenever any ready window beat 0
++    // is waiting — including on the edge TC becomes idle — so the greedy
++    // sticky arbiter cannot re-grant a streaming MMA warp ahead of the window.
++    wire [PER_ISSUE_WARPS-1:0] win_start_ready;
 +    wire [PER_ISSUE_WARPS-1:0] win_start_blocked;
 +    for (genvar w = 0; w < PER_ISSUE_WARPS; ++w) begin : g_win_start_blocked
-+        assign win_start_blocked[w] = staging_if[w].valid
++        assign win_start_ready[w]   = staging_if[w].valid
 +                                   && operands_ready[w]
 +                                   && fu_locked[w]
 +                                   && (staging_if[w].data.ex_type == EX_TCU)
 +                                   && staging_if[w].data.fu_lock
-+                                   && ~staging_if[w].data.fu_unlock
++                                   && ~staging_if[w].data.fu_unlock;
++        assign win_start_blocked[w] = win_start_ready[w]
 +                                   && (~fu_empty[EX_TCU] || ~blackwell_unit_idle);
 +    end
-+    wire any_win_start_blocked = |win_start_blocked;
++    wire any_win_start_ready = |win_start_ready;
 +`endif
 +
      for (genvar w = 0; w < PER_ISSUE_WARPS; ++w) begin : g_arb_data_in
          // operands_ready carries data-hazard + FU-congestion; fu_locked adds the
          // FU-lock gate so only the lock holder is requested during a sequence.
 +    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
-+        wire tcu_yield_to_win = any_win_start_blocked
++        wire tcu_yield_to_win = any_win_start_ready
 +                             && (staging_if[w].data.ex_type == EX_TCU)
 +                             && staging_if[w].data.fu_lock
 +                             && staging_if[w].data.fu_unlock;

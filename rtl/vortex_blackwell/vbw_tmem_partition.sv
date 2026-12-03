@@ -774,9 +774,11 @@ module vbw_tmem_partition
   initial begin
     assert (L_ACK >= 2)
       else $fatal(1, "vbw_tmem_partition: L_ACK must be >= 2");
-    // Ensure ACK credits cover the un-stalled L_ACK pipeline so ENABLE_TEST_STALLS=1 matches =0 when no stalls are injected.
-    assert (L_ACK <= ACK_FIFO_DEPTH)
-      else $fatal(1, "vbw_tmem_partition: L_ACK must be <= ACK_FIFO_DEPTH");
+    // L_ACK registered pipe stages require strictly more than L_ACK credits
+    // (L_ACK < ACK_FIFO_DEPTH) so the registered ack_credits_q != 0 check
+    // never bubbles under continuous single-bank writes when no stalls are injected.
+    assert (L_ACK < ACK_FIFO_DEPTH)
+      else $fatal(1, "vbw_tmem_partition: L_ACK must be < ACK_FIFO_DEPTH");
     assert (NUM_WIN_PORTS >= 1)
       else $fatal(1, "vbw_tmem_partition: NUM_WIN_PORTS must be >= 1");
     assert (TC_RD_TAG_W >= 1 && TC_WR_TAG_W >= 1 && WIN_RD_TAG_W >= 1 && WIN_WR_TAG_W >= 1)

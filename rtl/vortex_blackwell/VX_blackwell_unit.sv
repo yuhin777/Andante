@@ -589,10 +589,20 @@ module VX_blackwell_unit
   // Simulation-only protocol assertions
   // ---------------------------------------------------------------------------
 `ifndef SYNTHESIS
-  logic                   win_burst_active_q;
-  logic [3:0]             win_burst_next_q;
-  logic [INST_OP_BITS-1:0] win_burst_op_q;
-  logic [NW_WIDTH-1:0]    win_burst_wid_q;
+  logic                       win_burst_active_q;
+  logic [3:0]                 win_burst_next_q;
+  logic [INST_OP_BITS-1:0]    win_burst_op_q;
+  logic [NW_WIDTH-1:0]        win_burst_wid_q;
+
+  logic [1:0][BAR_ADDR_W-1:0] bar_fifo_q;
+  logic                       bar_fifo_rd_ptr_q;
+  logic                       bar_fifo_wr_ptr_q;
+  logic [1:0]                 bar_fifo_count_q;
+  logic                       bar_fifo_push;
+  logic                       bar_fifo_pop;
+
+  assign bar_fifo_push = cmd_req_valid && cmd_req_ready;
+  assign bar_fifo_pop  = mma_txbar_bus_if.valid && mma_txbar_bus_if.ready;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -600,6 +610,10 @@ module VX_blackwell_unit
       win_burst_next_q   <= 4'd0;
       win_burst_op_q     <= '0;
       win_burst_wid_q    <= '0;
+      bar_fifo_q         <= '0;
+      bar_fifo_rd_ptr_q  <= 1'b0;
+      bar_fifo_wr_ptr_q  <= 1'b0;
+      bar_fifo_count_q   <= 2'd0;
     end else begin
       if (smem_dma_req_fire) begin
         assert (smem_tag_in_ready)
@@ -609,9 +623,30 @@ module VX_blackwell_unit
         assert (smem_tag_out_valid)
           else $error("VX_blackwell_unit: unsolicited tcu_lmem_if response with empty tag FIFO");
       end
+      if (bar_fifo_push) begin
+        assert (bar_fifo_count_q < 2'd2)
+          else $error("VX_blackwell_unit: barrier FIFO overflow on MMA acceptance");
+        bar_fifo_q[bar_fifo_wr_ptr_q] <= barrier_addr;
+        bar_fifo_wr_ptr_q             <= ~bar_fifo_wr_ptr_q;
+      end
+      if (bar_fifo_pop) begin
+        assert (bar_fifo_count_q != 2'd0)
+          else $error("VX_blackwell_unit: barrier FIFO underflow on txbar delivery");
+        assert (mma_txbar_bus_if.data.addr == bar_fifo_q[bar_fifo_rd_ptr_q])
+          else $error("VX_blackwell_unit: txbar addr %0h != oldest accepted barrier %0h",
+                      mma_txbar_bus_if.data.addr, bar_fifo_q[bar_fifo_rd_ptr_q]);
+        bar_fifo_rd_ptr_q <= ~bar_fifo_rd_ptr_q;
+      end
+      case ({bar_fifo_push, bar_fifo_pop})
+        2'b10:   bar_fifo_count_q <= bar_fifo_count_q + 2'd1;
+        2'b01:   bar_fifo_count_q <= bar_fifo_count_q - 2'd1;
+        default: bar_fifo_count_q <= bar_fifo_count_q;
+      endcase
       if (cta_retire_fire) begin
         assert (!bar_ev_valid)
           else $error("VX_blackwell_unit: CTA retired with pending barrier event");
+        assert (bar_fifo_count_q == 2'd0)
+          else $error("VX_blackwell_unit: CTA retired with %0d pending barrier(s)", bar_fifo_count_q);
       end
       if ((state_q == ST_IDLE) && dispatch_if.valid && dispatch_if.ready) begin
         assert (!cta_active_q || (dispatch_if.data.cta_id == cta_owner_q))

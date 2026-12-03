@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -226,54 +225,193 @@ uint32_t ref_bf16_k16(const uint8_t* panel, unsigned r, unsigned c, uint32_t c_b
     return ref_bf16_k16_raw(a_vals, b_vals, c_bits);
 }
 
-double decode_e2m1(uint8_t nibble) {
-    static constexpr double kMag[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
-    const double v = kMag[nibble & 0x7u];
-    return (nibble & 0x8u) ? -v : v;
-}
+// Independent bit-exact integer-significand MXFP4 (E2M1) K64 + two UE8M0 scales + FP32 C evaluator
+// matching test/vortex_blackwell/reference.py (mxfp4_dot64_fp32, RZ, CANONICAL_ZERO=0).
+uint32_t ref_mxfp4_k64_raw(const uint32_t a_words[8], const uint32_t b_words[8],
+                           uint32_t sa_word, uint32_t sb_word,
+                           uint32_t c_bits, bool acc_en = true) {
+    constexpr uint32_t QNAN = 0x7FFFFFFFu;
+    constexpr uint32_t PINF = 0x7F800000u;
+    constexpr uint32_t NINF = 0xFF800000u;
+    static constexpr uint32_t kE2M1Q[8] = {0u, 1u, 2u, 3u, 4u, 6u, 8u, 12u};
 
-double decode_e8m0(uint8_t raw) {
-    return std::ldexp(1.0, static_cast<int>(raw) - 127);
-}
+    struct Term {
+        bool     neg;
+        uint64_t mag;
+        int      exp;
+    };
+    Term terms[5];
+    unsigned n_terms = 0u;
+    bool has_nan = false, has_pinf = false, has_ninf = false;
 
-uint32_t encode_canonical_fp32(double value) {
-    const float f = (value == 0.0) ? 0.0f : static_cast<float>(value);
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(bits));
-    return bits;
-}
+    const uint32_t c_eff = acc_en ? c_bits : 0u;
+    {
+        const bool cs = ((c_eff >> 31) & 1u) != 0u;
+        const unsigned ce = (c_eff >> 23) & 0xFFu;
+        const uint32_t cf = c_eff & 0x7FFFFFu;
+        if (ce == 0xFFu) {
+            if (cf != 0u) has_nan = true;
+            else if (cs)  has_ninf = true;
+            else          has_pinf = true;
+        } else {
+            const uint32_t cmag = (ce ? (1u << 23) : 0u) | cf;
+            const int cexp = ce ? (static_cast<int>(ce) - 127) : -126;
+            if (cmag != 0u) {
+                terms[n_terms++] = {cs, static_cast<uint64_t>(cmag) << 12, cexp - 6};
+            }
+        }
+    }
 
-double decode_fp32(uint32_t bits) {
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(bits));
-    return static_cast<double>(f);
+    auto decode_ue8m0 = [](uint32_t byte, bool& is_nan, uint32_t& sig4, int& exp) {
+        byte &= 0xFFu;
+        if (byte == 0u) {
+            is_nan = false;
+            sig4 = 4u;
+            exp = -129;
+        } else if (byte == 0xFFu) {
+            is_nan = true;
+            sig4 = 8u;
+            exp = 125;
+        } else {
+            is_nan = false;
+            sig4 = 8u;
+            exp = static_cast<int>(byte) - 130;
+        }
+    };
+
+    for (unsigned h = 0u; h < 4u; ++h) {
+        int32_t sigma = 0;
+        for (unsigned l_idx = 0u; l_idx < 16u; ++l_idx) {
+            const unsigned k = 16u * h + l_idx;
+            const uint32_t a_nib = (a_words[k / 8u] >> (4u * (k % 8u))) & 0xFu;
+            const uint32_t b_nib = (b_words[k / 8u] >> (4u * (k % 8u))) & 0xFu;
+            const bool neg = ((a_nib ^ b_nib) & 8u) != 0u;
+            const int32_t prod = static_cast<int32_t>(kE2M1Q[a_nib & 7u] * kE2M1Q[b_nib & 7u]);
+            sigma += neg ? -prod : prod;
+        }
+        const unsigned g = h / 2u;
+        bool an = false, bn = false;
+        uint32_t am = 0u, bm = 0u;
+        int ae = 0, be = 0;
+        decode_ue8m0((sa_word >> (8u * g)) & 0xFFu, an, am, ae);
+        decode_ue8m0((sb_word >> (8u * g)) & 0xFFu, bn, bm, be);
+        if (an || bn) has_nan = true;
+        const uint64_t sigma_abs = static_cast<uint64_t>(sigma < 0 ? -sigma : sigma);
+        const uint64_t gamma_mag = sigma_abs * static_cast<uint64_t>(am) * static_cast<uint64_t>(bm);
+        if (gamma_mag != 0ull) {
+            terms[n_terms++] = {sigma < 0, gamma_mag << 27, ae + be};
+        }
+    }
+
+    if (has_nan || (has_pinf && has_ninf)) return QNAN;
+    if (has_ninf) return NINF;
+    if (has_pinf) return PINF;
+    if (n_terms == 0u) return 0u;
+
+    int emax = terms[0].exp;
+    for (unsigned i = 1u; i < n_terms; ++i) {
+        if (terms[i].exp > emax) emax = terms[i].exp;
+    }
+
+    int64_t total = 0;
+    for (unsigned i = 0u; i < n_terms; ++i) {
+        const int sh = emax - terms[i].exp;
+        const uint64_t aligned = (sh >= 64) ? 0ull : (terms[i].mag >> sh);
+        total += terms[i].neg ? -static_cast<int64_t>(aligned) : static_cast<int64_t>(aligned);
+    }
+
+    if (total == 0) return 0u;
+    const uint32_t sign_bit = (total < 0) ? (1u << 31) : 0u;
+    const uint64_t mag = static_cast<uint64_t>(total < 0 ? -total : total);
+    int high = 0;
+    for (int bit = 63; bit >= 0; --bit) {
+        if ((mag >> bit) & 1ull) {
+            high = bit;
+            break;
+        }
+    }
+    const int base_exp = emax - 29;
+    const int e = high + base_exp;
+    if (e > 127) return sign_bit | PINF;
+    if (e < -149) return sign_bit; // CANONICAL_ZERO = 0
+    if (e < -126) {
+        const int shift = -149 - base_exp;
+        uint64_t frac = 0ull;
+        if (shift >= 0) {
+            frac = (shift >= 64) ? 0ull : (mag >> shift);
+        } else {
+            const int lsh = -shift;
+            frac = (lsh >= 64) ? 0ull : (mag << lsh);
+        }
+        return sign_bit | static_cast<uint32_t>(frac & 0x7FFFFFull);
+    }
+    const uint64_t frac = (high >= 23) ? (mag >> (high - 23)) : (mag << (23 - high));
+    return sign_bit | (static_cast<uint32_t>(e + 127) << 23) | static_cast<uint32_t>(frac & 0x7FFFFFull);
 }
 
 uint32_t ref_mxfp4_k64_words(const uint8_t* panel, uint32_t sa_word, uint32_t sb_word,
                              unsigned r, unsigned c, uint32_t c_bits) {
-    const double sa[2] = {
-        decode_e8m0(static_cast<uint8_t>(sa_word & 0xFFu)),
-        decode_e8m0(static_cast<uint8_t>((sa_word >> 8) & 0xFFu))
-    };
-    const double sb[2] = {
-        decode_e8m0(static_cast<uint8_t>(sb_word & 0xFFu)),
-        decode_e8m0(static_cast<uint8_t>((sb_word >> 8) & 0xFFu))
-    };
-    double acc = decode_fp32(c_bits);
-    for (unsigned k = 0; k < 64u; ++k) {
-        const unsigned off_a = panel_byte(r, k / 2u);
-        const unsigned off_b = a_panel_bytes + panel_byte(c, k / 2u);
-        const uint8_t nib_a = (panel[off_a] >> (4u * (k & 1u))) & 0xFu;
-        const uint8_t nib_b = (panel[off_b] >> (4u * (k & 1u))) & 0xFu;
-        const unsigned g = k / 32u;
-        acc += (decode_e2m1(nib_a) * sa[g]) * (decode_e2m1(nib_b) * sb[g]);
+    uint32_t a_words[8], b_words[8];
+    for (unsigned w = 0u; w < 8u; ++w) {
+        const unsigned off_a = panel_byte(r, 4u * w);
+        const unsigned off_b = a_panel_bytes + panel_byte(c, 4u * w);
+        a_words[w] = static_cast<uint32_t>(panel[off_a + 0u])
+                   | (static_cast<uint32_t>(panel[off_a + 1u]) << 8)
+                   | (static_cast<uint32_t>(panel[off_a + 2u]) << 16)
+                   | (static_cast<uint32_t>(panel[off_a + 3u]) << 24);
+        b_words[w] = static_cast<uint32_t>(panel[off_b + 0u])
+                   | (static_cast<uint32_t>(panel[off_b + 1u]) << 8)
+                   | (static_cast<uint32_t>(panel[off_b + 2u]) << 16)
+                   | (static_cast<uint32_t>(panel[off_b + 3u]) << 24);
     }
-    return encode_canonical_fp32(acc);
+    return ref_mxfp4_k64_raw(a_words, b_words, sa_word, sb_word, c_bits);
+}
+
+void verify_mxfp4_reference_self_test() {
+    auto expect_eq = [](const char* name, uint32_t got, uint32_t want) {
+        if (got != want) {
+            std::fprintf(stderr, "MXFP4 reference self-test failed (%s): got 0x%08x, expected 0x%08x\n",
+                         name, got, want);
+            std::exit(1);
+        }
+    };
+
+    const uint32_t z8[8]{};
+
+    // 1. RZ rounding: 1.0 * 1.0 (unit scales 127) + (2^-24 + 2^-25) -> 1.0 (0x3f800000), not RNE 0x3f800001.
+    const uint32_t one_words[8] = {0x00000002u}; // +1.0 at k=0
+    expect_eq("rz_truncation",
+              ref_mxfp4_k64_raw(one_words, one_words, 0x7F7Fu, 0x7F7Fu, 0x33C00000u),
+              0x3F800000u);
+
+    // 2. scale_a = 0xff in either K32 half forces canonical QNAN (0x7fffffff) even with +/-Inf C.
+    expect_eq("scale_a_nan_lo",
+              ref_mxfp4_k64_raw(z8, z8, 0x7FFFu, 0x7F7Fu, 0x7F800000u),
+              0x7FFFFFFFu);
+    expect_eq("scale_a_nan_hi",
+              ref_mxfp4_k64_raw(z8, z8, 0xFF7Fu, 0x7F7Fu, 0xFF800000u),
+              0x7FFFFFFFu);
+
+    // 3. CANONICAL_ZERO=0: negative nonzero underflow (-2^-150) -> -0.0 (0x80000000),
+    //    -2^-149 -> 0x80000001, exact cancellation -> +0.0 (0x00000000).
+    const uint32_t neg1_words[8] = {0x0000000Au}; // -1.0 at k=0
+    expect_eq("neg_underflow_m0",
+              ref_mxfp4_k64_raw(neg1_words, one_words, 0x3434u, 0x3434u, 0u, false),
+              0x80000000u);
+    expect_eq("neg_subnormal_min",
+              ref_mxfp4_k64_raw(neg1_words, one_words, 0x3434u, 0x3535u, 0u, false),
+              0x80000001u);
+    const uint32_t cancel_a[8] = {0x000000A2u}; // +1.0 at k=0, -1.0 at k=1
+    const uint32_t cancel_b[8] = {0x00000022u}; // +1.0 at k=0, +1.0 at k=1
+    expect_eq("exact_cancel_p0",
+              ref_mxfp4_k64_raw(cancel_a, cancel_b, 0x3434u, 0x3434u, 0u, false),
+              0x00000000u);
 }
 
 } // namespace
 
 int main() {
+    verify_mxfp4_reference_self_test();
     std::vector<uint8_t> inputs(num_input_panels * panel_bytes, 0u);
     pack_bf16_panel(inputs.data() + 0u * panel_bytes, 1u); // CTA 0: BF16 SMEM overwrite
     pack_bf16_panel(inputs.data() + 1u * panel_bytes, 2u); // CTA 1 stage 0: BF16 SMEM overwrite
@@ -368,11 +506,16 @@ int main() {
     // Verify CTA 1 L1 -> M -> L2 separate-barrier ordering and 3-warp Item #1 progress.
     {
         const auto& m1 = markers[1];
-        std::printf("CTA 1 barrier order cycles: L1=%u M=%u L2=%u\n",
-                    m1.order_cycles[0], m1.order_cycles[1], m1.order_cycles[2]);
-        if (!(m1.order_cycles[0] <= m1.order_cycles[1] && m1.order_cycles[1] < m1.order_cycles[2])) {
-            std::fprintf(stderr, "CTA 1: L1->M->L2 barrier order violated (%u, %u, %u)\n",
-                         m1.order_cycles[0], m1.order_cycles[1], m1.order_cycles[2]);
+        const uint32_t c1       = m1.order_cycles[0];
+        const uint32_t c2       = m1.order_cycles[1];
+        const uint32_t c3       = m1.order_cycles[2];
+        const uint32_t t_launch = m1.order_cycles[3];
+        std::printf("CTA 1 barrier order cycles: t_launch=%u L1=%u M=%u L2=%u\n",
+                    t_launch, c1, c2, c3);
+        if (!(c1 >= t_launch + 64u && c2 >= t_launch + 64u && c3 >= c2 + 64u && c3 > c1)) {
+            std::fprintf(stderr,
+                         "CTA 1: L1->M->L2 barrier order violated (t_launch=%u L1=%u M=%u L2=%u)\n",
+                         t_launch, c1, c2, c3);
             ++errors;
         }
         std::printf("CTA 1 3-warp 3rd-MMA stall cycles: w0_l3=[%u..%u] (delta=%u) w1_win=[%u..%u] w2_alu=[%u..%u]\n",
