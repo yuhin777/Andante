@@ -56,6 +56,13 @@ rcp.approx.ftz.f32 = MUFU.RCP
 add.s32 = IADD3
 
 [policy]
+schedule_guarded_loads = sass-guided
+# Preserve native issue grouping for independent 16-bit read-only loads.
+group_readonly_b16 = sass-guided
+# Issue independent scalar shared loads ahead of native floating-point maxima.
+group_shared_max_loads = sass-guided
+# Model bank service and retirement of ATOMS.MAX.S32 with an RZ destination.
+time_discarded_shared_max = sass-guided
 unknown_arch = fatal
 toolchain_mismatch = fatal
 missing_primary_rule = fatal
