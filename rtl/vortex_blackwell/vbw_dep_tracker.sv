@@ -1,15 +1,20 @@
 // Per-slice older-D write acknowledgement prefix tracker and cross-command
-// TMEM read dependency checker. Tracks all 64 x 8 bank write ACKs per command
-// record, exposes acked_prefix_q > k starting on edge e+1 after slice k's
-// final ACK arrives on edge e, and enforces exact slice-level waits for C and
-// TMEM A reads plus conservative full-drain waits for overlapping MXFP4 scales.
+// TMEM read dependency checker.
+//
+// In normal operation (ENABLE_TEST_STALLS == 0), D writes are granted strictly
+// in slice order from the D FIFO head and L_ACK is fixed with ready-tied ACK
+// sinks, so ACKs arrive in slice order; a 10-bit per-record counter suffices
+// (acked_prefix = ack_cnt_q[r][9:3]). When ENABLE_TEST_STALLS == 1, per-bank
+// ACK stall injection can reorder ACKs across banks, so a 64 x 8 bitmask and
+// contiguous prefix scan are generated instead.
 
 `default_nettype none
 
 module vbw_dep_tracker
   import vbw_pkg::*;
 #(
-  parameter int TC_WR_TAG_W = $bits(vbw_tc_wr_tag_t)
+  parameter int TC_WR_TAG_W        = $bits(vbw_tc_wr_tag_t),
+  parameter bit ENABLE_TEST_STALLS = 1'b0
 ) (
   input  logic                                    clk,
   input  logic                                    rst_n,
@@ -44,9 +49,6 @@ module vbw_dep_tracker
   input  logic [A_SLOTS-1:0]                      q_sa_rec_i,
   output logic [A_SLOTS-1:0]                      q_sa_dep_ok_o,
 
-  input  logic                                    q_sb_rec_i,
-  input  logic [3:0]                              q_sb_slot_i,
-  output logic                                    q_sb_dep_ok_o,
   output logic [NUM_RECORDS-1:0][1:0]             sb_half_dep_ok_o,
 
   // Combinational current-executing-slice dependency queries (for stall counters)
@@ -58,8 +60,7 @@ module vbw_dep_tracker
   output logic                                    exec_sa_dep_ok_o,
   output logic                                    exec_sb_dep_ok_o
 );
-  logic [NUM_RECORDS-1:0][SLICES_PER_CMD-1:0][DOT_ROWS-1:0] ack_mask_q, ack_mask_d;
-  logic [NUM_RECORDS-1:0][6:0]                              acked_prefix_q, acked_prefix_d;
+  logic [NUM_RECORDS-1:0][6:0] acked_prefix_w;
 
   // Aligned 8x4 block (old C slice or TMEM A half) overlap check against older D
   function automatic logic block_dep_ok(
@@ -120,65 +121,166 @@ module vbw_dep_tracker
     end
   endfunction
 
-  // Next-state ACK mask accumulation and contiguous prefix scan
-  always_comb begin
-    vbw_tc_wr_tag_t ack_tag;
-    logic           found_gap;
+  if (ENABLE_TEST_STALLS) begin : gen_mask_tracker
+    logic [NUM_RECORDS-1:0][SLICES_PER_CMD-1:0][DOT_ROWS-1:0] ack_mask_q, ack_mask_d;
+    logic [NUM_RECORDS-1:0][6:0]                              acked_prefix_q, acked_prefix_d;
 
-    ack_tag        = '0;
-    found_gap      = 1'b0;
-    ack_mask_d     = ack_mask_q;
-    acked_prefix_d = acked_prefix_q;
+    always_comb begin
+      vbw_tc_wr_tag_t ack_tag;
+      logic           found_gap;
 
-    if (rec_retire_valid_i) begin
-      ack_mask_d[rec_retire_id_i] = '0;
-    end
-    if (rec_accept_valid_i) begin
-      ack_mask_d[rec_accept_id_i] = '0;
-    end
+      ack_tag        = '0;
+      found_gap      = 1'b0;
+      ack_mask_d     = ack_mask_q;
+      acked_prefix_d = acked_prefix_q;
 
-    for (int b = 0; b < TMEM_BANKS; b++) begin
-      if (tc_wr_ack_valid_i[b]) begin
-        ack_tag = vbw_tc_wr_tag_t'(tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1:0]);
-        ack_mask_d[ack_tag.rec_id][ack_tag.slice_idx][ack_tag.row_in_grp] = 1'b1;
+      if (rec_retire_valid_i) begin
+        ack_mask_d[rec_retire_id_i] = '0;
       end
-    end
+      if (rec_accept_valid_i) begin
+        ack_mask_d[rec_accept_id_i] = '0;
+      end
 
-    for (int r = 0; r < NUM_RECORDS; r++) begin
-      found_gap         = 1'b0;
-      acked_prefix_d[r] = 7'd64;
-      for (int s = 0; s < SLICES_PER_CMD; s++) begin
-        if (!found_gap && !(&ack_mask_d[r][s])) begin
-          acked_prefix_d[r] = 7'(s);
-          found_gap         = 1'b1;
+      for (int b = 0; b < TMEM_BANKS; b++) begin
+        if (tc_wr_ack_valid_i[b]) begin
+          ack_tag = vbw_tc_wr_tag_t'(tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1:0]);
+          ack_mask_d[ack_tag.rec_id][ack_tag.slice_idx][ack_tag.row_in_grp] = 1'b1;
+        end
+      end
+
+      for (int r = 0; r < NUM_RECORDS; r++) begin
+        found_gap         = 1'b0;
+        acked_prefix_d[r] = 7'd64;
+        for (int s = 0; s < SLICES_PER_CMD; s++) begin
+          if (!found_gap && !(&ack_mask_d[r][s])) begin
+            acked_prefix_d[r] = 7'(s);
+            found_gap         = 1'b1;
+          end
         end
       end
     end
-  end
 
-  always_ff @(posedge clk) begin
-    if (!rst_n) begin
-      ack_mask_q     <= '0;
-      acked_prefix_q <= '0;
-    end else begin
-      ack_mask_q     <= ack_mask_d;
-      acked_prefix_q <= acked_prefix_d;
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        ack_mask_q     <= '0;
+        acked_prefix_q <= '0;
+      end else begin
+        ack_mask_q     <= ack_mask_d;
+        acked_prefix_q <= acked_prefix_d;
+      end
     end
+
+    assign acked_prefix_w = acked_prefix_q;
+
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) begin
+      if (rst_n) begin
+        for (int b = 0; b < TMEM_BANKS; b++) begin
+          if (tc_wr_ack_valid_i[b]) begin
+            vbw_tc_wr_tag_t t;
+            t = vbw_tc_wr_tag_t'(tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1:0]);
+            assert (!ack_mask_q[t.rec_id][t.slice_idx][t.row_in_grp])
+              else $error("vbw_dep_tracker: duplicate ACK rec=%0d slice=%0d row=%0d",
+                          t.rec_id, t.slice_idx, t.row_in_grp);
+          end
+        end
+      end
+    end
+`endif
+  end else begin : gen_cnt_tracker
+    // Production path: fixed L_ACK + head-only writeback guarantees ACKs arrive
+    // strictly in slice order, so a 10-bit counter per record replaces the
+    // 1024-bit mask and 64-deep prefix scan with identical e+1 timing.
+    logic [NUM_RECORDS-1:0][9:0] ack_cnt_q, ack_cnt_d;
+
+    always_comb begin
+      logic                        ack_rec_id;
+      logic [NUM_RECORDS-1:0][4:0] rec_ack_inc;
+
+      ack_rec_id  = 1'b0;
+      rec_ack_inc = '0;
+      ack_cnt_d   = ack_cnt_q;
+
+      if (rec_retire_valid_i) begin
+        ack_cnt_d[rec_retire_id_i] = 10'd0;
+      end
+      if (rec_accept_valid_i) begin
+        ack_cnt_d[rec_accept_id_i] = 10'd0;
+      end
+
+      for (int b = 0; b < TMEM_BANKS; b++) begin
+        if (tc_wr_ack_valid_i[b]) begin
+          ack_rec_id = tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1];
+          rec_ack_inc[ack_rec_id] = rec_ack_inc[ack_rec_id] + 5'd1;
+        end
+      end
+
+      for (int r = 0; r < NUM_RECORDS; r++) begin
+        ack_cnt_d[r] = ack_cnt_d[r] + {5'd0, rec_ack_inc[r]};
+      end
+    end
+
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        ack_cnt_q <= '0;
+      end else begin
+        ack_cnt_q <= ack_cnt_d;
+      end
+    end
+
+    for (genvar gr = 0; gr < NUM_RECORDS; gr++) begin : gen_prefix
+      assign acked_prefix_w[gr] = ack_cnt_q[gr][9:3];
+    end
+
+`ifndef SYNTHESIS
+    logic [NUM_RECORDS-1:0][SLICES_PER_CMD-1:0][DOT_ROWS-1:0] assert_ack_mask_q;
+
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        assert_ack_mask_q <= '0;
+      end else begin
+        if (rec_retire_valid_i) begin
+          assert_ack_mask_q[rec_retire_id_i] <= '0;
+        end
+        if (rec_accept_valid_i) begin
+          assert_ack_mask_q[rec_accept_id_i] <= '0;
+        end
+        for (int r = 0; r < NUM_RECORDS; r++) begin
+          assert (ack_cnt_q[r] <= 10'd512)
+            else $error("vbw_dep_tracker: ack_cnt_q[%0d]=%0d overflow", r, ack_cnt_q[r]);
+        end
+        for (int b = 0; b < TMEM_BANKS; b++) begin
+          if (tc_wr_ack_valid_i[b]) begin
+            vbw_tc_wr_tag_t t;
+            t = vbw_tc_wr_tag_t'(tc_wr_ack_tag_i[b][$bits(vbw_tc_wr_tag_t)-1:0]);
+            assert (!assert_ack_mask_q[t.rec_id][t.slice_idx][t.row_in_grp])
+              else $error("vbw_dep_tracker: duplicate ACK rec=%0d slice=%0d row=%0d",
+                          t.rec_id, t.slice_idx, t.row_in_grp);
+            assert ((ack_cnt_q[t.rec_id] < 10'd512)
+                    && (t.slice_idx == ack_cnt_q[t.rec_id][8:3]))
+              else $error("vbw_dep_tracker: out-of-order ACK rec=%0d slice=%0d expected=%0d",
+                          t.rec_id, t.slice_idx, ack_cnt_q[t.rec_id][8:3]);
+            assert_ack_mask_q[t.rec_id][t.slice_idx][t.row_in_grp] <= 1'b1;
+          end
+        end
+      end
+    end
+`endif
   end
 
-  assign acked_prefix_o = acked_prefix_q;
+  assign acked_prefix_o = acked_prefix_w;
   for (genvar gr = 0; gr < NUM_RECORDS; gr++) begin : gen_acks_done
-    assign acks_done_o[gr] = (acked_prefix_q[gr] == 7'd64);
+    assign acks_done_o[gr] = (acked_prefix_w[gr] == 7'd64);
   end
 
-  // Combinational hazard query evaluation against registered acked_prefix_q
+  // Combinational hazard query evaluation against registered acked_prefix
   logic       older_legal;
   logic [8:0] d_old;
   logic [6:0] acked_old;
 
   assign older_legal = (count_i == 2'd2) && rec_i[head_i].valid && !rec_i[head_i].is_malformed;
   assign d_old       = rec_i[head_i].d_tmem_col;
-  assign acked_old   = acked_prefix_q[head_i];
+  assign acked_old   = acked_prefix_w[head_i];
 
   always_comb begin
     for (int r = 0; r < NUM_RECORDS; r++) begin
@@ -237,16 +339,6 @@ module vbw_dep_tracker
   end
 
   always_comb begin
-    logic [9:0] sb_col10;
-
-    sb_col10      = {1'b0, rec_i[q_sb_rec_i].scale_b_col} + {9'd0, q_sb_slot_i[3]};
-    q_sb_dep_ok_o = scale_dep_ok(
-      older_legal, head_i, d_old, acked_old,
-      q_sb_rec_i, sb_col10
-    );
-  end
-
-  always_comb begin
     logic [9:0] ex_c_col10;
     logic [9:0] ex_a0_col10;
     logic [9:0] ex_a1_col10;
@@ -282,7 +374,7 @@ module vbw_dep_tracker
   end
 
   logic _unused_ok;
-  assign _unused_ok = &{1'b0, rec_i, q_sb_slot_i[2:0]};
+  assign _unused_ok = &{1'b0, rec_i, tc_wr_ack_tag_i};
 
 `ifndef SYNTHESIS
   initial begin
@@ -309,13 +401,6 @@ module vbw_dep_tracker
           assert (assert_ack_tag[b].row_in_grp == 3'(b))
             else $error("vbw_dep_tracker: bank %0d ACK row_in_grp=%0d mismatch",
                         b, assert_ack_tag[b].row_in_grp);
-          assert (!ack_mask_q[assert_ack_tag[b].rec_id]
-                             [assert_ack_tag[b].slice_idx]
-                             [assert_ack_tag[b].row_in_grp])
-            else $error("vbw_dep_tracker: duplicate ACK rec=%0d slice=%0d row=%0d",
-                        assert_ack_tag[b].rec_id,
-                        assert_ack_tag[b].slice_idx,
-                        assert_ack_tag[b].row_in_grp);
         end
       end
     end

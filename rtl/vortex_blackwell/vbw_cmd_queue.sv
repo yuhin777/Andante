@@ -50,7 +50,6 @@ module vbw_cmd_queue
 
   // Feedback inputs from execution and drain pipelines
   input  logic                                    dot_issue_fire_i,
-  input  logic [NUM_RECORDS-1:0]                  d_grants_done_i,
   input  logic [NUM_RECORDS-1:0]                  acks_done_i
 );
   vbw_cmd_rec_t [NUM_RECORDS-1:0]                 rec_q, rec_d;
@@ -89,9 +88,8 @@ module vbw_cmd_queue
   assign tail_head_inv          = ~head_q;
   assign cmd_req_fire           = cmd_req_valid && cmd_req_ready;
 
-  assign head_drain_done        = exec_done_q[head_q]
-                                  && d_grants_done_i[head_q]
-                                  && acks_done_i[head_q];
+  // All 512 write ACKs imply all 64 dot issues and all 512 D write grants.
+  assign head_drain_done        = acks_done_i[head_q];
   assign bar_ev_valid           = (count_q != 2'd0)
                                   && (rec_q[head_q].is_malformed || head_drain_done);
   assign bar_ev_addr            = bar_addr_q[head_q];
@@ -144,12 +142,12 @@ module vbw_cmd_queue
       rec_d[tail_idx].is_fp4       = desc_legal ? cmd_flags[0]     : 1'b0;
       rec_d[tail_idx].acc_en       = desc_legal ? cmd_flags[1]     : 1'b0;
       rec_d[tail_idx].a_from_tmem  = desc_legal ? cmd_flags[4]     : 1'b0;
-      rec_d[tail_idx].a_smem_line  = desc_legal ? cmd_a[15:7]      : 9'd0;
-      rec_d[tail_idx].b_smem_line  = desc_legal ? cmd_b[15:7]      : 9'd0;
-      rec_d[tail_idx].a_tmem_col   = desc_legal ? cmd_a[8:0]       : 9'd0;
-      rec_d[tail_idx].d_tmem_col   = desc_legal ? cmd_d[8:0]       : 9'd0;
-      rec_d[tail_idx].scale_a_col  = desc_legal ? cmd_scale_a[8:0] : 9'd0;
-      rec_d[tail_idx].scale_b_col  = desc_legal ? cmd_scale_b[8:0] : 9'd0;
+      rec_d[tail_idx].a_smem_line  = (desc_legal && !cmd_flags[4]) ? cmd_a[15:7]      : 9'd0;
+      rec_d[tail_idx].b_smem_line  = desc_legal                    ? cmd_b[15:7]      : 9'd0;
+      rec_d[tail_idx].a_tmem_col   = (desc_legal &&  cmd_flags[4]) ? cmd_a[8:0]       : 9'd0;
+      rec_d[tail_idx].d_tmem_col   = desc_legal                    ? cmd_d[8:0]       : 9'd0;
+      rec_d[tail_idx].scale_a_col  = (desc_legal &&  cmd_flags[0]) ? cmd_scale_a[8:0] : 9'd0;
+      rec_d[tail_idx].scale_b_col  = (desc_legal &&  cmd_flags[0]) ? cmd_scale_b[8:0] : 9'd0;
       bar_addr_d[tail_idx]         = cmd_bar_addr;
       exec_done_d[tail_idx]        = !desc_legal;
     end
@@ -225,6 +223,10 @@ module vbw_cmd_queue
       if (exec_valid_o && dot_issue_fire_i && bar_ev_fire) begin
         assert (exec_rec_o != head_q)
           else $error("vbw_cmd_queue: retiring record was still executing");
+      end
+      if ((count_q != 2'd0) && !rec_q[head_q].is_malformed && acks_done_i[head_q]) begin
+        assert (exec_done_q[head_q])
+          else $error("vbw_cmd_queue: acks_done asserted before exec_done on head record");
       end
     end
   end

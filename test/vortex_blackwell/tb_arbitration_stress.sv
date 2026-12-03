@@ -28,6 +28,12 @@ module tb_arbitration_stress;
   initial clk = 1'b0;
   always #5 clk = ~clk;
 
+  // Global watchdog prevents silent hangs if any handshake stalls
+  initial begin
+    #5_000_000;
+    $fatal(1, "tb_arbitration_stress global watchdog timeout");
+  end
+
   logic                  cmd_req_valid;
   logic                  cmd_req_ready;
   logic                  cmd_tmask0;
@@ -168,13 +174,16 @@ module tb_arbitration_stress;
   logic [31:0] fp4_b      [0:511];
   logic [31:0] fp4_sa     [0:31];
   logic [31:0] fp4_sb     [0:63];
+  logic [31:0] fp4_c      [0:2047];
   logic [31:0] fp4_d_ovw  [0:2047];
+  logic [31:0] fp4_d_acc  [0:2047];
 
   logic [31:0] fp4_ta     [0:255];
   logic [31:0] fp4_tb     [0:511];
   logic [31:0] fp4_tsa    [0:31];
   logic [31:0] fp4_tsb    [0:63];
   logic [31:0] fp4_tc     [0:2047];
+  logic [31:0] fp4_td_ovw [0:2047];
   logic [31:0] fp4_td_acc [0:2047];
 
   logic [31:0] orig_win_area [0:TMEM_ROWS-1][0:47];
@@ -195,14 +204,31 @@ module tb_arbitration_stress;
   int         mon_credits;
   logic [7:0] mon_head_rem;
 
-  // Rolling A/B/scale release timing scoreboard
-  int a_last_rel_edge [0:A_SLOTS-1];
-  int b_last_rel_edge [0:B_SLOTS-1];
-  int a_repl_grants_checked;
-  int b_repl_grants_checked;
-  int same_word_defer_events;
+  // Rolling A/B/scale active-ownership & e+1 refill lifecycle scoreboard
+  logic       tb_next_rec;
+  logic [8:0] tb_rec_a_line [0:1];
+  bit         a_busy        [0:A_SLOTS-1];
+  logic       a_owner_rec   [0:A_SLOTS-1];
+  logic [1:0] a_owner_rg    [0:A_SLOTS-1];
+  int         a_rel_edge    [0:A_SLOTS-1];
+  bit         sa_busy       [0:A_SLOTS-1];
+  logic       sa_owner_rec  [0:A_SLOTS-1];
+  logic [1:0] sa_owner_rg   [0:A_SLOTS-1];
+  int         sa_rel_edge   [0:A_SLOTS-1];
+  bit         b_busy        [0:B_SLOTS-1];
+  logic       b_owner_rec   [0:B_SLOTS-1];
+  int         b_rel_edge    [0:B_SLOTS-1];
+  bit         sb_busy       [0:B_SLOTS-1];
+  logic       sb_owner_rec  [0:B_SLOTS-1];
+  int         sb_rel_edge   [0:B_SLOTS-1];
+  int         smem_a_repl_checked;
+  int         tmem_a_repl_checked;
+  int         sa_repl_checked;
+  int         smem_b_repl_checked;
+  int         sb_repl_checked;
+  int         same_word_defer_events;
 
-  // Credit-stall table capture state (Sub-test C2 / C3)
+  // Credit-stall table capture state (Sub-test C2 / C3 / C4)
   bit         c_table_active;
   int         c_table_e0;
   bit         c_table_iss_vld    [0:20];
@@ -211,6 +237,8 @@ module tb_arbitration_stress;
   int         c_table_enq_slice  [0:20];
   logic [15:0] c_table_wr_mask   [0:20];
   int         c_table_cred_after [0:20];
+  int         c_table_occ_after  [0:20];
+  int         c_table_inf_after  [0:20];
   bit         c_table_no_cred    [0:20];
   int         c_table_iss_tags   [0:63];
   int         c_table_enq_tags   [0:63];
@@ -232,13 +260,40 @@ module tb_arbitration_stress;
       mon_fifo_occ           = 0;
       mon_credits            = D_FIFO_DEPTH;
       mon_head_rem           = 8'hFF;
-      a_last_rel_edge[0]     = -10;
-      a_last_rel_edge[1]     = -10;
-      for (int j = 0; j < B_SLOTS; j++) b_last_rel_edge[j] = -10;
-      a_repl_grants_checked  = 0;
-      b_repl_grants_checked  = 0;
+      tb_next_rec            = 1'b0;
+      tb_rec_a_line[0]       = 9'd0;
+      tb_rec_a_line[1]       = 9'd0;
+      for (int s = 0; s < A_SLOTS; s++) begin
+        a_busy[s]       = 1'b0;
+        a_owner_rec[s]  = 1'b0;
+        a_owner_rg[s]   = 2'd0;
+        a_rel_edge[s]   = -10;
+        sa_busy[s]      = 1'b0;
+        sa_owner_rec[s] = 1'b0;
+        sa_owner_rg[s]  = 2'd0;
+        sa_rel_edge[s]  = -10;
+      end
+      for (int j = 0; j < B_SLOTS; j++) begin
+        b_busy[j]       = 1'b0;
+        b_owner_rec[j]  = 1'b0;
+        b_rel_edge[j]   = -10;
+        sb_busy[j]      = 1'b0;
+        sb_owner_rec[j] = 1'b0;
+        sb_rel_edge[j]  = -10;
+      end
+      smem_a_repl_checked    = 0;
+      tmem_a_repl_checked    = 0;
+      sa_repl_checked        = 0;
+      smem_b_repl_checked    = 0;
+      sb_repl_checked        = 0;
       same_word_defer_events = 0;
     end else begin
+      // Track accepted command record ID & SMEM A base line from top-level ports
+      if (cmd_req_valid && cmd_req_ready) begin
+        tb_rec_a_line[tb_next_rec] = cmd_a[15:7];
+        tb_next_rec = ~tb_next_rec;
+      end
+
       // 1) Per-bank <= 1R + 1W and NEVER same-word RW on same rising edge
       for (int b = 0; b < TMEM_BANKS; b++) begin
         int rd_cnt, wr_cnt;
@@ -270,93 +325,164 @@ module tb_arbitration_stress;
         same_word_defer_events++;
       end
 
-      // 2) Rolling A / B / scale release timing (>= last_consuming_issue + 1)
+      // 2) Active-ownership A / B / scale release-timing check (>= last_consuming_issue + 1)
+      //    Grants are checked BEFORE applying releases from the current edge, so any refill
+      //    before release OR on the release edge e itself sees busy=1 with the previous owner
+      //    and fails immediately.
       begin
         vbw_tc_rd_tag_t rtag;
         // SMEM A / B refill grants
         if (trace_o.smem_req_fire) begin
+          logic rid;
+          rid = trace_o.smem_req_tag.rec_id;
           if (!trace_o.smem_req_tag.is_b) begin
-            int s_idx;
-            s_idx = int'(trace_o.smem_req_tag.slot_idx[0]);
-            if (trace_o.dot_issue_valid
-                && (trace_o.dot_issue_slice[3:0] == 4'd15)
-                && (int'(trace_o.dot_issue_slice[4]) == s_idx)) begin
-              $fatal(1, "cyc %0d: SMEM A slot %0d granted on SAME edge as last consuming issue!",
-                     cyc, s_idx);
-            end
-            if (a_last_rel_edge[s_idx] >= 0) begin
-              if (cyc < a_last_rel_edge[s_idx] + 1) begin
-                $fatal(1, "cyc %0d: SMEM A slot %0d granted earlier than e+1 (%0d)",
-                       cyc, s_idx, a_last_rel_edge[s_idx]);
+            int         s_idx;
+            logic [8:0] line_delta;
+            logic [1:0] rg;
+            s_idx      = int'(trace_o.smem_req_tag.slot_idx[0]);
+            line_delta = smem_rd_req_line - tb_rec_a_line[rid];
+            rg         = line_delta[2:1];
+            if (a_busy[s_idx]) begin
+              if ((a_owner_rec[s_idx] != rid) || (a_owner_rg[s_idx] != rg)) begin
+                $fatal(1, "cyc %0d: SMEM A slot %0d prematurely refilled by (rec=%b,rg=%0d) while owned by (rec=%b,rg=%0d)!",
+                       cyc, s_idx, rid, rg, a_owner_rec[s_idx], a_owner_rg[s_idx]);
               end
-              a_repl_grants_checked++;
+            end else begin
+              if (a_rel_edge[s_idx] >= 0) begin
+                if (cyc < a_rel_edge[s_idx] + 1) begin
+                  $fatal(1, "cyc %0d: SMEM A slot %0d granted earlier than e+1 (%0d)",
+                         cyc, s_idx, a_rel_edge[s_idx]);
+                end
+                smem_a_repl_checked++;
+              end
+              a_busy[s_idx]      = 1'b1;
+              a_owner_rec[s_idx] = rid;
+              a_owner_rg[s_idx]  = rg;
             end
           end else begin
             int j_idx;
             j_idx = int'(trace_o.smem_req_tag.slot_idx);
-            if (trace_o.dot_issue_valid
-                && (trace_o.dot_issue_slice[5:4] == 2'd3)
-                && (int'(trace_o.dot_issue_slice[3:0]) == j_idx)) begin
-              $fatal(1, "cyc %0d: SMEM B slot %0d granted on SAME edge as last consuming issue!",
-                     cyc, j_idx);
+            if (b_busy[j_idx]) begin
+              $fatal(1, "cyc %0d: SMEM B slot %0d prematurely refilled by rec=%b while owned by rec=%b!",
+                     cyc, j_idx, rid, b_owner_rec[j_idx]);
             end
-            if (b_last_rel_edge[j_idx] >= 0) begin
-              if (cyc < b_last_rel_edge[j_idx] + 1) begin
+            if (b_rel_edge[j_idx] >= 0) begin
+              if (cyc < b_rel_edge[j_idx] + 1) begin
                 $fatal(1, "cyc %0d: SMEM B slot %0d granted earlier than e+1 (%0d)",
-                       cyc, j_idx, b_last_rel_edge[j_idx]);
+                       cyc, j_idx, b_rel_edge[j_idx]);
               end
-              b_repl_grants_checked++;
+              smem_b_repl_checked++;
             end
+            b_busy[j_idx]      = 1'b1;
+            b_owner_rec[j_idx] = rid;
           end
         end
 
         // TMEM A / A-scale / B-scale refill grants
         for (int b = 0; b < TMEM_BANKS; b++) begin
-          if (trace_o.tc_a_rd_grant_mask[b] || trace_o.tc_sa_rd_grant_mask[b]) begin
-            int s_idx;
+          if (trace_o.tc_a_rd_grant_mask[b]) begin
+            int         s_idx;
+            logic [1:0] rg;
             rtag  = vbw_tc_rd_tag_t'(dut.tc_rd_req_tag[b]);
             s_idx = int'(rtag.slot_idx[0]);
-            if (trace_o.dot_issue_valid
-                && (trace_o.dot_issue_slice[3:0] == 4'd15)
-                && (int'(trace_o.dot_issue_slice[4]) == s_idx)) begin
-              $fatal(1, "cyc %0d: TMEM A/SA slot %0d granted on SAME edge as last consuming issue!",
-                     cyc, s_idx);
-            end
-            if (a_last_rel_edge[s_idx] >= 0) begin
-              if (cyc < a_last_rel_edge[s_idx] + 1) begin
-                $fatal(1, "cyc %0d: TMEM A/SA slot %0d granted earlier than e+1 (%0d)",
-                       cyc, s_idx, a_last_rel_edge[s_idx]);
+            rg    = dut.tc_rd_req_addr[b][7:6];
+            if (a_busy[s_idx]) begin
+              if ((a_owner_rec[s_idx] != rtag.rec_id) || (a_owner_rg[s_idx] != rg)) begin
+                $fatal(1, "cyc %0d: TMEM A slot %0d prematurely refilled by (rec=%b,rg=%0d) while owned by (rec=%b,rg=%0d)!",
+                       cyc, s_idx, rtag.rec_id, rg, a_owner_rec[s_idx], a_owner_rg[s_idx]);
               end
-              a_repl_grants_checked++;
+            end else begin
+              if (a_rel_edge[s_idx] >= 0) begin
+                if (cyc < a_rel_edge[s_idx] + 1) begin
+                  $fatal(1, "cyc %0d: TMEM A slot %0d granted earlier than e+1 (%0d)",
+                         cyc, s_idx, a_rel_edge[s_idx]);
+                end
+                tmem_a_repl_checked++;
+              end
+              a_busy[s_idx]      = 1'b1;
+              a_owner_rec[s_idx] = rtag.rec_id;
+              a_owner_rg[s_idx]  = rg;
+            end
+          end
+          if (trace_o.tc_sa_rd_grant_mask[b]) begin
+            int         s_idx;
+            logic [1:0] rg;
+            rtag  = vbw_tc_rd_tag_t'(dut.tc_rd_req_tag[b]);
+            s_idx = int'(rtag.slot_idx[0]);
+            rg    = dut.tc_rd_req_addr[b][7:6];
+            if (sa_busy[s_idx]) begin
+              if ((sa_owner_rec[s_idx] != rtag.rec_id) || (sa_owner_rg[s_idx] != rg)) begin
+                $fatal(1, "cyc %0d: TMEM SA slot %0d prematurely refilled by (rec=%b,rg=%0d) while owned by (rec=%b,rg=%0d)!",
+                       cyc, s_idx, rtag.rec_id, rg, sa_owner_rec[s_idx], sa_owner_rg[s_idx]);
+              end
+            end else begin
+              if (sa_rel_edge[s_idx] >= 0) begin
+                if (cyc < sa_rel_edge[s_idx] + 1) begin
+                  $fatal(1, "cyc %0d: TMEM SA slot %0d granted earlier than e+1 (%0d)",
+                         cyc, s_idx, sa_rel_edge[s_idx]);
+                end
+                sa_repl_checked++;
+              end
+              sa_busy[s_idx]      = 1'b1;
+              sa_owner_rec[s_idx] = rtag.rec_id;
+              sa_owner_rg[s_idx]  = rg;
             end
           end
           if (trace_o.tc_sb_rd_grant_mask[b]) begin
             int j_idx;
             rtag  = vbw_tc_rd_tag_t'(dut.tc_rd_req_tag[b]);
             j_idx = int'(rtag.slot_idx);
-            if (trace_o.dot_issue_valid
-                && (trace_o.dot_issue_slice[5:4] == 2'd3)
-                && (int'(trace_o.dot_issue_slice[3:0]) == j_idx)) begin
-              $fatal(1, "cyc %0d: TMEM SB slot %0d granted on SAME edge as last consuming issue!",
-                     cyc, j_idx);
-            end
-            if (b_last_rel_edge[j_idx] >= 0) begin
-              if (cyc < b_last_rel_edge[j_idx] + 1) begin
-                $fatal(1, "cyc %0d: TMEM SB slot %0d granted earlier than e+1 (%0d)",
-                       cyc, j_idx, b_last_rel_edge[j_idx]);
+            if (sb_busy[j_idx]) begin
+              if (sb_owner_rec[j_idx] != rtag.rec_id) begin
+                $fatal(1, "cyc %0d: TMEM SB slot %0d prematurely refilled by rec=%b while owned by rec=%b!",
+                       cyc, j_idx, rtag.rec_id, sb_owner_rec[j_idx]);
               end
-              b_repl_grants_checked++;
+            end else begin
+              if (sb_rel_edge[j_idx] >= 0) begin
+                if (cyc < sb_rel_edge[j_idx] + 1) begin
+                  $fatal(1, "cyc %0d: TMEM SB slot %0d granted earlier than e+1 (%0d)",
+                         cyc, j_idx, sb_rel_edge[j_idx]);
+                end
+                sb_repl_checked++;
+              end
+              sb_busy[j_idx]      = 1'b1;
+              sb_owner_rec[j_idx] = rtag.rec_id;
             end
           end
         end
 
-        // Update last release edge AFTER checking grants on this edge
+        // Release slot ownership AFTER checking grants on edge e -> earliest legal refill is e+1
         if (trace_o.dot_issue_valid) begin
           if (trace_o.dot_issue_slice[3:0] == 4'd15) begin
-            a_last_rel_edge[trace_o.dot_issue_slice[4]] = cyc;
+            int s_rel;
+            s_rel = int'(trace_o.dot_issue_slice[4]);
+            if (!a_busy[s_rel] || (a_owner_rec[s_rel] != trace_o.dot_issue_rec)
+                || (a_owner_rg[s_rel] != trace_o.dot_issue_slice[5:4])) begin
+              $fatal(1, "cyc %0d: dot released A slot %0d for (rec=%b,rg=%0d) with mismatched owner (busy=%b rec=%b rg=%0d)",
+                     cyc, s_rel, trace_o.dot_issue_rec, trace_o.dot_issue_slice[5:4],
+                     a_busy[s_rel], a_owner_rec[s_rel], a_owner_rg[s_rel]);
+            end
+            a_busy[s_rel]     = 1'b0;
+            a_rel_edge[s_rel] = cyc;
+            if (sa_busy[s_rel] && (sa_owner_rec[s_rel] == trace_o.dot_issue_rec)
+                && (sa_owner_rg[s_rel] == trace_o.dot_issue_slice[5:4])) begin
+              sa_busy[s_rel]     = 1'b0;
+              sa_rel_edge[s_rel] = cyc;
+            end
           end
           if (trace_o.dot_issue_slice[5:4] == 2'd3) begin
-            b_last_rel_edge[trace_o.dot_issue_slice[3:0]] = cyc;
+            int j_rel;
+            j_rel = int'(trace_o.dot_issue_slice[3:0]);
+            if (!b_busy[j_rel] || (b_owner_rec[j_rel] != trace_o.dot_issue_rec)) begin
+              $fatal(1, "cyc %0d: dot released B slot %0d for rec=%b with mismatched owner (busy=%b rec=%b)",
+                     cyc, j_rel, trace_o.dot_issue_rec, b_busy[j_rel], b_owner_rec[j_rel]);
+            end
+            b_busy[j_rel]     = 1'b0;
+            b_rel_edge[j_rel] = cyc;
+            if (sb_busy[j_rel] && (sb_owner_rec[j_rel] == trace_o.dot_issue_rec)) begin
+              sb_busy[j_rel]     = 1'b0;
+              sb_rel_edge[j_rel] = cyc;
+            end
           end
         end
       end
@@ -370,6 +496,10 @@ module tb_arbitration_stress;
         if (mon_credits != int'(dut.u_d_writeback.credits_q)) begin
           $fatal(1, "cyc %0d: credit mismatch tb=%0d dut=%0d",
                  cyc, mon_credits, dut.u_d_writeback.credits_q);
+        end
+        if (mon_fifo_occ != int'(dut.u_d_writeback.fifo_occupancy)) begin
+          $fatal(1, "cyc %0d: D FIFO occupancy mismatch tb=%0d dut=%0d",
+                 cyc, mon_fifo_occ, dut.u_d_writeback.fifo_occupancy);
         end
         if (mon_fifo_occ > D_FIFO_DEPTH) begin
           $fatal(1, "cyc %0d: D FIFO occupancy %0d exceeded %0d", cyc, mon_fifo_occ, D_FIFO_DEPTH);
@@ -451,6 +581,8 @@ module tb_arbitration_stress;
             c_table_enq_slice[rel]  = int'(trace_o.d_enq_slice);
             c_table_wr_mask[rel]    = trace_o.d_wr_grant_mask;
             c_table_cred_after[rel] = mon_credits;
+            c_table_occ_after[rel]  = mon_fifo_occ;
+            c_table_inf_after[rel]  = mon_inflight;
             c_table_no_cred[rel]    = dut.stall_no_d_credit;
           end
         end
@@ -1101,49 +1233,115 @@ module tb_arbitration_stress;
     verify_tile_d("Test 3B3 wr_ack_stall", 128, fp4_td_acc);
     $display("  PASS Test 3B3 (wr_ack_stall): active_cyc=%0d beats=%0d",
              perf_o.active_cycles, perf_o.dot_issue_beats);
+
+    // B4: Read-request stalls ONLY (MXFP4 TMEM A accumulate)
+    load_smem_b(0, fp4_tb);
+    preload_fp4_tmem_a_cmd(64, 80, 81, 128);
+    clear_perf();
+    launch_mma(32'd64, 32'd0, 32'd128, 32'b10011, 32'd80, 32'd81, 8'h35);
+    begin
+      int s_cyc;
+      s_cyc = 0;
+      while (1) begin
+        @(negedge clk);
+        case (s_cyc % 5)
+          0:       test_tmem_rd_stall_i = 16'h00FF;
+          1:       test_tmem_rd_stall_i = 16'hFF00;
+          2:       test_tmem_rd_stall_i = 16'h55AA;
+          3:       test_tmem_rd_stall_i = 16'hFFFF;
+          default: test_tmem_rd_stall_i = 16'h0000;
+        endcase
+        @(posedge clk);
+        s_cyc++;
+        if (trace_o.bar_ev_fire) begin
+          if (bar_ev_addr !== 8'h35) $fatal(1, "Test 3B4: wrong bar %02h", bar_ev_addr);
+          break;
+        end
+        if (s_cyc > 4000) $fatal(1, "Test 3B4 timeout");
+      end
+      @(negedge clk);
+      test_tmem_rd_stall_i = 16'h0000;
+    end
+    verify_tile_d("Test 3B4 rd_stall", 128, fp4_td_acc);
+    $display("  PASS Test 3B4 (rd_stall): active_cyc=%0d beats=%0d",
+             perf_o.active_cycles, perf_o.dot_issue_beats);
   endtask
 
   task automatic run_test_3c();
     // =========================================================================
     // Sub-test C1: Rolling A/B/scale release timing across back-to-back MXFP4
+    //              with distinct X and Y operands/scales and dual-D checks
     // =========================================================================
-    $display("=== Test 3C1: Rolling A/B/scale release timing (>= e+1) ===");
+    $display("=== Test 3C1: Rolling A/B/scale release timing (>= e+1, distinct X/Y) ===");
     load_smem_a(0, fp4_a);
     load_smem_b(1024, fp4_b);
+    load_smem_a(3072, fp4_ta);
+    load_smem_b(4096, fp4_tb);
+    for (int r = 0; r < TMEM_ROWS; r++) begin
+      for (int c = 0; c < 16; c++) tmp_st_buf[r][c] = 32'd0;
+      tmp_st_buf[r][0] = fp4_sa[r];
+      tmp_st_buf[r][1] = fp4_sb[r];
+      tmp_st_buf[r][2] = fp4_sb[32 + r];
+      tmp_st_buf[r][4] = fp4_tsa[r];
+      tmp_st_buf[r][5] = fp4_tsb[r];
+      tmp_st_buf[r][6] = fp4_tsb[32 + r];
+    end
+    win_store_p0(300);
+
+    smem_a_repl_checked = 0;
+    tmem_a_repl_checked = 0;
+    sa_repl_checked     = 0;
+    smem_b_repl_checked = 0;
+    sb_repl_checked     = 0;
+    launch_mma(32'd0,    32'd1024, 32'd0,  32'b00001, 32'd300, 32'd301, 8'h40);
+    // Accept distinct younger MXFP4 command immediately so every slot refills at earliest legal e+1
+    launch_mma(32'd3072, 32'd4096, 32'd64, 32'b00001, 32'd304, 32'd305, 8'h41);
+    wait_bar(8'h40);
+    wait_bar(8'h41);
+    verify_tile_d("Test 3C1 fp4_smem_X", 0,  fp4_d_ovw);
+    verify_tile_d("Test 3C1 fp4_smem_Y", 64, fp4_td_ovw);
+
+    // Also run back-to-back MXFP4 TMEM A commands with distinct X and Y operands/scales/C
+    load_smem_b(1024, fp4_b);
+    load_smem_b(4096, fp4_tb);
+    // Preload X: TMEM A @ 64, SA/SB @ 80..82, C @ 128
+    for (int r = 0; r < TMEM_ROWS; r++) begin
+      for (int w = 0; w < 8; w++) tmp_st_buf[r][w] = fp4_a[r*8 + w];
+      for (int w = 8; w < 16; w++) tmp_st_buf[r][w] = 32'd0;
+    end
+    win_store_p0(64);
     for (int r = 0; r < TMEM_ROWS; r++) begin
       for (int c = 0; c < 16; c++) tmp_st_buf[r][c] = 32'd0;
       tmp_st_buf[r][0] = fp4_sa[r];
       tmp_st_buf[r][1] = fp4_sb[r];
       tmp_st_buf[r][2] = fp4_sb[32 + r];
     end
-    win_store_p0(300);
+    win_store_p0(80);
+    for (int blk = 0; blk < 4; blk++) begin
+      for (int r = 0; r < TMEM_ROWS; r++)
+        for (int c = 0; c < 16; c++) tmp_st_buf[r][c] = fp4_c[r*64 + blk*16 + c];
+      win_store_p0(128 + blk*16);
+    end
+    // Preload Y: TMEM A @ 96, SA/SB @ 112..114, C @ 192
+    preload_fp4_tmem_a_cmd(96, 112, 113, 192);
 
-    a_repl_grants_checked = 0;
-    b_repl_grants_checked = 0;
-    launch_mma(32'd0, 32'd1024, 32'd0,  32'b00001, 32'd300, 32'd301, 8'h40);
-    // Accept younger MXFP4 command immediately so every slot refills at earliest legal e+1
-    launch_mma(32'd0, 32'd1024, 32'd64, 32'b00001, 32'd300, 32'd301, 8'h41);
-    wait_bar(8'h40);
-    wait_bar(8'h41);
-    verify_tile_d("Test 3C1 fp4_smem_Y", 64, fp4_d_ovw);
-
-    // Also run back-to-back MXFP4 TMEM A commands
-    load_smem_b(0, fp4_tb);
-    preload_fp4_tmem_a_cmd(64, 80, 81, 128);
-    preload_fp4_tmem_a_cmd(64, 80, 81, 192);
-    launch_mma(32'd64, 32'd0, 32'd128, 32'b10011, 32'd80, 32'd81, 8'h42);
-    launch_mma(32'd64, 32'd0, 32'd192, 32'b10011, 32'd80, 32'd81, 8'h43);
+    launch_mma(32'd64, 32'd1024, 32'd128, 32'b10011, 32'd80,  32'd81,  8'h42);
+    launch_mma(32'd96, 32'd4096, 32'd192, 32'b10011, 32'd112, 32'd113, 8'h43);
     wait_bar(8'h42);
     wait_bar(8'h43);
     @(negedge clk);
 
-    if (a_repl_grants_checked == 0 || b_repl_grants_checked < 16) begin
-      $fatal(1, "Test 3C1: insufficient replacement checks a=%0d b=%0d",
-             a_repl_grants_checked, b_repl_grants_checked);
+    if (smem_a_repl_checked < 4 || tmem_a_repl_checked < 4 ||
+        sa_repl_checked < 6 || smem_b_repl_checked < 16 || sb_repl_checked < 16) begin
+      $fatal(1, "Test 3C1: insufficient replacement checks smem_a=%0d tmem_a=%0d sa=%0d smem_b=%0d sb=%0d",
+             smem_a_repl_checked, tmem_a_repl_checked, sa_repl_checked,
+             smem_b_repl_checked, sb_repl_checked);
     end
+    verify_tile_d("Test 3C1 fp4_tmem_X", 128, fp4_d_acc);
     verify_tile_d("Test 3C1 fp4_tmem_Y", 192, fp4_td_acc);
-    $display("  PASS Test 3C1: checked %0d A/SA and %0d B/SB rolling refill grants >= e+1",
-             a_repl_grants_checked, b_repl_grants_checked);
+    $display("  PASS Test 3C1: checked smem_a=%0d tmem_a=%0d sa=%0d smem_b=%0d sb=%0d rolling refills >= e+1",
+             smem_a_repl_checked, tmem_a_repl_checked, sa_repl_checked,
+             smem_b_repl_checked, sb_repl_checked);
 
     // =========================================================================
     // Sub-test C2: EXACT proposal.md Section 2.6 credit-stall table (edges 0..17)
@@ -1307,6 +1505,46 @@ module tb_arbitration_stress;
     end
     verify_tile_d("Test 3C3 partial_head_retry", 0, bf16_d_ovw);
     $display("  PASS Test 3C3: partial head (000F @ e11, 00F0 @ e12, slice 8 @ e13) verified");
+
+    // =========================================================================
+    // Sub-test C4: Hold writes past edge 12 so D FIFO reaches full occupancy == 8
+    // =========================================================================
+    $display("=== Test 3C4: Full 8-entry D FIFO occupancy == 8 saturation and clean drain ===");
+    clear_perf();
+    c_table_e0          = -1;
+    c_table_iss_cnt     = 0;
+    c_table_enq_cnt     = 0;
+    c_table_wr_word_cnt = 0;
+    c_table_active      = 1'b1;
+
+    @(negedge clk);
+    test_tmem_wr_stall_i = 16'hFFFF;
+    launch_mma(32'd0, 32'd1024, 32'd0, 32'b00000, 32'd0, 32'd0, 8'h46);
+
+    // Hold all writes stalled through edges 0..14 so slices 0..7 all drain from dot into D FIFO
+    do @(negedge clk); while (c_table_e0 < 0 || (cyc - c_table_e0) < 15);
+    test_tmem_wr_stall_i = 16'h0000;
+
+    wait_bar(8'h46);
+    @(negedge clk);
+    c_table_active = 1'b0;
+
+    // Edges 12..14: all 8 slices in D FIFO (occ==8, inf==0, cred==0, iss==0, stall_no_d_credit==1)
+    for (int e = 12; e <= 14; e++) begin
+      if (c_table_iss_vld[e] || !c_table_no_cred[e] ||
+          c_table_occ_after[e] != D_FIFO_DEPTH || c_table_inf_after[e] != 0 ||
+          c_table_cred_after[e] != 0) begin
+        $fatal(1, "Test 3C4 edge %0d mismatch: iss=%b no_cred=%b occ=%0d inf=%0d cred=%0d",
+               e, c_table_iss_vld[e], c_table_no_cred[e],
+               c_table_occ_after[e], c_table_inf_after[e], c_table_cred_after[e]);
+      end
+    end
+    if (c_table_iss_cnt != 64 || c_table_enq_cnt != 64 || c_table_wr_word_cnt != 512) begin
+      $fatal(1, "Test 3C4 count mismatch iss=%0d enq=%0d wr_words=%0d",
+             c_table_iss_cnt, c_table_enq_cnt, c_table_wr_word_cnt);
+    end
+    verify_tile_d("Test 3C4 full_8_entry_fifo", 0, bf16_d_ovw);
+    $display("  PASS Test 3C4: D FIFO reached exact occupancy=8 (0 inflight, 0 credits) and drained bit-exact");
   endtask
 
   initial begin
@@ -1324,13 +1562,16 @@ module tb_arbitration_stress;
     $readmemh({vec_dir, "/t2_fp4_b.hex"},      fp4_b);
     $readmemh({vec_dir, "/t2_fp4_sa.hex"},     fp4_sa);
     $readmemh({vec_dir, "/t2_fp4_sb.hex"},     fp4_sb);
+    $readmemh({vec_dir, "/t2_fp4_c.hex"},      fp4_c);
     $readmemh({vec_dir, "/t2_fp4_d_ovw.hex"},  fp4_d_ovw);
+    $readmemh({vec_dir, "/t2_fp4_d_acc.hex"},  fp4_d_acc);
 
     $readmemh({vec_dir, "/t2_fp4_ta.hex"},     fp4_ta);
     $readmemh({vec_dir, "/t2_fp4_tb.hex"},     fp4_tb);
     $readmemh({vec_dir, "/t2_fp4_tsa.hex"},    fp4_tsa);
     $readmemh({vec_dir, "/t2_fp4_tsb.hex"},    fp4_tsb);
     $readmemh({vec_dir, "/t2_fp4_tc.hex"},     fp4_tc);
+    $readmemh({vec_dir, "/t2_fp4_td_ovw.hex"}, fp4_td_ovw);
     $readmemh({vec_dir, "/t2_fp4_td_acc.hex"}, fp4_td_acc);
 
     for (int i = 0; i < SMEM_LINES; i++) smem_mem[i] = '0;

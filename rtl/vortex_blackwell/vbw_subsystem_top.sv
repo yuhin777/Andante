@@ -109,9 +109,6 @@ module vbw_subsystem_top
   logic [A_SLOTS-1:0]             q_a_h1_dep_ok;
   logic [A_SLOTS-1:0]             q_sa_rec;
   logic [A_SLOTS-1:0]             q_sa_dep_ok;
-  logic                           q_sb_rec;
-  logic [3:0]                     q_sb_slot;
-  logic                           q_sb_dep_ok;
   logic [NUM_RECORDS-1:0][1:0]    sb_half_dep_ok;
   logic                           exec_c_dep_ok;
   logic                           exec_a_h0_dep_ok;
@@ -122,7 +119,6 @@ module vbw_subsystem_top
   // Dot issue & response interconnect
   logic                           d_credit_avail;
   logic [3:0]                     d_credits;
-  logic [NUM_RECORDS-1:0]         d_grants_done;
   logic                           operands_ready;
   logic                           dot_issue_fire;
   logic                           dot_is_fp4;
@@ -234,12 +230,12 @@ module vbw_subsystem_top
     .rec_retire_id_o       (rec_retire_id),
     .busy_o                (cmd_queue_busy),
     .dot_issue_fire_i      (dot_issue_fire),
-    .d_grants_done_i       (d_grants_done),
     .acks_done_i           (acks_done)
   );
 
   vbw_dep_tracker #(
-    .TC_WR_TAG_W(TC_WR_TAG_W)
+    .TC_WR_TAG_W       (TC_WR_TAG_W),
+    .ENABLE_TEST_STALLS(ENABLE_TEST_STALLS)
   ) u_dep_tracker (
     .clk               (clk),
     .rst_n             (rst_n),
@@ -263,9 +259,6 @@ module vbw_subsystem_top
     .q_a_h1_dep_ok_o   (q_a_h1_dep_ok),
     .q_sa_rec_i        (q_sa_rec),
     .q_sa_dep_ok_o     (q_sa_dep_ok),
-    .q_sb_rec_i        (q_sb_rec),
-    .q_sb_slot_i       (q_sb_slot),
-    .q_sb_dep_ok_o     (q_sb_dep_ok),
     .sb_half_dep_ok_o  (sb_half_dep_ok),
     .exec_rec_i        (exec_rec),
     .exec_slice_i      (exec_slice),
@@ -299,9 +292,6 @@ module vbw_subsystem_top
     .q_a_h1_dep_ok_i        (q_a_h1_dep_ok),
     .q_sa_rec_o             (q_sa_rec),
     .q_sa_dep_ok_i          (q_sa_dep_ok),
-    .q_sb_rec_o             (q_sb_rec),
-    .q_sb_slot_o            (q_sb_slot),
-    .q_sb_dep_ok_i          (q_sb_dep_ok),
     .sb_half_dep_ok_i       (sb_half_dep_ok),
     .exec_c_dep_ok_i        (exec_c_dep_ok),
     .exec_a_h0_dep_ok_i     (exec_a_h0_dep_ok),
@@ -373,7 +363,6 @@ module vbw_subsystem_top
     .rec_accept_id_i   (rec_accept_id),
     .rec_retire_valid_i(rec_retire_valid),
     .rec_retire_id_i   (rec_retire_id),
-    .d_grants_done_o   (d_grants_done),
     .dot_rsp_valid_i   (dot_rsp_valid),
     .dot_rsp_tag_i     (dot_rsp_tag),
     .dot_rsp_data_i    (dot_rsp_d),

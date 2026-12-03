@@ -21,7 +21,6 @@ module vbw_d_writeback
   input  logic                                    rec_accept_id_i,
   input  logic                                    rec_retire_valid_i,
   input  logic                                    rec_retire_id_i,
-  output logic [NUM_RECORDS-1:0]                  d_grants_done_o,
 
   // Dot array response input (enqueues unconditionally into reserved slot)
   input  logic                                    dot_rsp_valid_i,
@@ -53,7 +52,6 @@ module vbw_d_writeback
 
   logic [3:0]              credits_q, credits_d;
   logic [DOT_ROWS-1:0]     pending_mask_q, pending_mask_d;
-  logic [NUM_RECORDS-1:0][6:0] d_entries_granted_q, d_entries_granted_d;
 
   logic [DOT_ROWS-1:0]     granted_row_mask;
   logic [DOT_ROWS-1:0]     rem_row_mask;
@@ -81,10 +79,6 @@ module vbw_d_writeback
   // Credit availability depends solely on registered credits_q (returns on e+1)
   assign credit_avail_o = (credits_q != 4'd0);
   assign credits_o      = credits_q;
-
-  for (genvar gr = 0; gr < NUM_RECORDS; gr++) begin : gen_grants_done
-    assign d_grants_done_o[gr] = (d_entries_granted_q[gr] == 7'd64);
-  end
 
   // Pure Moore head-of-FIFO write request emission and separate ready handshake
   logic [1:0] head_rg;
@@ -156,38 +150,27 @@ module vbw_d_writeback
       2'b01:   credits_d = credits_q + 4'd1;
       default: credits_d = credits_q;
     endcase
-
-    d_entries_granted_d = d_entries_granted_q;
-    if (rec_retire_valid_i) begin
-      d_entries_granted_d[rec_retire_id_i] = 7'd0;
-    end
-    if (rec_accept_valid_i) begin
-      d_entries_granted_d[rec_accept_id_i] = 7'd0;
-    end
-    if (head_done) begin
-      d_entries_granted_d[fifo_out_entry.tag.rec_id] =
-          d_entries_granted_q[fifo_out_entry.tag.rec_id] + 7'd1;
-    end
   end
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      credits_q           <= 4'(D_FIFO_DEPTH);
-      pending_mask_q      <= 8'hFF;
-      d_entries_granted_q <= '0;
+      credits_q      <= 4'(D_FIFO_DEPTH);
+      pending_mask_q <= 8'hFF;
     end else begin
-      credits_q           <= credits_d;
-      pending_mask_q      <= pending_mask_d;
-      d_entries_granted_q <= d_entries_granted_d;
+      credits_q      <= credits_d;
+      pending_mask_q <= pending_mask_d;
     end
   end
 
   logic _unused_ok;
   assign _unused_ok = &{1'b0, fifo_in_ready, fifo_occupancy, head_col[1:0],
-                        fifo_out_entry.tag.d_base_col[1:0]};
+                        fifo_out_entry.tag.d_base_col[1:0],
+                        rec_accept_valid_i, rec_accept_id_i,
+                        rec_retire_valid_i, rec_retire_id_i};
 
 `ifndef SYNTHESIS
-  logic [3:0] assert_inflight_q, assert_inflight_d;
+  logic [3:0]                   assert_inflight_q, assert_inflight_d;
+  logic [NUM_RECORDS-1:0][6:0]  assert_d_grants_q, assert_d_grants_d;
 
   always_comb begin
     case ({dot_issue_fire_i, dot_rsp_valid_i})
@@ -195,6 +178,18 @@ module vbw_d_writeback
       2'b01:   assert_inflight_d = assert_inflight_q - 4'd1;
       default: assert_inflight_d = assert_inflight_q;
     endcase
+
+    assert_d_grants_d = assert_d_grants_q;
+    if (rec_retire_valid_i) begin
+      assert_d_grants_d[rec_retire_id_i] = 7'd0;
+    end
+    if (rec_accept_valid_i) begin
+      assert_d_grants_d[rec_accept_id_i] = 7'd0;
+    end
+    if (head_done) begin
+      assert_d_grants_d[fifo_out_entry.tag.rec_id] =
+          assert_d_grants_q[fifo_out_entry.tag.rec_id] + 7'd1;
+    end
   end
 
   initial begin
@@ -205,8 +200,10 @@ module vbw_d_writeback
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       assert_inflight_q <= 4'd0;
+      assert_d_grants_q <= '0;
     end else begin
       assert_inflight_q <= assert_inflight_d;
+      assert_d_grants_q <= assert_d_grants_d;
 
       assert (credits_q <= 4'(D_FIFO_DEPTH))
         else $error("vbw_d_writeback: credit counter overflow (%0d)", credits_q);
@@ -222,7 +219,7 @@ module vbw_d_writeback
           else $error("vbw_d_writeback: D FIFO full on dot_rsp_valid_i");
       end
       if (head_done) begin
-        assert (d_entries_granted_q[fifo_out_entry.tag.rec_id] < 7'd64)
+        assert (assert_d_grants_q[fifo_out_entry.tag.rec_id] < 7'd64)
           else $error("vbw_d_writeback: granted >64 D slices for record %0d",
                       fifo_out_entry.tag.rec_id);
         assert (!(rec_accept_valid_i && (fifo_out_entry.tag.rec_id == rec_accept_id_i)))

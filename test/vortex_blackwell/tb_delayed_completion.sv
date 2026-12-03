@@ -29,6 +29,12 @@ module tb_delayed_completion;
   initial clk = 1'b0;
   always #5 clk = ~clk;
 
+  // Global watchdog prevents silent hangs if any handshake stalls
+  initial begin
+    #2_000_000;
+    $fatal(1, "tb_delayed_completion global watchdog timeout");
+  end
+
   logic                  cmd_req_valid;
   logic                  cmd_req_ready;
   logic                  cmd_tmask0;
@@ -681,6 +687,131 @@ module tb_delayed_completion;
       $fatal(1, "Test 5C3: malformed load busy=%b rd_grants=%0d", cta_busy_o, perf_o.tmem_rd_grants_win);
     end
     $display("  PASS Test 5C: cta_busy_o and malformed window semantics verified");
+
+    // =========================================================================
+    // Sub-test D: Malformed 3rd launch stalling when both records occupied,
+    //             exact e+1 accept, and exact e+1 reuse after malformed retires
+    // =========================================================================
+    $display("=== Test 5D: Malformed 3rd launch stall + e+1 reuse after malformed retires ===");
+    clear_perf();
+    bar_log_cnt  = 0;
+    bar_ev_ready = 1'b0;
+
+    launch_mma(32'd0, 32'd1024, 32'd0,  32'b00000, 8'hD1, 32'd0); // L1 legal
+    launch_mma(32'd0, 32'd1024, 32'd64, 32'b00000, 8'hD2, 32'd0); // L2 legal
+
+    // Present malformed 3rd launch M3 (misaligned D=2) while L1 and L2 occupy both records
+    @(negedge clk);
+    cmd_req_valid = 1'b1;
+    cmd_tmask0    = 1'b1;
+    cmd_a         = 32'd0;
+    cmd_b         = 32'd1024;
+    cmd_d         = 32'd2;
+    cmd_flags     = 32'b00000;
+    cmd_bar_addr  = 8'hD3;
+
+    timeout = 0;
+    while (!bar_ev_valid) begin
+      @(posedge clk);
+      if (cmd_req_ready) $fatal(1, "Test 5D: malformed M3 accepted while L1+L2 occupied both records");
+      timeout++;
+      if (timeout > 1000) $fatal(1, "Test 5D: timeout waiting for L1 drain");
+    end
+    if (bar_ev_addr !== 8'hD1) $fatal(1, "Test 5D: expected L1 barrier D1, got %02h", bar_ev_addr);
+
+    // Pulse bar_ev_ready=1 for 1 edge e to retire L1 -> M3 MUST NOT accept on e
+    @(negedge clk);
+    bar_ev_ready = 1'b1;
+    @(posedge clk);
+    if (!trace_o.bar_ev_fire || bar_ev_addr !== 8'hD1 || cmd_req_ready) begin
+      $fatal(1, "Test 5D: bad L1 retire edge (fire=%b addr=%02h ready=%b)",
+             trace_o.bar_ev_fire, bar_ev_addr, cmd_req_ready);
+    end
+    retire_edge = cyc;
+
+    // On exact e+1: M3 accepts with INVALID_U32
+    @(negedge clk);
+    bar_ev_ready = 1'b0;
+    @(posedge clk);
+    if (!cmd_req_ready || cmd_rsp_status !== INVALID_U32 || cyc != retire_edge + 1) begin
+      $fatal(1, "Test 5D: M3 did not accept on exact e+1 with INVALID_U32 (rdy=%b st=%08h cyc=%0d exp=%0d)",
+             cmd_req_ready, cmd_rsp_status, cyc, retire_edge + 1);
+    end
+    @(negedge clk);
+    cmd_req_valid = 1'b0;
+
+    // Wait for L2 to drain, then retire L2 so M3 becomes head
+    timeout = 0;
+    while (!bar_ev_valid) begin
+      @(posedge clk);
+      timeout++;
+      if (timeout > 1000) $fatal(1, "Test 5D: timeout waiting for L2 drain");
+    end
+    if (bar_ev_addr !== 8'hD2) $fatal(1, "Test 5D: expected L2 barrier D2, got %02h", bar_ev_addr);
+    @(negedge clk);
+    bar_ev_ready = 1'b1;
+    @(posedge clk);
+    if (!trace_o.bar_ev_fire || bar_ev_addr !== 8'hD2) $fatal(1, "Test 5D: L2 did not retire");
+    @(negedge clk);
+    bar_ev_ready = 1'b0;
+
+    // M3 is now head with stalled barrier; accept legal L4 into the free slot, then stall legal L5
+    launch_mma(32'd0, 32'd1024, 32'd128, 32'b00000, 8'hD4, 32'd0);
+    @(negedge clk);
+    cmd_req_valid = 1'b1;
+    cmd_tmask0    = 1'b1;
+    cmd_a         = 32'd0;
+    cmd_b         = 32'd1024;
+    cmd_d         = 32'd192;
+    cmd_flags     = 32'b00000;
+    cmd_bar_addr  = 8'hD5;
+
+    for (int k = 0; k < 5; k++) begin
+      @(posedge clk);
+      if (cmd_req_ready) $fatal(1, "Test 5D: L5 accepted while M3+L4 occupied both records");
+      if (!bar_ev_valid || bar_ev_addr !== 8'hD3) begin
+        $fatal(1, "Test 5D: M3 barrier D3 unstable (%b, %02h)", bar_ev_valid, bar_ev_addr);
+      end
+    end
+
+    // Retire malformed M3 on edge e_m3 -> L5 MUST NOT accept on e_m3 and MUST accept on exact e_m3 + 1
+    @(negedge clk);
+    bar_ev_ready = 1'b1;
+    @(posedge clk);
+    if (!trace_o.bar_ev_fire || bar_ev_addr !== 8'hD3 || cmd_req_ready) begin
+      $fatal(1, "Test 5D: bad M3 retire edge (fire=%b addr=%02h ready=%b)",
+             trace_o.bar_ev_fire, bar_ev_addr, cmd_req_ready);
+    end
+    retire_edge = cyc;
+
+    @(negedge clk);
+    bar_ev_ready = 1'b1;
+    @(posedge clk);
+    if (!cmd_req_ready || cmd_rsp_status !== 32'd0 || cyc != retire_edge + 1) begin
+      $fatal(1, "Test 5D: L5 did not reuse M3's record on exact e+1 (rdy=%b st=%08h cyc=%0d exp=%0d)",
+             cmd_req_ready, cmd_rsp_status, cyc, retire_edge + 1);
+    end
+    @(negedge clk);
+    cmd_req_valid = 1'b0;
+
+    timeout = 0;
+    while (bar_log_cnt < 5) begin
+      @(posedge clk);
+      timeout++;
+      if (timeout > 2000) $fatal(1, "Test 5D: timeout waiting for L4/L5 barriers");
+    end
+    @(negedge clk);
+    if (cta_busy_o) $fatal(1, "Test 5D: cta_busy_o high after drain");
+    if (bar_log_cnt != 5 ||
+        bar_log_addr[0] !== 8'hD1 || bar_log_addr[1] !== 8'hD2 ||
+        bar_log_addr[2] !== 8'hD3 || bar_log_addr[3] !== 8'hD4 ||
+        bar_log_addr[4] !== 8'hD5) begin
+      $fatal(1, "Test 5D: barrier order mismatch [%02h,%02h,%02h,%02h,%02h]",
+             bar_log_addr[0], bar_log_addr[1], bar_log_addr[2], bar_log_addr[3], bar_log_addr[4]);
+    end
+    verify_tile_d("Test 5D L4", 128);
+    verify_tile_d("Test 5D L5", 192);
+    $display("  PASS Test 5D: M3 stalled as 3rd launch, accepted e+1, L5 reused M3 record on exact e+1");
 
     $display("PASS tb_delayed_completion");
     $finish;

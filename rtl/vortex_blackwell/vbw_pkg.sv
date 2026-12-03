@@ -7,7 +7,7 @@ package vbw_pkg;
   localparam int TMEM_COLS          = 512;
   localparam int TMEM_GROUPS        = 2;
   localparam int TMEM_BANKS_PER_GRP = 8;
-  localparam int TMEM_BANKS         = 16;
+  localparam int TMEM_BANKS         = TMEM_GROUPS * TMEM_BANKS_PER_GRP;
   localparam int TMEM_DEPTH         = 256;
   localparam int TMEM_ADDR_W        = 8;
   localparam int TMEM_WORD_W        = 128;
@@ -21,10 +21,10 @@ package vbw_pkg;
   localparam int NUM_RECORDS        = 2;
   localparam int ROW_GROUPS         = 4;
   localparam int COL_GROUPS         = 16;
-  localparam int SLICES_PER_CMD     = 64;
+  localparam int SLICES_PER_CMD     = ROW_GROUPS * COL_GROUPS;
 
   localparam int A_SLOTS            = 2;
-  localparam int B_SLOTS            = 16;
+  localparam int B_SLOTS            = COL_GROUPS;
   localparam int C_FIFO_DEPTH       = 4;
   localparam int D_FIFO_DEPTH       = 8;
 
@@ -123,19 +123,19 @@ package vbw_pkg;
       if ((a_ext + 33'd1024) > 33'd65536) ok = 1'b0;
     end else begin
       if (a[1:0] != 2'd0) ok = 1'b0;
-      if ((a_ext + 33'd8) > 33'd512) ok = 1'b0;
+      if ((a_ext + 33'd8) > 33'(TMEM_COLS)) ok = 1'b0;
       // Reject intra-command D overlap with TMEM A: [a, a+8) vs [d, d+64)
       if ((a_ext < d_end) && (d_ext < (a_ext + 33'd8))) ok = 1'b0;
     end
 
-    // D operand: 4-column aligned, [d, d+64) within 512 columns
+    // D operand: 4-column aligned, [d, d+64) within TMEM_COLS columns
     if (d[1:0] != 2'd0) ok = 1'b0;
-    if (d_end > 33'd512) ok = 1'b0;
+    if (d_end > 33'(TMEM_COLS)) ok = 1'b0;
 
     // MXFP4 scales (BF16 ignores scale_a and scale_b)
     if (is_fp4) begin
-      if ((sa_ext + 33'd1) > 33'd512) ok = 1'b0;
-      if ((sb_ext + 33'd2) > 33'd512) ok = 1'b0;
+      if ((sa_ext + 33'd1) > 33'(TMEM_COLS)) ok = 1'b0;
+      if ((sb_ext + 33'd2) > 33'(TMEM_COLS)) ok = 1'b0;
       // Reject intra-command D overlap with scale_a [sa, sa+1) or scale_b [sb, sb+2)
       if ((sa_ext >= d_ext) && (sa_ext < d_end)) ok = 1'b0;
       if ((sb_ext < d_end) && (d_ext < (sb_ext + 33'd2))) ok = 1'b0;

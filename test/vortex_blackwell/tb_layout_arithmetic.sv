@@ -23,6 +23,12 @@ module tb_layout_arithmetic;
   initial clk = 1'b0;
   always #5 clk = ~clk;
 
+  // Global watchdog prevents silent hangs if any handshake stalls
+  initial begin
+    #5_000_000;
+    $fatal(1, "tb_layout_arithmetic global watchdog timeout");
+  end
+
   logic                  cmd_req_valid;
   logic                  cmd_req_ready;
   logic                  cmd_tmask0;
@@ -126,6 +132,104 @@ module tb_layout_arithmetic;
     .test_tmem_wr_stall_i    (16'h0000),
     .test_tmem_wr_ack_stall_i(16'h0000)
   );
+
+  // ---------------------------------------------------------------------------
+  // Second instance with LOCAL_MEM_BYTES = 32768 to verify parameterized bounds
+  // ---------------------------------------------------------------------------
+  logic                  l32_cmd_req_valid;
+  logic                  l32_cmd_req_ready;
+  logic [31:0]           l32_cmd_a;
+  logic [31:0]           l32_cmd_b;
+  logic [BAR_ADDR_W-1:0] l32_cmd_bar_addr;
+  logic [31:0]           l32_cmd_rsp_status;
+  logic                  l32_bar_ev_valid;
+  logic [BAR_ADDR_W-1:0] l32_bar_ev_addr;
+  logic                  l32_smem_rd_req_valid;
+  logic [8:0]            l32_smem_rd_req_line;
+  vbw_smem_tag_t         l32_smem_rd_req_tag;
+  logic                  l32_smem_rd_rsp_valid;
+  logic                  l32_smem_rd_rsp_ready;
+  vbw_smem_tag_t         l32_smem_rd_rsp_tag;
+  logic                  l32_cta_busy;
+  vbw_perf_t             l32_perf;
+  vbw_trace_t            l32_trace;
+  logic [0:0]                                 l32_win_req_ready;
+  logic [0:0]                                 l32_win_st_beat_ready;
+  logic [0:0]                                 l32_win_st_done_valid;
+  logic [0:0][31:0]                           l32_win_st_done_status;
+  logic [0:0]                                 l32_win_ld_beat_valid;
+  logic [0:0][TMEM_ROWS-1:0][TMEM_CELL_W-1:0] l32_win_ld_beat_data;
+
+  vbw_subsystem_top #(
+    .NUM_WIN_PORTS     (1),
+    .L_ACK             (L_ACK),
+    .LOCAL_MEM_BYTES   (32768),
+    .BAR_ADDR_W        (BAR_ADDR_W),
+    .ENABLE_TEST_STALLS(1'b0)
+  ) dut_lmem32k (
+    .clk                     (clk),
+    .rst_n                   (rst_n),
+    .cmd_req_valid           (l32_cmd_req_valid),
+    .cmd_req_ready           (l32_cmd_req_ready),
+    .cmd_tmask0              (1'b1),
+    .cmd_a                   (l32_cmd_a),
+    .cmd_b                   (l32_cmd_b),
+    .cmd_d                   (32'd0),
+    .cmd_flags               (32'b00000),
+    .cmd_scale_a             (32'd0),
+    .cmd_scale_b             (32'd0),
+    .cmd_rs2_reserved        (32'd0),
+    .cmd_bar_addr            (l32_cmd_bar_addr),
+    .cmd_rsp_status          (l32_cmd_rsp_status),
+    .bar_ev_valid            (l32_bar_ev_valid),
+    .bar_ev_ready            (1'b1),
+    .bar_ev_addr             (l32_bar_ev_addr),
+    .smem_rd_req_valid       (l32_smem_rd_req_valid),
+    .smem_rd_req_ready       (1'b1),
+    .smem_rd_req_line        (l32_smem_rd_req_line),
+    .smem_rd_req_tag         (l32_smem_rd_req_tag),
+    .smem_rd_rsp_valid       (l32_smem_rd_rsp_valid),
+    .smem_rd_rsp_ready       (l32_smem_rd_rsp_ready),
+    .smem_rd_rsp_data        (1024'd0),
+    .smem_rd_rsp_tag         (l32_smem_rd_rsp_tag),
+    .win_req_valid           (1'b0),
+    .win_req_ready           (l32_win_req_ready),
+    .win_req_is_store        (1'b0),
+    .win_req_tmask           ('0),
+    .win_req_base            ('0),
+    .win_req_base_uniform    (1'b0),
+    .win_st_beat_valid       (1'b0),
+    .win_st_beat_ready       (l32_win_st_beat_ready),
+    .win_st_beat_data        ('0),
+    .win_st_done_valid       (l32_win_st_done_valid),
+    .win_st_done_ready       (1'b0),
+    .win_st_done_status      (l32_win_st_done_status),
+    .win_ld_beat_valid       (l32_win_ld_beat_valid),
+    .win_ld_beat_ready       (1'b0),
+    .win_ld_beat_data        (l32_win_ld_beat_data),
+    .cta_busy_o              (l32_cta_busy),
+    .perf_o                  (l32_perf),
+    .perf_clear_i            (1'b0),
+    .trace_o                 (l32_trace),
+    .test_tmem_rd_stall_i    (16'h0000),
+    .test_tmem_rd_rsp_stall_i(16'h0000),
+    .test_tmem_wr_stall_i    (16'h0000),
+    .test_tmem_wr_ack_stall_i(16'h0000)
+  );
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      l32_smem_rd_rsp_valid <= 1'b0;
+      l32_smem_rd_rsp_tag   <= '0;
+    end else begin
+      if (l32_smem_rd_req_valid) begin
+        l32_smem_rd_rsp_valid <= 1'b1;
+        l32_smem_rd_rsp_tag   <= l32_smem_rd_req_tag;
+      end else if (l32_smem_rd_rsp_ready) begin
+        l32_smem_rd_rsp_valid <= 1'b0;
+      end
+    end
+  end
 
   // 1-cycle synchronous SMEM model
   logic [1023:0] smem_mem [0:SMEM_LINES-1];
@@ -480,6 +584,40 @@ module tb_layout_arithmetic;
     malformed_cases_passed++;
   endtask
 
+  task automatic run_lmem32k_case(
+    input string       label,
+    input logic [31:0] a_arg,
+    input logic [31:0] b_arg,
+    input logic [7:0]  bar_arg,
+    input logic [31:0] exp_status
+  );
+    int timeout;
+    @(negedge clk);
+    l32_cmd_req_valid = 1'b1;
+    l32_cmd_a         = a_arg;
+    l32_cmd_b         = b_arg;
+    l32_cmd_bar_addr  = bar_arg;
+    do @(posedge clk); while (!l32_cmd_req_ready);
+    if (l32_cmd_rsp_status !== exp_status) begin
+      $fatal(1, "[%s] lmem32k status=%08h exp=%08h", label, l32_cmd_rsp_status, exp_status);
+    end
+    @(negedge clk);
+    l32_cmd_req_valid = 1'b0;
+    timeout = 0;
+    while (1) begin
+      @(posedge clk);
+      if (l32_trace.bar_ev_fire) begin
+        if (l32_bar_ev_addr !== bar_arg) begin
+          $fatal(1, "[%s] lmem32k bar=%02h exp=%02h", label, l32_bar_ev_addr, bar_arg);
+        end
+        break;
+      end
+      timeout++;
+      if (timeout > 2000) $fatal(1, "[%s] lmem32k timeout", label);
+    end
+    @(negedge clk);
+  endtask
+
   initial begin
     string vec_dir;
     vec_dir = "vectors";
@@ -489,6 +627,9 @@ module tb_layout_arithmetic;
     $readmemh({vec_dir, "/t2_bf16_b.hex"},      bf16_b);
     $readmemh({vec_dir, "/t2_bf16_c.hex"},      bf16_c);
     $readmemh({vec_dir, "/t2_bf16_d_ovw.hex"},  bf16_d_ovw);
+    if ($test$plusargs("CORRUPT_VEC")) begin
+      bf16_d_ovw[0] ^= 32'h0000_0001;
+    end
     $readmemh({vec_dir, "/t2_bf16_d_acc.hex"},  bf16_d_acc);
 
     $readmemh({vec_dir, "/t2_bf16_ta.hex"},     bf16_ta);
@@ -537,6 +678,10 @@ module tb_layout_arithmetic;
     win_st_done_ready    = '0;
     win_ld_beat_ready    = '0;
     perf_clear_i         = 1'b0;
+    l32_cmd_req_valid    = 1'b0;
+    l32_cmd_a            = 32'd0;
+    l32_cmd_b            = 32'd0;
+    l32_cmd_bar_addr     = '0;
     legal_cases_passed     = 0;
     malformed_cases_passed = 0;
 
@@ -693,6 +838,18 @@ module tb_layout_arithmetic;
                    32'd12, 32'd7168, 32'd128, 32'b10011, 32'd192, 32'd193, 8'h0C, fp4_td_acc);
 
     // ------------------------------------------------------------------
+    // Case 13: BF16 TMEM A overwrite, a=0 (a%8==0), d=68 (d%8==4),
+    //          scales overlap D (68, 69) — BF16 must ignore them & stay legal
+    // ------------------------------------------------------------------
+    reset_sentinels();
+    for (int r = 0; r < TMEM_ROWS; r++)
+      for (int w = 0; w < 8; w++) shadow_tmem[r][0 + w] = bf16_ta[r*8 + w];
+    sync_all_shadow_to_tmem();
+    load_smem_b(2048, bf16_tb);
+    run_legal_case("bf16_tmem_ovw_a0_d68_ign_ovl_scales",
+                   32'd0, 32'd2048, 32'd68, 32'b10000, 32'd68, 32'd69, 8'h0D, bf16_td_ovw);
+
+    // ------------------------------------------------------------------
     // Exhaustive malformed descriptor matrix
     // ------------------------------------------------------------------
     $display("  Running malformed descriptor matrix...");
@@ -743,7 +900,17 @@ module tb_layout_arithmetic;
     // Verify all 16,384 TMEM cells are completely unchanged after malformed matrix
     verify_full_tmem("post_malformed_matrix");
 
-    $display("PASS tb_layout_arithmetic (%0d legal full-TMEM cases, %0d malformed cases)",
+    // ------------------------------------------------------------------
+    // Parameterized LOCAL_MEM_BYTES = 32768 bounds verification
+    // ------------------------------------------------------------------
+    $display("  Checking LOCAL_MEM_BYTES=32768 SMEM bounds...");
+    run_lmem32k_case("lmem32k_a_legal_31744",   32'd31744, 32'd0,     8'hB0, 32'd0);
+    run_lmem32k_case("lmem32k_a_ovf_31872",     32'd31872, 32'd0,     8'hB1, INVALID_U32);
+    run_lmem32k_case("lmem32k_b_legal_30720",   32'd0,     32'd30720, 8'hB2, 32'd0);
+    run_lmem32k_case("lmem32k_b_ovf_30848",     32'd0,     32'd30848, 8'hB3, INVALID_U32);
+    if (l32_cta_busy) $fatal(1, "lmem32k cta_busy stayed high after drain");
+
+    $display("PASS tb_layout_arithmetic (%0d legal full-TMEM cases, %0d malformed cases, 4 LOCAL_MEM_BYTES=32K cases)",
              legal_cases_passed, malformed_cases_passed);
     $finish;
   end

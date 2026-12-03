@@ -13,8 +13,6 @@ case "$mode" in lint|unit|workloads|vortex_blackwell|all) ;; *) echo 'usage: tes
 if [[ $mode == lint || $mode == all ]]; then
     verilator --lint-only --assert -Wno-fatal --top-module "$top" -f rtl/allegro/files.f
     verilator --lint-only --assert -Wall \
-        -Wno-DECLFILENAME -Wno-PINCONNECTEMPTY -Wno-UNUSEDSIGNAL \
-        -Wno-UNUSEDPARAM -Wno-GENUNNAMED \
         --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
 fi
 # Each negative case must stop at its designated simulation assertion.
@@ -58,7 +56,11 @@ if [[ $mode == unit || $mode == all ]]; then
     test/tma/run_assertions.sh "$build/tma_cocotb"
 fi
 if [[ $mode == unit || $mode == vortex_blackwell || $mode == all ]]; then
-    VBW_BUILD_DIR="$build/vortex_blackwell" test/vortex_blackwell/run.sh
+    vbw_skip_lint=0
+    if [[ $mode == all ]]; then
+        vbw_skip_lint=1
+    fi
+    VBW_SKIP_LINT="$vbw_skip_lint" VBW_BUILD_DIR="$build/vortex_blackwell" test/vortex_blackwell/run.sh
 fi
 if [[ $mode == workloads || $mode == all ]]; then
     for module in linear_replay commit_order accumulation fa4_timing fa4_replay; do

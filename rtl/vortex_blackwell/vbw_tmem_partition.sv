@@ -5,9 +5,11 @@
 //   - Per-bank same-word RW deferral (read masked whenever it targets the
 //     same word as a write granted on that bank on the same edge).
 //   - Exact L_rd = 3 grant-to-dot-usable read latency via registered SRAM
-//     inputs and a per-bank depth-3 bypassable skid buffer + 3 read credits.
-//   - Fixed L_ACK write acknowledgement pipeline feeding a per-bank depth-16
-//     bypassable ACK FIFO + 16 write credits.
+//     inputs (direct output when ENABLE_TEST_STALLS == 0; depth-3 bypassable
+//     skid buffer + 3 read credits when ENABLE_TEST_STALLS == 1).
+//   - Fixed L_ACK write acknowledgement pipeline (direct output when
+//     ENABLE_TEST_STALLS == 0; depth-16 bypassable ACK FIFO + 16 write credits
+//     when ENABLE_TEST_STALLS == 1).
 
 `default_nettype none
 
@@ -86,11 +88,11 @@ module vbw_tmem_partition
   localparam int MAX_RD_TAG_W   = (TC_RD_TAG_W >= WIN_RD_TAG_W) ? TC_RD_TAG_W : WIN_RD_TAG_W;
   localparam int MAX_WR_TAG_W   = (TC_WR_TAG_W >= WIN_WR_TAG_W) ? TC_WR_TAG_W : WIN_WR_TAG_W;
   localparam int ACK_FIFO_DEPTH = 16;
-  localparam int ACK_PTR_W      = 4;
-  localparam int ACK_CNT_W      = 5;
+  localparam int ACK_PTR_W      = $clog2(ACK_FIFO_DEPTH);
+  localparam int ACK_CNT_W      = $clog2(ACK_FIFO_DEPTH + 1);
   localparam int RD_SKID_DEPTH  = 3;
-  localparam int RD_PTR_W       = 2;
-  localparam int RD_CNT_W       = 2;
+  localparam int RD_PTR_W       = $clog2(RD_SKID_DEPTH);
+  localparam int RD_CNT_W       = $clog2(RD_SKID_DEPTH + 1);
 
   // SRAM interface wires gathered from per-bank registers
   logic [TMEM_BANKS-1:0]                    sram_rd_en;
@@ -165,7 +167,7 @@ module vbw_tmem_partition
 
     // -------------------------------------------------------------------------
     // Write path: independent round-robin arbiter, SRAM commit stage,
-    // L_ACK fixed pipeline, and depth-16 bypassable ACK FIFO.
+    // L_ACK fixed pipeline, and optional test-stall ACK FIFO.
     // -------------------------------------------------------------------------
     logic                    bank_wr_en_q;
     logic [TMEM_ADDR_W-1:0]  bank_wr_addr_q;
@@ -178,7 +180,6 @@ module vbw_tmem_partition
     assign sram_wr_mask[gb] = bank_wr_mask_q;
 
     logic [CLIENT_W-1:0]     wr_rr_q, wr_rr_d;
-    logic [ACK_CNT_W-1:0]    ack_credits_q, ack_credits_d;
     logic                    wr_can_grant;
     logic [NUM_CLIENTS-1:0]  wr_cand_vld;
     logic                    wr_win_valid;
@@ -189,9 +190,6 @@ module vbw_tmem_partition
     logic [3:0]              wr_win_cen;
     logic [MAX_WR_TAG_W-1:0] wr_win_tag;
     logic [15:0]             wr_win_byte_mask;
-
-    assign wr_can_grant = (ack_credits_q != ACK_CNT_W'(0))
-                          && !(ENABLE_TEST_STALLS && test_wr_stall_i[gb]);
 
     always_comb begin
       logic [IDX_W-1:0]    sum_idx;
@@ -255,76 +253,17 @@ module vbw_tmem_partition
       {4{wr_win_cen[0]}}
     };
 
-    // Fixed L_ACK ACK pipeline + depth-16 bypassable ACK FIFO
-    logic [L_ACK-1:0]                            ack_pipe_vld_q;
-    logic [L_ACK-1:0][CLIENT_W-1:0]              ack_pipe_client_q;
-    logic [L_ACK-1:0][MAX_WR_TAG_W-1:0]          ack_pipe_tag_q;
+    // Fixed L_ACK ACK pipeline
+    logic [L_ACK-1:0]                   ack_pipe_vld_q;
+    logic [L_ACK-1:0][CLIENT_W-1:0]     ack_pipe_client_q;
+    logic [L_ACK-1:0][MAX_WR_TAG_W-1:0] ack_pipe_tag_q;
 
-    logic [ACK_FIFO_DEPTH-1:0][CLIENT_W-1:0]     ack_fifo_client_q;
-    logic [ACK_FIFO_DEPTH-1:0][MAX_WR_TAG_W-1:0] ack_fifo_tag_q;
-    logic [ACK_PTR_W-1:0]    ack_fifo_rd_ptr_q, ack_fifo_rd_ptr_d;
-    logic [ACK_PTR_W-1:0]    ack_fifo_wr_ptr_q, ack_fifo_wr_ptr_d;
-    logic [ACK_CNT_W-1:0]    ack_fifo_count_q,  ack_fifo_count_d;
-
-    logic                    ack_fifo_empty;
     logic                    ack_head_vld;
     logic [CLIENT_W-1:0]     ack_head_client;
     logic [MAX_WR_TAG_W-1:0] ack_head_tag;
     logic                    ack_out_vld;
     logic                    ack_sel_ready;
     logic                    ack_fire;
-    logic                    ack_fifo_push;
-    logic                    ack_fifo_pop;
-
-    assign ack_fifo_empty  = (ack_fifo_count_q == ACK_CNT_W'(0));
-    assign ack_head_vld    = ack_fifo_empty ? ack_pipe_vld_q[L_ACK-1] : 1'b1;
-    assign ack_head_client = ack_fifo_empty
-        ? ack_pipe_client_q[L_ACK-1]
-        : ack_fifo_client_q[ack_fifo_rd_ptr_q];
-    assign ack_head_tag    = ack_fifo_empty
-        ? ack_pipe_tag_q[L_ACK-1]
-        : ack_fifo_tag_q[ack_fifo_rd_ptr_q];
-    assign ack_out_vld     = ack_head_vld && !(ENABLE_TEST_STALLS && test_wr_ack_stall_i[gb]);
-
-    assign tc_wr_ack_valid[gb] = ack_out_vld && (ack_head_client == CLIENT_W'(0));
-    assign tc_wr_ack_tag[gb]   = ack_head_tag[TC_WR_TAG_W-1:0];
-
-    for (genvar gp = 0; gp < NUM_WIN_PORTS; gp++) begin : gen_win_ack
-      assign win_wr_ack_valid[gp][gb] = ack_out_vld && (ack_head_client == CLIENT_W'(gp + 1));
-      assign win_wr_ack_tag[gp][gb]   = ack_head_tag[WIN_WR_TAG_W-1:0];
-    end
-
-    always_comb begin
-      ack_sel_ready = 1'b0;
-      if (ack_head_client == CLIENT_W'(0)) begin
-        ack_sel_ready = tc_wr_ack_ready[gb];
-      end else begin
-        for (int p = 0; p < NUM_WIN_PORTS; p++) begin
-          if (ack_head_client == CLIENT_W'(p + 1)) begin
-            ack_sel_ready = win_wr_ack_ready[p][gb];
-          end
-        end
-      end
-
-      ack_fire      = ack_out_vld && ack_sel_ready;
-      ack_fifo_push = ack_pipe_vld_q[L_ACK-1] && !(ack_fifo_empty && ack_fire);
-      ack_fifo_pop  = !ack_fifo_empty && ack_fire;
-
-      ack_fifo_wr_ptr_d = ack_fifo_push ? (ack_fifo_wr_ptr_q + ACK_PTR_W'(1)) : ack_fifo_wr_ptr_q;
-      ack_fifo_rd_ptr_d = ack_fifo_pop  ? (ack_fifo_rd_ptr_q + ACK_PTR_W'(1)) : ack_fifo_rd_ptr_q;
-
-      case ({ack_fifo_push, ack_fifo_pop})
-        2'b10:   ack_fifo_count_d = ack_fifo_count_q + ACK_CNT_W'(1);
-        2'b01:   ack_fifo_count_d = ack_fifo_count_q - ACK_CNT_W'(1);
-        default: ack_fifo_count_d = ack_fifo_count_q;
-      endcase
-
-      case ({wr_grant, ack_fire})
-        2'b10:   ack_credits_d = ack_credits_q - ACK_CNT_W'(1);
-        2'b01:   ack_credits_d = ack_credits_q + ACK_CNT_W'(1);
-        default: ack_credits_d = ack_credits_q;
-      endcase
-    end
 
     always_ff @(posedge clk) begin
       if (!rst_n) begin
@@ -335,10 +274,6 @@ module vbw_tmem_partition
         ack_pipe_vld_q    <= '0;
         ack_pipe_client_q <= '0;
         ack_pipe_tag_q    <= '0;
-        ack_fifo_rd_ptr_q <= '0;
-        ack_fifo_wr_ptr_q <= '0;
-        ack_fifo_count_q  <= '0;
-        ack_credits_q     <= ACK_CNT_W'(ACK_FIFO_DEPTH);
       end else begin
         wr_rr_q      <= wr_rr_d;
         bank_wr_en_q <= wr_grant;
@@ -359,28 +294,155 @@ module vbw_tmem_partition
             ack_pipe_tag_q[st]    <= ack_pipe_tag_q[st-1];
           end
         end
-
-        ack_fifo_rd_ptr_q <= ack_fifo_rd_ptr_d;
-        ack_fifo_wr_ptr_q <= ack_fifo_wr_ptr_d;
-        ack_fifo_count_q  <= ack_fifo_count_d;
-        ack_credits_q     <= ack_credits_d;
       end
     end
 
-    // Unreset bulk write payload and ACK FIFO storage
     always_ff @(posedge clk) begin
       if (rst_n && wr_grant) begin
         bank_wr_data_q <= wr_win_data;
       end
-      if (rst_n && ack_fifo_push) begin
-        ack_fifo_client_q[ack_fifo_wr_ptr_q] <= ack_pipe_client_q[L_ACK-1];
-        ack_fifo_tag_q[ack_fifo_wr_ptr_q]    <= ack_pipe_tag_q[L_ACK-1];
+    end
+
+    always_comb begin
+      ack_sel_ready = 1'b0;
+      if (ack_head_client == CLIENT_W'(0)) begin
+        ack_sel_ready = tc_wr_ack_ready[gb];
+      end else begin
+        for (int p = 0; p < NUM_WIN_PORTS; p++) begin
+          if (ack_head_client == CLIENT_W'(p + 1)) begin
+            ack_sel_ready = win_wr_ack_ready[p][gb];
+          end
+        end
       end
+      ack_fire = ack_out_vld && ack_sel_ready;
+    end
+
+    assign tc_wr_ack_valid[gb] = ack_out_vld && (ack_head_client == CLIENT_W'(0));
+    assign tc_wr_ack_tag[gb]   = ack_head_tag[TC_WR_TAG_W-1:0];
+
+    for (genvar gp = 0; gp < NUM_WIN_PORTS; gp++) begin : gen_win_ack
+      assign win_wr_ack_valid[gp][gb] = ack_out_vld && (ack_head_client == CLIENT_W'(gp + 1));
+      assign win_wr_ack_tag[gp][gb]   = ack_head_tag[WIN_WR_TAG_W-1:0];
+    end
+
+    if (ENABLE_TEST_STALLS) begin : gen_ack_fifo
+      logic [ACK_FIFO_DEPTH-1:0][CLIENT_W-1:0]     ack_fifo_client_q;
+      logic [ACK_FIFO_DEPTH-1:0][MAX_WR_TAG_W-1:0] ack_fifo_tag_q;
+      logic [ACK_PTR_W-1:0] ack_fifo_rd_ptr_q, ack_fifo_rd_ptr_d;
+      logic [ACK_PTR_W-1:0] ack_fifo_wr_ptr_q, ack_fifo_wr_ptr_d;
+      logic [ACK_CNT_W-1:0] ack_fifo_count_q,  ack_fifo_count_d;
+      logic [ACK_CNT_W-1:0] ack_credits_q,     ack_credits_d;
+      logic                 ack_fifo_empty;
+      logic                 ack_fifo_push;
+      logic                 ack_fifo_pop;
+
+      assign wr_can_grant    = (ack_credits_q != ACK_CNT_W'(0)) && !test_wr_stall_i[gb];
+      assign ack_fifo_empty  = (ack_fifo_count_q == ACK_CNT_W'(0));
+      assign ack_head_vld    = ack_fifo_empty ? ack_pipe_vld_q[L_ACK-1] : 1'b1;
+      assign ack_head_client = ack_fifo_empty
+          ? ack_pipe_client_q[L_ACK-1]
+          : ack_fifo_client_q[ack_fifo_rd_ptr_q];
+      assign ack_head_tag    = ack_fifo_empty
+          ? ack_pipe_tag_q[L_ACK-1]
+          : ack_fifo_tag_q[ack_fifo_rd_ptr_q];
+      assign ack_out_vld     = ack_head_vld && !test_wr_ack_stall_i[gb];
+
+      always_comb begin
+        ack_fifo_push     = ack_pipe_vld_q[L_ACK-1] && !(ack_fifo_empty && ack_fire);
+        ack_fifo_pop      = !ack_fifo_empty && ack_fire;
+        ack_fifo_wr_ptr_d = ack_fifo_push ? (ack_fifo_wr_ptr_q + ACK_PTR_W'(1)) : ack_fifo_wr_ptr_q;
+        ack_fifo_rd_ptr_d = ack_fifo_pop  ? (ack_fifo_rd_ptr_q + ACK_PTR_W'(1)) : ack_fifo_rd_ptr_q;
+
+        case ({ack_fifo_push, ack_fifo_pop})
+          2'b10:   ack_fifo_count_d = ack_fifo_count_q + ACK_CNT_W'(1);
+          2'b01:   ack_fifo_count_d = ack_fifo_count_q - ACK_CNT_W'(1);
+          default: ack_fifo_count_d = ack_fifo_count_q;
+        endcase
+
+        case ({wr_grant, ack_fire})
+          2'b10:   ack_credits_d = ack_credits_q - ACK_CNT_W'(1);
+          2'b01:   ack_credits_d = ack_credits_q + ACK_CNT_W'(1);
+          default: ack_credits_d = ack_credits_q;
+        endcase
+      end
+
+      always_ff @(posedge clk) begin
+        if (!rst_n) begin
+          ack_fifo_rd_ptr_q <= '0;
+          ack_fifo_wr_ptr_q <= '0;
+          ack_fifo_count_q  <= '0;
+          ack_credits_q     <= ACK_CNT_W'(ACK_FIFO_DEPTH);
+        end else begin
+          ack_fifo_rd_ptr_q <= ack_fifo_rd_ptr_d;
+          ack_fifo_wr_ptr_q <= ack_fifo_wr_ptr_d;
+          ack_fifo_count_q  <= ack_fifo_count_d;
+          ack_credits_q     <= ack_credits_d;
+        end
+      end
+
+      always_ff @(posedge clk) begin
+        if (rst_n && ack_fifo_push) begin
+          ack_fifo_client_q[ack_fifo_wr_ptr_q] <= ack_pipe_client_q[L_ACK-1];
+          ack_fifo_tag_q[ack_fifo_wr_ptr_q]    <= ack_pipe_tag_q[L_ACK-1];
+        end
+      end
+
+`ifndef SYNTHESIS
+      int assert_ack_pipe_cnt;
+
+      always_comb begin
+        assert_ack_pipe_cnt = 0;
+        for (int st = 0; st < L_ACK; st++) begin
+          assert_ack_pipe_cnt = assert_ack_pipe_cnt + int'(ack_pipe_vld_q[st]);
+        end
+      end
+
+      always_ff @(posedge clk) begin
+        if (rst_n) begin
+          assert (ack_credits_q <= ACK_CNT_W'(ACK_FIFO_DEPTH))
+            else $error("vbw_tmem_partition: bank %0d ack credit overflow", gb);
+          assert (ack_fifo_count_q <= ACK_CNT_W'(ACK_FIFO_DEPTH))
+            else $error("vbw_tmem_partition: bank %0d ack FIFO count overflow", gb);
+          assert ((int'(ack_credits_q) + assert_ack_pipe_cnt + int'(ack_fifo_count_q))
+                  == ACK_FIFO_DEPTH)
+            else $error("vbw_tmem_partition: bank %0d ack credit accounting mismatch", gb);
+          if (wr_grant) begin
+            assert (ack_credits_q != ACK_CNT_W'(0))
+              else $error("vbw_tmem_partition: bank %0d ack credit underflow", gb);
+          end
+          if (ack_fifo_push) begin
+            assert (ack_fifo_count_q < ACK_CNT_W'(ACK_FIFO_DEPTH))
+              else $error("vbw_tmem_partition: bank %0d ack FIFO overflow", gb);
+          end
+          if (ack_fifo_pop) begin
+            assert (ack_fifo_count_q != ACK_CNT_W'(0))
+              else $error("vbw_tmem_partition: bank %0d ack FIFO underflow", gb);
+          end
+        end
+      end
+`endif
+    end else begin : gen_ack_direct
+      // Production path: ACK sinks are tied ready, so the fixed L_ACK pipe
+      // drives responses directly with zero ACK FIFO overhead.
+      assign wr_can_grant    = 1'b1;
+      assign ack_head_vld    = ack_pipe_vld_q[L_ACK-1];
+      assign ack_head_client = ack_pipe_client_q[L_ACK-1];
+      assign ack_head_tag    = ack_pipe_tag_q[L_ACK-1];
+      assign ack_out_vld     = ack_head_vld;
+
+`ifndef SYNTHESIS
+      always_ff @(posedge clk) begin
+        if (rst_n && ack_out_vld) begin
+          assert (ack_sel_ready)
+            else $error("vbw_tmem_partition: bank %0d ACK backpressured with ENABLE_TEST_STALLS=0", gb);
+        end
+      end
+`endif
     end
 
     // -------------------------------------------------------------------------
     // Read path: write-first same-word deferral, round-robin arbiter,
-    // registered SRAM read inputs, and depth-3 bypassable skid buffer.
+    // registered SRAM read inputs, and optional test-stall skid buffer.
     // -------------------------------------------------------------------------
     logic                    bank_rd_en_q;
     logic [TMEM_ADDR_W-1:0]  bank_rd_addr_q;
@@ -389,39 +451,31 @@ module vbw_tmem_partition
     assign sram_rd_addr[gb] = bank_rd_addr_q;
 
     logic [CLIENT_W-1:0]     rd_rr_q, rd_rr_d;
-    logic [RD_CNT_W-1:0]     rd_credit_q, rd_credit_d;
     logic                    rd_can_grant;
     logic [NUM_CLIENTS-1:0]  rd_raw_cand_vld;
     logic [NUM_CLIENTS-1:0]  rd_same_word;
     logic [NUM_CLIENTS-1:0]  rd_cand_vld;
-    logic                    raw_rd_win_valid;
-    logic                    raw_rd_win_same_word;
     logic                    rd_win_valid;
     logic [CLIENT_W-1:0]     rd_win_id;
     logic                    rd_grant;
     logic [TMEM_ADDR_W-1:0]  rd_win_addr;
     logic [MAX_RD_TAG_W-1:0] rd_win_tag;
 
-    assign rd_can_grant = (rd_credit_q != RD_CNT_W'(0))
-                          && !(ENABLE_TEST_STALLS && test_rd_stall_i[gb]);
-
     always_comb begin
       logic [IDX_W-1:0]    sum_idx;
       logic [CLIENT_W-1:0] cand_idx;
 
-      sum_idx              = '0;
-      cand_idx             = '0;
-      rd_raw_cand_vld      = '0;
-      rd_same_word         = '0;
-      rd_cand_vld          = '0;
-      raw_rd_win_valid     = 1'b0;
-      raw_rd_win_same_word = 1'b0;
-      rd_win_valid         = 1'b0;
-      rd_win_id            = '0;
-      rd_win_addr          = '0;
-      rd_win_tag           = '0;
-      rd_req_rdy_vec       = '0;
-      rd_rr_d              = rd_rr_q;
+      sum_idx         = '0;
+      cand_idx        = '0;
+      rd_raw_cand_vld = '0;
+      rd_same_word    = '0;
+      rd_cand_vld     = '0;
+      rd_win_valid    = 1'b0;
+      rd_win_id       = '0;
+      rd_win_addr     = '0;
+      rd_win_tag      = '0;
+      rd_req_rdy_vec  = '0;
+      rd_rr_d         = rd_rr_q;
 
       for (int c = 0; c < NUM_CLIENTS; c++) begin
         rd_raw_cand_vld[c] = rd_can_grant && rd_req_vld_vec[c];
@@ -437,10 +491,6 @@ module vbw_tmem_partition
           cand_idx = sum_idx[CLIENT_W-1:0];
         end
         for (int c = 0; c < NUM_CLIENTS; c++) begin
-          if (!raw_rd_win_valid && (cand_idx == CLIENT_W'(c)) && rd_raw_cand_vld[c]) begin
-            raw_rd_win_valid     = 1'b1;
-            raw_rd_win_same_word = rd_same_word[c];
-          end
           if (!rd_win_valid && (cand_idx == CLIENT_W'(c)) && rd_cand_vld[c]) begin
             rd_win_valid = 1'b1;
             rd_win_id    = CLIENT_W'(c);
@@ -466,27 +516,15 @@ module vbw_tmem_partition
     end
 
     assign rd_grant              = rd_win_valid;
-    assign same_word_defer_o[gb] = raw_rd_win_valid && raw_rd_win_same_word;
+    assign same_word_defer_o[gb] = |(rd_raw_cand_vld & rd_same_word);
 
-    // SRAM read metadata pipeline + depth-3 bypassable skid buffer
+    // SRAM read metadata pipeline
     logic [CLIENT_W-1:0]     sram_rd_client_q;
     logic [MAX_RD_TAG_W-1:0] sram_rd_tag_q;
-
     logic                    sram_out_vld_q;
     logic [CLIENT_W-1:0]     sram_out_client_q;
     logic [MAX_RD_TAG_W-1:0] sram_out_tag_q;
 
-    logic [RD_SKID_DEPTH-1:0][CLIENT_W-1:0]     skid_client_q;
-    logic [RD_SKID_DEPTH-1:0][MAX_RD_TAG_W-1:0] skid_tag_q;
-    logic [RD_SKID_DEPTH-1:0][TMEM_WORD_W-1:0]  skid_data_q;
-    logic [RD_PTR_W-1:0]     skid_rd_ptr_q, skid_rd_ptr_d;
-    logic [RD_PTR_W-1:0]     skid_wr_ptr_q, skid_wr_ptr_d;
-    logic [RD_CNT_W-1:0]     skid_count_q,  skid_count_d;
-
-    logic                    skid_empty;
-    logic [CLIENT_W-1:0]     skid_rd_client;
-    logic [MAX_RD_TAG_W-1:0] skid_rd_tag;
-    logic [TMEM_WORD_W-1:0]  skid_rd_data;
     logic                    rd_head_vld;
     logic [CLIENT_W-1:0]     rd_head_client;
     logic [MAX_RD_TAG_W-1:0] rd_head_tag;
@@ -494,82 +532,6 @@ module vbw_tmem_partition
     logic                    rd_rsp_out_vld;
     logic                    rd_rsp_sel_ready;
     logic                    rd_rsp_fire;
-    logic                    skid_push;
-    logic                    skid_pop;
-
-    assign skid_empty = (skid_count_q == RD_CNT_W'(0));
-
-    always_comb begin
-      case (skid_rd_ptr_q)
-        2'd0: begin
-          skid_rd_client = skid_client_q[0];
-          skid_rd_tag    = skid_tag_q[0];
-          skid_rd_data   = skid_data_q[0];
-        end
-        2'd1: begin
-          skid_rd_client = skid_client_q[1];
-          skid_rd_tag    = skid_tag_q[1];
-          skid_rd_data   = skid_data_q[1];
-        end
-        default: begin
-          skid_rd_client = skid_client_q[2];
-          skid_rd_tag    = skid_tag_q[2];
-          skid_rd_data   = skid_data_q[2];
-        end
-      endcase
-
-      rd_head_vld    = skid_empty ? sram_out_vld_q    : 1'b1;
-      rd_head_client = skid_empty ? sram_out_client_q : skid_rd_client;
-      rd_head_tag    = skid_empty ? sram_out_tag_q    : skid_rd_tag;
-      rd_head_data   = skid_empty ? sram_read_q[gb]   : skid_rd_data;
-      rd_rsp_out_vld = rd_head_vld && !(ENABLE_TEST_STALLS && test_rd_rsp_stall_i[gb]);
-    end
-
-    always_comb begin
-      rd_rsp_sel_ready = 1'b0;
-      if (rd_head_client == CLIENT_W'(0)) begin
-        rd_rsp_sel_ready = tc_rd_rsp_ready[gb];
-      end else begin
-        for (int p = 0; p < NUM_WIN_PORTS; p++) begin
-          if (rd_head_client == CLIENT_W'(p + 1)) begin
-            rd_rsp_sel_ready = win_rd_rsp_ready[p][gb];
-          end
-        end
-      end
-
-      rd_rsp_fire = rd_rsp_out_vld && rd_rsp_sel_ready;
-      skid_push   = sram_out_vld_q && !(skid_empty && rd_rsp_fire);
-      skid_pop    = !skid_empty && rd_rsp_fire;
-
-      skid_wr_ptr_d = skid_push
-          ? ((skid_wr_ptr_q == 2'd2) ? 2'd0 : (skid_wr_ptr_q + 2'd1))
-          : skid_wr_ptr_q;
-      skid_rd_ptr_d = skid_pop
-          ? ((skid_rd_ptr_q == 2'd2) ? 2'd0 : (skid_rd_ptr_q + 2'd1))
-          : skid_rd_ptr_q;
-
-      case ({skid_push, skid_pop})
-        2'b10:   skid_count_d = skid_count_q + 2'd1;
-        2'b01:   skid_count_d = skid_count_q - 2'd1;
-        default: skid_count_d = skid_count_q;
-      endcase
-
-      case ({rd_grant, rd_rsp_fire})
-        2'b10:   rd_credit_d = rd_credit_q - 2'd1;
-        2'b01:   rd_credit_d = rd_credit_q + 2'd1;
-        default: rd_credit_d = rd_credit_q;
-      endcase
-    end
-
-    assign tc_rd_rsp_valid[gb] = rd_rsp_out_vld && (rd_head_client == CLIENT_W'(0));
-    assign tc_rd_rsp_data[gb]  = rd_head_data;
-    assign tc_rd_rsp_tag[gb]   = rd_head_tag[TC_RD_TAG_W-1:0];
-
-    for (genvar gp = 0; gp < NUM_WIN_PORTS; gp++) begin : gen_win_rsp
-      assign win_rd_rsp_valid[gp][gb] = rd_rsp_out_vld && (rd_head_client == CLIENT_W'(gp + 1));
-      assign win_rd_rsp_data[gp][gb]  = rd_head_data;
-      assign win_rd_rsp_tag[gp][gb]   = rd_head_tag[WIN_RD_TAG_W-1:0];
-    end
 
     always_ff @(posedge clk) begin
       if (!rst_n) begin
@@ -581,10 +543,6 @@ module vbw_tmem_partition
         sram_out_vld_q    <= 1'b0;
         sram_out_client_q <= '0;
         sram_out_tag_q    <= '0;
-        skid_rd_ptr_q     <= '0;
-        skid_wr_ptr_q     <= '0;
-        skid_count_q      <= '0;
-        rd_credit_q       <= RD_CNT_W'(RD_SKID_DEPTH);
       end else begin
         rd_rr_q      <= rd_rr_d;
         bank_rd_en_q <= rd_grant;
@@ -599,41 +557,184 @@ module vbw_tmem_partition
           sram_out_client_q <= sram_rd_client_q;
           sram_out_tag_q    <= sram_rd_tag_q;
         end
-
-        skid_rd_ptr_q <= skid_rd_ptr_d;
-        skid_wr_ptr_q <= skid_wr_ptr_d;
-        skid_count_q  <= skid_count_d;
-        rd_credit_q   <= rd_credit_d;
       end
     end
 
-    // Unreset bulk read skid buffer storage
-    always_ff @(posedge clk) begin
-      if (rst_n && skid_push) begin
-        case (skid_wr_ptr_q)
-          2'd0: begin
-            skid_client_q[0] <= sram_out_client_q;
-            skid_tag_q[0]    <= sram_out_tag_q;
-            skid_data_q[0]   <= sram_read_q[gb];
+    always_comb begin
+      rd_rsp_sel_ready = 1'b0;
+      if (rd_head_client == CLIENT_W'(0)) begin
+        rd_rsp_sel_ready = tc_rd_rsp_ready[gb];
+      end else begin
+        for (int p = 0; p < NUM_WIN_PORTS; p++) begin
+          if (rd_head_client == CLIENT_W'(p + 1)) begin
+            rd_rsp_sel_ready = win_rd_rsp_ready[p][gb];
           end
-          2'd1: begin
-            skid_client_q[1] <= sram_out_client_q;
-            skid_tag_q[1]    <= sram_out_tag_q;
-            skid_data_q[1]   <= sram_read_q[gb];
+        end
+      end
+      rd_rsp_fire = rd_rsp_out_vld && rd_rsp_sel_ready;
+    end
+
+    assign tc_rd_rsp_valid[gb] = rd_rsp_out_vld && (rd_head_client == CLIENT_W'(0));
+    assign tc_rd_rsp_data[gb]  = rd_head_data;
+    assign tc_rd_rsp_tag[gb]   = rd_head_tag[TC_RD_TAG_W-1:0];
+
+    for (genvar gp = 0; gp < NUM_WIN_PORTS; gp++) begin : gen_win_rsp
+      assign win_rd_rsp_valid[gp][gb] = rd_rsp_out_vld && (rd_head_client == CLIENT_W'(gp + 1));
+      assign win_rd_rsp_data[gp][gb]  = rd_head_data;
+      assign win_rd_rsp_tag[gp][gb]   = rd_head_tag[WIN_RD_TAG_W-1:0];
+    end
+
+    if (ENABLE_TEST_STALLS) begin : gen_rd_skid
+      logic [RD_SKID_DEPTH-1:0][CLIENT_W-1:0]     skid_client_q;
+      logic [RD_SKID_DEPTH-1:0][MAX_RD_TAG_W-1:0] skid_tag_q;
+      logic [RD_SKID_DEPTH-1:0][TMEM_WORD_W-1:0]  skid_data_q;
+      logic [RD_PTR_W-1:0] skid_rd_ptr_q, skid_rd_ptr_d;
+      logic [RD_PTR_W-1:0] skid_wr_ptr_q, skid_wr_ptr_d;
+      logic [RD_CNT_W-1:0] skid_count_q,  skid_count_d;
+      logic [RD_CNT_W-1:0] rd_credit_q,   rd_credit_d;
+      logic                skid_empty;
+      logic                skid_push;
+      logic                skid_pop;
+      logic [CLIENT_W-1:0]     skid_rd_client;
+      logic [MAX_RD_TAG_W-1:0] skid_rd_tag;
+      logic [TMEM_WORD_W-1:0]  skid_rd_data;
+
+      assign rd_can_grant = (rd_credit_q != RD_CNT_W'(0)) && !test_rd_stall_i[gb];
+      assign skid_empty   = (skid_count_q == RD_CNT_W'(0));
+
+      always_comb begin
+        case (skid_rd_ptr_q)
+          RD_PTR_W'(0): begin
+            skid_rd_client = skid_client_q[0];
+            skid_rd_tag    = skid_tag_q[0];
+            skid_rd_data   = skid_data_q[0];
+          end
+          RD_PTR_W'(1): begin
+            skid_rd_client = skid_client_q[1];
+            skid_rd_tag    = skid_tag_q[1];
+            skid_rd_data   = skid_data_q[1];
           end
           default: begin
-            skid_client_q[2] <= sram_out_client_q;
-            skid_tag_q[2]    <= sram_out_tag_q;
-            skid_data_q[2]   <= sram_read_q[gb];
+            skid_rd_client = skid_client_q[2];
+            skid_rd_tag    = skid_tag_q[2];
+            skid_rd_data   = skid_data_q[2];
           end
         endcase
+
+        rd_head_vld    = skid_empty ? sram_out_vld_q    : 1'b1;
+        rd_head_client = skid_empty ? sram_out_client_q : skid_rd_client;
+        rd_head_tag    = skid_empty ? sram_out_tag_q    : skid_rd_tag;
+        rd_head_data   = skid_empty ? sram_read_q[gb]   : skid_rd_data;
+        rd_rsp_out_vld = rd_head_vld && !test_rd_rsp_stall_i[gb];
+
+        skid_push = sram_out_vld_q && !(skid_empty && rd_rsp_fire);
+        skid_pop  = !skid_empty && rd_rsp_fire;
+
+        skid_wr_ptr_d = skid_push
+            ? ((skid_wr_ptr_q == RD_PTR_W'(RD_SKID_DEPTH - 1))
+               ? RD_PTR_W'(0) : (skid_wr_ptr_q + RD_PTR_W'(1)))
+            : skid_wr_ptr_q;
+        skid_rd_ptr_d = skid_pop
+            ? ((skid_rd_ptr_q == RD_PTR_W'(RD_SKID_DEPTH - 1))
+               ? RD_PTR_W'(0) : (skid_rd_ptr_q + RD_PTR_W'(1)))
+            : skid_rd_ptr_q;
+
+        case ({skid_push, skid_pop})
+          2'b10:   skid_count_d = skid_count_q + RD_CNT_W'(1);
+          2'b01:   skid_count_d = skid_count_q - RD_CNT_W'(1);
+          default: skid_count_d = skid_count_q;
+        endcase
+
+        case ({rd_grant, rd_rsp_fire})
+          2'b10:   rd_credit_d = rd_credit_q - RD_CNT_W'(1);
+          2'b01:   rd_credit_d = rd_credit_q + RD_CNT_W'(1);
+          default: rd_credit_d = rd_credit_q;
+        endcase
       end
+
+      always_ff @(posedge clk) begin
+        if (!rst_n) begin
+          skid_rd_ptr_q <= '0;
+          skid_wr_ptr_q <= '0;
+          skid_count_q  <= '0;
+          rd_credit_q   <= RD_CNT_W'(RD_SKID_DEPTH);
+        end else begin
+          skid_rd_ptr_q <= skid_rd_ptr_d;
+          skid_wr_ptr_q <= skid_wr_ptr_d;
+          skid_count_q  <= skid_count_d;
+          rd_credit_q   <= rd_credit_d;
+        end
+      end
+
+      always_ff @(posedge clk) begin
+        if (rst_n && skid_push) begin
+          case (skid_wr_ptr_q)
+            RD_PTR_W'(0): begin
+              skid_client_q[0] <= sram_out_client_q;
+              skid_tag_q[0]    <= sram_out_tag_q;
+              skid_data_q[0]   <= sram_read_q[gb];
+            end
+            RD_PTR_W'(1): begin
+              skid_client_q[1] <= sram_out_client_q;
+              skid_tag_q[1]    <= sram_out_tag_q;
+              skid_data_q[1]   <= sram_read_q[gb];
+            end
+            default: begin
+              skid_client_q[2] <= sram_out_client_q;
+              skid_tag_q[2]    <= sram_out_tag_q;
+              skid_data_q[2]   <= sram_read_q[gb];
+            end
+          endcase
+        end
+      end
+
+`ifndef SYNTHESIS
+      always_ff @(posedge clk) begin
+        if (rst_n) begin
+          assert ((4'(rd_credit_q) + 4'(bank_rd_en_q) + 4'(sram_out_vld_q)
+                   + 4'(skid_count_q)) == 4'(RD_SKID_DEPTH))
+            else $error("vbw_tmem_partition: bank %0d rd credit accounting mismatch", gb);
+          if (rd_grant) begin
+            assert (rd_credit_q != RD_CNT_W'(0))
+              else $error("vbw_tmem_partition: bank %0d rd credit underflow", gb);
+          end
+          if (skid_push) begin
+            assert (skid_count_q < RD_CNT_W'(RD_SKID_DEPTH))
+              else $error("vbw_tmem_partition: bank %0d read skid overflow", gb);
+          end
+          if (skid_pop) begin
+            assert (skid_count_q != RD_CNT_W'(0))
+              else $error("vbw_tmem_partition: bank %0d read skid underflow", gb);
+          end
+        end
+      end
+`endif
+    end else begin : gen_rd_direct
+      // Production path: read response sinks are tied ready, so sram_read_q
+      // drives responses directly with zero skid buffer overhead.
+      assign rd_can_grant   = 1'b1;
+      assign rd_head_vld    = sram_out_vld_q;
+      assign rd_head_client = sram_out_client_q;
+      assign rd_head_tag    = sram_out_tag_q;
+      assign rd_head_data   = sram_read_q[gb];
+      assign rd_rsp_out_vld = rd_head_vld;
+
+`ifndef SYNTHESIS
+      always_ff @(posedge clk) begin
+        if (rst_n && rd_rsp_out_vld) begin
+          assert (rd_rsp_sel_ready)
+            else $error("vbw_tmem_partition: bank %0d rd_rsp backpressured with ENABLE_TEST_STALLS=0", gb);
+        end
+      end
+`endif
     end
+
+    logic _unused_bank;
+    assign _unused_bank = &{1'b0, ack_fire, rd_rsp_fire};
 
 `ifndef SYNTHESIS
     int assert_rd_grants_cnt;
     int assert_wr_grants_cnt;
-    int assert_ack_pipe_cnt;
 
     always_comb begin
       assert_rd_grants_cnt = 0;
@@ -641,10 +742,6 @@ module vbw_tmem_partition
       for (int c = 0; c < NUM_CLIENTS; c++) begin
         assert_rd_grants_cnt = assert_rd_grants_cnt + int'(rd_req_rdy_vec[c]);
         assert_wr_grants_cnt = assert_wr_grants_cnt + int'(wr_req_rdy_vec[c]);
-      end
-      assert_ack_pipe_cnt = 0;
-      for (int st = 0; st < L_ACK; st++) begin
-        assert_ack_pipe_cnt = assert_ack_pipe_cnt + int'(ack_pipe_vld_q[st]);
       end
     end
 
@@ -657,42 +754,6 @@ module vbw_tmem_partition
         if (rd_grant && wr_grant) begin
           assert (rd_win_addr != wr_win_addr)
             else $error("vbw_tmem_partition: bank %0d same-word RW grant", gb);
-        end
-
-        assert ((3'(rd_credit_q) + 3'(bank_rd_en_q) + 3'(sram_out_vld_q)
-                 + 3'(skid_count_q)) == 3'd3)
-          else $error("vbw_tmem_partition: bank %0d rd credit accounting mismatch", gb);
-        if (rd_grant) begin
-          assert (rd_credit_q != RD_CNT_W'(0))
-            else $error("vbw_tmem_partition: bank %0d rd credit underflow", gb);
-        end
-        if (skid_push) begin
-          assert (skid_count_q < RD_CNT_W'(RD_SKID_DEPTH))
-            else $error("vbw_tmem_partition: bank %0d read skid overflow", gb);
-        end
-        if (skid_pop) begin
-          assert (skid_count_q != RD_CNT_W'(0))
-            else $error("vbw_tmem_partition: bank %0d read skid underflow", gb);
-        end
-
-        assert (ack_credits_q <= ACK_CNT_W'(ACK_FIFO_DEPTH))
-          else $error("vbw_tmem_partition: bank %0d ack credit overflow", gb);
-        assert (ack_fifo_count_q <= ACK_CNT_W'(ACK_FIFO_DEPTH))
-          else $error("vbw_tmem_partition: bank %0d ack FIFO count overflow", gb);
-        assert ((int'(ack_credits_q) + assert_ack_pipe_cnt + int'(ack_fifo_count_q))
-                == ACK_FIFO_DEPTH)
-          else $error("vbw_tmem_partition: bank %0d ack credit accounting mismatch", gb);
-        if (wr_grant) begin
-          assert (ack_credits_q != ACK_CNT_W'(0))
-            else $error("vbw_tmem_partition: bank %0d ack credit underflow", gb);
-        end
-        if (ack_fifo_push) begin
-          assert (ack_fifo_count_q < ACK_CNT_W'(ACK_FIFO_DEPTH))
-            else $error("vbw_tmem_partition: bank %0d ack FIFO overflow", gb);
-        end
-        if (ack_fifo_pop) begin
-          assert (ack_fifo_count_q != ACK_CNT_W'(0))
-            else $error("vbw_tmem_partition: bank %0d ack FIFO underflow", gb);
         end
       end
     end

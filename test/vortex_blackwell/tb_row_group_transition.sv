@@ -22,6 +22,12 @@ module tb_row_group_transition;
   initial clk = 1'b0;
   always #5 clk = ~clk;
 
+  // Global watchdog prevents silent hangs if any handshake stalls
+  initial begin
+    #2_000_000;
+    $fatal(1, "tb_row_group_transition global watchdog timeout");
+  end
+
   // MMA launch & barrier ports
   logic                  cmd_req_valid;
   logic                  cmd_req_ready;

@@ -42,9 +42,6 @@ module vbw_operand_buffers
   output logic [A_SLOTS-1:0]                      q_sa_rec_o,
   input  logic [A_SLOTS-1:0]                      q_sa_dep_ok_i,
 
-  output logic                                    q_sb_rec_o,
-  output logic [3:0]                              q_sb_slot_o,
-  input  logic                                    q_sb_dep_ok_i,
   input  logic [NUM_RECORDS-1:0][1:0]             sb_half_dep_ok_i,
 
   input  logic                                    exec_c_dep_ok_i,
@@ -246,8 +243,15 @@ module vbw_operand_buffers
 
   // ---------------------------------------------------------------------------
   // Stage 2: SMEM refill arbiter (older > younger; within command A0 > B > A1..A3)
-  // TMEM A generates zero SMEM A reads.
+  // TMEM A generates zero SMEM A reads. A 1-entry hold latch keeps smem_req_*
+  // stable while smem_req_valid && !smem_req_ready.
   // ---------------------------------------------------------------------------
+  logic                                  smem_cand_valid;
+  logic [8:0]                            smem_cand_line;
+  vbw_smem_tag_t                         smem_cand_tag;
+  logic                                  smem_hold_q;
+  logic [8:0]                            smem_hold_line_q;
+  vbw_smem_tag_t                         smem_hold_tag_q;
   logic                                  smem_req_fire;
   logic [A_SLOTS-1:0][1:0]               a_smem_grant_mask;
   logic [B_SLOTS-1:0]                    b_smem_grant_mask;
@@ -257,12 +261,12 @@ module vbw_operand_buffers
     logic rec_is_legal;
     logic slot_pick;
 
-    rec_id_iter    = 1'b0;
-    rec_is_legal   = 1'b0;
-    slot_pick      = 1'b0;
-    smem_req_valid = 1'b0;
-    smem_req_line  = 9'd0;
-    smem_req_tag   = '0;
+    rec_id_iter     = 1'b0;
+    rec_is_legal    = 1'b0;
+    slot_pick       = 1'b0;
+    smem_cand_valid = 1'b0;
+    smem_cand_line  = 9'd0;
+    smem_cand_tag   = '0;
 
     for (int ord = 0; ord < NUM_RECORDS; ord++) begin
       rec_id_iter  = (ord == 0) ? older_id : younger_id;
@@ -270,40 +274,40 @@ module vbw_operand_buffers
 
       if (rec_is_legal) begin
         // Priority 1: SMEM A group 0 (slot 0, rg == 0), half 0 then half 1
-        if (!smem_req_valid
+        if (!smem_cand_valid
             && !rec_i[rec_id_iter].a_from_tmem
             && a_eff_alloc[0]
             && (a_eff_rec[0] == rec_id_iter)
             && (a_eff_rg[0] == 2'd0)) begin
           if (!a_eff_smem_sent[0][0]) begin
-            smem_req_valid        = 1'b1;
-            smem_req_line         = rec_i[rec_id_iter].a_smem_line;
-            smem_req_tag.rec_id   = rec_id_iter;
-            smem_req_tag.is_b     = 1'b0;
-            smem_req_tag.slot_idx = 4'd0;
-            smem_req_tag.a_half   = 1'b0;
+            smem_cand_valid        = 1'b1;
+            smem_cand_line         = rec_i[rec_id_iter].a_smem_line;
+            smem_cand_tag.rec_id   = rec_id_iter;
+            smem_cand_tag.is_b     = 1'b0;
+            smem_cand_tag.slot_idx = 4'd0;
+            smem_cand_tag.a_half   = 1'b0;
           end else if (!a_eff_smem_sent[0][1]) begin
-            smem_req_valid        = 1'b1;
-            smem_req_line         = rec_i[rec_id_iter].a_smem_line + 9'd1;
-            smem_req_tag.rec_id   = rec_id_iter;
-            smem_req_tag.is_b     = 1'b0;
-            smem_req_tag.slot_idx = 4'd0;
-            smem_req_tag.a_half   = 1'b1;
+            smem_cand_valid        = 1'b1;
+            smem_cand_line         = rec_i[rec_id_iter].a_smem_line + 9'd1;
+            smem_cand_tag.rec_id   = rec_id_iter;
+            smem_cand_tag.is_b     = 1'b0;
+            smem_cand_tag.slot_idx = 4'd0;
+            smem_cand_tag.a_half   = 1'b1;
           end
         end
 
         // Priority 2: SMEM B[0..15] in ascending slot order
         for (int j = 0; j < B_SLOTS; j++) begin
-          if (!smem_req_valid
+          if (!smem_cand_valid
               && b_eff_alloc[j]
               && (b_eff_rec[j] == rec_id_iter)
               && !b_eff_smem_sent[j]) begin
-            smem_req_valid        = 1'b1;
-            smem_req_line         = rec_i[rec_id_iter].b_smem_line + {5'd0, 4'(j)};
-            smem_req_tag.rec_id   = rec_id_iter;
-            smem_req_tag.is_b     = 1'b1;
-            smem_req_tag.slot_idx = 4'(j);
-            smem_req_tag.a_half   = 1'b0;
+            smem_cand_valid        = 1'b1;
+            smem_cand_line         = rec_i[rec_id_iter].b_smem_line + {5'd0, 4'(j)};
+            smem_cand_tag.rec_id   = rec_id_iter;
+            smem_cand_tag.is_b     = 1'b1;
+            smem_cand_tag.slot_idx = 4'(j);
+            smem_cand_tag.a_half   = 1'b0;
           end
         end
 
@@ -311,26 +315,26 @@ module vbw_operand_buffers
         if (!rec_i[rec_id_iter].a_from_tmem) begin
           for (int p = 0; p < A_SLOTS; p++) begin
             slot_pick = a_prio_slot[p];
-            if (!smem_req_valid
+            if (!smem_cand_valid
                 && a_eff_alloc[slot_pick]
                 && (a_eff_rec[slot_pick] == rec_id_iter)
                 && (a_eff_rg[slot_pick] != 2'd0)) begin
               if (!a_eff_smem_sent[slot_pick][0]) begin
-                smem_req_valid        = 1'b1;
-                smem_req_line         = rec_i[rec_id_iter].a_smem_line
-                                        + {6'd0, a_eff_rg[slot_pick], 1'b0};
-                smem_req_tag.rec_id   = rec_id_iter;
-                smem_req_tag.is_b     = 1'b0;
-                smem_req_tag.slot_idx = {3'd0, slot_pick};
-                smem_req_tag.a_half   = 1'b0;
+                smem_cand_valid        = 1'b1;
+                smem_cand_line         = rec_i[rec_id_iter].a_smem_line
+                                         + {6'd0, a_eff_rg[slot_pick], 1'b0};
+                smem_cand_tag.rec_id   = rec_id_iter;
+                smem_cand_tag.is_b     = 1'b0;
+                smem_cand_tag.slot_idx = {3'd0, slot_pick};
+                smem_cand_tag.a_half   = 1'b0;
               end else if (!a_eff_smem_sent[slot_pick][1]) begin
-                smem_req_valid        = 1'b1;
-                smem_req_line         = rec_i[rec_id_iter].a_smem_line
-                                        + {6'd0, a_eff_rg[slot_pick], 1'b1};
-                smem_req_tag.rec_id   = rec_id_iter;
-                smem_req_tag.is_b     = 1'b0;
-                smem_req_tag.slot_idx = {3'd0, slot_pick};
-                smem_req_tag.a_half   = 1'b1;
+                smem_cand_valid        = 1'b1;
+                smem_cand_line         = rec_i[rec_id_iter].a_smem_line
+                                         + {6'd0, a_eff_rg[slot_pick], 1'b1};
+                smem_cand_tag.rec_id   = rec_id_iter;
+                smem_cand_tag.is_b     = 1'b0;
+                smem_cand_tag.slot_idx = {3'd0, slot_pick};
+                smem_cand_tag.a_half   = 1'b1;
               end
             end
           end
@@ -339,7 +343,10 @@ module vbw_operand_buffers
     end
   end
 
-  assign smem_req_fire = smem_req_valid && smem_req_ready;
+  assign smem_req_valid = smem_hold_q ? 1'b1             : smem_cand_valid;
+  assign smem_req_line  = smem_hold_q ? smem_hold_line_q : smem_cand_line;
+  assign smem_req_tag   = smem_hold_q ? smem_hold_tag_q  : smem_cand_tag;
+  assign smem_req_fire  = smem_req_valid && smem_req_ready;
 
   always_comb begin
     a_smem_grant_mask = '0;
@@ -629,36 +636,6 @@ module vbw_operand_buffers
   logic [TMEM_BANKS-1:0][TMEM_ADDR_W-1:0] sb_req_addr;
   vbw_tc_rd_tag_t [TMEM_BANKS-1:0]       sb_req_tag;
   logic [TMEM_BANKS-1:0]                 sb_req_for_exec;
-
-  always_comb begin
-    logic rec_iter;
-    logic rec_leg;
-    logic dbg_sb_set;
-
-    rec_iter    = 1'b0;
-    rec_leg     = 1'b0;
-    dbg_sb_set  = 1'b0;
-    q_sb_rec_o  = older_id;
-    q_sb_slot_o = 4'd0;
-
-    // Drive single-slot B-scale query port with highest-priority pending slot
-    for (int ord = 0; ord < NUM_RECORDS; ord++) begin
-      rec_iter = (ord == 0) ? older_id : younger_id;
-      rec_leg  = (ord == 0) ? older_legal : younger_legal;
-      if (rec_leg && rec_i[rec_iter].is_fp4) begin
-        for (int j = 0; j < B_SLOTS; j++) begin
-          if (!dbg_sb_set
-              && b_eff_alloc[j]
-              && (b_eff_rec[j] == rec_iter)
-              && (b_eff_sb_sent[j] != 4'hF)) begin
-            dbg_sb_set  = 1'b1;
-            q_sb_rec_o  = rec_iter;
-            q_sb_slot_o = 4'(j);
-          end
-        end
-      end
-    end
-  end
 
   always_comb begin
     logic       q_picked;
@@ -1093,12 +1070,21 @@ module vbw_operand_buffers
   assign operands_ready_o = exec_valid_i && a_ready_eff && b_ready_eff && c_ready;
   assign dot_issue_fire_o = operands_ready_o && d_credit_avail_i;
 
+  logic a_exec_slot_avail;
+  logic b_exec_slot_avail;
+
+  assign a_exec_slot_avail = a_eff_alloc[exec_a_slot]
+                             && (a_eff_rec[exec_a_slot] == exec_rec_i)
+                             && (a_eff_rg[exec_a_slot] == exec_slice_i[5:4]);
+  assign b_exec_slot_avail = b_eff_alloc[exec_b_slot]
+                             && (b_eff_rec[exec_b_slot] == exec_rec_i);
+
   assign dep_blocked_exec =
       (exec_rec_desc.acc_en && !c_ready && !exec_c_dep_ok_i)
-      || (exec_rec_desc.a_from_tmem
+      || (exec_rec_desc.a_from_tmem && a_exec_slot_avail
           && ((!a_h0_ready && !exec_a_h0_dep_ok_i) || (!a_h1_ready && !exec_a_h1_dep_ok_i)))
-      || (exec_rec_desc.is_fp4 && !a_scale_ready && !exec_sa_dep_ok_i)
-      || (exec_rec_desc.is_fp4 && !b_scale_ready && !exec_sb_dep_ok_i);
+      || (exec_rec_desc.is_fp4 && a_exec_slot_avail && !a_scale_ready && !exec_sa_dep_ok_i)
+      || (exec_rec_desc.is_fp4 && b_exec_slot_avail && !b_scale_ready && !exec_sb_dep_ok_i);
 
   assign stall_no_d_credit_o     = exec_valid_i && !dot_issue_fire_o && operands_ready_o;
   assign stall_cross_cmd_dep_o   = exec_valid_i && !dot_issue_fire_o && !operands_ready_o
@@ -1159,6 +1145,10 @@ module vbw_operand_buffers
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
+      smem_hold_q      <= 1'b0;
+      smem_hold_line_q <= 9'd0;
+      smem_hold_tag_q  <= '0;
+
       a_alloc_q      <= '0;
       a_rec_q        <= '0;
       a_rg_q         <= '0;
@@ -1188,6 +1178,15 @@ module vbw_operand_buffers
       c_cnt_q        <= 3'd0;
       c_next_slice_q <= '0;
     end else begin
+      // Hold SMEM request payload stable across backpressure
+      if (smem_req_valid && !smem_req_ready) begin
+        smem_hold_q      <= 1'b1;
+        smem_hold_line_q <= smem_req_line;
+        smem_hold_tag_q  <= smem_req_tag;
+      end else if (smem_req_fire) begin
+        smem_hold_q      <= 1'b0;
+      end
+
       // Per-record progress cursors (accept init vs slot claims / C alloc)
       for (int r = 0; r < NUM_RECORDS; r++) begin
         if (rec_accept_valid_i && (rec_accept_id_i == 1'(r))) begin
@@ -1352,7 +1351,6 @@ module vbw_operand_buffers
     exec_rec_desc,
     c_dcol_q,
     c_tgt_dcol[1:0],
-    q_sb_dep_ok_i,
     tmem_rsp_tag,
     smem_rsp_tag
   };
@@ -1361,6 +1359,30 @@ module vbw_operand_buffers
   initial begin
     assert (TC_RD_TAG_W == $bits(vbw_tc_rd_tag_t))
       else $fatal(1, "vbw_operand_buffers: TC_RD_TAG_W must equal $bits(vbw_tc_rd_tag_t)");
+  end
+
+  logic          assert_smem_held_q;
+  logic [8:0]    assert_smem_line_q;
+  vbw_smem_tag_t assert_smem_tag_q;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      assert_smem_held_q <= 1'b0;
+      assert_smem_line_q <= 9'd0;
+      assert_smem_tag_q  <= '0;
+    end else begin
+      if (assert_smem_held_q) begin
+        assert (smem_req_valid)
+          else $error("vbw_operand_buffers: smem_req_valid dropped while stalled");
+        assert (smem_req_line == assert_smem_line_q)
+          else $error("vbw_operand_buffers: smem_req_line changed while stalled");
+        assert (smem_req_tag == assert_smem_tag_q)
+          else $error("vbw_operand_buffers: smem_req_tag changed while stalled");
+      end
+      assert_smem_held_q <= smem_req_valid && !smem_req_ready;
+      assert_smem_line_q <= smem_req_line;
+      assert_smem_tag_q  <= smem_req_tag;
+    end
   end
 
   always_ff @(posedge clk) begin

@@ -49,7 +49,7 @@ Each accepted MMA retains its record through the transfer of its completion even
 
 To read a result, wait for the phase covering the last submitted MMA that writes those cells. A younger command can already be overwriting the tile when software observes the older completion. To preserve the intermediate D, complete the window load before submitting the overwriting command.
 
-With a valid registered CTA barrier, a malformed descriptor (reserved flag or tuple bits, illegal N, misaligned SMEM base, D or TMEM A base not a multiple of 4, D overlapping TMEM A or an MXFP4 scale region, or an out-of-bounds operand) returns `UINT32_MAX`, performs no operand access and settles its one registered event. A malformed launch also waits for a free record, and its event is delivered in acceptance order, never ahead of an older command’s event. Software must supply the correct barrier and event count for every launch.
+With a valid registered CTA barrier, a malformed launch (lane 0 inactive, reserved flag or tuple bits, illegal N, misaligned SMEM base, D or TMEM A base not a multiple of 4, D overlapping TMEM A or an MXFP4 scale region, or an out-of-bounds operand) returns `UINT32_MAX`, performs no operand access and settles its one registered event. A malformed launch also waits for a free record, and its event is delivered in acceptance order, never ahead of an older command’s event. Software must supply the correct barrier and event count for every launch.
 
 ## 4. TMEM register window
 

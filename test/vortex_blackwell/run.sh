@@ -8,18 +8,12 @@ mkdir -p "$build/vectors"
 build=$(cd "$build" && pwd)
 jobs=${JOBS:-4}
 
-lint_flags=(
-    -Wno-DECLFILENAME
-    -Wno-PINCONNECTEMPTY
-    -Wno-UNUSEDSIGNAL
-    -Wno-UNUSEDPARAM
-    -Wno-GENUNNAMED
-)
-
-echo "=== Verilator strict lint: vbw_subsystem_top ==="
-verilator --lint-only --assert -Wall "${lint_flags[@]}" \
-    --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
-echo "PASS lint vbw_subsystem_top"
+if [[ ${VBW_SKIP_LINT:-0} != 1 ]]; then
+    echo "=== Verilator strict lint (-Wall, zero waivers): vbw_subsystem_top ==="
+    verilator --lint-only --assert -Wall \
+        --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
+    echo "PASS lint vbw_subsystem_top"
+fi
 
 echo "=== Generating deterministic golden vectors ==="
 python3 test/vortex_blackwell/reference.py --out-dir "$build/vectors"
@@ -34,10 +28,23 @@ benches=(
 
 for tb in "${benches[@]}"; do
     echo "=== Building and running $tb ==="
-    verilator --binary --timing --assert -j "$jobs" "${lint_flags[@]}" \
+    verilator --binary --timing --assert -j "$jobs" \
         --top-module "$tb" --Mdir "$build/$tb" \
         -f rtl/vortex_blackwell/files.f "test/vortex_blackwell/$tb.sv"
     "$build/$tb/V$tb" "+VEC_DIR=$build/vectors"
 done
 
-echo "PASS all 5 Vortex Blackwell acceptance tests"
+echo "=== Negative vector-corruption check: tb_layout_arithmetic +CORRUPT_VEC ==="
+corrupt_log="$build/tb_layout_arithmetic/corrupt_vec.log"
+if (ulimit -c 0 && "$build/tb_layout_arithmetic/Vtb_layout_arithmetic" \
+        "+VEC_DIR=$build/vectors" "+CORRUPT_VEC") >"$corrupt_log" 2>&1; then
+    echo "Expected mismatch failure in tb_layout_arithmetic +CORRUPT_VEC" >&2
+    exit 1
+fi
+if ! grep -Fq -- "TMEM mismatches" "$corrupt_log"; then
+    cat "$corrupt_log" >&2
+    exit 1
+fi
+echo "PASS tb_layout_arithmetic +CORRUPT_VEC (mismatch detected)"
+
+echo "PASS all 5 Vortex Blackwell acceptance tests + negative vector check"

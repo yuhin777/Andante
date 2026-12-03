@@ -391,12 +391,38 @@ def generate_vectors(out_dir: str) -> None:
     bf16_c[0][0] = 0x00000000
     bf16_c[1][1] = 0x00000001  # smallest positive FP32 subnormal
 
+    # Rows 4..7: BF16 Inf, -Inf, Inf*0, +Inf+-Inf, qNaN/sNaN, and FP32 overflow
+    bf16_a[4] = pack_bf16_row([0x7F80] + [0] * 15)  # +Inf
+    bf16_b[4] = pack_bf16_row([0x3F80] + [0] * 15)  # +1.0 -> +Inf
+    bf16_b[5] = pack_bf16_row([0x0000] + [0] * 15)  # 0.0  -> Inf*0 = QNAN
+    bf16_b[6] = pack_bf16_row([0xBF80] + [0] * 15)  # -1.0 -> -Inf
+    bf16_c[4][4] = NINF                             # +Inf + -Inf = QNAN in acc
+    bf16_c[4][6] = PINF                             # -Inf + +Inf = QNAN in acc
+    bf16_a[5] = pack_bf16_row([0x7FC1] + [0] * 15)  # qNaN in A
+    bf16_b[7] = pack_bf16_row([0x7F81] + [0] * 15)  # sNaN in B
+    bf16_a[6] = pack_bf16_row([0x7F00] * 16)        # 16 * 2^127
+    bf16_b[8] = pack_bf16_row([0x4080] * 16)        # +4.0 -> positive overflow -> +Inf
+    bf16_b[9] = pack_bf16_row([0xC080] * 16)        # -4.0 -> negative overflow -> -Inf
+    bf16_c[7][0] = 0x7FC00001                       # qNaN C
+    bf16_c[7][1] = 0x7F800001                       # sNaN C
+
     bf16_d_ovw = tile_bf16_mma(bf16_a, bf16_b, bf16_c, acc_en=False)
     bf16_d_acc = tile_bf16_mma(bf16_a, bf16_b, bf16_c, acc_en=True)
     assert bf16_d_ovw[0][0] == 0x33000000
     assert bf16_d_ovw[3][0] == 0x00000000
     assert bf16_d_ovw[1][1] == 0x00000000
     assert bf16_d_acc[1][1] == 0x00000001
+    assert bf16_d_ovw[4][4] == PINF
+    assert bf16_d_acc[4][4] == QNAN
+    assert bf16_d_ovw[4][5] == QNAN
+    assert bf16_d_ovw[4][6] == NINF
+    assert bf16_d_acc[4][6] == QNAN
+    assert bf16_d_ovw[5][0] == QNAN
+    assert bf16_d_ovw[0][7] == QNAN
+    assert bf16_d_ovw[6][8] == PINF
+    assert bf16_d_ovw[6][9] == NINF
+    assert bf16_d_acc[7][0] == QNAN
+    assert bf16_d_acc[7][1] == QNAN
     write_hex(os.path.join(out_dir, "t2_bf16_a.hex"), flatten_2d(bf16_a))
     write_hex(os.path.join(out_dir, "t2_bf16_b.hex"), flatten_2d(bf16_b))
     write_hex(os.path.join(out_dir, "t2_bf16_c.hex"), flatten_2d(bf16_c))
@@ -443,11 +469,37 @@ def generate_vectors(out_dir: str) -> None:
     fp4_c[0][0] = 0x00000000
     fp4_c[0][1] = 0x00000000
 
+    # Rows 4..7: MXFP4 0xFF NaN scale, FP32 overflow, +/-Inf C, and NaN C
+    fp4_sa[4] = 0xA5040000 | 0x7FFF  # K0..31 NaN scale -> QNAN even with +/-Inf C
+    fp4_c[4][0] = PINF
+    fp4_c[4][1] = NINF
+    fp4_sb[4] = 0x5A040000 | 0xFF7F  # K32..63 NaN scale -> QNAN across all rows at col 4
+    fp4_a[5] = pack_fp4_row([0x7] * 64)  # +6.0
+    fp4_b[5] = pack_fp4_row([0x7] * 64)  # +6.0
+    fp4_sa[5] = 0xA5050000 | 0xFCFC      # large scale -> positive FP32 overflow -> +Inf
+    fp4_sb[5] = 0x5A050000 | 0xFCFC
+    fp4_a[6] = pack_fp4_row([0xF] * 64)  # -6.0
+    fp4_b[6] = pack_fp4_row([0x7] * 64)  # +6.0
+    fp4_sa[6] = 0xA5060000 | 0xFCFC      # large scale -> negative FP32 overflow -> -Inf
+    fp4_sb[6] = 0x5A060000 | 0xFCFC
+    fp4_c[7][0] = PINF
+    fp4_c[7][1] = NINF
+    fp4_c[7][2] = 0x7FC00001             # qNaN C
+
     fp4_d_ovw = tile_mxfp4_mma(fp4_a, fp4_b, fp4_sa, fp4_sb, fp4_c, acc_en=False)
     fp4_d_acc = tile_mxfp4_mma(fp4_a, fp4_b, fp4_sa, fp4_sb, fp4_c, acc_en=True)
     assert fp4_d_ovw[0][0] == 0x80000000
     assert fp4_d_ovw[0][1] == 0x80000001
     assert fp4_d_ovw[1][0] == 0x00000000
+    assert fp4_d_ovw[4][0] == QNAN
+    assert fp4_d_acc[4][0] == QNAN
+    assert fp4_d_acc[4][1] == QNAN
+    assert fp4_d_ovw[0][4] == QNAN
+    assert fp4_d_ovw[5][5] == PINF
+    assert fp4_d_ovw[6][6] == NINF
+    assert fp4_d_acc[7][0] == PINF
+    assert fp4_d_acc[7][1] == NINF
+    assert fp4_d_acc[7][2] == QNAN
 
     write_hex(os.path.join(out_dir, "t2_fp4_a.hex"), flatten_2d(fp4_a))
     write_hex(os.path.join(out_dir, "t2_fp4_b.hex"), flatten_2d(fp4_b))
@@ -483,6 +535,8 @@ def generate_vectors(out_dir: str) -> None:
     d0_c0 = make_c_tile(rng)
     d0_dx = tile_bf16_mma(d0_ax, d0_bx, d0_c0, acc_en=True)
     d0_dy = tile_bf16_mma(d0_ay, d0_by, d0_dx, acc_en=True)
+    d0_dx_ovw = tile_bf16_mma(d0_ax, d0_bx, [[0] * 64 for _ in range(32)], acc_en=False)
+    d0_ovw_dy = tile_bf16_mma(d0_ay, d0_by, d0_dx_ovw, acc_en=True)
     write_hex(os.path.join(out_dir, "t4_d0_ax.hex"), flatten_2d(d0_ax))
     write_hex(os.path.join(out_dir, "t4_d0_bx.hex"), flatten_2d(d0_bx))
     write_hex(os.path.join(out_dir, "t4_d0_ay.hex"), flatten_2d(d0_ay))
@@ -490,6 +544,7 @@ def generate_vectors(out_dir: str) -> None:
     write_hex(os.path.join(out_dir, "t4_d0_c0.hex"), flatten_2d(d0_c0))
     write_hex(os.path.join(out_dir, "t4_d0_dx.hex"), flatten_2d(d0_dx))
     write_hex(os.path.join(out_dir, "t4_d0_dy.hex"), flatten_2d(d0_dy))
+    write_hex(os.path.join(out_dir, "t4_d0_ovw_dy.hex"), flatten_2d(d0_ovw_dy))
 
     # ------------------------------------------------------------------
     # Test 4 Sub-test D2: Offset-delta accumulate (delta=+16: d_x=64, d_y=80)
@@ -521,11 +576,14 @@ def generate_vectors(out_dir: str) -> None:
     tma_dx = tile_bf16_mma(tma_ax, tma_bx, [[0] * 64 for _ in range(32)], acc_en=False)
     tma_ay_from_dx = [tma_dx[r][8:16] for r in range(32)]
     tma_dy = tile_bf16_mma(tma_ay_from_dx, tma_by, [[0] * 64 for _ in range(32)], acc_en=False)
+    tma_ay_from_dx_b = [tma_dx[r][56:64] for r in range(32)]
+    tma_dy_b = tile_bf16_mma(tma_ay_from_dx_b, tma_by, [[0] * 64 for _ in range(32)], acc_en=False)
     write_hex(os.path.join(out_dir, "t4_tma_ax.hex"), flatten_2d(tma_ax))
     write_hex(os.path.join(out_dir, "t4_tma_bx.hex"), flatten_2d(tma_bx))
     write_hex(os.path.join(out_dir, "t4_tma_by.hex"), flatten_2d(tma_by))
     write_hex(os.path.join(out_dir, "t4_tma_dx.hex"), flatten_2d(tma_dx))
     write_hex(os.path.join(out_dir, "t4_tma_dy.hex"), flatten_2d(tma_dy))
+    write_hex(os.path.join(out_dir, "t4_tma_dy_b.hex"), flatten_2d(tma_dy_b))
 
     # ------------------------------------------------------------------
     # Test 4 Sub-test E: MXFP4 scale_a in older D (scale_a = d_x = 64)

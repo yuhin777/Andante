@@ -95,7 +95,7 @@ module vbw_tmem_window
   logic req_legal;
   assign req_legal = (&req_tmask)
                      && req_base_uniform
-                     && (({1'b0, req_base} + 33'd16) <= 33'd512);
+                     && (({1'b0, req_base} + 33'd16) <= 33'(TMEM_COLS));
 
   // Derived block coordinates
   logic [6:0] cur_wcol;
