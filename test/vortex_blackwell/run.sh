@@ -21,6 +21,7 @@ echo "=== Generating deterministic golden vectors ==="
 python3 test/vortex_blackwell/reference.py --out-dir "$build/vectors"
 
 benches=(
+    tb_ack_boundary
     tb_row_group_transition
     tb_layout_arithmetic
     tb_arbitration_stress
@@ -58,4 +59,4 @@ if ! grep -Fq -- "TMEM mismatches" "$corrupt_log"; then
 fi
 echo "PASS tb_layout_arithmetic +CORRUPT_VEC (mismatch detected)"
 
-echo "PASS all 5 Vortex Blackwell acceptance tests + negative vector check"
+echo "PASS all 6 Vortex Blackwell acceptance tests + negative vector check"

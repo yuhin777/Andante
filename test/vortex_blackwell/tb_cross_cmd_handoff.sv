@@ -1037,13 +1037,24 @@ module tb_cross_cmd_handoff #(parameter bit ENABLE_TEST_STALLS = 1'b1);
     launch_cmd_now(32'd3072, 32'd4096, 32'd80, 32'b00010, 32'd0, 32'd0, 8'hD4, rec_y);
 
     if (ENABLE_TEST_STALLS) begin
-      // Phase 1: Stall ACKs for 10 cycles once X3 has ACKed (delays X4 ACK -> holds Y0 C)
-      do @(negedge clk); while (rec_ack_edge[rec_x][3] < 0);
+      // Y0 reads X4. Hold one bank of X3 (group 1) after allowing X4
+      // (group 0) through. The C slot and target bank are both available.
+      do @(negedge clk); while (rec_ack_edge[rec_x][2] < 0);
       test_tmem_wr_ack_stall_i = 16'hFFFF;
       repeat (10) @(negedge clk);
       if (rec_c_gr_edge[rec_y][0] >= 0) begin
         $fatal(1, "Test 4D2: Y0 C granted early while X4 ACK was stalled!");
       end
+      test_tmem_wr_ack_stall_i = 16'h0100;
+      do @(negedge clk); while (rec_ack_edge[rec_x][4] < 0);
+      @(negedge clk);
+      if (rec_ack_edge[rec_x][3] >= 0 ||
+          rec_c_gr_edge[rec_y][0] != rec_ack_edge[rec_x][4] + 1) begin
+        $fatal(1, "Test 4D2: X3 ACK=%0d X4 ACK=%0d Y0 C=%0d, expected Y0 at X4+1 with X3 pending",
+               rec_ack_edge[rec_x][3], rec_ack_edge[rec_x][4], rec_c_gr_edge[rec_y][0]);
+      end
+      $display("  Test 4D2: X4 ACK=%0d Y0 C=%0d, X3 bank 8 still pending",
+               rec_ack_edge[rec_x][4], rec_c_gr_edge[rec_y][0]);
       test_tmem_wr_ack_stall_i = 16'h0000;
 
       // Phase 2: Freeze ACKs once X59 has ACKed (X60..63 = 2 writes/bank; Y0..11 = 6 writes/bank,

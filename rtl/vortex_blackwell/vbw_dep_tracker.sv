@@ -6,7 +6,7 @@
 // sinks, so ACKs arrive in slice order; a 10-bit per-record counter suffices
 // (acked_prefix = ack_cnt_q[r][9:3]). When ENABLE_TEST_STALLS == 1, per-bank
 // ACK stall injection can reorder ACKs across banks, so a 64 x 8 bitmask and
-// contiguous prefix scan are generated instead.
+// contiguous prefix scan track exact slice readiness and command completion.
 
 `default_nettype none
 
@@ -62,6 +62,8 @@ module vbw_dep_tracker
 );
   logic [NUM_RECORDS-1:0][6:0] acked_prefix_w;
 
+  logic [SLICES_PER_CMD-1:0] older_slice_done;
+
   // Aligned 8x4 block (old C slice or TMEM A half) overlap check against older D
   function automatic logic block_dep_ok(
     input logic       older_legal,
@@ -90,6 +92,8 @@ module vbw_dep_tracker
       return 1'b1;
     end else if (!overlaps) begin
       return 1'b1;
+    end else if (ENABLE_TEST_STALLS) begin
+      return older_slice_done[k_slice];
     end else begin
       return (acked_old > {1'b0, k_slice});
     end
@@ -170,6 +174,9 @@ module vbw_dep_tracker
       end
     end
 
+    for (genvar s = 0; s < SLICES_PER_CMD; s++) begin : gen_slice_done
+      assign older_slice_done[s] = &ack_mask_q[head_i][s];
+    end
     assign acked_prefix_w = acked_prefix_q;
 
 `ifndef SYNTHESIS
@@ -188,6 +195,7 @@ module vbw_dep_tracker
     end
 `endif
   end else begin : gen_cnt_tracker
+    assign older_slice_done = '0;
     // Production path: fixed L_ACK + head-only writeback guarantees ACKs arrive
     // strictly in slice order, so a 10-bit counter per record replaces the
     // 1024-bit mask and 64-deep prefix scan with identical e+1 timing.
@@ -276,7 +284,7 @@ module vbw_dep_tracker
     assign acks_done_o[gr] = (acked_prefix_w[gr] == 7'd64);
   end
 
-  // Combinational hazard query evaluation against registered acked_prefix
+  // Combinational hazard queries use only registered ACK state.
   logic       older_legal;
   logic [8:0] d_old;
   logic [6:0] acked_old;

@@ -336,7 +336,10 @@ module vbw_tmem_partition
       logic                 ack_fifo_push;
       logic                 ack_fifo_pop;
 
-      assign wr_can_grant    = (ack_credits_q != ACK_CNT_W'(0)) && !test_wr_stall_i[gb];
+      // The ACK head is registered. Its transfer releases a reservation for
+      // a new write on this edge, including when all 16 credits are in flight.
+      assign wr_can_grant    = ((ack_credits_q != ACK_CNT_W'(0)) || ack_fire) &&
+                               !test_wr_stall_i[gb];
       assign ack_fifo_empty  = (ack_fifo_count_q == ACK_CNT_W'(0));
       assign ack_head_vld    = ack_fifo_empty ? ack_pipe_vld_q[L_ACK-1] : 1'b1;
       assign ack_head_client = ack_fifo_empty
@@ -407,7 +410,7 @@ module vbw_tmem_partition
                   == ACK_FIFO_DEPTH)
             else $error("vbw_tmem_partition: bank %0d ack credit accounting mismatch", gb);
           if (wr_grant) begin
-            assert (ack_credits_q != ACK_CNT_W'(0))
+            assert ((ack_credits_q != ACK_CNT_W'(0)) || ack_fire)
               else $error("vbw_tmem_partition: bank %0d ack credit underflow", gb);
           end
           if (ack_fifo_push) begin
@@ -774,11 +777,8 @@ module vbw_tmem_partition
   initial begin
     assert (L_ACK >= 2)
       else $fatal(1, "vbw_tmem_partition: L_ACK must be >= 2");
-    // L_ACK registered pipe stages require strictly more than L_ACK credits
-    // (L_ACK < ACK_FIFO_DEPTH) so the registered ack_credits_q != 0 check
-    // never bubbles under continuous single-bank writes when no stalls are injected.
-    assert (L_ACK < ACK_FIFO_DEPTH)
-      else $fatal(1, "vbw_tmem_partition: L_ACK must be < ACK_FIFO_DEPTH");
+    assert (L_ACK <= ACK_FIFO_DEPTH)
+      else $fatal(1, "vbw_tmem_partition: L_ACK must be <= ACK_FIFO_DEPTH");
     assert (NUM_WIN_PORTS >= 1)
       else $fatal(1, "vbw_tmem_partition: NUM_WIN_PORTS must be >= 1");
     assert (TC_RD_TAG_W >= 1 && TC_WR_TAG_W >= 1 && WIN_RD_TAG_W >= 1 && WIN_WR_TAG_W >= 1)
