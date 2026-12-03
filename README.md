@@ -1,13 +1,14 @@
 # Andante
 
-Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The proposed Vortex Blackwell-style baseline uses one asynchronous MMA per core for sparse attention prefill. The existing Allegro RTL provides the reference asynchronous subsystem described below.
+Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The Allegro-Lite baseline pairs a Vortex SIMT core with one physical Tensor Core. MXFP4 index scoring and BF16 attention share that array. Its single slice issue port selects BF16 or MXFP4 arithmetic for all 32 output lanes on each edge. Both formats use the same operand buffers, TMEM and writeback queue. Each lane instantiates separate arithmetic for the two formats. Vortex warps reduce scores, select blocks and address the selected KV. Two live asynchronous MMA records allow software to pipeline commands, and independent warps can stage operands or run scalar work while an MMA executes. The existing Allegro RTL provides the reference asynchronous subsystem described below.
 
 Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM100a in SystemVerilog. Four Tensor Cores share tensor memory (TMEM), shared memory (SMEM), the Tensor Memory Accelerator (TMA), and memory barriers. The surrounding system provides warp scheduling, register-file access, global memory, and visibility services.
 
 | Repository content | Description |
 | --- | --- |
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
-| [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Single-command MMA pipeline, operand storage, and Vortex instruction encodings. |
+| [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
+| [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
 | [Architecture model](model/README.md) | Shared FlashGPU-Sim integration, calibrated SM120 configuration, and modeled Andante units for Level 2. |
