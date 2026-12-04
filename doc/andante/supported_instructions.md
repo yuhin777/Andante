@@ -6,23 +6,23 @@ The [Andante cluster architecture](proposal.md) extends the RV32F Vortex kernel 
 
 | Operation | Encoding or kernel interface | Supported behavior |
 | --- | --- | --- |
-| Cluster index submit | CUSTOM-0 (`0x0b`), funct7 `0x35`, funct3 `0`, integer `rd, rs1, rs2` (`vx_andante_submit`) | Converged 32-lane warp submits a 16-word descriptor across `rs1` lanes `0..7` and `rs2` lanes `0..7` (`SCORE_SELECT`, `SCORE_ONLY`, or `SELECT_ONLY`, unicast or cluster broadcast). Returns `0` in `rd` on valid acceptance, `UINT32_MAX` on malformed launch. |
+| Cluster index submit | CUSTOM-0 (`0x0b`), funct7 `0x35`, funct3 `0`, integer `rd, rs1, rs2` (`vx_andante_submit`) | Converged 32-lane warp submits `SCORE_SELECT`, `SCORE_ONLY`, or `SELECT_ONLY` as a unicast or cluster broadcast. Lanes `0..7` of `rs1` and `rs2` supply the 16-word base descriptor. Extended `BLOCK_MAX` uses additional lanes for causal counts. Returns `0` in `rd` on valid acceptance, `UINT32_MAX` on malformed launch. |
 | Cluster broadcast join | Same opcode and funct7, funct3 `1`, integer `rd, rs1, rs2` (`vx_andante_join`) | Converged 32-lane warp on the peer core registers `(dst_smem_offset, expected_bytes)` in `rs1` lanes `0..1` and `bar_id` in `rs2` lane `0` to receive a paired broadcast command's SMEM writeback and barrier event. Returns `0` in `rd` on valid acceptance, `UINT32_MAX` on locally malformed parameters. |
 | Dense BF16 MMA | Same opcode and funct7, funct3 `3`, integer `rd, rs1, rs2` (`vx_blackwell_mma`) | BF16 M32N64K16 only (2 records per core). `VX_BLACKWELL_MXFP4` (`flags[0] = 1`) is unsupported and rejected with `UINT32_MAX`. |
 | TMEM window load | Same opcode and funct7, funct3 `5`, `x0, rs1, x0` (`vx_blackwell_tmem_ld`) | Load 16 consecutive 32-bit cells per lane into `f0..f15`. |
 | TMEM window store | Same opcode and funct7, funct3 `6`, `rd, rs1, x0` (`vx_blackwell_tmem_st`) | Store `f0..f15` per lane; return `0` in integer `rd` after all writes are acknowledged. |
-| Indexer capacity query | CSR `0xCCE`, `vx_andante_config()` | Returns packed geometry `(2048 << 16) | (4 << 8) | 64` (`0x08000440`: `[7:0]` = 64 K64 dot lanes, `[15:8]` = 4 cluster queue records, `[31:16]` = 2,048 winner pool entries). |
+| Indexer capacity query | CSR `0xCCE`, `vx_andante_config()` | Returns packed geometry `(2048 << 16) | (4 << 8) | 128` (`0x08000480`, `[7:0]` = 128 K64 dot lanes paired into 64 D128 lanes, `[15:8]` = 4 cluster queue records, `[31:16]` = 2,048 winner pool entries). |
 | TMEM capacity query | CSR `0xCCF`, `vx_blackwell_columns()` | Returns `512` columns (`64 KiB` per core). The CTA acquires TMEM on first use and releases it after outstanding work drains at retirement. |
 | Descriptor packing | Vortex `WGATHER`, R4 opcode `0x2b`, funct3 `0`, funct2 `0` | Pack four words supplied by lane `0` across lanes `0..3` of one integer register (used by `vx_blackwell_mma`). |
 | Global-to-local panel copy | Vortex DXA, `vx_dxa_issue_1d_wg` | Programmed descriptor slot, CTA barrier ID, SMEM destination pointer, and starting element coordinate. One completed copy settles one registered event. |
 | Transaction synchronization | Vortex `barrier::expect_tx`, `arrive`, `wait` | Register expected events per issuing warp before launch. Each participating warp arrives once and waits on the phase returned by its own arrival. |
 
-Each core dispatches funct3 `0` and `1` through a decoupled single-beat channel separate from the per-core Tensor Core issue path, so a warp stalled on a full cluster command queue or join FIFO never blocks `vx_blackwell_mma`, TMEM windows, DXA, LSU, or ALU instructions from other warps on that core. Other funct3 encodings (`2, 4, 7`) under CUSTOM-0/funct7 `0x35`, per-core MXFP4 MMA, upstream WMMA/WGMMA, and PTX `tcgen05.*`, TMA, `mbarrier.*`, or `idx.*` forms are outside this ISA. See [Vortex Blackwell-style instruction support](../vortex_blackwell/supported_instructions.md) for unchanged BF16 MMA and TMEM register-window details.
+Each core dispatches funct3 `0` and `1` through a decoupled single-beat channel separate from the per-core Tensor Core issue path, so a warp waiting for a cluster command record, Top-K result slot, or join FIFO entry never blocks `vx_blackwell_mma`, TMEM windows, DXA, LSU, or ALU instructions from other warps on that core. Other funct3 encodings (`2, 4, 7`) under CUSTOM-0/funct7 `0x35`, per-core MXFP4 MMA, upstream WMMA/WGMMA, and PTX `tcgen05.*`, TMA, `mbarrier.*`, or `idx.*` forms are outside this ISA. See [Vortex Blackwell-style instruction support](../vortex_blackwell/supported_instructions.md) for unchanged BF16 MMA and TMEM register-window details.
 
 <a id="descriptor-layout"></a>
 ## 2. Indexer descriptor and operand layout
 
-`vx_andante_submit(const vx_andante_desc_t* desc)` issues one R-type instruction (`funct3 = 0`) from a converged 32-lane warp (`tmask == 0xFFFFFFFF`) to submit a 16-word (`64 B`) descriptor. Lanes `0..7` of `rs1` supply words `0..7`, and lanes `0..7` of `rs2` supply words `8..15`. Hardware ignores lanes `8..31` of `rs1` and `rs2`, which the intrinsic zeroes. Active lanes receive the uniform launch status in `rd`.
+`vx_andante_submit` issues one R-type instruction (`funct3 = 0`) from a converged 32-lane warp (`tmask == 0xFFFFFFFF`). The base descriptor occupies 16 words (`64 B`). Lanes `0..7` of `rs1` supply words `0..7`, and lanes `0..7` of `rs2` supply words `8..15`. In the extended geometry the same instruction uses additional lanes for the remaining row bounds. All fields are available at acceptance. Active lanes receive the uniform launch status in `rd`.
 
 | Word | Register lane | Field | Meaning |
 | --- | --- | --- | --- |
@@ -36,7 +36,9 @@ Each core dispatches funct3 `0` and `1` through a decoupled single-beat channel 
 | `7` | `rs1[7]` | `dst_smem_offset` | Issuing core unsigned local SMEM byte offset from `VX_CSR_LOCAL_MEM_BASE`. |
 | `8..11` | `rs2[0..3]` | `visible_count[0..3]` | Unsigned causal candidate bound per row `r = 0..3`; must be `0` for `r >= R`. |
 | `12` | `rs2[4]` | `bar_id` | Issuing core packed 32-bit CTA barrier value returned by `barrier.id()`. |
-| `13..15` | `rs2[5..7]` | `reserved[0..2]` | Reserved; must be `0`. |
+| `13..15` | `rs2[5..7]` | `reserved[0..2]` | Reserved, must be `0`. |
+
+For `R <= 4`, hardware ignores lanes `8..31` in both operands. For `R > 4`, lane `i` of `rs1` (`8..31`) supplies `visible_count[i - 4]` and lane `i` of `rs2` (`8..11`) supplies `visible_count[i + 20]`. Thus row 4 uses `rs1[8]`, row 27 uses `rs1[31]`, and rows 28 through 31 use `rs2[8..11]`. Each represented inactive row must supply zero. Hardware ignores `rs2[12..31]`. The intrinsic zeroes ignored lanes.
 
 Word `0` (`cfg`) encodes the command mode and problem dimensions `R = 1 << row_log2`, `H = 1 << head_log2`, `B = 1 << block_log2`, and `K = k_select`:
 
@@ -45,12 +47,12 @@ Word `0` (`cfg`) encodes the command mode and problem dimensions `R = 1 << row_l
 | `1:0` | `op_mode` | `0` = `SCORE_SELECT` (`P2`/`P3`), `1` = `SCORE_ONLY` (`P1`), `2` = `SELECT_ONLY`, `3` = invalid. |
 | `2` | `reduce_mode` | `0` = `BLOCK_MAX` (`H` must be `1`), `1` = `WEIGHTED_RELU` (`B` must be `1`; must be `0` in `SELECT_ONLY`). |
 | `3` | `broadcast` | `0` = unicast to issuing core `c`, `1` = broadcast to `Core 0` and `Core 1` (pairs with one `vx_andante_join` on peer core `1 - c`). |
-| `5:4` | `row_log2` | `0` -> `R = 1`, `1` -> `R = 2`, `2` -> `R = 4`, `3` -> invalid. |
+| `5:4`, `25` | `row_log2` | Low two bits in `cfg[5:4]`, high bit in `cfg[25]`. Values `0..5` encode `R = 1, 2, 4, 8, 16, 32`. Values `6..7` are invalid. `R > 4` requires `SCORE_SELECT` or `SCORE_ONLY` with `BLOCK_MAX`, `H = 1` and `B = 128`. |
 | `8:6` | `head_log2` | `0..6` -> `H = 1 << head_log2` (`1..64`; must be `0` in `BLOCK_MAX` and `SELECT_ONLY`), `7` -> invalid. `R * H <= 256` holds for all legal `(R, H)`. |
 | `11:9` | `block_log2` | `0..7` -> `B = 1 << block_log2` (`1..128`; must be `0` in `WEIGHTED_RELU` and `SELECT_ONLY`). |
-| `23:12` | `k_select` | Unsigned Top-K count `K`. Requires `1 <= K <= 2048` and `R * K <= 2048` in `SCORE_SELECT` and `SELECT_ONLY`; must be `0` in `SCORE_ONLY`. |
+| `23:12` | `k_select` | Unsigned Top-K count `K`. For `R = 1, 2, 4`, `SCORE_SELECT` and `SELECT_ONLY` support `1 <= K <= 2048 / R` (limits `2048, 1024, 512`). For `R = 8, 16, 32`, `SCORE_SELECT` supports `1 <= K <= 15`. `SCORE_ONLY` requires `K = 0`. |
 | `24` | `prefer_small_id` | Top-K tie preference in `SCORE_SELECT` and `SELECT_ONLY`. On equal scores, `0` prefers the larger candidate ID and `1` prefers the smaller candidate ID. Must be `0` in `SCORE_ONLY`. |
-| `31:25` | `reserved` | Reserved; must be `0`. |
+| `31:26` | `reserved` | Reserved, must be `0`. |
 
 `vx_andante_join(dst_smem_offset, expected_bytes, bar_id)` issues `funct3 = 1` from a converged 32-lane warp (`tmask == 0xFFFFFFFF`) on the peer core:
 
@@ -63,18 +65,20 @@ Word `0` (`cfg`) encodes the command mode and problem dimensions `R = 1 << row_l
 | `rs2[1..7]` | `reserved` | Reserved; must be `0`. |
 | `rs1[8..31]`, `rs2[8..31]` | `ignored` | Ignored by hardware; set to `0` by the wrapper. |
 
-Hardware evaluates all address and size bounds in 64-bit unsigned arithmetic before truncating addresses. Let `num_candidates = num_keys >> block_log2` and `result_bytes = 16 + 4 * R * ((op_mode == SCORE_ONLY) ? num_candidates : K)`.
+Hardware evaluates all address and size bounds in 64-bit unsigned arithmetic before truncating addresses. Let `num_candidates = num_keys >> block_log2` and `header_bytes = 4 * max(4, R)`. The contiguous SMEM result occupies `result_bytes = header_bytes + 4 * R * ((op_mode == SCORE_ONLY) ? num_candidates : K)` bytes.
 
 | Operand or region | Units, layout and legal range |
 | --- | --- |
-| Candidate and causal counts | Require `num_keys > 0` and `(num_keys & (B - 1)) == 0`; when `op_mode == SELECT_ONLY` and `R > 1`, also require `(num_keys & 15) == 0` (`num_candidates` a multiple of `16`). Active rows (`0 <= r < R`) require `visible_count[r] <= num_candidates`; inactive rows (`R <= r < 4`) require `visible_count[r] == 0`. |
+| Candidate and causal counts | Require `num_keys > 0` and `(num_keys & (B - 1)) == 0`; when `op_mode == SELECT_ONLY` and `R > 1`, also require `(num_keys & 15) == 0` (`num_candidates` a multiple of `16`). Active rows (`0 <= r < R`) require `visible_count[r] <= num_candidates`; unused count fields require zero (through row 3 for `R <= 4`, through row 31 for `R > 4`). |
 | MXFP4 Q and Key vectors (`q_addr`, `k_addr` in `SCORE_*`) | `64`-byte aligned (`(addr & 63) == 0`). Each D=128 vector occupies `64 B` in increasing `K = 0..127` order, with even `K` in bits `3:0` and odd `K` in bits `7:4` of byte `K / 2`. `Q` spans `64ULL * R * H` bytes and `Keys` span `64ULL * num_keys` bytes, each satisfying `(uint64_t)addr + bytes <= (1ULL << 32)`. `q_addr` must be `0` in `SELECT_ONLY`. |
 | UE8M0 scales (`q_scale_addr`, `k_scale_addr` in `SCORE_*`) | `16`-byte aligned (`(addr & 15) == 0`). Each vector uses four consecutive `UE8M0` bytes where byte `g` (`0..3`) scales `K = 32g .. 32g + 31`. `Q` scales span `4ULL * R * H` bytes and `Key` scales span `4ULL * num_keys` bytes, each with `(uint64_t)addr + bytes <= (1ULL << 32)`. Both must be `0` in `SELECT_ONLY`. |
 | Head weights (`weight_addr`) | When `op_mode != SELECT_ONLY` and `reduce_mode == WEIGHTED_RELU`, `16`-byte aligned row-major `float weight[R][H]` (`4ULL * R * H` bytes) with `(uint64_t)weight_addr + bytes <= (1ULL << 32)`. Otherwise must be `0`. |
 | Candidate scores (`k_addr` in `SELECT_ONLY`) | `64`-byte aligned row-major IEEE-754 `float scores[R][num_candidates]` (`4ULL * R * num_candidates` bytes) with `(uint64_t)k_addr + bytes <= (1ULL << 32)`. When `R > 1`, `(num_keys & 15) == 0` keeps every row base `k_addr + 4 * r * num_candidates` `64`-byte aligned for the `64 B` burst loader. |
-| SMEM output (`dst_smem_offset`) | `16`-byte aligned (`(dst_smem_offset & 15) == 0`) with `(uint64_t)dst_smem_offset + result_bytes <= min(LOCAL_MEM_BYTES, 65536ULL)`. Bytes `0..15` hold `int32_t valid_count[4]`, equal to `min(K, visible_count[r])` in Top-K modes or `visible_count[r]` in `SCORE_ONLY` for `0 <= r < R`, and `0` for `R <= r < 4`. Bytes `16 .. result_bytes - 1` hold row-major `int32_t ids[R][K]` with selected candidate IDs (`0 <= cand_id < visible_count[r]`) in ascending `cand_id` order and `-1` (`0xFFFFFFFF`) tail padding (`SCORE_SELECT`, `SELECT_ONLY`), or row-major `float scores[R][num_candidates]` with `-Inf` (`0xFF800000`) for `cand_id >= visible_count[r]` (`SCORE_ONLY`). |
+| SMEM output (`dst_smem_offset`) | `16`-byte aligned (`(dst_smem_offset & 15) == 0`) with `(uint64_t)dst_smem_offset + result_bytes <= min(LOCAL_MEM_BYTES, 65536ULL)`. The first `header_bytes` hold `int32_t valid_count[max(4,R)]`, equal to `min(K, visible_count[r])` in Top-K modes or `visible_count[r]` in `SCORE_ONLY` for `0 <= r < R`, and `0` for `R <= r < 4`. Bytes `header_bytes .. result_bytes - 1` hold row-major `int32_t ids[R][K]` with selected candidate IDs (`0 <= cand_id < visible_count[r]`) in ascending `cand_id` order and `-1` (`0xFFFFFFFF`) tail padding (`SCORE_SELECT`, `SELECT_ONLY`), or row-major `float scores[R][num_candidates]` with `-Inf` (`0xFF800000`) for `cand_id >= visible_count[r]` (`SCORE_ONLY`). |
 
 Top-K applies the tie preference to equal numeric scores (including signed zeros) and to pairs of NaNs. Numeric scores outrank NaNs. The output IDs remain in ascending ID order for either preference. For the MiniMax M3 MSA fixture with a total budget of 16 blocks, set `visible_count[r]` to the number of historical blocks preceding row `r`'s local block. P2/P3 select up to 15 historical blocks with `k_select = 15` and `prefer_small_id = 1`. P1 uses `SCORE_ONLY` with both fields zero and applies the same historical selection in software. If every active row has empty history, both cores skip the historical command and its `SUBMIT`, `JOIN` and barrier registrations, and use each row's local block directly. Otherwise append the local block ID in software after each participating core's result barrier, including for a row with zero historical winners. Each row then has `min(15, visible_count[r]) + 1` selected blocks. Attention applies the causal token mask within the local block so the query sees only its prefix through the current token.
+
+The 32 small MSA selectors each retain up to 15 historical winners for a query. The four CSA selector rows draw from the 2,048-entry pool. For example, an MSA group of 32 independent query rows at `K = 15` writes 32 counts and 480 ID words (2,048 B). CSA with four rows at `K = 512` writes four counts and 2,048 ID words (8,208 B). Broadcasting duplicates the complete result on each enabled core. The kernel assigns rows or attention heads to consumers according to the workload.
 
 Each SMEM output transfer covers enabled words in one aligned 128-byte DMA line. A result that crosses a line boundary takes separate transfers on each side, independently for the leader and peer destination offsets. Only words in the result interval are written.
 
@@ -85,7 +89,9 @@ Register one completion event per accepted command on the participating core's C
 
 Before issuing `vx_andante_submit`, software must complete and fence (`vx_fence()`) any prior device stores to the referenced GMEM buffers (`Q`, `Q` scales, head weights, `Key` vectors and `Key` scales, or `SELECT_ONLY` candidate scores) and keep those GMEM inputs immutable until barrier completion (on both cores for a broadcast). Keep all external SMEM readers and writers (`DXA`, `LSU`, and `vx_blackwell_mma`) out of `[dst_smem_offset, dst_smem_offset + result_bytes)` from `vx_andante_submit` through barrier wait on the submitting core, and out of `[dst_smem_offset, dst_smem_offset + expected_bytes)` from `vx_andante_join` through barrier wait on the peer core. Once `barrier.wait(phase)` returns, the SMEM header and payload are directly visible to `LSU` loads on that core.
 
-Accepted `vx_andante_submit` descriptors enter the shared 4-record Cluster Command Queue. Accepted `vx_andante_join` requests on core `p` enter `join_fifo[p]` (2 entries). A fifth `SUBMIT` stalls its issuing warp while all four records are occupied. A third `JOIN` stalls its issuing warp while both FIFO entries are occupied. These limits also apply to malformed instructions. A broadcast from core `c` pairs with the peer FIFO on core `1 - c` in broadcast acceptance order, consuming one FIFO head per broadcast. Either side may be accepted first. Pairing on rising edge `e` transfers the peer SMEM offset, expected size, CTA barrier ID and local-validity state to the cluster record and pops the FIFO head. That FIFO entry becomes reusable on `e + 1`. Unicasts bypass the join FIFOs. A cluster record becomes reusable on `e_retire + 1`, where `e_retire` transfers its last required barrier event after the corresponding writes.
+Accepted `vx_andante_submit` descriptors enter the shared 4-record Cluster Command Queue. Accepted `vx_andante_join` requests on core `p` enter `join_fifo[p]` (2 entries). A fifth `SUBMIT` stalls its issuing warp while all four records are occupied. A statically valid Top-K `SUBMIT` also needs one of two internal 8,208-byte result slots, reserved atomically with its record. With two occupied slots, a third valid Top-K command waits even if a record is free. `SCORE_ONLY` and statically malformed commands need only a record. Each completed selector copies its compact counts and sorted IDs into its reserved slot. A unicast releases its slot after the last required write. A broadcast retains it until pairing resolves the peer and both targets' required writes have completed. A suppressed peer contributes no write. The slot is reusable on the next edge, independently of ordered barrier delivery and record retirement.
+
+A third `JOIN`, including a locally malformed one, stalls its issuing warp while both FIFO entries are occupied. A broadcast from core `c` pairs with the peer FIFO on core `1 - c` in broadcast acceptance order, consuming one FIFO head per broadcast. Either side may be accepted first. Pairing on rising edge `e` transfers the peer SMEM offset, expected size, CTA barrier ID and local-validity state to the cluster record and pops the FIFO head. That FIFO entry becomes reusable on `e + 1`. Unicasts bypass the join FIFOs. A cluster record becomes reusable on `e_retire + 1`, where `e_retire` transfers its last required barrier event after the corresponding writes.
 
 At `SUBMIT` acceptance, a unicast reserves its leader's position in completion order, and a broadcast reserves positions for **both** cores, including the peer of an unpaired broadcast. On each core, an event may transfer only after that target's required SMEM writes and the events of all earlier records targeting that core. For example, a peer unicast accepted after an unpaired broadcast must wait to deliver its barrier until the broadcast pairs and delivers its peer barrier. A `JOIN` alone reserves no cluster completion position. The peer CTA attaches when its `JOIN` is accepted, with ownership passing from its FIFO entry to its paired record.
 
@@ -99,7 +105,7 @@ Rejection preserves barrier accounting when software follows the cooperative iss
 
 Each core `c` tracks `andante_busy[c]` alongside `blackwell_backend_busy` in `VX_cta_dispatch`. The busy signal covers an unaccepted local ingress entry, an accepted local `JOIN` in the FIFO, and pending local writes or barrier transfer on a record owned by the local CTA. A submitting CTA owns its side at `SUBMIT` acceptance. A peer CTA owns its side from `JOIN` acceptance through peer barrier delivery. An unpaired broadcast reserves peer completion order without attaching a peer CTA or asserting peer busy by itself. Once a CTA has drained all its local obligations, it may retire while the peer finishes the broadcast.
 
-For a cooperative epoch, choose one broadcasting core and its peer. Before CTA exit, issue exactly one peer `JOIN` per broadcast, including malformed launches, in the same logical order and wait for every local result barrier. Drain all epoch commands, matching joins and barrier phases on both cores before exchanging roles. Use distinct local barrier IDs for concurrent phases. When the peer mixes `JOIN` with unicast `SUBMIT`, it must issue the joins needed for progress before any potentially blocking `SUBMIT` or barrier wait. A sufficient schedule posts all planned joins in FIFO order before peer unicasts or waits, with the leader able to issue the corresponding broadcasts independently. A peer may instead join and wait one group at a time if the matching broadcast is independently reachable and completing that wait cannot require a later join. Otherwise a full command queue or an older unpaired broadcast's reserved peer completion can strand the issuing warp before its required `JOIN`.
+For a cooperative epoch, choose one broadcasting core and its peer. Before CTA exit, issue exactly one peer `JOIN` per broadcast, including malformed launches, in the same logical order and wait for every local result barrier. Drain all epoch commands, matching joins and barrier phases on both cores before exchanging roles. Use distinct local barrier IDs for concurrent phases. When the peer mixes `JOIN` with unicast `SUBMIT`, it must issue the joins needed for progress before any potentially blocking `SUBMIT` or barrier wait. A sufficient schedule posts all planned joins in FIFO order before peer unicasts or waits, with the leader able to issue the corresponding broadcasts independently and peer writeback able to release result slots. A peer may instead join and wait one group at a time if the matching broadcast is independently reachable and completing that wait cannot require a later join. Otherwise a full command queue or an older unpaired broadcast's reserved peer completion can strand the issuing warp before its required `JOIN`.
 
 ## 4. Per-core BF16 Tensor Core and TMEM windows
 
@@ -109,7 +115,23 @@ Block-scaled MXFP4 dot products execute exclusively on the shared cluster indexe
 
 ## 5. Kernel example
 
-The header excerpt below defines the Andante CSR, mode flags, 16-word descriptor, and converged-warp `SUBMIT`/`JOIN` intrinsics, followed by a two-core cooperative `P3` sparse-attention kernel (`CTA 0` on `Core 0` for heads `0..31`, `CTA 1` on `Core 1` for heads `32..63`, one converged 32-lane warp per CTA). `Core 0` prefetches shared Top-`16` block indices for query group `g + 1` via `vx_andante_submit` (`SCORE_SELECT | WEIGHTED_RELU | BROADCAST`, `R = 1, H = 64, B = 1, K = 16`) into ping-pong SMEM slot `(g + 1) & 1` while `Core 1` pairs via `vx_andante_join`; concurrently, both cores gather the selected 64-token BF16 KV blocks for group `g` from slot `g & 1` with DXA and accumulate `D = 128` (`8 × K16`) `Q · K^T` logits in TMEM columns `0..63`.
+### Mapping winner IDs to KV data
+
+The returned ID is the zero-based candidate index in the submitted range. The kernel reads only each row's valid prefix and adds the tile origin when scoring a subrange. It applies the workload's causal and forced-local rules before forming the address list. The list can differ across every row.
+
+| Workload | Logical item and kernel mapping |
+| --- | --- |
+| MiniMax M3 MSA | Batch up to 32 independent queries sharing the same GQA group's index Keys. Historical ID `b` expands to the 128 original tokens `[128*b, 128*(b+1))`. Append each row's own local block and mask tokens after its query. The kernel may invert row lists to reuse a physical KV tile across rows while preserving each row's eligible set and accumulation order. |
+| Qwen QSA | A selected compressed index key `b` names the four original K/V tokens `[4*b, 4*(b+1))`. For a visible prefix of `n` tokens, select up to 512 complete blocks, then include `[4*floor(n/4), n)` when nonempty. A candidate-ID replay can use `SELECT_ONLY` on supplied scores. Replaying FP8-derived scores requires the software producer to provide them as FP32. |
+| DeepSeek V4 CSA | Each `WEIGHTED_RELU` query row independently selects up to 512 IDs of **compressed KV vectors** in the 4:1 history. ID `b` addresses compressed entry `b` once. The kernel also gathers the row's causal uncompressed local window of up to 128 tokens from its separate cache. |
+
+For a paged cache with `P` entries per page in the chosen KV domain, logical entry `u` maps to `page_table[u / P]` and in-page entry `u % P`. Add the KV group, plane (K or V), and panel offsets using the cache's actual byte strides. Split ranges at page boundaries. Coalesce runs only when their translated sources and destination layout are contiguous and a programmed DXA descriptor covers the transfer. Convert each aligned byte displacement from the descriptor base to a starting **element** coordinate. Issue `vx_dxa_issue_1d_wg` for each resulting panel, registering one barrier event per copy. Software owns page translation, run construction, and the row-to-output association. The indexer writes plain candidate IDs.
+
+### Two-core cooperative QK example
+
+The synthetic `P3` example uses one 32-lane warp per CTA, with `Core 0` handling attention heads `0..31` and `Core 1` heads `32..63`. Each candidate has one D128 MXFP4 index Key and names one prepacked 64-token BF16 K panel group. One query row has 64 index heads (`WEIGHTED_RELU`, `R = 1, H = 64, B = 1, K = 16`). The broadcast supplies both CTAs with the same selected group IDs. The example computes `Q · K^T` logits, which are the input to subsequent softmax and value accumulation. During group `g`, it posts only group `g + 1` into the other SMEM slot.
+
+The caller reserves 4,096 bytes of 128-byte-aligned SMEM per CTA. Slots 0 and 1 of each core's DXA are preprogrammed with **4-byte elements** at the bases of contiguous packed BF16 arrays `Q[num_groups][2][8][32][16]` and `K[num_blocks][8][64][16]`. The innermost axis contains BF16 numbers in increasing depth order, two per DXA element. A Q panel (`group, core, K16 slice`) is 1,024 B or 256 elements. A K panel (`block ID, K16 slice`) is 2,048 B or 512 elements. These are the respective fixed DXA transfer sizes. Both arrays fit the programmed descriptor bounds, including the largest coordinate plus its transfer. The caller also supplies the immutable, aligned scoring inputs, `visible_blocks[num_groups]`, writable `logit_bits[num_groups][16][64][64]` and `status_out[2]`. All byte addresses and coordinate calculations below must fit their 32-bit operands. The example's identity block mapping uses contiguous panels. The paged mapping above generalizes its coordinate calculation.
 
 ```cpp
 #include <stdint.h>
@@ -138,6 +160,7 @@ static inline constexpr uint32_t vx_andante_cfg(
     uint32_t op_mode, uint32_t flags, uint32_t row_log2,
     uint32_t head_log2, uint32_t block_log2, uint32_t k_select) {
     return (op_mode & 3u) | flags | ((row_log2 & 3u) << 4) |
+           ((row_log2 & 4u) << 23) |
            ((head_log2 & 7u) << 6) | ((block_log2 & 7u) << 9) |
            ((k_select & 0xFFFu) << 12);
 }
@@ -160,11 +183,25 @@ struct vx_andante_desc_t {
     uint32_t reserved[3];
 };
 
-static inline uint32_t vx_andante_submit(const vx_andante_desc_t* desc) {
+static_assert(sizeof(vx_andante_desc_t) == 64u, "Andante base descriptor size");
+
+// For R > 4, extra_counts[i] describes row 4+i. A null pointer supplies zeros.
+static inline uint32_t vx_andante_submit(const vx_andante_desc_t* desc,
+                                         const uint32_t* extra_counts = nullptr) {
     const uint32_t lane = vx_thread_id();
-    const uint32_t* words = reinterpret_cast<const uint32_t*>(desc);
-    const uint32_t w0 = (lane < 8u) ? words[lane & 7u] : 0u;
-    const uint32_t w1 = (lane < 8u) ? words[8u + (lane & 7u)] : 0u;
+    const uint32_t row_log2 = ((desc->cfg >> 4) & 3u) | ((desc->cfg >> 23) & 4u);
+    const uint32_t rows = 1u << row_log2;
+    uint32_t w0 = 0u, w1 = 0u;
+    if (lane < 8u) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(desc);
+        __builtin_memcpy(&w0, bytes + 4u * lane, 4u);
+        __builtin_memcpy(&w1, bytes + 4u * (lane + 8u), 4u);
+    } else if (extra_counts && rows <= 32u) {
+        if (lane - 4u < rows)
+            w0 = extra_counts[lane - 8u];
+        if (lane < 12u && lane + 20u < rows)
+            w1 = extra_counts[lane + 16u];
+    }
     uint32_t status;
     __asm__ volatile (
         ".insn r 0x0b, 0, 0x35, %[status], %[w0], %[w1]"
@@ -270,9 +307,14 @@ void p3_cooperative_qk(uint8_t* local, const p3_args_t* args) {
         }
         const uint32_t valid = uint32_t(count);
         const int32_t* ids = hdr + 4;
+        auto* mma_status = reinterpret_cast<volatile uint32_t*>(local + 768u);
 
         for (uint32_t t = 0u; t < valid; ++t) {
             const uint32_t blk = uint32_t(ids[t]);
+            if (blk >= args->visible_blocks[g] || blk >= args->num_blocks) {
+                err |= VX_ANDANTE_INVALID;
+                break;
+            }
             for (uint32_t ks = 0u; ks < 8u; ++ks) {
                 copy_done.expect_tx(2);
                 const uint32_t copy_phase = copy_done.arrive();
@@ -287,14 +329,21 @@ void p3_cooperative_qk(uint8_t* local, const p3_args_t* args) {
                 mma_done.expect_tx(1);
                 const uint32_t mma_phase = mma_done.arrive();
                 from_issuer([&] {
-                    err |= vx_blackwell_mma(
+                    *mma_status = vx_blackwell_mma(
                         a_off, b_off, 0u,
                         VX_BLACKWELL_BF16 | VX_BLACKWELL_N64 |
                             (ks ? VX_BLACKWELL_ACCUMULATE : 0u),
                         0u, 0u, mma_done.id());
                 });
+                vx_fence();
                 mma_done.wait(mma_phase);
+                if (*mma_status != 0u) {
+                    err |= VX_ANDANTE_INVALID;
+                    break;
+                }
             }
+            if (*mma_status != 0u)
+                break;
 
             uint32_t* dst = args->logit_bits +
                             ((g * kSelect + t) * 64u + core * 32u + lane) * 64u;
