@@ -1,6 +1,6 @@
 # MiniMax M3 sparse-attention acceptance kernel
 
-One OpenBPU3 kernel launch runs two CTAs with the same BF16 Q, K and V. Only the MXFP4 index keys change. Each CTA scores three 128-token blocks, selects two on SIMT, gathers all 256 selected tokens and writes a BF16 output vector to global memory. One physical M32N64 Tensor Core handles the index QK, attention QK and PV.
+One Vortex kernel launch runs two CTAs with the same BF16 Q, K and V. Only the MXFP4 index keys change. Each CTA scores three 128-token blocks, selects two on SIMT, gathers all 256 selected tokens and writes a BF16 output vector to global memory. One physical M32N64 Tensor Core handles the index QK, attention QK and PV.
 
 ## Source and reduced geometry
 

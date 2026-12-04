@@ -1,6 +1,6 @@
-# OpenBPU3 Blackwell-style Tensor Core microarchitecture brief
+# Vortex Blackwell-style Tensor Core microarchitecture brief
 
-The OpenBPU3 baseline serves one active CTA and accepts up to two asynchronous MMAs per core in submission order. Sparse attention prefill uses BF16 matrix products for projections and attention, and block-scaled MXFP4 matrix products for index scoring. OpenBPU3 executes selection, gather and other scalar work. One 32-lane Tensor Core executes BF16 M32N64K16 and block-scaled MXFP4 M32N64K64. The experiment measures whether its operand buffers and one 64 KiB TMEM partition sustain one 8×4 slice per cycle. The earlier four-MMA-core integration established the tile-buffer data path. Throughput and overlap for the single-array design require separate RTL measurements. See the [supported instructions](supported_instructions.md) for the kernel interface and operand layouts.
+The proposed Vortex v3.0 baseline serves one active CTA and accepts up to two asynchronous MMAs per core in submission order. Sparse attention prefill uses BF16 matrix products for projections and attention, and block-scaled MXFP4 matrix products for index scoring. Vortex executes selection, gather and other scalar work. One 32-lane Tensor Core executes BF16 M32N64K16 and block-scaled MXFP4 M32N64K64. The experiment measures whether its operand buffers and one 64 KiB TMEM partition sustain one 8×4 slice per cycle. The earlier four-MMA-core integration established the tile-buffer data path. Throughput and overlap for the single-array design require separate RTL measurements. See the [supported instructions](supported_instructions.md) for the kernel interface and operand layouts.
 
 ## 1. Top-level organization and resources
 

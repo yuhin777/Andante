@@ -1,4 +1,4 @@
-// OpenBPU3 core execution unit wrapper for the single-TC M32N64
+// Vortex v3.0 core execution unit wrapper for the single-TC M32N64
 // Blackwell-style Tensor Core subsystem (vbw_subsystem_top).
 //
 // Reset polarity boundary: Vortex drives active-high synchronous `reset`;

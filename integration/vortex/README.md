@@ -1,6 +1,6 @@
-# OpenBPU3 Integration for the Single-TC M32N64 Blackwell-Style Tensor Core
+# Vortex v3.0 Integration for the Single-TC M32N64 Blackwell-Style Tensor Core
 
-OpenBPU3 is the name of the SIMT integration target in Andante. The build applies the OpenBPU3 patch to the upstream `vortexgpgpu/vortex` sources at commit `7fe19369587c087f902c3e2bc2add612aa910a95`. In each RV32F core, the patch replaces the upstream `VX_tcu_unit` with `VX_blackwell_unit` wrapping the single-TC M32N64 `vbw_subsystem_top`. See [proposal.md](../../doc/vortex_blackwell/proposal.md) and [supported_instructions.md](../../doc/vortex_blackwell/supported_instructions.md) for the microarchitecture and kernel ISA contract.
+This integration kit patches Vortex v3.0 (pinned at commit `7fe19369587c087f902c3e2bc2add612aa910a95`) so each RV32F core replaces the upstream `VX_tcu_unit` with `VX_blackwell_unit` wrapping the single-TC M32N64 `vbw_subsystem_top`. See [proposal.md](../../doc/vortex_blackwell/proposal.md) and [supported_instructions.md](../../doc/vortex_blackwell/supported_instructions.md) for the microarchitecture and kernel ISA contract.
 
 ## Architecture Summary
 

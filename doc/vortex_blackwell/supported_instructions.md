@@ -1,4 +1,4 @@
-# OpenBPU3 Blackwell-style instruction support
+# Vortex Blackwell-style instruction support
 
 ## 1. Software interface
 

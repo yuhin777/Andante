@@ -9,7 +9,7 @@ if [[ ! -e "$source_dir" ]]; then
     git clone --branch v3.0 --depth 1 https://github.com/vortexgpgpu/vortex.git "$source_dir"
 fi
 [[ $(git -C "$source_dir" rev-parse HEAD) == "$pin" ]] || { echo "Unexpected Vortex revision" >&2; exit 1; }
-patch=$root/integration/vortex/OpenBPU3.patch
+patch=$root/integration/vortex/v3.0.patch
 if ! git -C "$source_dir" apply --reverse --check "$patch" 2>/dev/null; then
     git -C "$source_dir" apply --check "$patch"
     git -C "$source_dir" apply "$patch"
