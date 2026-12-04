@@ -49,7 +49,8 @@ Word `0` (`cfg`) encodes the command mode and problem dimensions `R = 1 << row_l
 | `8:6` | `head_log2` | `0..6` -> `H = 1 << head_log2` (`1..64`; must be `0` in `BLOCK_MAX` and `SELECT_ONLY`), `7` -> invalid. `R * H <= 256` holds for all legal `(R, H)`. |
 | `11:9` | `block_log2` | `0..7` -> `B = 1 << block_log2` (`1..128`; must be `0` in `WEIGHTED_RELU` and `SELECT_ONLY`). |
 | `23:12` | `k_select` | Unsigned Top-K count `K`. Requires `1 <= K <= 2048` and `R * K <= 2048` in `SCORE_SELECT` and `SELECT_ONLY`; must be `0` in `SCORE_ONLY`. |
-| `31:24` | `reserved` | Reserved; must be `0`. |
+| `24` | `prefer_small_id` | Top-K tie preference in `SCORE_SELECT` and `SELECT_ONLY`. On equal scores, `0` prefers the larger candidate ID and `1` prefers the smaller candidate ID. Must be `0` in `SCORE_ONLY`. |
+| `31:25` | `reserved` | Reserved; must be `0`. |
 
 `vx_andante_join(dst_smem_offset, expected_bytes, bar_id)` issues `funct3 = 1` from a converged 32-lane warp (`tmask == 0xFFFFFFFF`) on the peer core:
 
@@ -73,6 +74,10 @@ Hardware evaluates all address and size bounds in 64-bit unsigned arithmetic bef
 | Candidate scores (`k_addr` in `SELECT_ONLY`) | `64`-byte aligned row-major IEEE-754 `float scores[R][num_candidates]` (`4ULL * R * num_candidates` bytes) with `(uint64_t)k_addr + bytes <= (1ULL << 32)`. When `R > 1`, `(num_keys & 15) == 0` keeps every row base `k_addr + 4 * r * num_candidates` `64`-byte aligned for the `64 B` burst loader. |
 | SMEM output (`dst_smem_offset`) | `16`-byte aligned (`(dst_smem_offset & 15) == 0`) with `(uint64_t)dst_smem_offset + result_bytes <= min(LOCAL_MEM_BYTES, 65536ULL)`. Bytes `0..15` hold `int32_t valid_count[4]`, equal to `min(K, visible_count[r])` in Top-K modes or `visible_count[r]` in `SCORE_ONLY` for `0 <= r < R`, and `0` for `R <= r < 4`. Bytes `16 .. result_bytes - 1` hold row-major `int32_t ids[R][K]` with selected candidate IDs (`0 <= cand_id < visible_count[r]`) in ascending `cand_id` order and `-1` (`0xFFFFFFFF`) tail padding (`SCORE_SELECT`, `SELECT_ONLY`), or row-major `float scores[R][num_candidates]` with `-Inf` (`0xFF800000`) for `cand_id >= visible_count[r]` (`SCORE_ONLY`). |
 
+Top-K applies the tie preference to equal numeric scores (including signed zeros) and to pairs of NaNs. Numeric scores outrank NaNs. The output IDs remain in ascending ID order for either preference. For the MiniMax M3 MSA fixture with a total budget of 16 blocks, set `visible_count[r]` to the number of historical blocks preceding row `r`'s local block. P2/P3 select up to 15 historical blocks with `k_select = 15` and `prefer_small_id = 1`. P1 uses `SCORE_ONLY` with both fields zero and applies the same historical selection in software. If every active row has empty history, both cores skip the historical command and its `SUBMIT`, `JOIN` and barrier registrations, and use each row's local block directly. Otherwise append the local block ID in software after each participating core's result barrier, including for a row with zero historical winners. Each row then has `min(15, visible_count[r]) + 1` selected blocks. Attention applies the causal token mask within the local block so the query sees only its prefix through the current token.
+
+Each SMEM output transfer covers enabled words in one aligned 128-byte DMA line. A result that crosses a line boundary takes separate transfers on each side, independently for the leader and peer destination offsets. Only words in the result interval are written.
+
 <a id="issue-and-visibility"></a>
 ## 3. Issue, broadcast rendezvous, rejection and visibility
 
@@ -80,15 +85,21 @@ Register one completion event per accepted command on the participating core's C
 
 Before issuing `vx_andante_submit`, software must complete and fence (`vx_fence()`) any prior device stores to the referenced GMEM buffers (`Q`, `Q` scales, head weights, `Key` vectors and `Key` scales, or `SELECT_ONLY` candidate scores) and keep those GMEM inputs immutable until barrier completion (on both cores for a broadcast). Keep all external SMEM readers and writers (`DXA`, `LSU`, and `vx_blackwell_mma`) out of `[dst_smem_offset, dst_smem_offset + result_bytes)` from `vx_andante_submit` through barrier wait on the submitting core, and out of `[dst_smem_offset, dst_smem_offset + expected_bytes)` from `vx_andante_join` through barrier wait on the peer core. Once `barrier.wait(phase)` returns, the SMEM header and payload are directly visible to `LSU` loads on that core.
 
-Accepted `vx_andante_submit` descriptors enter the shared 4-record Cluster Command Queue, and accepted `vx_andante_join` requests on core `p` enter `join_fifo[p]` (2 entries per core). While all 4 cluster records are occupied, a 5th `SUBMIT` (valid or malformed) stalls only the issuing warp; while `join_fifo[p]` holds 2 entries, a 3rd `JOIN` on core `p` stalls only the issuing warp. A broadcast `SUBMIT` from core `c` pairs in strict FIFO order with the head of `join_fifo[1 - c]`; either side may be accepted first, and peer SMEM writeback never starts until the paired `JOIN` is accepted. Pairing a broadcast `SUBMIT` with the head of `join_fifo[p]` on rising edge `e` transfers the peer SMEM offset, `expected_bytes`, barrier ID, and local-validity state into that Cluster Command Queue record and pops `join_fifo[p]` on `e`, making that `join_fifo[p]` entry reusable on `e + 1`. Unicast `SUBMIT` commands (`cfg.broadcast == 0`) bypass both join FIFOs. Each Cluster Command Queue record stays occupied until all required SMEM writes and barrier events across its target core(s) transfer, freeing for reuse on `e_retire + 1`. Barrier completion events to `Core c` transfer strictly in **Cluster Command Queue acceptance order** across records targeting `Core c` (`Core c`'s `SUBMIT`s and paired `broadcast == 1` records from `Core 1 - c`), so an unpaired `JOIN` waiting in `join_fifo[c]` never blocks barrier delivery of already-queued `Core c` `SUBMIT`s. See the [issue and overlap traces](proposal.md#issue-traces) for cluster arbitration and dual-core overlap timing.
+Accepted `vx_andante_submit` descriptors enter the shared 4-record Cluster Command Queue. Accepted `vx_andante_join` requests on core `p` enter `join_fifo[p]` (2 entries). A fifth `SUBMIT` stalls its issuing warp while all four records are occupied. A third `JOIN` stalls its issuing warp while both FIFO entries are occupied. These limits also apply to malformed instructions. A broadcast from core `c` pairs with the peer FIFO on core `1 - c` in broadcast acceptance order, consuming one FIFO head per broadcast. Either side may be accepted first. Pairing on rising edge `e` transfers the peer SMEM offset, expected size, CTA barrier ID and local-validity state to the cluster record and pops the FIFO head. That FIFO entry becomes reusable on `e + 1`. Unicasts bypass the join FIFOs. A cluster record becomes reusable on `e_retire + 1`, where `e_retire` transfers its last required barrier event after the corresponding writes.
 
-Hardware enforces deadlock-free rejection while preserving barrier accounting for every launch that supplies a valid registered CTA barrier (`rs2[4]` for `SUBMIT`, `rs2[0]` for `JOIN`) and defined `cfg.broadcast` (`rs1[0][3]` for `SUBMIT`):
+At `SUBMIT` acceptance, a unicast reserves its leader's position in completion order, and a broadcast reserves positions for **both** cores, including the peer of an unpaired broadcast. On each core, an event may transfer only after that target's required SMEM writes and the events of all earlier records targeting that core. For example, a peer unicast accepted after an unpaired broadcast must wait to deliver its barrier until the broadcast pairs and delivers its peer barrier. A `JOIN` alone reserves no cluster completion position. The peer CTA attaches when its `JOIN` is accepted, with ownership passing from its FIFO entry to its paired record.
+
+For a valid broadcast `SCORE_SELECT` or `SELECT_ONLY`, the leader may select and finish its writeback and event before the peer joins. Hardware retains the result for the peer. A broadcast `SCORE_ONLY` streams scores to SMEM and waits for its matching `JOIN` before fetching operands, scoring or writing output. These actions become eligible on the edge following pairing. At pairing, the command determines which destinations will receive the stream. Each participating core receives its event after its own required writes. See the [issue and overlap traces](proposal.md#issue-traces) for cycle examples.
+
+Rejection preserves barrier accounting when software follows the cooperative issue rules below, supplies a valid registered CTA barrier (`rs2[4]` for `SUBMIT`, `rs2[0]` for `JOIN`), and supplies a defined `cfg.broadcast` bit (`rs1[0][3]` for `SUBMIT`).
 
 - **Malformed unicast `SUBMIT` (`cfg.broadcast == 0`)**: Any `SUBMIT` failing `tmask == 0xFFFFFFFF`, reserved-zero checks, mode/geometry cross-checks (including `(num_keys & 15) == 0` when `SELECT_ONLY` and `R > 1`), causal bounds, pointer zeroing, alignment, or 64-bit GMEM/SMEM range bounds waits for a free cluster record, returns `UINT32_MAX` in `rd`, performs no GMEM or SMEM accesses, and settles the submitting core's barrier in Cluster Command Queue acceptance order.
 - **Malformed broadcast `SUBMIT` (`cfg.broadcast == 1`)**: Returns `UINT32_MAX` in `rd` on submitting core `c`, occupies a cluster record, still pairs in FIFO order with and pops one `vx_andante_join` from `join_fifo[1 - c]`, performs no GMEM reads and no SMEM writes on either core, and settles both the leader's barrier and the peer's join barrier in Cluster Command Queue acceptance order.
 - **Locally malformed `JOIN` or `expected_bytes != result_bytes`**: A `JOIN` failing `tmask == 0xFFFFFFFF`, reserved-zero checks (`rs1[2..7]`, `rs2[1..7]`), `16`-byte `dst_smem_offset` alignment, `expected_bytes >= 20`, `4`-byte `expected_bytes` alignment, or `(uint64_t)dst_smem_offset + expected_bytes <= min(LOCAL_MEM_BYTES, 65536ULL)` returns `UINT32_MAX` in `rd` at acceptance and enters `join_fifo[p]` marked invalid until paired and popped. Both a locally malformed `JOIN` and a locally valid `JOIN` (`rd == 0`) whose `expected_bytes != result_bytes` at rendezvous suppress SMEM writes on the peer core while allowing a valid leader `SUBMIT` to complete its own SMEM writeback, then settle both barriers in Cluster Command Queue acceptance order.
 
-Each core `c` tracks an independent `andante_busy[c]` signal alongside `blackwell_backend_busy` in `VX_cta_dispatch`. `andante_busy[c]` asserts whenever `Core c` has an unaccepted entry in its decoupled ingress slice, an unmatched entry in `join_fifo[c]`, or a live Cluster Command Queue record whose `Core c` SMEM writes or `Core c` barrier transfer are still pending. Unicast commands on `Core 0` never assert `andante_busy[1]` or delay CTA retirement on `Core 1`, and once `Core c`'s own SMEM writes and barrier transfer complete on a broadcast (with no remaining ingress or `join_fifo[c]` entries), `Core c` may retire its CTA independently while the cluster record finishes draining the peer core's barrier transfer. Cooperative kernels must match every `SUBMIT(broadcast == 1)` with one peer `JOIN` before CTA exit, keep at most `2` unmatched `SUBMIT(broadcast == 1)` launches in flight when the peer core also issues `SUBMIT`s, and use distinct CTA barrier IDs when a core mixes `JOIN` and `SUBMIT` across concurrent phases.
+Each core `c` tracks `andante_busy[c]` alongside `blackwell_backend_busy` in `VX_cta_dispatch`. The busy signal covers an unaccepted local ingress entry, an accepted local `JOIN` in the FIFO, and pending local writes or barrier transfer on a record owned by the local CTA. A submitting CTA owns its side at `SUBMIT` acceptance. A peer CTA owns its side from `JOIN` acceptance through peer barrier delivery. An unpaired broadcast reserves peer completion order without attaching a peer CTA or asserting peer busy by itself. Once a CTA has drained all its local obligations, it may retire while the peer finishes the broadcast.
+
+For a cooperative epoch, choose one broadcasting core and its peer. Before CTA exit, issue exactly one peer `JOIN` per broadcast, including malformed launches, in the same logical order and wait for every local result barrier. Drain all epoch commands, matching joins and barrier phases on both cores before exchanging roles. Use distinct local barrier IDs for concurrent phases. When the peer mixes `JOIN` with unicast `SUBMIT`, it must issue the joins needed for progress before any potentially blocking `SUBMIT` or barrier wait. A sufficient schedule posts all planned joins in FIFO order before peer unicasts or waits, with the leader able to issue the corresponding broadcasts independently. A peer may instead join and wait one group at a time if the matching broadcast is independently reachable and completing that wait cannot require a later join. Otherwise a full command queue or an older unpaired broadcast's reserved peer completion can strand the issuing warp before its required `JOIN`.
 
 ## 4. Per-core BF16 Tensor Core and TMEM windows
 
@@ -117,9 +128,10 @@ enum vx_andante_op_mode : uint32_t {
 };
 
 enum vx_andante_flags : uint32_t {
-    VX_ANDANTE_BLOCK_MAX     = 0u << 2,
-    VX_ANDANTE_WEIGHTED_RELU = 1u << 2,
-    VX_ANDANTE_BROADCAST     = 1u << 3
+    VX_ANDANTE_BLOCK_MAX       = 0u << 2,
+    VX_ANDANTE_WEIGHTED_RELU   = 1u << 2,
+    VX_ANDANTE_BROADCAST       = 1u << 3,
+    VX_ANDANTE_PREFER_SMALL_ID = 1u << 24
 };
 
 static inline constexpr uint32_t vx_andante_cfg(
@@ -210,6 +222,10 @@ void p3_cooperative_qk(uint8_t* local, const p3_args_t* args) {
     uint32_t err = 0u;
 
     auto issue_index = [&](uint32_t g, uint32_t slot) {
+        auto* count = reinterpret_cast<volatile int32_t*>(local + slot * 512u);
+        if (lane == 0u)
+            *count = -1;  // Suppressed writeback leaves this sentinel in place.
+        vx_fence();
         idx_bar[slot].expect_tx(1);
         idx_phase[slot] = idx_bar[slot].arrive();
         if (core == 0u) {
@@ -247,7 +263,12 @@ void p3_cooperative_qk(uint8_t* local, const p3_args_t* args) {
             issue_index(g + 1u, nxt);
 
         const auto* hdr = reinterpret_cast<const int32_t*>(local + cur * 512u);
-        const uint32_t valid = uint32_t(hdr[0]);
+        const int32_t count = *reinterpret_cast<const volatile int32_t*>(hdr);
+        if (count < 0 || count > int32_t(kSelect)) {
+            err |= VX_ANDANTE_INVALID;
+            continue;  // Any planned next broadcast or join is already posted.
+        }
+        const uint32_t valid = uint32_t(count);
         const int32_t* ids = hdr + 4;
 
         for (uint32_t t = 0u; t < valid; ++t) {
@@ -292,3 +313,5 @@ void p3_cooperative_qk(uint8_t* local, const p3_args_t* args) {
 ```
 
 `issue_index` runs converged across all 32 lanes (`core` is CTA-uniform, keeping `tmask == 0xFFFFFFFF` in both branches), while `from_issuer` reconverges lane-0 DXA and BF16 MMA launches before each barrier wait and TMEM window load. Dedicated ping-pong barriers `idx_bar[0]` and `idx_bar[1]` and broadcast rendezvous ensure slot `nxt` is never overwritten on either core until group `g - 1` has finished reading its selected block IDs.
+
+Before each launch, lane 0 initializes that slot's local count to `-1` and the converged warp fences the store. After the local result barrier, a valid result replaces the sentinel even when its count is zero. A rejected leader leaves the sentinel on both cores. A rejected or size-mismatched peer leaves it on that peer even when the `JOIN` initially returned zero. Each affected CTA records failure in its own `status_out[core]`, skips the failed group's gathers and MMAs, and continues issuing and draining all planned broadcasts and joins.
