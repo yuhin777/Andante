@@ -58,3 +58,5 @@ test/openbpu4_adapter/run.sh
 The host regression fetches its program over the normal instruction-memory port. Its checks cover legacy MAT4X4, BF16 operand stores, launch retirement, independent register writeback before completion, all 2,048 TMEM results, consecutive launches and CTA release. The focused adapter regression exercises individual handshake boundaries.
 
 See the [execution coverage table](parity.md) for the pinned Vortex comparison and the [cross-K test](../../test/openbpu4/README.md) for the two-panel numerical oracle.
+
+Run the [two-case sparse-attention replay](msa/README.md) against the integrated full-core simulation to compare scores, selected blocks, BF16 outputs and stage timing against Vortex.

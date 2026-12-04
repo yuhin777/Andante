@@ -77,6 +77,28 @@ index d836c5a..67fe081 100644
      localparam LMEM_DMA_INPUTS     = `VX_CFG_EXT_DXA_ENABLED + `VX_CFG_TCU_WGMMA_ENABLED;
      localparam LMEM_DMA_IN_TAG_MAX = `MAX(DXA_LMEM_OUT_TAG_W, TCU_LMEM_TAG_W);
      localparam LMEM_DMA_TAG_WIDTH  = LMEM_DMA_IN_TAG_MAX + `ARB_SEL_BITS(LMEM_DMA_INPUTS, 1);
+diff --git a/hw/rtl/core/VX_bar_unit.sv b/hw/rtl/core/VX_bar_unit.sv
+index f3f7313..fafd13b 100644
+--- a/hw/rtl/core/VX_bar_unit.sv
++++ b/hw/rtl/core/VX_bar_unit.sv
+@@ -192,6 +192,17 @@ module VX_bar_unit import VX_gpu_pkg::*; #(
+         end
+     end
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    always_ff @(posedge clk) begin
++        if (!reset && req_valid && !req_data.is_global && !req_data.is_event && !req_data.is_arrive)
++            $display("VBW_WAIT tick=%0d wid=%0d phase=%0d", $time, req_wid, req_data.phase);
++        if (!reset && unlock_valid && (|unlock_mask))
++            $display("VBW_WAKE tick=%0d mask=%0h", $time, unlock_mask);
++    end
++`endif
++`endif
++
+     // Barriers store
+     wire [BAR_STATEW-1:0] store_state_rdata;
+     wire                  store_phase_rdata;
 diff --git a/hw/rtl/core/VX_core.sv b/hw/rtl/core/VX_core.sv
 index 0de66a7..fb4bbe1 100644
 --- a/hw/rtl/core/VX_core.sv

@@ -16,7 +16,7 @@ python3 "$here/kernel.py" "$mode" "$build"
 cd "$here/../.."
 sources=()
 if [[ $mode == integrated ]]; then
-  sources+=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv")
+  sources+=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv" integration/openbpu4/msa/result_monitor.sv)
 fi
 "${VERILATOR:-verilator}" --binary --timing -Wno-fatal -Wno-PINMISSING \
   --top-module kernel_tb --Mdir "$build/obj" -j "${JOBS:-4}" \
