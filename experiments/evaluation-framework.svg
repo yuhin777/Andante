@@ -19,8 +19,8 @@
 
   <rect class="card" x="16" y="16" width="808" height="100" rx="10"/>
   <text class="level" x="36" y="43">Level 1 · Motivation and characterization</text>
-  <text class="heading" x="36" y="72">RTX 5080 hardware measurements</text>
-  <text class="body" x="36" y="98">Profile sparse attention, isolate same-SM contention, and measure latency and bandwidth.</text>
+  <text class="heading" x="36" y="72">Sparse attention on RTX 5090 and RTX 5080</text>
+  <text class="body" x="36" y="98">Isolate scoring, selection and overlap on 5090. Collect 5080 controls for E4.</text>
   <path class="line" d="M72 116v42" marker-end="url(#arrow)"/>
   <text class="handoff" x="89" y="145">SM120 hardware calibration dataset</text>
 
