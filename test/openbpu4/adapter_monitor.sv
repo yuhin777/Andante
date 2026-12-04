@@ -172,3 +172,29 @@ module openbpu4_phase_monitor (
 endmodule
 
 bind openbpu4_tc openbpu4_phase_monitor phase_monitor (.phase(u_phase.phase_q), .*);
+
+// Sample the accepted LSU request before the data TLB translates its address.
+// The downstream cache interface omits size, so a refill cannot prove widening.
+module openbpu4_lsu_monitor (
+  input logic clock, reset, io_in_req_valid, io_in_req_ready, vmEnable,
+  input logic [38:0] io_in_req_bits_addr,
+  input logic [2:0] io_in_req_bits_size,
+  input logic [3:0] io_in_req_bits_cmd,
+  input logic [7:0] io_in_req_bits_wmask
+);
+  bit enabled;
+  initial enabled = $test$plusargs("trace_lsu");
+  logic [63:0] cycle_q;
+  always_ff @(posedge clock) begin
+    if (reset) cycle_q <= '0;
+    else begin
+      cycle_q <= cycle_q + 64'd1;
+      if (enabled && io_in_req_valid && io_in_req_ready)
+        $display("OB4_LSU_REQ cycle=%0d vm=%0d cmd=%0d addr=%010x size=%0d mask=%02x",
+                 cycle_q, vmEnable, io_in_req_bits_cmd, io_in_req_bits_addr,
+                 io_in_req_bits_size, io_in_req_bits_wmask);
+    end
+  end
+endmodule
+
+bind SIMD_TLB openbpu4_lsu_monitor lsu_monitor (.vmEnable(vmEnable_0), .*);

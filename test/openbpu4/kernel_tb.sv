@@ -20,10 +20,16 @@ module kernel_tb;
   logic [7:0] dm_mask;
   logic [63:0] dm_data, dram [0:32767];
   logic dm_write;
+  logic mmio_req, mmio_pending, mmio_write, mmio_rsp_ready;
+  logic [31:0] mmio_addr;
+  logic [3:0] mmio_cmd;
+  logic [7:0] mmio_mask;
+  bit test_mmio;
   string filename, dram_filename;
   int unsigned max_cycles;
   bit trace_dma;
   initial begin
+    test_mmio = $test$plusargs("test_mmio");
     trace_dma = $test$plusargs("trace_dma");
     if (!$value$plusargs("image=%s", filename)) $fatal(1, "missing +image");
     $readmemh(filename, words);
@@ -67,6 +73,18 @@ module kernel_tb;
       dm_addr_q <= {dm_addr_q[31:6], dm_addr_q[5:3] + 3'd1, 3'b0};
     end
   end
+  // Fixed device response has distinct halfwords so widening a load is visible at WB.
+  always_ff @(posedge clock) begin
+    if (reset) begin
+      mmio_pending <= 1'b0;
+      mmio_write <= 1'b0;
+    end else if (test_mmio && mmio_req && !mmio_pending) begin
+      mmio_pending <= 1'b1;
+      mmio_write <= mmio_cmd == 4'd1;
+      $display("OB4_MMIO cycle=%0d cmd=%0d addr=%08x mask=%02x", cycles, mmio_cmd, mmio_addr, mmio_mask);
+    end else if (mmio_pending && mmio_rsp_ready) mmio_pending <= 1'b0;
+  end
+
   NutCore dut (
     .clock(clock),
     .reset(reset),
@@ -87,8 +105,15 @@ module kernel_tb;
     .io_dmem_mem_resp_valid(dm_left != 4'd0),
     .io_dmem_mem_resp_bits_cmd(dm_write ? 4'd5 : (dm_left == 4'd1 ? 4'd6 : 4'd0)),
     .io_dmem_mem_resp_bits_rdata(dram[dm_addr_q[17:3]]),
-    .io_mmio_req_ready(1'b0),
-    .io_mmio_resp_valid(1'b0),
+    .io_mmio_req_valid(mmio_req),
+    .io_mmio_req_ready(test_mmio && !mmio_pending),
+    .io_mmio_req_bits_addr(mmio_addr),
+    .io_mmio_req_bits_cmd(mmio_cmd),
+    .io_mmio_req_bits_wmask(mmio_mask),
+    .io_mmio_resp_valid(mmio_pending),
+    .io_mmio_resp_ready(mmio_rsp_ready),
+    .io_mmio_resp_bits_cmd(mmio_write ? 4'd5 : 4'd6),
+    .io_mmio_resp_bits_rdata(64'hfedc_ba98_9654_3210),
     .io_frontend_req_valid(1'b0),
     .io_frontend_resp_ready(1'b1)
   );

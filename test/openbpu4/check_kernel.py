@@ -537,7 +537,7 @@ def check_barrier_case(events, image, commits, requests_warp, begins, ends, done
           "zero OP_TEST polls, hardware OP_PHASE_WAIT park/wake across two barriers, private FP f0/f1 and fresh CTA")
 
 
-def check_lsu_coalescing(lsu_stores):
+def check_lsu_coalescing(lsu_stores, lsu_requests, timeline):
     # Verify 32-lane sh (0x10020000..0x1002003f) coalesced into 8 64-bit stores,
     # and 32-lane sw (0x10020100..0x1002017f) coalesced into 16 64-bit stores.
     sh_stores = {}
@@ -572,7 +572,22 @@ def check_lsu_coalescing(lsu_stores):
             word = ((lane & 1) << 31) | 0x13570000 | (lane * 17)
             want |= word << (32 * sub)
         require(sw_stores[addr] == want, f"coalesced sw dword {addr:08x}: got {sw_stores[addr]:016x}, want {want:016x}")
-    print("PASS 64-bit LSU coalescing: 32 sh -> 8 stores, 32 sw -> 16 stores, exact 64-bit payloads & sign/zero loads")
+    reads = [(cycle, int(fields["addr"], 16), int(fields["size"]), int(fields["vm"]))
+             for cycle, fields in lsu_requests if int(fields["cmd"]) == 0]
+    previous = -1
+    for event, base, count in (("coalesce_lhu", 0x10020000, 8),
+                               ("coalesce_lh", 0x10020000, 8),
+                               ("coalesce_lw", 0x10020100, 16)):
+        retired = timeline[event]
+        # A new load can send its first beat on the older load's WBU edge.
+        # Every read response, and hence its request, precedes its own WBU edge.
+        issued = [(addr, size, vm) for cycle, addr, size, vm in reads if previous <= cycle < retired]
+        expected = [(base + 8 * i, 3, 0) for i in range(count)]
+        require(issued == expected, f"{event}: LSU admissions {issued}, expected {expected}")
+        previous = retired
+    require(len(reads) == 32, f"unexpected additional LSU reads: {reads}")
+    print("PASS 64-bit LSU coalescing: SH/SW issued 8/16 stores with exact payloads; "
+          "LHU/LH/LW issued 8/8/16 aligned 8-byte reads with exact lane results")
 
 
 def check(build, mode):
@@ -590,9 +605,10 @@ def check(build, mode):
     windows = defaultdict(list)
     dma = defaultdict(list)
     lsu_stores = []
+    lsu_requests = []
     for line in (build / "kernel.log").open():
         match = re.search(
-            r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|TAG|CREDIT|PHASE|WAIT|WAKE|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|LSU_STORE|MSA_CMD|CTA_BEGIN|CTA_END|KERNEL_PASS)\b",
+            r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|TAG|CREDIT|PHASE|WAIT|WAKE|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|LSU_STORE|LSU_REQ|MSA_CMD|CTA_BEGIN|CTA_END|KERNEL_PASS)\b",
             line,
         )
         if not match:
@@ -612,6 +628,8 @@ def check(build, mode):
             windows[kind].append((cycle, fields))
         elif kind in ("TAG", "CREDIT", "PHASE", "WAIT", "WAKE", "CPSTART", "CPWRITE", "CPDONE", "CPHOLD", "DOTISSUE", "SMREAD", "DRAM_READ", "DRAM_BEAT"):
             dma[kind].append((cycle, fields))
+        elif kind == "LSU_REQ":
+            lsu_requests.append((cycle, fields))
         elif kind == "LSU_STORE":
             lsu_stores.append((cycle, fields))
         elif kind == "MSA_CMD":
@@ -875,7 +893,7 @@ def check(build, mode):
             f"consecutive launch or CTA drain failed: completions {done}")
     require(begins[1][0] <= timeline["fresh_wait"] < timeline["fresh_read"] <= ends[1][0],
             "stale-read probe ran outside the fresh CTA")
-    check_lsu_coalescing(lsu_stores)
+    check_lsu_coalescing(lsu_stores, lsu_requests, timeline)
     print("PASS OpenBPU4 MAT4X4 illegal-instruction trap, 24 warp stores, 2048 exact FP32 loads and dependent copies, "
           "three MMA completions, two CTA releases")
     print(f"launch WB {timeline['launch']}, independent WB {timeline['independent']}, "

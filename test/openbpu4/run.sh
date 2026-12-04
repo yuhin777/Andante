@@ -23,7 +23,7 @@ run_kernel() {
   local args=("+image=$case_dir/kernel.hex")
   if [[ $scenario == dxa || $scenario == barrier ]]; then args+=(+trace_phases); fi
   if [[ $scenario == dma || $scenario == dxa || $scenario == tmem-a || $scenario == barrier ]]; then args+=(+trace_dma); fi
-  if [[ $scenario == integrated ]]; then args+=(+msa_trace); fi
+  if [[ $scenario == integrated ]]; then args+=(+msa_trace +trace_lsu); fi
   if [[ -e "$case_dir/dram.hex" ]]; then args+=("+dram=$case_dir/dram.hex"); fi
   # Chisel prints to stderr and the SV monitors print to stdout. Redirect
   # separately so a buffered flush cannot split another monitor's trace line.
@@ -44,3 +44,4 @@ for scenario in attention-arithmetic fma-zero cross-k queue d-base window mx dma
 done
 
 python3 "$here/end_progress.py" "$build/obj/Vkernel_tb" "$build/end-progress"
+python3 "$here/lsu_mmio.py" "$build/obj/Vkernel_tb" "$build/lsu-mmio"

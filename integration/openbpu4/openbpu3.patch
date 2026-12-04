@@ -470,7 +470,7 @@ index 89149f2..b1fb993 100755
  }
 \ No newline at end of file
 diff --git a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
-index 590a34e..e35fc50 100755
+index 590a34e..d75557a 100755
 --- a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 +++ b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 @@ -47,6 +47,10 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
@@ -602,7 +602,7 @@ index 590a34e..e35fc50 100755
  
    //FPU
    val csr_rm = Wire(Vec(Warp_Max,Vec(SIMT_Width, UInt(3.W))))
-@@ -562,35 +569,160 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+@@ -562,35 +569,167 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
    val SIMT_LSU_func = VecInit(Seq.fill(SIMT_Width)(fuOpType(lsuidx)))
    val lsu_to_mask   = SIMT_LSU_cnt & simt_mask_lsu
    val SIMT_LSU_index= PriorityEncoder(lsu_to_mask)
@@ -651,11 +651,18 @@ index 590a34e..e35fc50 100755
 +      ))
 +    })
 +    val headAddr = laneAddr(SIMT_LSU_index)
-+    val canCoalesce = !isatom && !isAtomFunc && !AddressSpace.isMMIO(headAddr) &&
-+      laneAligned(SIMT_LSU_index) && (simt_mask_sink(lsuidx) =/= 0.U)
++    // The bare DTLB truncates to PAddrBits. With translation enabled only
++    // the DTLB knows the target device, after this request has been issued.
++    val translationEnabled = WireInit(false.B)
++    if (HasDTLB) { BoringUtils.addSink(translationEnabled, "DTLBENABLE") }
++    // MMIO completes the warp at its first device lane; misalignment traps.
++    // Keep lane order if any remaining lane can terminate the instruction early.
++    val safeLanes = VecInit((0 until SIMT_Width).map(l =>
++      laneAligned(l) && !AddressSpace.isMMIO(laneAddr(l)(PAddrBits - 1, 0))))
++    val canCoalesce = !translationEnabled && !isAtomFunc && (simt_mask_sink(lsuidx) =/= 0.U) &&
++      !(lsu_to_mask & ~safeLanes.asUInt).orR
 +    val sameDword = VecInit((0 until SIMT_Width).map { l =>
-+      lsu_to_mask(l) && laneAligned(l) && !AddressSpace.isMMIO(laneAddr(l)) &&
-+        (laneAddr(l)(VAddrBits - 1, 3) === headAddr(VAddrBits - 1, 3))
++      lsu_to_mask(l) && (laneAddr(l)(VAddrBits - 1, 3) === headAddr(VAddrBits - 1, 3))
 +    })
 +
 +    val laneWmask = VecInit((0 until SIMT_Width).map { l =>
@@ -785,7 +792,7 @@ index 590a34e..e35fc50 100755
    BoringUtils.addSource(io.out(lsuidx).fire(), "lsu_firststage_fire")
    BoringUtils.addSource(io.flush && io.flushID === io.in(lsuidx).bits.cf.warp_id,"DTLB_FLUSH")
    //Debug("SIMT_LSU_rdata0 %x SIMT_LSU_rdata1 %x lsuout %x\n",SIMT_LSU_rdata(0),SIMT_LSU_rdata(1),lsuOut)
-@@ -629,6 +761,13 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+@@ -629,6 +768,13 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
    (0 until SIMT_Width).map(j => csr.io.fpu.fflags(io.in(fdivsqrtidx).bits.cf.warp_id)(j).bits := fdivsqrt_fflags(j))
    (0 until SIMT_Width).map(j => csr.io.fpu.fflags(io.in(fconvidx).bits.cf.warp_id)(j).bits := fconv_fflags(j))
    Seq(fmaidx, fdivsqrtidx, fconvidx, lsuidx).map(i => {when(io.out(i).bits.decode.ctrl.fReg.wen && io.out(i).fire()){csr.io.fpu.dirty_fs(io.in(i).bits.cf.warp_id) := simt_mask_real(i).asBools}})
@@ -799,7 +806,7 @@ index 590a34e..e35fc50 100755
    csr_rm := csr.io.fpu.frm
  
    BoringUtils.addSource(io.memMMU.dmem.loadPF,"loadPF")
-@@ -666,7 +805,93 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+@@ -666,7 +812,93 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
    io.out(FuType.fdivsqrt).valid := fdivsqrt.io.out.valid
    io.out(FuType.fconv).valid := fconv.io.out.valid
    io.out(FuType.fcomp).valid := fcomp.io.out.valid
