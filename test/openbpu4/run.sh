@@ -45,3 +45,7 @@ done
 
 python3 "$here/end_progress.py" "$build/obj/Vkernel_tb" "$build/end-progress"
 python3 "$here/lsu_mmio.py" "$build/obj/Vkernel_tb" "$build/lsu-mmio"
+python3 "$here/phase_capacity.py" "$build/obj/Vkernel_tb" "$build/phase-capacity"
+for fixture in dxa bf16 mxfp4 fp_infinity; do
+  python3 "$here/wrappers/run.py" "$build/obj/Vkernel_tb" "$here/wrappers/$fixture.c" "$build/wrappers/$fixture"
+done

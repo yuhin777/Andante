@@ -363,7 +363,7 @@ index 9404479..246aa03 100755
      val minmax_fflags = Cat(isInv, 0.U(4.W))
      (minmax_data, minmax_fflags)
 diff --git a/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala b/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
-index 632b34a..67c8b90 100755
+index 632b34a..0603d88 100755
 --- a/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
 +++ b/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
 @@ -184,7 +184,7 @@ class ClosePath(val expWidth: Int, val sigWidth: Int, val outSigWidth: Int) exte
@@ -403,7 +403,8 @@ index 632b34a..67c8b90 100755
 -    Cat(0.U(1.W), Fill(inExpWidth + 1, 1.U(1.W)), 0.U((inSigWidth - 2).W)), //qNaN
 +    Cat(0.U(1.W), Fill(inExpWidth + 1, 1.U(1.W)), 0.U((outSigWidth - 2).W)), //qNaN
      Cat(                                                                //Inf
-       Mux(a_isInf, fp_a.sign, fp_b.sign),
+-      Mux(a_isInf, fp_a.sign, fp_b.sign),
++      Mux(a_isInf, fp_a.sign, effSignB) ^ io.in.bits.inv,
        ~0.U(inExpWidth.W),
 -      0.U((inSigWidth - 1).W)
 +      0.U((outSigWidth - 1).W)
