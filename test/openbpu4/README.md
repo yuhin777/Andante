@@ -138,3 +138,18 @@ loads a new TMEM register window. A second four-arrival phase precedes each
 warp's final staging GET so that the producer sees the loaded D column and all
 three consumers still see their own staged words. After CTA release, a fresh
 single-warp CTA checks phase zero, empty staging and an unwritten D tile.
+
+## Scalar attention operations
+
+The full-core `attention-arithmetic` program issues FMIN.S, FMAX.S and FSUB.S on
+all lanes, then checks the dependent integer copy of each result. Cases include
+a negative-infinity reduction seed, NaNs in either operand, both signed zero
+orders, swapped exponents from a real attention logit, and exact cancellation
+under RNE and RDN. The directed stall probe uses the FP32 close path generated
+inside the pinned NutCore. Run on the RTX 5080 after integrated generation:
+
+```sh
+iverilog -g2012 -s tb_close_path_stall -o /tmp/ob4-close.vvp \
+  test/openbpu4/tb_close_path_stall.sv build/openbpu4/integrated/generated/NutCore.v
+vvp /tmp/ob4-close.vvp
+```

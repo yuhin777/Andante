@@ -206,10 +206,61 @@ index cd393f8..baecf88 100755
  }
  
  class octetSrc (val bit: Int) extends Bundle {
+diff --git a/src/main/scala/nutcore/backend/fu/fpu/FCOMP.scala b/src/main/scala/nutcore/backend/fu/fpu/FCOMP.scala
+index 9404479..246aa03 100755
+--- a/src/main/scala/nutcore/backend/fu/fpu/FCOMP.scala
++++ b/src/main/scala/nutcore/backend/fu/fpu/FCOMP.scala
+@@ -113,11 +113,13 @@ class FCOMP extends Module with FCOMPOpType {
+     val isInv = fp_a.isSNaN || fp_b.isSNaN
+     val isNaNOut = isnan1 && isnan2
+     val fcmp = if(ftype == S) sfcmp else dfcmp
+-    val isLHS = isnan2 || io.in.bits.rm(0) =/= fcmp.io.out.lt && !isnan1
+-    val cond = max ^ isLHS
++    // IEEE minimum/maximum order negative zero below positive zero.
++    val negativeZeroFirst = fp_a.isZero && fp_b.isZero && src(0).head(1).asBool && !src(1).head(1).asBool
++    val aLess = fcmp.io.out.lt || negativeZeroFirst
++    val takeA = isnan2 || (!isnan1 && Mux(max, !aLess, aLess))
+     val minmax_data = Mux(isNaNOut,
+       FloatPoint.defaultNaNUInt(ftype.expWidth, ftype.sigWidth),
+-      Mux(cond, src(0), src(1))
++      Mux(takeA, src(0), src(1))
+     )
+     val minmax_fflags = Cat(isInv, 0.U(4.W))
+     (minmax_data, minmax_fflags)
 diff --git a/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala b/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
-index 632b34a..fed3191 100755
+index 632b34a..67c8b90 100755
 --- a/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
 +++ b/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
+@@ -184,7 +184,7 @@ class ClosePath(val expWidth: Int, val sigWidth: Int, val outSigWidth: Int) exte
+   val resultSigNoRound = Mux(a_LessThan_b,
+     (~resultSigComplementForm.tail(1)).asUInt + 1.U,
+     resultSigComplementForm.tail(1))
+-  val s1_sign = Mux(a_LessThan_b, ~io.in.bits.a.sign, io.in.bits.a.sign)
++  val s1_sign = io.in.bits.a.sign ^ a_LessThan_b ^ io.in.bits.inv
+   //leading zero counting
+   val lza = Module(new LZA(sigWidth + 1))
+   lza.io.a := a_sig
+@@ -268,9 +268,9 @@ class ClosePath(val expWidth: Int, val sigWidth: Int, val outSigWidth: Int) exte
+ 
+   val near_path_exp_rounded = near_path_rounder.io.cout + closePathResult.exp
+   val near_path_sig_rounded = near_path_rounder.io.out
+-  val near_path_zero_sign = io.in.bits.roundingMode === RDN
++  val near_path_zero_sign = s2_rm === RDN
+   io.out.bits.result := Cat(
+-    ((io.in.bits.inv ^ closePathResult.sign) && !s2_sig_is_zero) || (near_path_zero_sign && s2_sig_is_zero),
++    (closePathResult.sign && !s2_sig_is_zero) || (near_path_zero_sign && s2_sig_is_zero),
+     near_path_exp_rounded,
+     near_path_sig_rounded
+   )
+@@ -351,7 +351,7 @@ class FADD(inExpWidth: Int, inSigWidth: Int, outSigWidth: Int) extends Module {
+   val closePath = Module(new ClosePath(inExpWidth, inSigWidth, outSigWidth))
+   closePath.io.in.bits.a := Mux(needSwap, raw_b, raw_a)
+   closePath.io.in.bits.b := Mux(needSwap, raw_a, raw_b)
+-  closePath.io.in.bits.inv := io.in.bits.inv
++  closePath.io.in.bits.inv := io.in.bits.inv ^ (io.in.bits.subOp && needSwap)
+   closePath.io.in.bits.needShift := initShiftNum === 1.U
+   closePath.io.in.bits.roundingMode := io.in.bits.roundingMode
+   closePath.io.in.valid := io.in.valid & !special_case_happen & closePathSel
 @@ -385,11 +385,11 @@ class FADD(inExpWidth: Int, inSigWidth: Int, outSigWidth: Int) extends Module {
  
    val special_path_result = Mux(

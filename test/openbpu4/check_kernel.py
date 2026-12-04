@@ -444,6 +444,18 @@ def check(build, mode):
         require(int(fields["mask"], 16) == 0xffffffff, f"{event} mask {fields['mask']}")
         if event == "tid":
             expected = list(range(32))
+        elif event.startswith("attention_"):
+            _, op, index, *_ = event.split("_")
+            results = {
+                "min": (0xff800000, 0xc0400000, 0x80000000, 0x80000000,
+                        0x3fa00000, 0x3fa00000, 0x7fc00000),
+                "max": (0x41880000, 0xbf400000, 0, 0,
+                        0x3fa00000, 0x3fa00000, 0x7fc00000),
+                "cancelrne": (0,),
+                "cancelrdn": (0x80000000,),
+                "sub": (0xbf1e6455, 0x3f1e6455, 0x3f1e6455, 0xbf3504f3),
+            }
+            expected = [results[op][int(index)]] * 32
         elif event.startswith("fma_"):
             if event.startswith("fma_zero_infinity"):
                 expected = [0x7fc00000] * 32
@@ -499,6 +511,9 @@ def check(build, mode):
     if mode == "mx":
         check_mxfp4(timeline, arrivals, records, done, windows)
         return
+    if mode == "attention-arithmetic":
+        print("PASS FP32 extrema and subtraction on all lanes and dependent copies")
+        return
     if mode == "fma-zero":
         print("PASS FP32 fused multiply-add: signed zero, mixed lanes and zero times infinity")
         return
@@ -552,7 +567,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma", "barrier"))
+    parser.add_argument("mode", choices=("attention-arithmetic", "fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma", "barrier"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

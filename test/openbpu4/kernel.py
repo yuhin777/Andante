@@ -330,6 +330,29 @@ class Program:
         self.read_tile("mx_final", D_BASE)
         self.emit(END_WARP, "end")
 
+    def attention_arithmetic(self):
+        self.start_tile()
+        extrema = [(0x41880000, 0xff800000), (0xbf400000, 0xc0400000),
+                   (0, 0x80000000), (0x80000000, 0),
+                   (0xffc12345, 0x3fa00000), (0x3fa00000, 0x7fc00000),
+                   (0x7fa00000, 0xffc12345)]
+        subtract = [(0x3e87c3b6, 0x3f624630), (0x3f624630, 0x3e87c3b6),
+                    (0xbe87c3b6, 0xbf624630), (0x3e3504f3, 0x3f624630)]
+        for op, operands, funct3, funct7 in [
+                ("min", extrema, 0, 0x14), ("max", extrema, 1, 0x14),
+                ("sub", subtract, 0, 0x04),
+                ("cancelrne", [(0x3f800000, 0x3f800000)], 0, 0x04),
+                ("cancelrdn", [(0x3f800000, 0x3f800000)], 2, 0x04)]:
+            for i, (a, b) in enumerate(operands):
+                for reg, bits in [(1, a), (2, b)]:
+                    self.li(11, bits)
+                    self.emit(r(0x53, reg, 11, 0, funct7=0x78))  # fmv.w.x
+                name = f"attention_{op}_{i}"
+                self.emit(r(0x53, 3, 1, 2, funct3, funct7))
+                self.emit(r(0x53, 12, 3, 0, funct7=0x70), name)
+                self.emit(imm(13, 12, 0), name + "_copy")
+        self.emit(END_WARP, "end")
+
     def fma_zero(self):
         self.start_tile()
         # Keep a known normal product in the multiply pipeline before each test.
@@ -472,7 +495,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma", "barrier"))
+    parser.add_argument("mode", choices=("attention-arithmetic", "fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma", "barrier"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -493,6 +516,8 @@ def main():
         program.cta_barrier()
     elif args.mode == "fma-zero":
         program.fma_zero()
+    elif args.mode == "attention-arithmetic":
+        program.attention_arithmetic()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.mode in ("dma", "barrier"):
