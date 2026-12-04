@@ -18,3 +18,7 @@ The [instruction contract](../../doc/vortex_blackwell/supported_instructions.md)
 ## Cross-K accumulation
 
 The initial host rejected the flagged B operand at writeback cycle 898. Its D[0,0] was `0x42075580` instead of `0x42d27640`; all 2,048 sums differed. All 2,048 values in the separate overwrite check matched. With flag bit 1 routed into the shared backend, the same image passed both complete tiles and their dependent register copies. The three launch writebacks occurred at cycles 817, 898 and 3860, with completion transfers at 893, 974 and 3936. These are RTX 5080 Verilator simulation cycles.
+
+## Two-command admission
+
+With the same panels as the waited test, the single-command adapter deferred the second acceptance to cycle 894, one edge after completion at 893. After exposing the two backend records, the first pair entered at 815 and 817, completing at 893 and 957. In the three-command probe the third descriptor remained under backpressure from 3845 through 3919 and entered the retired record once at 3920. All 2,560 D acknowledgements and 1,024 old-C read grants were attributed to individual commands. Each dependent slice read followed all eight corresponding producer acknowledgements. Each pair performed 96 C reads while the producer still held its record. The two 2,048-cell checkpoints and dependent copies matched.

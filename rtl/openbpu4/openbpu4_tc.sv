@@ -30,7 +30,7 @@ module openbpu4_tc
 
   typedef enum logic [1:0] {IDLE, READ_WINDOW, RESPONSE} state_e;
   state_e state_q;
-  logic tile_ready_q;
+  logic tile_has_writer_q;
   logic [3:0] requested_beat_q, beat_q;
   logic [31:0][31:0] result_q;
 
@@ -51,17 +51,18 @@ module openbpu4_tc
       OP_STORE: legal &= rs1_uniform && (req_rs1[0][31:16] == 16'd0)
                                      && (req_rs1[0][6:0] == 7'd0);
       OP_MMA:   legal &= rs1_uniform && rs2_uniform && (cmd_status == 32'd0)
-                                     && (!accumulate || tile_ready_q);
-      OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'd64) && tile_ready_q;
+                                     && (!accumulate || tile_has_writer_q);
+      OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'd64) && tile_has_writer_q;
       OP_WAIT:  ;
       default:  legal = 1'b0;
     endcase
   end
 
-  // Issue after the previous barrier transfer and all 16 window beats. A stalled
-  // launch response can overlap the asynchronous barrier without losing the event.
+  // The backend orders queued MMA accesses to D. STORE, READ and WAIT observe
+  // all prior MMA completions, including a barrier event held under backpressure.
   assign busy         = backend_busy || (state_q != IDLE);
-  assign can_issue    = rst_n && !cta_clear && !busy;
+  assign can_issue    = rst_n && !cta_clear && (state_q == IDLE)
+                              && (!backend_busy || (legal && (req_op == OP_MMA)));
   assign cmd_valid    = can_issue && req_valid && legal && (req_op == OP_MMA);
   assign window_valid = can_issue && req_valid && legal && (req_op == OP_READ);
   assign req_ready    = can_issue && (!legal || (req_op != OP_MMA) || cmd_ready)
@@ -72,14 +73,13 @@ module openbpu4_tc
 
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
-      state_q          <= IDLE;
-      tile_ready_q     <= 1'b0;
-      beat_q           <= '0;
-      requested_beat_q <= '0;
+      state_q           <= IDLE;
+      tile_has_writer_q <= 1'b0;
+      beat_q            <= '0;
+      requested_beat_q  <= '0;
     end else begin
-      if (barrier_valid && barrier_ready) tile_ready_q <= 1'b1;
       if (req_fire) begin
-        if (legal && (req_op == OP_MMA)) tile_ready_q <= 1'b0;
+        if (legal && (req_op == OP_MMA)) tile_has_writer_q <= 1'b1;
         if (legal && (req_op == OP_READ)) begin
           requested_beat_q <= req_rs1[0][3:0];
           beat_q <= '0;
@@ -192,6 +192,8 @@ module openbpu4_tc
 `ifndef SYNTHESIS
   // Release is a scheduler handshake only after every accepted request has retired.
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |-> !busy);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   barrier_valid |-> busy && !(req_fire && (req_op != OP_MMA)));
   assert property (@(posedge clk) disable iff (!rst_n)
                    rsp_valid && !rsp_ready |=> rsp_valid && $stable(rsp_data));
 `endif

@@ -21,14 +21,24 @@ fi
 "${VERILATOR:-verilator}" --binary --timing -Wno-fatal -Wno-PINMISSING \
   --top-module kernel_tb --Mdir "$build/obj" -j "${JOBS:-4}" \
   -y "$generated" "$rtl" "${sources[@]}" "$here/kernel_tb.sv"
-if ! "$build/obj/Vkernel_tb" "+image=$build/kernel.hex" > "$build/kernel.log" 2>&1; then
-  tail -n 8 "$build/kernel.log" >&2
-  exit 1
-fi
-python3 "$here/check_kernel.py" "$mode" "$build"
+run_kernel() {
+  local scenario=$1 case_dir=$2 status=0
+  # Chisel prints to stderr and the SV monitors print to stdout. Redirect
+  # separately so a buffered flush cannot split another monitor's trace line.
+  "$build/obj/Vkernel_tb" "+image=$case_dir/kernel.hex" > "$case_dir/backend.log" \
+    2> "$case_dir/host.log" || status=$?
+  cat "$case_dir/backend.log" "$case_dir/host.log" > "$case_dir/kernel.log"
+  if (( status != 0 )); then
+    tail -n 8 "$case_dir/backend.log" "$case_dir/host.log" >&2
+    return "$status"
+  fi
+  python3 "$here/check_kernel.py" "$scenario" "$case_dir"
+}
+run_kernel "$mode" "$build"
 if [[ $mode == integrated ]]; then
-  cross_k="$build/cross-k"
-  python3 "$here/kernel.py" cross-k "$cross_k"
-  "$build/obj/Vkernel_tb" "+image=$cross_k/kernel.hex" > "$cross_k/kernel.log" 2>&1
-  python3 "$here/check_kernel.py" cross-k "$cross_k"
+  for scenario in cross-k queue; do
+    case_dir="$build/$scenario"
+    python3 "$here/kernel.py" "$scenario" "$case_dir"
+    run_kernel "$scenario" "$case_dir"
+  done
 fi

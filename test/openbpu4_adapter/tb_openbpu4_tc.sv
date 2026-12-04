@@ -21,6 +21,7 @@ module tb_openbpu4_tc;
   int mma_stalls, smem_reads, smem_replies;
   always @(posedge clk) begin
     if (rst_n) begin
+      if (launches != completions && !busy) $fatal(1, "CTA released with outstanding MMA");
       if (req_valid && req_ready) accepts++;
       if (rsp_valid && rsp_ready) replies++;
       if (dut.cmd_valid && dut.cmd_ready) launches++;
@@ -42,7 +43,7 @@ module tb_openbpu4_tc;
     return {32{value}};
   endfunction
 
-  // All positive integers used by the test are exact in both BF16 and FP32.
+  // Operand integers are exact in BF16. All expected sums are exact in FP32.
   function automatic logic [31:0] float_bits(input int value);
     int exponent, normalized;
     exponent = $clog2(value + 1) - 1;
@@ -50,10 +51,11 @@ module tb_openbpu4_tc;
     return {1'b0, 8'(127 + exponent), normalized[22:0]};
   endfunction
 
-  function automatic logic [31:0] expected_cell(input int row, col, input bit accumulated);
+  function automatic logic [31:0] expected_cell(input int row, col, first_products,
+                                                input bit accumulated);
     logic [31:0] magnitude;
     int sum;
-    sum = 1 + col + 3 * (row % 16);
+    sum = first_products * (1 + col + 3 * (row % 16));
     if (accumulated) sum += 9 + col + 3 * ((row + 1) % 16);
     magnitude = float_bits(sum);
     return {(row >= 16), magnitude[30:0]};
@@ -118,18 +120,27 @@ module tb_openbpu4_tc;
     end
   endtask
 
-  task automatic read_tile(input bit accumulated);
+  task automatic read_tile(input int first_products, input bit accumulated);
     warp_t expected;
     int starting_beats;
     starting_beats = window_beats;
     for (int col = 0; col < 64; col++) begin
       for (int lane = 0; lane < 32; lane++)
-        expected[lane] = expected_cell(lane, col, accumulated);
+        expected[lane] = expected_cell(lane, col, first_products, accumulated);
       issue(READ_OP, broadcast(col), '0);
       receive(expected, col % 6);
       if (window_beats != starting_beats + 16 * (col + 1))
         $fatal(1, "window failed to drain");
     end
+  endtask
+
+  task automatic expect_stall(input logic [1:0] op, input int cycles);
+    repeat (cycles) begin
+      @(posedge clk);
+      if (!req_valid || req_op != op || req_ready || !busy)
+        $fatal(1, "op %0d must remain pending", op);
+    end
+    @(negedge clk);
   endtask
 
   // Delay the selected response at the source before its first valid edge.
@@ -195,24 +206,45 @@ module tb_openbpu4_tc;
     test_barrier_stall = 1'b1;
     issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
     if (!rsp_valid || completions != 0) $fatal(1, "launch status must precede completion");
+    receive('0);
+    // The first writer in this CTA initializes old C for the queued accumulator.
+    fork
+      begin
+        issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
+      end
+      begin
+        @(posedge clk);
+        if (!req_ready || !dut.backend_busy || completions != 0)
+          $fatal(1, "free second record failed to accept the accumulator");
+      end
+    join
     delay_line(1'b0, 7);
     delay_line(1'b1, 5);
-
-    // Backend write ACKs produce valid; tile visibility follows valid && ready.
-    while (!dut.barrier_valid) @(negedge clk);
-    repeat (6) begin
-      @(negedge clk);
-      if (!dut.barrier_valid || dut.tile_ready_q || !busy || completions != 0 ||
-          !rsp_valid || rsp_data !== '0)
-        $fatal(1, "barrier or stalled launch response changed before transfer");
-    end
-    test_barrier_stall = 1'b0;
-    @(negedge clk);
-    if (!dut.tile_ready_q || completions != 1 || smem_reads != 24 || smem_replies != 24)
-      $fatal(1, "first launch failed to retire once with all operands");
     receive('0, 3);
 
-    read_tile(1'b0);
+    // A full queue retires on e. The held third request first transfers on e+1.
+    fork
+      begin
+        issue(MMA, broadcast(A_BASE), broadcast(B_BASE | ACCUMULATE));
+      end
+      begin
+        while (!dut.barrier_valid) @(negedge clk);
+        expect_stall(MMA, 6);
+        test_barrier_stall = 1'b0;
+        @(posedge clk);
+        if (!dut.barrier_valid || !dut.barrier_ready || req_ready)
+          $fatal(1, "full queue reused a slot on the retirement edge");
+        @(posedge clk);
+        if (!req_valid || !req_ready || !dut.cmd_valid || !dut.cmd_ready)
+          $fatal(1, "held third MMA missed first reusable slot");
+      end
+    join
+    if (launches != 3) $fatal(1, "third descriptor never reached backend");
+    receive('0);
+    issue(WAIT_OP, '0, '0);
+    if (completions != 3 || wait_stalls == 0) $fatal(1, "wait bypassed backend");
+    receive('0, 4);
+    read_tile(2, 1'b1);
     issue(READ_OP, broadcast(64), '0);
     receive('1);
     if (window_beats != 1024) $fatal(1, "invalid column opened a window");
@@ -223,20 +255,40 @@ module tb_openbpu4_tc;
     divergent[0] = B_SECOND;
     issue(MMA, broadcast(A_SECOND), divergent);
     receive('1);
-    if (launches != 1) $fatal(1, "malformed descriptor reached backend");
+    if (launches != 3) $fatal(1, "malformed descriptor reached backend");
 
+    // The next overwrite must capture the old B line before a scratchpad store.
+    test_smem_rsp_stall = 1'b1;
     issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
     receive('0);
-    if (!busy || completions != 1) $fatal(1, "unsettled launch lost busy");
-    // Present another descriptor immediately and hold it until the first retires.
-    issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
-    if (mma_stalls == 0 || completions != 2 || launches != 3 || !rsp_valid)
-      $fatal(1, "consecutive launch accepted before predecessor retirement");
+    fork
+      begin
+        issue(STORE, broadcast(B_BASE), '0);
+      end
+      begin
+        expect_stall(STORE, 7);
+        test_smem_rsp_stall = 1'b0;
+      end
+    join
+    if (completions != 4) $fatal(1, "scratchpad store bypassed pending MMA");
     receive('0);
-    issue(WAIT_OP, '0, '0);
-    if (completions != 3 || wait_stalls == 0) $fatal(1, "wait bypassed backend");
-    receive('0, 4);
-    read_tile(1'b1);
+    read_tile(1, 1'b0);
+
+    test_barrier_stall = 1'b1;
+    issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
+    while (!dut.barrier_valid) @(negedge clk);
+    receive('0, 6);
+    fork
+      begin
+        read_tile(1, 1'b1);
+      end
+      begin
+        expect_stall(READ_OP, 5);
+        if (completions != 4 || !dut.barrier_valid || window_beats != 2048)
+          $fatal(1, "read opened a window before the last completion");
+        test_barrier_stall = 1'b0;
+      end
+    join
     if (busy) $fatal(1, "idle CTA failed to release");
     cta_clear = 1'b1;
     @(negedge clk);
@@ -245,10 +297,10 @@ module tb_openbpu4_tc;
     receive('1);
     issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
     receive('1);
-    if (accepts != replies || launches != 3 || completions != 3 ||
-        smem_reads != 72 || smem_replies != 72)
+    if (accepts != replies || launches != 5 || completions != 5 ||
+        smem_reads != 120 || smem_replies != 120)
       $fatal(1, "transaction count mismatch");
-    $display("PASS adapter: %0d requests/replies, %0d completions, 2048 overwrite and 2048 accumulate cells, %0d window beats, %0d wait stall cycles, %0d consecutive-launch stall cycles",
+    $display("PASS adapter: %0d requests/replies, %0d completions, 6144 checked cells, %0d window beats, %0d wait stall cycles, %0d full-queue stall cycles",
              replies, completions, window_beats, wait_stalls, mma_stalls);
     $finish;
   end

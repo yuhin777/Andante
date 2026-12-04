@@ -150,7 +150,7 @@ class Program:
             self.emit(read_tmem(11, 12), f"{name}_column{column}")
             self.emit(imm(13, 12, 0), f"{name}_copy{column}")
 
-    def cross_k(self):
+    def cross_k(self, queued):
         self.start_tile()
         self.operand(0, 8, is_b=False)
         self.operand(1024, 16, is_b=True)
@@ -160,13 +160,20 @@ class Program:
         self.li(23, 3072)
         self.li(24, 4096 | (1 << 31))
         self.emit(mma_bf16(0, 22, 20), "first")
-        self.emit(wait_mma(20), "first_wait")
+        if not queued:
+            self.emit(wait_mma(20), "first_wait")
         self.emit(mma_bf16(23, 24, 21), "accumulate")
         self.emit(wait_mma(20), "sum_wait")
         self.read_tile("sum")
         # Clear the mode bit and overwrite the live, nonzero destination.
-        self.li(24, 4096)
-        self.emit(mma_bf16(23, 24, 21), "overwrite")
+        if queued:
+            self.li(25, 4096)
+            self.emit(mma_bf16(0, 22, 20), "probe_first")
+            self.emit(mma_bf16(23, 24, 21), "probe_second")
+            self.emit(mma_bf16(23, 25, 20), "overwrite")
+        else:
+            self.li(24, 4096)
+            self.emit(mma_bf16(23, 24, 21), "overwrite")
         self.emit(wait_mma(20), "overwrite_wait")
         self.read_tile("overwrite")
         self.emit(END_WARP, "end")
@@ -191,15 +198,15 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
     program.legacy()
     if args.mode == "integrated":
         program.tile()
-    elif args.mode == "cross-k":
-        program.cross_k()
+    elif args.mode in ("cross-k", "queue"):
+        program.cross_k(queued=args.mode == "queue")
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))

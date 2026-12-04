@@ -25,3 +25,25 @@ at every coordinate, and the negative term helps distinguish swapped columns.
 The integrated command in the [host integration guide](../../integration/openbpu4/README.md)
 runs both programs. The cross-K image, PC/event map and trace are under
 `cross-k/` in that command's build directory.
+
+## Two-command admission
+
+The `queue` replay stages the same 48 lines as `cross-k`. It omits the wait
+between the overwrite and accumulation. Both launch statuses must retire before
+the first completion. WAIT must observe both completions before the first sum read.
+The numerical checkpoints and dependent copies are identical to the waited run.
+
+After checking the sum, the program issues three adjacent MMAs using the first
+pair, the second pair with accumulation, and the second pair with overwrite.
+The first two descriptors must occupy different records concurrently. The third
+request must hold its operands throughout backpressure, including the oldest
+record's completion edge. It must enter that record exactly once on the next
+edge while the second record remains live. The three completions must identify
+the records in admission order. WAIT then covers all three descriptors before
+the program reads back the second product alone.
+
+At the TMEM ports, check all eight tagged D write acknowledgements for each
+of the 64 producer slices before its first corresponding C read handshake.
+The checker resolves physical record reuse from admission and retirement,
+and decodes C slices from the granted bank and word address. It requires at
+least one younger C read in each pair while its producer still owns a record.

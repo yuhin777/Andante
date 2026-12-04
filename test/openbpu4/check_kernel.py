@@ -14,6 +14,85 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def check_c_dependencies(accepts, retires, transactions):
+    # Resolve recycled physical records to the specific accepted command.
+    acknowledgements = [dict() for _ in accepts]
+    reads = [dict() for _ in accepts]
+    for kind, cycle, fields in transactions:
+        record = int(fields["id"])
+        owners = [i for i, (start, tag) in enumerate(accepts)
+                  if tag == record and start <= cycle <= retires[i][0]]
+        require(len(owners) == 1, f"{kind} at {cycle} has no unique owner for record {record}")
+        command = owners[0]
+        bank = int(fields["bank"])
+        row = bank % 8
+        if kind == "ACK":
+            output = acknowledgements[command]
+            block = int(fields["slice"])
+            expected_bank = (((block >> 4) ^ block) & 1)*8 + int(fields["row"])
+            require(bank == expected_bank, f"wrong D ACK bank for slice {block}, row {row}")
+        else:
+            output = reads[command]
+            # D is at column zero. Invert the physical bank and word address.
+            group, column_pair = divmod(int(fields["addr"]), 64)
+            block = 16*group + 2*column_pair + ((bank // 8) ^ (group & 1))
+            require(column_pair < 8, f"C read outside D tile at cycle {cycle}")
+        require((block, row) not in output, f"duplicate {kind} command {command}, {block}/{row}")
+        output[block, row] = cycle
+
+    expected = {(block, row) for block in range(64) for row in range(8)}
+    live_reads = []
+    for command, ack in enumerate(acknowledgements):
+        require(ack.keys() == expected, f"command {command} incomplete D ACK coverage")
+        if command not in (1, 3):
+            require(not reads[command], f"overwrite command {command} read C")
+            continue
+        require(reads[command].keys() == expected, f"command {command} incomplete C grant coverage")
+        producer = acknowledgements[command-1]
+        for block in range(64):
+            last_ack = max(producer[block, row] for row in range(8))
+            first_read = min(reads[command][block, row] for row in range(8))
+            require(last_ack < first_read,
+                    f"command {command} slice {block}: first C grant {first_read}, last D ACK {last_ack}")
+        live_reads.append(sum(edge < retires[command-1][0] for edge in reads[command].values()))
+    require(all(live_reads), "no C grant observed while the preceding command was live")
+    print(f"PASS 2560 D write ACKs, 1024 dependent C read grants, "
+          f"{live_reads} grants while the respective producer was live")
+
+
+def check_overlap(timeline, arrivals, done, begins, ends, records, held, transactions):
+    first_batch = ["first", "accumulate"]
+    probe = ["probe_first", "probe_second", "overwrite"]
+    for names, first_done in ((first_batch, done[0]), (probe[:2], done[2])):
+        earlier, younger = names
+        require(arrivals[earlier] < arrivals[younger] < first_done and
+                timeline[earlier] < timeline[younger] < first_done,
+                f"{younger} accepted at {arrivals[younger]}, retired at {timeline[younger]}, "
+                f"oldest completion at {first_done}")
+    require(begins[0][0] < arrivals["first"] and
+            done[1] < arrivals["sum_wait"] <= timeline["sum_wait"] < timeline["sum_column0"] and
+            timeline["sum_copy63"] < arrivals["probe_first"], "two-panel wait or readback ordering")
+    require(arrivals["overwrite"] == done[2]+1 < done[3] < done[4] <
+            arrivals["overwrite_wait"] <= timeline["overwrite_wait"] < timeline["overwrite_column0"] and
+            timeline["overwrite_copy63"] <= ends[0][0], f"full queue reuse and drain: {done}")
+    accepts = records["ACCEPT"]
+    retires = records["RETIRE"]
+    require([cycle for cycle, _ in accepts] == [arrivals[k] for k in first_batch + probe],
+            f"backend accept edges differ from host requests: {accepts}")
+    require([cycle for cycle, _ in retires] == done, f"backend retirement edges: {retires}")
+    ids = [record for _, record in accepts]
+    require(ids == [record for _, record in retires] and ids[0] != ids[1] and
+            ids[2] != ids[3] and ids[2] == ids[4], f"record order: {accepts} / {retires}")
+    require(held and arrivals["probe_second"] < held[0][0] < done[2],
+            f"third request was not held while both records were live: {held[:1]}")
+    require(held == [(cycle, 3072, 4096) for cycle in range(held[0][0], done[2]+1)],
+            "third launch changed operands, disappeared, or left backpressure early")
+    check_c_dependencies(accepts, retires, transactions)
+    print(f"PASS OpenBPU4 queue: launch admissions {[arrivals[k] for k in first_batch + probe]}, "
+          f"completions {done}, third held {held[0][0]}..{held[-1][0]}, records {ids}; "
+          "2048 accumulated and 2048 overwritten FP32 values with dependent copies")
+
+
 def check(build, mode):
     events = {int(pc): event for pc, event in
               json.loads((build / "events.json").read_text()).items()}
@@ -21,8 +100,11 @@ def check(build, mode):
     commits = defaultdict(list)
     requests = defaultdict(list)
     begins, ends, done, finished = [], [], [], []
+    records = defaultdict(list)
+    held = []
+    transactions = []
     for line in (build / "kernel.log").open():
-        match = re.search(r"\bOB4_(WB|REQ|DONE|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
+        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
         if not match:
             continue
         fields = dict(re.findall(r"(\w+)=\s*([0-9a-fA-F]+)", line[match.end():]))
@@ -32,6 +114,12 @@ def check(build, mode):
             finished.append(cycle)
         elif kind == "DONE":
             done.append(cycle)
+        elif kind in ("ACCEPT", "RETIRE"):
+            records[kind].append((cycle, int(fields["id"])))
+        elif kind in ("ACK", "CREAD"):
+            transactions.append((kind, cycle, fields))
+        elif kind == "FULL":
+            held.append((cycle, int(fields["a"], 16), int(fields["b"], 16)))
         elif kind == "CTA_BEGIN":
             begins.append((cycle, int(fields["id"])))
         elif kind == "CTA_END":
@@ -52,13 +140,14 @@ def check(build, mode):
         return
 
     begin_ids = [tag for _, tag in begins]
-    cta_count = 1 if mode == "cross-k" else 2
+    cta_count = 2 if mode == "integrated" else 1
     require(len(begins) == len(ends) == cta_count, f"CTA begins/ends {begins}/{ends}")
     require(begin_ids == [tag for _, tag in ends], f"CTA ownership {begins}/{ends}")
     if cta_count == 2:
         require(begins[0][0] < ends[0][0] < begins[1][0] < ends[1][0],
                 "CTA allocation and release overlapped")
     timeline = {}
+    arrivals = {}
     for pc, event in events.items():
         require(len(commits[pc]) == 1, f"{event} at {pc:x} retired {len(commits[pc])} times")
         cycle, fields = commits[pc][0]
@@ -70,6 +159,7 @@ def check(build, mode):
         if word & 127 == 0x5b:
             require(len(requests[pc]) == 1, f"{event} at {pc:x} requests {requests[pc]}")
             req_cycle, op = requests[pc][0]
+            arrivals[event] = req_cycle
             require(op == (word >> 12) & 7 and req_cycle <= cycle,
                     f"{event} request metadata or ordering at {pc:x}")
             require(int(fields["rd"]) == (word >> 7) & 31, f"wrong destination for {event}")
@@ -96,6 +186,10 @@ def check(build, mode):
             require(observed == want,
                     f"{event} lane {lane} cycle {cycle}: got {observed:08x}, expected {want:08x}")
 
+    if mode == "queue":
+        require(len(done) == 5, f"expected five backend completions, got {done}")
+        check_overlap(timeline, arrivals, done, begins, ends, records, held, transactions)
+        return
     require(len(done) == 3, f"expected one backend completion per MMA, got {done}")
     if mode == "cross-k":
         require(begins[0][0] <= timeline["first"] < done[0] < timeline["first_wait"] <
@@ -113,7 +207,8 @@ def check(build, mode):
             f"independent commit or wait crossed completion boundary: {done[0]}")
     require(timeline["wait"] < timeline["nested_start"] < timeline["column0"] and
             timeline["copy63"] < timeline["launch2"], "TMEM read order")
-    require(timeline["launch2"] < done[1] <= timeline["launch3"] < done[2] < ends[0][0],
+    require(arrivals["launch2"] < arrivals["launch3"] < done[1] and
+            timeline["launch2"] < timeline["launch3"] < done[1] < done[2] < ends[0][0],
             f"consecutive launch or CTA drain failed: completions {done}")
     require(begins[1][0] <= timeline["fresh_wait"] < timeline["fresh_read"] <= ends[1][0],
             "stale-read probe ran outside the fresh CTA")
@@ -125,7 +220,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)
