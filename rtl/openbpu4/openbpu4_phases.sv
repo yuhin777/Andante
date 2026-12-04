@@ -40,6 +40,7 @@ module openbpu4_phases (
       EXPECT_OP: op_legal = argument <= (32'd32 - 32'(pending_q[slot]));
       ARRIVE: begin
         op_legal = (argument >= 32'd1) && (argument <= 32'd4) && !arrived_q[slot][wid]
+                && (3'($countones(arrived_q[slot])) < argument[2:0])
                 && ((participants_q[slot] == 0) || (participants_q[slot] == argument[2:0]));
         op_result = 32'(phase_q[slot]);
       end
