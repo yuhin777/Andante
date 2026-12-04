@@ -35,7 +35,7 @@ module blackwell_tc_scale_b_snapshot
   } context_t;
   context_t ctx[2];
   logic [1:0] active, complete;
-  logic [3:0][31:0][7:0][31:0] cells;
+  logic [31:0] cells[2][32][8];
   logic [2:0] needed[2];
   logic [1:0][31:0][2:0] sent, received;
   logic req_found, req_bank, req_lock, held_bank;
@@ -78,15 +78,24 @@ module blackwell_tc_scale_b_snapshot
     end
   end
   assign start_ready = !active[start_payload.bank];
-  for (genvar b = 0; b < 2; b++)
+  for (genvar b = 0; b < 2; b++) begin : g_release_match
     assign release_match[b] = complete[b] && ctx[b].id == release_payload;
+  end
   assign release_ready = (|release_match);
   assign drained_o = active == 0;
+
   always_comb begin
-    req_found = req_lock;
-    req_bank = held_bank;
-    req_lane = held_lane;
-    req_atom = held_atom;
+    logic [15:0] req_byte_mask;
+    logic [3:0]  col_pos;
+    logic [3:0]  byte_idx;
+
+    req_byte_mask = 16'd0;
+    col_pos       = 4'd0;
+    byte_idx      = 4'd0;
+    req_found     = req_lock;
+    req_bank      = held_bank;
+    req_lane      = held_lane;
+    req_atom      = held_atom;
     for (int i = 0; i < 3; i++)
     for (int b = 0; b < 2; b++)
     for (int r = 0; r < 32; r++)
@@ -102,27 +111,80 @@ module blackwell_tc_scale_b_snapshot
     rd_rsp_ready = '1;
     for (int l = 0; l < 128; l++) rd_req_payload[l] = '0;
     if (req_found) begin
-      rd_req_valid[7'(req_lane)] = 1;
-      rd_req_payload[7'(req_lane)].tag = '{ctx[req_bank].id, 4'd4, {9'b0, req_lane, req_atom}};
-      rd_req_payload[7'(req_lane)].lane = 7'(req_lane);
-      rd_req_payload[7'(req_lane)].word = ctx[req_bank].base[8:2] + 7'(req_atom);
-      for (int c = 0; c < 8; c++)
-      for (int g = 0; g < 4; g++)
-      if (c < ctx[req_bank].columns && g < ctx[req_bank].factors &&
-          (c + int'(ctx[req_bank].base[1:0])) / 4 == int'(req_atom))
-        rd_req_payload[7'(req_lane)].byte_mask[
-            4*((c+int'(ctx[req_bank].base[1:0]))%4)+int'(ctx[req_bank].scale_id)+g] = 1;
-    end
-    view = '0;
-    for (int q = 0; q < 4; q++)
-    for (int b = 0; b < 2; b++)
-    if (complete[b] && ctx[b].id == query[q][71:14] && int'(query[q][13:8]) * 8 ==
-        int'(query[q][7:0]) && int'(query[q][7:0]) < int'(ctx[b].columns) * 32) begin
-      view[q][256] = 1;
-      for (int j = 0; j < 8; j++)
-      view[q][32*j+:32] = cells[b][int'(query[q][4:0])+j][query[q][7:5]];
+      for (int c = 0; c < 8; c++) begin
+        col_pos = {2'b0, ctx[req_bank].base[1:0]} + 4'(c);
+        for (int g = 0; g < 4; g++) begin
+          if (4'(c) < ctx[req_bank].columns && 3'(g) < ctx[req_bank].factors &&
+              col_pos[3:2] == req_atom) begin
+            byte_idx = {col_pos[1:0], 2'b00} + {2'b00, ctx[req_bank].scale_id} + 4'(g);
+            req_byte_mask[byte_idx] = 1'b1;
+          end
+        end
+      end
+      rd_req_valid[{2'b0, req_lane}] = 1'b1;
+      rd_req_payload[{2'b0, req_lane}].tag = '{ctx[req_bank].id, 4'd4, {9'b0, req_lane, req_atom}};
+      rd_req_payload[{2'b0, req_lane}].lane = {2'b0, req_lane};
+      rd_req_payload[{2'b0, req_lane}].word = ctx[req_bank].base[8:2] + {5'b0, req_atom};
+      rd_req_payload[{2'b0, req_lane}].byte_mask = req_byte_mask;
     end
   end
+
+  always_comb begin
+    logic [1:0] row_hi;
+    logic [2:0] col_idx;
+
+    row_hi  = 2'd0;
+    col_idx = 3'd0;
+    view    = '0;
+    for (int q = 0; q < 4; q++) begin
+      row_hi  = query[q][4:3];
+      col_idx = query[q][7:5];
+      for (int b = 0; b < 2; b++) begin
+        if (complete[b] && ctx[b].id == query[q][71:14] && (query[q][2:0] == 3'd0) &&
+            (query[q][13:8] == {1'b0, query[q][7:3]}) &&
+            ({1'b0, query[q][7:5]} < ctx[b].columns)) begin
+          view[q][256] = 1'b1;
+          for (int j = 0; j < 8; j++) begin
+            view[q][32*j+:32] = cells[b][{row_hi, 3'(j)}][col_idx];
+          end
+        end
+      end
+    end
+  end
+
+  // Per-cell independent 32-bit storage updates keep Verilator loop semantics
+  // clean and avoid monolithic multi-kilobit packed-vector mux chains in Yosys.
+  for (genvar bk = 0; bk < 2; bk++) begin : g_cell_bank
+    for (genvar l = 0; l < 32; l++) begin : g_cell_lane
+      wire        rsp_bank_hit = rd_rsp_valid[l]
+                                 && ((active[1] && rd_rsp_payload[l].tag.id == ctx[1].id) == 1'(bk));
+      wire [1:0]  rsp_atom     = rd_rsp_payload[l].tag.token[1:0];
+      for (genvar c = 0; c < 8; c++) begin : g_cell_col
+        logic [3:0]  col_pos;
+        logic        cell_we;
+        logic [31:0] cell_wdata;
+        always_comb begin
+          logic [3:0] byte_idx;
+          byte_idx   = 4'd0;
+          col_pos    = {2'b0, ctx[bk].base[1:0]} + 4'(c);
+          cell_we    = rsp_bank_hit && (4'(c) < ctx[bk].columns) && (col_pos[3:2] == rsp_atom);
+          cell_wdata = 32'd0;
+          for (int g = 0; g < 4; g++) begin
+            byte_idx = {col_pos[1:0], 2'b00} + {2'b00, ctx[bk].scale_id} + 4'(g);
+            if (3'(g) < ctx[bk].factors) begin
+              cell_wdata[g*8+:8] = rd_rsp_payload[l].data[byte_idx*8+:8];
+            end
+          end
+        end
+        always_ff @(posedge clk) begin
+          if (rst_n && cell_we) begin
+            cells[bk][l][c] <= cell_wdata;
+          end
+        end
+      end
+    end
+  end
+
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       active <= 0;
@@ -161,14 +223,7 @@ module blackwell_tc_scale_b_snapshot
                   rd_rsp_payload[l].tag.client == 4 && rd_rsp_payload[l].tag.token[15:2] == 14'(l) &&
                   a < 3 && sent[b][l][a] && !received[b][l][a]);
 `endif
-          received[b][l][a] <= 1;
-          for (int c = 0; c < 8; c++)
-          if (c < ctx[b].columns && (int'(ctx[b].base[1:0]) + c) / 4 == int'(a))
-            for (int g = 0; g < 4; g++)
-            cells[{
-              1'b0, b
-            }][l][c][g*8+:8] <= g < ctx[b].factors ? rd_rsp_payload[l].data[
-                8*(4*((int'(ctx[b].base[1:0])+c)%4)+int'(ctx[b].scale_id)+g)+:8] : 0;
+          received[b][l][a] <= 1'b1;
         end
       end
     end

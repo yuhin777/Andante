@@ -1,0 +1,894 @@
+diff --git a/VX_config.toml b/VX_config.toml
+index a333655..ed0151c 100644
+--- a/VX_config.toml
++++ b/VX_config.toml
+@@ -43,6 +43,10 @@ VX_CFG_EXT_OM_ENABLE = false
+ VX_CFG_EXT_RTU_ENABLE = false
+ VX_CFG_VLEN = "expr: $VX_CFG_XLEN * 4"
+ 
++[vortex_blackwell]
++VX_CFG_VORTEX_BLACKWELL_ENABLE = false
++VX_CFG_BLACKWELL_TMEM_COLUMNS = 512
++
+ [pipeline]
+ VX_CFG_NUM_WARPS = 4
+ VX_CFG_NUM_THREADS = 4
+diff --git a/VX_types.toml b/VX_types.toml
+index dc0f368..c018c47 100644
+--- a/VX_types.toml
++++ b/VX_types.toml
+@@ -534,6 +534,7 @@ VX_CSR_WARP_ID = 0xCC1
+ VX_CSR_CORE_ID = 0xCC2
+ VX_CSR_ACTIVE_WARPS = 0xCC3
+ VX_CSR_ACTIVE_THREADS = 0xCC4  # warning! this value is also used in LLVM
++VX_CSR_BLACKWELL_TMEM_COLUMNS = 0xCCF
+ VX_CSR_NUM_THREADS = 0xFC0
+ VX_CSR_NUM_WARPS = 0xFC1
+ VX_CSR_NUM_CORES = 0xFC2
+diff --git a/hw/rtl/VX_define.vh b/hw/rtl/VX_define.vh
+index b2bf9f0..a26f996 100644
+--- a/hw/rtl/VX_define.vh
++++ b/hw/rtl/VX_define.vh
+@@ -95,6 +95,15 @@
+     `endif
+ `endif
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    `ifndef VX_CFG_EXT_TCU_ENABLE
++        `error "VX_CFG_VORTEX_BLACKWELL_ENABLE requires VX_CFG_EXT_TCU_ENABLE"
++    `endif
++    `ifndef VX_CFG_TCU_WGMMA_ENABLE
++        `error "VX_CFG_VORTEX_BLACKWELL_ENABLE requires VX_CFG_TCU_WGMMA_ENABLE"
++    `endif
++`endif
++
+ // Convenience flag: the TCU metadata SRAM is present when any metadata-consuming
+ // mode (MX or sparse) is enabled. Internal derived macro — not a VX_CFG_* knob.
+ `ifdef VX_CFG_TCU_MX_ENABLE
+diff --git a/hw/rtl/VX_gpu_pkg.sv b/hw/rtl/VX_gpu_pkg.sv
+index d836c5a..67fe081 100644
+--- a/hw/rtl/VX_gpu_pkg.sv
++++ b/hw/rtl/VX_gpu_pkg.sv
+@@ -862,6 +862,12 @@ package VX_gpu_pkg;
+     // tcu_args_t at 27 bits = 1+1+1+2+5+5+4+4+4. Sparse variants are distinct opcodes.
+     localparam INST_ARGS_BITS = 3 + ALU_TYPE_BITS + 20 + 2;
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    localparam logic [3:0] INST_BLACKWELL_MMA = 4'd11;
++    localparam logic [3:0] INST_BLACKWELL_LD = 4'd13;
++    localparam logic [3:0] INST_BLACKWELL_ST = 4'd14;
++`endif
++
+     typedef struct packed {
+         logic [1:0] __padding;
+         logic use_PC;
+@@ -1420,8 +1426,14 @@ package VX_gpu_pkg;
+     localparam LMEM_DMA_DATA_SIZE  = `VX_CFG_LMEM_NUM_BANKS * LSU_WORD_SIZE;
+     localparam LMEM_DMA_ADDR_WIDTH = `VX_CFG_LMEM_LOG_SIZE - `CLOG2(`VX_CFG_LMEM_NUM_BANKS * LSU_WORD_SIZE);
+     localparam LMEM_DMA_ATTR_W     = `MAX(DXA_LMEM_ATTR_W, TCU_LMEM_ATTR_W);
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    // Priority arbiter index 0 grants TC SMEM refills strict priority over DXA writes.
++    localparam LMEM_DMA_TCU_IDX    = 0;
++    localparam LMEM_DMA_DXA_IDX    = LMEM_DMA_TCU_IDX + `VX_CFG_TCU_WGMMA_ENABLED;
++`else
+     localparam LMEM_DMA_DXA_IDX    = 0;
+     localparam LMEM_DMA_TCU_IDX    = LMEM_DMA_DXA_IDX + `VX_CFG_EXT_DXA_ENABLED;
++`endif
+     localparam LMEM_DMA_INPUTS     = `VX_CFG_EXT_DXA_ENABLED + `VX_CFG_TCU_WGMMA_ENABLED;
+     localparam LMEM_DMA_IN_TAG_MAX = `MAX(DXA_LMEM_OUT_TAG_W, TCU_LMEM_TAG_W);
+     localparam LMEM_DMA_TAG_WIDTH  = LMEM_DMA_IN_TAG_MAX + `ARB_SEL_BITS(LMEM_DMA_INPUTS, 1);
+diff --git a/hw/rtl/core/VX_core.sv b/hw/rtl/core/VX_core.sv
+index 0de66a7..fb4bbe1 100644
+--- a/hw/rtl/core/VX_core.sv
++++ b/hw/rtl/core/VX_core.sv
+@@ -218,11 +218,21 @@ module VX_core import VX_gpu_pkg::*, VX_tlb_pkg::*; #(
+     `SCOPE_IO_SWITCH (3);
+ 
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    wire blackwell_cta_retired, blackwell_backend_busy, blackwell_unit_idle;
++`ifdef VX_BLACKWELL_METRICS
++    wire blackwell_tcu_beats_dxa;
++`endif
++`endif
+     wire sched_busy;
+     VX_scheduler #(
+         .INSTANCE_ID (`SFORMATF(("%s-scheduler", INSTANCE_ID))),
+         .CORE_ID (CORE_ID)
+     ) scheduler (
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        .blackwell_backend_busy (blackwell_backend_busy),
++        .blackwell_cta_retired  (blackwell_cta_retired),
++    `endif
+         .clk            (clk),
+         .reset          (reset),
+ 
+@@ -299,6 +309,9 @@ module VX_core import VX_gpu_pkg::*, VX_tlb_pkg::*; #(
+     `ifdef PERF_ENABLE
+         .issue_perf     (pipeline_perf.issue),
+     `endif
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        .blackwell_unit_idle (blackwell_unit_idle),
++    `endif
+ 
+         .decode_if      (decode_if),
+         .writeback_if   (writeback_if),
+@@ -310,6 +323,14 @@ module VX_core import VX_gpu_pkg::*, VX_tlb_pkg::*; #(
+         .INSTANCE_ID (`SFORMATF(("%s-execute", INSTANCE_ID))),
+         .CORE_ID (CORE_ID)
+     ) execute (
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        .blackwell_backend_busy (blackwell_backend_busy),
++        .blackwell_unit_idle    (blackwell_unit_idle),
++        .blackwell_cta_retired  (blackwell_cta_retired),
++    `ifdef VX_BLACKWELL_METRICS
++        .blackwell_tcu_beats_dxa(blackwell_tcu_beats_dxa),
++    `endif
++    `endif
+         `SCOPE_IO_BIND  (2)
+ 
+         .clk            (clk),
+@@ -441,6 +462,11 @@ module VX_core import VX_gpu_pkg::*, VX_tlb_pkg::*; #(
+     `ifdef VX_CFG_TCU_WGMMA_ENABLE
+         .tcu_lmem_if   (tcu_lmem_if),
+     `endif
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    `ifdef VX_BLACKWELL_METRICS
++        .blackwell_tcu_beats_dxa (blackwell_tcu_beats_dxa),
++    `endif
++    `endif
+     `ifdef VX_CFG_EXT_DXA_ENABLE
+         .dxa_lmem_bus_if(dxa_lmem_bus_if),
+         .dxa_txbar_bus_if(dxa_txbar_bus_if),
+diff --git a/hw/rtl/core/VX_csr_data.sv b/hw/rtl/core/VX_csr_data.sv
+index 51efaa9..6d66086 100644
+--- a/hw/rtl/core/VX_csr_data.sv
++++ b/hw/rtl/core/VX_csr_data.sv
+@@ -164,6 +164,9 @@ import VX_fpu_pkg::*;
+             `VX_CSR_CORE_ID    : stable_w = `VX_CFG_XLEN'(CORE_ID);
+             `VX_CSR_ACTIVE_THREADS: live_sel_w[LIVE_THREADS] = 1;
+             `VX_CSR_ACTIVE_WARPS: live_sel_w[LIVE_WARPS] = 1;
++        `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++            `VX_CSR_BLACKWELL_TMEM_COLUMNS: stable_w = `VX_CFG_XLEN'(`VX_CFG_BLACKWELL_TMEM_COLUMNS);
++        `endif
+             `VX_CSR_NUM_THREADS: stable_w = `VX_CFG_XLEN'(`VX_CFG_NUM_THREADS);
+             `VX_CSR_NUM_WARPS  : stable_w = `VX_CFG_XLEN'(`VX_CFG_NUM_WARPS);
+             `VX_CSR_NUM_CORES  : stable_w = `VX_CFG_XLEN'(`VX_CFG_NUM_CORES * `VX_CFG_NUM_CLUSTERS);
+diff --git a/hw/rtl/core/VX_cta_dispatch.sv b/hw/rtl/core/VX_cta_dispatch.sv
+index 4991f97..653ec2c 100644
+--- a/hw/rtl/core/VX_cta_dispatch.sv
++++ b/hw/rtl/core/VX_cta_dispatch.sv
+@@ -17,6 +17,10 @@
+ module VX_cta_dispatch import VX_gpu_pkg::*; #(
+     parameter `STRING INSTANCE_ID = ""
+ ) (
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    input wire blackwell_backend_busy,
++    output wire blackwell_cta_retired,
++`endif
+     input wire                      clk,
+     input wire                      reset,
+ 
+@@ -389,7 +393,13 @@ module VX_cta_dispatch import VX_gpu_pkg::*; #(
+     // width -- invisible at 4 threads, and a fragment-dropping race by 16. Holding the
+     // header off costs a launch bubble; pipelining the stamps instead would cost
+     // NUM_THREADS x LANE_LAUNCH_BITS per stage -- the whole record replicated.
+-    assign kmu_bus_if.ready = (state == IDLE) && admit_ok && !rem_warps_write_r
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    assign blackwell_cta_retired = cta_done;
++    wire core_available = (slot_valid_r == '0) && !blackwell_backend_busy;
++`else
++    wire core_available = 1'b1;
++`endif
++    assign kmu_bus_if.ready = core_available && (state == IDLE) && admit_ok && !rem_warps_write_r
+                            && !frag_inflight;
+ 
+     // -------------------------------------------------------------------------
+@@ -579,7 +589,11 @@ module VX_cta_dispatch import VX_gpu_pkg::*; #(
+     // buffered per-core busy rises, opening a 1-cycle device-busy gap the host's
+     // edge-sensitive idle-wait latches as premature completion (cores>1 launch
+     // failure). Covering the accept cycle closes the gap.
+-    assign busy = (state == DISPATCH) || kmu_bus_if_fire;
++    assign busy = (state == DISPATCH) || kmu_bus_if_fire
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++               || (|slot_valid_r) || blackwell_backend_busy
++`endif
++               ;
+ 
+     // -------------------------------------------------------------------------
+     // CTA context storage + per-thread coordinate expansion
+diff --git a/hw/rtl/core/VX_decode.sv b/hw/rtl/core/VX_decode.sv
+index 9c2a3fa..3632e71 100644
+--- a/hw/rtl/core/VX_decode.sv
++++ b/hw/rtl/core/VX_decode.sv
+@@ -633,6 +633,20 @@ module VX_decode import
+                             end
+                         endcase
+                     end
++                `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++                    7'h35: if (funct3 inside {3'd3, 3'd5, 3'd6}) begin
++                        ex_type = EX_TCU;
++                        op_type = {1'b1, funct3};
++                        op_args = '0;
++                        `USED_IREG (rs1);
++                        if (funct3 != 3'd5) begin
++                            `USED_IREG (rd);
++                        end
++                        if (funct3 == 3'd3) begin
++                            `USED_IREG (rs2);
++                        end
++                    end
++                `endif
+                     7'h01: begin // VOTE, SHFL
+                         ex_type = EX_ALU;
+                         op_args.alu.xtype = ALU_TYPE_OTHER;
+@@ -645,6 +659,7 @@ module VX_decode import
+                         op_type = INST_OP_BITS'(funct3);
+                     end
+                 `ifdef VX_CFG_EXT_TCU_ENABLE
++                `ifndef VX_CFG_VORTEX_BLACKWELL_ENABLE
+                     7'h02: begin
+                         ex_type = EX_TCU;
+                     `ifdef TCU_META_ENABLE
+@@ -719,6 +734,7 @@ module VX_decode import
+                         end
+                     end
+                 `endif
++                `endif
+                 `ifdef VX_CFG_EXT_DXA_ENABLE
+                     7'h03: begin // DXA issue
+                         // Multicast is determined by cta_mask (>1 bit set).
+diff --git a/hw/rtl/core/VX_execute.sv b/hw/rtl/core/VX_execute.sv
+index 4f0222e..0d5cc0a 100644
+--- a/hw/rtl/core/VX_execute.sv
++++ b/hw/rtl/core/VX_execute.sv
+@@ -19,6 +19,14 @@ module VX_execute import VX_gpu_pkg::*; #(
+ ) (
+     `SCOPE_IO_DECL
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    output wire blackwell_backend_busy,
++    output wire blackwell_unit_idle,
++    input wire blackwell_cta_retired,
++`ifdef VX_BLACKWELL_METRICS
++    input wire blackwell_tcu_beats_dxa,
++`endif
++`endif
+     input wire              clk,
+     input wire              reset,
+ 
+@@ -123,6 +131,33 @@ module VX_execute import VX_gpu_pkg::*; #(
+ `endif
+ 
+ `ifdef VX_CFG_EXT_TCU_ENABLE
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    VX_txbar_bus_if mma_txbar_bus_if();
++    VX_blackwell_unit blackwell_unit (
++        .blackwell_backend_busy (blackwell_backend_busy),
++        .blackwell_unit_idle    (blackwell_unit_idle),
++        .blackwell_cta_retired  (blackwell_cta_retired),
++        .mma_txbar_bus_if       (mma_txbar_bus_if),
++    `ifdef VX_BLACKWELL_METRICS
++        `ifdef VX_CFG_EXT_DXA_ENABLE
++        .dxa_issue              (dxa_req_bus_if.req_valid && dxa_req_bus_if.req_ready),
++        .dxa_release            (dxa_txbar_bus_if.valid && dxa_txbar_bus_if.ready),
++        `else
++        .dxa_issue              (1'b0),
++        .dxa_release            (1'b0),
++        `endif
++        .tcu_beats_dxa          (blackwell_tcu_beats_dxa),
++    `endif
++        .clk                    (clk),
++        .reset                  (reset),
++        .tcu_lmem_if            (tcu_lmem_if),
++    `ifdef PERF_ENABLE
++        .tcu_perf               (tcu_perf),
++    `endif
++        .dispatch_if            (dispatch_if[EX_TCU * `VX_CFG_ISSUE_WIDTH]),
++        .commit_if              (commit_if[EX_TCU * `VX_CFG_ISSUE_WIDTH])
++    );
++    `else
+     VX_tcu_unit #(
+         .INSTANCE_ID (`SFORMATF(("%s-tcu", INSTANCE_ID)))
+     ) tcu_unit (
+@@ -140,12 +175,25 @@ module VX_execute import VX_gpu_pkg::*; #(
+         .dispatch_if    (dispatch_if[EX_TCU * `VX_CFG_ISSUE_WIDTH +: `VX_CFG_ISSUE_WIDTH]),
+         .commit_if      (commit_if[EX_TCU * `VX_CFG_ISSUE_WIDTH +: `VX_CFG_ISSUE_WIDTH])
+     );
++    `endif
++`else
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    assign blackwell_backend_busy = 1'b0;
++    assign blackwell_unit_idle    = 1'b1;
++    `UNUSED_VAR (blackwell_cta_retired)
++    `ifdef VX_BLACKWELL_METRICS
++    `UNUSED_VAR (blackwell_tcu_beats_dxa)
++    `endif
++    `endif
+ `endif
+ 
+     VX_sfu_unit #(
+         .INSTANCE_ID (`SFORMATF(("%s-sfu", INSTANCE_ID))),
+         .CORE_ID (CORE_ID)
+     ) sfu_unit (
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        .mma_txbar_bus_if (mma_txbar_bus_if),
++    `endif
+         .clk            (clk),
+         .reset          (reset),
+     `ifdef PERF_ENABLE
+diff --git a/hw/rtl/core/VX_issue.sv b/hw/rtl/core/VX_issue.sv
+index ddc745b..16992df 100644
+--- a/hw/rtl/core/VX_issue.sv
++++ b/hw/rtl/core/VX_issue.sv
+@@ -25,6 +25,10 @@ module VX_issue import VX_gpu_pkg::*; #(
+     output issue_perf_t     issue_perf,
+ `endif
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    input wire              blackwell_unit_idle,
++`endif
++
+     VX_decode_if.slave      decode_if,
+     VX_writeback_if.slave   writeback_if [`VX_CFG_ISSUE_WIDTH],
+     VX_dispatch_if.master   dispatch_if [NUM_EX_UNITS * `VX_CFG_ISSUE_WIDTH],
+@@ -75,6 +79,9 @@ module VX_issue import VX_gpu_pkg::*; #(
+             .reset        (reset),
+         `ifdef PERF_ENABLE
+             .issue_perf   (per_issue_perf[issue_id]),
++        `endif
++        `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++            .blackwell_unit_idle (blackwell_unit_idle),
+         `endif
+             .decode_if    (slice_decode_if),
+             .writeback_if (writeback_if[issue_id]),
+diff --git a/hw/rtl/core/VX_issue_slice.sv b/hw/rtl/core/VX_issue_slice.sv
+index b827b1e..d1cec6a 100644
+--- a/hw/rtl/core/VX_issue_slice.sv
++++ b/hw/rtl/core/VX_issue_slice.sv
+@@ -26,6 +26,10 @@ module VX_issue_slice import VX_gpu_pkg::*; #(
+     output issue_perf_t     issue_perf,
+ `endif
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    input wire              blackwell_unit_idle,
++`endif
++
+     VX_decode_if.slave      decode_if,
+     VX_writeback_if.slave   writeback_if,
+     VX_dispatch_if.master   dispatch_if [NUM_EX_UNITS],
+@@ -59,6 +63,9 @@ module VX_issue_slice import VX_gpu_pkg::*; #(
+         .reset          (reset),
+     `ifdef PERF_ENABLE
+         .perf_stalls    (issue_perf.scb_stalls),
++    `endif
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        .blackwell_unit_idle (blackwell_unit_idle),
+     `endif
+         .fu_release     (fu_release),
+         .writeback_if   (writeback_if),
+diff --git a/hw/rtl/core/VX_mem_unit.sv b/hw/rtl/core/VX_mem_unit.sv
+index 28e7b51..3c010db 100644
+--- a/hw/rtl/core/VX_mem_unit.sv
++++ b/hw/rtl/core/VX_mem_unit.sv
+@@ -34,6 +34,12 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+     VX_mem_bus_if.slave     tcu_lmem_if,
+ `endif
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++`ifdef VX_BLACKWELL_METRICS
++    output wire             blackwell_tcu_beats_dxa,
++`endif
++`endif
++
+     output wire             empty,
+ 
+     VX_lsu_mem_if.slave     lsu_mem_if [`VX_CFG_NUM_LSU_BLOCKS],
+@@ -127,6 +133,22 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+         end
+     end
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    for (genvar b = 0; b < `VX_CFG_NUM_LSU_BLOCKS; ++b) begin : g_trace_global_store
++        for (genvar l = 0; l < `VX_CFG_NUM_LSU_LANES; ++l) begin : g_lane
++            always_ff @(posedge clk) begin
++                if (!reset && lsu_dcache_if[b].req_valid && lsu_dcache_if[b].req_ready
++                 && lsu_dcache_if[b].req_data.rw && lsu_dcache_if[b].req_data.mask[l])
++                    $display("VBW_EDGE tick=%0d event=lsu_write addr=%0h be=%0h",
++                             $time, {lsu_dcache_if[b].req_data.addr[l], {$clog2(LSU_WORD_SIZE){1'b0}}},
++                             lsu_dcache_if[b].req_data.byteen[l]);
++            end
++        end
++    end
++`endif
++`endif
++
+     // DMA arbiter: merge DXA writes and/or TCU reads onto single DMA port.
+ 
+     VX_mem_bus_if #(
+@@ -182,6 +204,43 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+ 
+         `ASSIGN_VX_MEM_BUS_IF (lmem_dma_if, dma_arb_out_if[0]);
+ 
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        `ifdef VX_CFG_EXT_DXA_ENABLE
++            `ifdef VX_CFG_TCU_WGMMA_ENABLE
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++                always_ff @(posedge clk) begin
++                    if (!reset && dxa_lmem_bus_if.req_valid && dxa_lmem_bus_if.req_ready)
++                        $display("VBW_EDGE tick=%0d event=dxa_stage line=%0d be=%0h",
++                                 $time, dxa_lmem_bus_if.req_data.addr, dxa_lmem_bus_if.req_data.byteen);
++                end
++`endif
++`endif
++
++                `RUNTIME_ASSERT(
++                    ~(tcu_lmem_if.req_valid && dxa_lmem_bus_if.req_valid && dxa_lmem_bus_if.req_ready),
++                    ("%t: %s-lmem-dma: DXA beat TCU during simultaneous LMEM DMA contention", $time, INSTANCE_ID))
++                `RUNTIME_ASSERT(
++                    ~(tcu_lmem_if.req_valid && dxa_lmem_bus_if.req_valid && lmem_dma_if.req_ready) || tcu_lmem_if.req_ready,
++                    ("%t: %s-lmem-dma: TCU did not win ready LMEM DMA port during contention with DXA", $time, INSTANCE_ID))
++                `ifdef VX_BLACKWELL_METRICS
++                assign blackwell_tcu_beats_dxa = tcu_lmem_if.req_valid
++                                              && dxa_lmem_bus_if.req_valid
++                                              && tcu_lmem_if.req_ready
++                                              && ~dxa_lmem_bus_if.req_ready;
++                `endif
++            `else
++                `ifdef VX_BLACKWELL_METRICS
++                assign blackwell_tcu_beats_dxa = 1'b0;
++                `endif
++            `endif
++        `else
++            `ifdef VX_BLACKWELL_METRICS
++            assign blackwell_tcu_beats_dxa = 1'b0;
++            `endif
++        `endif
++    `endif
++
+     `ifdef VX_CFG_EXT_DXA_ENABLE
+         wire [`VX_CFG_LMEM_NUM_BANKS-1:0] dxa_bank_wr_fire;
+         for (genvar i = 0; i < `VX_CFG_LMEM_NUM_BANKS; ++i) begin : g_dxa_bank_wr_fire
+@@ -223,6 +282,11 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+         `UNUSED_VAR (lmem_dma_if.rsp_valid)
+         `UNUSED_VAR (lmem_dma_if.rsp_data)
+         assign lmem_dma_if.rsp_ready = 1'b0;
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        `ifdef VX_BLACKWELL_METRICS
++        assign blackwell_tcu_beats_dxa = 1'b0;
++        `endif
++    `endif
+ 
+     end
+ 
+@@ -257,6 +321,11 @@ module VX_mem_unit import VX_gpu_pkg::*; #(
+ `ifdef PERF_ENABLE
+     assign lmem_perf = '0;
+ `endif
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++`ifdef VX_BLACKWELL_METRICS
++    assign blackwell_tcu_beats_dxa = 1'b0;
++`endif
++`endif
+ 
+ `endif
+ 
+diff --git a/hw/rtl/core/VX_operands.sv b/hw/rtl/core/VX_operands.sv
+index 56e1ba7..6f5b4c2 100644
+--- a/hw/rtl/core/VX_operands.sv
++++ b/hw/rtl/core/VX_operands.sv
+@@ -84,6 +84,39 @@ module VX_operands import VX_gpu_pkg::*; #(
+ 
+     `ITF_TO_AOS (per_opc_operands, per_opc_operands_if, `VX_CFG_NUM_OPCS, OUT_DATAW)
+ 
++    wire [`VX_CFG_NUM_OPCS-1:0] arb_valid, arb_ready;
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    if (`VX_CFG_NUM_OPCS > 1) begin : g_window_order
++        // Scoreboard issue locks one warp across the burst. Its collector
++        // may still race another collector at the merge. Keep all sixteen
++        // beats together at the point they enter the dispatch queue.
++        logic [`VX_CFG_NUM_OPCS-1:0] allowed;
++        wire [`VX_CFG_NUM_OPCS-1:0] start_window, end_window;
++        assign arb_valid = per_opc_operands_valid & allowed;
++        assign per_opc_operands_ready = arb_ready & allowed;
++        for (genvar i = 0; i < `VX_CFG_NUM_OPCS; i++) begin : g_opc
++            wire operands_t data = per_opc_operands_if[i].data;
++            wire window = data.ex_type == EX_TCU &&
++                          (data.op_type inside {INST_BLACKWELL_LD, INST_BLACKWELL_ST});
++            wire accepted = arb_valid[i] && arb_ready[i] && window;
++            wire first = accepted && data.op_args.tcu.step_m == 0;
++            wire last = accepted && data.op_args.tcu.step_m == 15;
++            assign start_window[i] = first;
++            assign end_window[i] = last;
++        end
++        always_ff @(posedge clk) begin
++            if (reset || (|end_window)) allowed <= '1;
++            else if (|start_window) allowed <= start_window;
++        end
++    end else begin : g_direct_merge
++        assign arb_valid = per_opc_operands_valid;
++        assign per_opc_operands_ready = arb_ready;
++    end
++`else
++    assign arb_valid = per_opc_operands_valid;
++    assign per_opc_operands_ready = arb_ready;
++`endif
++
+     // Round-robin (not fixed-priority): collectors are fed by wis % NUM_OPCS,
+     // so a fixed-priority merge starves the highest-index collector once
+     // NUM_OPCS > 2 (e.g. warp 3 -> OPC 3 at 16 warps), stalling its operand
+@@ -98,9 +131,9 @@ module VX_operands import VX_gpu_pkg::*; #(
+     ) output_arb (
+         .clk       (clk),
+         .reset     (reset),
+-        .valid_in  (per_opc_operands_valid),
++        .valid_in  (arb_valid),
+         .data_in   (per_opc_operands_data),
+-        .ready_in  (per_opc_operands_ready),
++        .ready_in  (arb_ready),
+         .valid_out (operands_if.valid),
+         .data_out  (operands_if.data),
+         .ready_out (operands_if.ready),
+diff --git a/hw/rtl/core/VX_scheduler.sv b/hw/rtl/core/VX_scheduler.sv
+index 66e0212..bcc490c 100644
+--- a/hw/rtl/core/VX_scheduler.sv
++++ b/hw/rtl/core/VX_scheduler.sv
+@@ -17,6 +17,10 @@ module VX_scheduler import VX_gpu_pkg::*; #(
+     parameter `STRING INSTANCE_ID = "",
+     parameter CORE_ID = 0
+ ) (
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    input wire blackwell_backend_busy,
++    output wire blackwell_cta_retired,
++`endif
+     input wire              clk,
+     input wire              reset,
+ 
+@@ -83,9 +87,17 @@ module VX_scheduler import VX_gpu_pkg::*; #(
+     // Warp retirement: TMC with tmask==0 permanently deactivates the warp
+     wire cta_warp_done = warp_ctl_if.tmc_valid && (warp_ctl_if.tmc.tmask == 0);
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    wire last_cta_warp_retired;
++    logic waiting_for_commits;
++`endif
+     VX_cta_dispatch #(
+         .INSTANCE_ID (`SFORMATF(("%s-cta_dispatch", INSTANCE_ID)))
+     ) cta_dispatcher (
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        .blackwell_backend_busy (blackwell_backend_busy || waiting_for_commits),
++        .blackwell_cta_retired  (last_cta_warp_retired),
++    `endif
+         .clk        (clk),
+         .reset      (reset),
+         .kmu_bus_if (kmu_bus_if),
+@@ -561,6 +573,16 @@ module VX_scheduler import VX_gpu_pkg::*; #(
+ 
+     // export CSRs
+     assign sched_csr_if.cycles = cycles;
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    // TMC can retire while earlier operations are queued at other execution
++    // units. Let every issued warp instruction commit before closing TMEM.
++    assign blackwell_cta_retired = waiting_for_commits && (&pending_warp_empty);
++    always_ff @(posedge clk) begin
++        if (reset || blackwell_cta_retired) waiting_for_commits <= 1'b0;
++        else if (last_cta_warp_retired) waiting_for_commits <= 1'b1;
++    end
++`endif
++
+     assign sched_csr_if.instret = instret;
+     assign sched_csr_if.active_warps = active_warps;
+     assign sched_csr_if.thread_masks = thread_masks;
+diff --git a/hw/rtl/core/VX_scoreboard.sv b/hw/rtl/core/VX_scoreboard.sv
+index 54f9f1e..01cfd04 100644
+--- a/hw/rtl/core/VX_scoreboard.sv
++++ b/hw/rtl/core/VX_scoreboard.sv
+@@ -24,6 +24,10 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+     output reg [PERF_CTR_BITS-1:0] perf_stalls,
+ `endif
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    input wire              blackwell_unit_idle,
++`endif
++
+     input wire [NUM_EX_UNITS-1:0] fu_release,
+     VX_writeback_if.slave   writeback_if,
+     VX_ibuffer_if.slave     ibuffer_if [PER_ISSUE_WARPS],
+@@ -42,6 +46,9 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+     // credit covers ops still in operand collection (not yet at the queue).
+     wire [NUM_EX_UNITS-1:0] fu_issue;
+     wire [NUM_EX_UNITS-1:0] fu_goingfull;
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    wire [NUM_EX_UNITS-1:0] fu_empty;
++`endif
+ 
+     // going-full (not full): a 1-slot guard band keeps outstanding <= queue
+     // depth despite the registered suppress lag, so an issued op never stalls
+@@ -54,13 +61,20 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+             .reset      (reset),
+             .incr       (fu_issue[e]),
+             .decr       (fu_release[e]),
++        `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++            .empty      (fu_empty[e]),
++        `else
+             `UNUSED_PIN (empty),
++        `endif
+             `UNUSED_PIN (alm_empty),
+             `UNUSED_PIN (full),
+             .alm_full   (fu_goingfull[e]),
+             `UNUSED_PIN (size)
+         );
+     end
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    `UNUSED_VAR (fu_empty)
++`endif
+ 
+     VX_ibuffer_if staging_if [PER_ISSUE_WARPS]();
+     wire [PER_ISSUE_WARPS-1:0] operands_ready;
+@@ -276,10 +290,41 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+     // holder is requested while it holds the lock.
+     reg [PER_ISSUE_WARPS-1:0] fu_locked;
+ 
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    // Hold a TMEM window burst's lock-acquiring beat 0 until the TC queue is
++    // empty and VX_blackwell_unit is idle, preventing a stalled 3rd MMA from
++    // letting another warp's window hold fu_locked across unrelated warps.
++    // Keep single-beat TC ops (MMAs) yielded whenever any ready window beat 0
++    // is waiting — including on the edge TC becomes idle — so the greedy
++    // sticky arbiter cannot re-grant a streaming MMA warp ahead of the window.
++    wire [PER_ISSUE_WARPS-1:0] win_start_ready;
++    wire [PER_ISSUE_WARPS-1:0] win_start_blocked;
++    for (genvar w = 0; w < PER_ISSUE_WARPS; ++w) begin : g_win_start_blocked
++        assign win_start_ready[w]   = staging_if[w].valid
++                                   && operands_ready[w]
++                                   && fu_locked[w]
++                                   && (staging_if[w].data.ex_type == EX_TCU)
++                                   && staging_if[w].data.fu_lock
++                                   && ~staging_if[w].data.fu_unlock;
++        assign win_start_blocked[w] = win_start_ready[w]
++                                   && (~fu_empty[EX_TCU] || ~blackwell_unit_idle);
++    end
++    wire any_win_start_ready = |win_start_ready;
++`endif
++
+     for (genvar w = 0; w < PER_ISSUE_WARPS; ++w) begin : g_arb_data_in
+         // operands_ready carries data-hazard + FU-congestion; fu_locked adds the
+         // FU-lock gate so only the lock holder is requested during a sequence.
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++        wire tcu_yield_to_win = any_win_start_ready
++                             && (staging_if[w].data.ex_type == EX_TCU)
++                             && staging_if[w].data.fu_lock
++                             && staging_if[w].data.fu_unlock;
++        assign arb_valid_in[w] = staging_if[w].valid && operands_ready[w] && fu_locked[w]
++                              && ~win_start_blocked[w] && ~tcu_yield_to_win;
++    `else
+         assign arb_valid_in[w] = staging_if[w].valid && operands_ready[w] && fu_locked[w];
++    `endif
+ 
+         assign arb_data_in[w] = {
+             staging_if[w].data.uuid,
+@@ -352,6 +397,15 @@ module VX_scoreboard import VX_gpu_pkg::*; #(
+ 
+     wire [EX_BITS-1:0] issue_ex = staging_ex_vec[arb_index];
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    always_ff @(posedge clk) begin
++        if (!reset && issue_fire && issue_ex == EX_ALU)
++            $display("VBW_EDGE tick=%0d event=alu_issue wid=%0d", $time, arb_index);
++    end
++`endif
++`endif
++
+     for (genvar e = 0; e < NUM_EX_UNITS; ++e) begin : g_fu_issue
+         assign fu_issue[e] = issue_fire && (issue_ex == EX_BITS'(e));
+     end
+diff --git a/hw/rtl/core/VX_sfu_unit.sv b/hw/rtl/core/VX_sfu_unit.sv
+index 660303e..66a53aa 100644
+--- a/hw/rtl/core/VX_sfu_unit.sv
++++ b/hw/rtl/core/VX_sfu_unit.sv
+@@ -21,6 +21,9 @@ import VX_raster_pkg::*;
+     parameter `STRING INSTANCE_ID = "",
+     parameter CORE_ID = 0
+ ) (
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    VX_txbar_bus_if.slave   mma_txbar_bus_if,
++`endif
+     input wire              clk,
+     input wire              reset,
+ 
+@@ -214,10 +217,44 @@ import VX_raster_pkg::*;
+         .dxa_req_bus_if (dxa_req_bus_if)
+     );
+ 
+-    // The only txbar producer is the SMEM-completion path through
+-    // dxa_txbar_bus_if (DXA release); no arbitration is needed.
+-    assign txbar_bus_if.valid     = dxa_txbar_bus_if.valid;
+-    assign txbar_bus_if.data      = dxa_txbar_bus_if.data;
++`endif
++
++`ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    `ifdef VX_CFG_EXT_DXA_ENABLE
++    VX_txbar_bus_if release_if[2]();
++    assign release_if[0].valid = dxa_txbar_bus_if.valid;
++    assign release_if[0].data  = dxa_txbar_bus_if.data;
++    assign dxa_txbar_bus_if.ready = release_if[0].ready;
++    assign release_if[1].valid = mma_txbar_bus_if.valid;
++    assign release_if[1].data  = mma_txbar_bus_if.data;
++    assign mma_txbar_bus_if.ready = release_if[1].ready;
++
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    // Observe the consumer of the unbuffered arbiter as well as its winning source.
++    always_ff @(posedge clk) begin
++        if (!reset && txbar_bus_if.valid && txbar_bus_if.ready)
++            $display("VBW_EDGE tick=%0d event=txbar mma=%0d addr=%0d",
++                     $time, mma_txbar_bus_if.valid && mma_txbar_bus_if.ready, txbar_bus_if.data.addr);
++        if (!reset && dxa_req_bus_if.req_valid && dxa_req_bus_if.req_ready)
++            $display("VBW_EDGE tick=%0d event=dxa_issue wid=%0d coord=%0d dest=%0h",
++                     $time, dxa_req_bus_if.req_data.wid, dxa_req_bus_if.req_data.coords[0],
++                     dxa_req_bus_if.req_data.smem_addr);
++    end
++`endif
++`endif
++
++    VX_txbar_arb #(.NUM_REQS(2), .OUT_BUF(0)) release_arb (
++        .clk, .reset, .bus_in_if(release_if), .bus_out_if(txbar_bus_if)
++    );
++    `else
++    assign txbar_bus_if.valid = mma_txbar_bus_if.valid;
++    assign txbar_bus_if.data  = mma_txbar_bus_if.data;
++    assign mma_txbar_bus_if.ready = txbar_bus_if.ready;
++    `endif
++`elsif VX_CFG_EXT_DXA_ENABLE
++    assign txbar_bus_if.valid = dxa_txbar_bus_if.valid;
++    assign txbar_bus_if.data  = dxa_txbar_bus_if.data;
+     assign dxa_txbar_bus_if.ready = txbar_bus_if.ready;
+ `else
+     assign txbar_bus_if.valid = 1'b0;
+diff --git a/hw/rtl/core/VX_uop_sequencer.sv b/hw/rtl/core/VX_uop_sequencer.sv
+index 2684501..9ae22cd 100644
+--- a/hw/rtl/core/VX_uop_sequencer.sv
++++ b/hw/rtl/core/VX_uop_sequencer.sv
+@@ -128,6 +128,31 @@ module VX_uop_sequencer import
+     // ------------------------------------------------------------------
+     // TCU uop expander
+     // ------------------------------------------------------------------
++    `ifdef VX_CFG_VORTEX_BLACKWELL_ENABLE
++    // Blackwell uses this issue slot for one x16 TMEM transaction with
++    // sixteen architectural FP register reads or writes.
++    assign uop_in_valid[UOP_TCU] = (uop_in_data.ex_type == EX_TCU) &&
++        (uop_in_data.op_type inside {INST_BLACKWELL_LD, INST_BLACKWELL_ST});
++    assign uop_out_count[UOP_TCU] = UOP_CTR_W'(16);
++    wire window_first = uop_ctr == 0;
++    wire window_last = uop_ctr == UOP_CTR_W'(15);
++    wire window_store = uop_in_data.op_type == INST_BLACKWELL_ST;
++    wire [NUM_REGS_BITS-1:0] window_reg = make_reg_num(REG_TYPE_F, RV_REGS_BITS'(uop_ctr));
++    always_comb begin
++        uop_out_data[UOP_TCU] = uop_in_data;
++        uop_out_data[UOP_TCU].op_args.tcu.step_m = uop_ctr[3:0];
++        uop_out_data[UOP_TCU].fu_lock = window_first;
++        uop_out_data[UOP_TCU].fu_unlock = window_last;
++        uop_out_data[UOP_TCU].used_rs = {1'b0, window_store, window_first};
++        if (window_store) begin
++            uop_out_data[UOP_TCU].rs2 = window_reg;
++            uop_out_data[UOP_TCU].wb = uop_in_data.wb && window_last;
++        end else begin
++            uop_out_data[UOP_TCU].rd = window_reg;
++            uop_out_data[UOP_TCU].wb = 1'b1;
++        end
++    end
++    `else
+     assign uop_in_valid[UOP_TCU] = (uop_in_data.ex_type == EX_TCU)
+         && (uop_in_data.op_type == INST_TCU_WMMA
+     `ifdef VX_CFG_TCU_WGMMA_ENABLE
+@@ -150,6 +175,7 @@ module VX_uop_sequencer import
+         .ibuf_out  (uop_out_data[UOP_TCU]),
+         .uop_count (uop_out_count[UOP_TCU])
+     );
++    `endif
+ `endif
+ 
+ `ifdef EXT_GFX_ANY_ENABLE
+diff --git a/hw/rtl/dxa/VX_dxa_worker.sv b/hw/rtl/dxa/VX_dxa_worker.sv
+index 8f2a950..90a29c0 100644
+--- a/hw/rtl/dxa/VX_dxa_worker.sv
++++ b/hw/rtl/dxa/VX_dxa_worker.sv
+@@ -42,6 +42,16 @@ module VX_dxa_worker import VX_gpu_pkg::*, VX_dxa_pkg::*; #(
+     localparam SMEM_BYTES      = DXA_LMEM_WORD_SIZE;
+     localparam SMEM_ADDR_WIDTH = DXA_LMEM_ADDR_W;
+ 
++`ifdef VX_BLACKWELL_TRACE
++`ifndef SYNTHESIS
++    always_ff @(posedge clk) begin
++        if (!reset && gmem_bus_if.req_valid && gmem_bus_if.req_ready)
++            $display("VBW_EDGE tick=%0d event=dxa_read addr=%0h bytes=%0d",
++                     $time, {gmem_bus_if.req_data.addr, {GMEM_OFF_BITS{1'b0}}}, GMEM_BYTES);
++    end
++`endif
++`endif
++
+     localparam MAX_OUTSTANDING = `VX_CFG_DXA_MAX_INFLIGHT;
+     localparam TAG_W = `CLOG2(MAX_OUTSTANDING);
+     localparam SEQ_W = `CLOG2(MAX_OUTSTANDING + 1);
+diff --git a/sim/rtlsim/Makefile b/sim/rtlsim/Makefile
+index 9856159..b3338c8 100644
+--- a/sim/rtlsim/Makefile
++++ b/sim/rtlsim/Makefile
+@@ -122,6 +122,16 @@ ifneq (,$(filter -DVX_CFG_EXT_RTU_ENABLE, $(XCONFIGS)))
+ 	RTL_INCLUDE += -I$(RTL_DIR)/rtu
+ endif
+ 
++ifneq (,$(filter -DVX_CFG_VORTEX_BLACKWELL_ENABLE, $(XCONFIGS)))
++    ifeq ($(wildcard $(ANDANTE_ROOT)/rtl/vortex_blackwell/files.f),)
++        $(error Set ANDANTE_ROOT to the Andante checkout)
++    endif
++    VBW_SRCS := $(addprefix $(ANDANTE_ROOT)/,$(shell cat $(ANDANTE_ROOT)/rtl/vortex_blackwell/files.f))
++    RTL_PKGS += $(filter %_pkg.sv,$(VBW_SRCS))
++    RTL_PRE_SRCS += $(filter-out %_pkg.sv,$(VBW_SRCS))
++    RTL_INCLUDE += $(addprefix -I,$(sort $(dir $(VBW_SRCS)))) -I$(ANDANTE_ROOT)/rtl/vortex_blackwell
++endif
++
+ RTL_PKGS += $(RTL_DIR)/VX_trace_pkg.sv
+ 
+ SRCS = $(SW_COMMON_DIR)/util.cpp $(SIM_COMMON_DIR)/mem.cpp $(SW_COMMON_DIR)/softfloat_ext.cpp $(SW_COMMON_DIR)/rvfloats.cpp $(SIM_COMMON_DIR)/dram_sim.cpp $(SIM_COMMON_DIR)/elf_loader.cpp $(SIM_COMMON_DIR)/host_monitor.cpp $(SIM_COMMON_DIR)/cout_drainer.cpp
+@@ -136,7 +146,10 @@ VL_FLAGS += --language 1800-2012 --assert -Wall -Wpedantic
+ # UNUSED*/PINCONNECTEMPTY warnings in existing IP that older releases did not.
+ VL_FLAGS += -Wno-DECLFILENAME -Wno-REDEFMACRO -Wno-fatal
+ VL_FLAGS += --x-initial unique --x-assign unique
+-VL_FLAGS += verilator.vlt
++VL_FLAGS += $(CURDIR)/verilator.vlt
++ifneq (,$(filter -DVX_CFG_VORTEX_BLACKWELL_ENABLE, $(XCONFIGS)))
++    VL_FLAGS += --hierarchical --output-split 12000 $(ANDANTE_ROOT)/integration/vortex/vortex_blackwell.vlt
++endif
+ VL_FLAGS += -DVX_CFG_XLEN=$(XLEN) -DVX_CFG_XLEN_$(XLEN)
+ # Scalar config values come from the included VX_config.vh; passing the full
+ # resolved XCONFIGS here would fight the header and break parameter constancy.
+@@ -148,7 +161,7 @@ VL_FLAGS += $(CONFIGS) $(filter -DVX_CFG_TCU_TYPE_% -DVX_CFG_FPU_TYPE_%,$(XCONFI
+ VL_FLAGS += $(RTL_INCLUDE)
+ VL_FLAGS += $(RTL_PKGS)
+ VL_FLAGS += $(RTL_PRE_SRCS)
+-VL_FLAGS += --cc $(TOP) --top-module $(TOP)
++VL_FLAGS += --cc $(SRC_DIR)/$(TOP).sv --top-module $(TOP)
+ 
+ # Extract RTL directories from include directories
+ RTL_DIRS := $(patsubst -I%,%,$(filter -I%,$(RTL_INCLUDE)))
+@@ -156,7 +169,7 @@ RTL_DIRS := $(patsubst -I%,%,$(filter -I%,$(RTL_INCLUDE)))
+ # Discover RTL source files from source directories. Prune synthesis/bitstream
+ # output trees (hw/syn/...): those are not rtlsim RTL sources, and their churning
+ # Vivado scratch files (.Xil) otherwise race the build with dangling prerequisites.
+-RTL_SRCS := $(shell find $(RTL_DIRS) -type d -name syn -prune -o -type f \( -name '*.v' -o -name '*.vh' -o -name '*.sv' -o -name '*.vi' \) -print)
++RTL_SRCS := $(shell find $(RTL_DIRS) -type d \( -name syn -o -name '*.obj_dir' \) -prune -o -type f \( -name '*.v' -o -name '*.vh' -o -name '*.sv' -o -name '*.vi' \) -print)
+ 
+ # Enable Verilator multithreaded simulation
+ THREADS ?= $(shell python3 -c 'import multiprocessing as mp; print(mp.cpu_count())')
+@@ -201,11 +214,27 @@ PROJECT := rtlsim
+ 
+ all: $(DESTDIR)/$(PROJECT)
+ 
++ifneq (,$(filter -DVX_CFG_VORTEX_BLACKWELL_ENABLE, $(XCONFIGS)))
++ifndef DEBUG
++VL_HIER_MAKEFLAGS := OPT_FAST=-O2 OPT_GLOBAL=-O2
++endif
++# Split hierarchical Verilation from parallel C++ compilation: Verilator emits
++# non-grouped multi-target rules (block.sv block.mk:) in V*_hier.mk that race
++# under `verilator --build -j N` (N > 1) when hier_build requests both targets.
++$(DESTDIR)/$(PROJECT): $(SRCS) $(SRC_DIR)/main.cpp $(CONFIG_FILE) $(RTL_SRCS)
++	$(VERILATOR_PATH)/bin/verilator $(VL_FLAGS) $(SRCS) $(SRC_DIR)/main.cpp -CFLAGS '$(CXXFLAGS)' -LDFLAGS '$(LDFLAGS)' --MMD --Mdir $@.obj_dir -o $@
++	$(MAKE) -C $@.obj_dir -f V$(TOP)_hier.mk -j $(THREADS) $(VL_HIER_MAKEFLAGS) hier_build
++
++$(DESTDIR)/lib$(PROJECT).so: $(SRCS) $(CONFIG_FILE) $(RTL_SRCS)
++	$(VERILATOR_PATH)/bin/verilator $(VL_FLAGS) $(SRCS) -CFLAGS '$(CXXFLAGS)' -LDFLAGS '-shared $(LDFLAGS)' --MMD --Mdir $@.obj_dir -o $@
++	$(MAKE) -C $@.obj_dir -f V$(TOP)_hier.mk -j $(THREADS) $(VL_HIER_MAKEFLAGS) hier_build
++else
+ $(DESTDIR)/$(PROJECT): $(SRCS) $(SRC_DIR)/main.cpp $(CONFIG_FILE) $(RTL_SRCS)
+ 	$(VERILATOR_PATH)/bin/verilator --build $(VL_FLAGS) $(SRCS) $(SRC_DIR)/main.cpp -CFLAGS '$(CXXFLAGS)' -LDFLAGS '$(LDFLAGS)' --MMD --Mdir $@.obj_dir -o $@
+ 
+ $(DESTDIR)/lib$(PROJECT).so: $(SRCS) $(CONFIG_FILE) $(RTL_SRCS)
+ 	$(VERILATOR_PATH)/bin/verilator --build $(VL_FLAGS) $(SRCS) -CFLAGS '$(CXXFLAGS)' -LDFLAGS '-shared $(LDFLAGS)' --MMD --Mdir $@.obj_dir -o $@
++endif
+ 
+ # updates the timestamp when flags changed.
+ $(CONFIG_FILE): force

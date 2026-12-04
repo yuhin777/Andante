@@ -53,7 +53,7 @@ An 8×4 FP32 block at a four-column-aligned base occupies one 16-byte word in ea
 
 Each bank grants at most one read and one write per edge. The arbiter never grants a read and a write to the same bank word on the same edge. A per-bank address compare defers the read. The write grant never depends on the read grant, so the arbiter has no combinational loop. Each bank commits writes in grant order.
 
-The design depends on two latency parameters. To sustain one accumulating slice per edge with the four-entry C FIFO, a TMEM read return must be usable for dot issue at most three edges after its grant. A D write acknowledgement arrives a fixed `L_ack` edges after its grant. The traces use `L_ack` = 3: a write granted on edge `e` is acknowledged on `e+3`.
+The design depends on two latency parameters. To sustain one accumulating slice per edge with the four-entry C FIFO, a TMEM read return must be usable for dot issue at most three edges after its grant. A D write acknowledgement arrives a fixed `L_ack` edges after its grant. The supported range is 2 through 16 edges. The test-stall configuration reserves one of 16 per-bank ACK slots per write grant. An ACK transfer can release its slot to a new write on the same edge, sustaining one write per bank per edge at `L_ack` = 16 with ready sinks. The traces use `L_ack` = 3, so a write granted on edge `e` is acknowledged on `e+3`.
 
 ## 2. Instruction scheduling
 
@@ -77,7 +77,9 @@ For a queued command, the input state includes the older command's D writes. Com
 - The TMEM A half h = 0 or 1 for younger row group g overlaps older slice k = 16g + j' with j' = (a_young + 4h − d_old)/4, when 0 ≤ j' ≤ 15.
 - Otherwise the block overlaps no older D cell and needs no wait.
 
-The older record counts its slices whose eight D acknowledgements have all arrived. Acknowledgements arrive in slice order, because the write latency is fixed and only the D FIFO head issues write requests, so the count covers a prefix of the older slices. No wait applies once the older record has retired. A conflicting read is granted no earlier than the edge after the count exceeds k. If the last acknowledgement of older slice k arrives on edge `e`, the read can first be granted on `e+1`. A younger scale fetch that overlaps older D uses a conservative full-drain rule. It waits for all older D acknowledgements and can first be granted on the edge after the final one. Disjoint prefetches can proceed in the meantime.
+With fixed write latency and ready acknowledgement sinks, D acknowledgements arrive in slice order because only the FIFO head issues writes. The number of fully acknowledged slices therefore counts a prefix. A younger C or TMEM A read that overlaps older slice k becomes eligible once the count exceeds k. In the test configuration, independent bank stalls can reorder acknowledgements. The read then depends on the registered eight-row acknowledgement mask of slice k alone. In both configurations, if the last acknowledgement of slice k arrives on edge `e`, the earliest read grant is `e+1`.
+
+A younger scale fetch that overlaps older D waits for all older D acknowledgements and can first be granted on the edge after the final one. Disjoint prefetches can proceed in the meantime. Once the older record retires, its dependencies clear.
 
 The younger command needs no hold for its D writes. Only the D FIFO head issues write requests, and each bank commits writes in grant order. The older command's slices precede the younger command's slices in the FIFO, so every younger D write follows every older one to the same word. Cross-command write-after-read ordering also holds without a comparator. The older command performs all its C, A and scale reads before its final issue. The younger command's first issue follows that edge, and its first D write follows its first issue by at least the dot latency.
 

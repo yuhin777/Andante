@@ -66,7 +66,7 @@ Put FP16 A=2 and B=3 only at k=1, with C=1 and scale_input_d=0. With the array a
 
 Input fire at l captures S0. Without stalls S4 is visible after l+4 and can transfer at l+5. P=5 and II=1. Backpressure propagates toward the input stage by stage. Each full stage holds its payload until it can advance. Synchronous reset clears the five stage-valid bits in the standalone wide leaf. In the v1 array it also invalidates the wide spill slot and clears the [issue-order FIFO](../tensor_core/blackwell_tc_dot_array.md#issue-order-result-selection-and-backpressure).
 
-RTL: [blackwell_f16tf32_dot.sv](../../../../rtl/dot/blackwell_f16tf32_dot.sv).
+RTL: [blackwell_f16tf32_dot.sv](../../../../rtl/allegro/dot/blackwell_f16tf32_dot.sv).
 
 ## Submodules
 
@@ -77,6 +77,6 @@ Instance counts are per dot unless specified otherwise.
 | [dot_emax_tree](blackwell_dot_emax_tree.md) | 4 local + 1 global | Four 4-input signed9 maxima feed S0. A 5-input signed9 maximum including C feeds S1 distance generation. |
 | [dot_signed_reduce_tree](blackwell_dot_signed_reduce_tree.md) | 8 pairs + 2 groups + 1 tail | S2 registers eight exact pair sums. Two four-input carry-save trees feed the three-input carry-save tail with C before S3. |
 | [dot_fp32_pack](blackwell_dot_fp32_pack.md) | 1 | Encode with the extended base_exp and capture in S4. |
-| [FP stage control](../../../../rtl/dot/blackwell_fp_dot_control.sv) | 1 per wide-capable path per core | Drives stage enables and wide result retirement. |
+| [FP stage control](../../../../rtl/allegro/dot/blackwell_fp_dot_control.sv) | 1 per wide-capable path per core | Drives stage enables and wide result retirement. |
 
-The [wide front end](../../../../rtl/dot/blackwell_fp_dot_front.sv) supplies the products and shift distances. The [configurable lane](../../../../rtl/dot/blackwell_fp_dot_lane.sv) aligns the 16 products and C inline using the [RZ alignment rules](blackwell_dot_align_fixed_rz.md).
+The [wide front end](../../../../rtl/allegro/dot/blackwell_wide_dot_front.sv) supplies the products and shift distances. The [configurable lane](../../../../rtl/allegro/dot/blackwell_fp_dot_lane.sv) aligns the 16 products and C inline using the [RZ alignment rules](blackwell_dot_align_fixed_rz.md).

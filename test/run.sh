@@ -9,9 +9,13 @@ build=$(cd "$build" && pwd)
 jobs=${JOBS:-4}
 top=blackwell_async_subsystem_top
 mode=${1:-all}
-case "$mode" in lint|unit|workloads|all) ;; *) echo 'usage: test/run.sh [all|lint|unit|workloads]' >&2; exit 2;; esac
+case "$mode" in lint|unit|workloads|vortex_blackwell|all) ;; *) echo 'usage: test/run.sh [all|lint|unit|workloads|vortex_blackwell]' >&2; exit 2;; esac
 if [[ $mode == lint || $mode == all ]]; then
-    verilator --lint-only --assert -Wno-fatal --top-module "$top" -f rtl/files.f
+    verilator --lint-only --assert -Wno-fatal --top-module "$top" -f rtl/allegro/files.f
+    verilator --lint-only --assert -Wall \
+        --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
+    verilator --lint-only --assert -Wall -GENABLE_TEST_STALLS="1'b1" \
+        --top-module vbw_subsystem_top -f rtl/vortex_blackwell/files.f
 fi
 # Each negative case must stop at its designated simulation assertion.
 expect_assertion() {
@@ -30,7 +34,7 @@ if [[ $mode == unit || $mode == all ]]; then
     mkdir -p "$build/b_loader_tb"
     python3 test/tensor_core/b_loader_vectors.py > "$build/b_loader_tb/b_vectors.txt"
     for bench in test/{base,tensor_core,tmem,tma}/*_tb.sv; do
-        flags=(-f rtl/files.f)
+        flags=(-f rtl/allegro/files.f)
         case "$bench" in
             */b_loader_tb.sv|*/mma_engine_tb.sv) ;;
             *) flags+=(-Wno-fatal) ;;
@@ -52,6 +56,13 @@ if [[ $mode == unit || $mode == all ]]; then
     test/dot/run.sh
     make -C test/tma SIM_BUILD="$build/tma_cocotb" COCOTB_RESULTS_FILE="$build/tma.xml" BUILD_ARGS="-j$jobs"
     test/tma/run_assertions.sh "$build/tma_cocotb"
+fi
+if [[ $mode == unit || $mode == vortex_blackwell || $mode == all ]]; then
+    vbw_skip_lint=0
+    if [[ $mode == all ]]; then
+        vbw_skip_lint=1
+    fi
+    VBW_SKIP_LINT="$vbw_skip_lint" VBW_BUILD_DIR="$build/vortex_blackwell" test/vortex_blackwell/run.sh
 fi
 if [[ $mode == workloads || $mode == all ]]; then
     for module in linear_replay commit_order accumulation fa4_timing fa4_replay; do

@@ -13,7 +13,7 @@ if [[ -z ${VERILATOR_ROOT:-} && -d /usr/share/verilator && ! -x /usr/share/veril
     ln -sf "$(command -v verilator_bin)" "$build/toolchain/verilator_bin"
     export VERILATOR_ROOT="$build/toolchain"
 fi
-mapfile -t sources < rtl/files.f
+mapfile -t sources < rtl/allegro/files.f
 sources=("${sources[@]/#/$repo/}")
 libs=$(cocotb-config --lib-dir)
 verilator --cc --exe --hierarchical --timing --assert --vpi +define+ALLEGRO_TEST_MEMORY_ACK --top-module blackwell_async_subsystem_top \

@@ -63,7 +63,7 @@ With all A and B values equal to 1, SA=(1,2,4,8), all SB values equal to 1, and 
 
 P=5. Edge l captures S0, R_DOT is visible after l+4, and output may transfer on the next edge. II=1. Each elastic stage holds independently. Reset clears valid.
 
-RTL: [blackwell_fp4_dot.sv](../../../../rtl/dot/blackwell_fp4_dot.sv).
+RTL: [blackwell_fp4_dot.sv](../../../../rtl/allegro/dot/blackwell_fp4_dot.sv).
 
 ## Submodules
 

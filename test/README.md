@@ -6,15 +6,32 @@ Run these commands from the repository root on the RTX 5080 verification host. T
 
 | Command | What it checks |
 | --- | --- |
-| `test/run.sh lint` | Verilator elaboration and lint of the subsystem top using the production file list. |
-| `test/run.sh unit` | Self-checking SystemVerilog benches, both dot configurations, simulation-assertion cases, and the SMEM/TMA/mbarrier cocotb integration tests. |
+| `test/run.sh lint` | Verilator elaboration and lint of `blackwell_async_subsystem_top` (`rtl/allegro/files.f`) and waiver-free `--assert -Wall` lint of `vbw_subsystem_top` (`rtl/vortex_blackwell/files.f`, both `ENABLE_TEST_STALLS=0` and `ENABLE_TEST_STALLS=1`). |
+| `test/run.sh unit` | Self-checking Allegro SystemVerilog benches, both dot configurations, simulation-assertion cases, SMEM/TMA/mbarrier cocotb integration tests, and the standalone Vortex Blackwell acceptance suite. |
+| `test/run.sh vortex_blackwell` | Waiver-free `--assert -Wall` lint, independent `reference.py` golden vector generation, six standalone Vortex Blackwell benches (`tb_ack_boundary`, `tb_row_group_transition`, `tb_layout_arithmetic`, `tb_arbitration_stress`, `tb_cross_cmd_handoff`, `tb_delayed_completion`, with `tb_arbitration_stress` and `tb_cross_cmd_handoff` running in both `ENABLE_TEST_STALLS=1` and production `ENABLE_TEST_STALLS=0` configurations), and the `+CORRUPT_VEC` negative check. |
 | `test/run.sh workloads` | One top-level model shared by linear replay, commit ordering, accumulation, FA4 timing and FA4 replay. |
-| `test/run.sh all` | Lint, unit and workloads in sequence. |
-| `test/synth/check.sh` | Full subsystem elaboration, RTLIL generation for the top-level integration logic and scale-B snapshot, and Yosys synthesis/check of the FIFO, SRAM, TC bridge, TC tracker and INT8 dot in the ORFS image. |
+| `test/run.sh all` | Lint, unit (including Vortex Blackwell) and workloads in sequence. |
+| `test/synth/check.sh` | See [synthesis coverage](#synthesis-coverage) for the hierarchy and black boxes used by each check. |
 
 Set `JOBS` to control build parallelism. Set `ALLEGRO_BUILD_DIR` to select the regression output directory. The [dot suite](dot/run.sh) also accepts `MMA_SIM_VECTORS`, a file of additional numerical transactions in the existing 17-field [reference format](dot/reference.py). External finite cases must share the decode, zero-term, alignment and packing rules of the DUT. [MMA-Sim finite accumulation reference](https://github.com/yuhin777/Allegro/blob/ac5b2a4/MMA-Sim/mmasim/simulator/arithmetic.py)
 
 The dot array bench drains between three phases. The numerical phase compares all 64 result cells by tag under intermittent backpressure. The throughput phase keeps the sink ready and requires 96 consecutive input handshakes. The latency phase issues four isolated requests and measures each family from acceptance to result transfer. External vectors extend the numerical phase. To inspect a phase, run `python3 test/dot/reference.py --phase numerical`, `--phase throughput` or `--phase latency` from the repository root. Invoking the generator without arguments prints all three in execution order.
+
+## Synthesis coverage
+
+The [ORFS Yosys script](synth/check.sh) elaborates each subsystem with its complete source list. Subsequent commands use the following hierarchy.
+
+| Operation | Top module(s) | Modules treated as black boxes |
+| --- | --- | --- |
+| RTLIL lowering | `blackwell_async_subsystem_top` | `blackwell_tc_mma_engine`, `blackwell_tmem_subsystem`, `blackwell_smem_subsystem` |
+| RTLIL lowering | `blackwell_tc_scale_b_snapshot`, `vbw_operand_buffers` | None |
+| RTLIL lowering | `vbw_subsystem_top` | `blackwell_banked_sram`, `blackwell_fp_dot_lane`, `blackwell_fp4_dot` |
+| Synthesis and structural checks | `blackwell_fifo`, `blackwell_banked_sram`, `blackwell_tc_async_completion`, `blackwell_tc_completion_tracker`, `blackwell_int8_dot` | None |
+| Synthesis and structural checks | `vbw_cmd_queue`, `vbw_dep_tracker`, `vbw_d_writeback`, `vbw_tmem_window` | None |
+| Synthesis and structural checks | `vbw_tmem_partition` | `blackwell_banked_sram` |
+| Synthesis and structural checks | `vbw_dot_array` | `blackwell_fp_dot_lane`, `blackwell_fp4_dot` |
+
+Vortex rtlsim exercises the core wrapper and both arithmetic leaves in simulation. Area, timing and FPGA resource comparisons require separate measurements.
 
 ## Testbench architecture
 
@@ -106,3 +123,16 @@ The [subsystem specification](../doc/allegro/rtl_specs/top/blackwell_async_subsy
 For complete grid traversal, set `FA4_BATCH=all FA4_HEAD=all`. For a failing replay case, select `FA4_CASE`, `FA4_ROW`, `FA4_PATTERN`, `FA4_HEAD` and `FA4_BATCH`. For an isolated published window select `FA4_CASE`, `FA4_TIMING_STAGE` and `FA4_TIMING_PRODUCT`.
 
 **Planned timing isolation.** Delay the final K/V complete-tx, P arrival and relevant prior D ACK separately. Record work tile, Q stage, KV index, barrier address/phase and MMA ID. Compare the first consumer edge that moves, including op_load/dot_fire on each core, to the last outstanding dependency. [Cross-MMA schedule](../doc/allegro/proposals/mma_inter_instruction_pipeline.md)
+
+## Vortex Blackwell standalone acceptance suite (`test/vortex_blackwell/`)
+
+Run `test/run.sh vortex_blackwell` (or `test/vortex_blackwell/run.sh`) on the RTX 5080 verification host. Vectors are generated deterministically by [reference.py](vortex_blackwell/reference.py), which implements bit-exact integer-significand FP32 semantics for BF16 K16 and MXFP4 K64 + E8M0 scales.
+
+| Bench | What it verifies |
+| --- | --- |
+| [tb_ack_boundary.sv](vortex_blackwell/tb_ack_boundary.sv) | At `L_ACK=16`, issue 80 ordered writes to one bank. Check every grant and ACK with ready sinks in production, and inject a six-edge ACK stall with all test-mode credits reserved. |
+| [tb_row_group_transition.sv](vortex_blackwell/tb_row_group_transition.sv) | BF16 TMEM A accumulate across all 4 row groups (`ENABLE_TEST_STALLS=0`): zero-bubble slice transitions (15->16, 31->32, 47->48), opposite-bank-group A prefetch, exact `L_rd`/`L_ack`, and bit-exact D. |
+| [tb_layout_arithmetic.sv](vortex_blackwell/tb_layout_arithmetic.sv) | 13 legal full-64 KiB TMEM cases (`ENABLE_TEST_STALLS=0`) covering BF16/MXFP4, SMEM/TMEM A, overwrite/accumulate, `(a%8, d%8)` alignments, Inf/NaN/overflow/subnormal/unequal-scale corners, sentinel preservation, 31 malformed descriptor cases, 4 `LOCAL_MEM_BYTES=32768` bound cases, plus a `+CORRUPT_VEC` negative check. |
+| [tb_arbitration_stress.sv](vortex_blackwell/tb_arbitration_stress.sv) | Runs in both `ENABLE_TEST_STALLS=1` and production `ENABLE_TEST_STALLS=0`: concurrent two-warp unaligned same-word windows + MXFP4 TMEM A MMA (`tmem_same_word_defer_mask != 0`), active-ownership `>= e+1` refill checks across distinct X/Y commands, full 8-entry D FIFO saturation (`occupancy == 8`), and (under `ENABLE_TEST_STALLS=1`) independent read/read-rsp/write/ACK stall tests, exact Section 2.6 credit-stall table (edges 0..17), and partial-head write retry. |
+| [tb_cross_cmd_handoff.sv](vortex_blackwell/tb_cross_cmd_handoff.sv) | Runs in both `ENABLE_TEST_STALLS=1` and production `ENABLE_TEST_STALLS=0`: exact Section 2.6 cross-command prefetch schedule, delayed tagged SMEM B[0] return, model-level SMEM-port contention sensitivity (real Vortex `lmem_dma_arb` priority is verified in `integration/vortex/`), Section 2.2 Δ=0 accumulate (`4D1` steady, plus `4D1b` delayed older ACKs under `ENABLE_TEST_STALLS=1`), `Δ=+16` offset accumulate including Y0’s first eligible C read while an unrelated X3 ACK is held, TMEM A overlap (`d+8`, `d+56`), MXFP4 scale-in-older-D full-drain schedule, and same-D per-bank write ordering. |
+| [tb_delayed_completion.sv](vortex_blackwell/tb_delayed_completion.sv) | Stalled older barrier + disjoint younger drain + 3rd launch stall and exact `e+1` reuse (`ENABLE_TEST_STALLS=0`), `L1 -> M -> L2` in-order barrier settlement, `cta_busy_o` across legal/malformed windows, and malformed 3rd-launch stall + `e+1` record reuse after malformed retirement. |

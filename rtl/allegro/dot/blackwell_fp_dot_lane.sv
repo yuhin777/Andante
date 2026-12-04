@@ -56,7 +56,9 @@ module blackwell_fp_dot_lane
       .d0(wide_products),
       .d1(wide_shifts)
     );
-  end else assign wide_products = '0, wide_shifts = '0;
+  end else begin : g_no_wide
+    assign wide_products = '0, wide_shifts = '0;
+  end
   if (HAS_LOW) begin : g_low_front
     blackwell_low_dot_front front (
       .req(low_req),
@@ -64,7 +66,9 @@ module blackwell_fp_dot_lane
       .d0(low_products),
       .d1(low_shifts)
     );
-  end else assign low_products = '0, low_shifts = '0;
+  end else begin : g_no_low
+    assign low_products = '0, low_shifts = '0;
+  end
   always_ff @(posedge clk) begin
     if (advance[0]) q0 <= req_low ? S0_W'(low_products) : S0_W'(wide_products);
     if (advance[1]) q1 <= low_mode[0] ? S1_W'(low_shifts) : S1_W'(wide_shifts);
@@ -77,11 +81,11 @@ module blackwell_fp_dot_lane
       logic [26:0] mag, aligned;
       logic [4:0] distance;
       logic negative;
-      if (K < 16 && HAS_WIDE) begin
+      if (K < 16 && HAS_WIDE) begin : g_wide_term
         assign negative = low_mode[1] ? low_q1.prod_sign[K] : wide_q1.prod_sign[K];
         assign mag = low_mode[1] ? {low_q1.prod_sig[K], 19'b0} : {wide_q1.prod_sig[K], 5'b0};
         assign distance = low_mode[1] ? low_q1.prod_shift[K] : wide_q1.prod_shift[K];
-      end else begin
+      end else begin : g_low_term
         // Wide requests leave the upper half of the shared tree idle.
         assign negative = low_q1.prod_sign[K];
         assign mag = low_mode[1] ? {low_q1.prod_sig[K], 19'b0} : '0;
@@ -153,8 +157,12 @@ module blackwell_fp_dot_lane
       logic [31:0] spill_q;
       always_ff @(posedge clk) if (spill_write) spill_q <= wide_q;
       assign wide_result = spill_valid ? spill_q : wide_q;
-    end else assign wide_result = wide_q;
-  end else assign wide_sum.sum = '0, wide_result = '0;
+    end else begin : g_no_spill
+      assign wide_result = wide_q;
+    end
+  end else begin : g_no_wide_tail
+    assign wide_sum.sum = '0, wide_result = '0;
+  end
   always_ff @(posedge clk) if (advance[3]) q3 <= low_mode[2] ? S3_W'(low_groups) : S3_W'(wide_sum);
   if (HAS_LOW) begin : g_low_tail
     groups_t s;
@@ -182,7 +190,16 @@ module blackwell_fp_dot_lane
       .result(packed_result)
     );
     always_ff @(posedge clk) if (advance[6]) low_result <= packed_result;
-  end else assign low_result = '0;
+  end else begin : g_no_low_tail
+    assign low_result = '0;
+  end
+
+  logic _unused_ok;
+  assign _unused_ok = &{
+    1'b0, req_low, advance, low_mode, spill_write, spill_valid,
+    wide_req, low_req, wide_products, low_products,
+    wide_shifts, low_shifts, wide_q1, low_q1, wide_sum, low_groups
+  };
 `ifndef SYNTHESIS
   initial begin
     assert (HAS_WIDE || HAS_LOW);
