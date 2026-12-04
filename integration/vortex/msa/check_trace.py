@@ -14,7 +14,7 @@ def fields(line):
     return dict(word.split("=", 1) for word in line.split()[1:] if "=" in word)
 
 
-def verify(log):
+def verify(log, require_sync=False):
     buffers, expected_ids, events = {}, {}, []
     for line in log.splitlines():
         if line.startswith("MSA_BUFFER "):
@@ -23,6 +23,9 @@ def verify(log):
         elif line.startswith("MSA_RESULT "):
             f = fields(line)
             expected_ids[int(f["case"])] = tuple(map(int, f["expected"].split(",")))
+        elif line.startswith(("VBW_WAIT ", "VBW_WAKE ")):
+            f = fields(line)
+            events.append((int(f.pop("tick")), line.split()[0], f))
         elif line.startswith("VBW_EDGE "):
             f = fields(line)
             events.append((int(f.pop("tick")), f.pop("event"), f))
@@ -106,8 +109,39 @@ def verify(log):
               f"dot-to-store={(last - first) // 2} dot-while-DXA-live={live_overlap} "
               f"dot-with-DXA-write={len(dots & staged)}")
 
+        result_base = b["indices"] - 52
+        markers = {int(f["addr"], 16) - result_base: t for t, f in groups["lsu_write"]
+                   if result_base <= int(f["addr"], 16) < result_base + 40}
+        require(set(range(8, 36, 4)).issubset(markers), f"case {c} software stage stores")
+        score = (markers[8] - command[0][0]) // 2
+        qk = (markers[12] - markers[8] + markers[24] - markers[20]) // 2
+        softmax = (markers[16] - markers[12] + markers[28] - markers[24]) // 2
+        pv = (markers[20] - markers[16] + markers[32] - markers[28]) // 2
+        combine = (last - markers[32]) // 2
+        print(f"  software regions score={score} qk={qk} softmax={softmax} pv={pv} combine={combine}")
+        print(f"  final output first-to-last store={(last-min(output_edges)) // 2} cycles")
+        if require_sync or "VBW_WAIT" in groups or "VBW_WAKE" in groups:
+            require("VBW_WAIT" in groups and "VBW_WAKE" in groups,
+                    f"case {c} missing barrier wait or wake trace")
+            def cycles(start, end):
+                require(len(start) == len(end) and all(a <= z and (z-a) % 2 == 0
+                        for a, z in zip(start, end)), f"case {c} unmatched intervals")
+                return sum(z-a for a, z in zip(start, end)) // 2
+
+            reads = [t for t, f in groups["window"] if f["store"] == "0"]
+            tails = [t for t, f in groups["win_beat"] if f["store"] == "0" and f["beat"] == "15"]
+            require(len(times("VBW_WAIT")) == len(times("VBW_WAKE")) == 64,
+                    f"case {c} phase wait count")
+            print(f"  cycles panel={cycles(times('dxa_issue'), copies)} "
+                  f"mma={cycles(times('cmd'), [t for t, _ in barriers])} "
+                  f"sync={cycles(times('VBW_WAIT'), times('VBW_WAKE'))} "
+                  f"read={cycles(reads, tails)}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("log", type=Path)
-    verify(parser.parse_args().log.read_text())
+    parser.add_argument("--require-sync", action="store_true",
+                        help="require hardware phase-wait timing for the current replay")
+    args = parser.parse_args()
+    verify(args.log.read_text(), args.require_sync)
