@@ -11,6 +11,7 @@ The Vortex reference is Andante `1c72dd19002f4d6cc0fe1fd41df3eb76f8a5989f`. The 
 | Overlapped panel copies | DXA reads global memory and writes a shared-memory panel | Explicit warp stores populate private scratchpad | Transfer at least three panels through two buffers, check overlap and the final use of each old buffer |
 | CTA transaction synchronization | Four resident warps can use CTA-local transaction barriers | One full warp and a whole-engine wait | Separate producer and consumer warps, check phase completion, visibility and owner reuse |
 | Block-scaled MXFP4 | K64 descriptor and TMEM E8M0 scale operands | Adapter selects BF16 and fixes scale columns | Load non-unit scales, issue K64 and compare the complete FP32 output |
+| Warp FP32 fused multiply-add with a zero factor | The M3 softmax uses FP32 fmaf for range reduction | After FMUL.S(2,3), FMADD.S(+0,3,0.5) returned 6.5 in every lane at cycle 334 on the real host. The expected result is 0.5 | Exercise zero in either multiplicand and mixed zero/nonzero lanes before the final softmax replay |
 | Sparse attention | Two-case M3 kernel, shared fixture and precision oracle | Starting acceptance stops at a BF16 tile | Check scores, selected block IDs and final BF16 bits, align timing events, compare transfer, execution, synchronization and readback cycles |
 
 The [instruction contract](../../doc/vortex_blackwell/supported_instructions.md), [MMA queue](../../rtl/vortex_blackwell/vbw_cmd_queue.sv), [host adapter](../../rtl/openbpu4/openbpu4_tc.sv) and [M3 replay](../vortex/msa/README.md) are the comparison points. The host ISA can differ while preserving the observable data and ordering guarantees.
@@ -28,3 +29,9 @@ With the same panels as the waited test, the single-command adapter deferred the
 Two in-flight commands still wrote only columns 0–63, forcing independent tiles to share storage. Destination addressing also establishes the shared coordinate system for upcoming register windows and scale data. The acceptance program selects D=4 and D=448, verifies both independent tiles and tests the ownership of a partially initialized range.
 
 The previous host rejected D=4 at cycle 820 before admission. The identical program on the revised core admitted commands at 818, 820, 6749 and 6751 and received completions at 896, 960, 6827 and 6891. All 8,192 FP32 results and dependent copies matched, and eight invalid operations were rejected. The directed test also accumulated across two adjacent initialized destinations.
+
+## TMEM x16 windows
+
+The Vortex window port transfers sixteen columns per request. The previous OpenBPU scalar instruction returned just one selected beat, and its host had no store path. At PC `0x80000080` the previous core trapped on the first SET instruction (`0x0055ca5b`) and fetched the zero trap vector. The acceptance program requires a complete unaligned snapshot, lane-local indexing, fully acknowledged stores and CTA-private state.
+
+The same real-warp program passed on the revised core. Fetching all 512 raw words with one LD16 and sixteen GETs took 128 cycles from admission through the final dependent copy. Sixteen scalar reads covering the same words used 16 requests, 256 beats and 719 cycles. The unaligned store received 160 bank acknowledgements before completion. The directed bench passed 547 request/response pairs with 5,168 load beats and 80 store beats under the tested service conditions.

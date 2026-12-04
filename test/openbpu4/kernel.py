@@ -214,6 +214,60 @@ class Program:
         self.read_tile("low_final", 4)
         self.emit(END_WARP, "end")
 
+    def window(self):
+        self.start_tile()
+        # Raw words vary across both dimensions; no floating conversion occurs.
+        self.emit(imm(2, 1, 11, 1))
+        self.emit(r(0x33, 2, 2, 1, 6))
+        self.li(10, 495)
+        self.li(14, 496)
+        self.li(15, 497)
+        self.li(16, 16)
+        for slot in range(16):
+            self.li(11, slot)
+            self.li(4, 0x9a020000 + slot*0x10100)
+            self.emit(r(0x33, 5, 4, 2, 4))
+            self.emit(r(0x5b, 20, 11, 5, 4), f"set{slot}")
+            if slot == 14:
+                self.emit(r(0x5b, 20, 10, 0, 7), "invalid_incomplete_store")
+        self.emit(r(0x5b, 20, 16, 5, 4), "invalid_set")
+        self.emit(r(0x5b, 20, 1, 5, 4), "invalid_divergent_set")
+        self.emit(r(0x5b, 20, 15, 0, 7), "invalid_range_store")
+        self.emit(r(0x5b, 20, 1, 0, 7), "invalid_divergent_store")
+        self.emit(r(0x5b, 20, 10, 0, 7), "store_window")
+        self.emit(r(0x5b, 20, 15, 0, 6), "invalid_range_load")
+        self.emit(r(0x5b, 12, 0, 0, 5), "invalid_cleared_get")
+        self.emit(r(0x5b, 20, 10, 0, 6), "load_window")
+        for slot in range(16):
+            self.li(11, slot)
+            self.emit(r(0x5b, 12, 11, 0, 5), f"get{slot}")
+            self.emit(imm(13, 12, 0), f"get_copy{slot}")
+        self.emit(imm(17, 1, 15, 7))
+        self.emit(r(0x5b, 12, 17, 0, 5), "get_divergent")
+        self.emit(r(0x5b, 12, 1, 0, 5), "get_mixed_range")
+        # Compare the same words and dependency copies using legacy scalar READ.
+        for slot in range(16):
+            self.li(11, 495 + slot)
+            self.emit(read_tmem(11, 12), f"scalar{slot}")
+            self.emit(imm(13, 12, 0), f"scalar_copy{slot}")
+        self.emit(r(0x5b, 20, 14, 0, 6), "load_shifted")
+        for slot in range(16):
+            self.li(11, slot)
+            self.emit(r(0x5b, 12, 11, 0, 5), f"shifted{slot}")
+        self.emit(r(0x5b, 20, 1, 0, 6), "invalid_divergent_load")
+        self.emit(r(0x5b, 12, 0, 0, 5), "invalid_divergent_clear")
+        self.emit(r(0x5b, 20, 10, 0, 6), "load_before_release")
+        self.emit(END_WARP, "end")
+        self.emit(START_WARP, "start2")
+        self.emit(r(0x5b, 12, 0, 0, 5), "invalid_fresh_get")
+        self.li(10, 495)
+        self.emit(r(0x5b, 20, 10, 0, 7), "invalid_fresh_store")
+        self.emit(r(0x5b, 20, 10, 0, 6), "fresh_load")
+        for slot in range(16):
+            self.li(11, slot)
+            self.emit(r(0x5b, 12, 11, 0, 5), f"invalid_fresh_slot{slot}")
+        self.emit(END_WARP, "end2")
+
 
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
@@ -234,7 +288,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -245,6 +299,8 @@ def main():
         program.cross_k(queued=args.mode == "queue")
     elif args.mode == "d-base":
         program.d_base()
+    elif args.mode == "window":
+        program.window()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))

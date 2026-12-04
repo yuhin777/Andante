@@ -115,7 +115,7 @@ index 2cd68f2..ed67e33 100755
    val target_update = WireInit(0.U.asTypeOf(retTarget))
 diff --git a/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
 new file mode 100644
-index 0000000..47e0247
+index 0000000..9ca51b2
 --- /dev/null
 +++ b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
 @@ -0,0 +1,23 @@
@@ -133,7 +133,7 @@ index 0000000..47e0247
 +    val busy = Output(Bool())
 +    val req_valid = Input(Bool())
 +    val req_ready = Output(Bool())
-+    val req_op = Input(UInt(2.W))
++    val req_op = Input(UInt(3.W))
 +    val req_mask = Input(UInt(32.W))
 +    val req_rs1 = Input(UInt(1024.W))
 +    val req_rs2 = Input(UInt(1024.W))
@@ -142,6 +142,18 @@ index 0000000..47e0247
 +    val rsp_data = Output(UInt(1024.W))
 +  }).suggestName("io")
 +}
+diff --git a/src/main/scala/nutcore/backend/fu/TensorCore/TensorCore.scala b/src/main/scala/nutcore/backend/fu/TensorCore/TensorCore.scala
+index cd393f8..baecf88 100755
+--- a/src/main/scala/nutcore/backend/fu/TensorCore/TensorCore.scala
++++ b/src/main/scala/nutcore/backend/fu/TensorCore/TensorCore.scala
+@@ -40,6 +40,7 @@ import TensorCoreInfo._
+ 
+ object TSCOpType {
+   def mat4x4   = "b0000000".U
++  def openBpu4 = "b0000100".U
+ }
+ 
+ class octetSrc (val bit: Int) extends Bundle {
 diff --git a/src/main/scala/nutcore/backend/ooo/Backend.scala b/src/main/scala/nutcore/backend/ooo/Backend.scala
 index 89149f2..632d901 100755
 --- a/src/main/scala/nutcore/backend/ooo/Backend.scala
@@ -167,7 +179,7 @@ index 89149f2..632d901 100755
                                                      true.B 
                                                    }else{
 diff --git a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
-index 590a34e..e9920ba 100755
+index 590a34e..c9b0a7d 100755
 --- a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 +++ b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 @@ -47,6 +47,9 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
@@ -190,7 +202,7 @@ index 590a34e..e9920ba 100755
 +    val tc = Module(new OpenBPU4Tensor)
 +    val in = io.in(tscidx)
 +    val out = io.out(tscidx)
-+    val custom = in.valid && in.bits.ctrl.fuOpType(2)
++    val custom = in.valid && in.bits.ctrl.fuOpType === TSCOpType.openBpu4
 +    val sent = RegInit(false.B)
 +
 +    tc.io.clk := clock
@@ -200,7 +212,7 @@ index 590a34e..e9920ba 100755
 +    // Holding the EXU slot preserves its decode tag until the response retires.
 +    // Start side effects only when older instructions can no longer redirect.
 +    tc.io.req_valid := custom && !sent && io.tscAtHead && !io.flush && !io.ctaClear
-+    tc.io.req_op := in.bits.ctrl.fuOpType(1,0)
++    tc.io.req_op := in.bits.ctrl.funct3
 +    tc.io.req_mask := simt_mask_sink(tscidx)
 +    tc.io.req_rs1 := Cat(src1(tscidx).map(_(31,0)).reverse)
 +    tc.io.req_rs2 := Cat(src2(tscidx).map(_(31,0)).reverse)
@@ -256,19 +268,16 @@ index 3062f13..772d91f 100755
    BoringUtils.addSink(global_write,"Global_Write")
  
 diff --git a/src/main/scala/nutcore/isa/RVT.scala b/src/main/scala/nutcore/isa/RVT.scala
-index 838175a..5c1db87 100644
+index 838175a..f4d04bf 100644
 --- a/src/main/scala/nutcore/isa/RVT.scala
 +++ b/src/main/scala/nutcore/isa/RVT.scala
-@@ -44,6 +44,13 @@ object RVTInstr extends HasInstrType {
+@@ -44,6 +44,10 @@ object RVTInstr extends HasInstrType {
    val table = Array(                                         
      MAT4X4       -> List(InstrT, FuType.tsc, TSCOpType.mat4x4)
    )
 +  // Custom-2 R-type instructions use the integer register file in every lane.
 +  val openBpu4Table = Array(
-+    BitPat("b0000000_?????_?????_000_?????_1011011") -> List(InstrR, FuType.tsc, 4.U(7.W)),
-+    BitPat("b0000000_?????_?????_001_?????_1011011") -> List(InstrR, FuType.tsc, 5.U(7.W)),
-+    BitPat("b0000000_?????_?????_010_?????_1011011") -> List(InstrR, FuType.tsc, 6.U(7.W)),
-+    BitPat("b0000000_?????_?????_011_?????_1011011") -> List(InstrR, FuType.tsc, 7.U(7.W))
++    BitPat("b0000000_?????_?????_???_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4)
 +  )
    val TExtraTable = Array(
  //                     Sr1_fpRen

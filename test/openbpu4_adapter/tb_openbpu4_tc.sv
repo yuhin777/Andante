@@ -2,7 +2,8 @@
 
 module tb_openbpu4_tc;
   typedef logic [31:0][31:0] warp_t;
-  localparam logic [1:0] STORE = 2'd0, MMA = 2'd1, WAIT_OP = 2'd2, READ_OP = 2'd3;
+  localparam logic [2:0] STORE = 3'd0, MMA = 3'd1, WAIT_OP = 3'd2, READ_OP = 3'd3,
+                         SET = 3'd4, GET = 3'd5, LD16 = 3'd6, ST16 = 3'd7;
   localparam int A_BASE = 62464, B_BASE = 63488;
   localparam int A_SECOND = 0, B_SECOND = 1024;
   localparam logic [31:0] ACCUMULATE = 32'h8000_0000;
@@ -10,15 +11,16 @@ module tb_openbpu4_tc;
   bit clk;
   always #5 clk = !clk;
   logic rst_n, cta_clear, busy, req_valid, req_ready, rsp_valid, rsp_ready;
-  logic [1:0] req_op;
+  logic [2:0] req_op;
   logic [31:0] req_mask;
   warp_t req_rs1, req_rs2, rsp_data;
 
-  logic test_barrier_stall, test_smem_rsp_stall;
+  logic test_barrier_stall, test_smem_rsp_stall, test_window_ack_stall;
   openbpu4_tc dut (.*);
 
   int accepts, replies, completions, launches, window_beats, wait_stalls;
   int mma_stalls, smem_reads, smem_replies;
+  int window_requests, store_beats, store_completions;
   always @(posedge clk) begin
     if (rst_n) begin
       if (launches != completions && !busy) $fatal(1, "CTA released with outstanding MMA");
@@ -30,6 +32,9 @@ module tb_openbpu4_tc;
       if (dut.smem_rsp_valid && dut.smem_rsp_ready) smem_replies++;
       if (req_valid && req_op == MMA && dut.backend_busy && !req_ready) mma_stalls++;
       if (dut.beat_valid && dut.u_backend.win_ld_beat_ready) window_beats++;
+      if (dut.window_valid && dut.window_ready) window_requests++;
+      if (dut.u_backend.win_st_beat_valid && dut.u_backend.win_st_beat_ready) store_beats++;
+      if (dut.u_backend.win_st_done_valid && dut.u_backend.win_st_done_ready) store_completions++;
       if (req_valid && !req_ready && req_op == WAIT_OP) wait_stalls++;
     end
   end
@@ -74,7 +79,7 @@ module tb_openbpu4_tc;
 
   // Drive on the falling edge and sample ready on the accepting rising edge.
   // Poison live dispatch inputs immediately afterwards to exercise capture.
-  task automatic issue(input logic [1:0] op, input warp_t a, b,
+  task automatic issue(input logic [2:0] op, input warp_t a, b,
                        input logic [31:0] mask = '1);
     req_valid = 1'b1;
     req_op = op;
@@ -168,6 +173,12 @@ module tb_openbpu4_tc;
     issue(MMA, broadcast(A_BASE | (388 << 16)), broadcast(B_BASE | ACCUMULATE));
     receive('0);
     if (launches != 8 || completions != 6) $fatal(1, "shifted accumulator was not queued");
+    // Register staging is independent of both occupied MMA records.
+    issue(SET, '0, broadcast(32'h1234_5678));
+    receive('0);
+    issue(GET, '0, '0);
+    receive(broadcast(32'h1234_5678));
+    if (completions != 6) $fatal(1, "staging waited for an MMA");
     test_barrier_stall = 1'b0;
 
     for (int col = 384; col < 512; col++) begin
@@ -191,13 +202,117 @@ module tb_openbpu4_tc;
     receive('1);
   endtask
 
-  task automatic expect_stall(input logic [1:0] op, input int cycles);
+  task automatic expect_stall(input logic [2:0] op, input int cycles);
     repeat (cycles) begin
       @(posedge clk);
       if (!req_valid || req_op != op || req_ready || !busy)
         $fatal(1, "op %0d must remain pending", op);
     end
     @(negedge clk);
+  endtask
+
+  function automatic logic [31:0] slot_word(input int lane, slot);
+    // Include NaN payloads and negative zero to check raw 32-bit preservation.
+    if (lane == 0 && slot == 0) return 32'h8000_0000;
+    return 32'h7f80_0100 | (lane << 12) | slot;
+  endfunction
+
+  task automatic check_window();
+    warp_t data, indices, expected;
+    int requests_before, reads_before;
+    requests_before = window_requests;
+    reads_before = window_beats;
+    issue(SET, broadcast(3), broadcast(32'hca11_ab1e));
+    receive('0);
+    issue(ST16, broadcast(1), '0);
+    receive('1);
+    if (busy || window_requests != requests_before) $fatal(1, "partial staging reserved TMEM");
+    cta_clear = 1'b1;
+    @(negedge clk);
+    cta_clear = 1'b0;
+    issue(GET, broadcast(3), '0);
+    receive('1);
+    for (int slot = 0; slot < 16; slot++) begin
+      for (int lane = 0; lane < 32; lane++) data[lane] = slot_word(lane, slot);
+      issue(SET, broadcast(slot), data);
+      receive('0);
+    end
+    test_window_ack_stall = 1'b1;
+    issue(ST16, broadcast(1), '0);
+    while (store_beats < 16) @(negedge clk);
+    repeat (8) begin
+      @(negedge clk);
+      if (!busy || rsp_valid || store_completions != 0)
+        $fatal(1, "window store completed before write ACKs");
+    end
+    test_window_ack_stall = 1'b0;
+    receive('0, 4);
+    issue(ST16, broadcast(497), '0);
+    receive('1);
+    // A rejected transfer must preserve memory. Replace staging before reloading.
+    issue(SET, '0, '0);
+    receive('0);
+    issue(ST16, broadcast(1), '0, 32'hffff_fffe);
+    receive('1);
+    issue(LD16, broadcast(1), '0);
+    receive('0, 3);
+    for (int offset = 0; offset < 16; offset++) begin
+      for (int lane = 0; lane < 32; lane++) begin
+        indices[lane] = (lane + offset) % 16;
+        expected[lane] = slot_word(lane, indices[lane]);
+      end
+      issue(GET, indices, '0);
+      receive(expected);
+    end
+    indices[0] = 32'h1000_0000;
+    expected[0] = '1;
+    issue(GET, indices, '0);
+    receive(expected);
+
+    // The adjacent unwritten cell is masked, while all initialized cells survive.
+    issue(LD16, '0, '0);
+    receive('0);
+    issue(GET, '0, '0);
+    receive('1);
+    issue(GET, broadcast(1), '0);
+    for (int lane = 0; lane < 32; lane++) expected[lane] = slot_word(lane, 0);
+    receive(expected);
+    issue(READ_OP, broadcast(17), '0);
+    receive('1);
+
+    issue(LD16, broadcast(497), '0);
+    receive('1);
+    issue(GET, broadcast(1), '0);
+    receive('1);
+    issue(ST16, broadcast(1), '0);
+    receive('1);
+    if (window_requests != requests_before + 3 || window_beats != reads_before + 32 ||
+        store_beats != 16 || store_completions != 1)
+      $fatal(1, "unexpected backend transactions for register window");
+
+    // A window store can supply old C. A single missing column blocks accumulation.
+    for (int lane = 0; lane < 32; lane++) data[lane] = signed_cell(lane, 2);
+    for (int slot = 0; slot < 16; slot++) begin
+      issue(SET, broadcast(slot), data);
+      receive('0);
+    end
+    for (int base = 16; base < 64; base += 16) begin
+      issue(ST16, broadcast(base), '0);
+      receive('0);
+    end
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE | ACCUMULATE));
+    receive('1); // The first unaligned store began at column 1.
+    issue(ST16, '0, '0);
+    receive('0);
+    fill_operand(1'b0, A_BASE, 8);
+    fill_operand(1'b1, B_BASE, 16);
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE | ACCUMULATE));
+    receive('0);
+    issue(READ_OP, broadcast(63), '0);
+    for (int lane = 0; lane < 32; lane++) expected[lane] = signed_cell(lane, 2 + product(lane, 63, 1'b0));
+    receive(expected);
+    if (launches != 9 || completions != 9 || store_beats != 80 || store_completions != 5)
+      $fatal(1, "window-initialized accumulator failed to drain");
   endtask
 
   // Delay the selected response at the source before its first valid edge.
@@ -226,6 +341,7 @@ module tb_openbpu4_tc;
     test_barrier_stall = 1'b0;
     test_smem_rsp_stall = 1'b0;
     rst_n = 1'b0;
+    test_window_ack_stall = 1'b0;
     cta_clear = 1'b0;
     req_valid = 1'b0;
     rsp_ready = 1'b0;
@@ -358,8 +474,10 @@ module tb_openbpu4_tc;
     if (accepts != replies || launches != 8 || completions != 8 ||
         smem_reads != 192 || smem_replies != 192 || window_beats != 5120)
       $fatal(1, "transaction count mismatch");
-    $display("PASS adapter: %0d requests/replies, %0d completions, 10240 checked cells, %0d window beats, %0d wait stall cycles, %0d full-queue stall cycles",
-             replies, completions, window_beats, wait_stalls, mma_stalls);
+    check_window();
+    if (accepts != replies || busy) $fatal(1, "window response count or drain mismatch");
+    $display("PASS adapter: %0d requests/replies, %0d MMA completions, 10272 MMA cells, 512 raw window words, %0d load beats, %0d store beats, %0d wait stall cycles, %0d full-queue stall cycles",
+             replies, completions, window_beats, store_beats, wait_stalls, mma_stalls);
     $finish;
   end
 endmodule

@@ -11,11 +11,12 @@ module openbpu4_tc
 `ifdef OPENBPU4_TC_TEST_STALLS
   input  logic               test_barrier_stall,
   input  logic               test_smem_rsp_stall,
+  input  logic               test_window_ack_stall,
 `endif
   output logic               busy,
   input  logic               req_valid,
   output logic               req_ready,
-  input  logic [1:0]         req_op,
+  input  logic [2:0]         req_op,
   input  logic [31:0]        req_mask,
   input  logic [31:0][31:0]  req_rs1,
   input  logic [31:0][31:0]  req_rs2,
@@ -23,17 +24,15 @@ module openbpu4_tc
   input  logic               rsp_ready,
   output logic [31:0][31:0]  rsp_data
 );
-  localparam logic [1:0] OP_STORE = 2'd0;
-  localparam logic [1:0] OP_MMA   = 2'd1;
-  localparam logic [1:0] OP_WAIT  = 2'd2;
-  localparam logic [1:0] OP_READ  = 2'd3;
+  localparam logic [2:0] OP_STORE = 3'd0, OP_MMA = 3'd1, OP_WAIT = 3'd2, OP_READ = 3'd3,
+                         OP_SET = 3'd4, OP_GET = 3'd5, OP_LD16 = 3'd6, OP_ST16 = 3'd7;
 
-  typedef enum logic [1:0] {IDLE, READ_WINDOW, RESPONSE} state_e;
+  typedef enum logic [2:0] {IDLE, READ_WINDOW, LOAD_WINDOW, STORE_WINDOW, STORE_ACK, RESPONSE} state_e;
   state_e state_q;
-  // Every MMA writes 16 aligned groups of four complete columns.
-  logic [TMEM_COLS/4-1:0] written_groups_q;
-  logic [8:0] d_column;
-  logic [6:0] d_group;
+  logic [TMEM_COLS-1:0] written_columns_q;
+  logic [8:0] d_column, window_base_q;
+  logic [15:0] slot_valid_q;
+  logic [31:0][31:0] slots [16];
   logic [3:0] requested_beat_q, beat_q;
   logic [31:0][31:0] result_q;
 
@@ -41,13 +40,16 @@ module openbpu4_tc
   logic cmd_valid, cmd_ready;
   logic [31:0] cmd_status;
   logic window_valid, window_ready, beat_valid;
+  logic store_beat_ready, store_done_valid;
+  logic [31:0] store_status;
   logic [31:0][31:0] beat_data;
 
   logic rs1_uniform, rs2_uniform, legal, can_issue, req_fire;
-  logic accumulate;
+  logic accumulate, is_window, touches_only_slots;
   assign accumulate = req_rs2[0][31];
   assign d_column = req_rs1[0][24:16];
-  assign d_group = d_column[8:2];
+  assign is_window = (req_op == OP_READ) || (req_op == OP_LD16) || (req_op == OP_ST16);
+  assign touches_only_slots = (req_op == OP_SET) || (req_op == OP_GET);
   assign rs1_uniform = (req_rs1 == {32{req_rs1[0]}});
   assign rs2_uniform = (req_rs2 == {32{req_rs2[0]}});
   always_comb begin
@@ -56,23 +58,27 @@ module openbpu4_tc
       OP_STORE: legal &= rs1_uniform && (req_rs1[0][31:16] == 16'd0)
                                      && (req_rs1[0][6:0] == 7'd0);
       OP_MMA:   legal &= rs1_uniform && rs2_uniform && (cmd_status == 32'd0)
-                                     && (!accumulate || (&written_groups_q[d_group +: 16]));
+                                     && (!accumulate || (&written_columns_q[d_column +: 64]));
       OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'(TMEM_COLS))
-                                     && written_groups_q[req_rs1[0][8:2]];
-      OP_WAIT:  ;
+                                     && written_columns_q[req_rs1[0][8:0]];
+      OP_SET:   legal &= rs1_uniform && (req_rs1[0] < 32'd16);
+      OP_LD16, OP_ST16:
+                legal &= rs1_uniform && (req_rs1[0] <= 32'(TMEM_COLS - 16))
+                                     && ((req_op != OP_ST16) || (&slot_valid_q));
+      OP_WAIT, OP_GET: ;
       default:  legal = 1'b0;
     endcase
   end
 
-  // The backend orders queued MMA accesses to D. STORE, READ and WAIT observe
-  // all prior MMA completions, including a barrier event held under backpressure.
+  // The backend orders queued MMAs. Private window slots can be accessed
+  // during MMA execution. TMEM transfers, scratchpad stores and WAIT drain first.
   assign busy         = backend_busy || (state_q != IDLE);
   assign can_issue    = rst_n && !cta_clear && (state_q == IDLE)
-                              && (!backend_busy || (legal && (req_op == OP_MMA)));
+                              && (!backend_busy || (legal && ((req_op == OP_MMA) || touches_only_slots)));
   assign cmd_valid    = can_issue && req_valid && legal && (req_op == OP_MMA);
-  assign window_valid = can_issue && req_valid && legal && (req_op == OP_READ);
+  assign window_valid = can_issue && req_valid && legal && is_window;
   assign req_ready    = can_issue && (!legal || (req_op != OP_MMA) || cmd_ready)
-                                  && (!legal || (req_op != OP_READ) || window_ready);
+                                  && (!legal || !is_window || window_ready);
   assign req_fire     = req_valid && req_ready;
   assign rsp_valid    = (state_q == RESPONSE);
   assign rsp_data     = result_q;
@@ -80,28 +86,64 @@ module openbpu4_tc
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
       state_q           <= IDLE;
-      written_groups_q  <= '0;
+      written_columns_q <= '0;
+      slot_valid_q      <= '0;
+      window_base_q     <= '0;
       beat_q            <= '0;
       requested_beat_q  <= '0;
     end else begin
       if (req_fire) begin
-        if (legal && (req_op == OP_MMA)) written_groups_q[d_group +: 16] <= '1;
-        if (legal && (req_op == OP_READ)) begin
-          requested_beat_q <= req_rs1[0][3:0];
-          beat_q <= '0;
-          state_q <= READ_WINDOW;
-        end else begin
-          result_q <= legal ? '0 : '1;
-          state_q <= RESPONSE;
+        state_q  <= RESPONSE;
+        result_q <= legal ? '0 : '1;
+        if (req_op == OP_LD16) slot_valid_q <= '0;
+        if (legal) begin
+          case (req_op)
+            OP_MMA: written_columns_q[d_column +: 64] <= '1;
+            OP_SET: slot_valid_q[req_rs1[0][3:0]] <= 1'b1;
+            OP_GET: begin
+              for (int lane = 0; lane < 32; lane++) begin
+                if ((req_rs1[lane] < 32'd16) && slot_valid_q[req_rs1[lane][3:0]])
+                  result_q[lane] <= slots[req_rs1[lane][3:0]][lane];
+                else result_q[lane] <= '1;
+              end
+            end
+            OP_READ, OP_LD16, OP_ST16: begin
+              window_base_q <= req_rs1[0][8:0];
+              requested_beat_q <= req_rs1[0][3:0];
+              beat_q <= '0;
+              case (req_op)
+                OP_READ: state_q <= READ_WINDOW;
+                OP_LD16: state_q <= LOAD_WINDOW;
+                default: state_q <= STORE_WINDOW;
+              endcase
+            end
+            default: ;
+          endcase
         end
-      end else if ((state_q == READ_WINDOW) && beat_valid) begin
-        if (beat_q == requested_beat_q) result_q <= beat_data;
+      end else if (((state_q == READ_WINDOW) || (state_q == LOAD_WINDOW)) && beat_valid) begin
+        if ((state_q == READ_WINDOW) && (beat_q == requested_beat_q)) result_q <= beat_data;
+        if ((state_q == LOAD_WINDOW) && (beat_q == 4'd15)) slot_valid_q <= '1;
         if (beat_q == 4'd15) state_q <= RESPONSE;
         beat_q <= beat_q + 4'd1;
+      end else if ((state_q == STORE_WINDOW) && store_beat_ready) begin
+        if (beat_q == 4'd15) state_q <= STORE_ACK;
+        beat_q <= beat_q + 4'd1;
+      end else if ((state_q == STORE_ACK) && store_done_valid) begin
+        if (store_status == 32'd0) written_columns_q[window_base_q +: 16] <= '1;
+        result_q <= {32{store_status}};
+        state_q <= RESPONSE;
       end else if (rsp_valid && rsp_ready) begin
         state_q <= IDLE;
       end
     end
+  end
+
+  // One word bank per lane permits independently indexed GETs. Mutable slots
+  // are private to this warp and stay frozen while a STORE_WINDOW is active.
+  always_ff @(posedge clk) begin
+    if (req_fire && legal && (req_op == OP_SET)) slots[req_rs1[0][3:0]] <= req_rs2;
+    if ((state_q == LOAD_WINDOW) && beat_valid)
+      slots[beat_q] <= written_columns_q[window_base_q + 9'(beat_q)] ? beat_data : '1;
   end
 
   // The SRAM read register and its tag form one elastic response slot.
@@ -139,12 +181,19 @@ module openbpu4_tc
   end
 
   logic [7:0] unused_bar_addr;
-  logic unused_st_beat_ready, unused_st_done_valid;
-  logic [31:0] unused_st_status;
+  logic [TMEM_BANKS-1:0] ack_stall;
+`ifdef OPENBPU4_TC_TEST_STALLS
+  localparam bit ENABLE_STALLS = 1'b1;
+  assign ack_stall = {TMEM_BANKS{test_window_ack_stall}};
+`else
+  localparam bit ENABLE_STALLS = 1'b0;
+  assign ack_stall = '0;
+`endif
   vbw_perf_t unused_perf;
   vbw_trace_t unused_trace;
 
-  vbw_subsystem_top #(.NUM_WIN_PORTS(1), .LOCAL_MEM_BYTES(65536)) u_backend (
+  vbw_subsystem_top #(.NUM_WIN_PORTS(1), .LOCAL_MEM_BYTES(65536),
+                      .ENABLE_TEST_STALLS(ENABLE_STALLS)) u_backend (
     .clk,
     .rst_n,
     .cmd_req_valid           (cmd_valid),
@@ -172,18 +221,18 @@ module openbpu4_tc
     .smem_rd_rsp_tag         (smem_rsp_tag_q),
     .win_req_valid           (window_valid),
     .win_req_ready           (window_ready),
-    .win_req_is_store        (1'b0),
+    .win_req_is_store        (req_op == OP_ST16),
     .win_req_tmask           (32'hffff_ffff),
-    .win_req_base            ({23'd0, req_rs1[0][8:4], 4'd0}),
+    .win_req_base            ((req_op == OP_READ) ? {23'd0, req_rs1[0][8:4], 4'd0} : req_rs1[0]),
     .win_req_base_uniform    (1'b1),
-    .win_st_beat_valid       (1'b0),
-    .win_st_beat_ready       (unused_st_beat_ready),
-    .win_st_beat_data        ('0),
-    .win_st_done_valid       (unused_st_done_valid),
-    .win_st_done_ready       (1'b1),
-    .win_st_done_status      (unused_st_status),
+    .win_st_beat_valid       (state_q == STORE_WINDOW),
+    .win_st_beat_ready       (store_beat_ready),
+    .win_st_beat_data        (slots[beat_q]),
+    .win_st_done_valid       (store_done_valid),
+    .win_st_done_ready       (state_q == STORE_ACK),
+    .win_st_done_status      (store_status),
     .win_ld_beat_valid       (beat_valid),
-    .win_ld_beat_ready       (state_q == READ_WINDOW),
+    .win_ld_beat_ready       ((state_q == READ_WINDOW) || (state_q == LOAD_WINDOW)),
     .win_ld_beat_data        (beat_data),
     .cta_busy_o              (backend_busy),
     .perf_o                  (unused_perf),
@@ -192,14 +241,14 @@ module openbpu4_tc
     .test_tmem_rd_stall_i    ('0),
     .test_tmem_rd_rsp_stall_i('0),
     .test_tmem_wr_stall_i    ('0),
-    .test_tmem_wr_ack_stall_i('0)
+    .test_tmem_wr_ack_stall_i(ack_stall)
   );
 
 `ifndef SYNTHESIS
   // Release is a scheduler handshake only after every accepted request has retired.
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |-> !busy);
   assert property (@(posedge clk) disable iff (!rst_n)
-                   barrier_valid |-> busy && !(req_fire && (req_op != OP_MMA)));
+                   barrier_valid |-> busy && !(req_fire && (req_op != OP_MMA) && !touches_only_slots));
   assert property (@(posedge clk) disable iff (!rst_n)
                    rsp_valid && !rsp_ready |=> rsp_valid && $stable(rsp_data));
 `endif

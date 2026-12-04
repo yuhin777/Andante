@@ -93,6 +93,57 @@ def check_overlap(timeline, arrivals, done, begins, ends, records, held, transac
           "2048 accumulated and 2048 overwritten FP32 values with dependent copies")
 
 
+def window_word(lane, slot):
+    return (0x9a020000 + slot*0x10100) ^ ((lane << 11) | lane)
+
+
+def check_windows(timeline, arrivals, trace):
+    # Each host PC must own exactly one completed backend transfer. A scalar
+    # read selects one column after draining the aligned 16-column window.
+    cases = [("store_window", 495, True), ("load_window", 495, False)]
+    cases.extend((f"scalar{i}", (495+i) & ~15, False) for i in range(16))
+    cases.extend((name, base, False) for name, base in (
+        ("load_shifted", 496), ("load_before_release", 495), ("fresh_load", 495)))
+    require(len(trace["WIN"]) == len(cases), f"unexpected window request count {len(trace['WIN'])}")
+    matched = defaultdict(int)
+    for (event, base, store), (request, fields) in zip(cases, trace["WIN"]):
+        require(arrivals[event] <= request <= timeline[event] and int(fields["base"]) == base and
+                int(fields["store"]) == store, f"{event} window request mismatch at {request}")
+        kind = "WDATA" if store else "RDATA"
+        beats = [(edge, f) for edge, f in trace[kind] if request <= edge <= timeline[event]]
+        require(len(beats) == 16, f"{event} transferred {len(beats)} beats")
+        matched[kind] += len(beats)
+        for slot, (edge, payload) in enumerate(beats):
+            require(request < edge and (slot == 0 or beats[slot-1][0] < edge),
+                    f"{event} unordered beat {slot}")
+            column = base + slot
+            # TMEM contents outside written columns are unspecified at this port.
+            # The adapter masks their architectural GET results.
+            if event != "fresh_load" and 495 <= column <= 510:
+                words = sum(window_word(lane, column-495) << (32*lane) for lane in range(32))
+                require(int(payload["data"], 16) == words, f"{event} raw beat {slot} payload")
+        if store:
+            require(len(trace["WDONE"]) == 1, f"store completions: {trace['WDONE']}")
+            complete, status = trace["WDONE"][0]
+            require(beats[-1][0] < complete <= timeline[event] and int(status["status"], 16) == 0,
+                    "store retired before backend completion or returned an error")
+            # Columns 495..510 cover five physical four-cell words per row.
+            # Each bank supplies two row halves for every word.
+            for bank in range(16):
+                grants, acks = ([edge for edge, f in trace[label]
+                                 if int(f["mask"], 16) & (1 << bank)]
+                                for label in ("WGRANT", "WACK"))
+                require(len(grants) == len(acks) == 10 and
+                        all(request < grant < ack < complete for grant, ack in zip(grants, acks)),
+                        f"bank {bank}: store completion {complete}, grants {grants}, ACKs {acks}")
+    require(all(len(trace[kind]) == matched[kind] for kind in ("WDATA", "RDATA")),
+            "unexpected backend window beats")
+    print("PASS x16 raw lane words: one load request / 16 beats for 512 words; "
+          "the same scalar reads used 16 requests / 256 beats")
+    print(f"LD16 admission through last GET copy {timeline['get_copy15'] - arrivals['load_window']} "
+          f"cycles; scalar READ admission through last copy {timeline['scalar_copy15'] - arrivals['scalar0']}")
+
+
 def check(build, mode):
     events = {int(pc): event for pc, event in
               json.loads((build / "events.json").read_text()).items()}
@@ -103,8 +154,9 @@ def check(build, mode):
     records = defaultdict(list)
     held = []
     transactions = []
+    windows = defaultdict(list)
     for line in (build / "kernel.log").open():
-        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
+        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
         if not match:
             continue
         fields = dict(re.findall(r"(\w+)=\s*([0-9a-fA-F]+)", line[match.end():]))
@@ -118,6 +170,8 @@ def check(build, mode):
             records[kind].append((cycle, int(fields["id"])))
         elif kind in ("ACK", "CREAD"):
             transactions.append((kind, cycle, fields))
+        elif kind in ("WIN", "WDATA", "RDATA", "WDONE", "WGRANT", "WACK"):
+            windows[kind].append((cycle, fields))
         elif kind == "FULL":
             held.append((cycle, int(fields["a"], 16), int(fields["b"], 16)))
         elif kind == "CTA_BEGIN":
@@ -140,7 +194,7 @@ def check(build, mode):
         return
 
     begin_ids = [tag for _, tag in begins]
-    cta_count = 2 if mode == "integrated" else 1
+    cta_count = 2 if mode in ("integrated", "window") else 1
     require(len(begins) == len(ends) == cta_count, f"CTA begins/ends {begins}/{ends}")
     require(begin_ids == [tag for _, tag in ends], f"CTA ownership {begins}/{ends}")
     if cta_count == 2:
@@ -187,6 +241,14 @@ def check(build, mode):
             low, high = weights[tile[1]]
             expected = [fp32(low*product(row, column, 0) + high*product(row, column, 1))
                         for row in range(32)]
+        elif mode == "window" and (slot := re.fullmatch(r"(get|scalar)(_copy)?(\d+)", event)):
+            expected = [window_word(lane, int(slot[3])) for lane in range(32)]
+        elif event in ("get_divergent", "get_mixed_range"):
+            expected = [window_word(lane, lane%16) if event == "get_divergent" or lane < 16
+                        else 0xffffffff for lane in range(32)]
+        elif event.startswith("shifted"):
+            slot = int(event.removeprefix("shifted"))
+            expected = [window_word(lane, slot+1) if slot < 15 else 0xffffffff for lane in range(32)]
         elif event == "fresh_read" or event.startswith("invalid_"):
             expected = [0xffffffff] * 32
         else:
@@ -195,6 +257,10 @@ def check(build, mode):
             require(observed == want,
                     f"{event} lane {lane} cycle {cycle}: got {observed:08x}, expected {want:08x}")
 
+    if mode == "window":
+        require(not records["ACCEPT"] and not done, "unexpected MMA for window transfer")
+        check_windows(timeline, arrivals, windows)
+        return
     if mode == "d-base":
         launches = ("low_first", "high_first", "low_acc", "high_acc")
         require([edge for edge, _ in records["ACCEPT"]] == [arrivals[k] for k in launches],
@@ -241,7 +307,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

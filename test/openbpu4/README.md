@@ -60,3 +60,21 @@ twice the second product. Every read also feeds a dependent register copy.
 Require invalid status for an accumulation at D=8 (four of its columns have no
 writer), overwrites at D=3 and 452, an A operand with reserved bit 25 set, and
 reads at 3, 68, 447 and 512. Only the four legal launches may reach the backend.
+
+## x16 TMEM windows
+
+The `window` program stages 512 distinct raw words through sixteen SETs,
+stores them at unaligned column 495, clears staging with an invalid load, and
+reloads them with a single LD16. Compare every GET and dependent copy with
+the input words. Compare the same 512 words and copies using sixteen scalar
+reads. Each x16 transfer must use one backend request and exactly 16 beats.
+The scalar comparison must use sixteen requests and 256 beats. A store status
+can retire only after the backend's store completion handshake. Check that all
+160 bank writes receive acknowledgements before that completion.
+
+Check lane-selected GET indices, including mixed in-range and out-of-range
+lanes. A load at 496 contains fifteen written columns and one unwritten
+column at 511. Reject an incomplete store, nonuniform SET/LD16/ST16, an
+out-of-range SET, and loads/stores at 497. Invalid loads clear the previous
+snapshot. The succeeding CTA must see empty staging and unwritten TMEM,
+including every column stored by its predecessor.

@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-// All 32 lanes execute together. Scratchpad byte addresses and TMEM columns
-// are uniform across the warp. Each lane supplies or receives one 32-bit word.
+// All 32 lanes execute together. Scratchpad addresses, TMEM base columns and
+// SET slot indices are uniform. Each lane can select its own GET slot.
 static inline uint32_t ob4_store_line(uint32_t byte_address, uint32_t lane_word) {
     uint32_t status;
     __asm__ volatile (".insn r 0x5b, 0, 0, %0, %1, %2"
@@ -46,6 +46,34 @@ static inline uint32_t ob4_read_column(uint32_t column) {
     __asm__ volatile (".insn r 0x5b, 3, 0, %0, %1, x0"
                       : "=r"(bits) : "r"(column) : "memory");
     return bits;
+}
+
+static inline uint32_t ob4_window_set(uint32_t slot, uint32_t lane_word) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 4, 0, %0, %1, %2"
+                      : "=r"(status) : "r"(slot), "r"(lane_word) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_window_get(uint32_t lane_slot) {
+    uint32_t bits;
+    __asm__ volatile (".insn r 0x5b, 5, 0, %0, %1, x0"
+                      : "=r"(bits) : "r"(lane_slot) : "memory");
+    return bits;
+}
+
+static inline uint32_t ob4_load16(uint32_t base_column) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 6, 0, %0, %1, x0"
+                      : "=r"(status) : "r"(base_column) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_store16(uint32_t base_column) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 7, 0, %0, %1, x0"
+                      : "=r"(status) : "r"(base_column) : "memory");
+    return status;
 }
 
 #endif
