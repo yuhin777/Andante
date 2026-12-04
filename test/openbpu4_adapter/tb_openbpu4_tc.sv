@@ -4,6 +4,8 @@ module tb_openbpu4_tc;
   typedef logic [31:0][31:0] warp_t;
   localparam logic [1:0] STORE = 2'd0, MMA = 2'd1, WAIT_OP = 2'd2, READ_OP = 2'd3;
   localparam int A_BASE = 62464, B_BASE = 63488;
+  localparam int A_SECOND = 0, B_SECOND = 1024;
+  localparam logic [31:0] ACCUMULATE = 32'h8000_0000;
 
   bit clk;
   always #5 clk = !clk;
@@ -48,19 +50,23 @@ module tb_openbpu4_tc;
     return {1'b0, 8'(127 + exponent), normalized[22:0]};
   endfunction
 
-  function automatic logic [31:0] expected_cell(input int row, col);
+  function automatic logic [31:0] expected_cell(input int row, col, input bit accumulated);
     logic [31:0] magnitude;
-    magnitude = float_bits(1 + col + 3 * (row % 16));
+    int sum;
+    sum = 1 + col + 3 * (row % 16);
+    if (accumulated) sum += 9 + col + 3 * ((row + 1) % 16);
+    magnitude = float_bits(sum);
     return {(row >= 16), magnitude[30:0]};
   endfunction
 
-  function automatic logic [15:0] operand(input bit is_b, input int row_or_col, k);
+  function automatic logic [15:0] operand(input bit is_b, input int row_or_col, k,
+                                          input bit second);
     logic [31:0] magnitude;
     if (is_b) begin
-      magnitude = float_bits(1 + row_or_col + 3 * k);
+      magnitude = float_bits((second ? 9 : 1) + row_or_col + 3 * k);
       return magnitude[31:16];
     end
-    if (k != row_or_col % 16) return 16'd0;
+    if (k != (row_or_col + (second ? 1 : 0)) % 16) return 16'd0;
     return (row_or_col >= 16) ? 16'hbf80 : 16'h3f80;
   endfunction
 
@@ -97,17 +103,32 @@ module tb_openbpu4_tc;
     rsp_ready = 1'b0;
   endtask
 
-  task automatic fill_operand(input bit is_b, input int base_addr, num_lines);
+  task automatic fill_operand(input bit is_b, input int base_addr, num_lines,
+                              input bit second = 1'b0);
     warp_t words;
     int index, k;
     for (int line = 0; line < num_lines; line++) begin
       for (int lane = 0; lane < 32; lane++) begin
         index = 4 * line + lane / 8;
         k = 2 * (lane % 8);
-        words[lane] = {operand(is_b, index, k + 1), operand(is_b, index, k)};
+        words[lane] = {operand(is_b, index, k + 1, second), operand(is_b, index, k, second)};
       end
       issue(STORE, broadcast(base_addr + 128 * line), words);
       receive('0, line % 3);
+    end
+  endtask
+
+  task automatic read_tile(input bit accumulated);
+    warp_t expected;
+    int starting_beats;
+    starting_beats = window_beats;
+    for (int col = 0; col < 64; col++) begin
+      for (int lane = 0; lane < 32; lane++)
+        expected[lane] = expected_cell(lane, col, accumulated);
+      issue(READ_OP, broadcast(col), '0);
+      receive(expected, col % 6);
+      if (window_beats != starting_beats + 16 * (col + 1))
+        $fatal(1, "window failed to drain");
     end
   endtask
 
@@ -133,7 +154,7 @@ module tb_openbpu4_tc;
   endtask
 
   initial begin
-    warp_t expected, divergent;
+    warp_t divergent;
     test_barrier_stall = 1'b0;
     test_smem_rsp_stall = 1'b0;
     rst_n = 1'b0;
@@ -149,6 +170,8 @@ module tb_openbpu4_tc;
     receive('1);
     fill_operand(1'b0, A_BASE, 8);
     fill_operand(1'b1, B_BASE, 16);
+    fill_operand(1'b0, A_SECOND, 8, 1'b1);
+    fill_operand(1'b1, B_SECOND, 16, 1'b1);
 
     // Invalid stores alias valid data if the implementation truncates the address.
     issue(STORE, broadcast(B_BASE + 65536), '0);
@@ -164,6 +187,8 @@ module tb_openbpu4_tc;
     issue(MMA, broadcast(A_BASE), divergent);
     receive('1);
     issue(MMA, broadcast(A_BASE), broadcast(B_BASE + 128));
+    receive('1);
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE | ACCUMULATE));
     receive('1);
     if (launches != 0) $fatal(1, "rejected MMA reached backend");
 
@@ -187,37 +212,43 @@ module tb_openbpu4_tc;
       $fatal(1, "first launch failed to retire once with all operands");
     receive('0, 3);
 
-    for (int col = 0; col < 64; col++) begin
-      for (int lane = 0; lane < 32; lane++) expected[lane] = expected_cell(lane, col);
-      issue(READ_OP, broadcast(col), '0);
-      receive(expected, col % 6);
-      if (window_beats != 16 * (col + 1)) $fatal(1, "window failed to drain");
-    end
+    read_tile(1'b0);
     issue(READ_OP, broadcast(64), '0);
     receive('1);
     if (window_beats != 1024) $fatal(1, "invalid column opened a window");
+
+    issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE | 32'h0001_0000));
+    receive('1);
+    divergent = broadcast(B_SECOND | ACCUMULATE);
+    divergent[0] = B_SECOND;
+    issue(MMA, broadcast(A_SECOND), divergent);
+    receive('1);
+    if (launches != 1) $fatal(1, "malformed descriptor reached backend");
 
     issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
     receive('0);
     if (!busy || completions != 1) $fatal(1, "unsettled launch lost busy");
     // Present another descriptor immediately and hold it until the first retires.
-    issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+    issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
     if (mma_stalls == 0 || completions != 2 || launches != 3 || !rsp_valid)
       $fatal(1, "consecutive launch accepted before predecessor retirement");
     receive('0);
     issue(WAIT_OP, '0, '0);
     if (completions != 3 || wait_stalls == 0) $fatal(1, "wait bypassed backend");
     receive('0, 4);
+    read_tile(1'b1);
     if (busy) $fatal(1, "idle CTA failed to release");
     cta_clear = 1'b1;
     @(negedge clk);
     cta_clear = 1'b0;
     issue(READ_OP, '0, '0);
     receive('1);
+    issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
+    receive('1);
     if (accepts != replies || launches != 3 || completions != 3 ||
         smem_reads != 72 || smem_replies != 72)
       $fatal(1, "transaction count mismatch");
-    $display("PASS adapter: %0d requests/replies, %0d completions, 2048 cells, %0d window beats, %0d wait stall cycles, %0d consecutive-launch stall cycles",
+    $display("PASS adapter: %0d requests/replies, %0d completions, 2048 overwrite and 2048 accumulate cells, %0d window beats, %0d wait stall cycles, %0d consecutive-launch stall cycles",
              replies, completions, window_beats, wait_stalls, mma_stalls);
     $finish;
   end

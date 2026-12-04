@@ -1,0 +1,20 @@
+# OpenBPU4 execution coverage
+
+The Vortex reference is Andante `1c72dd19002f4d6cc0fe1fd41df3eb76f8a5989f`. The OpenBPU4 starting point is `ccc63a3e111618b7bc8b4469fb27b4f67492eb4c`, the open head of [PR 11](https://github.com/yuhin777/Andante/pull/11). Host builds pin OpenBPU3-SM at `ac278aba83030a5e9eae072d4fb351a00e04ce37`. Each new PR targets its predecessor until the dependency is merged.
+
+| Observable behavior | Vortex reference | OpenBPU4 starting behavior | Acceptance workload |
+| --- | --- | --- | --- |
+| Cross-K accumulation | MMA descriptor flag 1 selects old D as C | Adapter fixes flags to zero | Stage two distinct K16 pairs, overwrite, wait, accumulate, wait, then read all 2,048 cells |
+| Two commands in flight | Two command records, ordered completion, dependency tracking | Adapter blocks every tensor instruction while the backend is busy | Submit the same pair without a wait, hold a third request at full capacity and check acceptance, D and completions |
+| Selectable D | D has a four-column-aligned base | Adapter fixes D at zero | Write two independent tiles and read both after completion |
+| TMEM window transfers | Per warp, 16 columns per x16 load or store | Each scalar read drains 16 beats and retains one column; stores are disconnected | Warp writes and reads lane- and column-distinguishing data; count actual window requests and beats |
+| Overlapped panel copies | DXA reads global memory and writes a shared-memory panel | Explicit warp stores populate private scratchpad | Transfer at least three panels through two buffers, check overlap and the final use of each old buffer |
+| CTA transaction synchronization | Four resident warps can use CTA-local transaction barriers | One full warp and a whole-engine wait | Separate producer and consumer warps, check phase completion, visibility and owner reuse |
+| Block-scaled MXFP4 | K64 descriptor and TMEM E8M0 scale operands | Adapter selects BF16 and fixes scale columns | Load non-unit scales, issue K64 and compare the complete FP32 output |
+| Sparse attention | Two-case M3 kernel, shared fixture and precision oracle | Starting acceptance stops at a BF16 tile | Check scores, selected block IDs and final BF16 bits, align timing events, compare transfer, execution, synchronization and readback cycles |
+
+The [instruction contract](../../doc/vortex_blackwell/supported_instructions.md), [MMA queue](../../rtl/vortex_blackwell/vbw_cmd_queue.sv), [host adapter](../../rtl/openbpu4/openbpu4_tc.sv) and [M3 replay](../vortex/msa/README.md) are the comparison points. The host ISA can differ while preserving the observable data and ordering guarantees.
+
+## Cross-K accumulation
+
+The initial host rejected the flagged B operand at writeback cycle 898. Its D[0,0] was `0x42075580` instead of `0x42d27640`; all 2,048 sums differed. All 2,048 values in the separate overwrite check matched. With flag bit 1 routed into the shared backend, the same image passed both complete tiles and their dependent register copies. The three launch writebacks occurred at cycles 817, 898 and 3860, with completion transfers at 893, 974 and 3936. These are RTX 5080 Verilator simulation cycles.

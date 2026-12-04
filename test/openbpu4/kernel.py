@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the two bare-metal OpenBPU programs, without a cross toolchain."""
+"""Assemble bare-metal OpenBPU regression programs, without a cross toolchain."""
 import argparse
 import json
 from pathlib import Path
@@ -84,9 +84,9 @@ class Program:
         self.words.extend([0x6f] * (PASS // 4 - len(self.words)))  # jal x0,0
         self.words.extend([0x13] * ((FAIL + 512 - PASS) // 4))
 
-    def operand(self, base, lines, is_b):
+    def operand(self, base, lines, is_b, panel=0):
         # x1=TID, x2=TID/8, x3=2*(TID%8). Each warp fills one 128B line.
-        self.li(4, 0x4000 if is_b else 0x3f80)
+        self.li(4, 0x4000 + 0x80*panel if is_b else 0x3f80 + 8*panel)
         self.emit(imm(5, 3, 0) if is_b else imm(5, 3, 1, 1))
         self.emit(r(0x33, 5, 5, 4))
         self.emit(imm(16, 2, 0))
@@ -113,12 +113,15 @@ class Program:
                 self.emit(imm(10, 10, 128))
                 self.emit(imm(16, 16, 4))
 
-    def tile(self):
+    def start_tile(self):
         self.emit(START_WARP, "start")
         self.emit(r(0x33, 1, 0, 0, funct7=0x60), "tid")
         self.emit(imm(2, 1, 3, 5))
         self.emit(imm(3, 1, 7, 7))
         self.emit(imm(3, 3, 1, 1))
+
+    def tile(self):
+        self.start_tile()
         self.operand(0, 8, is_b=False)
         self.operand(1024, 16, is_b=True)
         self.li(10, 1024)
@@ -141,28 +144,62 @@ class Program:
         self.emit(END_WARP, "end2")
 
 
+    def read_tile(self, name):
+        for column in range(64):
+            self.emit(imm(11, 0, column))
+            self.emit(read_tmem(11, 12), f"{name}_column{column}")
+            self.emit(imm(13, 12, 0), f"{name}_copy{column}")
+
+    def cross_k(self):
+        self.start_tile()
+        self.operand(0, 8, is_b=False)
+        self.operand(1024, 16, is_b=True)
+        self.operand(3072, 8, is_b=False, panel=1)
+        self.operand(4096, 16, is_b=True, panel=1)
+        self.li(22, 1024)
+        self.li(23, 3072)
+        self.li(24, 4096 | (1 << 31))
+        self.emit(mma_bf16(0, 22, 20), "first")
+        self.emit(wait_mma(20), "first_wait")
+        self.emit(mma_bf16(23, 24, 21), "accumulate")
+        self.emit(wait_mma(20), "sum_wait")
+        self.read_tile("sum")
+        # Clear the mode bit and overwrite the live, nonzero destination.
+        self.li(24, 4096)
+        self.emit(mma_bf16(23, 24, 21), "overwrite")
+        self.emit(wait_mma(20), "overwrite_wait")
+        self.read_tile("overwrite")
+        self.emit(END_WARP, "end")
+
+
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
-def result(row, column):
+def product(row, column, panel):
     # Every term is dyadic and the complete sum fits FP32 exactly.
     def b(k):
         mantissa = 128 + k + (column if k < 2 else 0)
         return -mantissa if k == 1 else mantissa
 
-    return fp32(sum((128 + row + 2*k) * b(k) for k in range(16)) / 8192)
+    return sum((128 + 8*panel + row + 2*k) * b(k) for k in range(16)) * (1 << panel) / 8192
+
+
+def result(row, column):
+    return fp32(product(row, column, 0))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
     program.legacy()
     if args.mode == "integrated":
         program.tile()
+    elif args.mode == "cross-k":
+        program.cross_k()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))

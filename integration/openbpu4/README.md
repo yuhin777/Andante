@@ -9,11 +9,11 @@ All four instructions use the R-type custom-2 opcode `0x5b`, funct7 zero. Every 
 | funct3 | Operation | rs1 | rs2 | rd in each lane |
 | --- | --- | --- | --- | --- |
 | 0 | Store scratchpad line | 128-byte-aligned byte address | Lane's 32-bit word | Status |
-| 1 | Launch BF16 MMA | A byte base | B byte base | Admission status |
+| 1 | Launch BF16 MMA | A byte base | B byte base, bit 31 selects accumulation | Admission status |
 | 2 | Wait for MMA completion | x0 | x0 | Status |
 | 3 | Read TMEM column | Column 0–63 | x0 | FP32 bits for this lane's row |
 
-A store writes lane `i` at `address + 4*i`. Pack consecutive BF16 elements into the low and high halves of each word. A occupies 1,024 bytes with element `A[row,k]` at `a + 32*row + 2*k`. B occupies 2,048 bytes with element `B[k,column]` at `b + 32*column + 2*k`. Both bases must be 128-byte aligned and each entire operand must fit in the scratchpad. Software initializes all input lines before launch. The tensor unit computes D = A × B with an initial accumulator of zero.
+A store writes lane `i` at `address + 4*i`. Pack consecutive BF16 elements into the low and high halves of each word. A occupies 1,024 bytes with element `A[row,k]` at `a + 32*row + 2*k`. B occupies 2,048 bytes with element `B[k,column]` at `b + 32*column + 2*k`. Both bases must be 128-byte aligned and each entire operand must fit in the scratchpad. Software initializes all input lines before launch. The default MMA computes D = A × B. After an earlier MMA has initialized D in the same CTA, setting bit 31 of the B operand computes D = A × B + old D in FP32. Use the accumulation wrapper for subsequent K panels. The remaining B operand bits are the byte address. Accumulating before initialization returns the invalid status.
 
 A successful launch returns zero as soon as the descriptor has been accepted and its status can retire. Independent instructions can commit while the tensor unit is writing D. The next tensor operation waits for the previous command to drain. WAIT is valid on an idle unit. READ fetches a 16-column TMEM window and returns the selected column after draining all beats. An invalid operation returns `0xffffffff` in each responding lane. END waits for all accepted commands and responses to drain. CTA release then invalidates D. Scratchpad contents are unspecified on CTA entry.
 
@@ -30,3 +30,5 @@ test/openbpu4_adapter/run.sh
 ```
 
 The host regression fetches its program over the normal instruction-memory port. Its checks cover legacy MAT4X4, BF16 operand stores, launch retirement, independent register writeback before completion, all 2,048 TMEM results, consecutive launches and CTA release. The focused adapter regression exercises individual handshake boundaries.
+
+See the [execution coverage table](parity.md) for the pinned Vortex comparison and the [cross-K test](../../test/openbpu4/README.md) for the two-panel numerical oracle.

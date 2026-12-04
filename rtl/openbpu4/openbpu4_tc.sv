@@ -41,6 +41,8 @@ module openbpu4_tc
   logic [31:0][31:0] beat_data;
 
   logic rs1_uniform, rs2_uniform, legal, can_issue, req_fire;
+  logic accumulate;
+  assign accumulate = req_rs2[0][31];
   assign rs1_uniform = (req_rs1 == {32{req_rs1[0]}});
   assign rs2_uniform = (req_rs2 == {32{req_rs2[0]}});
   always_comb begin
@@ -48,7 +50,8 @@ module openbpu4_tc
     case (req_op)
       OP_STORE: legal &= rs1_uniform && (req_rs1[0][31:16] == 16'd0)
                                      && (req_rs1[0][6:0] == 7'd0);
-      OP_MMA:   legal &= rs1_uniform && rs2_uniform && (cmd_status == 32'd0);
+      OP_MMA:   legal &= rs1_uniform && rs2_uniform && (cmd_status == 32'd0)
+                                     && (!accumulate || tile_ready_q);
       OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'd64) && tile_ready_q;
       OP_WAIT:  ;
       default:  legal = 1'b0;
@@ -142,9 +145,9 @@ module openbpu4_tc
     .cmd_req_ready           (cmd_ready),
     .cmd_tmask0              (1'b1),
     .cmd_a                   (req_rs1[0]),
-    .cmd_b                   (req_rs2[0]),
+    .cmd_b                   ({1'b0, req_rs2[0][30:0]}),
     .cmd_d                   (32'd0),
-    .cmd_flags               (32'd0),
+    .cmd_flags               ({30'd0, accumulate, 1'b0}),
     .cmd_scale_a             (32'd0),
     .cmd_scale_b             (32'd0),
     .cmd_rs2_reserved        (32'd0),

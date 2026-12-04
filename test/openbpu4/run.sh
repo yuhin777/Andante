@@ -26,3 +26,9 @@ if ! "$build/obj/Vkernel_tb" "+image=$build/kernel.hex" > "$build/kernel.log" 2>
   exit 1
 fi
 python3 "$here/check_kernel.py" "$mode" "$build"
+if [[ $mode == integrated ]]; then
+  cross_k="$build/cross-k"
+  python3 "$here/kernel.py" cross-k "$cross_k"
+  "$build/obj/Vkernel_tb" "+image=$cross_k/kernel.hex" > "$cross_k/kernel.log" 2>&1
+  python3 "$here/check_kernel.py" cross-k "$cross_k"
+fi

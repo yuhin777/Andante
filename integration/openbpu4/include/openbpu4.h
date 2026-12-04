@@ -19,6 +19,11 @@ static inline uint32_t ob4_mma_bf16(uint32_t a_bytes, uint32_t b_bytes) {
     return status;
 }
 
+// Add this K16 product to a tile initialized by an earlier MMA in this CTA.
+static inline uint32_t ob4_mma_accum_bf16(uint32_t a_bytes, uint32_t b_bytes) {
+    return ob4_mma_bf16(a_bytes, b_bytes | UINT32_C(0x80000000));
+}
+
 static inline uint32_t ob4_wait(void) {
     uint32_t status;
     __asm__ volatile (".insn r 0x5b, 2, 0, %0, x0, x0" : "=r"(status) :: "memory");

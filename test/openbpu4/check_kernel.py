@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from kernel import BASE, result
+from kernel import BASE, fp32, product, result
 
 
 def require(condition, message):
@@ -52,11 +52,12 @@ def check(build, mode):
         return
 
     begin_ids = [tag for _, tag in begins]
-    require(len(begins) == len(ends) == 2, f"CTA begins/ends {begins}/{ends}")
+    cta_count = 1 if mode == "cross-k" else 2
+    require(len(begins) == len(ends) == cta_count, f"CTA begins/ends {begins}/{ends}")
     require(begin_ids == [tag for _, tag in ends], f"CTA ownership {begins}/{ends}")
-    require(begins[0][0] < ends[0][0] < begins[1][0] < ends[1][0],
-            "CTA allocation and release overlapped")
-    require(len(done) == 3, f"expected one backend completion per MMA, got {done}")
+    if cta_count == 2:
+        require(begins[0][0] < ends[0][0] < begins[1][0] < ends[1][0],
+                "CTA allocation and release overlapped")
     timeline = {}
     for pc, event in events.items():
         require(len(commits[pc]) == 1, f"{event} at {pc:x} retired {len(commits[pc])} times")
@@ -82,6 +83,11 @@ def check(build, mode):
         elif event.startswith(("column", "copy")):
             column = int(re.search(r"\d+$", event)[0])
             expected = [result(row, column) for row in range(32)]
+        elif re.fullmatch(r"(sum|overwrite)_(column|copy)\d+", event):
+            column = int(re.search(r"\d+$", event)[0])
+            expected = [fp32(product(row, column, 1) +
+                             (product(row, column, 0) if event.startswith("sum_") else 0))
+                        for row in range(32)]
         elif event == "fresh_read":
             expected = [0xffffffff] * 32
         else:
@@ -89,6 +95,19 @@ def check(build, mode):
         for lane, (observed, want) in enumerate(zip(lanes, expected)):
             require(observed == want,
                     f"{event} lane {lane} cycle {cycle}: got {observed:08x}, expected {want:08x}")
+
+    require(len(done) == 3, f"expected one backend completion per MMA, got {done}")
+    if mode == "cross-k":
+        require(begins[0][0] <= timeline["first"] < done[0] < timeline["first_wait"] <
+                timeline["accumulate"] < done[1] < timeline["sum_wait"] <
+                timeline["sum_column0"] <= timeline["sum_copy63"] < timeline["overwrite"] <
+                done[2] < timeline["overwrite_wait"] < timeline["overwrite_column0"] <=
+                timeline["overwrite_copy63"] <= ends[0][0], f"cross-K ordering: {done}")
+        print("PASS OpenBPU4 cross-K: 48 warp stores, 2048 accumulated FP32 values and "
+              "2048 overwritten FP32 values, including dependent copies")
+        print(f"launch WB {timeline['first']}/{timeline['accumulate']}/{timeline['overwrite']}, "
+              f"backend completions {done}")
+        return
 
     require(timeline["launch"] < timeline["independent"] < done[0] < timeline["wait"],
             f"independent commit or wait crossed completion boundary: {done[0]}")
@@ -106,7 +125,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)
