@@ -244,6 +244,13 @@ def check(build, mode):
         require(int(fields["mask"], 16) == 0xffffffff, f"{event} mask {fields['mask']}")
         if event == "tid":
             expected = list(range(32))
+        elif event.startswith("fma_"):
+            if event.startswith("fma_zero_infinity"):
+                expected = [0x7fc00000] * 32
+            elif event.startswith("fma_mixed"):
+                expected = [fp32(6.5 if lane % 2 else 0.5) for lane in range(32)]
+            else:
+                expected = [fp32(0.5)] * 32
         elif event == "independent":
             expected = list(range(73, 105))
         elif event.startswith(("column", "copy")):
@@ -284,6 +291,9 @@ def check(build, mode):
 
     if mode == "mx":
         check_mxfp4(timeline, arrivals, records, done, windows)
+        return
+    if mode == "fma-zero":
+        print("PASS FP32 fused multiply-add: signed zero, mixed lanes and zero times infinity")
         return
     if mode == "window":
         require(not records["ACCEPT"] and not done, "unexpected MMA for window transfer")
@@ -335,7 +345,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
+    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

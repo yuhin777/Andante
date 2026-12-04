@@ -92,3 +92,12 @@ Overwrite D at column 80 with the first scaled product, then accumulate the
 second into the same D. Compare all 2,048 FP32 words and dependent register
 copies after each WAIT with the [Vortex dot reference](../vortex_blackwell/reference.py).
 Every final cell differs from its first-panel result.
+
+## Scalar FMA in the attention epilogue
+
+After priming the scalar multiplier with 2 × 3, execute FMADD.S(+0,3,0.5)
+and FMADD.S(2,−0,0.5) on a full warp. Both must return 0.5 in every lane.
+Repeat with alternating zero and nonzero first operands, expecting 0.5 and
+6.5 in alternating lanes. Zero times infinity must still return canonical
+NaN. Compare the dependent integer copy of each result. These cases exercise
+the floating-point instructions used by the sparse-attention softmax.

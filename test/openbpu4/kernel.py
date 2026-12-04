@@ -330,6 +330,25 @@ class Program:
         self.read_tile("mx_final", D_BASE)
         self.emit(END_WARP, "end")
 
+    def fma_zero(self):
+        self.start_tile()
+        # Keep a known normal product in the multiply pipeline before each test.
+        for freg, bits in [(1, 0x40000000), (2, 0x40400000), (3, 0x3f000000),
+                           (4, 0), (5, 0x80000000), (9, 0x7f800000)]:
+            self.li(11, bits)
+            self.emit(r(0x53, freg, 11, 0, funct7=0x78))  # fmv.w.x
+        self.emit(imm(11, 1, 1, 7))
+        self.emit(imm(11, 11, 30, 1))
+        self.emit(r(0x53, 8, 11, 0, funct7=0x78))        # odd lanes hold 2.0
+        cases = [(4, 2, "fma_zero_a"), (1, 5, "fma_zero_b"), (8, 2, "fma_mixed"),
+                 (4, 9, "fma_zero_infinity")]
+        for a, b, name in cases:
+            self.emit(r(0x53, 6, 1, 2, 0, 0x08))          # fmul.s 2.0 * 3.0
+            self.emit((3 << 27) | r(0x43, 7, a, b))      # fmadd.s a,b,0.5
+            self.emit(r(0x53, 12, 7, 0, funct7=0x70), name)
+            self.emit(imm(13, 12, 0), name + "_copy")
+        self.emit(END_WARP, "end")
+
 
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
@@ -350,7 +369,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
+    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -365,6 +384,8 @@ def main():
         program.window()
     elif args.mode == "mx":
         program.mxfp4()
+    elif args.mode == "fma-zero":
+        program.fma_zero()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))

@@ -154,6 +154,49 @@ index cd393f8..baecf88 100755
  }
  
  class octetSrc (val bit: Int) extends Bundle {
+diff --git a/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala b/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
+index 632b34a..fed3191 100755
+--- a/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
++++ b/src/main/scala/nutcore/backend/fu/fpu/fudian/FADD.scala
+@@ -385,11 +385,11 @@ class FADD(inExpWidth: Int, inSigWidth: Int, outSigWidth: Int) extends Module {
+ 
+   val special_path_result = Mux(
+     special_path_hasNaN || special_path_inf_iv,
+-    Cat(0.U(1.W), Fill(inExpWidth + 1, 1.U(1.W)), 0.U((inSigWidth - 2).W)), //qNaN
++    Cat(0.U(1.W), Fill(inExpWidth + 1, 1.U(1.W)), 0.U((outSigWidth - 2).W)), //qNaN
+     Cat(                                                                //Inf
+       Mux(a_isInf, fp_a.sign, fp_b.sign),
+       ~0.U(inExpWidth.W),
+-      0.U((inSigWidth - 1).W)
++      0.U((outSigWidth - 1).W)
+     )
+   )
+   val special_path_fflags = Cat(special_path_iv, 0.U(4.W))
+diff --git a/src/main/scala/nutcore/backend/fu/fpu/fudian/FMUL.scala b/src/main/scala/nutcore/backend/fu/fpu/fudian/FMUL.scala
+index 9cdf5a2..ed693ce 100755
+--- a/src/main/scala/nutcore/backend/fu/fpu/fudian/FMUL.scala
++++ b/src/main/scala/nutcore/backend/fu/fpu/fudian/FMUL.scala
+@@ -224,14 +224,18 @@ class FMUL(val expWidth: Int, val sigWidth: Int) extends Module {
+   io.out.bits.result := Mux(special_case_happen, special_result, common_result)
+   io.out.bits.fflags := Mux(special_case_happen, special_fflags, common_fflags)
+ 
+-  io.out.bits.tofadd.fp_prod := s2_sign ##
++  // Special products bypass stage two. Forward the same signed product as
++  // the scalar result, widened to the internal significand precision.
++  val pipelinedProduct = s2_sign ##
+     resultExpShifted.tail(1) ##
+     resultSigShifted.tail(1).head(2 * sigWidth - 2) ##
+     resultSigShifted.tail(2 * sigWidth - 1).orR
++  io.out.bits.tofadd.fp_prod := Mux(special_case_happen,
++    Cat(special_result, 0.U(sigWidth.W)), pipelinedProduct)
+   io.out.bits.tofadd.inter_flags.isInv := special_iv
+   io.out.bits.tofadd.inter_flags.isInf := hasInf
+   io.out.bits.tofadd.inter_flags.isNaN := nan_result
+-  io.out.bits.tofadd.inter_flags.overflow := resultExpShifted > Fill(expWidth, 1.U(1.W))
++  io.out.bits.tofadd.inter_flags.overflow := !special_case_happen && (resultExpShifted > Fill(expWidth, 1.U(1.W)))
+ }
+ 
+ object FMUL {
 diff --git a/src/main/scala/nutcore/backend/ooo/Backend.scala b/src/main/scala/nutcore/backend/ooo/Backend.scala
 index 89149f2..632d901 100755
 --- a/src/main/scala/nutcore/backend/ooo/Backend.scala
