@@ -2,31 +2,19 @@
 
 Andante removes the Tensor Cores' native K64 FP4 dot-product units and reallocates their area budget to a dedicated query-key scoring unit (Indexer QK). Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
 
-![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
+![Four evaluation levels. RTX 5090 experiments motivate scoring, selection and overlap. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
-## Level 1. Characterize sparse attention on the RTX 5080
+## Level 1. Establish the motivations for scoring, selection and overlap
 
-### E1. Profile the full-batch software baseline
+The [RTX 5090 experiment plan](level1-rtx5090/README.md) defines three paired comparisons on the same CSA cached-prefill fixture.
 
-Run the optimized full-batch software implementation at each selected context length and batch size. Report elapsed GPU time from the start of query and KV preparation through the final attention output write. Use Nsight Systems to identify stage boundaries and overlap in the full-batch execution. Report fused stages together when they share a timing boundary. Use Nsight Compute counters to explain the bottleneck.
-
-| Kernel stage | What to measure |
+| Architecture change | Measurement |
 | --- | --- |
-| Query and KV preparation | Time spent in projection GEMMs, normalization, and rotary position embedding |
-| Compressor, where used | Compute time and bytes read and written to produce compressed KV entries |
-| Indexer QK | Scoring time, Tensor Core throughput, and input bandwidth |
-| TopK | Time and SIMT instructions spent on selection, sorting, and reductions |
-| Sparse attention | KV gather traffic, Tensor Core utilization, and time to the final output write |
+| Dedicated FP4 scoring | Score every visible key once through the final head reduction. Compare fetching and reusing identical key tiles. |
+| Streaming exact Top-K | Preserve scoring work and bypass selection. Measure repeated scoring, selector acceptance rate and the delay to readable winner IDs. |
+| Asynchronous query-group pipeline | Compare whole-batch, serial-group and overlapped-group execution with attention consuming its own group's IDs. |
 
-### E2. Measure resource contention
-
-Follow the stress-warp approach in PAWS to distinguish issue contention from competition for an execution unit. [PAWS](https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf)
-
-Run Indexer QK and sparse attention separately and concurrently. Pair TopK with MMA to test instruction issue pressure, then pair gather with MMA to test shared-memory and cache bandwidth. Record each participant's slowdown and the elapsed time for both to finish. Control CTA placement and resource allocation, and check SM residency before attributing a slowdown to contention within one SM.
-
-### E3. Measure microarchitecture parameters
-
-Build a separate calibration dataset from dependent instruction chains and independent streams. Measure Tensor Core latency and throughput, SIMT instruction latency, shared-memory bandwidth and bank conflicts, cache latency, DRAM bandwidth, and asynchronous copy overhead. Carry the measurements and the conditions under which they were collected into Level 2.
+The RTX 5080 characterization suite supplies the hardware controls for Level 2. E1 profiles the full batch, E2 measures contention, and E3 collects independent microarchitecture calibration inputs. E4 fits on E3 and tests held-out E1 and E2 cases on the same device.
 
 ## Level 2. Evaluate Andante on an RTX 5080-calibrated SM120 model
 
@@ -122,6 +110,7 @@ Each experiment ID in the inventory links to its experiment directory. Keep work
 
 | Directory | Contents |
 | --- | --- |
+| [level1-rtx5090/](level1-rtx5090/) | P1–P3 motivation experiments on scoring, selection and overlap |
 | [level1-rtx5080/](level1-rtx5080/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
 | [level2-sm120/](level2-sm120/) | E4–E8 calibration, replay drivers, experiment-specific configurations, sweeps, and analysis |
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
@@ -136,6 +125,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 | ID | Experiment | Platform | Priority |
 | --- | --- | --- | --- |
+| [P1–P3](level1-rtx5090/README.md) | Scoring, exact selection and asynchronous delivery | RTX 5090 | P0 |
 | [E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5080 | P0 |
 | [E2](level1-rtx5080/e02-contention/README.md) | Resource contention | RTX 5080 | P0 |
 | [E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5080 | P0 |
