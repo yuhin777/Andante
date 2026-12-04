@@ -1,0 +1,29 @@
+--- a/sm120_dsa_indexer.cuh
++++ b/sm120_dsa_indexer.cuh
+@@ -2426,7 +2426,7 @@
+             const int k0 = key_base + g - rks[qi], k1 = k0 + 8;
+             const int n = rke[qi] - rks[qi];
+             if constexpr (P2_ROLE == 3 || P2_ROLE == 4 || P2_ROLE == 7) {
+-              const float* row = p.dense + static_cast<int64_t>(r) * p.dense_stride;
++              const volatile float* row = p.dense + static_cast<int64_t>(r) * p.dense_stride;
+               v0 = t4 == 0 && k0 >= 0 && k0 < n ? row[k0] : -INFINITY;
+               v1 = t4 == 0 && k1 >= 0 && k1 < n ? row[k1] : -INFINITY;
+               if constexpr (kMode == Mode::kResident) {
+@@ -2445,7 +2445,7 @@
+               if (lane == 0) p.score_time[(static_cast<int>(kMode) * gridDim.x + blockIdx.x) * 8 + warp] = global_time();
+             }
+ #endif
+-#if P2_ROLE == 1 || P2_ROLE == 4 || P2_ROLE == 5 || P2_ROLE == 6 || P2_ROLE == 7
++#if 0  // Volatile reads keep every loaded score live without a running checksum.
+             if (t4 == 0) {
+               if (k0 >= 0 && k0 < n) {
+                 checksum += __float_as_uint(v0);
+@@ -2656,7 +2656,7 @@
+       }
+       if constexpr (kMode == Mode::kExact) grid_barrier();
+     }  // phase
+-#if P2_ROLE == 1 || P2_ROLE == 4 || P2_ROLE == 5 || P2_ROLE == 6 || P2_ROLE == 7
++#if 0  // Volatile reads keep every loaded score live without a running checksum.
+     if (t4 == 0) p.probe_output[(static_cast<int>(kMode) * gridDim.x + blockIdx.x) * 64 + tid / 4] = checksum;
+ #endif
+     if constexpr (kMode == Mode::kResident) {

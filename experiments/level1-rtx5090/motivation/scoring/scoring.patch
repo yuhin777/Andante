@@ -1,0 +1,105 @@
+--- a/sm120_dsa_indexer.cuh
++++ b/sm120_dsa_indexer.cuh
+@@ -467,6 +467,10 @@
+ };
+ 
+ struct ScoreParams {
++  // Scoring control: sums of all valid FP32 score bit patterns, per CTA and lane.
++  uint64_t* checksum;
++  bool on_chip;
++
+   const int32_t* row_ks;
+   const int32_t* row_ke;
+   const float* tau;       // [T] (SCAN)
+@@ -708,7 +712,8 @@
+         unit += gridDim.x;
+         if (u < 0) continue;
+       } else {
+-        u = kMode == Mode::kResident ? num_units - 1 - unit : unit;
++        u = (kMode == Mode::kResident || (kMode == Mode::kScan && !p.tile_prefix))
++                ? num_units - 1 - unit : unit;
+         unit += gridDim.x;
+       }
+       // RESIDENT beside the scan: its blocks only; a longer class: not the
+@@ -2123,6 +2128,12 @@
+                 tma_load_2d(dst, &tmap_k, full_k + st, 0, key0);
+               }
+             } else {
++              // Reuse the staged period only after filling this piece's five stages.
++              // The consumer uses the same stage, wait, fragment loads and epilogue.
++              if (p.on_chip && i >= L::kKStages) {
++                mbar_arrive(full_k + st);
++                continue;
++              }
+               mbar_expect_tx(full_k + st, L::kKBytes + kBlockKV * 4);
+               const int key0 = base + (tile_begin + i) * kBlockKV;
+               tma_load_2d(smem + L::kKOff + st * L::kKBytes, &tmap_k, full_k + st, 0, key0);
+@@ -2139,6 +2150,7 @@
+     }
+   } else {
+     // ---------------- math warpgroups ----------------
++    uint64_t checksum = 0;
+     // Hot parameters in registers.
+     const int num_rows_ = p.num_rows, capacity_ = p.capacity;
+     float* const cand_score_ = p.cand_score;
+@@ -2471,46 +2483,16 @@
+               exact_scores(kf, qi, scale_0, scale_1, ksf, v_0[qi], v_1[qi]);
+             }
+             const int key_0 = key_base + g, key_1 = key_base + g + 8;
+-            uint32_t m0[kBlockQ], m1[kBlockQ];
+-#pragma unroll
+-            for (int qi = 0; qi < kBlockQ; ++qi) {
+-              m0[qi] = __ballot_sync(0xffffffffu, t4 == 0 && key_0 >= rks[qi] && key_0 < rke[qi] &&
+-                                                      v_0[qi] >= rtau[qi]);
+-              m1[qi] = __ballot_sync(0xffffffffu, t4 == 0 && key_1 >= rks[qi] && key_1 < rke[qi] &&
+-                                                      v_1[qi] >= rtau[qi]);
+-            }
+-            // Most tiles add nothing: one uniform test of every row's masks.
+-            uint32_t any = 0u;
+-#pragma unroll
+-            for (int qi = 0; qi < kBlockQ; ++qi) any |= m0[qi] | m1[qi];
+-            const uint32_t below = (1u << lane) - 1u;
+-#pragma unroll
+-            for (int qi = 0; qi < kBlockQ && any != 0u; ++qi) {
+-              const int n0 = __popc(m0[qi]), n = n0 + __popc(m1[qi]);
+-              if (n == 0) continue;
+-              float* sc = ws_score + qi * kWarpCap + ws_n[qi];
+-              int32_t* id = ws_id + qi * kWarpCap + ws_n[qi];
+-              if ((m0[qi] >> lane) & 1u) {
+-                const int at = __popc(m0[qi] & below);
+-                sc[at] = v_0[qi];
+-                id[at] = key_0 - rks[qi];
++            if (t4 == 0) {
++#pragma unroll
++              for (int qi = 0; qi < kBlockQ; ++qi) {
++                if (key_0 >= rks[qi] && key_0 < rke[qi]) checksum += __float_as_uint(v_0[qi]);
++                if (key_1 >= rks[qi] && key_1 < rke[qi]) checksum += __float_as_uint(v_1[qi]);
+               }
+-              if ((m1[qi] >> lane) & 1u) {
+-                const int at = n0 + __popc(m1[qi] & below);
+-                sc[at] = v_1[qi];
+-                id[at] = key_1 - rks[qi];
+-              }
+-              ws_n[qi] += n;
+-              if (ws_n[qi] > kWarpCap - 16) flush_row(qi);
+             }
+           }
+           fence_proxy_async();  // order this stage's generic reads before its TMA refill
+           mbar_arrive(empty_k + st);
+-        }
+-        if constexpr (kMode == Mode::kScan) {
+-#pragma unroll
+-          for (int qi = 0; qi < kBlockQ; ++qi)
+-            if (ws_n[qi] > 0) flush_row(qi);
+         }
+         if constexpr (kMode == Mode::kExact) {
+           if (x_active && phase < 6) exact_unit_done(p, phase, row0 + only_qi, shist, tid);
+@@ -2565,6 +2547,8 @@
+                    sel_row_call<kNumHeads == 32>(p, r, sc, n, lo, hi, lk, li, b, h, hbits, t_, s_);
+                  });
+     }
++    if ((lane & 3) == 0)
++      p.checksum[blockIdx.x * (kNumMathThreads / 4) + tid / 4] = checksum;
+     if constexpr (kRebalance) {
+       setmaxnreg_dec<168>();
+       __syncthreads();

@@ -1,0 +1,458 @@
+--- a/binding.cu
++++ b/binding.cu
+@@ -19,15 +19,34 @@
+ // launching a fixed sequence of kernels on the caller's stream.
+ #include <algorithm>
+ 
+-#include "decode_candidates.cuh"
+-#include "decode_scan.cuh"
+-#include "decode_select_long.cuh"
++// The experiment instantiates the ragged H64 MXFP4 entry point.
+ #include "sm120_dsa_indexer.cuh"
+ #include "tvm_ffi_utils.h"
+ 
+ using tvm::ffi::Optional;
+ 
+ namespace flashinfer::sm120_dsa_indexer {
++// Each Python invocation selects a production dispatch or its score-side control.
++int stage_mask = 0, selected_chunk = 0, dense_stride = 0, release_interval_ns = 0;
++bool log_occupancy = false;
++uint64_t* probe_output = nullptr;
++float* dense_scores = nullptr;
++uint64_t* score_time = nullptr;
++uint64_t* winner_time = nullptr;
++
++void Configure(int64_t stages, int64_t chunk, int64_t stride, int64_t output,
++               int64_t dense, int64_t score, int64_t winner, bool occupancy, int64_t interval_ns) {
++  release_interval_ns = interval_ns;
++  stage_mask = stages;
++  selected_chunk = chunk;
++  dense_stride = stride;
++  probe_output = reinterpret_cast<uint64_t*>(output);
++  dense_scores = reinterpret_cast<float*>(dense);
++  score_time = reinterpret_cast<uint64_t*>(score);
++  winner_time = reinterpret_cast<uint64_t*>(winner);
++  log_occupancy = occupancy;
++}
++
+ namespace {
+ 
+ template <typename T>
+@@ -150,6 +169,7 @@
+ template <int kNumHeads, Mode kMode, bool kFp4, int kSlots>
+ void launch_score(const ScoreParams& p, const ScoreInputs& in, cudaStream_t stream, bool coop,
+                   int smem, bool pdl) {
++  if (!(stage_mask & (1 << static_cast<int>(kMode)))) return;
+   using L = ScoreSmem<kNumHeads, kFp4>;
+   constexpr int kBlockQ = L::kBlockQ;
+   constexpr uint64_t kRow = Fmt<kFp4>::kRow;
+@@ -200,12 +220,18 @@
+                      : kMode == Mode::kSample   ? "sample"
+                      : kMode == Mode::kResident ? "resident"
+                                                 : "exact";
+-  if (coop) {
++  if (coop || log_occupancy) {
+     int per_sm = 0;
+     TVM_FFI_ICHECK_EQ(
+         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, kNumWsThreads, bytes),
+         cudaSuccess);
+     TVM_FFI_ICHECK_GE(per_sm, 1);
++    if (log_occupancy) {
++      cudaFuncAttributes attr{};
++      TVM_FFI_ICHECK_EQ(cudaFuncGetAttributes(&attr, kernel), cudaSuccess);
++      fprintf(stderr, "resource role=%d mode=%s slots=%d grid=%d threads=%d dyn=%d static=%zu regs=%d CTAs_per_SM=%d\n",
++              P2_ROLE, what, kSlots, grid, kNumWsThreads, bytes, attr.sharedSizeBytes, attr.numRegs, per_sm);
++    }
+   }
+   launch_ex(kernel, grid, kNumWsThreads, bytes, stream, pdl, coop, p, tq, tw, tk, ts, tqs);
+   check_launch(what);
+@@ -214,17 +240,8 @@
+ template <Mode kMode, int kSlots = kResSlots>
+ void dispatch_score(const ScoreParams& p, const ScoreInputs& in, int num_heads, bool fp4,
+                     cudaStream_t stream, bool coop, int smem, bool pdl) {
+-  if (fp4) {
+-    if (num_heads == 32)
+-      launch_score<32, kMode, true, kSlots>(p, in, stream, coop, smem, pdl);
+-    else
+-      launch_score<64, kMode, true, kSlots>(p, in, stream, coop, smem, pdl);
+-  } else {
+-    if (num_heads == 32)
+-      launch_score<32, kMode, false, kSlots>(p, in, stream, coop, smem, pdl);
+-    else
+-      launch_score<64, kMode, false, kSlots>(p, in, stream, coop, smem, pdl);
+-  }
++  TVM_FFI_ICHECK(num_heads == 64 && fp4);
++  launch_score<64, kMode, true, kSlots>(p, in, stream, coop, smem, pdl);
+ }
+ 
+ }  // namespace
+@@ -316,13 +333,21 @@
+   rp.num_rows = num_rows;
+   rp.num_segments = num_segments;
+   rp.ratio = static_cast<int>(ratio);
+-  launch_ex(rows_kernel, rows_ctas, 256, 0, stream, enable_pdl, false, rp);
++  if (stage_mask & 64) launch_ex(rows_kernel, rows_ctas, 256, 0, stream, enable_pdl, false, rp);
+   check_launch("rows");
+ 
+   const int num_sms = stream_sm_count(stream);
+   const int q_blocks = (num_rows + block_q - 1) / block_q;
+ 
+   ScoreParams sp{};
++#if P2_ROLE != 0
++  sp.probe_output = probe_output;
++  sp.dense = dense_scores;
++  sp.interval_ns = release_interval_ns;
++  sp.dense_stride = dense_stride;
++  sp.score_time = score_time;
++  sp.winner_time = winner_time;
++#endif
+   sp.row_ks = ptr<const int32_t>(row_ks);
+   sp.row_ke = ptr<const int32_t>(row_ke);
+   sp.tau = ptr<const float>(tau);
+@@ -403,6 +428,7 @@
+   TVM_FFI_ICHECK_LE(fsmem, kSmemLimit - 4096) << "top_k too large for the finalize";
+   static_assert(sizeof(ExactState) == 32, "exact_state is [T, 8] int32");
+   auto scan_chunk = [&](int row0, int num_rows) {
++    if (selected_chunk >= 0 && row0 != selected_chunk) return;
+     const int q_blocks = (num_rows + block_q - 1) / block_q;
+     // The exact path rescans only the few rows the scan flagged (their count
+     // is read on the device): its key splits are sized for one row in 256.
+@@ -474,11 +500,14 @@
+                                   enable_pdl);
+     if (!fuse) {
+       // num_rows CTAs, and one for the tile prefix.
+-      launch_ex(tau_kernel, num_rows + 1, 1024, 0, stream, enable_pdl, false, sp.tau_p);
++      if (stage_mask & 16) launch_ex(tau_kernel, num_rows + 1, 1024, 0, stream, enable_pdl, false, sp.tau_p);
+       check_launch("tau");
+     }
+ 
+     FinalizeParams fp{};
++#if P2_ROLE == 2
++    fp.winner_time = winner_time;
++#endif
+     fp.row_ks = row_ks_p;
+     fp.row_ke = row_ke_p;
+     fp.count = ptr<const int32_t>(count);
+@@ -502,7 +531,7 @@
+     sp.fin_p.xs = xs;
+     dispatch_score<Mode::kScan>(sp, cin, num_heads, fp4, stream, fuse, fsmem, enable_pdl);
+     if (!fuse) {
+-      launch_ex(finalize_kernel, num_rows, 1024, fsmem, stream, enable_pdl, false, sp.fin_p);
++      if (stage_mask & 32) launch_ex(finalize_kernel, num_rows, 1024, fsmem, stream, enable_pdl, false, sp.fin_p);
+       check_launch("finalize");
+     }
+ 
+@@ -523,6 +552,8 @@
+   for (int row0 = 0; row0 < num_rows; row0 += chunk_rows)
+     scan_chunk(row0, std::min(chunk_rows, num_rows - row0));
+ }
++
++#if 0  // Paged decode entry points are outside this experiment.
+ 
+ namespace {
+ 
+@@ -849,9 +880,8 @@
+ int64_t DecodeLongWords() { return kLongWords; }
+ int64_t DecodeRowSelKeys() { return kRowSelKeys; }
+ 
++#endif
+ }  // namespace flashinfer::sm120_dsa_indexer
+ 
+ TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, flashinfer::sm120_dsa_indexer::Run);
+-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_decode, flashinfer::sm120_dsa_indexer::RunDecode);
+-TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_long_words, flashinfer::sm120_dsa_indexer::DecodeLongWords);
+-TVM_FFI_DLL_EXPORT_TYPED_FUNC(decode_row_sel_keys, flashinfer::sm120_dsa_indexer::DecodeRowSelKeys);
++TVM_FFI_DLL_EXPORT_TYPED_FUNC(configure, flashinfer::sm120_dsa_indexer::Configure);
+--- a/sm120_dsa_indexer.cuh
++++ b/sm120_dsa_indexer.cuh
+@@ -446,6 +446,9 @@
+ };
+ 
+ struct FinalizeParams {
++#if P2_ROLE == 2
++  uint64_t* winner_time;
++#endif
+   const int32_t* row_ks;
+   const int32_t* row_ke;
+   const int32_t* count;
+@@ -467,6 +470,14 @@
+ };
+ 
+ struct ScoreParams {
++#if P2_ROLE != 0
++  uint64_t* probe_output;
++  float* dense;
++  int dense_stride;
++  int interval_ns;
++  uint64_t* score_time;
++  uint64_t* winner_time;
++#endif
+   const int32_t* row_ks;
+   const int32_t* row_ke;
+   const float* tau;       // [T] (SCAN)
+@@ -1354,6 +1365,21 @@
+   }
+ }
+ 
++// All writers publish their IDs before the timestamp. This diagnostic has
++// extra fences and is never used to time a paired scan.
++#if P2_ROLE == 2
++__device__ __forceinline__ uint64_t global_time() {
++  uint64_t value;
++  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(value) :: "memory");
++  return value;
++}
++__device__ __forceinline__ void mark_row(const FinalizeParams& p, int r) {
++  __threadfence();
++  __syncthreads();
++  if (threadIdx.x == 0) p.winner_time[r] = global_time();
++}
++#endif
++
+ // Shared memory the selection of one row needs: candidate keys and ids, then
+ // the selected ids and scores.
+ __host__ __device__ inline int finalize_smem_bytes(int capacity, int sort_slots) {
+@@ -1363,7 +1389,12 @@
+ __global__ void __launch_bounds__(1024) finalize_kernel(const __grid_constant__ FinalizeParams p) {
+   extern __shared__ __align__(16) uint8_t smem_f[];
+   pdl_enter();
+-  if (static_cast<int>(blockIdx.x) < p.num_rows) finalize_row(p, blockIdx.x, smem_f);
++  if (static_cast<int>(blockIdx.x) < p.num_rows) {
++    finalize_row(p, blockIdx.x, smem_f);
++#if P2_ROLE == 2
++    mark_row(p, blockIdx.x);
++#endif
++  }
+ }
+ 
+ // RESIDENT scratch. The warps that select, each with its own list and
+@@ -2046,8 +2077,15 @@
+         const int r = res_row0[slot] + qi;
+         if (r < p.num_rows) {
+           const int n = __ldg(p.row_ke + r) - __ldg(p.row_ks + r);
++#if P2_ROLE != 1 && P2_ROLE != 4 && P2_ROLE != 5
+           select(r, cta_base + (slot * kBlockQ + qi) * p.res_stride, n, res_rng[slot][qi][0],
+                  res_rng[slot][qi][1], list_k, list_i, bm, hist, hbits, lane, res_ss[c]);
++#if P2_ROLE == 2
++          __threadfence();
++          __syncwarp();
++          if (lane == 0) p.winner_time[r] = global_time();
++#endif
++#endif
+         }
+         __syncwarp();
+         if (lane == 0) mbar_arrive(res_free + slot);
+@@ -2096,7 +2134,7 @@
+       if constexpr (kMode == Mode::kExact) {
+         if (*p.num_unit_rows == 0) break;  // no flagged row: every CTA leaves at once
+       }
+-      if (issuer) {
++      if (issuer && P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7) {
+         WorkIter<kBlockQ, kMode, kResLo> work(p);
+         int row0, only_qi, base, ntiles_total, tile_begin, ntiles;
+         for (; work.next(p, phase, row0, only_qi, base, ntiles_total, tile_begin, ntiles);
+@@ -2160,6 +2198,11 @@
+       math_barrier();
+     }
+ 
++    uint64_t checksum = 0;
++#if P2_ROLE == 4 || P2_ROLE == 7
++    uint64_t ready_ns = 0;
++    if (p.interval_ns) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ready_ns));
++#endif
+     Ring<kNumQStages> qr;
+     Ring<L::kKStages> kr;
+     for (int phase = 0; phase < kNumPhases; ++phase) {
+@@ -2204,7 +2247,7 @@
+             p.sample_slots[row0 + tid] = sample_count(p, ntiles_total) * kBlockKV;
+         }
+         const int qs = qr.st;
+-        mbar_wait(full_q + qs, qr.parity);
++        if constexpr (P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7) mbar_wait(full_q + qs, qr.parity);
+         const uint8_t* sq = smem + L::kQOff + qs * L::kQBytes;
+         const float* sw =
+             reinterpret_cast<const float*>(smem + L::kWOff + qs * kBlockQ * kNumHeads * 4);
+@@ -2217,7 +2260,7 @@
+                       kQN = kQRegs ? kNTiles : 1;
+         uint32_t qf[kQR][kQK][kQN][2];
+         uint32_t qsf_r[kQR][kQN];
+-        if constexpr (kQRegs) {
++        if constexpr (kQRegs && P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7) {
+ #pragma unroll
+           for (int qi = 0; qi < kQR; ++qi)
+ #pragma unroll
+@@ -2332,6 +2375,17 @@
+         const int nsamp = kMode == Mode::kSample ? sample_count(p, ntiles_total) : 0;
+         for (int i = 0; i < ntiles; ++i, kr.next()) {
+           const int st = kr.st;
++#if P2_ROLE == 4 || P2_ROLE == 7
++          // Per-warp release deadlines anchored to one starting clock. Work
++          // that outlasts a deadline can immediately consume the next tile.
++          if (p.interval_ns) {
++            uint64_t now;
++            do {
++              asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
++            } while (now < ready_ns);
++            ready_ns += p.interval_ns;
++          }
++#endif
+           int key_base = 0;
+           if constexpr (kMode == Mode::kSample)
+             key_base = base + chunk_of(tile_begin + i, warp, ntiles_total, nsamp) * kChunk;
+@@ -2350,7 +2404,7 @@
+               scale_1 = __uint_as_float(scale_word(key_base + g + 8));
+             }
+           }
+-          mbar_wait(full_k + st, kr.parity);
++          if constexpr (P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7) mbar_wait(full_k + st, kr.parity);
+           const uint8_t* kt = smem + L::kKOff + st * L::kKBytes;
+           const float* sks =
+               reinterpret_cast<const float*>(smem + L::kScaleOff + st * kBlockKV * 4);
+@@ -2365,8 +2419,52 @@
+           }
+           uint32_t kf[kKSteps][4];
+ #pragma unroll
+-          for (int ks = 0; ks < kKSteps; ++ks) ldmatrix_x4(kf[ks], kt + a_off[ks]);
++          for (int ks = 0; ks < kKSteps && P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7; ++ks) ldmatrix_x4(kf[ks], kt + a_off[ks]);
+ 
++          auto consume = [&](int qi, float& v0, float& v1) {
++            const int r = row0 + qi;
++            const int k0 = key_base + g - rks[qi], k1 = k0 + 8;
++            const int n = rke[qi] - rks[qi];
++            if constexpr (P2_ROLE == 3 || P2_ROLE == 4 || P2_ROLE == 7) {
++              const float* row = p.dense + static_cast<int64_t>(r) * p.dense_stride;
++              v0 = t4 == 0 && k0 >= 0 && k0 < n ? row[k0] : -INFINITY;
++              v1 = t4 == 0 && k1 >= 0 && k1 < n ? row[k1] : -INFINITY;
++              if constexpr (kMode == Mode::kResident) {
++                v0 = __shfl_sync(0xffffffffu, v0, lane & ~3);
++                v1 = __shfl_sync(0xffffffffu, v1, lane & ~3);
++              }
++            } else {
++              exact_scores(kf, qi, scale_0, scale_1, ksf, v0, v1);
++            }
++#if P2_ROLE == 2
++            // Tie the timer to the last score of this work piece. A single
++            // warp writes its own slot after all valid score lanes rendezvous.
++            if (i + 1 == ntiles && (qi + 1 == kBlockQ || only_qi >= 0)) {
++              asm volatile("" :: "f"(v0), "f"(v1) : "memory");
++              __syncwarp();
++              if (lane == 0) p.score_time[(static_cast<int>(kMode) * gridDim.x + blockIdx.x) * 8 + warp] = global_time();
++            }
++#endif
++#if P2_ROLE == 1 || P2_ROLE == 4 || P2_ROLE == 5 || P2_ROLE == 6 || P2_ROLE == 7
++            if (t4 == 0) {
++              if (k0 >= 0 && k0 < n) {
++                checksum += __float_as_uint(v0);
++                if constexpr (P2_ROLE == 5) p.dense[static_cast<int64_t>(r) * p.dense_stride + k0] = v0;
++              }
++              if (k1 >= 0 && k1 < n) {
++                checksum += __float_as_uint(v1);
++                if constexpr (P2_ROLE == 5) p.dense[static_cast<int64_t>(r) * p.dense_stride + k1] = v1;
++              }
++            }
++#endif
++          };
++#if P2_ROLE == 1 || P2_ROLE == 4 || P2_ROLE == 5
++          #pragma unroll
++          for (int q = 0; q < (kMode == Mode::kExact ? 1 : kBlockQ); ++q) {
++            float v0, v1;
++            consume(kMode == Mode::kExact ? only_qi : q, v0, v1);
++          }
++#else
+           if constexpr (kMode == Mode::kSample) {
+ #pragma unroll
+             for (int qi = 0; qi < kBlockQ; ++qi) {
+@@ -2375,7 +2473,7 @@
+               const int key_0 = key_base + g, key_1 = key_base + g + 8;
+               const bool in_0 = r < num_rows_ && key_0 >= rks[qi] && key_0 < rke[qi];
+               const bool in_1 = r < num_rows_ && key_1 >= rks[qi] && key_1 < rke[qi];
+-              exact_scores(kf, qi, scale_0, scale_1, ksf, v_0, v_1);
++              consume(qi, v_0, v_1);
+               if (t4 == 0 && r < num_rows_) {
+                 float* dst = p.sample + static_cast<int64_t>(r) * kSampleSlots +
+                              (tile_begin + i) * kBlockKV + warp * 16;
+@@ -2388,7 +2486,7 @@
+ #pragma unroll
+             for (int qi = 0; qi < kBlockQ; ++qi) {
+               float v_0, v_1;
+-              exact_scores(kf, qi, scale_0, scale_1, ksf, v_0, v_1);
++              consume(qi, v_0, v_1);
+               const bool in_0 = key_0 >= rks[qi] && key_0 < rke[qi];
+               const bool in_1 = key_1 >= rks[qi] && key_1 < rke[qi];
+               if (t4 == 0) {
+@@ -2416,7 +2514,7 @@
+             // Only the listed row's scores; histogram or collect by phase.
+             const int qi = only_qi;
+             float v_0, v_1;
+-            exact_scores(kf, qi, scale_0, scale_1, ksf, v_0, v_1);
++            consume(qi, v_0, v_1);
+             const int key_0 = key_base + g, key_1 = key_base + g + 8;
+             const bool in_0 = t4 == 0 && key_0 >= rks[qi] && key_0 < rke[qi];
+             const bool in_1 = t4 == 0 && key_1 >= rks[qi] && key_1 < rke[qi];
+@@ -2468,7 +2566,7 @@
+             float v_0[kBlockQ], v_1[kBlockQ];
+ #pragma unroll
+             for (int qi = 0; qi < kBlockQ; ++qi) {
+-              exact_scores(kf, qi, scale_0, scale_1, ksf, v_0[qi], v_1[qi]);
++              consume(qi, v_0[qi], v_1[qi]);
+             }
+             const int key_0 = key_base + g, key_1 = key_base + g + 8;
+             uint32_t m0[kBlockQ], m1[kBlockQ];
+@@ -2504,8 +2602,9 @@
+               if (ws_n[qi] > kWarpCap - 16) flush_row(qi);
+             }
+           }
++#endif
+           fence_proxy_async();  // order this stage's generic reads before its TMA refill
+-          mbar_arrive(empty_k + st);
++          if constexpr (P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7) mbar_arrive(empty_k + st);
+         }
+         if constexpr (kMode == Mode::kScan) {
+ #pragma unroll
+@@ -2513,10 +2612,10 @@
+             if (ws_n[qi] > 0) flush_row(qi);
+         }
+         if constexpr (kMode == Mode::kExact) {
+-          if (x_active && phase < 6) exact_unit_done(p, phase, row0 + only_qi, shist, tid);
++          if (P2_ROLE != 1 && P2_ROLE != 4 && P2_ROLE != 5 && x_active && phase < 6) exact_unit_done(p, phase, row0 + only_qi, shist, tid);
+         }
+         fence_proxy_async();
+-        mbar_arrive(empty_q + qs);
++        if constexpr (P2_ROLE != 3 && P2_ROLE != 4 && P2_ROLE != 7) mbar_arrive(empty_q + qs);
+         if constexpr (kMode == Mode::kResident) {
+           // Each row's order-key range over the block: per warp, then over the
+           // 8 warps.
+@@ -2557,6 +2656,9 @@
+       }
+       if constexpr (kMode == Mode::kExact) grid_barrier();
+     }  // phase
++#if P2_ROLE == 1 || P2_ROLE == 4 || P2_ROLE == 5 || P2_ROLE == 6 || P2_ROLE == 7
++    if (t4 == 0) p.probe_output[(static_cast<int>(kMode) * gridDim.x + blockIdx.x) * 64 + tid / 4] = checksum;
++#endif
+     if constexpr (kMode == Mode::kResident) {
+       math_barrier();  // every math warp done with the pipeline's buffers
+       res_claims(kSelWarps + warp,
+@@ -2572,7 +2674,7 @@
+   }  // roles
+ 
+   // Fused tails: every thread of every CTA, the whole dynamic shared memory.
+-  if (p.fuse_tail) {
++  if (p.fuse_tail && P2_ROLE != 1 && P2_ROLE != 4 && P2_ROLE != 5) {
+     if constexpr (kMode == Mode::kSample) {
+       grid_barrier();  // every row's samples written
+       for (int r = blockIdx.x; r < p.num_rows; r += gridDim.x)
+@@ -2587,7 +2689,13 @@
+     } else {
+       // The last phase's barrier ordered the collected selections.
+       const int n = *p.fin_p.rows_count;
+-      for (int i = blockIdx.x; i < n; i += gridDim.x) finalize_row(p.fin_p, p.fin_p.rows[i], smem);
++      for (int i = blockIdx.x; i < n; i += gridDim.x) {
++        const int r = p.fin_p.rows[i];
++        finalize_row(p.fin_p, r, smem);
++#if P2_ROLE == 2
++        mark_row(p.fin_p, r);
++#endif
++      }
+     }
+   }
+ }
