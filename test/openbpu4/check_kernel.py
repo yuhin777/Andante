@@ -144,6 +144,28 @@ def check_windows(timeline, arrivals, trace):
           f"cycles; scalar READ admission through last copy {timeline['scalar_copy15'] - arrivals['scalar0']}")
 
 
+def check_mxfp4(timeline, arrivals, records, done, windows):
+    from mxfp4 import SCALE_A, SCALE_B, SCALE_WINDOW, scale
+
+    accepted = [edge for edge, _ in records["ACCEPT"]]
+    require(accepted == [arrivals["mx_first"], arrivals["mx_acc"]] and len(done) == 2,
+            f"MXFP4 backend admissions/completions {accepted}/{done}")
+    require(timeline["write_scales"] < accepted[0] < done[0] < arrivals["mx_first_wait"] and
+            timeline["mx_partial_copy63"] < accepted[1] < done[1] < arrivals["mx_acc_wait"],
+            "MXFP4 scale publication or result read ordering")
+    stores = [(edge, f) for edge, f in windows["WIN"] if int(f["store"])]
+    require(len(stores) == 1 and int(stores[0][1]["base"]) == SCALE_WINDOW and
+            len(windows["WDATA"]) == 16 and len(windows["WDONE"]) == 1,
+            "expected one 16-beat scale window store")
+    for slot, (edge, payload) in enumerate(windows["WDATA"]):
+        kind = {SCALE_A: 0, SCALE_B: 1, SCALE_B+1: 2}.get(SCALE_WINDOW + slot)
+        words = [(scale(row, kind) if kind is not None else 0x8383) for row in range(32)]
+        packed = sum(word << (32*row) for row, word in enumerate(words))
+        require(int(payload["data"], 16) == packed, f"incorrect E8M0 scale payload at {edge}")
+    print(f"PASS MXFP4: signed K64 overwrite and accumulation, 4096 Vortex-oracle FP32 values "
+          f"and dependent copies; admissions {accepted}, completions {done}")
+
+
 def check(build, mode):
     events = {int(pc): event for pc, event in
               json.loads((build / "events.json").read_text()).items()}
@@ -241,6 +263,9 @@ def check(build, mode):
             low, high = weights[tile[1]]
             expected = [fp32(low*product(row, column, 0) + high*product(row, column, 1))
                         for row in range(32)]
+        elif mode == "mx" and (tile := re.fullmatch(r"mx_(partial|final)_(column|copy)(\d+)", event)):
+            from mxfp4 import expected as mx_expected
+            expected = [mx_expected(row, int(tile[3]), tile[1] == "final") for row in range(32)]
         elif mode == "window" and (slot := re.fullmatch(r"(get|scalar)(_copy)?(\d+)", event)):
             expected = [window_word(lane, int(slot[3])) for lane in range(32)]
         elif event in ("get_divergent", "get_mixed_range"):
@@ -257,6 +282,9 @@ def check(build, mode):
             require(observed == want,
                     f"{event} lane {lane} cycle {cycle}: got {observed:08x}, expected {want:08x}")
 
+    if mode == "mx":
+        check_mxfp4(timeline, arrivals, records, done, windows)
+        return
     if mode == "window":
         require(not records["ACCEPT"] and not done, "unexpected MMA for window transfer")
         check_windows(timeline, arrivals, windows)
@@ -307,7 +335,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

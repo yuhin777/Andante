@@ -45,9 +45,13 @@ module openbpu4_tc
   logic [31:0][31:0] beat_data;
 
   logic rs1_uniform, rs2_uniform, legal, can_issue, req_fire;
-  logic accumulate, is_window, touches_only_slots;
+  logic accumulate, is_mxfp4, is_window, touches_only_slots;
+  logic [8:0] scale_a_column, scale_b_column;
   assign accumulate = req_rs2[0][31];
+  assign is_mxfp4 = req_rs2[0][30];
   assign d_column = req_rs1[0][24:16];
+  assign scale_a_column = {req_rs2[0][26:25], req_rs1[0][31:25]};
+  assign scale_b_column = req_rs2[0][24:16];
   assign is_window = (req_op == OP_READ) || (req_op == OP_LD16) || (req_op == OP_ST16);
   assign touches_only_slots = (req_op == OP_SET) || (req_op == OP_GET);
   assign rs1_uniform = (req_rs1 == {32{req_rs1[0]}});
@@ -58,6 +62,8 @@ module openbpu4_tc
       OP_STORE: legal &= rs1_uniform && (req_rs1[0][31:16] == 16'd0)
                                      && (req_rs1[0][6:0] == 7'd0);
       OP_MMA:   legal &= rs1_uniform && rs2_uniform && (cmd_status == 32'd0)
+                                     && (!is_mxfp4 || (written_columns_q[scale_a_column]
+                                                       && (&written_columns_q[scale_b_column +: 2])))
                                      && (!accumulate || (&written_columns_q[d_column +: 64]));
       OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'(TMEM_COLS))
                                      && written_columns_q[req_rs1[0][8:0]];
@@ -199,13 +205,15 @@ module openbpu4_tc
     .cmd_req_valid           (cmd_valid),
     .cmd_req_ready           (cmd_ready),
     .cmd_tmask0              (1'b1),
-    .cmd_a                   ({req_rs1[0][31:25], 9'b0, req_rs1[0][15:0]}),
-    .cmd_b                   ({1'b0, req_rs2[0][30:0]}),
+    .cmd_a                   (is_mxfp4 ? {16'd0, req_rs1[0][15:0]}
+                                      : {req_rs1[0][31:25], 9'b0, req_rs1[0][15:0]}),
+    .cmd_b                   (is_mxfp4 ? {16'd0, req_rs2[0][15:0]}
+                                      : {1'b0, req_rs2[0][30:0]}),
     .cmd_d                   ({23'd0, d_column}),
-    .cmd_flags               ({30'd0, accumulate, 1'b0}),
-    .cmd_scale_a             (32'd0),
-    .cmd_scale_b             (32'd0),
-    .cmd_rs2_reserved        (32'd0),
+    .cmd_flags               ({30'd0, accumulate, is_mxfp4}),
+    .cmd_scale_a             ({23'd0, scale_a_column}),
+    .cmd_scale_b             ({23'd0, scale_b_column}),
+    .cmd_rs2_reserved        ({29'd0, req_rs2[0][29:27]}),
     .cmd_bar_addr            ('0),
     .cmd_rsp_status          (cmd_status),
     .bar_ev_valid            (barrier_valid),

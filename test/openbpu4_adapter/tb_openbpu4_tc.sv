@@ -17,6 +17,10 @@ module tb_openbpu4_tc;
 
   logic test_barrier_stall, test_smem_rsp_stall, test_window_ack_stall;
   openbpu4_tc dut (.*);
+  vbw_pkg::vbw_tc_rd_tag_t [vbw_pkg::TMEM_BANKS-1:0] read_tags;
+  vbw_pkg::vbw_tc_wr_tag_t [vbw_pkg::TMEM_BANKS-1:0] ack_tags;
+  assign read_tags = dut.u_backend.tc_rd_req_tag;
+  assign ack_tags = dut.u_backend.tc_wr_ack_tag;
 
   int accepts, replies, completions, launches, window_beats, wait_stalls;
   int mma_stalls, smem_reads, smem_replies;
@@ -40,7 +44,7 @@ module tb_openbpu4_tc;
   end
 
   initial begin
-    #250000;
+    #350000;
     $fatal(1, "adapter test timeout, accepts=%0d replies=%0d", accepts, replies);
   end
 
@@ -336,6 +340,122 @@ module tb_openbpu4_tc;
     test_smem_rsp_stall = 1'b0;
   endtask
 
+  function automatic logic [31:0] mx_a(input int dest, scale_a);
+    return A_SECOND | (dest << 16) | ((scale_a & 127) << 25);
+  endfunction
+
+  function automatic logic [31:0] mx_b(input int scale_a, scale_b);
+    return B_SECOND | (scale_b << 16) | ((scale_a >> 7) << 25) | 32'h4000_0000;
+  endfunction
+
+  task automatic fill_mx_panel(input bit is_b);
+    warp_t data;
+    int index;
+    logic [3:0] nibble;
+    for (int line = 0; line < (is_b ? 16 : 8); line++) begin
+      for (int lane = 0; lane < 32; lane++) begin
+        index = 4 * line + lane / 8;
+        if (is_b)
+          nibble = ((lane % 8 < 4) && index[0]) ? 4'h4 : 4'h2;
+        else
+          nibble = ((lane % 8 < 4) ? 4'h2 : 4'h4) | ((index >= 16) ? 4'h8 : 4'h0);
+        data[lane] = {8{nibble}};
+      end
+      issue(STORE, broadcast((is_b ? B_SECOND : A_SECOND) + 128 * line), data);
+      receive('0);
+    end
+  endtask
+
+  task automatic check_mxfp4();
+    warp_t data;
+    logic older_record;
+    int older_acks, scale_grants, sa0, sa1, sb0, sb1;
+    fill_mx_panel(1'b0);
+    fill_mx_panel(1'b1);
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 509)));
+    receive('1); // All three scale columns still lack a writer.
+    for (int slot = 0; slot < 16; slot++) begin
+      for (int lane = 0; lane < 32; lane++) begin
+        case (slot)
+          13: data[lane] = (128 << 8) | (127 + lane % 2); // B columns 0..31
+          14: data[lane] = (127 << 8) | (128 + lane % 2); // B columns 32..63
+          15: data[lane] = ((128 - lane % 2) << 8) | (127 + lane % 2); // A rows
+          default: data[lane] = '0;
+        endcase
+      end
+      issue(SET, broadcast(slot), data);
+      receive('0);
+    end
+    issue(ST16, broadcast(496), '0);
+    receive('0);
+    issue(MMA, broadcast(mx_a(64, 495)), broadcast(mx_b(495, 509)));
+    receive('1);
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 495)));
+    receive('1);
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 511)));
+    receive('1);
+    issue(MMA, broadcast(mx_a(448, 511)), broadcast(mx_b(511, 509)));
+    receive('1);
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 509) | 32'h0800_0000));
+    receive('1);
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 509) & 32'hbfff_ffff));
+    receive('1);
+    if (launches != 9) $fatal(1, "malformed MX descriptors reached backend");
+
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 509)));
+    receive('0);
+    issue(MMA, broadcast(mx_a(64, 511)), broadcast(mx_b(511, 509) | ACCUMULATE));
+    receive('0);
+    for (int col = 0; col < 64; col++) begin
+      for (int row = 0; row < 32; row++) begin
+        sa0 = 1 + row % 2;
+        sa1 = 2 - row % 2;
+        sb0 = (1 + col % 2) * ((col < 32) ? 1 : 2);
+        sb1 = (col < 32) ? 2 : 1;
+        // Each command contributes two 32-term sums. The second adds old D.
+        data[row] = signed_cell(row, 64 * (sa0 * (1 + col % 2) * sb0 + 2 * sa1 * sb1));
+      end
+      issue(READ_OP, broadcast(64 + col), '0);
+      receive(data);
+    end
+
+    // The preceding BF16 writer produces the younger MX A-scale column.
+    test_barrier_stall = 1'b1;
+    older_record = dut.u_backend.rec_accept_id;
+    older_acks = 0;
+    scale_grants = 0;
+    fork
+      begin
+        issue(MMA, broadcast(A_BASE | (128 << 16)), broadcast(B_BASE));
+        receive('0);
+        issue(MMA, broadcast(mx_a(256, 129)), broadcast(mx_b(129, 509)));
+        receive('0);
+      end
+      begin
+        while (scale_grants == 0) begin
+          @(posedge clk);
+          for (int bank = 0; bank < vbw_pkg::TMEM_BANKS; bank++) begin
+            if (dut.u_backend.tc_rd_req_valid[bank] && dut.u_backend.tc_rd_req_ready[bank] &&
+                read_tags[bank].kind == vbw_pkg::TC_RD_SA) begin
+              if (older_acks != 512) $fatal(1, "overlapping scale read saw only %0d ACKs", older_acks);
+              scale_grants++;
+            end
+          end
+          for (int bank = 0; bank < vbw_pkg::TMEM_BANKS; bank++) begin
+            if (dut.u_backend.tc_wr_ack_valid[bank] &&
+                ack_tags[bank].rec_id == older_record) older_acks++;
+          end
+        end
+        @(negedge clk);
+      end
+    join
+    if (completions != 11 || launches != 13) $fatal(1, "scale handoff waited for the barrier");
+    test_barrier_stall = 1'b0;
+    issue(WAIT_OP, '0, '0);
+    receive('0);
+    if (completions != 13 || busy) $fatal(1, "dependent scale commands failed to drain");
+  endtask
+
   initial begin
     warp_t divergent;
     test_barrier_stall = 1'b0;
@@ -476,7 +596,9 @@ module tb_openbpu4_tc;
       $fatal(1, "transaction count mismatch");
     check_window();
     if (accepts != replies || busy) $fatal(1, "window response count or drain mismatch");
-    $display("PASS adapter: %0d requests/replies, %0d MMA completions, 10272 MMA cells, 512 raw window words, %0d load beats, %0d store beats, %0d wait stall cycles, %0d full-queue stall cycles",
+    check_mxfp4();
+    if (accepts != replies) $fatal(1, "MX response count mismatch");
+    $display("PASS adapter: %0d requests/replies, %0d MMA completions, 10272 BF16 and 2048 MXFP4 cells, 512 raw window words, %0d load beats, %0d store beats, %0d wait stall cycles, %0d full-queue stall cycles",
              replies, completions, window_beats, store_beats, wait_stalls, mma_stalls);
     $finish;
   end

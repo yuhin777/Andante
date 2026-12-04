@@ -12,14 +12,18 @@ static inline uint32_t ob4_store_line(uint32_t byte_address, uint32_t lane_word)
     return status;
 }
 
-static inline uint32_t ob4_mma_bf16_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column) {
+static inline uint32_t ob4_issue_mma(uint32_t a_descriptor, uint32_t b_descriptor) {
     uint32_t status;
-    // Keep oversized arguments invalid when packing A and D in one register.
-    const uint32_t descriptor = (a_bytes <= UINT16_MAX && d_column <= 448)
-                              ? a_bytes | (d_column << 16) : UINT32_MAX;
     __asm__ volatile (".insn r 0x5b, 1, 0, %0, %1, %2"
-                      : "=r"(status) : "r"(descriptor), "r"(b_bytes) : "memory");
+                      : "=r"(status) : "r"(a_descriptor), "r"(b_descriptor) : "memory");
     return status;
+}
+
+static inline uint32_t ob4_mma_bf16_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column) {
+    // Keep oversized byte addresses invalid when packing the format and column fields.
+    if (a_bytes > UINT16_MAX || (b_bytes & UINT32_C(0x7fffffff)) > UINT16_MAX || d_column > 448)
+        return ob4_issue_mma(UINT32_MAX, UINT32_MAX);
+    return ob4_issue_mma(a_bytes | (d_column << 16), b_bytes);
 }
 
 static inline uint32_t ob4_mma_bf16(uint32_t a_bytes, uint32_t b_bytes) {
@@ -33,6 +37,27 @@ static inline uint32_t ob4_mma_accum_bf16_at(uint32_t a_bytes, uint32_t b_bytes,
 
 static inline uint32_t ob4_mma_accum_bf16(uint32_t a_bytes, uint32_t b_bytes) {
     return ob4_mma_accum_bf16_at(a_bytes, b_bytes, 0);
+}
+
+static inline uint32_t ob4_issue_mxfp4(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column,
+                                      uint32_t scale_a, uint32_t scale_b, uint32_t accumulate) {
+    if (a_bytes > UINT16_MAX || b_bytes > UINT16_MAX || d_column > 448 ||
+        scale_a > 511 || scale_b > 510)
+        return ob4_issue_mma(UINT32_MAX, UINT32_MAX);
+    const uint32_t a = a_bytes | (d_column << 16) | ((scale_a & 127u) << 25);
+    const uint32_t b = b_bytes | (scale_b << 16) | ((scale_a >> 7) << 25)
+                     | UINT32_C(0x40000000) | (accumulate << 31);
+    return ob4_issue_mma(a, b);
+}
+
+static inline uint32_t ob4_mma_mxfp4_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column,
+                                       uint32_t scale_a, uint32_t scale_b) {
+    return ob4_issue_mxfp4(a_bytes, b_bytes, d_column, scale_a, scale_b, 0);
+}
+
+static inline uint32_t ob4_mma_accum_mxfp4_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column,
+                                             uint32_t scale_a, uint32_t scale_b) {
+    return ob4_issue_mxfp4(a_bytes, b_bytes, d_column, scale_a, scale_b, 1);
 }
 
 static inline uint32_t ob4_wait(void) {

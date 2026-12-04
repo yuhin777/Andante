@@ -78,3 +78,17 @@ column at 511. Reject an incomplete store, nonuniform SET/LD16/ST16, an
 out-of-range SET, and loads/stores at 497. Invalid loads clear the previous
 snapshot. The succeeding CTA must see empty staging and unwritten TMEM,
 including every column stored by its predecessor.
+
+## Block-scaled MXFP4
+
+The `mx` program writes two distinct signed E2M1 K64 panel pairs, then uses
+ST16 to publish row-dependent A scales at column 325 and column-dependent B
+scales at 331–332. Each operand has separate E8M0 scales for K=0–31 and
+K=32–63. Check every stored scale word and require only two MMA admissions.
+An uninitialized scale window, D overlapping the scales, a missing second B
+scale column and a reserved encoding must each return invalid status.
+
+Overwrite D at column 80 with the first scaled product, then accumulate the
+second into the same D. Compare all 2,048 FP32 words and dependent register
+copies after each WAIT with the [Vortex dot reference](../vortex_blackwell/reference.py).
+Every final cell differs from its first-panel result.

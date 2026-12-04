@@ -35,3 +35,9 @@ The previous host rejected D=4 at cycle 820 before admission. The identical prog
 The Vortex window port transfers sixteen columns per request. The previous OpenBPU scalar instruction returned just one selected beat, and its host had no store path. At PC `0x80000080` the previous core trapped on the first SET instruction (`0x0055ca5b`) and fetched the zero trap vector. The acceptance program requires a complete unaligned snapshot, lane-local indexing, fully acknowledged stores and CTA-private state.
 
 The same real-warp program passed on the revised core. Fetching all 512 raw words with one LD16 and sixteen GETs took 128 cycles from admission through the final dependent copy. Sixteen scalar reads covering the same words used 16 requests, 256 beats and 719 cycles. The unaligned store received 160 bank acknowledgements before completion. The directed bench passed 547 request/response pairs with 5,168 load beats and 80 store beats under the tested service conditions.
+
+## Block-scaled K64
+
+The x16 window permits a real warp to initialize scales. The acceptance program stores two independent packed K64 panels and writes row-, column- and K-half-dependent scale words into columns 325, 331 and 332. It checks the first FP32 tile and the subsequent accumulation at D=80 against the Vortex numerical oracle. Every expected accumulated cell differs from the first product. The preceding core accepted the scale store, rejected the first MMA at cycle 756, and returned `0xffffffff` for D[0,0] instead of `0xc38e8e00`. Its failed accumulation left the same value instead of `0xc4b27f80`.
+
+The same program admitted the K64 overwrite and accumulation at cycles 754 and 3718. Their completions transferred at 832 and 3797. All 4,096 FP32 values and dependent copies matched. A directed scale dependency also required the younger scale read to follow all 512 acknowledgements from an older D writer.

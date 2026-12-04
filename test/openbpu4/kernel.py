@@ -24,7 +24,7 @@ def st_scratch(address, data, status):
     return r(0x5b, status, address, data, 0)
 
 
-def mma_bf16(a_base, b_base, status):
+def mma(a_base, b_base, status):
     return r(0x5b, status, a_base, b_base, 1)
 
 
@@ -125,7 +125,7 @@ class Program:
         self.operand(0, 8, is_b=False)
         self.operand(1024, 16, is_b=True)
         self.li(10, 1024)
-        self.emit(mma_bf16(0, 10, 20), "launch")
+        self.emit(mma(0, 10, 20), "launch")
         self.emit(imm(18, 1, 73), "independent")
         self.emit(wait_mma(20), "wait")
         # A nested START must preserve the resident warp and its completed D tile.
@@ -135,8 +135,8 @@ class Program:
             self.emit(read_tmem(11, 12), f"column{column}")
             self.emit(imm(13, 12, 0), f"copy{column}")
         # Submit twice with no wait in between. END must drain the final launch.
-        self.emit(mma_bf16(0, 10, 20), "launch2")
-        self.emit(mma_bf16(0, 10, 21), "launch3")
+        self.emit(mma(0, 10, 20), "launch2")
+        self.emit(mma(0, 10, 21), "launch3")
         self.emit(END_WARP, "end")
         self.emit(START_WARP, "start2")
         self.emit(wait_mma(20), "fresh_wait")
@@ -162,21 +162,21 @@ class Program:
         self.li(22, 1024)
         self.li(23, 3072)
         self.li(24, 4096 | (1 << 31))
-        self.emit(mma_bf16(0, 22, 20), "first")
+        self.emit(mma(0, 22, 20), "first")
         if not queued:
             self.emit(wait_mma(20), "first_wait")
-        self.emit(mma_bf16(23, 24, 21), "accumulate")
+        self.emit(mma(23, 24, 21), "accumulate")
         self.emit(wait_mma(20), "sum_wait")
         self.read_tile("sum")
         # Clear the mode bit and overwrite the live, nonzero destination.
         if queued:
             self.li(25, 4096)
-            self.emit(mma_bf16(0, 22, 20), "probe_first")
-            self.emit(mma_bf16(23, 24, 21), "probe_second")
-            self.emit(mma_bf16(23, 25, 20), "overwrite")
+            self.emit(mma(0, 22, 20), "probe_first")
+            self.emit(mma(23, 24, 21), "probe_second")
+            self.emit(mma(23, 25, 20), "overwrite")
         else:
             self.li(24, 4096)
-            self.emit(mma_bf16(23, 24, 21), "overwrite")
+            self.emit(mma(23, 24, 21), "overwrite")
         self.emit(wait_mma(20), "overwrite_wait")
         self.read_tile("overwrite")
         self.emit(END_WARP, "end")
@@ -188,8 +188,8 @@ class Program:
         self.li(24, (1 << 31) | 4096)
         self.li(25, 4 << 16)
         self.li(26, (448 << 16) | 3072)
-        self.emit(mma_bf16(25, 22, 20), "low_first")
-        self.emit(mma_bf16(26, 23, 21), "high_first")
+        self.emit(mma(25, 22, 20), "low_first")
+        self.emit(mma(26, 23, 21), "high_first")
         self.emit(wait_mma(20), "placement_wait")
         self.read_tile("low_initial", 4)
         self.read_tile("high_initial", 448)
@@ -200,15 +200,15 @@ class Program:
             ("overflow", 452 << 16, 22), ("reserved", 1 << 25, 22)
         ):
             self.li(10, packed_a)
-            self.emit(mma_bf16(10, b_reg, 20), f"invalid_{label}")
+            self.emit(mma(10, b_reg, 20), f"invalid_{label}")
         for column in (3, 68, 447, 512):
             self.li(11, column)
             self.emit(read_tmem(11, 12), f"invalid_read{column}")
 
         # The low tile gains the second product, the high tile doubles it.
         self.li(25, (4 << 16) | 3072)
-        self.emit(mma_bf16(25, 24, 20), "low_acc")
-        self.emit(mma_bf16(26, 24, 21), "high_acc")
+        self.emit(mma(25, 24, 20), "low_acc")
+        self.emit(mma(26, 24, 21), "high_acc")
         self.emit(wait_mma(20), "accum_wait")
         self.read_tile("high_final", 448)
         self.read_tile("low_final", 4)
@@ -268,6 +268,68 @@ class Program:
             self.emit(r(0x5b, 12, 11, 0, 5), f"invalid_fresh_slot{slot}")
         self.emit(END_WARP, "end2")
 
+    def mx_panel(self, panel, is_b):
+        from mxfp4 import line_seed
+
+        base = 3072*panel + (1024 if is_b else 0)
+        self.li(10, base)
+        for line in range(16 if is_b else 8):
+            self.li(4, line_seed(panel, is_b, line))
+            self.emit(r(0x33, 5, 8, 4, 4))
+            self.emit(st_scratch(10, 5, 20), "store")
+            self.emit(imm(10, 10, 128))
+
+    def mxfp4(self):
+        from mxfp4 import D_BASE, SCALE_A, SCALE_B, SCALE_WINDOW
+
+        self.start_tile()
+        self.emit(imm(8, 1, 5, 1))
+        self.emit(r(0x33, 8, 8, 1, 6))
+        for shift in (13, 24):
+            self.emit(imm(9, 1, shift, 1))
+            self.emit(r(0x33, 8, 8, 9, 6))
+        for panel in (0, 1):
+            for is_b in (False, True):
+                self.mx_panel(panel, is_b)
+        a = (D_BASE << 16) | ((SCALE_A & 127) << 25)
+        b = (1 << 30) | ((SCALE_A >> 7) << 25) | (SCALE_B << 16)
+        self.li(22, a)
+        self.li(23, b | 1024)
+        self.emit(mma(22, 23, 20), "invalid_missing_scales")
+        self.emit(imm(6, 1, 3, 7))
+        self.emit(imm(7, 1, 2, 5))
+        self.emit(imm(7, 7, 3, 7))
+        for slot in range(16):
+            column = SCALE_WINDOW + slot
+            kind = {SCALE_A: 0, SCALE_B: 1, SCALE_B+1: 2}.get(column)
+            if kind is None:
+                self.li(9, 0x8383)
+            else:
+                self.emit(imm(4, 6, 124 + kind))
+                self.emit(imm(5, 7, 129 - kind))
+                self.emit(imm(5, 5, 8, 1))
+                self.emit(r(0x33, 9, 5, 4, 6))
+            self.li(11, slot)
+            self.emit(r(0x5b, 20, 11, 9, 4), f"set{slot}")
+        self.li(11, SCALE_WINDOW)
+        self.emit(r(0x5b, 20, 11, 0, 7), "write_scales")
+        # D=320 intersects the stored scale cells. B=335 has only one written scale column.
+        self.li(10, (320 << 16) | ((SCALE_A & 127) << 25))
+        self.emit(mma(10, 23, 20), "invalid_intersect")
+        self.li(10, (b & ~(511 << 16)) | (335 << 16) | 1024)
+        self.emit(mma(22, 10, 20), "invalid_missing_b_half")
+        self.li(10, b | (1 << 27) | 1024)
+        self.emit(mma(22, 10, 20), "invalid_reserved_mx")
+        self.emit(mma(22, 23, 20), "mx_first")
+        self.emit(wait_mma(20), "mx_first_wait")
+        self.read_tile("mx_partial", D_BASE)
+        self.li(22, a | 3072)
+        self.li(23, b | (1 << 31) | 4096)
+        self.emit(mma(22, 23, 20), "mx_acc")
+        self.emit(wait_mma(20), "mx_acc_wait")
+        self.read_tile("mx_final", D_BASE)
+        self.emit(END_WARP, "end")
+
 
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
@@ -288,7 +350,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -301,6 +363,8 @@ def main():
         program.d_base()
     elif args.mode == "window":
         program.window()
+    elif args.mode == "mx":
+        program.mxfp4()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))
