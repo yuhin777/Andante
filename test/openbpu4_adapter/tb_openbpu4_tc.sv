@@ -1,0 +1,226 @@
+`default_nettype none
+
+module tb_openbpu4_tc;
+  typedef logic [31:0][31:0] warp_t;
+  localparam logic [1:0] STORE = 2'd0, MMA = 2'd1, WAIT_OP = 2'd2, READ_OP = 2'd3;
+  localparam int A_BASE = 62464, B_BASE = 63488;
+
+  bit clk;
+  always #5 clk = !clk;
+  logic rst_n, cta_clear, busy, req_valid, req_ready, rsp_valid, rsp_ready;
+  logic [1:0] req_op;
+  logic [31:0] req_mask;
+  warp_t req_rs1, req_rs2, rsp_data;
+
+  logic test_barrier_stall, test_smem_rsp_stall;
+  openbpu4_tc dut (.*);
+
+  int accepts, replies, completions, launches, window_beats, wait_stalls;
+  int mma_stalls, smem_reads, smem_replies;
+  always @(posedge clk) begin
+    if (rst_n) begin
+      if (req_valid && req_ready) accepts++;
+      if (rsp_valid && rsp_ready) replies++;
+      if (dut.cmd_valid && dut.cmd_ready) launches++;
+      if (dut.barrier_valid && dut.barrier_ready) completions++;
+      if (dut.smem_read) smem_reads++;
+      if (dut.smem_rsp_valid && dut.smem_rsp_ready) smem_replies++;
+      if (req_valid && req_op == MMA && dut.backend_busy && !req_ready) mma_stalls++;
+      if (dut.beat_valid && dut.u_backend.win_ld_beat_ready) window_beats++;
+      if (req_valid && !req_ready && req_op == WAIT_OP) wait_stalls++;
+    end
+  end
+
+  initial begin
+    #250000;
+    $fatal(1, "adapter test timeout, accepts=%0d replies=%0d", accepts, replies);
+  end
+
+  function automatic warp_t broadcast(input logic [31:0] value);
+    return {32{value}};
+  endfunction
+
+  // All positive integers used by the test are exact in both BF16 and FP32.
+  function automatic logic [31:0] float_bits(input int value);
+    int exponent, normalized;
+    exponent = $clog2(value + 1) - 1;
+    normalized = value << (23 - exponent);
+    return {1'b0, 8'(127 + exponent), normalized[22:0]};
+  endfunction
+
+  function automatic logic [31:0] expected_cell(input int row, col);
+    logic [31:0] magnitude;
+    magnitude = float_bits(1 + col + 3 * (row % 16));
+    return {(row >= 16), magnitude[30:0]};
+  endfunction
+
+  function automatic logic [15:0] operand(input bit is_b, input int row_or_col, k);
+    logic [31:0] magnitude;
+    if (is_b) begin
+      magnitude = float_bits(1 + row_or_col + 3 * k);
+      return magnitude[31:16];
+    end
+    if (k != row_or_col % 16) return 16'd0;
+    return (row_or_col >= 16) ? 16'hbf80 : 16'h3f80;
+  endfunction
+
+  // Drive on the falling edge and sample ready on the accepting rising edge.
+  // Poison live dispatch inputs immediately afterwards to exercise capture.
+  task automatic issue(input logic [1:0] op, input warp_t a, b,
+                       input logic [31:0] mask = '1);
+    req_valid = 1'b1;
+    req_op = op;
+    req_rs1 = a;
+    req_rs2 = b;
+    req_mask = mask;
+    do @(posedge clk); while (!req_ready);
+    @(negedge clk);
+    req_valid = 1'b0;
+    req_rs1 = '1;
+    req_rs2 = '1;
+    req_mask = '0;
+  endtask
+
+  task automatic receive(input warp_t expected, input int stall = 0);
+    while (!rsp_valid) @(negedge clk);
+    repeat (stall) begin
+      if (!rsp_valid || rsp_data !== expected || !busy)
+        $fatal(1, "stalled response changed (request %0d)", accepts);
+      @(negedge clk);
+    end
+    for (int lane = 0; lane < 32; lane++)
+      if (!rsp_valid || rsp_data[lane] !== expected[lane])
+        $fatal(1, "request %0d lane %0d expected %h got %h",
+               accepts, lane, expected[lane], rsp_data[lane]);
+    rsp_ready = 1'b1;
+    @(negedge clk);
+    rsp_ready = 1'b0;
+  endtask
+
+  task automatic fill_operand(input bit is_b, input int base_addr, num_lines);
+    warp_t words;
+    int index, k;
+    for (int line = 0; line < num_lines; line++) begin
+      for (int lane = 0; lane < 32; lane++) begin
+        index = 4 * line + lane / 8;
+        k = 2 * (lane % 8);
+        words[lane] = {operand(is_b, index, k + 1), operand(is_b, index, k)};
+      end
+      issue(STORE, broadcast(base_addr + 128 * line), words);
+      receive('0, line % 3);
+    end
+  endtask
+
+  // Delay the selected response at the source before its first valid edge.
+  task automatic delay_line(input bit is_b, input int cycles);
+    logic [1023:0] held_line;
+    vbw_pkg::vbw_smem_tag_t held_tag;
+    int reads_before, replies_before;
+    while (!dut.smem_rsp_valid_q || dut.smem_rsp_tag_q.is_b != is_b) @(negedge clk);
+    test_smem_rsp_stall = 1'b1;
+    held_line = dut.smem_rsp_data;
+    held_tag = dut.smem_rsp_tag_q;
+    reads_before = smem_reads;
+    replies_before = smem_replies;
+    repeat (cycles) begin
+      @(negedge clk);
+      if (smem_reads != reads_before || smem_replies != replies_before ||
+          dut.smem_req_ready || !dut.smem_rsp_valid_q || dut.smem_rsp_data !== held_line ||
+          dut.smem_rsp_tag_q !== held_tag)
+        $fatal(1, "delayed operand was overwritten or consumed");
+    end
+    test_smem_rsp_stall = 1'b0;
+  endtask
+
+  initial begin
+    warp_t expected, divergent;
+    test_barrier_stall = 1'b0;
+    test_smem_rsp_stall = 1'b0;
+    rst_n = 1'b0;
+    cta_clear = 1'b0;
+    req_valid = 1'b0;
+    rsp_ready = 1'b0;
+    repeat (3) @(negedge clk);
+    rst_n = 1'b1;
+
+    issue(WAIT_OP, '0, '0);
+    receive('0);
+    issue(READ_OP, '0, '0);
+    receive('1);
+    fill_operand(1'b0, A_BASE, 8);
+    fill_operand(1'b1, B_BASE, 16);
+
+    // Invalid stores alias valid data if the implementation truncates the address.
+    issue(STORE, broadcast(B_BASE + 65536), '0);
+    receive('1);
+    issue(STORE, broadcast(B_BASE + 4), '0);
+    receive('1);
+    issue(STORE, broadcast(B_BASE), '0, 32'hffff_fffe);
+    receive('1);
+    divergent = broadcast(B_BASE);
+    divergent[31] = B_BASE + 128;
+    issue(STORE, divergent, '0);
+    receive('1);
+    issue(MMA, broadcast(A_BASE), divergent);
+    receive('1);
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE + 128));
+    receive('1);
+    if (launches != 0) $fatal(1, "rejected MMA reached backend");
+
+    test_barrier_stall = 1'b1;
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+    if (!rsp_valid || completions != 0) $fatal(1, "launch status must precede completion");
+    delay_line(1'b0, 7);
+    delay_line(1'b1, 5);
+
+    // Backend write ACKs produce valid; tile visibility follows valid && ready.
+    while (!dut.barrier_valid) @(negedge clk);
+    repeat (6) begin
+      @(negedge clk);
+      if (!dut.barrier_valid || dut.tile_ready_q || !busy || completions != 0 ||
+          !rsp_valid || rsp_data !== '0)
+        $fatal(1, "barrier or stalled launch response changed before transfer");
+    end
+    test_barrier_stall = 1'b0;
+    @(negedge clk);
+    if (!dut.tile_ready_q || completions != 1 || smem_reads != 24 || smem_replies != 24)
+      $fatal(1, "first launch failed to retire once with all operands");
+    receive('0, 3);
+
+    for (int col = 0; col < 64; col++) begin
+      for (int lane = 0; lane < 32; lane++) expected[lane] = expected_cell(lane, col);
+      issue(READ_OP, broadcast(col), '0);
+      receive(expected, col % 6);
+      if (window_beats != 16 * (col + 1)) $fatal(1, "window failed to drain");
+    end
+    issue(READ_OP, broadcast(64), '0);
+    receive('1);
+    if (window_beats != 1024) $fatal(1, "invalid column opened a window");
+
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+    receive('0);
+    if (!busy || completions != 1) $fatal(1, "unsettled launch lost busy");
+    // Present another descriptor immediately and hold it until the first retires.
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+    if (mma_stalls == 0 || completions != 2 || launches != 3 || !rsp_valid)
+      $fatal(1, "consecutive launch accepted before predecessor retirement");
+    receive('0);
+    issue(WAIT_OP, '0, '0);
+    if (completions != 3 || wait_stalls == 0) $fatal(1, "wait bypassed backend");
+    receive('0, 4);
+    if (busy) $fatal(1, "idle CTA failed to release");
+    cta_clear = 1'b1;
+    @(negedge clk);
+    cta_clear = 1'b0;
+    issue(READ_OP, '0, '0);
+    receive('1);
+    if (accepts != replies || launches != 3 || completions != 3 ||
+        smem_reads != 72 || smem_replies != 72)
+      $fatal(1, "transaction count mismatch");
+    $display("PASS adapter: %0d requests/replies, %0d completions, 2048 cells, %0d window beats, %0d wait stall cycles, %0d consecutive-launch stall cycles",
+             replies, completions, window_beats, wait_stalls, mma_stalls);
+    $finish;
+  end
+endmodule
+
+`default_nettype wire

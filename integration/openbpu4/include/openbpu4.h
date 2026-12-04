@@ -1,0 +1,35 @@
+#ifndef ANDANTE_OPENBPU4_H
+#define ANDANTE_OPENBPU4_H
+
+#include <stdint.h>
+
+// All 32 lanes execute together. Scratchpad byte addresses and TMEM columns
+// are uniform across the warp. Each lane supplies or receives one 32-bit word.
+static inline uint32_t ob4_store_line(uint32_t byte_address, uint32_t lane_word) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 0, 0, %0, %1, %2"
+                      : "=r"(status) : "r"(byte_address), "r"(lane_word) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_mma_bf16(uint32_t a_bytes, uint32_t b_bytes) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 1, 0, %0, %1, %2"
+                      : "=r"(status) : "r"(a_bytes), "r"(b_bytes) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_wait(void) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 2, 0, %0, x0, x0" : "=r"(status) :: "memory");
+    return status;
+}
+
+static inline uint32_t ob4_read_column(uint32_t column) {
+    uint32_t bits;
+    __asm__ volatile (".insn r 0x5b, 3, 0, %0, %1, x0"
+                      : "=r"(bits) : "r"(column) : "memory");
+    return bits;
+}
+
+#endif

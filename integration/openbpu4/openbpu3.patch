@@ -1,0 +1,323 @@
+diff --git a/src/main/scala/nutcore/Decode.scala b/src/main/scala/nutcore/Decode.scala
+index 7358d59..1a014dd 100755
+--- a/src/main/scala/nutcore/Decode.scala
++++ b/src/main/scala/nutcore/Decode.scala
+@@ -166,7 +166,7 @@ object Instructions extends HasInstrType with HasNutCoreParameter {
+     RVSNNInstr.table 
+     }else Nil) ++
+     RVFInstr.table ++
+-    RVTInstr.table
++    RVTInstr.table ++ (if (top.Settings.get("OpenBPU4")) RVTInstr.openBpu4Table else Nil)
+ }
+ 
+ object CInstructions extends HasInstrType with HasNutCoreParameter{
+diff --git a/src/main/scala/nutcore/NutCore.scala b/src/main/scala/nutcore/NutCore.scala
+index 254cd2d..7cbe77e 100755
+--- a/src/main/scala/nutcore/NutCore.scala
++++ b/src/main/scala/nutcore/NutCore.scala
+@@ -243,6 +243,8 @@ class NutCore(implicit val p: NutCoreConfig) extends NutCoreModule {
+   val frontend = Module(new Frontend_SIMD)
+   
+   val backend = Module(new new_Backend_inorder)
++  sm.io.tensorBusy := backend.io.tensorBusy
++  backend.io.ctaClear := sm.io.ctaRelease.cta_finished
+   PipelineVector2Connect_special2(new DecodeIO, frontend.io.out(0), frontend.io.out(1), backend.io.in(0), backend.io.in(1),frontend.io.flushVec(1),frontend.io.flushID,false, 8)
+ 
+   val mmioXbar = Module(new SimpleBusCrossbarNto1(2))
+diff --git a/src/main/scala/nutcore/WarpScheduler.scala b/src/main/scala/nutcore/WarpScheduler.scala
+index c4e3e02..87fa1b7 100644
+--- a/src/main/scala/nutcore/WarpScheduler.scala
++++ b/src/main/scala/nutcore/WarpScheduler.scala
+@@ -49,6 +49,7 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+       val smId = UInt(8.W)
+       val cta_finished = Bool() // 新增确认信号
+     })
++    val tensorBusy = Input(Bool())
+     val cta_started  = Output(Bool())
+     val cta_start_pc = Output(UInt(VAddrBits.W))
+     val smRequests = Decoupled(Output(new SMRequest))
+@@ -145,7 +146,18 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+     BoringUtils.addSink(isSwitchWarp,"SwitchWarp")
+ 
+     BoringUtils.addSource(io.syncSignalFromSM.ready,"SYN_SIGNAL_BACK")
+-    BoringUtils.addSource(io.warp_complete.ready,"END_SIGNAL_BACK")
++    val endReady = io.warp_complete.ready && !io.tensorBusy
++    BoringUtils.addSource(endReady,"END_SIGNAL_BACK")
++    if (Settings.get("OpenBPU4Trace")) {
++      val cycle = RegInit(0.U(64.W))
++      cycle := cycle + 1.U
++      when(io.warps.fire) {
++        printf("OB4_CTA_BEGIN cycle=%d id=%d\n", cycle, io.warps.bits.ctaDesc.ctaId)
++      }
++      when(io.ctaRelease.cta_finished) {
++        printf("OB4_CTA_END cycle=%d id=%d\n", cycle, io.ctaRelease.ctaId)
++      }
++    }
+ 
+     val warp_work_num = WireInit((thread_num >> log2Ceil(SIMT_Width)) +& (thread_num(log2Up(SIMT_Width)-1,0) =/= 0.U).asUInt) //maybe regnext?
+     if(SIMT_Width == 1){warp_work_num := thread_num >> log2Ceil(SIMT_Width)}
+@@ -167,7 +179,17 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+     }
+ 
+ 
+-  when(isStartWarp){ //可以开始接收warp
++  // Claim the descriptor at START retirement, before it reaches the allocator.
++  // A nested START advances to its next instruction within the current CTA.
++  val ctaOwned = if (Settings.get("OpenBPU4")) {
++    val owned = RegInit(false.B)
++    when(io.cta_started) { owned := true.B }
++    when(io.ctaRelease.cta_finished) { owned := false.B }
++    when(isStartWarp) { target_update := csrpc + 4.U }
++    when(isEndWarp) { target_update := csrpc + 4.U }
++    owned
++  } else false.B
++  when(isStartWarp && !ctaOwned){
+     global_write := false.B
+     //warp_config.map(i => i.warp_pc := csrpc + 4.U)
+     io.cta_started := true.B
+@@ -194,7 +216,7 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+     (0 until Warp_Max).map(i => when(new_warp_todo(i)){thread_baseid(i) := thread_baseid(csr_warpid)})
+     //target_update := csrpc + 4.U
+     */
+-  }.elsewhen(isEndWarp){
++  }.elsewhen(isEndWarp && (!Settings.get("OpenBPU4").B || ctaOwned)){
+     io.warp_complete.bits.ctaId := warp_config(csr_warpid).warpTAG(31,16)
+     io.warp_complete.bits.smId  := 0.U
+     io.warp_complete.valid := true.B
+@@ -222,7 +244,9 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+       thread_baseid(csr_warpid) := 0.U
+     }
+     */
+-  }.elsewhen(isSwitchWarp){ //大问题啊，需要一整套重新设计为好
++  }
++  // SYNC uses a distinct CSR encoding and its own ready/valid channel.
++  when(isSwitchWarp){
+     io.syncSignalFromSM.bits.smId  := 0.U
+     io.syncSignalFromSM.bits.ctaId := (warp_config(csr_warpid).warpTAG)(31,16)
+     io.syncSignalFromSM.bits.barrierId := bar_limit_real
+diff --git a/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala b/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala
+index 2cd68f2..ed67e33 100755
+--- a/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala
++++ b/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala
+@@ -789,8 +789,11 @@ class new_SIMD_CSR(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   val isStartWarp  = valid && addr === START_WARP.U && WarpType
+   val isEndWarp    = valid && addr === END_WARP.U   && WarpType
+   val isSwitchWarp = valid && (addr === SYN_WARP.U || addr === SYN_WARP_REG.U)   && WarpType
+-  BoringUtils.addSource(isStartWarp,"StartWarp")
+-  BoringUtils.addSource(isEndWarp,"EndWarp")
++  val retiredStart = if (Settings.get("OpenBPU4")) isStartWarp && io.instrValid else isStartWarp
++  BoringUtils.addSource(retiredStart,"StartWarp")
++  // END may wait on asynchronous tensor work. Release exactly on retirement.
++  val retiredEnd = if (top.Settings.get("OpenBPU4")) isEndWarp && io.instrValid else isEndWarp
++  BoringUtils.addSource(retiredEnd,"EndWarp")
+   BoringUtils.addSource(isSwitchWarp,"SwitchWarp")
+   
+   val target_update = WireInit(0.U.asTypeOf(retTarget))
+diff --git a/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
+new file mode 100644
+index 0000000..47e0247
+--- /dev/null
++++ b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
+@@ -0,0 +1,23 @@
++package nutcore
++
++import chisel3._
++
++// The packed 32-bit word for lane zero occupies the least significant bits.
++class OpenBPU4Tensor extends BlackBox {
++  override def desiredName = "openbpu4_tc"
++  val io = IO(new Bundle {
++    val clk = Input(Clock())
++    val rst_n = Input(Bool())
++    val cta_clear = Input(Bool())
++    val busy = Output(Bool())
++    val req_valid = Input(Bool())
++    val req_ready = Output(Bool())
++    val req_op = Input(UInt(2.W))
++    val req_mask = Input(UInt(32.W))
++    val req_rs1 = Input(UInt(1024.W))
++    val req_rs2 = Input(UInt(1024.W))
++    val rsp_valid = Output(Bool())
++    val rsp_ready = Input(Bool())
++    val rsp_data = Output(UInt(1024.W))
++  }).suggestName("io")
++}
+diff --git a/src/main/scala/nutcore/backend/ooo/Backend.scala b/src/main/scala/nutcore/backend/ooo/Backend.scala
+index 89149f2..632d901 100755
+--- a/src/main/scala/nutcore/backend/ooo/Backend.scala
++++ b/src/main/scala/nutcore/backend/ooo/Backend.scala
+@@ -48,6 +48,8 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
+     val flushID = Input(UInt(log2Up(Warp_Max).W))
+     val dmem = new SimpleBusUC(addrBits = VAddrBits)
+     val memMMU = Flipped(new MemMMUIO)
++    val tensorBusy = Output(Bool())
++    val ctaClear = Input(Bool())
+     val isufire = Vec(2, Output(Bool()))
+     val redirect = new RedirectIO
+   })
+@@ -182,6 +184,10 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
+   }
+ 
+   val TailPtr = isu.io.TailPtr
++  val tsc = exu_bits(FuType.tsc)
++  exu.io.tscAtHead := tsc.InstNo === TailPtr(tsc.cf.warp_id)
++  exu.io.ctaClear := io.ctaClear
++  io.tensorBusy := exu.io.tensorBusy
+   val continusfire = (0 to Commit_num-1).map(i => {if(i == 0){
+                                                     true.B 
+                                                   }else{
+diff --git a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
+index 590a34e..e9920ba 100755
+--- a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
++++ b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
+@@ -47,6 +47,9 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   val io = IO(new Bundle {
+     val in = Vec(FuType.num,Flipped(Decoupled(new DecodeIO)))
+     val out = Vec(FuType.exu_out_num,Decoupled(new SIMD_CommitIO))
++    val tscAtHead = Input(Bool())
++    val tensorBusy = Output(Bool())
++    val ctaClear = Input(Bool())
+     val flush = Input(Bool())
+     val flushID = Input(UInt(log2Up(Warp_Max).W))
+     val dmem = new SimpleBusUC(addrBits = VAddrBits)
+@@ -667,6 +670,49 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   io.out(FuType.fconv).valid := fconv.io.out.valid
+   io.out(FuType.fcomp).valid := fcomp.io.out.valid
+   io.out(FuType.tsc).valid := tensorcore.io.out.valid
++  io.tensorBusy := false.B
++  if (Settings.get("OpenBPU4")) {
++    require(SIMT_Width == 32)
++    val tc = Module(new OpenBPU4Tensor)
++    val in = io.in(tscidx)
++    val out = io.out(tscidx)
++    val custom = in.valid && in.bits.ctrl.fuOpType(2)
++    val sent = RegInit(false.B)
++
++    tc.io.clk := clock
++    tc.io.rst_n := !reset.asBool
++    tc.io.cta_clear := io.ctaClear
++    io.tensorBusy := tc.io.busy
++    // Holding the EXU slot preserves its decode tag until the response retires.
++    // Start side effects only when older instructions can no longer redirect.
++    tc.io.req_valid := custom && !sent && io.tscAtHead && !io.flush && !io.ctaClear
++    tc.io.req_op := in.bits.ctrl.fuOpType(1,0)
++    tc.io.req_mask := simt_mask_sink(tscidx)
++    tc.io.req_rs1 := Cat(src1(tscidx).map(_(31,0)).reverse)
++    tc.io.req_rs2 := Cat(src2(tscidx).map(_(31,0)).reverse)
++    tc.io.rsp_ready := sent && out.ready
++    when(tc.io.req_valid && tc.io.req_ready) { sent := true.B }
++    when(tc.io.rsp_valid && tc.io.rsp_ready) { sent := false.B }
++
++    tensorcore.io.in.valid := in.valid && !custom
++    tensorcore.io.out.ready := !sent && out.fire
++    when(custom) { in.ready := sent && tc.io.rsp_valid && out.ready }
++    when(sent) {
++      out.valid := tc.io.rsp_valid
++      out.bits.decode := in.bits
++      out.bits.decode.cf.redirect := empty_RedirectIO
++      for (lane <- 0 until SIMT_Width) {
++        out.bits.commits(lane) := tc.io.rsp_data(32*lane+31, 32*lane).pad(XLEN)
++      }
++    }
++    if (Settings.get("OpenBPU4Trace")) {
++      val cycle = RegInit(0.U(64.W))
++      cycle := cycle + 1.U
++      when(tc.io.req_valid && tc.io.req_ready) {
++        printf("OB4_REQ cycle=%d op=%d pc=%x\n", cycle, tc.io.req_op, in.bits.cf.pc)
++      }
++    }
++  }
+ 
+ 
+   io.out(FuType.alu).bits.commits := aluOut
+diff --git a/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala b/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala
+index 3062f13..772d91f 100755
+--- a/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala
++++ b/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala
+@@ -55,6 +55,20 @@ class new_SIMD_WBU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   val simt_first = simt_mask_sink.map(i => Mux(i === 0.U ,0.U,PriorityEncoder(i)))
+   val simt_mask_real = simt_mask_sink.map(i => Mux(i === 0.U,Fill(SIMT_Width,1.U(1.W)),i))
+ 
++  if (top.Settings.get("OpenBPU4Trace")) {
++    val cycle = RegInit(0.U(64.W))
++    cycle := cycle + 1.U
++    for (i <- 0 until Commit_num) {
++      when(io.in(i).fire) {
++        val cf = io.in(i).bits.decode.cf
++        val lanes = Cat(io.in(i).bits.commits.map(_(31,0)).reverse)
++        printf("OB4_WB cycle=%d pc=%x insn=%x warp=%d mask=%x rd=%d data=%x\n",
++          cycle, cf.pc, cf.instr(31,0), cf.warp_id, simt_mask_sink(i),
++          io.in(i).bits.decode.ctrl.rfDest, lanes)
++      }
++    }
++  }
++
+   val global_write = WireInit(false.B)
+   BoringUtils.addSink(global_write,"Global_Write")
+ 
+diff --git a/src/main/scala/nutcore/isa/RVT.scala b/src/main/scala/nutcore/isa/RVT.scala
+index 838175a..5c1db87 100644
+--- a/src/main/scala/nutcore/isa/RVT.scala
++++ b/src/main/scala/nutcore/isa/RVT.scala
+@@ -44,6 +44,13 @@ object RVTInstr extends HasInstrType {
+   val table = Array(                                         
+     MAT4X4       -> List(InstrT, FuType.tsc, TSCOpType.mat4x4)
+   )
++  // Custom-2 R-type instructions use the integer register file in every lane.
++  val openBpu4Table = Array(
++    BitPat("b0000000_?????_?????_000_?????_1011011") -> List(InstrR, FuType.tsc, 4.U(7.W)),
++    BitPat("b0000000_?????_?????_001_?????_1011011") -> List(InstrR, FuType.tsc, 5.U(7.W)),
++    BitPat("b0000000_?????_?????_010_?????_1011011") -> List(InstrR, FuType.tsc, 6.U(7.W)),
++    BitPat("b0000000_?????_?????_011_?????_1011011") -> List(InstrR, FuType.tsc, 7.U(7.W))
++  )
+   val TExtraTable = Array(
+ //                     Sr1_fpRen
+ //                     |  Sr2_fpRen
+diff --git a/src/main/scala/system/sche.scala b/src/main/scala/system/sche.scala
+index 2688ab5..e39f0b0 100644
+--- a/src/main/scala/system/sche.scala
++++ b/src/main/scala/system/sche.scala
+@@ -470,7 +470,9 @@ class SMInterface(gpuConfig: GPUConfig) extends Module {
+     //for (i <- 0 until gpuConfig.ctaConfig.maxWarpsPerBlock) {
+     //  when(i.U < numWarps) { // 有效Warp（根据线程数确定）
+         io.warps(allocResultReg.smId).bits.warpbaseID := io.receiveCTAInfo.bits.warpbaseID //cnt * gpuConfig.ctaConfig.warpSize.asUInt // 计算起始线程ID
+-        io.warps(allocResultReg.smId).bits.warpSize := Mux(cnt + 1.U === numWarps,(io.receiveCTAInfo.bits.threads)(log2Up(gpuConfig.ctaConfig.warpSize)-1,0),gpuConfig.ctaConfig.warpSize.U) // 固定大小32
++        val remainder = io.receiveCTAInfo.bits.threads(log2Up(gpuConfig.ctaConfig.warpSize)-1,0)
++        io.warps(allocResultReg.smId).bits.warpSize := Mux(cnt + 1.U === numWarps && remainder =/= 0.U,
++          remainder, gpuConfig.ctaConfig.warpSize.U)
+         io.warps(allocResultReg.smId).bits.warpIdInBlock := cnt // Warp在CTA内的ID
+         // 生成Warp TAG:去除CTA ID前导零 + Warp ID前导零，拼接后扩展为32位
+         val trimmedWarpId = trimZeros(cnt)
+@@ -774,7 +776,18 @@ class SchedulerTop(gpuConfig: GPUConfig, numCTAs: Int, numSMs: Int) extends Modu
+       warp_sent := warp_sent - 1.U
+       ctacnt := ctacnt + 95.U
+     }
+-  } 
++  }
++  if (top.Settings.get("OpenBPU4")) {
++    // Each START_WARP submits one full warp. A new launch follows END_WARP.
++    val pending = RegInit(false.B)
++    when(io.cta_started) { pending := true.B }
++    when(resourceManager.io.hostCTAs.fire) { pending := false.B }
++    resourceManager.io.hostCTAs.valid := pending
++    resourceManager.io.hostCTAs.bits := 0.U.asTypeOf(resourceManager.io.hostCTAs.bits)
++    resourceManager.io.hostCTAs.bits.threads := 32.U
++    resourceManager.io.hostCTAs.bits.numWarps := 1.U
++    resourceManager.io.hostCTAs.bits.warp_start_pc := cta_start_pc
++  }
+ }
+ 
+ object scheMain extends App {
+diff --git a/src/main/scala/top/Settings.scala b/src/main/scala/top/Settings.scala
+index c484287..a554573 100755
+--- a/src/main/scala/top/Settings.scala
++++ b/src/main/scala/top/Settings.scala
+@@ -25,6 +25,8 @@ object DefaultSettings {
+     "ResetVector" -> 0x80000000L, //pc start
+     "NrExtIntr" -> 1,
+ 
++    "OpenBPU4" -> false,
++    "OpenBPU4Trace" -> false,
+     "HasL2cache" -> false,
+     "HasPrefetch" -> false,
+     "EnableMultiIssue" -> false,

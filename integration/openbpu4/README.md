@@ -1,0 +1,32 @@
+# OpenBPU4 BF16 tensor path
+
+The integration adds an asynchronous tensor unit to the 32-lane OpenBPU3-SM core. The original MAT4X4 instruction uses its existing execution path. The new instructions use integer registers and share Andante's BF16 dot array, TMEM and completion logic through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The enabled configuration admits a single CTA with one full warp. It owns a 64 KiB operand scratchpad and one M32N64K16 output tile at TMEM column zero.
+
+## Warp instructions
+
+All four instructions use the R-type custom-2 opcode `0x5b`, funct7 zero. Every active lane executes the same instruction with the full 32-lane mask. Address operands must agree across the 32 lanes. The adapter consumes the low 32 bits of each RV64 integer operand and zero-extends each 32-bit result into its destination register. [C inline assembly wrappers](include/openbpu4.h)
+
+| funct3 | Operation | rs1 | rs2 | rd in each lane |
+| --- | --- | --- | --- | --- |
+| 0 | Store scratchpad line | 128-byte-aligned byte address | Lane's 32-bit word | Status |
+| 1 | Launch BF16 MMA | A byte base | B byte base | Admission status |
+| 2 | Wait for MMA completion | x0 | x0 | Status |
+| 3 | Read TMEM column | Column 0–63 | x0 | FP32 bits for this lane's row |
+
+A store writes lane `i` at `address + 4*i`. Pack consecutive BF16 elements into the low and high halves of each word. A occupies 1,024 bytes with element `A[row,k]` at `a + 32*row + 2*k`. B occupies 2,048 bytes with element `B[k,column]` at `b + 32*column + 2*k`. Both bases must be 128-byte aligned and each entire operand must fit in the scratchpad. Software initializes all input lines before launch. The tensor unit computes D = A × B with an initial accumulator of zero.
+
+A successful launch returns zero as soon as the descriptor has been accepted and its status can retire. Independent instructions can commit while the tensor unit is writing D. The next tensor operation waits for the previous command to drain. WAIT is valid on an idle unit. READ fetches a 16-column TMEM window and returns the selected column after draining all beats. An invalid operation returns `0xffffffff` in each responding lane. END waits for all accepted commands and responses to drain. CTA release then invalidates D. Scratchpad contents are unspecified on CTA entry.
+
+## Run on the RTX 5080
+
+Use a case-sensitive Linux filesystem, Git, JDK 17, Mill 0.9.3, Verilator 5, Python 3 and a C++ toolchain. The build pins [OpenBPU3-SM](https://gitee.com/OpenBPU/OpenBPU3-SM/tree/ac278aba83030a5e9eae072d4fb351a00e04ce37) and its difftest submodule. Each mode has its own checkout under `build/openbpu4/`. Set `OPENBPU3_URL` to use a local Git mirror or `MILL` for a specific Mill executable. From the Andante repository root, run
+
+```bash
+integration/openbpu4/build.sh baseline
+test/openbpu4/run.sh baseline build/openbpu4/baseline/generated/NutCore.v build/openbpu4/baseline/kernel
+integration/openbpu4/build.sh integrated
+test/openbpu4/run.sh integrated build/openbpu4/integrated/generated/NutCore.v build/openbpu4/integrated/kernel
+test/openbpu4_adapter/run.sh
+```
+
+The host regression fetches its program over the normal instruction-memory port. Its checks cover legacy MAT4X4, BF16 operand stores, launch retirement, independent register writeback before completion, all 2,048 TMEM results, consecutive launches and CTA release. The focused adapter regression exercises individual handshake boundaries.

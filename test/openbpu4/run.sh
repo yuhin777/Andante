@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -ne 3 || ( $1 != baseline && $1 != integrated ) ]]; then
+  echo "usage: $0 baseline|integrated NUTCORE.v BUILD_DIR" >&2
+  exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+mode=$1
+rtl=$2
+generated=$(cd "$(dirname "$rtl")" && pwd)
+build=$3
+rtl="$generated/$(basename "$rtl")"
+mkdir -p "$build"
+build=$(cd "$build" && pwd)
+python3 "$here/kernel.py" "$mode" "$build"
+cd "$here/../.."
+sources=()
+if [[ $mode == integrated ]]; then
+  sources+=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv")
+fi
+"${VERILATOR:-verilator}" --binary --timing -Wno-fatal -Wno-PINMISSING \
+  --top-module kernel_tb --Mdir "$build/obj" -j "${JOBS:-4}" \
+  -y "$generated" "$rtl" "${sources[@]}" "$here/kernel_tb.sv"
+"$build/obj/Vkernel_tb" "+image=$build/kernel.hex" > "$build/kernel.log"
+python3 "$here/check_kernel.py" "$mode" "$build"
