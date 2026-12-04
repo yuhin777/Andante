@@ -1,0 +1,101 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_Z5chaseILb1EEvP4LanePKjii' for 'sm_120a'
+ptxas info    : Function properties for _Z5chaseILb1EEvP4LanePKjii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 0 barriers
+ptxas info    : Compile time = 22.399 ms
+ptxas info    : Compiling entry function '_Z5chaseILb0EEvP4LanePKjii' for 'sm_120a'
+ptxas info    : Function properties for _Z5chaseILb0EEvP4LanePKjii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 0 barriers
+ptxas info    : Compile time = 17.599 ms
+ptxas info    : Compiling entry function '_Z12shared_readsILi1ELi4EEvP4Lanei' for 'sm_120a'
+ptxas info    : Function properties for _Z12shared_readsILi1ELi4EEvP4Lanei
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 53 registers, used 1 barriers, 4096 bytes smem
+ptxas info    : Compile time = 14.859 ms
+ptxas info    : Compiling entry function '_Z12shared_readsILi32ELi1EEvP4Lanei' for 'sm_120a'
+ptxas info    : Function properties for _Z12shared_readsILi32ELi1EEvP4Lanei
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 1 barriers, 32768 bytes smem
+ptxas info    : Compile time = 10.710 ms
+ptxas info    : Compiling entry function '_Z12shared_readsILi8ELi1EEvP4Lanei' for 'sm_120a'
+ptxas info    : Function properties for _Z12shared_readsILi8ELi1EEvP4Lanei
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 1 barriers, 8192 bytes smem
+ptxas info    : Compile time = 10.797 ms
+ptxas info    : Compiling entry function '_Z12shared_readsILi2ELi1EEvP4Lanei' for 'sm_120a'
+ptxas info    : Function properties for _Z12shared_readsILi2ELi1EEvP4Lanei
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 1 barriers, 2048 bytes smem
+ptxas info    : Compile time = 9.028 ms
+ptxas info    : Compiling entry function '_Z12shared_readsILi1ELi1EEvP4Lanei' for 'sm_120a'
+ptxas info    : Function properties for _Z12shared_readsILi1ELi1EEvP4Lanei
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 1 barriers, 1024 bytes smem
+ptxas info    : Compile time = 9.025 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op4ELi4EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op4ELi4EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 1 barriers
+ptxas info    : Compile time = 4.268 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op4ELi1EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op4ELi1EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 1 barriers
+ptxas info    : Compile time = 2.932 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op3ELi4EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op3ELi4EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 1 barriers
+ptxas info    : Compile time = 4.363 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op3ELi1EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op3ELi1EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 1 barriers
+ptxas info    : Compile time = 3.053 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op2ELi4EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op2ELi4EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, used 1 barriers
+ptxas info    : Compile time = 10.988 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op2ELi1EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op2ELi1EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 1 barriers
+ptxas info    : Compile time = 4.221 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op1ELi4EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op1ELi4EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, used 1 barriers
+ptxas info    : Compile time = 10.750 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op1ELi1EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op1ELi1EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 1 barriers
+ptxas info    : Compile time = 4.225 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op0ELi1EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op0ELi1EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 20 registers, used 1 barriers
+ptxas info    : Compile time = 4.480 ms
+ptxas info    : Compiling entry function '_Z4bulkILb1EEvP4LanePKji' for 'sm_120a'
+ptxas info    : Function properties for _Z4bulkILb1EEvP4LanePKji
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers, 456 bytes smem
+ptxas info    : Compile time = 4.767 ms
+ptxas info    : Compiling entry function '_Z4bulkILb0EEvP4LanePKji' for 'sm_120a'
+ptxas info    : Function properties for _Z4bulkILb0EEvP4LanePKji
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers, 8 bytes smem
+ptxas info    : Compile time = 3.664 ms
+ptxas info    : Compiling entry function '_Z7computeIL2Op0ELi4EEvP4Laneijfj' for 'sm_120a'
+ptxas info    : Function properties for _Z7computeIL2Op0ELi4EEvP4Laneijfj
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 1 barriers
+ptxas info    : Compile time = 11.650 ms
+ptxas info    : Compiling entry function '_Z11stream_copyP5uint4PKS_i' for 'sm_120a'
+ptxas info    : Function properties for _Z11stream_copyP5uint4PKS_i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers
+ptxas info    : Compile time = 2.470 ms

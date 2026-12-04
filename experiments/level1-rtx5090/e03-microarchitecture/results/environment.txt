@@ -1,0 +1,13 @@
+Fri Dec  4 08:04:42 UTC 2026
+Linux 5.15.0-161-generic
+wOgQ92
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2026 NVIDIA Corporation
+Built on Fri_May_08_10:53:34_AM_PDT_2026
+Cuda compilation tools, release 13.2, V13.2.86
+Build cuda_13.2.r13.2/compiler.37953736_0
+name, uuid, driver_version, pci.bus_id, memory.total [MiB], clocks.max.sm [MHz], clocks.max.memory [MHz]
+NVIDIA GeForce RTX 5090, GPU-dea2fec4-7fe0-203f-c63c-aac692ed22c0, 595.84, 00000000:98:00.0, 32607 MiB, 3090 MHz, 14001 MHz
+0d92690fc88a64db1ab5429ac8ad52b46b5e20dc34f49d135ee84bc68f1ee2f0  calibration.cu
+3a7cb3f6486fbc06a16cb2d05b0a2842d35f9009ae150ad2a7a6efd4ffce03ce  calibration
+7564f5796deabe1a63981935455dbaa84f21666805dd21c80084ca05093bfda4  run.sh

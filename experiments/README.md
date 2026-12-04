@@ -2,13 +2,13 @@
 
 Andante removes the Tensor Cores' native K64 FP4 dot-product units and reallocates their area budget to a dedicated query-key scoring unit (Indexer QK). Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
 
-![Four evaluation levels. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
+![Four evaluation levels. RTX 5090 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
-## Level 1. Characterize sparse attention on the RTX 5080
+## Level 1. Characterize sparse attention on the RTX 5090
 
 ### E1. Profile the full-batch software baseline
 
-Run the optimized full-batch software implementation at each selected context length and batch size. Report elapsed GPU time from the start of query and KV preparation through the final attention output write. Use Nsight Systems to identify stage boundaries and overlap in the full-batch execution. Report fused stages together when they share a timing boundary. Use Nsight Compute counters to explain the bottleneck.
+Run the optimized full-batch software implementation at each selected context length and batch size. Report elapsed GPU time from the start of query and KV preparation through the final attention output write. Use Nsight Systems to identify stage boundaries and overlap in the full-batch execution. Report fused stages together when they share a timing boundary. Use static SASS audits and PTX hardware timers to explain bottlenecks, with optional Nsight Compute counters when bare-metal counter access is enabled.
 
 | Kernel stage | What to measure |
 | --- | --- |
@@ -122,7 +122,7 @@ Each experiment ID in the inventory links to its experiment directory. Keep work
 
 | Directory | Contents |
 | --- | --- |
-| [level1-rtx5080/](level1-rtx5080/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
+| [level1-rtx5090/](level1-rtx5090/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
 | [level2-sm120/](level2-sm120/) | E4–E8 calibration, replay drivers, experiment-specific configurations, sweeps, and analysis |
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
 | [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
@@ -136,9 +136,9 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 | ID | Experiment | Platform | Priority |
 | --- | --- | --- | --- |
-| [E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5080 | P0 |
-| [E2](level1-rtx5080/e02-contention/README.md) | Resource contention | RTX 5080 | P0 |
-| [E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5080 | P0 |
+| [E1](level1-rtx5090/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5090 | P0 |
+| [E2](level1-rtx5090/e02-contention/README.md) | Resource contention | RTX 5090 | P0 |
+| [E3](level1-rtx5090/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5090 | P0 |
 | [E4](level2-sm120/e04-validation/README.md) | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
 | [E5](level2-sm120/e05-operator/README.md) | Full-operator speedup on the calibrated SM120 baseline | FlashGPU-Sim | P0 |
 | [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | FlashGPU-Sim | P0 |
@@ -154,7 +154,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 ## Development order
 
-1. Profile the full-batch software baseline on the RTX 5080 and identify the candidate bottleneck.
+1. Profile the full-batch software baseline on the RTX 5090 and identify the candidate bottleneck.
 2. Validate the SM120 model against the RTX 5080 and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
 3. Compare full operators and ablations on the calibrated SM120 model. Use the design-space and sensitivity results to select representative configurations and workloads for RTL.
 4. Implement both designs, verify their outputs and subsystem timing, and run the paired kernel and ablation tests in Verilator.

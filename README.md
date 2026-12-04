@@ -6,7 +6,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 
 | Repository content | Description |
 | --- | --- |
-| [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
+| [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5090 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
 | [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
@@ -44,7 +44,7 @@ Andante/
 │   ├── README.md                         # Evaluation plan and experiment index
 │   ├── evaluation-framework.svg          # Four-level overview
 │   ├── run-record.md                     # Reusable run record
-│   ├── level1-rtx5080/                   # Hardware measurements
+│   ├── level1-rtx5090/                   # Hardware measurements
 │   │   ├── e01-full-batch/               # Full-batch software baseline
 │   │   ├── e02-contention/               # Resource contention
 │   │   └── e03-microarchitecture/        # Latency, throughput, and bandwidth

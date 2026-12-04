@@ -1,0 +1,1 @@
+SKIP_NCU=1: skipped Nsight Compute counter collection (unprivileged container ERR_NVGPUCTRPERM)

@@ -1,0 +1,21 @@
+probe,median,unit,min,max,samples
+fp4_dep,30.875,cycles/warp instruction,30.87305,30.875,13
+fp4_ind,0.2468371,warp instructions/SM-cycle,0.2468371,0.2468371,13
+fp8_dep,35.38867,cycles/warp instruction,35.27344,35.39062,13
+fp8_ind,0.1248286,warp instructions/SM-cycle,0.1246377,0.1248348,13
+bf16_dep,35.73242,cycles/warp instruction,35.35156,35.73438,13
+bf16_ind,0.1248286,warp instructions/SM-cycle,0.1246377,0.1248348,13
+ffma_dep,4.875,cycles/warp instruction,4.873047,4.875,13
+ffma_ind,3.657143,warp instructions/SM-cycle,3.657143,3.657143,13
+imad_dep,4.875,cycles/warp instruction,4.873047,4.875,13
+imad_ind,1.999512,warp instructions/SM-cycle,1.999512,1.999512,13
+shared_stride1,64.00391,B/SM-cycle,63.92587,64.07626,13
+shared_stride2,63.99414,B/SM-cycle,63.98243,64.02736,13
+shared_stride8,15.99902,B/SM-cycle,15.99573,16.00452,13
+shared_stride32,4.00032,B/SM-cycle,3.999115,4.001412,13
+shared_v4,127.5776,B/SM-cycle,127.4942,127.698,13
+l1_ca_16KiB,44.03149,cycles/load,44.03149,44.03149,13
+l2_cg_4MiB,360.6865,cycles/load,360.5722,360.9926,13
+barrier_only,63,cycles/group,63,63,13
+bulk_448B,503,cycles/group,503,503,13
+dram_copy,1487.518,GB/s,1468.337,1494.319,13

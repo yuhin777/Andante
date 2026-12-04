@@ -1,0 +1,132 @@
+{
+  "environment": {
+    "flashinfer_revision": "4f3c43cf9029a5028fb0b8e039e91f75b44d6fee",
+    "verified_sources": {
+      "dsa_indexer.py": "f84b94b53b0a10c773bb9fd2a747e9e86f2d127293c21e5517770c0cbaa5628a",
+      "experimental/sm120_dsa_indexer/_api.py": "38fcc235f65578aaf500101fbc4f0ff30d12bf0d3dd09f3bd446aed487550e86",
+      "experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh": "94d4f8eaffed51dd165b0c9dcc1f62c5e565691d673974ac982408deca752361",
+      "mla/_core.py": "fb1bf80b172718fc7fc25ec0c0d4cb292e6847923e88c1df84339e39b0348524"
+    },
+    "flashinfer_path": "/root/.local/share/remote-servers/envs/andante-level1-5090/src/flashinfer/flashinfer",
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "uuid": "GPU-dea2fec4-7fe0-203f-c63c-aac692ed22c0",
+    "sms": 170,
+    "sm": [
+      12,
+      0
+    ],
+    "l2_bytes": 100663296,
+    "total_memory_bytes": 33670758400,
+    "board_memory_bytes": 34190917632,
+    "board_memory_mib": 32607,
+    "torch": "2.13.0+cu130",
+    "cuda": "13.0",
+    "triton": "3.7.1",
+    "python": "3.13.5",
+    "driver": "595.84"
+  },
+  "seed": 712,
+  "first_query": 32640,
+  "rows": 128,
+  "keys": 8192,
+  "repeats": 25,
+  "warm_seconds": 4.0,
+  "phase_unix_ns": {
+    "production": [
+      1796371673835263318,
+      1796371673864579616
+    ],
+    "trace": [
+      1796371677941558253,
+      1796371677950593537
+    ],
+    "topk_1x1": [
+      1796371682171115516,
+      1796371682209748352
+    ],
+    "topk_1x2": [
+      1796371686221981817,
+      1796371686575926446
+    ],
+    "gather_1x1": [
+      1796371690589408259,
+      1796371690628122405
+    ],
+    "gather_1x2": [
+      1796371694637179993,
+      1796371694680403934
+    ]
+  },
+  "production": {
+    "resources": {
+      "production": {
+        "index_dynamic_smem": 86640,
+        "index_static_smem": 2048,
+        "index_regs": 168,
+        "attention_dynamic_smem": 97936,
+        "attention_static_smem": 0,
+        "attention_regs": 168,
+        "sm_smem": 102400,
+        "sm_regs": 65536
+      },
+      "trace": {
+        "index_dynamic_smem": 86640,
+        "index_static_smem": 2048,
+        "index_regs": 168,
+        "attention_dynamic_smem": 97936,
+        "attention_static_smem": 0,
+        "attention_regs": 168,
+        "sm_smem": 102400,
+        "sm_regs": 65536
+      }
+    },
+    "oracles": {
+      "production": {
+        "max_abs": 0.001124085858464241,
+        "rms": 0.00020391058933455497,
+        "relative_rms": 0.020532632854414028,
+        "atol": 0.005,
+        "rtol": 0.03,
+        "relative_rms_limit": 0.05,
+        "archive_tolerance_misses": 0,
+        "elements": 4194304
+      },
+      "trace": {
+        "max_abs": 0.001124085858464241,
+        "rms": 0.00020391058933455497,
+        "relative_rms": 0.020532632854414028,
+        "atol": 0.005,
+        "rtol": 0.03,
+        "relative_rms_limit": 0.05,
+        "archive_tolerance_misses": 0,
+        "elements": 4194304
+      }
+    },
+    "outputs": {
+      "ids": "126eca9b37ccf3cfcc1bea40718592245fea1c8c13d60e679e3e6a17ffa38946",
+      "attention": "bb5fe93e34f5b95a853046289ba416b882789f3803be716590545150eb5d4fb4"
+    },
+    "operands": {
+      "q": "4edd1d0f931ccc7c0cdf7935cb9aef06877187fa0dfb3334ac2d4d46399399e3",
+      "k": "50160309e6d555b5f23ebc96d1b2b356a3d8bf805e300757bd92814993f755b0",
+      "q_scales": "47d20e9e353e2cd0ce0e793c0be296b2e7644aa7fd1eecc7317ed969aa60f903",
+      "k_scales": "15dffcd02b0331ac78f51b12c4a59e9510f1039fff345b63ef46203ac9aebbb1",
+      "weights": "cd8c5dfc549ef1fa2921d216b4d4abe2731ab1dd75199eb413ba8a876122221a",
+      "main": "77ccc9c9afbec6e6a559e074471ed1c0f4acc7d58c6f9b11d8fdd86f3f13a26a",
+      "compressed": "0a672b9bc09ce2b3d7b630a05352df1420347bf0836a74462e9d83d3788b137a",
+      "local": "a246ed114fbda74eabe33e5e84c3258df25f0bde4ee60ce78a25ddb04171caa5",
+      "slots": "2ea352230bd8e70ea10bf98e4486244b3289c7c8039e0bebc0746358c98cd4a0",
+      "lengths": "8fccf3dbfc9638efdf18b7bafb0fe98f29da368043db47eeb50c73beeed4aa73",
+      "counts": "a39c1a27cc13a144e257076681481dec28462a639409fa86d632acd9ac994b06",
+      "start": "076a27c79e5ace2a3d47f9dd2e83e4ff6ea8872b3c2218f66c92b89b55f36560",
+      "end": "07beccf575a074cee7e7399c4799cc221804477d400777496bed03d98095beb0"
+    },
+    "index_query_sha256": "6e05217123066eba37fc453bbbf4d831c7761added0f2ec47133aad911f1df36"
+  },
+  "stress": {
+    "occupancy_ctas_per_sm": 1,
+    "verified_sms": 170,
+    "verified_all_overlaps": true,
+    "validation": "Every active lane compared with independent CPU Top16/gather or exact MMA accumulation."
+  }
+}

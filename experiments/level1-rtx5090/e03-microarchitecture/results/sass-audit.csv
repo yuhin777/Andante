@@ -1,0 +1,23 @@
+probe,opcode,static_kernel_count,feedback_destination_registers
+fp4_dep,OMMA.SF.16864.F32.E2M1.E2M1.E8,8,R12
+fp4_ind,OMMA.SF.16864.F32.E2M1.E2M1.E8,32,R8 R12 R16 R20
+fp8_dep,QMMA.16832.F32.E4M3.E4M3,8,R12
+fp8_ind,QMMA.16832.F32.E4M3.E4M3,32,R8 R12 R16 R20
+bf16_dep,HMMA.16816.F32.BF16,8,R12
+bf16_ind,HMMA.16816.F32.BF16,32,R8 R12 R16 R20
+ffma_dep,FFMA,8,R0
+ffma_ind,FFMA,32,R7 R8 R9 R6
+imad_dep,IMAD,8,R5
+imad_ind,IMAD,32,R7 R13/R8 R9 R11
+shared_stride1,LDS,8,
+shared_stride2,LDS,8,
+shared_stride8,LDS,8,
+shared_stride32,LDS,8,
+shared_v4,LDS.128,8,
+l1_ca_16KiB,LDG.E.STRONG.SM,73,
+l2_cg_4MiB,LDG.E.STRONG.GPU,73,
+barrier_only,SYNCS.PHASECHK.TRANS64.TRYWAIT,2,
+bulk_448B,SYNCS.PHASECHK.TRANS64.TRYWAIT,2,
+bulk_448B,UBLKCP.S.G,1,
+dram_copy,LDG.E.128,1,
+dram_copy,STG.E.128,1,

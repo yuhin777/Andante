@@ -1,0 +1,2 @@
+device=NVIDIA GeForce RTX 5090 SMs=170 l2_bytes=100663296 shm_per_sm=102400 warp=32
+PASS all lane, pointer-cycle, barrier payload and copy checks

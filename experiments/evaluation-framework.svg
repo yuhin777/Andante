@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="700" viewBox="0 0 840 700" role="img" aria-labelledby="title desc">
   <title id="title">Andante evaluation methodology</title>
-  <desc id="desc">RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim uses this baseline for operator speedups, ablations, and design-space exploration. RTL compares Blackwell-style designs. E15 measures the prefill sparse attention share and sweeps its assumed speedup to estimate TTFT and TPOT.</desc>
+  <desc id="desc">RTX 5090 measurements characterize sparse attention and supply SM120 microarchitecture probes. FlashGPU-Sim uses this baseline for operator speedups, ablations, and design-space exploration. RTL compares Blackwell-style designs. E15 measures the prefill sparse attention share and sweeps its assumed speedup to estimate TTFT and TPOT.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .card { fill: #20262d; stroke: #48535f; }
@@ -19,7 +19,7 @@
 
   <rect class="card" x="16" y="16" width="808" height="100" rx="10"/>
   <text class="level" x="36" y="43">Level 1 · Motivation and characterization</text>
-  <text class="heading" x="36" y="72">RTX 5080 hardware measurements</text>
+  <text class="heading" x="36" y="72">RTX 5090 hardware measurements</text>
   <text class="body" x="36" y="98">Profile sparse attention, isolate same-SM contention, and measure latency and bandwidth.</text>
   <path class="line" d="M72 116v42" marker-end="url(#arrow)"/>
   <text class="handoff" x="89" y="145">SM120 hardware calibration dataset</text>
