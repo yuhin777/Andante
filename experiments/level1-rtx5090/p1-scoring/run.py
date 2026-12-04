@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-sys.path.insert(0, os.environ.get("E1_DIR", str(Path(__file__).resolve().parents[2] / "e01-full-batch")))
+sys.path.insert(0, os.environ.get("E1_DIR", str(Path(__file__).resolve().parents[1] / "shared-baseline")))
 from batch import digest, pack_index
 from prep import Prepared
 from reference import dequant_index, gen, ordered_head_scores

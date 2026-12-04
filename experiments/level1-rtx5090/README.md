@@ -2,6 +2,14 @@
 
 The three experiments below characterize a single cached-prefill layer with DeepSeek-V4-Flash CSA dimensions and seeded inputs. Cross batches of 1 and 32 with final contexts of 128K and 512K tokens. Each request adds 1,024 queries and selects up to 512 compressed keys per query. Validate the full-batch reference before comparing variants.
 
+| Main experiment | Driver |
+| --- | --- |
+| P1 · FP4 scoring | [p1-scoring/run.py](p1-scoring/run.py) |
+| P2 · Exact Top-K selection | [p2-selection/measure.py](p2-selection/measure.py) |
+| P3 · Query-group pipeline | [p3-pipeline/run.sh](p3-pipeline/run.sh) |
+
+The [shared baseline](shared-baseline/) prepares the CSA fixture and validates outputs for all three experiments. The [MiniMax M3 control](control-minimax-msa/) provides the supplementary cross-model comparison.
+
 ## P1. Scoring work grows with the visible history at a fixed attention budget
 
 Isolate one pass over every visible key through MXFP4 dot products, ReLU, FP32 head weighting and reduction. Time the distinct-key baseline, then compare fetching and reusing identical periodic tiles with the same scoring instructions and checksum sink. Report completed scores per microsecond and time per query. The paired difference measures the time saved by changing key and scale delivery.

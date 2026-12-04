@@ -10,7 +10,7 @@ import sys
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "e01-full-batch"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared-baseline"))
 from batch import Batch, digest
 import reference
 from sweep import save

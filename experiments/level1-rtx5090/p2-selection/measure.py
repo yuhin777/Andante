@@ -66,7 +66,7 @@ def main():
     parser.add_argument("point", type=Path)
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--e1", type=Path, default=Path(__file__).resolve().parents[2] / "e01-full-batch")
+    parser.add_argument("--e1", type=Path, default=Path(__file__).resolve().parents[1] / "shared-baseline")
     parser.add_argument("--pairs", type=int, default=13)
     opt = parser.parse_args()
     sys.path.insert(0, str(opt.e1.resolve()))
