@@ -51,13 +51,13 @@ module tb_openbpu4_tc;
     return {1'b0, 8'(127 + exponent), normalized[22:0]};
   endfunction
 
-  function automatic logic [31:0] expected_cell(input int row, col, first_products,
-                                                input bit accumulated);
+  function automatic int product(input int row, col, input bit second);
+    return second ? (9 + col + 3 * ((row + 1) % 16)) : (1 + col + 3 * (row % 16));
+  endfunction
+
+  function automatic logic [31:0] signed_cell(input int row, value);
     logic [31:0] magnitude;
-    int sum;
-    sum = first_products * (1 + col + 3 * (row % 16));
-    if (accumulated) sum += 9 + col + 3 * ((row + 1) % 16);
-    magnitude = float_bits(sum);
+    magnitude = float_bits(value);
     return {(row >= 16), magnitude[30:0]};
   endfunction
 
@@ -126,12 +126,69 @@ module tb_openbpu4_tc;
     starting_beats = window_beats;
     for (int col = 0; col < 64; col++) begin
       for (int lane = 0; lane < 32; lane++)
-        expected[lane] = expected_cell(lane, col, first_products, accumulated);
+        expected[lane] = signed_cell(lane, first_products * product(lane, col, 1'b0)
+                                          + (accumulated ? product(lane, col, 1'b1) : 0));
       issue(READ_OP, broadcast(col), '0);
       receive(expected, col % 6);
       if (window_beats != starting_beats + 16 * (col + 1))
         $fatal(1, "window failed to drain");
     end
+  endtask
+
+  // Column 388 starts inside one tile and ends inside the adjacent tile.
+  task automatic check_destinations();
+    warp_t expected;
+    int sum;
+    fill_operand(1'b0, A_BASE, 8);
+    fill_operand(1'b1, B_BASE, 16);
+    fill_operand(1'b0, A_SECOND, 8, 1'b1);
+    fill_operand(1'b1, B_SECOND, 16, 1'b1);
+
+    issue(MMA, broadcast(A_BASE | (448 << 16)), broadcast(B_BASE));
+    receive('0);
+    issue(MMA, broadcast(A_BASE | (444 << 16)), broadcast(B_BASE | ACCUMULATE));
+    receive('1); // Missing only the four columns immediately below 448.
+    issue(READ_OP, broadcast(447), '0);
+    receive('1);
+    issue(MMA, broadcast(A_BASE | (452 << 16)), broadcast(B_BASE));
+    receive('1);
+    issue(MMA, broadcast(A_BASE | (1 << 16)), broadcast(B_BASE));
+    receive('1);
+    issue(MMA, broadcast(A_BASE | (1 << 25)), broadcast(B_BASE));
+    receive('1);
+    issue(MMA, broadcast((448 << 16) | 65408), broadcast(B_BASE));
+    receive('1);
+    issue(READ_OP, broadcast(512), '0);
+    receive('1);
+    if (launches != 6 || completions != 6) $fatal(1, "invalid MMA changed queue");
+
+    test_barrier_stall = 1'b1;
+    issue(MMA, broadcast(A_SECOND | (384 << 16)), broadcast(B_SECOND));
+    receive('0);
+    issue(MMA, broadcast(A_BASE | (388 << 16)), broadcast(B_BASE | ACCUMULATE));
+    receive('0);
+    if (launches != 8 || completions != 6) $fatal(1, "shifted accumulator was not queued");
+    test_barrier_stall = 1'b0;
+
+    for (int col = 384; col < 512; col++) begin
+      for (int lane = 0; lane < 32; lane++) begin
+        sum = (col < 448) ? product(lane, col - 384, 1'b1) : product(lane, col - 448, 1'b0);
+        if ((col >= 388) && (col < 452)) sum += product(lane, col - 388, 1'b0);
+        expected[lane] = signed_cell(lane, sum);
+      end
+      issue(READ_OP, broadcast(col), '0);
+      receive(expected);
+    end
+    issue(READ_OP, broadcast(383), '0);
+    receive('1);
+    if (busy) $fatal(1, "destination reads failed to drain");
+    cta_clear = 1'b1;
+    @(negedge clk);
+    cta_clear = 1'b0;
+    issue(READ_OP, broadcast(511), '0);
+    receive('1);
+    issue(MMA, broadcast(A_BASE | (388 << 16)), broadcast(B_BASE | ACCUMULATE));
+    receive('1);
   endtask
 
   task automatic expect_stall(input logic [1:0] op, input int cycles);
@@ -297,10 +354,11 @@ module tb_openbpu4_tc;
     receive('1);
     issue(MMA, broadcast(A_SECOND), broadcast(B_SECOND | ACCUMULATE));
     receive('1);
-    if (accepts != replies || launches != 5 || completions != 5 ||
-        smem_reads != 120 || smem_replies != 120)
+    check_destinations();
+    if (accepts != replies || launches != 8 || completions != 8 ||
+        smem_reads != 192 || smem_replies != 192 || window_beats != 5120)
       $fatal(1, "transaction count mismatch");
-    $display("PASS adapter: %0d requests/replies, %0d completions, 6144 checked cells, %0d window beats, %0d wait stall cycles, %0d full-queue stall cycles",
+    $display("PASS adapter: %0d requests/replies, %0d completions, 10240 checked cells, %0d window beats, %0d wait stall cycles, %0d full-queue stall cycles",
              replies, completions, window_beats, wait_stalls, mma_stalls);
     $finish;
   end

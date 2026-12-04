@@ -36,7 +36,7 @@ run_kernel() {
 }
 run_kernel "$mode" "$build"
 if [[ $mode == integrated ]]; then
-  for scenario in cross-k queue; do
+  for scenario in cross-k queue d-base; do
     case_dir="$build/$scenario"
     python3 "$here/kernel.py" "$scenario" "$case_dir"
     run_kernel "$scenario" "$case_dir"

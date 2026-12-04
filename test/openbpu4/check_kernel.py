@@ -178,7 +178,16 @@ def check(build, mode):
             expected = [fp32(product(row, column, 1) +
                              (product(row, column, 0) if event.startswith("sum_") else 0))
                         for row in range(32)]
-        elif event == "fresh_read":
+        elif mode == "d-base" and (tile := re.fullmatch(
+                r"(low_initial|high_initial|low_final|high_final)_(column|copy)(\d+)", event)):
+            column = int(tile[3])
+            # Coefficients count the appearances of each distinct K panel.
+            weights = {"low_initial": (1, 0), "high_initial": (0, 1),
+                       "low_final": (1, 1), "high_final": (0, 2)}
+            low, high = weights[tile[1]]
+            expected = [fp32(low*product(row, column, 0) + high*product(row, column, 1))
+                        for row in range(32)]
+        elif event == "fresh_read" or event.startswith("invalid_"):
             expected = [0xffffffff] * 32
         else:
             expected = [0] * 32
@@ -186,6 +195,18 @@ def check(build, mode):
             require(observed == want,
                     f"{event} lane {lane} cycle {cycle}: got {observed:08x}, expected {want:08x}")
 
+    if mode == "d-base":
+        launches = ("low_first", "high_first", "low_acc", "high_acc")
+        require([edge for edge, _ in records["ACCEPT"]] == [arrivals[k] for k in launches],
+                f"wrong backend admissions: {records['ACCEPT']}")
+        require(len(done) == 4 and done == [edge for edge, _ in records["RETIRE"]],
+                f"wrong backend completions: {done}")
+        require(arrivals["high_first"] < done[0] < done[1] < arrivals["placement_wait"] and
+                arrivals["high_acc"] < done[2] < done[3] < arrivals["accum_wait"] and
+                timeline["low_final_copy63"] < ends[0][0], f"tile wait or CTA ordering: {done}")
+        print("PASS D=4 and D=448: 8192 FP32 values and dependent copies, "
+              "eight rejected requests, four backend completions")
+        return
     if mode == "queue":
         require(len(done) == 5, f"expected five backend completions, got {done}")
         check_overlap(timeline, arrivals, done, begins, ends, records, held, transactions)
@@ -220,7 +241,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

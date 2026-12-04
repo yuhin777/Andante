@@ -1,4 +1,4 @@
-// One CTA shares a 64 KiB operand scratchpad and a BF16 M32N64K16 tile.
+// One CTA owns a 64 KiB operand scratchpad and 512 columns of tensor memory.
 // Each accepted warp request produces one held response, including stores.
 `default_nettype none
 
@@ -30,7 +30,10 @@ module openbpu4_tc
 
   typedef enum logic [1:0] {IDLE, READ_WINDOW, RESPONSE} state_e;
   state_e state_q;
-  logic tile_has_writer_q;
+  // Every MMA writes 16 aligned groups of four complete columns.
+  logic [TMEM_COLS/4-1:0] written_groups_q;
+  logic [8:0] d_column;
+  logic [6:0] d_group;
   logic [3:0] requested_beat_q, beat_q;
   logic [31:0][31:0] result_q;
 
@@ -43,6 +46,8 @@ module openbpu4_tc
   logic rs1_uniform, rs2_uniform, legal, can_issue, req_fire;
   logic accumulate;
   assign accumulate = req_rs2[0][31];
+  assign d_column = req_rs1[0][24:16];
+  assign d_group = d_column[8:2];
   assign rs1_uniform = (req_rs1 == {32{req_rs1[0]}});
   assign rs2_uniform = (req_rs2 == {32{req_rs2[0]}});
   always_comb begin
@@ -51,8 +56,9 @@ module openbpu4_tc
       OP_STORE: legal &= rs1_uniform && (req_rs1[0][31:16] == 16'd0)
                                      && (req_rs1[0][6:0] == 7'd0);
       OP_MMA:   legal &= rs1_uniform && rs2_uniform && (cmd_status == 32'd0)
-                                     && (!accumulate || tile_has_writer_q);
-      OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'd64) && tile_has_writer_q;
+                                     && (!accumulate || (&written_groups_q[d_group +: 16]));
+      OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'(TMEM_COLS))
+                                     && written_groups_q[req_rs1[0][8:2]];
       OP_WAIT:  ;
       default:  legal = 1'b0;
     endcase
@@ -74,12 +80,12 @@ module openbpu4_tc
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
       state_q           <= IDLE;
-      tile_has_writer_q <= 1'b0;
+      written_groups_q  <= '0;
       beat_q            <= '0;
       requested_beat_q  <= '0;
     end else begin
       if (req_fire) begin
-        if (legal && (req_op == OP_MMA)) tile_has_writer_q <= 1'b1;
+        if (legal && (req_op == OP_MMA)) written_groups_q[d_group +: 16] <= '1;
         if (legal && (req_op == OP_READ)) begin
           requested_beat_q <= req_rs1[0][3:0];
           beat_q <= '0;
@@ -144,9 +150,9 @@ module openbpu4_tc
     .cmd_req_valid           (cmd_valid),
     .cmd_req_ready           (cmd_ready),
     .cmd_tmask0              (1'b1),
-    .cmd_a                   (req_rs1[0]),
+    .cmd_a                   ({req_rs1[0][31:25], 9'b0, req_rs1[0][15:0]}),
     .cmd_b                   ({1'b0, req_rs2[0][30:0]}),
-    .cmd_d                   (32'd0),
+    .cmd_d                   ({23'd0, d_column}),
     .cmd_flags               ({30'd0, accumulate, 1'b0}),
     .cmd_scale_a             (32'd0),
     .cmd_scale_b             (32'd0),
@@ -168,7 +174,7 @@ module openbpu4_tc
     .win_req_ready           (window_ready),
     .win_req_is_store        (1'b0),
     .win_req_tmask           (32'hffff_ffff),
-    .win_req_base            ({26'd0, req_rs1[0][5:4], 4'd0}),
+    .win_req_base            ({23'd0, req_rs1[0][8:4], 4'd0}),
     .win_req_base_uniform    (1'b1),
     .win_st_beat_valid       (1'b0),
     .win_st_beat_ready       (unused_st_beat_ready),

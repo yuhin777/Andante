@@ -47,3 +47,16 @@ of the 64 producer slices before its first corresponding C read handshake.
 The checker resolves physical record reuse from admission and retirement,
 and decodes C slices from the granted bank and word address. It requires at
 least one younger C read in each pair while its producer still owns a record.
+
+## Selectable D
+
+The `d-base` program writes the first product into columns 4–67 and the second
+into columns 448–511. These origins exercise four-column alignment and the last
+legal 64-column tile. Check all 2,048 values in each after WAIT. Add the second
+product to each destination in succession, wait and read both tiles in reverse
+order. The low tile must hold the sum of the two products and the high tile
+twice the second product. Every read also feeds a dependent register copy.
+
+Require invalid status for an accumulation at D=8 (four of its columns have no
+writer), overwrites at D=3 and 452, an A operand with reserved bit 25 set, and
+reads at 3, 68, 447 and 512. Only the four legal launches may reach the backend.

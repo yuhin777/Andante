@@ -1,6 +1,6 @@
 # OpenBPU4 BF16 tensor path
 
-The integration adds an asynchronous tensor unit to the 32-lane OpenBPU3-SM core. The original MAT4X4 instruction uses its existing execution path. The new instructions use integer registers and share Andante's BF16 dot array, TMEM and completion logic through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The enabled configuration admits a single CTA with one full warp. It owns a 64 KiB operand scratchpad and one M32N64K16 output tile at TMEM column zero.
+The integration adds an asynchronous tensor unit to the 32-lane OpenBPU3-SM core. The original MAT4X4 instruction uses its existing execution path. The new instructions use integer registers and share Andante's BF16 dot array, TMEM and completion logic through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The enabled configuration admits a single CTA with one full warp. It owns a 64 KiB operand scratchpad and a 512-column TMEM partition for M32N64K16 output tiles.
 
 ## Warp instructions
 
@@ -9,11 +9,11 @@ All four instructions use the R-type custom-2 opcode `0x5b`, funct7 zero. Every 
 | funct3 | Operation | rs1 | rs2 | rd in each lane |
 | --- | --- | --- | --- | --- |
 | 0 | Store scratchpad line | 128-byte-aligned byte address | Lane's 32-bit word | Status |
-| 1 | Launch BF16 MMA | A byte base | B byte base, bit 31 selects accumulation | Admission status |
+| 1 | Launch BF16 MMA | A byte base and D column | B byte base, bit 31 selects accumulation | Admission status |
 | 2 | Wait for MMA completion | x0 | x0 | Status |
-| 3 | Read TMEM column | Column 0–63 | x0 | FP32 bits for this lane's row |
+| 3 | Read TMEM column | Column 0–511 | x0 | FP32 bits for this lane's row |
 
-A store writes lane `i` at `address + 4*i`. Pack consecutive BF16 elements into the low and high halves of each word. A occupies 1,024 bytes with element `A[row,k]` at `a + 32*row + 2*k`. B occupies 2,048 bytes with element `B[k,column]` at `b + 32*column + 2*k`. Both bases must be 128-byte aligned and each entire operand must fit in the scratchpad. Software initializes all input lines before launch. The default MMA computes D = A × B. After the current CTA has submitted an earlier MMA that writes D, setting bit 31 of the B operand computes D = A × B + old D in FP32. Use the accumulation wrapper for subsequent K panels. The remaining B operand bits are the byte address. Accumulating before initialization returns the invalid status.
+A store writes lane `i` at `address + 4*i`. Pack consecutive BF16 elements into the low and high halves of each word. A occupies 1,024 bytes with element `A[row,k]` at `a + 32*row + 2*k`. B occupies 2,048 bytes with element `B[k,column]` at `b + 32*column + 2*k`. Both bases must be 128-byte aligned and each entire operand must fit in the scratchpad. Software initializes all input lines before launch. For MMA, bits 24:16 of rs1 specify the D base column, with zero retaining the original placement. A tile covers 64 columns from a four-column-aligned base in 0–448. Bits 31:25 are reserved, and the A scratchpad address occupies bits 15:0. Scalar READ uses an absolute TMEM column. The default MMA computes D = A × B. After earlier accepted writes by the current CTA cover all destination columns, setting bit 31 of the B operand computes D = A × B + old D in FP32. Use the accumulation wrapper for subsequent K panels. The remaining B operand bits are the byte address. Accumulating before initialization returns the invalid status.
 
 A successful launch returns zero as soon as the descriptor has been accepted and its status can retire. Independent instructions can commit while the tensor unit is writing D. The backend holds two MMA records in acceptance order. A second legal MMA may enter while the first is running, including an accumulation on the same tile. The backend grants its old-D read after the older overlapping slice has received its write acknowledgements. When both records are occupied, the waiting third MMA can enter on the edge following the oldest completion transfer. Scratchpad stores, WAIT and TMEM reads wait for outstanding commands to drain. WAIT is valid on an idle unit. READ fetches a 16-column TMEM window and returns the selected column after draining all beats. An invalid operation returns `0xffffffff` in each responding lane. END waits for all accepted commands and responses to drain. CTA release then invalidates D. Scratchpad contents are unspecified on CTA entry.
 

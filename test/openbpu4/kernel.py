@@ -144,18 +144,21 @@ class Program:
         self.emit(END_WARP, "end2")
 
 
-    def read_tile(self, name):
+    def read_tile(self, name, base=0):
         for column in range(64):
-            self.emit(imm(11, 0, column))
+            self.emit(imm(11, 0, base + column))
             self.emit(read_tmem(11, 12), f"{name}_column{column}")
             self.emit(imm(13, 12, 0), f"{name}_copy{column}")
 
-    def cross_k(self, queued):
+    def stage_panels(self):
         self.start_tile()
         self.operand(0, 8, is_b=False)
         self.operand(1024, 16, is_b=True)
         self.operand(3072, 8, is_b=False, panel=1)
         self.operand(4096, 16, is_b=True, panel=1)
+
+    def cross_k(self, queued):
+        self.stage_panels()
         self.li(22, 1024)
         self.li(23, 3072)
         self.li(24, 4096 | (1 << 31))
@@ -178,6 +181,39 @@ class Program:
         self.read_tile("overwrite")
         self.emit(END_WARP, "end")
 
+    def d_base(self):
+        self.stage_panels()
+        self.li(22, 1024)
+        self.li(23, 4096)
+        self.li(24, (1 << 31) | 4096)
+        self.li(25, 4 << 16)
+        self.li(26, (448 << 16) | 3072)
+        self.emit(mma_bf16(25, 22, 20), "low_first")
+        self.emit(mma_bf16(26, 23, 21), "high_first")
+        self.emit(wait_mma(20), "placement_wait")
+        self.read_tile("low_initial", 4)
+        self.read_tile("high_initial", 448)
+
+        # D=8 overlaps 60 initialized columns but needs four unwritten columns.
+        for label, packed_a, b_reg in (
+            ("partial", 8 << 16, 24), ("alignment", 3 << 16, 22),
+            ("overflow", 452 << 16, 22), ("reserved", 1 << 25, 22)
+        ):
+            self.li(10, packed_a)
+            self.emit(mma_bf16(10, b_reg, 20), f"invalid_{label}")
+        for column in (3, 68, 447, 512):
+            self.li(11, column)
+            self.emit(read_tmem(11, 12), f"invalid_read{column}")
+
+        # The low tile gains the second product, the high tile doubles it.
+        self.li(25, (4 << 16) | 3072)
+        self.emit(mma_bf16(25, 24, 20), "low_acc")
+        self.emit(mma_bf16(26, 24, 21), "high_acc")
+        self.emit(wait_mma(20), "accum_wait")
+        self.read_tile("high_final", 448)
+        self.read_tile("low_final", 4)
+        self.emit(END_WARP, "end")
+
 
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
@@ -198,7 +234,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue"))
+    parser.add_argument("mode", choices=("baseline", "integrated", "cross-k", "queue", "d-base"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -207,6 +243,8 @@ def main():
         program.tile()
     elif args.mode in ("cross-k", "queue"):
         program.cross_k(queued=args.mode == "queue")
+    elif args.mode == "d-base":
+        program.d_base()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))

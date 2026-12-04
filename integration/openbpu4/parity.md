@@ -22,3 +22,9 @@ The initial host rejected the flagged B operand at writeback cycle 898. Its D[0,
 ## Two-command admission
 
 With the same panels as the waited test, the single-command adapter deferred the second acceptance to cycle 894, one edge after completion at 893. After exposing the two backend records, the first pair entered at 815 and 817, completing at 893 and 957. In the three-command probe the third descriptor remained under backpressure from 3845 through 3919 and entered the retired record once at 3920. All 2,560 D acknowledgements and 1,024 old-C read grants were attributed to individual commands. Each dependent slice read followed all eight corresponding producer acknowledgements. Each pair performed 96 C reads while the producer still held its record. The two 2,048-cell checkpoints and dependent copies matched.
+
+## Selecting a destination
+
+Two in-flight commands still wrote only columns 0–63, forcing independent tiles to share storage. Destination addressing also establishes the shared coordinate system for upcoming register windows and scale data. The acceptance program selects D=4 and D=448, verifies both independent tiles and tests the ownership of a partially initialized range.
+
+The previous host rejected D=4 at cycle 820 before admission. The identical program on the revised core admitted commands at 818, 820, 6749 and 6751 and received completions at 896, 960, 6827 and 6891. All 8,192 FP32 results and dependent copies matched, and eight invalid operations were rejected. The directed test also accumulated across two adjacent initialized destinations.
