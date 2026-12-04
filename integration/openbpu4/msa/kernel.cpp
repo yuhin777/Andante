@@ -6,21 +6,11 @@
 
 namespace {
 constexpr uintptr_t panel_address = 0x10000000;
-constexpr uintptr_t exchange_address = 0x1002a000;
-constexpr uintptr_t weight_address = exchange_address + 256;
-constexpr uintptr_t result_address = exchange_address + 512;
+constexpr uintptr_t weight_address = 0x1002a100;
+constexpr uintptr_t result_address = 0x1002a200;
 
-uint32_t word(float x) { uint32_t w; __builtin_memcpy(&w, &x, sizeof(w)); return w; }
-uint32_t choose(uint32_t condition, uint32_t yes, uint32_t no) {
-    // Keep both lane groups on the same control-flow path when selecting a half window.
-    uint32_t mask, difference;
-    asm("sub %0,zero,%2\n xor %1,%3,%4\n and %1,%1,%0\n xor %1,%1,%4"
-        : "=&r"(mask), "=&r"(difference) : "r"(condition), "r"(yes), "r"(no));
-    return difference;
-}
-float fp32(uint32_t w) { float x; __builtin_memcpy(&x, &w, sizeof(x)); return x; }
 uint16_t bf16(float x) {
-    const auto bits = word(x);
+    const auto bits = ob4_float_as_word(x);
     return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
 }
 unsigned lane_id() {
@@ -38,63 +28,69 @@ void store_result(volatile uint16_t* addr, uint32_t value) {
     asm volatile("csrw 0x00a,%2\n sh %0,0(%1)\n csrw 0x00a,%3"
                  :: "r"(value),"r"(addr),"r"(0xffffu),"r"(~0u) : "memory");
 }
-float reduce(float value, unsigned lane, bool sum) {
-    auto* tmp = reinterpret_cast<volatile float*>(exchange_address);
-    for (unsigned stride = 16; stride; stride >>= 1) {
-        tmp[lane] = value;
-        fence();
-        const float peer = tmp[lane ^ stride];
-        fence();
+float reduce(float value, bool sum) {
+    for (int offset = 16; offset; offset >>= 1) {
+        const uint32_t bits = ob4_shfl_bfly(ob4_float_as_word(value), offset, 31, 0);
+        const float peer = ob4_word_as_float(bits);
         value = sum ? value + peer : fmaxf(value, peer);
     }
     return value;
 }
 constexpr unsigned copy_barrier = 1, mma_barrier = 2;
 
-unsigned register_event(unsigned slot, uint32_t& errors) {
-    errors |= ob4_phase_expect(slot, 1);
-    const unsigned phase = ob4_phase_arrive(slot, 1);
-    errors |= ob4_phase_bind(slot);
-    return phase;
+uint32_t copy(unsigned destination, unsigned panel) {
+    const uint32_t expect_err = ob4_phase_expect(copy_barrier, 1);
+    const uint32_t phase = ob4_phase_arrive(copy_barrier, 1);
+    const uint32_t issue_err = ob4_dxa_issue_1d(0, copy_barrier, destination,
+                                                panel * (panel_bytes / 4));
+    const uint32_t wait_err = ob4_phase_wait(copy_barrier, phase) != 1;
+    return expect_err | issue_err | wait_err;
 }
-void copy(unsigned destination, unsigned panel, uint32_t& errors) {
-    const auto phase = register_event(copy_barrier, errors);
-    errors |= ob4_copy_panel(panel_address + panel * panel_bytes, destination);
-    errors |= ob4_phase_wait(copy_barrier, phase) != 1;
-}
-void multiply(unsigned base, bool mx, bool accum, uint32_t& errors) {
-    const auto phase = register_event(mma_barrier, errors);
+uint32_t multiply(unsigned base, bool mx, bool accum) {
+    const uint32_t expect_err = ob4_phase_expect(mma_barrier, 1);
+    const uint32_t phase = ob4_phase_arrive(mma_barrier, 1);
+    const uint32_t bind_err = ob4_phase_bind(mma_barrier);
+    uint32_t issue_err;
     if (mx)
-        errors |= ob4_issue_mxfp4(base, base + a_bytes, 0, 496, 497, accum);
+        issue_err = ob4_issue_mxfp4(base, base + a_bytes, 0, 496, 497, accum);
     else if (accum)
-        errors |= ob4_mma_accum_bf16(base, base + a_bytes);
+        issue_err = ob4_mma_accum_bf16(base, base + a_bytes);
     else
-        errors |= ob4_mma_bf16(base, base + a_bytes);
-    errors |= ob4_phase_wait(mma_barrier, phase) != 1;
+        issue_err = ob4_mma_bf16(base, base + a_bytes);
+    const uint32_t wait_err = ob4_phase_wait(mma_barrier, phase) != 1;
+    return expect_err | bind_err | issue_err | wait_err;
 }
 // Arm both slots first so descriptor preparation cannot consume the overlap interval.
-__attribute__((noinline)) void overlap_scores(unsigned upper_panel, uint32_t& errors) {
+__attribute__((noinline)) uint32_t overlap_scores(unsigned upper_panel) {
     const auto copy_expect = ob4_phase_expect(copy_barrier, 1);
     const auto copy_phase = ob4_phase_arrive(copy_barrier, 1);
     const auto mma_expect = ob4_phase_expect(mma_barrier, 1);
     const auto mma_phase = ob4_phase_arrive(mma_barrier, 1);
-    const auto copy_bind = ob4_phase_bind(copy_barrier);
-    const auto copied = ob4_copy_panel(panel_address + upper_panel * panel_bytes, panel_bytes);
+    const auto copied = ob4_dxa_issue_1d(0, copy_barrier, panel_bytes,
+                                         upper_panel * (panel_bytes / 4));
     const auto mma_bind = ob4_phase_bind(mma_barrier);
     const auto issued = ob4_issue_mxfp4(0, a_bytes, 0, 496, 497, 0);
     const auto mma_ready = ob4_phase_wait(mma_barrier, mma_phase);
     const auto copy_ready = ob4_phase_wait(copy_barrier, copy_phase);
-    errors |= copy_expect | mma_expect | copy_bind | copied | mma_bind | issued |
-              (mma_ready != 1) | (copy_ready != 1);
+    return copy_expect | mma_expect | copied | mma_bind | issued |
+           (mma_ready != 1) | (copy_ready != 1);
 }
-void token_pair(float* pair, unsigned lane) {
-    for (unsigned i = 0; i < 2; ++i) {
-        ob4_load16(32 * i);
-        const auto lo = ob4_window_get(lane & 15);
-        ob4_load16(32 * i + 16);
-        const auto hi = ob4_window_get(lane & 15);
-        pair[i] = fp32(choose(lane < 16, lo, hi));
-    }
+struct loaded_word {
+    float value;
+    uint32_t error;
+};
+__attribute__((always_inline)) inline loaded_word read_tile_word(unsigned base, unsigned lane) {
+    uint32_t e0, e1;
+    const uint32_t lo_word = ob4_tmem_ld_word(base, lane & 15, &e0);
+    const uint32_t hi_word = ob4_tmem_ld_word(base + 16, lane & 15, &e1);
+    return {ob4_word_as_float(ob4_select_word(lane < 16, lo_word, hi_word)), e0 | e1};
+}
+__attribute__((always_inline)) inline uint32_t token_pair(float* pair, unsigned lane) {
+    const auto even = read_tile_word(0, lane);
+    const auto odd = read_tile_word(32, lane);
+    pair[0] = even.value;
+    pair[1] = odd.value;
+    return even.error | odd.error;
 }
 }
 
@@ -107,9 +103,14 @@ extern "C" void kernel_main(unsigned case_id) {
         store_scalar(&out.cycles[s], uint32_t(s));
     };
     mark(begin);
-    for (unsigned i = 0; i < 16; ++i)
-        ob4_window_set(i, i == 0 ? 0x807eu : (i < 3 ? 0x7f7fu : 0u));
-    uint32_t errors = ob4_store16(496);
+    uint32_t errors = ob4_dxa_program_1d(0, panel_address,
+                                         panel_count * (panel_bytes / 4),
+                                         panel_bytes / 4, 4);
+    ob4_window_t scales{};
+    scales.words[0] = 0x807eu;
+    scales.words[1] = 0x7f7fu;
+    scales.words[2] = 0x7f7fu;
+    errors |= ob4_tmem_st(496, &scales);
     mark(scales_ready);
     unsigned winner = 0;
     float best = -INFINITY;
@@ -117,15 +118,16 @@ extern "C" void kernel_main(unsigned case_id) {
         float max_token = -INFINITY;
         for (unsigned tile = 0; tile < tokens / cols; ++tile) {
             const auto first = case_id * score_panels + (block * 2 + tile) * 2;
-            copy(0, first, errors);
-            overlap_scores(first + 1, errors);
-            multiply(panel_bytes, true, true, errors);
+            errors |= copy(0, first);
+            errors |= overlap_scores(first + 1);
+            errors |= multiply(panel_bytes, true, true);
+            asm("" : "+r"(errors));
             float pair[2];
-            token_pair(pair, lane);
+            errors |= token_pair(pair, lane);
             max_token = fmaxf(max_token, fmaxf(pair[0], pair[1]));
         }
-        const float score = reduce(max_token, lane, false);
-        store_scalar(&out.scores[block], word(score));
+        const float score = reduce(max_token, false);
+        store_scalar(&out.scores[block], ob4_float_as_word(score));
         if (block < blocks - 1 && score > best) {
             best = score;
             winner = block;
@@ -139,41 +141,50 @@ extern "C" void kernel_main(unsigned case_id) {
     for (unsigned i = 0; i < kept; ++i) {
         const unsigned id = i ? blocks - 1 : winner;
         float logits[4];
+        #pragma GCC unroll 2
         for (unsigned tile = 0; tile < 2; ++tile) {
-            copy(0, key_base + id * 2 + tile, errors);
-            multiply(0, false, false, errors);
-            token_pair(logits + 2 * tile, lane);
+            errors |= copy(0, key_base + id * 2 + tile);
+            errors |= multiply(0, false, false);
+            asm("" : "+r"(errors));
+            float pair[2];
+            errors |= token_pair(pair, lane);
+            logits[2 * tile] = pair[0];
+            logits[2 * tile + 1] = pair[1];
         }
         mark(i ? keys1_ready : keys0_ready);
         float peak = -INFINITY;
+        #pragma GCC unroll 4
         for (auto& x : logits) {
             x *= 0.08838834764831845f;
             peak = fmaxf(peak, x);
         }
-        peak = reduce(peak, lane, false);
+        peak = reduce(peak, false);
         float sum = 0;
+        auto* const lane_weights = weights + lane;
+        #pragma GCC unroll 4
         for (unsigned j = 0; j < 4; ++j) {
             logits[j] = stable_exp(logits[j] - peak);
             sum += logits[j];
-            weights[32 * j + lane] = bf16(logits[j]);
+            lane_weights[32 * j] = bf16(logits[j]);
         }
         fence();
-        sum = reduce(sum, lane, true);
+        sum = reduce(sum, true);
         mark(i ? weights1_ready : weights0_ready);
 
         for (unsigned part = 0; part < tokens / 16; ++part) {
-            copy(0, value_base + id * (tokens / 16) + part, errors);
+            errors |= copy(0, value_base + id * (tokens / 16) + part);
             // Each 128-byte line contains four identical 16-element rows.
             const unsigned k = 2 * (lane & 7);
             const uint32_t packed = uint32_t(weights[part * 16 + k]) |
                                     (uint32_t(weights[part * 16 + k + 1]) << 16);
             for (unsigned row = 0; row < rows; row += 4)
-                ob4_store_line(row * 32, packed);
-            multiply(0, false, part != 0, errors);
+                errors |= ob4_store_line(row * 32, packed);
+            errors |= multiply(0, false, part != 0);
         }
-        ob4_load16(0);
-        const float pv = fp32(ob4_window_get(lane & 15));
-        partial[i] = fp32(uint32_t(bf16(pv / sum)) << 16);
+        uint32_t pv_err;
+        const float pv = ob4_word_as_float(ob4_tmem_ld_word(0, lane & 15, &pv_err));
+        errors |= pv_err;
+        partial[i] = ob4_word_as_float(uint32_t(bf16(pv / sum)) << 16);
         sums[i] = sum;
         peaks[i] = peak;
         mark(i ? partial1_ready : partial0_ready);

@@ -15,7 +15,7 @@ cd "$out"
 "${CXX:-c++}" -std=c++17 -O2 -ffp-contract=off -I"$ref" "$here/fixture.cpp" -o fixture
 ./fixture > oracle.log
 "${cross}g++" -march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax \
-    -msmall-data-limit=0 -Os -ffp-contract=off -fno-math-errno -fno-exceptions -fno-rtti \
+    -msmall-data-limit=0 -O2 -ffp-contract=off -fno-math-errno -fno-exceptions -fno-rtti \
     -nostartfiles -Wl,--gc-sections,-T,"$here/msa.ld" -I"$ref" -I"$here/../include" \
     "$here/start.S" "$here/kernel.cpp" -lm -lc -lgcc -o kernel.elf
 "${cross}objcopy" -O binary -j .text -j .pass kernel.elf kernel.text

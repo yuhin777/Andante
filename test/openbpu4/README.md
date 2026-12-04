@@ -1,155 +1,55 @@
-# Cross-K acceptance on the RTX 5080
+# OpenBPU4 RTL verification on the RTX 5080
 
-The integrated replay must run the legacy program and the cross-K program through
-the same NutCore binary and instruction port. The cross-K program enters one CTA,
-writes two distinct K=16 BF16 panel pairs into the scratchpad and uses D at column
-zero for all launches. Its 48 warp stores cover the four nonoverlapping ranges.
+## Build and verification suites
 
-For row `r`, column `c` and depth index `k`, the first A value is
-`(128+r+2*k)/128`. The first B value is `(128+k+(c if k<2 else 0))/64`
-with the sign reversed for `k=1`. The second A adds 8/128 and the second B
-doubles the first B. The oracle sums the 16 products for each panel. These
-dyadic products and their sums fit exactly in FP32. Each panel contributes
-at every coordinate, and the negative term helps distinguish swapped columns.
+Run all OpenBPU4 elaboration, lint, unit, full-core, and kernel tests on the RTX 5080 verification host. `integration/openbpu4/build.sh` supports only the `integrated` target (`OpenBPU4=true` in `OpenBPU4Main.scala`; the `baseline` target has been removed). From the repository root:
 
-1. Launch the first pair with a zero accumulator, then WAIT. Launch the second
-   pair with bit 31 of the B operand set, then WAIT. Each of the 64 column reads
-   and each dependent register copy must return the exact FP32 sum of both
-   matrix products across all 32 lanes.
-2. With that sum still in D, launch the second pair again with bit 31 clear.
-   WAIT and check all 2,048 results and their dependent copies against the
-   second product alone.
-3. Require one request and retirement per custom instruction, successful status
-   in all lanes, one backend completion per launch and a drained CTA at END.
+```bash
+# 1. Elaborate NutCore.v with OpenBPU4=true (zero tensorTop / TensorCore instances)
+integration/openbpu4/build.sh integrated
 
-The integrated command in the [host integration guide](../../integration/openbpu4/README.md)
-runs both programs. The cross-K image, PC/event map and trace are under
-`cross-k/` in that command's build directory.
+# 2. Run all 13 full-core Verilator scenarios (kernel.py -> Vkernel_tb -> check_kernel.py)
+test/openbpu4/run.sh integrated build/openbpu4/integrated/generated/NutCore.v build/openbpu4/integrated/kernel
 
-## Two-command admission
-
-The `queue` replay stages the same 48 lines as `cross-k`. It omits the wait
-between the overwrite and accumulation. Both launch statuses must retire before
-the first completion. WAIT must observe both completions before the first sum read.
-The numerical checkpoints and dependent copies are identical to the waited run.
-
-After checking the sum, the program issues three adjacent MMAs using the first
-pair, the second pair with accumulation, and the second pair with overwrite.
-The first two descriptors must occupy different records concurrently. The third
-request must hold its operands throughout backpressure, including the oldest
-record's completion edge. It must enter that record exactly once on the next
-edge while the second record remains live. The three completions must identify
-the records in admission order. WAIT then covers all three descriptors before
-the program reads back the second product alone.
-
-At the TMEM ports, check all eight tagged D write acknowledgements for each
-of the 64 producer slices before its first corresponding C read handshake.
-The checker resolves physical record reuse from admission and retirement,
-and decodes C slices from the granted bank and word address. It requires at
-least one younger C read in each pair while its producer still owns a record.
-
-## Selectable D
-
-The `d-base` program writes the first product into columns 4–67 and the second
-into columns 448–511. These origins exercise four-column alignment and the last
-legal 64-column tile. Check all 2,048 values in each after WAIT. Add the second
-product to each destination in succession, wait and read both tiles in reverse
-order. The low tile must hold the sum of the two products and the high tile
-twice the second product. Every read also feeds a dependent register copy.
-
-Require invalid status for an accumulation at D=8 (four of its columns have no
-writer), overwrites at D=3 and 452, an A operand with reserved bit 25 set, and
-reads at 3, 68, 447 and 512. Only the four legal launches may reach the backend.
-
-## x16 TMEM windows
-
-The `window` program stages 512 distinct raw words through sixteen SETs,
-stores them at unaligned column 495, clears staging with an invalid load, and
-reloads them with a single LD16. Compare every GET and dependent copy with
-the input words. Compare the same 512 words and copies using sixteen scalar
-reads. Each x16 transfer must use one backend request and exactly 16 beats.
-The scalar comparison must use sixteen requests and 256 beats. A store status
-can retire only after the backend's store completion handshake. Check that all
-160 bank writes receive acknowledgements before that completion.
-
-Check lane-selected GET indices, including mixed in-range and out-of-range
-lanes. A load at 496 contains fifteen written columns and one unwritten
-column at 511. Reject an incomplete store, nonuniform SET/LD16/ST16, an
-out-of-range SET, and loads/stores at 497. Invalid loads clear the previous
-snapshot. The succeeding CTA must see empty staging and unwritten TMEM,
-including every column stored by its predecessor.
-
-## Block-scaled MXFP4
-
-The `mx` program writes two distinct signed E2M1 K64 panel pairs, then uses
-ST16 to publish row-dependent A scales at column 325 and column-dependent B
-scales at 331–332. Each operand has separate E8M0 scales for K=0–31 and
-K=32–63. Check every stored scale word and require only two MMA admissions.
-An uninitialized scale window, D overlapping the scales, a missing second B
-scale column and a reserved encoding must each return invalid status.
-
-Overwrite D at column 80 with the first scaled product, then accumulate the
-second into the same D. Compare all 2,048 FP32 words and dependent register
-copies after each WAIT with the [Vortex dot reference](../vortex_blackwell/reference.py).
-Every final cell differs from its first-panel result.
-
-## Scalar FMA in the attention epilogue
-
-After priming the scalar multiplier with 2 × 3, execute FMADD.S(+0,3,0.5)
-and FMADD.S(2,−0,0.5) on a full warp. Both must return 0.5 in every lane.
-Repeat with alternating zero and nonzero first operands, expecting 0.5 and
-6.5 in alternating lanes. Zero times infinity must still return canonical
-NaN. Compare the dependent integer copy of each result. These cases exercise
-the floating-point instructions used by the sparse-attention softmax.
-
-## Asynchronous global panel copy
-
-The DMA program loads three independent 3,072-byte BF16 panel pairs from global
-memory into two 128-byte-aligned scratch buffers. Global panels are preloaded
-through the testbench data-memory image. Submit COPY0 and wait, overlap COPY1
-with MMA0, then overlap COPY2 with MMA1. Accumulate MMA2 from the reused low
-buffer and check all 2,048 FP32 cells and their dependent copies against the sum
-of the three products. At least one actual global response beat must transfer
-during each of the first two dot issue intervals. Check the last operand read of
-the low buffer against the first physical write that reuses it.
-
-Back-to-back copies without a wait must hold the second descriptor until the
-first completes. END must drain the final copy. The next CTA must see an idle
-copy engine and invalid D. Three malformed copies test global alignment, local
-alignment and the exclusive scratch end. Across the five accepted descriptors,
-check every 64-byte external read request, every 64-bit response word, and every
-128-byte scratch line address and payload.
-
-## Four-warp CTA phases
-
-The `barrier` program submits four full warps and checks the architectural
-thread IDs 0–127 by adding the unchanged lane TID (0–31) to that warp's
-THREAD_BASEID CSR (0, 32, 64 or 96). Check the base against its dispatched
-CTA ordinal and physical warp ID. Each warp writes its own TID-dependent payload into staging
-slot zero. Warp zero expects two transactions on barrier slot zero, delays, then
-binds one COPY and one MMA. All warps ARRIVE once and poll TEST until the phase
-changes. The checker correlates every TEST status with the actual request edge,
-the fourth arrival, the copy's last physical write and the MMA completion event.
-All three consumer warps must observe a pending phase before progress.
-
-After the phase change each warp checks its private staging values, then reads
-all 2,048 BF16-product FP32 outputs and their dependent copies. Only the producer
-loads a new TMEM register window. A second four-arrival phase precedes each
-warp's final staging GET so that the producer sees the loaded D column and all
-three consumers still see their own staged words. After CTA release, a fresh
-single-warp CTA checks phase zero, empty staging and an unwritten D tile.
-
-## Scalar attention operations
-
-The full-core `attention-arithmetic` program issues FMIN.S, FMAX.S and FSUB.S on
-all lanes, then checks the dependent integer copy of each result. Cases include
-a negative-infinity reduction seed, NaNs in either operand, both signed zero
-orders, swapped exponents from a real attention logit, and exact cancellation
-under RNE and RDN. The directed stall probe uses the FP32 close path generated
-inside the pinned NutCore. Run on the RTX 5080 after integrated generation:
-
-```sh
+# 3. Run the ClosePath FP32 stall bench against the elaborated NutCore.v
 iverilog -g2012 -s tb_close_path_stall -o /tmp/ob4-close.vvp \
   test/openbpu4/tb_close_path_stall.sv build/openbpu4/integrated/generated/NutCore.v
 vvp /tmp/ob4-close.vvp
+
+# 4. Run Verilator --lint-only --assert -Wall and the standalone adapter bench
+test/openbpu4_adapter/run.sh
 ```
+
+These commands verify Verilator/Icarus RTL simulation and lint only; ASIC synthesis, clock frequency, and area have not been measured for OpenBPU4.
+
+## Full-core scenarios (`test/openbpu4/run.sh`)
+
+`test/openbpu4/run.sh` builds `Vkernel_tb` (`kernel_tb.sv`, elaborated `NutCore.v`, `rtl/openbpu4/files.f`, `adapter_monitor.sv`, and `result_monitor.sv`) and executes the following 13 scenarios generated by [kernel.py](kernel.py) and verified against trace monitors by [check_kernel.py](check_kernel.py):
+
+| Scenario | What it tests and verifies |
+| --- | --- |
+| `integrated` | Verifies that removed `MAT4X4` (`0x101081ab`, `opcode 0x2b`) raises an illegal-instruction trap (`mcause == 2`, `mepc == trap_pc`, single trap-handler entry and `mret`); runs 24 warp scratchpad stores, BF16 MMA launch, independent instruction retirement before completion, `OP_WAIT`, nested `START_WARP`, 2,048 scalar `OP_READ`s and dependent copies, two consecutive MMAs draining at `END_WARP`, fresh CTA isolation (`OP_READ(0) == 0xffffffff`), and 64-bit `SimpleBus` LSU coalescing (`32 sh -> 8` 64-bit stores at `0x10020000`, `32 sw -> 16` 64-bit stores at `0x10020100`, verified with `lhu`/`lh`/`lw`). |
+| `attention-arithmetic` | Runs 20 `FMIN.S`, `FMAX.S`, `FSUB.S`, and exact cancellation (`1.0 - 1.0` under `RNE` and `RDN`) cases across all 32 lanes with dependent integer copies, covering `-infinity`, signed zeros, NaNs, and real attention logit operands. |
+| `fma-zero` | Primes `FMUL.S(2, 3)` before `FMADD.S(+0, 3, 0.5)`, `FMADD.S(2, -0, 0.5)`, mixed `(lane & 1) ? 2.0 : 0.0` lanes, and `FMADD.S(+0, +inf, 0.5)` (`0x7fc00000`) with dependent integer copies. |
+| `cross-k` | Stages two distinct K=16 BF16 panel pairs (48 warp stores), executes overwrite -> `OP_WAIT` -> accumulate (`rs2[31]=1`) -> `OP_WAIT` -> overwrite, checking all 2,048 accumulated and 2,048 overwritten FP32 values and dependent copies. |
+| `queue` | Submits two MMAs without an intermediate wait, probes backpressure on a third MMA holding operands through oldest record retirement until `e+1` reuse, and checks 2,560 D write ACKs and 1,024 C read grants (requiring live producer overlap). |
+| `d-base` | Places tiles at `D=4` and `D=448`, accumulates both destinations (8,192 FP32 values and dependent copies), and rejects 8 illegal requests (`D=8` partial accumulation, `D=3`, `D=452`, BF16 reserved bit `rs1[25]`, and out-of-range reads `3, 68, 447, 512`). |
+| `window` | Stages 512 raw patterns (`-0.0`, sNaN, qNaN) in `f0..f15`, checks 3 rejected `OP_ST16` cases, executes `OP_ST16(495)` requiring 160 bank grants/ACKs (`16 banks × 10`) before completion, reloads via `OP_LD16(495)` (1 request, 16 beats) vs. 16 scalar `OP_READ`s (16 requests, 256 beats), verifies unwritten column masking (`OP_LD16(496)` yields `f15 == 0xffffffff`), checks active-lane-only `0xffffffff` masking on partial-mask (`0xaaaa5555`) rejected `OP_LD16`, and verifies fresh CTA isolation. |
+| `mx` | Stages two signed E2M1 K64 panel pairs and `OP_ST16`-published E8M0 scales at columns `325` and `331..332`, rejects 4 illegal MX descriptors, and checks all 4,096 overwritten + accumulated FP32 results at `D=80` against the [Vortex dot reference](../vortex_blackwell/reference.py). |
+| `dma` | Runs 5 legacy 3,072-byte `OP_COPY` transfers (`240` 64B bursts, `1,920` 64-bit beats, `120` scratchpad lines), overlapping three BF16 MMAs across two buffers, verifying buffer-reuse hazard ordering, back-to-back `CPHOLD` stalls, 3 rejected copies, and 2,048 accumulated FP32 outputs. |
+| `dxa` | Exercises programmable 1D DXA (`OP_DXA_DESC`, `OP_DXA_ISSUE_1D`) across all 4 element sizes (`1B/2B/4B/8B`, `elem_log2 = 0..3`), 6 transfers (8/16/24 lines), inline barrier binding on slots `0..3` with `OP_PHASE_WAIT` (zero `OP_TEST` polls), 8 disjoint `OP_STORE` writes retiring during an active 16-line DXA copy, MMA dot and bus-beat overlap, `CPHOLD` stall on `req_op = 5`, 7 rejected descriptors/issues, and 2,048 accumulated FP32 outputs. |
+| `tmem-a` | Tests `OB4_MMA_A_TMEM` (`rs2[29]`) for BF16 (`a_col=504`, `OP_ST16(496)`, overwrite + accumulate), MXFP4 (`a_col=16`, scales `325, 331..332`), queued `D -> TMEM-A` dependency handoff (`X` writes `D[256..319]`, `Y` overlaps reading `TMEM-A[312..319]` into `D[320..383]`), 6 rejected descriptors, and 0 SMEM-A reads across all four `A_TMEM` commands. |
+| `shuffle` | Tests 1-cycle `ALU_SIMT` `SHFL.UP`, `SHFL.DOWN`, `SHFL.BFLY`, and `SHFL.IDX` across full 32-lane warps, 8-lane segments, clamped segments, lane-varying `bval = 31 - tid`, and `SIMTMASK = 0x00ff00ff` (preserving inactive lanes and falling back to self on inactive source lanes) plus dependent copies. |
+| `barrier` | Launches 4 physical warps (`TID 0..31`, `THREAD_BASEID 0/32/64/96`, CTA TIDs `0..127`), verifies private `f0`/`f1` across two phases and sibling `OP_LD16`, runs `OP_PHASE_WAIT` (zero `OP_TEST` polls, consumer warps parked in hardware until `OB4_WAKE`), binds 1 `OP_DXA_ISSUE_1D` and 1 `OP_MMA`, verifies 8,192 FP32 reads and dependent copies, and checks fresh 1-warp CTA isolation. |
+
+## `ClosePath` stall bench (`tb_close_path_stall.sv`)
+
+After elaborating `build/openbpu4/integrated/generated/NutCore.v` (verified to contain zero `tensorTop` / `TensorCore` instances), [tb_close_path_stall.sv](tb_close_path_stall.sv) drives the elaborated `ClosePath` FP32 module directly with `1 - 1` under `RDN`, `1 - 1` under `RNE`, and `-(1.5 - 1)` under `RNE`, mutating `io_in_bits_inv` and `io_in_bits_roundingMode` while holding `io_out_ready = 0` for three cycles to confirm output stability under backpressure.
+
+## Standalone adapter suite (`test/openbpu4_adapter/run.sh`)
+
+[test/openbpu4_adapter/run.sh](../openbpu4_adapter/run.sh) runs `verilator --lint-only --assert -Wall` on `openbpu4_tc` (`rtl/openbpu4/files.f`) and builds/runs [tb_openbpu4_tc.sv](../openbpu4_adapter/tb_openbpu4_tc.sv) with `-DOPENBPU4_TC_TEST_STALLS`. Alongside two-command overlap, `test_smem_rsp_stall`, `test_barrier_stall`, `check_destinations`, `check_window` (including `test_window_ack_stall` and active-lane error masking), `check_mxfp4`, `check_copy`, and `check_phases`, the bench includes:
+
+- `check_tmem_a`: BF16 and MXFP4 `A_TMEM` correctness, zero SMEM-A reads, 9 rejected `A_TMEM` descriptors, and slice-level `D -> TMEM-A` ACK ordering under `test_barrier_stall` and `test_window_ack_stall`.
+- `check_dxa_1d`: 1D DXA descriptor/issue rejections, illegal inline barrier slot preservation of `unbound_q` and existing `BIND`, 8-/16-/24-line inline-bound transfers, disjoint `OP_STORE` overlap (`lines 7, 24`) vs. conflicting `OP_STORE` stall (`line 23`).
+- `check_phase_wait`: immediate warp parking (`warp_waiting`), same-edge `ARRIVE` / MMA credit / DXA credit wakes, already-flipped non-parking `OP_PHASE_WAIT`, multi-warp co-parking on one slot, and rejected `OP_PHASE_WAIT` checks.

@@ -97,8 +97,9 @@ module openbpu4_dma_monitor (
   input logic clk, rst_n,
   input logic copy_start, copy_busy, copy_write, copy_done, req_valid, req_ready,
   input logic [3:0] req_op,
-  input logic [31:0][31:0] req_rs1, req_rs2,
-  input logic [8:0] copy_write_line, smem_req_line,
+  input logic [31:0] copy_src_addr,
+  input logic [8:0] copy_dst_line, copy_write_line, smem_req_line,
+  input logic [9:0] copy_num_lines,
   input logic [1023:0] copy_write_data,
   input logic smem_read, dot_issue_fire,
   input logic dot_rec,
@@ -111,13 +112,20 @@ module openbpu4_dma_monitor (
     if (!rst_n) cycle_q <= '0;
     else if (trace_dma) begin
       cycle_q <= cycle_q + 64'd1;
-      if (copy_start) $display("OB4_CPSTART cycle=%0d src=%08x dst=%08x", cycle_q, req_rs1[0], req_rs2[0]);
-      if (copy_write) $display("OB4_CPWRITE cycle=%0d line=%0d data=%h", cycle_q, copy_write_line, copy_write_data);
-      if (copy_done) $display("OB4_CPDONE cycle=%0d", cycle_q);
-      if (copy_busy && req_valid && !req_ready && req_op == 4'd8)
-        $display("OB4_CPHOLD cycle=%0d src=%08x dst=%08x", cycle_q, req_rs1[0], req_rs2[0]);
-      if (smem_read) $display("OB4_SMREAD cycle=%0d line=%0d", cycle_q, smem_req_line);
-      if (dot_issue_fire) $display("OB4_DOTISSUE cycle=%0d id=%0d slice=%0d", cycle_q, dot_rec, dot_slice);
+      if (copy_start)
+        $display("OB4_CPSTART cycle=%0d src=%08x dst=%08x lines=%0d",
+                 cycle_q, copy_src_addr, {16'd0, copy_dst_line, 7'd0}, copy_num_lines);
+      if (copy_write)
+        $display("OB4_CPWRITE cycle=%0d line=%0d data=%h", cycle_q, copy_write_line, copy_write_data);
+      if (copy_done)
+        $display("OB4_CPDONE cycle=%0d", cycle_q);
+      if (copy_busy && req_valid && !req_ready && (req_op inside {4'd5, 4'd8}))
+        $display("OB4_CPHOLD cycle=%0d src=%08x dst=%08x",
+                 cycle_q, copy_src_addr, {16'd0, copy_dst_line, 7'd0});
+      if (smem_read)
+        $display("OB4_SMREAD cycle=%0d line=%0d", cycle_q, smem_req_line);
+      if (dot_issue_fire)
+        $display("OB4_DOTISSUE cycle=%0d id=%0d slice=%0d", cycle_q, dot_rec, dot_slice);
     end
   end
 endmodule
@@ -129,10 +137,10 @@ bind openbpu4_tc openbpu4_dma_monitor dma_monitor (
   .*
 );
 
-// Trace accepted tagged descriptors, raw completion credits and visible phase.
+// Trace accepted tagged descriptors, raw completion credits, wait/wake edges and visible phase.
 module openbpu4_phase_monitor (
-  input logic clk, rst_n, req_valid, req_ready,
-  input logic [3:0] req_op, issued_tag, mma_credit, copy_credit,
+  input logic clk, rst_n, req_valid, req_ready, legal, wait_parked,
+  input logic [3:0] req_op, effective_copy_tag, effective_mma_tag, mma_credit, copy_credit, warp_woke,
   input logic [1:0] req_wid,
   input logic [7:0] phase
 );
@@ -147,8 +155,15 @@ module openbpu4_phase_monitor (
     end else if (trace_phases) begin
       cycle_q <= cycle_q + 64'd1;
       previous_phase_q <= phase;
-      if (req_valid && req_ready && (req_op inside {4'd1, 4'd8}))
-        $display("OB4_TAG cycle=%0d op=%0d warp=%0d tag=%0h", cycle_q, req_op, req_wid, issued_tag);
+      if (req_valid && req_ready && (req_op inside {4'd1, 4'd5, 4'd8}))
+        $display("OB4_TAG cycle=%0d op=%0d warp=%0d tag=%0h",
+                 cycle_q, req_op, req_wid, (req_op == 4'd1) ? effective_mma_tag : effective_copy_tag);
+      if (req_valid && req_ready && (req_op == 4'd14) && legal)
+        $display("OB4_WAIT cycle=%0d warp=%0d parked=%0d", cycle_q, req_wid, wait_parked);
+      for (int w = 0; w < 4; w++) begin
+        if (warp_woke[w])
+          $display("OB4_WAKE cycle=%0d warp=%0d", cycle_q, w);
+      end
       if (mma_credit[3]) $display("OB4_CREDIT cycle=%0d op=1 slot=%0d", cycle_q, mma_credit[2:0]);
       if (copy_credit[3]) $display("OB4_CREDIT cycle=%0d op=8 slot=%0d", cycle_q, copy_credit[2:0]);
       if (phase != previous_phase_q) $display("OB4_PHASE cycle=%0d bits=%02h", cycle_q, phase);

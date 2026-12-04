@@ -1,4 +1,4 @@
-// Copy one 3072-byte panel from 48 ordered 64-byte bursts to 24 scratchpad lines.
+// Copy 1 to 512 128-byte lines from ordered 64-byte bursts to scratchpad lines.
 `default_nettype none
 
 module openbpu4_panel_copy (
@@ -8,8 +8,10 @@ module openbpu4_panel_copy (
   input  logic          start,
   input  logic [31:0]   global_base,
   input  logic [8:0]    local_base_line,
+  input  logic [9:0]    num_lines,
   output logic          busy,
   output logic [8:0]    first_line,
+  output logic [9:0]    active_lines,
   output logic          line_write,
   output logic [8:0]    line_address,
   output logic [1023:0] line_data,
@@ -24,25 +26,30 @@ module openbpu4_panel_copy (
 );
   typedef enum logic [1:0] {IDLE, REQUEST, RECEIVE} state_e;
   state_e state_q;
-  logic [4:0] line_q;
+  logic [8:0] line_q;
+  logic [8:0] last_line_q;
+  logic [9:0] active_lines_q;
   logic [3:0] word_q;
   logic [14:0][63:0] words_q;
   logic rsp_fire;
 
   assign busy = state_q != IDLE;
+  assign active_lines = active_lines_q;
   assign dma_req_valid = state_q == REQUEST;
   assign dma_rsp_ready = state_q == RECEIVE;
   assign rsp_fire = dma_rsp_valid && dma_rsp_ready;
   assign line_write = rsp_fire && dma_rsp_last && (word_q == 4'd15);
-  assign line_address = first_line + 9'(line_q);
+  assign line_address = first_line + line_q;
   assign line_data = {dma_rsp_data, words_q};
-  assign done = line_write && (line_q == 5'd23);
+  assign done = line_write && (line_q == last_line_q);
 
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
       state_q <= IDLE;
       dma_req_addr <= '0;
       first_line <= '0;
+      last_line_q <= '0;
+      active_lines_q <= '0;
       line_q <= '0;
       word_q <= '0;
     end else begin
@@ -50,6 +57,8 @@ module openbpu4_panel_copy (
         IDLE: if (start) begin
           dma_req_addr <= global_base;
           first_line <= local_base_line;
+          last_line_q <= 9'(num_lines - 10'd1);
+          active_lines_q <= num_lines;
           line_q <= '0;
           word_q <= '0;
           state_q <= REQUEST;
@@ -57,7 +66,7 @@ module openbpu4_panel_copy (
         REQUEST: if (dma_req_ready) state_q <= RECEIVE;
         RECEIVE: if (rsp_fire) begin
           word_q <= word_q + 4'd1;
-          if (line_write) line_q <= line_q + 5'd1;
+          if (line_write) line_q <= line_q + 9'd1;
           if (done) state_q <= IDLE;
           else if (dma_rsp_last) begin
             dma_req_addr <= dma_req_addr + 32'd64;

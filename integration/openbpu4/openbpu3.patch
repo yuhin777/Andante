@@ -1,5 +1,5 @@
 diff --git a/src/main/scala/nutcore/Decode.scala b/src/main/scala/nutcore/Decode.scala
-index 7358d59..1a014dd 100755
+index 7358d59..5fda193 100755
 --- a/src/main/scala/nutcore/Decode.scala
 +++ b/src/main/scala/nutcore/Decode.scala
 @@ -166,7 +166,7 @@ object Instructions extends HasInstrType with HasNutCoreParameter {
@@ -7,10 +7,18 @@ index 7358d59..1a014dd 100755
      }else Nil) ++
      RVFInstr.table ++
 -    RVTInstr.table
-+    RVTInstr.table ++ (if (top.Settings.get("OpenBPU4")) RVTInstr.openBpu4Table else Nil)
++    (if (top.Settings.get("OpenBPU4")) RVTInstr.openBpu4Table else RVTInstr.table)
  }
  
  object CInstructions extends HasInstrType with HasNutCoreParameter{
+@@ -182,5 +182,5 @@ object CInstructions extends HasInstrType with HasNutCoreParameter{
+ 
+ object FInstructions extends HasInstrType{
+   val DecodeDefault = List(N, N, N, N)
+-  def FExtraDecodeTable = RVFInstr.FExtraTable ++ RVTInstr.TExtraTable
++  def FExtraDecodeTable = RVFInstr.FExtraTable ++ (if (top.Settings.get("OpenBPU4")) Nil else RVTInstr.TExtraTable)
+ }
+\ No newline at end of file
 diff --git a/src/main/scala/nutcore/NutCore.scala b/src/main/scala/nutcore/NutCore.scala
 index 254cd2d..944f55d 100755
 --- a/src/main/scala/nutcore/NutCore.scala
@@ -50,8 +58,36 @@ index 254cd2d..944f55d 100755
    io.dmem.coh := DontCare
  
    // redirect
+diff --git a/src/main/scala/nutcore/RF.scala b/src/main/scala/nutcore/RF.scala
+index c63ed07..684a887 100755
+--- a/src/main/scala/nutcore/RF.scala
++++ b/src/main/scala/nutcore/RF.scala
+@@ -222,6 +222,23 @@ class FRegFile_WARP_latency extends HasRegFileParameter with HasNutCoreParameter
+   def child_read_latency_2(issue:Int,index:UInt,addr:UInt) : Vec[UInt] = VecInit((0 until Warp_Max).map(i => rf_warps(i).read_latency_2(issue,addr)))(index)
+   def child_read(index:UInt,port:Int,addr:UInt) : Vec[UInt] = VecInit((0 until Warp_Max).map(i => rf_warps(i).read(port,addr)))(index)
+   def write(port:Int,warp_id:Int,thread_mask:UInt,addr:UInt,data:Vec[UInt]) = rf_warps(warp_id).write(port,thread_mask,addr,data)
++  // Drive one 32-lane x16 window read on banks_2(1) for STORE_PREP/STORE_WINDOW without disrupting other warps.
++  def windowRead(en: Bool, wid: UInt, addr: UInt): UInt = {
++    require(Issue_Num > 1 && Warp_Max == 4 && SIMT_Width == 32)
++    when(en) {
++      for (w <- 0 until Warp_Max) {
++        when(wid === w.U) {
++          for (l <- 0 until SIMT_Width) {
++            rf_warps(w).rf_banks_2(1)(l).raddr(0) := Cat(0.U(1.W), addr)
++          }
++        }
++      }
++    }
++    val rdWid = RegNext(wid, 0.U)
++    Cat((0 until SIMT_Width).map(l =>
++      VecInit((0 until Warp_Max).map(w => rf_warps(w).rf_banks_2(1)(l).rf.io.r.resp.data(0)(31, 0)))(rdWid)
++    ).reverse)
++  }
+ }
+ 
+ 
 diff --git a/src/main/scala/nutcore/WarpScheduler.scala b/src/main/scala/nutcore/WarpScheduler.scala
-index c4e3e02..dafe58d 100644
+index c4e3e02..80e4892 100644
 --- a/src/main/scala/nutcore/WarpScheduler.scala
 +++ b/src/main/scala/nutcore/WarpScheduler.scala
 @@ -49,12 +49,19 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
@@ -134,6 +170,90 @@ index c4e3e02..dafe58d 100644
      io.syncSignalFromSM.bits.smId  := 0.U
      io.syncSignalFromSM.bits.ctaId := (warp_config(csr_warpid).warpTAG)(31,16)
      io.syncSignalFromSM.bits.barrierId := bar_limit_real
+@@ -273,10 +304,18 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+   //在分warp执行开始之前，默认对所有reg-file进行写入同步
+   BoringUtils.addSource(global_write,"Global_Write")
+ 
++  val tc_warp_waiting = WireInit(0.U(Warp_Max.W))
++  if (Settings.get("OpenBPU4")) {
++    BoringUtils.addSink(tc_warp_waiting, "OpenBPU4WarpWaiting")
++  }
+   val idbf_ready = WireInit(0.U(Warp_Max.W))
+   BoringUtils.addSink(idbf_ready,"IDBF_READY")
+   val warp_id_for_ifu = WireInit(0.U(log2Up(Warp_Max).W))
+-  val warp_canbe_fetch = (warp_todo.asUInt & idbf_ready).asTypeOf(warp_waiting) // ~warp_waiting.asUInt 和 idbf_ready二选一
++  val warp_canbe_fetch = (if (Settings.get("OpenBPU4")) {
++    warp_todo.asUInt & ~(warp_waiting.asUInt | tc_warp_waiting) & idbf_ready
++  } else {
++    warp_todo.asUInt & idbf_ready
++  }).asTypeOf(warp_waiting) // ~warp_waiting.asUInt 和 idbf_ready二选一
+   val warp_canbe_schedule = warp_todo.asUInt & ~warp_waiting.asUInt
+   val ifu_fetch_enable = fetch_enable && (warp_canbe_fetch.asUInt =/= 0.U || global_write)
+ 
+diff --git a/src/main/scala/nutcore/backend/fu/ALU.scala b/src/main/scala/nutcore/backend/fu/ALU.scala
+index 2634675..595c4f4 100755
+--- a/src/main/scala/nutcore/backend/fu/ALU.scala
++++ b/src/main/scala/nutcore/backend/fu/ALU.scala
+@@ -60,8 +60,12 @@ object ALUOpType {
+   def or   = "b0000110".U
+   def and  = "b0000111".U
+   def sub  = "b0001000".U
+-  def sra  = "b0001101".U
+-  def tid  = "b1101111".U
++  def sra      = "b0001101".U
++  def tid      = "b1101111".U
++  def shflUp   = "b1101000".U
++  def shflDown = "b1101001".U
++  def shflBfly = "b1101010".U
++  def shflIdx  = "b1101011".U
+ 
+   def addw = "b1100000".U
+   def subw = "b0101000".U
+@@ -243,6 +247,44 @@ class ALU_SIMT(implicit val p: NutCoreConfig) extends NutCoreModule with HasSIMT
+   //for gpu instr:sim
+   when(func === ALUOpType.tid){aluRes := VecInit((0 until SIMT_Width).map(i => i.U(XLEN.W)))}
+ 
++  if (Settings.get("OpenBPU4")) {
++    require(SIMT_Width == 32)
++    val simt_mask_csr = WireInit(0.U.asTypeOf(Vec(Warp_Max, UInt(SIMT_Width.W))))
++    BoringUtils.addSink(simt_mask_csr, "simt_mask_csr")
++    val simt_mask = simt_mask_csr(io.cfIn.warp_id)
++    val simt_mask_real = Mux(simt_mask === 0.U, Fill(SIMT_Width, 1.U(1.W)), simt_mask)
++    val isShfl = func === ALUOpType.shflUp || func === ALUOpType.shflDown ||
++      func === ALUOpType.shflBfly || func === ALUOpType.shflIdx
++    val shflRes = VecInit((0 until SIMT_Width).map { i =>
++      val bval = src2(i)(4, 0)
++      val cval = src2(i)(10, 6)
++      val mask = src2(i)(16, 12)
++      val minLane = i.U(5.W) & mask
++      val maxLane = minLane | (cval & ~mask)
++      val laneUp = i.S(6.W) - Cat(0.U(1.W), bval).asSInt
++      val laneDown = Cat(0.U(1.W), i.U(5.W)) + Cat(0.U(1.W), bval)
++      val laneBfly = i.U(5.W) ^ bval
++      val laneIdx = minLane | (bval & ~mask)
++      val shflLane = WireInit(i.U(5.W))
++      switch(func(1, 0)) {
++        is(0.U) {
++          when(laneUp >= Cat(0.U(1.W), minLane).asSInt) { shflLane := laneUp(4, 0).asUInt }
++        }
++        is(1.U) {
++          when(laneDown <= Cat(0.U(1.W), maxLane)) { shflLane := laneDown(4, 0) }
++        }
++        is(2.U) {
++          when(laneBfly <= maxLane) { shflLane := laneBfly }
++        }
++        is(3.U) {
++          when(laneIdx <= maxLane) { shflLane := laneIdx }
++        }
++      }
++      ZeroExt(Mux(simt_mask_real(shflLane), src1(shflLane)(31, 0), src1(i)(31, 0)), XLEN)
++    })
++    when(isShfl) { aluRes := shflRes }
++  }
++
+   io.out.bits := aluRes
+ 
+   io.in.ready := io.out.ready
 diff --git a/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala b/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala
 index 2cd68f2..fe0b2b1 100755
 --- a/src/main/scala/nutcore/backend/fu/SIMD_CSR.scala
@@ -159,10 +279,10 @@ index 2cd68f2..fe0b2b1 100755
    val target_update = WireInit(0.U.asTypeOf(retTarget))
 diff --git a/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
 new file mode 100644
-index 0000000..1250614
+index 0000000..ada1fac
 --- /dev/null
 +++ b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,41 @@
 +package nutcore
 +
 +import chisel3._
@@ -175,13 +295,7 @@ index 0000000..1250614
 +    val rst_n = Input(Bool())
 +    val cta_clear = Input(Bool())
 +    val busy = Output(Bool())
-+    val dma_req_valid = Output(Bool())
-+    val dma_req_ready = Input(Bool())
-+    val dma_req_addr = Output(UInt(32.W))
-+    val dma_rsp_valid = Input(Bool())
-+    val dma_rsp_ready = Output(Bool())
-+    val dma_rsp_data = Input(UInt(64.W))
-+    val dma_rsp_last = Input(Bool())
++    val warp_waiting = Output(UInt(4.W))
 +    val req_valid = Input(Bool())
 +    val req_ready = Output(Bool())
 +    val req_op = Input(UInt(4.W))
@@ -192,6 +306,22 @@ index 0000000..1250614
 +    val rsp_valid = Output(Bool())
 +    val rsp_ready = Input(Bool())
 +    val rsp_data = Output(UInt(1024.W))
++    val freg_wr_valid = Output(Bool())
++    val freg_wr_wid = Output(UInt(2.W))
++    val freg_wr_addr = Output(UInt(4.W))
++    val freg_wr_mask = Output(UInt(32.W))
++    val freg_wr_data = Output(UInt(1024.W))
++    val freg_rd_en = Output(Bool())
++    val freg_rd_wid = Output(UInt(2.W))
++    val freg_rd_addr = Output(UInt(4.W))
++    val freg_rd_data = Input(UInt(1024.W))
++    val dma_req_valid = Output(Bool())
++    val dma_req_ready = Input(Bool())
++    val dma_req_addr = Output(UInt(32.W))
++    val dma_rsp_valid = Input(Bool())
++    val dma_rsp_ready = Output(Bool())
++    val dma_rsp_data = Input(UInt(64.W))
++    val dma_rsp_last = Input(Bool())
 +  }).suggestName("io")
 +}
 diff --git a/src/main/scala/nutcore/backend/fu/TensorCore/TensorCore.scala b/src/main/scala/nutcore/backend/fu/TensorCore/TensorCore.scala
@@ -335,7 +465,7 @@ index 89149f2..b1fb993 100755
  }
 \ No newline at end of file
 diff --git a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
-index 590a34e..a693e80 100755
+index 590a34e..e35fc50 100755
 --- a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 +++ b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 @@ -47,6 +47,10 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
@@ -349,10 +479,326 @@ index 590a34e..a693e80 100755
      val flush = Input(Bool())
      val flushID = Input(UInt(log2Up(Warp_Max).W))
      val dmem = new SimpleBusUC(addrBits = VAddrBits)
-@@ -667,6 +671,61 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+@@ -454,60 +458,63 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+ 
+   //tensor-core
+   val tscidx = FuType.tsc
+-  val tensorcore = Module(new tensorTop(256))
+-  tensorcore.io.in.valid := io.in(tscidx).valid
+-  //prepare src for tensor-core
+-  tensorcore.io.in.bits.tc0.ot0_tg0_matrix_a := Cat(src1(tscidx)(3),src1(tscidx)(2),src1(tscidx)(1),src1(tscidx)(0))
+-  tensorcore.io.in.bits.tc0.ot0_tg0_matrix_b := Cat(src2(tscidx)(3),src2(tscidx)(2),src2(tscidx)(1),src2(tscidx)(0))
+-  tensorcore.io.in.bits.tc0.ot0_tg0_matrix_c := Cat(src3(tscidx)(3),src3(tscidx)(2),src3(tscidx)(1),src3(tscidx)(0))
+-
+-  tensorcore.io.in.bits.tc0.ot0_tg4_matrix_a := Cat(src1(tscidx)(19),src1(tscidx)(18),src1(tscidx)(17),src1(tscidx)(16))
+-  tensorcore.io.in.bits.tc0.ot0_tg4_matrix_b := Cat(src2(tscidx)(19),src2(tscidx)(18),src2(tscidx)(17),src2(tscidx)(16))
+-  tensorcore.io.in.bits.tc0.ot0_tg4_matrix_c := Cat(src3(tscidx)(19),src3(tscidx)(18),src3(tscidx)(17),src3(tscidx)(16))
+-
+-  tensorcore.io.in.bits.tc0.ot1_tg0_matrix_a := Cat(src1(tscidx)(7),src1(tscidx)(6),src1(tscidx)(5),src1(tscidx)(4))
+-  tensorcore.io.in.bits.tc0.ot1_tg0_matrix_b := Cat(src2(tscidx)(7),src2(tscidx)(6),src2(tscidx)(5),src2(tscidx)(4))
+-  tensorcore.io.in.bits.tc0.ot1_tg0_matrix_c := Cat(src3(tscidx)(7),src3(tscidx)(6),src3(tscidx)(5),src3(tscidx)(4))
+-
+-  tensorcore.io.in.bits.tc0.ot1_tg4_matrix_a := Cat(src1(tscidx)(23),src1(tscidx)(22),src1(tscidx)(21),src1(tscidx)(20))
+-  tensorcore.io.in.bits.tc0.ot1_tg4_matrix_b := Cat(src2(tscidx)(23),src2(tscidx)(22),src2(tscidx)(21),src2(tscidx)(20))
+-  tensorcore.io.in.bits.tc0.ot1_tg4_matrix_c := Cat(src3(tscidx)(23),src3(tscidx)(22),src3(tscidx)(21),src3(tscidx)(20))
+-
+-  tensorcore.io.in.bits.tc1.ot0_tg0_matrix_a := Cat(src1(tscidx)(11),src1(tscidx)(10),src1(tscidx)(9),src1(tscidx)(8))
+-  tensorcore.io.in.bits.tc1.ot0_tg0_matrix_b := Cat(src2(tscidx)(11),src2(tscidx)(10),src2(tscidx)(9),src2(tscidx)(8))
+-  tensorcore.io.in.bits.tc1.ot0_tg0_matrix_c := Cat(src3(tscidx)(11),src3(tscidx)(10),src3(tscidx)(9),src3(tscidx)(8))
+-
+-  tensorcore.io.in.bits.tc1.ot0_tg4_matrix_a := Cat(src1(tscidx)(27),src1(tscidx)(26),src1(tscidx)(25),src1(tscidx)(24))
+-  tensorcore.io.in.bits.tc1.ot0_tg4_matrix_b := Cat(src2(tscidx)(27),src2(tscidx)(26),src2(tscidx)(25),src2(tscidx)(24))
+-  tensorcore.io.in.bits.tc1.ot0_tg4_matrix_c := Cat(src3(tscidx)(27),src3(tscidx)(26),src3(tscidx)(25),src3(tscidx)(24))
+-
+-  tensorcore.io.in.bits.tc1.ot1_tg0_matrix_a := Cat(src1(tscidx)(15),src1(tscidx)(14),src1(tscidx)(13),src1(tscidx)(12))
+-  tensorcore.io.in.bits.tc1.ot1_tg0_matrix_b := Cat(src2(tscidx)(15),src2(tscidx)(14),src2(tscidx)(13),src2(tscidx)(12))
+-  tensorcore.io.in.bits.tc1.ot1_tg0_matrix_c := Cat(src3(tscidx)(15),src3(tscidx)(14),src3(tscidx)(13),src3(tscidx)(12))
+-
+-  tensorcore.io.in.bits.tc1.ot1_tg4_matrix_a := Cat(src1(tscidx)(31),src1(tscidx)(30),src1(tscidx)(29),src1(tscidx)(28))
+-  tensorcore.io.in.bits.tc1.ot1_tg4_matrix_b := Cat(src2(tscidx)(31),src2(tscidx)(30),src2(tscidx)(29),src2(tscidx)(28))
+-  tensorcore.io.in.bits.tc1.ot1_tg4_matrix_c := Cat(src3(tscidx)(31),src3(tscidx)(30),src3(tscidx)(29),src3(tscidx)(28))
+-
+-  //map tsc-result to io_out_bits
+-  (0  to  3).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet0.threadgroup0_matrix_d.data((i+1)*64-1,i*64))
+-  (16 to 19).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet0.threadgroup4_matrix_d.data((i-16+1)*64-1,(i-16)*64))
+-  (4  to  7).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet1.threadgroup0_matrix_d.data((i-4+1)*64-1,(i-4)*64))
+-  (20 to 23).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet1.threadgroup4_matrix_d.data((i-20+1)*64-1,(i-20)*64))
+-  (8  to 11).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet0.threadgroup0_matrix_d.data((i-8+1)*64-1,(i-8)*64))
+-  (24 to 27).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet0.threadgroup4_matrix_d.data((i-24+1)*64-1,(i-24)*64))
+-  (12 to 15).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet1.threadgroup0_matrix_d.data((i-12+1)*64-1,(i-12)*64))
+-  (28 to 31).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet1.threadgroup4_matrix_d.data((i-28+1)*64-1,(i-28)*64))
+-
+-  tensorcore.io.in.bits.ctrl.matASel      := io.in(tscidx).bits.ctrl.funct3(0)
+-  tensorcore.io.in.bits.ctrl.matBSel      := io.in(tscidx).bits.ctrl.funct3(1)
+-  tensorcore.io.in.bits.ctrl.mixPcMode    := io.in(tscidx).bits.ctrl.funct3(2)
+-  tensorcore.io.out.ready := io.out(tscidx).fire
+-  io.in(tscidx).ready := tensorcore.io.in.ready
+-  io.out(tscidx).bits.decode := tensorcore.io.out.bits.decode
+-  tensorcore.io.in.bits.ctrl.flush := io.flush  && flush_possible
+-  tensorcore.io.in.bits.ctrl.flushID := io.flushID
+-  tensorcore.io.in.bits.decode := io.in(tscidx).bits
++  if (!Settings.get("OpenBPU4")) {
++    val tensorcore = Module(new tensorTop(256))
++    tensorcore.io.in.valid := io.in(tscidx).valid
++    //prepare src for tensor-core
++    tensorcore.io.in.bits.tc0.ot0_tg0_matrix_a := Cat(src1(tscidx)(3),src1(tscidx)(2),src1(tscidx)(1),src1(tscidx)(0))
++    tensorcore.io.in.bits.tc0.ot0_tg0_matrix_b := Cat(src2(tscidx)(3),src2(tscidx)(2),src2(tscidx)(1),src2(tscidx)(0))
++    tensorcore.io.in.bits.tc0.ot0_tg0_matrix_c := Cat(src3(tscidx)(3),src3(tscidx)(2),src3(tscidx)(1),src3(tscidx)(0))
++
++    tensorcore.io.in.bits.tc0.ot0_tg4_matrix_a := Cat(src1(tscidx)(19),src1(tscidx)(18),src1(tscidx)(17),src1(tscidx)(16))
++    tensorcore.io.in.bits.tc0.ot0_tg4_matrix_b := Cat(src2(tscidx)(19),src2(tscidx)(18),src2(tscidx)(17),src2(tscidx)(16))
++    tensorcore.io.in.bits.tc0.ot0_tg4_matrix_c := Cat(src3(tscidx)(19),src3(tscidx)(18),src3(tscidx)(17),src3(tscidx)(16))
++
++    tensorcore.io.in.bits.tc0.ot1_tg0_matrix_a := Cat(src1(tscidx)(7),src1(tscidx)(6),src1(tscidx)(5),src1(tscidx)(4))
++    tensorcore.io.in.bits.tc0.ot1_tg0_matrix_b := Cat(src2(tscidx)(7),src2(tscidx)(6),src2(tscidx)(5),src2(tscidx)(4))
++    tensorcore.io.in.bits.tc0.ot1_tg0_matrix_c := Cat(src3(tscidx)(7),src3(tscidx)(6),src3(tscidx)(5),src3(tscidx)(4))
++
++    tensorcore.io.in.bits.tc0.ot1_tg4_matrix_a := Cat(src1(tscidx)(23),src1(tscidx)(22),src1(tscidx)(21),src1(tscidx)(20))
++    tensorcore.io.in.bits.tc0.ot1_tg4_matrix_b := Cat(src2(tscidx)(23),src2(tscidx)(22),src2(tscidx)(21),src2(tscidx)(20))
++    tensorcore.io.in.bits.tc0.ot1_tg4_matrix_c := Cat(src3(tscidx)(23),src3(tscidx)(22),src3(tscidx)(21),src3(tscidx)(20))
++
++    tensorcore.io.in.bits.tc1.ot0_tg0_matrix_a := Cat(src1(tscidx)(11),src1(tscidx)(10),src1(tscidx)(9),src1(tscidx)(8))
++    tensorcore.io.in.bits.tc1.ot0_tg0_matrix_b := Cat(src2(tscidx)(11),src2(tscidx)(10),src2(tscidx)(9),src2(tscidx)(8))
++    tensorcore.io.in.bits.tc1.ot0_tg0_matrix_c := Cat(src3(tscidx)(11),src3(tscidx)(10),src3(tscidx)(9),src3(tscidx)(8))
++
++    tensorcore.io.in.bits.tc1.ot0_tg4_matrix_a := Cat(src1(tscidx)(27),src1(tscidx)(26),src1(tscidx)(25),src1(tscidx)(24))
++    tensorcore.io.in.bits.tc1.ot0_tg4_matrix_b := Cat(src2(tscidx)(27),src2(tscidx)(26),src2(tscidx)(25),src2(tscidx)(24))
++    tensorcore.io.in.bits.tc1.ot0_tg4_matrix_c := Cat(src3(tscidx)(27),src3(tscidx)(26),src3(tscidx)(25),src3(tscidx)(24))
++
++    tensorcore.io.in.bits.tc1.ot1_tg0_matrix_a := Cat(src1(tscidx)(15),src1(tscidx)(14),src1(tscidx)(13),src1(tscidx)(12))
++    tensorcore.io.in.bits.tc1.ot1_tg0_matrix_b := Cat(src2(tscidx)(15),src2(tscidx)(14),src2(tscidx)(13),src2(tscidx)(12))
++    tensorcore.io.in.bits.tc1.ot1_tg0_matrix_c := Cat(src3(tscidx)(15),src3(tscidx)(14),src3(tscidx)(13),src3(tscidx)(12))
++
++    tensorcore.io.in.bits.tc1.ot1_tg4_matrix_a := Cat(src1(tscidx)(31),src1(tscidx)(30),src1(tscidx)(29),src1(tscidx)(28))
++    tensorcore.io.in.bits.tc1.ot1_tg4_matrix_b := Cat(src2(tscidx)(31),src2(tscidx)(30),src2(tscidx)(29),src2(tscidx)(28))
++    tensorcore.io.in.bits.tc1.ot1_tg4_matrix_c := Cat(src3(tscidx)(31),src3(tscidx)(30),src3(tscidx)(29),src3(tscidx)(28))
++
++    //map tsc-result to io_out_bits
++    (0  to  3).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet0.threadgroup0_matrix_d.data((i+1)*64-1,i*64))
++    (16 to 19).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet0.threadgroup4_matrix_d.data((i-16+1)*64-1,(i-16)*64))
++    (4  to  7).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet1.threadgroup0_matrix_d.data((i-4+1)*64-1,(i-4)*64))
++    (20 to 23).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc0.octet1.threadgroup4_matrix_d.data((i-20+1)*64-1,(i-20)*64))
++    (8  to 11).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet0.threadgroup0_matrix_d.data((i-8+1)*64-1,(i-8)*64))
++    (24 to 27).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet0.threadgroup4_matrix_d.data((i-24+1)*64-1,(i-24)*64))
++    (12 to 15).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet1.threadgroup0_matrix_d.data((i-12+1)*64-1,(i-12)*64))
++    (28 to 31).map(i => io.out(tscidx).bits.commits(i) := tensorcore.io.out.bits.tc1.octet1.threadgroup4_matrix_d.data((i-28+1)*64-1,(i-28)*64))
++
++    tensorcore.io.in.bits.ctrl.matASel      := io.in(tscidx).bits.ctrl.funct3(0)
++    tensorcore.io.in.bits.ctrl.matBSel      := io.in(tscidx).bits.ctrl.funct3(1)
++    tensorcore.io.in.bits.ctrl.mixPcMode    := io.in(tscidx).bits.ctrl.funct3(2)
++    tensorcore.io.out.ready := io.out(tscidx).fire
++    io.in(tscidx).ready := tensorcore.io.in.ready
++    io.out(tscidx).bits.decode := tensorcore.io.out.bits.decode
++    tensorcore.io.in.bits.ctrl.flush := io.flush  && flush_possible
++    tensorcore.io.in.bits.ctrl.flushID := io.flushID
++    tensorcore.io.in.bits.decode := io.in(tscidx).bits
++    io.out(tscidx).valid := tensorcore.io.out.valid
++  }
+ 
+   //FPU
+   val csr_rm = Wire(Vec(Warp_Max,Vec(SIMT_Width, UInt(3.W))))
+@@ -562,35 +569,160 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   val SIMT_LSU_func = VecInit(Seq.fill(SIMT_Width)(fuOpType(lsuidx)))
+   val lsu_to_mask   = SIMT_LSU_cnt & simt_mask_lsu
+   val SIMT_LSU_index= PriorityEncoder(lsu_to_mask)
+-  val SIMT_LSU_cnt_next = (((SIMT_LSU_cnt >> SIMT_LSU_index) >> 1.U) << 1.U) << SIMT_LSU_index
+-  
+   val BRU_Changing_SIMTMASK = WireInit(false.B)
+   BoringUtils.addSink(BRU_Changing_SIMTMASK,"BRU_Changing_SIMTMASK")
+   val BeforeLSUhasRedirect = notafter(io.in(bruidx).bits.InstNo,io.in(lsuidx).bits.InstNo,io.in(bruidx).bits.InstFlag,io.in(lsuidx).bits.InstFlag) && (io.out(bruidx).bits.decode.cf.redirect.valid || BRU_Changing_SIMTMASK) && io.in(bruidx).bits.cf.warp_id === io.in(lsuidx).bits.cf.warp_id
+   val isatom = Mux(ATOM_SIMT.B,false.B,LSUOpType.isAtom(SIMT_LSU_func(0)))
+   lsu.io.DecodeIn := io.in(lsuidx).bits
+-  val lsuOut = lsu.access(valid = io.in(lsuidx).valid && !BeforeLSUhasRedirect && simt_mask_lsu(SIMT_LSU_index), src1 = SIMT_LSU_src1(SIMT_LSU_index), src2 = SIMT_LSU_src2(SIMT_LSU_index),func = fuOpType(lsuidx))
+   val lsuVectorOut = 0.U//lsu.v_access(io.in(lsuidx).bits.data.src_vector)
+-  lsu.io.wdata := SIMT_LSU_wdata(SIMT_LSU_index)
+-  for(i <- 0 to FuType.exu_out_num-1){
+-    io.out(i).bits.isMMIO := i.U === lsuidx.U && (lsu.io.isMMIO && io.out(i).valid)
+-  }
+-  Debug("SIMT_LSU_cnt %d lsu_is_mmio %x \n",SIMT_LSU_cnt,io.out(lsuidx).bits.isMMIO)
+-  
+-  io.dmem <> lsu.io.dmem
+-  lsu.io.out.ready := Mux((SIMT_LSU_cnt_next & simt_mask_lsu) === 0.U || lsu.io.isMMIO || isatom ,io.out(lsuidx).ready,true.B)
+-  lsu.io.flush := io.flush && io.flushID === io.in(lsuidx).bits.cf.warp_id
+-  io.out(lsuidx).bits.decode <> lsu.io.DecodeOut
+-  io.out(lsuidx).bits.decode.ctrl.rfWen := lsu.io.DecodeOut.ctrl.rfWen
+-  val SIMT_LSU_rdata=  VecInit((0 until SIMT_Width).map(i => if(i < SIMT_Width-1){Mux(lsu.io.isMMIO || isatom || i.U === PriorityEncoder(lsu_to_mask),lsuOut,SIMT_LSU_rres(i))}else{lsuOut}))
+-  when(lsu.io.flush || io.out(FuType.lsu).fire()){
+-    SIMT_LSU_cnt := Fill(SIMT_Width,1.U(1.W))
+-    SIMT_LSU_rres:= 0.U.asTypeOf(SIMT_LSU_rres)
+-  }.elsewhen(lsu.io.out.fire() && (SIMT_LSU_cnt_next & simt_mask_lsu) =/= 0.U && io.in(FuType.lsuint).valid){
+-    SIMT_LSU_cnt := SIMT_LSU_cnt_next
+-    SIMT_LSU_rres(SIMT_LSU_index) := lsuOut
++
++  val SIMT_LSU_cnt_next = Wire(UInt(SIMT_Width.W))
++  val SIMT_LSU_rdata = Wire(Vec(SIMT_Width, UInt(XLEN.W)))
++  if (Settings.get("OpenBPU4")) {
++    val lsuOp = fuOpType(lsuidx)
++    val isAtomFunc = LSUOpType.isAtom(lsuOp)
++    val isStore = LSUOpType.isStore(lsuOp)
++    val sizeCode = lsuOp(1, 0)
++    val laneAddr = VecInit((0 until SIMT_Width).map(l => (SIMT_LSU_src1(l) + SIMT_LSU_src2(l))(VAddrBits - 1, 0)))
++    val laneAligned = VecInit((0 until SIMT_Width).map { l =>
++      LookupTree(sizeCode, List(
++        "b00".U -> true.B,
++        "b01".U -> !laneAddr(l)(0),
++        "b10".U -> (laneAddr(l)(1, 0) === 0.U),
++        "b11".U -> (laneAddr(l)(2, 0) === 0.U)
++      ))
++    })
++    val headAddr = laneAddr(SIMT_LSU_index)
++    val canCoalesce = !isatom && !isAtomFunc && !AddressSpace.isMMIO(headAddr) &&
++      laneAligned(SIMT_LSU_index) && (simt_mask_sink(lsuidx) =/= 0.U)
++    val sameDword = VecInit((0 until SIMT_Width).map { l =>
++      lsu_to_mask(l) && laneAligned(l) && !AddressSpace.isMMIO(laneAddr(l)) &&
++        (laneAddr(l)(VAddrBits - 1, 3) === headAddr(VAddrBits - 1, 3))
++    })
++
++    val laneWmask = VecInit((0 until SIMT_Width).map { l =>
++      val off = laneAddr(l)(2, 0)
++      LookupTree(sizeCode, List(
++        "b00".U -> ("b00000001".U(8.W) << off)(7, 0),
++        "b01".U -> ("b00000011".U(8.W) << Cat(off(2, 1), 0.U(1.W)))(7, 0),
++        "b10".U -> ("b00001111".U(8.W) << Cat(off(2), 0.U(2.W)))(7, 0),
++        "b11".U -> "b11111111".U(8.W)
++      ))
++    })
++    val laneWdata = VecInit((0 until SIMT_Width).map { l =>
++      val off = laneAddr(l)(2, 0)
++      val masked = LookupTree(sizeCode, List(
++        "b00".U -> ZeroExt(SIMT_LSU_wdata(l)(7, 0), XLEN),
++        "b01".U -> ZeroExt(SIMT_LSU_wdata(l)(15, 0), XLEN),
++        "b10".U -> ZeroExt(SIMT_LSU_wdata(l)(31, 0), XLEN),
++        "b11".U -> SIMT_LSU_wdata(l)
++      ))
++      val shamt = LookupTree(sizeCode, List(
++        "b00".U -> Cat(off, 0.U(3.W)),
++        "b01".U -> Cat(off(2, 1), 0.U(4.W)),
++        "b10".U -> Cat(off(2), 0.U(5.W)),
++        "b11".U -> 0.U(6.W)
++      ))
++      (masked << shamt)(XLEN - 1, 0)
++    })
++
++    val accMaskVec = Wire(Vec(SIMT_Width + 1, UInt(8.W)))
++    val accDataVec = Wire(Vec(SIMT_Width + 1, UInt(XLEN.W)))
++    val storeCoalesceVec = Wire(Vec(SIMT_Width, Bool()))
++    accMaskVec(0) := 0.U
++    accDataVec(0) := 0.U
++    for (l <- 0 until SIMT_Width) {
++      val take = sameDword(l) && ((accMaskVec(l) & laneWmask(l)) === 0.U)
++      storeCoalesceVec(l) := take
++      accMaskVec(l + 1) := Mux(take, accMaskVec(l) | laneWmask(l), accMaskVec(l))
++      accDataVec(l + 1) := Mux(take, accDataVec(l) | laneWdata(l), accDataVec(l))
++    }
++    val accMask = accMaskVec(SIMT_Width)
++    val accData = accDataVec(SIMT_Width)
++
++    val coalesceMask = Mux(canCoalesce,
++      Mux(isStore, storeCoalesceVec.asUInt, sameDword.asUInt),
++      UIntToOH(SIMT_LSU_index, SIMT_Width))
++    SIMT_LSU_cnt_next := SIMT_LSU_cnt & ~coalesceMask
++
++    val baseDwordAddr = Cat(headAddr(VAddrBits - 1, 3), 0.U(3.W))
++    val lsuOut = lsu.access(
++      valid = io.in(lsuidx).valid && !BeforeLSUhasRedirect && simt_mask_lsu(SIMT_LSU_index),
++      src1 = Mux(canCoalesce && !isStore, ZeroExt(baseDwordAddr, XLEN), SIMT_LSU_src1(SIMT_LSU_index)),
++      src2 = Mux(canCoalesce && !isStore, 0.U(XLEN.W), SIMT_LSU_src2(SIMT_LSU_index)),
++      func = Mux(canCoalesce && !isStore, LSUOpType.ld, lsuOp)
++    )
++    lsu.io.wdata := SIMT_LSU_wdata(SIMT_LSU_index)
++    for(i <- 0 to FuType.exu_out_num-1){
++      io.out(i).bits.isMMIO := i.U === lsuidx.U && (lsu.io.isMMIO && io.out(i).valid)
++    }
++    Debug("SIMT_LSU_cnt %d lsu_is_mmio %x \n",SIMT_LSU_cnt,io.out(lsuidx).bits.isMMIO)
++
++    io.dmem <> lsu.io.dmem
++    when(canCoalesce && isStore && (PopCount(coalesceMask) > 1.U)) {
++      io.dmem.req.bits.addr := baseDwordAddr
++      io.dmem.req.bits.size := 3.U
++      io.dmem.req.bits.wmask := accMask
++      io.dmem.req.bits.wdata := accData
++    }
++
++    val extracted = VecInit((0 until SIMT_Width).map { l =>
++      val shifted = lsuOut >> Cat(laneAddr(l)(2, 0), 0.U(3.W))
++      val coalVal = LookupTreeDefault(lsuOp, lsuOut, List(
++        LSUOpType.lb  -> SignExt(shifted(7, 0), XLEN),
++        LSUOpType.lh  -> SignExt(shifted(15, 0), XLEN),
++        LSUOpType.lw  -> SignExt(shifted(31, 0), XLEN),
++        LSUOpType.ld  -> lsuOut,
++        LSUOpType.lbu -> ZeroExt(shifted(7, 0), XLEN),
++        LSUOpType.lhu -> ZeroExt(shifted(15, 0), XLEN),
++        LSUOpType.lwu -> ZeroExt(shifted(31, 0), XLEN)
++      ))
++      Mux(canCoalesce, coalVal, lsuOut)
++    })
++
++    lsu.io.out.ready := Mux((SIMT_LSU_cnt_next & simt_mask_lsu) === 0.U || lsu.io.isMMIO || isatom, io.out(lsuidx).ready, true.B)
++    lsu.io.flush := io.flush && io.flushID === io.in(lsuidx).bits.cf.warp_id
++    io.out(lsuidx).bits.decode <> lsu.io.DecodeOut
++    io.out(lsuidx).bits.decode.ctrl.rfWen := lsu.io.DecodeOut.ctrl.rfWen
++    SIMT_LSU_rdata := VecInit((0 until SIMT_Width).map(i =>
++      Mux(lsu.io.isMMIO || isatom, lsuOut, Mux(coalesceMask(i), extracted(i), SIMT_LSU_rres(i)))
++    ))
++    when(lsu.io.flush || io.out(FuType.lsu).fire()) {
++      SIMT_LSU_cnt := Fill(SIMT_Width, 1.U(1.W))
++      SIMT_LSU_rres := 0.U.asTypeOf(SIMT_LSU_rres)
++    }.elsewhen(lsu.io.out.fire() && (SIMT_LSU_cnt_next & simt_mask_lsu) =/= 0.U && io.in(FuType.lsuint).valid) {
++      SIMT_LSU_cnt := SIMT_LSU_cnt_next
++      for (i <- 0 until SIMT_Width) {
++        when(coalesceMask(i)) {
++          SIMT_LSU_rres(i) := extracted(i)
++        }
++      }
++    }
++    when(simt_mask_sink(lsuidx) === 0.U) { SIMT_LSU_rdata := (0 until SIMT_Width).map(i => lsuOut) }
++  } else {
++    SIMT_LSU_cnt_next := (((SIMT_LSU_cnt >> SIMT_LSU_index) >> 1.U) << 1.U) << SIMT_LSU_index
++    val lsuOut = lsu.access(valid = io.in(lsuidx).valid && !BeforeLSUhasRedirect && simt_mask_lsu(SIMT_LSU_index), src1 = SIMT_LSU_src1(SIMT_LSU_index), src2 = SIMT_LSU_src2(SIMT_LSU_index),func = fuOpType(lsuidx))
++    lsu.io.wdata := SIMT_LSU_wdata(SIMT_LSU_index)
++    for(i <- 0 to FuType.exu_out_num-1){
++      io.out(i).bits.isMMIO := i.U === lsuidx.U && (lsu.io.isMMIO && io.out(i).valid)
++    }
++    Debug("SIMT_LSU_cnt %d lsu_is_mmio %x \n",SIMT_LSU_cnt,io.out(lsuidx).bits.isMMIO)
++
++    io.dmem <> lsu.io.dmem
++    lsu.io.out.ready := Mux((SIMT_LSU_cnt_next & simt_mask_lsu) === 0.U || lsu.io.isMMIO || isatom ,io.out(lsuidx).ready,true.B)
++    lsu.io.flush := io.flush && io.flushID === io.in(lsuidx).bits.cf.warp_id
++    io.out(lsuidx).bits.decode <> lsu.io.DecodeOut
++    io.out(lsuidx).bits.decode.ctrl.rfWen := lsu.io.DecodeOut.ctrl.rfWen
++    SIMT_LSU_rdata := VecInit((0 until SIMT_Width).map(i => if(i < SIMT_Width-1){Mux(lsu.io.isMMIO || isatom || i.U === PriorityEncoder(lsu_to_mask),lsuOut,SIMT_LSU_rres(i))}else{lsuOut}))
++    when(lsu.io.flush || io.out(FuType.lsu).fire()){
++      SIMT_LSU_cnt := Fill(SIMT_Width,1.U(1.W))
++      SIMT_LSU_rres:= 0.U.asTypeOf(SIMT_LSU_rres)
++    }.elsewhen(lsu.io.out.fire() && (SIMT_LSU_cnt_next & simt_mask_lsu) =/= 0.U && io.in(FuType.lsuint).valid){
++      SIMT_LSU_cnt := SIMT_LSU_cnt_next
++      SIMT_LSU_rres(SIMT_LSU_index) := lsuOut
++    }
++    when(simt_mask_sink(lsuidx) === 0.U){SIMT_LSU_rdata := (0 until SIMT_Width).map(i =>lsuOut)}
+   }
+-  when(simt_mask_sink(lsuidx) === 0.U){SIMT_LSU_rdata := (0 until SIMT_Width).map(i =>lsuOut)}
+   BoringUtils.addSource(io.out(lsuidx).fire(), "lsu_firststage_fire")
+   BoringUtils.addSource(io.flush && io.flushID === io.in(lsuidx).bits.cf.warp_id,"DTLB_FLUSH")
+   //Debug("SIMT_LSU_rdata0 %x SIMT_LSU_rdata1 %x lsuout %x\n",SIMT_LSU_rdata(0),SIMT_LSU_rdata(1),lsuOut)
+@@ -629,6 +761,13 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   (0 until SIMT_Width).map(j => csr.io.fpu.fflags(io.in(fdivsqrtidx).bits.cf.warp_id)(j).bits := fdivsqrt_fflags(j))
+   (0 until SIMT_Width).map(j => csr.io.fpu.fflags(io.in(fconvidx).bits.cf.warp_id)(j).bits := fconv_fflags(j))
+   Seq(fmaidx, fdivsqrtidx, fconvidx, lsuidx).map(i => {when(io.out(i).bits.decode.ctrl.fReg.wen && io.out(i).fire()){csr.io.fpu.dirty_fs(io.in(i).bits.cf.warp_id) := simt_mask_real(i).asBools}})
++  if (Settings.get("OpenBPU4")) {
++    val tscIn = io.in(tscidx)
++    when(io.out(tscidx).fire && tscIn.valid && tscIn.bits.ctrl.fuOpType === TSCOpType.openBpu4 &&
++      tscIn.bits.ctrl.funct3 === 6.U && !tscIn.bits.cf.instr(25)) {
++      csr.io.fpu.dirty_fs(tscIn.bits.cf.warp_id) := simt_mask_real(FuType.tscint).asBools
++    }
++  }
+   csr_rm := csr.io.fpu.frm
+ 
+   BoringUtils.addSource(io.memMMU.dmem.loadPF,"loadPF")
+@@ -666,7 +805,93 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+   io.out(FuType.fdivsqrt).valid := fdivsqrt.io.out.valid
    io.out(FuType.fconv).valid := fconv.io.out.valid
    io.out(FuType.fcomp).valid := fcomp.io.out.valid
-   io.out(FuType.tsc).valid := tensorcore.io.out.valid
+-  io.out(FuType.tsc).valid := tensorcore.io.out.valid
 +  io.tensorBusy := false.B
 +  if (Settings.get("OpenBPU4")) {
 +    require(SIMT_Width == 32 && Warp_Max == 4)
@@ -377,6 +823,42 @@ index 590a34e..a693e80 100755
 +    tc.io.dma_rsp_last := dma.resp.bits.isReadLast()
 +    dma.resp.ready := tc.io.dma_rsp_ready
 +    io.tensorBusy := tc.io.busy
++
++    val tc_cta_clear = Wire(Bool())
++    tc_cta_clear := io.ctaClear
++    val tc_warp_waiting = Wire(UInt(Warp_Max.W))
++    tc_warp_waiting := tc.io.warp_waiting
++    val tc_freg_wr_valid = Wire(Bool())
++    tc_freg_wr_valid := tc.io.freg_wr_valid
++    val tc_freg_wr_wid = Wire(UInt(2.W))
++    tc_freg_wr_wid := tc.io.freg_wr_wid
++    val tc_freg_wr_addr = Wire(UInt(4.W))
++    tc_freg_wr_addr := tc.io.freg_wr_addr
++    val tc_freg_wr_mask = Wire(UInt(SIMT_Width.W))
++    tc_freg_wr_mask := tc.io.freg_wr_mask
++    val tc_freg_wr_data = Wire(UInt(1024.W))
++    tc_freg_wr_data := tc.io.freg_wr_data
++    val tc_freg_rd_en = Wire(Bool())
++    tc_freg_rd_en := tc.io.freg_rd_en
++    val tc_freg_rd_wid = Wire(UInt(2.W))
++    tc_freg_rd_wid := tc.io.freg_rd_wid
++    val tc_freg_rd_addr = Wire(UInt(4.W))
++    tc_freg_rd_addr := tc.io.freg_rd_addr
++
++    BoringUtils.addSource(tc_cta_clear, "OpenBPU4CtaClear")
++    BoringUtils.addSource(tc_warp_waiting, "OpenBPU4WarpWaiting")
++    BoringUtils.addSource(tc_freg_wr_valid, "OpenBPU4FregWrValid")
++    BoringUtils.addSource(tc_freg_wr_wid, "OpenBPU4FregWrWid")
++    BoringUtils.addSource(tc_freg_wr_addr, "OpenBPU4FregWrAddr")
++    BoringUtils.addSource(tc_freg_wr_mask, "OpenBPU4FregWrMask")
++    BoringUtils.addSource(tc_freg_wr_data, "OpenBPU4FregWrData")
++    BoringUtils.addSource(tc_freg_rd_en, "OpenBPU4FregRdEn")
++    BoringUtils.addSource(tc_freg_rd_wid, "OpenBPU4FregRdWid")
++    BoringUtils.addSource(tc_freg_rd_addr, "OpenBPU4FregRdAddr")
++    val tc_freg_rd_data = WireInit(0.U(1024.W))
++    BoringUtils.addSink(tc_freg_rd_data, "OpenBPU4FregRdData")
++    tc.io.freg_rd_data := tc_freg_rd_data
++
 +    // Holding the EXU slot preserves its decode tag until the response retires.
 +    // Start side effects only when older instructions can no longer redirect.
 +    tc.io.req_valid := custom && !sent && io.tscAtHead && !io.flush && !io.ctaClear
@@ -389,16 +871,12 @@ index 590a34e..a693e80 100755
 +    when(tc.io.req_valid && tc.io.req_ready) { sent := true.B }
 +    when(tc.io.rsp_valid && tc.io.rsp_ready) { sent := false.B }
 +
-+    tensorcore.io.in.valid := in.valid && !custom
-+    tensorcore.io.out.ready := !sent && out.fire
-+    when(custom) { in.ready := sent && tc.io.rsp_valid && out.ready }
-+    when(sent) {
-+      out.valid := tc.io.rsp_valid
-+      out.bits.decode := in.bits
-+      out.bits.decode.cf.redirect := empty_RedirectIO
-+      for (lane <- 0 until SIMT_Width) {
-+        out.bits.commits(lane) := tc.io.rsp_data(32*lane+31, 32*lane).pad(XLEN)
-+      }
++    in.ready := Mux(custom, sent && tc.io.rsp_valid && out.ready, !in.valid)
++    out.valid := sent && tc.io.rsp_valid
++    out.bits.decode := in.bits
++    out.bits.decode.cf.redirect := empty_RedirectIO
++    for (lane <- 0 until SIMT_Width) {
++      out.bits.commits(lane) := ZeroExt(tc.io.rsp_data(32*lane+31, 32*lane), XLEN)
 +    }
 +    if (Settings.get("OpenBPU4Trace")) {
 +      val cycle = RegInit(0.U(64.W))
@@ -411,8 +889,60 @@ index 590a34e..a693e80 100755
  
  
    io.out(FuType.alu).bits.commits := aluOut
+diff --git a/src/main/scala/nutcore/backend/seq/SIMD_ISU.scala b/src/main/scala/nutcore/backend/seq/SIMD_ISU.scala
+index 09cd1a3..becfd2f 100755
+--- a/src/main/scala/nutcore/backend/seq/SIMD_ISU.scala
++++ b/src/main/scala/nutcore/backend/seq/SIMD_ISU.scala
+@@ -125,11 +125,45 @@ class new_SIMD_ISU(implicit val p:NutCoreConfig)extends NutCoreModule with HasRe
+                                                             }
+                                                             raw.reduce(_||_)}))
+ 
++    val openBpu4Block = WireInit(VecInit(Seq.fill(Issue_Num)(false.B)))
++    if (top.Settings.get("OpenBPU4")) {
++      val tc_warp_waiting = WireInit(0.U(Warp_Max.W))
++      BoringUtils.addSink(tc_warp_waiting, "OpenBPU4WarpWaiting")
++      val ctaClear = WireInit(false.B)
++      BoringUtils.addSink(ctaClear, "OpenBPU4CtaClear")
++      val warp_serial_inflight = RegInit(VecInit(Seq.fill(Warp_Max)(false.B)))
++      val in0Wid = io.in(0).bits.cf.warp_id
++      val in1Wid = io.in(1).bits.cf.warp_id
++      val in0Serial = io.in(0).valid && RVTInstr.isSerialCustom(io.in(0).bits.cf.instr)
++      val in1Serial = io.in(1).valid && RVTInstr.isSerialCustom(io.in(1).bits.cf.instr)
++
++      for (w <- 0 until Warp_Max) {
++        when(ctaClear || (io.flush && io.flushID === w.U)) {
++          warp_serial_inflight(w) := false.B
++        }.elsewhen(io.out(0).fire() && in0Serial && in0Wid === w.U) {
++          warp_serial_inflight(w) := true.B
++        }.elsewhen(io.wb.valid(w)) {
++          warp_serial_inflight(w) := false.B
++        }
++      }
++
++      openBpu4Block(0) := warp_serial_inflight(in0Wid) || tc_warp_waiting(in0Wid) ||
++        (in0Serial && (q(in0Wid).HeadPtr =/= q(in0Wid).TailPtr || io.wb.valid(in0Wid)))
++      if (Issue_Num > 1) {
++        openBpu4Block(1) := warp_serial_inflight(in1Wid) || tc_warp_waiting(in1Wid) || in0Serial || in1Serial
++      }
++
++      val serialPending = VecInit((0 until Warp_Max).map(w =>
++        warp_serial_inflight(w) || (in0Serial && in0Wid === w.U) || (in1Serial && in1Wid === w.U)
++      )).asUInt
++      BoringUtils.addSource(serialPending, "OpenBPU4SerialPending")
++    }
++
+     for(i <- 0 to Issue_Num-1){
+         if(i == 0){
+-            io.out(i).valid := io.in(i).valid && src1Ready(i) && src2Ready(i) && srcVecReady(i) && (if(Polaris_SIMDU_WAY_NUM != 0 || HasFPU){src3Ready(i)}else{true.B}) && !(isCsrMouBruOp(i) && (0 until Warp_Max).map( j => q(j).TailPtr =/= q(j).HeadPtr).reduce(_|_))
++            io.out(i).valid := io.in(i).valid && src1Ready(i) && src2Ready(i) && srcVecReady(i) && (if(Polaris_SIMDU_WAY_NUM != 0 || HasFPU){src3Ready(i)}else{true.B}) && !(isCsrMouBruOp(i) && (0 until Warp_Max).map( j => q(j).TailPtr =/= q(j).HeadPtr).reduce(_|_)) && !openBpu4Block(i)
+         }else{
+-            io.out(i).valid := io.in(i).valid && src1Ready(i) && src2Ready(i) && srcVecReady(i) && (if(Polaris_SIMDU_WAY_NUM != 0 || HasFPU){src3Ready(i)}else{true.B}) && !RAWinIssue(i) && !FrontHasCsrMouBruOp(i) && !isCsrMouBruOp(i) && Mux(io.in(0).bits.cf.warp_id === io.in(1).bits.cf.warp_id,io.out(0).fire(),true.B) 
++            io.out(i).valid := io.in(i).valid && src1Ready(i) && src2Ready(i) && srcVecReady(i) && (if(Polaris_SIMDU_WAY_NUM != 0 || HasFPU){src3Ready(i)}else{true.B}) && !RAWinIssue(i) && !FrontHasCsrMouBruOp(i) && !isCsrMouBruOp(i) && Mux(io.in(0).bits.cf.warp_id === io.in(1).bits.cf.warp_id,io.out(0).fire(),true.B) && !openBpu4Block(i)
+             Debug("[SIMD_ISU] RAWinIssue %x FrontHasCsrMouBruOp %x isCsrMouBruOp %x FrontisClear %x \n",RAWinIssue(i),FrontHasCsrMouBruOp(i),isCsrMouBruOp(i),FrontisClear(i))
+         }
+     }
 diff --git a/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala b/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala
-index 3062f13..772d91f 100755
+index 3062f13..519e6eb 100755
 --- a/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala
 +++ b/src/main/scala/nutcore/backend/seq/SIMD_WBU.scala
 @@ -55,6 +55,20 @@ class new_SIMD_WBU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
@@ -436,6 +966,139 @@ index 3062f13..772d91f 100755
    val global_write = WireInit(false.B)
    BoringUtils.addSink(global_write,"Global_Write")
  
+@@ -108,6 +122,29 @@ class new_SIMD_WBU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+ 
+   //register (banks)
+   
++  val tc_freg_wr_valid = WireInit(false.B)
++  val tc_freg_wr_wid = WireInit(0.U(2.W))
++  val tc_freg_wr_addr = WireInit(0.U(4.W))
++  val tc_freg_wr_mask = WireInit(0.U(SIMT_Width.W))
++  val tc_freg_wr_data = WireInit(0.U(1024.W))
++  val tc_freg_rd_en = WireInit(false.B)
++  val tc_freg_rd_wid = WireInit(0.U(2.W))
++  val tc_freg_rd_addr = WireInit(0.U(4.W))
++  if (top.Settings.get("OpenBPU4")) {
++    BoringUtils.addSink(tc_freg_wr_valid, "OpenBPU4FregWrValid")
++    BoringUtils.addSink(tc_freg_wr_wid, "OpenBPU4FregWrWid")
++    BoringUtils.addSink(tc_freg_wr_addr, "OpenBPU4FregWrAddr")
++    BoringUtils.addSink(tc_freg_wr_mask, "OpenBPU4FregWrMask")
++    BoringUtils.addSink(tc_freg_wr_data, "OpenBPU4FregWrData")
++    BoringUtils.addSink(tc_freg_rd_en, "OpenBPU4FregRdEn")
++    BoringUtils.addSink(tc_freg_rd_wid, "OpenBPU4FregRdWid")
++    BoringUtils.addSink(tc_freg_rd_addr, "OpenBPU4FregRdAddr")
++    val wbuSerialRetire = VecInit((0 until Commit_num).map(w =>
++      io.wb.valid(w) && RVTInstr.isSerialCustom(io.in(w).bits.decode.cf.instr)
++    )).asUInt
++    BoringUtils.addSource(wbuSerialRetire, "OpenBPU4WbuSerialRetire")
++  }
++
+   val wen_vec = VecInit(Seq.fill(SIMT_Width)(~(0.U(SIMT_Width.W))))
+   for(i<-0 to Commit_num-1){
+     when (io.wb.rfWen(i) || (global_write && io.wb.rfWen(0))) {
+@@ -121,6 +158,15 @@ class new_SIMD_WBU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+         rf_warps.write(0,i,write_mask,write_dest, write_data) 
+       }
+     }
++    if (top.Settings.get("OpenBPU4")) {
++      when(tc_freg_wr_valid && (tc_freg_wr_wid === i.U)) {
++        assert(!(io.wb.rfWen(i) && io.wb.toFReg(i)), "OpenBPU4 freg window write collides with WBU FP commit")
++        rf_float_warps.write(
++          0, i, tc_freg_wr_mask, Cat(0.U(1.W), tc_freg_wr_addr),
++          VecInit((0 until SIMT_Width).map(l => Cat(~0.U(32.W), tc_freg_wr_data(32 * l + 31, 32 * l))))
++        )
++      }
++    }
+   } 
+   for(i <- 0 to Issue_Num-1){
+     io.wb.ReadData1(i):=Mux(Mux(SRAM_REGFILE.B,RegNext(io.wb.src1fpRen(i)),io.wb.src1fpRen(i)),rf_float_warps.child_read_latency_0(i,Mux(SRAM_REGFILE.B,RegNext(io.wb.isu_warp_id(i)),io.wb.isu_warp_id(i)), io.wb.rfSrc1(i)),rf_warps.child_read_latency_0(i,Mux(SRAM_REGFILE.B,RegNext(io.wb.isu_warp_id(i)),io.wb.isu_warp_id(i)), io.wb.rfSrc1(i)))
+@@ -130,6 +176,10 @@ class new_SIMD_WBU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+       io.wb.ReadData3(i):=Mux(Mux(SRAM_REGFILE.B,RegNext(io.wb.src3fpRen(i)),io.wb.src3fpRen(i)),rf_float_warps.child_read_latency_2(i,Mux(SRAM_REGFILE.B,RegNext(io.wb.isu_warp_id(i)),io.wb.isu_warp_id(i)),io.wb.rfSrc3(i)),rf_warps.child_read_latency_2(i,Mux(SRAM_REGFILE.B,RegNext(io.wb.isu_warp_id(i)),io.wb.isu_warp_id(i)),io.wb.rfSrc3(i)))
+     }
+   }
++  if (top.Settings.get("OpenBPU4")) {
++    val tc_freg_rd_data = rf_float_warps.windowRead(tc_freg_rd_en, tc_freg_rd_wid, tc_freg_rd_addr)
++    BoringUtils.addSource(tc_freg_rd_data, "OpenBPU4FregRdData")
++  }
+   if(Polaris_Vector_LDST){
+     for(i <- 0 to vector_rdata_width/XLEN-1){
+       io.wb.ReadDataVec(i):=rf_warps.child_read_latency_0(i,Mux(SRAM_REGFILE.B,RegNext(io.wb.isu_warp_id(i)),io.wb.isu_warp_id(i)),io.wb.rfSrcVec(i))(0)
+diff --git a/src/main/scala/nutcore/frontend/Frontend.scala b/src/main/scala/nutcore/frontend/Frontend.scala
+index b64024f..b0416a6 100755
+--- a/src/main/scala/nutcore/frontend/Frontend.scala
++++ b/src/main/scala/nutcore/frontend/Frontend.scala
+@@ -182,9 +182,18 @@ class Frontend_SIMD(implicit val p: NutCoreConfig) extends NutCoreModule with Ha
+   (0 until Warp_Max).map(i => idbf_ready(i) := PipelineConnect2(ifu_io_clone(i), idbf(i).io.in, ifu.io.flushVec(0) && ifu.io.flushID === i.U))
+   ifu.io.out.ready := VecInit((0 until Warp_Max).map((0 until Warp_Max).map(i => ifu_io_clone(i).ready)))(ifu.io.out.bits.warp_id)
+ 
++  val tc_warp_waiting = WireInit(0.U(Warp_Max.W))
++  val serial_pending = WireInit(0.U(Warp_Max.W))
++  val frontend_serial_hold = WireInit(0.U(Warp_Max.W))
++  if (top.Settings.get("OpenBPU4")) {
++    BoringUtils.addSink(tc_warp_waiting, "OpenBPU4WarpWaiting")
++    BoringUtils.addSink(serial_pending, "OpenBPU4SerialPending")
++  }
++  val effective_warp_waiting = warp_waiting | tc_warp_waiting | serial_pending | frontend_serial_hold
++
+   val idbf_io_clone = Wire(Vec(2, Decoupled(new DecodeIO)))
+   val idbf_io_clone_valid_mask = VecInit((0 until Warp_Max).map(i => idbf(i).io.out(0).valid || idbf(i).io.out(1).valid))
+-  val can_be_scheduled = ~warp_waiting & Mux(io.flushVec(1),~(1.U << io.flushID),Fill(Warp_Max, "b1".U))(Warp_Max-1,0)
++  val can_be_scheduled = ~effective_warp_waiting & Mux(io.flushVec(1),~(1.U << io.flushID),Fill(Warp_Max, "b1".U))(Warp_Max-1,0)
+   val to_backend_mask = idbf_io_clone_valid_mask.asUInt & can_be_scheduled
+   val index = WireInit(0.U(log2Up(Warp_Max).W))
+ 
+@@ -200,13 +209,36 @@ class Frontend_SIMD(implicit val p: NutCoreConfig) extends NutCoreModule with Ha
+                       else                {Mux(rr_index_virt +& cnt > (Warp_Max-1).U,rr_index_virt +& cnt - Warp_Max.U,rr_index_virt + cnt)}
+ 
+   index := Mux(to_backend_mask === 0.U,0.U,rr_index_real)
++  val suppress_port1 = if (top.Settings.get("OpenBPU4")) {
++    val p0Serial = VecInit((0 until Warp_Max).map(i => idbf(i).io.out(0).valid && RVTInstr.isSerialCustom(idbf(i).io.out(0).bits.cf.instr)))(index)
++    val p1Serial = VecInit((0 until Warp_Max).map(i => idbf(i).io.out(1).valid && RVTInstr.isSerialCustom(idbf(i).io.out(1).bits.cf.instr)))(index)
++    val ctaClear = WireInit(false.B)
++    val wbuSerialRetire = WireInit(0.U(Warp_Max.W))
++    BoringUtils.addSink(ctaClear, "OpenBPU4CtaClear")
++    BoringUtils.addSink(wbuSerialRetire, "OpenBPU4WbuSerialRetire")
++    val hold = RegInit(VecInit(Seq.fill(Warp_Max)(false.B)))
++    for (w <- 0 until Warp_Max) {
++      when(ctaClear || (io.flushVec(1) && io.flushID === w.U)) {
++        hold(w) := false.B
++      }.elsewhen(idbf_io_clone(0).fire && p0Serial && index === w.U) {
++        hold(w) := true.B
++      }.elsewhen(wbuSerialRetire(w)) {
++        hold(w) := false.B
++      }
++    }
++    frontend_serial_hold := hold.asUInt
++    p0Serial || p1Serial
++  } else {
++    false.B
++  }
++
+   def patch_for_port0(i:Int) = if(i == 0){can_be_scheduled(0).asBool}else{true.B}
+   idbf_io_clone(0).valid := VecInit((0 until Warp_Max).map(i => idbf(i).io.out(0).valid && patch_for_port0(i)))(index) 
+-  idbf_io_clone(1).valid := VecInit((0 until Warp_Max).map(i => idbf(i).io.out(1).valid && patch_for_port0(i)))(index)
++  idbf_io_clone(1).valid := VecInit((0 until Warp_Max).map(i => idbf(i).io.out(1).valid && patch_for_port0(i)))(index) && !suppress_port1
+   idbf_io_clone(0).bits := VecInit((0 until Warp_Max).map(i => idbf(i).io.out(0).bits))(index)
+   idbf_io_clone(1).bits := VecInit((0 until Warp_Max).map(i => idbf(i).io.out(1).bits))(index)
+   (0 until Warp_Max).map(i => idbf(i).io.out(0).ready := idbf_io_clone(0).ready && index === i.U && patch_for_port0(i)) 
+-  (0 until Warp_Max).map(i => idbf(i).io.out(1).ready := idbf_io_clone(1).ready && index === i.U && patch_for_port0(i))
++  (0 until Warp_Max).map(i => idbf(i).io.out(1).ready := idbf_io_clone(1).ready && index === i.U && patch_for_port0(i) && !suppress_port1)
+ 
+   if (!p.FPGAPlatform) {
+     BoringUtils.addSource(idbf_io_clone(0).bits.isWFI || idbf_io_clone(1).bits.isWFI, "isWFI")
+diff --git a/src/main/scala/nutcore/frontend/IDU.scala b/src/main/scala/nutcore/frontend/IDU.scala
+index 283c464..c371574 100755
+--- a/src/main/scala/nutcore/frontend/IDU.scala
++++ b/src/main/scala/nutcore/frontend/IDU.scala
+@@ -136,7 +136,7 @@ class Decoder(implicit val p: NutCoreConfig) extends NutCoreModule with HasInstr
+   val src3fromhead = (instr(14,12) === "b001".U && instr(6,0) === "b0110011".U && instr(26,25) === "b11".U
+                     ||instr(26,25) === "b10".U  && instr(14,12) === "b101".U   && instr(6,0) === "b0111011".U //fsrw
+                     ||instrType === InstrR4
+-                    ||instrType === InstrT
++                    ||(!top.Settings.get("OpenBPU4").B && instrType === InstrT)
+                     )
+   val insb         = fuOpType === "b1010110".U && instr(24,23) === "b00".U && instr(14,12) === "b000".U
+   val rfSrc1 = Mux(isRVC, rvc_src1, rs)
 diff --git a/src/main/scala/nutcore/isa/Priviledged.scala b/src/main/scala/nutcore/isa/Priviledged.scala
 index 2b29e08..87734b2 100755
 --- a/src/main/scala/nutcore/isa/Priviledged.scala
@@ -452,10 +1115,10 @@ index 2b29e08..87734b2 100755
    def END_WARP = BitPat("b000000001110_00000_000_?????_1111011") //.insn r 0x7B, 0x0, 0x0, x0, x0, a4
    def SYN_WARP_REG = BitPat("b000000001111_?????_000_?????_1111011") //.insn r 0x7B, 0x0, 0x0, x0, x0, a5
 diff --git a/src/main/scala/nutcore/isa/RVT.scala b/src/main/scala/nutcore/isa/RVT.scala
-index 838175a..8870deb 100644
+index 838175a..4064fa4 100644
 --- a/src/main/scala/nutcore/isa/RVT.scala
 +++ b/src/main/scala/nutcore/isa/RVT.scala
-@@ -44,6 +44,12 @@ object RVTInstr extends HasInstrType {
+@@ -44,6 +44,26 @@ object RVTInstr extends HasInstrType {
    val table = Array(                                         
      MAT4X4       -> List(InstrT, FuType.tsc, TSCOpType.mat4x4)
    )
@@ -463,8 +1126,22 @@ index 838175a..8870deb 100644
 +  val openBpu4Table = Array(
 +    BitPat("b0000000_?????_?????_???_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4),
 +    BitPat("b0000001_?????_?????_0??_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4),
-+    BitPat("b0000001_?????_?????_10?_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4)
++    BitPat("b0000001_?????_?????_10?_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4),
++    BitPat("b0000001_?????_?????_110_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4),
++    BitPat("b0000010_?????_?????_000_?????_1011011") -> List(InstrR, FuType.alu, ALUOpType.shflUp),
++    BitPat("b0000010_?????_?????_001_?????_1011011") -> List(InstrR, FuType.alu, ALUOpType.shflDown),
++    BitPat("b0000010_?????_?????_010_?????_1011011") -> List(InstrR, FuType.alu, ALUOpType.shflBfly),
++    BitPat("b0000010_?????_?????_011_?????_1011011") -> List(InstrR, FuType.alu, ALUOpType.shflIdx)
 +  )
++
++  def isTmemWindow(instr: UInt): Bool =
++    instr(6, 0) === "b1011011".U && instr(31, 25) === 0.U &&
++      (instr(14, 12) === "b110".U || instr(14, 12) === "b111".U)
++
++  def isPhaseWait(instr: UInt): Bool =
++    instr(6, 0) === "b1011011".U && instr(31, 25) === 1.U && instr(14, 12) === "b110".U
++
++  def isSerialCustom(instr: UInt): Bool = isTmemWindow(instr) || isPhaseWait(instr)
    val TExtraTable = Array(
  //                     Sr1_fpRen
  //                     |  Sr2_fpRen

@@ -8,7 +8,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | --- | --- |
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
-| [OpenBPU4 BF16 tensor path](integration/openbpu4/README.md) | OpenBPU warp instructions, operand layout and full-core regression. |
+| [OpenBPU4 Blackwell-style tensor path](integration/openbpu4/README.md) | OpenBPU warp instructions, operand layout and full-core regression. |
 | [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |

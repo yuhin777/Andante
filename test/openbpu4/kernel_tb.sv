@@ -109,7 +109,7 @@ module kernel_tb;
         beat_addr <= {request_addr[31:3], 3'b0};
         beats_left <= request_cmd == 4'd2 ? 4'd8 : 4'd1;
         if (request_addr == ResetVector + 32'h5000)
-          $fatal(1, "MAT4X4 selected the failure path");
+          $fatal(1, "kernel selected the failure path");
         if (request_addr == ResetVector + 32'h4000)
           pass_target_seen <= 1'b1;
         if (pass_target_seen && request_addr == ResetVector + 32'h4080) begin

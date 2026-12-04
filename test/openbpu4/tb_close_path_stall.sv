@@ -1,7 +1,7 @@
 // Drive the FP32 FADD close path elaborated inside NutCore. The input producer
 // may change its rounding mode and inversion after the transaction transfers.
 `ifndef OB4_CLOSE_PATH
-`define OB4_CLOSE_PATH ClosePath_128
+`define OB4_CLOSE_PATH ClosePath
 `endif
 `default_nettype none
 module tb_close_path_stall;

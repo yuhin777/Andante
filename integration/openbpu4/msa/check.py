@@ -70,23 +70,16 @@ def duration(starts, ends):
 def verify(build):
     oracle = read_oracle(build / "oracle.log")
     panels = (build / "panels.bin").read_bytes()
-    boundaries, releases, polls, returns = [], [], [], []
+    boundaries, releases = [], []
     for name, edge, f in edges(build / "host.log"):
         if name == "CTA_BEGIN":
             boundaries.append(edge)
         elif name == "CTA_END":
             releases.append(edge)
-        elif name == "REQ" and int(f["op"]) == 13:
-            polls.append((edge, f["pc"]))
-        elif name == "WB" and (int(f["insn"], 16) & 0xfe00707f) == 0x0200505b:
-            vector = int(f["data"], 16)
-            value = vector & 0xffffffff
-            require(value in (0, 1) and vector == sum(value << (32*i) for i in range(32)),
-                    f"bad phase-test result at {edge}")
-            returns.append((edge, f["pc"], value))
+        elif name == "REQ":
+            require(int(f["op"]) != 13, f"unexpected OP_TEST poll at cycle {edge}")
     require(len(boundaries) == len(releases) == 2 and
             boundaries[0] < releases[0] < boundaries[1] < releases[1], "CTA lifetimes")
-    require([p for _, p in polls] == [p for _, p, _ in returns], "phase test retirement")
     groups = [defaultdict(list), defaultdict(list)]
     passed = False
     for name, edge, f in edges(build / "backend.log"):
@@ -156,18 +149,13 @@ def verify(build):
         require(len(loads) == 42 and len(g["RDATA"]) == len(loads)*16, "result window counts")
         require([(f["base"], f["store"]) for _, f in g["WIN"] if f["store"] == "1"] ==
                 [("496", "1")], "scale initialization")
-        wait_starts, wait_ends = [], []
-        active = False
-        for (req, _), (ret, _, ready) in zip(polls, returns):
-            if not (boundaries[c] <= req <= releases[c]):
-                continue
-            if not active:
-                wait_starts.append(req)
-                active = True
-            if ready:
-                wait_ends.append(ret)
-                active = False
-        require(not active and len(wait_ends) == 64, "phase wait count")
+        waits = times("WAIT")
+        wakes = times("WAKE")
+        require(len(waits) == len(wakes) == 64, f"case {c} phase wait count")
+        require([f["warp"] for _, f in g["WAIT"]] == [f["warp"] for _, f in g["WAKE"]],
+                f"case {c} phase wait/wake warp mismatch")
+        require(all(end <= next_start for end, next_start in zip(wakes, waits[1:])),
+                f"case {c} overlapping phase waits")
         compute = times("DOTISSUE")
         intervals = list(zip(times("CPSTART"), times("CPDONE")))
         score_overlaps = []
@@ -187,6 +175,8 @@ def verify(build):
                     f"case {c} no physical data movement during score MMA {lower}")
         exchange_stores = [t for t, f in g["LSU_STORE"] if
                            0x1002a000 <= int(f["addr"], 16) < 0x1002a080]
+        require(len(exchange_stores) == 0,
+                f"case {c} unexpected XOR-exchange LSU stores: {len(exchange_stores)}")
         base = RESULT_BASE + c * RESULT_BYTES
         markers = {int(f["addr"], 16) - base: t for t, f in g["LSU_STORE"]
                    if base <= int(f["addr"], 16) < base + 40}
@@ -201,7 +191,7 @@ def verify(build):
         print(f"  cycles cmd-to-store={final_store-commands[0][0]} "
               f"panel={duration(times('CPSTART'),times('CPDONE'))} "
               f"mma={duration(times('ACCEPT'),times('DONE'))} "
-              f"sync={duration(wait_starts,wait_ends)} "
+              f"sync={duration(waits,wakes)} "
               f"read={duration(loads,times('RDATA')[15::16])} dot-while-copy-live={overlap} "
               f"dot-with-copy-write={simultaneous_writes} dot-with-bus-beat={simultaneous_beats}")
         print(f"  software regions score={score} qk={qk} softmax={softmax} pv={pv} combine={combine}")

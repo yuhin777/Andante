@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -ne 3 || ( $1 != baseline && $1 != integrated ) ]]; then
-  echo "usage: $0 baseline|integrated NUTCORE.v BUILD_DIR" >&2
+if [[ $# -ne 3 || $1 != integrated ]]; then
+  echo "usage: $0 integrated NUTCORE.v BUILD_DIR" >&2
   exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,18 +14,16 @@ mkdir -p "$build"
 build=$(cd "$build" && pwd)
 python3 "$here/kernel.py" "$mode" "$build"
 cd "$here/../.."
-sources=()
-if [[ $mode == integrated ]]; then
-  sources+=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv" integration/openbpu4/msa/result_monitor.sv)
-fi
+sources=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv" integration/openbpu4/msa/result_monitor.sv)
 "${VERILATOR:-verilator}" --binary --timing -Wno-fatal -Wno-PINMISSING \
   --top-module kernel_tb --Mdir "$build/obj" -j "${JOBS:-4}" \
   -y "$generated" "$rtl" "${sources[@]}" "$here/kernel_tb.sv"
 run_kernel() {
   local scenario=$1 case_dir=$2 status=0
   local args=("+image=$case_dir/kernel.hex")
-  if [[ $scenario == barrier ]]; then args+=(+trace_phases); fi
-  if [[ $scenario == dma || $scenario == barrier ]]; then args+=(+trace_dma); fi
+  if [[ $scenario == dxa || $scenario == barrier ]]; then args+=(+trace_phases); fi
+  if [[ $scenario == dma || $scenario == dxa || $scenario == tmem-a || $scenario == barrier ]]; then args+=(+trace_dma); fi
+  if [[ $scenario == integrated ]]; then args+=(+msa_trace); fi
   if [[ -e "$case_dir/dram.hex" ]]; then args+=("+dram=$case_dir/dram.hex"); fi
   # Chisel prints to stderr and the SV monitors print to stdout. Redirect
   # separately so a buffered flush cannot split another monitor's trace line.
@@ -39,10 +37,8 @@ run_kernel() {
   python3 "$here/check_kernel.py" "$scenario" "$case_dir"
 }
 run_kernel "$mode" "$build"
-if [[ $mode == integrated ]]; then
-  for scenario in attention-arithmetic fma-zero cross-k queue d-base window mx dma barrier; do
-    case_dir="$build/$scenario"
-    python3 "$here/kernel.py" "$scenario" "$case_dir"
-    run_kernel "$scenario" "$case_dir"
-  done
-fi
+for scenario in attention-arithmetic fma-zero cross-k queue d-base window mx dma dxa tmem-a shuffle barrier; do
+  case_dir="$build/$scenario"
+  python3 "$here/kernel.py" "$scenario" "$case_dir"
+  run_kernel "$scenario" "$case_dir"
+done
