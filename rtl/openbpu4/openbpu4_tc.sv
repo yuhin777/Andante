@@ -16,16 +16,24 @@ module openbpu4_tc
   output logic               busy,
   input  logic               req_valid,
   output logic               req_ready,
-  input  logic [2:0]         req_op,
+  input  logic [3:0]         req_op,
   input  logic [31:0]        req_mask,
   input  logic [31:0][31:0]  req_rs1,
   input  logic [31:0][31:0]  req_rs2,
   output logic               rsp_valid,
   input  logic               rsp_ready,
-  output logic [31:0][31:0]  rsp_data
+  output logic [31:0][31:0]  rsp_data,
+  output logic               dma_req_valid,
+  input  logic               dma_req_ready,
+  output logic [31:0]        dma_req_addr,
+  input  logic               dma_rsp_valid,
+  output logic               dma_rsp_ready,
+  input  logic [63:0]        dma_rsp_data,
+  input  logic               dma_rsp_last
 );
-  localparam logic [2:0] OP_STORE = 3'd0, OP_MMA = 3'd1, OP_WAIT = 3'd2, OP_READ = 3'd3,
-                         OP_SET = 3'd4, OP_GET = 3'd5, OP_LD16 = 3'd6, OP_ST16 = 3'd7;
+  localparam logic [3:0] OP_STORE = 4'd0, OP_MMA = 4'd1, OP_WAIT = 4'd2, OP_READ = 4'd3,
+                         OP_SET = 4'd4, OP_GET = 4'd5, OP_LD16 = 4'd6, OP_ST16 = 4'd7,
+                         OP_COPY = 4'd8, OP_WAIT_COPY = 4'd9;
 
   typedef enum logic [2:0] {IDLE, READ_WINDOW, LOAD_WINDOW, STORE_WINDOW, STORE_ACK, RESPONSE} state_e;
   state_e state_q;
@@ -43,6 +51,19 @@ module openbpu4_tc
   logic store_beat_ready, store_done_valid;
   logic [31:0] store_status;
   logic [31:0][31:0] beat_data;
+  logic copy_start, copy_busy, copy_done, copy_write;
+  logic [8:0] copy_first_line, copy_write_line;
+  logic [1023:0] copy_write_data;
+  logic [9:0] copy_begin, copy_end, a_begin, b_begin;
+  logic copy_conflict, waits_for_copy, can_overlap_mma;
+  assign copy_begin = {1'b0, copy_first_line};
+  assign copy_end = copy_begin + 10'd24;
+  assign a_begin = {1'b0, req_rs1[0][15:7]};
+  assign b_begin = {1'b0, req_rs2[0][15:7]};
+  assign copy_conflict = ((a_begin < copy_end) && (copy_begin < a_begin + 10'd8))
+                      || ((b_begin < copy_end) && (copy_begin < b_begin + 10'd16));
+  assign waits_for_copy = (req_op == OP_COPY) || (req_op == OP_WAIT_COPY) || (req_op == OP_STORE)
+                       || ((req_op == OP_MMA) && copy_conflict);
 
   logic rs1_uniform, rs2_uniform, legal, can_issue, req_fire;
   logic accumulate, is_mxfp4, is_window, touches_only_slots;
@@ -54,6 +75,7 @@ module openbpu4_tc
   assign scale_b_column = req_rs2[0][24:16];
   assign is_window = (req_op == OP_READ) || (req_op == OP_LD16) || (req_op == OP_ST16);
   assign touches_only_slots = (req_op == OP_SET) || (req_op == OP_GET);
+  assign can_overlap_mma = legal && ((req_op == OP_MMA) || touches_only_slots || (req_op == OP_WAIT_COPY));
   assign rs1_uniform = (req_rs1 == {32{req_rs1[0]}});
   assign rs2_uniform = (req_rs2 == {32{req_rs2[0]}});
   always_comb begin
@@ -71,21 +93,26 @@ module openbpu4_tc
       OP_LD16, OP_ST16:
                 legal &= rs1_uniform && (req_rs1[0] <= 32'(TMEM_COLS - 16))
                                      && ((req_op != OP_ST16) || (&slot_valid_q));
-      OP_WAIT, OP_GET: ;
+      OP_COPY:  legal &= rs1_uniform && rs2_uniform && (req_rs1[0][5:0] == 6'd0)
+                                     && (req_rs2[0][6:0] == 7'd0)
+                                     && (req_rs1[0] <= 32'hffff_f400)
+                                     && (req_rs2[0] <= 32'h0000_f400);
+      OP_WAIT, OP_WAIT_COPY, OP_GET: ;
       default:  legal = 1'b0;
     endcase
   end
 
   // The backend orders queued MMAs. Private window slots can be accessed
   // during MMA execution. TMEM transfers, scratchpad stores and WAIT drain first.
-  assign busy         = backend_busy || (state_q != IDLE);
+  assign busy         = backend_busy || copy_busy || (state_q != IDLE);
   assign can_issue    = rst_n && !cta_clear && (state_q == IDLE)
-                              && (!backend_busy || (legal && ((req_op == OP_MMA) || touches_only_slots)));
+                              && (!backend_busy || can_overlap_mma) && (!copy_busy || !waits_for_copy);
   assign cmd_valid    = can_issue && req_valid && legal && (req_op == OP_MMA);
   assign window_valid = can_issue && req_valid && legal && is_window;
   assign req_ready    = can_issue && (!legal || (req_op != OP_MMA) || cmd_ready)
                                   && (!legal || !is_window || window_ready);
   assign req_fire     = req_valid && req_ready;
+  assign copy_start   = req_fire && legal && (req_op == OP_COPY);
   assign rsp_valid    = (state_q == RESPONSE);
   assign rsp_data     = result_q;
 
@@ -180,9 +207,18 @@ module openbpu4_tc
   end
 
   logic [1023:0] scratchpad [512];
+  openbpu4_panel_copy u_copy (
+    .clk, .rst_n, .cta_clear, .start(copy_start),
+    .global_base(req_rs1[0]), .local_base_line(req_rs2[0][15:7]),
+    .busy(copy_busy), .first_line(copy_first_line), .done(copy_done),
+    .line_write(copy_write), .line_address(copy_write_line), .line_data(copy_write_data),
+    .dma_req_valid, .dma_req_ready, .dma_req_addr,
+    .dma_rsp_valid, .dma_rsp_ready, .dma_rsp_data, .dma_rsp_last
+  );
   always_ff @(posedge clk) begin
     if (smem_read) smem_rsp_data <= scratchpad[smem_req_line];
-    if (req_fire && legal && (req_op == OP_STORE))
+    if (copy_write) scratchpad[copy_write_line] <= copy_write_data;
+    else if (req_fire && legal && (req_op == OP_STORE))
       scratchpad[req_rs1[0][15:7]] <= req_rs2;
   end
 
@@ -256,7 +292,9 @@ module openbpu4_tc
   // Release is a scheduler handshake only after every accepted request has retired.
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |-> !busy);
   assert property (@(posedge clk) disable iff (!rst_n)
-                   barrier_valid |-> busy && !(req_fire && (req_op != OP_MMA) && !touches_only_slots));
+                   barrier_valid |-> busy && !(req_fire && (req_op != OP_MMA) && !touches_only_slots
+                                                        && (req_op != OP_WAIT_COPY)));
+  assert property (@(posedge clk) disable iff (!rst_n) copy_done |-> busy && copy_write);
   assert property (@(posedge clk) disable iff (!rst_n)
                    rsp_valid && !rsp_ready |=> rsp_valid && $stable(rsp_data));
 `endif

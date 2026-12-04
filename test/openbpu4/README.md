@@ -101,3 +101,21 @@ Repeat with alternating zero and nonzero first operands, expecting 0.5 and
 6.5 in alternating lanes. Zero times infinity must still return canonical
 NaN. Compare the dependent integer copy of each result. These cases exercise
 the floating-point instructions used by the sparse-attention softmax.
+
+## Asynchronous global panel copy
+
+The DMA program loads three independent 3,072-byte BF16 panel pairs from global
+memory into two 128-byte-aligned scratch buffers. Global panels are preloaded
+through the testbench data-memory image. Submit COPY0 and wait, overlap COPY1
+with MMA0, then overlap COPY2 with MMA1. Accumulate MMA2 from the reused low
+buffer and check all 2,048 FP32 cells and their dependent copies against the sum
+of the three products. At least one actual global response beat must transfer
+during each of the first two dot issue intervals. Check the last operand read of
+the low buffer against the first physical write that reuses it.
+
+Back-to-back copies without a wait must hold the second descriptor until the
+first completes. END must drain the final copy. The next CTA must see an idle
+copy engine and invalid D. Three malformed copies test global alignment, local
+alignment and the exclusive scratch end. Across the five accepted descriptors,
+check every 64-byte external read request, every 64-bit response word, and every
+128-byte scratch line address and payload.

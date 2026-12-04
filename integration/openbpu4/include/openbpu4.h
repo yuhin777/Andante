@@ -101,4 +101,19 @@ static inline uint32_t ob4_store16(uint32_t base_column) {
     return status;
 }
 
+// Launch a 3072-byte global-to-scratchpad copy. Both addresses are byte offsets
+// in their respective spaces, aligned to 64 and 128 bytes respectively.
+static inline uint32_t ob4_copy_panel(uint32_t global_address, uint32_t scratch_address) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 0, 1, %0, %1, %2"
+                      : "=r"(status) : "r"(global_address), "r"(scratch_address) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_wait_copy(void) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 1, 1, %0, x0, x0" : "=r"(status) :: "memory");
+    return status;
+}
+
 #endif

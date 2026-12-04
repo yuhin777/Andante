@@ -2,7 +2,7 @@
 module openbpu4_completion_monitor (
   input logic clk, rst_n, barrier_valid, barrier_ready,
   input logic req_valid, req_ready, cmd_ready,
-  input logic [2:0] req_op,
+  input logic [3:0] req_op,
   input logic [31:0][31:0] req_rs1, req_rs2,
   input logic rec_accept_valid, rec_accept_id, rec_retire_valid, rec_retire_id
 );
@@ -14,7 +14,7 @@ module openbpu4_completion_monitor (
       if (barrier_valid && barrier_ready) $display("OB4_DONE cycle=%0d", cycle_q);
       if (rec_accept_valid) $display("OB4_ACCEPT cycle=%0d id=%0d", cycle_q, rec_accept_id);
       if (rec_retire_valid) $display("OB4_RETIRE cycle=%0d id=%0d", cycle_q, rec_retire_id);
-      if (req_valid && (req_op == 3'd1) && !req_ready && !cmd_ready)
+      if (req_valid && (req_op == 4'd1) && !req_ready && !cmd_ready)
         $display("OB4_FULL cycle=%0d a=%08x b=%08x", cycle_q, req_rs1[0], req_rs2[0]);
     end
   end
@@ -91,3 +91,40 @@ module openbpu4_window_monitor (
 endmodule
 
 bind vbw_tmem_window openbpu4_window_monitor window_monitor (.*);
+
+// DMA descriptor, physical scratch write, operand read, and arithmetic edges.
+module openbpu4_dma_monitor (
+  input logic clk, rst_n,
+  input logic copy_start, copy_busy, copy_write, copy_done, req_valid, req_ready,
+  input logic [3:0] req_op,
+  input logic [31:0][31:0] req_rs1, req_rs2,
+  input logic [8:0] copy_write_line, smem_req_line,
+  input logic [1023:0] copy_write_data,
+  input logic smem_read, dot_issue_fire,
+  input logic dot_rec,
+  input logic [5:0] dot_slice
+);
+  bit trace_dma;
+  initial trace_dma = $test$plusargs("trace_dma");
+  logic [63:0] cycle_q;
+  always_ff @(posedge clk) begin
+    if (!rst_n) cycle_q <= '0;
+    else if (trace_dma) begin
+      cycle_q <= cycle_q + 64'd1;
+      if (copy_start) $display("OB4_CPSTART cycle=%0d src=%08x dst=%08x", cycle_q, req_rs1[0], req_rs2[0]);
+      if (copy_write) $display("OB4_CPWRITE cycle=%0d line=%0d data=%h", cycle_q, copy_write_line, copy_write_data);
+      if (copy_done) $display("OB4_CPDONE cycle=%0d", cycle_q);
+      if (copy_busy && req_valid && !req_ready && req_op == 4'd8)
+        $display("OB4_CPHOLD cycle=%0d src=%08x dst=%08x", cycle_q, req_rs1[0], req_rs2[0]);
+      if (smem_read) $display("OB4_SMREAD cycle=%0d line=%0d", cycle_q, smem_req_line);
+      if (dot_issue_fire) $display("OB4_DOTISSUE cycle=%0d id=%0d slice=%0d", cycle_q, dot_rec, dot_slice);
+    end
+  end
+endmodule
+
+bind openbpu4_tc openbpu4_dma_monitor dma_monitor (
+  .dot_issue_fire(u_backend.dot_issue_fire),
+  .dot_rec(u_backend.dot_tag.rec_id),
+  .dot_slice(u_backend.dot_tag.slice_idx),
+  .*
+);

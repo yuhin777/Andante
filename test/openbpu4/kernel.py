@@ -350,6 +350,43 @@ class Program:
         self.emit(END_WARP, "end")
 
 
+    def panel_copy(self):
+        from panel_dma import LOCAL, SOURCES
+
+        self.start_tile()
+        for reg, address in zip((22, 23, 24), SOURCES):
+            self.li(reg, address)
+        self.li(25, LOCAL[1])
+        self.li(26, 1024)
+        self.li(27, (1 << 31) | (LOCAL[1] + 1024))
+        self.li(19, (1 << 31) | 1024)
+        self.emit(r(0x5b, 20, 22, 0, 0, 1), "copy_first")
+        self.emit(r(0x5b, 20, 0, 0, 1, 1), "copied_first")
+        self.emit(r(0x5b, 20, 23, 25, 0, 1), "copy_second")
+        self.emit(mma(0, 26, 21), "panel_first")
+        self.emit(r(0x5b, 20, 0, 0, 1, 1), "copied_second")
+        self.emit(r(0x5b, 20, 24, 0, 0, 1), "copy_third")
+        self.emit(mma(25, 27, 21), "panel_second")
+        self.emit(r(0x5b, 20, 0, 0, 1, 1), "copied_third")
+        self.emit(mma(0, 19, 21), "panel_third")
+        self.emit(wait_mma(20), "panel_wait")
+        self.read_tile("dma_sum")
+
+        self.li(11, SOURCES[0] + 8)
+        self.emit(r(0x5b, 20, 11, 0, 0, 1), "invalid_global_align")
+        self.li(11, 4)
+        self.emit(r(0x5b, 20, 22, 11, 0, 1), "invalid_local_align")
+        self.li(11, 64000)
+        self.emit(r(0x5b, 20, 22, 11, 0, 1), "invalid_local_bounds")
+        self.emit(r(0x5b, 20, 22, 25, 0, 1), "copy_probe_first")
+        self.emit(r(0x5b, 20, 23, 0, 0, 1), "copy_probe_second")
+        self.emit(END_WARP, "end")
+        self.emit(START_WARP, "start2")
+        self.emit(r(0x5b, 20, 0, 0, 1, 1), "fresh_copy_wait")
+        self.emit(read_tmem(0, 12), "fresh_read")
+        self.emit(END_WARP, "end2")
+
+
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
@@ -369,7 +406,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
+    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -384,10 +421,15 @@ def main():
         program.window()
     elif args.mode == "mx":
         program.mxfp4()
+    elif args.mode == "dma":
+        program.panel_copy()
     elif args.mode == "fma-zero":
         program.fma_zero()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.mode == "dma":
+        from panel_dma import write_dram
+        write_dram(args.out / "dram.hex")
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))
     (args.out / "events.json").write_text(json.dumps(program.events, indent=2) + "\n")
 

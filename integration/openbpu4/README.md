@@ -4,7 +4,7 @@ The integration adds an asynchronous tensor unit to the 32-lane OpenBPU3-SM core
 
 ## Warp instructions
 
-All eight instructions use the R-type custom-2 opcode `0x5b`, funct7 zero. Every active lane executes the same instruction with the full 32-lane mask. Scratchpad addresses, TMEM addresses and SET indices must agree across all lanes. Each GET index is lane-local. The adapter consumes the low 32 bits of each RV64 integer operand and zero-extends each 32-bit result into its destination register. [C inline assembly wrappers](include/openbpu4.h)
+The first eight instructions use the R-type custom-2 opcode `0x5b`, funct7 zero. Every active lane executes the same instruction with the full 32-lane mask. Scratchpad addresses, TMEM addresses and SET indices must agree across all lanes. Each GET index is lane-local. The adapter consumes the low 32 bits of each RV64 integer operand and zero-extends each 32-bit result into its destination register. [C inline assembly wrappers](include/openbpu4.h)
 
 | funct3 | Operation | rs1 | rs2 | rd in each lane |
 | --- | --- | --- | --- | --- |
@@ -28,6 +28,12 @@ The warp stages 16 raw words per lane. LD16 snapshots 16 consecutive columns, in
 Bit 30 of the B descriptor selects M32N64K64. The low 16 bits of both descriptors are still scratchpad byte bases, and D and accumulation use the BF16 fields. For MXFP4, A bits 31:25 carry the low seven bits of the A scale column, B bits 26:25 carry its high two bits, and B bits 24:16 carry the B scale column. B bits 29:27 remain reserved. BF16 retains its original high-bit checks.
 
 Pack eight E2M1 values per 32-bit word, with increasing K from the least significant nibble. Each A row and each B column occupies 32 consecutive bytes. Load E8M0 scale words into TMEM with ST16. A row `r` takes its scale word from row `r` at the A scale column. B column `c` takes its word from row `c % 32` at B scale column `+ c/32`. Bits 7:0 and 15:8 select the scale for the lower and upper 32 K elements. All three columns must belong to this CTA and must lie outside the destination tile. The B scale column may be at most 510.
+
+### Asynchronous panel copies
+
+For custom-2 funct7=1, funct3=0 launches a copy of one native 3,072-byte panel. All lanes supply the same 64-byte-aligned physical global address in rs1 and a 128-byte-aligned scratchpad byte offset in rs2. Both complete ranges must fit. The host reads immutable panel data through its physical data-memory port. Populate a globally visible source before issuing COPY.
+
+A copy returns zero on descriptor acceptance. The engine reads 48 eight-beat bursts and writes 24 complete lines to the same scratchpad that feeds the MMA. Funct3=1 waits for the last local write. This wait and the MMA wait track their own operation. An independent MMA can read its complete A and B panels while a copy fills a disjoint buffer. A conflicting MMA waits until the copied panel is ready. A copy request presented while the engine is full stays pending. END drains both engines.
 
 ## Run on the RTX 5080
 

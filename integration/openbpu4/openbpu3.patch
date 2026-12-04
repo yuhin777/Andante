@@ -12,7 +12,7 @@ index 7358d59..1a014dd 100755
  
  object CInstructions extends HasInstrType with HasNutCoreParameter{
 diff --git a/src/main/scala/nutcore/NutCore.scala b/src/main/scala/nutcore/NutCore.scala
-index 254cd2d..7cbe77e 100755
+index 254cd2d..e2da553 100755
 --- a/src/main/scala/nutcore/NutCore.scala
 +++ b/src/main/scala/nutcore/NutCore.scala
 @@ -243,6 +243,8 @@ class NutCore(implicit val p: NutCoreConfig) extends NutCoreModule {
@@ -24,6 +24,24 @@ index 254cd2d..7cbe77e 100755
    PipelineVector2Connect_special2(new DecodeIO, frontend.io.out(0), frontend.io.out(1), backend.io.in(0), backend.io.in(1),frontend.io.flushVec(1),frontend.io.flushID,false, 8)
  
    val mmioXbar = Module(new SimpleBusCrossbarNto1(2))
+@@ -262,7 +264,16 @@ class NutCore(implicit val p: NutCoreConfig) extends NutCoreModule {
+   val dtlb = EmbeddedTLB(in = backend.io.dmem, mem = dmemXbar.io.in(2), flush = dtlb_flush, frontend.io.flushID,csrMMU = backend.io.memMMU.dmem, enable = HasDTLB)(TLBConfig(name = "dtlb", totalEntry = 32))
+   dmemXbar.io.in(0) <> dtlb.io.out
+   //io.dmem <> MBCache(in = dmemXbar.io.out, mmio = mmioXbar.io.in.drop(1), flush = "b00".U, frontend.io.flushID,empty = dtlb.io.cacheEmpty, enable = HasDcache)(MBCacheConfig(ro = false, name = "dcache"))
+-  io.dmem.mem <> L1D_Cache_simplebus(in = dmemXbar.io.out, mmio = mmioXbar.io.in.drop(1), flush = "b00".U, flushID = "b00".U,empty = dtlb.io.cacheEmpty, enable = HasDcache)/*(MBCacheConfig(ro = false, name = "dcache"))*/
++  val dcacheMem = L1D_Cache_simplebus(in = dmemXbar.io.out, mmio = mmioXbar.io.in.drop(1),
++    flush = "b00".U, flushID = "b00".U, empty = dtlb.io.cacheEmpty, enable = HasDcache)
++  if (Settings.get("OpenBPU4")) {
++    val memoryArbiter = Module(new SimpleBusCrossbarNto1(2))
++    memoryArbiter.io.in(0) <> dcacheMem
++    memoryArbiter.io.in(1) <> backend.io.tensorDma.get
++    io.dmem.mem <> memoryArbiter.io.out
++  } else {
++    io.dmem.mem <> dcacheMem
++  }
+   io.dmem.coh := DontCare
+ 
+   // redirect
 diff --git a/src/main/scala/nutcore/WarpScheduler.scala b/src/main/scala/nutcore/WarpScheduler.scala
 index c4e3e02..87fa1b7 100644
 --- a/src/main/scala/nutcore/WarpScheduler.scala
@@ -115,10 +133,10 @@ index 2cd68f2..ed67e33 100755
    val target_update = WireInit(0.U.asTypeOf(retTarget))
 diff --git a/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
 new file mode 100644
-index 0000000..9ca51b2
+index 0000000..6cf7d00
 --- /dev/null
 +++ b/src/main/scala/nutcore/backend/fu/TensorCore/OpenBPU4Tensor.scala
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,30 @@
 +package nutcore
 +
 +import chisel3._
@@ -131,9 +149,16 @@ index 0000000..9ca51b2
 +    val rst_n = Input(Bool())
 +    val cta_clear = Input(Bool())
 +    val busy = Output(Bool())
++    val dma_req_valid = Output(Bool())
++    val dma_req_ready = Input(Bool())
++    val dma_req_addr = Output(UInt(32.W))
++    val dma_rsp_valid = Input(Bool())
++    val dma_rsp_ready = Output(Bool())
++    val dma_rsp_data = Input(UInt(64.W))
++    val dma_rsp_last = Input(Bool())
 +    val req_valid = Input(Bool())
 +    val req_ready = Output(Bool())
-+    val req_op = Input(UInt(3.W))
++    val req_op = Input(UInt(4.W))
 +    val req_mask = Input(UInt(32.W))
 +    val req_rs1 = Input(UInt(1024.W))
 +    val req_rs2 = Input(UInt(1024.W))
@@ -198,19 +223,20 @@ index 9cdf5a2..ed693ce 100755
  
  object FMUL {
 diff --git a/src/main/scala/nutcore/backend/ooo/Backend.scala b/src/main/scala/nutcore/backend/ooo/Backend.scala
-index 89149f2..632d901 100755
+index 89149f2..b1fb993 100755
 --- a/src/main/scala/nutcore/backend/ooo/Backend.scala
 +++ b/src/main/scala/nutcore/backend/ooo/Backend.scala
-@@ -48,6 +48,8 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
+@@ -48,6 +48,9 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
      val flushID = Input(UInt(log2Up(Warp_Max).W))
      val dmem = new SimpleBusUC(addrBits = VAddrBits)
      val memMMU = Flipped(new MemMMUIO)
 +    val tensorBusy = Output(Bool())
 +    val ctaClear = Input(Bool())
++    val tensorDma = if (top.Settings.get("OpenBPU4")) Some(new SimpleBusUC()) else None
      val isufire = Vec(2, Output(Bool()))
      val redirect = new RedirectIO
    })
-@@ -182,6 +184,10 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
+@@ -182,6 +185,10 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
    }
  
    val TailPtr = isu.io.TailPtr
@@ -221,21 +247,31 @@ index 89149f2..632d901 100755
    val continusfire = (0 to Commit_num-1).map(i => {if(i == 0){
                                                      true.B 
                                                    }else{
+@@ -291,6 +298,7 @@ class new_Backend_inorder(implicit val p: NutCoreConfig) extends NutCoreModule w
+   io.memMMU.imem <> exu.io.memMMU.imem
+   io.memMMU.dmem <> exu.io.memMMU.dmem
+   io.dmem <> exu.io.dmem
++  io.tensorDma.foreach { port => port <> exu.io.tensorDma.get }
+ 
+   Debug("[new_BackEnd] redirectvalid %x target %x flush(0) %x flush(1) %x \n",io.redirect.valid,io.redirect.target,io.flush(0),io.flush(1) )
+ }
+\ No newline at end of file
 diff --git a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
-index 590a34e..c9b0a7d 100755
+index 590a34e..af5053a 100755
 --- a/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
 +++ b/src/main/scala/nutcore/backend/seq/SIMD_EXU.scala
-@@ -47,6 +47,9 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+@@ -47,6 +47,10 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
    val io = IO(new Bundle {
      val in = Vec(FuType.num,Flipped(Decoupled(new DecodeIO)))
      val out = Vec(FuType.exu_out_num,Decoupled(new SIMD_CommitIO))
 +    val tscAtHead = Input(Bool())
 +    val tensorBusy = Output(Bool())
 +    val ctaClear = Input(Bool())
++    val tensorDma = if (top.Settings.get("OpenBPU4")) Some(new SimpleBusUC()) else None
      val flush = Input(Bool())
      val flushID = Input(UInt(log2Up(Warp_Max).W))
      val dmem = new SimpleBusUC(addrBits = VAddrBits)
-@@ -667,6 +670,49 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
+@@ -667,6 +671,60 @@ class new_SIMD_EXU(implicit val p: NutCoreConfig) extends NutCoreModule with Has
    io.out(FuType.fconv).valid := fconv.io.out.valid
    io.out(FuType.fcomp).valid := fcomp.io.out.valid
    io.out(FuType.tsc).valid := tensorcore.io.out.valid
@@ -251,11 +287,22 @@ index 590a34e..c9b0a7d 100755
 +    tc.io.clk := clock
 +    tc.io.rst_n := !reset.asBool
 +    tc.io.cta_clear := io.ctaClear
++    val dma = io.tensorDma.get
++    dma.req.valid := tc.io.dma_req_valid
++    dma.req.bits := 0.U.asTypeOf(dma.req.bits)
++    dma.req.bits.addr := tc.io.dma_req_addr
++    dma.req.bits.cmd := SimpleBusCmd.readBurst
++    dma.req.bits.size := 3.U
++    tc.io.dma_req_ready := dma.req.ready
++    tc.io.dma_rsp_valid := dma.resp.valid
++    tc.io.dma_rsp_data := dma.resp.bits.rdata
++    tc.io.dma_rsp_last := dma.resp.bits.isReadLast()
++    dma.resp.ready := tc.io.dma_rsp_ready
 +    io.tensorBusy := tc.io.busy
 +    // Holding the EXU slot preserves its decode tag until the response retires.
 +    // Start side effects only when older instructions can no longer redirect.
 +    tc.io.req_valid := custom && !sent && io.tscAtHead && !io.flush && !io.ctaClear
-+    tc.io.req_op := in.bits.ctrl.funct3
++    tc.io.req_op := Cat(in.bits.cf.instr(25), in.bits.ctrl.funct3)
 +    tc.io.req_mask := simt_mask_sink(tscidx)
 +    tc.io.req_rs1 := Cat(src1(tscidx).map(_(31,0)).reverse)
 +    tc.io.req_rs2 := Cat(src2(tscidx).map(_(31,0)).reverse)
@@ -311,16 +358,17 @@ index 3062f13..772d91f 100755
    BoringUtils.addSink(global_write,"Global_Write")
  
 diff --git a/src/main/scala/nutcore/isa/RVT.scala b/src/main/scala/nutcore/isa/RVT.scala
-index 838175a..f4d04bf 100644
+index 838175a..a5f22c4 100644
 --- a/src/main/scala/nutcore/isa/RVT.scala
 +++ b/src/main/scala/nutcore/isa/RVT.scala
-@@ -44,6 +44,10 @@ object RVTInstr extends HasInstrType {
+@@ -44,6 +44,11 @@ object RVTInstr extends HasInstrType {
    val table = Array(                                         
      MAT4X4       -> List(InstrT, FuType.tsc, TSCOpType.mat4x4)
    )
 +  // Custom-2 R-type instructions use the integer register file in every lane.
 +  val openBpu4Table = Array(
-+    BitPat("b0000000_?????_?????_???_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4)
++    BitPat("b0000000_?????_?????_???_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4),
++    BitPat("b0000001_?????_?????_00?_?????_1011011") -> List(InstrR, FuType.tsc, TSCOpType.openBpu4)
 +  )
    val TExtraTable = Array(
  //                     Sr1_fpRen

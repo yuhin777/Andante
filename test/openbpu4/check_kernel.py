@@ -166,6 +166,70 @@ def check_mxfp4(timeline, arrivals, records, done, windows):
           f"and dependent copies; admissions {accepted}, completions {done}")
 
 
+def check_panel_dma(timeline, arrivals, trace, records, done, begins, ends):
+    from panel_dma import LOCAL, SOURCES, panel_bytes
+
+    copies = (("copy_first", 0, 0), ("copy_second", 1, 1), ("copy_third", 2, 0),
+              ("copy_probe_first", 0, 1), ("copy_probe_second", 1, 0))
+    starts, finishes = trace["CPSTART"], trace["CPDONE"]
+    require(len(starts) == len(finishes) == len(copies), f"copy count {starts}/{finishes}")
+    require(len(trace["DRAM_READ"]) == 48*len(copies) and
+            len(trace["DRAM_BEAT"]) == 384*len(copies) and len(trace["CPWRITE"]) == 24*len(copies),
+            "wrong global burst, response beat or scratch write count")
+    for (name, panel, buffer), (start, fields), (finish, _) in zip(copies, starts, finishes):
+        source, dest, data = SOURCES[panel], LOCAL[buffer], panel_bytes(panel)
+        require(start == arrivals[name] <= timeline[name] < finish and
+                int(fields["src"], 16) == source and int(fields["dst"], 16) == dest,
+                f"{name} start {start}, finish {finish}, descriptor {fields}")
+        bursts, beats, writes = ([(c, f) for c, f in trace[k] if start <= c <= finish]
+                                 for k in ("DRAM_READ", "DRAM_BEAT", "CPWRITE"))
+        require([int(f["addr"], 16) for _, f in bursts] == list(range(source, source+3072, 64)) and
+                all(int(f["cmd"]) == 2 for _, f in bursts), f"{name} burst address or type")
+        require(len(beats) == 384 and len(writes) == 24, f"{name} short transfer")
+        for i, (cycle, beat) in enumerate(beats):
+            require(int(beat["addr"], 16) == source + i*8 and
+                    int(beat["data"], 16) == int.from_bytes(data[i*8:i*8+8], "little") and
+                    bursts[i//8][0] < cycle, f"{name} global response beat {i} at {cycle}")
+        for i, (cycle, write) in enumerate(writes):
+            require(int(write["line"]) == dest//128 + i and
+                    int(write["data"], 16) == int.from_bytes(data[i*128:i*128+128], "little") and
+                    beats[i*16+15][0] <= cycle, f"{name} scratch write {i} at {cycle}")
+        require(writes[-1][0] == finish, f"{name} completion differs from final physical write")
+    require(len(done) == 3 and [edge for edge, _ in records["ACCEPT"]] ==
+            [arrivals[key] for key in ("panel_first", "panel_second", "panel_third")],
+            f"unexpected MMA admission/completion {records['ACCEPT']}/{done}")
+    for i, key in enumerate(("copied_first", "copied_second", "copied_third")):
+        require(finishes[i][0] < arrivals[key], f"{key} returned before data reached scratch")
+    overlap = []
+    concurrent_beats = []
+    for i, (edge, record) in enumerate(records["ACCEPT"]):
+        issued = [(c, int(f["slice"])) for c, f in trace["DOTISSUE"]
+                  if edge < c < done[i] and int(f["id"]) == record]
+        require([sl for _, sl in issued] == list(range(64)), f"panel {i} dot issue sequence")
+        if i < 2:
+            start, finish = starts[i+1][0], finishes[i+1][0]
+            overlap.append(sum(start < c < finish for c, _ in issued))
+            concurrent_beats.append(sum(issued[0][0] <= c <= issued[-1][0] and start < c <= finish
+                                        for c, _ in trace["DRAM_BEAT"]))
+    require(all(overlap) and all(concurrent_beats),
+            f"copy and dot issue did not overlap: {overlap} issues / {concurrent_beats} bus beats")
+    reads = [c for c, f in trace["SMREAD"] if arrivals["panel_first"] <= c <= done[0] and
+             0 <= int(f["line"]) < 24]
+    overwritten = [c for c, f in trace["CPWRITE"]
+                   if starts[2][0] <= c <= finishes[2][0] and int(f["line"]) < 24]
+    require(reads and max(reads) < min(overwritten), "low buffer overwritten before last operand fetch")
+    held = trace["CPHOLD"]
+    require(held and starts[3][0] < held[0][0] < finishes[3][0] and
+            [c for c, _ in held] == list(range(held[0][0], starts[4][0])) and
+            all(int(f["src"], 16) == SOURCES[1] and int(f["dst"], 16) == 0 for _, f in held) and
+            starts[4][0] == finishes[3][0]+1, "second copy did not hold and enter next free edge")
+    require(finishes[4][0] < ends[0][0] < begins[1][0] <= timeline["fresh_copy_wait"] < ends[1][0],
+            "live copy crossed CTA release")
+    print(f"PASS three BF16 panels: 2048 exact accumulated FP32 values and copies; "
+          f"{overlap} dot issues and {concurrent_beats} bus beats during the overlap, last low read {max(reads)}, "
+          f"first reused low write {min(overwritten)}; five copies / 240 bursts / 1920 beats / 120 lines")
+
+
 def check(build, mode):
     events = {int(pc): event for pc, event in
               json.loads((build / "events.json").read_text()).items()}
@@ -177,8 +241,9 @@ def check(build, mode):
     held = []
     transactions = []
     windows = defaultdict(list)
+    dma = defaultdict(list)
     for line in (build / "kernel.log").open():
-        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
+        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
         if not match:
             continue
         fields = dict(re.findall(r"(\w+)=\s*([0-9a-fA-F]+)", line[match.end():]))
@@ -194,6 +259,8 @@ def check(build, mode):
             transactions.append((kind, cycle, fields))
         elif kind in ("WIN", "WDATA", "RDATA", "WDONE", "WGRANT", "WACK"):
             windows[kind].append((cycle, fields))
+        elif kind in ("CPSTART", "CPWRITE", "CPDONE", "CPHOLD", "DOTISSUE", "SMREAD", "DRAM_READ", "DRAM_BEAT"):
+            dma[kind].append((cycle, fields))
         elif kind == "FULL":
             held.append((cycle, int(fields["a"], 16), int(fields["b"], 16)))
         elif kind == "CTA_BEGIN":
@@ -216,7 +283,7 @@ def check(build, mode):
         return
 
     begin_ids = [tag for _, tag in begins]
-    cta_count = 2 if mode in ("integrated", "window") else 1
+    cta_count = 2 if mode in ("integrated", "window", "dma") else 1
     require(len(begins) == len(ends) == cta_count, f"CTA begins/ends {begins}/{ends}")
     require(begin_ids == [tag for _, tag in ends], f"CTA ownership {begins}/{ends}")
     if cta_count == 2:
@@ -236,7 +303,8 @@ def check(build, mode):
             require(len(requests[pc]) == 1, f"{event} at {pc:x} requests {requests[pc]}")
             req_cycle, op = requests[pc][0]
             arrivals[event] = req_cycle
-            require(op == (word >> 12) & 7 and req_cycle <= cycle,
+            encoded_op = ((word >> 25) << 3) | ((word >> 12) & 7)
+            require(op == encoded_op and req_cycle <= cycle,
                     f"{event} request metadata or ordering at {pc:x}")
             require(int(fields["rd"]) == (word >> 7) & 31, f"wrong destination for {event}")
         if event in ("start", "start2", "nested_start", "end", "end2", "mat4x4"):
@@ -253,8 +321,8 @@ def check(build, mode):
                 expected = [fp32(0.5)] * 32
         elif event == "independent":
             expected = list(range(73, 105))
-        elif event.startswith(("column", "copy")):
-            column = int(re.search(r"\d+$", event)[0])
+        elif tile_word := re.fullmatch(r"(?:column|copy)(\d+)", event):
+            column = int(tile_word[1])
             expected = [result(row, column) for row in range(32)]
         elif re.fullmatch(r"(sum|overwrite)_(column|copy)\d+", event):
             column = int(re.search(r"\d+$", event)[0])
@@ -269,6 +337,10 @@ def check(build, mode):
                        "low_final": (1, 1), "high_final": (0, 2)}
             low, high = weights[tile[1]]
             expected = [fp32(low*product(row, column, 0) + high*product(row, column, 1))
+                        for row in range(32)]
+        elif mode == "dma" and (tile := re.fullmatch(r"dma_sum_(column|copy)(\d+)", event)):
+            column = int(tile[2])
+            expected = [fp32(sum(product(row, column, panel) for panel in range(3)))
                         for row in range(32)]
         elif mode == "mx" and (tile := re.fullmatch(r"mx_(partial|final)_(column|copy)(\d+)", event)):
             from mxfp4 import expected as mx_expected
@@ -289,6 +361,9 @@ def check(build, mode):
             require(observed == want,
                     f"{event} lane {lane} cycle {cycle}: got {observed:08x}, expected {want:08x}")
 
+    if mode == "dma":
+        check_panel_dma(timeline, arrivals, dma, records, done, begins, ends)
+        return
     if mode == "mx":
         check_mxfp4(timeline, arrivals, records, done, windows)
         return
@@ -345,7 +420,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx"))
+    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

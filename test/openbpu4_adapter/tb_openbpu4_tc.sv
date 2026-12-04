@@ -2,8 +2,9 @@
 
 module tb_openbpu4_tc;
   typedef logic [31:0][31:0] warp_t;
-  localparam logic [2:0] STORE = 3'd0, MMA = 3'd1, WAIT_OP = 3'd2, READ_OP = 3'd3,
-                         SET = 3'd4, GET = 3'd5, LD16 = 3'd6, ST16 = 3'd7;
+  localparam logic [3:0] STORE = 4'd0, MMA = 4'd1, WAIT_OP = 4'd2, READ_OP = 4'd3,
+                         SET = 4'd4, GET = 4'd5, LD16 = 4'd6, ST16 = 4'd7,
+                         COPY = 4'd8, WAIT_COPY = 4'd9;
   localparam int A_BASE = 62464, B_BASE = 63488;
   localparam int A_SECOND = 0, B_SECOND = 1024;
   localparam logic [31:0] ACCUMULATE = 32'h8000_0000;
@@ -11,11 +12,15 @@ module tb_openbpu4_tc;
   bit clk;
   always #5 clk = !clk;
   logic rst_n, cta_clear, busy, req_valid, req_ready, rsp_valid, rsp_ready;
-  logic [2:0] req_op;
+  logic [3:0] req_op;
   logic [31:0] req_mask;
   warp_t req_rs1, req_rs2, rsp_data;
 
   logic test_barrier_stall, test_smem_rsp_stall, test_window_ack_stall;
+  logic dma_req_valid, dma_req_ready, dma_rsp_valid, dma_rsp_ready, dma_rsp_last;
+  logic [31:0] dma_req_addr;
+  logic [63:0] dma_rsp_data;
+  int copy_launches, copy_finishes, copy_lines;
   openbpu4_tc dut (.*);
   vbw_pkg::vbw_tc_rd_tag_t [vbw_pkg::TMEM_BANKS-1:0] read_tags;
   vbw_pkg::vbw_tc_wr_tag_t [vbw_pkg::TMEM_BANKS-1:0] ack_tags;
@@ -28,13 +33,17 @@ module tb_openbpu4_tc;
   always @(posedge clk) begin
     if (rst_n) begin
       if (launches != completions && !busy) $fatal(1, "CTA released with outstanding MMA");
+      if (copy_launches != copy_finishes && !busy) $fatal(1, "CTA released with outstanding COPY");
+      if (dut.copy_start) copy_launches++;
+      if (dut.copy_done) copy_finishes++;
+      if (dut.copy_write) copy_lines++;
       if (req_valid && req_ready) accepts++;
       if (rsp_valid && rsp_ready) replies++;
       if (dut.cmd_valid && dut.cmd_ready) launches++;
       if (dut.barrier_valid && dut.barrier_ready) completions++;
       if (dut.smem_read) smem_reads++;
       if (dut.smem_rsp_valid && dut.smem_rsp_ready) smem_replies++;
-      if (req_valid && req_op == MMA && dut.backend_busy && !req_ready) mma_stalls++;
+      if (req_valid && req_op == MMA && !dut.cmd_ready && !req_ready) mma_stalls++;
       if (dut.beat_valid && dut.u_backend.win_ld_beat_ready) window_beats++;
       if (dut.window_valid && dut.window_ready) window_requests++;
       if (dut.u_backend.win_st_beat_valid && dut.u_backend.win_st_beat_ready) store_beats++;
@@ -44,7 +53,7 @@ module tb_openbpu4_tc;
   end
 
   initial begin
-    #350000;
+    #500000;
     $fatal(1, "adapter test timeout, accepts=%0d replies=%0d", accepts, replies);
   end
 
@@ -83,7 +92,7 @@ module tb_openbpu4_tc;
 
   // Drive on the falling edge and sample ready on the accepting rising edge.
   // Poison live dispatch inputs immediately afterwards to exercise capture.
-  task automatic issue(input logic [2:0] op, input warp_t a, b,
+  task automatic issue(input logic [3:0] op, input warp_t a, b,
                        input logic [31:0] mask = '1);
     req_valid = 1'b1;
     req_op = op;
@@ -206,7 +215,7 @@ module tb_openbpu4_tc;
     receive('1);
   endtask
 
-  task automatic expect_stall(input logic [2:0] op, input int cycles);
+  task automatic expect_stall(input logic [3:0] op, input int cycles);
     repeat (cycles) begin
       @(posedge clk);
       if (!req_valid || req_op != op || req_ready || !busy)
@@ -456,11 +465,170 @@ module tb_openbpu4_tc;
     if (completions != 13 || busy) $fatal(1, "dependent scale commands failed to drain");
   endtask
 
+  function automatic warp_t panel_line(input int line, input bit second);
+    warp_t data;
+    int index, k;
+    bit is_b;
+    is_b = line >= 8;
+    for (int lane = 0; lane < 32; lane++) begin
+      index = 4 * (is_b ? line - 8 : line) + lane / 8;
+      k = 2 * (lane % 8);
+      data[lane] = {operand(is_b, index, k + 1, second), operand(is_b, index, k, second)};
+    end
+    return data;
+  endfunction
+
+  // Supply 8 little-endian words per accepted read, with independent gaps
+  // in request readiness and response validity. Check every SRAM write.
+  task automatic serve_panel(input logic [31:0] global_base, input int local_base, input bit second);
+    logic [1023:0] expected;
+    int word_index;
+    for (int burst = 0; burst < 48; burst++) begin
+      while (!dma_req_valid) @(negedge clk);
+      repeat (1 + burst % 3) begin
+        @(negedge clk);
+        if (!dma_req_valid || dma_req_addr != global_base + 64 * burst || !busy)
+          $fatal(1, "unstable or incorrect DMA read %0d", burst);
+      end
+      dma_req_ready = 1'b1;
+      @(negedge clk);
+      dma_req_ready = 1'b0;
+      expected = panel_line(burst / 2, second);
+      for (int beat = 0; beat < 8; beat++) begin
+        if (beat == 3) repeat (2) @(negedge clk);
+        word_index = (burst % 2) * 8 + beat;
+        dma_rsp_valid = 1'b1;
+        dma_rsp_last = beat == 7;
+        dma_rsp_data = expected[64 * word_index +: 64];
+        do @(posedge clk); while (!dma_rsp_ready);
+        if (dut.copy_write != (word_index == 15))
+          $fatal(1, "DMA line wrote on the wrong beat");
+        if (dut.copy_write && ((dut.copy_write_line != 9'(local_base / 128 + burst / 2))
+                              || (dut.copy_write_data !== expected)))
+          $fatal(1, "incorrect DMA line %0d", burst / 2);
+        @(negedge clk);
+        dma_rsp_valid = 1'b0;
+        dma_rsp_last = 1'b0;
+      end
+    end
+  endtask
+
+  task automatic check_copy();
+    warp_t divergent;
+    issue(COPY, broadcast(32'hffff_f440), '0);
+    receive('1);
+    issue(COPY, broadcast(32'h1000_0020), '0);
+    receive('1);
+    issue(COPY, '0, broadcast(65536 - 3072 + 128));
+    receive('1);
+    issue(COPY, '0, broadcast(64));
+    receive('1);
+    divergent = '0;
+    divergent[31] = 32'd64;
+    issue(COPY, divergent, '0);
+    receive('1);
+    issue(COPY, '0, '0, 32'hffff_fffe);
+    receive('1);
+    if (copy_launches != 0 || dma_req_valid) $fatal(1, "invalid COPY reached global bus");
+
+    // The last legal source and destination panels end at their address-space boundaries.
+    issue(COPY, broadcast(32'hffff_f400), broadcast(A_BASE));
+    receive('0, 4);
+    issue(WAIT_OP, '0, '0);
+    receive('0);
+    if (!dut.copy_busy) $fatal(1, "WAIT_MMA stalled on an unrelated copy");
+    fork
+      begin
+        issue(WAIT_COPY, '0, '0);
+      end
+      begin
+        expect_stall(WAIT_COPY, 5);
+        serve_panel(32'hffff_f400, A_BASE, 1'b0);
+      end
+    join
+    receive('0);
+
+    test_barrier_stall = 1'b1;
+    issue(COPY, broadcast(32'h1000_0040), '0);
+    receive('0);
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+    receive('0);
+    serve_panel(32'h1000_0040, 0, 1'b1);
+    issue(WAIT_COPY, '0, '0);
+    receive('0);
+    if (!dut.barrier_valid || completions != 13) $fatal(1, "WAIT_COPY stalled on an unrelated MMA");
+    test_barrier_stall = 1'b0;
+    read_tile(1, 1'b0);
+
+    // B ends exactly where COPY starts; the following MMA overlaps only B.
+    issue(COPY, broadcast(32'h2000_0000), broadcast(3072));
+    receive('0);
+    issue(MMA, broadcast(0), broadcast(1024 | ACCUMULATE));
+    receive('0);
+    fork
+      begin
+        issue(MMA, broadcast(A_BASE), broadcast(4096 | ACCUMULATE));
+        if (copy_finishes != 3) $fatal(1, "overlapping B admitted before final copy write");
+      end
+      begin
+        expect_stall(MMA, 5);
+        serve_panel(32'h2000_0000, 3072, 1'b0);
+      end
+    join
+    receive('0);
+    read_tile(2, 1'b1);
+
+    issue(COPY, broadcast(32'h3000_0000), '0);
+    receive('0);
+    fork
+      begin
+        issue(COPY, broadcast(32'h4000_0000), broadcast(3072));
+        if (copy_finishes != 4) $fatal(1, "second COPY reused a busy slot");
+      end
+      begin
+        expect_stall(COPY, 4);
+        serve_panel(32'h3000_0000, 0, 1'b1);
+      end
+    join
+    receive('0);
+    fork
+      begin
+        issue(MMA, broadcast(3072), broadcast(B_BASE));
+        if (copy_finishes != 5) $fatal(1, "overlapping A admitted before final copy write");
+      end
+      begin
+        expect_stall(MMA, 4);
+        serve_panel(32'h4000_0000, 3072, 1'b0);
+      end
+    join
+    receive('0);
+    issue(WAIT_OP, '0, '0);
+    receive('0);
+    issue(COPY, broadcast(32'h5000_0000), '0);
+    receive('0);
+    fork
+      begin
+        issue(STORE, broadcast(23 * 128), '1);
+        if (copy_finishes != 6) $fatal(1, "scratchpad STORE bypassed final copy write");
+      end
+      begin
+        expect_stall(STORE, 4);
+        serve_panel(32'h5000_0000, 0, 1'b0);
+      end
+    join
+    receive('0);
+    if (copy_launches != 6 || copy_lines != 144 || launches != 17 ||
+        completions != 17 || accepts != replies || busy) $fatal(1, "DMA drain mismatch");
+  endtask
+
   initial begin
     warp_t divergent;
     test_barrier_stall = 1'b0;
     test_smem_rsp_stall = 1'b0;
     rst_n = 1'b0;
+    dma_req_ready = 1'b0;
+    dma_rsp_valid = 1'b0;
+    dma_rsp_last = 1'b0;
     test_window_ack_stall = 1'b0;
     cta_clear = 1'b0;
     req_valid = 1'b0;
@@ -598,8 +766,9 @@ module tb_openbpu4_tc;
     if (accepts != replies || busy) $fatal(1, "window response count or drain mismatch");
     check_mxfp4();
     if (accepts != replies) $fatal(1, "MX response count mismatch");
-    $display("PASS adapter: %0d requests/replies, %0d MMA completions, 10272 BF16 and 2048 MXFP4 cells, 512 raw window words, %0d load beats, %0d store beats, %0d wait stall cycles, %0d full-queue stall cycles",
-             replies, completions, window_beats, store_beats, wait_stalls, mma_stalls);
+    check_copy();
+    $display("PASS adapter: %0d requests/replies, %0d MMA completions, 14368 BF16 and 2048 MXFP4 cells, 512 raw window words, %0d copied lines, %0d load beats, %0d store beats, %0d wait stall cycles, %0d full-queue stall cycles",
+             replies, completions, copy_lines, window_beats, store_beats, wait_stalls, mma_stalls);
     $finish;
   end
 endmodule
