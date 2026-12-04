@@ -80,8 +80,8 @@ Per CTA, OpenBPU4 recorded `0` XOR-exchange LSU stores (eliminated by `SHFL.BFLY
 
 | Artifact / trace log | Verified digest or event count |
 | --- | --- |
-| `NutCore.v` (integrated) SHA-256 | `15c27f6a48310e9f4d82ce26af2401a2683edc65459758730b5c3748b8afdd61` |
-| `kernel.hex` SHA-256 | `18cee107565e76fe16cf5688b125cf2af39fb077c8d465b60f5250b4aa3f65f2` |
+| `NutCore.v` (integrated) SHA-256 | `7fa05c2d76817307dae614a0cfbf70f620581a7a05340e0adadc9d37745a5089` |
+| `kernel.hex` SHA-256 | `8287374d13cdda556ba3e066e25becee8321b72edb68be7e17a34c67d57fc584` |
 | `panels.bin` SHA-256 | `378104a187d1cb97cce9cfe39346a276204edc147ce6d059ebc71ab622637c7a` |
 | `host.log` (`17,643` total lines) | `OB4_CTA_BEGIN=2`, `OB4_CTA_END=2`, `OB4_REQ=920`, `OB4_WB=16719` |
 | `backend.log` (`100,407` total lines) | `OB4_KERNEL_PASS=1`, `OB4_LSU_STORE=7176`, `OB4_WAIT=128`, `OB4_WAKE=128`, `OB4_WIN=86`, `OB4_RDATA=1344`, `OB4_MSA_CMD=64`, `OB4_DOTISSUE=4096`, `OB4_ACK=32768`, `OB4_CPSTART=64`, `OB4_CPDONE=64` |

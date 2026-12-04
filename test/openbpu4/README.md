@@ -8,7 +8,7 @@ Run all OpenBPU4 elaboration, lint, unit, full-core, and kernel tests on the RTX
 # 1. Elaborate NutCore.v with OpenBPU4=true (zero tensorTop / TensorCore instances)
 integration/openbpu4/build.sh integrated
 
-# 2. Run all 13 full-core Verilator scenarios (kernel.py -> Vkernel_tb -> check_kernel.py)
+# 2. Run the generated assembly scenarios and directed full-core programs
 test/openbpu4/run.sh integrated build/openbpu4/integrated/generated/NutCore.v build/openbpu4/integrated/kernel
 
 # 3. Run the ClosePath FP32 stall bench against the elaborated NutCore.v
@@ -41,6 +41,8 @@ These commands verify Verilator/Icarus RTL simulation and lint only; ASIC synthe
 | `tmem-a` | Tests `OB4_MMA_A_TMEM` (`rs2[29]`) for BF16 (`a_col=504`, `OP_ST16(496)`, overwrite + accumulate), MXFP4 (`a_col=16`, scales `325, 331..332`), queued `D -> TMEM-A` dependency handoff (`X` writes `D[256..319]`, `Y` overlaps reading `TMEM-A[312..319]` into `D[320..383]`), 6 rejected descriptors, and 0 SMEM-A reads across all four `A_TMEM` commands. |
 | `shuffle` | Tests 1-cycle `ALU_SIMT` `SHFL.UP`, `SHFL.DOWN`, `SHFL.BFLY`, and `SHFL.IDX` across full 32-lane warps, 8-lane segments, clamped segments, lane-varying `bval = 31 - tid`, and `SIMTMASK = 0x00ff00ff` (preserving inactive lanes and falling back to self on inactive source lanes) plus dependent copies. |
 | `barrier` | Launches 4 physical warps (`TID 0..31`, `THREAD_BASEID 0/32/64/96`, CTA TIDs `0..127`), verifies private `f0`/`f1` across two phases and sibling `OP_LD16`, runs `OP_PHASE_WAIT` (zero `OP_TEST` polls, consumer warps parked in hardware until `OB4_WAKE`), binds 1 `OP_DXA_ISSUE_1D` and 1 `OP_MMA`, verifies 8,192 FP32 reads and dependent copies, and checks fresh 1-warp CTA isolation. |
+
+The same runner then executes three-warp END progress and final DMA drain tests, a two-warp excess-arrival check with a bound DMA, translated RAM and MMIO probes, a mixed-lane store with a device between two RAM lanes, scalar infinity-sign checks, and compiled C programs using the public DXA, BF16 and MXFP4 wrappers. The integrated memory regression counts accepted bare-memory load and store requests at the LSU interface and checks their addresses, access sizes and lane results.
 
 ## `ClosePath` stall bench (`tb_close_path_stall.sv`)
 
