@@ -14,4 +14,4 @@ make -C "$source_dir/third_party" softfloat ramulator
 make -C "$build_dir/hw" all
 make -C "$test_dir" all runtime-rtlsim
 (cd "$test_dir" && LD_LIBRARY_PATH="$build_dir/sw/runtime:${LD_LIBRARY_PATH:-}" VORTEX_DRIVER=rtlsim ./vortex_blackwell_msa > msa.log 2>&1)
-python3 "$ANDANTE_ROOT/integration/vortex/msa/check_trace.py" "$test_dir/msa.log"
+python3 "$ANDANTE_ROOT/integration/vortex/msa/check_trace.py" --require-sync "$test_dir/msa.log"

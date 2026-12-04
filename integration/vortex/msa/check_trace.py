@@ -14,7 +14,7 @@ def fields(line):
     return dict(word.split("=", 1) for word in line.split()[1:] if "=" in word)
 
 
-def verify(log):
+def verify(log, require_sync=False):
     buffers, expected_ids, events = {}, {}, []
     for line in log.splitlines():
         if line.startswith("MSA_BUFFER "):
@@ -120,7 +120,9 @@ def verify(log):
         combine = (last - markers[32]) // 2
         print(f"  software regions score={score} qk={qk} softmax={softmax} pv={pv} combine={combine}")
         print(f"  final output first-to-last store={(last-min(output_edges)) // 2} cycles")
-        if "VBW_WAIT" in groups:
+        if require_sync or "VBW_WAIT" in groups or "VBW_WAKE" in groups:
+            require("VBW_WAIT" in groups and "VBW_WAKE" in groups,
+                    f"case {c} missing barrier wait or wake trace")
             def cycles(start, end):
                 require(len(start) == len(end) and all(a <= z and (z-a) % 2 == 0
                         for a, z in zip(start, end)), f"case {c} unmatched intervals")
@@ -139,4 +141,7 @@ def verify(log):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("log", type=Path)
-    verify(parser.parse_args().log.read_text())
+    parser.add_argument("--require-sync", action="store_true",
+                        help="require hardware phase-wait timing for the current replay")
+    args = parser.parse_args()
+    verify(args.log.read_text(), args.require_sync)
