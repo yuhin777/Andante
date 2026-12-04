@@ -156,18 +156,20 @@ static inline uint32_t ob4_raw_dxa_issue_1d(uint32_t rs1, uint32_t elem_coord) {
 // Launch a 1D DXA transfer with inline barrier binding (has_bar = 1).
 static inline uint32_t ob4_dxa_issue_1d(uint32_t desc_slot, uint32_t bar_slot,
                                         uint32_t scratch_offset, uint32_t elem_coord) {
-    if (desc_slot > 7 || bar_slot > 7 || scratch_offset > UINT16_MAX)
-        return ob4_raw_dxa_issue_1d(UINT32_MAX, elem_coord);
-    const uint32_t rs1 = scratch_offset | (desc_slot << 16) | (bar_slot << 19)
-                       | UINT32_C(0x00400000);
-    return ob4_raw_dxa_issue_1d(rs1, elem_coord);
+    if (bar_slot > 7)
+        return UINT32_MAX;
+    const uint32_t binding = UINT32_C(0x00400000) | (bar_slot << 19);
+    // Reserved bit 23 rejects the transfer while preserving its inline binding.
+    if (desc_slot > 7 || scratch_offset > UINT16_MAX)
+        return ob4_raw_dxa_issue_1d(binding | UINT32_C(0x00800000), elem_coord);
+    return ob4_raw_dxa_issue_1d(binding | (desc_slot << 16) | scratch_offset, elem_coord);
 }
 
 // Launch a 1D DXA transfer without inline barrier binding (has_bar = 0).
 static inline uint32_t ob4_dxa_issue_1d_unbound(uint32_t desc_slot, uint32_t scratch_offset,
                                                 uint32_t elem_coord) {
     if (desc_slot > 7 || scratch_offset > UINT16_MAX)
-        return ob4_raw_dxa_issue_1d(UINT32_MAX, elem_coord);
+        return ob4_raw_dxa_issue_1d(UINT32_C(0x00800000), elem_coord);
     return ob4_raw_dxa_issue_1d(scratch_offset | (desc_slot << 16), elem_coord);
 }
 
