@@ -21,11 +21,15 @@ static inline uint32_t ob4_issue_mma(uint32_t a_descriptor, uint32_t b_descripto
     return status;
 }
 
-static inline uint32_t ob4_mma_bf16_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column) {
-    // Keep oversized byte addresses invalid when packing the format and column fields.
-    if (a_bytes > UINT16_MAX || (b_bytes & UINT32_C(0x7fffffff)) > UINT16_MAX || d_column > 448)
+static inline uint32_t ob4_issue_bf16(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column,
+                                      uint32_t accumulate) {
+    if (a_bytes > UINT16_MAX || b_bytes > UINT16_MAX || d_column > 448 || accumulate > 1)
         return ob4_issue_mma(UINT32_MAX, UINT32_MAX);
-    return ob4_issue_mma(a_bytes | (d_column << 16), b_bytes);
+    return ob4_issue_mma(a_bytes | (d_column << 16), b_bytes | (accumulate << 31));
+}
+
+static inline uint32_t ob4_mma_bf16_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column) {
+    return ob4_issue_bf16(a_bytes, b_bytes, d_column, 0);
 }
 
 static inline uint32_t ob4_mma_bf16(uint32_t a_bytes, uint32_t b_bytes) {
@@ -34,7 +38,7 @@ static inline uint32_t ob4_mma_bf16(uint32_t a_bytes, uint32_t b_bytes) {
 
 // Add this K16 product to 64 columns initialized by earlier MMAs in this CTA.
 static inline uint32_t ob4_mma_accum_bf16_at(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column) {
-    return ob4_mma_bf16_at(a_bytes, b_bytes | UINT32_C(0x80000000), d_column);
+    return ob4_issue_bf16(a_bytes, b_bytes, d_column, 1);
 }
 
 static inline uint32_t ob4_mma_accum_bf16(uint32_t a_bytes, uint32_t b_bytes) {
