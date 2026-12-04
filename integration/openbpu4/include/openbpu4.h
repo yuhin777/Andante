@@ -63,7 +63,7 @@ static inline uint32_t ob4_mma_bf16_accum_tmem_a_at(uint32_t a_column, uint32_t 
 static inline uint32_t ob4_issue_mxfp4(uint32_t a_bytes, uint32_t b_bytes, uint32_t d_column,
                                       uint32_t scale_a, uint32_t scale_b, uint32_t accumulate) {
     if (a_bytes > UINT16_MAX || b_bytes > UINT16_MAX || d_column > 448 ||
-        scale_a > 511 || scale_b > 510)
+        scale_a > 511 || scale_b > 510 || accumulate > 1)
         return ob4_issue_mma(UINT32_MAX, UINT32_MAX);
     const uint32_t a = a_bytes | (d_column << 16) | ((scale_a & 127u) << 25);
     const uint32_t b = b_bytes | (scale_b << 16) | ((scale_a >> 7) << 25)

@@ -21,13 +21,22 @@ def run(sim, fixture, out):
                    cwd=out, check=True)
     subprocess.run([cross + "objcopy", "-O", "binary", "-j", ".text", "-j", ".pass",
                     "wrapper.elf", "wrapper.bin"], cwd=out, check=True)
+    subprocess.run([cross + "objcopy", "-O", "binary", "-j", ".data",
+                    "wrapper.elf", "wrapper.data"], cwd=out, check=True)
+    # msa.ld places constants and initialized globals at 0x1003c000.
+    data = (out / "wrapper.data").read_bytes()
+    if len(data) > 0x4000:
+        raise ValueError("wrapper constants exceed testbench DRAM")
+    data += bytes(-len(data) % 8)
+    (out / "dram.hex").write_text("@7800\n" + "".join(
+        f"{word:016x}\n" for word, in struct.iter_unpack("<Q", data)))
     code = (out / "wrapper.bin").read_bytes()
     if not 0x4000 < len(code) <= 0x5000:
         raise ValueError("unexpected code layout")
     (out / "wrapper.hex").write_text("".join(f"{w:08x}\n" for w, in
                                              struct.iter_unpack("<I", code.ljust(32768, b"\0"))))
     with (out / "backend.log").open("w") as backend, (out / "host.log").open("w") as host:
-        subprocess.run([sim, "+image=wrapper.hex", "+trace_dma", "+trace_phases"],
+        subprocess.run([sim, "+image=wrapper.hex", "+dram=dram.hex", "+trace_dma", "+trace_phases"],
                        cwd=out, stdout=backend, stderr=host, check=True)
     trace = (out / "backend.log").read_text()
     if "OB4_KERNEL_PASS " not in trace:
