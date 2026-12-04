@@ -21,5 +21,8 @@ fi
 "${VERILATOR:-verilator}" --binary --timing -Wno-fatal -Wno-PINMISSING \
   --top-module kernel_tb --Mdir "$build/obj" -j "${JOBS:-4}" \
   -y "$generated" "$rtl" "${sources[@]}" "$here/kernel_tb.sv"
-"$build/obj/Vkernel_tb" "+image=$build/kernel.hex" > "$build/kernel.log"
+if ! "$build/obj/Vkernel_tb" "+image=$build/kernel.hex" > "$build/kernel.log" 2>&1; then
+  tail -n 8 "$build/kernel.log" >&2
+  exit 1
+fi
 python3 "$here/check_kernel.py" "$mode" "$build"
