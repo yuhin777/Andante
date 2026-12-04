@@ -29,7 +29,7 @@ Use the return from the local winner-barrier wait as the time origin for each co
 
 | Event | Edge to record |
 | --- | --- |
-| Packed data arrival | The final DXA write that makes all required source bytes, including any separate scales, visible at the destination in SMEM. |
+| Packed data and scale arrival | Record the last SMEM write making the packed values visible and, when scales are copied separately, the last write making the scales visible. The later edge is the packed panel arrival. For a panel with no separate scales, use the values edge alone. |
 | Copy wait return | For each warp reading copied bytes, record the return from its wait for each contributing phase. A panel can arrive before another copy in its batch finishes. [DXA copy barrier batches](../../../doc/andante/supported_instructions.md#dxa-copy-barrier-batches) |
 | BF16 panel ready | The first edge on which the consuming warp may use the panel in the required BF16 layout. For converted panels, include unpacking, scaling or reordering, visibility of all BF16 stores, and any required producer-to-consumer synchronization. For prepacked BF16 in the required layout, conversion takes zero cycles. Readiness still includes the copy wait and any required handoff. |
 | Consumption | Record the first accepted MMA that uses the panel and the last operand read from its SMEM slot. Wait for every MMA using the slot to complete before overwriting it. |
