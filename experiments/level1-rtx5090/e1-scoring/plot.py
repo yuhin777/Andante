@@ -1,4 +1,4 @@
-"""Plot validated P1 measurements and export their machine-readable summary."""
+"""Plot validated E1 measurements and export their machine-readable summary."""
 import argparse
 import csv
 import json
