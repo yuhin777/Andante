@@ -87,7 +87,7 @@ index c63ed07..684a887 100755
  
  
 diff --git a/src/main/scala/nutcore/WarpScheduler.scala b/src/main/scala/nutcore/WarpScheduler.scala
-index c4e3e02..80e4892 100644
+index c4e3e02..2dcf98f 100644
 --- a/src/main/scala/nutcore/WarpScheduler.scala
 +++ b/src/main/scala/nutcore/WarpScheduler.scala
 @@ -49,12 +49,19 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
@@ -110,12 +110,20 @@ index c4e3e02..80e4892 100644
  
      val global_write = RegInit(true.B)
      val warp_config_init = WireInit(0.U.asTypeOf(Vec(Warp_Max,new Warp_data(gpuConfig))))
-@@ -145,7 +152,19 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+@@ -145,7 +152,27 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
      BoringUtils.addSink(isSwitchWarp,"SwitchWarp")
  
      BoringUtils.addSource(io.syncSignalFromSM.ready,"SYN_SIGNAL_BACK")
 -    BoringUtils.addSource(io.warp_complete.ready,"END_SIGNAL_BACK")
-+    val endReady = io.warp_complete.ready && !io.tensorBusy
++    // Count from the accepted launch so peers awaiting allocation also keep the CTA alive.
++    val warpsRemaining = if (Settings.get("OpenBPU4")) {
++      val remaining = RegInit(0.U(3.W))
++      when(io.cta_started) { remaining := requestedWarps }
++      .elsewhen(io.warp_complete.fire) { remaining := remaining - 1.U }
++      remaining
++    } else 0.U(3.W)
++    val finalEnd = warpsRemaining === 1.U
++    val endReady = io.warp_complete.ready && !(finalEnd && io.tensorBusy)
 +    BoringUtils.addSource(endReady,"END_SIGNAL_BACK")
 +    if (Settings.get("OpenBPU4Trace")) {
 +      val cycle = RegInit(0.U(64.W))
@@ -131,7 +139,7 @@ index c4e3e02..80e4892 100644
  
      val warp_work_num = WireInit((thread_num >> log2Ceil(SIMT_Width)) +& (thread_num(log2Up(SIMT_Width)-1,0) =/= 0.U).asUInt) //maybe regnext?
      if(SIMT_Width == 1){warp_work_num := thread_num >> log2Ceil(SIMT_Width)}
-@@ -167,7 +186,17 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+@@ -167,7 +194,14 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
      }
  
  
@@ -139,18 +147,15 @@ index c4e3e02..80e4892 100644
 +  // Claim the descriptor at START retirement, before it reaches the allocator.
 +  // A nested START advances to its next instruction within the current CTA.
 +  val ctaOwned = if (Settings.get("OpenBPU4")) {
-+    val owned = RegInit(false.B)
-+    when(io.cta_started) { owned := true.B }
-+    when(io.ctaRelease.cta_finished) { owned := false.B }
 +    when(isStartWarp) { target_update := csrpc + 4.U }
 +    when(isEndWarp) { target_update := csrpc + 4.U }
-+    owned
++    warpsRemaining =/= 0.U
 +  } else false.B
 +  when(isStartWarp && !ctaOwned && requestedWarps =/= 0.U){
      global_write := false.B
      //warp_config.map(i => i.warp_pc := csrpc + 4.U)
      io.cta_started := true.B
-@@ -194,7 +223,7 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+@@ -194,7 +228,7 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
      (0 until Warp_Max).map(i => when(new_warp_todo(i)){thread_baseid(i) := thread_baseid(csr_warpid)})
      //target_update := csrpc + 4.U
      */
@@ -159,7 +164,7 @@ index c4e3e02..80e4892 100644
      io.warp_complete.bits.ctaId := warp_config(csr_warpid).warpTAG(31,16)
      io.warp_complete.bits.smId  := 0.U
      io.warp_complete.valid := true.B
-@@ -222,7 +251,9 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+@@ -222,7 +256,9 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
        thread_baseid(csr_warpid) := 0.U
      }
      */
@@ -170,7 +175,7 @@ index c4e3e02..80e4892 100644
      io.syncSignalFromSM.bits.smId  := 0.U
      io.syncSignalFromSM.bits.ctaId := (warp_config(csr_warpid).warpTAG)(31,16)
      io.syncSignalFromSM.bits.barrierId := bar_limit_real
-@@ -273,10 +304,18 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
+@@ -273,10 +309,18 @@ class WarpScheduler(gpuConfig: GPUConfig) extends NutCoreModule with warp_state_
    //在分warp执行开始之前，默认对所有reg-file进行写入同步
    BoringUtils.addSource(global_write,"Global_Write")
  

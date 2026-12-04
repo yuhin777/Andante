@@ -42,3 +42,5 @@ for scenario in attention-arithmetic fma-zero cross-k queue d-base window mx dma
   python3 "$here/kernel.py" "$scenario" "$case_dir"
   run_kernel "$scenario" "$case_dir"
 done
+
+python3 "$here/end_progress.py" "$build/obj/Vkernel_tb" "$build/end-progress"
