@@ -10,9 +10,9 @@ The [RTX 5090 experiment plan](level1-rtx5090/README.md) defines three paired co
 
 | Architecture change | Measurement |
 | --- | --- |
-| Dedicated FP4 scoring | Score every visible key once through the final head reduction. Compare fetching and reusing identical key tiles. |
-| Streaming exact Top-K | Preserve scoring work and bypass selection. Measure repeated scoring, selector acceptance rate and the delay to readable winner IDs. |
-| Asynchronous query-group pipeline | Compare whole-batch, serial-group and overlapped-group execution with attention consuming its own group's IDs. |
+| E1 · Dedicated FP4 scoring | Score every visible key once through the final head reduction. Compare fetching and reusing identical key tiles. |
+| E2 · Streaming exact Top-K | Preserve scoring work and bypass selection. Measure repeated scoring, selector acceptance rate and the delay to readable winner IDs. |
+| E3 · Asynchronous query-group pipeline | Compare whole-batch, serial-group and overlapped-group execution with attention consuming its own group's IDs. |
 
 The RTX 5080 characterization suite supplies the hardware controls for Level 2. E1 profiles the full batch, E2 measures contention, and E3 collects independent microarchitecture calibration inputs. E4 fits on E3 and tests held-out E1 and E2 cases on the same device.
 
@@ -22,7 +22,7 @@ Use the same SM120 baseline throughout E4–E8. E4 compares the baseline with ph
 
 ### E4. Calibrate and test timing
 
-Adapt the `SM120_RTX5090` preset to the RTX 5080 resource counts and calibrate timing with E3 microbenchmarks. Reserve E1 shapes and E2 contention cases for validation. For covered paths, compare hardware and simulator runs with the same inputs, launch configuration, and timing boundaries. Report predicted versus measured cycles, mean absolute percentage error on held-out cases, and whether the model reproduces the observed slowdown under contention.
+Adapt the `SM120_RTX5090` preset to the RTX 5080 resource counts and calibrate timing with RTX 5080 E3 microbenchmarks. Reserve RTX 5080 E1 shapes and E2 contention cases for validation. For covered paths, compare hardware and simulator runs with the same inputs, launch configuration, and timing boundaries. Report predicted versus measured cycles, mean absolute percentage error on held-out cases, and whether the model reproduces the observed slowdown under contention.
 
 Pin the simulator revision, kernel, and compiler output. Start with an input that takes the sparse path. Identify the PTX operations actually executed, including operand forms, precision, and synchronization variants. Record substitutions, skipped operations, and generic timing fallbacks. Check the selected IDs, resulting KV addresses, and final attention output against the reference on inputs that produce different winners. If the model covers only a fragment, compare that fragment against the same interval on the RTX 5080 and report its boundary.
 
@@ -110,7 +110,7 @@ Each experiment ID in the inventory links to its experiment directory. Keep work
 
 | Directory | Contents |
 | --- | --- |
-| [level1-rtx5090/](level1-rtx5090/) | P1–P3 motivation experiments on scoring, selection and overlap |
+| [level1-rtx5090/](level1-rtx5090/) | RTX 5090 E1–E3 motivation experiments on scoring, selection and overlap |
 | [level1-rtx5080/](level1-rtx5080/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
 | [level2-sm120/](level2-sm120/) | E4–E8 calibration, replay drivers, experiment-specific configurations, sweeps, and analysis |
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
@@ -125,10 +125,10 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 | ID | Experiment | Platform | Priority |
 | --- | --- | --- | --- |
-| [P1–P3](level1-rtx5090/README.md) | Scoring, exact selection and asynchronous delivery | RTX 5090 | P0 |
-| [E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5080 | P0 |
-| [E2](level1-rtx5080/e02-contention/README.md) | Resource contention | RTX 5080 | P0 |
-| [E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5080 | P0 |
+| [RTX 5090 E1–E3](level1-rtx5090/README.md) | Scoring, exact selection and asynchronous delivery | RTX 5090 | P0 |
+| [RTX 5080 E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5080 | P0 |
+| [RTX 5080 E2](level1-rtx5080/e02-contention/README.md) | Resource contention | RTX 5080 | P0 |
+| [RTX 5080 E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5080 | P0 |
 | [E4](level2-sm120/e04-validation/README.md) | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
 | [E5](level2-sm120/e05-operator/README.md) | Full-operator speedup on the calibrated SM120 baseline | FlashGPU-Sim | P0 |
 | [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | FlashGPU-Sim | P0 |
