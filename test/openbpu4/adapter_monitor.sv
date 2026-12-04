@@ -128,3 +128,32 @@ bind openbpu4_tc openbpu4_dma_monitor dma_monitor (
   .dot_slice(u_backend.dot_tag.slice_idx),
   .*
 );
+
+// Trace accepted tagged descriptors, raw completion credits and visible phase.
+module openbpu4_phase_monitor (
+  input logic clk, rst_n, req_valid, req_ready,
+  input logic [3:0] req_op, issued_tag, mma_credit, copy_credit,
+  input logic [1:0] req_wid,
+  input logic [7:0] phase
+);
+  bit trace_phases;
+  initial trace_phases = $test$plusargs("trace_phases");
+  logic [63:0] cycle_q;
+  logic [7:0] previous_phase_q;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      cycle_q <= '0;
+      previous_phase_q <= '0;
+    end else if (trace_phases) begin
+      cycle_q <= cycle_q + 64'd1;
+      previous_phase_q <= phase;
+      if (req_valid && req_ready && (req_op inside {4'd1, 4'd8}))
+        $display("OB4_TAG cycle=%0d op=%0d warp=%0d tag=%0h", cycle_q, req_op, req_wid, issued_tag);
+      if (mma_credit[3]) $display("OB4_CREDIT cycle=%0d op=1 slot=%0d", cycle_q, mma_credit[2:0]);
+      if (copy_credit[3]) $display("OB4_CREDIT cycle=%0d op=8 slot=%0d", cycle_q, copy_credit[2:0]);
+      if (phase != previous_phase_q) $display("OB4_PHASE cycle=%0d bits=%02h", cycle_q, phase);
+    end
+  end
+endmodule
+
+bind openbpu4_tc openbpu4_phase_monitor phase_monitor (.phase(u_phase.phase_q), .*);

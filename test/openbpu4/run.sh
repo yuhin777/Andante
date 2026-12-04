@@ -24,7 +24,8 @@ fi
 run_kernel() {
   local scenario=$1 case_dir=$2 status=0
   local args=("+image=$case_dir/kernel.hex")
-  if [[ $scenario == dma ]]; then args+=(+trace_dma); fi
+  if [[ $scenario == barrier ]]; then args+=(+trace_phases); fi
+  if [[ $scenario == dma || $scenario == barrier ]]; then args+=(+trace_dma); fi
   if [[ -e "$case_dir/dram.hex" ]]; then args+=("+dram=$case_dir/dram.hex"); fi
   # Chisel prints to stderr and the SV monitors print to stdout. Redirect
   # separately so a buffered flush cannot split another monitor's trace line.
@@ -39,7 +40,7 @@ run_kernel() {
 }
 run_kernel "$mode" "$build"
 if [[ $mode == integrated ]]; then
-  for scenario in fma-zero cross-k queue d-base window mx dma; do
+  for scenario in fma-zero cross-k queue d-base window mx dma barrier; do
     case_dir="$build/$scenario"
     python3 "$here/kernel.py" "$scenario" "$case_dir"
     run_kernel "$scenario" "$case_dir"

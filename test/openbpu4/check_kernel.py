@@ -230,12 +230,137 @@ def check_panel_dma(timeline, arrivals, trace, records, done, begins, ends):
           f"first reused low write {min(overwritten)}; five copies / 240 bursts / 1920 beats / 120 lines")
 
 
+def check_barrier_case(events, image, commits, requests_warp, begins, ends, done, dma, finished, allocations):
+    by_event = {event: pc for pc, event in events.items()}
+    require(len(begins) == 5 and len(ends) == 2, f"warp allocation or CTA release {begins}/{ends}")
+    require(all(i == ends[0][1] and c < ends[0][0] for c, i in begins[:4]) and
+            ends[0][0] < begins[4][0] < ends[1][0] < finished[0] and begins[4][1] == ends[1][1],
+            f"CTA lifetimes {begins}/{ends}")
+
+    def records(name):
+        return commits[by_event[name]]
+
+    def by_warp(name):
+        result = defaultdict(list)
+        for edge, fields in records(name):
+            result[int(fields["warp"])].append((edge, int(fields["data"], 16)))
+        return result
+
+    def want_lanes(data, expected, message):
+        words = [(data >> (32*lane)) & 0xffffffff for lane in range(32)]
+        require(words == expected, f"{message} lane bits {words[:2]} / {expected[:2]}")
+
+    for name in ("start_four", "fresh_start", "fresh_end", "mat4x4"):
+        require(len(records(name)) == 1, f"{name} did not retire once")
+    # Derive the physical-to-CTA mapping from the architectural TID result.
+    mappings = {}
+    for warp, values in by_warp("cta_tid").items():
+        require(len(values) == 1, f"repeated TID for warp {warp}")
+        data = values[0][1]
+        first = data & 0xffffffff
+        want_lanes(data, list(range(first, first+32)), f"TID warp {warp}")
+        require(first in (0, 32, 64, 96), f"TID base {first}")
+        for name, expected in (("lane_tid", list(range(32))), ("thread_base", [first]*32)):
+            components = by_warp(name)[warp]
+            require(len(components) == 1, f"{name} count for warp {warp}")
+            want_lanes(components[0][1], expected, f"{name} warp {warp}")
+        mappings[warp] = first
+    require(set(mappings.values()) == {0, 32, 64, 96}, f"incomplete CTA warp mapping: {mappings}")
+    require(len(allocations) == 5 and dict(allocations[:4]) == {w: base//32 for w, base in mappings.items()},
+            f"physical allocations disagree with TIDs: {allocations} / {mappings}")
+    producer = next(w for w, base in mappings.items() if base == 0)
+    consumers = set(mappings) - {producer}
+    expect_once_all = ("private_set", "arrive_pair", "private_before", "arrive_again", "private_after", "end_four")
+    for name in expect_once_all:
+        grouping = by_warp(name)
+        require(set(grouping) == set(mappings) and all(len(v) == 1 for v in grouping.values()),
+                f"{name} did not retire once per warp")
+    for name in ("expect_pair", "bind_copy", "bound_copy", "copy_wait", "bind_mma", "bound_mma", "producer_load"):
+        grouping = by_warp(name)
+        require(set(grouping) == {producer} and len(grouping[producer]) == 1, f"{name} producer ownership")
+        want_lanes(grouping[producer][0][1], [0]*32, name)
+
+    for pc, name in events.items():
+        word = image[(pc-BASE)//4]
+        for _, fields in commits[pc]:
+            require(int(fields["insn"], 16) == word, f"{name}: retired wrong instruction")
+            if word & 127 == 0x5b:
+                require(int(fields["rd"]) == ((word >> 7) & 31) and int(fields["mask"], 16) == 0xffffffff,
+                        f"{name}: wrong destination or mask")
+        if word & 127 == 0x5b:
+            # One accepted request per architectural instruction, including each retry of TEST.
+            encoded_op = ((word >> 25) << 3) | ((word >> 12) & 7)
+            requests = defaultdict(list)
+            for edge, op, warp in requests_warp[pc]:
+                require(op == encoded_op, f"{name} request opcode")
+                requests[warp].append(edge)
+            outcomes = by_warp(name)
+            require(set(outcomes) == set(requests) and all(len(v) == len(requests[w]) for w, v in outcomes.items()),
+                    f"{name}: request/retirement count by warp")
+            for w, v in outcomes.items():
+                require(all(req <= wb for req, (wb, _) in zip(requests[w], v)), f"{name}: status before request")
+    require(len(done) == 1 and len(dma["CPDONE"]) == 1, f"expected one bound MMA and copy, got {done}/{dma['CPDONE']}")
+    tags = [(edge, int(f["op"]), int(f["warp"]), int(f["tag"], 16)) for edge, f in dma["TAG"]]
+    expected_tags = [(requests_warp[by_event[k]][0][0], op, producer, 8)
+                     for k, op in (("bound_copy", 8), ("bound_mma", 1))]
+    require(tags == expected_tags, f"one-shot slot-zero tags: {tags}")
+    credits = [(edge, int(f["op"]), int(f["slot"])) for edge, f in dma["CREDIT"]]
+    require(credits == [(dma["CPDONE"][0][0], 8, 0), (done[0], 1, 0)], f"raw slot credits: {credits}")
+    expected_phase_changes = []
+    readback_values = 0
+    for warp, base in mappings.items():
+        private = [1000+base+lane for lane in range(32)]
+        want_lanes(by_warp("private_before")[warp][0][1], private, "SET preserved through phase")
+        expected_after = [result(lane, 0) for lane in range(32)] if warp == producer else private
+        want_lanes(by_warp("private_after")[warp][0][1], expected_after, "sibling LD clobbered slots")
+        want_lanes(by_warp("private_set")[warp][0][1], [0]*32, "SET warp status")
+        for column in range(64):
+            expected = [result(row, column) for row in range(32)]
+            for suffix in ("column", "copy"):
+                name = f"barrier_d_{suffix}{column}"
+                values = by_warp(name)[warp]
+                require(len(values) == 1, f"{name} count warp {warp}")
+                want_lanes(values[0][1], expected, f"{name} warp {warp}")
+            readback_values += len(expected)
+    phases = [(0, "arrive_pair", "test_pair", [done[0], dma["CPDONE"][0][0]]),
+              (1, "arrive_again", "test_again", [])]
+    for phase, phasesel, test, extra in phases:
+        arrivals = requests_warp[by_event[phasesel]]
+        transition = max([edge for edge, _, _ in arrivals] + extra)
+        expected_phase_changes.append((transition + 1, 1 - phase))
+        pending_consumers = set()
+        for warp, values in by_warp(phasesel).items():
+            want_lanes(values[0][1], [phase]*32, f"{phasesel}: warp {warp} preedge phase")
+        for warp in mappings:
+            tests = [c for c, _, w in requests_warp[by_event[test]] if w == warp]
+            results = by_warp(test)[warp]
+            require(tests and tests[-1] > transition, f"{test}: warp {warp} did not observe phase")
+            for i, (edge, (_, data)) in enumerate(zip(tests, results)):
+                changed = int(edge > transition)
+                want_lanes(data, [changed]*32, f"{test}: warp {warp} edge {edge}, phase edge {transition}")
+                require(changed == int(i + 1 == len(tests)), "poll exited early or kept polling after change")
+                if not changed and warp in consumers:
+                    pending_consumers.add(warp)
+        if phase == 0:
+            require(pending_consumers == consumers, f"consumers missed pending phase {pending_consumers}")
+    require([(edge, int(f["bits"], 16)) for edge, f in dma["PHASE"]] == expected_phase_changes,
+            f"phase edges do not follow arrivals and raw completions: {dma['PHASE']}")
+    for fresh, expected in (("fresh_phase", 0), ("fresh_slot", 0xffffffff), ("fresh_tile", 0xffffffff)):
+        values = records(fresh)
+        require(len(values) == 1 and begins[4][0] <= values[0][0] <= ends[1][0], f"{fresh} outside fresh CTA")
+        want_lanes(int(values[0][1]["data"], 16), [expected]*32, fresh)
+    print(f"PASS four physical warps {mappings} and {readback_values} exact D cells with dependent copies; "
+          "two bound transactions, two barrier phase changes, private staging and fresh CTA")
+
+
 def check(build, mode):
     events = {int(pc): event for pc, event in
               json.loads((build / "events.json").read_text()).items()}
     image = [int(word, 16) for word in (build / "kernel.hex").read_text().splitlines()]
     commits = defaultdict(list)
     requests = defaultdict(list)
+    requests_warp = defaultdict(list)
+    allocations = []
     begins, ends, done, finished = [], [], [], []
     records = defaultdict(list)
     held = []
@@ -243,7 +368,7 @@ def check(build, mode):
     windows = defaultdict(list)
     dma = defaultdict(list)
     for line in (build / "kernel.log").open():
-        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
+        match = re.search(r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|TAG|CREDIT|PHASE|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|CTA_BEGIN|CTA_END|KERNEL_PASS)\b", line)
         if not match:
             continue
         fields = dict(re.findall(r"(\w+)=\s*([0-9a-fA-F]+)", line[match.end():]))
@@ -259,12 +384,14 @@ def check(build, mode):
             transactions.append((kind, cycle, fields))
         elif kind in ("WIN", "WDATA", "RDATA", "WDONE", "WGRANT", "WACK"):
             windows[kind].append((cycle, fields))
-        elif kind in ("CPSTART", "CPWRITE", "CPDONE", "CPHOLD", "DOTISSUE", "SMREAD", "DRAM_READ", "DRAM_BEAT"):
+        elif kind in ("TAG", "CREDIT", "PHASE", "CPSTART", "CPWRITE", "CPDONE", "CPHOLD", "DOTISSUE", "SMREAD", "DRAM_READ", "DRAM_BEAT"):
             dma[kind].append((cycle, fields))
         elif kind == "FULL":
             held.append((cycle, int(fields["a"], 16), int(fields["b"], 16)))
         elif kind == "CTA_BEGIN":
             begins.append((cycle, int(fields["id"])))
+            if mode == "barrier":
+                allocations.append((int(fields["warp"]), int(fields["ordinal"])))
         elif kind == "CTA_END":
             ends.append((cycle, int(fields["id"])))
         else:
@@ -272,12 +399,17 @@ def check(build, mode):
             if kind == "REQ":
                 require(pc in events, f"unexpected custom request at {pc:x}")
                 requests[pc].append((cycle, int(fields["op"])))
+                if mode == "barrier":
+                    requests_warp[pc].append((cycle, int(fields["op"]), int(fields["warp"])))
             elif pc in events:
                 require(int(fields["insn"], 16) == image[(pc-BASE)//4],
                         f"retired wrong instruction at {pc:x}")
                 commits[pc].append((cycle, fields))
 
     require(len(finished) == 1, "program never reached its MAT4X4-dependent success path")
+    if mode == "barrier":
+        check_barrier_case(events, image, commits, requests_warp, begins, ends, done, dma, finished, allocations)
+        return
     if mode == "baseline":
         print(f"PASS OpenBPU3 MAT4X4 packed FP16 result (cycle {finished[0]})")
         return
@@ -420,7 +552,7 @@ def check(build, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma"))
+    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma", "barrier"))
     parser.add_argument("build", type=Path)
     args = parser.parse_args()
     check(args.build, args.mode)

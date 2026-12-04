@@ -119,3 +119,22 @@ copy engine and invalid D. Three malformed copies test global alignment, local
 alignment and the exclusive scratch end. Across the five accepted descriptors,
 check every 64-byte external read request, every 64-bit response word, and every
 128-byte scratch line address and payload.
+
+## Four-warp CTA phases
+
+The `barrier` program submits four full warps and checks the architectural
+thread IDs 0–127 by adding the unchanged lane TID (0–31) to that warp's
+THREAD_BASEID CSR (0, 32, 64 or 96). Check the base against its dispatched
+CTA ordinal and physical warp ID. Each warp writes its own TID-dependent payload into staging
+slot zero. Warp zero expects two transactions on barrier slot zero, delays, then
+binds one COPY and one MMA. All warps ARRIVE once and poll TEST until the phase
+changes. The checker correlates every TEST status with the actual request edge,
+the fourth arrival, the copy's last physical write and the MMA completion event.
+All three consumer warps must observe a pending phase before progress.
+
+After the phase change each warp checks its private staging values, then reads
+all 2,048 BF16-product FP32 outputs and their dependent copies. Only the producer
+loads a new TMEM register window. A second four-arrival phase precedes each
+warp's final staging GET so that the producer sees the loaded D column and all
+three consumers still see their own staged words. After CTA release, a fresh
+single-warp CTA checks phase zero, empty staging and an unwritten D tile.

@@ -116,4 +116,41 @@ static inline uint32_t ob4_wait_copy(void) {
     return status;
 }
 
+static inline uint32_t ob4_phase_expect(uint32_t slot, uint32_t count) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 2, 1, %0, %1, %2"
+                      : "=r"(status) : "r"(slot), "r"(count) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_phase_arrive(uint32_t slot, uint32_t participants) {
+    uint32_t phase;
+    __asm__ volatile (".insn r 0x5b, 3, 1, %0, %1, %2"
+                      : "=r"(phase) : "r"(slot), "r"(participants) : "memory");
+    return phase;
+}
+
+static inline uint32_t ob4_phase_bind(uint32_t slot) {
+    uint32_t status;
+    __asm__ volatile (".insn r 0x5b, 4, 1, %0, %1, x0"
+                      : "=r"(status) : "r"(slot) : "memory");
+    return status;
+}
+
+static inline uint32_t ob4_phase_test(uint32_t slot, uint32_t old_phase) {
+    uint32_t ready;
+    __asm__ volatile (".insn r 0x5b, 5, 1, %0, %1, %2"
+                      : "=r"(ready) : "r"(slot), "r"(old_phase) : "memory");
+    return ready;
+}
+
+// Returns one after the phase changes, or UINT32_MAX on invalid operands.
+static inline uint32_t ob4_phase_wait(uint32_t slot, uint32_t old_phase) {
+    uint32_t ready;
+    do {
+        ready = ob4_phase_test(slot, old_phase);
+    } while (ready == 0);
+    return ready;
+}
+
 #endif

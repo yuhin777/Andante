@@ -386,6 +386,72 @@ class Program:
         self.emit(read_tmem(0, 12), "fresh_read")
         self.emit(END_WARP, "end2")
 
+    def cta_barrier(self):
+        from panel_dma import SOURCES
+
+        self.li(4, 4)
+        self.emit(START_WARP | (4 << 15), "start_four")
+        self.emit(r(0x33, 1, 0, 0, funct7=0x60), "lane_tid")
+        self.emit((0x00e << 20) | (2 << 12) | (2 << 7) | 0x73, "thread_base")
+        self.emit(r(0x33, 1, 1, 2), "cta_tid")
+        self.emit(imm(2, 1, 5, 5))               # warp index in CTA
+        self.emit(imm(3, 1, 1000))
+        self.emit(r(0x5b, 20, 0, 3, 4), "private_set")
+        self.li(4, 4)
+        self.li(5, 2)
+        self.li(8, SOURCES[0])
+        self.li(9, 1024)
+
+        # Emit uniform branches. All lanes in one warp have the same CTA warp
+        # index, and TEST broadcasts one result to the participating warp.
+        targets = {}
+        branches = []
+        def branch(rs1, rs2, funct3, label):
+            branches.append((len(self.words), rs1, rs2, funct3, label))
+            self.emit(0)
+        def mark(label):
+            targets[label] = len(self.words)
+
+        branch(2, 0, 1, "all_arrive")
+        self.emit(r(0x5b, 20, 0, 5, 2, 1), "expect_pair")
+        mark("all_arrive")
+        self.emit(r(0x5b, 6, 0, 4, 3, 1), "arrive_pair")
+        branch(2, 0, 1, "poll_pair")
+        self.emit(imm(7, 0, 0))
+        for _ in range(64):
+            self.emit(imm(7, 7, 1))
+        self.emit(r(0x5b, 20, 0, 0, 4, 1), "bind_copy")
+        self.emit(r(0x5b, 20, 8, 0, 0, 1), "bound_copy")
+        self.emit(r(0x5b, 20, 0, 0, 1, 1), "copy_wait")
+        self.emit(r(0x5b, 20, 0, 0, 4, 1), "bind_mma")
+        self.emit(mma(0, 9, 21), "bound_mma")
+        mark("poll_pair")
+        self.emit(r(0x5b, 7, 0, 6, 5, 1), "test_pair")
+        branch(7, 0, 0, "poll_pair")
+        self.emit(r(0x5b, 12, 0, 0, 5), "private_before")
+        self.read_tile("barrier_d")
+
+        branch(2, 0, 1, "all_rearm")
+        self.emit(r(0x5b, 20, 0, 0, 6), "producer_load")
+        mark("all_rearm")
+        self.emit(r(0x5b, 6, 0, 4, 3, 1), "arrive_again")
+        mark("poll_again")
+        self.emit(r(0x5b, 7, 0, 6, 5, 1), "test_again")
+        branch(7, 0, 0, "poll_again")
+        self.emit(r(0x5b, 12, 0, 0, 5), "private_after")
+        self.emit(END_WARP, "end_four")
+        self.emit(START_WARP, "fresh_start")
+        self.emit(r(0x5b, 7, 0, 0, 5, 1), "fresh_phase")
+        self.emit(r(0x5b, 12, 0, 0, 5), "fresh_slot")
+        self.emit(read_tmem(0, 12), "fresh_tile")
+        self.emit(END_WARP, "fresh_end")
+        for pc, rs1, rs2, funct3, label in branches:
+            offset = (targets[label] - pc) * 4
+            assert -4096 <= offset < 4096 and offset % 2 == 0
+            self.words[pc] = (((offset >> 12) & 1) << 31 | ((offset >> 5) & 63) << 25 |
+                              rs2 << 20 | rs1 << 15 | funct3 << 12 |
+                              ((offset >> 1) & 15) << 8 | ((offset >> 11) & 1) << 7 | 0x63)
+
 
 def fp32(value):
     return struct.unpack("<I", struct.pack("<f", value))[0]
@@ -406,7 +472,7 @@ def result(row, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma"))
+    parser.add_argument("mode", choices=("fma-zero", "baseline", "integrated", "cross-k", "queue", "d-base", "window", "mx", "dma", "barrier"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     program = Program()
@@ -423,11 +489,13 @@ def main():
         program.mxfp4()
     elif args.mode == "dma":
         program.panel_copy()
+    elif args.mode == "barrier":
+        program.cta_barrier()
     elif args.mode == "fma-zero":
         program.fma_zero()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
-    if args.mode == "dma":
+    if args.mode in ("dma", "barrier"):
         from panel_dma import write_dram
         write_dram(args.out / "dram.hex")
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))

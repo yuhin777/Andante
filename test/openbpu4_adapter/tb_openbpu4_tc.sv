@@ -4,7 +4,8 @@ module tb_openbpu4_tc;
   typedef logic [31:0][31:0] warp_t;
   localparam logic [3:0] STORE = 4'd0, MMA = 4'd1, WAIT_OP = 4'd2, READ_OP = 4'd3,
                          SET = 4'd4, GET = 4'd5, LD16 = 4'd6, ST16 = 4'd7,
-                         COPY = 4'd8, WAIT_COPY = 4'd9;
+                         COPY = 4'd8, WAIT_COPY = 4'd9, EXPECT_OP = 4'd10,
+                         ARRIVE = 4'd11, BIND = 4'd12, TEST_OP = 4'd13;
   localparam int A_BASE = 62464, B_BASE = 63488;
   localparam int A_SECOND = 0, B_SECOND = 1024;
   localparam logic [31:0] ACCUMULATE = 32'h8000_0000;
@@ -13,6 +14,7 @@ module tb_openbpu4_tc;
   always #5 clk = !clk;
   logic rst_n, cta_clear, busy, req_valid, req_ready, rsp_valid, rsp_ready;
   logic [3:0] req_op;
+  logic [1:0] req_wid;
   logic [31:0] req_mask;
   warp_t req_rs1, req_rs2, rsp_data;
 
@@ -21,6 +23,7 @@ module tb_openbpu4_tc;
   logic [31:0] dma_req_addr;
   logic [63:0] dma_rsp_data;
   int copy_launches, copy_finishes, copy_lines;
+  int simultaneous_credits;
   openbpu4_tc dut (.*);
   vbw_pkg::vbw_tc_rd_tag_t [vbw_pkg::TMEM_BANKS-1:0] read_tags;
   vbw_pkg::vbw_tc_wr_tag_t [vbw_pkg::TMEM_BANKS-1:0] ack_tags;
@@ -37,6 +40,7 @@ module tb_openbpu4_tc;
       if (dut.copy_start) copy_launches++;
       if (dut.copy_done) copy_finishes++;
       if (dut.copy_write) copy_lines++;
+      if (dut.mma_credit[3] && dut.copy_credit == dut.mma_credit) simultaneous_credits++;
       if (req_valid && req_ready) accepts++;
       if (rsp_valid && rsp_ready) replies++;
       if (dut.cmd_valid && dut.cmd_ready) launches++;
@@ -480,7 +484,8 @@ module tb_openbpu4_tc;
 
   // Supply 8 little-endian words per accepted read, with independent gaps
   // in request readiness and response validity. Check every SRAM write.
-  task automatic serve_panel(input logic [31:0] global_base, input int local_base, input bit second);
+  task automatic serve_panel(input logic [31:0] global_base, input int local_base, input bit second,
+                             input bit release_mma_with_final_write = 1'b0);
     logic [1023:0] expected;
     int word_index;
     for (int burst = 0; burst < 48; burst++) begin
@@ -500,6 +505,10 @@ module tb_openbpu4_tc;
         dma_rsp_valid = 1'b1;
         dma_rsp_last = beat == 7;
         dma_rsp_data = expected[64 * word_index +: 64];
+        if (release_mma_with_final_write && burst == 47 && beat == 7) begin
+          if (!dut.barrier_valid) $fatal(1, "expected a held MMA event on final COPY beat");
+          test_barrier_stall = 1'b0;
+        end
         do @(posedge clk); while (!dma_rsp_ready);
         if (dut.copy_write != (word_index == 15))
           $fatal(1, "DMA line wrote on the wrong beat");
@@ -621,11 +630,139 @@ module tb_openbpu4_tc;
         completions != 17 || accepts != replies || busy) $fatal(1, "DMA drain mismatch");
   endtask
 
+  task automatic phase_request(input logic [1:0] wid, input logic [3:0] op,
+                               input int slot, argument, expected);
+    req_wid = wid;
+    issue(op, broadcast(slot), broadcast(argument));
+    receive(broadcast(expected));
+  endtask
+
+  task automatic check_phases();
+    int starting_reads, starting_retirements;
+    cta_clear = 1'b1;
+    @(negedge clk);
+    cta_clear = 1'b0;
+    fill_operand(1'b0, A_BASE, 8);
+    fill_operand(1'b1, B_BASE, 16);
+
+    // Private staging survives other warps' SET, GET and full window transfers.
+    for (int warp = 0; warp < 4; warp++) begin
+      req_wid = 2'(warp);
+      issue(SET, '0, broadcast(32'hcc00_0000 + warp));
+      receive('0);
+    end
+    req_wid = 2'd1;
+    for (int slot = 1; slot < 16; slot++) begin
+      issue(SET, broadcast(slot), broadcast(slot));
+      receive('0);
+    end
+    issue(ST16, broadcast(256), '0);
+    req_wid = 2'd3; // Poison the live owner as soon as the transfer starts.
+    receive('0);
+    req_wid = 2'd2;
+    issue(LD16, broadcast(256), '0);
+    req_wid = 2'd0;
+    receive('0);
+    for (int warp = 0; warp < 4; warp++) begin
+      req_wid = 2'(warp);
+      issue(GET, '0, '0);
+      receive(broadcast(32'hcc00_0000 + ((warp == 2) ? 1 : warp)));
+    end
+
+    phase_request(0, EXPECT_OP, 8, 1, -1);
+    phase_request(0, EXPECT_OP, 7, 33, -1);
+    phase_request(0, BIND, 7, 0, -1);
+    phase_request(3, ARRIVE, 7, 0, -1);
+    phase_request(3, ARRIVE, 7, 5, -1);
+    phase_request(3, ARRIVE, 7, 4, 0);
+    phase_request(3, ARRIVE, 7, 4, -1);
+    phase_request(1, ARRIVE, 7, 2, -1);
+    phase_request(0, EXPECT_OP, 7, 2, 0);
+    phase_request(0, ARRIVE, 7, 4, 0);
+    phase_request(1, ARRIVE, 7, 4, 0);
+    phase_request(2, ARRIVE, 7, 4, 0);
+    phase_request(0, BIND, 7, 0, 0);
+    phase_request(0, BIND, 7, 0, -1);
+    phase_request(1, BIND, 7, 0, 0);
+    phase_request(2, BIND, 7, 0, -1);
+    phase_request(1, TEST_OP, 7, 2, -1);
+    req_wid = 0;
+    issue(COPY, broadcast(32'h6000_0000), '0);
+    receive('0);
+    test_barrier_stall = 1'b1;
+    req_wid = 1;
+    issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+    receive('0);
+    phase_request(3, TEST_OP, 7, 0, 0);
+    serve_panel(32'h6000_0000, 0, 1'b0, 1'b1);
+    if (simultaneous_credits != 1) $fatal(1, "COPY and MMA failed to settle together");
+    phase_request(3, TEST_OP, 7, 0, 1);
+    phase_request(3, ARRIVE, 7, 1, 1); // Last arrival returns the old phase.
+    phase_request(3, TEST_OP, 7, 1, 1);
+
+    // A tagged rejection uses the third queue slot in submission order.
+    phase_request(0, EXPECT_OP, 4, 3, 0);
+    phase_request(0, ARRIVE, 4, 1, 0);
+    starting_reads = smem_reads;
+    starting_retirements = completions;
+    test_barrier_stall = 1'b1;
+    for (int i = 0; i < 2; i++) begin
+      phase_request(0, BIND, 4, 0, 0);
+      issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
+      receive('0);
+    end
+    phase_request(0, BIND, 4, 0, 0);
+    fork
+      begin
+        issue(MMA, broadcast(A_BASE), broadcast(B_BASE), 32'hffff_fffe);
+      end
+      begin
+        while (!dut.barrier_valid) @(negedge clk);
+        expect_stall(MMA, 4);
+        test_barrier_stall = 1'b0;
+        @(negedge clk);
+        test_barrier_stall = 1'b1;
+      end
+    join
+    receive('1, 3);
+    phase_request(2, TEST_OP, 4, 0, 0);
+    if (completions != starting_retirements + 1) $fatal(1, "malformed MMA overtook its predecessor");
+    test_barrier_stall = 1'b0;
+    issue(WAIT_OP, '0, '0);
+    receive('0);
+    if (completions != starting_retirements + 3 || smem_reads != starting_reads + 48)
+      $fatal(1, "tagged malformed MMA touched operands or lost its event");
+    phase_request(2, TEST_OP, 4, 0, 1);
+
+    phase_request(3, EXPECT_OP, 2, 1, 0);
+    phase_request(3, ARRIVE, 2, 1, 0);
+    phase_request(3, BIND, 2, 0, 0);
+    issue(COPY, broadcast(1), '0);
+    receive('1, 4);
+    phase_request(2, TEST_OP, 2, 0, 1);
+    if (copy_launches != 7 || copy_finishes != 7) $fatal(1, "malformed bound COPY touched memory");
+    phase_request(0, EXPECT_OP, 6, 32, 0);
+    phase_request(0, EXPECT_OP, 6, 1, -1);
+    phase_request(1, BIND, 6, 0, 0);
+    if (busy) $fatal(1, "unused phase registration prevented CTA retirement");
+    cta_clear = 1'b1;
+    @(negedge clk);
+    cta_clear = 1'b0;
+    phase_request(1, BIND, 6, 0, -1);
+    phase_request(2, TEST_OP, 4, 0, 0);
+    for (int warp = 0; warp < 4; warp++) begin
+      req_wid = 2'(warp);
+      issue(GET, '0, '0);
+      receive('1);
+    end
+  endtask
+
   initial begin
     warp_t divergent;
     test_barrier_stall = 1'b0;
     test_smem_rsp_stall = 1'b0;
     rst_n = 1'b0;
+    req_wid = 2'd0;
     dma_req_ready = 1'b0;
     dma_rsp_valid = 1'b0;
     dma_rsp_last = 1'b0;
@@ -767,6 +904,8 @@ module tb_openbpu4_tc;
     check_mxfp4();
     if (accepts != replies) $fatal(1, "MX response count mismatch");
     check_copy();
+    check_phases();
+    if (accepts != replies || busy) $fatal(1, "phase response or final CTA drain mismatch");
     $display("PASS adapter: %0d requests/replies, %0d MMA completions, 14368 BF16 and 2048 MXFP4 cells, 512 raw window words, %0d copied lines, %0d load beats, %0d store beats, %0d wait stall cycles, %0d full-queue stall cycles",
              replies, completions, copy_lines, window_beats, store_beats, wait_stalls, mma_stalls);
     $finish;

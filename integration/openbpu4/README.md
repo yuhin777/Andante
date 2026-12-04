@@ -1,6 +1,6 @@
 # OpenBPU4 tensor path
 
-The integration adds an asynchronous tensor unit to the 32-lane OpenBPU3-SM core. The original MAT4X4 instruction uses its existing execution path. The new instructions use integer registers and share Andante's BF16 and block-scaled MXFP4 dot array, TMEM and completion logic through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The enabled configuration admits a single CTA with one full warp. It owns a 64 KiB operand scratchpad and a 512-column TMEM partition for 32 × 64 FP32 output tiles.
+The integration adds an asynchronous tensor unit to the 32-lane OpenBPU3-SM core. The original MAT4X4 instruction uses its existing execution path. The new instructions use integer registers and share Andante's BF16 and block-scaled MXFP4 dot array, TMEM and completion logic through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The enabled configuration admits one CTA with up to four full warps. It owns a 64 KiB operand scratchpad and a 512-column TMEM partition for 32 × 64 FP32 output tiles.
 
 ## Warp instructions
 
@@ -34,6 +34,14 @@ Pack eight E2M1 values per 32-bit word, with increasing K from the least signifi
 For custom-2 funct7=1, funct3=0 launches a copy of one native 3,072-byte panel. All lanes supply the same 64-byte-aligned physical global address in rs1 and a 128-byte-aligned scratchpad byte offset in rs2. Both complete ranges must fit. The host reads immutable panel data through its physical data-memory port. Populate a globally visible source before issuing COPY.
 
 A copy returns zero on descriptor acceptance. The engine reads 48 eight-beat bursts and writes 24 complete lines to the same scratchpad that feeds the MMA. Funct3=1 waits for the last local write. This wait and the MMA wait track their own operation. An independent MMA can read its complete A and B panels while a copy fills a disjoint buffer. A conflicting MMA waits until the copied panel is ready. A copy request presented while the engine is full stays pending. END drains both engines.
+
+### Multi-warp CTA phases
+
+START accepts a uniform warp count in rs1. Values 1–4 launch that many 32-lane warps, and x0 retains the original one-warp launch. An oversized count advances past START without allocating a CTA. Logical thread IDs span zero through `32 * warp_count - 1`. The CTA shares TMEM and scratchpad while each warp has its own x16 staging registers.
+
+The CTA owns eight phase slots. With custom-2 funct7=1, rs1 selects a slot. EXPECT (funct3=2) registers the count of outstanding transactions supplied in rs2, up to 32 per slot. ARRIVE (3) takes a participant count in rs2 and returns the phase before the arrival. Each participating warp arrives once. BIND (4) reserves one event for this warp's next COPY or MMA. A bound command carries its slot through completion, including an ordered rejected MMA. TEST (5) takes the saved phase and returns one when the slot has changed phase. The software wait loop polls TEST and leaves the shared execution port available between queries.
+
+A phase changes after all participants have arrived and the last registered event has settled. A completed phase can be observed on the following rising edge. Before reusing its slot, software synchronizes the participants that still need to observe the previous phase. The last warp's exit releases ownership of the shared state.
 
 ## Run on the RTX 5080
 
