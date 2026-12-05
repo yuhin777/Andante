@@ -1,0 +1,115 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3248,6 +3248,27 @@
+   thread->set_operand_value(pI->dst(), policy, B64_TYPE, thread, pI);
+ }
+ 
++// Every finite E4M3 value is exactly representable in binary16.
++static uint16_t e4m3_to_f16_bits(uint8_t byte) {
++  const uint16_t sign = (byte & 0x80u) << 8;
++  unsigned exponent = (byte >> 3) & 0xfu;
++  unsigned fraction = byte & 7u;
++  if ((byte & 0x7fu) == 0x7fu) return 0x7fffu;  // Canonical NaN.
++  if (exponent == 0) {
++    if (fraction == 0) return sign;
++    // E4M3 subnormals have exponent -6 and no implicit leading one.
++    exponent = 9;  // -6 with the binary16 bias.
++    while (fraction < 8) {
++      fraction <<= 1;
++      --exponent;
++    }
++    fraction -= 8;
++  } else {
++    exponent += 8;  // Rebase from bias 7 to bias 15.
++  }
++  return sign | (exponent << 10) | (fraction << 7);
++}
++
+ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   const operand_info &dst = pI->dst();
+   const operand_info &src1 = pI->src1();
+@@ -3265,6 +3286,24 @@
+       type_info_key::type_decode(from_type, from_width, from_sign);
+   unsigned dst_fmt = type_info_key::type_decode(to_type, to_width, to_sign);
+ 
++  if (from_type == E4M3X2_TYPE || to_type == E4M3X2_TYPE) {
++    if (from_type != E4M3X2_TYPE || to_type != F16X2_TYPE ||
++        rounding_mode != RN_OPTION || saturation_mode || pI->is_neg() ||
++        pI->get_num_operands() != 2) {
++      fprintf(stderr, "Unsupported packed E4M3 conversion: %s\n",
++              pI->to_string().c_str());
++      abort();
++    }
++    const ptx_reg_t packed =
++        thread->get_operand_value(src1, dst, B16_TYPE, thread, 1);
++    const uint32_t lo = e4m3_to_f16_bits(packed.u16 & 0xffu);
++    const uint32_t hi = e4m3_to_f16_bits(packed.u16 >> 8);
++    ptx_reg_t result{};
++    result.u32 = lo | (hi << 16);
++    thread->set_operand_value(dst, result, to_type, thread, pI);
++    return;
++  }
++
+   // Special handling for cvt.f16x2.f32: convert two f32 sources to one f16x2 destination
+   if (to_type == F16X2_TYPE && from_type == F32_TYPE) {
+ 
+@@ -3320,7 +3359,7 @@
+     printf("  Instruction: %s\n", pI->to_string().c_str());
+     printf("  From type: %s, To type: %s\n",
+            decode_token(from_type), decode_token(to_type));
+-    printf("  Only cvt.f16x2.f32 is currently supported\n");
++    printf("  Supported f16x2 conversions: cvt.f16x2.f32 and cvt.rn.f16x2.e4m3x2\n");
+     abort();
+   }
+ 
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -356,6 +356,7 @@
+ \.f16x2  TC;  return F16X2_TYPE;
+ \.bf16  TC;  return BF16_TYPE;
+ \.tf32  TC;  return TF32_TYPE;
++\.e4m3x2  TC;  return E4M3X2_TYPE;
+ \.e4m3  TC;  return E4M3_TYPE;
+ \.e5m2  TC;  return E5M2_TYPE;
+ \.f32x2  TC;  return F32X2_TYPE;
+--- a/src/cuda-sim/ptx.y
++++ b/src/cuda-sim/ptx.y
+@@ -286,6 +286,7 @@
+ %token	X1_OPTION;
+ %token	X2_OPTION;
+ %token	X4_OPTION;
++%token  E4M3X2_TYPE
+ %type <int_value> function_decl_header
+ %type <ptr_value> function_decl
+ %type <ptr_value> vector_identifier_list
+@@ -501,6 +502,7 @@
+ 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
+ 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
+ 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
++	| E4M3X2_TYPE { recognizer->add_scalar_type_spec( E4M3X2_TYPE ); }
+ 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
+ 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
+ 	| F32_TYPE   { recognizer->add_scalar_type_spec( F32_TYPE ); }
+--- a/src/cuda-sim/ptx_ir.cc
++++ b/src/cuda-sim/ptx_ir.cc
+@@ -1114,6 +1114,10 @@
+       size = 8;
+       basic_type = 0;
+       return 12;
++    case E4M3X2_TYPE:
++      size = 16;
++      basic_type = -1;
++      return 24;
+     case E4M3_TYPE:
+       size = 8;
+       basic_type = -1;
+--- a/src/cuda-sim/ptx_parser.cc
++++ b/src/cuda-sim/ptx_parser.cc
+@@ -612,6 +612,7 @@
+     case U16_TYPE:
+     case F16_TYPE:
+     case BF16_TYPE:
++    case E4M3X2_TYPE:
+       g_size = 2;
+       break;
+     case B32_TYPE:

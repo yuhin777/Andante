@@ -1,0 +1,16 @@
+artifact-direct-launch.patch
+artifact-maxntid.patch
+artifact-cachepolicy.patch
+artifact-cvt-e4m3x2.patch
+artifact-cvt-bf16x2.patch
+artifact-hex-unsigned.patch
+artifact-cvt-bf16-widen.patch
+artifact-cvt-bf16-narrow.patch
+artifact-mbarrier-arrive-token.patch
+artifact-tma-linear-lanes.patch
+artifact-cvt-e4m3x2-pack.patch
+artifact-prmt-source-words.patch
+artifact-mma-e4m3-k32.patch
+artifact-setp-bit-width.patch
+artifact-mbarrier-tx-balance.patch
+artifact-mma-mxf4-k64.patch

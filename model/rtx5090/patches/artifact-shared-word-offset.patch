@@ -1,0 +1,195 @@
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -599,6 +599,172 @@
+   return selector;
+ }
+ 
++// Track affine register sums between control transfers. A previous valid shared
++// load proves that its base names a local address for the participating lanes.
++namespace {
++using symbols = std::vector<const symbol *>;
++
++symbols explicit_registers(const operand_info &op) {
++  symbols result;
++  if (op.is_vector()) {
++    for (unsigned i = 0; i < op.get_vect_nelem(); ++i) {
++      const symbol *sym = op.vec_symbol(i);
++      if (sym && sym->is_reg()) result.push_back(sym);
++    }
++  } else if ((op.get_type() == reg_t || op.get_type() == symbolic_t || op.get_type() == address_t ||
++              op.get_type() == memory_t) && !op.is_immediate_address()) {
++    const symbol *sym = op.get_symbol();
++    if (sym && sym->is_reg()) result.push_back(sym);
++  }
++  return result;
++}
++
++bool plain_word_register(const operand_info &op) {
++  return (op.get_type() == reg_t || op.get_type() == symbolic_t) &&
++         op.get_symbol() && op.get_symbol()->is_reg() && op.get_symbol()->get_size_in_bytes() == 4 &&
++         !op.get_operand_lohi() && !op.get_operand_neg() &&
++         !op.get_double_operand_type();
++}
++
++bool plain_word_add(const ptx_instruction *i) {
++  if (i->get_opcode() != ADD_OP || i->has_pred() || i->get_num_operands() != 3 ||
++      !i->get_options().empty() ||
++      (i->get_type() != S32_TYPE && i->get_type() != U32_TYPE) ||
++      !plain_word_register(i->dst()) || !plain_word_register(i->src1())) return false;
++  const auto &b = i->src2();
++  return plain_word_register(b) || b.get_type() == int_t || b.get_type() == unsigned_t;
++}
++
++bool scalar_shared_word_load(const ptx_instruction *i) {
++  if (i->get_opcode() != LD_OP || i->has_pred() || i->get_num_operands() != 2 ||
++      i->get_space().get_type() != shared_space || !plain_word_register(i->dst()) ||
++      (i->get_type() != B32_TYPE && i->get_type() != S32_TYPE &&
++       i->get_type() != U32_TYPE)) return false;
++  const auto &addr = i->src1();
++  return addr.is_memory_operand() && !addr.is_immediate_address() &&
++         !addr.get_operand_lohi() && !addr.get_operand_neg() &&
++         addr.get_addr_offset() >= 0 && addr.get_addr_offset() < 131072 &&
++         addr.get_symbol() && addr.get_symbol()->is_reg() &&
++         addr.get_symbol()->get_size_in_bytes() == 4;
++}
++
++bool control_boundary(const ptx_instruction *i) {
++  switch (i->get_opcode()) {
++    case BRA_OP: case BRX_OP: case CALL_OP: case CALLP_OP: case RET_OP:
++    case RETP_OP: case BREAK_OP: case BREAKADDR_OP: case EXIT_OP: case SSY_OP:
++      return true;
++    default: return i->is_label();
++  }
++}
++
++struct word_sum {
++  std::vector<unsigned> terms;
++  uint32_t offset = 0;
++  std::set<ptx_instruction *> adds;
++};
++struct shared_base { const symbol *reg; uint32_t offset; };
++}  // namespace
++
++void function_info::lower_shared_word_addresses() {
++  std::map<const symbol *, unsigned> references;
++  // Function arguments and return operands are observable across the call ABI.
++  for (unsigned k = 0; k < num_args(); ++k) ++references[get_arg(k)];
++  if (has_return()) ++references[get_return_var()];
++  for (const auto *i : m_instructions) {
++    if (i->has_return())
++      for (const auto *r : explicit_registers(i->m_return_var)) ++references[r];
++    for (const auto &op : i->get_operands()) {
++      // PTXPlus address updates and special operands can hide register writes.
++      if (op.get_double_operand_type() > 0 || op.is_memory_operand2()) return;
++      for (const auto *r : explicit_registers(op)) ++references[r];
++    }
++    if (i->has_pred()) ++references[i->get_pred().get_symbol()];
++  }
++
++  unsigned version = 0;
++  std::map<const symbol *, word_sum> values;
++  std::map<std::vector<unsigned>, std::vector<shared_base>> bases;
++  std::set<ptx_instruction *> may_be_dead;
++  auto read = [&](const symbol *r) {
++    auto &v = values[r];
++    if (v.terms.empty()) v.terms.push_back(++version);
++    return v;
++  };
++  unsigned redirected = 0;
++  for (auto *i : m_instructions) {
++    if (control_boundary(i)) {
++      bases.clear(); values.clear();
++      continue;
++    }
++    if (plain_word_add(i)) {
++      const auto &b = i->src2();
++      auto v = read(i->src1().get_symbol());
++      if (b.is_reg()) {
++        const auto w = read(b.get_symbol());
++        v.terms.insert(v.terms.end(), w.terms.begin(), w.terms.end());
++        v.adds.insert(w.adds.begin(), w.adds.end());
++        v.offset += w.offset;
++      } else {
++        v.offset += static_cast<uint32_t>(b.get_literal_value().u64);
++      }
++      const auto *dst = i->dst().get_symbol();
++      if (v.terms.size() > 4) { values.erase(dst); continue; }
++      std::sort(v.terms.begin(), v.terms.end());
++      v.adds.insert(i);
++      values[dst] = std::move(v);
++      continue;
++    }
++    if (scalar_shared_word_load(i)) {
++      const auto &addr = i->src1();
++      const auto *base = addr.get_symbol();
++      const auto v = read(base);
++      auto &available = bases[v.terms];
++      bool changed = false;
++      for (const auto &a : available) {
++        auto current = values.find(a.reg);
++        if (base == a.reg || current == values.end() || v.adds.empty() ||
++            current->second.terms != v.terms || current->second.offset != a.offset) continue;
++        const uint32_t displacement = v.offset + static_cast<uint32_t>(addr.get_addr_offset()) - a.offset;
++        if (displacement >= 131072 || displacement % 4) continue;
++        operand_info address(a.reg, displacement, gpgpu_ctx);
++        address.make_memory_operand();
++        i->m_operands[1] = address;
++        --references[base]; ++references[a.reg];
++        may_be_dead.insert(v.adds.begin(), v.adds.end());
++        ++redirected;
++        changed = true;
++        break;
++      }
++      if (!changed) available.push_back({base, v.offset});
++      values.erase(i->dst().get_symbol());
++      continue;
++    }
++    // Other shared reads/writes can use a base without changing its register.
++    if (i->get_opcode() == ST_OP) continue;
++    if (i->get_opcode() == LD_OP && i->get_num_operands()) {
++      for (const auto *r : explicit_registers(i->dst())) values.erase(r);
++      continue;
++    }
++    // A conservative invalidation also covers vector and predicate outputs.
++    for (const auto &op : i->get_operands())
++      for (const auto *r : explicit_registers(op)) values.erase(r);
++  }
++
++  std::set<ptx_instruction *> dead;
++  for (auto it = m_instructions.rbegin(); it != m_instructions.rend(); ++it) {
++    auto *i = *it;
++    if (!may_be_dead.count(i) || references[i->dst().get_symbol()] != 1) continue;
++    dead.insert(i);
++    for (const auto &op : i->get_operands())
++      for (const auto *r : explicit_registers(op)) --references[r];
++  }
++  if (redirected) {
++    m_instructions.remove_if([&](ptx_instruction *i) { return dead.count(i); });
++    printf("GPGPU-Sim PTX: folded %u shared addresses, %zu dead ADDs in %s\n",
++           redirected, dead.size(), m_name.c_str());
++  }
++}
++
+ void function_info::ptx_assemble() {
+   if (m_assembled) {
+     return;
+@@ -633,6 +799,9 @@
+              folded, m_name.c_str());
+   }
+ 
++  if (m_symtab->get_ptx_version().is_sm120_target())
++    lower_shared_word_addresses();
++
+   // get the instructions into instruction memory...
+   unsigned num_inst = m_instructions.size();
+   m_instr_mem_size = MAX_INST_SIZE * (num_inst + 1);
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1465,6 +1465,7 @@
+ 
+   void recognize_dynamic_shared_mem();
+   void ptx_assemble();
++  void lower_shared_word_addresses();
+ 
+   unsigned ptx_get_inst_op(ptx_thread_info *thread);
+   void add_param(const char *name, struct param_t value) {

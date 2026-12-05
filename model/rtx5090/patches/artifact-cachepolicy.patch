@@ -1,0 +1,44 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3230,6 +3230,24 @@
+   }
+ }
+ 
++void createpolicy_first_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
++  ptx_reg_t f{};
++  f.f32 = 1.0f;
++  if (pI->get_num_operands() > 1) {
++    const auto &src = pI->src1();
++    f = thread->get_operand_value(src, pI->dst(), F32_TYPE, thread, 1);
++    if (src.get_type() == double_op_t) {
++      const float narrowed = static_cast<float>(f.f64);
++      f.u64 = 0;
++      f.f32 = narrowed;
++    }
++  }
++  assert(f.f32 == 1.0f && "only full-fraction evict-first is modeled");
++  ptx_reg_t policy{};
++  policy.u64 = (uint64_t{1} << 32) | f.u32;
++  thread->set_operand_value(pI->dst(), policy, B64_TYPE, thread, pI);
++}
++
+ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   const operand_info &dst = pI->dst();
+   const operand_info &src1 = pI->src1();
+--- a/src/cuda-sim/opcodes.def
++++ b/src/cuda-sim/opcodes.def
+@@ -159,3 +159,4 @@
+ OP_W_DEF(ELECT_OP,elect_impl,"elect",1,3)
+ OP_W_DEF(LDMATRIX_OP,ldmatrix_impl,"ldmatrix",1,5)
+ OP_W_DEF(STMATRIX_OP,stmatrix_impl,"stmatrix",0,5)
++OP_DEF(CREATEPOLICY_FIRST_OP,createpolicy_first_impl,"createpolicy.fractional.L2::evict_first",1,1)
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -80,6 +80,7 @@
+ %x IN_DEBUG_SECTION
+ %%
+ 
++createpolicy\.fractional\.L2::evict_first TC; yylval->int_value = CREATEPOLICY_FIRST_OP; return OPCODE;
+ abs	TC; yylval->int_value = ABS_OP; return OPCODE;
+ add	TC; yylval->int_value = ADD_OP; return OPCODE;
+ addp	TC; yylval->int_value = ADDP_OP; return OPCODE;

@@ -1,0 +1,147 @@
+diff --git a/configs/SM120_RTX5090/gpgpusim.config b/configs/SM120_RTX5090/gpgpusim.config
+--- a/configs/SM120_RTX5090/gpgpusim.config
++++ b/configs/SM120_RTX5090/gpgpusim.config
+@@ -233,3 +233,4 @@
+ # sass_ptxline/ and auto-loads the single .rules file in this config/run
+ # directory.
+ -gpgpu_ptx_reorder_sass_guided 0
++-gpgpu_sm120_scalar_shared_word_service 1
+diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -246,6 +246,12 @@
+     return ((addr / WORD_SIZE) % num_shmem_bank);
+   }
+   unsigned mem_warp_parts;
++  bool sm120_scalar_shared_word_service = false;
++  static constexpr unsigned sm120_word_return_base = 23;
++  bool use_sm120_shared_word_service() const {
++    return sm120_scalar_shared_word_service && warp_size == 32 &&
++           num_shmem_bank == 32 && mem_warp_parts == 1 && !shmem_limited_broadcast;
++  }
+   mutable unsigned gpgpu_shmem_size;
+   char *gpgpu_shmem_option;
+   std::vector<unsigned> shmem_opt_list;
+@@ -990,6 +996,7 @@
+   unsigned incount;
+   unsigned char is_vectorin;
+   unsigned char is_vectorout;
++  bool scalar_sm120_shared_word_load = false;
+   int pred;  // predicate register number
+   int ar1, ar2;
+   // register number for bank conflict evaluation
+@@ -1216,6 +1223,8 @@
+   }
+ 
+   bool has_dispatch_delay() { return cycles > 0; }
++  unsigned shared_word_bank_waves = 0;
++  unsigned shared_word_return_depth = 0;
+ 
+   void print(FILE *fout) const;
+   unsigned get_uid() const { return m_uid; }
+diff --git a/src/abstract_hardware_model.cc b/src/abstract_hardware_model.cc
+--- a/src/abstract_hardware_model.cc
++++ b/src/abstract_hardware_model.cc
+@@ -416,8 +416,18 @@
+         }
+       }
+       assert(total_accesses > 0 && total_accesses <= m_config->warp_size);
+-      cycles = total_accesses;  // shared memory conflicts modeled as larger
+-                                // initiation interval
++      cycles = total_accesses;
++      if (scalar_sm120_shared_word_load && m_config->use_sm120_shared_word_service()) {
++        // One distinct word per bank per cycle. The return path carries
++        // sixteen 32-bit lane values per cycle, including broadcasts.
++        shared_word_bank_waves = total_accesses;
++        const unsigned payload_cycles = (active_count() + 15) / 16;
++        cycles = std::max(total_accesses, payload_cycles);
++        // Additional same-bank words cost two cycles on the dependence chain.
++        // Charge only the part after dispatch to the return pipeline.
++        shared_word_return_depth = core_config::sm120_word_return_base +
++                                   2 * total_accesses - cycles;
++      }
+       m_config->gpgpu_ctx->stats->ptx_file_line_stats_add_smem_bank_conflict(
+           pc, total_accesses);
+       break;
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -409,6 +409,9 @@
+                          "l1 banks hashing function", "0");
+   option_parser_register(opp, "-gpgpu_l1_latency", OPT_UINT32,
+                          &m_L1D_config.l1_latency, "L1 Hit Latency", "1");
++  option_parser_register(opp, "-gpgpu_sm120_scalar_shared_word_service", OPT_BOOL,
++                         &sm120_scalar_shared_word_service,
++                         "Use SM120 scalar shared-word bank and return service", "0");
+   option_parser_register(opp, "-gpgpu_smem_latency", OPT_UINT32, &smem_latency,
+                          "smem Latency", "3");
+   option_parser_register(opp, "-gpgpu_cache:dl1PrefL1", OPT_CSTR,
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -3334,15 +3334,18 @@
+ 
+   if (inst.active_count() == 0) return true;
+ 
+-  if (inst.has_dispatch_delay()) {
++  const bool word_service = inst.shared_word_return_depth != 0;
++  const bool bank_delay = !word_service || inst.shared_word_bank_waves > 1;
++  if (inst.has_dispatch_delay() && (!word_service || inst.shared_word_bank_waves)) {
+     m_stats->gpgpu_n_shmem_bank_access[m_sid]++;
++    if (word_service) --inst.shared_word_bank_waves;
+   }
+ 
+   bool stall = inst.dispatch_delay();
+   if (stall) {
+     fail_type = S_MEM;
+-    rc_fail = BK_CONF;
+-    m_stats->gpgpu_n_shmem_bkconflict++;
++    rc_fail = bank_delay ? BK_CONF : DATA_PORT_STALL;
++    if (bank_delay) m_stats->gpgpu_n_shmem_bkconflict++;
+   } else
+     rc_fail = NO_RC_FAIL;
+   return !stall;
+@@ -4173,7 +4176,11 @@
+                      Scoreboard *scoreboard, const shader_core_config *config,
+                      const memory_config *mem_config, shader_core_stats *stats,
+                      unsigned sid, unsigned tpc, gpgpu_sim *gpu)
+-    : pipelined_simd_unit(NULL, config, config->smem_latency, core, 0),
++    : pipelined_simd_unit(NULL, config,
++                          config->use_sm120_shared_word_service() ?
++                            std::max(config->smem_latency,
++                                     core_config::sm120_word_return_base + config->warp_size) :
++                            config->smem_latency, core, 0),
+       m_next_wb(config),
+       m_gpu(gpu) {
+   assert(config->smem_latency > 1);
+@@ -4471,9 +4478,11 @@
+     unsigned warp_id = pipe_reg.warp_id();
+     if (pipe_reg.is_load()) {
+       if (pipe_reg.space.get_type() == shared_space) {
+-        if (m_pipeline_reg[m_config->smem_latency - 1]->empty()) {
+-          // new shared memory request
+-          move_warp(m_pipeline_reg[m_config->smem_latency - 1], m_dispatch_reg);
++        const unsigned depth = pipe_reg.shared_word_return_depth ?
++                                   pipe_reg.shared_word_return_depth : m_config->smem_latency;
++        if (m_pipeline_reg[depth - 1]->empty()) {
++          // A paid load stays in dispatch while its return stage is occupied.
++          move_warp(m_pipeline_reg[depth - 1], m_dispatch_reg);
+           m_dispatch_reg->clear();
+         }
+       } else {
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -1808,6 +1808,12 @@
+   ar1 = 0;
+   ar2 = 0;
+   space = m_space_spec;
++  scalar_sm120_shared_word_load =
++      m_opcode == LD_OP && space.get_type() == shared_space &&
++      !dst().is_vector() && dst().is_reg() && !dst().get_symbol()->is_non_arch_reg() &&
++      (get_type() == U32_TYPE || get_type() == S32_TYPE ||
++       get_type() == B32_TYPE || get_type() == F32_TYPE) &&
++      m_symbol_table->get_ptx_version().is_sm120_target();
+   memory_op = no_memory_op;
+   data_size = 0;
+   if (m_opcode == CP_ASYNC_OP || m_opcode == CP_ASYNC_COMMIT_OP ||

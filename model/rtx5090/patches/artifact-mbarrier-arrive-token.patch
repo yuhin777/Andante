@@ -1,0 +1,38 @@
+--- a/src/gpgpu-sim/flash/mbarrier.cc
++++ b/src/gpgpu-sim/flash/mbarrier.cc
+@@ -384,8 +384,13 @@
+     if (is_arrive && is_expect_tx) {
+       assert(pI->get_num_operands() == 3);
+       const operand_info &phase_op = pI->dst();
+-      assert(phase_op.name() == "_" &&
+-             "Only support sink reg for mbarrier.arrive");
++      if (phase_op.name() != "_" &&
++          (!phase_op.is_reg() || pI->get_type() != B64_TYPE ||
++           !is_shared_level() || thread->get_gpu()->is_functional_sim())) {
++        fprintf(stderr, "A named arrive.expect_tx result requires a shared CTA "
++                        "barrier in detailed mode: %s\n", pI->to_string().c_str());
++        abort();
++      }
+ 
+       addr = get_u32_value(pI->src1());
+       expected_tx_count = get_u32_value(pI->src2());
+@@ -691,6 +696,19 @@
+         m_mbarrier_manager.expect_tx(m_shader->get_gpu(), thread_index, addr,
+                                      count);
+ 
++        const auto &dst = pI->dst();
++        if (dst.name() != "_") {
++          // A token identifies this barrier's phase before this lane arrives.
++          // The manager serializes active lanes during issue, before the warp
++          // can issue a consumer or recycle its hardware thread slots.
++          const auto *bar = m_mbarrier_manager.get_mbarrier(logical_cta_id, addr);
++          assert(bar);
++          ptx_reg_t token{};
++          token.u64 = (static_cast<uint64_t>(bar->m_id) << 32) |
++                      static_cast<uint32_t>(bar->m_phase);
++          auto *thread = m_shader->get_thread_info()[warp_id * warp_size + lane];
++          thread->set_operand_value(dst, token, B64_TYPE, thread, pI);
++        }
+         auto released_warps = m_mbarrier_manager.arrive(
+             m_shader->get_gpu(), thread_index, addr, arrival_count);
+         release_warps(released_warps);

@@ -1,0 +1,92 @@
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -562,11 +562,77 @@
+   }
+ }
+ 
++// On SM120 the half-to-float instruction can select either half of its
++// 32-bit source register. Only use that form for a closed unpack/convert
++// scope. A label, nested use, predication or escaping destination retains
++// the original instruction stream.
++static int local_half_selector(const ptx_instruction *split,
++                               const ptx_instruction *convert) {
++  if (split->get_opcode() != MOV_OP || convert->get_opcode() != CVT_OP ||
++      split->has_pred() || convert->has_pred() ||
++      split->get_num_operands() != 2 || convert->get_num_operands() != 2 ||
++      !convert->dst().is_reg() ||
++      split->get_type() != B32_TYPE || convert->get_type() != F32_TYPE ||
++      convert->get_type2() != F16_TYPE || !split->dst().is_vector() ||
++      split->dst().get_vect_nelem() != 2 || !split->src1().is_reg() ||
++      !convert->src1().is_reg() || split->dst().vec_symbol(0) == split->dst().vec_symbol(1) ||
++      split->src1().get_symbol()->get_size_in_bytes() != 4 ||
++      convert->dst().get_symbol()->get_size_in_bytes() != 4 ||
++      split->src1().get_operand_lohi() ||
++      convert->src1().get_operand_lohi() || split->src1().get_operand_neg() ||
++      convert->src1().get_operand_neg())
++    return 0;
++
++  const symbol_table *scope = split->get_symbol_table();
++  if (scope != convert->get_symbol_table()) return 0;
++  symbol_table *outer = split->get_symbol_table()->get_parent();
++  if (!outer) return 0;
++  int selector = 0;
++  const symbol *source = convert->src1().get_symbol();
++  for (int i = 0; i < 2; ++i) {
++    const symbol *half = split->dst().vec_symbol(i);
++    if (!half->is_reg() || half->type()->get_key().scalar_type() != F16_TYPE ||
++        half == outer->lookup(half->name().c_str()))
++      return 0;
++    if (half == source) selector = i + 1;
++  }
++  return selector;
++}
++
+ void function_info::ptx_assemble() {
+   if (m_assembled) {
+     return;
+   }
+ 
++  if (m_symtab->get_ptx_version().is_sm120_target()) {
++    std::map<symbol_table *, unsigned> scope_sizes;
++    for (ptx_instruction *inst : m_instructions) {
++      for (symbol_table *scope = inst->get_symbol_table();
++           scope && scope != m_symtab; scope = scope->get_parent())
++        ++scope_sizes[scope];
++    }
++    unsigned folded = 0;
++    for (auto split = m_instructions.begin(); split != m_instructions.end();) {
++      auto convert = std::next(split);
++      if (convert == m_instructions.end()) break;
++      if (scope_sizes[(*split)->get_symbol_table()] == 2) {
++        const int selector = local_half_selector(*split, *convert);
++        if (selector) {
++          auto &input = (*convert)->m_operands[1];
++          input = (*split)->src1();
++          input.set_operand_lohi(selector);
++          split = m_instructions.erase(split);
++          ++folded;
++          continue;
++        }
++      }
++      ++split;
++    }
++    if (folded)
++      printf("GPGPU-Sim PTX: lowered %u scoped register-half conversions in %s\n",
++             folded, m_name.c_str());
++  }
++
+   // get the instructions into instruction memory...
+   unsigned num_inst = m_instructions.size();
+   m_instr_mem_size = MAX_INST_SIZE * (num_inst + 1);
+--- a/src/cuda-sim/ptx_sim.h
++++ b/src/cuda-sim/ptx_sim.h
+@@ -371,6 +371,9 @@
+     assert(m_valid);
+     return m_ptx_version;
+   }
++  bool is_sm120_target() const {
++    return m_sm_version_str == "sm_120" || m_sm_version_str == "sm_120a";
++  }
+   unsigned target() const {
+     assert(m_valid && m_sm_version_valid);
+     return m_sm_version;

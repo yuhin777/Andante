@@ -1,0 +1,114 @@
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -1028,6 +1028,7 @@
+  public:
+   // These refer to the verified, immutable site in the assembled PTX function.
+   bool is_mxf4_k64 = false;
++  bool is_e4m3_k32 = false;
+   unsigned native_k64_uid = 0;
+   const std::map<unsigned, unsigned> *native_k64_predecessors = nullptr;
+   // constructors
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -1709,6 +1709,17 @@
+             input_type = *it;
+           }
+ 
++          if (shape == flash_gpgpu_sim::MMA_M16N8K32 &&
++              m_symbol_table->get_ptx_version().is_sm120_target() &&
++              m_mma_layout_a == flash_gpgpu_sim::MMA_ROW_COL && !get_mma_saturate() &&
++              get_num_operands() == 4 &&
++              m_scalar_type == std::list<int>{F32_TYPE, E4M3_TYPE, E4M3_TYPE, F32_TYPE}) {
++            is_e4m3_k32 = true;
++            initiation_interval = flash_gpgpu_sim::e4m3_k32_dispatch_interval;
++            latency = flash_gpgpu_sim::e4m3_k32_result_latency;
++            op = TENSOR_CORE_OP;
++            break;
++          }
+           if (shape == flash_gpgpu_sim::MMA_M16N8K64 &&
+               m_mma_layout_a == flash_gpgpu_sim::MMA_ROW_COL && !get_mma_saturate() &&
+               get_num_operands() == 10 &&
+--- a/src/gpgpu-sim/flash/mma/tensor_mma.h
++++ b/src/gpgpu-sim/flash/mma/tensor_mma.h
+@@ -44,6 +44,10 @@
+ // SM120 dense UE8M0 block-scaled m16n8k64 timing, in SM cycles.
+ constexpr unsigned mxf4_k64_result_latency = 25;
+ constexpr unsigned mxf4_k64_initiation_interval = 16;
++// Mixed SM120 QMMA/OMMA can overlap. Only a second QMMA must wait 32 cycles.
++constexpr unsigned e4m3_k32_result_latency = 32;
++constexpr unsigned e4m3_k32_dispatch_interval = 16;
++constexpr unsigned e4m3_k32_recovery_interval = 32;
+ 
+ enum mma_shape_type {
+   // SM75 (Turing) and SM80 (Ampere)
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -3786,13 +3786,27 @@
+   return !is_wgmma_warpgroup_opcode(wgmma_opcode(&inst));
+ }
+ 
++bool tensor_core::dense_k32_available(const warp_inst_t &inst) const {
++  if (!inst.is_e4m3_k32) return true;
++  const auto *gpu = m_core->get_gpu();
++  return gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle >= m_dense_k32_ready;
++}
++
++void tensor_core::reserve_dense_k32(const warp_inst_t &inst) {
++  if (inst.is_e4m3_k32) {
++    const auto *gpu = m_core->get_gpu();
++    m_dense_k32_ready = gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle +
++                        flash_gpgpu_sim::e4m3_k32_recovery_interval;
++  }
++}
++
+ bool tensor_core::can_issue(const warp_inst_t &inst) const {
+   if (inst.op != TENSOR_CORE_OP) return false;
+   if (issue_queue_enabled_for(inst)) {
+     return m_issue_queue.size() <
+            m_config->gpgpu_tensor_core_issue_queue_depth;
+   }
+-  return pipelined_simd_unit::can_issue(inst);
++  return dense_k32_available(inst) && pipelined_simd_unit::can_issue(inst);
+ }
+ 
+ bool tensor_core::stallable() const {
+@@ -3835,8 +3849,8 @@
+   if (!m_dispatch_reg->empty() || m_issue_queue.empty()) return;
+ 
+   const warp_inst_t &next_inst = m_issue_queue.front();
+-  if (occupied.test(next_inst.latency)) return;
+-
++  if (!dense_k32_available(next_inst) || occupied.test(next_inst.latency)) return;
++  reserve_dense_k32(next_inst);
+   *m_dispatch_reg = next_inst;
+   m_issue_queue.pop_front();
+   occupied.set(m_dispatch_reg->latency);
+@@ -3911,6 +3925,7 @@
+     (*ready_reg)->clear();
+     return;
+   }
++  reserve_dense_k32(**ready_reg);
+   pipelined_simd_unit::issue(source_reg);
+ }
+ 
+@@ -5336,7 +5351,8 @@
+   max_int_latency = std::max(int_latency[1], int_latency[5]);
+   max_dp_latency = dp_latency[1];
+   max_tensor_core_latency = std::max({tensor_latency_max, wgmma_latency_max,
+-                                      flash_gpgpu_sim::mxf4_k64_result_latency});
++                                      flash_gpgpu_sim::mxf4_k64_result_latency,
++                                      flash_gpgpu_sim::e4m3_k32_result_latency});
+   max_tma_latency = tma_latency;
+   max_cp_async_latency = std::max(cp_async_latency, cp_async_commit_latency);
+   max_cp_async_latency = std::max(max_cp_async_latency, cp_async_wait_latency);
+--- a/src/gpgpu-sim/shader.h
++++ b/src/gpgpu-sim/shader.h
+@@ -1412,5 +1412,8 @@
+ 
+  private:
+   bool issue_queue_enabled_for(const warp_inst_t &inst) const;
++  bool dense_k32_available(const warp_inst_t &inst) const;
++  void reserve_dense_k32(const warp_inst_t &inst);
++  unsigned long long m_dense_k32_ready = 0;
+   std::deque<warp_inst_t> m_issue_queue;
+ };

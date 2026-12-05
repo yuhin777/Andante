@@ -1,0 +1,19 @@
+diff --git a/src/gpgpu-sim/flash/mbarrier.cc b/src/gpgpu-sim/flash/mbarrier.cc
+--- a/src/gpgpu-sim/flash/mbarrier.cc
++++ b/src/gpgpu-sim/flash/mbarrier.cc
+@@ -188,12 +188,10 @@ mbarrier_manager_t::complete_tx(gpgpu_sim *gpu,
+                thread_index.sw_cta_id, thread_index.sw_warp_id, mbarrier->m_id,
+                (unsigned)addr, completed_tx_count, mbarrier->m_tx_count);
+ 
+-  if (completed_tx_count >= mbarrier->m_tx_count) {
+-    mbarrier->m_tx_count = 0;
+-  } else {
+-    mbarrier->m_tx_count -= completed_tx_count;
+-  }
++  // PTX tx-count is signed. Another warp's copy may finish before the
++  // producer registers the expected bytes for this phase.
++  mbarrier->m_tx_count -= completed_tx_count;
+   return try_advance(gpu, thread_index, mbarrier);
+ }
+ 
+ void mbarrier_manager_t::expect_tx(gpgpu_sim *gpu,
