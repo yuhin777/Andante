@@ -1,0 +1,11 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -5226,7 +5226,7 @@
+   src2_data = thread->get_operand_value(src2, dst, i_type, thread, 1);
+   src3_data = thread->get_operand_value(src3, dst, i_type, thread, 1);
+ 
+-  tmpdata.s64 = src1_data.s32 | (src2_data.s64 << 32);
++  tmpdata.u64 = src1_data.u32 | (static_cast<uint64_t>(src2_data.u32) << 32);
+   int ctl[4];
+ 
+   if (!prmt_mode_present(mode)) {

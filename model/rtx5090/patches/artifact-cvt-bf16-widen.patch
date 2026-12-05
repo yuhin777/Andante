@@ -1,0 +1,23 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3297,6 +3297,20 @@
+       type_info_key::type_decode(from_type, from_width, from_sign);
+   unsigned dst_fmt = type_info_key::type_decode(to_type, to_width, to_sign);
+ 
++  if (from_type == BF16_TYPE && to_type == F32_TYPE) {
++    if (!pI->get_options().empty() || pI->get_num_operands() != 2) {
++      fprintf(stderr, "Unsupported BF16 widening modifier: %s\n",
++              pI->to_string().c_str());
++      abort();
++    }
++    const ptx_reg_t source =
++        thread->get_operand_value(src1, dst, B16_TYPE, thread, 1);
++    ptx_reg_t result{};
++    result.u32 = static_cast<uint32_t>(source.u16) << 16;
++    thread->set_operand_value(dst, result, F32_TYPE, thread, pI);
++    return;
++  }
++
+   if (from_type == BF16X2_TYPE || to_type == BF16X2_TYPE) {
+     if (to_type != BF16X2_TYPE || from_type != F32_TYPE ||
+         pI->get_options() != std::list<int>{RN_OPTION} ||

@@ -1,0 +1,23 @@
+--- a/src/gpgpu-sim/flash/tma.cc
++++ b/src/gpgpu-sim/flash/tma.cc
+@@ -1148,11 +1148,17 @@
+       if (pI->get_tma_dyn_info(laneid).is_valid())
+         ++active_lane_count;
+     }
+-    if (active_lane_count > 1) {
++    // The linear shared::cta load records a separate source, destination,
++    // byte count and completion barrier for each participating lane.
++    using tma = inst_t::tma_static_info_t;
++    const bool linear_cta_load = tma_static_info.tma_type == tma::TMA_NORMAL &&
++                                 tma_static_info.dst_space == tma::TMA_SHARED_CTA &&
++                                 tma_static_info.src_space == tma::TMA_GLOBAL;
++    if (active_lane_count > 1 && !linear_cta_load) {
+       reject_unsupported_tma(
+-          "multiple active lanes in one TMA instruction are not supported; "
+-          "TMA must be issued by one thread",
++          "multiple active lanes require a linear global-to-shared::cta TMA "
++          "load with mbarrier completion",
+           pI);
+     }
+ 
+     for (unsigned laneid = 0; laneid < warp_size; laneid++) {

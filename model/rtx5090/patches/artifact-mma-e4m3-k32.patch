@@ -1,0 +1,156 @@
+--- /dev/null
++++ b/src/gpgpu-sim/flash/fp8_decode.h
+@@ -0,0 +1,28 @@
++#ifndef FLASH_GPGPU_SIM_FP8_DECODE_H
++#define FLASH_GPGPU_SIM_FP8_DECODE_H
++
++#include <cmath>
++#include <cstdint>
++
++namespace flash_gpgpu_sim {
++
++inline float e4m3_to_f32(uint8_t bits) {
++  const int sign = (bits >> 7) & 0x1;
++  const int exp = (bits >> 3) & 0xF;
++  const int mant = bits & 0x7;
++
++  float value = 0.0f;
++  if (exp == 0) {
++    value = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant) / 8.0f, -6);
++  } else if (exp == 0xF && mant == 0x7) {
++    value = NAN;
++  } else {
++    value = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
++  }
++
++  return sign ? -value : value;
++}
++
++} // namespace flash_gpgpu_sim
++
++#endif
+--- a/src/gpgpu-sim/flash/mma/tensor_mma.cc
++++ b/src/gpgpu-sim/flash/mma/tensor_mma.cc
+@@ -26,6 +26,9 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "tensor_mma.h"
++#include "../fp8_decode.h"
++
++#include <array>
+ 
+ #include <cmath>
+ #include <cstdint>
+@@ -298,6 +301,54 @@
+   } else {
+     // Column-major layout (COL_ROW, COL_COL)
+     return col * stride + row * type_size;
++  }
++}
++
++// PTX m16n8k32 row.col E4M3 fragments: four A words, two B words,
++// and four FP32 accumulator registers per lane of the participating warp.
++static void mma_e4m3_k32(const ptx_instruction *inst, core_t *core,
++                         unsigned warp_base) {
++  static const auto decode = [] {
++    std::array<float, 256> table{};
++    for (unsigned i = 0; i < table.size(); ++i) table[i] = e4m3_to_f32(i);
++    return table;
++  }();
++
++  float a[16][32], b[8][32];
++  ptx_reg_t accum[32][4];
++  for (unsigned lane = 0; lane < 32; ++lane) {
++    auto *thread = core->get_thread_info()[warp_base + lane];
++    ptx_reg_t ra[4], rb[2];
++    thread->get_vector_operand_values(inst->src1(), ra, 4);
++    thread->get_vector_operand_values(inst->src2(), rb, 2);
++    thread->get_vector_operand_values(inst->src3(), accum[lane], 4);
++    const unsigned group = lane / 4;
++    const unsigned col = 4 * (lane % 4);
++    for (unsigned byte = 0; byte < 4; ++byte) {
++      for (unsigned reg = 0; reg < 4; ++reg) {
++        const unsigned row = group + 8 * (reg % 2);
++        const unsigned k = col + 16 * (reg / 2) + byte;
++        a[row][k] = decode[(ra[reg].u32 >> (8 * byte)) & 0xffu];
++      }
++      for (unsigned reg = 0; reg < 2; ++reg) {
++        const unsigned k = col + 16 * reg + byte;
++        b[group][k] = decode[(rb[reg].u32 >> (8 * byte)) & 0xffu];
++      }
++    }
++  }
++
++  // Read every source before writing D, so the destination can alias C.
++  for (unsigned lane = 0; lane < 32; ++lane) {
++    for (unsigned reg = 0; reg < 4; ++reg) {
++      const unsigned row = lane / 4 + 8 * (reg / 2);
++      const unsigned col = 2 * (lane % 4) + reg % 2;
++      double dot = 0;
++      for (unsigned k = 0; k < 32; ++k) dot += a[row][k] * b[col][k];
++      accum[lane][reg].f32 = static_cast<float>(dot + accum[lane][reg].f32);
++    }
++    const auto &d = accum[lane];
++    core->get_thread_info()[warp_base + lane]->set_vector_operand_values(
++        inst->dst(), d[0], d[1], d[2], d[3]);
+   }
+ }
+ 
+@@ -412,6 +463,25 @@
+ 
+   const operand_info &dst = pI->operand_lookup(0);
+ 
++  if (input_type == E4M3_TYPE) {
++    if (shape != MMA_M16N8K32 || layout_a != MMA_ROW_COL || saturate ||
++        scalar_types != std::list<int>{F32_TYPE, E4M3_TYPE, E4M3_TYPE, F32_TYPE} ||
++        inst.active_count() != 32 || pI->get_num_operands() != 4) {
++      fprintf(stderr, "Unsupported E4M3 warp MMA: %s\n", pI->to_string().c_str());
++      abort();
++    }
++    const unsigned widths[] = {4, 4, 2, 4};
++    for (unsigned i = 0; i < 4; ++i) {
++      const auto &operand = pI->operand_lookup(i);
++      if (!operand.is_vector() || operand.get_vect_nelem() != widths[i]) {
++        fprintf(stderr, "Invalid E4M3 MMA fragment: %s\n", pI->to_string().c_str());
++        abort();
++      }
++    }
++    mma_e4m3_k32(pI, core, tid);
++    return;
++  }
++
+   // Dispatch to type-specific implementation based on data type
+   if (is_s8_type) {
+     // S8/U8 M8N8K16 requires specialized implementation due to smaller M
+--- a/src/gpgpu-sim/flash/wgmma/wgmma_fp8.cc
++++ b/src/gpgpu-sim/flash/wgmma/wgmma_fp8.cc
+@@ -1,4 +1,5 @@
+ #include "tensor_wgmma.h"
++#include "../fp8_decode.h"
+ 
+ #include <cmath>
+ #include <cstdint>
+@@ -17,23 +18,6 @@
+ 
+ uint8_t packed_u8(const ptx_reg_t &reg, int byte_index) {
+   return static_cast<uint8_t>((reg.u32 >> (byte_index * 8)) & 0xFFu);
+-}
+-
+-float e4m3_to_f32(uint8_t bits) {
+-  const int sign = (bits >> 7) & 0x1;
+-  const int exp = (bits >> 3) & 0xF;
+-  const int mant = bits & 0x7;
+-
+-  float value = 0.0f;
+-  if (exp == 0) {
+-    value = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant) / 8.0f, -6);
+-  } else if (exp == 0xF && mant == 0x7) {
+-    value = NAN;
+-  } else {
+-    value = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
+-  }
+-
+-  return sign ? -value : value;
+ }
+ 
+ float e5m2_to_f32(uint8_t bits) {

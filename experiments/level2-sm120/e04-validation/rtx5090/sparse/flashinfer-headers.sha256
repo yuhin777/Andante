@@ -1,0 +1,2 @@
+94d4f8eaffed51dd165b0c9dcc1f62c5e565691d673974ac982408deca752361  flashinfer/experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh
+6b00b65da4fc6f97dfd41c0a8d677ebb3d36202f9c6a2f78c410c351fc17931b  include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh

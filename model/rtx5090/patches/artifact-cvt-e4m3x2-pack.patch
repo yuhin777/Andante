@@ -1,0 +1,61 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3269,12 +3269,34 @@
+   return sign | (exponent << 10) | (fraction << 7);
+ }
+ 
+-static uint16_t read_bf16_rn(const operand_info &src, const operand_info &dst,
+-                             ptx_thread_info *thread) {
++static ptx_reg_t read_f32_for_cvt(const operand_info &src,
++                                  const operand_info &dst,
++                                  ptx_thread_info *thread) {
+   ptx_reg_t value = thread->get_operand_value(src, dst, F32_TYPE, thread, 1);
+   // The PTX parser stores decimal floating-point literals as double.
+   if (src.get_type() == double_op_t) value.f32 = static_cast<float>(value.f64);
+-  const uint32_t bits = value.u32;
++  return value;
++}
++
++static uint8_t f32_to_e4m3_sat_rn(float value) {
++  if (std::isnan(value)) return 0x7f;
++  const unsigned sign = std::signbit(value) ? 0x80u : 0u;
++  const float magnitude = std::fabs(value);
++  if (magnitude >= 448.0f) return sign | 0x7eu;
++  if (magnitude <= 0x1p-10f) return sign;  // Half the minimum subnormal.
++  // Scale to units of the E4M3 LSB. Subnormals share exponent -6.
++  const int exponent = std::max(-6, std::ilogb(magnitude));
++  const float scaled = std::ldexp(magnitude, 3 - exponent);
++  unsigned mantissa = static_cast<unsigned>(scaled);
++  const float tail = scaled - mantissa;
++  if (tail > 0.5f || (tail == 0.5f && (mantissa & 1u))) ++mantissa;
++  // mantissa includes the implicit bit for normals and may carry on rounding.
++  return sign | (static_cast<unsigned>((exponent + 6) * 8) + mantissa);
++}
++
++static uint16_t read_bf16_rn(const operand_info &src, const operand_info &dst,
++                             ptx_thread_info *thread) {
++  const uint32_t bits = read_f32_for_cvt(src, dst, thread).u32;
+   if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fffu;
+   // For an exact halfway value, carry only when the retained LSB is odd.
+   return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+@@ -3337,7 +3359,20 @@
+     ptx_reg_t result{};
+     result.u32 = (hi << 16) | lo;
+     thread->set_operand_value(dst, result, B32_TYPE, thread, pI);
++    return;
++  }
++
++  if (from_type == F32_TYPE && to_type == E4M3X2_TYPE &&
++      pI->get_options() == std::list<int>{RN_OPTION, SATFINITE_OPTION} &&
++      pI->get_num_operands() == 3) {
++    const uint16_t hi =
++        f32_to_e4m3_sat_rn(read_f32_for_cvt(src1, dst, thread).f32);
++    const uint16_t lo =
++        f32_to_e4m3_sat_rn(read_f32_for_cvt(pI->src2(), dst, thread).f32);
++    ptx_reg_t result{};
++    result.u16 = (hi << 8) | lo;
++    thread->set_operand_value(dst, result, B16_TYPE, thread, pI);
+     return;
+   }
+ 
+   if (from_type == E4M3X2_TYPE || to_type == E4M3X2_TYPE) {

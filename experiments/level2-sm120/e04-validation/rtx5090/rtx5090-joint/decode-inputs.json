@@ -1,0 +1,142 @@
+[
+  {
+    "member": "MICRO2026_AE/e5_llama/summarize.py",
+    "bytes": 11187,
+    "sha256": "67aa8797119230ed80785ed4248704220d2edb851ffa96b434809483a4ca0bc8",
+    "crc32": "440f8e8f",
+    "header_offset": 12241
+  },
+  {
+    "member": "MICRO2026_AE/e5_llama/shapes/llama3_decode_layer_full_tiled_shapes_smoke.csv",
+    "bytes": 90,
+    "sha256": "5dc32e987414c5409e3b80ddeb05a1d81d0d2c1261b96d90e42a6b702f34367c",
+    "crc32": "a970d283",
+    "header_offset": 15677
+  },
+  {
+    "member": "MICRO2026_AE/e5_llama/shapes/llama3_layer_shapes_smoke.csv",
+    "bytes": 94,
+    "sha256": "ae034854f98b340f6f777a97b1ad908d5aed25f5dad042030e9b2d226602faba",
+    "crc32": "5f08cced",
+    "header_offset": 15886
+  },
+  {
+    "member": "MICRO2026_AE/e5_llama/run.sh",
+    "bytes": 19146,
+    "sha256": "d4e30cc341275afb30a82cf153127716b1e97202616f20382af39f51d425e329",
+    "crc32": "81733e7a",
+    "header_offset": 16082
+  },
+  {
+    "member": "MICRO2026_AE/e5_llama/README.md",
+    "bytes": 11380,
+    "sha256": "cb6e2954da759d36e52fe2ce187fafd67aefdcda3304843d0e60c0cd0739cd27",
+    "crc32": "9edc1283",
+    "header_offset": 21226
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/tracking_summary.json",
+    "bytes": 24868,
+    "sha256": "395cb6ec25c25576ef5efc9e93a60e0858ce433dcd55dca2d8b62d82b4837d54",
+    "crc32": "bcf5e9dd",
+    "header_offset": 1310066761
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5_harness.cu",
+    "bytes": 18872,
+    "sha256": "39776fbb2d2f42733d5179644bb372abe4de4e2d08ecb12fd990272d7b41a4e3",
+    "crc32": "2240eb60",
+    "header_offset": 1310150736
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5",
+    "bytes": 35640,
+    "sha256": "7525032cea9c7f97ebcdf10a2e5b96e600a066a2f216bdc3209d77abef18c3d5",
+    "crc32": "f8fec836",
+    "header_offset": 1310208408
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5_kernel.ptx",
+    "bytes": 13413,
+    "sha256": "dd23591a6b07b5fec84853cd4ecd72a79a9f0af10d65d832ec204d4e53da5685",
+    "crc32": "342a7f3c",
+    "header_offset": 1310223964
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5_Makefile",
+    "bytes": 2102,
+    "sha256": "1bdcdfc07b5542052385882ba4591a9469279dda0f6b07a5b20a7a1a80d3341d",
+    "crc32": "ef3ea947",
+    "header_offset": 1310333645
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5_kernel.ptxinfo",
+    "bytes": 332,
+    "sha256": "4bdd9b5bd466ae550ff48e0adcb9b0648e187d2ecc56884dc309b0bd73fe8279",
+    "crc32": "66320c4c",
+    "header_offset": 1310439176
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5_kernel.fatbin",
+    "bytes": 28272,
+    "sha256": "582cb8e89ae5d5f4c1b38f2e8c4db72850d0c4e9ff5cc1e58e0871d98c8df0fa",
+    "crc32": "a354009d",
+    "header_offset": 1310439601
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/launchers/_llama3_layer_rmsnorm_tile_launch5_kernel.cubin",
+    "bytes": 25640,
+    "sha256": "72f32c7e303337d6469693dfbc023ae8bc983ed271586133682b3637d3f68d63",
+    "crc32": "1599219e",
+    "header_offset": 1310460107
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/data/_llama3_layer_rmsnorm_tile_launch5_arg0.bin",
+    "bytes": 2097152,
+    "sha256": "a1f2d03d6105026784ab8515bef6f718119c6be9b6a01f83b9a90de579366f6b",
+    "crc32": "91ddbeb9",
+    "header_offset": 1526726283
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/data/_llama3_layer_rmsnorm_tile_launch5_arg1.bin",
+    "bytes": 8192,
+    "sha256": "25f1bfdc8e46464c003ce9035c0e97745bb1de12f2795bbc7d20cc5a65d974e4",
+    "crc32": "e7a8d4ea",
+    "header_offset": 1691988460
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/data/_llama3_layer_rmsnorm_tile_launch5_arg2.bin",
+    "bytes": 2097152,
+    "sha256": "4b216cfd794e7fdd5ac7f10e1f9f8d6fa2828499c6f07a7718ed2e75aefcc475",
+    "crc32": "548bad6c",
+    "header_offset": 2025267917
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/tracking/test_llama3_decode_layer_full_tiled/b256_hq32_hkv8_q1_kv128_d128_h4096_i14336_mt64_nt128/data/_llama3_layer_rmsnorm_tile_launch5_arg2_output.bin",
+    "bytes": 2097152,
+    "sha256": "c35d3fc1dd7c600f47a966c12e71b35bf592dc2e29406f1a238a961014345c0e",
+    "crc32": "72978980",
+    "header_offset": 2159506371
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/ncu-rep/decode/summary.csv",
+    "bytes": 1135,
+    "sha256": "03618a1f0247faf69b23f8f18897ddc9fe2ab39246fe14d4795654bd25265b0d",
+    "crc32": "2fe6747f",
+    "header_offset": 2163659382
+  },
+  {
+    "member": "MICRO2026_AE/datasets/e5_llama/ncu-rep/decode/_llama3_layer_rmsnorm_tile_launch5.ncu-rep",
+    "bytes": 61640,
+    "sha256": "7e455a3292b440e3f8045f541205d2dc79368dae4167b2f623c4ebaaa858249d",
+    "crc32": "40a5d611",
+    "header_offset": 2163698407
+  },
+  {
+    "member": "MICRO2026_AE/README.md",
+    "bytes": 11217,
+    "sha256": "e2329708485c32101857e2ff14507b1eb94d4cbe80615f870ebf989127885e54",
+    "crc32": "d38c73c2",
+    "header_offset": 5970074326
+  }
+]

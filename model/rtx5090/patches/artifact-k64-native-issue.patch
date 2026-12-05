@@ -1,0 +1,642 @@
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -184,7 +184,8 @@
+ no_opencl_support:
+ 	@echo "Warning: gpgpu-sim is building without opencl support. Make sure NVOPENCL_LIBDIR and NVOPENCL_INCDIR are set"
+ 
+-$(SIM_LIB_DIR)/libcudart.so: makedirs $(LIBS) cudalib
++$(SIM_LIB_DIR)/libcudart.so: makedirs $(LIBS) cudalib libcuda/native_k64_schedule.py
++	cp libcuda/native_k64_schedule.py "$(SIM_LIB_DIR)/native_k64_schedule.py"
+ 	g++ -shared -Wl,-soname,libcudart.so -Wl,--version-script=linux-so-version.txt\
+ 			$(SIM_OBJ_FILES_DIR)/libcuda/*.o \
+ 			$(SIM_OBJ_FILES_DIR)/cuda-sim/*.o \
+diff --git a/libcuda/cuda_runtime_api.cc b/libcuda/cuda_runtime_api.cc
+--- a/libcuda/cuda_runtime_api.cc
++++ b/libcuda/cuda_runtime_api.cc
+@@ -105,6 +105,7 @@
+ #include <assert.h>
+ #include <cctype>
+ #include <dirent.h>
++#include <dlfcn.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -161,6 +162,7 @@
+ #include "../src/gpgpusim_entrypoint.h"
+ #include "../src/stream_manager.h"
+ #include "../src/gpgpu-sim/flash/tensormap.h"
++#include "../src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.h"
+ #include "cuda_api_object.h"
+ #include "gpgpu_context.h"
+ 
+@@ -719,6 +721,47 @@
+   }
+   out += "'";
+   return out;
++}
++
++static std::string native_k64_guide(const std::string &binary,
++                                    const std::string &selected_ptx) {
++  std::ifstream ptx(selected_ptx.c_str());
++  std::string line;
++  bool has_k64 = false;
++  while (std::getline(ptx, line)) {
++    if (line.find("mma.sync.") != std::string::npos &&
++        line.find("m16n8k64") != std::string::npos &&
++        line.find("kind::mxf4.") != std::string::npos) {
++      has_k64 = true;
++      break;
++    }
++  }
++  if (!has_k64) return "";
++
++  Dl_info library;
++  if (!dladdr(reinterpret_cast<void *>(&native_k64_guide), &library) ||
++      !library.dli_fname)
++    return "";
++  char *real = realpath(library.dli_fname, nullptr);
++  if (!real) return "";
++  std::string helper(real);
++  free(real);
++  helper = helper.substr(0, helper.rfind('/') + 1) + "native_k64_schedule.py";
++  std::string command = "python3 -I " + shell_quote(helper) + " " +
++                        shell_quote(binary) + " " + shell_quote(selected_ptx);
++  FILE *pipe = popen(command.c_str(), "r");
++  if (!pipe) return "";
++  std::string guide;
++  char buffer[4096];
++  while (fgets(buffer, sizeof(buffer), pipe)) guide += buffer;
++  bool complete = !ferror(pipe);
++  int status = pclose(pipe);
++  if (!complete || status != 0 || guide.empty()) {
++    printf("GPGPU-Sim PTX: no verified native K64 schedule for %s\n",
++           selected_ptx.c_str());
++    return "";
++  }
++  return guide;
+ }
+ 
+ static std::string cuda_tool_path(const char *tool) {
+@@ -4363,6 +4406,11 @@
+              ptx_filename.c_str(), parse_filename);
+     }
+     printf("GPGPU-Sim PTX: Parsing %s\n", parse_filename);
++    // Only the module currently being parsed can consume its verified in-memory guide.
++    const std::string guide = use_selected_ptx_override || ptx_reorder_enabled
++                                  ? ""
++                                  : native_k64_guide(api->app_binary_path.empty() ? get_app_binary() : api->app_binary_path, ptx_filename);
++    flash_gpgpu_sim::scoped_native_k64_guide scope(guide);
+     symtab = gpgpu_ptx_sim_load_ptx_from_filename(parse_filename);
+   }
+   api->name_symtab[fname] = symtab;
+diff --git a/libcuda/native_k64_schedule.py b/libcuda/native_k64_schedule.py
+new file mode 100644
+--- /dev/null
++++ b/libcuda/native_k64_schedule.py
+@@ -0,0 +1,218 @@
++"""Emit per-PC SM120a K64 scheduling constraints for one exact selected PTX module."""
++
++import hashlib
++import os
++from pathlib import Path
++import re
++import struct
++import subprocess
++import sys
++import tempfile
++from collections import defaultdict
++
++K64 = re.compile(r'mma\.sync\.aligned\.m16n8k64\.row\.col\.kind::mxf4\.block_scale(?:\.scale_vec::2X)?\.f32\.e2m1\.e2m1\.f32\.ue8m0\s')
++OMMA = 'OMMA.SF.16864.F32.E2M1.E2M1.E8 '
++INSTRUCTION = re.compile(r'^\s*/\*([\da-f]+)\*/\s+(.*?)\s*;\s*/\* 0x[\da-f]+ \*/$')
++ARITHMETIC = re.compile(r'^(MOV|R2UR|UIADD3|UISETP|NOP|UMOV|IADD|IADD3|I2FP|FADD|ISETP|IMAD|UIMAD)(?:\.|\s|$)')
++INDIRECT = {'BRX', 'JMP', 'JMX', 'CALL', 'RET', 'BSSY', 'BSYNC', 'BREAK', 'KILL', 'BRK'}
++
++
++def cuda_tool(name):
++    root = os.environ.get('CUDA_INSTALL_PATH')
++    return str(Path(root) / 'bin' / name) if root else name
++
++
++def elf_sections(path):
++    data = path.read_bytes()
++    if data[:6] != b'\x7fELF\x02\x01':
++        raise ValueError('expected little-endian ELF64')
++    offset, = struct.unpack_from('<Q', data, 40)
++    width, count, string_index = struct.unpack_from('<HHH', data, 58)
++    entries = [struct.unpack_from('<IIQQQQIIQQ', data, offset + i * width) for i in range(count)]
++    header = entries[string_index]
++    names = data[header[4]:header[4] + header[5]]
++    result = {}
++    for entry in entries:
++        name = names[entry[0]:].split(b'\0', 1)[0].decode()
++        if name.startswith('.text.') or name in {'.nv_debug_ptx_txt', '.nv_debug_line_sass'}:
++            if name in result:
++                raise ValueError('duplicate ELF section')
++            result[name] = data[entry[4]:entry[4] + entry[5]]
++    return result
++
++
++def target_functions(ptx_lines):
++    targets = defaultdict(dict)
++    name = None
++    for number, line in enumerate(ptx_lines, 1):
++        if marker := re.search(r'\.(?:entry|func)\s+(\S+?)\(', line):
++            name = marker[1]
++        if name and K64.match(line.strip()):
++            targets[name][number] = line
++    return targets
++
++
++def functions(disassembly, filename):
++    result = {}
++    instructions = None
++    lines = disassembly.splitlines()
++    for i, line in enumerate(lines):
++        if match := re.match(r'\s*\.type\s+(\S+),@function', line):
++            name = match[1]
++            if name in result:
++                raise ValueError('duplicate native function')
++            instructions, labels = [], {}
++            result[name] = instructions, labels
++            source_line = 0
++        elif instructions is not None:
++            if marker := re.search(r'//## File "([^"]+)", line (\d+)', line):
++                source_line = int(marker[2]) if Path(marker[1]).name == filename else 0
++            elif label := re.match(r'^(\.L_\w+):$', line):
++                labels[label[1]] = len(instructions)
++            elif op := INSTRUCTION.match(line):
++                high, = re.findall(r'0x([\da-f]+)', lines[i+1])
++                pc = int(op[1], 16)
++                if pc != 16 * len(instructions):
++                    raise ValueError('incomplete native instructions')
++                instructions.append((pc, op[2], max(1, (int(high, 16) >> 41) & 15), source_line))
++    return result
++
++
++def native_edges(instructions, labels, anchors):
++    """Prove all paths from an OMMA to the next dynamically observed OMMA."""
++    for _, op, _, _ in instructions:
++        bare = re.sub(r'^@!?\w+\s+', '', op).split(None, 1)[0].split('.')[0]
++        if bare in INDIRECT or (bare in {'BRA', 'EXIT'} and op.startswith('@')):
++            return None
++        if bare == 'BRA' and ',' in op and not op.startswith('BRA.U '):
++            return None
++
++    result = []
++    for start, source in anchors.items():
++        paths = [(start + 1, instructions[start][2], frozenset(), True)]
++        destinations = {}
++        while paths:
++            index, elapsed, visited, known = paths.pop()
++            if index >= len(instructions):
++                continue
++            if index in anchors:
++                if not known or index in destinations:
++                    return None
++                destinations[index] = elapsed
++                continue
++            if index in visited:
++                return None
++            _, op, stall, _ = instructions[index]
++            if op.startswith('EXIT'):
++                continue
++            next_indices = [index + 1]
++            if op.startswith('BRA'):
++                label = re.search(r'\((\.L_\w+)\)', op)
++                if not label or label[1] not in labels:
++                    return None
++                next_indices = [labels[label[1]]]
++                if ',' in op:
++                    next_indices.append(index + 1)
++            else:
++                # A predicated-off compiler filler still consumes its encoded issue interval.
++                known = known and bool(ARITHMETIC.match(re.sub(r'^@!?(?:UPT|PT)\s+', '', op)))
++            paths.extend((n, elapsed + stall, visited | {index}, known) for n in next_indices)
++        for dest, delay in destinations.items():
++            result.append((source, anchors[dest], delay))
++    return result
++
++
++def debug_rows_match(lines, targets):
++    for number, source in targets.items():
++        if number > len(lines) or b''.join(lines[number-1].split()) != ''.join(source.split()).encode():
++            return False
++    return True
++
++
++def recover(work, source):
++    # Add locations to the exact embedded module. Keep compilation in this private directory.
++    if any(re.match(r'^\s*\.(?:file|loc)\s', s) for s in source):
++        return None
++    annotated = work / 'annotated.ptx'
++    with annotated.open('w') as stream:
++        for number, row in enumerate(source, 1):
++            if re.match(r'^\s*(?:@!?[%$]\w+\s+)?[a-z][\w.:]+(?:\s|;)', row):
++                stream.write(f'.loc 1 {number} 0\n')
++            stream.write(row + '\n')
++            if row.strip().startswith('.address_size '):
++                stream.write('.file 1 "selected.ptx"\n')
++    rebuilt = work / 'reconstructed.cubin'
++    subprocess.run([cuda_tool('ptxas'), '-O3', '--generate-line-info', '-arch=sm_120a',
++                    annotated, '-o', rebuilt], check=True, stdout=subprocess.DEVNULL)
++    return rebuilt
++
++
++def disassemble(cubin, flag, marker):
++    dump = subprocess.check_output([cuda_tool('nvdisasm'), flag, '-hex', '-c', cubin], text=True)
++    return functions(dump, marker)
++
++
++def analyze(image, selected):
++    selected_bytes = selected.read_bytes()
++    lines = selected_bytes.decode().splitlines()
++    targets = target_functions(lines)
++    if not targets or not any(re.match(r'\s*\.target\s+sm_120a(?:\s|,|$)', s) for s in lines):
++        return []
++    records = []
++    with tempfile.TemporaryDirectory(prefix='native-k64-') as directory:
++        work = Path(directory)
++        for option in ['-xptx', '-xelf']:
++            subprocess.run([cuda_tool('cuobjdump'), option, 'all', image], cwd=work,
++                           check=True, stdout=subprocess.DEVNULL)
++        if sum(p.read_bytes() == selected_bytes for p in work.glob('*.ptx')) != 1:
++            return []
++        cubins = {p: elf_sections(p) for p in work.glob('*.sm_120a.cubin')}
++        if not cubins:
++            return []
++        rebuilt, rebuilt_sections, rebuild_attempted = None, {}, False
++        dumps = {}
++        for name, target in targets.items():
++            section = '.text.' + name
++            images = [p for p, contents in cubins.items() if section in contents]
++            if len(images) != 1:
++                continue
++            original, = images
++            contents = cubins[original]
++            if '.nv_debug_line_sass' in contents and '.nv_debug_ptx_txt' in contents:
++                if not debug_rows_match(contents['.nv_debug_ptx_txt'].split(b'\0'), target):
++                    continue
++                cubin, flag, marker = original, '-gp', '.nv_debug_ptx_txt'
++            else:
++                if not rebuild_attempted:
++                    rebuild_attempted = True
++                    rebuilt = recover(work, lines)
++                    rebuilt_sections = elf_sections(rebuilt) if rebuilt else {}
++                if not rebuilt or contents[section] != rebuilt_sections.get(section):
++                    continue
++                cubin, flag, marker = rebuilt, '-g', 'selected.ptx'
++            if cubin not in dumps:
++                dumps[cubin] = disassemble(cubin, flag, marker)
++            if name not in dumps[cubin]:
++                continue
++            instructions, labels = dumps[cubin][name]
++            anchors = {i: ln for i, (_, op, _, ln) in enumerate(instructions) if op.startswith(OMMA)}
++            if len(anchors) != len(target) or set(anchors.values()) != set(target):
++                continue
++            edges = native_edges(instructions, labels, anchors)
++            if not edges:
++                continue
++            records.extend(f'A {name} {ln} {instructions[i][0]}' for i, ln in anchors.items())
++            records.extend(f'E {name} {src} {dst} {cost}' for src, dst, cost in edges)
++            digest = hashlib.sha256(contents[section]).hexdigest()
++            print(f'Native K64 source={marker} function={name} text_sha256={digest}', file=sys.stderr)
++    return records
++
++
++if __name__ == '__main__':
++    try:
++        result = analyze(*[Path(arg).resolve() for arg in sys.argv[1:]])
++        if result:
++            print('\n'.join(result))
++    except (OSError, ValueError, IndexError, UnicodeError, struct.error, subprocess.SubprocessError) as exc:
++        print(f'Native K64 guide unavailable: {exc}', file=sys.stderr)
++        sys.exit(1)
+diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -1019,6 +1019,10 @@
+ 
+ class warp_inst_t : public inst_t {
+  public:
++  // These refer to the verified, immutable site in the assembled PTX function.
++  bool is_mxf4_k64 = false;
++  unsigned native_k64_uid = 0;
++  const std::map<unsigned, unsigned> *native_k64_predecessors = nullptr;
+   // constructors
+   warp_inst_t() {
+     m_uid = 0;
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -1643,6 +1643,17 @@
+             input_type = *it;
+           }
+ 
++          if (shape == flash_gpgpu_sim::MMA_M16N8K64 &&
++              m_mma_layout_a == flash_gpgpu_sim::MMA_ROW_COL && !get_mma_saturate() &&
++              get_num_operands() == 10 &&
++              m_scalar_type == std::list<int>{F32_TYPE, E2M1_TYPE, E2M1_TYPE,
++                                              F32_TYPE, UE8M0_TYPE}) {
++            is_mxf4_k64 = true;
++            latency = flash_gpgpu_sim::mxf4_k64_result_latency;
++            initiation_interval = flash_gpgpu_sim::mxf4_k64_initiation_interval;
++            op = TENSOR_CORE_OP;
++            break;
++          }
+           if (shape == flash_gpgpu_sim::MMA_M16N8K16) {
+             if (input_type == S8_TYPE || input_type == U8_TYPE) // m16n8k16 int8
+               shape_idx = 6;
+diff --git a/src/cuda-sim/ptx_ir.h b/src/cuda-sim/ptx_ir.h
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1551,6 +1551,7 @@
+ 
+   friend void flash_gpgpu_sim::run_ptx_register_allocation(function_info *func);
+   friend void flash_gpgpu_sim::run_ptx_reorder(function_info *func);
++  std::map<unsigned, std::map<unsigned, unsigned>> m_native_k64_predecessors;
+ 
+   // backward pointer
+   class gpgpu_context *gpgpu_ctx;
+diff --git a/src/gpgpu-sim/flash/mma/tensor_mma.h b/src/gpgpu-sim/flash/mma/tensor_mma.h
+--- a/src/gpgpu-sim/flash/mma/tensor_mma.h
++++ b/src/gpgpu-sim/flash/mma/tensor_mma.h
+@@ -41,6 +41,10 @@
+ // MMA shape types (separate from WMMA)
+ // Corresponds to the MxNxK dimensions in PTX MMA instructions
+ // These are the REAL shapes supported by NVIDIA hardware (SM75/SM80)
++// SM120 dense UE8M0 block-scaled m16n8k64 timing, in SM cycles.
++constexpr unsigned mxf4_k64_result_latency = 25;
++constexpr unsigned mxf4_k64_initiation_interval = 16;
++
+ enum mma_shape_type {
+   // SM75 (Turing) and SM80 (Ampere)
+   MMA_M16N8K8, // F16, BF16, TF32
+diff --git a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
+--- a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
++++ b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.cc
+@@ -2598,9 +2598,146 @@
+ 
+ } // namespace
+ 
++namespace {
++
++// The parser assembles the selected module synchronously. Other parser threads and
++// nested module loads must not observe its guide.
++thread_local const std::string *current_native_guide = nullptr;
++
++bool arrange_register_island(std::vector<sched_inst_t> &chunk,
++                            const std::map<unsigned, unsigned> &offsets,
++                            std::list<ptx_instruction *> &result) {
++  dep_graph_t graph = build_dependency_graph(chunk, false, false);
++  std::vector<std::pair<unsigned, unsigned>> native_order;
++  for (unsigned i = 0; i < chunk.size(); ++i) {
++    auto offset = offsets.find(chunk[i].inst->source_line());
++    if (offset != offsets.end()) native_order.emplace_back(offset->second, i);
++  }
++  std::sort(native_order.begin(), native_order.end());
++  for (unsigned i = 1; i < native_order.size(); ++i) {
++    unsigned predecessor = native_order[i - 1].second;
++    unsigned successor = native_order[i].second;
++    if (graph.succ[predecessor].insert(successor).second) ++graph.indeg[successor];
++  }
++
++  // Prefer original PTX order whenever the native constraints allow it.
++  std::set<unsigned> ready;
++  for (unsigned i = 0; i < chunk.size(); ++i)
++    if (graph.indeg[i] == 0) ready.insert(i);
++  unsigned emitted = 0;
++  while (!ready.empty()) {
++    unsigned i = *ready.begin();
++    ready.erase(ready.begin());
++    result.push_back(chunk[i].inst);
++    ++emitted;
++    for (unsigned successor : graph.succ[i])
++      if (--graph.indeg[successor] == 0) ready.insert(successor);
++  }
++  bool valid = emitted == chunk.size();
++  chunk.clear();
++  return valid;
++}
++
++void install_native_k64(
++    function_info *func, std::list<ptx_instruction *> &instructions,
++    std::map<unsigned, std::map<unsigned, unsigned>> &predecessors) {
++  if (!current_native_guide || current_native_guide->empty() ||
++      func->has_register_aliases())
++    return;
++  std::map<unsigned, unsigned> offsets;
++  std::map<std::pair<unsigned, unsigned>, unsigned> gaps;
++  std::istringstream plan(*current_native_guide);
++  std::string line;
++  while (std::getline(plan, line)) {
++    std::istringstream input(line);
++    std::string kind, function;
++    unsigned first, second, cost;
++    if (!(input >> kind >> function >> first >> second)) return;
++    if (function != func->get_name()) continue;
++    if (kind == "A") {
++      if (!offsets.emplace(first, second).second) return;
++    } else if (kind == "E" && input >> cost && cost > 0) {
++      if (!gaps.emplace(std::make_pair(first, second), cost).second) return;
++    } else {
++      return;
++    }
++  }
++  if (offsets.empty() || gaps.empty()) return;
++
++  std::map<unsigned, ptx_instruction *> anchors;
++  std::vector<sched_inst_t> chunk;
++  std::list<ptx_instruction *> reordered;
++  for (auto *inst : instructions) {
++    bool ordinary = !inst->is_label() && !inst->has_pred();
++    bool anchor = ordinary && offsets.count(inst->source_line()) &&
++                  (inst->get_opcode() == MMA_OP || inst->get_opcode() == TENSOR_MMA_OP);
++    bool reg_move = ordinary && inst->get_opcode() == MOV_OP &&
++                    inst->get_num_operands() == 2 && inst->dst().is_reg() &&
++                    !inst->dst().is_non_arch_reg() &&
++                    (inst->src1().is_literal() ||
++                     (inst->src1().is_reg() && !inst->src1().is_non_arch_reg()));
++    if (!anchor && !reg_move) {
++      if (!arrange_register_island(chunk, offsets, reordered)) return;
++      reordered.push_back(inst);
++      continue;
++    }
++    if (anchor && !anchors.emplace(inst->source_line(), inst).second) return;
++    sched_inst_t item;
++    item.inst = inst;
++    item.original_index = chunk.size();
++    item.cls = classify_inst(inst);
++    collect_inst_regs(inst, item.uses, item.defs);
++    chunk.push_back(item);
++  }
++  if (!arrange_register_island(chunk, offsets, reordered) ||
++      anchors.size() != offsets.size())
++    return;
++
++  unsigned previous_pc = 0;
++  bool have_pc = false;
++  for (const auto *inst : reordered) {
++    if (inst->is_label() || inst->get_opcode() == BRA_OP) have_pc = false;
++    const auto anchor = anchors.find(inst->source_line());
++    if (anchor == anchors.end() || inst != anchor->second) continue;
++    unsigned native_pc = offsets.at(inst->source_line());
++    if (have_pc && native_pc <= previous_pc) return;
++    previous_pc = native_pc;
++    have_pc = true;
++  }
++  for (const auto &edge : gaps)
++    if (!anchors.count(edge.first.first) || !anchors.count(edge.first.second)) return;
++
++  // Function storage stays valid for every per-worker copy of an instruction.
++  for (const auto &edge : gaps) {
++    auto *source = anchors.at(edge.first.first);
++    auto *dest = anchors.at(edge.first.second);
++    predecessors[dest->uid()][source->uid()] = edge.second;
++  }
++  for (const auto &anchor : anchors) {
++    auto *inst = anchor.second;
++    inst->native_k64_uid = inst->uid();
++    inst->native_k64_predecessors = &predecessors[inst->uid()];
++  }
++  instructions.swap(reordered);
++  printf("Native K64 schedule function=%s anchors=%zu edges=%zu\n",
++         func->get_name().c_str(), anchors.size(), gaps.size());
++}
++
++}  // namespace
++
+ namespace flash_gpgpu_sim {
+ 
++scoped_native_k64_guide::scoped_native_k64_guide(const std::string &plan)
++    : previous(current_native_guide) {
++  current_native_guide = &plan;
++}
++scoped_native_k64_guide::~scoped_native_k64_guide() {
++  current_native_guide = previous;
++}
++
+ void run_ptx_reorder(function_info *func) {
++  if (func && func->gpgpu_ctx && !func->gpgpu_ctx->ptx_reorder_enabled)
++    install_native_k64(func, func->m_instructions, func->m_native_k64_predecessors);
+   if (func == NULL || func->gpgpu_ctx == NULL ||
+       !func->gpgpu_ctx->ptx_reorder_enabled)
+     return;
+diff --git a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.h b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.h
+--- a/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.h
++++ b/src/gpgpu-sim/flash/ptx_sched/ptx_scheduler.h
+@@ -1,9 +1,22 @@
+ #ifndef FLASH_GPGPU_SIM_PTX_SCHEDULER_H
+ #define FLASH_GPGPU_SIM_PTX_SCHEDULER_H
++
++#include <string>
+ 
+ class function_info;
+ 
+ namespace flash_gpgpu_sim {
++
++class scoped_native_k64_guide {
++ public:
++  explicit scoped_native_k64_guide(const std::string &plan);
++  ~scoped_native_k64_guide();
++  scoped_native_k64_guide(const scoped_native_k64_guide &) = delete;
++  scoped_native_k64_guide &operator=(const scoped_native_k64_guide &) = delete;
++
++ private:
++  const std::string *previous;
++};
+ 
+ void run_ptx_reorder(function_info *func);
+ 
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -45,6 +45,7 @@
+ #include "../statwrapper.h"
+ #include "addrdec.h"
+ #include "dram.h"
++#include "flash/mma/tensor_mma.h"
+ #include "gpu-misc.h"
+ #include "gpu-sim.h"
+ #include "icnt_wrapper.h"
+@@ -2580,7 +2581,21 @@
+                     (m_shader->m_config->gpgpu_num_tensor_core_units > 0) &&
+                     m_tensor_core_out->has_free(
+                         m_shader->m_config->sub_core_model, m_id);
+-                if (tensor_core_pipe_avail) {
++                auto &native_warp = **iter;
++                unsigned long long cycle = m_shader->get_gpu()->gpu_sim_cycle +
++                                           m_shader->get_gpu()->gpu_tot_sim_cycle;
++                const bool mapped = pI->native_k64_predecessors != nullptr;
++                unsigned minimum_gap = 0;
++                if (mapped) {
++                  auto gap = pI->native_k64_predecessors->find(native_warp.native_last_tensor_uid);
++                  if (gap != pI->native_k64_predecessors->end()) minimum_gap = gap->second;
++                }
++                // A warp cannot issue its next tensor instruction until the previous
++                // K64 service slot has elapsed. Other warps contend at the shared FU.
++                if (pI->is_mxf4_k64 || native_warp.native_last_tensor_was_k64)
++                  minimum_gap = std::max(minimum_gap, native_warp.native_last_tensor_interval);
++                bool native_ready = cycle >= native_warp.native_last_tensor_issue + minimum_gap;
++                if (tensor_core_pipe_avail && native_ready) {
+                   if (is_wgmma_mma_async(pI)) {
+                     unsigned wgmma_warp_ids[WGMMA_WARPGROUP_SIZE] = {
+                         (unsigned)-1, (unsigned)-1, (unsigned)-1,
+@@ -2607,6 +2622,10 @@
+                           exec_unit_type_t::TENSOR;
+                     }
+                   } else {
++                    native_warp.native_last_tensor_was_k64 = pI->is_mxf4_k64;
++                    native_warp.native_last_tensor_interval = pI->initiation_interval;
++                    native_warp.native_last_tensor_uid = pI->native_k64_uid;
++                    native_warp.native_last_tensor_issue = cycle;
+                     m_shader->issue_warp(*m_tensor_core_out, pI, active_mask,
+                                          warp_id, m_id);
+                     issued++;
+@@ -5307,7 +5326,8 @@
+   max_sp_latency = fp_latency[1];
+   max_int_latency = std::max(int_latency[1], int_latency[5]);
+   max_dp_latency = dp_latency[1];
+-  max_tensor_core_latency = std::max(tensor_latency_max, wgmma_latency_max);
++  max_tensor_core_latency = std::max({tensor_latency_max, wgmma_latency_max,
++                                      flash_gpgpu_sim::mxf4_k64_result_latency});
+   max_tma_latency = tma_latency;
+   max_cp_async_latency = std::max(cp_async_latency, cp_async_commit_latency);
+   max_cp_async_latency = std::max(max_cp_async_latency, cp_async_wait_latency);
+diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
+--- a/src/gpgpu-sim/shader.h
++++ b/src/gpgpu-sim/shader.h
+@@ -111,6 +111,10 @@
+ 
+ class shd_warp_t {
+  public:
++  bool native_last_tensor_was_k64;
++  unsigned native_last_tensor_interval;
++  unsigned native_last_tensor_uid;
++  unsigned long long native_last_tensor_issue;
+   shd_warp_t(class shader_core_ctx *shader, unsigned warp_size)
+       : m_shader(shader), m_warp_size(warp_size) {
+     m_stores_outstanding = 0;
+@@ -123,6 +127,10 @@
+     m_imiss_pending = false;
+     m_warp_id = (unsigned)-1;
+     m_dynamic_warp_id = (unsigned)-1;
++    native_last_tensor_was_k64 = false;
++    native_last_tensor_interval = 0;
++    native_last_tensor_uid = 0;
++    native_last_tensor_issue = 0;
+     n_completed = m_warp_size;
+     m_n_atomic = 0;
+     m_membar = false;
+@@ -157,6 +165,10 @@
+     m_cta_id = cta_id;
+     m_warp_id = wid;
+     m_dynamic_warp_id = dynamic_warp_id;
++    native_last_tensor_was_k64 = false;
++    native_last_tensor_interval = 0;
++    native_last_tensor_uid = 0;
++    native_last_tensor_issue = 0;
+     m_next_pc = start_pc;
+     assert(n_completed >= active.count());
+     assert(n_completed <= m_warp_size);

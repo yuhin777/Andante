@@ -1,0 +1,13 @@
+--- a/libcuda/cuda_runtime_api.cc
++++ b/libcuda/cuda_runtime_api.cc
+@@ -2554,6 +2554,10 @@
+   function_info *entry = context->get_kernel(hostFun);
+ #if CUDART_VERSION < 10000
+   cudaConfigureCallInternal(gridDim, blockDim, sharedMem, stream, ctx);
++#else
++  // Direct runtime API launches supply geometry without a compiler-pushed frame.
++  if (ctx->api->g_cuda_launch_stack.empty())
++    cudaConfigureCallInternal(gridDim, blockDim, sharedMem, stream, ctx);
+ #endif
+   for (unsigned i = 0; i < entry->num_args(); i++) {
+     std::pair<size_t, unsigned> p = entry->get_param_config(i);

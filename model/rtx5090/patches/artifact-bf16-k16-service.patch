@@ -1,0 +1,19 @@
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -1994,6 +1994,16 @@
+             input_type = *it;
+           }
+ 
++          if (shape == flash_gpgpu_sim::MMA_M16N8K16 &&
++              m_symbol_table->get_ptx_version().is_sm120_target() &&
++              m_mma_layout_a == flash_gpgpu_sim::MMA_ROW_COL &&
++              !get_mma_saturate() && get_num_operands() == 4 &&
++              m_scalar_type == std::list<int>{F32_TYPE, BF16_TYPE, BF16_TYPE, F32_TYPE}) {
++            latency = 32;
++            initiation_interval = 32;
++            op = TENSOR_CORE_OP;
++            break;
++          }
+           if (shape == flash_gpgpu_sim::MMA_M16N8K32 &&
+               m_symbol_table->get_ptx_version().is_sm120_target() &&
+               m_mma_layout_a == flash_gpgpu_sim::MMA_ROW_COL && !get_mma_saturate() &&

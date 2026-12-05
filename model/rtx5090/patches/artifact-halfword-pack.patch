@@ -1,0 +1,135 @@
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -484,2 +484,122 @@
+ 
++// Model one integer issue for materialized SM120 halfwords packed for a word consumer.
++// Emit the existing packed MOV IR so ordinary predecode sees both RAW inputs.
++namespace {
++bool plain_pack_reg(const operand_info &op, unsigned bytes) {
++  return (op.get_type() == reg_t || op.get_type() == symbolic_t) &&
++         op.get_symbol() && op.get_symbol()->is_reg() && !op.is_non_arch_reg() &&
++         op.get_symbol()->get_size_in_bytes() == bytes &&
++         !op.get_operand_lohi() && !op.get_operand_neg() &&
++         !op.get_double_operand_type() && !op.is_return_var();
++}
++
++bool unsigned_half_extension(const ptx_instruction *i) {
++  return i->get_opcode() == CVT_OP && !i->has_pred() &&
++         i->get_num_operands() == 2 && i->get_options().empty() &&
++         i->get_scalar_type() == std::list<int>{U32_TYPE, U16_TYPE} &&
++         plain_pack_reg(i->dst(), 4) && plain_pack_reg(i->src1(), 2);
++}
++
++bool plain_pack_word_op(const ptx_instruction *i, int opcode) {
++  return i->get_opcode() == opcode && !i->has_pred() &&
++         i->get_num_operands() == 3 && i->get_options().empty() &&
++         i->get_scalar_type() == std::list<int>{B32_TYPE} &&
++         plain_pack_reg(i->dst(), 4) && plain_pack_reg(i->src1(), 4);
++}
++}  // namespace
++
++void function_info::lower_halfword_packs() {
++  std::map<const symbol *, unsigned> refs, half_writes, word_uses;
++  std::set<const symbol *> materialized;
++  auto count_symbols = [](const operand_info &op, std::map<const symbol *, unsigned> &counts) {
++    if (op.is_vector()) {
++      for (unsigned k = 0; k < op.get_vect_nelem(); ++k) ++counts[op.vec_symbol(k)];
++    } else if (!op.is_immediate_address() && (op.get_type() == reg_t ||
++               op.get_type() == symbolic_t || op.get_type() == address_t || op.is_memory_operand())) {
++      const auto *r = op.get_symbol();
++      if (r && r->is_reg()) ++counts[r];
++    }
++  };
++  for (unsigned k = 0; k < num_args(); ++k) ++refs[get_arg(k)];
++  if (has_return()) ++refs[get_return_var()];
++  for (const auto *i : m_instructions) {
++    if (i->has_return()) count_symbols(i->m_return_var, refs);
++    if (i->has_pred()) ++refs[i->get_pred().get_symbol()];
++    for (const auto &op : i->get_operands()) {
++      if (!op.is_vector() && (op.get_double_operand_type() || op.is_memory_operand2()))
++        return;  // PTXPlus compound addresses can conceal a second register.
++      count_symbols(op, refs);
++    }
++    if (!i->get_num_operands()) continue;
++    // Require results that are consumed as whole words. A halfword selector or
++    // arithmetic consumer can absorb the pack into its own native instruction.
++    if (i->get_opcode() == ST_OP && i->get_num_operands() == 2 &&
++        i->get_scalar_type().size() == 1 &&
++        (i->get_type() == B32_TYPE || i->get_type() == U32_TYPE || i->get_type() == S32_TYPE)) {
++      if (!i->src1().get_operand_lohi() && !i->src1().get_operand_neg())
++        count_symbols(i->src1(), word_uses);
++    } else if (i->get_opcode() == TENSOR_MMA_OP) {
++      for (unsigned k : {1u, 2u})
++        if (k < i->get_num_operands() && i->operand_lookup(k).is_vector())
++          count_symbols(i->operand_lookup(k), word_uses);
++    }
++
++    if (!plain_pack_reg(i->dst(), 2)) continue;
++    const auto *r = i->dst().get_symbol();
++    bool load = i->get_opcode() == LD_OP && i->get_num_operands() == 2 &&
++                (i->get_space().get_type() == global_space ||
++                 i->get_space().get_type() == generic_space) &&
++                (i->get_type() == B16_TYPE || i->get_type() == U16_TYPE);
++    bool fp8 = i->get_opcode() == CVT_OP && i->get_num_operands() == 3 &&
++               i->get_scalar_type() == std::list<int>{E4M3X2_TYPE, F32_TYPE} &&
++               i->get_options() == std::list<int>{RN_OPTION, SATFINITE_OPTION};
++    if (load || fp8) {
++      materialized.insert(r);
++      ++half_writes[r];
++    } else if (i->get_opcode() == MOV_OP && i->get_num_operands() == 2 &&
++               i->get_type() == B16_TYPE && i->src1().is_literal() &&
++               i->src1().get_literal_value().u64 == 0) {
++      ++half_writes[r];  // Alternative zero initialization along a guarded load path.
++    }
++  }
++
++  unsigned folded = 0;
++  for (auto start = m_instructions.begin(); start != m_instructions.end();) {
++    auto lo = start++;
++    if (!unsigned_half_extension(*lo) || start == m_instructions.end()) continue;
++    auto hi = start;
++    auto shift = std::next(hi);
++    if (!unsigned_half_extension(*hi) || shift == m_instructions.end()) continue;
++    auto merge = std::next(shift);
++    if (!plain_pack_word_op(*shift, SHL_OP) || merge == m_instructions.end() ||
++        !plain_pack_word_op(*merge, OR_OP) || !plain_pack_reg((*merge)->src2(), 4)) continue;
++
++    const auto &amount = (*shift)->src2();
++    if ((amount.get_type() != int_t && amount.get_type() != unsigned_t) ||
++        amount.get_literal_value().u64 != 16 || amount.get_operand_neg() ||
++        amount.get_operand_lohi() || amount.get_double_operand_type()) continue;
++    const auto *low = (*lo)->dst().get_symbol(), *high = (*hi)->dst().get_symbol();
++    const auto *shifted = (*shift)->dst().get_symbol(), *dst = (*merge)->dst().get_symbol();
++    const auto *a = (*lo)->src1().get_symbol(), *b = (*hi)->src1().get_symbol();
++    const auto *x = (*merge)->src1().get_symbol(), *y = (*merge)->src2().get_symbol();
++    if ((*shift)->src1().get_symbol() != high ||
++        !((x == low && y == shifted) || (x == shifted && y == low)) ||
++        std::set<const symbol *>{low, high, shifted, dst, a, b}.size() != 6 ||
++        !materialized.count(a) || !materialized.count(b) ||
++        refs[a] != half_writes[a] + 1 || refs[b] != half_writes[b] + 1 ||
++        word_uses[dst] == 0 || refs[dst] != word_uses[dst] + 1 ||
++        refs[low] != 2 || refs[high] != 2 || refs[shifted] != 2) continue;
++
++    auto *pack = *merge;
++    pack->m_opcode = MOV_OP;
++    pack->m_operands = {pack->dst(), operand_info(std::vector<const symbol *>{a, b}, gpgpu_ctx)};
++    pack->m_source = "mov.b32 " + dst->name() + ", {" + a->name() + ", " + b->name() + "};";
++    m_instructions.erase(lo, merge);
++    start = std::next(merge);
++    ++folded;
++  }
++  if (folded)
++    printf("GPGPU-Sim PTX: lowered %u halfword packs in %s\n", folded, m_name.c_str());
++}
++
+ void function_info::recognize_dynamic_shared_mem() {
+@@ -570,2 +690,3 @@
+   // get the instructions into instruction memory...
++  if (m_symtab->get_ptx_version().is_sm120_target()) lower_halfword_packs();
+   unsigned num_inst = m_instructions.size();
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1465,2 +1465,3 @@
+ 
++  void lower_halfword_packs();
+   void recognize_dynamic_shared_mem();

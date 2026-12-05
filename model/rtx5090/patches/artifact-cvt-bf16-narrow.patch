@@ -1,0 +1,22 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3311,6 +3311,19 @@
+     return;
+   }
+ 
++  if (from_type == F32_TYPE && to_type == BF16_TYPE) {
++    if (pI->get_options() != std::list<int>{RN_OPTION} ||
++        pI->get_num_operands() != 2) {
++      fprintf(stderr, "Unsupported BF16 narrowing modifier: %s\n",
++              pI->to_string().c_str());
++      abort();
++    }
++    ptx_reg_t result{};
++    result.u16 = read_bf16_rn(src1, dst, thread);
++    thread->set_operand_value(dst, result, B16_TYPE, thread, pI);
++    return;
++  }
++
+   if (from_type == BF16X2_TYPE || to_type == BF16X2_TYPE) {
+     if (to_type != BF16X2_TYPE || from_type != F32_TYPE ||
+         pI->get_options() != std::list<int>{RN_OPTION} ||
