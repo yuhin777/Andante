@@ -1,0 +1,19 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -1297,5 +1297,7 @@
+       abort();
+     }
+   }
++  if (space == shared_space && effective_address < SHARED_GENERIC_START)
++    effective_address &= 0x00000000FFFFFFFFULL;
+   assert(space == global_space || space == shared_space);
+ 
+@@ -1620,6 +1622,8 @@
+   } else {
+     assert(space == global_space || space == shared_space);
+     effective_address_final = effective_address;
++    if (space == shared_space && effective_address_final < SHARED_GENERIC_START)
++      effective_address_final &= 0x00000000FFFFFFFFULL;
+   }
+ 
+   // Check state space

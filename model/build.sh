@@ -14,14 +14,18 @@ fi
 case ${1:-} in
     rtx5090)
         shift
-        exec bash "$model/rtx5090/build-release.sh" --timing "$@"
+        exec bash "$model/rtx5090/build-release.sh" --board rtx5090 --timing "$@"
+        ;;
+    rtx5080)
+        shift
+        exec bash "$model/rtx5090/build-release.sh" --board rtx5080 --timing "$@"
         ;;
     release-forward)
         shift
         exec bash "$model/rtx5090/build-release.sh" "$@"
         ;;
     *)
-        echo "Usage: $0 {rtx5090|release-forward} NEW_DIRECTORY" >&2
+        echo "Usage: $0 {rtx5090|rtx5080|release-forward} NEW_DIRECTORY" >&2
         exit 2
         ;;
 esac

@@ -6,3 +6,4 @@ artifact-shared-word-offset.patch
 artifact-halfword-pack.patch
 artifact-bf16-k16-service.patch
 artifact-typed-tensor-handoff.patch
+artifact-k64-mxf4nvf4-schedule.patch

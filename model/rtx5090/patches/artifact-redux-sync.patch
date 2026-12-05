@@ -1,0 +1,293 @@
+diff --git a/src/abstract_hardware_model.cc b/src/abstract_hardware_model.cc
+index 68c60fd..6c2012e 100644
+--- a/src/abstract_hardware_model.cc
++++ b/src/abstract_hardware_model.cc
+@@ -1029,6 +1029,103 @@ void simt_stack::update(simt_mask_t &thread_done, addr_vector_t &next_pc,
+   }
+ }
+ 
++void simt_stack::reconverge_redux(const simt_mask_t &thread_done,
++                                  const addr_vector_t &next_pc,
++                                  ptx_thread_info *const *threads) {
++  if (m_stack.empty()) return;
++  const auto top_pc = m_stack.back().m_pc;
++  const auto *top_inst = m_gpu->gpgpu_ctx->pc_to_instruction(top_pc);
++  if (!top_inst || top_inst->get_opcode() != REDUX_OP) return;
++
++  const simt_mask_t required_non_done = ~thread_done;
++  simt_mask_t warp_lanes;
++  for (unsigned lane = 0; lane < m_warp_size; ++lane) warp_lanes.set(lane);
++
++  simt_mask_t arrived;
++  simt_mask_t skipping_here;
++  for (unsigned lane = 0; lane < m_warp_size; ++lane) {
++    if (!required_non_done.test(lane) || next_pc[lane] != top_pc) continue;
++    if (threads[lane]->predicate_allows(*top_inst))
++      arrived.set(lane);
++    else
++      skipping_here.set(lane);
++  }
++  const simt_mask_t top_arrived = m_stack.back().m_active_mask & arrived;
++  if (top_arrived.none()) return;
++
++  const auto redux_members = [&](unsigned lane) -> simt_mask_t {
++    const unsigned raw = threads[lane]->redux_member_mask(*top_inst);
++    return simt_mask_t(raw) & warp_lanes & required_non_done & ~skipping_here;
++  };
++
++  simt_mask_t required = top_arrived;
++  for (unsigned lane = 0; lane < m_warp_size; ++lane) {
++    if (top_arrived.test(lane)) required |= redux_members(lane);
++  }
++  for (;;) {
++    const simt_mask_t prev = required;
++    const simt_mask_t active_members = arrived & required;
++    for (unsigned lane = 0; lane < m_warp_size; ++lane) {
++      if (active_members.test(lane)) required |= redux_members(lane);
++    }
++    if (required == prev) break;
++  }
++
++  const simt_mask_t waiting = arrived & required;
++  if ((waiting & ~m_stack.back().m_active_mask).none() && waiting == required)
++    return;
++
++  simt_mask_t active_here = waiting;
++  if (waiting == required) {
++    for (unsigned lane = 0; lane < m_warp_size; ++lane) {
++      if (!skipping_here.test(lane)) continue;
++      auto leaf = std::find_if(m_stack.rbegin(), m_stack.rend(),
++                               [lane](const simt_stack_entry &e) {
++                                 return e.m_active_mask.test(lane);
++                               });
++      if (leaf != m_stack.rend() && leaf->m_pc == top_pc) {
++        active_here.set(lane);
++      }
++    }
++  }
++
++  if (waiting != required) {
++    std::deque<simt_stack_entry> pending;
++    simt_stack_entry deferred = m_stack.back();
++    deferred.m_active_mask &= ~waiting;
++    if (deferred.m_active_mask.any()) {
++      m_stack.back().m_active_mask &= waiting;
++      pending.push_back(deferred);
++    }
++    for (auto it = m_stack.rbegin() + 1; it != m_stack.rend(); ++it) {
++      simt_stack_entry copy = *it;
++      copy.m_active_mask &= ~waiting;
++      if (copy.m_active_mask.any() && copy.m_type != STACK_ENTRY_TYPE_CALL) {
++        pending.push_front(copy);
++        it->m_active_mask &= waiting;
++      }
++    }
++    while (!m_stack.empty() && m_stack.back().m_active_mask.none())
++      m_stack.pop_back();
++    for (const auto &entry : pending) m_stack.push_back(entry);
++    return;
++  }
++
++  for (auto it = m_stack.begin(); it != m_stack.end();) {
++    it->m_active_mask &= ~active_here;
++    if (it->m_active_mask.none())
++      it = m_stack.erase(it);
++    else
++      ++it;
++  }
++  simt_stack_entry issue;
++  issue.m_pc = top_pc;
++  issue.m_recvg_pc = top_pc + top_inst->inst_size();
++  issue.m_active_mask = active_here;
++  issue.m_type = STACK_ENTRY_TYPE_NORMAL;
++  m_stack.push_back(issue);
++}
++
+ void core_t::execute_warp_inst_t(warp_inst_t &inst, unsigned warpId) {
+   for (unsigned t = 0; t < m_warp_size; t++) {
+     if (inst.active(t)) {
+@@ -1063,6 +1160,7 @@ void core_t::updateSIMTStack(unsigned warpId, warp_inst_t *inst) {
+   }
+   m_simt_stack[warpId]->update(thread_done, next_pc, inst->reconvergence_pc,
+                                inst->op, inst->isize, inst->pc);
++  m_simt_stack[warpId]->reconverge_redux(thread_done, next_pc, &m_thread[wtid]);
+ }
+ 
+ //! Get the warp to be executed using the data taken form the SIMT stack
+diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
+index dc309c1..bfdde83 100644
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -289,6 +289,9 @@ class simt_stack {
+   void update(simt_mask_t &thread_done, addr_vector_t &next_pc,
+               address_type recvg_pc, op_type next_inst_op,
+               unsigned next_inst_size, address_type next_inst_pc);
++  void reconverge_redux(const simt_mask_t &thread_done,
++                       const addr_vector_t &next_pc,
++                       class ptx_thread_info *const *threads);
+ 
+   const simt_mask_t &get_active_mask() const;
+   void get_pdom_stack_top_info(unsigned *pc, unsigned *rpc) const;
+@@ -1186,6 +1189,8 @@ class warp_inst_t : public inst_t {
+       fprintf(fp, "%c", ((m_warp_active_mask[i]) ? '1' : '0'));
+   }
+   bool active(unsigned thread) const { return m_warp_active_mask.test(thread); }
++  unsigned current_lane() const { return m_current_lane; }
++  void set_current_lane(unsigned lane) { m_current_lane = lane; }
+   unsigned active_count() const { return m_warp_active_mask.count(); }
+   unsigned issued_count() const {
+     assert(m_empty == false);
+@@ -1250,7 +1255,8 @@ class warp_inst_t : public inst_t {
+   unsigned m_warp_id;
+   unsigned m_dynamic_warp_id;
+   const core_config *m_config;
+-  active_mask_t m_warp_active_mask;  // dynamic active mask for timing model
++  active_mask_t m_warp_active_mask;
++  unsigned m_current_lane = 0;  // dynamic active mask for timing model
+                                      // (after predication)
+   active_mask_t
+       m_warp_issued_mask;  // active mask at issue (prior to predication test)
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+index 4ab2eec..8f22b6d 100644
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -2055,6 +2055,7 @@ void ptx_instruction::set_opcode_and_latency() {
+         op = TENSOR_CORE_OP;
+       }
+       break;
++    case REDUX_OP:
+     case SHFL_OP:
+       latency = int_latency[5];
+       initiation_interval = int_init[5];
+@@ -2878,6 +2879,19 @@ int tensorcore_op(int inst_opcode) {
+   else
+     return 0;
+ }
++bool ptx_thread_info::predicate_allows(const ptx_instruction &inst) {
++  if (!inst.has_pred()) return true;
++  const operand_info &pred = inst.get_pred();
++  ptx_reg_t pred_value = get_operand_value(pred, pred, PRED_TYPE, this, 0);
++  bool skip;
++  if (inst.get_pred_mod() == -1) {
++    skip = (pred_value.pred & 0x0001) ^ inst.get_pred_neg();
++  } else {
++    skip = !pred_lookup(inst.get_pred_mod(), pred_value.pred & 0x000F);
++  }
++  return !skip;
++}
++
+ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
+   bool skip = false;
+   int op_classification = 0;
+@@ -2950,6 +2964,7 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
+       // Tensorcore is warp synchronous operation. So these instructions needs
+       // to be executed only once. To make the simulation faster removing the
+       // redundant tensorcore operation
++      inst.set_current_lane(lane_id);
+       if (!tensorcore_op(inst_opcode) ||
+           ((tensorcore_op(inst_opcode)) && (lane_id == 0))) {
+         switch (inst_opcode) {
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index 16627b9..18291dd 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -5870,6 +5870,62 @@ void set_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
+ }
+ 
++unsigned ptx_thread_info::redux_member_mask(const ptx_instruction &inst) {
++  return get_operand_value(inst.src2(), inst.dst(), U32_TYPE, this, 1).u32;
++}
++
++void redux_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
++  const unsigned lane = inst.current_lane();
++  const unsigned warp = core->get_gpu()->is_functional_sim()
++                            ? inst.warp_id_func() : inst.warp_id();
++  auto **threads = core->get_thread_info() + warp * core->get_warp_size();
++  const operand_info &dst = pI->dst();
++  const unsigned type = pI->get_type();
++  unsigned active = static_cast<unsigned>(inst.get_active_mask().to_ulong());
++  for (unsigned i = lane + 1; i < 32; ++i)
++    if ((active >> i & 1u) && threads[i]->predicate_allows(*pI)) return;
++  unsigned remaining = 0;
++  for (unsigned i = 0; i <= lane; ++i)
++    if ((active >> i & 1u) && threads[i]->predicate_allows(*pI))
++      remaining |= 1u << i;
++  while (remaining) {
++    const unsigned first = __builtin_ctz(remaining);
++    auto *thread = threads[first];
++    const unsigned members =
++        thread->get_operand_value(pI->src2(), dst, U32_TYPE, thread, 1).u32;
++    const unsigned group = members & remaining;
++    assert(group & (1u << first));
++    unsigned value = 0;
++    for (unsigned pending = group; pending; pending &= pending - 1) {
++      const unsigned i = __builtin_ctz(pending);
++      thread = threads[i];
++      const unsigned x =
++          thread->get_operand_value(pI->src1(), dst, type, thread, 1).u32;
++      if (i == first) { value = x; continue; }
++      switch (pI->get_atomic()) {
++        case ATOMIC_OR: value |= x; break;
++        case ATOMIC_XOR: value ^= x; break;
++        case ATOMIC_AND: value &= x; break;
++        case ATOMIC_ADD: value += x; break;
++        case ATOMIC_MIN:
++          if (type == S32_TYPE ? int32_t(x) < int32_t(value) : x < value) value = x;
++          break;
++        case ATOMIC_MAX:
++          if (type == S32_TYPE ? int32_t(x) > int32_t(value) : x > value) value = x;
++          break;
++        default: abort();
++      }
++    }
++    ptx_reg_t result;
++    result.u32 = value;
++    for (unsigned pending = group; pending; pending &= pending - 1) {
++      thread = threads[__builtin_ctz(pending)];
++      thread->set_operand_value(dst, result, type, thread, pI);
++    }
++    remaining &= ~group;
++  }
++}
++
+ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+   unsigned i_type = pI->get_type();
+   int tid;
+diff --git a/src/cuda-sim/opcodes.def b/src/cuda-sim/opcodes.def
+index 7ae11ce..020e1f1 100644
+--- a/src/cuda-sim/opcodes.def
++++ b/src/cuda-sim/opcodes.def
+@@ -138,6 +138,7 @@ OP_DEF(VMAD_OP,vmad_impl,"vmad",0,11)
+ OP_DEF(VMAX_OP,vmax_impl,"vmax",0,11)
+ OP_DEF(VMIN_OP,vmin_impl,"vmin",0,11)
+ OP_DEF(VSET_OP,vset_impl,"vset",0,11)
++OP_W_DEF(REDUX_OP,redux_impl,"redux",1,3)
+ OP_DEF(VSHL_OP,vshl_impl,"vshl",0,11)
+ OP_DEF(VSHR_OP,vshr_impl,"vshr",0,11)
+ OP_DEF(VSUB_OP,vsub_impl,"vsub",0,11)
+diff --git a/src/cuda-sim/ptx.l b/src/cuda-sim/ptx.l
+index d19cd4e..1e69e74 100644
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -169,6 +169,7 @@ selp	TC; yylval->int_value = SELP_OP; return OPCODE;
+ setp    TC; yylval->int_value = SETP_OP; return OPCODE;
+ set	TC; yylval->int_value = SET_OP; return OPCODE;
+ setmaxnreg	TC; yylval->int_value = SETMAXNREG_OP; return OPCODE;
++redux	TC; yylval->int_value = REDUX_OP; return OPCODE;
+ shfl	TC; yylval->int_value = SHFL_OP; return OPCODE;
+ shf	TC; yylval->int_value = SHF_OP; return OPCODE;
+ shl     TC; yylval->int_value = SHL_OP; return OPCODE;
+diff --git a/src/cuda-sim/ptx_sim.h b/src/cuda-sim/ptx_sim.h
+index dee4b73..7b6effb 100644
+--- a/src/cuda-sim/ptx_sim.h
++++ b/src/cuda-sim/ptx_sim.h
+@@ -424,6 +424,8 @@ class ptx_thread_info {
+   }
+ 
+   void ptx_fetch_inst(inst_t &inst) const;
++  bool predicate_allows(const ptx_instruction &inst);
++  unsigned redux_member_mask(const ptx_instruction &inst);
+   void ptx_exec_inst(warp_inst_t &inst, unsigned lane_id);
+ 
+   const ptx_version &get_ptx_version() const;

@@ -1,0 +1,44 @@
+--- a/libcuda/cuda_runtime_api.cc
++++ b/libcuda/cuda_runtime_api.cc
+@@ -8532,8 +8532,40 @@
+   cuda_error_not_impl;
+ }
+ 
+ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(const cudaLaunchConfig_t *config, const void *func, void **args) {
+-  cuda_error_not_impl;
++  if (!config || !func || (config->numAttrs > 0 && !config->attrs)) {
++    return g_last_cudaError = cudaErrorInvalidValue;
++  }
++  for (unsigned int i = 0; i < config->numAttrs; ++i) {
++    const cudaLaunchAttribute &attr = config->attrs[i];
++    switch (attr.id) {
++#if CUDART_VERSION >= 11040
++      case cudaLaunchAttributeClusterDimension:
++        if (attr.val.clusterDim.x == 0 || attr.val.clusterDim.y == 0 ||
++            attr.val.clusterDim.z == 0 || attr.val.clusterDim.x > 1 ||
++            attr.val.clusterDim.y > 1 || attr.val.clusterDim.z > 1) {
++          printf(
++              "GPGPU-Sim PTX: ERROR cudaLaunchKernelExC -- unsupported "
++              "clusterDim (%u, %u, %u)\n",
++              attr.val.clusterDim.x, attr.val.clusterDim.y,
++              attr.val.clusterDim.z);
++          return g_last_cudaError = cudaErrorNotSupported;
++        }
++        break;
++#endif
++      case cudaLaunchAttributeIgnore:
++      default:
++        break;
++    }
++  }
++  gpgpu_context *ctx = GPGPU_Context();
++  CUctx_st *context = GPGPUSim_Context(ctx);
++  if (!context->get_kernel(reinterpret_cast<const char *>(func))) {
++    return g_last_cudaError = cudaErrorInvalidDeviceFunction;
++  }
++  return cudaLaunchKernelInternal(
++      reinterpret_cast<const char *>(func), config->gridDim, config->blockDim,
++      const_cast<const void **>(args), config->dynamicSmemBytes, config->stream);
+ }
+ 
+ __host__ cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void *userData) {

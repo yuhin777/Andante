@@ -14,3 +14,13 @@ artifact-mma-e4m3-k32.patch
 artifact-setp-bit-width.patch
 artifact-mbarrier-tx-balance.patch
 artifact-mma-mxf4-k64.patch
+artifact-bfind-shiftamt.patch
+artifact-min-relu.patch
+artifact-redux-sync.patch
+artifact-mma-block-scale.patch
+artifact-launch-kernel-exc.patch
+artifact-ptxinfo-warning.patch
+artifact-bar-red.patch
+artifact-shfl-divergent-lane.patch
+artifact-atom-shared-addr.patch
+artifact-fma-f32.patch

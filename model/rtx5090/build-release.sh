@@ -2,15 +2,47 @@
 # Called by model/build.sh after it sets the CUDA and build dependency paths.
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+board=rtx5090
 series=("$here/release.series")
 timing=false
-if [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
-    series+=("$here/timing.series")
-    timing=true
-    shift
-fi
+while (( $# > 0 )); do
+    case "$1" in
+        --board)
+            board=${2:?Missing board name for --board}
+            shift 2
+            ;;
+        --timing|--experimental-timing)
+            if [[ $timing == false ]]; then
+                series+=("$here/timing.series")
+                timing=true
+            fi
+            shift
+            ;;
+        -*)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+case "$board" in
+    rtx5090)
+        stage_script=$here/stage.sh
+        profiles=(paper-e3 paper-e5 sparse-5090)
+        ;;
+    rtx5080)
+        stage_script=$here/../rtx5080/stage.sh
+        profiles=(paper-e3 paper-e5 sparse-5080)
+        ;;
+    *)
+        echo "Unknown board: $board" >&2
+        exit 2
+        ;;
+esac
 if [[ $# != 1 ]]; then
-    echo "Usage: model/build.sh {rtx5090|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: model/build.sh {rtx5090|rtx5080|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -38,8 +70,8 @@ for manifest in "${series[@]}"; do
     done < "$manifest"
 done
 find configs libcuda src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$out/sources.sha256"
-for profile in paper-e3 paper-e5 sparse-5090; do
-    bash "$here/stage.sh" "$profile" "$out/$profile" "$PWD"
+for profile in "${profiles[@]}"; do
+    bash "$stage_script" "$profile" "$out/$profile" "$PWD"
 done
 source setup_environment
 make -j"${JOBS:-8}"
