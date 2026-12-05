@@ -66,10 +66,8 @@ Andante/
 │   │   ├── e12-kernel-performance/       # Complete-operator and sparse-path RTL timing
 │   │   ├── e13-ppa/                      # ASIC power, performance, and area
 │   │   └── e14-fpga/                     # U250 prototype
-│   ├── level4-serving/
-│   │   └── e15-prefill-sensitivity/      # Prefill sparse attention share and TTFT/TPOT sensitivity
-│   └── virgo-repro/
-│       └── README.md                     # Virgo reproduction guide
+│   └── level4-serving/
+│       └── e15-prefill-sensitivity/      # Prefill sparse attention share and TTFT/TPOT sensitivity
 ├── doc/
 │   ├── workloads.md                      # Shared workload descriptions
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
