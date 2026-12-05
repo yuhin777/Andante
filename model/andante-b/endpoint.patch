@@ -1,0 +1,89 @@
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index ab87e55..41c7619 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -31,6 +31,7 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "gpu-sim.h"
++#include "b_endpoint.hpp"
+ 
+ #include <algorithm>
+ #include <math.h>
+@@ -1090,7 +1091,8 @@ void gpgpu_sim::launch(kernel_info_t *kinfo) {
+   }
+   unsigned n = 0;
+   for (n = 0; n < m_running_kernels.size(); n++) {
+-    if ((NULL == m_running_kernels[n]) || m_running_kernels[n]->done()) {
++    if ((NULL == m_running_kernels[n]) ||
++        (m_running_kernels[n]->done() && !andante_b::holds(m_running_kernels[n]))) {
+       m_running_kernels[n] = kinfo;
+       break;
+     }
+@@ -1100,7 +1102,8 @@ void gpgpu_sim::launch(kernel_info_t *kinfo) {
+ 
+ bool gpgpu_sim::can_start_kernel() {
+   for (unsigned n = 0; n < m_running_kernels.size(); n++) {
+-    if ((NULL == m_running_kernels[n]) || m_running_kernels[n]->done())
++    if ((NULL == m_running_kernels[n]) ||
++        (m_running_kernels[n]->done() && !andante_b::holds(m_running_kernels[n])))
+       return true;
+   }
+   return false;
+@@ -1188,6 +1191,7 @@ unsigned gpgpu_sim::finished_kernel() {
+ }
+ 
+ void gpgpu_sim::set_kernel_done(kernel_info_t *kernel) {
++  if (andante_b::acquire(this, kernel)) return;
+   unsigned uid = kernel->get_uid();
+   last_uid = uid;
+   unsigned long long streamID = kernel->get_streamID();
+@@ -1482,7 +1486,7 @@ bool gpgpu_sim::active() {
+   for (unsigned i = 0; i < m_memory_config->m_n_mem; i++)
+     if (m_memory_partition_unit[i]->busy() > 0) return true;
+   ;
+-  if (icnt_busy()) return true;
++  if (andante_b::active() || icnt_busy()) return true;
+   if (get_more_cta_left()) return true;
+   return false;
+ }
+@@ -2523,6 +2527,7 @@ void gpgpu_sim::cycle() {
+     // shader core loading (pop from ICNT into core) follows CORE clock
+     for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+       m_cluster[i]->icnt_cycle();
++    andante_b::cycle(this, m_cluster);
+     profiler.end_step(profiler.total_icnt_cycle_time);
+   }
+   unsigned partiton_replys_in_parallel_per_cycle = 0;
+@@ -2805,7 +2810,7 @@ void gpgpu_sim::cycle() {
+ 
+     if (!(gpu_sim_cycle % 50000)) {
+       // deadlock detection
+-      if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
++      if (m_config.gpu_deadlock_detect && !andante_b::progressed() && gpu_sim_insn == last_gpu_sim_insn) {
+         gpu_deadlock = true;
+       } else {
+         last_gpu_sim_insn = gpu_sim_insn;
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index 64b0d6b..88ab413 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -31,6 +31,7 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "shader.h"
++#include "b_endpoint.hpp"
+ #include <float.h>
+ #include <limits.h>
+ #include <stdlib.h>
+@@ -6766,8 +6767,9 @@ void simt_core_cluster::icnt_cycle() {
+     m_stats->m_incoming_traffic_stats->record_traffic(mf, packet_size);
+     mf->set_status(IN_CLUSTER_TO_SHADER_QUEUE,
+                    m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+-    m_response_fifo.push_back(mf);
+     m_stats->n_mem_to_simt[m_cluster_id] += mf->get_num_flits(false);
++    if (andante_b::receive(mf)) break;
++    m_response_fifo.push_back(mf);
+ 
+     if (mf->get_access_type() == TMA_ACC_R ||
+         mf->get_access_type() == TMA_ACC_W ||
