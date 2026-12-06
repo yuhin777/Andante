@@ -485,12 +485,40 @@ latency or fewer independent slots can stall an otherwise legal calendar.
 | Index warp register file | 8 | 8 |
 | **Data subtotal** | **146.9375** | **92.5** |
 
-Use 170 enabled SMs for throughput. The two data subtotals then cover
-24.39 and 15.36 MiB. Replicating on all 192 physical SMs of a homogeneous
-[GB202](https://images.nvidia.cn/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf#page=46)
-requires **27.55 and 17.34 MiB** respectively. The 37.05% reduction
-describes logical capacity. The existing CTA has only 3,440 B left before
-metadata. Neither design borrows cache ways or assumes spare RF ports.
+### RTX 5090 area estimate
+
+Use the [GeForce RTX 5090 configuration in NVIDIA Table 3](https://images.nvidia.cn/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf#page=46)
+for timing and sizing. Model one extension for each of **170 enabled SMs**
+and express incremental area relative to the original **750 mm²** TSMC
+4N die. This assumes 170 physical copies of the extension. If every SM
+site on a full GB202 receives the hardware before binning, scale the
+replicated cost by `192 / 170`. Disabling an SM does not reclaim silicon.
+
+| Capacity on the RTX 5090 | Reference | Compact |
+| --- | ---: | ---: |
+| All added data across 170 SMs | 24.39 MiB | 15.36 MiB |
+| Q, Key, incoming, winner and ID arrays only | 20.50 MiB | 11.46 MiB |
+
+The 37.05% reduction describes logical capacity. The existing CTA has
+only 3,440 B left before metadata. Neither design borrows cache ways or
+assumes spare RF ports.
+
+For an optional same-die estimate, measure the two L2 regions on the
+GB202 side of the [annotated die photograph](https://www.tomshardware.com/pc-components/gpus/gb202-die-shot-beautifully-showcases-blackwell-in-all-its-glory-gb202-is-24-percent-larger-than-ad102).
+Exclude the memory controllers and central gap. Let f be their combined
+fraction of the die. Both regions together contain 128 MiB of physical
+L2, of which the 5090 enables 96 MiB. Divide the photographed area by
+the physical capacity so each byte and its area cover the same silicon.
+
+```text
+array MiB = 170 × array KiB per SM / 1024
+L2-equivalent array area in mm² = 750 × f × array MiB / 128
+```
+
+This estimates the five array groups at the gross L2 region density.
+L2 has its own tags and control. Small SM-local banks have different
+ports, utilization and timing. The estimate can err in either direction.
+It excludes the RF, accumulator, latches, histogram, FIFOs and new logic.
 
 For [physical comparison](../../experiments/level3-rtl/e13-ppa/README.md#implementation-cost-and-area-matching)
 compile the actual depths, stripe widths and port counts. Price the RF,
@@ -608,6 +636,10 @@ The [compact storage check](../../experiments/level2-sm120/e07-design-space/aws_
 also runs without E3 inputs. It checks in-place selection, all consecutive
 four-row starts in the target window, singleton tails and Key refill lead.
 With E3 inputs it applies the split service above to the same timing test.
+Pass `--l2-fraction F` to `aws_storage.py` for the optional
+[RTX 5090 area estimate](#rtx-5090-area-estimate). Supply a fraction
+between zero and one. Without it, the script reports capacities only
+for the storage comparison.
 
 Point `E3_DATA` at the local [E3](../../experiments/level1-rtx5090/README.md)
 data directory containing `b32-h512k-q1024.json` and the corresponding

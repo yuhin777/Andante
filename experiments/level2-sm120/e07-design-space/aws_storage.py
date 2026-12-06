@@ -13,6 +13,8 @@ K = 512
 FIRST = (128, 256, 384, 512)
 JOB = 5 * (2 * K // 4) + 4 * 32 + 128 + K // 4
 EXPORT = 4 * K // 4
+RTX5090_DIE_MM2 = 750
+GB202_L2_MIB = 128  # Physical capacity in the two photographed L2 regions.
 
 
 def compact(winners, ranks, base, k):
@@ -104,7 +106,15 @@ def check_closures(width, mixed):
           len(starts), gap, worst)
 
 
-def check_storage():
+def array_area(array_bytes_per_sm, l2_fraction):
+    """Estimate only the five array payloads at the photographed L2 region density."""
+    if not 0 < l2_fraction < 1:
+        raise ValueError("expected a positive L2 die fraction below one")
+    array_mib = array_bytes_per_sm * sched.SMS / 2**20
+    return RTX5090_DIE_MM2 * l2_fraction * array_mib / GB202_L2_MIB
+
+
+def check_storage(l2_fraction=None):
     arrays = 4 * 64 * 72 + 4 * sched.SMALL_CHUNK + 5 * K * 4 + 4 * K * 8 + 4 * K * 4
     other = 4 * 2048 + 10 * 544 + 4 * 256 * 2 + 16 * 8 + 8 * 8 + 4 * 32 * 16 * 4
     assert (arrays, arrays + other) == (69 * 1024, 94720)
@@ -112,8 +122,18 @@ def check_storage():
     assert export_end(50, 75, 100) == export_end(50, 100, 75) == 101 + EXPORT
     assert export_end(100, 100, 100) == 101 + EXPORT
     assert export_end(101, 80, 90) == 101 + EXPORT
-    print("Data KiB per SM, MiB for 170 active and 192 physical SMs",
-          (arrays + other) / 1024, *((arrays + other) * n / 2**20 for n in (170, 192)))
+    ref_arrays = 4 * 64 * 72 + 3 * sched.CHUNK + 4 * 4 * K * 8 + 2 * 4 * K * 4
+    ref_total = ref_arrays + other - 8 * 8  # No in-place compaction buffer.
+    assert (sched.SMS, ref_arrays, ref_total) == (170, 126464, 150464)
+    print("RTX 5090 copies, original die mm^2", sched.SMS, RTX5090_DIE_MM2)
+    for name, bulk, total in (("Reference", ref_arrays, ref_total),
+                              ("Compact", arrays, arrays + other)):
+        print(name, "KiB/SM, total MiB, array MiB", total / 1024,
+              total * sched.SMS / 2**20, bulk * sched.SMS / 2**20)
+        if l2_fraction is not None:
+            area = array_area(bulk, l2_fraction)
+            print(name, "L2-equivalent arrays only, mm^2 and % of original die",
+                  f"{area:.2f}", f"{100 * area / RTX5090_DIE_MM2:.2f}")
     smaller = sched.split_service(43 * sched.SMALL_CHUNK, sched.KEY_SECTORS - 1)
     assert smaller - sched.RESPONSE > 1024
     for streams, period in ((43, 1024), (32, 896)):
@@ -140,10 +160,14 @@ def report(base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--e3-data", type=Path, help="local E3 JSON and trace directory")
+    parser.add_argument("--l2-fraction", type=float,
+                        help="fraction of the GB202 die occupied by all physical L2 regions")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Run without -O to enable the static checks")
-    check_storage()
+    if args.l2_fraction is not None and not 0 < args.l2_fraction < 1:
+        parser.error("--l2-fraction must be between zero and one, exclusive")
+    check_storage(args.l2_fraction)
     check_selection()
     for shape in ((4, False), (4, True), (1, True)):
         check_closures(*shape)
