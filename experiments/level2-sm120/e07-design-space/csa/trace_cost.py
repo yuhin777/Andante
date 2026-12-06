@@ -34,7 +34,7 @@ def packed_inputs(run):
         sys.path.pop(0)
     report, _ = analyze(run)
     w = report["workload"]
-    if w["mode"] not in ("serial", "pipeline", "pipeline2") or w["packing"] > 2:
+    if w["mode"] not in ("serial", "pipeline", "pipeline2", "pipeline4") or w["packing"] > 2:
         raise ValueError("Expected at most one scoring slot per pair")
     return dict(Q=w["batch"] * w["rows"], shards=1, rows_per_domain=w["packing"],
                 fixture=f'b{w["batch"]}-h{w["length"]}-q{w["rows"]}-g{w["group"]}',
@@ -142,6 +142,7 @@ def price(run, base, prim):
                 schedule=metrics["schedule"], group_plan=",".join(map(str, metrics.get("group_plan", []))),
                 rows=q, lanes=p.lanes,
                 q_fanout=p.q_fanout, q_read_bytes=q_reads*72, rank_kib=p.rank_kib,
+                cmd_depth=p.cmd_depth, tags_per_pair=p.id_depth,
                 shards=shards, banks=p.banks, credits=p.credits, domains_used=active, cycles=stats["gpu_tot_sim_cycle"], simulated_us_per_row=dt,
                 active_scan_fraction=busy / periods, key_wait_fraction=agg["scanner_wait_key"] / periods,
                 rank_wait_fraction=agg["rank_backpressure"] / periods, credit_wait=agg["credit_wait"],

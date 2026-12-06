@@ -13,7 +13,7 @@ mkdir -p "$RUN"
 python3 seeded/check_bundle.py "$INPUT"
 ```
 
-From a separate shell per runtime, set BUILD to the selected absolute build directory. Load the corresponding runtime once and copy the profile into a fresh directory per case. Use the original runtime for native and dual. Use the Andante runtime for serial, pipeline and pipeline2. Do not run the MMIO modes on hardware.
+From a separate shell per runtime, set BUILD to the selected absolute build directory. Load the corresponding runtime once and copy the profile into a fresh directory per case. Use the original runtime for native and dual. Use the Andante runtime for serial, pipeline, pipeline2 and pipeline4. Do not run the MMIO modes on hardware.
 
 ```bash
 cd "$BUILD/simulator"
@@ -81,10 +81,28 @@ The trace audit verifies each plan against event and log identities. Pair
 Serial and Pipeline only under an identical plan. An explicit fixed plan
 uses the same trace mode as any other explicit plan.
 
+## Four-group comparison
+
+For one or two rows per domain, compare depths two and four with identical
+tag and command counts. The four-group driver requires four output tags
+and at least three queued commands per scoring slot. Use the standard
+96 KiB rank slice. Keep the last group within the row count and inspect
+the first reuse of tag zero before scaling up to early preparation.
+
+```bash
+export ANDANTE_HW_OUT_SLOTS=4 ANDANTE_HW_CMD_FIFO_DEPTH=3 ANDANTE_HW_RANK_KIB=96
+export CSA_GROUP_PLAN=1,1,1,1,2 CSA_FUSED_REFILL=1
+run_case four "$app/packed" "$INPUT" out pipeline4 2 2 6
+run_case two "$app/packed" "$INPUT" out pipeline2 2 2 6
+python3 -B "$app/packed_timing.py" "$RUN/four" --shallower "$RUN/two"
+unset CSA_GROUP_PLAN CSA_FUSED_REFILL
+unset ANDANTE_HW_OUT_SLOTS ANDANTE_HW_CMD_FIFO_DEPTH ANDANTE_HW_RANK_KIB
+```
+
 ## Refilling from the mapper
 
-Set `CSA_FUSED_REFILL=1` for Pipeline or Pipeline2 with packing one or two.
-The last one or two groups use ordinary mapping. The [ownership rule](../../../../doc/andante-sm120/b.md#refilling-from-the-mapper)
+Set `CSA_FUSED_REFILL=1` for any pipeline with packing one or two.
+The final groups without successors use ordinary mapping. The [ownership rule](../../../../doc/andante-sm120/b.md#refilling-from-the-mapper)
 covers changes of packing in either direction. The default is a separate
 submission after all mapping CTAs retire. Compare the same input, program,
 plan, depth and hardware with the flag off and on.

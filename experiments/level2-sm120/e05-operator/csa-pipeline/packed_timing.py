@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sys
 
-from packed_report import analyze, require
+from packed_report import DEPTH, analyze, require
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "e04-validation/csa"))
 try:
@@ -140,7 +140,7 @@ def service_record(service, w, total, depth):
 def boundaries(report, kernels):
     w, total = report["workload"], report["gpu_tot_sim_cycle"]
     prep = w.get("prep", 0)
-    if w["mode"] in ("serial", "pipeline", "pipeline2"):
+    if w["mode"] in ("serial", *DEPTH):
         groups = report["groups"]
         last = max(g["id_publish_cycle"] for g in groups)
         first = min(g["first_dot_cycle"] for g in groups)
@@ -208,7 +208,7 @@ def scan_bounds(groups, events, hw):
 
 
 def check_launches(w, groups, kernels):
-    depth = 2 if w["mode"] == "pipeline2" else 1
+    depth = DEPTH[w["mode"]]
     expected = ["submit"] * min(depth, len(groups))
     for i in range(len(groups)):
         refill = i + depth < len(groups)
@@ -216,7 +216,13 @@ def check_launches(w, groups, kernels):
         if refill and not w.get("fused"):
             expected.append("submit")
         expected.append("attention")
-    roles = [role for _, role, _ in kernels if role != "prepare"]
+    roles = []
+    for _, role, _ in kernels:
+        if role == "prepare":
+            require(not roles or (w.get("prep") == 3 and len(roles) == min(depth, len(groups))),
+                    "preparation interrupts pipeline")
+        else:
+            roles.append(role)
     require(roles == expected, "unexpected pipeline launch order")
     return dict(launches=len(roles), fused_maps=roles.count("refill"),
                 early_refills=sum(g.get("early_refills_before_last_release", 0) for g in groups),
@@ -229,7 +235,7 @@ def measure(case):
     w = report["workload"]
     kernels = stages(blocks, observed, w["mode"] == "dual")
     launches = None
-    if w["mode"] in ("pipeline", "pipeline2"):
+    if w["mode"] in DEPTH:
         launches = check_launches(w, report["groups"], kernels)
     bounds = None
     if report.get("hardware"):
@@ -250,7 +256,7 @@ def profile_hashes(case):
 
 def pair(serial, pipe):
     a, b = serial["workload"], pipe["workload"]
-    require(a["mode"] == "serial" and b["mode"] in ("pipeline", "pipeline2"), "schedule mismatch")
+    require(a["mode"] == "serial" and b["mode"] in DEPTH, "schedule mismatch")
     require(all(a[k] == b[k] for k in ("batch", "rows", "length", "group", "packing")) and
             a.get("group_plan") == b.get("group_plan") and
             a.get("prep", 0) == b.get("prep", 0) and serial["hardware"] == pipe["hardware"],
@@ -258,7 +264,7 @@ def pair(serial, pipe):
     service = serial["boundaries"].get("serial_service")
     require(service, "serial mapper and attention ends require separate blocks or the observer")
     ts, tp = serial["cycles"], pipe["cycles"]
-    target = ideal(service_record(service, a, ts, 2 if b["mode"] == "pipeline2" else 1))
+    target = ideal(service_record(service, a, ts, DEPTH[b["mode"]]))
     require(target <= ts, "ideal exceeds serial time")
     if b.get("fused"):
         return dict(serial_cycles=ts, pipeline_cycles=tp, unfused_ideal_cycles=target,
@@ -269,7 +275,7 @@ def pair(serial, pipe):
 
 def refill_pair(control, fused):
     w, v = control["workload"], fused["workload"]
-    require(not w.get("fused") and v.get("fused") == 1 and w["mode"] in ("pipeline", "pipeline2")
+    require(not w.get("fused") and v.get("fused") == 1 and w["mode"] in DEPTH
             and dict(w, fused=1) == v and control["hardware"] == fused["hardware"],
             "unmatched refill control")
     saved = control["schedule_counts"]["launches"] - fused["schedule_counts"]["launches"]
@@ -277,6 +283,16 @@ def refill_pair(control, fused):
     return dict(unfused_cycles=control["cycles"], fused_cycles=fused["cycles"],
                 cycles_saved=control["cycles"]-fused["cycles"], launches_saved=saved,
                 S_refill=control["cycles"]/fused["cycles"])
+
+
+def depth_pair(shallow, deep):
+    a, b = shallow["workload"], deep["workload"]
+    require(a["mode"] in DEPTH and b["mode"] in DEPTH and DEPTH[a["mode"]] < DEPTH[b["mode"]]
+            and dict(a, mode=b["mode"]) == b and shallow["hardware"] == deep["hardware"],
+            "unmatched depth control")
+    require(len(deep["scan_bounds"]) > DEPTH[a["mode"]], "unused extra depth")
+    return dict(shallow_cycles=shallow["cycles"], deep_cycles=deep["cycles"],
+                cycles_saved=shallow["cycles"]-deep["cycles"], S_depth=shallow["cycles"]/deep["cycles"])
 
 
 def output_hashes(case):
@@ -289,10 +305,12 @@ if __name__ == "__main__":
     parser.add_argument("case", type=Path)
     parser.add_argument("--serial", type=Path)
     parser.add_argument("--unfused", type=Path, help="matched pipeline without mapping fusion")
+    parser.add_argument("--shallower", type=Path, help="matched pipeline with fewer groups in flight")
     args = parser.parse_args()
     result = measure(args.case)
     for label, path, metric, compare in (("serial", args.serial, "schedule", pair),
-                                         ("unfused", args.unfused, "refill", refill_pair)):
+                                         ("unfused", args.unfused, "refill", refill_pair),
+                                         ("shallower", args.shallower, "depth", depth_pair)):
         if path is None:
             continue
         other = measure(path)

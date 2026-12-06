@@ -48,11 +48,12 @@ Optional environment variables configure single-factor hardware ablations at ini
 - `ANDANTE_HW_STRIPE_RETURN` (default `0`; `1` stripes Key DMA sectors across `d.base + (sector_idx % d.span)`)
 - `ANDANTE_HW_PREFIX_SHARE` (default `0`; `1` loads 32-key ceilings up to the domain's maximum `candidates` and matches `b.bytes >= bytes`)
 - `ANDANTE_HW_CMD_FIFO_DEPTH` (default `16`, per slot in addition to its active executor)
+- `ANDANTE_HW_OUT_SLOTS` (default `2`, up to `4` per rank pair with standard rank storage)
 - `ANDANTE_HW_SCORE_LOOKAHEAD` (default `0`, multiples of 32 through 512 additional score tuples per CSA row, allowing next-tile scoring during the current merge)
 - `ANDANTE_HW_Q_FANOUT` (default `1`, set `2` to distribute each Q/weight read to two adjacent Keys with at most 64 even FP4 lanes)
 - `ANDANTE_HW_RANK_KIB` (default `96` per pair, set `64` for a compact pair with two output tags)
 
-Either override restricts the endpoint to even-slot v2 CSA score-select commands with K at most 512. Paired issue halves the Q port and records both the fanout and the observed Q and Key bytes. See the [paired data path](../../doc/andante-sm120/b.md#paired-key-issue) for the tail and staging rules.
+Paired issue or compact rank storage restricts the endpoint to even-slot v2 CSA score-select commands with K at most 512. Paired issue halves the Q port and records both the fanout and the observed Q and Key bytes. See the [paired data path](../../doc/andante-sm120/b.md#paired-key-issue) for the tail and staging rules.
 
 ## Trace interpretation
 

@@ -27,7 +27,7 @@ The 16-lane scanner needs nine 64-bit Q reads per lane per cycle. Doubling its w
 4. With K = 512 the scoring workspace holds two 512-tuple tiles and two 512-tuple retained runs, a total of 16 KiB per row. The separate output reservation adds 4 KiB. Two rows with staging use 72 KiB per pair. Q storage releases after the last dot, work storage before result DMA, and the output tag after publication and all declared readers. The consumer receives exact winners in ascending logical ID order.
 5. The packed mapper waits per row and translates both the 128-token local window and compressed winners. Its final reader releases the tag after copying IDs to mapped slots. The attention kernel reads those slots independently. The pipeline submits group g+1 between mapping g and launching attention g. Serial delays that submission until attention g retires. The packed path still has a group boundary before attention. A separate persistent diagnostic explores per-row consumption and partitioned selection.
 
-The packed consumer launches two CTAs per query, each using 97,936 bytes of shared memory. At most one fits in a 100 KiB SM. A group of 84 queries can occupy 168 SMs and assign one query to each rank pair. A group of 168 can reuse more Key traffic but needs two attention waves. Short final groups spread over as many domains as possible. A request boundary changes the Key base and page-table offsets even inside one group. ID and completion arrays are per row and descriptor storage alternates between two group buffers. A mapper never waits on a producer CTA queued behind it.
+The packed consumer launches two CTAs per query, each using 97,936 bytes of shared memory. At most one fits in a 100 KiB SM. A group of 84 queries can occupy 168 SMs and assign one query to each rank pair. A group of 168 can reuse more Key traffic but needs two attention waves. Short final groups spread over as many domains as possible. A request boundary changes the Key base and page-table offsets even inside one group. ID and completion arrays are per row and descriptors occupy a bounded ring in global memory. A mapper never waits on a producer CTA queued behind it.
 
 ### Two groups in flight
 
@@ -49,11 +49,33 @@ submission and from a change in projection kernel. For this schedule the
 same-cycle dot and BF16 counter before the first completion reply measures
 preparation overlap. Later coincidence measures attention overlap.
 
+### Four groups in flight
+
+A longer context can require more dot cycles than the preceding attention
+wave provides. Let the scanner start earlier, after producing all index
+inputs and before forming the remaining attention inputs. The extended
+schedule primes up to four groups. Each physical pair uses one scoring
+slot, three queued pointers behind the active command and four output
+tags. Select tag and descriptor bank by g mod 4. Each mapper returns the
+same tag and generation. Refill group g+4 only after the corresponding
+mapper release in g. The four priming submissions can finish even if no
+mapper has yet executed. A queued row does not need the previous row's
+reader to free its distinct tag.
+
+Provision 96 KiB per rank pair for this mode. One active scorer reserves
+16 KiB of work and 16 KiB for staged selection. Four result reservations
+cost another 16 KiB. The independent staging banks and rounded work
+macros still count in area. Each global descriptor bank holds at most 84
+commands of 96 bytes each. Four banks cost at most 32,256 bytes. The
+[lead analysis](../../experiments/level2-sm120/e07-design-space/csa/README.md#scanner-lead)
+prices the queue and tags separately. Keep hardware constant when
+comparing this schedule with a two-group launch.
+
 ### Refilling from the mapper
 
 In the optional fused schedule, a mapper for group g also issues the
-descriptors for group g+d, where d is the initial submission depth of one
-or two. Each CTA waits for its own generation, reads its IDs, finishes
+descriptors for group g+d, where d is the initial submission depth of one,
+two or four. Each CTA waits for its own generation, reads its IDs, finishes
 the ID barrier and releases the result tag. Lane zero fences the release
 and the CTA synchronizes before issuing new commands. The same stream
 still launches the packed attention after all mapping CTAs retire.
@@ -61,14 +83,14 @@ Each refill avoids one separate submission launch. The extra synchronization,
 address calculations and potentially scattered stores remain on the SM.
 
 For one or two rows per domain, physical pair p uses descriptor p in bank
-g mod 2. Each bank extends through the largest used pair, at most 84
+g mod the bank count (two or four). Each bank extends through the largest used pair, at most 84
 global descriptors. If the incoming pair was active in g, only its old
 mapper can refill it. For an idle pair, incoming row j belongs to CTA
 j mod rows(g). The rule partitions the next group even when the number
-of rows increases. No CTA waits on another mapper. At depth two the
-other bank can have one older command on the same slot. Its submission
-was ordered before this kernel, it owns a different tag, and it can
-advance without waiting for attention. Any FIFO stall still delays the
+of rows increases. No CTA waits on another mapper. At depth d, up to d−1 intervening
+commands for this slot may already be present. Their submissions precede
+this kernel, they own different tags and they can run independently of
+attention. Any FIFO stall still delays the
 refilling CTA. Four-slot packing retains separate submission and dense
 descriptor indexing. This schedule adds no endpoint ports or SM state.
 
@@ -76,7 +98,7 @@ descriptor indexing. This schedule adds no endpoint ports or SM state.
 
 This optional B variant trades Q bandwidth for adjacent Key reads. Keep one
 scanner per four SMs and one selection slice per pair. Use the even slot of
-each pair for scoring and alternate the two output tags. With L even FP4
+each pair for scoring and rotate through the configured output tags. With L even FP4
 lanes, issue up to L/2 heads of a single row per cycle. Broadcast each
 72-byte query and weight to the two Key paths. Place even and odd 68-byte
 records in separate nine-bank halves of a 144-byte port. An odd final Key

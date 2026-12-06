@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 
+DEPTH = {"pipeline": 1, "pipeline2": 2, "pipeline4": 4}
 ORDER = ("submit_cycle", "desc_done_cycle", "admit_cycle", "first_dot_cycle",
          "last_dot_cycle", "topk_done_cycle", "id_publish_cycle",
          "first_dep_gather_cycle", "slot_release_cycle", "final_writeback_cycle")
@@ -55,26 +56,26 @@ def read_log(path):
     require(workload and ends and ends == sorted(ends) and ends[-1] > 0,
             "missing packed PASS or invalid global simulation clock")
     w = workload
-    require(w["mode"] in {"native", "dual", "shipping", "serial", "pipeline", "pipeline2"} and
+    require(w["mode"] in {"native", "dual", "shipping", "serial", *DEPTH} and
             w["packing"] in (1, 2, 4) and 1 <= w["batch"] <= 32 and
             1 <= w["rows"] <= 1024 and (w["batch"] == 1 or w["rows"] == 1024) and
             1 <= w["group"] <= 1024 and 4096 <= w["length"] <= 1048576 and
             w["length"] % 256 == 0, "invalid packed workload")
     require(w.get("prep", 0) in (0, 1, 2, 3), "invalid preparation order")
-    require(w.get("prep") != 3 or w["mode"] in ("pipeline", "pipeline2"),
+    require(w.get("prep") != 3 or w["mode"] in DEPTH,
             "early preparation requires a pipeline")
     require(w.get("fused", 0) in (0, 1) and
-            (not w.get("fused") or (w["mode"] in ("pipeline", "pipeline2") and w["packing"] <= 2)),
+            (not w.get("fused") or (w["mode"] in DEPTH and w["packing"] <= 2)),
             "invalid fused refill")
     if plan is not None:
         require(w["mode"] != "shipping" and all(0 < n <= w["group"] for n in plan)
                 and sum(plan) == w["batch"] * w["rows"], "invalid group plan")
         w["group_plan"] = plan
-    if w["mode"] in ("serial", "pipeline", "pipeline2"):
+    if w["mode"] in ("serial", *DEPTH):
         require(w["group"] <= 42 * w["packing"], "group exceeds active domains")
-    if w["mode"] == "pipeline2":
+    if DEPTH.get(w["mode"], 1) > 1:
         require(w["packing"] <= 2 and w["group"] <= 42 * w["packing"],
-                "two groups require distinct tags")
+                "concurrent groups require distinct tags")
     if w["mode"] == "shipping":
         require(w["batch"] in (1, 32) and w["length"] in (131072, 262144) and
                 w["group"] == w["rows"], "invalid shipping shape")
@@ -114,7 +115,7 @@ def check_events(path, w, cycles, logged):
     require(len(events) == total, "wrong event count")
     groups = []
     scores = Counter()
-    depth = 2 if w['mode'] == 'pipeline2' else 1
+    depth = DEPTH.get(w["mode"], 1)
     releases = {}
     prior_publication = {}
     start = 0
@@ -132,7 +133,7 @@ def check_events(path, w, cycles, logged):
                     f"invalid event order for generation {gen}: {t}")
             domain, sub = divmod(i, packing)
             slot = 4 * domain + sub * (2 if packing == 2 else 1)
-            tag = slot % 2 if packing == 4 else g % 2
+            tag = slot % 2 if packing == 4 else g % max(2, depth)
             candidates = (w["length"] - 1024 + (gen - 1) % 1024 + 1) // 4
             expected = dict(domain=domain, slot=slot, pair=slot // 2 % 2, tag=tag,
                             mode=0, candidates=candidates)
@@ -141,7 +142,7 @@ def check_events(path, w, cycles, logged):
             expected.update(family=2, count=512, admitted=e["admit_cycle"], ready=e["id_publish_cycle"])
             require(all(logged[gen][k] == v for k, v in expected.items()),
                     f"sim.log disagrees with generation {gen}")
-            require(prior_publication.get(slot, 0) <= e["desc_done_cycle"],
+            require(prior_publication.get(slot, 0) < e["desc_done_cycle"],
                     "descriptor fetched before previous slot publication")
             prior_publication[slot] = e["id_publish_cycle"]
             key = domain, expected["pair"], tag
@@ -196,6 +197,9 @@ def check_events(path, w, cycles, logged):
                 - max(summary["first_dot_cycle"], prev["first_dep_gather_cycle"]) + 1)
         groups.append(summary)
         start += n
+    if w["mode"] in DEPTH:
+        require(groups[min(depth, len(groups))-1]["last_submit_cycle"] <= groups[0]["first_dep_gather_cycle"],
+                "initial submissions outlived first mapper reply")
     return groups, scores
 
 
@@ -328,7 +332,10 @@ def analyze(case):
     agg = check_stalls(stats, hw, scores, cycles)
     activity, bins = timeline(trace / "timeline.csv", hw["timeline_window_cycles"], cycles, agg, groups)
     early = w.get("prep") == 3
-    depth = 2 if w["mode"] == "pipeline2" else 1
+    depth = DEPTH.get(w["mode"], 1)
+    if depth == 4:
+        require(hw["num_out_slots_per_pair"] == 4 and hw["cmd_fifo_depth"] >= 3,
+                "four-group window requires four tags and three queued commands")
     prep_bound, envelope = overlap_bounds(groups, depth, early)
     require(not early or "dot_mma_before_first_reply" in agg, "missing preparation counter")
     startup = agg.get("dot_mma_before_first_reply", 0)

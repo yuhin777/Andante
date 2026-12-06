@@ -58,7 +58,7 @@ struct andante_b_command_v2 {
   uint32_t mode;             // andante_b_mode
   uint32_t base_id;          // added to local candidate index 0..candidates-1
   uint32_t expected_readers; // 0 = auto-release on completion ACK; >0 = hold output slot until expected_readers MMIO release writes arrive
-  uint32_t slot_tag;         // bits [7:0] = output slot tag (0 or 1); bits [15:8] = row_in_group; bits [31:16] = group_id
+  uint32_t slot_tag;         // bits [7:0] = output slot tag (0 to configured count minus one); bits [15:8] = row_in_group; bits [31:16] = group_id
 };
 
 #endif

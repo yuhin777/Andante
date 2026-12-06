@@ -8,6 +8,7 @@ from frontier import (CHUNK, E13, PLACEMENTS, SCENARIOS, Point, area, collect_in
                       read, replace, service, skyline, sweep, traffic)
 from trace_cost import paired_reads, rank_traffic
 from controls import wave_bound
+from lead import lead_budget, work
 
 
 class TestScreen(unittest.TestCase):
@@ -16,6 +17,28 @@ class TestScreen(unittest.TestCase):
         self.base = {k: .01 for k in ("dot", "q_feeds", "key_feeds", "rank_logic",
                                       "scale_weight_reduction", "queue_ctrl", "q_banks",
                                       "key_banks", "rank_banks")}
+
+    def test_lead_and_bank_limits(self):
+        demands = [[7, 0], [6, 12], [7, 12], [6, 12]]
+        a = lead_budget(demands, 10, 1)
+        self.assertEqual(a["unlimited_lead_delay"], 6)
+        self.assertIsNone(a["min_lead"])
+        b = lead_budget(demands, 10, 2)
+        self.assertEqual((b["min_lead"], b["unlimited_lead_delay"]), (7, 0))
+        self.assertEqual(lead_budget([[12]]*4, 10, 4)["min_lead"], 18)
+        with self.assertRaises(ValueError):
+            lead_budget([[2], [1, 2]], 5, 1)
+
+    def test_plan_occupancy(self):
+        plan = [16]+[84]*12
+        rows = work(131072, plan, 32, 1)
+        self.assertEqual(sum(x > 0 for x in rows[0]), 16)
+        self.assertEqual(sum(map(sum, rows)), 2*sum(i//4 for i in range(130049, 131073)))
+        paired = work(131072, plan, 20, 2)
+        self.assertEqual(paired[0][0], 7*((32512+1)//2))
+        self.assertEqual(paired[0][3], 7*((32513+1)//2))
+        with self.assertRaises(ValueError):
+            work(131072, [1024], 32, 1)
 
     def test_causal_sector_counts(self):
         for length in (131072, 262144):

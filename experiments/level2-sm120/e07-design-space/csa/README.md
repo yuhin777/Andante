@@ -69,3 +69,32 @@ busy cycles and Q and Key bytes. Count one Q macro read set per shared
 head and both dot paths in the switching and routing model. There is no
 separate characterized clock or broadcast power model. Compare these
 proxies with equal-cap single-Key points before choosing a candidate.
+
+## Scanner lead
+
+Use two matched prepared B1 84+84 case directories at the two lengths.
+
+```sh
+python3 -B lead.py "$EXP" "$OUT/lead.csv" "$CASE128" "$CASE256"
+```
+
+The period is the inclusive interval from the second group's first dot to
+the first group's last output store. Hold that period fixed for 13 consumer
+waves. Sweep the position of one short group, endpoint depth, lane count,
+fanout and rank capacity. Count causal work for each domain separately.
+A domain processes groups in order, starting each after both its previous
+work and the release of the reused bank. Optimistically release every bank
+at the start of its consumer. Independent domains can advance at different
+rates. Startup, DMA, selection, mapping, launch and synchronization are free
+only in this lower bound.
+
+The maximum cumulative domain demand beyond its deadline gives the lead
+with unlimited banks. At finite depth simulate both zero lead and enough
+lead to finish all primed work. A positive delay even with unlimited lead
+means that no amount of early preparation alone meets this cadence. Leave
+the corresponding minimum lead blank. The scaled columns multiply each
+busy interval by the observed second group's first-dot-to-publication time
+divided by its dot floor. They test sensitivity to service loss and do
+not predict how stalls change with shape or hardware. The period is a
+fixed-window assumption, not a new measurement of attention latency.
+Rows outside the simulator's compact tag limit are analytical only.

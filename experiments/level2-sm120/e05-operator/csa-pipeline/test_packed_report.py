@@ -110,8 +110,8 @@ class PackedReportTest(unittest.TestCase):
             fields = dict(slot=2*row, domain=0, pair=row, mode=0, tag=g%2,
                           candidates=768 + (j+1)//4)
             times = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 20],
-                     [4, 7, 8, 9, 10, 11, 12, 21, 22, 30],
-                     [10, 12, 13, 14, 15, 16, 17, 31, 32, 40]][g]
+                     [4, 8, 8, 9, 10, 11, 12, 21, 22, 30],
+                     [10, 13, 13, 14, 15, 16, 17, 31, 32, 40]][g]
             self.events.append(dict(**fields, group_id=g, row_id=row, valid_count=512,
                                     **dict(zip(p.ORDER, times))))
             log[j+1] = dict(**fields, family=2, count=512, admitted=times[2], ready=times[6])
@@ -138,6 +138,29 @@ class PackedReportTest(unittest.TestCase):
         self.write_events()
         with self.assertRaisesRegex(ValueError, "before owner"):
             p.check_events(self.trace / "events.csv", w, 40, log)
+
+    def test_four_tag_wrap(self):
+        self.events, log = [], {}
+        for g in range(5):
+            fields = dict(slot=0, domain=0, pair=0, mode=0, tag=g%4, candidates=768+(g+1)//4)
+            start = 10*g
+            submit = g+1 if g < 4 else 10
+            times = [submit] + [start+t for t in range(2, 10)] + [start+10]
+            self.events.append(dict(**fields, group_id=g, row_id=0, valid_count=512,
+                                    **dict(zip(p.ORDER, times))))
+            log[g+1] = dict(**fields, family=2, count=512, admitted=times[2], ready=times[6])
+        w = dict(mode="pipeline4", group=1, packing=1, rows=5, batch=1, length=4096)
+        self.write_events()
+        groups, _ = p.check_events(self.trace / "events.csv", w, 50, log)
+        self.assertEqual(groups[-1]["last_submit_cycle"], 10)
+        for i, field, bad in [(4, "submit_cycle", 8), (3, "submit_cycle", 9), (2, "tag", 0),
+                              (1, "desc_done_cycle", 7)]:
+            good = self.events[i][field]
+            self.events[i][field] = bad
+            self.write_events()
+            with self.assertRaises(ValueError):
+                p.check_events(self.trace / "events.csv", w, 50, log)
+            self.events[i][field] = good
 
     def test_refill_shape(self):
         original = self.log.read_text().rstrip()

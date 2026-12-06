@@ -77,6 +77,7 @@ struct Results {
   int32_t *local, *extra, *lengths, *counts;
   uint16_t *out;
   float *lse;
+  unsigned banks = 2;
 };
 
 // A four-row domain has two pairs, each with two independently released tags.
@@ -93,7 +94,7 @@ __device__ __forceinline__ void push_row(andante_b_command_v2 *descs, const uint
                                          int i, int group, int packing, int key_count) {
   auto *desc = descs + csa::descriptor_index(i, packing);
   const unsigned slot = slot_for(i, packing);
-  const unsigned tag = packing == 4 ? slot % 2 : group % 2;
+  const unsigned tag = packing == 4 ? slot % 2 : group % results.banks;
   andante_b_command_v2 cmd{};
   cmd.version = ANDANTE_B_ABI_V2;
   cmd.family = ANDANTE_B_CSA;
@@ -177,7 +178,7 @@ __device__ __forceinline__ void map_row(Results result, const int32_t *main_tabl
   __syncthreads();
   if (offload && lane == 0) {
     unsigned slot = slot_for(blockIdx.x, packing);
-    unsigned tag = packing == 4 ? slot % 2 : group % 2;
+    unsigned tag = packing == 4 ? slot % 2 : group % result.banks;
     csa_mmio_release(slot / 4, (slot / 2) % 2, tag, row + 1, true);
   }
 }
@@ -264,12 +265,12 @@ void validate(const std::string &root, const std::string &output, int b, int row
 #ifndef CSA_PACKED_LIBRARY
 int main(int argc, char **argv) try {
   if (argc != 7 && argc != 8)
-    throw std::runtime_error("usage: packed INPUT OUTPUT native|dual|serial|pipeline|pipeline2|shipping GROUP PACKING ROWS [original|index-first|early]");
+    throw std::runtime_error("usage: packed INPUT OUTPUT native|dual|serial|pipeline|pipeline2|pipeline4|shipping GROUP PACKING ROWS [original|index-first|early]");
   const std::string root = argv[1], output = argv[2], mode = argv[3];
   const int group_size = std::stoi(argv[4]), packing = std::stoi(argv[5]), rows = std::stoi(argv[6]);
   const auto meta = read_text_file(root + "/manifest.json");
   const int length = json_int(meta, "length"), batch = json_int(meta, "batch");
-  const int depth = mode == "pipeline2" ? 2 : mode == "pipeline" ? 1 : 0;
+  const int depth = mode == "pipeline4" ? 4 : mode == "pipeline2" ? 2 : mode == "pipeline" ? 1 : 0;
   const bool offload = mode == "serial" || depth > 0;
   const std::string order = argc == 8 ? argv[7] : "original";
   const bool early = order == "early";
@@ -281,8 +282,14 @@ int main(int argc, char **argv) try {
   const int prep = 0;
   if (argc != 7) throw std::runtime_error("preparation order requires a full-input build");
 #endif
-  if (depth == 2 && packing == 4)
-    throw std::runtime_error("two in-flight groups require a free alternate tag");
+  if (depth > 1 && packing == 4)
+    throw std::runtime_error("several in-flight groups require a free alternate tag");
+  if (depth == 4) {
+    const char *tags = std::getenv("ANDANTE_HW_OUT_SLOTS");
+    const char *fifo = std::getenv("ANDANTE_HW_CMD_FIFO_DEPTH");
+    if (!tags || std::string(tags) != "4" || (fifo && std::stoi(fifo) < 3))
+      throw std::runtime_error("pipeline4 requires four output tags and at least three queued commands");
+  }
   bool shipping = false;
 #ifdef CSA_SHIPPING
   shipping = mode == "shipping";
@@ -302,7 +309,7 @@ int main(int argc, char **argv) try {
   const char *refill = std::getenv("CSA_FUSED_REFILL");
   const bool fused = refill && std::string(refill) == "1";
   if ((refill && !fused && std::string(refill) != "0") || (fused && (!depth || packing == 4)))
-    throw std::runtime_error("fused refill requires pipeline or pipeline2 with packing 1 or 2");
+    throw std::runtime_error("fused refill requires pipeline, pipeline2 or pipeline4 with packing 1 or 2");
   const char *plan = std::getenv("CSA_GROUP_PLAN");
   if (shipping && plan) throw std::runtime_error("shipping uses one whole batch");
   const auto schedule = shipping ? std::vector<csa::Group>{{0, total, packing}}
@@ -318,8 +325,9 @@ int main(int argc, char **argv) try {
   check_cuda(cudaMemset(result.ids, 0xff, total * CSA_TOPK * sizeof(uint32_t)), "poison IDs");
   check_cuda(cudaMemset(result.completion, 0, total * sizeof(uint64_t)), "reset generations");
   check_cuda(cudaMemset(result.out, 0xff, size_t(total) * head_elems * sizeof(uint16_t)), "poison output");
+  if (depth == 4) result.banks = 4;
   const int stride = offload ? csa::bank_stride(schedule) : 0;
-  auto descs = offload ? allocate<andante_b_command_v2>(2 * stride) : nullptr;
+  auto descs = offload ? allocate<andante_b_command_v2>(result.banks * stride) : nullptr;
   csa::CsaNativeWorkspace scratch[2]{};
   cudaStream_t streams[2]{};
   for (int i = 0; i < (mode == "dual" ? 2 : 1); ++i) {
@@ -346,7 +354,7 @@ int main(int argc, char **argv) try {
   const int groups = int(schedule.size());
   auto enqueue = [&](int g) {
     const auto &part = schedule[g];
-    submit<<<1, 192>>>(descs + (g % 2) * stride, inputs.q_idx, inputs.k_idx, inputs.weights,
+    submit<<<1, 192>>>(descs + (g % result.banks) * stride, inputs.q_idx, inputs.k_idx, inputs.weights,
                        visible, result, part.start, part.rows, g, part.packing, key_count,
                        total, plan ? 0 : group_size);
     check_cuda(cudaGetLastError(), "submit");
@@ -391,7 +399,7 @@ int main(int argc, char **argv) try {
       const auto &part = schedule[next];
       map_ready_refill<<<count, 256, 0, stream>>>(
           result, inputs.table_main, inputs.table_extra, length, start, g, schedule[g].packing,
-          descs + (next % 2) * stride, inputs.q_idx, inputs.k_idx, inputs.weights, visible,
+          descs + (next % result.banks) * stride, inputs.q_idx, inputs.k_idx, inputs.weights, visible,
           part.start, part.rows, next, part.packing);
       check_cuda(cudaGetLastError(), "map and refill");
     } else {

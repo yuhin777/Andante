@@ -68,7 +68,7 @@ def ideal(serial):
     packed = serial.get("delivery") == "ordered-packed-map"
     if packed:
         m = serial["mapper_cycles"]
-        require(slots in (1, 2) and len(m) == n and all(type(v) is int and 0 <= v < c[i]
+        require(slots in (1, 2, 4) and len(m) == n and all(type(v) is int and 0 <= v < c[i]
                 for i, v in enumerate(m)), "mapper accounting")
     done, releases = [], []
     producer = pre

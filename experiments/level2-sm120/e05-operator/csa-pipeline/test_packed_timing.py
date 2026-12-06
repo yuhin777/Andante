@@ -103,6 +103,27 @@ icnt_total_pkts_simt_to_mem=140
         with self.assertRaisesRegex(ValueError, "launch order"):
             case(1, prefix + ["map", "submit"] + tail, 95)
 
+    def test_four_primes_before_late_preparation(self):
+        w = dict(mode="pipeline4", prep=3)
+        roles = ["prepare"] + ["submit"]*4 + ["prepare", "map", "submit", "attention"]
+        roles += ["map", "attention"]*4
+        def check():
+            return p.check_launches(w, [{}]*5, [(i, role, None) for i, role in enumerate(roles)])
+        self.assertEqual(check()["launches"], 15)
+        roles[4], roles[5] = roles[5], roles[4]
+        with self.assertRaisesRegex(ValueError, "preparation interrupts"):
+            check()
+
+    def test_depth_control(self):
+        a = dict(workload=dict(mode="pipeline2", prep=3), hardware={"tags": 4}, cycles=100)
+        b = dict(a, workload=dict(mode="pipeline4", prep=3), cycles=103, scan_bounds=[{}]*5)
+        self.assertEqual(p.depth_pair(a, b)["cycles_saved"], -3)
+        for bad in (dict(a, hardware={"tags": 2}), dict(a, workload=dict(mode="pipeline2", prep=2))):
+            with self.assertRaisesRegex(ValueError, "unmatched depth"):
+                p.depth_pair(bad, b)
+        with self.assertRaisesRegex(ValueError, "unused"):
+            p.depth_pair(a, dict(b, scan_bounds=[{}]*2))
+
     def test_pair_requires_identical_controls(self):
         w = dict(mode="serial", rows=2, group=2, batch=1, packing=2, length=131072)
         service = dict(pre=0, groups=[dict(producer=45, mapper=5, attention=50)], post=0)
