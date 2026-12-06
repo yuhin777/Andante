@@ -6,7 +6,7 @@ from pathlib import Path
 
 from frontier import (CHUNK, E13, PLACEMENTS, SCENARIOS, Point, area, collect_inputs,
                       read, replace, service, skyline, sweep, traffic)
-from trace_cost import rank_traffic
+from trace_cost import paired_reads, rank_traffic
 from controls import wave_bound
 
 
@@ -83,6 +83,23 @@ class TestScreen(unittest.TestCase):
         self.assertGreater(staged["ring_score"], plain["ring_score"])
         with self.assertRaisesRegex(ValueError, "endpoint trace"):
             service(p, {}, staged, {})
+
+    def test_paired_scanner(self):
+        p = replace(self.p, group=2, lanes=20, banks=8, q_fanout=2)
+        self.assertTrue(p.fits())
+        for change in (dict(group=4), dict(lanes=66), dict(q_fanout=3)):
+            self.assertFalse(replace(p, **change).fits())
+        plain = area(replace(p, q_fanout=1), self.base)
+        paired = area(p, self.base)
+        self.assertEqual(paired["q_banks"], 90)
+        self.assertEqual(paired["dot"], plain["dot"])
+        self.assertGreater(paired["ring_score"], plain["ring_score"])
+        events = [dict(domain=0, candidates=n) for n in (3, 5)]
+        d = dict(domain=0, scanner_dot_busy=35, q_read=5*64*72, key_read=8*7*68)
+        self.assertEqual(paired_reads(p, events, [d]), 320)
+        for key in ("scanner_dot_busy", "q_read", "key_read"):
+            with self.assertRaisesRegex(ValueError, "tails"):
+                paired_reads(p, events, [{**d, key: d[key]-1}])
 
     def test_exact_rank_tail(self):
         # One complete tile, 16 run heads, final sort, merge and ID emission.

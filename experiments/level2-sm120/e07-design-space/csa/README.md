@@ -52,3 +52,20 @@ with paired and masked 128-bit accesses respectively. They exclude separate
 spill copies. The cost tool rejects staged traces with multiple scoring
 slots per pair and uses measured merge occupancy instead of the analytical
 merge timing for staged runs.
+
+## Paired Q fanout
+
+`controls.py` also writes `paired-area.csv` for even lane counts with one
+command queued per slot, eight Key banks, 256 credits, 256 staged tuples
+and two rows per domain. Price 192 physical SM positions. With fanout two,
+provide nine Q banks per head served, rounded up for capacity. Charge the
+full dot array, feeders and reduction, another 64 FP32 values per active
+pair and one register stage across the Q port. The broadcast proxy uses
+the existing register cost. Its routing and timing need physical validation.
+
+The useful dot ceiling for full Key pairs is 128 / ceil(128/L) at L lanes.
+The trace tool checks row-level rounding against each domain's measured
+busy cycles and Q and Key bytes. Count one Q macro read set per shared
+head and both dot paths in the switching and routing model. There is no
+separate characterized clock or broadcast power model. Compare these
+proxies with equal-cap single-Key points before choosing a candidate.

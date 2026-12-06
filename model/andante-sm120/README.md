@@ -35,7 +35,7 @@ ABI v1 (pointer to an 80-byte `andante_b_command` stored to `ANDANTE_B_MAILBOX_B
 
 ## Clock, storage, and hardware ablation knobs
 
-Each four-SM domain shares one dual-format scanner (`fp4_lanes` FP4 or `fp4_lanes / 2` FP8 D128 dots/cycle, `q_port = fp4_lanes * 72` B/cycle, 144 B/cycle Key broadcast port), one 64 B/cycle cross-SM link, and two Rank slices (32 B/cycle port and 96 KiB Rank SRAM per pair). A 6-cycle dot epilogue feeds a bounded 32-tuple `score_fifo` per row ahead of the 32-item run sorter (`tile = 32` for M3, `512` for QSA/CSA/DSA). Index Q SRAM (`q_used`) releases as soon as the final dot of a row completes; Rank working SRAM (`2 * tile * 8 + 2 * k * 8`) releases when result publication begins, leaving only the `8 * k` output slot until completion acknowledgment and any expected reader releases complete.
+By default each four-SM domain shares one dual-format scanner (`fp4_lanes` FP4 or `fp4_lanes / 2` FP8 D128 dots/cycle, `q_port = fp4_lanes * 72` B/cycle, 144 B/cycle Key broadcast port), one 64 B/cycle cross-SM link, and two Rank slices (32 B/cycle port and 96 KiB Rank SRAM per pair). A 6-cycle dot epilogue feeds a bounded 32-tuple `score_fifo` per row ahead of the 32-item run sorter (`tile = 32` for M3, `512` for QSA/CSA/DSA). Index Q SRAM (`q_used`) releases as soon as the final dot of a row completes; Rank working SRAM (`2 * tile * 8 + 2 * k * 8`) releases when result publication begins, leaving only the `8 * k` output slot until completion acknowledgment and any expected reader releases complete.
 
 An active CSA row with nonzero score lookahead reserves an extra 16 KiB from its rank slice until publication begins. A merge reserves one additional K-tuple input run and eight bytes per shard. Only one input run is in flight at a time.
 
@@ -49,6 +49,10 @@ Optional environment variables configure single-factor hardware ablations at ini
 - `ANDANTE_HW_PREFIX_SHARE` (default `0`; `1` loads 32-key ceilings up to the domain's maximum `candidates` and matches `b.bytes >= bytes`)
 - `ANDANTE_HW_CMD_FIFO_DEPTH` (default `16`, per slot in addition to its active executor)
 - `ANDANTE_HW_SCORE_LOOKAHEAD` (default `0`, multiples of 32 through 512 additional score tuples per CSA row, allowing next-tile scoring during the current merge)
+- `ANDANTE_HW_Q_FANOUT` (default `1`, set `2` to distribute each Q/weight read to two adjacent Keys with at most 64 even FP4 lanes)
+- `ANDANTE_HW_RANK_KIB` (default `96` per pair, set `64` for a compact pair with two output tags)
+
+Either override restricts the endpoint to even-slot v2 CSA score-select commands with K at most 512. Paired issue halves the Q port and records both the fanout and the observed Q and Key bytes. See the [paired data path](../../doc/andante-sm120/b.md#paired-key-issue) for the tail and staging rules.
 
 ## Trace interpretation
 

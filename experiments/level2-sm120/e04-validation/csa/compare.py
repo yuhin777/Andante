@@ -21,8 +21,10 @@ Serial and pipeline carry identical hardware_sha256, work_sha256, group_rows
 and slots (simultaneous groups). Serial supplies pre_cycles, post_cycles,
 producer_cycles and consumer_cycles. These vectors partition the measured
 serial interval by group, including overhead. A slot is reusable when its
-consumer finishes. This recurrence applies to ordered, whole-group delivery
-only. A per-row schedule requires its own dependency graph.
+consumer finishes for ordered-whole-group. With ordered-packed-map,
+mapper_cycles is the first part of consumer_cycles. A mapper releases its
+bank before attention. Slots counts the number of alternating descriptor
+banks used by the schedule. A per-row schedule needs its own dependency graph.
 
 Set both error limits explicitly before scoring. Limits apply to E1 durations
 and E2 spans, last completion and slowdown (relative percent), and to E2
@@ -56,12 +58,19 @@ def ideal(serial):
     require(len(p) == len(c) == n and all(positive(v) for v in p + c)
             and positive(slots) and all(type(v) is int and v >= 0 for v in (pre, post))
             and pre + sum(p) + sum(c) + post == serial["C_cycles"], "serial accounting")
-    done = []
+    packed = serial.get("delivery") == "ordered-packed-map"
+    if packed:
+        m = serial["mapper_cycles"]
+        require(slots in (1, 2) and len(m) == n and all(type(v) is int and 0 <= v < c[i]
+                for i, v in enumerate(m)), "mapper accounting")
+    done, releases = [], []
     producer = pre
     for g in range(n):
-        release = done[g - slots] if g >= slots else pre
+        release = releases[g - slots] if g >= slots else pre
         producer = max(producer, release) + p[g]
-        done.append(max(producer, done[-1] if done else pre) + c[g])
+        consumer = max(producer, done[-1] if done else pre)
+        done.append(consumer + c[g])
+        releases.append(consumer + m[g] if packed else done[-1])
     return done[-1] + post
 
 
@@ -118,7 +127,8 @@ def score(hw, data, limit, pp_limit):
         require(serial[k] == pipe[k] and re.fullmatch("[0-9a-f]{64}", serial[k]), k)
     for k in ("group_rows", "slots"):
         require(positive(serial[k]) and serial[k] == pipe[k], k)
-    require(serial["delivery"] == pipe["delivery"] == "ordered-whole-group", "unsupported dependency")
+    require(serial["delivery"] == pipe["delivery"] and serial["delivery"] in
+            ("ordered-whole-group", "ordered-packed-map"), "unsupported dependency")
     whole = by_name["whole"]
     errors, savings = calibration_errors(hw, whole, data["e2_cycles"])
     calibrated = max(map(abs, errors.values())) <= limit and max(map(abs, savings.values())) <= pp_limit

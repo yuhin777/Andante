@@ -51,6 +51,7 @@ class Point:
     id_depth: int = 2
     run: int = 32
     lookahead: int = 0
+    q_fanout: int = 1
 
     @property
     def scan(self):
@@ -106,6 +107,8 @@ class Point:
 
     def fits(self):
         return (1 <= self.group <= self.scan and self.lanes % 2 == 0 and self.lanes > 0
+                and (self.q_fanout == 1 or (self.q_fanout == 2 and self.placement == "B"
+                     and self.group <= 2 and self.lanes <= 64))
                 and self.group * 4608 <= self.q_bytes and self.live_rank <= self.id_depth
                 and self.live_rank_bytes <= self.rank_kib * 1024 and self.score_depth >= self.run
                 and self.lookahead in range(0, 513, 32)
@@ -119,13 +122,18 @@ def area(p, base, scenario="center", sms=SMS):
     ns = div(sms, p.scan)
     nr = ns * (p.scan // p.rank) if p.scan >= p.rank else div(sms, p.rank)
     width = p.lanes / 16
-    # 64 x 64-bit 1R1W Q banks, nine per issued lane. Preserve the advertised capacity.
-    qb = 9 * p.lanes * div(p.q_bytes, 512 * 9 * p.lanes)
+    # 64 x 64-bit 1R1W Q banks, nine per unique head read. Preserve the advertised capacity.
+    q_heads = p.lanes // p.q_fanout
+    qb = 9 * q_heads * div(p.q_bytes, 512 * 9 * q_heads)
     kb = 18 * p.banks * div(p.tile, 32)
     rb = div(p.rank_kib, 16)
     # One 64-bit descriptor pointer per ring entry. Active command and FIFO flops
     # are charged even if a mapping does not sustain full slot occupancy.
     slot_bits = p.scan * (64 * p.cmd_depth + 96 * 8 + 64 * p.score_depth)
+    if p.q_fanout == 2:
+        # Second FP32 vector per active pair and a registered Q fanout path.
+        # Keep both feeder branches and all dot lanes at full cost below.
+        slot_bits += div(p.scan, p.rank) * 64 * 32 + q_heads * 72 * 8
     if p.lookahead:
         # Per slot, two phase-tagged pointers and one partial 128-bit word.
         # One 256-bit bypass register per pair. Steering is a register proxy.
@@ -187,8 +195,8 @@ def traffic(length, reuse, shards):
 
 def service(p, w, a, prim, *, rtt=547, miss=.25, clock=1., reuse=True, stripe=True, dma_scale=1., rank_scale=1.):
     """Optimistic steady service with finite windows. No validation or speedup claim."""
-    if p.lookahead:
-        raise ValueError("Staged merge timing requires an endpoint trace")
+    if p.lookahead or p.q_fanout != 1:
+        raise ValueError("Staged or paired timing requires an endpoint trace")
     length = w["length"]
     cols = p.group * p.fanout if reuse else 1
     n, key = traffic(length, cols, p.shards)
@@ -271,14 +279,16 @@ def service(p, w, a, prim, *, rtt=547, miss=.25, clock=1., reuse=True, stripe=Tr
                 incremental_1mw_uj=side + .1 * standby * period, incremental_50mw_uj=side + 5 * standby * period)
 
 
-def energy(prim, dots, key_reads, key_fill, rank_bytes, rank_cycles, link, shards):
+def energy(prim, dots, key_reads, key_fill, rank_bytes, rank_cycles, link, shards, *, q_reads=None):
     """E13 checkpoint activity per D128 and CACTI event energy in microjoules."""
     q, k, rank = (prim["bank"][x] for x in ("q", "key", "rank"))
     cell = prim["cells"]["asap7"]
     feed, cmp = (cell[x]["activity"]["0.25"]["dynamic_nj"] for x in ("feed", "rank"))
     dot = dots * prim["sampled_dot_nj"]["asap7-v4-16"]
     logic = (dot + 2 * (dots + key_reads) * feed + 16 * rank_cycles * cmp) * 1.15**2
-    mem = (dots * 9 * q["read_nj"] + 576 * shards * q["write_nj"]
+    if q_reads is None:
+        q_reads = dots
+    mem = (q_reads * 9 * q["read_nj"] + 576 * shards * q["write_nj"]
            + 9 * key_reads * k["read_nj"] + key_fill / 68 * 9 * k["write_nj"]
            + rank_bytes / 32 * (rank["read_nj"] + rank["write_nj"])
            + key_fill / 32 * (q["read_nj"] + q["write_nj"]))

@@ -35,7 +35,6 @@ namespace {
 constexpr unsigned key_port = 144;
 constexpr unsigned link_port = 64;
 constexpr unsigned rank_port = 32;
-constexpr unsigned rank_bytes = 96 * 1024;
 constexpr unsigned key_bank_bytes = 32 * 144;
 constexpr unsigned vectors_per_bank = 32;
 constexpr unsigned sector = 32;
@@ -96,6 +95,7 @@ struct HwConfig {
   unsigned fp4_lanes = 16;
   unsigned fp8_lanes = 8;
   unsigned q_port = 1152;
+  unsigned q_fanout = 1, rank_bytes = 96 * 1024;
   unsigned key_banks = 2;
   unsigned index_kib = 64;
   unsigned index_bytes = 64 * 1024;
@@ -442,7 +442,13 @@ void ensure_initialized(gpgpu_sim *gpu) {
   c.fp4_lanes = env_u32("ANDANTE_HW_FP4_LANES", 16);
   require(c.fp4_lanes >= 2 && (c.fp4_lanes % 2) == 0, "ANDANTE_HW_FP4_LANES must be even >= 2");
   c.fp8_lanes = c.fp4_lanes / 2;
-  c.q_port = c.fp4_lanes * 72;
+  c.q_fanout = env_u32("ANDANTE_HW_Q_FANOUT", 1);
+  require(c.q_fanout == 1 || c.q_fanout == 2, "Q fanout must be one or two");
+  const unsigned rank_kib = env_u32("ANDANTE_HW_RANK_KIB", 96);
+  require(rank_kib == 64 || rank_kib == 96, "rank capacity must be 64 or 96 KiB");
+  c.rank_bytes = rank_kib * 1024;
+  require(c.q_fanout == 1 || c.fp4_lanes <= 64, "paired reduction requires at least two edges");
+  c.q_port = (c.fp4_lanes / c.q_fanout) * 72;
 
   c.key_banks = env_u32("ANDANTE_HW_KEY_BANKS", 2);
   require(c.key_banks >= 1 && c.key_banks <= 32, "ANDANTE_HW_KEY_BANKS out of range 1..32");
@@ -467,6 +473,8 @@ void ensure_initialized(gpgpu_sim *gpu) {
           "score lookahead must be a multiple of 32 in 0..512");
   c.num_out_slots = env_u32("ANDANTE_HW_OUT_SLOTS", 2);
   require(c.num_out_slots >= 2 && c.num_out_slots <= 4, "ANDANTE_HW_OUT_SLOTS must be in 2..4");
+
+  require(rank_kib != 64 || c.num_out_slots == 2, "compact rank requires two output tags");
 
   const char *tdir = std::getenv("ANDANTE_TRACE_DIR");
   if (tdir && *tdir) {
@@ -596,6 +604,13 @@ void decode(Row &r, memory_space *mem, uint64_t now) {
   require(c.k > 0 && c.k <= 2048 && c.completion != 0, "missing completion or invalid K");
   require(m3 || c.forced_id < 0, "forced ID outside block-max mode");
 
+  if (state.cfg.rank_bytes == 64 * 1024 || state.cfg.q_fanout == 2) {
+    // One scoring slot per pair leaves a separate two-bank staging path.
+    require(c.version == ANDANTE_B_ABI_V2 && c.family == ANDANTE_B_CSA &&
+                c.mode == ANDANTE_B_MODE_SCORE_SELECT && c.k <= 512 && !(r.slot % 2),
+            "compact or paired mode requires even-slot v2 CSA selection with K <= 512");
+  }
+
   r.tile = m3 ? 32u : 512u;
   r.width = m3 ? 72u : (c.family == ANDANTE_B_CSA ? 68u : 132u);
   r.tag = c.slot_tag & 0xFFu;
@@ -660,7 +675,7 @@ void admit(Row &r, Domain &d, uint64_t now) {
     return;
   }
   if (r.q_size + d.q_used > state.cfg.index_bytes ||
-      r.work_rank_size + r.out_rank_size + d.rank_used[pair] > rank_bytes) {
+      r.work_rank_size + r.out_rank_size + d.rank_used[pair] > state.cfg.rank_bytes) {
     ++d.residency_wait;
     return;
   }
@@ -721,7 +736,7 @@ void admit(Row &r, Domain &d, uint64_t now) {
 
   r.queries.resize(r.width * c.heads);
   r.weights.assign(c.heads, 1.0f);
-  r.dots.resize(c.heads);
+  r.dots.resize(c.heads * state.cfg.q_fanout);
   r.dma.start(c.q, r.queries.size(), false);
   if (!m3) r.aux.start(c.weights, c.heads * sizeof(float), false);
   if (r.slot != d.base) r.link_left = r.q_size;
@@ -1261,6 +1276,76 @@ bool score_one(Row &r, Domain &d, Ports &p, uint64_t now,
   return true;
 }
 
+// One Q read feeds two adjacent CSA keys. Keep one row on the port until
+// its pair completes, then rotate to the next ready slot. Pairs start even
+// and cannot straddle a 32-record bank or a 512-score rank tile.
+bool score_pair(Row &r, Domain &d, Ports &p, uint64_t now,
+                bool &saw_wait_key, bool &saw_rank_bp) {
+  if (!r.wants_scan()) return false;
+  const auto &c = r.cmd;
+  const unsigned count = std::min(2u, c.candidates - r.candidate);
+  if (r.score_pipe.size() + r.score_fifo.size() + count > score_fifo_depth + r.lookahead ||
+      r.tile_emitted + count > r.tile) {
+    saw_rank_bp = true;
+    return false;
+  }
+  const auto span = exact_row_span(r, r.candidate);
+  KeyBank *bank = lookup(d, span.first, span.second);
+  if (!bank || !bank->loaded) {
+    if (bank) ++d.key_inflight;
+    else ++d.key_absent;
+    saw_wait_key = true;
+    return false;
+  }
+
+  const unsigned offset = r.candidate % vectors_per_bank;
+  const unsigned heads = std::min(c.heads - r.element, p.lanes / 2);
+  const unsigned qbytes = heads * (r.width + 4);
+  const unsigned kbytes = count * r.width;
+  require(!(offset % 2) && (offset + count) * r.width <= bank->bytes &&
+              heads && qbytes <= p.q && kbytes <= p.keys,
+          "paired scanner exceeded a port or tile");
+  TraceEvent &ev = state.events[r.event_idx];
+  if (!ev.first_dot_cycle) ev.first_dot_cycle = now;
+  for (unsigned k = 0; k < count; ++k) {
+    if (!r.element) {
+      auto &readers = bank->readers[offset + k];
+      const unsigned owner = 1u << (r.slot - d.base);
+      if (readers & ~owner) ++d.reused_records;
+      readers |= owner;
+    }
+    const auto *key = &bank->data[(offset + k) * r.width];
+    for (unsigned h = r.element; h < r.element + heads; ++h)
+      r.dots[k * c.heads + h] = dot(c.family, &r.queries[h * r.width], key);
+  }
+  r.element += heads;
+  d.dot_count += heads * count;
+  state.cycle_dots += heads * count;
+  p.lanes -= heads * count;
+  p.q -= qbytes;
+  p.keys -= kbytes;
+  d.q_read += qbytes;
+  d.key_read += kbytes;
+  if (r.element == c.heads) {
+    for (unsigned k = 0; k < count; ++k) {
+      const float value = reduce_heads(c.family, &r.dots[k * c.heads], r.weights.data(), c.heads);
+      // The reduction path starts one result per edge.
+      r.score_pipe.push_back(PipeTuple{value, c.base_id + r.candidate + k, now + dot_pipe_lat + k});
+    }
+    r.element = 0;
+    r.candidate += count;
+    r.tile_emitted += count;
+    d.candidate_scores += count;
+    d.rank_traffic[r.pair()] += 8 * count;
+    if (r.candidate == c.candidates) {
+      ev.last_dot_cycle = now;
+      d.q_used -= r.q_size;
+      r.q_held = false;
+    }
+  }
+  return true;
+}
+
 bool domain_has_active_work(const Domain &d) {
   if (d.outstanding > 0) return true;
   for (const auto &rp : d.rows) {
@@ -1325,8 +1410,13 @@ void tick(Domain &d, gpgpu_sim *gpu, simt_core_cluster **clusters, uint64_t now)
   unsigned attempts = 0;
   while (ports.lanes && attempts < d.span) {
     Row *rp = d.rows[d.cursor].get();
+    if (state.cfg.q_fanout == 2 && rp &&
+        score_pair(*rp, d, ports, now, saw_wait_key, saw_rank_bp)) {
+      if (!rp->element) d.cursor = (d.cursor + 1) % d.span;
+      break;
+    }
     d.cursor = (d.cursor + 1) % d.span;
-    if (rp && score_one(*rp, d, ports, now, saw_wait_key, saw_rank_bp)) {
+    if (state.cfg.q_fanout == 1 && rp && score_one(*rp, d, ports, now, saw_wait_key, saw_rank_bp)) {
       attempts = 0;
     } else {
       ++attempts;
@@ -1824,6 +1914,7 @@ void flush_trace(gpgpu_sim *gpu) {
         "  \"num_domains\": %zu,\n"
         "  \"fp4_lanes\": %u,\n"
         "  \"fp8_lanes\": %u,\n"
+        "  \"q_fanout\": %u,\n"
         "  \"q_port_bytes_per_cycle\": %u,\n"
         "  \"key_port_bytes_per_cycle\": %u,\n"
         "  \"link_port_bytes_per_cycle\": %u,\n"
@@ -1848,9 +1939,9 @@ void flush_trace(gpgpu_sim *gpu) {
         "  \"dot_pipe_latency_cycles\": %u,\n"
         "  \"timeline_window_cycles\": %llu\n"
         "}\n",
-        state.num_slots, state.domains.size(), c.fp4_lanes, c.fp8_lanes, c.q_port,
+        state.num_slots, state.domains.size(), c.fp4_lanes, c.fp8_lanes, c.q_fanout, c.q_port,
         key_port, link_port, rank_port, c.key_banks, vectors_per_bank, key_bank_bytes,
-        c.index_kib, c.index_bytes, c.key_sram_bytes, c.q_sram_bytes, rank_bytes,
+        c.index_kib, c.index_bytes, c.key_sram_bytes, c.q_sram_bytes, c.rank_bytes,
         c.max_credits, c.reserved_ctrl_credits, c.key_credit_limit, c.stripe_return,
         c.prefix_share, c.cmd_fifo_depth, c.num_out_slots, score_fifo_depth, c.score_lookahead, dot_pipe_lat,
         (unsigned long long)timeline_window);

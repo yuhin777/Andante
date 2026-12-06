@@ -48,3 +48,23 @@ The flat short prefix and proportional long scan alternatives test assumptions
 where early underfill or a kernel path change can invalidate interpolation.
 The output is a CSA-only sensitivity study. Do not use it as a measured
 whole-prompt or model speedup or as the acceptance denominator.
+
+## Finite group planning
+
+Use `python3 -B overlap_limit.py "$OUT/audit.json" --plan 84` for the B1
+minimum group count at a given cap. For each group with exclusive end e
+and start s, the path through its readiness costs I × e + A × (N − s).
+Minimize the largest path over integer partitions. Replay the winning plan
+with two ID banks released at consumer start and report whether it still
+attains that floor. The slack is the extra time the whole chunk can spend
+before it misses 90% of the steady opportunity. These plans assume linear
+service, instantaneous ID handoff and unchanged serial work. The packed
+driver uses a fixed width and a tail. It does not execute these plans.
+
+## Warp vote probe
+
+Build `resident/vote.cu` with the same shared CUDA runtime and embedded PTX
+as the threshold probe. Run on hardware and repeat with one and multiple
+host workers in each optional runtime. The probe checks all lane results
+for full, half-warp and complemented ballots across 170 blocks. It isolates
+the collective from threshold selection and Key scoring.

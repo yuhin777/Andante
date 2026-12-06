@@ -61,6 +61,16 @@ class Accounting(unittest.TestCase):
         self.assertEqual(ideal(dict(self.r["serial"], slots=2, group_rows=450,
                                     producer_cycles=[20, 10, 5], consumer_cycles=[30, 10, 5])), 85)
 
+    def test_mapper_releases_before_output(self):
+        # Ten cycles of producer work fit under the prior attention. Releasing
+        # only at final output would leave the one-bank schedule serial.
+        s = dict(self.r["serial"], slots=1, delivery="ordered-packed-map", mapper_cycles=[15, 5])
+        self.assertEqual(ideal(s), 90)
+        self.assertEqual(ideal(dict(s, slots=2)), 85)
+        for invalid in ([25, 0], [-1, 2], [3]):
+            with self.assertRaises(ValueError):
+                ideal(dict(s, mapper_cycles=invalid))
+
     def test_contention_gate(self):
         self.r["e2_cycles"]["BA_last"] += 10
         self.assertNotIn("S_total", self.score())

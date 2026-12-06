@@ -39,8 +39,26 @@ def wave_bound(p, length, batch):
                 fixed_domain_dot_floor_us_per_row=busiest_lower/MHZ/rows)
 
 
+def paired_screen(base):
+    """Compare the provisioned die and useful peak excluding memory and rank stalls."""
+    for rank in (64, 96):
+        for fanout in (1, 2):
+            for lanes in range(2, 65, 2):
+                p = Point("B", lanes, 2, 8, 256, cmd_depth=1, rank_kib=rank,
+                          lookahead=256, q_fanout=fanout)
+                if not p.fits():
+                    raise ValueError(p)
+                peak = lanes if fanout == 1 else 128/div(128, lanes)
+                yield dict(lanes=lanes, q_fanout=fanout, rank_kib=rank,
+                           q_port_Bpc=72*lanes//fanout, peak_useful_dots=peak,
+                           **area(p, base["center"], sms=192),
+                           **{f"{sc}_pct": area(p, base[sc], sc, 192)["net_pct"]
+                              for sc in SCENARIOS})
+
+
 def compare(root, output):
     work, base, prim = collect_inputs(root)
+    save(output/"paired-area.csv", list(paired_screen(base)))
     costs, timing = [], []
     designs = {}
     for case in json.loads(MATRIX.read_text()):

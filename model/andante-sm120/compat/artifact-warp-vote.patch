@@ -1,0 +1,154 @@
+--- a/src/cuda-sim/opcodes.def
++++ b/src/cuda-sim/opcodes.def
+@@ -142,7 +142,7 @@
+ OP_DEF(VSHL_OP,vshl_impl,"vshl",0,11)
+ OP_DEF(VSHR_OP,vshr_impl,"vshr",0,11)
+ OP_DEF(VSUB_OP,vsub_impl,"vsub",0,11)
+-OP_DEF(VOTE_OP,vote_impl,"vote",0,3)
++OP_W_DEF(VOTE_OP,vote_impl,"vote",1,3)
+ OP_DEF(ACTIVEMASK_OP,activemask_impl,"activemask",1,3)
+ OP_DEF(XOR_OP,xor_impl,"xor",1,1)
+ OP_DEF(MBAR_OP,mbarrier_impl,"mbarrier",1,3)
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -2945,7 +2945,7 @@
+     } else {
+       const ptx_instruction *pI_saved = pI;
+       ptx_instruction *pJ = NULL;
+-      if (pI->get_opcode() == VOTE_OP || pI->get_opcode() == ACTIVEMASK_OP) {
++      if (pI->get_opcode() == ACTIVEMASK_OP) {
+         pJ = new ptx_instruction(*pI);
+         *((warp_inst_t *)pJ) = inst;  // copy active mask information
+         pI = pJ;
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -7090,83 +7090,52 @@
+   inst_not_implemented(pI);
+ }
+ 
+-void vote_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+-  static bool first_in_warp = true;
+-  static bool and_all;
+-  static bool or_all;
+-  static unsigned int ballot_result;
+-  static std::list<ptx_thread_info *> threads_in_warp;
+-  static unsigned last_tid;
+-
+-  if (first_in_warp) {
+-    first_in_warp = false;
+-    threads_in_warp.clear();
+-    and_all = true;
+-    or_all = false;
+-    ballot_result = 0;
+-    int offset = 31;
+-    while ((offset >= 0) && !pI->active(offset)) offset--;
+-    assert(offset >= 0);
+-    last_tid =
+-        (thread->get_hw_tid() - (thread->get_hw_tid() % pI->warp_size())) +
+-        offset;
+-  }
+-
+-  ptx_reg_t src1_data;
+-  const operand_info &src1 = pI->src1();
+-  src1_data = thread->get_operand_value(src1, pI->dst(), PRED_TYPE, thread, 1);
+-
+-  // predicate value was changed so the lowest bit being set means the zero flag
+-  // is set. As a result, the value of src1_data.pred must be inverted to get
+-  // proper behavior
+-  bool pred_value = !(src1_data.pred & 0x0001);
+-  bool invert = src1.is_neg_pred();
+-
+-  threads_in_warp.push_back(thread);
+-  and_all &= (invert ^ pred_value);
+-  or_all |= (invert ^ pred_value);
+-
+-  // vote.ballot
+-  if (invert ^ pred_value) {
+-    int lane_id = thread->get_hw_tid() % pI->warp_size();
+-    ballot_result |= (1 << lane_id);
+-  }
+-
+-  if (thread->get_hw_tid() == last_tid) {
+-    if (pI->vote_mode() == ptx_instruction::vote_ballot) {
+-      ptx_reg_t data = ballot_result;
+-      for (std::list<ptx_thread_info *>::iterator t = threads_in_warp.begin();
+-           t != threads_in_warp.end(); ++t) {
+-        const operand_info &dst = pI->dst();
+-        (*t)->set_operand_value(dst, data, pI->get_type(), (*t), pI);
+-      }
+-    } else {
+-      bool pred_value = false;
+-
+-      switch (pI->vote_mode()) {
+-        case ptx_instruction::vote_any:
+-          pred_value = or_all;
+-          break;
+-        case ptx_instruction::vote_all:
+-          pred_value = and_all;
+-          break;
+-        case ptx_instruction::vote_uni:
+-          pred_value = (or_all ^ and_all);
+-          break;
+-        default:
+-          abort();
+-      }
+-      ptx_reg_t data;
+-      data.pred = pred_value ? 0 : 1;  // the way ptxplus handles the zero flag,
+-                                       // 1 = false and 0 = true
+-
+-      for (std::list<ptx_thread_info *>::iterator t = threads_in_warp.begin();
+-           t != threads_in_warp.end(); ++t) {
+-        const operand_info &dst = pI->dst();
+-        (*t)->set_operand_value(dst, data, PRED_TYPE, (*t), pI);
+-      }
+-    }
+-    first_in_warp = true;
++// All lanes of one dynamic instruction run on the same worker. Read every
++// input before publishing any destination, including an aliased predicate.
++void vote_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
++  const unsigned lane = inst.current_lane();
++  const unsigned warp = core->get_gpu()->is_functional_sim()
++                            ? inst.warp_id_func() : inst.warp_id();
++  auto **threads = core->get_thread_info() + warp * core->get_warp_size();
++  unsigned active = static_cast<unsigned>(inst.get_active_mask().to_ulong());
++  for (unsigned i = lane + 1; i < 32; ++i)
++    if ((active & (1u << i)) && threads[i]->predicate_allows(*pI)) return;
++
++  const operand_info &src = pI->src1();
++  const operand_info &dst = pI->dst();
++  unsigned ballot = 0, masks[32] = {};
++  for (unsigned left = active; left; left &= left - 1) {
++    const unsigned i = __builtin_ctz(left);
++    auto *t = threads[i];
++    if (!t->predicate_allows(*pI)) {
++      active &= ~(1u << i);
++      continue;
++    }
++    const auto x = t->get_operand_value(src, dst, PRED_TYPE, t, 1);
++    if (src.is_neg_pred() ^ !(x.pred & 1u)) ballot |= 1u << i;
++    masks[i] = pI->get_num_operands() == 3
++                   ? t->get_operand_value(pI->src2(), dst, U32_TYPE, t, 1).u32
++                   : active;
++  }
++  for (unsigned left = active; left; left &= left - 1) {
++    const unsigned i = __builtin_ctz(left);
++    const unsigned members = masks[i] & active;
++    assert(members & (1u << i));
++    const unsigned bits = ballot & members;
++    ptx_reg_t result;
++    unsigned type = PRED_TYPE;
++    // Inverted zero flag in the predicate register file.
++    switch (pI->vote_mode()) {
++      case ptx_instruction::vote_ballot:
++        result.u32 = bits;
++        type = pI->get_type();
++        break;
++      case ptx_instruction::vote_any: result.pred = bits == 0; break;
++      case ptx_instruction::vote_all: result.pred = bits != members; break;
++      case ptx_instruction::vote_uni: result.pred = bits && bits != members; break;
++      default: abort();
++    }
++    threads[i]->set_operand_value(dst, result, type, threads[i], pI);
+   }
+ }
+ 

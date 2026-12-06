@@ -88,3 +88,18 @@ address spaces within a warp. It does not extend generic stores or change
 the stack-relative handling of local call arguments. Use the
 [threshold and score probes](../../experiments/level2-sm120/e04-validation/csa/)
 to test argument forwarding and embedded descriptors separately.
+
+### Warp votes in the optional CSA runtimes
+
+For a dynamic vote, snapshot the source predicates and member masks within
+the issued warp before writing any destination. Each participating lane
+uses its own mask intersected with the participating active lanes. Ballot
+retains lane bit positions. Any, all and uniform votes write the predicate
+register with the simulator's inverted zero flag. Decode a destination
+dependency for the vote. Concurrent warp workers share no pending ballot
+or list of lane pointers. The probe covers full and disjoint half-warp
+ballots at one converged instruction. This implementation does not add
+rendezvous across separately issued divergent paths.
+
+Paired Key issue and compact rank storage add no instruction or descriptor
+fields. Use the [B configuration restrictions](b.md#paired-key-issue).

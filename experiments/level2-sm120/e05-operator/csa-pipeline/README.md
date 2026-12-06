@@ -138,3 +138,28 @@ python3 -B -m unittest discover
 ```
 
 Use an initialized simulator shell for this command. The runner hashes the executable and runtime, copies the profile, records the selected knobs and validates each case. The [design-space screen](../../e07-design-space/csa/) accepts verified detailed traces for incremental cost estimation.
+
+## Packed cycle and traffic diagnostics
+
+Run `python3 -B packed_timing.py "$RUN/pipeline" --serial "$RUN/serial"`.
+The schedule comparison checks PTX, configuration, shape, endpoint options
+and exact result files. Retain the fixture and runtime hashes separately.
+Use the [completion observer](../../e04-validation/rtx5090/rtx5090-joint/kernel-boundaries.cc)
+when several kernels share a statistics block. Without an observer only
+the last kernel in a single stream has a known block end. Unresolved edges
+and C for prepared runs remain null. For prefixes C covers only those rows.
+
+A and B here start at the pre-selection kernel boundary, including dispatch.
+A ends at last publication or selection retirement and may include work
+between groups. B ends at the final simulator total. The separate endpoint
+interval uses the first physical dot through the last observed output write.
+Do not use a prepared interval or a grouped selection span for E1 calibration.
+The per-group calculation gives every domain the entire time from the first
+dot through the prior output write, inclusive. It charges only the busiest
+domain's dot work with partial beats for paired issue. A positive spill
+cannot be fixed by eliminating stalls at those fixed timestamps. An earlier
+submission or a different row assignment changes that bound.
+
+DRAM bytes count final cumulative read, allocation, write and writeback
+commands times burst bytes. Dirty cache lines can survive the interval.
+Interconnect counters count packets. Neither counter measures useful payload.

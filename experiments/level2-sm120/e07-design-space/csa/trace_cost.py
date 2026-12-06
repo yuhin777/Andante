@@ -41,6 +41,22 @@ def packed_inputs(run):
                 schedule=w["mode"] + "-prep" + str(w.get("prep", 0)))
 
 
+def paired_reads(p, events, domains):
+    """Check physical beats including partially occupied head and Key tails."""
+    expected = {d["domain"]: [0, 0, 0] for d in domains}
+    beats = div(64, p.lanes // 2)
+    for e in events:
+        n = int(e["candidates"])
+        row = expected[int(e["domain"])]
+        row[0] += div(n, 2) * beats
+        row[1] += div(n, 2) * 64 * 72
+        row[2] += n * beats * 68
+    for d in domains:
+        if expected[d["domain"]] != [d["scanner_dot_busy"], d["q_read"], d["key_read"]]:
+            raise ValueError("Paired scan counters disagree with candidate tails")
+    return sum(row[1] for row in expected.values()) // 72
+
+
 def price(run, base, prim):
     def load(path):
         return json.loads((run/path).read_text())
@@ -67,11 +83,15 @@ def price(run, base, prim):
     p = Point("B", hw["fp4_lanes"], metrics["rows_per_domain"], hw["key_banks"], hw["max_credits"],
               hw["vectors_per_bank"], hw["index_kib"], hw["rank_sram_bytes_per_pair"] // 1024,
               hw["cmd_fifo_depth"], hw["score_fifo_depth"], hw["num_out_slots_per_pair"],
-              lookahead=hw.get("score_lookahead", 0))
+              lookahead=hw.get("score_lookahead", 0), q_fanout=hw.get("q_fanout", 1))
     if not p.fits() or hw["num_sms"] != 170 or hw["num_domains"] != 43:
         raise ValueError("Unsupported resource profile")
     if p.lookahead and (shards != 1 or p.group > 2):
         raise ValueError("Staged multi-row arbitration is not costed")
+    if hw["q_port_bytes_per_cycle"] != 72 * (p.lanes // p.q_fanout):
+        raise ValueError("Unexpected Q port width")
+    if (p.q_fanout == 2 or p.rank_kib == 64) and (shards != 1 or any(int(e["slot"]) % 2 for e in events)):
+        raise ValueError("Paired or compact mode requires even-slot CSA scoring")
     a = area(p, base["center"])
     die = area(p, base["center"], sms=192)
     agg = stats["aggregate"]
@@ -109,11 +129,13 @@ def price(run, base, prim):
     scores = [int(e["candidates"]) for e in events] if p.lookahead else []
     low_bytes = rank + sum(32 * div(n, 2) - 16 * n for n in scores)
     high_bytes = rank + 16 * sum(scores)
-    low, high = (energy(prim, dots, k, fill, b, rank_cycles, link, q * shards) / q
+    q_reads = paired_reads(p, events, stats["domains"]) if p.q_fanout == 2 else dots
+    low, high = (energy(prim, dots, k, fill, b, rank_cycles, link, q * shards, q_reads=q_reads) / q
                  for k, b in zip(reads, (low_bytes, high_bytes)))
     active = sum(d["dots"] > 0 for d in stats["domains"])
     periods = busy + agg["scanner_wait_key"] + agg["rank_backpressure"]
     return dict(run=run.parent.parent.parent.name if packed else run.name, fixture=metrics["fixture"], schedule=metrics["schedule"], rows=q, lanes=p.lanes,
+                q_fanout=p.q_fanout, q_read_bytes=q_reads*72, rank_kib=p.rank_kib,
                 shards=shards, banks=p.banks, credits=p.credits, domains_used=active, cycles=stats["gpu_tot_sim_cycle"], simulated_us_per_row=dt,
                 active_scan_fraction=busy / periods, key_wait_fraction=agg["scanner_wait_key"] / periods,
                 rank_wait_fraction=agg["rank_backpressure"] / periods, credit_wait=agg["credit_wait"],

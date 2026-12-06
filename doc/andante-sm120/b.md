@@ -49,6 +49,34 @@ submission and from a change in projection kernel. For this schedule the
 same-cycle dot and BF16 counter before the first completion reply measures
 preparation overlap. Later coincidence measures attention overlap.
 
+## Paired Key issue
+
+This optional B variant trades Q bandwidth for adjacent Key reads. Keep one
+scanner per four SMs and one selection slice per pair. Use the even slot of
+each pair for scoring and alternate the two output tags. With L even FP4
+lanes, issue up to L/2 heads of a single row per cycle. Broadcast each
+72-byte query and weight to the two Key paths. Place even and odd 68-byte
+records in separate nine-bank halves of a 144-byte port. An odd final Key
+disables the second path. No beat crosses a 32-Key bank or a 512-score tile.
+
+A pair takes ceil(128/L) busy cycles. Unused lanes on the last beat stay
+idle. A ready row yields after its pair. A blocked row can be skipped.
+Reserve space for both results in the score pipeline and FIFO before
+issuing a complete pair. Keep two vectors of 64 FP32 dots and preserve the
+original head reduction order for each Key. If the last beat is at t, the
+results become eligible at t+6 and t+7. With L at most 64, even back-to-back
+pairs cannot collide at the reduction output. The DMA and shared link
+capacities remain unchanged. Check the benefit against the increased Key
+read traffic and partial head beats.
+
+The independent compact option provisions 64 KiB per pair. With K at most
+512 the active workspace occupies 16 KiB, optional lookahead holds another
+16 KiB and two live output tags reserve up to 8 KiB. Two dedicated 16 KiB
+staging banks supply the independent paths. Two more macros hold working
+state and tags. Do not admit a second scoring slot, even if staging is off.
+These options use the existing v2 CSA score-select descriptor. Other
+families, odd slots and merge descriptors require the standard mode.
+
 ## Choosing a design
 
 The [capacity and traffic study](../../experiments/level2-sm120/e07-design-space/csa/) compares private, shared, mixed, multicast and hierarchical alternatives under common whole-die caps. It prices macro rounding, ports, routing, registers, queues and feeders. Compare gross and net area at zero removal credit before considering a hypothetical removable native unit. The preferred cap is 3% and the exploratory cap is 5%. Macro and activity proxies are estimates. A cycle budget does not establish physical frequency closure.
