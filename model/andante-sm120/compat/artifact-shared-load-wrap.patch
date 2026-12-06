@@ -1,0 +1,18 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3838,6 +3838,15 @@
+   // truncate addresses and cause incorrect memory accesses.
+   addr_t addr = src1_data.u64;
+ 
++  // An explicit shared load wraps the byte displacement at the address
++  // register width. A generic address must remain wide until space decode.
++  if (space == shared_space && src1.is_memory_operand() &&
++      !src1.is_memory_operand2() && !src1.is_immediate_address() &&
++      src1.get_double_operand_type() == 0 &&
++      src1.get_symbol() && src1.get_symbol()->is_reg() &&
++      src1.get_symbol()->get_size_in_bytes() == 4)
++    addr = static_cast<uint32_t>(addr);
++
+   decode_space(space, thread, src1, mem, addr);
+ 
+   size_t size;

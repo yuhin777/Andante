@@ -17,7 +17,7 @@ ptxinfo: driver.cu $(HEADERS)
 	$(NVCC) $(NVCCFLAGS) -Xptxas=-v $< -o driver
 
 clean:
-	rm -f packed packed-prep packed_attention.o driver *.ptx *.cubin
+	rm -f packed-fi packed-fi-prep shipping.o packed packed-prep packed_attention.o driver *.ptx *.cubin
 
 # FI points to the pinned FlashInfer checkout including CUTLASS and CCCL.
 FI_FLAGS := -I$(FI)/include -I$(FI)/3rdparty/cutlass/include \
@@ -33,3 +33,15 @@ packed: packed.cu $(HEADERS) packed_attention.o
 
 packed-prep: packed.cu $(HEADERS) prepare/prepare.cuh prepare/kernels.cuh packed_attention.o
 	$(NVCC) $(NVCCFLAGS) -DCSA_WITH_PREP $< packed_attention.o -o $@
+
+# Generate only the ragged launch helpers in a private build directory.
+.PHONY: check-fi
+shipping.o: shipping.cu shipping_adapter.py check-fi
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	python3 shipping_adapter.py "$(FI)" "$$tmp"; \
+	$(NVCC) $(NVCCFLAGS) --expt-relaxed-constexpr --expt-extended-lambda -Xptxas=-uumn \
+	  $(FI_FLAGS) -I$(FI)/3rdparty/cccl/thrust -I"$$tmp" -c $< -o $@
+
+packed-fi packed-fi-prep: packed.cu $(HEADERS) prepare/prepare.cuh prepare/kernels.cuh packed_attention.o shipping.o
+	$(NVCC) $(NVCCFLAGS) -DCSA_SHIPPING $(if $(filter packed-fi-prep,$@),-DCSA_WITH_PREP) \
+	  $< shipping.o packed_attention.o -L$(CUDA_INSTALL_PATH)/lib64/stubs -lcuda -o $@

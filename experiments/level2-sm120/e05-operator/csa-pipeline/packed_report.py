@@ -2,7 +2,7 @@
 """Audit one packed CSA simulation. Usage: packed_report.py CASE_DIR OUTPUT_DIR.
 
 CASE_DIR contains sim.log, out/request-NNN/validation.json and, for endpoint
-runs, trace/. Native and dual runs produce JSON only. Only stalls.json has exact simultaneous activity. The sparse
+runs, trace/. Native, dual and shipping runs produce JSON only. Only stalls.json has exact simultaneous activity. The sparse
 timeline contains counts per window, with no cycle or group attribution for MMA.
 The completion read reply marks the mapper's observation, not an attention load.
 """
@@ -31,9 +31,12 @@ def read_log(path):
     workload = None
     rows = {}
     ends = []
+    lists = []
     with path.open() as f:
         for line in f:
-            if line.startswith("PASS mode="):
+            if line.startswith("exact_list="):
+                lists.append(line.strip())
+            elif line.startswith("PASS mode="):
                 require(not workload, "multiple packed runs in sim.log")
                 fields = dict(item.split("=") for item in line.split()[1:])
                 mode = fields.pop("mode")
@@ -48,11 +51,19 @@ def read_log(path):
     require(workload and ends and ends == sorted(ends) and ends[-1] > 0,
             "missing packed PASS or invalid global simulation clock")
     w = workload
-    require(w["mode"] in {"native", "dual", "serial", "pipeline"} and
+    require(w["mode"] in {"native", "dual", "shipping", "serial", "pipeline"} and
             w["packing"] in (1, 2, 4) and 1 <= w["batch"] <= 32 and
             1 <= w["rows"] <= 1024 and (w["batch"] == 1 or w["rows"] == 1024) and
             1 <= w["group"] <= 1024 and 4096 <= w["length"] <= 1048576 and
             w["length"] % 256 == 0, "invalid packed workload")
+    if w["mode"] == "shipping":
+        require(w["batch"] in (1, 32) and w["length"] in (131072, 262144) and
+                w["group"] == w["rows"], "invalid shipping shape")
+        n = w["rows"] * w["batch"]
+        scan = w["length"] == 262144
+        require(not scan or n > 170, "unsupported fused scan")
+        chunks = (n + 4095) // 4096 if scan else 0
+        require(lists == ["exact_list=0 overflow=0"] * chunks, "unverified exact path")
     return w, ends[-1], rows
 
 
@@ -228,7 +239,7 @@ def analyze(case):
     w, cycles, logged = read_log(case / "sim.log")
     report = dict(case=str(case.resolve()), workload=w, gpu_tot_sim_cycle=cycles, audit="passed",
                   validation=receipts(case / "out", w))
-    if w["mode"] in ("native", "dual"):
+    if w["mode"] in ("native", "dual", "shipping"):
         require(not logged, "unexpected endpoint rows for native run")
         return report, None
     trace = case / "trace"

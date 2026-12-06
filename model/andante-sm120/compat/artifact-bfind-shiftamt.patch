@@ -1,0 +1,122 @@
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index 16edf67..fe00e49 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -1920,41 +1920,32 @@ void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+ 
+   const ptx_reg_t src1_data =
+       thread->get_operand_value(src1, dst, i_type, thread, 1);
+-  const int msb = (i_type == U32_TYPE || i_type == S32_TYPE) ? 31 : 63;
+-
+-  unsigned long a = 0;
++  const bool narrow = (i_type == U32_TYPE || i_type == S32_TYPE);
++  uint64_t value = 0;
+   switch (i_type) {
+     case S32_TYPE:
+-      a = src1_data.s32;
++      value = static_cast<uint32_t>(src1_data.s32 < 0 ? ~src1_data.s32 : src1_data.s32);
+       break;
+     case U32_TYPE:
+-      a = src1_data.u32;
++      value = src1_data.u32;
+       break;
+     case S64_TYPE:
+-      a = src1_data.s64;
++      value = static_cast<uint64_t>(src1_data.s64 < 0 ? ~src1_data.s64 : src1_data.s64);
+       break;
+     case U64_TYPE:
+-      a = src1_data.u64;
++      value = src1_data.u64;
+       break;
+     default:
+       assert(false);
+       abort();
+   }
+ 
+-  // negate negative signed inputs
+-  if ((i_type == S32_TYPE || i_type == S64_TYPE) && (a & (1 << msb))) {
+-    a = ~a;
+-  }
+   uint32_t d_data = 0xffffffff;
+-  for (uint32_t i = msb; i >= 0; i--) {
+-    if (a & (1 << i)) {
+-      d_data = i;
+-      break;
+-    }
++  if (value != 0) {
++    const uint32_t bit = 63u - static_cast<uint32_t>(__builtin_clzll(value));
++    d_data = pI->shiftamt() ? (narrow ? 31u : 63u) - bit : bit;
+   }
+ 
+-  // if (.shiftamt && d != 0xffffffff)  { d = msb - d; }
+-
+   // store d
+   thread->set_operand_value(dst, d_data, U32_TYPE, thread, pI);
+ }
+diff --git a/src/cuda-sim/ptx.l b/src/cuda-sim/ptx.l
+index 4d9943e..0d0b682 100644
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -428,6 +428,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ \.rm	TC; return RM_OPTION;
+ \.rp	TC; return RP_OPTION;
+ 
++\.shiftamt TC; return SHIFTAMT_OPTION;
+ \.ftz	TC; return FTZ_OPTION;
+ 
+ \.neg	TC; return NEG_OPTION;
+diff --git a/src/cuda-sim/ptx.y b/src/cuda-sim/ptx.y
+index 5171ebc..6150630 100644
+--- a/src/cuda-sim/ptx.y
++++ b/src/cuda-sim/ptx.y
+@@ -181,6 +181,7 @@ class ptx_recognizer;
+ %token GEOM_MODIFIER_3D
+ %token SAT_OPTION
+ %token SATFINITE_OPTION
++%token SHIFTAMT_OPTION
+ %token FTZ_OPTION
+ %token NEG_OPTION
+ %token SYNC_OPTION
+@@ -627,6 +628,7 @@ option: type_spec
+ 	| GEOM_MODIFIER_3D { recognizer->add_option(GEOM_MODIFIER_3D); }
+ 	| SAT_OPTION { recognizer->add_option(SAT_OPTION); }
+ 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
++	| SHIFTAMT_OPTION { recognizer->add_option(SHIFTAMT_OPTION); }
+ 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
+ 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
+ 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }
+diff --git a/src/cuda-sim/ptx_ir.cc b/src/cuda-sim/ptx_ir.cc
+index 5dcb4bd..3f59090 100644
+--- a/src/cuda-sim/ptx_ir.cc
++++ b/src/cuda-sim/ptx_ir.cc
+@@ -1596,6 +1596,10 @@ ptx_instruction::ptx_instruction(
+       case SYS_OPTION:
+         m_membar_level = SYS_OPTION;
+         break;
++      case SHIFTAMT_OPTION:
++        assert(m_opcode == BFIND_OP);
++        m_shiftamt = true;
++        break;
+       case FTZ_OPTION:
+         break;
+       case EXIT_OPTION:
+diff --git a/src/cuda-sim/ptx_ir.h b/src/cuda-sim/ptx_ir.h
+index 8b84272..f7d9236 100644
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1211,6 +1211,7 @@ class ptx_instruction : public warp_inst_t {
+     }
+     return false;
+   }
++  bool shiftamt() const { return m_shiftamt; }
+   bool is_hi() const { return m_hi; }
+   bool is_lo() const { return m_lo; }
+   bool is_wide() const { return m_wide; }
+@@ -1290,6 +1291,7 @@ class ptx_instruction : public warp_inst_t {
+   std::list<int> m_wmma_options;
+   std::list<int> m_wgmma_options;
+   bool m_wide;
++  bool m_shiftamt = false;
+   bool m_hi;
+   bool m_lo;
+   bool m_exit;

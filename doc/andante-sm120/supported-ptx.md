@@ -31,3 +31,37 @@ Software must keep a path to release work runnable. In particular a producer mus
 For CSA the software path uses block-scaled MXFP4 `mma.sync` with shape `m16n8k64` and FP32 accumulation. The pinned sparse MLA path uses BF16 `m16n8k16` for QK, FP8-weighted PV, and BF16 output. These use the base model's tensor paths. The endpoint performs its own D128 arithmetic and exact selection outside the SM. Supported mode values, scratch sizes and configurable resource limits are in the [model guide](../../model/andante-sm120/README.md).
 
 The 80-byte v1 mailbox at `0x60000000` retains kernel-boundary sampling for `andante_b_submit` and `andante_b_enqueue`. V2 allows work from a running kernel. Neither kernel naming convention is required to issue a v2 command. Avoid mixing legacy and live submission in a run.
+
+## Matched CSA runtime extensions
+
+The optional `rtx5090-csa` and `andante-sm120-csa` targets apply the same
+[compatibility series](../../model/andante-sm120/compat/) on top of the
+publication source. Only the latter installs the endpoint. The original
+build targets retain their original series. Pin both the source and the
+ordered patch digests for a paired comparison.
+
+The series imports the SM120 compatibility patches from Andante revision
+`14cf903e6354e74d28cae31022ebff649bbb0de2` and adds a shared-load fix.
+It covers the ragged indexer's reduction, barrier, shuffle, shift amount,
+ReLU, shared atomic, FP32 FMA and block-scale operand forms. The schedule
+guide also recognizes the MXF4NVF4 spelling of K64 MMA. These patches
+affect simulated instructions and scheduling, so a run with only one
+side patched cannot establish speedup.
+
+A register-relative `ld.shared` using an explicit 32-bit address adds
+its byte displacement modulo 2^32. For example, the reverse histogram
+read at base `0xffffffe0` with displacement 1020 reads byte 988.
+Keeping the carry selects a different address and can corrupt the rank
+cutoff even when all dot products and histogram votes are correct.
+Generic pointers, 64-bit registers, immediate and PTXPlus operands do
+not use the narrowing path.
+
+The extended launch entry point uses the ordinary stream queue.
+It rejects nontrivial cluster dimensions. It does not model programmatic
+dependent launch overlap or provide a cooperative residency guarantee.
+The [ragged adapter](../../experiments/level2-sm120/e05-operator/csa-pipeline/shipping.cu)
+rejects a fused cooperative scan in simulation. For an unfused scan it
+checks the fallback and overflow counters before every exact launch,
+so only an empty exact path is eligible. This extra host read can
+synchronize the stream. Preserve it as a simulation qualification and
+report the launch-policy difference when calibrating against hardware.

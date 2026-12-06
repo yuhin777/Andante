@@ -1,0 +1,80 @@
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index fe00e49..16627b9 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -4585,6 +4585,7 @@ void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+       break;
+     case S32_TYPE:
+       d.s32 = MY_MIN_I(a.s32, b.s32);
++      if (pI->relu() && d.s32 < 0) d.s32 = 0;
+       break;
+     case S64_TYPE:
+       d.s64 = MY_MIN_I(a.s64, b.s64);
+diff --git a/src/cuda-sim/ptx.l b/src/cuda-sim/ptx.l
+index 0d0b682..d19cd4e 100644
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -429,6 +429,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ \.rp	TC; return RP_OPTION;
+ 
+ \.shiftamt TC; return SHIFTAMT_OPTION;
++\.relu TC; return RELU_OPTION;
+ \.ftz	TC; return FTZ_OPTION;
+ 
+ \.neg	TC; return NEG_OPTION;
+diff --git a/src/cuda-sim/ptx.y b/src/cuda-sim/ptx.y
+index 6150630..7fc42e9 100644
+--- a/src/cuda-sim/ptx.y
++++ b/src/cuda-sim/ptx.y
+@@ -181,7 +181,7 @@ class ptx_recognizer;
+ %token GEOM_MODIFIER_3D
+ %token SAT_OPTION
+ %token SATFINITE_OPTION
+-%token SHIFTAMT_OPTION
++%token SHIFTAMT_OPTION RELU_OPTION
+ %token FTZ_OPTION
+ %token NEG_OPTION
+ %token SYNC_OPTION
+@@ -629,6 +629,7 @@ option: type_spec
+ 	| SAT_OPTION { recognizer->add_option(SAT_OPTION); }
+ 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
+ 	| SHIFTAMT_OPTION { recognizer->add_option(SHIFTAMT_OPTION); }
++	| RELU_OPTION { recognizer->add_option(RELU_OPTION); }
+ 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
+ 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
+ 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }
+diff --git a/src/cuda-sim/ptx_ir.cc b/src/cuda-sim/ptx_ir.cc
+index 3f59090..f898986 100644
+--- a/src/cuda-sim/ptx_ir.cc
++++ b/src/cuda-sim/ptx_ir.cc
+@@ -1600,6 +1600,10 @@ ptx_instruction::ptx_instruction(
+         assert(m_opcode == BFIND_OP);
+         m_shiftamt = true;
+         break;
++      case RELU_OPTION:
++        assert(m_opcode == MIN_OP && !scalar_type.empty() && scalar_type.front() == S32_TYPE);
++        m_relu = true;
++        break;
+       case FTZ_OPTION:
+         break;
+       case EXIT_OPTION:
+diff --git a/src/cuda-sim/ptx_ir.h b/src/cuda-sim/ptx_ir.h
+index f7d9236..0460c4a 100644
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1212,6 +1212,7 @@ class ptx_instruction : public warp_inst_t {
+     return false;
+   }
+   bool shiftamt() const { return m_shiftamt; }
++  bool relu() const { return m_relu; }
+   bool is_hi() const { return m_hi; }
+   bool is_lo() const { return m_lo; }
+   bool is_wide() const { return m_wide; }
+@@ -1292,6 +1293,7 @@ class ptx_instruction : public warp_inst_t {
+   std::list<int> m_wgmma_options;
+   bool m_wide;
+   bool m_shiftamt = false;
++  bool m_relu = false;
+   bool m_hi;
+   bool m_lo;
+   bool m_exit;

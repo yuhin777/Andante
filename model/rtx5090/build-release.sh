@@ -5,6 +5,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 series=("$here/release.series")
 timing=false
 sidecar=false
+csa="$here/../andante-sm120/compat"
+if [[ ${1:-} == --rtx5090-csa || ${1:-} == --andante-sm120-csa ]]; then
+    series+=("$csa/release.series" "$here/timing.series" "$csa/timing.series")
+    timing=true
+    if [[ $1 == --andante-sm120-csa ]]; then sidecar=true; fi
+    shift
+fi
 if [[ ${1:-} == --andante-sm120 || ${1:-} == --andante-b ]]; then
     sidecar=true
     set -- --timing "${@:2}"
@@ -15,7 +22,7 @@ if [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: model/build.sh {rtx5090|andante-sm120|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: model/build.sh {rtx5090|andante-sm120|rtx5090-csa|andante-sm120-csa|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -35,8 +42,9 @@ git -c core.autocrlf=false add -f .
 GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
     git -c core.hooksPath=/dev/null -c user.name=FlashGPU-Sim -c user.email=artifact@localhost \
     -c commit.gpgsign=false commit -qm 'Import FlashGPU-Sim from Zenodo record 21537301'
-patchdir=$here/patches
 for manifest in "${series[@]}"; do
+    patchdir=$here/patches
+    if [[ $manifest == "$csa/"* ]]; then patchdir=$csa; fi
     while IFS= read -r patch; do
         git apply "$patchdir/$patch"
         (cd "$patchdir" && sha256sum "$patch") >> "$out/patches.sha256"

@@ -13,6 +13,11 @@ cudaError_t launch_packed_attention(uint16_t *, uint8_t *, int32_t *, uint8_t *,
                                     int32_t *, int32_t *, int32_t *, float *,
                                     uint16_t *, float *, int, cudaStream_t);
 
+#ifdef CSA_SHIPPING
+void init_shipping(int, int, int, bool, const uint8_t*, const uint8_t*, float*, uint32_t*);
+void run_shipping(const uint8_t*, const uint8_t*);
+#endif
+
 namespace {
 constexpr int chunk = 1024;
 constexpr int local_pages = (chunk + CSA_WINDOW) / 64;
@@ -226,13 +231,18 @@ void validate(const std::string &root, const std::string &output, int b, int row
 #ifndef CSA_PACKED_LIBRARY
 int main(int argc, char **argv) try {
   if (argc != 7)
-    throw std::runtime_error("usage: packed INPUT OUTPUT native|dual|serial|pipeline GROUP PACKING ROWS");
+    throw std::runtime_error("usage: packed INPUT OUTPUT native|dual|serial|pipeline|shipping GROUP PACKING ROWS");
   const std::string root = argv[1], output = argv[2], mode = argv[3];
   const int group_size = std::stoi(argv[4]), packing = std::stoi(argv[5]), rows = std::stoi(argv[6]);
   const auto meta = read_text_file(root + "/manifest.json");
   const int length = json_int(meta, "length"), batch = json_int(meta, "batch");
   const bool offload = mode == "serial" || mode == "pipeline";
-  if ((!offload && mode != "native" && mode != "dual") ||
+  bool shipping = false;
+#ifdef CSA_SHIPPING
+  shipping = mode == "shipping";
+  if (shipping && group_size != rows) throw std::runtime_error("shipping expects GROUP = ROWS");
+#endif
+  if ((!shipping && !offload && mode != "native" && mode != "dual") ||
       (packing != 1 && packing != 2 && packing != 4) || batch < 1 || batch > 32 ||
       length < 4096 || length > 1048576 || length % 256 || rows < 1 || rows > chunk ||
       (batch > 1 && rows != chunk) || group_size < 1 || group_size > chunk ||
@@ -259,7 +269,7 @@ int main(int argc, char **argv) try {
   cudaStream_t streams[2]{};
   for (int i = 0; i < (mode == "dual" ? 2 : 1); ++i) {
     if (mode == "dual") check_cuda(cudaStreamCreate(&streams[i]), "native stream");
-    if (!offload) {
+    if (!offload && !shipping) {
       // This caller rebases each segment to row zero. Only segments of up
       // to eight rows take the selector's split path.
       const int shard_rows = std::min(group_size, 8);
@@ -268,12 +278,24 @@ int main(int argc, char **argv) try {
                     allocate<uint32_t>(shard_rows * 32), key_count};
     }
   }
+#ifdef CSA_SHIPPING
+#ifdef CSA_WITH_PREP
+  constexpr bool prepare = true;
+#else
+  constexpr bool prepare = false;
+#endif
+  if (shipping) init_shipping(rows, batch, length, prepare, inputs.q_idx, inputs.k_idx,
+                              inputs.weights, result.ids);
+#endif
   check_cuda(cudaDeviceSynchronize(), "initialize");
 #ifdef CSA_WITH_PREP
   inputs.launch(nullptr);
   if (mode == "dual") check_cuda(cudaDeviceSynchronize(), "prepare before dual streams");
 #endif
-  const int groups = (total + group_size - 1) / group_size;
+#ifdef CSA_SHIPPING
+  if (shipping) run_shipping(inputs.q_idx, inputs.k_idx);
+#endif
+  const int groups = shipping ? 1 : (total + group_size - 1) / group_size;
   // Spread a short final group over the available domains. Submission and
   // release must derive the same slot and tag even when packing changes.
   auto group_packing = [&](int g) {
@@ -291,11 +313,11 @@ int main(int argc, char **argv) try {
   if (mode == "pipeline") enqueue(0);
   for (int g = 0; g < groups; ++g) {
     const int start = g * group_size;
-    const int count = std::min(group_size, total - start);
+    const int count = shipping ? total : std::min(group_size, total - start);
     const int lane = mode == "dual" ? g % 2 : 0;
     auto stream = streams[lane];
     if (mode == "serial") enqueue(g);
-    if (!offload) {
+    if (!offload && !shipping) {
       // Each scorer tile shares keys only inside one request.
       for (int pos = start; pos < start + count;) {
         const int n = std::min(chunk - pos % chunk, start + count - pos);

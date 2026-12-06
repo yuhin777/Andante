@@ -54,6 +54,42 @@ run_case pipeline "$app/packed-prep" "$INPUT" out pipeline 84 2 1024
 * References are read on the host after the final device synchronization. Each request must pass exact ID and physical slot comparison. The driver checks finite BF16 output, maximum per-row relative L2 at most 0.01 and maximum absolute error at most 0.05 against the packed Native reference. It counts bit differences separately. Check archived input and output hashes independently before claiming strict E1 replay.
 * `packed_report.py` checks run completion and numerical receipts. For endpoint runs it reconciles event identities, generation order, causal dot counts, DMA sectors, rank and reader ordering and timeline totals. A binned overlap does not prove same-cycle activity. The BF16 counter records the modeled tensor service window. Registration and polling costs remain in the simulation. Retain the full log and per-stage timing separately for the [comparison gate](../../e04-validation/csa/compare.py).
 
+## FlashInfer ragged Native control
+
+Use the same FI checkout as the attention build. The generator verifies the
+binding and device header hashes and extracts the host launch sequence
+into a temporary build directory. The adapter supplies fixed typed storage,
+an unpartitioned SM count and the 64-head MXFP4 specialization. It preserves
+the upstream resident class dispatch, scan scratch limit and exact fallback
+on hardware. Build from a clean directory after changing FI or CUDA flags.
+
+```sh
+make FI="$FI" packed-fi packed-fi-prep
+./packed-fi-prep "$INPUT" "$RUN/physical" shipping 1024 1 1024
+```
+
+In the simulator build the matched pair with
+`bash model/build.sh rtx5090-csa "$NATIVE_BUILD"` and
+`bash model/build.sh andante-sm120-csa "$B_BUILD"` from the repository root.
+Load the first runtime for the following calls, then the second runtime
+in a fresh shell for the serial and pipeline controls above.
+
+```sh
+run_case resident "$app/packed-fi" "$INPUT" out shipping 2 1 2
+run_case shipping "$app/packed-fi-prep" "$INPUT" out shipping 1024 1 1024
+```
+
+Use a 128K B1 bundle for the two-row smoke test. Shipping takes one
+ragged call over the entire batch, so GROUP must equal ROWS per request.
+For full input, the history is resident in split data and scale arrays.
+Device kernels split newly produced Q and appended Keys inside the timed
+interval. The prepared control loads both arrays before launch. Neither
+control imports winners. Only the unpartitioned 170-SM simulation profile
+is supported. The simulator rejects small cooperative scans and nonempty
+fallback lists. See [launch restrictions](../../../../doc/andante-sm120/supported-ptx.md#matched-csa-runtime-extensions)
+before comparing physical and simulated timings. A shared preparation
+implementation alone does not reproduce E1 library GEMM timing.
+
 ## Persistent diagnostics
 
 The independent `driver` target uses the [fixture generator](datasets.py), a dense BF16 cache view and persistent consumers. It supports local-first work, multiple readers, scan shards and hierarchical merge. Its preparation scope and attention arithmetic differ from E1. Use it for controlled bottleneck analysis, never as the full packed denominator. Run `python3 datasets.py --help` for the input choices. Keep holdout inputs sealed while tuning.

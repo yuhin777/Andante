@@ -118,6 +118,18 @@ class PackedReportTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "timeline"):
                 p.analyze(self.case)
 
+    def test_shipping_requires_empty_exact_list(self):
+        log = ("gpu_tot_sim_cycle = 10\nPASS mode=shipping batch=1 rows=1024 "
+               "length=262144 group=1024 packing=1\n")
+        for line in ("", "exact_list=1 overflow=0\n", "exact_list=0 overflow=1\n"):
+            self.log.write_text(line + log)
+            with self.assertRaisesRegex(ValueError, "exact path"):
+                p.read_log(self.log)
+        self.log.write_text("exact_list=0 overflow=0\n" + log)
+        self.assertEqual(p.read_log(self.log)[1], 10)
+        self.log.write_text(log.replace("262144", "131072"))
+        self.assertEqual(p.read_log(self.log)[0]["mode"], "shipping")
+
     def test_receipts_and_native_run(self):
         self.log.write_text("gpu_tot_sim_cycle = 16050\nPASS mode=native " + self.workload + "\n")
         self.assertIsNone(p.analyze(self.case)[1])
