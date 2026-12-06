@@ -10,6 +10,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | --- | --- |
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Andante cluster indexer proposal](doc/andante/proposal.md) and [supported instructions](doc/andante/supported_instructions.md) | Two-core cluster organization, 32-lane D=128 MXFP4 indexer, two shared merge engines and logical-ID delivery, dual-core broadcast rendezvous, and Vortex instruction encodings. |
+| [RTX 5090 Cluster Andante Engine proposal](doc/rtx5090_cae/proposal.md) and [supported PTX instructions](doc/rtx5090_cae/supported_instructions.md) | GPC-shared CAE architecture for GeForce RTX 5090 (GB202 / SM120), dual-mode FP4/FP8 dot array, lossless FP32 streaming Top-K, page-coalescing Gather-DMA, L2 wave-front multicast, GDDR7 QoS, and cross-layer MoE TBO PTX interface. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
 | [OpenBPU4 Blackwell-style tensor path](integration/openbpu4/README.md) | OpenBPU warp instructions, operand layout and full-core regression. |
 | [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
@@ -72,6 +73,7 @@ Andante/
 │   ├── workloads.md                      # Shared workload descriptions
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
 │   ├── andante/                          # Andante cluster indexer proposal and instruction interface
+│   ├── rtx5090_cae/                      # RTX 5090 (SM120) Cluster Andante Engine proposal and PTX interface
 │   └── vortex_blackwell/                 # Vortex Tensor Core proposal and instruction interface
 ├── test/                                 # Testbenches, kernel replay, and synthesis checks
 ├── .gitattributes
