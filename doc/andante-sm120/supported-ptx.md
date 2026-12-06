@@ -65,3 +65,8 @@ checks the fallback and overflow counters before every exact launch,
 so only an empty exact path is eligible. This extra host read can
 synchronize the stream. Preserve it as a simulation qualification and
 report the launch-policy difference when calibrating against hardware.
+
+The cooperative guard in the scan image also contains a `trap`.
+The optional runtime predecodes it as an untyped instruction with no
+destination. Reaching the trap still fails execution. Decoding a branch
+that contains it grants no support for executing a grid barrier.

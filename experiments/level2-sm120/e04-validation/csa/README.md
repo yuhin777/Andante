@@ -31,3 +31,13 @@ cd "$OUT"
 ```
 
 The probe recovers the unmodified resident kernel's score scratch after the single block retires, then checks the IDs. The second executable runs the pinned warp selector on an identical score row and writes a padded ID array, bitmap, cut-bin state and histogram for debugging. It can expose corruption even if scores agree. It cannot stand in for dynamic indexing. Record compatibility patches and failed parser gates independently. Do not score a replay with any ID mismatch.
+
+## Growing context sensitivity
+
+Run `python3 -B prompt_sensitivity.py "$MATRIX/summary.csv"` to examine a B1
+prompt from an empty cache in 1,024-query chunks. This projection interpolates
+E1 service times, sums the per-chunk savings and leaves all other work serial.
+The flat short prefix and proportional long scan alternatives test assumptions
+where early underfill or a kernel path change can invalidate interpolation.
+The output is a CSA-only sensitivity study. Do not use it as a measured
+whole-prompt or model speedup or as the acceptance denominator.

@@ -22,3 +22,15 @@ class OverlapLimit(unittest.TestCase):
         self.assertAlmostEqual(bound(record, 2)["projected_ms"], .032)
         with self.assertRaises(ValueError):
             bound(record, 0)
+
+
+class PromptSensitivity(unittest.TestCase):
+    def test_sum_per_chunk_before_dividing(self):
+        from prompt_sensitivity import ANCHORS, project
+        points = {k: (k / 32, 1., 2.) for k in ANCHORS}
+        case = project(points, 64, flat_prefix=True)
+        self.assertAlmostEqual(case["serial_ms"], (64 * 4 + 16.5) * 1.024)
+        self.assertAlmostEqual(case["serial_ms"] - case["ideal_ms"], 64 * 1.024)
+        self.assertAlmostEqual(project(points, 1)["speedup"], (3 + 1/32) / 3)
+        with self.assertRaises(ValueError):
+            project(points, 257)
