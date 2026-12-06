@@ -9,6 +9,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | Repository content | Description |
 | --- | --- |
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
+| [Andante on the RTX 5090 SM120 model](doc/andante/rtx5090.md) | Level 2 proposal for shared scoring, exact Top-K, optional KV gather and overlap across attention and MoE. |
 | [Andante cluster indexer proposal](doc/andante/proposal.md) and [supported instructions](doc/andante/supported_instructions.md) | Two-core cluster organization, 32-lane D=128 MXFP4 indexer, two shared merge engines and logical-ID delivery, dual-core broadcast rendezvous, and Vortex instruction encodings. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
 | [OpenBPU4 Blackwell-style tensor path](integration/openbpu4/README.md) | OpenBPU warp instructions, operand layout and full-core regression. |
