@@ -1,23 +1,36 @@
 # Andante B on SM120
 
-B adds a memory-side Indexer and two exact TopK slices to each group of four logical SMs. The original RTX 5090 SM executes the attention consumer, including its KV gathers, matrix multiplies and softmax. Its tensor pipelines, supported precisions, registers and shared memory retain the publication model's capacities and timing. The endpoint competes with SM traffic on the existing interconnect, L2 and DRAM paths.
+The proposed endpoint moves Indexer scoring and exact selection off the SM. It lets the next group's scoring proceed while ordinary SMs gather KV and run sparse attention on the current group. The [runtime](../../model/andante-sm120/) extends the RTX 5090 timing profile. It preserves every original SM, tensor format, register, shared memory allocation, instruction latency and issue interval. No native FP4 area credit is assumed.
 
-## Placement and sizing
+## Data path and placement
 
-| Resource | Provision per four SMs | Sharing |
-| --- | --- | --- |
-| Indexer | One dual-format D128 dot pipeline, up to 16 FP4 or 8 FP8 vector dots per core clock | All four submission slots share the pipeline. These are alternative full-width rates. |
-| Index SRAM | 64 KiB, including two 32-record × 144-byte Key tile banks (9 KiB total) | Q and per-head weights use the remaining 55 KiB. Local Q/metadata reads have a 1,152 B/clock budget. Key reads supply up to 144 B/clock with same-cycle broadcast for an identical record. |
-| TopK | Two independent slices, each with 96 KiB and a 32 B/clock local port | Each pair of SM slots shares one slice. A slice sorts runs of 32 and merges with retained winners, emitting up to one winner per clock after priming. |
-| Domain link | 64 B/clock | Remote-slot Q delivery, cross-pair score records and result delivery share the link. |
-| Memory injection | Up to five 32-byte sectors per core clock, at most 32 outstanding per domain | Interconnect credits, L2 and DRAM service can lower the delivered rate. |
+One domain serves four consecutive logical SM numbers. Each domain contains one scanner and two rank slices. Each pair of slots shares a rank slice. Slot identity routes work and memory traffic. It does not reserve the corresponding SM. The 170-SM profile has 42 complete domains and one two-slot domain. The packed driver maps full groups onto the complete domains. Physical die costing must also cover disabled units if manufactured.
 
-The ratio of one Indexer to two TopK slices is a hardware provisioning choice. A slot identifies a row's destination and owning rank slice. It does not dedicate an SM to scoring or selection. Four SMs therefore share 256 KiB of added SRAM in total. The 170-SM preset instantiates 43 domains; two slots are addressable in the final domain.
+| Resource | Provision in the default domain | Service constraint |
+|---|---|---|
+| Scanner | 16 FP4 or 8 FP8 D128 vector dots per core cycle | One FP8 dot consumes two lane credits. A CSA candidate needs 64 dots, so the sustained arithmetic ceiling is one candidate every four cycles. |
+| Index SRAM | 64 KiB including two 4.5 KiB Key banks | The Q port supplies 1,152 B/cycle. The Key port supplies 144 B/cycle, broadcasting an identical record once per cycle. |
+| Rank SRAM | Two 96 KiB slices | Each pair has a 32 B/cycle rank port, one 32-item run sorter, a retained-run merger and two independently released output tags. |
+| Domain link | 64 B/cycle | Remote Q, cross-pair scores, forwarded Key sectors and remote results share this budget. |
+| Memory path | 32 outstanding sectors, at most five 32-byte injections per cycle | Descriptor, Q and publication traffic precede demand Key traffic, then prefetched tiles. All use the existing interconnect, L2 and DRAM paths. |
+| Submission | One active row and 16 queued pointers per slot | A full FIFO delays the whole coalesced doorbell packet. Reader credits separately bound result reuse. |
 
-## Producer and consumer ordering
+The domain contains 256 KiB of logical SRAM. A Key bank reserves 32 records at 144 bytes even when a format transfers fewer bytes. For CSA each record uses 64 data bytes and four E8M0 scale bytes. A resident query requires 64 × (68 + 4) = 4,608 bytes including FP32 weights. Eight Key banks therefore leave 28 KiB for Q, sufficient for four simultaneous rows. Merely increasing bank count can remove Q residency. Admission charges both resources before DMA.
 
-An ordinary CUDA producer publishes descriptor addresses through global stores. At the producer's completion the endpoint fetches the descriptors and input vectors through the memory hierarchy. The Indexer and rank slices progress independently subject to capacity and port arbitration. The rank owner writes the selected IDs to device memory and waits for their acknowledgments before publishing the row's count and generation. The generation is the consumer's readiness condition for that row.
+The 16-lane scanner needs nine 64-bit Q reads per lane per cycle. Doubling its width doubles this port requirement and the scorer arithmetic. It does not double the Key or rank port. The optional 32-lane configuration has a 2,304 B/cycle Q port and a ceiling of half a complete CSA score per cycle. A serial 32-item run takes 15 sort steps plus two transfers of the run at the rank port. Each 512-score tile then merges run heads with the previous retained winners at up to one winner per cycle. A second rank slice permits another row to make progress during this work.
 
-The asynchronous submission entry allows a consumer to poll one row while another row is still ranking. The fenced entry provides a kernel-stream boundary for a consumer that needs the complete batch. One device-wide submission window can be live at a time. These submission modes use the ordinary CUDA instruction path. The model implements the device interface at the producer-kernel boundary and does not require a PTX extension.
+## Bounded overlap
 
-The [model guide](../../model/andante-b/README.md) specifies the descriptor layout, row lifetimes, score formats, tie ordering, cycle accounting, build command and asynchronous completion regression.
+1. The producer writes a descriptor and rings its slot using the [SM120 submission protocol](supported-ptx.md). The endpoint fetches the descriptor over the memory hierarchy, reserves a result tag and working storage, and reads Q and weights.
+2. Rows with a shared Key base can share a resident tile. The optional prefix policy loads up to the maximum live visible length and masks each row at its own causal limit. The model gives current tiles priority over speculative fills. A striped tile becomes usable only after remote sectors have crossed the link. Retiring the last overlapping reader invalidates reusable data at that address.
+3. Scoring uses the native CSA FP32 head-reduction order. Equal scores prefer the higher logical ID. The scorer stops issuing when the six-cycle score pipe and its queue together reach capacity or the current tile fills. The default queue holds 32 tuples. Optional staging reserves another 16 KiB per active scoring row from existing rank SRAM. It accepts up to four tuples per pair per cycle through two 128-bit 1R1W banks. With staging, a new tile can start when the previous merge starts. Without it, scoring waits for merge completion.
+4. With K = 512 the scoring workspace holds two 512-tuple tiles and two 512-tuple retained runs, a total of 16 KiB per row. The separate output reservation adds 4 KiB. Two rows with staging use 72 KiB per pair. Q storage releases after the last dot, work storage before result DMA, and the output tag after publication and all declared readers. The consumer receives exact winners in ascending logical ID order.
+5. The packed mapper waits per row and translates both the 128-token local window and compressed winners. Its final reader releases the tag after copying IDs to mapped slots. The attention kernel reads those slots independently. The pipeline submits group g+1 between mapping g and launching attention g. Serial delays that submission until attention g retires. The packed path still has a group boundary before attention. A separate persistent diagnostic explores per-row consumption and partitioned selection.
+
+The packed consumer launches two CTAs per query, each using 97,936 bytes of shared memory. At most one fits in a 100 KiB SM. A group of 84 queries can occupy 168 SMs and assign one query to each rank pair. A group of 168 can reuse more Key traffic but needs two attention waves. Short final groups spread over as many domains as possible. A request boundary changes the Key base and page-table offsets even inside one group. ID and completion arrays are per row and descriptor storage alternates between two group buffers. A mapper never waits on a producer CTA queued behind it.
+
+## Choosing a design
+
+The [capacity and traffic study](../../experiments/level2-sm120/e07-design-space/csa/) compares private, shared, mixed, multicast and hierarchical alternatives under common whole-die caps. It prices macro rounding, ports, routing, registers, queues and feeders. Compare gross and net area at zero removal credit before considering a hypothetical removable native unit. The preferred cap is 3% and the exploratory cap is 5%. Macro and activity proxies are estimates. A cycle budget does not establish physical frequency closure.
+
+Use [paired workload runs](../../experiments/level2-sm120/e05-operator/csa-pipeline/) to evaluate candidate settings. Keep preparation, exact selection, mapping, gather and final output inside the primary interval. For original isolated selection I, attention A and full time C, the no-contention reference is C − min(I,A). Evaluate a finite group schedule with its actual fill, drain and slot dependencies. Compare the fastest correct Native with Pipeline and compare identical Serial and Pipeline hardware separately. Maximize the smaller fraction of recoverable time saved at 128K and 256K before optimizing geometric mean or area efficiency. Hardware targets and simulated cycles require separate denominators.

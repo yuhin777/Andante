@@ -1,0 +1,31 @@
+# CSA design-space screen
+
+This screen uses the E1 hardware matrix to set required service rates. It estimates service and incremental cost over seven scanner/selector placements and compares each family at common whole-die caps. Use E5 to establish actual throughput and numerical correctness. A configuration marked `endpoint_config` uses knobs exposed by the [SM120 endpoint](../../../../model/andante-sm120/README.md). It may still require a different launch policy or input layout. Other placements and compact rank partitions are analytical alternatives.
+
+Run with Python 3.10+ from this directory. Set `EXP` to the absolute path of the main checkout's experiments directory and `RUN` to a new local run ID. E1 and E13 inputs are archived outside Git.
+
+```sh
+export EXP
+out="$EXP/level2-sm120/e07-design-space/results/$RUN"
+python3 -B -m unittest -v
+python3 -B frontier.py "$EXP" "$out"
+python3 -B controls.py "$EXP" "$out"
+python3 -B trace_cost.py "$EXP" "$out/trace-cost.csv" \
+  "$EXP"/level2-sm120/e05-operator/results/20261206-csa-overlap-loop/round0-baseline/andante/lh-*
+```
+
+The screen reads prefill-matrix `summary.csv` from E1 and the B component rows in `area.csv` plus `primitives.json` from E13. The relative paths are in `frontier.py`. The control cases also read the [E5 sweep](../../e05-operator/csa-pipeline/screen.json). The trace path accepts verified E5 long-history run directories containing `metrics.json`, `verify.json` and the trace subdirectory. It checks dot conservation and complete Top-512 results. Sharded traces require explicit link and refill counters. Earlier unsharded traces give a one-to-two-record Key read range per busy cycle.
+
+## Interpretation
+
+- `budgets.csv` gives analytical resource requirements for the original unchanged-attention goal. Each query sees the compressed prefix through its current position. Requests never share Keys. `residual` is full time less the two stage medians, retaining counting, mapping and timing residuals.
+- `grid.csv` identifies each point. Join `id` to `caps.csv`, `cost.csv`, `power-caps.csv`, `sensitivity.csv`, `capacity-traffic.csv`, `pareto.csv` and `energy-pareto.csv`. The primary ordering maximizes the lower batch-one budget fraction across the two contexts. Ties favor geometric mean stage throughput and then smaller area. The two Pareto tables minimize active-die cost and optionally incremental energy while maximizing that fraction. The physical-die caps price all provisioned SMs while keeping execution on the active preset.
+- `service_us` is an optimistic initiation interval. The model takes the maximum of stage and shared-port demands, then charges three round trips and a score pipeline delay per resident cohort. `budget_fraction` subtracts this interval from the sum of the hardware stage budgets and divides by the smaller budget. It measures headroom under an unchanged-consumer assumption. It is neither a simulated recovery fraction nor a claim about complete operator speedup.
+- `control-area.csv` prices the configured E5 hardware, including reused hardware across schedules. `control-service.csv` separates optimistic stage service from finite-group arithmetic bounds on the packed schedule. A spread tail assigns each residual row to a distinct domain. The score work is unchanged. `energy.svg` displays dynamic energy and the retention sensitivity.
+- The timing screen prices one unsplit, four-CTA-per-row dense consumer for traffic and uses its opt-in shared-memory reservation for occupancy. The fixed E1 attention budget represents the original hardware target. Packed tail CTA counts follow the separate two-CTA mapping. Neither path models the prologue, launches, exact cache behavior, CTA progress, full wave drain or preparation. Use traces to assess them.
+
+## Assumptions
+
+The Key refill bound takes the minimum of SRAM write width, return capacity, credit window divided by round-trip time and lookahead tiles divided by fill latency. One tile is in use. The other banks can receive fills. The base RTT comes from the prior E5 memory sweep. Repeated Key sectors use a miss-rate scenario, bracketed by warm and cold variants. The L2 roof uses two 32-byte requests per slice per L2 clock. The ICNT and L1 issue envelopes each allow one sector per SM per core clock. The SM120 simple-DRAM ceiling uses the profile's channel clocks. Domain links charge remote Q, scores, result and multicast copies. Sharded ranking writes and rereads complete partial runs. The model assumes perfectly phased prefix reuse and even service among participating engines. Bank conflicts, row skew, polling and queue stalls can increase latency. An ID slot stays reserved across the consumer handoff. Descriptor queue depth affects area and available burst storage, with no speculative benefit to steady throughput.
+
+E13 component scaling prices both arithmetic formats, physical SRAM bank counts, glue, placement and integration. Nine independent 64-bit Q banks feed each D128 FP4 lane including weights. A Key tile occupies multiples of 18 single-port banks. Each 16 KiB rank increment uses a 1R1W macro. Area includes descriptor pointer queues, active commands, score storage, MMIO state, extra sector tags, return bitmaps, network pipeline registers and distribution overhead. Native arithmetic remains intact. The separate hypothetical credit applies only to two independently removable K64 units per SM. Power limits are illustrative incremental design scenarios. The E13 activity and memory proxies do not establish full-chip energy, physical timing closure or production-process macro cost.

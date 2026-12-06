@@ -10,4 +10,4 @@ E4 supplies the measurements and validation record for each calibrated baseline.
 
 On Linux, run `bash model/build.sh rtx5090 NEW_DIRECTORY` for the RTX 5090 timing model or `bash model/build.sh release-forward NEW_DIRECTORY` for its functional baseline. Both targets build from the pinned publication artifact and stage clock profiles for E3 GEMM, E5 prefill and decode, and Andante sparse attention. [Build prerequisites and profile selection](rtx5090/) · [Replay commands and acceptance gates](../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)
 
-Build the memory-side score and selection endpoint with `bash model/build.sh andante-b NEW_DIRECTORY`. Its two submission modes support stream-fenced attention and per-row polling. [Architecture, mailbox ABI and regression](andante-b/)
+Build the memory-side score and selection endpoint with `bash model/build.sh andante-sm120 NEW_DIRECTORY`. Its two submission modes support stream-fenced attention and per-row polling. [Architecture, mailbox ABI and regression](andante-sm120/)

@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 series=("$here/release.series")
 timing=false
 sidecar=false
-if [[ ${1:-} == --andante-b ]]; then
+if [[ ${1:-} == --andante-sm120 || ${1:-} == --andante-b ]]; then
     sidecar=true
     set -- --timing "${@:2}"
 fi
@@ -15,7 +15,7 @@ if [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: model/build.sh {rtx5090|andante-b|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: model/build.sh {rtx5090|andante-sm120|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -43,7 +43,7 @@ for manifest in "${series[@]}"; do
     done < "$manifest"
 done
 if [[ $sidecar == true ]]; then
-    bash "$here/../andante-b/install.sh" "$PWD"
+    bash "$here/../andante-sm120/install.sh" "$PWD"
 fi
 find configs libcuda src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$out/sources.sha256"
 for profile in paper-e3 paper-e5 sparse-5090; do

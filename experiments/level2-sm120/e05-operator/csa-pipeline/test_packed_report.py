@@ -1,0 +1,135 @@
+"""Small synthetic packed traces. No simulator or GPU is needed."""
+import csv
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from xml.etree import ElementTree
+
+import packed_report as p
+
+
+class PackedReportTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.case = Path(temp.name)
+        self.trace = self.case / "trace"
+        self.trace.mkdir()
+        self.receipt = self.case / "out/request-000/validation.json"
+        self.receipt.parent.mkdir(parents=True)
+        self.receipt.write_text(json.dumps(dict(rows=6, id_mismatches=0, slot_mismatches=0,
+                                                bf16_bit_mismatches=2, max_row_rel_l2=0.01, max_abs=0.05)))
+        self.workload = "batch=1 rows=6 length=4096 group=4 packing=4"
+        self.log = self.case / "sim.log"
+        self.events = []
+        lines = []
+        for j, slot in enumerate([0, 1, 2, 3, 0, 4]):
+            group, row = divmod(j, 4)
+            times = ([10, 15, 20, 40, 7040, 7100, 7200, 7300, 7400, 13000] if not group else
+                     [7500, 7510, 7520, 7600, 9900, 10000, 10100, 13100, 13200, 16000])
+            fields = dict(slot=slot, domain=slot // 4, pair=slot // 2 % 2, mode=0,
+                          tag=1 if group else slot % 2, candidates=768 + (j + 1) // 4)
+            self.events.append(dict(**fields, group_id=group, row_id=row, valid_count=512,
+                                    **dict(zip(p.ORDER, times))))
+            fields.update(generation=j + 1, family=2, count=512, admitted=times[2], ready=times[6])
+            lines.append("andante_b_row " + " ".join(f"{k}={v}" for k, v in fields.items()))
+        self.log.write_text("\n".join(reversed(lines)) + "\ngpu_tot_sim_cycle = 16050\n"
+                            + "PASS mode=pipeline " + self.workload + "\n")
+        self.write_events()
+        hw = dict(num_domains=2, fp4_lanes=32, max_credits=32, cmd_fifo_depth=1,
+                  timeline_window_cycles=2500)
+        (self.trace / "hw_config.json").write_text(json.dumps(hw))
+        domains = []
+        for domain, n in enumerate([3842, 769]):
+            domains.append(dict(domain=domain, candidate_scores=n, dots=64*n, scanner_dot_busy=2*n,
+                                outstanding_high=10, fifo_high=1, scanner_wait_key=2, rank_backpressure=1,
+                                credit_wait=0, icnt_full_wait=0, slot_release_wait=0, sram_residency_wait=0,
+                                mem_read_sector_bytes=320, mem_write_sector_bytes=64))
+        agg = {k: sum(d[k] for d in domains) for k in domains[0]}
+        agg.update(gpu_tot_sim_cycle=16050, total_dots=agg.pop("dots"),
+                   concurrent_dot_and_bf16_mma_cycles=0, concurrent_endpoint_and_bf16_mma_cycles=10)
+        self.stats = dict(aggregate=agg, domains=domains, **agg)
+        self.write_stalls()
+        (self.trace / "timeline.csv").write_text(
+            "cycle_start,cycle_end,endpoint_dot_count,sm_bf16_mma_count,endpoint_dma_sectors\n"
+            "0,2500,75000,0,10\n2500,5000,75000,0,2\n5000,7500,46672,0,4\n"
+            "7500,10000,98432,50,6\n10000,12500,0,80,2\n15000,17500,0,20,0\n")
+
+    def write_events(self):
+        with (self.trace / "events.csv").open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(self.events[0]))
+            writer.writeheader()
+            writer.writerows(reversed(self.events))
+
+    def write_stalls(self):
+        (self.trace / "stalls.json").write_text(json.dumps(self.stats))
+
+    def test_partial_group_and_window_coincidence(self):
+        report, svg = p.analyze(self.case)
+        self.assertEqual(report["groups"][1]["packing"], 1)
+        self.assertEqual(report["candidate_scores"], 4611)
+        self.assertEqual(report["dot_envelope_overlap_cycles"], 2301)
+        self.assertEqual(report["activity"]["mixed_dot_mma_windows"], 1)
+        self.assertEqual(report["aggregate"][p.DOT_MMA], 0)
+        ElementTree.fromstring(svg)
+
+    def test_simultaneous_activity(self):
+        self.stats["aggregate"][p.DOT_MMA] = self.stats[p.DOT_MMA] = 7
+        self.write_stalls()
+        report, _ = p.analyze(self.case)
+        self.assertEqual(report["aggregate"][p.DOT_MMA], 7)
+
+    def test_corrupt_events(self):
+        for field, value in [("slot", 1), ("group_id", 0), ("row_id", 0), ("first_dep_gather_cycle", 0),
+                             ("slot_release_cycle", 12000), ("submit_cycle", 7300)]:
+            with self.subTest(field=field):
+                old = self.events[-1][field]
+                self.events[-1][field] = value
+                self.write_events()
+                with self.assertRaises(ValueError):
+                    p.analyze(self.case)
+                self.events[-1][field] = old
+
+    def test_serial_cannot_look_ahead(self):
+        self.log.write_text(self.log.read_text().replace("pipeline", "serial"))
+        with self.assertRaisesRegex(ValueError, "serial group"):
+            p.analyze(self.case)
+
+    def test_missing_generation(self):
+        self.log.write_text(self.log.read_text().split("\n", 1)[1])
+        with self.assertRaisesRegex(ValueError, "generations"):
+            p.analyze(self.case)
+
+    def test_conservation(self):
+        for key in ("candidate_scores", "dots", "mem_write_sector_bytes", "credit_wait"):
+            with self.subTest(key=key):
+                self.stats["domains"][0][key] += 1
+                self.write_stalls()
+                with self.assertRaises(ValueError):
+                    p.analyze(self.case)
+                self.stats["domains"][0][key] -= 1
+
+    def test_missing_timeline_work(self):
+        path = self.trace / "timeline.csv"
+        original = path.read_text()
+        for before, after in [("98432", "98431"), (",50,6", ",50,5")]:
+            path.write_text(original.replace(before, after))
+            with self.assertRaisesRegex(ValueError, "timeline"):
+                p.analyze(self.case)
+
+    def test_receipts_and_native_run(self):
+        self.log.write_text("gpu_tot_sim_cycle = 16050\nPASS mode=native " + self.workload + "\n")
+        self.assertIsNone(p.analyze(self.case)[1])
+        r = json.loads(self.receipt.read_text())
+        for key in ("slot_mismatches", "id_mismatches", "max_abs", "max_row_rel_l2", "rows"):
+            self.receipt.write_text(json.dumps(dict(r, **{key: 1})))
+            with self.assertRaisesRegex(ValueError, "validation"):
+                p.analyze(self.case)
+        self.receipt.unlink()
+        with self.assertRaisesRegex(ValueError, "request set"):
+            p.analyze(self.case)
+
+
+if __name__ == "__main__":
+    unittest.main()

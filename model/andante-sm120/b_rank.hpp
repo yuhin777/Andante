@@ -2,6 +2,8 @@
 #ifndef ANDANTE_B_RANK_HPP
 #define ANDANTE_B_RANK_HPP
 
+#include "mailbox.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +13,8 @@
 #include <vector>
 
 namespace andante_b {
+
+static_assert(sizeof(andante_b_tuple) == 8, "Unexpected tuple packing");
 
 inline float e4m3(unsigned char v) {
   const unsigned exponent = (v >> 3) & 15;
@@ -86,9 +90,10 @@ inline float reduce_heads(unsigned family, const float *dots, const float *weigh
 }
 
 // Each tile is sorted into 32-pair runs. Merge their heads with the previous
-// retained run and keep exactly K records. No unbounded history score array.
+// retained run and keep exactly K records. Sentinel tuples with id == UINT32_MAX
+// are ignored so underfilled shards merge cleanly without sideband counts.
 class rank_row {
-  struct item { float score; unsigned id; };
+  struct item { float score; std::uint32_t id; };
   const unsigned k_, tile_;
   const bool larger_id_first_, publish_ids_ascending_;
   std::vector<item> retained_, pending_;
@@ -128,22 +133,41 @@ class rank_row {
   }
 
  public:
-  explicit rank_row(unsigned k, bool larger_id_first = false, bool publish_ids_ascending = false)
-      : k_(k), tile_(k <= 32 ? 32 : 512), larger_id_first_(larger_id_first),
+  explicit rank_row(unsigned k, unsigned tile, bool larger_id_first = false,
+                    bool publish_ids_ascending = false)
+      : k_(k), tile_(tile), larger_id_first_(larger_id_first),
         publish_ids_ascending_(publish_ids_ascending) {
     if (k == 0 || k > 2048) throw std::invalid_argument("invalid winner count");
+    if (tile != 32 && tile != 512) throw std::invalid_argument("invalid tile size");
     pending_.reserve(tile_);
   }
-  void push(float score, unsigned id) {
+
+  void push(float score, std::uint32_t id) {
+    if (id == UINT32_MAX) return;
     pending_.push_back({score, id});
     if (pending_.size() == tile_) flush();
   }
-  std::vector<unsigned> finish() {
+
+  unsigned retained_count() {
     flush();
-    std::vector<unsigned> ids;
+    return static_cast<unsigned>(retained_.size());
+  }
+
+  std::vector<std::uint32_t> finish() {
+    flush();
+    std::vector<std::uint32_t> ids;
+    ids.reserve(retained_.size());
     for (const item &r : retained_) ids.push_back(r.id);
     if (publish_ids_ascending_) std::sort(ids.begin(), ids.end());
     return ids;
+  }
+
+  std::vector<andante_b_tuple> finish_tuples() {
+    flush();
+    std::vector<andante_b_tuple> out;
+    out.reserve(retained_.size());
+    for (const item &r : retained_) out.push_back(andante_b_tuple{r.score, r.id});
+    return out;
   }
 };
 }  // namespace andante_b

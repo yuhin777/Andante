@@ -1,0 +1,68 @@
+# CSA operator experiments on SM120
+
+Use the [Andante B model](../../../../doc/andante-sm120/b.md) and an unmodified [RTX 5090 runtime](../../../../model/rtx5090/) built from the same base. Keep all outputs under the main checkout's local `experiments/level2-sm120/e05-operator/results/RUN`. Use a new run directory for each source revision. Record source and binary digests, profile, environment, fixture identity, command, clocks, validation status and claim scope alongside the output.
+
+## Packed operator
+
+Build on Linux with CUDA 13.2 and the [E1 FlashInfer revision](../../../level1-rtx5090/shared-baseline/reference.py) including its submodules. Set FI to its source directory, INPUT to a complete [seeded bundle](seeded/README.md) with preparation inputs and RUN to the absolute run directory. The prepared and full paths use the same score, selection, mapping and attention kernels.
+
+```sh
+make FI="$FI" packed packed-prep
+app=$PWD
+mkdir -p "$RUN"
+python3 seeded/check_bundle.py "$INPUT"
+```
+
+From a separate shell per runtime, set BUILD to the selected absolute build directory. Load the corresponding runtime once and copy the profile into a fresh directory per case. Use the original runtime for native and dual. Use the Andante runtime for serial and pipeline. Do not run the MMIO modes on hardware.
+
+```bash
+cd "$BUILD/simulator"
+source setup_environment
+export GPGPUSIM_CONFIG OMP_NUM_THREADS=4
+run_case() {
+    local name=$1
+    shift
+    mkdir -p "$RUN/$name/trace"
+    cd "$RUN/$name"
+    cp "$BUILD"/sparse-5090/{gpgpusim.config,config_ampere_islip.icnt,sass_primary_hints.rules} .
+    ANDANTE_TRACE_DIR="$PWD/trace" "$@" >sim.log 2>&1 || return 1
+    python3 -B "$app/packed_report.py" "$PWD" "$RUN/review/$name"
+}
+```
+
+The positional arguments are input directory, output directory, mode, queries per group, rows per domain and rows per request. Use all 1,024 rows for full runs. Only B1 permits shorter diagnostic prefixes. Do not compare different preparation scopes. The following examples use a common group geometry for the schedule ablation.
+
+```bash
+# Original runtime
+run_case whole "$app/packed-prep" "$INPUT" out native 1024 2 1024
+run_case matched "$app/packed-prep" "$INPUT" out native 84 2 1024
+run_case dual "$app/packed-prep" "$INPUT" out dual 84 2 1024
+```
+
+```bash
+# Andante runtime
+export ANDANTE_HW_CREDITS=256 ANDANTE_HW_KEY_BANKS=8
+export ANDANTE_HW_STRIPE_RETURN=1 ANDANTE_HW_PREFIX_SHARE=1
+export ANDANTE_HW_FP4_LANES=32 ANDANTE_HW_SCORE_LOOKAHEAD=256
+run_case serial "$app/packed-prep" "$INPUT" out serial 84 2 1024
+run_case pipeline "$app/packed-prep" "$INPUT" out pipeline 84 2 1024
+```
+
+* `packed-prep` runs projections, compression, rotation, normalization, quantization and both cache updates before selection. A short prefix still pays for preparation of the complete chunk. `packed` starts with prepared inputs and cannot establish boundary C.
+* Native computes visible MXFP4 scores and applies an exact radix selector. The scorer reuses Q over adjacent 16-key tiles. Use `make -B CSA_KEY_TILES=1 FI="$FI" packed packed-prep` for a reuse ablation. Dual alternates streams with private scratch. Each scoring segment stays within one request. The [hardware controls](calibration/README.md) include shipping FlashInfer and E1 preparation alternatives. Rank only numerically valid schedules and compare the fastest one at the same boundary. A portable control alone cannot substitute for calibration of the shipping kernels.
+* Serial submits each group after the previous attention kernel. Pipeline issues the next group before the current attention kernel. Both use one mapper CTA per row and the same paged FlashInfer consumer. The mapper reads dynamic winners, translates the page tables and releases the tag before attention. The last group can reduce its packing to spread work. The group size may not exceed 42 times the requested packing of 1, 2 or 4.
+* References are read on the host after the final device synchronization. Each request must pass exact ID and physical slot comparison. The driver checks finite BF16 output, maximum per-row relative L2 at most 0.01 and maximum absolute error at most 0.05 against the packed Native reference. It counts bit differences separately. Check archived input and output hashes independently before claiming strict E1 replay.
+* `packed_report.py` checks run completion and numerical receipts. For endpoint runs it reconciles event identities, generation order, causal dot counts, DMA sectors, rank and reader ordering and timeline totals. A binned overlap does not prove same-cycle activity. The BF16 counter records the modeled tensor service window. Registration and polling costs remain in the simulation. Retain the full log and per-stage timing separately for the [comparison gate](../../e04-validation/csa/compare.py).
+
+## Persistent diagnostics
+
+The independent `driver` target uses the [fixture generator](datasets.py), a dense BF16 cache view and persistent consumers. It supports local-first work, multiple readers, scan shards and hierarchical merge. Its preparation scope and attention arithmetic differ from E1. Use it for controlled bottleneck analysis, never as the full packed denominator. Run `python3 datasets.py --help` for the input choices. Keep holdout inputs sealed while tuning.
+
+```sh
+make driver
+python3 run_detailed.py --build "$BUILD" --fixtures "$FIXTURES" \
+    --matrix screen.json --output "$RUN/screen"
+python3 -B -m unittest discover
+```
+
+Use an initialized simulator shell for this command. The runner hashes the executable and runtime, copies the profile, records the selected knobs and validates each case. The [design-space screen](../../e07-design-space/csa/) accepts verified detailed traces for incremental cost estimation.

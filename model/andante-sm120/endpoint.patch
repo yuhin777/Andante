@@ -1,0 +1,348 @@
+diff --git a/src/abstract_hardware_model.h b/src/abstract_hardware_model.h
+index 1111111..2222222 100644
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -1029,6 +1029,7 @@ class warp_inst_t : public inst_t {
+   // These refer to the verified, immutable site in the assembled PTX function.
+   bool is_mxf4_k64 = false;
+   bool is_e4m3_k32 = false;
++  bool is_bf16_k16 = false;
+   unsigned native_k64_uid = 0;
+   const std::map<unsigned, unsigned> *native_k64_predecessors = nullptr;
+   // constructors
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+index 1111111..2222222 100644
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -2004,6 +2004,7 @@ void ptx_instruction::pre_decode() {
+               m_mma_layout_a == flash_gpgpu_sim::MMA_ROW_COL &&
+               !get_mma_saturate() && get_num_operands() == 4 &&
+               m_scalar_type == std::list<int>{F32_TYPE, BF16_TYPE, BF16_TYPE, F32_TYPE}) {
++            is_bf16_k16 = true;
+             latency = 32;
+             initiation_interval = 32;
+             op = TENSOR_CORE_OP;
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index 1111111..2222222 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -37,6 +37,8 @@
+ #include "ptx_ir.h"
+ #include "ptx_sim.h"
+ #include "../gpgpu-sim/flash/mma/tensor_mma.h"
++#include "../gpgpu-sim/b_endpoint.hpp"
++#include "../gpgpu-sim/mailbox.h"
+ typedef void *yyscan_t;
+ class ptx_recognizer;
+ #include <assert.h>
+@@ -274,6 +276,15 @@ ptx_reg_t ptx_thread_info::get_reg(const symbol *reg) {
+ ptx_reg_t ptx_thread_info::get_reg(const symbol *reg) {
+   static bool unfound_register_warned = false;
+   assert(reg != NULL);
++  if (strncmp(reg->name().c_str(), "__andante_vec_imm_", 18) == 0) {
++    const char *raw = reg->name().c_str() + 18;
++    ptx_reg_t imm;
++    if (raw[0] == '-')
++      imm.s64 = strtoll(raw, NULL, 10);
++    else
++      imm.u64 = strtoull(raw, NULL, 10);
++    return imm;
++  }
+   assert(!m_regs.empty());
+   const symbol *logical_reg = reg;
+   const symbol *mapped_reg = canonicalize_reg(reg);
+@@ -6335,7 +6346,19 @@
+   // nop\n");
+   // TODO: add implementation
+ }
+ 
++static inline void write_or_stage_andante_mmio(
++    memory_space_t space, memory_space *mem, addr_t addr, size_t bytes,
++    const ptx_reg_t &reg, ptx_thread_info *thread, const ptx_instruction *pI) {
++  if (space == global_space && addr >= ANDANTE_B_RING_BASE &&
++      addr < ANDANTE_B_MMIO_END) {
++    andante_b::stage_mmio_write(thread->get_hw_sid(), thread->get_hw_wid(),
++                                thread->get_laneid(), addr, bytes, reg.u64);
++    return;
++  }
++  mem->write(addr, bytes, &reg.s64, thread, pI);
++}
++
+ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+   const operand_info &dst = pI->dst();
+   const operand_info &src1 = pI->src1();  // may be scalar or vector of regs
+@@ -6369,7 +6392,7 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+     } else {
+       data = thread->get_operand_value(src1, dst, type, thread, 1);
+     }
+-    mem->write(addr, size / 8, &data.s64, thread, pI);
++    write_or_stage_andante_mmio(space, mem, addr, size / 8, data, thread, pI);
+ 
+     if (type == F32_TYPE) {
+       GPPRINTF_INST_EXEC(
+@@ -6385,25 +6408,25 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+     if (vector_spec == V2_TYPE) {
+       ptx_reg_t *ptx_regs = new ptx_reg_t[2];
+       thread->get_vector_operand_values(src1, ptx_regs, 2);
+-      mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
+-      mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr, size / 8, ptx_regs[0], thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr + size / 8, size / 8, ptx_regs[1], thread, pI);
+       delete[] ptx_regs;
+     }
+     if (vector_spec == V3_TYPE) {
+       ptx_reg_t *ptx_regs = new ptx_reg_t[3];
+       thread->get_vector_operand_values(src1, ptx_regs, 3);
+-      mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
+-      mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
+-      mem->write(addr + 2 * size / 8, size / 8, &ptx_regs[2].s64, thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr, size / 8, ptx_regs[0], thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr + size / 8, size / 8, ptx_regs[1], thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr + 2 * size / 8, size / 8, ptx_regs[2], thread, pI);
+       delete[] ptx_regs;
+     }
+     if (vector_spec == V4_TYPE) {
+       ptx_reg_t *ptx_regs = new ptx_reg_t[4];
+       thread->get_vector_operand_values(src1, ptx_regs, 4);
+-      mem->write(addr, size / 8, &ptx_regs[0].s64, thread, pI);
+-      mem->write(addr + size / 8, size / 8, &ptx_regs[1].s64, thread, pI);
+-      mem->write(addr + 2 * size / 8, size / 8, &ptx_regs[2].s64, thread, pI);
+-      mem->write(addr + 3 * size / 8, size / 8, &ptx_regs[3].s64, thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr, size / 8, ptx_regs[0], thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr + size / 8, size / 8, ptx_regs[1], thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr + 2 * size / 8, size / 8, ptx_regs[2], thread, pI);
++      write_or_stage_andante_mmio(space, mem, addr + 3 * size / 8, size / 8, ptx_regs[3], thread, pI);
+ 
+       GPPRINTF_INST_EXEC(PTX_INST_EXEC,
+                         "st.v4: space %p type %s addr %llx data %llu %llu %llu "
+diff --git a/src/cuda-sim/ptx_parser.cc b/src/cuda-sim/ptx_parser.cc
+index 1111111..2222222 100644
+--- a/src/cuda-sim/ptx_parser.cc
++++ b/src/cuda-sim/ptx_parser.cc
+@@ -826,6 +826,23 @@ void ptx_recognizer::add_vector_operand(
+   symbols.reserve(components.size());
+   for (const std::string &component : components) {
+     const symbol *s = g_current_symbol_table->lookup(component.c_str());
++    if (s == NULL && !component.empty()) {
++      char *end = NULL;
++      if (component[0] == '-')
++        (void)strtoll(component.c_str(), &end, 10);
++      else
++        (void)strtoull(component.c_str(), &end, 10);
++      if (end != component.c_str() && *end == '\0') {
++        std::string imm_name = "__andante_vec_imm_" + component;
++        symbol *imm = g_current_symbol_table->lookup(imm_name.c_str());
++        if (imm == NULL) {
++          type_info *ti = g_current_symbol_table->add_type(undefined_space, U64_TYPE, 0, -1, 0);
++          imm = g_current_symbol_table->add_variable(imm_name.c_str(), ti, 8, "", 0);
++          imm->set_regno(0, (unsigned)-1);
++        }
++        s = imm;
++      }
++    }
+     parse_assert(s != NULL, "vector component(s) missing declarations.");
+     symbols.push_back(s);
+   }
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index ab87e55..41c7619 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -31,6 +31,7 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "gpu-sim.h"
++#include "b_endpoint.hpp"
+ 
+ #include <algorithm>
+ #include <math.h>
+@@ -1090,7 +1091,8 @@ void gpgpu_sim::launch(kernel_info_t *kinfo) {
+   }
+   unsigned n = 0;
+   for (n = 0; n < m_running_kernels.size(); n++) {
+-    if ((NULL == m_running_kernels[n]) || m_running_kernels[n]->done()) {
++    if ((NULL == m_running_kernels[n]) ||
++        (m_running_kernels[n]->done() && !andante_b::holds(m_running_kernels[n]))) {
+       m_running_kernels[n] = kinfo;
+       break;
+     }
+@@ -1100,7 +1102,8 @@ void gpgpu_sim::launch(kernel_info_t *kinfo) {
+ 
+ bool gpgpu_sim::can_start_kernel() {
+   for (unsigned n = 0; n < m_running_kernels.size(); n++) {
+-    if ((NULL == m_running_kernels[n]) || m_running_kernels[n]->done())
++    if ((NULL == m_running_kernels[n]) ||
++        (m_running_kernels[n]->done() && !andante_b::holds(m_running_kernels[n])))
+       return true;
+   }
+   return false;
+@@ -1188,6 +1191,7 @@ unsigned gpgpu_sim::finished_kernel() {
+ }
+ 
+ void gpgpu_sim::set_kernel_done(kernel_info_t *kernel) {
++  if (andante_b::acquire(this, kernel)) return;
+   unsigned uid = kernel->get_uid();
+   last_uid = uid;
+   unsigned long long streamID = kernel->get_streamID();
+@@ -1482,7 +1486,7 @@ bool gpgpu_sim::active() {
+   for (unsigned i = 0; i < m_memory_config->m_n_mem; i++)
+     if (m_memory_partition_unit[i]->busy() > 0) return true;
+   ;
+-  if (icnt_busy()) return true;
++  if (andante_b::active() || icnt_busy()) return true;
+   if (get_more_cta_left()) return true;
+   return false;
+ }
+@@ -1907,6 +1911,7 @@ void gpgpu_sim::clear_executed_kernel_info() {
+ }
+ 
+ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
++  andante_b::flush_trace(this);
+   FILE *statfout = stdout;
+ 
+   std::string kernel_info_str = executed_kernel_info_string();
+@@ -2523,6 +2528,7 @@ void gpgpu_sim::cycle() {
+     // shader core loading (pop from ICNT into core) follows CORE clock
+     for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+       m_cluster[i]->icnt_cycle();
++    andante_b::cycle(this, m_cluster);
+     profiler.end_step(profiler.total_icnt_cycle_time);
+   }
+   unsigned partiton_replys_in_parallel_per_cycle = 0;
+@@ -2693,6 +2699,7 @@ void gpgpu_sim::cycle() {
+     // cout<<"Average pipeline duty cycle:
+     // "<<*average_pipeline_duty_cycle<<endl;
+ 
++    andante_b::finish_core_cycle(this);
+     if (g_single_step &&
+         ((gpu_sim_cycle + gpu_tot_sim_cycle) >= g_single_step)) {
+       raise(SIGTRAP);  // Debug breakpoint
+@@ -2805,7 +2812,7 @@ void gpgpu_sim::cycle() {
+ 
+     if (!(gpu_sim_cycle % 50000)) {
+       // deadlock detection
+-      if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
++      if (m_config.gpu_deadlock_detect && !andante_b::progressed() && gpu_sim_insn == last_gpu_sim_insn) {
+         gpu_deadlock = true;
+       } else {
+         last_gpu_sim_insn = gpu_sim_insn;
+diff --git a/src/gpgpu-sim/l2cache.cc b/src/gpgpu-sim/l2cache.cc
+index 1111111..2222222 100644
+--- a/src/gpgpu-sim/l2cache.cc
++++ b/src/gpgpu-sim/l2cache.cc
+@@ -44,6 +44,8 @@
+ #include "gpu-cache.h"
+ #include "gpu-sim.h"
+ #include "histogram.h"
++#include "b_endpoint.hpp"
++#include "mailbox.h"
+ #include "l2cache.h"
+ #include "l2cache_trace.h"
+ #include "mem_fetch.h"
+@@ -664,6 +666,34 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
+   if (!m_config->m_L2_config.disabled()) m_L2cache->cycle();
+ 
+   // new L2 texture accesses and/or non-texture accesses
++  if (!m_icnt_L2_queue->empty()) {
++    mem_fetch *mmio_mf = m_icnt_L2_queue->top();
++    if (mmio_mf->get_access_type() == GLOBAL_ACC_W &&
++        mmio_mf->get_addr() >= ANDANTE_B_RING_BASE &&
++        mmio_mf->get_addr() < ANDANTE_B_MMIO_END) {
++      if (!m_L2_icnt_queue->full()) {
++        const unsigned long long now =
++            m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
++        m_icnt_L2_queue->pop();
++        if (andante_b::try_commit_mmio_write(m_gpu, mmio_mf, now)) {
++          mmio_mf->set_reply();
++          mmio_mf->set_status(IN_PARTITION_L2_TO_ICNT_QUEUE, now);
++          m_L2_icnt_queue->push(mmio_mf);
++        } else {
++          // Reuse the outstanding store packet. Give older DMA and releases
++          // the next ready ROP slot, even when every doorbell is blocked.
++          push_rop_delay(mmio_mf, cycle + 1, false);
++        }
++      }
++      mem_fetch *rop_mf = NULL;
++      if (!m_icnt_L2_queue->full() && pop_ready_rop(cycle, rop_mf)) {
++        m_icnt_L2_queue->push(rop_mf);
++        rop_mf->set_status(IN_PARTITION_ICNT_TO_L2_QUEUE,
++                           m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
++      }
++      return;
++    }
++  }
+   if (!m_L2_dram_queue->full() && !m_icnt_L2_queue->empty()) {
+     mem_fetch *mf = m_icnt_L2_queue->top();
+     if (!m_config->m_L2_config.disabled() &&
+@@ -679,6 +709,10 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
+                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
+                                   m_memcpy_cycle_offset,
+                               events);
++        if (status != RESERVATION_FAIL) {
++          andante_b::note_global_write(
++              m_gpu, mf, m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
++        }
+         if (status != RESERVATION_FAIL &&
+             l2_request_trace::instance().cache_accept_enabled()) {
+           trace_l2_event("CACHE_ACCEPT",
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index 64b0d6b..88ab413 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -31,6 +31,7 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "shader.h"
++#include "b_endpoint.hpp"
+ #include <float.h>
+ #include <limits.h>
+ #include <stdlib.h>
+@@ -3837,6 +3838,20 @@ bool tensor_core::stallable() const {
+ }
+ 
+ void tensor_core::cycle() {
++  bool bf16_active = !m_dispatch_reg->empty() && m_dispatch_reg->is_bf16_k16;
++  if (!bf16_active && active_insts_in_pipeline) {
++    for (unsigned s = 0; s < m_pipeline_depth; ++s) {
++      if (!m_pipeline_reg[s]->empty() && m_pipeline_reg[s]->is_bf16_k16) {
++        bf16_active = true;
++        break;
++      }
++    }
++  }
++  if (bf16_active) {
++    const auto *gpu = m_core->get_gpu();
++    andante_b::note_sm_attention_mma(
++        m_core->get_sid(), gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle);
++  }
+   if (!m_pipeline_reg[0]->empty()) {
+     if (m_config->gpgpu_tensor_core_skip_writeback &&
+         m_pipeline_reg[0]->op == TENSOR_CORE_OP) {
+@@ -5889,7 +5904,7 @@ barrier_wait_type_t shader_core_ctx::get_warp_barrier_type(
+ 
+ bool shader_core_ctx::warp_waiting_at_mem_barrier(unsigned warp_id) {
+   if (!m_warp[warp_id]->get_membar()) return false;
+-  if (!m_scoreboard->pendingWrites(warp_id)) {
++  if (!m_scoreboard->pendingWrites(warp_id) && m_warp[warp_id]->stores_done()) {
+     m_warp[warp_id]->clear_membar();
+     if (m_gpu->get_config().flush_l1()) {
+       // Mahmoud fixed this on Nov 2019
+@@ -5954,6 +5969,8 @@ bool shader_core_ctx::ldst_unit_response_buffer_full() const {
+ }
+ 
+ void shader_core_ctx::accept_ldst_unit_response(mem_fetch *mf) {
++  andante_b::note_ldst_response(
++      m_gpu, mf, m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+   m_ldst_unit->fill(mf);
+ }
+ 
+@@ -6766,8 +6783,9 @@ void simt_core_cluster::icnt_cycle() {
+     m_stats->m_incoming_traffic_stats->record_traffic(mf, packet_size);
+     mf->set_status(IN_CLUSTER_TO_SHADER_QUEUE,
+                    m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+-    m_response_fifo.push_back(mf);
+     m_stats->n_mem_to_simt[m_cluster_id] += mf->get_num_flits(false);
++    if (andante_b::receive(mf)) continue;
++    m_response_fifo.push_back(mf);
+ 
+     if (mf->get_access_type() == TMA_ACC_R ||
+         mf->get_access_type() == TMA_ACC_W ||

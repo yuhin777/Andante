@@ -1,0 +1,132 @@
+[
+  {
+    "name": "sched",
+    "hardware": {},
+    "fixture": "lh-128k-q64-dev",
+    "flags": {
+      "mode": "pipeline",
+      "group_size": 32,
+      "rows_per_domain": 1,
+      "shards": 1,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  },
+  {
+    "name": "credit",
+    "hardware": {
+      "credits": 224
+    },
+    "fixture": "lh-128k-q64-dev",
+    "flags": {
+      "mode": "pipeline",
+      "group_size": 32,
+      "rows_per_domain": 1,
+      "shards": 1,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  },
+  {
+    "name": "banks",
+    "hardware": {
+      "credits": 224,
+      "key_banks": 4,
+      "prefix_share": 1,
+      "stripe_return": 1,
+      "fp4_lanes": 16
+    },
+    "fixture": "lh-128k-q64-dev",
+    "flags": {
+      "mode": "pipeline",
+      "group_size": 32,
+      "rows_per_domain": 1,
+      "shards": 1,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  },
+  {
+    "name": "reuse",
+    "hardware": {
+      "credits": 224,
+      "key_banks": 4,
+      "prefix_share": 1,
+      "stripe_return": 1,
+      "fp4_lanes": 16
+    },
+    "fixture": "lh-128k-q64-dev",
+    "flags": {
+      "mode": "pipeline",
+      "group_size": 32,
+      "rows_per_domain": 2,
+      "shards": 2,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  },
+  {
+    "name": "wide",
+    "hardware": {
+      "credits": 256,
+      "key_banks": 6,
+      "prefix_share": 1,
+      "stripe_return": 1,
+      "fp4_lanes": 32
+    },
+    "fixture": "lh-128k-q64-dev",
+    "flags": {
+      "mode": "pipeline",
+      "group_size": 32,
+      "rows_per_domain": 2,
+      "shards": 2,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  },
+  {
+    "name": "short",
+    "hardware": {
+      "credits": 224,
+      "key_banks": 4,
+      "prefix_share": 1,
+      "stripe_return": 1,
+      "fp4_lanes": 16
+    },
+    "fixture": "rc-q4-pos4092",
+    "flags": {
+      "mode": "pipeline",
+      "group_size": 2,
+      "rows_per_domain": 1,
+      "shards": 1,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  },
+  {
+    "name": "serial",
+    "hardware": {
+      "credits": 224,
+      "key_banks": 4,
+      "prefix_share": 1,
+      "stripe_return": 1,
+      "fp4_lanes": 16
+    },
+    "fixture": "rc-q4-pos4092",
+    "flags": {
+      "mode": "serial",
+      "group_size": 2,
+      "rows_per_domain": 1,
+      "shards": 1,
+      "splits": 1,
+      "per_row_ready": 1,
+      "local_first": 1
+    }
+  }
+]
