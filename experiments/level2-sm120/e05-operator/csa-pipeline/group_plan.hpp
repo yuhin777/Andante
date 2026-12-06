@@ -11,8 +11,35 @@ struct Group {
   int start, rows, packing;
 };
 
-// The descriptor banks use a fixed stride of cap. The input and output
-// arrays stay contiguous, including across request boundaries.
+// Keep a stable descriptor address per pair even across packing changes.
+// Four-slot groups use a separate launch and the original dense layout.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr int descriptor_index(int row, int packing) {
+  return packing == 1 ? 2 * row : row;
+}
+
+// A reused pair is refilled by the CTA that releases it. Spread previously
+// idle pairs over existing mappers so no new work issues before a completion.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr int refill_owner(int row, int packing, int old_rows, int old_packing) {
+  const int pair = descriptor_index(row, packing);
+  const int old = old_packing == 2 ? pair : pair / 2;
+  const bool present = old < old_rows && (old_packing == 2 || pair % 2 == 0);
+  return present ? old : row % old_rows;
+}
+
+inline int bank_stride(const std::vector<Group> &groups) {
+  int stride = 0;
+  for (const auto &g : groups)
+    stride = std::max(stride, descriptor_index(g.rows - 1, g.packing) + 1);
+  return stride;
+}
+
+// Input and output arrays stay contiguous across request boundaries.
 inline std::vector<Group> group_plan(int total, int cap, int packing, const char *plan) {
   if (total <= 0 || cap <= 0 || cap > 1024 ||
       (packing != 1 && packing != 2 && packing != 4))

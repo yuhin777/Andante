@@ -24,6 +24,8 @@ finally:
 def stage(name):
     if "submitEP20andante" in name:
         return "submit"
+    if "map_ready_refill" in name:
+        return "refill"
     if "map_ready" in name:
         return "map"
     if "sparse_mla_prefill_mg_dual_kernel" in name:
@@ -205,16 +207,35 @@ def scan_bounds(groups, events, hw):
     return result
 
 
+def check_launches(w, groups, kernels):
+    depth = 2 if w["mode"] == "pipeline2" else 1
+    expected = ["submit"] * min(depth, len(groups))
+    for i in range(len(groups)):
+        refill = i + depth < len(groups)
+        expected.append("refill" if refill and w.get("fused") else "map")
+        if refill and not w.get("fused"):
+            expected.append("submit")
+        expected.append("attention")
+    roles = [role for _, role, _ in kernels if role != "prepare"]
+    require(roles == expected, "unexpected pipeline launch order")
+    return dict(launches=len(roles), fused_maps=roles.count("refill"),
+                early_refills=sum(g.get("early_refills_before_last_release", 0) for g in groups),
+                early_dots=sum(g.get("first_dots_before_last_release", 0) for g in groups))
+
+
 def measure(case):
     report, _ = analyze(case)
     blocks, observed, counters = parse_log(case/"sim.log")
     w = report["workload"]
     kernels = stages(blocks, observed, w["mode"] == "dual")
+    launches = None
+    if w["mode"] in ("pipeline", "pipeline2"):
+        launches = check_launches(w, report["groups"], kernels)
     bounds = None
     if report.get("hardware"):
         with (case/"trace/events.csv").open() as f:
             bounds = scan_bounds(report["groups"], csv.DictReader(f), report["hardware"])
-    return dict(case=str(case.resolve()), scan_bounds=bounds, workload=w, cycles=report["gpu_tot_sim_cycle"],
+    return dict(case=str(case.resolve()), scan_bounds=bounds, schedule_counts=launches, workload=w, cycles=report["gpu_tot_sim_cycle"],
                 hardware=report.get("hardware"), traffic=counters,
                 retirement_source="observer" if observed else "statistics blocks",
                 boundaries=boundaries(report, kernels))
@@ -239,8 +260,23 @@ def pair(serial, pipe):
     ts, tp = serial["cycles"], pipe["cycles"]
     target = ideal(service_record(service, a, ts, 2 if b["mode"] == "pipeline2" else 1))
     require(target <= ts, "ideal exceeds serial time")
+    if b.get("fused"):
+        return dict(serial_cycles=ts, pipeline_cycles=tp, unfused_ideal_cycles=target,
+                    S_overlap=ts/tp, eta=None, includes_refill_fusion=True)
     return dict(serial_cycles=ts, pipeline_cycles=tp, ideal_cycles=target, S_overlap=ts/tp,
                 eta=(ts-tp)/(ts-target) if ts > target else None)
+
+
+def refill_pair(control, fused):
+    w, v = control["workload"], fused["workload"]
+    require(not w.get("fused") and v.get("fused") == 1 and w["mode"] in ("pipeline", "pipeline2")
+            and dict(w, fused=1) == v and control["hardware"] == fused["hardware"],
+            "unmatched refill control")
+    saved = control["schedule_counts"]["launches"] - fused["schedule_counts"]["launches"]
+    require(saved == fused["schedule_counts"]["fused_maps"] > 0, "no matching refill launches")
+    return dict(unfused_cycles=control["cycles"], fused_cycles=fused["cycles"],
+                cycles_saved=control["cycles"]-fused["cycles"], launches_saved=saved,
+                S_refill=control["cycles"]/fused["cycles"])
 
 
 def output_hashes(case):
@@ -252,14 +288,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", type=Path)
     parser.add_argument("--serial", type=Path)
+    parser.add_argument("--unfused", type=Path, help="matched pipeline without mapping fusion")
     args = parser.parse_args()
     result = measure(args.case)
-    if args.serial:
-        s = measure(args.serial)
-        require(profile_hashes(args.case) == profile_hashes(args.serial), "unmatched profile or PTX")
-        ref = output_hashes(args.serial)
-        require(len(ref) == 4 * s["workload"]["batch"] and ref == output_hashes(args.case),
+    for label, path, metric, compare in (("serial", args.serial, "schedule", pair),
+                                         ("unfused", args.unfused, "refill", refill_pair)):
+        if path is None:
+            continue
+        other = measure(path)
+        require(profile_hashes(args.case) == profile_hashes(path), "unmatched profile or PTX")
+        ref = output_hashes(path)
+        require(len(ref) == 4 * other["workload"]["batch"] and ref == output_hashes(args.case),
                 "unmatched exact output files")
-        result["schedule"] = pair(s, result)
-        result["serial"] = s
+        result[metric] = compare(other, result)
+        result[label] = other
     print(json.dumps(result, indent=2))

@@ -84,6 +84,25 @@ icnt_total_pkts_simt_to_mem=140
         with self.assertRaisesRegex(ValueError, "inversion"):
             p.stages([([2, 1], ["submit", "map"], 90)], {}, False)
 
+    def test_refill_control(self):
+        w = dict(mode="pipeline2", group=2, rows=5, packing=2, prep=3, group_plan=[1, 2, 2])
+        groups = [{}, {}, dict(early_refills_before_last_release=1)]
+        def case(fused, roles, cycles):
+            v = dict(w, fused=fused)
+            counts = p.check_launches(v, groups, [(i, r, None) for i, r in enumerate(roles)])
+            return dict(workload=v, hardware={}, schedule_counts=counts, cycles=cycles)
+        self.assertEqual(p.stage("_Z16map_ready_refill..."), "refill")
+        prefix = ["prepare", "submit", "submit", "prepare"]
+        tail = ["attention", "map", "attention", "map", "attention"]
+        a = case(0, prefix + ["map", "submit"] + tail, 100)
+        b = case(1, prefix + ["refill"] + tail, 95)
+        self.assertEqual(p.refill_pair(a, b)["cycles_saved"], 5)
+        self.assertEqual(b["schedule_counts"]["early_refills"], 1)
+        with self.assertRaisesRegex(ValueError, "unmatched"):
+            p.refill_pair(a, dict(b, workload=dict(b["workload"], mode="pipeline")))
+        with self.assertRaisesRegex(ValueError, "launch order"):
+            case(1, prefix + ["map", "submit"] + tail, 95)
+
     def test_pair_requires_identical_controls(self):
         w = dict(mode="serial", rows=2, group=2, batch=1, packing=2, length=131072)
         service = dict(pre=0, groups=[dict(producer=45, mapper=5, attention=50)], post=0)

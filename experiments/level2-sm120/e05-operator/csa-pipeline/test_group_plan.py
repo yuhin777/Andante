@@ -25,6 +25,23 @@ int main() {
   assert(head.size() == 13 && head.front().packing == 1 && head.back().start == 940);
   auto split = csa::group_plan(6, 2, 2, "1,2,1,2");
   assert(split[2].start == 3 && split[2].packing == 1 && split[3].packing == 2);
+  assert(csa::bank_stride(head) == 84);
+  assert(csa::bank_stride(csa::group_plan(42, 42, 1, nullptr)) == 83);
+  assert(csa::bank_stride(csa::group_plan(168, 168, 4, nullptr)) == 168);
+  for (int a : {1, 2}) for (int b : {1, 2})
+    for (int n = 1; n <= 42*a; ++n) for (int m = 1; m <= 42*b; ++m) {
+      const int stride = csa::bank_stride({{0, n, a}, {n, m, b}});
+      int owners[84];
+      std::fill_n(owners, 84, -1);
+      for (int i = 0; i < n; ++i) owners[2*(i/a) + (i%a)] = i;
+      for (int j = 0; j < m; ++j) {
+        const int pair = 2*(j/b) + (j%b);
+        assert(csa::descriptor_index(j, b) == pair && pair < stride && stride <= 84);
+        const int owner = csa::refill_owner(j, b, n, a);
+        assert(owner >= 0 && owner < n);
+        assert(owner == (owners[pair] < 0 ? j%n : owners[pair]));
+      }
+    }
   for (const char *p : {"", "0,2", "2,", "1, 1", "1,1,1", "1,,1", "1", "3", "-1", "999999999999999"}) {
     try { csa::group_plan(2, 2, 2, p); return 1; }
     catch (const std::invalid_argument &) {}

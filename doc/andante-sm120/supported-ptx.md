@@ -18,6 +18,16 @@ The [ABI](../../model/andante-sm120/mailbox.h) defines the layout. The [CUDA hel
 
 The simulator models this ordering with explicit store acknowledgments and publication to its functional memory. Cache operators alone are not a general CUDA release/acquire protocol. A physical implementation would need coherent device-scope notification semantics. The software trace registers starting at `0x60020000` are diagnostic. Writes to those registers still consume modeled instructions and requests.
 
+## Mapping and refilling in one CTA
+
+The [fused mapper](b.md#refilling-from-the-mapper) uses the existing
+doorbells. After the final ID read barrier, lane zero stores the release
+and executes `membar.gl`. All threads execute `bar.sync 0` before incoming
+descriptor writers diverge. Each writer then performs the normal descriptor
+stores, device fence and ring store. This CTA barrier protects only its
+assigned pairs. A later attention kernel in the same stream observes all
+mapped slots. Neither barrier grants access to another CTA's descriptor.
+
 ## Capacity, identity and progress
 
 Each warp store has a single writer per addressed doorbell. A full command FIFO leaves the sector payload staged and the acknowledgment pending. The request retries through the ready ROP queue without consuming a second payload. Independent older memory traffic can drain. Between accepted submissions to the same slot, software must maintain the intended ordering. The endpoint removes the oldest accepted pointer when that executor becomes idle. A row that retires in a domain tick can be replaced on the next core tick.

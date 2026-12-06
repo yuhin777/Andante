@@ -24,7 +24,9 @@ serial interval by group, including overhead. A slot is reusable when its
 consumer finishes for ordered-whole-group. With ordered-packed-map,
 mapper_cycles is the first part of consumer_cycles. A mapper releases its
 bank before attention. Slots counts the number of alternating descriptor
-banks used by the schedule. A per-row schedule needs its own dependency graph.
+banks used by the schedule. For fused=1 provide a matching unfused
+pipeline as the shape's unfused record. Its schedule efficiency is
+separate from the additional measured gain from mapper fusion.
 
 Set both error limits explicitly before scoring. Limits apply to E1 durations
 and E2 spans, last completion and slowdown (relative percent), and to E2
@@ -135,6 +137,18 @@ def score(hw, data, limit, pp_limit):
     require(serial.get("group_plan") == pipe.get("group_plan"), "different group plans")
     require(serial["delivery"] == pipe["delivery"] and serial["delivery"] in
             ("ordered-whole-group", "ordered-packed-map"), "unsupported dependency")
+    require(not serial.get("fused") and pipe.get("fused", 0) in (0, 1), "invalid fusion flag")
+    control = data.get("unfused")
+    require(bool(pipe.get("fused")) == (control is not None), "missing or extraneous unfused control")
+    if control is not None:
+        validate(control, hw)
+        require(pipe["delivery"] == "ordered-packed-map" and not control.get("fused") and
+                all(control[k] == pipe[k] for k in ("hardware_sha256", "work_sha256", "group_rows",
+                                                     "slots", "delivery", "prep", "packing", "ptx_sha256"))
+                and re.fullmatch("[0-9a-f]{64}", pipe["ptx_sha256"])
+                and control.get("group_plan") == pipe.get("group_plan")
+                and pipe["packing"] in (1, 2) and pipe["prep"] in (1, 2, 3)
+                and len(serial["producer_cycles"]) > pipe["slots"], "unmatched unfused control")
     whole = by_name["whole"]
     errors, savings = calibration_errors(hw, whole, data["e2_cycles"])
     calibrated = max(map(abs, errors.values())) <= limit and max(map(abs, savings.values())) <= pp_limit
@@ -153,6 +167,12 @@ def score(hw, data, limit, pp_limit):
                   native_ideal_speedup=tn/ideal_n, S_total=tn/tp, S_hardware=tn/ts,
                   S_overlap=ts/tp, R=r, eta=eta, requires_ablation=tp < ideal_n or tp < ideal_a,
                   pipeline_full_us=tp/CLOCK_MHZ, pipeline_us_per_query=tp/CLOCK_MHZ/hw["queries"])
+    if control is not None:
+        tu = control["C_cycles"]
+        result.update(eta=None, unfused_cycles=tu, S_schedule_only=ts/tu, S_refill=tu/tp,
+                      eta_unfused=(ts-tu)/(ts-ideal_a) if ts > ideal_a else None,
+                      requires_ablation=True)
+        result["unfused_ideal_cycles"] = result.pop("andante_ideal_cycles")
     return result
 
 

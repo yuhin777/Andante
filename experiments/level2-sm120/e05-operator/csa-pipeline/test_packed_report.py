@@ -110,8 +110,8 @@ class PackedReportTest(unittest.TestCase):
             fields = dict(slot=2*row, domain=0, pair=row, mode=0, tag=g%2,
                           candidates=768 + (j+1)//4)
             times = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 20],
-                     [4, 5, 8, 9, 10, 11, 12, 21, 22, 30],
-                     [10, 11, 13, 14, 15, 16, 17, 31, 32, 40]][g]
+                     [4, 7, 8, 9, 10, 11, 12, 21, 22, 30],
+                     [10, 12, 13, 14, 15, 16, 17, 31, 32, 40]][g]
             self.events.append(dict(**fields, group_id=g, row_id=row, valid_count=512,
                                     **dict(zip(p.ORDER, times))))
             log[j+1] = dict(**fields, family=2, count=512, admitted=times[2], ready=times[6])
@@ -123,6 +123,29 @@ class PackedReportTest(unittest.TestCase):
         self.write_events()
         with self.assertRaisesRegex(ValueError, "descriptor bank"):
             p.check_events(self.trace / "events.csv", w, 40, log)
+
+        # Slot 0 can advance ahead of the second mapper only with fusion.
+        self.events[-1]["submit_cycle"] = 10
+        self.events[1]["slot_release_cycle"] = 15
+        self.write_events()
+        with self.assertRaisesRegex(ValueError, "descriptor bank"):
+            p.check_events(self.trace / "events.csv", w, 40, log)
+        w.update(fused=1)
+        groups, _ = p.check_events(self.trace / "events.csv", w, 40, log)
+        self.assertEqual(groups[2]["early_refills_before_last_release"], 1)
+        self.assertEqual(groups[2]["first_dots_before_last_release"], 1)
+        self.events[0]["slot_release_cycle"] = 11
+        self.write_events()
+        with self.assertRaisesRegex(ValueError, "before owner"):
+            p.check_events(self.trace / "events.csv", w, 40, log)
+
+    def test_refill_shape(self):
+        original = self.log.read_text().rstrip()
+        for mode, packing, flag in [("serial", 2, 1), ("pipeline", 4, 1), ("pipeline", 2, 2)]:
+            self.log.write_text(original.replace("pipeline", mode).replace("packing=4", f"packing={packing}")
+                                + f" fused={flag}\n")
+            with self.assertRaisesRegex(ValueError, "invalid fused"):
+                p.read_log(self.log)
 
     def test_variable_widths(self):
         before = self.log.read_text()

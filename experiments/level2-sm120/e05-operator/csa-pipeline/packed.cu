@@ -87,23 +87,11 @@ __device__ unsigned slot_for(unsigned row, unsigned packing) {
   return (row / packing) * 4 + sub;
 }
 
-__global__ void submit(andante_b_command_v2 *descs, const uint8_t *q,
-                       const uint8_t *keys, const float *weights,
-                       const uint32_t *visible, Results results, int start,
-                       int rows, int group, int packing, int key_count,
-                       int total, int group_size) {
-  const unsigned i = threadIdx.x;
-  if (i >= rows) return;
-  const int row = start + i;
-  if (row == 0) {
-    const uint64_t base = reinterpret_cast<uint64_t>(results.out);
-    const uint64_t stride = head_elems * sizeof(uint16_t);
-    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_OUT_BEGIN), base);
-    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_OUT_END), base + total * stride);
-    const uint64_t group_bytes = group_size ? group_size * stride : ANDANTE_B_TRACE_BY_GENERATION;
-    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_GROUP_BYTES), group_bytes);
-    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_ROW_BYTES), stride);
-  }
+__device__ __forceinline__ void push_row(andante_b_command_v2 *descs, const uint8_t *q,
+                                         const uint8_t *keys, const float *weights,
+                                         const uint32_t *visible, Results results, int row,
+                                         int i, int group, int packing, int key_count) {
+  auto *desc = descs + csa::descriptor_index(i, packing);
   const unsigned slot = slot_for(i, packing);
   const unsigned tag = packing == 4 ? slot % 2 : group % 2;
   andante_b_command_v2 cmd{};
@@ -122,14 +110,34 @@ __global__ void submit(andante_b_command_v2 *descs, const uint8_t *q,
   cmd.completion = reinterpret_cast<uint64_t>(results.completion + row);
   cmd.expected_readers = 1;
   cmd.slot_tag = ANDANTE_B_SLOT_TAG(group, i, tag);
-  csa::csa_write_cmd_v2_cg(descs + i, cmd);
+  csa::csa_write_cmd_v2_cg(desc, cmd);
   csa_membar_gl();
-  csa_mmio_ring_push(slot, reinterpret_cast<uint64_t>(descs + i), true);
+  csa_mmio_ring_push(slot, reinterpret_cast<uint64_t>(desc), true);
 }
 
-__global__ void map_ready(Results result, const int32_t *main_table,
-                          const int32_t *extra_table, int length, int start,
-                          int group, int packing, bool offload) {
+__global__ void submit(andante_b_command_v2 *descs, const uint8_t *q,
+                       const uint8_t *keys, const float *weights,
+                       const uint32_t *visible, Results results, int start,
+                       int rows, int group, int packing, int key_count,
+                       int total, int group_size) {
+  const unsigned i = threadIdx.x;
+  if (i >= rows) return;
+  const int row = start + i;
+  if (row == 0) {
+    const uint64_t base = reinterpret_cast<uint64_t>(results.out);
+    const uint64_t stride = head_elems * sizeof(uint16_t);
+    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_OUT_BEGIN), base);
+    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_OUT_END), base + total * stride);
+    const uint64_t group_bytes = group_size ? group_size * stride : ANDANTE_B_TRACE_BY_GENERATION;
+    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_GROUP_BYTES), group_bytes);
+    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_ROW_BYTES), stride);
+  }
+  push_row(descs, q, keys, weights, visible, results, row, i, group, packing, key_count);
+}
+
+__device__ __forceinline__ void map_row(Results result, const int32_t *main_table,
+                                        const int32_t *extra_table, int length, int start,
+                                        int group, int packing, bool offload) {
   const int row = start + blockIdx.x;
   const int request = row / chunk;
   const int end = length - chunk + row % chunk + 1;
@@ -172,6 +180,29 @@ __global__ void map_ready(Results result, const int32_t *main_table,
     unsigned tag = packing == 4 ? slot % 2 : group % 2;
     csa_mmio_release(slot / 4, (slot / 2) % 2, tag, row + 1, true);
   }
+}
+
+__global__ void map_ready(Results result, const int32_t *main_table,
+                          const int32_t *extra_table, int length, int start,
+                          int group, int packing, bool offload) {
+  map_row(result, main_table, extra_table, length, start, group, packing, offload);
+}
+
+__global__ void map_ready_refill(Results result, const int32_t *main_table,
+                                 const int32_t *extra_table, int length, int start,
+                                 int group, int packing, andante_b_command_v2 *descs,
+                                 const uint8_t *q, const uint8_t *keys, const float *weights,
+                                 const uint32_t *visible, int next_start, int next_rows,
+                                 int next_group, int next_packing) {
+  map_row(result, main_table, extra_table, length, start, group, packing, true);
+  // Complete lane zero's MMIO release before any warp reuses this pair.
+  if (threadIdx.x == 0) csa_membar_gl();
+  __syncthreads();
+  const int j = threadIdx.x;
+  if (j >= next_rows || csa::refill_owner(j, next_packing, gridDim.x, packing) != blockIdx.x)
+    return;
+  push_row(descs, q, keys, weights, visible, result, next_start + j, j, next_group,
+           next_packing, length / 4);
 }
 
 template <class T>
@@ -268,6 +299,10 @@ int main(int argc, char **argv) try {
   mkdir_p(output);
   const int key_count = length / 4;
   const int total = rows * batch;
+  const char *refill = std::getenv("CSA_FUSED_REFILL");
+  const bool fused = refill && std::string(refill) == "1";
+  if ((refill && !fused && std::string(refill) != "0") || (fused && (!depth || packing == 4)))
+    throw std::runtime_error("fused refill requires pipeline or pipeline2 with packing 1 or 2");
   const char *plan = std::getenv("CSA_GROUP_PLAN");
   if (shipping && plan) throw std::runtime_error("shipping uses one whole batch");
   const auto schedule = shipping ? std::vector<csa::Group>{{0, total, packing}}
@@ -283,7 +318,8 @@ int main(int argc, char **argv) try {
   check_cuda(cudaMemset(result.ids, 0xff, total * CSA_TOPK * sizeof(uint32_t)), "poison IDs");
   check_cuda(cudaMemset(result.completion, 0, total * sizeof(uint64_t)), "reset generations");
   check_cuda(cudaMemset(result.out, 0xff, size_t(total) * head_elems * sizeof(uint16_t)), "poison output");
-  auto descs = offload ? allocate<andante_b_command_v2>(2 * group_size) : nullptr;
+  const int stride = offload ? csa::bank_stride(schedule) : 0;
+  auto descs = offload ? allocate<andante_b_command_v2>(2 * stride) : nullptr;
   csa::CsaNativeWorkspace scratch[2]{};
   cudaStream_t streams[2]{};
   for (int i = 0; i < (mode == "dual" ? 2 : 1); ++i) {
@@ -310,7 +346,7 @@ int main(int argc, char **argv) try {
   const int groups = int(schedule.size());
   auto enqueue = [&](int g) {
     const auto &part = schedule[g];
-    submit<<<1, 192>>>(descs + (g % 2) * group_size, inputs.q_idx, inputs.k_idx, inputs.weights,
+    submit<<<1, 192>>>(descs + (g % 2) * stride, inputs.q_idx, inputs.k_idx, inputs.weights,
                        visible, result, part.start, part.rows, g, part.packing, key_count,
                        total, plan ? 0 : group_size);
     check_cuda(cudaGetLastError(), "submit");
@@ -350,12 +386,20 @@ int main(int argc, char **argv) try {
         pos += n;
       }
     }
-    map_ready<<<count, 256, 0, stream>>>(result, inputs.table_main, inputs.table_extra,
-                                        length, start, g, schedule[g].packing, offload);
-    check_cuda(cudaGetLastError(), "map");
-    // The mapper releases all tags of g before a new submit can reuse
-    // its descriptor bank. At depth two, g+1 may still own the other tag.
-    if (depth && g + depth < groups) enqueue(g + depth);
+    const int next = g + depth;
+    if (fused && next < groups) {
+      const auto &part = schedule[next];
+      map_ready_refill<<<count, 256, 0, stream>>>(
+          result, inputs.table_main, inputs.table_extra, length, start, g, schedule[g].packing,
+          descs + (next % 2) * stride, inputs.q_idx, inputs.k_idx, inputs.weights, visible,
+          part.start, part.rows, next, part.packing);
+      check_cuda(cudaGetLastError(), "map and refill");
+    } else {
+      map_ready<<<count, 256, 0, stream>>>(result, inputs.table_main, inputs.table_extra,
+                                          length, start, g, schedule[g].packing, offload);
+      check_cuda(cudaGetLastError(), "map");
+      if (depth && next < groups) enqueue(next);
+    }
     check_cuda(launch_packed_attention(
         inputs.aq + size_t(start) * head_elems, inputs.pool_main, result.local + start * CSA_WINDOW,
         inputs.pool_extra, result.extra + start * CSA_TOPK, result.lengths + start,
@@ -365,8 +409,8 @@ int main(int argc, char **argv) try {
   check_cuda(cudaDeviceSynchronize(), "last attention output");
   for (int b = 0; b < batch; ++b) validate(root, output, b, rows, key_count, result);
   if (plan) std::printf("group_plan=%s\n", plan);
-  std::printf("PASS mode=%s batch=%d rows=%d length=%d group=%d packing=%d prep=%d\n",
-              mode.c_str(), batch, rows, length, group_size, packing, prep);
+  std::printf("PASS mode=%s batch=%d rows=%d length=%d group=%d packing=%d prep=%d fused=%d\n",
+              mode.c_str(), batch, rows, length, group_size, packing, prep, int(fused));
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "%s\n", e.what());

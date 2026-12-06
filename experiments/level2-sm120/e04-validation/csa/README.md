@@ -89,3 +89,11 @@ the integer plan obtained under linear service. It assumes no extra launch,
 mapping, memory or arbitration penalty. Two result banks release at the
 start of consumption. Check the trace for stalls and contention between
 concurrent groups before recommending a launch order.
+
+For a pipeline with `fused=1`, also supply a full `unfused` control with
+the same PTX digest, packing, preparation order, delivery, slots, plan,
+hardware and work. Both runs pass the same input and numerical checks.
+`S_overlap` retains the Serial to Pipeline ratio. Factor it into
+`S_schedule_only` and `S_refill` to isolate the mapper change. Report
+`eta_unfused` against the unfused Serial service graph and leave fused
+efficiency unset until a per-owner service graph is available.

@@ -35,8 +35,8 @@ With one or two rows per domain each pair uses tag `g mod 2`. Submit
 groups 0 and 1 before the first mapper, then submit g+2 after mapping g
 and before launching its attention. This uses the existing two descriptor
 banks and two output tags. A slot can hold one active row and a queued
-successor. If the next tag is still live, admission waits. Reusing a
-descriptor bank requires the last mapper in the older group to finish.
+successor. If the next tag is still live, admission waits. By default,
+the next submission waits for the last mapper in the older group.
 Four rows per domain consume both tags and require the single-group policy.
 
 In the early schedule the SMs form the latent query, index Q, weights and
@@ -48,6 +48,29 @@ compete for memory service. Separate the launch-order control from early
 submission and from a change in projection kernel. For this schedule the
 same-cycle dot and BF16 counter before the first completion reply measures
 preparation overlap. Later coincidence measures attention overlap.
+
+### Refilling from the mapper
+
+In the optional fused schedule, a mapper for group g also issues the
+descriptors for group g+d, where d is the initial submission depth of one
+or two. Each CTA waits for its own generation, reads its IDs, finishes
+the ID barrier and releases the result tag. Lane zero fences the release
+and the CTA synchronizes before issuing new commands. The same stream
+still launches the packed attention after all mapping CTAs retire.
+Each refill avoids one separate submission launch. The extra synchronization,
+address calculations and potentially scattered stores remain on the SM.
+
+For one or two rows per domain, physical pair p uses descriptor p in bank
+g mod 2. Each bank extends through the largest used pair, at most 84
+global descriptors. If the incoming pair was active in g, only its old
+mapper can refill it. For an idle pair, incoming row j belongs to CTA
+j mod rows(g). The rule partitions the next group even when the number
+of rows increases. No CTA waits on another mapper. At depth two the
+other bank can have one older command on the same slot. Its submission
+was ordered before this kernel, it owns a different tag, and it can
+advance without waiting for attention. Any FIFO stall still delays the
+refilling CTA. Four-slot packing retains separate submission and dense
+descriptor indexing. This schedule adds no endpoint ports or SM state.
 
 ## Paired Key issue
 

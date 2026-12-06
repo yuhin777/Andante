@@ -63,6 +63,9 @@ def read_log(path):
     require(w.get("prep", 0) in (0, 1, 2, 3), "invalid preparation order")
     require(w.get("prep") != 3 or w["mode"] in ("pipeline", "pipeline2"),
             "early preparation requires a pipeline")
+    require(w.get("fused", 0) in (0, 1) and
+            (not w.get("fused") or (w["mode"] in ("pipeline", "pipeline2") and w["packing"] <= 2)),
+            "invalid fused refill")
     if plan is not None:
         require(w["mode"] != "shipping" and all(0 < n <= w["group"] for n in plan)
                 and sum(plan) == w["batch"] * w["rows"], "invalid group plan")
@@ -113,6 +116,7 @@ def check_events(path, w, cycles, logged):
     scores = Counter()
     depth = 2 if w['mode'] == 'pipeline2' else 1
     releases = {}
+    prior_publication = {}
     start = 0
     widths = w.get("group_plan") or [min(total-i, size) for i in range(0, total, size)]
     for g, n in enumerate(widths):
@@ -137,12 +141,16 @@ def check_events(path, w, cycles, logged):
             expected.update(family=2, count=512, admitted=e["admit_cycle"], ready=e["id_publish_cycle"])
             require(all(logged[gen][k] == v for k, v in expected.items()),
                     f"sim.log disagrees with generation {gen}")
+            require(prior_publication.get(slot, 0) <= e["desc_done_cycle"],
+                    "descriptor fetched before previous slot publication")
+            prior_publication[slot] = e["id_publish_cycle"]
             key = domain, expected["pair"], tag
             require(releases.get(key, 0) <= e["admit_cycle"], "reused live result tag")
             releases[key] = e["slot_release_cycle"]
             scores[domain] += candidates
             group.append(e)
-        summary = dict(group_id=g, rows=n, packing=packing)
+        summary = dict(group_id=g, rows=n, packing=packing,
+                       last_submit_cycle=max(e["submit_cycle"] for e in group))
         for k in ("submit_cycle", "first_dot_cycle", "first_dep_gather_cycle"):
             summary[k] = min(e[k] for e in group)
         for k in ("last_dot_cycle", "id_publish_cycle", "slot_release_cycle", "final_writeback_cycle"):
@@ -152,9 +160,31 @@ def check_events(path, w, cycles, logged):
         if groups:
             prev = groups[-1]
             if g >= depth:
-                require(groups[g-depth]["slot_release_cycle"] <= summary["submit_cycle"],
-                        f"group {g} reused its descriptor bank before mapping")
-            require(prev["submit_cycle"] <= summary["submit_cycle"] and
+                old = groups[g-depth]
+                release = old["slot_release_cycle"]
+                if w.get("fused"):
+                    for i, e in enumerate(group):
+                        # Reconstruct the owner from physical slots independently of the driver.
+                        owner = e["slot"] // (4 if old["packing"] == 1 else 2)
+                        if owner >= old["rows"] or events[g-depth, owner]["slot"] != e["slot"]:
+                            owner = i % old["rows"]
+                        require(events[g-depth, owner]["slot_release_cycle"] <= e["submit_cycle"],
+                                f"group {g} submitted before owner {owner} released")
+                    summary["early_refills_before_last_release"] = sum(
+                        e["submit_cycle"] < release for e in group)
+                    summary["first_dots_before_last_release"] = sum(
+                        e["first_dot_cycle"] < release for e in group)
+                else:
+                    require(release <= summary["submit_cycle"],
+                            f"group {g} reused its descriptor bank before mapping")
+                if w["mode"] != "serial":
+                    require(summary["last_submit_cycle"] <= min(
+                        events[g-depth, j]["final_writeback_cycle"] for j in range(old["rows"])),
+                        "refill after consumer writeback")
+                    if g > depth:
+                        require(groups[g-depth-1]["final_writeback_cycle"] <= summary["submit_cycle"],
+                                "refill before preceding attention retired")
+            require(prev["last_submit_cycle"] <= summary["submit_cycle"] and
                     prev["final_writeback_cycle"] <= summary["first_dep_gather_cycle"],
                     f"group {g} violated stream ordering")
             if w["mode"] == "serial":

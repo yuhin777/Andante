@@ -82,6 +82,23 @@ class Accounting(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different group"):
             self.score()
 
+    def test_fusion_needs_control(self):
+        for r in (self.r["serial"], self.r["pipeline"]):
+            r.update(delivery="ordered-packed-map", slots=1, packing=2, prep=2, ptx_sha256="e"*64)
+        self.r["serial"].update(mapper_cycles=[5, 5])
+        pipe = self.r["pipeline"]
+        pipe.update(fused=1)
+        with self.assertRaisesRegex(ValueError, "missing or extraneous"):
+            self.score()
+        self.r["unfused"] = dict(pipe, name="unfused", fused=0, C_cycles=87)
+        result = self.score()
+        self.assertIsNone(result["eta"])
+        self.assertAlmostEqual(result["S_refill"] * result["S_schedule_only"], result["S_overlap"])
+        self.assertAlmostEqual(result["eta_unfused"], 13/15)
+        self.r["unfused"].update(prep=3)
+        with self.assertRaisesRegex(ValueError, "unmatched unfused"):
+            self.score()
+
     def test_contention_gate(self):
         self.r["e2_cycles"]["BA_last"] += 10
         self.assertNotIn("S_total", self.score())

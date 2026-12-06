@@ -72,12 +72,39 @@ run_case tail "$app/packed-prep" "$INPUT" out pipeline 84 2 1024 index-first
 
 For the endpoint, a full group retains PACKING. A partial group uses one,
 two or four slots per domain at widths through 42, 84 or 168 respectively.
-A descriptor bank retains capacity GROUP regardless of occupancy. Release
-and submission use the same slot function and group parity. Use a model
+The two global descriptor banks have identical stride. For packing one,
+descriptor 2i follows pair zero of domain i. For packing two or four,
+descriptor i follows row i. Allocate through the largest index used in
+any group. Release and submission use the same slot and tag. Use a model
 with [generation tracing](../../../../doc/andante-sm120/supported-ptx.md#tracing-variable-groups).
 The trace audit verifies each plan against event and log identities. Pair
 Serial and Pipeline only under an identical plan. An explicit fixed plan
 uses the same trace mode as any other explicit plan.
+
+## Refilling from the mapper
+
+Set `CSA_FUSED_REFILL=1` for Pipeline or Pipeline2 with packing one or two.
+The last one or two groups use ordinary mapping. The [ownership rule](../../../../doc/andante-sm120/b.md#refilling-from-the-mapper)
+covers changes of packing in either direction. The default is a separate
+submission after all mapping CTAs retire. Compare the same input, program,
+plan, depth and hardware with the flag off and on.
+
+```sh
+export CSA_GROUP_PLAN=1,2,2
+export CSA_FUSED_REFILL=0
+run_case unfused "$app/packed" "$INPUT" out pipeline 2 2 5
+export CSA_FUSED_REFILL=1
+run_case fused "$app/packed" "$INPUT" out pipeline 2 2 5
+unset CSA_GROUP_PLAN CSA_FUSED_REFILL
+python3 -B "$app/packed_timing.py" "$RUN/fused" --unfused "$RUN/unfused"
+```
+
+The audit checks the launch sequence, owner releases, submit times and
+all four output files. Early submissions and first dots count rows that
+beat the last release of the group being mapped. Neither count proves
+simultaneous MMA activity. Use the same-cycle counters for that claim.
+A Serial comparison with fusion includes the change in mapper work.
+Its unfused service reference cannot identify scheduling efficiency alone.
 
 ## Separating preparation from scheduling
 

@@ -38,7 +38,7 @@ def packed_inputs(run):
         raise ValueError("Expected at most one scoring slot per pair")
     return dict(Q=w["batch"] * w["rows"], shards=1, rows_per_domain=w["packing"],
                 fixture=f'b{w["batch"]}-h{w["length"]}-q{w["rows"]}-g{w["group"]}',
-                schedule=w["mode"] + "-prep" + str(w.get("prep", 0)),
+                schedule=w["mode"] + ("-fused" if w.get("fused") else "") + "-prep" + str(w.get("prep", 0)),
                 group_plan=w.get("group_plan", []))
 
 
