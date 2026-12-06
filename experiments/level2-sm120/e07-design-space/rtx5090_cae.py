@@ -134,6 +134,11 @@ def checks():
     assert payload * ENGINES == 5202 * 1024
     assert 97936 + 2*16*584 > 101376
     assert 4*512*(4 + 4*512) == 4*1024**2 + 8192
+    assert 4 * 128 < 2048 == 4 * 512 == 16 * 128
+    assert 2048 * (4 + 4 * 2048) == 16 * 1024**2 + 8192
+    scan_share = 16 * 32 * 13801 // 4 * 3 // 12  # MB/s
+    assert scan_share == 441632
+    assert 68 * 5 / 32 * ENGINES * MHZ * 0.82 < scan_share < 68 * 5 / 32 * ENGINES * MHZ
     assert 1152 + 3*640 + 238 + 640 + 8 + 2*reduction_cycles(512) + 2100 + 640 + 48 <= TILE_OVERHEAD
     # One slot serializes all consumers and scans, even with idle engines.
     slow = [1000000] * 8
@@ -185,12 +190,13 @@ def compare(data):
                 rows = [v for v in trace if v["mode"] == f"serial{group}"]
                 if [int(v["first_row"]) for v in rows] != list(range(0, batch*1024, group)):
                     raise ValueError(f"incomplete trace: {name}, group {group}")
-                durations = [int(v["map_end_ns"]) - int(v["map_start_ns"])
-                             + int(v["output_ready_ns"]) - int(v["attention_start_ns"])
-                             for v in rows]
-
-                if min(durations) <= 0:
-                    raise ValueError(f"invalid consumer timing: {name}, group {group}")
+                durations = []
+                for row in rows:
+                    mapping = int(row["map_end_ns"]) - int(row["map_start_ns"])
+                    attention = int(row["output_ready_ns"]) - int(row["attention_start_ns"])
+                    if min(mapping, attention) <= 0:
+                        raise ValueError(f"invalid consumer timing: {name}, group {group}")
+                    durations.append(mapping + attention)
 
                 def ratio(eff, slowdown=1.0, **options):
                     fg = [2*LAUNCH + math.ceil(ns * MHZ * slowdown / 1000) for ns in durations]
