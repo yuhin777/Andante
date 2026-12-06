@@ -23,8 +23,8 @@ def beats(old, block):
             yield bank[start:start + 4]
 
 
-def reduce_block(old, block, dest, k):
-    """Select into the other winner bank without modifying either source."""
+def cutoff(old, block, k):
+    """Find the Kth rank and the number of early ties to discard."""
     prefix = 0
     remaining = k
     for shift in (24, 16, 8, 0):
@@ -40,8 +40,12 @@ def reduce_block(old, block, dest, k):
                 break
             remaining -= count
 
-    # Drop the earliest cutoff ties, including any in earlier lanes of this beat.
-    drop = count - remaining
+    return prefix, count - remaining
+
+
+def reduce_block(old, block, dest, k):
+    """Select into the other winner bank without modifying either source."""
+    prefix, drop = cutoff(old, block, k)
     for beat in beats(old, block):
         packed = []
         for item in beat:

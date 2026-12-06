@@ -12,7 +12,9 @@ preceding tile. A 16-lane score epilogue and a selector with separate
 collection and winner banks allow the scan to continue through a merge.
 A fixed issue schedule charges both clients for service on the same units.
 The [static check](#static-review) tests the target and reports the first
-passing issue efficiency, including a short final wave.
+passing issue efficiency, including a short final wave. Start physical
+evaluation with the [92.5 KiB option](#compact-storage). The following
+146.9375 KiB reference keeps separate banks to isolate the cost of reuse.
 
 This Level 2 proposal retains native K64. It adds operand delivery, result
 routing, selection, gather and scheduling hardware. A stock RTX 5090 runs
@@ -468,27 +470,125 @@ latency or fewer independent slots can stall an otherwise legal calendar.
 
 ## Cost
 
-| Added storage per active SM | KiB |
-| --- | ---: |
-| Four CSA Q vectors per head, scales and signed weights | 18 |
-| Three Key banks | 25.5 |
-| Four accumulator entries | 8 |
-| Two half-fragment latches per Q bank and two full Key group latches | 5.3125 |
-| Four banks of K tuples per active row | 64 |
-| Four private histograms and 16-tuple FIFO | 2.125 |
-| Two tile ID banks, 2,048 four-byte IDs each | 16 |
-| Index warp register file | 8 |
-| **Data subtotal** | **146.9375** |
+| Added data per SM | Reference KiB | Compact KiB |
+| --- | ---: | ---: |
+| Four CSA Q vectors per head, scales and signed weights | 18 | 18 |
+| Key banks | 25.5 | 17 |
+| Incoming scores | 32 | 10 |
+| Winners | 32 | 16 |
+| Published IDs | 16 | 8 |
+| **Q, Key, selection and ID arrays** | **123.5** | **69** |
+| Four accumulator entries with parallel feedback | 8 | 8 |
+| Q half-fragment and full Key group latches | 5.3125 | 5.3125 |
+| Four histograms and 16-tuple input FIFO | 2.125 | 2.125 |
+| Eight-tuple compaction buffer | 0 | 0.0625 |
+| Index warp register file | 8 | 8 |
+| **Data subtotal** | **146.9375** | **92.5** |
 
-This is 24.39 MiB over 170 active SMs, up from 77.375 KiB per SM for the
-single-row proposal. It excludes descriptors, tags and credits, 96 gather
-entries and destination lists, control and datapath logic, multicast wiring
-and SRAM peripherals. The accumulator needs parallel fragment feedback.
-The 16-lane score path needs ordered FP32 operations. Price these ports,
-the selector's four independent stripes and the return mux at an achieved
-clock. There is no area credit for removing tensor hardware. Sweep fewer
-rows, narrower reduction, reduced fanout and serialized setup before making
-a performance-per-area claim.
+Use 170 enabled SMs for throughput. The two data subtotals then cover
+24.39 and 15.36 MiB. Replicating on all 192 physical SMs of a homogeneous
+[GB202](https://images.nvidia.cn/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf#page=46)
+requires **27.55 and 17.34 MiB** respectively. The 37.05% reduction
+describes logical capacity. The existing CTA has only 3,440 B left before
+metadata. Neither design borrows cache ways or assumes spare RF ports.
+
+For [physical comparison](../../experiments/level3-rtl/e13-ppa/README.md#implementation-cost-and-area-matching)
+compile the actual depths, stripe widths and port counts. Price the RF,
+feedback, latches, 16-lane score path and control separately. Add macro
+rounding, descriptors, receipt maps, 96 gather entries, tags, destination
+lists, arbitration, routing and multicast wiring. Compare throughput per
+area at each achieved clock. Both designs retain the four tensor units.
+
+## Compact storage
+
+Keep the four-query scan, full 32-bit ranks and IDs, tensor calendar,
+attention layout and externally visible results. The following changes
+replace the reference bank and admission rules together.
+
+### One spare collection slice
+
+Use five 512-entry **rank-only** slices with four single-port stripes
+each. Four slices collect and one is spare.
+Each closed slice records its starting ID and length. Recover the ID as
+start plus offset on every read. Only visible, consecutive scores enter
+a slice. Start rows A, B, C and D with blocks of 128, 256, 384 and 512
+scores respectively, then use 512 per block. A singleton starts with
+512. Close a short last block at V. Append in order when the union fits
+in K, otherwise run the same radix cutoff on the actual union.
+
+On a nonfinal close, assign the spare to that row and retain the sealed
+slice through its merge. It becomes the next spare one edge after the
+last use. The stagger spaces regular closes by at least 1,952 cycles
+in the target calendar. A final block needs no replacement. Drain any
+preceding merge before serving the final blocks in row order. On a late
+merge, stop admission before losing a score. Allow the closed job to
+finish even while the collector is stalled.
+
+### One winner slice per row
+
+Store 512 rank-ID pairs in four single-port stripes per row. In pass
+five, latch a four-tuple beat before reusing its locations. Keep at most
+three survivors from the previous beat and append at most four. Pause
+reads to flush each packed four-tuple beat to the front of the same
+winner slice. The number written never exceeds the number already read.
+After the old winners, the input comes from a disjoint rank slice. Drop
+early cutoff ties in the same order across the boundary. The result
+contains K tuples whenever compaction is needed.
+
+Charge up to 128 extra write beats per CSA job, raising 1,536 cycles
+to **1,664**. One unfinished regular job and four final jobs require at
+most 8,320 cycles of selector service. Retain the 13,312-cycle drain,
+including up to 512 export cycles and 512 cycles for pipeline work and
+publication. Check final score arrival separately. For DSA concatenate
+four rank slices and four winner slices, stall the next block until the
+merge releases its input, and budget 5,888 cycles per job. Serialize DSA
+tiles. The CSA timing test covers neither DSA throughput nor its stalls.
+
+### One physical export bank
+
+Keep two logical ticket records. In this variant `idx.cfg` reserves a
+record and input context. The writer holds its final results in the
+winner slices until it can claim the sole 2,048-ID bank. The reader
+releases that bank only after both the last acknowledgement and the last
+output write. If the later event arrives at edge e, the earliest takeover
+is at e+1. A delayed reader stalls export and publication.
+It can finish without the new tile. Publish only after writing all counts,
+IDs and padding. The next scan cannot reuse winner slices before publication.
+The next input refill may still overlap the drain once a ticket is free.
+Extend the schedule on any late release.
+
+### Smaller Key banks and separate bandwidth reservations
+
+Use four banks of 64 CSA Keys (4,352 B and 136 receipt bits each), or 32
+DSA Keys per bank. Stage four chunks at setup. Double the fill command
+rate relative to the reference. A CSA chunk lasts at least 1,024 cycles
+in a full wave or 896 in the singleton wave. After a bank's final read,
+three such periods remain until its next use.
+
+Round useful service down to whole 32-byte sectors per eight core cycles.
+At 80% bandwidth, reserve 47 of 122 sectors for the Key streams and 75
+for attention. Giving Keys 46 sectors would take 1,031 cycles for 43
+streams including alignment, longer than the 1,024-cycle period. Keep
+the reservation even if some Key slots go unused. For each foreground
+deadline charge seven cycles for alignment, whole eight-cycle windows
+for its bytes and the 1,024-cycle response allowance. Setup and final
+attention can use the entire budget. For S Key sources, require one
+transfer every period and check the following lead time in cycles.
+
+```text
+transfer = 7 + 8 × ceil(136 × S / 47)
+ready    = 1 + transfer + 1024 + 9
+transfer ≤ period
+ready ≤ (banks − 1) × period
+```
+
+The allowances cover window alignment, next-edge reuse, response time
+and staging. At 43 and 32 sources, four banks leave 1,031 and 903 cycles
+respectively. Three banks would leave only seven in either case. These
+bounds assume pipelined responses, per-stream progress and simultaneous
+delivery to all reserved destinations. The controller must sustain the
+split or charge stalls. Recompute it on a fanout change. The aggregate
+bandwidth check for the reference alone cannot establish these deadlines.
 
 ## Static review
 
@@ -501,7 +601,13 @@ E7=experiments/level2-sm120/e07-design-space
 python3 "$E7/check_aws.py"
 python3 "$E7/aws_schedule.py"
 python3 "$E7/aws_schedule.py" --e3-data "$E3_DATA"
+python3 "$E7/aws_storage.py" --e3-data "$E3_DATA"
 ```
+
+The [compact storage check](../../experiments/level2-sm120/e07-design-space/aws_storage.py)
+also runs without E3 inputs. It checks in-place selection, all consecutive
+four-row starts in the target window, singleton tails and Key refill lead.
+With E3 inputs it applies the split service above to the same timing test.
 
 Point `E3_DATA` at the local [E3](../../experiments/level1-rtx5090/README.md)
 data directory containing `b32-h512k-q1024.json` and the corresponding
@@ -522,10 +628,13 @@ ratio tests the target. Use unrounded values for the strict comparison.
    adding the launch. This ignores uneven waves, all other work and stalls.
 2. Charge each setup the larger of 12,288 cycles and transfer time plus
    the response allowance. Load 4,608 B of index inputs and 128 B of
-   descriptor and view per row, plus three Key chunks per stream.
+   descriptor and view per row. Per stream, stage three 8,704 B chunks
+   in the reference or four 4,352 B chunks in the compact design.
    Expose the first setup and final selector drain. Between scans charge
    `max(13312, 128 + next_setup)`. The 128 cycles cover the last operand
-   reads and next-edge release. Serialize when the next ID bank is busy.
+   reads and next-edge release. Wait for a free input context and ticket.
+   A busy ID bank delays setup in the reference and export in the compact
+   design. Charge any exposed delay.
 3. Check the prime, 47 mixed full waves and singleton wave. In each use
    the maximum of the tensor calendar, deadline-adjusted service and the
    previous tile's attention allowance. The latter converts the separate

@@ -22,6 +22,8 @@ ATTN = sum(INTERVAL[op] for op in PANEL) * PANELS
 SETUP, DRAIN, LAUNCH = 12288, 13312, 5500
 KEY_BYTES = 68
 CHUNK = 128 * KEY_BYTES
+SMALL_CHUNK = 64 * KEY_BYTES
+KEY_SECTORS = 47  # Useful 32-byte sectors per eight core cycles in the compact design.
 RESPONSE = 1024  # Additional service allowance at a transfer deadline.
 PEAK_GBS = 16 * 32 * 13.801 / 4  # Useful 32-byte sectors at the staged clock.
 TARGET = 1.7
@@ -41,7 +43,7 @@ def reservations():
     yield from [()] * (GROUPS - 8 * 2040)
 
 
-def check_wave(width, mixed):
+def check_wave(width, mixed, ready_times=None):
     """Check one physical unit's grants and the shared epilogue and selector.
 
     The four units have identical calendars, each covering 16 distinct heads.
@@ -82,6 +84,8 @@ def check_wave(width, mixed):
                         # drain and a four-cycle, two-tuple-per-cycle write burst.
                         block, offset = divmod(group, 64)
                         ready = epilogue + 16
+                        if ready_times is not None:
+                            ready_times[index].append(ready + 4)
                         if offset == 0:
                             assert ready >= collect[index][block % 2]
                         if offset == 63:
@@ -184,13 +188,35 @@ def streams_for(wave, fanout):
     return len(groups)
 
 
-def pass_cycles(width, streams, consumers, rate):
+def split_service(size, sectors):
+    """Allow seven cycles to align to the next eight-cycle service window."""
+    if sectors <= 0:
+        raise ValueError("no bandwidth left in the service window")
+    return 7 + 8 * ceil(size / (32 * sectors)) + RESPONSE
+
+
+def key_ready(streams, period):
+    """Check service at steady state and lead from the last read to staging."""
+    refill = split_service(streams * SMALL_CHUNK, KEY_SECTORS)
+    # Pipelined responses. One edge for release and nine cycles for staging.
+    ready = 1 + refill + 9
+    if refill - RESPONSE > period or ready > 3 * period:
+        raise ValueError("compact Key refill misses the reuse deadline")
+    return ready
+
+
+def pass_cycles(width, streams, consumers, rate, compact=False):
     """Enforce per-pass deadlines for Q + first panel, lookahead and output."""
     def stage(rounds, kib, grants):
         tensor = rounds * (128 if width == 4 else 112)
         if width == 4 and grants:
             tensor += ATTN // PANELS
-        traffic = streams * rounds * 8 * KEY_BYTES + consumers * kib * 1024
+        foreground = consumers * kib * 1024
+        if compact:
+            # Key refills have a fixed reservation and separate deadlines.
+            sectors = int(rate / 4) - (KEY_SECTORS if streams else 0)
+            return max(tensor, split_service(foreground, sectors))
+        traffic = streams * rounds * 8 * KEY_BYTES + foreground
         return max(tensor, ceil(traffic / rate) + RESPONSE)
 
     return (stage(360, 74, False) + 9 * stage(152, 41, True)
@@ -198,20 +224,27 @@ def pass_cycles(width, streams, consumers, rate):
 
 
 def elapsed(base, efficiency=1.0, fanout=4, bandwidth=0.8, attention_scale=1.0,
-            overlap_setup=True):
+            overlap_setup=True, *, compact=False):
     """Charge each phase separately. Never discount preparation or omit the drain."""
     if not (0 < efficiency <= 1 and 0 < bandwidth <= 1 and 1 <= fanout <= 8
             and attention_scale > 0):
         raise ValueError("invalid service assumption")
     rate = PEAK_GBS * bandwidth * 1000 / MHZ  # bytes per core cycle
+    if compact and fanout != 4:
+        raise ValueError("compact Key reservation requires four-way multicast")
     row_floor = ceil(base.attention * 1000 * MHZ * SMS / ROWS * attention_scale)
     total = LAUNCH
     for wave in range(WAVES + 1):
         end = wave == WAVES
         width, active = (1, LAST) if end else (4, SMS)
         streams = streams_for(wave, fanout)
-        setup_bytes = active * width * (4608 + 128) + streams * 3 * CHUNK
-        setup = max(SETUP, ceil(setup_bytes / rate) + RESPONSE)
+        if compact:
+            key_ready(streams, 8 * (112 if end else 128))
+            setup_bytes = active * width * (4608 + 128) + streams * 4 * SMALL_CHUNK
+            setup = max(SETUP, split_service(setup_bytes, int(rate / 4)))
+        else:
+            setup_bytes = active * width * (4608 + 128) + streams * 3 * CHUNK
+            setup = max(SETUP, ceil(setup_bytes / rate) + RESPONSE)
         # Once operands retire, the next tile can fill Q/Key banks while
         # the preceding selector drains. The first fill and last drain are exposed.
         if wave and overlap_setup:
@@ -221,10 +254,10 @@ def elapsed(base, efficiency=1.0, fanout=4, bandwidth=0.8, attention_scale=1.0,
 
         previous = 4 if wave else 0
         calendar = GROUPS * 112 if end else GROUPS * 128 + previous * ATTN
-        # Reserve continuous Key service even for the three prefetched chunks.
+        # Reserve continuous Key service even for chunks prefetched at setup.
         if previous:
             extra = max(64 * (112 if end else 128), ceil(streams * 64 * 8 * KEY_BYTES / rate))
-            service = 8 * pass_cycles(width, streams, SMS, rate) + extra
+            service = 8 * pass_cycles(width, streams, SMS, rate, compact) + extra
         else:
             service = ceil(streams * GROUPS * 8 * KEY_BYTES / rate)
         total += max(calendar, previous * row_floor, service)
@@ -232,7 +265,7 @@ def elapsed(base, efficiency=1.0, fanout=4, bandwidth=0.8, attention_scale=1.0,
         total += ceil(calendar * (1 / efficiency - 1))
 
     total += DRAIN
-    total += max(2 * pass_cycles(1, 0, LAST, rate), row_floor)
+    total += max(2 * pass_cycles(1, 0, LAST, rate, compact), row_floor)
     return total
 
 
