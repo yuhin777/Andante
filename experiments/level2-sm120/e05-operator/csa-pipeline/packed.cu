@@ -1,6 +1,7 @@
 // Execution-driven CSA with the E1 dual-cache layout. References are host-only
 // and read after the last output. Only the Native modes may run on a real GPU.
 #include "fixture_io.hpp"
+#include "group_plan.hpp"
 #include "native_csa.cuh"
 #ifdef CSA_WITH_PREP
 #include "prepare/prepare.cuh"
@@ -99,7 +100,8 @@ __global__ void submit(andante_b_command_v2 *descs, const uint8_t *q,
     const uint64_t stride = head_elems * sizeof(uint16_t);
     csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_OUT_BEGIN), base);
     csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_OUT_END), base + total * stride);
-    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_GROUP_BYTES), group_size * stride);
+    const uint64_t group_bytes = group_size ? group_size * stride : ANDANTE_B_TRACE_BY_GENERATION;
+    csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_GROUP_BYTES), group_bytes);
     csa_st_cg_u64(reinterpret_cast<uint64_t *>(ANDANTE_B_TRACE_ROW_BYTES), stride);
   }
   const unsigned slot = slot_for(i, packing);
@@ -266,6 +268,10 @@ int main(int argc, char **argv) try {
   mkdir_p(output);
   const int key_count = length / 4;
   const int total = rows * batch;
+  const char *plan = std::getenv("CSA_GROUP_PLAN");
+  if (shipping && plan) throw std::runtime_error("shipping uses one whole batch");
+  const auto schedule = shipping ? std::vector<csa::Group>{{0, total, packing}}
+                                 : csa::group_plan(total, group_size, packing, plan);
   Inputs inputs(root, batch, length);
   std::vector<uint32_t> visibility(total);
   for (int r = 0; r < total; ++r) visibility[r] = (length - chunk + r % chunk + 1) / 4;
@@ -301,19 +307,12 @@ int main(int argc, char **argv) try {
                               inputs.weights, result.ids);
 #endif
   check_cuda(cudaDeviceSynchronize(), "initialize");
-  const int groups = shipping ? 1 : (total + group_size - 1) / group_size;
-  // Spread a short final group over the available domains. Submission and
-  // release must derive the same slot and tag even when packing changes.
-  auto group_packing = [&](int g) {
-    const int n = std::min(group_size, total - g * group_size);
-    if (n == group_size) return packing;
-    return n <= 42 ? 1 : (n <= 84 ? 2 : 4);
-  };
+  const int groups = int(schedule.size());
   auto enqueue = [&](int g) {
-    const int start = g * group_size;
+    const auto &part = schedule[g];
     submit<<<1, 192>>>(descs + (g % 2) * group_size, inputs.q_idx, inputs.k_idx, inputs.weights,
-                       visible, result, start, std::min(group_size, total - start),
-                       g, group_packing(g), key_count, total, group_size);
+                       visible, result, part.start, part.rows, g, part.packing, key_count,
+                       total, plan ? 0 : group_size);
     check_cuda(cudaGetLastError(), "submit");
   };
   auto prime = [&]() {
@@ -334,8 +333,7 @@ int main(int argc, char **argv) try {
 #endif
   if (!early) prime();
   for (int g = 0; g < groups; ++g) {
-    const int start = g * group_size;
-    const int count = shipping ? total : std::min(group_size, total - start);
+    const int start = schedule[g].start, count = schedule[g].rows;
     const int lane = mode == "dual" ? g % 2 : 0;
     auto stream = streams[lane];
     if (mode == "serial") enqueue(g);
@@ -353,7 +351,7 @@ int main(int argc, char **argv) try {
       }
     }
     map_ready<<<count, 256, 0, stream>>>(result, inputs.table_main, inputs.table_extra,
-                                        length, start, g, group_packing(g), offload);
+                                        length, start, g, schedule[g].packing, offload);
     check_cuda(cudaGetLastError(), "map");
     // The mapper releases all tags of g before a new submit can reuse
     // its descriptor bank. At depth two, g+1 may still own the other tag.
@@ -366,6 +364,7 @@ int main(int argc, char **argv) try {
   }
   check_cuda(cudaDeviceSynchronize(), "last attention output");
   for (int b = 0; b < batch; ++b) validate(root, output, b, rows, key_count, result);
+  if (plan) std::printf("group_plan=%s\n", plan);
   std::printf("PASS mode=%s batch=%d rows=%d length=%d group=%d packing=%d prep=%d\n",
               mode.c_str(), batch, rows, length, group_size, packing, prep);
   return 0;

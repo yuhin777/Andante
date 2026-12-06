@@ -71,6 +71,17 @@ class Accounting(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ideal(dict(s, mapper_cycles=invalid))
 
+    def test_explicit_plan(self):
+        serial = dict(self.r["serial"], group_plan=[256, 512, 256],
+                      producer_cycles=[20, 10, 5], consumer_cycles=[30, 10, 5])
+        self.assertEqual(ideal(serial), 85)
+        for bad in ([256, 512, 255], [257, 513, 254], [512, 0, 512], "512,512"):
+            with self.assertRaisesRegex(ValueError, "group plan"):
+                ideal(dict(serial, group_plan=bad))
+        self.r["serial"]["group_plan"] = [512, 512]
+        with self.assertRaisesRegex(ValueError, "different group"):
+            self.score()
+
     def test_contention_gate(self):
         self.r["e2_cycles"]["BA_last"] += 10
         self.assertNotIn("S_total", self.score())

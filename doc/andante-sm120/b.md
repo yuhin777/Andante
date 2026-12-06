@@ -77,6 +77,24 @@ state and tags. Do not admit a second scoring slot, even if staging is off.
 These options use the existing v2 CSA score-select descriptor. Other
 families, odd slots and merge descriptors require the standard mode.
 
+## Choosing group boundaries
+
+A query uses two attention CTAs. When one CTA fits on each SM, a contiguous
+group of n queries needs at least ceil(2n / active SMs) waves. A shorter
+group can still occupy a complete wave. Each group also has a busiest
+scanner domain. Reducing its width only helps the dot floor if this reduces
+the maximum work per domain. For two active rows in each of 42 domains,
+a group with 43 rows still assigns two rows to one domain under the packed
+mapping. A group of 42 or fewer can use a single row per domain.
+
+Use the [physical probe](../../experiments/level2-sm120/e05-operator/csa-pipeline/calibration/README.md#group-service-on-hardware)
+to test the constant-per-query assumption. Preserve the CTA grid, hardware
+profile and clocks when deriving service costs. Compare short-first and
+short-last partitions with the same row set. At depth two, a younger
+group can occupy a free slot in the same domain and compete for issue
+before the first group has finished. Include depth one in this comparison.
+Early submission during preparation can already hide some of the fill.
+
 ## Choosing a design
 
 The [capacity and traffic study](../../experiments/level2-sm120/e07-design-space/csa/) compares private, shared, mixed, multicast and hierarchical alternatives under common whole-die caps. It prices macro rounding, ports, routing, registers, queues and feeders. Compare gross and net area at zero removal credit before considering a hypothetical removable native unit. The preferred cap is 3% and the exploratory cap is 5%. Macro and activity proxies are estimates. A cycle budget does not establish physical frequency closure.

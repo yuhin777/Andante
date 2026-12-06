@@ -38,7 +38,8 @@ def packed_inputs(run):
         raise ValueError("Expected at most one scoring slot per pair")
     return dict(Q=w["batch"] * w["rows"], shards=1, rows_per_domain=w["packing"],
                 fixture=f'b{w["batch"]}-h{w["length"]}-q{w["rows"]}-g{w["group"]}',
-                schedule=w["mode"] + "-prep" + str(w.get("prep", 0)))
+                schedule=w["mode"] + "-prep" + str(w.get("prep", 0)),
+                group_plan=w.get("group_plan", []))
 
 
 def paired_reads(p, events, domains):
@@ -134,7 +135,12 @@ def price(run, base, prim):
                  for k, b in zip(reads, (low_bytes, high_bytes)))
     active = sum(d["dots"] > 0 for d in stats["domains"])
     periods = busy + agg["scanner_wait_key"] + agg["rank_backpressure"]
-    return dict(run=run.parent.parent.parent.name if packed else run.name, fixture=metrics["fixture"], schedule=metrics["schedule"], rows=q, lanes=p.lanes,
+    owner = next((p for p in run.parents if (p / "run.json").exists()), None)
+    if owner is None:
+        owner = run.parent.parent if run.parent.name == "snapshot" else run.parent.parent.parent
+    return dict(run=owner.name if packed else run.name, fixture=metrics["fixture"],
+                schedule=metrics["schedule"], group_plan=",".join(map(str, metrics.get("group_plan", []))),
+                rows=q, lanes=p.lanes,
                 q_fanout=p.q_fanout, q_read_bytes=q_reads*72, rank_kib=p.rank_kib,
                 shards=shards, banks=p.banks, credits=p.credits, domains_used=active, cycles=stats["gpu_tot_sim_cycle"], simulated_us_per_row=dt,
                 active_scan_fraction=busy / periods, key_wait_fraction=agg["scanner_wait_key"] / periods,

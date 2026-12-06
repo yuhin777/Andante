@@ -72,3 +72,42 @@ file per preparation mode from the same GPU and software environment.
 ```sh
 python calibration/check.py "$ROOT" "$RUN/packed.json" "$RUN/e1.json" > "$RUN/summary.json"
 ```
+
+## Group service on hardware
+
+Build from the parent experiment directory on a physical SM120 device.
+Use one process per validated B1 bundle and partition. Keep the same
+projection variant for every control.
+
+```bash
+make -B FI="$FI" CSA_PROJECTION=2 waves
+mkdir -p "$RUN"
+for name in fixed head; do
+    unset CSA_GROUP_PLAN
+    if [[ "$name" == head ]]; then
+        export CSA_GROUP_PLAN=16,84,84,84,84,84,84,84,84,84,84,84,84
+    fi
+    ./waves "$ROOT" "$RUN/$name" 84 >"$RUN/$name.log"
+    mv "$RUN/$name.log" "$RUN/$name/run.log"
+    for graph in plain marked; do
+        (cd "$RUN/$name/$graph" && sha256sum request-*/*.bin >outputs.sha256)
+    done
+done
+unset CSA_GROUP_PLAN
+python3 -B calibration/wave_report.py "$RUN/fixed" "$RUN/head"
+```
+
+This serial portable Native control captures the complete index-first
+operator, including projections, dynamic selection, mapping and attention.
+Warm both graphs for at least one second. The full interval uses external
+events around an unmarked replay. A separate graph records group events.
+Use the median of the 21 per-replay stage sums. The sum of independently
+computed medians need not equal the full interval. Marker overhead can
+change latency. Poison and verify both graphs after timing.
+
+The report assumes one resident attention CTA per SM and two CTAs per row.
+It checks all starts, widths, stage sums, numerical receipts and output
+digests. Record device identity, clocks, software and fixture hashes with
+each run. These durations are specific to the device and portable kernels.
+Use the shipping control for E1 calibration and keep cross-device wave
+experiments separate from simulator speedup.

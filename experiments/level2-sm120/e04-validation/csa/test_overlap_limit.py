@@ -32,6 +32,21 @@ class OverlapLimit(unittest.TestCase):
             self.assertEqual(service(plan["sizes"]), best)
             self.assertAlmostEqual(plan["two_bank_speedup"], 90/(30+best))
 
+    def test_attention_wave_floor(self):
+        from wave_limit import replay
+        r = dict(queries=1024, C_us_per_query=5, marked_us_per_query=dict(index=2, attention=1))
+        head = replay(r, [16]+[84]*12, True)
+        tail = replay(r, [84]*12+[16], True)
+        self.assertEqual((head["producer_steps"], head["attention_waves"]), (25, 13))
+        # Even a final singleton wave takes the full consumer step.
+        self.assertAlmostEqual(tail["service_us"], 2048 + 1024/13)
+        self.assertAlmostEqual(head["service_us"], tail["service_us"])
+        r["marked_us_per_query"] = dict(index=1, attention=2)
+        self.assertLess(replay(r, [16]+[84]*12, True)["service_us"],
+                        replay(r, [84]*12+[16], True)["service_us"])
+        with self.assertRaises(ValueError):
+            replay(r, [85]*12+[4], True)
+
     def test_tail(self):
         record = dict(queries=5, C_us_per_query=8,
                       marked_us_per_query=dict(index=4, attention=2))

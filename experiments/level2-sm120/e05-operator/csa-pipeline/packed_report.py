@@ -28,13 +28,17 @@ def require(condition, message):
 
 
 def read_log(path):
-    workload = None
+    workload = plan = None
     rows = {}
     ends = []
     lists = []
     with path.open() as f:
         for line in f:
-            if line.startswith("exact_list="):
+            if line.startswith("group_plan="):
+                value = line.rstrip("\n").split("=", 1)[1]
+                require(plan is None and re.fullmatch(r"[0-9]+(,[0-9]+)*", value), "invalid group plan")
+                plan = list(map(int, value.split(",")))
+            elif line.startswith("exact_list="):
                 lists.append(line.strip())
             elif line.startswith("PASS mode="):
                 require(not workload, "multiple packed runs in sim.log")
@@ -59,6 +63,12 @@ def read_log(path):
     require(w.get("prep", 0) in (0, 1, 2, 3), "invalid preparation order")
     require(w.get("prep") != 3 or w["mode"] in ("pipeline", "pipeline2"),
             "early preparation requires a pipeline")
+    if plan is not None:
+        require(w["mode"] != "shipping" and all(0 < n <= w["group"] for n in plan)
+                and sum(plan) == w["batch"] * w["rows"], "invalid group plan")
+        w["group_plan"] = plan
+    if w["mode"] in ("serial", "pipeline", "pipeline2"):
+        require(w["group"] <= 42 * w["packing"], "group exceeds active domains")
     if w["mode"] == "pipeline2":
         require(w["packing"] <= 2 and w["group"] <= 42 * w["packing"],
                 "two groups require distinct tags")
@@ -103,9 +113,10 @@ def check_events(path, w, cycles, logged):
     scores = Counter()
     depth = 2 if w['mode'] == 'pipeline2' else 1
     releases = {}
-    for g, start in enumerate(range(0, total, size)):
-        n = min(total - start, size)
-        # packed.cu spreads the short tail over up to 42 complete domains.
+    start = 0
+    widths = w.get("group_plan") or [min(total-i, size) for i in range(0, total, size)]
+    for g, n in enumerate(widths):
+        # A partial group anywhere can change the number of slots per domain.
         packing = w["packing"] if n == size else (1 if n <= 42 else 2 if n <= 84 else 4)
         group = []
         for i in range(n):
@@ -154,6 +165,7 @@ def check_events(path, w, cycles, logged):
                 0, min(summary["last_dot_cycle"], prev["final_writeback_cycle"])
                 - max(summary["first_dot_cycle"], prev["first_dep_gather_cycle"]) + 1)
         groups.append(summary)
+        start += n
     return groups, scores
 
 
@@ -239,11 +251,12 @@ def render(report, bins):
     w, cycles = report["workload"], report["gpu_tot_sim_cycle"]
     width = report["activity"]["display_bin_cycles"]
     agg = report["aggregate"]
+    label = (f'plan of {len(w["group_plan"])} groups' if "group_plan" in w else f'group {w["group"]}')
     svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500" viewBox="0 0 1200 500">',
            '<rect width="1200" height="500" fill="white"/>',
            '<g font-family="sans-serif" fill="#172941" font-size="15">',
            f'<text x="28" y="38" font-size="24" font-weight="bold">CSA {w["mode"]} · '
-           f'{w["batch"] * w["rows"]:,} rows · group {w["group"]} · packing {w["packing"]}</text>',
+           f'{w["batch"] * w["rows"]:,} rows · {label} · packing {w["packing"]}</text>',
            f'<text x="28" y="70">Same-cycle BF16 MMA occupancy with dot issue · {agg[DOT_MMA]:,} cycles'
            f'    |    With any endpoint activity · {agg[EP_MMA]:,} cycles</text>']
     scale = 965 / (cycles + 1)

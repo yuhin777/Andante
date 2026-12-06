@@ -22,6 +22,8 @@
 #define ANDANTE_B_TRACE_OUT_END      (ANDANTE_B_TRACE_BASE + UINT64_C(0x08))
 #define ANDANTE_B_TRACE_GROUP_BYTES  (ANDANTE_B_TRACE_BASE + UINT64_C(0x10))
 #define ANDANTE_B_TRACE_ROW_BYTES    (ANDANTE_B_TRACE_BASE + UINT64_C(0x18))
+// Output row r belongs to the published descriptor with generation r + 1.
+#define ANDANTE_B_TRACE_BY_GENERATION UINT64_MAX
 #define ANDANTE_B_TRACE_GROUP_DONE(group_id) \
   (ANDANTE_B_TRACE_BASE + UINT64_C(0x1000) + UINT64_C(4) * (uint64_t)(group_id))
 #define ANDANTE_B_TRACE_ROW_DONE(group_id, row_in_group) \

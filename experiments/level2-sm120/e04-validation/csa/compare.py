@@ -55,6 +55,11 @@ def ideal(serial):
     pre, post = serial["pre_cycles"], serial["post_cycles"]
     slots = serial["slots"]
     n = math.ceil(serial["rows"] / serial["group_rows"])
+    plan = serial.get("group_plan")
+    if plan is not None:
+        require(isinstance(plan, list) and all(positive(w) and w <= serial["group_rows"] for w in plan)
+                and sum(plan) == serial["rows"], "invalid group plan")
+        n = len(plan)
     require(len(p) == len(c) == n and all(positive(v) for v in p + c)
             and positive(slots) and all(type(v) is int and v >= 0 for v in (pre, post))
             and pre + sum(p) + sum(c) + post == serial["C_cycles"], "serial accounting")
@@ -127,6 +132,7 @@ def score(hw, data, limit, pp_limit):
         require(serial[k] == pipe[k] and re.fullmatch("[0-9a-f]{64}", serial[k]), k)
     for k in ("group_rows", "slots"):
         require(positive(serial[k]) and serial[k] == pipe[k], k)
+    require(serial.get("group_plan") == pipe.get("group_plan"), "different group plans")
     require(serial["delivery"] == pipe["delivery"] and serial["delivery"] in
             ("ordered-whole-group", "ordered-packed-map"), "unsupported dependency")
     whole = by_name["whole"]

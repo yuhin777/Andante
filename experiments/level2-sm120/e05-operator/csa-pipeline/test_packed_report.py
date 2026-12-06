@@ -124,6 +124,17 @@ class PackedReportTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "descriptor bank"):
             p.check_events(self.trace / "events.csv", w, 40, log)
 
+    def test_variable_widths(self):
+        before = self.log.read_text()
+        self.log.write_text("group_plan=4,2\n" + before)
+        report, svg = p.analyze(self.case)
+        self.assertEqual(report["workload"]["group_plan"], [4, 2])
+        self.assertIn("plan of 2 groups", svg)
+        for plan in ("2,4", "0,2,4", "5,1", "2,3", "3,,3", "4,2\ngroup_plan=4,2"):
+            self.log.write_text("group_plan=" + plan + "\n" + before)
+            with self.assertRaises(ValueError):
+                p.analyze(self.case)
+
     def test_two_group_tags(self):
         self.log.write_text(self.log.read_text().replace("pipeline", "pipeline2"))
         with self.assertRaisesRegex(ValueError, "distinct tags"):

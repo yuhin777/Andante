@@ -90,7 +90,8 @@ icnt_total_pkts_simt_to_mem=140
         s = dict(workload=w, cycles=100, hardware={"lanes": 16}, boundaries=dict(serial_service=service))
         b = dict(s, workload=dict(w, mode="pipeline"))
         self.assertIsNone(p.pair(s, b)["eta"])
-        for mismatch in (dict(hardware={"lanes": 32}), dict(workload=dict(b["workload"], prep=3))):
+        for mismatch in (dict(hardware={"lanes": 32}), dict(workload=dict(b["workload"], prep=3)),
+                         dict(workload=dict(b["workload"], group_plan=[1, 1]))):
             with self.assertRaisesRegex(ValueError, "unmatched"):
                 p.pair(s, dict(b, **mismatch))
 

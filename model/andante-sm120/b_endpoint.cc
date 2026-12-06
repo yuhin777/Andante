@@ -419,6 +419,7 @@ struct Engine {
   uint64_t concurrent_endpoint_and_bf16_mma_cycles = 0;
 
   std::vector<TraceEvent> events;
+  std::unordered_map<uint64_t, std::size_t> output_rows;
   std::unordered_map<uint64_t, std::vector<std::size_t>> completion_sector_map;
   std::vector<TimelineBucket> timeline;
 
@@ -550,6 +551,7 @@ void record_group_writeback(unsigned group_id, int row_id, uint64_t now) {
 void handle_trace_mmio(uint64_t addr, unsigned size, uint64_t value, uint64_t now) {
   if (addr == ANDANTE_B_TRACE_OUT_BEGIN && size == 8) {
     state.cfg.out_begin = value;
+    state.output_rows.clear();
   } else if (addr == ANDANTE_B_TRACE_OUT_END && size == 8) {
     state.cfg.out_end = value;
   } else if (addr == ANDANTE_B_TRACE_GROUP_BYTES && (size == 4 || size == 8)) {
@@ -894,6 +896,11 @@ void advance(Row &r, Domain &d, memory_space *mem, unsigned &link, uint64_t now)
         ev.valid_count = r.valid_count;
         ev.id_publish_cycle = now;
         register_published_completion(c.completion, r.event_idx);
+        if (state.cfg.trace_enabled && state.cfg.out_group_bytes == ANDANTE_B_TRACE_BY_GENERATION) {
+          require(c.generation && state.cfg.out_row_bytes &&
+                      state.output_rows.emplace(c.generation - 1, r.event_idx).second,
+                  "output tracing requires a row stride and unique one-based generations");
+        }
 
         if (r.out_slot_locked) {
           OutputSlot &os = d.out_slots[r.pair()][r.tag];
@@ -1876,7 +1883,13 @@ void note_global_write(gpgpu_sim *gpu, mem_fetch *mf, uint64_t cycle) {
     const uint64_t addr = sec + off;
     if (addr < state.cfg.out_begin || addr >= state.cfg.out_end) continue;
     const uint64_t rel = addr - state.cfg.out_begin;
-    if (state.cfg.out_group_bytes > 0) {
+    if (state.cfg.out_group_bytes == ANDANTE_B_TRACE_BY_GENERATION) {
+      if (!state.cfg.out_row_bytes) continue;
+      const auto found = state.output_rows.find(rel / state.cfg.out_row_bytes);
+      if (found == state.output_rows.end()) continue;
+      auto &ev = state.events[found->second];
+      ev.final_writeback_cycle = std::max(ev.final_writeback_cycle, cycle);
+    } else if (state.cfg.out_group_bytes > 0) {
       const unsigned grp = static_cast<unsigned>(rel / state.cfg.out_group_bytes);
       int row_id = -1;
       if (state.cfg.out_row_bytes > 0) {

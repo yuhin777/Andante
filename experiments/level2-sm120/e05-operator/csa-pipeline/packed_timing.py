@@ -128,7 +128,7 @@ def serial_service(kernels, groups, start, total):
 def service_record(service, w, total, depth):
     groups = service["groups"]
     return dict(rows=w["batch"]*w["rows"], group_rows=w["group"], slots=depth,
-                delivery="ordered-packed-map", pre_cycles=service["pre"],
+                group_plan=w.get("group_plan"), delivery="ordered-packed-map", pre_cycles=service["pre"],
                 post_cycles=service["post"], C_cycles=total,
                 producer_cycles=[g["producer"] for g in groups],
                 mapper_cycles=[g["mapper"] for g in groups],
@@ -162,7 +162,8 @@ def boundaries(report, kernels):
                   first_dot_to_last_write_cycles=None if first is None else write-first+1)
     if w["mode"] == "serial" and start is not None:
         result["serial_service"] = serial_service(kernels[i:], groups, start, total)
-    if w["mode"] in ("native", "shipping") and w["group"] == w["rows"] * w["batch"]:
+    if w["mode"] == "shipping" or (w["mode"] == "native" and w["group"] == w["rows"] * w["batch"]
+                                  and len(w.get("group_plan", [w["group"]])) == 1):
         maps = [end for _, role, end in kernels if role == "map"]
         require(len(maps) == 1, "unexpected whole-batch mapper count")
         if maps[0] is not None and last is not None:
@@ -230,6 +231,7 @@ def pair(serial, pipe):
     a, b = serial["workload"], pipe["workload"]
     require(a["mode"] == "serial" and b["mode"] in ("pipeline", "pipeline2"), "schedule mismatch")
     require(all(a[k] == b[k] for k in ("batch", "rows", "length", "group", "packing")) and
+            a.get("group_plan") == b.get("group_plan") and
             a.get("prep", 0) == b.get("prep", 0) and serial["hardware"] == pipe["hardware"],
             "unmatched shape, order or hardware")
     service = serial["boundaries"].get("serial_service")

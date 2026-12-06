@@ -103,3 +103,20 @@ rendezvous across separately issued divergent paths.
 
 Paired Key issue and compact rank storage add no instruction or descriptor
 fields. Use the [B configuration restrictions](b.md#paired-key-issue).
+
+### Tracing variable groups
+
+The diagnostic `TRACE_GROUP_BYTES` register normally gives a constant
+byte stride. A 64-bit store of `ANDANTE_B_TRACE_BY_GENERATION` (all ones)
+selects contiguous output rows with unequal group widths. In this mode set
+`TRACE_ROW_BYTES` to the actual row stride. Publish generation r + 1 for
+absolute row r exactly once within the registered output range. Register
+the range once before any publication and retain it through the last write.
+Writing `TRACE_OUT_BEGIN` starts a new registration and clears the old map.
+
+On completion publication the observer records the event index for that
+generation. A global output sector updates only its covered, published rows.
+This map is simulator instrumentation. It does not store winners, permit
+early reads or affect scheduling. Descriptor group and within-group fields,
+result tags and completion checks retain their normal meanings. Zero and
+ordinary nonzero group strides retain the prior tracing behavior.

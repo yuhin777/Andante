@@ -58,8 +58,11 @@ Minimize the largest path over integer partitions. Replay the winning plan
 with two ID banks released at consumer start and report whether it still
 attains that floor. The slack is the extra time the whole chunk can spend
 before it misses 90% of the steady opportunity. These plans assume linear
-service, instantaneous ID handoff and unchanged serial work. The packed
-driver uses a fixed width and a tail. It does not execute these plans.
+service, instantaneous ID handoff and unchanged serial work. Pass the comma-separated
+sizes to the [packed driver](../../e05-operator/csa-pipeline/README.md#variable-group-widths)
+through `CSA_GROUP_PLAN`. Check the actual wave count and service times
+before using the plan. In a timing record, set `group_rows` to the cap
+and `group_plan` to the same ordered integer list in both schedules.
 
 ## Warp vote probe
 
@@ -68,3 +71,21 @@ as the threshold probe. Run on hardware and repeat with one and multiple
 host workers in each optional runtime. The probe checks all lane results
 for full, half-warp and complemented ballots across 170 blocks. It isolates
 the collective from threshold selection and Key scoring.
+
+## Wave sensitivity
+
+Run `python3 -B wave_limit.py "$OUT/audit.json"` to relax the assumption
+that short groups have proportionally cheaper attention. Keep the measured
+B1 attention budget and divide it among the minimum number of waves of
+85 queries each. Every nonempty group through 84 rows takes one wave.
+Compare linear producer service with a second sensitivity in which up to
+42 scanner domains each serve one row per step. Normalize the latter by
+the minimum 25 steps for 1,024 rows. This explores scheduling at an assumed
+throughput. It does not measure offload, change the Native denominator or
+establish a calibrated model. More than 25 steps can increase producer work.
+
+The screen moves the 16-row group among twelve full groups and also tests
+the integer plan obtained under linear service. It assumes no extra launch,
+mapping, memory or arbitration penalty. Two result banks release at the
+start of consumption. Check the trace for stalls and contention between
+concurrent groups before recommending a launch order.

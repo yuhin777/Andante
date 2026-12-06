@@ -5,7 +5,7 @@ CSA_KEY_TILES     ?= 8
 CSA_PROJECTION    ?= 0
 NVCCFLAGS         := -DCSA_PROJECTION=$(CSA_PROJECTION) -DCSA_KEY_TILES=$(CSA_KEY_TILES) -O3 -std=c++17 -lineinfo --cudart shared -gencode 'arch=compute_120a,code=[compute_120a,sm_120a]'
 
-HEADERS := fixture_io.hpp csa_abi.h consumer_mla.cuh native_csa.cuh andante_csa.cuh
+HEADERS := group_plan.hpp fixture_io.hpp csa_abi.h consumer_mla.cuh native_csa.cuh andante_csa.cuh
 
 .PHONY: all ptxinfo clean
 
@@ -18,7 +18,7 @@ ptxinfo: driver.cu $(HEADERS)
 	$(NVCC) $(NVCCFLAGS) -Xptxas=-v $< -o driver
 
 clean:
-	rm -f projection check-prep packed-fi packed-fi-prep shipping.o packed packed-prep packed_attention.o driver *.ptx *.cubin
+	rm -f waves projection check-prep packed-fi packed-fi-prep shipping.o packed packed-prep packed_attention.o driver *.ptx *.cubin
 
 # FI points to the pinned FlashInfer checkout including CUTLASS and CCCL.
 FI_FLAGS := -I$(FI)/include -I$(FI)/3rdparty/cutlass/include \
@@ -52,3 +52,6 @@ projection: prepare/projection.cu prepare/kernels.cuh prepare/prepare.cuh
 
 check-prep: prepare/check.cu prepare/kernels.cuh prepare/prepare.cuh
 	$(NVCC) $(NVCCFLAGS) -Xptxas=-v $< -o $@
+
+waves: calibration/waves.cu calibration/bridge.cu packed.cu $(HEADERS) prepare/prepare.cuh prepare/kernels.cuh packed_attention.o
+	$(NVCC) $(NVCCFLAGS) $< packed_attention.o -o $@

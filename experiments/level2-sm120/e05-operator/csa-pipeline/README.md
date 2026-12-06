@@ -54,6 +54,31 @@ run_case pipeline "$app/packed-prep" "$INPUT" out pipeline 84 2 1024
 * References are read on the host after the final device synchronization. Each request must pass exact ID and physical slot comparison. The driver checks finite BF16 output, maximum per-row relative L2 at most 0.01 and maximum absolute error at most 0.05 against the packed Native reference. It counts bit differences separately. Check archived input and output hashes independently before claiming strict E1 replay.
 * `packed_report.py` checks run completion and numerical receipts. For endpoint runs it reconciles event identities, generation order, causal dot counts, DMA sectors, rank and reader ordering and timeline totals. A binned overlap does not prove same-cycle activity. The BF16 counter records the modeled tensor service window. Registration and polling costs remain in the simulation. Retain the full log and per-stage timing separately for the [comparison gate](../../e04-validation/csa/compare.py).
 
+## Variable group widths
+
+The default schedule fills each group up to GROUP and shortens the tail.
+Set `CSA_GROUP_PLAN` to a comma-separated list of positive widths for a
+different partition. The widths must sum to BATCH × ROWS and each must fit
+GROUP. Shipping keeps its whole-batch launch. The other Native modes and
+the endpoint use absolute prefix offsets and the same contiguous tensors.
+For example, compare moving a short group before the first full group.
+
+```sh
+export CSA_GROUP_PLAN=16,84,84,84,84,84,84,84,84,84,84,84,84
+run_case head "$app/packed-prep" "$INPUT" out pipeline 84 2 1024 index-first
+unset CSA_GROUP_PLAN
+run_case tail "$app/packed-prep" "$INPUT" out pipeline 84 2 1024 index-first
+```
+
+For the endpoint, a full group retains PACKING. A partial group uses one,
+two or four slots per domain at widths through 42, 84 or 168 respectively.
+A descriptor bank retains capacity GROUP regardless of occupancy. Release
+and submission use the same slot function and group parity. Use a model
+with [generation tracing](../../../../doc/andante-sm120/supported-ptx.md#tracing-variable-groups).
+The trace audit verifies each plan against event and log identities. Pair
+Serial and Pipeline only under an identical plan. An explicit fixed plan
+uses the same trace mode as any other explicit plan.
+
 ## Separating preparation from scheduling
 
 Rebuild each control with the same projection variant. The default scalar
