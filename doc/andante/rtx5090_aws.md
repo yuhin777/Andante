@@ -1,699 +1,420 @@
-# Andante on RTX 5090 with warp specialization (A-WS)
+# A-WS on RTX 5090 with an SRAM-fed indexer
 
-Can the indexer and attention share four Tensor Cores per SM and still
-beat whole-batch software by **more than 1.7×**? The test case is one
-cached CSA prefill operator, batch 32, final context 524,288 tokens and
-1,024 new queries per request. Count preparation through the last attention
-output. Keep the original projection, packing and cache-update time.
+Can the four original Tensor Cores in a GB202 SM stay busy throughout
+an exact CSA scan using the SRAM already on that SM? The proposed
+execution unit takes a tile descriptor and returns ordered IDs. SIMT
+submits and retires the command. Neither the operands nor the partial
+results, head reductions or candidates travel through the SIMT register
+file. No new matrix multiplier or programmable index warp file is needed.
 
-The proposed SM scans **four adjacent queries per Key fetch**. Four index
-warps feed the native tensor units while twelve main warps consume the
-preceding tile. A 16-lane score epilogue and a selector with separate
-collection and winner banks allow the scan to continue through a merge.
-A fixed issue schedule charges both clients for service on the same units.
-The [static check](#static-review) tests the target and reports the first
-passing issue efficiency, including a short final wave. Start physical
-evaluation with the [92.5 KiB option](#compact-storage). The following
-146.9375 KiB reference keeps separate banks to isolate the cost of reuse.
+The starting point uses **96 KiB of existing CTA shared memory** during
+indexing and **10.875 KiB of dedicated data storage per SM**, including
+4 KiB of local Tensor Core accumulators. The price of reusing the large
+arrays is a phase boundary. Publish IDs to the original global buffer
+before running the original attention kernel. A busy scan and a busy
+attention kernel cannot both claim this SRAM or the same issue slots.
 
-This Level 2 proposal retains native K64. It adds operand delivery, result
-routing, selection, gather and scheduling hardware. A stock RTX 5090 runs
-the software control. The [dedicated cluster indexer](proposal.md), Vortex
-instructions and [P1–P3 experiments](../../experiments/README.md) remain
-separate comparisons.
+This is a Level 2 design and a set of static tests. The previous
+[four-row overlap study](https://github.com/yuhin777/Andante/blob/14d236ae9a3de3e3b7f1c61826be9e9f3c1ccad7/doc/andante/rtx5090_aws.md)
+kept the attention CTA live alongside a separate index store. Its 92.5 KiB
+compact data budget, simultaneous issue calendar and timing estimates apply
+only to that version. The [cluster indexer](proposal.md), Vortex ISA and
+dedicated P1–P3 experiments are independent controls.
 
-## Machine and workload
+## Work and service rates
 
-| Boundary | Design point |
-| --- | --- |
-| Board | RTX 5090, GB202, compute capability 12.0, 170 active SMs, 96 MiB L2, 32 GB GDDR7, 512-bit interface at 28 Gbit/s per pin and 1,792 GB/s nominal peak |
-| Level 2 | Publication [sparse-5090](../../model/rtx5090/README.md) runtime, 2,895 / 2,895 / 2,317 / 13,801 MHz core / interconnect / L2 / DRAM, one 5,500-cycle persistent launch after preparation |
-| SM | Four scheduler partitions with one tensor unit each, 48 warps, 65,536 ordinary 32-bit registers, 101,376 B opt-in shared memory per CTA |
-| Shared resources | Preserve the model's K64, K32 and K16 service rules. Use CTA-local storage without cross-CTA shared memory, TMEM, `wgmma` or `tcgen05`. |
+Use a single cached DeepSeek-V4-Flash CSA layer. Each of 32 requests
+appends 1,024 queries for a final length of 524,288 tokens. Select up to
+512 compressed IDs per query. Attention also reads a separate window of
+up to 128 original tokens. Preparation, mapping and attention keep the
+[software operator's boundaries](../../experiments/level1-rtx5090/shared-baseline/batch.py).
 
-See NVIDIA's [RTX Blackwell white paper, Table 1](https://images.nvidia.cn/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf#page=14),
-[CUDA device list](https://developer.nvidia.com/cuda/gpus) and
-[Blackwell occupancy guidance](https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html).
-Use the [staged release profile](../../model/rtx5090/stage.sh) for replay.
-The historical integrated preset has different cache geometry and timing.
+For zero-based absolute position q, the valid compressed IDs are
+`[0, min(prepared, floor((q+1)/4)))`. Each dot uses a 128-element
+MXFP4 vector with 64 packed data bytes and four UE8M0 scale bytes.
+There are 64 query heads, 64 signed FP32 head weights and one shared Key
+head. The scan evaluates every visible pair once. It requires neither
+threshold sampling nor a full score matrix in global memory.
 
-Both [workloads](../workloads.md) have 64 index heads, one Key head and
-dimension 128. For absolute zero-based query position `q` and N prepared
-index entries, only IDs in `[0,V)` are legal.
+Use the [RTX 5090 model](../../model/rtx5090/README.md) with 170 SMs.
+Each has four tensor partitions. Assume one K64 grant per partition
+every 16 cycles and a result at grant +25. One `m16n8k64` does 8,192
+MACs. A score also costs 64 × 128 MACs, spread across many instructions.
+The resulting index-only limit is **one score every four SM cycles**.
+Every downstream service rate follows from that limit.
 
-| Profile | Rows per scan | V | Key payload and scale | K | Meaning of an ID |
-| --- | ---: | --- | --- | ---: | --- |
-| DeepSeek-V4-Flash CSA | 1–4 | `min(N, floor((q+1)/4))` | 64 B E2M1 and four UE8M0 bytes | 512 | One compressed KV vector. Also consume a separate window of up to 128 original tokens. |
-| DeepSeek-V3.2 DSA | 1 | `min(N, q+1)` | 128 B E4M3 and one positive FP32 scale | 2,048 | One token, modeled as a 576-element BF16 MLA row |
+| Per SM at the limit | Required service |
+| --- | ---: |
+| Native K64 grants | 4 per 16 cycles |
+| Complete FP32 head dots | 16 per cycle |
+| Final dot payload | 64 B per cycle |
+| New scores | 16 per 64 cycles |
+| Fresh Keys with eight-row reuse | 1,088 B per 512 cycles |
+| New Top-512 block, long-run average across rows | One per 2,048 cycles |
 
-A CSA tile uses consecutive positions from one sequence, layer and immutable
-cache epoch. For positions 0 through 3 the four visible counts are 0, 0, 0
-and 1. Only the last row can select compressed ID 0. All four still have a
-local window. Fetch the union of the visible Key ranges once and mask each
-row separately before selection. Never fetch beyond prepared storage.
+The precedent is the [SM100 asynchronous matrix data path](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-mma).
+There A can come from shared memory or Tensor Memory, B from shared memory
+and D resides in Tensor Memory. Here the autonomous scheduler, SRAM access,
+feedback, FP32 epilogue and selector are proposed changes to SM120.
+The design assumes no native `tcgen05` support on RTX 5090.
 
-## Tile ownership and overlap
+## Ownership and data flow
 
 ```mermaid
 flowchart LR
-    K["Shared prefix"] --> B["Three Key banks"]
-    B --> T["Four shared Tensor Cores"]
-    Q["Four index queries"] --> T
-    T --> E["16-lane FP32 epilogue"]
-    E --> C["Collection banks"]
-    C --> R["Radix selection"]
-    R --> W["Winner banks"]
-    W --> R
-    W --> I["Committed tile IDs"]
-    I --> G["Paged gather"]
-    G --> A["Main warps"]
-    A --> T
-    T --> O["Attention output"]
+    W["Control warp"] -->|Submit| S["Tile sequencer"]
+    S --> L["Key loader"]
+    L --> K["Eight Key slots"]
+    Q["Resident Q and scales"] --> T["Four original Tensor Cores"]
+    K --> B["Two local Key groups"]
+    B --> T
+    T --> A["Two 512 B entries per partition"]
+    A -->|K64 feedback| T
+    A --> R["Ordered FP32 reduction"]
+    H["Head weights"] --> R
+    R --> C["Nine rank slices"]
+    C --> M["Four-lane exact merge"]
+    M --> V["Eight winner slices"]
+    V --> M
+    V --> I["Global ordered IDs"]
+    I -->|Release| W
+    I -->|After kernel completion| P["Count, map and attend"]
 ```
 
-1. **Prime.** After the input epoch becomes visible, reserve one scan
-   context and one entire ID bank for tile A. The first scan is exposed.
-2. **Overlap.** Once A publishes, main warps gather A and run attention.
-   Index warps scan B into the other ID bank. Tentative winners cannot
-   start attention. A and B may have different cache views.
-3. **Refill.** After B's last operand and weight reads, its selector can
-   finish independently. If A has retired, reserve A's freed ID bank for C
-   and stage C's Q and initial Keys during B's drain. C cannot issue until
-   B has published and the selector has released its state.
-4. **Drain.** The last tile still pays for all its attention outputs.
-   A stalled reader holds its ID bank. If neither bank is free, defer the
-   next refill without blocking the current selector or reader.
+The warp-specialized software side uses one control warp per persistent
+CTA. Its elected lane submits an eight-row descriptor and waits for its
+generation. The warp has ordinary scalar control state only. The sequencer
+expands the scan without a per-fragment instruction from the warp.
+The stock attention warps run in the subsequent phase. Compare any
+future same-SM overlap variant with its own physical storage, tensor
+arbitration and complete output timing.
 
-A ticket names a CTA-local ID bank and generation. A release sampled at
-edge `e` makes the resource available at `e+1`. Keep separate descriptor
-latches for the reader, finalizing scan and pending refill. The latter
-two share one datapath. At most two tickets are live. No kernel inherits
-a ticket from another CTA. Single-token decode has no independent successor
-in the same request. Never count future tokens, projection or MoE as free
-overlap.
+1. **Acquire.** The grid owns the SMEM arena through the scan. Accept a
+   tile only when the prior publication and all outstanding replies have
+   retired. A busy submission changes no state. Bind eight consecutive
+   rows of one request, layer and immutable cache epoch. The descriptor
+   supplies split Q, Key and scale pointers, weights, output base,
+   first absolute position, prepared length, row stride and generation.
+   Validate ranges with widened arithmetic before admitting reads.
+2. **Stage.** Load Q, scales and weights once. Read the union of legal
+   Keys for the tile and mask each row independently. A short final
+   group zero-fills invalid lanes locally. Suppress out-of-range fetches
+   and exclude invalid scores from ranking. An empty row produces all
+   padding. Short tiles may mask inactive rows while reserving all eight
+   positions. The timing study covers full eight-row tiles only.
+3. **Execute.** Reserve a complete 512-cycle frame before its first Q
+   prefetch. The reservation includes all late grants, result slots,
+   reduction beats, rank writes and future slice takeovers. A future
+   takeover needs a guaranteed release edge before the next write.
+   The SMEM arbiter and local writeback must honor reservations. Missed refill
+   deadlines insert empty frames before admission. Outstanding work
+   continues on physical time, including the previous frame's grants at
+   offsets 0 and 8 of the next frame. The selector and refill engine make
+   progress independently. Do not freeze a reader while older results can
+   still overwrite its source.
+4. **Publish.** Finish all merges and write ascending logical IDs into
+   the existing int32 output, padded with −1. Fence all ID stores before
+   signaling success. A later consumer acquires at kernel completion.
+   A reply must match the tile generation, logical group, plane and beat.
+   Retire or discard late replies before reusing a tag. A fault drains
+   accepted work and suppresses success. A resource released on edge e
+   can first be used by its next owner on edge e+1.
 
-### CTA admission
+## Tensor Core supply
 
-The [attention control](../../experiments/level2-sm120/e04-validation/rtx5090/sparse/attention.cu)
-uses two CTAs per query. The proposed persistent CTA runs their two 32-head
-slices **sequentially**, reusing the same 384-thread main body and panel
-space. Charge two KV traversals per query. Preserve the main body's 384-way
-barriers in a separate participation mask. The four index warps synchronize
-among themselves and exchange tickets with the main body.
+Use 16 Keys as M and eight heads as N, matching the orientation of the
+[original MXFP4 loop](https://github.com/flashinfer-ai/flashinfer/blob/4f3c43cf9029a5028fb0b8e039e91f75b44d6fee/flashinfer/experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh#L2148-L2223).
+All eight queries reuse the same staged Key group. One row takes 64
+cycles. A row's 4,352 B of Q and scales are reread once per sixteen
+Keys, halving the Q bandwidth of an eight-Key mapping.
 
-Budget 168 registers per main thread, or 64,512 registers. Uniformly
-allocating 168 to all 512 threads would require 86,016. Give the four
-control warps a separate 16-register-per-thread file and a restricted
-instruction subset. Charge 8 KiB plus its ports and context selection.
-Check allocation granularity, spills and the compiler's register controls
-on the fused body. Use the existing 97,936 B main shared layout, leaving
-3,440 B for barriers and metadata. Route gathered sectors into the existing
-operand stages. Adding another pair of panels would exceed the CTA limit.
+For R adjacent rows, the minimum steady Key traffic at full issue is
+`170 × clock_Hz × 68 / (4 × R)` bytes per second without inter-SM reuse.
+At 2,895 MHz, four rows require 2.092 TB/s and eight require 1.046 TB/s.
+Four rows exceed even the raw memory interface. Eight is the smallest
+power of two that fits the assumed useful service. More rows reduce Key
+traffic but grow the resident Q and winner arrays. None of these averages
+guarantee that the right Key arrives on its reserved cycle.
 
-Two packed panels need `2 × 64 × 584 = 74,752` B. Holding 32 KiB of
-attention Q alongside them would require 107,520 B. Stage Q in the second
-panel's space during the opening, then move it to compute registers before
-the next panel arrives. Across eight compute warps, one copy of Q and
-one FP32 output accumulator per element consume 32 and 64 registers per
-thread respectively. Keep those within the main-thread budget. Verify
-fragment replication, any unpacking scratch and the last Q read before
-enabling the alias. Missing this handoff stretches the next panel deadline.
+| Interface | Payload per SM-cycle |
+| --- | ---: |
+| SMEM to Q inputs | 68 B |
+| SMEM to weight staging | 4 B |
+| SMEM to fresh Key staging | 2.125 B |
+| Four physical tensor inputs after broadcast and reuse | 204 B |
 
-## Shared tensor schedule
+Each grant consumes 544 B of Key and 272 B of Q including scales. The
+last row of the table counts the same Key half again at each destination.
+Two different half-groups may be needed on an edge. Give both Key halves
+independent local distribution paths, with two live 1,088 B groups across
+a boundary. Each grant captures its full operand payload. If the tensor
+input cannot do so, hold the stage longer and rerun the lifetime check.
 
-One group consists of eight Keys for one row. A round covers the same eight
-Keys for every row in the tile. Partition `w` owns heads `16w..16w+15` of
-each index row. Its index warp queues a bounded chunk command. A sequencer
-issues the first half for two independent rows before returning to the
-first row's dependent accumulation. Every tensor instruction still
-needs a physical grant. This dispatch path and its operand buffers are new
-hardware. Do not assume a stock warp can sustain the grant rate.
+### One shared-memory transaction per cycle
 
-| Instruction | Per-unit dispatch interval | Result latency | Other restriction |
-| --- | ---: | ---: | --- |
-| Index MXFP4 m16n8k64 | 16 | 25 | Two dependent steps per CSA group |
-| Dense E4M3 m16n8k32 | 16 | 32 | At least 32 cycles between K32 grants on that unit |
-| Dense BF16 m16n8k16 | 32 | 32 | Consumes two 16-cycle slots |
+Assume a reserved service of one aligned 128 B line read **or** write per
+SM cycle, with 32-bit write masks and next-edge visibility. Use 32 banks
+of four bytes per line. This is a new arbitration and routing contract
+against the existing array. Native vector load throughput alone cannot
+validate a mixed read/write schedule.
 
-Use the [model service rules](../../model/rtx5090/README.md#instruction-and-shared-memory-timing)
-and [instruction forms](../../model/rtx5090/sass_primary_hints.rules).
-The following times are proposed issue edges under ready operands. A missed
-deadline stalls the affected schedule. Never issue two clients to one unit
-on an edge or advance an unaccepted instruction.
+For a 16-cycle slot starting at `u`, the following phases service the
+grants at `u+16` and `u+24`. The stagger lets each unit overwrite its
+single 272 B Q latch after the previous grant captured it.
 
-### A four-row round
-
-| Relative cycle per partition | Work |
+| Phase within slot | Reserved line operation |
 | --- | --- |
-| 0, 16, 32, 48 | A step 0, B step 0, A step 1, B step 1 |
-| 64 | Optional main grant. Let d be 0, 16 or 32 cycles according to the grant. |
-| 64+d, 80+d, 96+d, 112+d | C step 0, D step 0, C step 1, D step 1 |
-| 128+d | Optional second main grant. Start the next round after its service interval. |
+| 1, 2 | Two 128 B Q value reads for partition 0 |
+| 4, 5 | Two Q reads for partition 2 |
+| 9, 10 | Two Q reads for partition 1 |
+| 12, 13 | Two Q reads for partition 3 |
+| 14 | Four 16 B scale fragments and two eight-head FP32 weight groups |
+| 3, 7, 11, 15 | One selector read or write each |
+| 6 | Stage the next Key group on slots 1 through 9 of the frame |
+| 8 | Deposit a later Key group on slots 0 through 8 of the frame |
+| 0 | Masked 64 B rank write at row start +144, otherwise idle |
 
-The index-only period is 128 cycles, or 32 cycles per eight-Key group.
-The two steps for a row are 32 cycles apart. A four-entry accumulator
-ring allows the next group to start before the previous result drains.
-Allocate on step 0. Each 2 KiB entry has four 512 B warp fragments.
-Forward partial results to step 1 and hold the final fragments until the
-epilogue's last read. A write at cycle 57 can first be read at 58.
-Without main grants, epilogue reads span `[58,90)`, `[90,122)`,
-`[122,154)` and `[154,186)`. The next A starts at 128 and the next B
-at 144. Two banks would already collide when C starts at 64.
+At setup, gather the split input planes into 32 records of nine lines.
+Record `m` holds the four Q fragments for logical phases `m,m,m−1,m−1`
+in partition order, modulo 32. Logical phase `4r+i` selects query row r
+and local phase i. Its two weight groups are `2i` and `2i+1` of row r.
+The 16-byte scale fields follow their own fragments. The eight value
+lines use the same order as the table. This packing occurs once per tile
+inside the SM. The external cache layout stays unchanged.
 
-Each warp gets a 64 B/cycle Q bank. Prefetch its 544 B half fragment
-including scales in nine cycles into alternating latches. Broadcast the
-same 272 B Key half to all four partitions from one staged eight-Key
-group. A 64 B/cycle Key port stages both halves in nine cycles. Preserve
-the current group through its final use while loading the next. Budget
-the full-width accumulator feedback and forwarding path separately from
-these operand ports.
+Each frame reserves 288 Q and metadata beats, nine Key reads, nine
+Key writes, eight rank writes and 128 selector beats. **442 of 512**
+cycles are allocated. One phase cannot borrow from another until the
+original owner has explicitly surrendered it.
 
-### Main grants and readiness
+### Refill and release
 
-The [CSA fixture](../../experiments/level1-rtx5090/shared-baseline/reference.py)
-has 640 attention entries at the target shape. Each 32-head slice processes
-ten 64-entry panels. The per-panel counts below divide the work evenly
-among four units. Keep QK order, the tile-local softmax and sink, weight
-rounding and the original XV reduction order.
+One Key slot contains eight 128 B value lines and a half-valid scale line.
+Prime eight slots. For group g starting at t, stage its nine lines at
+`t−512+22+16b` for b from 0 through 8. The previous user of this local
+latch has its last grant at `t−512+8`. The eight-entry SMEM ring can
+release slot `g mod 8` by t. Request g+8 at t. In the no-stall example
+its responses are deposited at `t+6×512+8+16b`, well before staging.
+Inactive beats need no external read. Keep separate receipt bits and
+accept responses independently of new issues.
 
-| Work per panel per physical unit | Formula in warp MMAs | Grants |
-| --- | --- | ---: |
-| BF16 QK | `32 × 64 × 512 / (16 × 8 × 16 × 4)` | 128 K16 |
-| FP8 XV | `32 × 64 × 448 / (16 × 8 × 32 × 4)` | 56 K32 |
-| BF16 XV | `32 × 64 × 64 / (16 × 8 × 16 × 4)` | 16 K16 |
+This assumes pipelined requests and credit-controlled response service.
+Keep early beats upstream. The two transfer lines cover a bounded local
+handoff. A slot for beat b admits only the oldest outstanding group
+missing b. If that source is late, leave the slot unused and retry one
+frame later. A younger response cannot bypass it or block delivery of
+the oldest beat. Require separate progress for the head of each stream.
+The complete group must be visible at the start of the staging frame.
+Otherwise keep the group and its tags live and move staging and its
+dependent grants back by a frame. A late beat of group 8 therefore
+delays the corresponding beat of group 9 as well. Never advance the
+logical cursor on an empty frame. A fabric unable to defer responses
+needs additional queue storage.
 
-Each row consumes 11,520 K16 and 4,480 K32 grants across the SM. The
-shared dispatch cost is **110,080 cycles per row** even with perfectly
-ready main warps. Add this cost to the scan demand. Taking the larger of
-the two isolated times would count shared slots twice.
+## Two local accumulator entries per partition
 
-Allocate 2,040 rounds per 32-head pass. Reserve 360 rounds at the start
-for Q and the first panel. Then repeat the schedule below ten times.
+For frame start t, row r and partition p, let `s = t + 64r` and
+`b = s + 8p`. Every unit executes the following sequence. The high
+and low labels refer to head groups, independent of the K dimension.
 
-| Rounds | Main work in those rounds |
-| ---: | --- |
-| 64 | Two QK grants per round per unit |
-| 32 | No main grant. Allow softmax and weight conversion. |
-| 36 | Two XV grants per round per unit, FP8 first and BF16 last |
-| 20 or 180 | Allow the next panel to become ready after panels 0–8. After panel 9 allow 180 rounds for output writes. |
+| Grant | Keys | Heads | K range | Destination |
+| --- | --- | --- | --- | --- |
+| b | 0–15 | 8p through 8p+7 | 0–63 | Low partial |
+| b+16 | 0–15 | 32+8p through 39+8p | 0–63 | High partial |
+| b+32 | 0–15 | Same low heads | 64–127 | Low final |
+| b+48 | 0–15 | Same high heads | 64–127 | High final |
 
-Thus one pass costs `360 + 9 × 152 + 132 + 180` rounds. Eight passes
-serve four rows. Another 64 index-only rounds complete the 16,384-round
-envelope. Suppress masked operations and all out-of-range reads, but
-charge their reserved slots. With no previous tile omit all main grants.
-The gaps allow independent work. They do not guarantee it fits. Ready
-bits cover translations, panel data, scoreboard dependencies and scalar
-work. A late client stretches the calendar. Reassign a missed slot only
-if the pending work is rebooked and charged. Serve the oldest ready
-client first on recovery, then resume the recorded step. A warp waiting
-on a response cannot reserve a unit needed to produce that response.
+Each local entry holds 16 × 8 FP32 values. It accepts a 512 B result
+burst, feeds the next K64 directly and later supplies one 64 B slice per
+reduction beat. The two entries have independent access. A low feedback
+read can coincide with a high reduction read. The peak result width and
+the two-half Key distribution network are physical design risks.
 
-### Other widths and the final wave
+| Slot on one partition | First write | Feedback | Final write | Inclusive reduction reads | Next first write |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low, relative to b | 25 | 32 | 57 | 64–71 | 89 |
+| High, relative to b | 41 | 48 | 73 | 96–103 | 105 |
 
-Full waves cover 170 SMs × 4 consecutive queries. After 48 such waves,
-128 queries remain in the last request. Spread them across 128 SMs,
-one query each. On these SMs grant K64 at offsets 0 and 32 in a 112-cycle
-round. The previous tile's two main grants fit at 48 and 80, with the same
-panel order. The remaining 42 SMs finish their previous four rows. Charge
-all 170 consumers. Finish the 128 singleton rows with a separate attention
-drain. Reserve the same two 2,040-round passes for this final consumer
-at 112 cycles per round with no index traffic. Do not round 8,192
-four-row tiles down to 48 waves.
+Reserve future writes when admitting the frame. The physical slot changes
+owner on the first write. This permits a new first grant before the prior
+row's last read. The tightest gap is two cycles. Without the 8p skew the
+high slot on partition 3 would be overwritten at s+105 while its reader
+still needs it through s+127. One entry per unit also fails. The high
+partial arrives before the low result has drained.
 
-For other CSA tile widths, mask unused rows in the four-row template.
-Short contexts must pay for any main work still outstanding at the end
-of the scan. The target calendar is specific to B32/512K. For DSA use
-one row, four increasing K32 steps per warp, at least 32 cycles between
-steps and an explicit wait for each result. Hold the accumulator until
-all heads finish. Run main work serially if no legal overlap is available.
-The CSA speedup test makes no DSA timing claim.
+Keeping this feedback local avoids sending 128 B of writes and 128 B of
+reads per cycle through the operand SRAM. The schedule assumes a fixed
+25-cycle return. The checker exercises both ends of the fixed-latency
+window, 24 through 31. At 23 cycles the high overwrite shares edge 103
+with the previous read. At 32 the partial arrives on its feedback edge.
+Variable return latencies require explicit arbitration and revalidation.
 
-## Scoring and exact selection
+## Ordered reduction and exact selection
 
-### Preserve the score order
+Start at s+64. For head group h from 0 to 7 read two consecutive Keys
+per cycle for eight cycles. Beat j at `s+64+8h+j` consumes Keys 2j and
+2j+1, heads 8h through 8h+7. Read from partition `h mod 4`, low entry
+for h below four and high otherwise. This consumes 16 complete dots
+per cycle. Hold the group's eight weights for all eight pairs.
 
-The CSA epilogue reads two Keys × eight adjacent heads per cycle. Rotate
-through four Key pairs before revisiting a partial sum. Require a four-cycle
-or faster FP32 recurrence or charge the stall. Follow
-[ordered_head_scores and check_index](../../experiments/level1-rtx5090/shared-baseline/reference.py#L135-L187).
-Apply ReLU before multiplying by signed weights. Round each odd product,
-then combine the even product with it using a single final rounding.
-Accumulate the eight tiles in order for each of four lanes. Finish with
-`(0+1)+(2+3)`. A balanced 64-input sum can change the winners. Verify
-the dots and scores as well as the output IDs.
+Follow the [ordered FP32 reference](../../experiments/level1-rtx5090/shared-baseline/reference.py#L135-L178).
+Apply ReLU before signed weighting. For each adjacent head pair, round
+the odd product to FP32, then fuse the even product with it. Accumulate
+eight such terms in order in each of four lanes per Key. Finish with
+`(lane0 + lane1) + (lane2 + lane3)`. Each beat requires 16 clamps, eight
+multiplies, eight FMAs and eight ordered adds. Provide a separate final
+tree accepting two Keys per cycle during the last eight beats. Consecutive
+updates to the same partial are eight cycles apart. Require feedback
+ready by that revisit, or stall before reservation. The first group
+initializes new sums without reading the previous row.
 
-For DSA fold query scaling into the FP32 head weights. Apply ReLU to each
-dot, weight each result, sum with an adjacent-pair tree, then multiply by
-the Key scale. Round each operation to FP32, nearest even. Require a
-matched DSA software scorer before claiming equivalence.
+Allow 16 cycles from the final group read to a rank. Two scores per
+cycle arrive at s+136 through s+143. Pack the 16 ranks and write at
+s+144. A two-row weight buffer and one 16-rank pack suffice. Invalid
+lanes consume their reserved time and never enter selection.
 
-### Bounded storage with continuous admission
+### Bank reuse and cutoff ties
 
-Normalize signed zeros to +0. Complement all bits of a negative FP32
-score or flip the sign bit of a nonnegative one. Larger unsigned ranks
-win. Break ties by larger logical ID. A nonfinite score faults the tile
-before successful publication.
+Use nine rank-only slices of 512 words. Eight collect and one is spare.
+Each sealed slice records the first logical ID and length. One winner
+slice per row holds 512 pairs of full 32-bit rank and ID. Normalize
+signed zero, invert all bits of a negative finite FP32 score and flip
+the sign bit of a nonnegative one. A nonfinite valid score faults the
+command. Larger rank wins, then larger ID. Winners stay in ascending ID
+order.
 
-Give each active row two K-tuple collection banks and two K-tuple winner
-banks. A tuple contains a 32-bit rank and a 32-bit logical ID. The same
-8,192 tuples serve four CSA rows or one DSA row. Each bank has four
-single-port stripes, selected by tuple offset modulo four.
+The first block lengths in row order are **64, 512, 128, 448, 192, 384,
+256, 320**. Subsequent blocks contain 512 scores except for a short
+tail. A regular close switches to the spare and seals the old slice.
+Regular closes are at least 1,920 cycles apart. A final close needs no
+replacement. Run the last regular job before draining the eight finals.
 
-1. Collect consecutive **visible** scores in ID order, without a
-   distribution-dependent gate. Close a block after K tuples or at the
-   causal end. Copy the first block to winner bank 0. Empty rows need
-   no block.
-2. For block b greater than zero, read the previous winners followed by
-   collection bank `b mod 2`. Read four tuples per beat. Four byte passes
-   from most to least significant select the Kth rank. Each lane has a
-   private 256-bin histogram with 16-bit counters and same-bin forwarding.
-   Count only ranks matching the prefix selected so far. Combine the four
-   lanes and walk bins from high to low, subtracting larger counts from
-   the remaining rank.
-3. In a fifth pass discard lower ranks and the **earliest** excess cutoff
-   ties, including ties within a beat. Pack up to four survivors per cycle
-   into winner bank `b mod 2` with a rotating stripe offset. The write
-   bank is disjoint from both sources. The other collection bank can
-   accept the next block. Flip the winner pointer and release the closed
-   collection bank after the last write.
+Each merge reads the old winners before the new ranks. Four byte passes
+find the cutoff from high to low using four 256-bin, 16-bit histograms.
+Forward same-bin updates. Visit and clear eight bins per lane per cycle.
+The fifth pass drops lower ranks and the earliest excess ties. IDs in
+the incoming block increase from its starting ID. Older discarded
+entries already have at least 512 better entries in their prefix.
 
-Each discarded tuple has at least K better tuples in the processed prefix.
-The stable pass preserves ascending IDs. At completion publish `min(K,V)`
-IDs in that order and pad to K with `-1`. For K=2, scores
-`[3,1,1,1,4]` leave IDs 0 and 3 after the second block. The short final
-block replaces ID 3 with ID 4. No early selection authorizes attention.
+On the reserved selector port, read at most 16 tuples per line. Select
+one half on a rank-only read. Latch on the next edge and process four
+tuples per cycle on edges +2 through +5. Two read latches cover the
+overlap. Prefer a complete packed output line on the next eligible
+slot, then issue reads. Flush the last partial line after pending reads.
+At most 15 earlier survivors and two groups of 16 can be live. Three
+output lines suffice. A store can overwrite only previously consumed
+winners. At most 64 reads per pass and 32 stores give 1,591 cycles
+including phase alignment, clear and walk. Reserve **1,664 cycles** per
+job for handoff and control. Charge nine jobs plus 128 cycles after the
+last frame before exporting IDs. Missed deadlines extend execution.
 
-### Service budget and backpressure
+## Storage and physical cost
 
-One shared engine handles a full CSA merge in a proposed **1,536 cycles**.
-Budget five scans of 1,024 tuples at four tuples per cycle, four 32-cycle
-histogram walks at eight bins per cycle including clear, and 128 cycles
-for resets, pipeline drain and handoff. Scan and clear all bins even if
-the cutoff is known early. Charge the same bound for a copy or short
-merge. A flat stream receives the same service as any other distribution.
-DSA has up to 4,096 inputs per merge and needs a separate 5,376-cycle
-budget under the same service assumptions.
-
-The four CSA rows close once per 64 rounds. Even without foreground grants
-that gives 8,192 cycles for four jobs consuming 6,144. The 16-tuple FIFO
-accepts two scores per cycle for four cycles after a 16-cycle epilogue
-pipeline allowance. Reserve space before draining an accumulator. If the
-next collection bank is occupied, stall that row, then the epilogue and
-new index grants. No merge waits on a future score or a consumer panel.
-
-Budget 13,312 cycles after the last round. Two outstanding blocks per row
-cost at most 12,288 cycles, four ID exports at four IDs per cycle cost
-512 and 512 remain for residual pipeline work and publication. At most
-two blocks per row are needed because a third block cannot begin until
-the first collection bank is free. Check the last full block immediately
-followed by a short one. A missed service target extends the drain.
-
-## Programming and delivery
-
-Use a contiguous array of one to four 64-byte, 64-byte-aligned little-endian
-row descriptors. Pointers are device addresses. Keep the descriptor, inputs
-and mapping epoch immutable through retirement.
-
-| Offset in bytes | Fields |
-| --- | --- |
-| 0, 8, 16, 24 | Four u64 pointers to Q values, Key values, FP32 weights and a 64-byte view |
-| 32, 36, 40, 44 | Four u32 values for absolute position, prepared count, sequence and epoch |
-| 48, 50, 51 | u16 K, u8 profile (0 DSA, 1 CSA), u8 hint percentage (0 disables, otherwise 1–100) |
-| 52, 54, 56 | u16 multicast group (0 private), u16 reserved zero, u64 row cookie |
-
-The view holds eight u64 words for Q scales, Key scales, local and global
-page tables, local and global pool bases, and the two pool sizes in bytes.
-Layer, address space, shared offsets, table extents and attention Q/output
-bindings come from the CTA launch. Validate all bounds with widened
-address arithmetic. Match the [fixture's split value and scale planes](../../experiments/level1-rtx5090/shared-baseline/batch.py).
-Do not silently repack the whole index cache.
-
-| Proposed intrinsic | Acceptance and effect |
-| --- | --- |
-| `idx.cfg(desc, rows)` | An elected lane atomically reserves a free ID bank and input context for a compatible tile, or returns busy without changing ownership. The ticket covers all rows. |
-| `idx.fill(ticket, first, count)` | Queue a contiguous Key chunk into a free bank. Advance the cursor on acceptance. Mark readable only after value and scale replies are visible. |
-| `idx.mma(ticket, first, count)` | The four index warps enqueue matching chunk commands. The sequencer expands each eight-Key round into the ordered row and dimension steps above. One pending chunk per partition may look ahead. Every partition must agree before the first grant. |
-| `idx.commit(ticket)` | Seal after the last required command is accepted. Wait for all groups, exactly V scores per row, final merges and ID writes. Release-publish counts and IDs once per tile. |
-
-Require positive in-range counts, eight-aligned starts and counts divisible
-by eight except at the end of the union. Bound fills by the segment and
-bank size. An all-empty tile can commit directly. Match delayed replies
-by ticket, chunk, row and step as applicable. Nonblocking fills must leave
-room to issue the operation that frees the current bank. Retry busy requests
-without replaying accepted work. No pending refill can overwrite live
-accumulators or reuse the old selector state.
-
-### Confirmed paged gather
-
-Acquire the committed ticket before reading IDs. Walk the causal local
-window first and the ascending compressed IDs second. For ID j, use
-`p = table[j // 64]`, `s = j % 64`. DSA uses the global table only and
-byte offset `(64p+s) × 1152`. For [packed CSA pages](../../experiments/level1-rtx5090/shared-baseline/reference.py#L280-L308)
-use page base `base + 37376p`. Fetch 576 bytes at `576s` and eight footer
-bytes at `36864 + 8s` relative to that base. A per-token stride of 584
-would read the wrong payload at slot 1.
-
-Reserve one of two existing stage destinations before fetching a panel.
-The gather engine can track 96 outstanding 32-byte sectors plus separate
-translation credits. Merge identical requests only when all destination
-tags fit. Otherwise issue a separate request. Retire a sector after all
-its writes, independently of completing the whole panel. A full table
-must still accept replies. Preserve every occurrence and both head passes.
-
-Signal readiness after the last write using the ticket, row, head slice,
-panel ordinal, valid count and physical stage phase. Toggle phase on
-every reuse including row boundaries. Main warps acquire the matching
-phase and send one acknowledgement after all readers finish. A stalled
-panel 0 permits panel 1 to fill but prevents panel 2 from overwriting it.
-A zero global count does not skip the local window. Release the ID bank
-after the final acknowledgement and output write of the last row.
-
-On fault, wake waiters with error, suppress successful completion, drain
-requests and retry affected work in software. Ignore stale replies for
-publication. Drain before generation wrap, page reuse or CTA exit.
-Optional prefetch is **off** in the static schedule. For P greater than
-zero, the first nonfinal merge with `100 × scores_seen >= P × V` may
-hint up to 16 surviving IDs to L2. Use 64-bit arithmetic. Drop hints under
-pressure. They never target CTA storage or signal a panel. Recheck final
-IDs even on a hit. Cancel queued hints on teardown and drain accepted
-translations and reads with demand priority.
-
-## Key reuse and memory deadlines
-
-Use three 8.5 KiB Key banks. A full CSA chunk contains 128 Keys and
-occupies 272 sectors of 32 B. Reserve destinations for all three chunks
-at setup. While consuming one, fill the next two. The last operand read
-releases the bank, with reuse on the following edge. A full chunk lasts
-at least 2,048 cycles in a four-row wave and 1,792 in the singleton wave.
-At the fastest cadence, two chunks of lead time give 4,096 or 3,584
-cycles respectively between releasing a bank and needing its next chunk.
-Subtract issue and staging time. At 272 sectors per full chunk, reserve three
-272-bit receipt maps and track destination credits independently from
-the gather table. Shorten DSA fills to 64 Keys per bank.
-
-### Multicast and arbitration
-
-Group adjacent SMs by address space, layer, request, epoch, Key and scale
-bases, and format. Align groups to the request's tile ordinal. Four-way
-delivery gives 43 source streams for a 170-SM wave and 32 for the final
-128 singles. The four rows **within** an SM share their Key even if
-cross-SM fanout falls to one. Charge every destination at the network
-leaves. Each active SM needs up to 544 B per 128 cycles for four rows
-or per 112 cycles for a singleton. This fabric extension is part of the
-cost.
-
-Keep at most four 4,096-entry segments per logical group. Snapshot a
-consumer mask per segment, dropping rows past their causal end. Send a
-line only to destinations with fill credit. Clear a bit on that member's
-last required reply or explicit exit. Release a zero-mask record on the
-next edge. If a member blocks the window for 4,096 cycles without progress,
-detach it and resume privately without duplicating accepted reads. Directory
-overflow also uses private reads. Late readers may miss. No attention
-consumer waits at a chip-wide barrier.
-
-For the publication model's 128 slices and 24 ways per set, start with
-12 ways for confirmed KV and translations, ten ordinary ways and two
-streaming ways. This is 48 / 40 / 8 MiB. A four-segment CSA window uses
-1.0625 MiB per distinct prefix. Eight such prefixes already exceed the
-streaming quota. Multicast must work on outstanding reads. No segment
-mask pins cache data or guarantees a hit.
-
-At each controller prefer foreground demand, then urgent fills, normal
-fills and optional hints. Limit normal bursts to 4 KiB, reconsidering
-demand at each transaction. Promote a fill on a main-row wait or after
-256 controller ticks including source queue time. Reserve demand and
-urgent credits. After 31 eligible losses to foreground traffic, grant
-the oldest urgent request. Rotate within classes including page walks
-and writes. Return traffic uses independent credits. Sample queue depth
-every 64 controller ticks. Halve hint admission at 50%, drop hints and
-halve normal admission at 75%, and admit only demand and urgent traffic
-at 90%. Progress requires eventual memory service and fair consumers.
-
-### Static bandwidth check
-
-The test charges one useful 32 B sector per four DRAM ticks per controller,
-or `16 × 32 × 13.801 / 4 = 1766.528` GB/s before a bandwidth multiplier.
-Use the release profile's clocks and verify its atom accounting in replay.
-Charge all sectors against GDDR7 except explicitly shared Key reads.
-Do not award L2 hits for speculative or repeated KV.
-
-For each 32-head pass, charge a total of 480 KiB per consumer. One entry
-needs 18 payload sectors and up to one footer sector. A 64-entry panel
-therefore needs up to 38 KiB plus 2 KiB for one page-table sector per
-entry. The opening also needs 32 KiB of attention Q. Use the following
-transfer deadlines, including padding for other metadata.
-
-| Interval | Rounds | Foreground budget per active consumer |
+| Existing SMEM region | First byte | Bytes |
 | --- | ---: | ---: |
-| Before the first QK | 360 | 74 KiB for Q, first panel and metadata |
-| Each of nine panels with a successor | 152 | 41 KiB for the next panel |
-| Final QK through XV | 132 | 4 KiB for residual traffic |
-| After the final XV | 180 | 33 KiB for output and LSE |
+| Q, scale and weight records | 0 | 36,864 |
+| Eight padded Key slots | 36,864 | 9,216 |
+| Nine rank slices | 46,080 | 18,432 |
+| Eight winner slices | 64,512 | 32,768 |
+| Descriptors and views | 97,280 | 1,024 |
+| **Total** | | **98,304** |
 
-For each interval add `544 × rounds × source streams` Key bytes. Take
-the larger of its scheduled cycles and the rounded-up transfer time plus
-a 1,024-cycle response allowance. Charge a continuous Key reservation even
-for chunks staged at setup. At 80% bandwidth this allows about 488 B per
-core cycle across the chip. An opening of only 64 index rounds would give
-8,192 cycles to supply over 12 MiB of foreground data. It fails even
-without Key traffic. The longer opening fixes that budget by moving
-index-only work forward. The singleton wave can still stretch at later
-panel deadlines.
+This leaves 3 KiB below the [99 KiB opt-in CTA limit](https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html#occupancy).
+The original attention CTA uses 97,936 B by itself. The two allocations
+have disjoint lifetimes. Reserving both in the same SM would erase the
+storage saving.
 
-This test checks byte budgets. It assumes the panel being processed can
-overlap the next fill, responses make progress and the fabric can serve
-all destinations. Check per-channel imbalance, burst alignment, late
-translations, stage reuse, 96-sector occupancy and queueing separately.
-For example, a run of misses with 1,024-cycle latency permits at most
-`96 × 32 / 1024 = 3` B/cycle per SM through the gather table. Longer
-latency or fewer independent slots can stall an otherwise legal calendar.
+| Additional local data per SM | Bytes |
+| --- | ---: |
+| Eight independent 512 B accumulator entries | 4,096 |
+| Histogram counters | 2,048 |
+| Two input and three packed selector lines | 640 |
+| Four Q latches with scales | 1,088 |
+| Two broadcast Key groups with scales | 2,176 |
+| Two rows of FP32 weights | 512 |
+| Sixteen sets of four FP32 partial sums | 256 |
+| Rank pack | 64 |
+| Two transfer lines shared by fill and export | 256 |
+| **Total** | **11,136** |
 
-## Cost
+The two local arrays account for 6 KiB if implemented as SRAM. The
+other 4.875 KiB is explicitly staged data. These are logical payload
+counts. Price the sequencer, tag and receipt state, address generation,
+arithmetic pipeline registers, extra muxes, clocking, port widths and
+buffering for actual network jitter separately. Do not convert these
+small, wide banks to die area using L2 density. Confirm macro dimensions,
+timing, power and area against the 170-SM RTX 5090 configuration.
 
-| Added data per SM | Reference KiB | Compact KiB |
-| --- | ---: | ---: |
-| Four CSA Q vectors per head, scales and signed weights | 18 | 18 |
-| Key banks | 25.5 | 17 |
-| Incoming scores | 32 | 10 |
-| Winners | 32 | 16 |
-| Published IDs | 16 | 8 |
-| **Q, Key, selection and ID arrays** | **123.5** | **69** |
-| Four accumulator entries with parallel feedback | 8 | 8 |
-| Q half-fragment and full Key group latches | 5.3125 | 5.3125 |
-| Four histograms and 16-tuple input FIFO | 2.125 | 2.125 |
-| Eight-tuple compaction buffer | 0 | 0.0625 |
-| Index warp register file | 8 | 8 |
-| **Data subtotal** | **146.9375** | **92.5** |
+## Evaluating utilization
 
-### RTX 5090 area estimate
+Use the same 32 requests throughout. The grid assigns 4,096 eight-row
+tiles to 170 SMs in 24 full waves and a final wave of 16. The model pads
+to 8,192 Key groups per tile. The numerator counts only valid query-Key
+pairs, including causal tails. The denominator charges four tensor
+partitions on every SM through launch, fill, dephasing, idle frames,
+selection drain and ID export. With T total scan cycles the useful
+fraction is `4 × visible_pairs / (170 × T)`. Report it separately from
+the fraction of cycles reserved for MMA, from hardware performance
+counters and from the elapsed time of the complete operator.
 
-Use the [GeForce RTX 5090 configuration in NVIDIA Table 3](https://images.nvidia.cn/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf#page=46)
-for timing and sizing. Model one extension for each of **170 enabled SMs**
-and express incremental area relative to the original **750 mm²** TSMC
-4N die. This assumes 170 physical copies of the extension. If every SM
-site on a full GB202 receives the hardware before binning, scale the
-replicated cost by `192 / 170`. Disabling an SM does not reclaim silicon.
+For a reproducible service point use 2,895 MHz and 80% of the staged
+1,766.528 GB/s interface. Sweep the clock and service independently.
+Offset each SM by three cycles times its wave ordinal. One Key response
+needs eight four-sector beats and a two-sector scale beat. Across all
+170 SMs the fixed return pattern requires at most 14 useful 32 B sectors
+on one cycle and 94 in any eight consecutive cycles. There is no assumed
+cross-SM multicast or cache discount. Average bandwidth alone cannot
+guarantee these deadlines. Per-channel imbalance, translation and network
+queues still need measurement.
 
-| Capacity on the RTX 5090 | Reference | Compact |
-| --- | ---: | ---: |
-| All added data across 170 SMs | 24.39 MiB | 15.36 MiB |
-| Q, Key, incoming, winner and ID arrays only | 20.50 MiB | 11.46 MiB |
+Charge 5,500 cycles once for launch. In setup and export, visit at most
+`floor(sectors_per_cycle/4)` SMs per cycle, one 128 B line each. The
+visit period is the larger of 16 and the number of such batches of
+active SMs. Allow 368 visits per SM for setup, including descriptors,
+repacking and eight initial Key groups. Allow 129 for export, including
+two winner reads per output line and a publication record. Add 1,024
+cycles of response allowance per phase and a 512-cycle priming frame.
+The transfer lines and masked writes support plane packing between
+visits. These are explicit service assumptions. If the per-cycle sector
+test fails, the checked calendar is unavailable.
 
-The 37.05% reduction describes logical capacity. The existing CTA has
-only 3,440 B left before metadata. Neither design borrows cache ways or
-assumes spare RF ports.
+### Reproduce the static tests
 
-For an optional same-die estimate, measure the two L2 regions on the
-GB202 side of the [annotated die photograph](https://www.tomshardware.com/pc-components/gpus/gb202-die-shot-beautifully-showcases-blackwell-in-all-its-glory-gb202-is-24-percent-larger-than-ad102).
-Exclude the memory controllers and central gap. Let f be their combined
-fraction of the die. Both regions together contain 128 MiB of physical
-L2, of which the 5090 enables 96 MiB. Divide the photographed area by
-the physical capacity so each byte and its area cover the same silicon.
-
-```text
-array MiB = 170 × array KiB per SM / 1024
-L2-equivalent array area in mm² = 750 × f × array MiB / 128
-```
-
-This estimates the five array groups at the gross L2 region density.
-L2 has its own tags and control. Small SM-local banks have different
-ports, utilization and timing. The estimate can err in either direction.
-It excludes the RF, accumulator, latches, histogram, FIFOs and new logic.
-
-For [physical comparison](../../experiments/level3-rtl/e13-ppa/README.md#implementation-cost-and-area-matching)
-compile the actual depths, stripe widths and port counts. Price the RF,
-feedback, latches, 16-lane score path and control separately. Add macro
-rounding, descriptors, receipt maps, 96 gather entries, tags, destination
-lists, arbitration, routing and multicast wiring. Compare throughput per
-area at each achieved clock. Both designs retain the four tensor units.
-
-## Compact storage
-
-Keep the four-query scan, full 32-bit ranks and IDs, tensor calendar,
-attention layout and externally visible results. The following changes
-replace the reference bank and admission rules together.
-
-### One spare collection slice
-
-Use five 512-entry **rank-only** slices with four single-port stripes
-each. Four slices collect and one is spare.
-Each closed slice records its starting ID and length. Recover the ID as
-start plus offset on every read. Only visible, consecutive scores enter
-a slice. Start rows A, B, C and D with blocks of 128, 256, 384 and 512
-scores respectively, then use 512 per block. A singleton starts with
-512. Close a short last block at V. Append in order when the union fits
-in K, otherwise run the same radix cutoff on the actual union.
-
-On a nonfinal close, assign the spare to that row and retain the sealed
-slice through its merge. It becomes the next spare one edge after the
-last use. The stagger spaces regular closes by at least 1,952 cycles
-in the target calendar. A final block needs no replacement. Drain any
-preceding merge before serving the final blocks in row order. On a late
-merge, stop admission before losing a score. Allow the closed job to
-finish even while the collector is stalled.
-
-### One winner slice per row
-
-Store 512 rank-ID pairs in four single-port stripes per row. In pass
-five, latch a four-tuple beat before reusing its locations. Keep at most
-three survivors from the previous beat and append at most four. Pause
-reads to flush each packed four-tuple beat to the front of the same
-winner slice. The number written never exceeds the number already read.
-After the old winners, the input comes from a disjoint rank slice. Drop
-early cutoff ties in the same order across the boundary. The result
-contains K tuples whenever compaction is needed.
-
-Charge up to 128 extra write beats per CSA job, raising 1,536 cycles
-to **1,664**. One unfinished regular job and four final jobs require at
-most 8,320 cycles of selector service. Retain the 13,312-cycle drain,
-including up to 512 export cycles and 512 cycles for pipeline work and
-publication. Check final score arrival separately. For DSA concatenate
-four rank slices and four winner slices, stall the next block until the
-merge releases its input, and budget 5,888 cycles per job. Serialize DSA
-tiles. The CSA timing test covers neither DSA throughput nor its stalls.
-
-### One physical export bank
-
-Keep two logical ticket records. In this variant `idx.cfg` reserves a
-record and input context. The writer holds its final results in the
-winner slices until it can claim the sole 2,048-ID bank. The reader
-releases that bank only after both the last acknowledgement and the last
-output write. If the later event arrives at edge e, the earliest takeover
-is at e+1. A delayed reader stalls export and publication.
-It can finish without the new tile. Publish only after writing all counts,
-IDs and padding. The next scan cannot reuse winner slices before publication.
-The next input refill may still overlap the drain once a ticket is free.
-Extend the schedule on any late release.
-
-### Smaller Key banks and separate bandwidth reservations
-
-Use four banks of 64 CSA Keys (4,352 B and 136 receipt bits each), or 32
-DSA Keys per bank. Stage four chunks at setup. Double the fill command
-rate relative to the reference. A CSA chunk lasts at least 1,024 cycles
-in a full wave or 896 in the singleton wave. After a bank's final read,
-three such periods remain until its next use.
-
-Round useful service down to whole 32-byte sectors per eight core cycles.
-At 80% bandwidth, reserve 47 of 122 sectors for the Key streams and 75
-for attention. Giving Keys 46 sectors would take 1,031 cycles for 43
-streams including alignment, longer than the 1,024-cycle period. Keep
-the reservation even if some Key slots go unused. For each foreground
-deadline charge seven cycles for alignment, whole eight-cycle windows
-for its bytes and the 1,024-cycle response allowance. Setup and final
-attention can use the entire budget. For S Key sources, require one
-transfer every period and check the following lead time in cycles.
-
-```text
-transfer = 7 + 8 × ceil(136 × S / 47)
-ready    = 1 + transfer + 1024 + 9
-transfer ≤ period
-ready ≤ (banks − 1) × period
-```
-
-The allowances cover window alignment, next-edge reuse, response time
-and staging. At 43 and 32 sources, four banks leave 1,031 and 903 cycles
-respectively. Three banks would leave only seven in either case. These
-bounds assume pipelined responses, per-stream progress and simultaneous
-delivery to all reserved destinations. The controller must sustain the
-split or charge stalls. Recompute it on a fanout change. The aggregate
-bandwidth check for the reference alone cannot establish these deadlines.
-
-## Static review
-
-Run the [functional selector](../../experiments/level2-sm120/e07-design-space/check_aws.py)
-and [issue and bandwidth checks](../../experiments/level2-sm120/e07-design-space/aws_schedule.py)
-with standard Python 3 from the repository root.
+Run from the repository root with Python 3.9 or newer and assertions
+enabled. Store all captures and outputs in the local experiment archive.
 
 ```sh
 E7=experiments/level2-sm120/e07-design-space
-python3 "$E7/check_aws.py"
-python3 "$E7/aws_schedule.py"
-python3 "$E7/aws_schedule.py" --e3-data "$E3_DATA"
-python3 "$E7/aws_storage.py" --e3-data "$E3_DATA"
+python3 -B "$E7/check_aws.py"
+python3 -B "$E7/aws_storage.py"
+python3 -B "$E7/aws_score.py"
+python3 -B "$E7/aws_schedule.py"
+python3 -B "$E7/aws_sweep.py"
+python3 -B "$E7/aws_sweep.py" --mhz 2715 --e3-data "$E3_DATA"
+python3 -B "$E7/aws_sweep.py" --useful-gbs 1200
 ```
 
-The [compact storage check](../../experiments/level2-sm120/e07-design-space/aws_storage.py)
-also runs without E3 inputs. It checks in-place selection, all consecutive
-four-row starts in the target window, singleton tails and Key refill lead.
-With E3 inputs it applies the split service above to the same timing test.
-Pass `--l2-fraction F` to `aws_storage.py` for the optional
-[RTX 5090 area estimate](#rtx-5090-area-estimate). Supply a fraction
-between zero and one. Without it, the script reports capacities only
-for the storage comparison.
+- [Score checks](../../experiments/level2-sm120/e07-design-space/aws_score.py)
+  use bounded dyadic dots, signed weights, partial masks and a cutoff
+  tie changed by reassociation. General hardware rounding needs replay.
+- [Selection checks](../../experiments/level2-sm120/e07-design-space/aws_storage.py)
+  compare in-place merges with the [banked oracle](../../experiments/level2-sm120/e07-design-space/check_aws.py)
+  and a full sort. K=2,048 has functional coverage only. The DSA and
+  short-query fallbacks keep their existing software dispatch.
+- [Port and lifetime checks](../../experiments/level2-sm120/e07-design-space/aws_schedule.py)
+  cover continuous issue, missing responses, causal block closes and final
+  drain. [Service sweeps](../../experiments/level2-sm120/e07-design-space/aws_sweep.py)
+  distinguish bandwidth, reduction width, selector and exposed delays.
+- The optional [E3](../../experiments/level1-rtx5090/README.md) directory
+  contains `b32-h512k-q1024.json` and its `-trace.csv`. Combine median
+  paired preparation, predicted scan and the separate trace interval
+  from ID readiness to final output. Report this cross-run proxy alongside
+  the whole-batch median. It cannot establish end-to-end speedup.
 
-Point `E3_DATA` at the local [E3](../../experiments/level1-rtx5090/README.md)
-data directory containing `b32-h512k-q1024.json` and the corresponding
-`-trace.csv`. Optional `--control DIR` checks one two-CTA attention capture
-by joining its PTX line numbers to executed lane counts. These files stay
-in the local experiment archive.
-
-### Conditions for exceeding the target
-
-Let F and T be the medians of 21 unsplit whole-batch full and tail times.
-Let P be the median paired difference of full and tail times. In milliseconds
-the allowed tail is `F / 1.7 - P`. Include the persistent launch. Compute
-both `F / (P + predicted_tail)` and `T / predicted_tail`. Only the first
-ratio tests the target. Use unrounded values for the strict comparison.
-
-1. Bound the best possible shared service by summing
-   `32 × ceil(V/8) + 110080` SM cycles for every row, dividing by 170 and
-   adding the launch. This ignores uneven waves, all other work and stalls.
-2. Charge each setup the larger of 12,288 cycles and transfer time plus
-   the response allowance. Load 4,608 B of index inputs and 128 B of
-   descriptor and view per row. Per stream, stage three 8,704 B chunks
-   in the reference or four 4,352 B chunks in the compact design.
-   Expose the first setup and final selector drain. Between scans charge
-   `max(13312, 128 + next_setup)`. The 128 cycles cover the last operand
-   reads and next-edge release. Wait for a free input context and ticket.
-   A busy ID bank delays setup in the reference and export in the compact
-   design. Charge any exposed delay.
-3. Check the prime, 47 mixed full waves and singleton wave. In each use
-   the maximum of the tensor calendar, deadline-adjusted service and the
-   previous tile's attention allowance. The latter converts the separate
-   whole-batch attention trace to average SM cycles per query and scales it
-   for the number of preceding rows. Preserve the two-pass final attention
-   drain even after indexing ends.
-4. For each scan calendar of C cycles, add `ceil(C × (1/η - 1))` for
-   residual losses beyond the explicit stalls. Here η measures how closely
-   the implementation follows the reserved schedule, including its planned
-   gaps. It is distinct from Tensor Core utilization. Sweep it, fanout,
-   bandwidth, attention slowdown and setup overlap. A passing point
-   establishes conditional feasibility. Sustained efficiency still needs
-   measurement.
-
-### Acceptance gates
-
-- **E4–E6.** Check the compiled MMA mix, data layout, exact counts,
-  ordered IDs, physical slots and outputs against matched oracles. Compare
-  the fastest full-batch B1, a serial A-WS control and the identical
-  hardware with overlap. Preserve the dedicated P1–P3 series and charge
-  equal-area B2/B3 controls separately.
-- **E7–E8.** Test the four-row calendar at the target and replay shorter
-  contexts, smaller batches, causal tails, mixed traffic and single-token
-  decode separately. Measure missed reservations and exposed waits by
-  cause. Reject any gain that depends on a changed precision or lost
-  output. Report decode p99 and the full-operator ratio even on a loss.
-- **E10–E15.** If selected for RTL, test bank boundaries, stalls, faults,
-  phase reuse and late replies on the RTX 5080 host. Synthesize the full
-  path including SRAM and clock effects. Feed only validated sparse-path
-  predictions into serving estimates and keep TTFT and TPOT separate.
+Before claiming hardware utilization, replay the complete operator with
+matched clocks, record issue and stall reasons per partition, and verify
+all valid dots, scores, IDs, mapped slots and outputs. Compare the native
+whole batch, a register-fed control, this SRAM schedule and any concurrent
+variant at its own storage cost. Check conflicts, delayed replies, faults
+and arbitration in simulation. Measure physical timing and area before
+using the result for serving estimates.
