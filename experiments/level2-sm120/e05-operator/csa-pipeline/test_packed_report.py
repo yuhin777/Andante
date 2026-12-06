@@ -91,6 +91,59 @@ class PackedReportTest(unittest.TestCase):
                     p.analyze(self.case)
                 self.events[-1][field] = old
 
+    def test_two_group_envelopes(self):
+        # The second and third dot spans intersect in the first attention
+        # interval. The bound must count the intersection only once.
+        groups = [dict(first_dot_cycle=a, last_dot_cycle=b, first_dep_gather_cycle=c,
+                       final_writeback_cycle=d)
+                  for a, b, c, d in [(1, 8, 10, 30), (5, 23, 35, 50), (20, 40, 55, 65)]]
+        self.assertEqual(p.overlap_bounds(groups, 2, True), (9, 27))
+        self.assertEqual(p.overlap_bounds(groups, 1, False), (0, 20))
+
+    def test_reuse_after_two_submissions(self):
+        # Two tags per pair. The singleton tail returns to tag zero even
+        # though group one still owns tag one on the same pair.
+        self.events = []
+        log = {}
+        for j in range(5):
+            g, row = divmod(j, 2)
+            fields = dict(slot=2*row, domain=0, pair=row, mode=0, tag=g%2,
+                          candidates=768 + (j+1)//4)
+            times = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 20],
+                     [4, 5, 8, 9, 10, 11, 12, 21, 22, 30],
+                     [10, 11, 13, 14, 15, 16, 17, 31, 32, 40]][g]
+            self.events.append(dict(**fields, group_id=g, row_id=row, valid_count=512,
+                                    **dict(zip(p.ORDER, times))))
+            log[j+1] = dict(**fields, family=2, count=512, admitted=times[2], ready=times[6])
+        w = dict(mode="pipeline2", group=2, packing=2, rows=5, batch=1, length=4096)
+        self.write_events()
+        groups, _ = p.check_events(self.trace / "events.csv", w, 40, log)
+        self.assertEqual([g["rows"] for g in groups], [2, 2, 1])
+        self.events[-1]["submit_cycle"] = 8
+        self.write_events()
+        with self.assertRaisesRegex(ValueError, "descriptor bank"):
+            p.check_events(self.trace / "events.csv", w, 40, log)
+
+    def test_two_group_tags(self):
+        self.log.write_text(self.log.read_text().replace("pipeline", "pipeline2"))
+        with self.assertRaisesRegex(ValueError, "distinct tags"):
+            p.read_log(self.log)
+
+    def test_early_counter(self):
+        self.log.write_text(self.log.read_text().replace("packing=4", "packing=4 prep=3"))
+        with self.assertRaisesRegex(ValueError, "missing preparation"):
+            p.analyze(self.case)
+        self.stats["aggregate"]["dot_mma_before_first_reply"] = 3
+        self.stats["aggregate"][p.DOT_MMA] = self.stats[p.DOT_MMA] = 7
+        self.write_stalls()
+        report, _ = p.analyze(self.case)
+        self.assertEqual(report["dot_with_preparation_mma_cycles"], 3)
+        self.assertEqual(report["dot_with_attention_mma_cycles"], 4)
+        self.stats["aggregate"]["dot_mma_before_first_reply"] = 8
+        self.write_stalls()
+        with self.assertRaisesRegex(ValueError, "envelope"):
+            p.analyze(self.case)
+
     def test_serial_cannot_look_ahead(self):
         self.log.write_text(self.log.read_text().replace("pipeline", "serial"))
         with self.assertRaisesRegex(ValueError, "serial group"):

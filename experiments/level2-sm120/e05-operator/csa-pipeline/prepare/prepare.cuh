@@ -7,6 +7,11 @@
 #include <string>
 #include <vector>
 
+#ifndef CSA_PROJECTION
+#define CSA_PROJECTION 0
+#endif
+static_assert(CSA_PROJECTION >= 0 && CSA_PROJECTION <= 2);
+
 namespace csa::prep {
 
 inline void check(cudaError_t err) {
@@ -101,7 +106,11 @@ class State {
   void mm(const uint16_t* x, const uint16_t* w, T* out, int m, int n, int k,
           int split, cudaStream_t stream) {
     auto* dst = split == 1 ? out : reinterpret_cast<T*>(partials);
-    project<<<dim3(n/64, m/64, split), 128, 0, stream>>>(x, w, dst, n, k);
+    const dim3 grid(n/64, m/64, split);
+    if (CSA_PROJECTION && k % (64 * split) == 0)
+      project_matrix<CSA_PROJECTION == 2><<<grid, 128, 0, stream>>>(x, w, dst, n, k);
+    else
+      project<<<grid, 128, 0, stream>>>(x, w, dst, n, k);
     if (split > 1)
       reduce_parts<<<m*n/256, 256, 0, stream>>>(dst, out, m*n, split);
   }
@@ -167,18 +176,23 @@ class State {
     }
   }
 
-  // Enqueue all preparation work on the caller's timed stream. All scratch
-  // belongs to this State. Serialize reuse until the previous consumer retires.
-  void launch(cudaStream_t stream) {
+ private:
+  void latent_query(cudaStream_t stream) {
     mm(hidden, q_a, latent, rows, 1024, 4096, 1, stream);
     transform<1024, true, false><<<rows, 128, 0, stream>>>(
         latent, gain1024, nullptr, nullptr, 1, 1024);
+  }
+
+  void attention_inputs(cudaStream_t stream) {
     mm(latent, q_b, aq, rows, 32768, 1024, 1, stream);
     transform<512, true, true><<<rows*64, 128, 0, stream>>>(
         aq, c512.gain, rope_cos, rope_sin, 64, 1024);
     mm(hidden, kv, local, rows, 512, 4096, batch == 1 ? 2 : 1, stream);
     transform<512, true, true><<<rows, 128, 0, stream>>>(
         local, c512.gain, rope_cos, rope_sin, 1, 1024);
+  }
+
+  void index_inputs(cudaStream_t stream) {
     mm(latent, q_index, rotated, rows, 8192, 1024, 1, stream);
     transform<128, false, true><<<rows*64, 128, 0, stream>>>(
         rotated, c128.gain, rope_cos, rope_sin, 64, 1024);
@@ -187,12 +201,48 @@ class State {
     pack_index<<<rows*64, 128, 0, stream>>>(idx, q_idx, 1024*64, 1024*64);
     mm(hidden, head_weights, head, rows, 64, 4096, batch == 1 ? 8 : 1, stream);
     scale_heads<<<rows*64/256, 256, 0, stream>>>(head, weights);
+  }
+
+  void append_compressed(cudaStream_t stream) {
     compress<512>(c512, stream);
     append<<<rows/4, 256, 0, stream>>>(grouped, pool_extra, table_extra, 256, nc, nc/64);
+  }
+
+  void append_index(cudaStream_t stream) {
     compress<128>(c128, stream);
     mm(grouped, hadamard, idx, rows/4, 128, 128, 1, stream);
     pack_index<<<rows/4, 128, 0, stream>>>(idx, k_idx, 256, nc);
+  }
+
+  void append_local(cudaStream_t stream) {
     append<<<rows, 256, 0, stream>>>(local, pool_main, table_main, 1024, length, main_pages);
+  }
+
+ public:
+  // Keep the original order as a control. The split path reuses grouped,
+  // projection, partials and idx on one stream. Only q_idx, k_idx and weights
+  // may be read by the independent scanner between the two calls.
+  void launch(cudaStream_t stream) {
+    latent_query(stream);
+    attention_inputs(stream);
+    index_inputs(stream);
+    append_compressed(stream);
+    append_index(stream);
+    append_local(stream);
+    check(cudaGetLastError());
+  }
+
+  void launch_index(cudaStream_t stream) {
+    latent_query(stream);
+    index_inputs(stream);
+    append_index(stream);
+    check(cudaGetLastError());
+  }
+
+  void launch_attention_inputs(cudaStream_t stream) {
+    attention_inputs(stream);
+    append_compressed(stream);
+    append_local(stream);
     check(cudaGetLastError());
   }
 };

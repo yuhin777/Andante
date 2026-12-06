@@ -2,7 +2,8 @@ CUDA_INSTALL_PATH ?= /usr/local/cuda-13.2
 NVCC              ?= $(CUDA_INSTALL_PATH)/bin/nvcc
 CUOBJDUMP         ?= $(CUDA_INSTALL_PATH)/bin/cuobjdump
 CSA_KEY_TILES     ?= 8
-NVCCFLAGS         := -DCSA_KEY_TILES=$(CSA_KEY_TILES) -O3 -std=c++17 -lineinfo --cudart shared -gencode 'arch=compute_120a,code=[compute_120a,sm_120a]'
+CSA_PROJECTION    ?= 0
+NVCCFLAGS         := -DCSA_PROJECTION=$(CSA_PROJECTION) -DCSA_KEY_TILES=$(CSA_KEY_TILES) -O3 -std=c++17 -lineinfo --cudart shared -gencode 'arch=compute_120a,code=[compute_120a,sm_120a]'
 
 HEADERS := fixture_io.hpp csa_abi.h consumer_mla.cuh native_csa.cuh andante_csa.cuh
 
@@ -17,7 +18,7 @@ ptxinfo: driver.cu $(HEADERS)
 	$(NVCC) $(NVCCFLAGS) -Xptxas=-v $< -o driver
 
 clean:
-	rm -f packed-fi packed-fi-prep shipping.o packed packed-prep packed_attention.o driver *.ptx *.cubin
+	rm -f projection check-prep packed-fi packed-fi-prep shipping.o packed packed-prep packed_attention.o driver *.ptx *.cubin
 
 # FI points to the pinned FlashInfer checkout including CUTLASS and CCCL.
 FI_FLAGS := -I$(FI)/include -I$(FI)/3rdparty/cutlass/include \
@@ -45,3 +46,9 @@ shipping.o: shipping.cu shipping_adapter.py check-fi
 packed-fi packed-fi-prep: packed.cu $(HEADERS) prepare/prepare.cuh prepare/kernels.cuh packed_attention.o shipping.o
 	$(NVCC) $(NVCCFLAGS) -DCSA_SHIPPING $(if $(filter packed-fi-prep,$@),-DCSA_WITH_PREP) \
 	  $< shipping.o packed_attention.o -L$(CUDA_INSTALL_PATH)/lib64/stubs -lcuda -o $@
+
+projection: prepare/projection.cu prepare/kernels.cuh prepare/prepare.cuh
+	$(NVCC) $(NVCCFLAGS) -Xptxas=-v $< -o $@
+
+check-prep: prepare/check.cu prepare/kernels.cuh prepare/prepare.cuh
+	$(NVCC) $(NVCCFLAGS) -Xptxas=-v $< -o $@

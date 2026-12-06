@@ -29,6 +29,26 @@ The 16-lane scanner needs nine 64-bit Q reads per lane per cycle. Doubling its w
 
 The packed consumer launches two CTAs per query, each using 97,936 bytes of shared memory. At most one fits in a 100 KiB SM. A group of 84 queries can occupy 168 SMs and assign one query to each rank pair. A group of 168 can reuse more Key traffic but needs two attention waves. Short final groups spread over as many domains as possible. A request boundary changes the Key base and page-table offsets even inside one group. ID and completion arrays are per row and descriptor storage alternates between two group buffers. A mapper never waits on a producer CTA queued behind it.
 
+### Two groups in flight
+
+With one or two rows per domain each pair uses tag `g mod 2`. Submit
+groups 0 and 1 before the first mapper, then submit g+2 after mapping g
+and before launching its attention. This uses the existing two descriptor
+banks and two output tags. A slot can hold one active row and a queued
+successor. If the next tag is still live, admission waits. Reusing a
+descriptor bank requires the last mapper in the older group to finish.
+Four rows per domain consume both tags and require the single-group policy.
+
+In the early schedule the SMs form the latent query, index Q, weights and
+incoming compressed index records first. Only those finalized index arrays
+and the existing index history are visible to the scanner. The SMs can now
+prepare attention Q and update the two KV pools while the endpoint works.
+The mapper follows these updates on the same stream. Both sides still
+compete for memory service. Separate the launch-order control from early
+submission and from a change in projection kernel. For this schedule the
+same-cycle dot and BF16 counter before the first completion reply measures
+preparation overlap. Later coincidence measures attention overlap.
+
 ## Choosing a design
 
 The [capacity and traffic study](../../experiments/level2-sm120/e07-design-space/csa/) compares private, shared, mixed, multicast and hierarchical alternatives under common whole-die caps. It prices macro rounding, ports, routing, registers, queues and feeders. Compare gross and net area at zero removal credit before considering a hypothetical removable native unit. The preferred cap is 3% and the exploratory cap is 5%. Macro and activity proxies are estimates. A cycle budget does not establish physical frequency closure.

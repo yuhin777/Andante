@@ -50,6 +50,7 @@ class Point:
     score_depth: int = 32
     id_depth: int = 2
     run: int = 32
+    lookahead: int = 0
 
     @property
     def scan(self):
@@ -95,12 +96,21 @@ class Point:
 
     @property
     def live_rank_bytes(self):
-        return self.live_rank * 16384 + self.id_depth * 4096
+        return self.live_rank * 16384 * (1 + bool(self.lookahead)) + self.id_depth * 4096
+
+    @property
+    def physical_rank_min(self):
+        # Two 128-bit banks form the independent staging read and write paths.
+        work = self.live_rank * 16384 + self.id_depth * 4096
+        return (div(work, 16384) + (2 if self.lookahead else 0)) * 16384
 
     def fits(self):
         return (1 <= self.group <= self.scan and self.lanes % 2 == 0 and self.lanes > 0
                 and self.group * 4608 <= self.q_bytes and self.live_rank <= self.id_depth
-                and self.live_rank_bytes <= self.rank_kib * 1024 and self.score_depth >= self.run)
+                and self.live_rank_bytes <= self.rank_kib * 1024 and self.score_depth >= self.run
+                and self.lookahead in range(0, 513, 32)
+                and (not self.lookahead or (self.placement == "B" and
+                     self.physical_rank_min <= self.rank_kib * 1024)))
 
 
 def area(p, base, scenario="center", sms=SMS):
@@ -116,6 +126,11 @@ def area(p, base, scenario="center", sms=SMS):
     # One 64-bit descriptor pointer per ring entry. Active command and FIFO flops
     # are charged even if a mapping does not sustain full slot occupancy.
     slot_bits = p.scan * (64 * p.cmd_depth + 96 * 8 + 64 * p.score_depth)
+    if p.lookahead:
+        # Per slot, two phase-tagged pointers and one partial 128-bit word.
+        # One 256-bit bypass register per pair. Steering is a register proxy.
+        slot_bits += p.scan * (2 * ((p.score_depth + p.lookahead - 1).bit_length() + 1) + 128)
+        slot_bits += 256 * div(p.scan, p.rank)
     dma_bits = max(0, p.credits - 32) * 32 + p.banks * (2 * div(p.tile * 144, 32) + 64)
     # SM doorbell/ACK path, release tags, 64 B link pipeline and multicast branches.
     sm_bits = sms * 128 + nr * 128 * p.id_depth
@@ -136,7 +151,7 @@ def area(p, base, scenario="center", sms=SMS):
                 gross_mm2=gross, net_mm2=gross, net_pct=gross / DIE * 100,
                 scanners=ns, slices=nr, q_banks=qb, key_banks_1rw=kb, rank_banks_1r1w=rb,
                 physical_kib=ns * (qb / 2 + kb / 4) + nr * rb * 16,
-                live_kib=(p.engines * (p.group * (4608 + 16384) + p.key_bytes)
+                live_kib=(p.engines * (p.group * (4608 + 16384 * (1 + bool(p.lookahead))) + p.key_bytes)
                           + p.active_rank * p.id_depth * 4096) / 1024)
 
 
@@ -172,6 +187,8 @@ def traffic(length, reuse, shards):
 
 def service(p, w, a, prim, *, rtt=547, miss=.25, clock=1., reuse=True, stripe=True, dma_scale=1., rank_scale=1.):
     """Optimistic steady service with finite windows. No validation or speedup claim."""
+    if p.lookahead:
+        raise ValueError("Staged merge timing requires an endpoint trace")
     length = w["length"]
     cols = p.group * p.fanout if reuse else 1
     n, key = traffic(length, cols, p.shards)

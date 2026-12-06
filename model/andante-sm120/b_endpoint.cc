@@ -413,6 +413,8 @@ struct Engine {
   std::vector<unsigned> cycle_rank_groups;
 
   std::array<SmMmaSlot, 1024> sm_mma_trace{};
+  uint64_t first_completion_reply = std::numeric_limits<uint64_t>::max();
+  uint64_t dot_mma_before_first_reply = 0;
   uint64_t concurrent_dot_and_bf16_mma_cycles = 0;
   uint64_t concurrent_endpoint_and_bf16_mma_cycles = 0;
 
@@ -1712,7 +1714,12 @@ void finish_core_cycle(gpgpu_sim *gpu) {
   const uint64_t dma_this_cycle = (state.cycle_stamp == now) ? state.cycle_dma_sectors : 0;
 
   if (mma_units > 0) {
-    if (dots_this_cycle > 0) ++state.concurrent_dot_and_bf16_mma_cycles;
+    if (dots_this_cycle > 0) {
+      ++state.concurrent_dot_and_bf16_mma_cycles;
+      // The packed schedule runs all preparation before the first mapper.
+      // This counter has no such interpretation for persistent consumers.
+      if (now < state.first_completion_reply) ++state.dot_mma_before_first_reply;
+    }
     if (ep_this_cycle) ++state.concurrent_endpoint_and_bf16_mma_cycles;
   }
 
@@ -1758,6 +1765,7 @@ void note_ldst_response(gpgpu_sim *gpu, mem_fetch *mf, uint64_t cycle) {
     }
     if (hits_completion) {
       ev.first_dep_gather_cycle = cycle;
+      state.first_completion_reply = std::min(state.first_completion_reply, cycle);
     }
   }
 }
@@ -1926,6 +1934,7 @@ void flush_trace(gpgpu_sim *gpu) {
         "    \"sram_residency_wait\": %llu,\n"
         "    \"credit_wait\": %llu,\n"
         "    \"icnt_full_wait\": %llu,\n"
+        "    \"dot_mma_before_first_reply\": %llu,\n"
         "    \"concurrent_dot_and_bf16_mma_cycles\": %llu,\n"
         "    \"concurrent_endpoint_and_bf16_mma_cycles\": %llu\n"
         "  },\n"
@@ -1951,6 +1960,7 @@ void flush_trace(gpgpu_sim *gpu) {
         (unsigned long long)agg_sram_wait,
         (unsigned long long)agg_credit_wait,
         (unsigned long long)agg_icnt_wait,
+        (unsigned long long)state.dot_mma_before_first_reply,
         (unsigned long long)state.concurrent_dot_and_bf16_mma_cycles,
         (unsigned long long)state.concurrent_endpoint_and_bf16_mma_cycles);
     for (std::size_t i = 0; i < state.domains.size(); ++i) {

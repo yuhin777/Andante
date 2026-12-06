@@ -1,2 +1,4 @@
 artifact-k64-mxf4nvf4-schedule.patch
 artifact-trap-predecode.patch
+artifact-device-call.patch
+artifact-grid-constant.patch

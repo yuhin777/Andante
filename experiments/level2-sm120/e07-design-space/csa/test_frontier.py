@@ -68,6 +68,22 @@ class TestScreen(unittest.TestCase):
         for override in (dict(index_kib=35), dict(rank_kib=32), dict(id_depth=1), dict(score_depth=16)):
             self.assertFalse(replace(self.p, **override).fits())
 
+    def test_staging_bank_partition(self):
+        p = replace(self.p, group=2, lookahead=256)
+        self.assertEqual(p.live_rank_bytes, 40 * 1024)
+        self.assertEqual(p.physical_rank_min, 64 * 1024)
+        self.assertTrue(replace(p, rank_kib=64).fits())
+        self.assertFalse(replace(p, rank_kib=48).fits())
+        self.assertEqual(replace(p, group=4).live_rank_bytes, 72 * 1024)
+        for depth in (-32, 1, 544):
+            self.assertFalse(replace(p, lookahead=depth).fits())
+        staged = area(p, self.base)
+        plain = area(replace(p, lookahead=0), self.base)
+        self.assertEqual(staged["rank_sram"], plain["rank_sram"])
+        self.assertGreater(staged["ring_score"], plain["ring_score"])
+        with self.assertRaisesRegex(ValueError, "endpoint trace"):
+            service(p, {}, staged, {})
+
     def test_exact_rank_tail(self):
         # One complete tile, 16 run heads, final sort, merge and ID emission.
         self.assertEqual(rank_traffic(512), 512 * 24 + 128 + 8192 + 8192 + 8192 + 128 + 4112)

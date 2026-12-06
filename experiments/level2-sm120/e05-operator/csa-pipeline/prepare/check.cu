@@ -1,6 +1,7 @@
 // Build with nvcc -O3 -std=c++17 -arch=sm_120 check.cu -o check.
 // Usage: ./check SHAPE_DIR BATCH FINAL_TOKENS [DUMP_DIR]
 #include "prepare.cuh"
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -61,7 +62,12 @@ int main(int argc, char** argv) {
   csa::prep::State state(dir, batch, length);
   cudaStream_t s;
   csa::prep::check(cudaStreamCreate(&s));
-  state.launch(s);
+  if (std::getenv("CSA_CHECK_INDEX_FIRST")) {
+    state.launch_index(s);
+    state.launch_attention_inputs(s);
+  } else {
+    state.launch(s);
+  }
   csa::prep::check(cudaStreamSynchronize(s));
   csa::prep::check(cudaStreamDestroy(s));
   size_t bad = 0;

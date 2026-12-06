@@ -70,3 +70,21 @@ The cooperative guard in the scan image also contains a `trap`.
 The optional runtime predecodes it as an untyped instruction with no
 destination. Reaching the trap still fails execution. Decoding a branch
 that contains it grants no support for executing a grid barrier.
+
+### Grid-constant device arguments
+
+The optional CSA runtimes keep parameter bytes in each call frame by
+value. Parallel workers serialize the callee's initial reconvergence
+analysis. `cvta.param.u64` maps kernel parameters into a reserved 64 KiB
+window below the generic local range. The window distinguishes a forwarded
+pointer from a static global at the same byte offset. It does not enlarge
+the kernel argument limit. The reverse conversion removes the tag.
+Generic loads through this pointer use the kernel's parameter memory and
+constant-read path. Embedded tensor maps use the same translation before
+descriptor validation. Untagged descriptors retain their original lookup.
+
+This path covers read-only kernel parameter pointers and homogeneous
+address spaces within a warp. It does not extend generic stores or change
+the stack-relative handling of local call arguments. Use the
+[threshold and score probes](../../experiments/level2-sm120/e04-validation/csa/)
+to test argument forwarding and embedded descriptors separately.

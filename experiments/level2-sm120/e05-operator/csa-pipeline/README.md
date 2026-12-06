@@ -13,7 +13,7 @@ mkdir -p "$RUN"
 python3 seeded/check_bundle.py "$INPUT"
 ```
 
-From a separate shell per runtime, set BUILD to the selected absolute build directory. Load the corresponding runtime once and copy the profile into a fresh directory per case. Use the original runtime for native and dual. Use the Andante runtime for serial and pipeline. Do not run the MMIO modes on hardware.
+From a separate shell per runtime, set BUILD to the selected absolute build directory. Load the corresponding runtime once and copy the profile into a fresh directory per case. Use the original runtime for native and dual. Use the Andante runtime for serial, pipeline and pipeline2. Do not run the MMIO modes on hardware.
 
 ```bash
 cd "$BUILD/simulator"
@@ -48,11 +48,47 @@ run_case serial "$app/packed-prep" "$INPUT" out serial 84 2 1024
 run_case pipeline "$app/packed-prep" "$INPUT" out pipeline 84 2 1024
 ```
 
-* `packed-prep` runs projections, compression, rotation, normalization, quantization and both cache updates before selection. A short prefix still pays for preparation of the complete chunk. `packed` starts with prepared inputs and cannot establish boundary C.
+* `packed-prep` runs projections, compression, rotation, normalization, quantization and both cache updates before selection by default. A short prefix still pays for preparation of the complete chunk. `packed` starts with prepared inputs and cannot establish boundary C.
 * Native computes visible MXFP4 scores and applies an exact radix selector. The scorer reuses Q over adjacent 16-key tiles. Use `make -B CSA_KEY_TILES=1 FI="$FI" packed packed-prep` for a reuse ablation. Dual alternates streams with private scratch. Each scoring segment stays within one request. The [hardware controls](calibration/README.md) include shipping FlashInfer and E1 preparation alternatives. Rank only numerically valid schedules and compare the fastest one at the same boundary. A portable control alone cannot substitute for calibration of the shipping kernels.
 * Serial submits each group after the previous attention kernel. Pipeline issues the next group before the current attention kernel. Both use one mapper CTA per row and the same paged FlashInfer consumer. The mapper reads dynamic winners, translates the page tables and releases the tag before attention. The last group can reduce its packing to spread work. The group size may not exceed 42 times the requested packing of 1, 2 or 4.
 * References are read on the host after the final device synchronization. Each request must pass exact ID and physical slot comparison. The driver checks finite BF16 output, maximum per-row relative L2 at most 0.01 and maximum absolute error at most 0.05 against the packed Native reference. It counts bit differences separately. Check archived input and output hashes independently before claiming strict E1 replay.
 * `packed_report.py` checks run completion and numerical receipts. For endpoint runs it reconciles event identities, generation order, causal dot counts, DMA sectors, rank and reader ordering and timeline totals. A binned overlap does not prove same-cycle activity. The BF16 counter records the modeled tensor service window. Registration and polling costs remain in the simulation. Retain the full log and per-stage timing separately for the [comparison gate](../../e04-validation/csa/compare.py).
+
+## Separating preparation from scheduling
+
+Rebuild each control with the same projection variant. The default scalar
+loads use variant 0. Variant 1 uses a swizzled 64-wide K tile with vector
+loads and matrix loads. Variant 2 alternates two such tiles with asynchronous
+copies. A split with a partial K tile uses the original path. Test both the
+raw FP32 split partials and the final prepared tensors before timing.
+
+```bash
+make -B FI="$FI" CSA_PROJECTION=2 projection check-prep packed-prep packed-fi-prep
+./projection 2 64 64 192 1 bf16
+./projection 2 64 64 128 2 fp32
+CSA_CHECK_INDEX_FIRST=1 ./check-prep "$INPUT" 1 131072  # for the B1 128K bundle
+```
+
+The last argument of a full-input run selects the preparation order.
+`original` preserves the original launch order. `index-first` computes
+the index records first but defers submission until all inputs are ready.
+`early` submits the initial groups as soon as the index records are ready.
+Use the same group geometry, command capacity and other settings throughout.
+
+```bash
+export ANDANTE_HW_CMD_FIFO_DEPTH=1
+run_case control "$app/packed-prep" "$INPUT" out serial 84 2 1024 index-first
+run_case one "$app/packed-prep" "$INPUT" out pipeline 84 2 1024 index-first
+run_case two "$app/packed-prep" "$INPUT" out pipeline2 84 2 1024 index-first
+run_case early "$app/packed-prep" "$INPUT" out pipeline2 84 2 1024 early
+```
+
+Pipeline2 primes up to two groups. Packing four consumes both tags in a
+pair and is rejected in this mode. The first completion reply separates
+preparation MMA from attention MMA in this single-stream schedule. The
+report counts overlapping intervals only once and checks descriptor reuse
+against the last release in each group. Retain the original order control
+when attributing gains to preparation order.
 
 ## FlashInfer ragged Native control
 

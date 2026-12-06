@@ -14,10 +14,10 @@ The ideal-group projection holds service per query constant. It keeps the residu
 
 ## Isolating resident selection
 
-The two diagnostic executables use the pinned FlashInfer header directly. Build them on the CUDA host with FI set to the checkout, CUDA to the toolkit root, and INPUT to the single-row 1,024-Key control with separate q, k, q_scales, k_scales, weights, ids and counts binary arrays. Run each backend in its own output directory.
+The diagnostic executables use the pinned FlashInfer header directly. Build them on the CUDA host with FI set to the checkout, CUDA to the toolkit root, and INPUT to the single-row 1,024-Key control with separate q, k, q_scales, k_scales, weights, ids and counts binary arrays. Run each backend in its own output directory.
 
 ```bash
-for name in probe select; do
+for name in probe select tau; do
     "$CUDA/bin/nvcc" -std=c++17 --expt-relaxed-constexpr --expt-extended-lambda -O3 \
         --cudart shared -gencode 'arch=compute_120a,code=[sm_120a,compute_120a]' \
         -I"$FI/flashinfer/experimental/sm120_dsa_indexer/csrc" -I"$FI/include" \
@@ -28,9 +28,16 @@ done
 cd "$OUT"
 ./probe "$INPUT" 4095 1024
 ./select observed-scores.bin
+./tau
 ```
 
 The probe recovers the unmodified resident kernel's score scratch after the single block retires, then checks the IDs. The second executable runs the pinned warp selector on an identical score row and writes a padded ID array, bitmap, cut-bin state and histogram for debugging. It can expose corruption even if scores agree. It cannot stand in for dynamic indexing. Record compatibility patches and failed parser gates independently. Do not score a replay with any ID mismatch.
+
+The threshold probe separately exercises a device call with a forwarded
+grid-constant pointer. Two ascending 8,192-entry sample rows give thresholds
+of −128 and 8,064. Check both row counters, the tile prefix of 512 and
+initialization of the fallback and zero-word buffers. This isolates call
+frame and address handling. The full scan must still produce dynamic IDs.
 
 ## Growing context sensitivity
 

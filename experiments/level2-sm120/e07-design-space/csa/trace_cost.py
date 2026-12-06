@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from frontier import MHZ, Point, area, collect_inputs, div, energy, read, save
@@ -24,18 +25,40 @@ def rank_traffic(n, mode=0):
     return traffic + 2 * 512 * 8 + 512 * 16 + 16 * 8 + 2 * 2056
 
 
+def packed_inputs(run):
+    # Reuse the same receipt, stream-order and conservation checks as E5.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "e05-operator/csa-pipeline"))
+    try:
+        from packed_report import analyze
+    finally:
+        sys.path.pop(0)
+    report, _ = analyze(run)
+    w = report["workload"]
+    if w["mode"] not in ("serial", "pipeline", "pipeline2") or w["packing"] > 2:
+        raise ValueError("Expected at most one scoring slot per pair")
+    return dict(Q=w["batch"] * w["rows"], shards=1, rows_per_domain=w["packing"],
+                fixture=f'b{w["batch"]}-h{w["length"]}-q{w["rows"]}-g{w["group"]}',
+                schedule=w["mode"] + "-prep" + str(w.get("prep", 0)))
+
+
 def price(run, base, prim):
     def load(path):
         return json.loads((run/path).read_text())
 
-    metrics, check = load("metrics.json"), load("verify.json")
+    packed = not (run / "metrics.json").exists()
+    if packed:
+        metrics = packed_inputs(run)
+    else:
+        metrics, check = load("metrics.json"), load("verify.json")
+        if (metrics["mode"] != "andante" or metrics["real_gpu"] or not check["passed"]
+                or not check["ids"]["exact_ok"] or not check["output"]["ok"]
+                or not metrics["passed"] or check["Q"] != metrics["Q"]):
+            raise ValueError(f"Expected a verified simulator run in {run}")
     hw, stats = load("trace/hw_config.json"), load("trace/stalls.json")
     events = read(run/"trace/events.csv")
     q, shards = metrics["Q"], metrics["shards"]
-    if (metrics["mode"] != "andante" or metrics["real_gpu"] or not check["passed"]
-            or not check["ids"]["exact_ok"] or not check["output"]["ok"]
-            or not metrics["passed"] or check["Q"] != q or len(events) != q * (1 if shards == 1 else shards + 1)):
-        raise ValueError(f"Expected a verified simulator run in {run}")
+    if len(events) != q * (1 if shards == 1 else shards + 1):
+        raise ValueError("Incomplete event list")
     modes = [int(e["mode"]) for e in events]
     if ((modes.count(0), modes.count(1), modes.count(2)) !=
             ((q, 0, 0) if shards == 1 else (0, q * shards, q))
@@ -43,10 +66,14 @@ def price(run, base, prim):
         raise ValueError("Complete Top-512 commands required")
     p = Point("B", hw["fp4_lanes"], metrics["rows_per_domain"], hw["key_banks"], hw["max_credits"],
               hw["vectors_per_bank"], hw["index_kib"], hw["rank_sram_bytes_per_pair"] // 1024,
-              hw["cmd_fifo_depth"], hw["score_fifo_depth"], hw["num_out_slots_per_pair"])
+              hw["cmd_fifo_depth"], hw["score_fifo_depth"], hw["num_out_slots_per_pair"],
+              lookahead=hw.get("score_lookahead", 0))
     if not p.fits() or hw["num_sms"] != 170 or hw["num_domains"] != 43:
         raise ValueError("Unsupported resource profile")
+    if p.lookahead and (shards != 1 or p.group > 2):
+        raise ValueError("Staged multi-row arbitration is not costed")
     a = area(p, base["center"])
+    die = area(p, base["center"], sms=192)
     agg = stats["aggregate"]
     dots = sum(int(e["candidates"]) for e in events if int(e["mode"]) != 2) * 64
     if dots != agg["total_dots"] or sum(d["dots"] for d in stats["domains"]) != dots:
@@ -77,15 +104,25 @@ def price(run, base, prim):
         if not busy <= actual <= busy * 2:
             raise ValueError("Key port exceeded")
         reads = (actual, actual)
-    low, high = (energy(prim, dots, k, fill, rank, rank_cycles, link, q * shards) / q for k in reads)
+    # rank already includes one 8-byte enqueue and dequeue per score.
+    # Replace those bytes by paired or masked 128-bit bank transactions.
+    scores = [int(e["candidates"]) for e in events] if p.lookahead else []
+    low_bytes = rank + sum(32 * div(n, 2) - 16 * n for n in scores)
+    high_bytes = rank + 16 * sum(scores)
+    low, high = (energy(prim, dots, k, fill, b, rank_cycles, link, q * shards) / q
+                 for k, b in zip(reads, (low_bytes, high_bytes)))
     active = sum(d["dots"] > 0 for d in stats["domains"])
     periods = busy + agg["scanner_wait_key"] + agg["rank_backpressure"]
-    return dict(run=run.name, fixture=metrics["fixture"], schedule=metrics["schedule"], rows=q, lanes=p.lanes,
+    return dict(run=run.parent.parent.parent.name if packed else run.name, fixture=metrics["fixture"], schedule=metrics["schedule"], rows=q, lanes=p.lanes,
                 shards=shards, banks=p.banks, credits=p.credits, domains_used=active, cycles=stats["gpu_tot_sim_cycle"], simulated_us_per_row=dt,
                 active_scan_fraction=busy / periods, key_wait_fraction=agg["scanner_wait_key"] / periods,
                 rank_wait_fraction=agg["rank_backpressure"] / periods, credit_wait=agg["credit_wait"],
                 dot_and_bf16=agg["concurrent_dot_and_bf16_mma_cycles"], dot_count=dots,
                 key_refill_bytes=fill, rank_bytes=rank, link_bytes=link, net_pct=a["net_pct"],
+                lookahead=p.lookahead, rank_reservation_B=p.live_rank_bytes,
+                min_rank_macro_B=p.physical_rank_min, low_rank_macro_B=low_bytes,
+                high_rank_macro_B=high_bytes, physical_gross_mm2=die["gross_mm2"],
+                physical_net_mm2=die["net_mm2"], physical_net_pct=die["net_pct"],
                 low_dynamic_uj=low, high_dynamic_uj=high, low_dynamic_w=low / dt, high_dynamic_w=high / dt,
                 **{f"retention_{mw}mw_uj": dt * a["gross_mm2"] / base["center"]["domain_mm2"] * mw / 1000
                    for mw in (1, 10, 50)})
@@ -95,7 +132,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("experiments", type=Path)
     ap.add_argument("output", type=Path)
-    ap.add_argument("runs", nargs="+", type=Path, help="Run directories containing metrics, verify and trace")
+    ap.add_argument("runs", nargs="+", type=Path, help="E5 verified diagnostic or packed case directories")
     args = ap.parse_args()
     _, base, prim = collect_inputs(args.experiments)
     save(args.output, [price(path, base, prim) for path in args.runs])

@@ -51,11 +51,17 @@ def read_log(path):
     require(workload and ends and ends == sorted(ends) and ends[-1] > 0,
             "missing packed PASS or invalid global simulation clock")
     w = workload
-    require(w["mode"] in {"native", "dual", "shipping", "serial", "pipeline"} and
+    require(w["mode"] in {"native", "dual", "shipping", "serial", "pipeline", "pipeline2"} and
             w["packing"] in (1, 2, 4) and 1 <= w["batch"] <= 32 and
             1 <= w["rows"] <= 1024 and (w["batch"] == 1 or w["rows"] == 1024) and
             1 <= w["group"] <= 1024 and 4096 <= w["length"] <= 1048576 and
             w["length"] % 256 == 0, "invalid packed workload")
+    require(w.get("prep", 0) in (0, 1, 2, 3), "invalid preparation order")
+    require(w.get("prep") != 3 or w["mode"] in ("pipeline", "pipeline2"),
+            "early preparation requires a pipeline")
+    if w["mode"] == "pipeline2":
+        require(w["packing"] <= 2 and w["group"] <= 42 * w["packing"],
+                "two groups require distinct tags")
     if w["mode"] == "shipping":
         require(w["batch"] in (1, 32) and w["length"] in (131072, 262144) and
                 w["group"] == w["rows"], "invalid shipping shape")
@@ -95,6 +101,8 @@ def check_events(path, w, cycles, logged):
     require(len(events) == total, "wrong event count")
     groups = []
     scores = Counter()
+    depth = 2 if w['mode'] == 'pipeline2' else 1
+    releases = {}
     for g, start in enumerate(range(0, total, size)):
         n = min(total - start, size)
         # packed.cu spreads the short tail over up to 42 complete domains.
@@ -118,6 +126,9 @@ def check_events(path, w, cycles, logged):
             expected.update(family=2, count=512, admitted=e["admit_cycle"], ready=e["id_publish_cycle"])
             require(all(logged[gen][k] == v for k, v in expected.items()),
                     f"sim.log disagrees with generation {gen}")
+            key = domain, expected["pair"], tag
+            require(releases.get(key, 0) <= e["admit_cycle"], "reused live result tag")
+            releases[key] = e["slot_release_cycle"]
             scores[domain] += candidates
             group.append(e)
         summary = dict(group_id=g, rows=n, packing=packing)
@@ -129,7 +140,10 @@ def check_events(path, w, cycles, logged):
                 f"group {g} wrote output before mapping completed")
         if groups:
             prev = groups[-1]
-            require(prev["slot_release_cycle"] <= summary["submit_cycle"] and
+            if g >= depth:
+                require(groups[g-depth]["slot_release_cycle"] <= summary["submit_cycle"],
+                        f"group {g} reused its descriptor bank before mapping")
+            require(prev["submit_cycle"] <= summary["submit_cycle"] and
                     prev["final_writeback_cycle"] <= summary["first_dep_gather_cycle"],
                     f"group {g} violated stream ordering")
             if w["mode"] == "serial":
@@ -141,6 +155,28 @@ def check_events(path, w, cycles, logged):
                 - max(summary["first_dot_cycle"], prev["first_dep_gather_cycle"]) + 1)
         groups.append(summary)
     return groups, scores
+
+
+def overlap_bounds(groups, depth, early):
+    """Count the union of possible dot cycles separately for prep and attention."""
+    def union(intervals):
+        end, total = -1, 0
+        for a, b in sorted(intervals):
+            total += max(0, b - max(a - 1, end))
+            end = max(end, b)
+        return total
+
+    # Only the initially submitted groups can intersect preparation. The
+    # first response to the mapper occurs after the last prep kernel.
+    cut = groups[0]["first_dep_gather_cycle"]
+    prep = union((g["first_dot_cycle"], min(cut - 1, g["last_dot_cycle"]))
+                 for g in groups[:depth]) if early else 0
+    attention = []
+    for i, g in enumerate(groups):
+        for prev in groups[max(0, i-depth):i]:
+            attention.append((max(g["first_dot_cycle"], prev["first_dep_gather_cycle"]),
+                              min(g["last_dot_cycle"], prev["final_writeback_cycle"])))
+    return prep, union(attention)
 
 
 def check_stalls(stats, hw, scores, cycles):
@@ -248,14 +284,22 @@ def analyze(case):
     groups, scores = check_events(trace / "events.csv", w, cycles, logged)
     agg = check_stalls(stats, hw, scores, cycles)
     activity, bins = timeline(trace / "timeline.csv", hw["timeline_window_cycles"], cycles, agg, groups)
-    envelope = sum(g.get("dot_span_in_previous_gather_to_writeback_cycles", 0) for g in groups)
-    require(agg[DOT_MMA] <= envelope, "simultaneous dot/MMA cycles exceed group envelope")
+    early = w.get("prep") == 3
+    depth = 2 if w["mode"] == "pipeline2" else 1
+    prep_bound, envelope = overlap_bounds(groups, depth, early)
+    require(not early or "dot_mma_before_first_reply" in agg, "missing preparation counter")
+    startup = agg.get("dot_mma_before_first_reply", 0)
+    attention = agg[DOT_MMA] - startup
+    require(0 <= startup <= prep_bound and 0 <= attention <= envelope,
+            "simultaneous dot/MMA cycles exceed group envelope")
+    report.update(dot_with_preparation_mma_cycles=startup,
+                  dot_with_attention_mma_cycles=attention, prep_envelope_cycles=prep_bound)
     report.update(hardware=hw, groups=groups, aggregate=agg, activity=activity,
                   candidate_scores=sum(scores.values()), dot_envelope_overlap_cycles=envelope,
                   notes=[
                       "Only stalls.json counts exact same-cycle activity. MMA counts are occupied unit-cycles.",
-                      "The inclusive envelope intersects each dot span with the prior group from first "
-                      "completion reply to last observed output write. It includes gaps and mapper work.",
+                      "The attention envelope intersects dot spans with earlier groups from first "
+                      "completion reply to last observed output write, counting each cycle once.",
                       "Group packing is derived from the schedule and checked against observed slots and tags. "
                       "One tail row alone cannot distinguish packing 1 from 2.",
                       "Stall and scanner counters sum domain-cycles and can overlap. They do not partition wall time.",

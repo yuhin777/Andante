@@ -1,0 +1,167 @@
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1622,35 +1622,10 @@
+ 
+ class arg_buffer_t {
+  public:
+-  arg_buffer_t(gpgpu_context *ctx) : m_src_op(ctx) {
+-    m_is_reg = false;
+-    m_is_param = false;
+-    m_param_value = NULL;
+-    m_reg_value = ptx_reg_t();
+-  }
+-  arg_buffer_t(const arg_buffer_t &another, gpgpu_context *ctx)
+-      : m_src_op(ctx) {
+-    make_copy(another);
+-  }
+-  void make_copy(const arg_buffer_t &another) {
+-    m_dst = another.m_dst;
+-    m_src_op = another.m_src_op;
+-    m_is_reg = another.m_is_reg;
+-    m_is_param = another.m_is_param;
+-    m_reg_value = another.m_reg_value;
+-    m_param_bytes = another.m_param_bytes;
+-    if (m_is_param) {
+-      m_param_value = malloc(m_param_bytes);
+-      memcpy(m_param_value, another.m_param_value, m_param_bytes);
+-    }
+-  }
+-  void operator=(const arg_buffer_t &another) { make_copy(another); }
+-  ~arg_buffer_t() {
+-    if (m_is_param) free(m_param_value);
+-  }
++  // Argument frames can outlive the temporary copied into the call list.
++  explicit arg_buffer_t(gpgpu_context *) {}
+   arg_buffer_t(const symbol *dst_sym, const operand_info &src_op,
+-               ptx_reg_t source_value)
+-      : m_src_op(src_op) {
++               ptx_reg_t source_value) {
+     m_dst = dst_sym;
+     m_reg_value = ptx_reg_t();
+     if (dst_sym->is_reg()) {
+@@ -1661,15 +1636,12 @@
+     } else {
+       m_is_param = true;
+       m_is_reg = false;
+-      m_param_value = calloc(sizeof(ptx_reg_t), 1);
+-      // new (m_param_value) ptx_reg_t(source_value);
+-      memcpy(m_param_value, &source_value, sizeof(ptx_reg_t));
+-      m_param_bytes = sizeof(ptx_reg_t);
++      m_param_value.resize(sizeof(ptx_reg_t));
++      memcpy(m_param_value.data(), &source_value, sizeof(ptx_reg_t));
+     }
+   }
+   arg_buffer_t(const symbol *dst_sym, const operand_info &src_op,
+-               void *source_param_value_array, unsigned array_size)
+-      : m_src_op(src_op) {
++               void *source_param_value_array, unsigned array_size) {
+     m_dst = dst_sym;
+     if (dst_sym->is_reg()) {
+       m_is_reg = true;
+@@ -1699,9 +1671,8 @@
+       // param
+       m_is_param = true;
+       m_is_reg = false;
+-      m_param_value = calloc(array_size, 1);
+-      m_param_bytes = array_size;
+-      memcpy(m_param_value, source_param_value_array, array_size);
++      m_param_value.resize(array_size);
++      memcpy(m_param_value.data(), source_param_value_array, array_size);
+     }
+   }
+ 
+@@ -1713,32 +1684,28 @@
+ 
+   const void *get_param_buffer() const {
+     assert(m_is_param);
+-    return m_param_value;
++    return m_param_value.data();
+   }
+   size_t get_param_buffer_size() const {
+     assert(m_is_param);
+-    return m_param_bytes;
++    return m_param_value.size();
+   }
+ 
+   const symbol *get_dst() const { return m_dst; }
+ 
+  private:
+   // destination of copy
+-  const symbol *m_dst;
+-
+-  // source operand
+-  operand_info m_src_op;
++  const symbol *m_dst = nullptr;
+ 
+   // source information
+-  bool m_is_reg;
+-  bool m_is_param;
++  bool m_is_reg = false;
++  bool m_is_param = false;
+ 
+   // source is register
+-  ptx_reg_t m_reg_value;
++  ptx_reg_t m_reg_value{};
+ 
+   // source is param
+-  void *m_param_value;
+-  unsigned m_param_bytes;
++  std::vector<unsigned char> m_param_value;
+ };
+ 
+ typedef std::list<arg_buffer_t> arg_buffer_list_t;
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -30,6 +30,8 @@
+ // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
++#include <atomic>
++#include <mutex>
+ #include "instructions.h"
+ #include "half.h"
+ #include "half.hpp"
+@@ -2334,25 +2336,20 @@
+ }
+ 
+ void call_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+-  static unsigned call_uid_next = 1;
++  static std::atomic<unsigned> call_uid_next{1};
+ 
+   const operand_info &target = pI->func_addr();
+   assert(target.is_function_address());
+   const symbol *func_addr = target.get_symbol();
+   function_info *target_func = func_addr->get_pc();
+-  if (target_func->is_pdom_set()) {
+-    printf("GPGPU-Sim PTX: PDOM analysis already done for %s \n",
+-           target_func->get_name().c_str());
+-  } else {
+-    printf("GPGPU-Sim PTX: finding reconvergence points for \'%s\'...\n",
+-           target_func->get_name().c_str());
+-    /*
+-     * Some of the instructions like printf() gives the gpgpusim the wrong
+-     * impression that it is a function call. As printf() doesnt have a body
+-     * like functions do, doing pdom analysis for printf() causes a crash.
+-     */
+-    if (target_func->get_function_size() > 0) target_func->do_pdom();
+-    target_func->set_pdom();
++  {
++    // Parallel SM workers may enter the same callee for the first time.
++    static std::mutex pdom_mutex;
++    std::lock_guard<std::mutex> lock(pdom_mutex);
++    if (!target_func->is_pdom_set()) {
++      if (target_func->get_function_size() > 0) target_func->do_pdom();
++      target_func->set_pdom();
++    }
+   }
+ 
+   // check that number of args and return match function requirements
+@@ -2428,7 +2425,7 @@
+ 
+ // Ptxplus version of call instruction. Jumps to a label not a different Kernel.
+ void callp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+-  static unsigned call_uid_next = 1;
++  static std::atomic<unsigned> call_uid_next{1};
+ 
+   const operand_info &target = pI->dst();
+   ptx_reg_t target_pc =

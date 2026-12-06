@@ -29,3 +29,26 @@ The screen reads prefill-matrix `summary.csv` from E1 and the B component rows i
 The Key refill bound takes the minimum of SRAM write width, return capacity, credit window divided by round-trip time and lookahead tiles divided by fill latency. One tile is in use. The other banks can receive fills. The base RTT comes from the prior E5 memory sweep. Repeated Key sectors use a miss-rate scenario, bracketed by warm and cold variants. The L2 roof uses two 32-byte requests per slice per L2 clock. The ICNT and L1 issue envelopes each allow one sector per SM per core clock. The SM120 simple-DRAM ceiling uses the profile's channel clocks. Domain links charge remote Q, scores, result and multicast copies. Sharded ranking writes and rereads complete partial runs. The model assumes perfectly phased prefix reuse and even service among participating engines. Bank conflicts, row skew, polling and queue stalls can increase latency. An ID slot stays reserved across the consumer handoff. Descriptor queue depth affects area and available burst storage, with no speculative benefit to steady throughput.
 
 E13 component scaling prices both arithmetic formats, physical SRAM bank counts, glue, placement and integration. Nine independent 64-bit Q banks feed each D128 FP4 lane including weights. A Key tile occupies multiples of 18 single-port banks. Each 16 KiB rank increment uses a 1R1W macro. Area includes descriptor pointer queues, active commands, score storage, MMIO state, extra sector tags, return bitmaps, network pipeline registers and distribution overhead. Native arithmetic remains intact. The separate hypothetical credit applies only to two independently removable K64 units per SM. Power limits are illustrative incremental design scenarios. The E13 activity and memory proxies do not establish full-chip energy, physical timing closure or production-process macro cost.
+
+## Packed trace cost
+
+Pass packed case directories containing `sim.log`, `out` and `trace` to
+`trace_cost.py`. It reuses the E5 audit. Compare like preparation scopes,
+fixture identities and hardware. The physical columns price all 192 SM
+positions while the active configuration uses 170. The incremental dynamic
+energy uses simulated activity with E13 component estimates. Dividing by
+the observed interval includes idle gaps in the power average. Retention
+sensitivity uses the active configuration. These estimates omit baseline
+SM and system energy.
+
+For one scoring slot per pair, a nonzero lookahead reserves 16 KiB more
+per row inside the existing rank SRAM. Stripe the queue over two 128-bit
+1R1W banks for simultaneous 32-byte reads and writes. Round the remaining
+work and ID storage separately. The queue needs a partial word per slot,
+two pointers with phase bits and a bypass path for same-edge consumption.
+The register allowance does not validate routing, arbitration or frequency.
+The lower and upper activity cases replace the existing FIFO byte count
+with paired and masked 128-bit accesses respectively. They exclude separate
+spill copies. The cost tool rejects staged traces with multiple scoring
+slots per pair and uses measured merge occupancy instead of the analytical
+merge timing for staged runs.

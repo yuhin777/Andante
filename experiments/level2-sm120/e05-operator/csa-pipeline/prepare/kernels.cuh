@@ -16,6 +16,27 @@ __device__ __forceinline__ uint16_t narrow(float x) {
   return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
 }
 
+template<class Output>
+__device__ __forceinline__ void store_projection(Output* out, int n, int row, int col,
+                                                  const float (&accum)[2][4][4]) {
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int i = (warp / 2) * 32 + lane / 4;
+  #pragma unroll
+  for (int u = 0; u < 2; ++u) {
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+      #pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int y = row + i + u * 16 + (t / 2) * 8;
+        const int xcol = col + (warp % 2) * 32 + v * 8 + (lane % 4) * 2 + t % 2;
+        const float value = accum[u][v][t];
+        if constexpr (std::is_same_v<Output, float>) out[y * n + xcol] = value;
+        else out[y * n + xcol] = narrow(value);
+      }
+    }
+  }
+}
+
 // X[M,K] times W[N,K] transposed. All CSA projections are multiples of
 // 64x64x32. Four warps each own a 32x32 output tile in the CTA.
 template <class Output>
@@ -55,20 +76,96 @@ __global__ void project(const uint16_t* x, const uint16_t* w, Output* out, int n
     }
     __syncthreads();
   }
+  store_projection(out, n, row, col, accum);
+}
+
+// A 64x64 BF16 tile. XOR the vector column with the row within each
+// eight-row group so that an x4 matrix load touches disjoint bank groups.
+struct ProjectionTile {
+  uint4 x[64][8], w[64][8];
+};
+
+template<bool Async>
+__device__ __forceinline__ void copy_vector(uint4* dst, const uint16_t* src) {
+  if constexpr (Async) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
+  } else {
+    *dst = *reinterpret_cast<const uint4*>(src);
+  }
+}
+
+template<bool Async>
+__device__ __forceinline__ void fill_tile(ProjectionTile& tile, const uint16_t* x,
+                                           const uint16_t* w, int k, int kk) {
   #pragma unroll
-  for (int u = 0; u < 2; ++u) {
+  for (int t = threadIdx.x; t < 512; t += 128) {
+    const int r = t / 8, q = t % 8, slot = q ^ (r % 8);
+    const int offset = r * k + kk + 8 * q;
+    copy_vector<Async>(&tile.x[r][slot], x + offset);
+    copy_vector<Async>(&tile.w[r][slot], w + offset);
+  }
+  if constexpr (Async) asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+__device__ __forceinline__ void load_fragment(uint32_t (&frag)[4], const uint4 (*tile)[8],
+                                               int row, int h) {
+  const int lane = threadIdx.x % 32, r = row + lane % 16;
+  const int q = (2 * h + lane / 16) ^ (r % 8);
+  const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(&tile[r][q]));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(frag[0]), "=r"(frag[1]), "=r"(frag[2]), "=r"(frag[3])
+               : "r"(address) : "memory");
+}
+
+// One CTA owns a 64x64 output tile, as in project. Each split must contain
+// whole K64 tiles. The MMA order, split rounding and epilogue are identical.
+template<bool Async, class Output>
+__global__ void project_matrix(const uint16_t* x, const uint16_t* w, Output* out, int n, int k) {
+  __shared__ ProjectionTile tiles[Async ? 2 : 1];
+  const int row = blockIdx.y * 64, col = blockIdx.x * 64;
+  const int warp = threadIdx.x / 32, part = k / gridDim.z;
+  x += row * k + blockIdx.z * part;
+  w += col * k + blockIdx.z * part;
+  out += blockIdx.z * gridDim.y * 64 * n;
+  float accum[2][4][4] = {};
+  if constexpr (Async) fill_tile<true>(tiles[0], x, w, k, 0);
+  for (int kk = 0; kk < part; kk += 64) {
+    const int stage = Async ? (kk / 64) % 2 : 0;
+    auto& tile = tiles[stage];
+    if constexpr (Async) {
+      asm volatile("cp.async.wait_all;" ::: "memory");
+      // Publish this stage and retire all reads of the other stage.
+      __syncthreads();
+      if (kk + 64 < part) fill_tile<true>(tiles[stage ^ 1], x, w, k, kk + 64);
+    } else {
+      fill_tile<false>(tile, x, w, k, kk);
+      __syncthreads();
+    }
     #pragma unroll
-    for (int v = 0; v < 4; ++v) {
+    for (int h = 0; h < 4; ++h) {
+      uint32_t a[2][4], b[2][4];
       #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        const int y = row + i + u * 16 + (t / 2) * 8;
-        const int xcol = col + (warp % 2) * 32 + v * 8 + (lane % 4) * 2 + t % 2;
-        const float value = accum[u][v][t];
-        if constexpr (std::is_same_v<Output, float>) out[y * n + xcol] = value;
-        else out[y * n + xcol] = narrow(value);
+      for (int i = 0; i < 2; ++i) {
+        load_fragment(a[i], tile.x, (warp / 2) * 32 + 16 * i, h);
+        load_fragment(b[i], tile.w, (warp % 2) * 32 + 16 * i, h);
+      }
+      #pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+          auto& c = accum[u][v];
+          asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                       : "r"(a[u][0]), "r"(a[u][1]), "r"(a[u][2]), "r"(a[u][3]),
+                         "r"(b[v/2][v%2]), "r"(b[v/2][2 + v%2]));
+        }
       }
     }
+    if constexpr (!Async) __syncthreads();
   }
+  store_projection(out, n, row, col, accum);
 }
 
 template <class T>

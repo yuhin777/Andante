@@ -230,13 +230,26 @@ void validate(const std::string &root, const std::string &output, int b, int row
 
 #ifndef CSA_PACKED_LIBRARY
 int main(int argc, char **argv) try {
-  if (argc != 7)
-    throw std::runtime_error("usage: packed INPUT OUTPUT native|dual|serial|pipeline|shipping GROUP PACKING ROWS");
+  if (argc != 7 && argc != 8)
+    throw std::runtime_error("usage: packed INPUT OUTPUT native|dual|serial|pipeline|pipeline2|shipping GROUP PACKING ROWS [original|index-first|early]");
   const std::string root = argv[1], output = argv[2], mode = argv[3];
   const int group_size = std::stoi(argv[4]), packing = std::stoi(argv[5]), rows = std::stoi(argv[6]);
   const auto meta = read_text_file(root + "/manifest.json");
   const int length = json_int(meta, "length"), batch = json_int(meta, "batch");
-  const bool offload = mode == "serial" || mode == "pipeline";
+  const int depth = mode == "pipeline2" ? 2 : mode == "pipeline" ? 1 : 0;
+  const bool offload = mode == "serial" || depth > 0;
+  const std::string order = argc == 8 ? argv[7] : "original";
+  const bool early = order == "early";
+#ifdef CSA_WITH_PREP
+  const int prep = early ? 3 : order == "index-first" ? 2 : 1;
+  if ((prep == 1 && order != "original") || (early && !depth))
+    throw std::runtime_error("invalid preparation schedule");
+#else
+  const int prep = 0;
+  if (argc != 7) throw std::runtime_error("preparation order requires a full-input build");
+#endif
+  if (depth == 2 && packing == 4)
+    throw std::runtime_error("two in-flight groups require a free alternate tag");
   bool shipping = false;
 #ifdef CSA_SHIPPING
   shipping = mode == "shipping";
@@ -288,13 +301,6 @@ int main(int argc, char **argv) try {
                               inputs.weights, result.ids);
 #endif
   check_cuda(cudaDeviceSynchronize(), "initialize");
-#ifdef CSA_WITH_PREP
-  inputs.launch(nullptr);
-  if (mode == "dual") check_cuda(cudaDeviceSynchronize(), "prepare before dual streams");
-#endif
-#ifdef CSA_SHIPPING
-  if (shipping) run_shipping(inputs.q_idx, inputs.k_idx);
-#endif
   const int groups = shipping ? 1 : (total + group_size - 1) / group_size;
   // Spread a short final group over the available domains. Submission and
   // release must derive the same slot and tag even when packing changes.
@@ -310,7 +316,23 @@ int main(int argc, char **argv) try {
                        g, group_packing(g), key_count, total, group_size);
     check_cuda(cudaGetLastError(), "submit");
   };
-  if (mode == "pipeline") enqueue(0);
+  auto prime = [&]() {
+    for (int g = 0; g < std::min(groups, depth); ++g) enqueue(g);
+  };
+#ifdef CSA_WITH_PREP
+  if (prep == 1) {
+    inputs.launch(nullptr);
+  } else {
+    inputs.launch_index(nullptr);
+    if (early) prime();
+    inputs.launch_attention_inputs(nullptr);
+  }
+  if (mode == "dual") check_cuda(cudaDeviceSynchronize(), "prepare before dual streams");
+#endif
+#ifdef CSA_SHIPPING
+  if (shipping) run_shipping(inputs.q_idx, inputs.k_idx);
+#endif
+  if (!early) prime();
   for (int g = 0; g < groups; ++g) {
     const int start = g * group_size;
     const int count = shipping ? total : std::min(group_size, total - start);
@@ -333,7 +355,9 @@ int main(int argc, char **argv) try {
     map_ready<<<count, 256, 0, stream>>>(result, inputs.table_main, inputs.table_extra,
                                         length, start, g, group_packing(g), offload);
     check_cuda(cudaGetLastError(), "map");
-    if (mode == "pipeline" && g + 1 < groups) enqueue(g + 1);
+    // The mapper releases all tags of g before a new submit can reuse
+    // its descriptor bank. At depth two, g+1 may still own the other tag.
+    if (depth && g + depth < groups) enqueue(g + depth);
     check_cuda(launch_packed_attention(
         inputs.aq + size_t(start) * head_elems, inputs.pool_main, result.local + start * CSA_WINDOW,
         inputs.pool_extra, result.extra + start * CSA_TOPK, result.lengths + start,
@@ -342,8 +366,8 @@ int main(int argc, char **argv) try {
   }
   check_cuda(cudaDeviceSynchronize(), "last attention output");
   for (int b = 0; b < batch; ++b) validate(root, output, b, rows, key_count, result);
-  std::printf("PASS mode=%s batch=%d rows=%d length=%d group=%d packing=%d\n",
-              mode.c_str(), batch, rows, length, group_size, packing);
+  std::printf("PASS mode=%s batch=%d rows=%d length=%d group=%d packing=%d prep=%d\n",
+              mode.c_str(), batch, rows, length, group_size, packing, prep);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "%s\n", e.what());
