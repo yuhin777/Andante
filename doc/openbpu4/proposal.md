@@ -2,13 +2,16 @@
 
 ## 1. Two-core and four-core clusters
 
-Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Both targets share one Tensor Core dot array. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, folded array, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
+Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Both targets share one Tensor Core dot array. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, eight-lane execution path, folded array, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
 
 | Resource | OpenBPU4SimConfig | OpenBPU4FPGAConfig |
 | --- | --- | --- |
 | SIMT cores per cluster | 4 | 2 |
-| Warps per core × lanes per warp | 4 × 32 | 4 × 32 |
-| Aggregate SIMT lanes / maximum resident threads | 128 / 512 | 64 / 256 |
+| Warps per core × logical threads per warp | 4 × 32 | 4 × 32 |
+| Physical SIMT lanes per core | 8 | 8 |
+| Physical SIMT lanes per cluster | 32 | 16 |
+| Eight-thread groups per full warp | 4 | 4 |
+| Maximum resident threads per cluster | 512 | 256 |
 | Resident CTAs per cluster | Up to 4 | Up to 2 |
 | Physical dot rows × columns per cluster | 8 × 4 | 1 × 4 |
 | BF16 K16 or MXFP4 K64 products per active cycle | 512 or 2,048 | 64 or 256 |
@@ -19,7 +22,15 @@ Use one cluster with **four SIMT cores for architecture simulation** and **two f
 
 The [Virgo artifact](https://zenodo.org/records/14835069) provides two reference points. In Chipyard `aeb45170`, `VirgoHopperConfig` selects four cores and one 16 × 16 FP16 array. At `ef9c9a1a`, the U250 metasim script in FireSim `d314c785` selects `FireSimRadianceClusterSynConfig`, which resolves to two cores and one 8 × 8 FP32 array. The script runs VCS. The [paper, §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11) reports U250 functional verification without identifying the bitstream configuration.
 
-Match Virgo's core counts and shared arithmetic topology. Virgo uses eight warps per core and eight lanes per warp. The [OpenBPU4 patch](../../integration/openbpu4/openbpu3.patch) requires four warp slots and 32 lanes on each two-issue RV64 NutCore. This gives four times as many aggregate SIMT lanes at equal core count. Include the replicated FPUs, register files, L1I and L1D in the U250 feasibility check. The physical dot widths are proposed sizing choices. Product counts alone cannot establish FPGA area or timing.
+Match Virgo's core count, physical SIMT width per core and shared arithmetic topology. Virgo uses eight warps of eight threads per core. OpenBPU4 retains four warps of 32 threads, so it stores twice as many thread contexts per core. Account for the register files, group buffers, L1I and L1D separately when estimating area. Product counts alone cannot establish FPGA area or timing.
+
+### Eight physical lanes per core
+
+Keep `SIMT_Width=32` and `Warp_Max=4` as required by the [current patch](../../integration/openbpu4/openbpu3.patch). Introduce a separate physical execution width of eight for integer, FP and address generation. For group `g = 0..3`, physical lane `p = 0..7` serves logical thread `8g+p` within the warp. A full warp takes four group launches at best. Latency also depends on operand collection, stalls and writeback. The Tensor Core's physical dot rows are independent of this grouping.
+
+- **Warp execution.** Hold the issuing warp's PC, mask and operand versions until all required groups complete. Advance a group only on acceptance. Retire once and prevent younger operations in that warp from observing partial results. Use the full logical mask for control flow and preserve inactive destinations.
+- **Shuffle and memory.** Collect the original 32 source words before any shuffle destination write, including for in-place shuffles across groups. Gather addresses, store data and enables before applying the existing [warp-wide LSU rules](../../integration/openbpu4/README.md#intra-warp-64-bit-simplebus-lsu-coalescing). Preserve lane order for conflicting accesses and route load data by logical thread ID.
+- **Warp commands.** Validate the full mask and uniform controls before issuing a single adapter request. Gather all 32 words into one 128-byte scratchpad store. Distribute `READ` results by logical row. For each x16 window beat, gather or distribute four eight-word groups in logical row order. Buffer a received beat until all four groups consume it. Wait for the final bank acknowledgement before reporting `ST16` success. Preserve rejection and inactive-lane behavior. A retry cannot duplicate a launch, phase credit, arrival or warp exit.
 
 ### Sharing one array
 
@@ -35,7 +46,7 @@ Target one XRT-managed RTL kernel on `xilinx_u250_gen3x16_xdma_4_1_202210_1` at 
 
 Use the dynamic region of the [U250 XDMA 4_1 platform](https://docs.amd.com/r/en-US/ug1120-alveo-platforms/U250-Gen3x16-XDMA-4_1-Platform). The four regions together offer about 1,456K LUTs, 2,915K registers, 2,384 block RAM tiles, 1,068 UltraRAMs and 10,634 DSPs after the platform is installed. Check each super logic region (SLR) separately. Start the DDR bridge near `DDR[0]` in SLR0. Inspect crossings on the 1,024-bit scratchpad and FP window paths before constraining the array placement. The platform's 300 MHz default is independent of the [requested kernel clock](https://docs.amd.com/r/2023.2-English/ug1393-vitis-application-acceleration/Identifying-Platform-Clocks).
 
-One **packing estimate** uses 64 payload bits per [512 × 72 simple dual-port RAMB36](https://docs.amd.com/r/en-US/ug573-ultrascale-memory-resources/Block-RAM-Summary). The 512 × 1,024-bit scratchpad uses 16 blocks in parallel. The sixteen independent 256 × 128-bit TMEM banks use two each, leaving half the depth unused. A 4,096 × 64-bit instruction store uses eight more. These memories total **56 blocks per core and 112 for two cores** under this mapping. Caches, register files, buffering, replication and the platform interconnect add cost. Check actual inference, read latency and byte enables after synthesis. Inspect both physical arithmetic paths, the lane shuffle multiplexers and the 32-lane LSU store-mask chain in the timing and utilization reports.
+One **packing estimate** uses 64 payload bits per [512 × 72 simple dual-port RAMB36](https://docs.amd.com/r/en-US/ug573-ultrascale-memory-resources/Block-RAM-Summary). The 512 × 1,024-bit scratchpad uses 16 blocks in parallel. The sixteen independent 256 × 128-bit TMEM banks use two each, leaving half the depth unused. A 4,096 × 64-bit instruction store uses eight more. These memories total **56 blocks per core and 112 for two cores** under this mapping. Caches, register files, buffering, replication and the platform interconnect add cost. Check actual inference, read latency and byte enables after synthesis. Inspect both physical arithmetic paths, the lane shuffle multiplexers and the warp-wide LSU store-mask chain in the timing and utilization reports.
 
 ## 2. Data flow and ownership
 
@@ -117,6 +128,7 @@ The [phase unit](../../rtl/openbpu4/openbpu4_phases.sv) combines accepted arriva
 
 Run RTL checks exclusively on the RTX 5080 host. The [full-core and adapter suites](../../test/openbpu4/README.md) specify the commands and directed cases. Use the [E14 procedure](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for the additional board checks.
 
+- **Eight-lane execution.** Compare against the full-width core with in-place shuffles across lanes 7 and 8 and lanes 0 and 31, masked destinations, conflicting stores across groups and a stalled final group. Check all 32 TMEM rows and one acceptance per warp command.
 - **Cluster isolation and progress.** Exercise both profiles with matching local tags, distinct inputs and mixed formats. Stall one writeback, release and relaunch a peer CTA, and verify fair grants, one result per slice and owner-only phase flips. Compare every output against the single-core reference.
 - **Operand and result coverage.** Exercise both formats, both A sources, overwrite and accumulation. Check all 2,048 cells, unequal K32 scales, last legal bases, rejected overlaps, unaligned windows and preservation of inactive lanes. Check that TMEM A generates zero scratchpad A reads.
 - **Ordering and backpressure.** Hold a third MMA at a full queue, delay the oldest completion and check next-edge reuse. Stall a scratchpad response and a window write acknowledgement. Check held payloads, one response per request and no duplicate bank writes.
