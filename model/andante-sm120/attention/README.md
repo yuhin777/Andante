@@ -101,3 +101,25 @@ all math releases before reuse. The math path retains the QK rotary words
 through FP8 XV, overlays the dead panel for transposed BF16 XV reads and
 joins I/O before staging output. This preserves the pinned numerical order
 while changing the panel lifetime and memory access pattern.
+
+## Operand staging and register allocation
+
+The two math warp groups raise their per-thread limit to 216 only inside
+the math branch. The I/O group lowers its limit to 72 inside its branch.
+Each group restores 168 before reconvergence. Both arrangements use
+64,512 registers across the CTA. A low limit carried through a common
+loop header can force the compiler to spill math state in both branches.
+Compare the marked image with the [native controls](../../../experiments/level2-sm120/e05-operator/andante/README.md).
+
+The input query is already rotated. When its address is 16-byte aligned,
+each lane copies eight BF16 values at a time into the padded non-rotary
+array or the rotary array. The group and row strides preserve alignment.
+The fallback uses the pinned scalar copy. Both paths finish at the same
+math barrier before reading fragments.
+
+Group adjacent E4M3 weights in one conversion and aligned two-byte store.
+For rotary XV, permute each 16-byte column by XOR with the low three row
+bits. Apply the same permutation to each writer and matrix-load address.
+The transposed two-matrix load supplies the B fragment. The four-matrix
+load supplies A. These permutations preserve the logical operands,
+the two passes and the reduction order.

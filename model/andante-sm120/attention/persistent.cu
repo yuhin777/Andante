@@ -21,6 +21,7 @@ using AddressReady = flashinfer::sparse_mla_sm120::pipeline::StoreHandoff<6, 7, 
 using Free = Fp8PrefillSync::KvFree<128, 256>;
 static_assert(BLOCK_THREADS == 384 && MATH_THREADS == 256 && IO_THREADS == 128 && BI == 64);
 static_assert(Layout::TOTAL == 36480 + panels * 30728);
+static_assert(MATH_THREADS * 216 + IO_THREADS * 72 == BLOCK_THREADS * 168);
 
 __device__ __forceinline__ void proxy_fence() {
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -114,8 +115,17 @@ __device__ __forceinline__ void rope_xv(float (&acc_rope)[N_HG][4], const float 
                                        int mwarp, int lane, bf16* weight_smem,
                                        const uint16_t* rotary) {
 #include "rope_weights.inc"
-    auto load_rope_v = [&](int entry) { return rotary[entry * 64 + dim_n]; };
+  // Each of lanes 0..15 supplies one 16-byte row of the transposed B tile.
+  // Both the weight and rotary matrices XOR the column block with row % 8.
+  for (int ks = 0; ks < BI / 16; ++ks) {
+    const int k_base = ks * 16;
+    const int offset = (k_base + (lane & 15)) * 64 + (mwarp ^ (lane & 7)) * 8;
+    const auto ptr = static_cast<uint32_t>(__cvta_generic_to_shared(rotary + offset));
+    uint32_t b0, b1;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
+                 : "=r"(b0), "=r"(b1) : "r"(ptr));
 #include "rope_mma.inc"
+  }
 }
 
 template <ModelType MT = ModelType::DSV4, QkComputeMode QkMode = QkComputeMode::BF16>
@@ -137,6 +147,30 @@ __device__ __forceinline__ void math(const Tile& tile, int s_i, int h_start,
   const int lane = threadIdx.x % 32, mwarp = threadIdx.x / 32;
   const int gid = lane / 4, tid = lane % 4;
   const auto addresses = reinterpret_cast<const uint8_t* const*>(sm.base + Layout::OFF_KV_ADDRESS);
+  // Q is already rotated. Stage both 16-head groups before publishing them.
+  // Each lane copies eight BF16 elements per iteration, including rotary.
+  static_assert(MT == ModelType::DSV4 && QkMode == QkComputeMode::BF16);
+  static_assert(HPB == 16 && KV::D_QK == 512 && KV::D_NOPE == 448 && KV::D_ROPE == 64);
+  static_assert(KV::Q_NOPE_BF16_STRIDE == 456 && Layout::OFF_SCRATCH % 16 == 0);
+  const bf16* src = Q + (size_t(s_i) * NUM_HEADS + h_start) * KV::D_QK;
+  if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) {
+#pragma unroll
+    for (int g = 0; g < MG_N_HG; ++g) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int idx = threadIdx.x + MATH_THREADS * i;
+        const int h = idx / 64, d = idx % 64 * 8;
+        auto* dst = d < KV::D_NOPE
+                        ? sm.q_nope_bf16(g) + h * KV::Q_NOPE_BF16_STRIDE + d
+                        : sm.q_rope() + (g * HPB + h) * KV::D_ROPE + (d - KV::D_NOPE);
+        const auto* from = src + (g * HPB + h) * KV::D_QK + d;
+        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(from);
+      }
+    }
+    bar_sync_t<Fp8PrefillSync::MATH, MATH_THREADS>();
+  } else {
+#include "query_scalar.inc"
+  }
 #include "query.inc"
 #pragma unroll 1
   for (int t = 0; t < lists.tiles(); ++t) {
@@ -162,8 +196,8 @@ __device__ __forceinline__ void math(const Tile& tile, int s_i, int h_start,
     auto words = reinterpret_cast<uint32_t*>(kv_smem) + (qk_nb + gid) * 32 + tid;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      words[k * 8] = rope_pf.b[k][0];
-      words[k * 8 + 4] = rope_pf.b[k][1];
+      words[(k * 8) ^ (gid << 2)] = rope_pf.b[k][0];
+      words[(k * 8 + 4) ^ (gid << 2)] = rope_pf.b[k][1];
     }
     // The native weight barrier also publishes the transposed XV source.
     rope_xv(acc_rope, p, mwarp, lane, reinterpret_cast<bf16*>(sm.w_fp8()),
@@ -183,11 +217,17 @@ __device__ __forceinline__ void consume(const Tile& tile, Shared sm, int* counts
     const Lists lists = map_row(tile, row, counts);
 #pragma unroll 1
     for (int pass = 0; pass < 2; ++pass) {
+      // Keep each allocation inside its warp-group branch. Reconverging
+      // under the I/O cap spills live math accumulators and loop state.
       if (threadIdx.x < MATH_THREADS) {
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 216;" ::: "memory");
         math(tile, row, pass * 32, lists, cursor, sm);
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 168;" ::: "memory");
       } else {
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 72;" ::: "memory");
         produce(tile, row, lists, cursor, sm);
         bar_sync_t<3, BLOCK_THREADS>();
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 168;" ::: "memory");
       }
       cursor.advance(lists.tiles());
       proxy_fence();
@@ -210,11 +250,6 @@ extern "C" __global__ void __launch_bounds__(384, 1) andante_attention(
     proxy_fence();
   }
   __syncthreads();
-  if (threadIdx.x < 256)
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
-  else
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 32;");
-
   Cursor<panels> cursor;
   const Tile* previous = nullptr;
 #pragma unroll 1

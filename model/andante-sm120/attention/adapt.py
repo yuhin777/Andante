@@ -38,11 +38,27 @@ def adapt(root, out):
         ("OFF_KV_SC1 + SMEM_KV_SCALE_BUF", "OFF_KV_SC0 + panels * SMEM_KV_SCALE_BUF", 1),
         ("? 2 * TILE_BI * sizeof(uint64_t)", "? panels * TILE_BI * sizeof(uint64_t)", 1),
     ])
-    emit("query", mg, 258, 297)
-    emit("attention", mg, 374, 709, [("sm.kv_scale_buf(ti & 1)", "sm.kv_scale_buf(slot)", 5)])
-    # Replace only the XV source lookup between these two native fragments.
-    emit("rope_weights", xv, 142, 162)
-    emit("rope_mma", xv, 190, 209)
+    emit("query_scalar", mg, 258, 271)
+    emit("query", mg, 273, 297)
+    # Convert each adjacent pair in one instruction, preserving lane order and
+    # the native E4M3 rounding. The even starting column is 2 * tid + 8 * warp.
+    emit("attention", mg, 374, 709, [
+        ("sm.kv_scale_buf(ti & 1)", "sm.kv_scale_buf(slot)", 5),
+        ("".join(mg[642:646]),
+         "              __nv_fp8x2_e4m3 f0(make_float2(ws00 * si0, ws01 * si0));\n"
+         "              __nv_fp8x2_e4m3 f1(make_float2(ws10 * si1, ws11 * si1));\n", 1),
+        ("".join(mg[651:655]),
+         "              *reinterpret_cast<uint16_t*>(p_vscale_fp8 + wrow0 * (BI + 16) + e0i) = f0.__x;\n"
+         "              *reinterpret_cast<uint16_t*>(p_vscale_fp8 + wrow1 * (BI + 16) + e0i) = f1.__x;\n", 1),
+    ])
+    # Match the 16-byte column permutation at the stores and the matrix load.
+    emit("rope_weights", xv, 142, 155, [
+        (" + qk_nb + tid * 2", " + (qk_nb ^ (gid * 8)) + tid * 2", 4),
+    ])
+    emit("rope_mma", xv, 198, 208, [
+        (xv[200], "      ldmatrix_x4(a0, a1, a2, a3, weight_smem + g * GROUP_STRIDE +\n"
+         "                  (lane & 15) * BI + ((k_base + (lane >> 4) * 8) ^ ((lane & 7) * 8)));\n", 1),
+    ])
     emit("epilogue", mg, 730, 855)
 
 
