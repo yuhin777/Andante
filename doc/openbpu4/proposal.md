@@ -2,7 +2,7 @@
 
 ## 1. Two-core and four-core clusters
 
-Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Each cluster distributes 16 K16 dot units across its cores. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, eight-lane execution path, per-core dot units, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
+Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Each simulation core owns four K16 dot units and each U250 core owns two. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, eight-lane execution path, per-core dot units, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
 
 | Resource | OpenBPU4SimConfig | OpenBPU4FPGAConfig |
 | --- | --- | --- |
@@ -13,18 +13,18 @@ Use one cluster with **four SIMT cores for architecture simulation** and **two f
 | Eight-thread groups per full warp | 4 | 4 |
 | Maximum resident threads per cluster | 512 | 256 |
 | Resident CTAs per cluster | Up to 4 | Up to 2 |
-| K16 dot units per core | 4 | 8 |
-| K16 dot units per cluster | 16 | 16 |
-| FP16 products per active cycle, core / cluster | 64 / 256 | 128 / 256 |
-| Proposed FP16 MMA per core | M8N8K16 | M8N8K16 |
-| Ideal issue cycles per M8N8K16 | 16 | 8 |
-| Ideal issue cycles for M32N64K16 on one core | 512 | 256 |
+| K16 dot units per core | 4 | 2 |
+| K16 dot units per cluster | 16 | 4 |
+| FP16 products per active cycle, core / cluster | 64 / 256 | 32 / 64 |
+| Proposed FP16 MMA per core | M8N8K16 | M2N16K16 |
+| Ideal issue cycles per proposed FP16 MMA | 16 | 16 |
+| Ideal issue cycles for M32N64K16 on one core | 512 | 1,024 |
 | Scratchpad + TMEM per core | 64 KiB + 64 KiB | 64 KiB + 64 KiB |
 | Scratchpad + TMEM per cluster | 256 KiB + 256 KiB | 128 KiB + 128 KiB |
 
 The [Virgo artifact](https://zenodo.org/records/14835069) provides two reference points. In Chipyard `aeb45170`, `VirgoHopperConfig` selects four cores and one 16 × 16 FP16 array. At `ef9c9a1a`, the U250 metasim script in FireSim `d314c785` selects `FireSimRadianceClusterSynConfig`, which resolves to two cores and one 8 × 8 FP32 array. The script runs VCS. The [paper, §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11) reports U250 functional verification without identifying the bitstream configuration.
 
-Match Virgo's core counts and physical SIMT width per core. OpenBPU4 distributes the arithmetic across cores. Both profiles have the same peak K16 product count as the 16 × 16 FP16 reference. The two-core target doubles each core's dot width, so reducing core count saves SIMT and local storage resources without reducing the cluster's K16 multiplier count. Check FPGA fit independently of Virgo's 8 × 8 FP32 target. Virgo uses eight warps of eight threads per core. OpenBPU4 retains four warps of 32 threads, twice as many thread contexts per core.
+Match Virgo's core counts and physical SIMT width per core. OpenBPU4 distributes the arithmetic across cores. The four-core target accepts up to 256 FP16 products per cycle. Halving both core count and dot units per core brings U250 to 64, a 75% reduction. These counts match the number of positions in Virgo's respective arrays. Precision and dataflow differ, so FPGA resource use still requires synthesis. Virgo uses eight warps of eight threads per core. OpenBPU4 retains four warps of 32 threads, twice as many thread contexts per core.
 
 ### Eight physical lanes per core
 
@@ -36,25 +36,28 @@ Keep `SIMT_Width=32` and `Warp_Max=4` as required by the [current patch](../../i
 
 ### Per-core dot units and MMA shape
 
-Each core issues to its own dot units without cluster arbitration. One pipelined unit accepts a complete length-16 dot product per active cycle and produces one output after pipeline latency. For `P` units and `M=8`, the ideal issue cost is `ceil(8 × N / P)` cycles. K16 describes the work inside each dot. These counts exclude operand stalls, pipeline fill, writeback and completion.
+Each core issues to its own dot units without cluster arbitration. One pipelined unit accepts a complete length-16 dot product per active cycle and produces one output after pipeline latency. For `P` units the ideal issue cost is `ceil(M × N / P)` cycles. K16 describes the work inside each dot. Exclude operand stalls, pipeline fill, writeback and completion from these counts.
 
-| FP16 shape | Outputs | 4 units per core | 8 units per core | FP32 result bytes |
-| --- | ---: | ---: | ---: | ---: |
-| M8N4K16 | 32 | 8 cycles | 4 cycles | 128 |
-| M8N8K16 | 64 | 16 cycles | 8 cycles | 256 |
-| M8N16K16 | 128 | 32 cycles | 16 cycles | 512 |
+| Profile | FP16 shape | Dot units per core | Outputs | Ideal issue cycles | FP32 result bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SIM | M8N8K16 | 4 | 64 | 16 | 256 |
+| U250 candidate | M2N8K16 | 2 | 16 | 8 | 64 |
+| U250 recommended | M2N16K16 | 2 | 32 | 16 | 128 |
+| U250 candidate | M2N32K16 | 2 | 64 | 32 | 256 |
 
-Recommend **N = 8** for one instruction shape across both profiles. A and B each occupy 256 bytes. Two existing 8 × 4 fragments hold the FP32 result. An eight-cycle issue budget would instead select N = 4 on the four-core profile and N = 8 on the two-core profile. The proposed FP16 instruction still needs an encoding, operand addressing, row selection and numerical contract. The [implemented instructions](supported_instructions.md) support BF16 and MXFP4. Their format bit does not select FP16.
+For U250, `M = P = 2` makes the issue cost equal to N. Recommend **N = 16** to match the SIM instruction's 16 issue cycles and produce one FP32 value per logical thread under a row-major mapping. Thread `i` corresponds to row `i / 16` (integer division) and column `i mod 16`. The two FP16 input panels occupy 64 bytes for A and 512 bytes for B. The [implemented instructions](supported_instructions.md) support BF16 and MXFP4. Both proposed FP16 shapes still need encodings, operand addressing, row selection and numerical semantics.
 
-For a balanced M32N64K16 workload, partition the output into a 4 × 8 grid of M8N8K16 instructions. Assign tile `(i,j)` to core `i mod core_count` with disjoint outputs. Four cores each issue eight tiles in 128 ideal cycles. Two cores each issue sixteen tiles in the same 128 ideal cycles. This example assumes independent work and locally available inputs. It does not imply that cores can access another core's TMEM.
+For M32N64K16, assign tile `(i,j)` to core `i mod core_count` with disjoint outputs. SIM uses a 4 × 8 grid of M8N8 tiles, eight instructions per core and 128 ideal issue cycles. U250 uses a 16 × 4 grid of M2N16 tiles, 32 instructions per core and 512 ideal issue cycles. This comparison assumes software partitions the work and each core has local inputs and destinations.
 
 ### Local execution and writeback
 
 Keep each core's scheduler, copy engine, eight descriptors, eight phase slots, x16 window, scratchpad, TMEM, two ordered MMA records, dependency tracker, two A slots, sixteen B slots, four old-C entries and eight D credits private. Preserve all 512 TMEM columns for the M3 scale window at 496–511. Final `END` waits for local work to drain. A peer can release or relaunch a CTA independently.
 
-For M8N8, issue the left 8 × 4 fragment followed by the right. Within each fragment, group the 32 outputs in row-major order. Four units process one row per accepted group and eight units process two. Reserve one D credit per fragment before its first group, retain operands until their final use and hold the group index on a stall. Assemble the 32 tagged results before enqueueing one 128-byte fragment. Apply C once per output. Wait for both fragments and all 16 word acknowledgements before completing the instruction.
+On SIM, issue the left 8 × 4 fragment of M8N8 followed by the right. Four units process one row of a fragment per accepted group. Reserve a D credit for each fragment before its first group. Assemble each 128-byte fragment and wait for all 16 word acknowledgements across both fragments.
 
-For compatibility, retain the existing M32N64 BF16 K16 and MXFP4 K64 commands on each core. Use the same local fragment schedule over 64 fragments in the original order, with 512 word acknowledgements per command. Preserve [BF16 alignment and reduction](../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack) and the two K32 scale groups for MXFP4. The FP16 issue estimates do not specify MXFP4 throughput. A single legacy command stays on its issuing core. The balanced example above requires explicit partitioning by software.
+On U250, reserve one D credit before starting M2N16. At accepted group `j = 0..15`, broadcast B column `j` to both units and compute the two rows in parallel. Hold operands and the group index on stalls. Apply C once per output and assemble one 128-byte result. With two adjacent rows and a four-column-aligned base, each row spans four 128-bit words across two banks. Write columns 0–7 and 8–15 in separate rounds of four distinct banks each. Track grants per word so a stalled bank cannot cause duplicate writes. Release the credit after the final grant and complete only after all eight word acknowledgements. This needs a two-row writeback path and matching old-C reads. For both proposed shapes, track validity by row and word so a partial tile cannot mark untouched rows written.
+
+For compatibility, retain the existing M32N64 BF16 K16 and MXFP4 K64 commands on each core. Keep the original order of 64 separate 8 × 4 fragments, with 512 word acknowledgements per command. Preserve [BF16 alignment and reduction](../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack) and the two K32 scale groups for MXFP4. The FP16 issue estimates do not specify MXFP4 throughput. A single legacy command stays on its issuing core. The balanced example above requires explicit partitioning by software.
 
 ### Physical planning
 
@@ -145,7 +148,7 @@ The [phase unit](../../rtl/openbpu4/openbpu4_phases.sv) combines accepted arriva
 Run RTL checks exclusively on the RTX 5080 host. The [full-core and adapter suites](../../test/openbpu4/README.md) specify the commands and directed cases. Use the [E14 procedure](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for the additional board checks.
 
 - **Eight-lane execution.** Compare against the full-width core with in-place shuffles across lanes 7 and 8 and lanes 0 and 31, masked destinations, conflicting stores across groups and a stalled final group. Check all 32 TMEM rows and one acceptance per warp command.
-- **Per-core dot units.** Enumerate all 64 outputs of the proposed M8N8 tile at both widths. Stall a group and delay the final acknowledgement. Verify two fragments, one completion and identical results across widths. Check legacy M32N64 commands separately.
+- **Per-core dot units.** Check all 64 SIM and 32 U250 outputs per instruction. Stall a group and one bank in each U250 write round. Verify untouched rows, one completion after the final acknowledgement and equal results for the partitioned M32N64 workload. Check legacy M32N64 commands separately.
 - **Cluster isolation and progress.** Exercise both profiles with matching local tags, distinct inputs and mixed formats. Stall one writeback, release and relaunch a peer CTA, and verify concurrent local issue, fair DDR service and owner-only phase flips. Compare legacy outputs against the single-core reference.
 - **Operand and result coverage.** Exercise both formats, both A sources, overwrite and accumulation. Check all 2,048 cells, unequal K32 scales, last legal bases, rejected overlaps, unaligned windows and preservation of inactive lanes. Check that TMEM A generates zero scratchpad A reads.
 - **Ordering and backpressure.** Hold a third MMA at a full queue, delay the oldest completion and check next-edge reuse. Stall a scratchpad response and a window write acknowledgement. Check held payloads, one response per request and no duplicate bank writes.
