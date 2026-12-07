@@ -97,4 +97,6 @@ For a paired experiment, warm both arms, alternate their order across 21 pairs a
 
 For a rounding discriminator, take 513 visible IDs, unit scales, two active heads, dots 1.5 and 0 for IDs 0…511 and 1.5 and 1 for ID 512. Use weights `1+2⁻²³` and `−2⁻¹⁰⁰`. The correctly rounded FP32 FMA yields `0x3fc00002` for the first 512 and `0x3fc00001` for the last. An FP64 sum followed by FP32 rounding can collapse the distinction and select IDs 1…512. Require 0…511.
 
+Check the native softmax floor with one local entry at position zero. Set one rotary component of Q to `2⁵⁴`, the corresponding K and V to `−2⁵⁴`, all remaining components to zero and the sink to `−2¹¹⁰`. The token dominates the sink in real arithmetic. Its base-2 logit lies below the running maximum floor, so its native weight vanishes. Require zero output and sink-only log-sum-exp.
+
 Replay simultaneous DMA, selector and consumer streams with finite queues, adversarial return order, page faults, delayed control, independent clocks and randomized stalls. Check progress under eventual service and the exact [acceptance criteria](rtx5090.md#acceptance-criteria). Validate arithmetic with native K64 fragments and a fused FP32 oracle. Check occupancy, spills, bank conflicts and achieved routing before treating any service assumption as a result.
