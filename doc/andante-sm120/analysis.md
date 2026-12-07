@@ -25,7 +25,7 @@ Let `D = 64 × ceil(H/64)` for the longest full query. Independent dispatch has 
 
 ## 2. Finite-wave model
 
-Enumerate pairs as in [Section 7](rtx5090.md#7-service-budgets-and-acceptance). Within a wave assign the two positions of pair `i` to ordinals `2(i mod 85)` and its successor. Keep missing partners idle. A consumer stays on the SM that produced its IDs. At eight rows each of the 128 tiles per request has `G = ceil(floor((q_last+1)/4)/16)`. The following exact work counts use causal tails. Key traffic counts 32 B sectors for each independent reader including primers, with no cache discount.
+Enumerate pairs as in [Section 7](rtx5090.md#7-service-budgets-and-acceptance). Within a wave assign the two positions of pair `i` to ordinals `2(i mod 85)` and its successor. A missing partner skips only the scan. Its SM still consumes any tile it produced in the preceding wave and participates in [wave sync](supported_ptx.md#5-ordering-and-failure). At eight rows each of the 128 tiles per request has `G = ceil(floor((q_last+1)/4)/16)`. The following exact work counts use causal tails. Key traffic counts 32 B sectors for each independent reader including primers, with no cache discount.
 
 | Final tokens per request | Visible scores in B32 | Groups per tile | Sum of wave maxima of `GF`, cycles | Key sector bytes in B32 |
 | ---: | ---: | ---: | ---: | ---: |
