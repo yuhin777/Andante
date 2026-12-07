@@ -1,123 +1,188 @@
 #!/usr/bin/env python3
-"""Size a conditional RTX 5090 scan schedule and separate its service ceilings."""
+"""Project one cached B32 CSA operator from independent unicast controls."""
 
 import argparse
-import csv
 import json
+from dataclasses import asdict, dataclass
 from math import ceil, isfinite
 from pathlib import Path
-from statistics import median
 
-from aws_schedule import DRAIN, HISTORY, KEYS, PERIOD, QUERY_COUNT, RING, ROWS, visibility
-from aws_storage import JOB, K
+from aws_evidence import BATCH, GROUPS, QUERIES, SMS, anchors, backlog, joint_cycles, load, long_cycles
+from aws_pair import LIMIT, SLOTS
+from aws_schedule import DRAIN, HISTORY, II, KEY_BEATS, KEYS, PERIOD, QUERY_COUNT, RING, ROWS, visibility
+from aws_storage import K
 
-SMS, BATCH, LAUNCH = 170, 32, 5500
-RESPONSE = 1024
+LAUNCH, RESPONSE = 5500, 1024
 DEFAULT_GBS = 0.8 * 1766.528
-GROUPS = HISTORY // 4 // KEYS
+TILES = QUERIES // ROWS
+WAVES = tuple(min(SMS, TILES - i) for i in range(0, TILES, SMS))
+SCAN = GROUPS * PERIOD
+KEY_BYTES = KEYS * 68
+# Two passes over the retained-RoPE panel plus Q, O, LSE, ID and mapping traffic.
+ATTN_BYTES = 2 * 640 * (576 + 32) + 2 * 64 * 512 * 2 + 64 * 4 + 13440
+# K16 occupies 32 cycles. K32 dispatch costs 16, with 32 between K32 grants.
+ATTN_MMA = max(11520 * 32 + 4480 * 16, 4480 * 32) // 4
+# Two passes of ten panels per query. Charge 25% expansion for local service.
+ATTN_LINES = ceil((256 + 20 * (224 + 84 + 126 + 36 + 16)) * 1024 * 1.25 / 128)
 
 
-def refill(sms, period=PERIOD):
-    """No cache discount. Each unicast response carries eight value lines and scales."""
-    demand = [0] * period
-    for sm in range(sms):
-        for beat in range(9):
-            demand[(3 * sm + 8 + 16 * beat) % period] += 4 if beat < 8 else 2
-    assert sum(demand) == 34 * sms
+@dataclass(frozen=True)
+class Service:
+    solo: float
+    long_mixed: float
+    joint: float
+
+
+def schedule():
+    """Round-robin over requests, then advance by a pair of disjoint row tiles."""
+    assert SMS % 2 == 0 and RING == SLOTS and QUERY_COUNT % (2 * ROWS) == 0
+    assigned = set()
+    visible = 0
+    for pair in range(TILES // 2):
+        request, tile = pair % BATCH, pair // BATCH
+        for rank in (0, 1):
+            start = (2 * tile + rank) * ROWS
+            counts = visibility(HISTORY - QUERY_COUNT + start)
+            assert 0 < max(counts) <= GROUPS * KEYS
+            visible += sum(counts)
+            for offset in range(ROWS):
+                row = request, start + offset
+                assert row not in assigned and row[1] < QUERY_COUNT
+                assigned.add(row)
+    assert len(assigned) == QUERIES
+    assert visible == BATCH * sum((q + 1) // 4 for q in range(HISTORY - QUERY_COUNT, HISTORY))
+    assert WAVES == (170,) * 24 + (16,)
+    return visible
+
+
+def refill_peaks():
+    """Peak Key sectors at the SM endpoints. Whole-frame stalls retain phase."""
+    demand = [0] * PERIOD
+    for sm in range(SMS):
+        for beat in range(KEY_BEATS):
+            edge = (3 * sm + 8 + II * beat) % PERIOD
+            demand[edge] += 4 if beat < KEY_BEATS - 1 else 2
+    assert sum(demand) * 32 == SMS * KEY_BYTES
     doubled = demand * 2
-    return max(demand), max(sum(doubled[t:t+8]) for t in range(period))
+    return max(demand), max(sum(doubled[t:t + 8]) for t in range(PERIOD))
 
 
-def wave(active, sectors):
-    """Return a conservative synchronous wave with separate setup and export."""
-    peak, _ = refill(active)
-    if sectors < peak:
-        raise ValueError(f"Key calendar requires {peak} sectors/cycle, offered {sectors}")
-    # Each SM takes one 128 B line per visit. The 16-cycle minimum spacing
-    # allows split-plane packing at setup or two winner reads at export.
-    visit = max(16, ceil(active / (sectors // 4)))
-    setup_lines = ROWS * (36 + 1) + RING * 9
-    export_lines = ROWS * K * 4 // 128 + 1
-    setup = RESPONSE + setup_lines * visit + PERIOD
-    export = export_lines * visit + RESPONSE
-    return setup + 3 * (active - 1) + GROUPS * PERIOD + DRAIN + export
+def overhead(active, gbs, mhz):
+    """No overlap credit for setup, response allowance, selector drain or publication."""
+    lines = int(gbs * 1000 / (128 * mhz))
+    if not lines:
+        raise ValueError("setup needs at least one 128-byte line per cycle")
+    visit = max(16, ceil(active / lines))
+    setup = ROWS * 37 + RING * KEY_BEATS
+    export = ROWS * K * 4 // 128 + 1
+    return 2 * RESPONSE + (setup + export) * visit + PERIOD + (PERIOD - 1) + DRAIN
 
 
-def batch(sectors, lost_frames=0):
-    """Charge lost physical issue windows explicitly, once per wave."""
-    tiles = BATCH * QUERY_COUNT // ROWS
-    waves = [min(SMS, tiles - t) for t in range(0, tiles, SMS)]
-    assert waves == [170] * 24 + [16]
-    assert (RING - 2) * PERIOD >= RESPONSE
-    cycles = LAUNCH + sum(wave(n, sectors) + lost_frames * PERIOD for n in waves)
-    useful = 0
-    for tile in range(tiles):
-        start = HISTORY - QUERY_COUNT + (tile * ROWS) % QUERY_COUNT
-        counts = visibility(start)
-        assert max(counts) <= GROUPS * KEYS
-        useful += sum(counts)
-    # Include masked lanes, inactive SMs, and fixed costs in the denominator.
-    active = tiles * GROUPS * PERIOD
-    assert useful == sum((q + 1) // 4 for q in range(HISTORY - QUERY_COUNT, HISTORY)) * BATCH
-    return cycles, active / (cycles * SMS), 4 * useful / (cycles * SMS)
+def project(ref, service, gbs=DEFAULT_GBS, start=32, hold=0, contention=1.0, disjoint=False):
+    """Use competing bounds once per wave. Only exposed gate bubbles are additive."""
+    assert 0 <= start <= LIMIT - RING and hold >= 0 and contention >= 1
+    assert all(isfinite(x) and x > 0 for x in (gbs, ref.mhz, service.solo, service.long_mixed))
+    freq = ref.mhz * 1000  # cycles/ms
+    # A partial wave reduces aggregate bytes but leaves eight rows on its busiest SM.
+    consumer = max(ceil(ref.consumer_ms * freq * SMS / TILES), ROWS * ATTN_MMA)
+    winner_limited = ceil(ROWS * ATTN_LINES * 4 / 3)
+    first = mixed = overhead_cycles = 0
+    steady = None
+    previous = 0
+    for active in WAVES:
+        overhead_cycles += overhead(active, gbs, ref.mhz)
+        key = active * GROUPS * KEY_BYTES
+        attn = previous * ROWS * ATTN_BYTES
+        bounds = [SCAN, service.long_mixed if previous else service.solo]
+        if previous:
+            # The joint proxy already includes mapping, stalls, software priming
+            # and segmented CTA tails. Never multiply it by a retry factor.
+            bounds.extend((service.joint, consumer * contention, winner_limited))
+        # With natural reuse, report the required savings rather than invent a hit
+        # rate. Charge all Attention bytes to the source. The disjoint control
+        # explicitly charges every Key as well.
+        bounds.append((attn + (key if disjoint else 0)) * ref.mhz / (1000 * gbs))
+        body = ceil(max(bounds))
+        if active == previous == SMS:
+            steady = body
+        if previous:
+            mixed += body
+        else:
+            first = body
+        previous = active
+    tail = max(consumer, ROWS * ATTN_LINES, ceil(previous * ROWS * ATTN_BYTES * ref.mhz / (1000 * gbs)))
+    parts = {"launch": LAUNCH, "setup_drain_export": overhead_cycles, "first_scan": first,
+             "mixed": mixed, "start_delay": len(WAVES) * start * PERIOD,
+             "extra_gate_wait": len(WAVES) * hold * PERIOD, "final_consumer": tail}
+    cycles = sum(parts.values())
+    total = ref.fixed_ms + cycles / freq
+    # Full grid of padded requests, independently delivered to all SMs.
+    key = SMS * GROUPS * KEY_BYTES
+    attn = SMS * ROWS * ATTN_BYTES
+    assert steady is not None
+    return dict(cycles=parts, operator_ms=total, speedup=ref.native_ms / total,
+                standalone_consumer_cycles=consumer, steady_cycles=steady,
+                delivered_GBs=(key + attn) * ref.mhz / (1000 * steady),
+                required_key_saving=max(0.0, (key + attn - gbs * 1000 * steady / ref.mhz) / key))
 
 
-def e3_proxy(root, scan_ms):
-    """Preserve native preparation and the post-index part of a separate replay."""
-    stem = "b32-h512k-q1024"
-    case = json.loads((root / (stem + ".json")).read_text())
-    assert (case["batch"], case["length"], case["rows_per_request"]) == (BATCH, HISTORY, QUERY_COUNT)
-    assert case["environment"]["sms"] == SMS and "5090" in case["environment"]["gpu"]
-    assert "whole" in case["checked_modes"]
-    samples = [r["whole"] for r in case["rounds"]]
-    assert len(samples) == 21 and all(s["full_us"] > s["tail_us"] > 0 for s in samples)
-    full = median(s["full_us"] for s in samples) / 1000
-    prep = median(s["full_us"] - s["tail_us"] for s in samples) / 1000
-    with (root / (stem + "-trace.csv")).open() as f:
-        trace, = [r for r in csv.DictReader(f) if r["mode"] == "whole"]
-    assert int(trace["attention_start_ns"]) >= int(trace["ids_ready_ns"])
-    post = (int(trace["output_ready_ns"]) - int(trace["ids_ready_ns"])) / 1e6
-    assert 0 < post < full - prep
-    trial = prep + scan_ms + post
-    print("E3 proxy only, full baseline, prep, modeled scan, traced remainder, sum (ms), ratio")
-    print(full, prep, scan_ms, post, trial, full / trial)
+def compare(ref, joint, long, gbs):
+    def at(g):
+        return Service(long[g, 0], long[g, 1], joint[g])
+
+    # The nominal follower starts at group zero after a timed delay. Probe gaps
+    # are circular offsets, so also test the entire measured operating interval.
+    point = at(32)
+    gaps = sorted(g for g in joint if 0 <= g <= LIMIT and (g, 1) in long and (g, 0) in long)
+    assert {0, 32, 128, LIMIT} <= set(gaps)
+    envelope = Service(max(long[g, 0] for g in gaps), max(long[g, 1] for g in gaps),
+                       max(joint[g] for g in gaps))
+    cases = {
+        "nominal": project(ref, point, gbs),
+        "aligned": project(ref, at(0), gbs, start=0),
+        "delayed_128": project(ref, at(128), gbs, start=128),
+        "through_limit": project(ref, envelope, gbs),
+        "extra_64_frames": project(ref, envelope, gbs, hold=64),
+        "consumer_port_stress": project(ref, envelope, gbs, contention=4 / 3),
+        "disjoint": project(ref, Service(long[-1, 0], long[-1, 1], 0), gbs, disjoint=True),
+    }
+    # Converting an entire already-populated cache is optional. This is a
+    # read-plus-write service estimate, not a timed pack kernel.
+    conversion = LAUNCH / (ref.mhz * 1000) + 2 * BATCH * GROUPS * KEY_BYTES / (gbs * 1e6)
+    return dict(reference=asdict(ref), nominal_cycles=asdict(point), envelope_cycles=asdict(envelope),
+                gaps=gaps, cases=cases, repack_ms=conversion,
+                speedup_with_repack=ref.native_ms / (cases["nominal"]["operator_ms"] + conversion))
 
 
-def report(mhz, gbs, data):
-    peak, window = refill(SMS)
-    assert (peak, window) == (14, 94)
-    four_row_peak, four_row_window = refill(SMS, PERIOD // 2)
-    sectors = int(gbs * 1000 / (32 * mhz))
-    print("Key delivery, SM MHz, offered GB/s, whole sectors/cycle", mhz, gbs, sectors)
-    print("Eight-row peak sectors in one/eight cycles", peak, window)
-    print("Four-row peak sectors under the same SM phasing", four_row_peak, four_row_window)
-    print("Steady-state bounds in scores per SM-cycle, ignoring other bottlenecks")
-    for rows in (2, 4, 8):
-        required = SMS * mhz / 1000 * 68 / (4 * rows)
-        print("Rows, Key GB/s at peak, bandwidth ceiling", rows, required, 0.25 * gbs / required)
-    for width in (8, 12, 16, 24):
-        print("FP32 head values per cycle, reduction ceiling", width, width / 64)
-    print("Selector ceiling", K / JOB)
-    try:
-        cycles, _, _ = batch(sectors)
-    except ValueError as exc:
-        print("Fixed calendar unavailable.", exc)
-        return
-    print("Lost frames per wave, scan cycles, ms, reserved fraction, useful fraction")
-    for lost in (0, GROUPS // 64, GROUPS // 16, GROUPS // 4):
-        elapsed, reserved, useful = batch(sectors, lost)
-        assert 0 < useful < reserved < 1
-        print(lost, elapsed, elapsed / (1000 * mhz), reserved, useful)
-    if data:
-        e3_proxy(data, cycles / (1000 * mhz))
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for name in ("e1", "panel", "joint", "ready"):
+        cli.add_argument("--" + name, type=Path, help="local " + name + " input")
+    cli.add_argument("--fixed", nargs="+", type=Path, help="fixed-clock CSVs for the backlog check")
+    cli.add_argument("--e3-data", type=Path, help="optional E3 replays and trace directory")
+    cli.add_argument("--useful-gbs", type=float, default=DEFAULT_GBS, help="assumed useful source GB/s")
+    args = cli.parse_args()
+    if not __debug__ or not isfinite(args.useful_gbs) or args.useful_gbs <= 0:
+        cli.error("enable assertions and provide positive finite source service")
+    result = dict(visible_pairs=schedule(), waves=WAVES, useful_GBs=args.useful_gbs,
+                  ideal_scan_cycles=SCAN, attention_mma_cycles=ROWS * ATTN_MMA,
+                  key_sectors_peak_1_and_8_cycles=refill_peaks(),
+                  key_bytes_per_sm=GROUPS * KEY_BYTES, attention_bytes_per_sm=ATTN_BYTES * ROWS)
+    if args.fixed:
+        grid = backlog(args.fixed)
+        result["passed_all_layouts"] = [g for g, checks in grid.items() if all(checks)]
+        result["failed_any_layout"] = [g for g, checks in grid.items() if not all(checks)]
+    inputs = (args.e1, args.panel, args.joint, args.ready)
+    if any(inputs) or args.e3_data:
+        if not all(inputs):
+            cli.error("calibration requires --e1, --panel, --joint and --ready together")
+        joint = load(args.joint)
+        refs = anchors(load(args.e1), load(args.panel), joint, args.e3_data)
+        short, long = joint_cycles(joint), long_cycles(args.ready)
+        for label, ref in refs.items():
+            result[label] = compare(ref, short, long, args.useful_gbs)
+    print(json.dumps(result, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
-    cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--mhz", type=float, default=2895, help="assumed sustained clock")
-    cli.add_argument("--useful-gbs", type=float, default=DEFAULT_GBS, help="guaranteed useful service")
-    cli.add_argument("--e3-data", type=Path, help="optional archived E3 data directory")
-    args = cli.parse_args()
-    if not __debug__ or not all(isfinite(v) and v > 0 for v in (args.mhz, args.useful_gbs)):
-        cli.error("enable assertions and provide positive finite service parameters")
-    report(args.mhz, args.useful_gbs, args.e3_data)
+    main()

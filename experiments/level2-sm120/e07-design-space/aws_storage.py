@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check exact, in-place A-WS selection on one 128-byte SMEM slot per four cycles."""
+"""Check exact, in-place A-WS selection with one 128-byte selector grant per four cycles."""
 
 import random
 
@@ -16,7 +16,7 @@ JOB = 1664
 
 
 def job_cycles(reads, stores):
-    """Bound a job from any phase of the shared port, including the last store."""
+    """Bound a job from any phase of the selector grant schedule, including the last store."""
     # Clear once, align to phase 3, then allow one extra slot per histogram
     # scan for the last lanes to finish before the walk and realignment.
     scan = reads * SLOT
