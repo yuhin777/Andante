@@ -48,9 +48,10 @@ struct Rig {
   Request delayed{};
   uint64_t release = 0, delay_address = 0;
 
-  explicit Rig(Descriptor desc, unsigned ordinal = 0)
+  explicit Rig(Descriptor desc, unsigned ordinal = 0, bool peer_feedback = false)
       : d(desc), output(d.rows * d.stride, 0x55) {
-    scan.start(d, ordinal, 73, cycle);
+    if (peer_feedback) scan.start(d, ordinal, 73, cycle, true);
+    else scan.start(d, ordinal, 73, cycle);
   }
 
   uint8_t byte(uint64_t a) const {
@@ -243,10 +244,21 @@ void admission() {
 void progress() {
   auto d = tile(4, 6, 199 * 16);
   d.valid_rows = 1;
+  Rig single(d, 0, true);
+  CHECK(single.scan.peer_final());
+  single.finish();
+  CHECK(!single.scan.held() && single.scan.stats().misses == 0);
+
   d.peer = 0;
   d.role = 2;
   d.delay = 32;
-  Rig r(d, 1);
+  Rig independent(d, 1);
+  CHECK(independent.scan.peer_final());
+  independent.finish();
+  CHECK(independent.scan.stats().issued == 199 && !independent.scan.held());
+  CHECK(independent.scan.stats().misses == 0);
+
+  Rig r(d, 1, true);
   const auto &s = r.scan.stats();
   while (!r.scan.held() || r.scan.staged() < 192) r.step();
   CHECK(s.issued == 192 && s.first_issue >= 100 + 32 * 256);

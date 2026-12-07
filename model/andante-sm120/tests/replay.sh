@@ -24,12 +24,18 @@ for mode in single pair; do
     python3 "$here/../manifest.py" create probe andante_probe "$mode.manifest" \
         --schedule "$mode.json" --panels "$panels"
 done
+python3 "$here/../manifest.py" create probe andante_probe feedback.manifest \
+    --schedule pair.json --panels 2 --peer-feedback
 ulimit -c 0
-for test in single pair reject fault missing divergent stale; do
+for test in single pair feedback reject fault missing divergent stale; do
     cp -R "$build/sparse-5090" "$out/$test"
     cd "$out/$test"
+    mode=$test
     export ANDANTE_MANIFEST="$out/pair.manifest"
-    if [[ $test == single ]]; then export ANDANTE_MANIFEST="$out/single.manifest"; fi
+    if [[ $test == single || $test == feedback ]]; then
+        export ANDANTE_MANIFEST="$out/$test.manifest"
+    fi
+    if [[ $test == feedback ]]; then mode=pair; fi
     if [[ $test == missing || $test == divergent ]]; then
         if "$out/probe" "$test" > replay.log 2>&1; then exit 1; fi
         if [[ $test == missing ]]; then
@@ -45,11 +51,18 @@ for test in single pair reject fault missing divergent stale; do
         grep -q 'Stale Andante marker manifest' replay.log
         echo 'Stale manifest rejected'
     else
-        "$out/probe" "$test" > replay.log 2>&1 || { tail -30 replay.log; exit 1; }
-        grep "Andante replay passed ($test)" replay.log
+        "$out/probe" "$mode" > replay.log 2>&1 || { tail -30 replay.log; exit 1; }
+        grep "Andante replay passed ($mode)" replay.log
         case $test in
             single) [[ $(grep -c '^Andante scan ' replay.log) == 2 ]] ;;
-            pair) [[ $(grep -c '^Andante scan ' replay.log) == 4 ]] ;;
+            pair|feedback)
+                reports=0
+                if [[ $test == feedback ]]; then reports=2; fi
+                [[ $(grep -c '^Andante scan ' replay.log) == 4 ]]
+                [[ $(grep -c "^Andante scan .* groups=17 .* peer_reports=$reports$" replay.log) == 4 ]]
+                [[ $(grep -c '^Andante wave=.* reports=2 failed=0 ' replay.log) == 3 ]]
+                echo "Verified $reports peer reports per scan ($test)"
+                ;;
             reject) ! grep -q '^Andante scan ' replay.log || exit 1 ;;
             fault) [[ $(grep -c '^Andante scan .*aborted=1' replay.log) == 2 ]] ;;
         esac

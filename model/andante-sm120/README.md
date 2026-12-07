@@ -28,9 +28,10 @@ bash model/andante-sm120/tests/replay.sh "$BUILD" "$PWD/andante-controls"
 The build records artifact, patch, source, library and helper identities
 alongside the staged profile. The replay script checks the library and
 helpers, compiles a marked CUDA image and runs the control cases against
-the simulator. It checks coherent next-wave ID reads, a paired rejection,
-a live operand fault, missing participation, divergent generations and
-stale image metadata. The [persistent attention fixture](attention/README.md)
+the simulator. It replays the same pair with feedback off and on and checks
+the number of peer reports. It also checks coherent next-wave ID reads,
+a paired rejection, a live operand fault, missing participation, divergent
+generations and stale image metadata. The [persistent attention fixture](attention/README.md)
 also needs the pinned FlashInfer headers. It exercises one and two panels,
 both head passes, separate local and compressed lists, and consumer drain.
 
@@ -80,6 +81,28 @@ Keep writable ranges disjoint for the launch. The runtime checks descriptor
 ranges as they arrive. The caller owns the attention buffers, page tables,
 input publication and cross-tile ownership of those buffers.
 
+## Independent scan progress
+
+Paired descriptors still validate together. After admission, each SM issues
+its own Key reads and advances independently by default. Readers send no
+progress or final reports and never wait for a peer to advance or finish.
+All participants still meet at wave sync. The optional follower start delay
+is independent of this choice.
+
+If [L2 measurements](../../doc/andante-sm120/analysis.md#decision-tests)
+show that reader skew costs cache hits and stalls the scan, add
+`--peer-feedback` to `manifest.py create` for a controlled comparison.
+This sets the launch-wide boolean `peer_feedback`. Omitted fields in older
+manifests default to false. Keep the same pair placement and follower delay
+for both runs. With feedback enabled, paired scans report every 16 staged
+groups and at completion. The [192/128-group limits](../../doc/andante-sm120/rtx5090.md#optional-peer-feedback)
+gate new groups, and each peer waits for the other's final report before
+reporting local completion. Singletons always bypass feedback.
+
+The `peer_reports` field of each `Andante scan` log line counts reports sent
+by that reader, including the final report. Wave-level `reports` count CTA
+arrivals and remain required in both modes.
+
 ## Execution and timing scope
 
 - [The runtime](runtime.cc) parks the issuing warp, takes one shared-port
@@ -90,9 +113,9 @@ input publication and cross-tile ownership of those buffers.
   and releases the failed wave only after CTA quiescence.
 - [The wave controller](wave.h) checks assignments, positions, epochs,
   ranges and generation. [The reader](scan.h) handles setup, the six-slot
-  Key ring, the eight-sector FIFO, peer throttling, private-port reservations
-  and export. Staging and grant events follow the frame calendar. Each
-  partition issues K64 every 16 cycles and returns results after 25 cycles
+  Key ring, the eight-sector FIFO, optional peer throttling, private-port
+  reservations and export. Staging and grant events follow the frame calendar.
+  Each partition issues K64 every 16 cycles and returns results after 25 cycles
   under continuous service.
 - [Scoring and selection](score.h) evaluate both K64 halves with FP32
   feedback using the baseline's double intermediates. The ordered reduction

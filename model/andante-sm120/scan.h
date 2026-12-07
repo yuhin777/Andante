@@ -318,7 +318,7 @@ class Scan {
 
  public:
   void start(const Descriptor &d, unsigned ordinal, uint64_t origin,
-             uint64_t acceptance) {
+             uint64_t acceptance, bool peer_feedback = false) {
     assert(drained() && acceptance >= origin);
     d_ = d;
     stats_ = {};
@@ -328,7 +328,8 @@ class Scan {
     frame_ = 64 * d.rows;
     skew_ = (3 * ordinal) % frame_;
     staged_ = peer_staged_ = filled_ = 0;
-    peer_final_ = d.peer == no_peer;
+    // Paired admission alone does not impose a progress or completion wait.
+    peer_final_ = !peer_feedback || d.peer == no_peer;
     hold_ = retry_ = offered_ = blocked_ = scale_second_ = split_ = false;
     setup_cursor_ = group_ = sector_ = next_line_ = 0;
     for (unsigned r = 0; r < d.valid_rows; ++r) {
@@ -433,6 +434,7 @@ class Scan {
   unsigned staged() const { return staged_; }
   bool final() const { return staged_ == stats_.groups; }
   void peer(unsigned staged, bool final) {
+    if (peer_final_) return;
     peer_staged_ = std::max(peer_staged_, staged);
     peer_final_ |= final;
   }

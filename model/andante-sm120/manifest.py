@@ -75,7 +75,10 @@ def verify(doc, binary, selected):
     controls = [doc[k] for k in ("rows", "slots", "panels")]
     if not all(type(x) is int and 0 < x <= 8 for x in controls):
         raise ValueError("Invalid dispatch parameters")
-    print(bound["entry"], *controls)
+    feedback = doc.get("peer_feedback", False)
+    if not isinstance(feedback, bool):
+        raise ValueError("peer_feedback must be a boolean")
+    print(bound["entry"], *controls, int(feedback))
     for site in bound["sites"]:
         print(site["line"], site["predicate"], site["dst"][1], site["src"][1])
     if grid == "b32":
@@ -105,6 +108,8 @@ def main():
     create.add_argument("--rows", type=int, default=8)
     create.add_argument("--slots", type=int, default=6)
     create.add_argument("--panels", type=int, default=2)
+    create.add_argument("--peer-feedback", action="store_true",
+                        help="Enable scan progress reports and lead limits for paired readers")
     check = commands.add_parser("verify")
     check.add_argument("binary", type=Path)
     check.add_argument("selected", type=Path)
@@ -113,7 +118,8 @@ def main():
     if args.command == "create":
         grid = "b32" if args.schedule == "b32" else json.loads(Path(args.schedule).read_text())
         doc = dict(image=image(args.binary, args.entry), schedule=grid,
-                   rows=args.rows, slots=args.slots, panels=args.panels)
+                   rows=args.rows, slots=args.slots, panels=args.panels,
+                   peer_feedback=args.peer_feedback)
         args.output.write_text(json.dumps(doc, indent=2) + "\n")
     else:
         verify(json.loads(args.manifest.read_text()), args.binary, args.selected)

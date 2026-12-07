@@ -120,7 +120,7 @@ class Wave {
     if (ctas_[j].arrivals == 0xfff) ++arrived_;
   }
 
-  // The scan has fenced all output stores and observed peer final.
+  // The scan has fenced its stores and satisfied any enabled peer-final wait.
   void published(unsigned j) {
     if (submission(j) != Status::success || ctas_[j].published)
       throw std::logic_error("Unexpected publication");

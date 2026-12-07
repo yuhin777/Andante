@@ -34,7 +34,7 @@ struct Program {
   Site sites[2];
   unsigned rows, slots, panels;
   Schedule grid;
-  bool bound = false;
+  bool bound = false, peer_feedback = false;
 };
 Program program;
 
@@ -54,7 +54,7 @@ struct Resident {
   Descriptor snapshot{};
   bool reading = false, reserve_injection = false;
   bool running = false, published = false;
-  unsigned reported = 0;
+  unsigned reported = 0, reports_sent = 0;
   bool sent_final = false;
   mem_fetch *reply = nullptr;
 
@@ -164,6 +164,23 @@ struct Grid {
     }
   }
 
+  // Read all peer counters before ticking any reader. Each progress
+  // report reaches the other reader one edge after the staging event.
+  void report_progress() {
+    for (unsigned j = 0; j < ctas.size(); ++j) {
+      auto &c = ctas[j];
+      if (!c.running || c.sent_final) continue;
+      const auto &d = wave.descriptor(j);
+      unsigned count = c.scan.staged();
+      if (d.peer != no_peer && (c.scan.final() || count >= c.reported + 16)) {
+        c.sent_final = c.scan.final();
+        c.reported = count;
+        ++c.reports_sent;
+        ctas[d.peer].scan.peer(count, c.sent_final);
+      }
+    }
+  }
+
   void step(uint64_t now) {
     if (complete || !resident_count) return;
     if (resident_count != ctas.size()) fatal("Grid was not placed simultaneously");
@@ -171,19 +188,7 @@ struct Grid {
       origin = now;
       opened = true;
     }
-    // This serial phase runs after the OpenMP core loop. Read all peer
-    // counters before ticking any reader, giving reports a one-edge flight.
-    for (unsigned j = 0; j < ctas.size(); ++j) {
-      auto &c = ctas[j];
-      if (!c.running || wave.failed() || c.sent_final) continue;
-      const auto &d = wave.descriptor(j);
-      unsigned count = c.scan.staged();
-      if (d.peer != no_peer && (c.scan.final() || count >= c.reported + 16)) {
-        c.sent_final = c.scan.final();
-        c.reported = count;
-        ctas[d.peer].scan.peer(count, c.sent_final);
-      }
-    }
+    if (program.peer_feedback && !wave.failed()) report_progress();
     for (unsigned j = 0; j < ctas.size(); ++j) {
       auto &c = ctas[j];
       collect(j);
@@ -206,7 +211,7 @@ struct Grid {
       if (submit.inst && submit.inst->andante_submit() && submit.reported &&
           wave.submission(j) != Status::pending) {
         if (wave.submission(j) == Status::success) {
-          c.scan.start(wave.descriptor(j), j, origin, now);
+          c.scan.start(wave.descriptor(j), j, origin, now, program.peer_feedback);
           c.running = true;
         }
         c.resolve(8, wave.submission(j));
@@ -228,13 +233,14 @@ struct Grid {
         const auto &s = c.scan.stats();
         std::printf("Andante scan wave=%llu ordinal=%u aborted=%d groups=%u "
                     "admitted=%u misses=%u first_checks=%u first_misses=%u "
-                    "key_bytes=%llu grants=%u store_bytes=%llu\n",
+                    "key_bytes=%llu grants=%u store_bytes=%llu peer_reports=%u\n",
                     (unsigned long long)wave.generation(), j, wave.failed(), s.groups,
                     s.admitted, s.misses, s.first_checks, s.first_misses,
-                    (unsigned long long)s.key_bytes, s.grants, (unsigned long long)s.store_bytes);
+                    (unsigned long long)s.key_bytes, s.grants, (unsigned long long)s.store_bytes,
+                    c.reports_sent);
       }
       c.running = c.published = c.sent_final = false;
-      c.reported = 0;
+      c.reported = c.reports_sent = 0;
     }
     std::printf("Andante wave=%llu reports=%zu failed=%d cycle=%llu\n",
                 (unsigned long long)wave.generation(), ctas.size(), wave.failed(),
@@ -251,7 +257,9 @@ std::unique_ptr<Grid> grid;
 void configure(const std::string &verified) {
   if (!program.entry.empty()) fatal("Duplicate marked module");
   std::istringstream in(verified);
-  in >> program.entry >> program.rows >> program.slots >> program.panels;
+  if (!(in >> program.entry >> program.rows >> program.slots >> program.panels >>
+        program.peer_feedback))
+    fatal("Invalid Andante dispatch settings");
   for (auto &s : program.sites) in >> s.line >> s.predicate >> s.dst >> s.src;
   std::string kind;
   in >> kind;

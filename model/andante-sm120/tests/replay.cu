@@ -71,8 +71,13 @@ int main(int argc, char **argv) {
   if (!single && !reject && !fault && !invalid && std::strcmp(argv[1], "pair")) return 2;
   unsigned n = single ? 1 : 2, panels = single ? 1 : 2;
   constexpr unsigned waves = 3;
-  std::vector<uint8_t> key(2 * 1088, 0x22), q(4096, 0x22);
-  for (int i = 0; i < 2; ++i) std::memset(key.data() + 1088 * i + 1024, 127, 64);
+  // A paired scan reaches the periodic report at group 16, then stages
+  // one partial group. Only the opt-in run should send either report.
+  const unsigned count = single ? 17 : 257;
+  const unsigned groups = (count + 15) / 16;
+  std::vector<uint8_t> key(groups * 1088, 0x22), q(4096, 0x22);
+  for (unsigned i = 0; i < groups; ++i)
+    std::memset(key.data() + 1088 * i + 1024, 127, 64);
   if (fault) key[1024] = 255;
   auto k = device(key);
   auto query = device(q);
@@ -86,8 +91,8 @@ int main(int argc, char **argv) {
     unsigned j = i % n;
     tiles[i] = {1 + i / n, 7, 8, 9, uint64_t(k), uint64_t(query),
                 uint64_t(scale), uint64_t(weights), uint64_t(ids + 512 * i),
-                2048, 67 + i, i / n, single ? andante::no_peer : 1 - j,
-                17, 1, 8, 6, 0, single ? 0u : 1 + j, 0};
+                2048, 4 * count - 1 + i, i / n, single ? andante::no_peer : 1 - j,
+                count, 1, 8, 6, 0, single ? 0u : 1 + j, 0};
   }
   if (reject) {
     tiles[1].role = 0;
@@ -113,7 +118,7 @@ int main(int argc, char **argv) {
     }
   }
   for (unsigned i = 0; i < host.size(); ++i) {
-    int expected = reject || fault ? -2 : (i % 512 < 17 ? int(i % 512) : -1);
+    int expected = reject || fault ? -2 : (i % 512 < count ? int(i % 512) : -1);
     if (host[i] != expected) {
       std::fprintf(stderr, "Bad ID at %u: %d (expected %d)\n", i, host[i], expected);
       return 1;
