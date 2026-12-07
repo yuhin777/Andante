@@ -7,8 +7,7 @@ eight contexts, uses all six slots and double-buffers Attention. Each
 SM reads Keys independently through L2. The paired readers exchange
 progress only. A late read costs time and never changes the selection.
 
-The [previous concurrent design](https://github.com/yuhin777/Andante/blob/c62fa4e6ca4ca6d4127c7a9ed5cfc23e67300fc2/doc/andante/rtx5090_aws.md)
-kept 32 KiB of winners in CTA shared memory. Moving those winners to
+The earlier A-WS design kept 32 KiB of winners in CTA shared memory. Moving those winners to
 the private bank raises dedicated capacity from 71.625 to 103.625 KiB
 per SM. It frees enough CTA space for a second KV panel and removes
 all Indexer data traffic from the CTA port during overlap. Both engines
@@ -398,8 +397,8 @@ partial arrives before the low result has drained.
 
 Keeping this feedback local avoids sending 128 B of writes and 128 B of
 reads per cycle through the operand SRAM. The schedule assumes a fixed
-25-cycle return. The checker exercises both ends of the fixed-latency
-window, 24 through 31. At 23 cycles the high overwrite shares edge 103
+25-cycle return. Check both ends of the fixed-latency window,
+24 through 31 cycles. At 23 cycles the high overwrite shares edge 103
 with the previous read. At 32 the partial arrives on its feedback edge.
 Variable return latencies require explicit arbitration and revalidation.
 
@@ -608,72 +607,44 @@ by the number of mixed waves. That is the extra time per mixed wave
 that would erase the gain. A faster standalone consumer may improve
 only the final drain when the scan already dominates.
 
-### Evidence and static checks
+### Evidence required for evaluation
 
-The [evidence reader](../../experiments/level2-sm120/e07-design-space/aws_evidence.py)
-expects four local inputs plus optional checks.
+Use matched runs on the same workload to separate four effects.
 
-| Argument | Required capture |
+| Question | Evidence |
 | --- | --- |
-| `--e1` | Native B32 operator JSON with paired marked intervals and unmarked complete times |
-| `--panel` | Paired panel replay JSON for `retained2`, `single_r8` and `original` |
-| `--joint` | Paced unicast replay JSON with per-sample clocks, 512-group segments and real sparse Attention |
-| `--ready` | Continuous six-slot CSV with solo, mixed and disjoint waves on 170 distinct SMs |
-| `--fixed` | Optional space-separated fixed-clock CSVs for B32, rotated origins and separate pair streams |
-| `--e3-data` | Optional E3 directory with `b32-h512k-q1024.json` and its `-trace.csv` |
+| How much native time can overlap? | Pair marked E1 intervals with unmarked full-operator times. |
+| How much does a second KV panel save? | Replay one and two panels with identical IDs, then compare both with the original consumer. |
+| Can each SM sustain the Key cadence? | Check six-slot readiness on 170 distinct SMs with shared and disjoint streams, first alone and then alongside mapping and real sparse Attention. |
+| How much does progress control cost? | Record relative starts, actual group separation, exposed holds and completion times for each pair. |
 
-Separate three observables. A first readiness miss can cost multiple
-retry frames. A service fraction computed from retries and skipped
-frames omits launch and final drain. A fixed-clock wave can catch up
-after a late check. Use the last experiment to compare the within-wave
-P99 delay of the first check against one frame across every repeat on
-a common gap grid. Exclude the first and last 1,024 groups of each long
-scan for that diagnostic. It does not certify stall-free delivery.
-The continuous controls vary pair origins across each request.
-The joint probes combine circular Key offsets with reference
-selection IDs and real Attention. Neither reproduces every reader
-starting at logical zero with closed-loop feedback. Both omit the
-proposed K64 arithmetic, local rank traffic and exact beat deadlines.
+Count a group once if its first readiness check fails. Count every
+retry and every missed issue opportunity when computing service.
+Divide completed groups by the sum of completed groups, retries and
+missed opportunities. Report the full scan and the interval of active
+Attention separately. Include launch and drain in operator time.
 
-Run from the repository root with Python 3.9 or newer and assertions
-enabled. The first commands require no GPU or archived inputs.
-The sweep reports installed capacity under `hardware_per_sm` separately
-from the selected `rows`, `slots` and `panels`. A calibrated run also
-compares both panel choices at equal mixed service and reports the
-break-even cost of slower mixed waves.
+A fixed-clock probe can catch up after a late check. Compare the P99
+delay of the first check with one frame across repeated runs at each
+initial gap. Exclude the first and last 1,024 groups of long scans for
+this diagnostic. A low delay alone cannot establish stall-free delivery.
 
-```sh
-E7=experiments/level2-sm120/e07-design-space
-python3 -B "$E7/check_aws.py"
-python3 -B "$E7/aws_storage.py"
-python3 -B "$E7/aws_score.py"
-python3 -B "$E7/aws_schedule.py"
-python3 -B "$E7/aws_pair.py"
-python3 -B "$E7/check_aws_overlap.py"
-python3 -B "$E7/aws_sweep.py"
-python3 -B "$E7/aws_sweep.py" --rows 8 --slots 6 --panels 2 \
-    --key-saving 0.35 --mixed-slowdown 0 --e1 "$E1" --panel "$PANEL" \
-    --joint "$JOINT" --ready "$READY" --fixed "$FIXED" "$ROTATED" "$PRIVATE" \
-    --e3-data "$E3_DATA"
-```
+Native probes with reference IDs can exercise memory contention.
+An integrated test must still start every reader at logical Key zero,
+apply closed-loop feedback and include K64 arithmetic, local ranking
+and the deposit deadlines for each beat.
 
-- [Score checks](../../experiments/level2-sm120/e07-design-space/aws_score.py)
-  use bounded dyadic dots, signed weights, partial masks and a cutoff
-  tie changed by reassociation. General hardware rounding needs replay.
-- [Selection checks](../../experiments/level2-sm120/e07-design-space/aws_storage.py)
-  compare in-place merges with the [banked oracle](../../experiments/level2-sm120/e07-design-space/check_aws.py)
-  and full sorting. Timing covers CSA Top-512. K=2,048 has functional
-  coverage only. Keep the software fallback for other dispatches.
-- [Local schedule checks](../../experiments/level2-sm120/e07-design-space/aws_schedule.py)
-  cover the nine legal settings, private port conflicts, accumulator
-  timing, late replies, ring reuse, causal closes and drain at 128K,
-  256K and 512K. [Pair checks](../../experiments/level2-sm120/e07-design-space/aws_pair.py)
-  cover hysteresis, stale reports, stalls, unequal lengths and faults.
-  The pair model counts logical frame opportunities. A report crossing
-  different local phases may miss the next peer boundary.
-- [Combined checks](../../experiments/level2-sm120/e07-design-space/check_aws_overlap.py)
-  feed modeled gated issues into the tagged SRAM schedule, check panel
-  release and stale events, and exercise [wave accounting](../../experiments/level2-sm120/e07-design-space/aws_sweep.py)
-  with synthetic inputs. An integrated simulation must still verify
-  measured memory service, forward progress, issue hazards and exact
-  outputs before using this projection for system sizing.
+### Validation plan
+
+- Compare ordered scores against the FP32 reference with signed weights,
+  partial masks and cutoff ties sensitive to reassociation.
+- Compare in-place Top-512 selection with a full sort, including equal
+  scores and causal tails. Keep the software fallback for other sizes.
+- Exercise all nine dispatch settings at 128K, 256K and 512K. Check port
+  conflicts, accumulator lifetimes, delayed replies, slot reuse and drain.
+- Test stale reports, unequal lengths, faults and both hold thresholds.
+  Include reports that cross a peer boundary because local phases differ.
+- Verify that gated issues preserve the SRAM schedule and that all eight
+  readers release each panel before reuse. Check exact outputs, forward
+  progress and the final partial wave before using the latency estimate
+  for system sizing.
