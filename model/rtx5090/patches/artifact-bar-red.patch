@@ -1,0 +1,93 @@
+--- a/src/abstract_hardware_model.h
++++ b/src/abstract_hardware_model.h
+@@ -1347,8 +1347,9 @@
+ 
+     for (unsigned i = 0; i < MAX_CTA_PER_SHADER; i++) {
+       for (unsigned j = 0; j < MAX_BARRIERS_PER_CTA; j++) {
+         reduction_storage[i][j] = 0;
++        reduction_active[i][j] = false;
+       }
+     }
+   }
+   virtual ~core_t() { free(m_thread); }
+@@ -1370,14 +1386,30 @@
+   unsigned get_warp_size() const { return m_warp_size; }
+   void and_reduction(unsigned ctaid, unsigned barid, bool value) {
++    begin_reduction(ctaid, barid, 1);
+     reduction_storage[ctaid][barid] &= value;
+   }
+   void or_reduction(unsigned ctaid, unsigned barid, bool value) {
++    begin_reduction(ctaid, barid, 0);
+     reduction_storage[ctaid][barid] |= value;
+   }
+   void popc_reduction(unsigned ctaid, unsigned barid, bool value) {
++    begin_reduction(ctaid, barid, 0);
+     reduction_storage[ctaid][barid] += value;
+   }
++  void begin_reduction(unsigned ctaid, unsigned barid, unsigned identity) {
++    assert(ctaid < MAX_CTA_PER_SHADER && barid < MAX_BARRIERS_PER_CTA);
++    if (!reduction_active[ctaid][barid]) {
++      reduction_storage[ctaid][barid] = identity;
++      reduction_active[ctaid][barid] = true;
++    }
++  }
++  void reset_reduction(unsigned ctaid, unsigned barid) {
++    assert(ctaid < MAX_CTA_PER_SHADER && barid < MAX_BARRIERS_PER_CTA);
++    reduction_active[ctaid][barid] = false;
++  }
+   unsigned get_reduction_value(unsigned ctaid, unsigned barid) {
++    assert(ctaid < MAX_CTA_PER_SHADER && barid < MAX_BARRIERS_PER_CTA);
++    assert(reduction_active[ctaid][barid]);
+     return reduction_storage[ctaid][barid];
+   }
+ 
+@@ -1389,6 +1419,7 @@
+   unsigned m_warp_size;
+   unsigned m_warp_count;
+   unsigned reduction_storage[MAX_CTA_PER_SHADER][MAX_BARRIERS_PER_CTA];
++  bool reduction_active[MAX_CTA_PER_SHADER][MAX_BARRIERS_PER_CTA];
+ };
+ 
+ // register that can hold multiple instructions.
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -1236,13 +1236,17 @@
+ 
+ void bar_callback(const inst_t *inst, ptx_thread_info *thread) {
+-  unsigned ctaid = thread->get_cta_uid();
++  unsigned ctaid = thread->get_hw_ctaid();
+   unsigned barid = inst->bar_id;
+   unsigned value = thread->get_reduction_value(ctaid, barid);
+   const ptx_instruction *pI = dynamic_cast<const ptx_instruction *>(inst);
+   const operand_info &dst = pI->dst();
+   ptx_reg_t data;
+-  data.u32 = value;
+-  thread->set_operand_value(dst, value, U32_TYPE, thread, pI);
++  // PTX predicate registers encode true as a cleared low bit.
++  if (pI->get_type() == PRED_TYPE)
++    data.pred = !value;
++  else
++    data.u32 = value;
++  thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
+ }
+ 
+ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
+@@ -1632,7 +1634,7 @@
+   ptx_instruction *pI = const_cast<ptx_instruction *>(pIin);
+   unsigned bar_op = pI->barrier_op();
+   unsigned red_op = pI->get_atomic();
+-  unsigned ctaid = thread->get_cta_uid();
++  unsigned ctaid = thread->get_hw_ctaid();
+ 
+   switch (bar_op) {
+     case SYNC_OPTION: {
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -5929,5 +5929,7 @@
+       const_cast<warp_inst_t *>(inst)->broadcast_barrier_reduction(
+           inst->get_active_mask());
+     }
+   }
++  // All waiting lanes have consumed this generation before a new one begins.
++  reset_reduction(cta_id, bar_id);
+ }

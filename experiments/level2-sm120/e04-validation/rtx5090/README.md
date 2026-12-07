@@ -4,6 +4,7 @@ Build the RTX 5090 simulator on Linux, then select the protocol for the workload
 
 | Workload | Procedure |
 | --- | --- |
+| Full B32 CSA | [Resident and sampled indexer routes, mapping and attention](csa/) |
 | FlashGPU-Sim E3 GEMM and E5 prefill | [GEMM captures and clocks](rtx5090-paper/) · [Single-launch prefill replay](rtx5090-calibration/) |
 | Sparse attention | [Seed-713 wave boundary](rtx5090-attention/) · [Independent prefix pair](rtx5090-holdout/) |
 | Board clocks and MXFP4 | [Clock sampling](rtx5090-clock/) · [K64 arithmetic and service](rtx5090-k64/) |
