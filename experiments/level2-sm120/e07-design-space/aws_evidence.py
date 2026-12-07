@@ -1,4 +1,4 @@
-"""Read native 5090 operator, single-panel and independent Key service controls."""
+"""Read 5090 operator and panel controls plus the single-panel unicast proxy."""
 
 import csv
 import json
@@ -14,6 +14,9 @@ QUERIES = BATCH * QUERY_COUNT
 GROUPS = HISTORY // 4 // KEYS
 CTAS = QUERIES * 2
 SEGMENT = GROUPS // (2 * ROWS)
+# Captured kernels include their original allocation overhead. The single-panel
+# replay with a reservation is the control paired with the paced joint run.
+PANEL_CONTROLS = {1: ("single_r8", 101000), 2: ("retained2", 97936)}
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,22 @@ def shape(case):
     assert env["sms"] == SMS and "5090" in env["gpu"]
 
 
-def anchors(e1, panel, joint, e3_dir=None):
+def panel_ratio(panel, panels):
+    """Within-round standalone consumer ratio. Neither kernel measures v1 overlap."""
+    name, size = PANEL_CONTROLS[panels]
+    attrs = panel["attrs"][name]
+    assert attrs["max_ctas_per_sm"] == 1 and attrs["dynamic_bytes"] == size
+    assert attrs["static_shared"] == 0 and 0 < attrs["registers"] * 384 <= 65536
+    ratios = []
+    for row in panel["rounds"]:
+        measured, baseline = row[name]["post_ms"], row["original"]["post_ms"]
+        assert all(isfinite(x) and x > 0 for x in (measured, baseline))
+        ratios.append(measured / baseline)
+    assert ratios
+    return median(ratios)
+
+
+def anchors(e1, panel, joint, e3_dir=None, *, panels=2):
     """Keep each native numerator paired with its own nonoverlapped work."""
     shape(e1)
     a, b = e1["marked"], e1["uninstrumented"]
@@ -44,11 +62,7 @@ def anchors(e1, panel, joint, e3_dir=None):
         assert sample["output_and_lse_hashes"][0] == b["replay_hashes"]["output_sha256"]
     assert panel["output_and_lse_hashes"] == joint["output_and_lse_hashes"]
     assert "5090" in panel["gpu"] and panel["sms"] == SMS
-    attrs = panel["attrs"]["single_r8"]
-    assert attrs["max_ctas_per_sm"] == 1 and attrs["dynamic_bytes"] == 101000
-    assert attrs["static_shared"] == 0 and 0 < attrs["registers"] * 384 <= 65536
-    ratio = median(row["single_r8"]["post_ms"] / row["original"]["post_ms"]
-                   for row in panel["rounds"])
+    ratio = panel_ratio(panel, panels)
     native = b["complete"]["samples_us"]
     full, index, post = (a[k]["samples_us"] for k in ("complete", "index", "count_map_attention"))
     assert len(native) == len(full) == len(index) == len(post) == len(b["sm_mhz_after_sample"]) > 0
@@ -85,7 +99,7 @@ def anchors(e1, panel, joint, e3_dir=None):
 
 
 def joint_cycles(joint):
-    """Normalize each joint replay to one wave of eight queries per SM."""
+    """Normalize the captured single-panel R8/D6 replay to eight queries per SM."""
     assert joint["sm"] == SMS and "5090" in joint["device"]
     by_gap = defaultdict(list)
     for row in joint["samples"]:

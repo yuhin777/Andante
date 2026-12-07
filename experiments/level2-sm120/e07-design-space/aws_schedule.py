@@ -2,6 +2,7 @@
 """Static A-WS port and lifetime checks. All times are SM clock edges."""
 
 from collections import Counter, defaultdict
+from math import gcd
 from random import Random
 
 from aws_storage import FIRST, JOB, K, STAGING, job_cycles
@@ -10,18 +11,30 @@ ROWS, KEYS, UNITS, II, LATENCY = 8, 16, 4, 16, 25
 ROW = 4 * II
 PERIOD = ROWS * ROW
 RING = 6
-REFILL = RING - 2  # One frame to deposit the group and one to stage it.
 RANK_WRITE = 144
 KEY_BEATS = 9
 Q_READS = ((1, 2), (9, 10), (4, 5), (12, 13))
 QUERY_COUNT, HISTORY = 1024, 512 * 1024
 REDUCE = 64
-DRAIN = 128 + (ROWS + 1) * JOB
 
 
-def visibility(start):
-    """Eight adjacent query rows in one request, absolute zero-based positions."""
-    return [(start + r + 1) // 4 for r in range(ROWS)]
+def check_config(rows, slots):
+    """Validate active contexts in the fixed eight-row, six-slot SM."""
+    if (
+        type(rows) is not int or type(slots) is not int
+        or not (4 <= rows <= ROWS and 4 <= slots <= RING)
+        or (slots - 2) * ROW * rows < 1024
+    ):
+        raise ValueError(f"unsupported A-WS configuration R={rows}, D={slots}")
+
+
+def drain_cycles(rows):
+    return 128 + (rows + 1) * JOB
+
+
+def visibility(start, rows=ROWS):
+    """Adjacent query rows in one request, absolute zero-based positions."""
+    return [(start + r + 1) // 4 for r in range(rows)]
 
 
 def align(size, boundary):
@@ -29,48 +42,54 @@ def align(size, boundary):
 
 
 def capacity():
-    # 32 Q records, each with eight value lines and one scale/weight line.
+    """Physical data allocation, independent of the selected row count and depth."""
+    # Segments never move when fewer rows or Key slots are enabled.
     dedicated = {
         "Q": ROWS * 4 * 9 * 128, "Key": RING * KEY_BEATS * 128,
-        "ranks": (ROWS + 1) * K * 4,
+        "ranks": (ROWS + 1) * K * 4, "winners": ROWS * K * 8,
     }
-    panel = 67208
-    winners = align(panel, 128)
-    descriptors = winners + ROWS * K * 8
-    allocated = align(descriptors + ROWS * 128, 256)
-    assert (winners, descriptors, allocated) == (67328, 100096, 101120)
-    assert allocated <= 99 * 1024
+    offset = 0
+    for name, start in zip(dedicated, (0, 36864, 43776, 62208)):
+        assert start == offset and start % 128 == 0
+        offset += dedicated[name]
+    assert offset == 94976
+    cta = {}
+    for panels, payload, expected in ((1, 67208, 68352), (2, 97936, 99072)):
+        descriptors = align(payload, 128)
+        allocated = align(descriptors + ROWS * 128, 256)
+        assert allocated == expected <= 99 * 1024
+        cta[panels] = allocated
     local = {
         "accumulators": UNITS * 2 * 512, "selector": STAGING,
         "Q": UNITS * 272, "Key": 2 * KEYS * 68, "weights": 2 * 64 * 4,
         "partial sums": KEYS * 4 * 4, "rank pack": KEYS * 4, "transfer": 2 * 128,
     }
-    assert sum(dedicated.values()) == 62208
     assert sum(local.values()) == 11136
-    print("CTA panel, winner offset, descriptor offset, allocated bytes",
-          panel, winners, descriptors, allocated)
-    print("Dedicated SRAM bytes", dedicated, sum(dedicated.values()))
-    print("Local data bytes", local, sum(local.values()))
+    assert sum(dedicated.values()) + sum(local.values()) == 106112
+    return dict(max_rows=ROWS, physical_key_slots=RING, private_bank_bytes=dedicated,
+                local_bytes=local, total_bytes=offset + sum(local.values()), cta_bytes_by_panels=cta)
 
 
-def refill_trace(groups, delays):
+def refill_trace(groups, delays, *, rows=ROWS, slots=RING):
     """Reserve one response per beat index per frame, oldest group first.
 
     A delay is counted in missed return opportunities. The response source
     needs backpressure and separate progress for the oldest requested beat.
     """
+    check_config(rows, slots)
+    period = rows * ROW
     returns, frames, outstanding = {}, [], {}
     for f in range(groups + sum(delays.values()) + 2):
         # A group must be complete before the preceding frame stages it.
         g = len(frames)
-        if g < RING or all(returns.get((g, b), f * PERIOD) < (f - 1) * PERIOD
+        if g < slots or all(returns.get((g, b), f * period) < (f - 1) * period
                            for b in range(KEY_BEATS)):
             frames.append(f)
-            if g + RING < groups:
-                assert not any(j % RING == g % RING for j, _ in outstanding)
+            if g + slots < groups:
+                assert not any(j % slots == g % slots for j, _ in outstanding)
                 for b in range(KEY_BEATS):
-                    tag = (g + RING, b)
-                    outstanding[tag] = f + REFILL + delays.get(tag, 0)
+                    tag = (g + slots, b)
+                    outstanding[tag] = f + (slots - 2) + delays.get(tag, 0)
         if len(frames) == groups:
             assert not outstanding
             return frames, returns
@@ -78,54 +97,46 @@ def refill_trace(groups, delays):
             candidates = [tag for tag in outstanding if tag[1] == b]
             if candidates and outstanding[min(candidates)] <= f:
                 tag = min(candidates)
-                returns[tag] = f * PERIOD + 8 + b * II
+                returns[tag] = f * period + 8 + b * II
                 del outstanding[tag]
     raise AssertionError("refill failed to make progress")
 
 
-def attention_slot(edge):
-    """Guaranteed CTA service even when a winner operation takes every selector slot."""
-    return edge % 4 != 3
+def check_ports(index, start, rows=ROWS, slots=RING):
+    """Every rank read and winner access uses the same private selector slot."""
+    period = rows * ROW
+    active = Counter(kind for e, (kind, _) in index.items() if start <= e < start + period)
+    assert active == {"Q": 32 * rows, "metadata": 4 * rows, "stage": KEY_BEATS,
+                      "fill": KEY_BEATS, "rank": rows}
+    selector = range(start + 3, start + period, 4)
+    assert all(edge not in index for edge in selector)
+    peak = sum(active.values()) + len(selector)
+    assert peak == 53 * rows + 18 <= period
+    print("Rows, slots, private beats including selector, CTA beats available",
+          rows, slots, peak, period)
 
 
-def check_ports(index, start):
-    """Exercise both possible destinations of every selector grant in a busy frame."""
-    active = Counter(kind for e, (kind, _) in index.items() if start <= e < start + PERIOD)
-    assert active == {"Q": 256, "metadata": 32, "stage": 9, "fill": 9, "rank": 8}
-    for source in ("ranks", "winners"):
-        dedicated = {e for e in index if start <= e < start + PERIOD}
-        cta = {e for e in range(start, start + PERIOD) if attention_slot(e)}
-        assert len(cta) == 384
-        for edge in range(start + 3, start + PERIOD, 4):
-            # A single selector can use only one of the two 128 B ports.
-            port = dedicated if source == "ranks" else cta
-            assert edge not in port
-            port.add(edge)
-        expected = (442, 384) if source == "ranks" else (314, 512)
-        assert (len(dedicated), len(cta)) == expected
-    print("Dedicated beats per frame", active, "selector slots", PERIOD // 4,
-          "guaranteed CTA beats", 384)
-
-
-def check_stream(frames, latency=LATENCY, returns=None, requests=None):
+def check_stream(frames, latency=LATENCY, returns=None, requests=None, *, rows=ROWS, slots=RING):
     """Trace tagged reads, grants, results and writes through wrap and refill gaps.
 
-    A frame is a physical 512-cycle reservation. Missing frames delay new work.
-    Previously accepted rows finish on the original wall clock.
+    Each frame reserves 64 cycles per configured row, including padded rows.
+    Missing frames delay new work. Accepted rows finish on the original clock.
     """
+    check_config(rows, slots)
+    period = rows * ROW
     assert all(a < b for a, b in zip(frames, frames[1:]))
     if requests is not None:
-        assert len(requests) == max(0, len(frames) - RING)
+        assert len(requests) == max(0, len(frames) - slots)
         assert all(a < b for a, b in zip(requests, requests[1:]))
     if returns is not None:
-        assert len(returns) == max(0, len(frames) - RING) * KEY_BEATS
+        assert len(returns) == max(0, len(frames) - slots) * KEY_BEATS
     index, grants, reads = {}, set(), Counter()
     lifetime = defaultdict(list)
     key_inputs = defaultdict(set)
     last_return = {}
 
     def access(edge, kind, tag):
-        assert edge % 4 != 3  # Keep every selector slot available for ranks.
+        assert edge % 4 != 3  # Keep every selector slot available for ranks or winners.
         if edge in index:
             # One metadata read supplies several scales and the next two weights.
             assert kind == "metadata" and index[edge] == (kind, tag)
@@ -136,43 +147,45 @@ def check_stream(frames, latency=LATENCY, returns=None, requests=None):
         lifetime[name].append((first, last))
 
     for group, frame in enumerate(frames):
-        t = frame * PERIOD
-        # All six primed slots are live before the first staging frame.
+        t = frame * period
+        # All primed slots are live before the first staging frame.
         # Own each later slot from request, even while no beats have arrived.
-        request = -PERIOD - 1 if group < RING else frames[group - RING] * PERIOD
-        if requests is not None and group >= RING:
-            actual = requests[group - RING] * PERIOD
+        request = -period - 1 if group < slots else frames[group - slots] * period
+        if requests is not None and group >= slots:
+            actual = requests[group - slots] * period
             assert actual >= request
             request = actual
-        barrier = t - PERIOD
+        barrier = t - period
         stage = barrier + 22
         for beat in range(KEY_BEATS):
-            if group >= RING:
+            if group >= slots:
                 tag = (group, beat)
-                due = request + REFILL * PERIOD + 8 + beat * II
+                due = request + (slots - 2) * period + 8 + beat * II
                 edge = returns[tag] if returns is not None else due
-                assert edge >= due and (edge - due) % PERIOD == 0
+                assert edge >= due and (edge - due) % period == 0
                 assert beat not in last_return or last_return[beat] < edge
                 last_return[beat] = edge
                 assert edge < barrier, (tag, edge, barrier)
                 access(edge, "fill", tag)
             access(stage + beat * II, "stage", (group, beat))
-        reserve(("Key SRAM", group % RING), request, stage + (KEY_BEATS - 1) * II)
-        reserve(("Key latch", group % 2), stage, t + PERIOD + 8)
-        for r in range(ROWS):
+        reserve(("Key SRAM", group % slots), request, stage + (KEY_BEATS - 1) * II)
+        reserve(("Key latch", group % 2), stage, t + period + 8)
+        for r in range(rows):
             s = t + r * ROW
             for phase in range(4):
                 # Weight pairs packed with the four staggered Q scale fragments.
                 record = 4 * r + phase
                 access(s + phase * II - 2, "metadata", record)
-                reserve(("weights", r % 2, phase), s + phase * II - 2, s + REDUCE + 15 + phase * 16)
+                # Odd row counts flip the buffer at each group boundary.
+                reserve(("weights", (group * rows + r) % 2, phase),
+                        s + phase * II - 2, s + REDUCE + 15 + phase * II)
             for p, taps in enumerate(Q_READS):
                 base = s + 8 * p
                 for phase in range(4):
                     issue = base + phase * II
                     slot = issue // II * II - II
                     # Units 2 and 3 use the previous phase in this record.
-                    record = (4 * r + phase + p // 2) % (4 * ROWS)
+                    record = (4 * r + phase + p // 2) % (4 * rows)
                     for half, tap in enumerate(taps):
                         access(slot + tap, "Q", (record, p, half))
                     access(slot + 14, "metadata", record)
@@ -203,86 +216,121 @@ def check_stream(frames, latency=LATENCY, returns=None, requests=None):
         for (_, last), (start, _) in zip(times, times[1:]):
             assert last < start, (name, last, start)
     assert max(map(len, key_inputs.values())) == 2
-    assert len(grants) == len(frames) * ROWS * 4 * UNITS
-    assert len(reads) == len(frames) * PERIOD and set(reads.values()) == {16}
-    if len(frames) >= RING + 4 and frames == list(range(len(frames))):
+    assert len(grants) == len(frames) * rows * 4 * UNITS
+    assert len(reads) == len(frames) * period and set(reads.values()) == {16}
+    if len(frames) >= slots + 4 and frames == list(range(len(frames))):
         # Include all input and rank traffic in an interior frame after startup.
-        check_ports(index, RING * PERIOD)
+        check_ports(index, slots * period, rows, slots)
         for p in range(UNITS):
             edges = sorted(e for unit, e in grants if unit == p)
             assert all(b - a == II for a, b in zip(edges, edges[1:]))
 
 
-def close_edge(row, count):
-    return (count - 1) // KEYS * PERIOD + row * ROW + RANK_WRITE
+def first_blocks(rows):
+    """Spread regular closes over 32 groups, retaining the original R8 phases."""
+    check_config(rows, RING)
+    if rows == ROWS:
+        return FIRST
+    groups = K // KEYS
+    cycle = rows // gcd(rows, groups)
+    first = [0] * rows
+    for i in range(rows):
+        # Advance one extra row whenever the sequence of row residues repeats.
+        group, row = divmod(groups * i + i // cycle, rows)
+        assert first[row] == 0 and group < groups
+        first[row] = KEYS * (group + 1)
+    return tuple(first)
 
 
-def check_closures():
-    """Check every causal tile, one spare rank slice, and the bounded drain."""
-    assert len(FIRST) == ROWS and all(n % KEYS == 0 for n in FIRST)
+def close_edge(row, count, rows=ROWS):
+    return (count - 1) // KEYS * rows * ROW + row * ROW + RANK_WRITE
+
+
+def check_closures(rows=ROWS):
+    """Check causal tiles including a short final tile, one spare slice and drain."""
+    first = first_blocks(rows)
+    assert len(first) == rows and all(0 < n <= K and n % KEYS == 0 for n in first)
     assert job_cycles(64, 32) <= JOB
-    gaps = set()
-    worst = 0
-    for pos in range(HISTORY - QUERY_COUNT, HISTORY, ROWS):
-        counts = visibility(pos)
-        ends = [close_edge(r, n) for r, n in enumerate(counts)]
-        normal = sorted(close_edge(r, n) for r, end in enumerate(counts)
-                        for n in range(FIRST[r], end, K))
-        gaps.update(b - a for a, b in zip(normal, normal[1:]))
-        # Finals keep their own slices. Wait for the sole regular job, if any.
-        finish = max(max(ends) + 1, normal[-1] + 1 + JOB) + ROWS * JOB
-        span = ((max(counts) + KEYS - 1) // KEYS) * PERIOD
-        worst = max(worst, finish - span)
-    assert min(gaps) > JOB and worst <= DRAIN
-    print("Regular close gaps, merge budget, worst final drain", sorted(gaps), JOB, worst)
+    tight, worst = K * rows * ROW, 0
+    for history in (128 * 1024, 256 * 1024, HISTORY):
+        visible = 0
+        for pos in range(history - QUERY_COUNT, history, rows):
+            counts = visibility(pos, min(rows, history - pos))
+            visible += sum(counts)
+            ends = [close_edge(r, n, rows) for r, n in enumerate(counts)]
+            normal = sorted(close_edge(r, n, rows) for r, end in enumerate(counts)
+                            for n in range(first[r], end, K))
+            tight = min(tight, min(b - a for a, b in zip(normal, normal[1:])))
+            # Finals retain their own slices. Only valid rows need a final job.
+            finish = max(max(ends) + 1, normal[-1] + 1 + JOB) + len(counts) * JOB
+            span = ((max(counts) + KEYS - 1) // KEYS) * rows * ROW
+            worst = max(worst, finish - span)
+        assert visible == sum((q + 1) // 4 for q in range(history - QUERY_COUNT, history))
+    assert tight > JOB and worst <= drain_cycles(rows)
+    print("Rows, first blocks, minimum close gap, worst final drain", rows, first, tight, worst)
 
 
-def check_refills():
-    assert refill_trace(6, {}) == (list(range(6)), {})
-    frames, returns = refill_trace(24, {})
+def check_refills(rows=ROWS, slots=RING):
+    mode = dict(rows=rows, slots=slots)
+    period = rows * ROW
+    assert refill_trace(slots, {}, **mode) == (list(range(slots)), {})
+    frames, returns = refill_trace(24, {}, **mode)
     assert frames == list(range(24))
-    assert all(edge == (frames[group - 6] + 4) * PERIOD + 8 + beat * II
+    assert all(edge == (frames[group - slots] + slots - 2) * period + 8 + beat * II
                for (group, beat), edge in returns.items())
-    check_stream(frames, returns=returns)
+    check_stream(frames, returns=returns, **mode)
 
     # Even a beat at +8, before the first stage read at +22, missed
     # the whole-group decision on edge zero of the staging frame.
-    frames, returns = refill_trace(7, {(6, 0): 1})
-    assert frames == [0, 1, 2, 3, 4, 5, 7] and returns[6, 0] == 5 * PERIOD + 8
-    check_stream(frames, returns=returns)
+    frames, returns = refill_trace(slots + 1, {(slots, 0): 1}, **mode)
+    boundary = (slots - 1) * period
+    assert frames == list(range(slots)) + [slots + 1] and returns[slots, 0] == boundary + 8
+    check_stream(frames, returns=returns, **mode)
     try:
-        check_stream(list(range(7)), returns=returns)
+        check_stream(list(range(slots + 1)), returns=returns, **mode)
     except AssertionError as error:
-        assert error.args == (((6, 0), 5 * PERIOD + 8, 5 * PERIOD),)
+        assert error.args == (((slots, 0), boundary + 8, boundary),)
     else:
         raise AssertionError("accepted an incomplete group at the staging boundary")
 
-    # Two head beats stall independently. Request group 12 at group 6's
-    # actual compute frame, after three empty frames.
-    frames, returns = refill_trace(48, {(6, 0): 1, (6, 8): 3, (8, 8): 1, (12, 4): 2})
-    assert frames[6:8] == [9, 10] and frames[12] == 17
+    # Two beats stall independently. Start the next wrap at the delayed
+    # compute frame, after three empty frames, and miss two more deposits.
+    delays = {(slots, 0): 1, (slots, 8): 3, (slots + 2, 8): 1, (2 * slots, 4): 2}
+    frames, returns = refill_trace(48, delays, **mode)
+    assert frames[slots:slots + 2] == [slots + 3, slots + 4] and frames[2 * slots] == 2 * slots + 5
     for beat in (0, 8):
-        assert returns[7, beat] == returns[6, beat] + PERIOD
-    assert returns[7, 1] < returns[6, 8]
-    assert returns[12, 0] == (frames[6] + 4) * PERIOD + 8
-    check_stream(frames, returns=returns)
+        assert returns[slots + 1, beat] == returns[slots, beat] + period
+    assert returns[slots + 1, 1] < returns[slots, 8]
+    assert returns[2 * slots, 0] == (frames[slots] + slots - 2) * period + 8
+    check_stream(frames, returns=returns, **mode)
     rng = Random(5090)
     for _ in range(8):
-        delays = {(rng.randrange(RING, 64), rng.randrange(KEY_BEATS)): rng.randrange(1, 5)
+        delays = {(rng.randrange(slots, 64), rng.randrange(KEY_BEATS)): rng.randrange(1, 5)
                   for _ in range(12)}
-        frames, returns = refill_trace(64, delays)
-        check_stream(frames, returns=returns)
+        frames, returns = refill_trace(64, delays, **mode)
+        check_stream(frames, returns=returns, **mode)
 
 
 def check():
-    capacity()
+    print("V1 installed data and CTA allocations", capacity())
     # Without the 8p skew, partition 3 would still be reading its high
     # entry when the following row overwrites it. One entry also fails.
     assert 16 + LATENCY < REDUCE + 7
     assert ROW + 16 + LATENCY <= REDUCE + 63 < ROW + 16 + LATENCY + 3 * 8
     assert 23 + ROW + II == REDUCE + 63 - 3 * 8  # Same-edge high overwrite.
     assert LATENCY < 32 and LATENCY + 32 < REDUCE
-    check_refills()
+    invalid = [(3, RING), (9, RING), (ROWS, RING + 1)]
+    for rows, minimum in ((4, 6), (5, 6), (6, 5), (7, 5), (8, 4)):
+        check_closures(rows)
+        for slots in range(minimum, RING + 1):
+            check_refills(rows, slots)
+        invalid.extend((rows, d) for d in range(3, minimum))
+    for mode in invalid:
+        try:
+            check_config(*mode)
+        except ValueError:
+            continue
+        raise AssertionError(f"invalid configuration accepted: {mode}")
     for latency in (24, 31):
         check_stream([0, 1, 2, 4, 5, 6], latency=latency)
     for latency in (23, 32):
@@ -291,7 +339,6 @@ def check():
         except AssertionError:
             continue
         raise AssertionError(f"unsafe fixed latency accepted: {latency}")
-    check_closures()
 
 
 if __name__ == "__main__":

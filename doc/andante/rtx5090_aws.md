@@ -1,20 +1,80 @@
-# A-WS on RTX 5090 with independent Key reads
+# A-WS v1 on RTX 5090
 
-A-WS overlaps an exact eight-row Indexer scan with sparse Attention
-for **previously published rows**. Each SM fills a private six-slot Key
-ring. Two SMs work on adjacent rows of one request and read the same
-Key addresses independently. The only information exchanged between
-the readers is control state. A late read costs time and never changes
-which Keys are scored.
+A-WS overlaps an exact Indexer scan with sparse Attention on previously
+published rows. **V1 provisions eight row contexts and six Key slots per
+SM, with 103.625 KiB of dedicated data.** Its default dispatch fills all
+eight contexts, uses all six slots and double-buffers Attention. Each
+SM reads Keys independently through L2. The paired readers exchange
+progress only. A late read costs time and never changes the selection.
 
-The [earlier serial design](https://github.com/yuhin777/Andante/blob/571ff2875cae6511455ee9442e51d986a5ec2f26/doc/andante/rtx5090_aws.md)
-used 96 KiB of CTA shared memory during indexing and 10.875 KiB of
-dedicated data per SM. The concurrent design moves Q, Key and rank
-storage into a separate bank and gives Attention a single KV panel.
-This costs **71.625 KiB of dedicated data per SM** in total. The CTA
-reserves 101,120 B including alignment. The two compute paths, the new
-bank and the progress protocol are proposed hardware. The RTX 5090
-measurements used to size them exercise native software controls.
+The [previous concurrent design](https://github.com/yuhin777/Andante/blob/c62fa4e6ca4ca6d4127c7a9ed5cfc23e67300fc2/doc/andante/rtx5090_aws.md)
+kept 32 KiB of winners in CTA shared memory. Moving those winners to
+the private bank raises dedicated capacity from 71.625 to 103.625 KiB
+per SM. It frees enough CTA space for a second KV panel and removes
+all Indexer data traffic from the CTA port during overlap. Both engines
+still share L2 and memory service. The extensions are proposed hardware.
+Native RTX 5090 controls exercise only parts of the proposed schedule.
+
+## V1 configuration contract
+
+### Hardware provisioned per SM
+
+These are implementation choices. Changing them requires rebuilding or
+revalidating the corresponding hardware. Only the active row count and
+active ring depth have smaller selectable settings in the Indexer.
+
+| Hardware parameter | Installed value | What it constrains |
+| --- | --- | --- |
+| Row contexts `R_max` | 8 | Resident Q records, causal bounds, active rank slices and winners |
+| Key ring depth `D_phys` | 6 × 1,152 B | Six independently tagged groups with receipt masks and credits, plus two separate 1,088 B staging latches |
+| Private storage and port | 94,976 B, one 128 B read or masked write per cycle | Fixed Q, Key, rank and winner regions, with no CTA spill path |
+| Local data | 11,136 B | Accumulators, reduction, selection and transfer staging |
+| Indexer tensor path | Four independent FP4 K64 units, 16-cycle issue interval, 25-cycle result latency | Full-rate SRAM-fed execution, two 512 B FP32 entries per partition |
+| Attention tensor path | Four independent K32 FP4/FP6/FP8 or K16 FP16/BF16 paths | One SIMT-issued path per partition, separate from K64 |
+| Score geometry and reduction | 16 Keys per group, 64 heads, width 128, 16 FP32 dots per cycle | Ordered reduction produces 16 ranks per row every 64 cycles |
+| Selection | Top-512, nine 32-bit rank slices and eight 64-bit winner slices of 512 entries each | One spare rank slice, one selector line every four cycles, 1,664 cycles per merge |
+| Progress control | Two readers per domain, 14-bit counts, report every 16 groups and at end | Hold above 192, resume at 128 or peer final. No data multicast |
+
+For physical sizing with private winners, the data budget in KiB is
+`12.875 + 10.5 × R_max + 1.125 × D_phys`. The constant covers the local
+data and one spare rank slice. Each additional row needs 4.5 KiB of Q,
+2 KiB of ranks and 4 KiB of winners. A deeper ring also needs more
+credits and tags. The formula prices payload only. Changing the geometry
+can invalidate the service schedule even if the bytes fit.
+
+### Dispatch settings and software choices
+
+At a drained dispatch boundary software selects a uniform row count
+`R` and active depth `d`. Hardware validates both and snapshots them
+with the descriptor. The supported set reserves at least 1,024 cycles
+before the deposit frame, `(d−2) × F ≥ 1,024`, for a frame of `F = 64R`
+cycles. This is a design allowance. A response can still miss its window.
+
+| Rows per full tile `R` | Active Key slots `d` | Frame cycles `F` |
+| ---: | --- | ---: |
+| 4 | 6 | 256 |
+| 5 | 6 | 320 |
+| 6 | 5, 6 | 384 |
+| 7 | 5, 6 | 448 |
+| 8 | 4, 5, **6 (default)** | 512 |
+
+- **Indexer settings.** `R` selects record wrap, weight parity, closure
+  phases and cadence. `d` selects ring wrap, primer count, outstanding
+  group limit and refill timing. Physical offsets stay fixed. Switching
+  off rows or slots saves no installed storage. A tile with
+  `0 ≤ valid_rows ≤ R` masks the tail and keeps the full frame period.
+- **Software mapping.** The scheduler assigns rows and SMs to Key
+  ranges. Multiple pairs can read the same request. Each pair bounds
+  only its own progress. No register sets an L2 reuse factor or a
+  chip-wide reader count. The modeled follower starts are 0, **32**
+  and 128 local frames, added to the follower's own phase offset.
+  These are launch policies.
+- **Attention launch.** Select two KV panels by default or one for
+  comparison. The kernel and CTA allocation must match. Winners remain
+  private in both cases. Panel count changes no Indexer hardware.
+- **Model inputs.** Source bandwidth, avoided Key bytes, mixed-service
+  slowdown and exposed waits are assumptions for analysis. They do
+  not program cache behavior or the progress controller.
 
 ## Work and service rates
 
@@ -82,9 +142,9 @@ flowchart LR
     T --> C["Two accumulators per partition"]
     C -->|K64 feedback| T
     C --> R["Ordered reduction and nine rank slices"]
-    R --> M["Exact merge and eight winner slices"]
+    R --> M["Eight private winner slices"]
     M --> I["Fenced global IDs for wave w"]
-    J["Published IDs for wave w minus 1"] --> P["Map and fetch one KV panel"]
+    J["Published IDs for wave w minus 1"] --> P["Map and alternate two KV panels"]
     P --> D["Four K32 or K16 paths"]
     D --> O["Attention output and LSE"]
 ```
@@ -99,25 +159,29 @@ probes do not provide this lifetime. The combined consumer and
 submission code must still fit 65,536 registers per SM at its actual
 allocation granularity. Check spills and occupancy after compilation.
 
-1. **Acquire.** Bind an SM pair to two disjoint adjacent eight-row tiles
-   of one request, layer and immutable cache epoch. Associate descriptors
-   and progress with a pair generation. The descriptor carries the Q,
-   scale, weight, packed Key and output addresses, first absolute position,
-   row stride, prepared length and active rows. Check ranges with widened
-   arithmetic before reading. Accept only after the prior generation has
-   drained. Busy submissions leave ownership unchanged.
+1. **Acquire.** Bind two disjoint adjacent tiles of one request, layer
+   and immutable cache epoch to a pair generation. Check matching
+   generation, cache, geometry and settings, then validate Q, scale,
+   weight, packed Key and output addresses, first absolute position,
+   stride, prepared length and valid rows with widened arithmetic.
+   An absent peer supplies an empty final report. Reject an unsupported
+   or inconsistent submission before issuing work. Busy retries leave
+   ownership unchanged. Accept only after the previous generation has
+   drained. Copy all fields into private control state before permitting
+   CTA scratch reuse. Derive the previous wave's consumer views from
+   its published tile identity, independent of this scratch.
 2. **Stage.** Pack Q records once. Each SM starts at logical Key zero,
    requests its own union of visible Keys in ascending order and masks
    each row independently. Suppress invalid reads, zero-fill missing
    lanes locally and exclude them from ranking. Empty rows produce
    padding. The last partial group can complete with a local mask.
-3. **Execute.** Admit a frame only after its Key is complete and the
-   scheduler has reserved all grants, results, reduction beats, rank
-   writes and selector takeovers. A future takeover requires a prior
-   release edge. An unready group slips a full frame. Older work,
-   including grants at offsets 0 and 8 of the next frame, continues on
-   physical time. The selector and response path can make progress even
-   when new reads are gated.
+3. **Execute.** At the preceding staging boundary, check Key completeness
+   and reserve all grants, results, reduction beats, rank writes and
+   selector takeovers before starting any Q reads. A future takeover
+   requires a prior release edge. An unready group slips a full frame.
+   Older work, including grants at offsets 0 and 8 of the next frame,
+   continues on physical time. The selector and response path can
+   make progress even when new reads are gated.
 4. **Publish.** Write ascending int32 IDs, padded with −1, to disjoint
    tile addresses in the original global buffer. Fence stores before
    releasing a generation-tagged completion. The consumer acquires its
@@ -146,23 +210,21 @@ memory system. Every SM has its own request, response credits, checks
 and destination. There is no Key multicast, peer forwarding, shared
 return acknowledgement or assumed two-for-one source bandwidth.
 
-Pair the readers for locality only. Use a 32-frame delayed follower
-start as one scheduling candidate. Both readers scan in order. Circular
-address offsets are confined to measurement controls because wraparound
-would break the selector's ascending-ID invariant. Target a separation
-of roughly 32 to 128 groups when useful. Do not delay a lagging reader
-to maintain a minimum separation. Treat 192 as an engineering
-margin below the observed onset of sustained backlog. Recheck it
-when the layout, active pairs or competing traffic changes.
+Pair readers for locality. Both start at Key zero and scan in order.
+A 32-frame delayed follower is the nominal schedule. No minimum gap
+is enforced. Circular offsets belong only to measurement controls
+because wraparound would break the selector's ascending-ID invariant.
+The upper threshold leaves margin below sustained backlog in the
+reference controls. Recheck it for other cadences or competing traffic.
 
 | Local state | Transition |
 | --- | --- |
 | I, issued count | Increment once on accepted request for a new logical group, including each primer. Retries of a beat retain the same tag. |
 | S, staged count | Increment after the last local read of the oldest group into the Key latch. Receipt alone cannot release the ring slot. |
 | P, observed peer S | Send S every 16 groups and on the final stage, including zero length. Accept a matching generation on the next edge or later. Keep the maximum count and latch the final flag. |
-| Hold | If the next issue would make I+1−P exceed 192, withhold new requests. Resume when I−P is at most 128 or the peer reports final. |
+| Hold | Hold new requests when `I+1 > P+192`. Resume when `I ≤ P+128` or the peer reports final. Use widened comparisons because the peer may be ahead. |
 
-While both readers are active, `0 ≤ I−S ≤ 6` and
+While both readers are active, `0 ≤ I−S ≤ d` and
 `I ≤ P+192 ≤ peer.S+192`. A delayed report can only tighten the
 gate. Reserve independent reliable progress for reports, terminal
 events and the oldest outstanding return. Continue draining and staging
@@ -176,7 +238,7 @@ control transport and tags but no shared Key SRAM.
 
 Use 16 Keys as M and eight heads as N, matching the orientation of the
 [original MXFP4 loop](https://github.com/flashinfer-ai/flashinfer/blob/4f3c43cf9029a5028fb0b8e039e91f75b44d6fee/flashinfer/experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh#L2148-L2223).
-All eight queries reuse the same staged Key group. One row takes 64
+All R queries reuse the same staged Key group. One row takes 64
 cycles. A row's 4,352 B of Q and scales are reread once per sixteen
 Keys, halving the Q bandwidth of an eight-Key mapping.
 
@@ -187,14 +249,15 @@ to 170 × 8,192 × 1,088 B of Keys. Concurrent Attention adds two
 32-head passes per query over 640 entries with retained RoPE. The
 traffic budget per query is `2 × 640 × (576 + 32) + 131,328 + 13,440`
 bytes for KV, Q/output/LSE and ID/mapping traffic. The combined
-traffic is the reason to exploit cache locality even though the
-isolated scan can fit the memory bandwidth.
+traffic motivates natural L2 reuse. At the reference clock the isolated
+eight-row scan fits the assumed source bandwidth. Reducing R raises
+the delivery requirement and can make even a solo scan source-bound.
 
 | Interface | Payload per SM-cycle |
 | --- | ---: |
 | Dedicated SRAM to Q inputs | 68 B |
 | Dedicated SRAM to weight staging | 4 B |
-| Dedicated SRAM to fresh Key staging | 2.125 B |
+| Dedicated SRAM to fresh Key staging | 1,088 / F B (2.125 B at R = 8) |
 | Four physical tensor inputs after broadcast and reuse | 204 B |
 
 Each grant consumes 544 B of Key and 272 B of Q including scales. The
@@ -209,7 +272,7 @@ input cannot do so, hold the stage longer and rerun the lifetime check.
 Provide one aligned 128 B read or masked write per cycle on the
 dedicated bank and an independently arbitrated port on CTA shared
 memory. Each line has 32 four-byte words, with next-edge visibility.
-The selector reserves phase 3 modulo 4 on either port.
+The selector reserves phase 3 modulo 4 on the private port only.
 
 For a 16-cycle slot starting at `u`, the following phases service the
 grants at `u+16` and `u+24`. The stagger lets each unit overwrite its
@@ -222,64 +285,78 @@ single 272 B Q latch after the previous grant captured it.
 | 9, 10 | Two Q reads for partition 1 |
 | 12, 13 | Two Q reads for partition 3 |
 | 14 | Four 16 B scale fragments and two eight-head FP32 weight groups |
-| 3, 7, 11, 15 | One selector grant each, on the rank or winner port |
+| 3, 7, 11, 15 | One selector grant each for either ranks or winners |
 | 6 | Stage the next Key group on slots 1 through 9 of the frame |
 | 8 | Deposit a later Key group on slots 0 through 8 of the frame |
 | 0 | Masked 64 B rank write at row start +144, otherwise idle |
 
-At setup, gather the split input planes into 32 records of nine lines.
+At setup, gather the split input planes into 4R records of nine lines.
 Record `m` holds the four Q fragments for logical phases `m,m,m−1,m−1`
-in partition order, modulo 32. Logical phase `4r+i` selects query row r
+in partition order, modulo 4R. Logical phase `4r+i` selects query row r
 and local phase i. Its two weight groups are `2i` and `2i+1` of row r.
 The 16-byte scale fields follow their own fragments. The eight value
 lines use the same order as the table. This packing occurs once per tile
 inside the SM. Key packing is independent of this Q transformation.
 
-The dedicated bank reserves 288 Q and metadata reads, nine Key
-reads, nine Key writes and eight rank writes. Up to 128 rank reads
-bring the total to 442 of 512 cycles. In each selector slot the merge
-chooses **one** rank read or one winner access. The other 384 CTA
-cycles remain available to Attention even if every selector slot goes
-to winners. Unused winner slots may be reclaimed after arbitration.
-This service guarantee requires a CTA arbiter that can defer panel
-transactions at a line boundary. Payload counts alone cannot prove
-conflict-free native warp or asynchronous accesses.
+The weight buffer for row r of logical group g is `(gR+r) mod 2`.
+For odd R the starting buffer flips at every group. A missed frame
+does not advance record or weight identities. The first Q read for
+a frame at t starts at t−15, after the prior staging decision.
 
-Attention keeps a single KV panel and retains RoPE. Within a tile,
-a math barrier retires the FP8 XV readers. The math warps then reuse
-8 KiB of that panel for BF16 RoPE values and publish them with the
-weights at the weight barrier. Each of the eight reader warps releases
-the panel only after its last transposed BF16 XV read. The IO producer
-may prefetch the next logical ID, but it must wait for all releases
-before reusing panel data, scales, address records or the barrier for
-the next tile. Phase tags alternate on successive uses, including the
-epilogue handoff. Preserve both the output and log-sum-exp.
+Reserve 36R Q and metadata reads, nine Key reads, nine Key writes,
+R rank writes and F/4 selector grants. Each selector grant chooses
+one rank read or one winner access on the same bank. The worst case
+uses **53R+18** private lines per frame, or **442 of 512** at R = 8.
+All F cycles on the CTA side are free of Indexer data traffic during
+the body. Native warp and asynchronous accesses may still conflict
+with each other in CTA shared memory.
+
+### Double-buffered Attention
+
+Number the 64-entry KV tiles consecutively across the two cache
+sections and both 32-head passes of a query. For P panels, tile i
+uses slot `i mod P` and bulk-ready phase `floor(i/P) mod 2`. Keep
+address readiness separate from bulk readiness. Match each event to
+the current tile and pass.
+Keep phase across passes, and drain the epilogue before starting the
+next pass. Never recycle a generation with outstanding notifications.
+
+1. IO may fill the alternate slot for i+1 while math consumes i. With
+   one panel it waits for release before filling the next tile.
+2. After all eight math warps retire their FP8 XV reads, reuse 8 KiB
+   of the same panel for BF16 RoPE. Publish RoPE and weights together
+   at the weight barrier before transposed BF16 XV reads.
+3. Each warp releases only after its last transposed read. A slot's
+   data, scales, addresses and barrier can next be acquired for i+P
+   on the edge after the last of the eight releases. The epilogue
+   can alias slot zero only after all slots drain. Preserve output
+   and log-sum-exp across the handoff.
 
 ### Refill and release
 
-Prime six private slots, each with eight value lines and a half-valid
-scale line. For group g with compute frame t, check the full receipt
-mask before the staging boundary at `t−512`. Stage the nine lines at
-`t−512+22+16b`, b from 0 through 8. The prior owner of this alternating
-latch has its last grant at `t−512+8`. The final staging read is at
-`t−362`. Release the slot only after that read.
+Prime up to d private slots. Group g owns slot `g mod d` from
+request through the final staging read. For a compute frame at t,
+check the full receipt mask before the staging boundary at `t−F`.
+Stage the nine lines at `t−F+22+16b`, b from 0 through 8. The prior
+owner of the alternating latch has its last grant by `t−F+8`. The
+final staging read is at `t−F+150`. Release the slot after that read.
 
-Request g+6 at t if permitted. If held, retry on subsequent frame
-boundaries even when no new compute frame starts. At actual request
-time u reserve deposit windows at `u+4×512+8+16b`. Keep early beats
-upstream. Each beat position serves the oldest outstanding group
-missing that beat. A late beat costs another frame and cannot block
-older returns behind a younger group. Record a deposit only on local
-acceptance with matching tile generation, logical group, plane and
-beat. A missing or mismatched reply cannot mark data ready.
+Request g+d at t if permitted. Retry held issues on subsequent frame
+boundaries even when no new compute frame starts. For actual issue
+edge u reserve deposit windows at `u+(d−2)F+8+16b`. The unstalled
+staging deadline is `u+(d−1)F`. At R = 8 and d = 6 the nine deposits
+span u+2,056 through u+2,184, before u+2,560. Keep early beats upstream.
+Each beat position serves the oldest group missing that beat. A late
+beat retries one frame later. Record a deposit only on local acceptance
+with matching generation, group, plane and beat. A missing or mismatched
+reply cannot mark data ready.
 
-Offset each SM's local frame by three cycles times its wave ordinal.
-Use local phase for both ports. Whole-frame stalls and the follower
-delay preserve these offsets. Counting four 32 B sectors per value
-beat and two per scale beat gives a chip-wide Key delivery peak of
-14 sectors in one cycle and 94 in any eight cycles. These peaks
-describe deposits at the SMs. The network must also serve Attention,
-and source traffic depends on locality and sector assembly.
+Offset each SM's local frame by `(3 × wave ordinal) mod F` cycles.
+Whole-frame stalls and the follower delay preserve these offsets.
+Count four 32 B sectors per value beat and two per scale beat. With
+170 readers at R = 8 the endpoint peak is 14 sectors in one cycle and
+94 in any eight cycles. Recompute both for other R. The network must
+also serve Attention. Source traffic depends on locality and assembly.
 
 A beat arriving at +8 of the staging frame misses the whole-group
 check even though the first staging read is at +22. Keep tags and
@@ -352,19 +429,26 @@ lanes consume their reserved time and never enter selection.
 
 ### Bank reuse and cutoff ties
 
-Use nine rank-only slices of 512 words. Eight collect and one is spare.
-Each sealed slice records the first logical ID and length. One winner
-slice per row holds 512 pairs of full 32-bit rank and ID. Normalize
-signed zero, invert all bits of a negative finite FP32 score and flip
-the sign bit of a nonnegative one. A nonfinite valid score faults the
-command. Larger rank wins, then larger ID. Winners stay in ascending ID
-order.
+Use R of the nine private rank slices for collection and one as a
+spare. Each sealed slice records the first logical ID and length.
+Each active row has a private winner slice for 512 pairs of full
+32-bit rank and ID. Normalize signed zero, invert all bits of a negative
+finite FP32 score and flip the sign bit of a nonnegative one.
+A nonfinite valid score faults the command. Larger rank wins, then
+larger ID. Winners stay in ascending ID order.
 
-The first block lengths in row order are **64, 512, 128, 448, 192, 384,
-256, 320**. Subsequent blocks contain 512 scores except for a short
-tail. A regular close switches to the spare and seals the old slice.
-Regular closes are at least 1,920 cycles apart. A final close needs no
-replacement. Run the last regular job before draining the eight finals.
+| R | First block lengths in row order, in scores | Minimum regular close gap in cycles |
+| ---: | --- | ---: |
+| 4 | 16, 144, 272, 400 | 1,856 |
+| 5 | 16, 320, 112, 416, 208 | 2,048 |
+| 6 | 16, 272, 96, 352, 176, 432 | 1,984 |
+| 7 | 16, 160, 304, 448, 80, 224, 368 | 2,048 |
+| 8 | 64, 512, 128, 448, 192, 384, 256, 320 | 1,920 |
+
+Subsequent blocks contain 512 scores except for a short tail.
+A regular close switches to the spare and seals the old slice.
+Every regular gap exceeds the merge budget. A final close needs no
+replacement. Finish the last regular job before draining valid finals.
 
 Each merge reads the old winners before the new ranks. Four byte passes
 find the cutoff from high to low using four 256-bin, 16-bit histograms.
@@ -382,8 +466,8 @@ At most 15 earlier survivors and two groups of 16 can be live. Three
 output lines suffice. A store can overwrite only previously consumed
 winners. At most 64 reads per pass and 32 stores give 1,591 cycles
 including phase alignment, clear and walk. Reserve **1,664 cycles** per
-job for handoff and control. Charge nine jobs plus 128 cycles after the
-last frame before exporting IDs. Missed deadlines extend execution.
+job for handoff and control. Charge R+1 jobs plus 128 cycles after
+the last frame before exporting IDs. Missed deadlines extend execution.
 
 ## Storage and physical cost
 
@@ -392,20 +476,25 @@ last frame before exporting IDs. Missed deadlines extend execution.
 | Dedicated Q, scales and weights | 0 | 36,864 |
 | Six padded Key slots | 36,864 | 6,912 |
 | Nine rank slices | 43,776 | 18,432 |
-| **Dedicated bank** | | **62,208** |
-| CTA Attention allocation with one KV panel | 0 | 67,208 |
-| CTA alignment | 67,208 | 120 |
-| Eight winner slices | 67,328 | 32,768 |
-| Descriptors and views | 100,096 | 1,024 |
-| **CTA allocation** | | **101,120** |
+| Eight private winner slices | 62,208 | 32,768 |
+| **Dedicated bank** | | **94,976** |
+| CTA Attention with two KV panels and retained RoPE | 0 | 97,936 |
+| CTA alignment | 97,936 | 112 |
+| CTA submission descriptors and views | 98,048 | 1,024 |
+| **CTA allocation** | | **99,072** |
 
-Align winners to 128 B and round the allocation to 256 B. Only 256 B
-remain under the [99 KiB CTA limit](https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html#occupancy).
-The native eight-row replay reserves 101,000 B. It tests single-panel
-occupancy without the 120 B of alignment required by this layout.
-The dedicated bank plus the following local data occupy 73,344 B per SM.
-Include the independent K32/K16 execution path, selector arbitration,
-progress channels and network queues in any physical area estimate.
+Align descriptor scratch to 128 B and round the allocation to 256 B.
+This leaves 2,304 B under the [99 KiB CTA limit](https://docs.nvidia.com/cuda/blackwell-tuning-guide/index.html#occupancy).
+The proposed one-panel mode uses 67,208 B plus 120 B of alignment and
+1,024 B of descriptors, totaling 68,352 B. Both layouts keep one CTA
+per SM. Charge the command snapshot, generation tags and completion
+queues outside the CTA scratch. The native two-panel probe excludes
+that scratch and the persistent submission code. The archived one-panel
+control includes its old winner reservation. Its ratio is a timing
+proxy for the one-panel mode with private winners.
+
+The 92.75 KiB private bank and 10.875 KiB of local data total
+**106,112 B (103.625 KiB) per SM** for every supported setting.
 
 | Additional local data per SM | Bytes |
 | --- | ---: |
@@ -437,16 +526,16 @@ measurements and generated projections in the local E07 archive.
 
 ### Wave ownership and elapsed time
 
-Allocate 2,048 pairs of tiles round-robin across the 32 requests.
-Pair i takes request `i mod 32` and the 16 rows beginning at
-`16 × floor(i/32)`. Assign at most 85 pairs per wave. The result
-is 24 full waves of 170 SMs and a final wave of 16. Charge 8,192
-opportunities per scan for the padded causal rectangle. Only visible
-scores contribute useful work.
+Pair i takes request `i mod 32` and up to 2R rows beginning at
+`2R × floor(i/32)` in its append. Schedule at most 85 pairs per wave.
+Mask partial tiles, omit empty readers and count only live peers for
+source savings. Give every active scan 8,192 opportunities to cover
+the padded causal rectangle. Only visible scores count as useful work.
+At R = 8 there are 2,048 pairs and 25 waves.
 
 | Interval | Indexer | Concurrent consumer | Cost in the projection |
 | --- | --- | --- | --- |
-| First wave | 170 tiles | None | Slower of K64 and solo scan service |
+| First wave | 170 tiles | None | Maximum of K64, solo scan and Key source service |
 | Waves 2–24 | 170 tiles each | All 170 preceding tiles | One mixed span per wave |
 | Wave 25 | 16 tiles | All 170 tiles of wave 24 | Retain the full mixed span |
 | Drain | None | Last 16 tiles | One full eight-row consumer span on the active SMs |
@@ -455,70 +544,69 @@ Use the [E1 operator](../../experiments/level1-rtx5090/README.md) and
 the clock sampled after its unmarked replays. Derive fixed time from
 the median of paired marked complete minus Indexer intervals, less
 the marked median of count, mapping and Attention. To price the
-standalone single-panel consumer, multiply that last median by the
-paired single-panel/original ratio from the panel experiment. E3 is a
-separate cross-replay check. Pair its whole-batch median with its own
-preparation and post-ID intervals. Report a second E3 estimate that
-retains the unexplained interval outside the traced scan and consumer.
+standalone consumer, multiply that last median by the median within-round
+ratio of retained double to original. Use the single-panel eight-row
+reservation in the numerator for the one-panel control. Pair E3's own
+operator median with its preparation and post-ID intervals. Also report
+an E3 sensitivity retaining the unexplained time outside the traced
+scan and consumer.
 
-A full SM scan takes at least `8,192 × 512` cycles. Convert a full-batch
-service sample to eight-row wave cycles using
-`ms × MHz × 1,000 × 170 × 8 / 32,768`. Apply the conversion to each
-joint sample using its own effective clock **before** taking the median.
-This transfers cycles between runs and assumes comparable memory
-service per cycle. Sweeping a different clock needs new calibration.
+A full SM scan takes at least `8,192 × F` cycles. Convert each measured
+joint sample to eight-row wave cycles using its own effective clock,
+`ms × MHz × 1,000 × 170 × 8 / 32,768`, before taking the median.
+Transfer both joint and continuous service in cycles per row, scaling
+by R/8. Shorter frames and shallower rings have no measured stall
+correction. Never infer an improvement in memory service from setting
+a smaller depth.
 
-Use the maximum of the following concurrent costs for each mixed wave.
+Use the maximum of these concurrent costs for each mixed wave.
 
-- Full K64 scan and the slowest SM's uninterrupted scan under competing
-  reads, using the median of per-wave maxima.
-- Measured whole-batch mapping, single-panel Attention and independent
-  paced Key deposits converted to one wave. This already includes
-  readiness retries, mapping, repeated software priming and segment
-  tails. Never add those stalls or the consumer time to this span.
-- Standalone consumer service, floored by Attention tensor work.
-  K16 and K32 account for at least
-  `(11,520 × 32 + 4,480 × 16) / 4` SM cycles per query.
-  The K32 recovery floor of `4,480 × 32 / 4` is smaller. This
-  arithmetic bound alone does not establish a realizable issue order.
-- CTA traffic in the 384 available port cycles per frame. Charge
-  256 KiB per query plus 20 panels of 486 KiB, 25% expansion and
-  128 B per available cycle. Separately stress the case where
-  losing one quarter of the slots stretches the whole standalone
-  consumer by 4/3. Divide nominal mixed-wave cycles by standalone
-  consumer cycles to find the largest consumer stretch that still fits.
-  Actual selector interference needs joint replay.
-- The source time of Attention assuming cold reads. The disjoint
-  sensitivity charges every Key at the source as well. No joint
-  disjoint replay exists. Use the uninterrupted disjoint scan, the
-  standalone consumer and the cold source bound for that case.
-  The normal case uses observed unicast service. For full-wave Key
-  and Attention bytes K and A, source bandwidth B and steady body time T, the
-  required fraction of Key traffic avoided at the source is
-  `max(0, (K + A − B × T) / K)`. This is a requirement on locality.
-  No hit rate or shared transaction is guaranteed.
+- **Indexer.** Take the K64 floor and the median of the slowest SM's
+  continuous scan time in each competing wave.
+- **Joint service.** The measured proxy combines mapping, single-panel
+  Attention and paced independent Key deposits. It includes retries,
+  repeated software priming and segment tails. Keep this term unchanged
+  for the default two-panel estimate. Apply `--mixed-slowdown` only to
+  this proxy before taking the maximum. There is no matching two-panel
+  joint capture. Never add standalone Attention to the mixed span.
+- **Consumer.** Scale standalone service to the previous wave's busiest
+  SM. Per query, K16 and K32 occupy at least
+  `(11,520 × 32 + 4,480 × 16) / 4` cycles. The K32 recovery floor of
+  `4,480 × 32 / 4` is smaller. For CTA service, charge 256 KiB plus
+  20 panels of 486 KiB per query, 25% expansion and one 128 B line
+  per cycle. No selector grant is deducted from the CTA. A separate
+  4/3 stretch stresses consumer service.
+- **Source bandwidth.** Charge cold reads for all valid queries of the
+  preceding wave. Each active reader receives every Key byte. At the
+  source apply `--key-saving` only to the aggregate Key bytes of paired
+  readers. The default 0.35 is a sensitivity assumption, with a range
+  of zero through 0.5 for two readers. For full-wave Key and Attention
+  bytes K and A, source bandwidth B and body time T, the required
+  saving is `max(0, (K + A − B × T) / K)`. This fraction differs from
+  an L2 hit rate. The disjoint control uses zero savings and the
+  disjoint continuous scan in place of the unavailable joint capture.
 
-Assume useful source bandwidth of 80% of 1,766.528 GB/s by default.
-Charge launch once at 5,500 cycles. For each wave, give each active
-SM one 128 B visit per round of at least 16 cycles. Round up the
-active SM count divided by the whole lines per cycle at the assumed
-source bandwidth. Use 350 visits for descriptors, Q records and the six
-primer groups, 129 for ID output and publication, and 1,024 response
-cycles per phase. Add one 512-cycle staging frame, up to 511 cycles of
-phase alignment, the 15,104-cycle selector guard, and the specified
-follower delay once per wave. These explicit hardware costs remain
-outside the measured steady proxy, conservatively retaining its native
-segment overhead. Extra gate stalls apply only to exposed time beyond
-that proxy. The final consumer has neither new scans nor winner traffic.
+Assume useful source service of 80% of 1,766.528 GB/s and charge 5,500
+cycles once for launch. Give each active SM one 128 B visit per round.
+A round takes the larger of 16 cycles and the active SM count divided by
+whole lines per cycle, rounded up. Charge `37R+9d` visits for descriptors,
+Q and priming and `16R+1` for ID stores and publication. Two private
+winner reads feed each packed ID store within its round. At the default
+setting this gives 350 and 129 visits respectively. Allow 1,024 response
+cycles for each phase, F cycles for staging, up to F−1 for alignment and
+`128+(R+1) × 1,664` for selection drain. Charge the follower delay
+once per wave with a live pair. Add only exposed waits beyond the proxy.
 
-Sum fixed time and the cycle total divided by the reference clock.
-Divide the matching native median by this sum. The resulting speedup
-is conditional on the independent paths, layout, memory arbitration
-and clock transfer. The nominal case assumes the producer emits packed
-Keys and no additional exposed gate pauses. Compare aligned starts,
-a longer startup gap, the worst median of each service over the common
-tested gaps through the limit, additional gate waits, port contention,
-a full cache conversion and disjoint reads.
+The final consumer runs alone. Add fixed time to the sum of all cycle
+costs divided by the reference clock. Divide the matching native median
+by that total. The default assumes packed Keys, independent tensor paths
+and no extra exposed gate waits. Compare aligned and delayed starts, the
+worst service medians through the hold threshold, additional waits,
+consumer stretch, cache conversion and disjoint reads. To compare
+panels, hold mixed service constant first, then divide the time saved
+by the number of mixed waves. That is the extra time per mixed wave
+that would erase the gain. A faster standalone consumer may improve
+only the final drain when the scan already dominates.
 
 ### Evidence and static checks
 
@@ -528,7 +616,7 @@ expects four local inputs plus optional checks.
 | Argument | Required capture |
 | --- | --- |
 | `--e1` | Native B32 operator JSON with paired marked intervals and unmarked complete times |
-| `--panel` | Panel replay JSON with single-panel eight-row reservation and original paired times |
+| `--panel` | Paired panel replay JSON for `retained2`, `single_r8` and `original` |
 | `--joint` | Paced unicast replay JSON with per-sample clocks, 512-group segments and real sparse Attention |
 | `--ready` | Continuous six-slot CSV with solo, mixed and disjoint waves on 170 distinct SMs |
 | `--fixed` | Optional space-separated fixed-clock CSVs for B32, rotated origins and separate pair streams |
@@ -549,6 +637,10 @@ proposed K64 arithmetic, local rank traffic and exact beat deadlines.
 
 Run from the repository root with Python 3.9 or newer and assertions
 enabled. The first commands require no GPU or archived inputs.
+The sweep reports installed capacity under `hardware_per_sm` separately
+from the selected `rows`, `slots` and `panels`. A calibrated run also
+compares both panel choices at equal mixed service and reports the
+break-even cost of slower mixed waves.
 
 ```sh
 E7=experiments/level2-sm120/e07-design-space
@@ -559,7 +651,8 @@ python3 -B "$E7/aws_schedule.py"
 python3 -B "$E7/aws_pair.py"
 python3 -B "$E7/check_aws_overlap.py"
 python3 -B "$E7/aws_sweep.py"
-python3 -B "$E7/aws_sweep.py" --e1 "$E1" --panel "$PANEL" \
+python3 -B "$E7/aws_sweep.py" --rows 8 --slots 6 --panels 2 \
+    --key-saving 0.35 --mixed-slowdown 0 --e1 "$E1" --panel "$PANEL" \
     --joint "$JOINT" --ready "$READY" --fixed "$FIXED" "$ROTATED" "$PRIVATE" \
     --e3-data "$E3_DATA"
 ```
@@ -572,12 +665,15 @@ python3 -B "$E7/aws_sweep.py" --e1 "$E1" --panel "$PANEL" \
   and full sorting. Timing covers CSA Top-512. K=2,048 has functional
   coverage only. Keep the software fallback for other dispatches.
 - [Local schedule checks](../../experiments/level2-sm120/e07-design-space/aws_schedule.py)
-  cover partition timing, both ports, late beats, ring reuse, causal
-  closes and drain. [Pair checks](../../experiments/level2-sm120/e07-design-space/aws_pair.py)
+  cover the nine legal settings, private port conflicts, accumulator
+  timing, late replies, ring reuse, causal closes and drain at 128K,
+  256K and 512K. [Pair checks](../../experiments/level2-sm120/e07-design-space/aws_pair.py)
   cover hysteresis, stale reports, stalls, unequal lengths and faults.
+  The pair model counts logical frame opportunities. A report crossing
+  different local phases may miss the next peer boundary.
 - [Combined checks](../../experiments/level2-sm120/e07-design-space/check_aws_overlap.py)
-  feed actual gated issue frames into the tagged SRAM schedule and
-  exercise [wave accounting](../../experiments/level2-sm120/e07-design-space/aws_sweep.py)
+  feed modeled gated issues into the tagged SRAM schedule, check panel
+  release and stale events, and exercise [wave accounting](../../experiments/level2-sm120/e07-design-space/aws_sweep.py)
   with synthetic inputs. An integrated simulation must still verify
   measured memory service, forward progress, issue hazards and exact
   outputs before using this projection for system sizing.
