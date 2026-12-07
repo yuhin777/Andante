@@ -36,7 +36,7 @@ CTA control uses opcode `0x7b`, funct3 0. `START_WARP` has bits 31–20 equal to
 
 ## 2. MMA descriptors and operand layout
 
-One `MMA` produces a 32 × 64 FP32 tile. All lanes present the same two packed words. Vortex's lane-0 issue sequence, WGATHER and capacity CSR are specific to the [Vortex interface](../vortex_blackwell/supported_instructions.md). OpenBPU4 uses a fixed 512-column partition and obtains an optional completion tag from `BIND`.
+One `MMA` produces a 32 × 64 FP32 tile. The [physical arrays](proposal.md#square-tensor-core-arrays) cover it with eight 16 × 16 tiles in simulation or thirty-two 8 × 8 tiles on U250. Software submits one command in either case. All lanes present the same two packed words. Vortex's lane-0 issue sequence, WGATHER and capacity CSR are specific to the [Vortex interface](../vortex_blackwell/supported_instructions.md). OpenBPU4 uses a fixed 512-column partition and obtains an optional completion tag from `BIND`.
 
 | Field | Meaning |
 | --- | --- |
