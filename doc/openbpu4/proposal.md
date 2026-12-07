@@ -1,39 +1,45 @@
 # OpenBPU4 Blackwell-style Tensor Core microarchitecture
 
-## 1. First Alveo U250 configuration
+## 1. Two-core and four-core clusters
 
-Build **one complete OpenBPU4 SM with one Tensor Core** for the first [E14 board run](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up). Run the two reduced MiniMax M3 sparse-attention cases on the same image. Each case uses one warp. A separate four-warp program checks that another warp can advance while a consumer waits. The [instruction contract](supported_instructions.md) applies to both programs.
+Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Both targets share one Tensor Core dot array. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, folded array, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
 
-The core and tensor path exist in RTL. The U250 wrapper, memory bridge, host software and bitstream are proposed work. Frequency, utilization and board execution remain unverified.
-
-| Resource | First build | Reason |
+| Resource | OpenBPU4SimConfig | OpenBPU4FPGAConfig |
 | --- | --- | --- |
-| Board and tool flow | Alveo U250, `xilinx_u250_gen3x16_xdma_4_1_202210_1`, one XRT-managed RTL kernel, one **50 MHz** user clock (20 ns target) | Keep NutCore, the tensor path and the kernel side of the bridge in one clock domain. Start with a relaxed timing constraint for the wide operand paths. |
-| SIMT core | One two-issue RV64 NutCore with the FPU, existing L1I and L1D, one resident CTA, four hardware warp slots × 32 lanes | The [host patch](../../integration/openbpu4/openbpu3.patch) requires four slots and 32 lanes. The FP window uses the second issue port's register-file read resources. Launching fewer warps only changes occupancy. |
-| Tensor Core | One 8 × 4 array, 32 BF16 K16 and 32 block-scaled MXFP4 K64 dot lanes, one shared issue port, FP32 C and D | The same core scores in MXFP4 and computes attention in BF16. All 32 outputs of a slice use the same format. |
-| Command and operand state | Two ordered MMA records, two A slots, sixteen B slots, four old-C entries and eight D credits | A second command can fetch operands while the first drains. Both share one writeback path. |
-| CTA storage | Private 64 KiB scratchpad, separate 64 KiB TMEM, one x16 register window, eight copy descriptors and eight phase slots | The M3 kernel uses TMEM columns 496–511 for its scale window. The two stores have different addressing and ports. |
-| Boot and data | 32 KiB on-chip instruction RAM, one 256 KiB data image in `DDR[0]`, one 512-bit AXI4 master and AXI4-Lite control | Preserve the existing kernel address map and include real DDR service in the run. L1D and the copy engine share the core's 64-bit data port. |
+| SIMT cores per cluster | 4 | 2 |
+| Warps per core × lanes per warp | 4 × 32 | 4 × 32 |
+| Aggregate SIMT lanes / maximum resident threads | 128 / 512 | 64 / 256 |
+| Resident CTAs per cluster | Up to 4 | Up to 2 |
+| Physical dot rows × columns per cluster | 8 × 4 | 1 × 4 |
+| BF16 K16 or MXFP4 K64 products per active cycle | 512 or 2,048 | 64 or 256 |
+| Array cycles per logical 8 × 4 slice | 1 | 8 |
+| Ideal array cycles per M32N64 MMA, exclusive access | 64 | 512 |
+| Scratchpad + TMEM per core | 64 KiB + 64 KiB | 64 KiB + 64 KiB |
+| Scratchpad + TMEM per cluster | 256 KiB + 256 KiB | 128 KiB + 128 KiB |
 
-Keep the [backend parameters](../../rtl/vortex_blackwell/vbw_subsystem_top.sv) at `NUM_WIN_PORTS=1`, `LOCAL_MEM_BYTES=65536`, `BAR_ADDR_W=8`, `L_ACK=3` and `ENABLE_TEST_STALLS=0`. The adapter zero-extends a four-bit tag (valid bit and three-bit slot ID) onto the eight-bit event channel. The [package constants](../../rtl/vortex_blackwell/vbw_pkg.sv) fix the array width and queue depths. Changing `LOCAL_MEM_BYTES` alone changes descriptor bounds while the adapter still instantiates 512 scratchpad lines.
+The [Virgo artifact](https://zenodo.org/records/14835069) provides two reference points. In Chipyard `aeb45170`, `VirgoHopperConfig` selects four cores and one 16 × 16 FP16 array. At `ef9c9a1a`, the U250 metasim script in FireSim `d314c785` selects `FireSimRadianceClusterSynConfig`, which resolves to two cores and one 8 × 8 FP32 array. The script runs VCS. The [paper, §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11) reports U250 functional verification without identifying the bitstream configuration.
 
-### What carries over from Virgo
+Match Virgo's core counts and shared arithmetic topology. Virgo uses eight warps per core and eight lanes per warp. The [OpenBPU4 patch](../../integration/openbpu4/openbpu3.patch) requires four warp slots and 32 lanes on each two-issue RV64 NutCore. This gives four times as many aggregate SIMT lanes at equal core count. Include the replicated FPUs, register files, L1I and L1D in the U250 feasibility check. The physical dot widths are proposed sizing choices. Product counts alone cannot establish FPGA area or timing.
 
-[Virgo, Table 2 and §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=10) describe one cluster, eight warps of eight lanes per core, 128 KB of shared memory and one cluster matrix unit with a 16 × 16 FP16 or 8 × 8 FP32 array and 32 KB of accumulator memory. The authors matched arithmetic capacity across their comparison designs. They used FireSim on a U250 for functional verification and a 16 nm flow for the 400 MHz synthesis study.
+### Sharing one array
 
-For OpenBPU4, scale the number of SMs first. A single SM preserves the 32-lane warp interface and the [Vortex backend timing](../vortex_blackwell/proposal.md#issue-traces). OpenBPU4 splits storage between two independent 64 KiB memories. DXA writes the scratchpad, while the dot array writes TMEM. Halving the physical output width at fixed K would double the issue cycles per tile from 64 to 128 under ideal service. That change would require new scheduling, buffer-release and writeback logic.
+Keep the [instruction interface](supported_instructions.md) local to a core. Each core owns its scheduler, copy engine, eight descriptors, eight phase slots, x16 window, scratchpad, TMEM, two ordered MMA records, dependency tracker, two A slots, sixteen B slots, four old-C entries and eight D credits with local writeback. Preserve the 512 TMEM columns because the M3 scale window uses columns 496–511. A core can release and relaunch a CTA while another core is active. Its final `END` waits for all its own work, including shared-array results in flight. Local release cannot clear a peer's state or reset the array.
 
-For a future comparison, match physical K16 and K64 unit counts, scratchpad service and external bytes per core cycle across designs. This one-SM run targets the native path with software selection. The [two-core Andante comparison](../../experiments/level3-rtl/e13-ppa/README.md#arithmetic-and-reuse-controls) also needs a shared indexer and its storage, which are outside this image.
+At each free slice boundary, arbitrate round-robin among cores with ready operands and a free local D credit. Skip blocked cores. On acceptance, capture the format, operands, scales, old C, local record and slice tag, and a one-bit or two-bit core ID for two or four cores respectively. Only the winner advances its slice, consumes operands and reserves one D entry. Rotate priority after each acceptance. A continuously eligible core waits behind at most one or three peer grants respectively.
+
+The full array launches all eight rows together. The folded array launches rows 0 through 7 on consecutive edges, four columns at a time, holding the captured inputs across all eight launches. Carry the owner, tag, row and valid bit through the pipeline. Assemble the eight returned rows into one 128-byte result for the reserved local entry. Permit the next slice to start after the last row launch while earlier results drain. Keep identical local tags on different cores distinct. Route writes, acknowledgements and phase events only to the owner. Each MMA still consumes 64 logical grants and produces 512 acknowledged words. Under continuous equal contention the average array service cost per core is 256 cycles per MMA in simulation and 1,024 on U250, excluding fill, drain and stalls.
 
 ### Physical planning
 
+Target one XRT-managed RTL kernel on `xilinx_u250_gen3x16_xdma_4_1_202210_1` at 50 MHz (20 ns) with AXI4-Lite control and one 512-bit AXI4 master to `DDR[0]`. Use one 32 KiB instruction RAM per core and a separate 256 KiB DDR image per core. Retain `NUM_WIN_PORTS=1`, `LOCAL_MEM_BYTES=65536`, `BAR_ADDR_W=8`, `L_ACK=3` and `ENABLE_TEST_STALLS=0` per core. The adapter zero-extends the valid bit and three-bit phase slot onto the local eight-bit event channel. Carry core identity separately.
+
 Use the dynamic region of the [U250 XDMA 4_1 platform](https://docs.amd.com/r/en-US/ug1120-alveo-platforms/U250-Gen3x16-XDMA-4_1-Platform). The four regions together offer about 1,456K LUTs, 2,915K registers, 2,384 block RAM tiles, 1,068 UltraRAMs and 10,634 DSPs after the platform is installed. Check each super logic region (SLR) separately. Start the DDR bridge near `DDR[0]` in SLR0. Inspect crossings on the 1,024-bit scratchpad and FP window paths before constraining the array placement. The platform's 300 MHz default is independent of the [requested kernel clock](https://docs.amd.com/r/2023.2-English/ug1393-vitis-application-acceleration/Identifying-Platform-Clocks).
 
-One **packing estimate** uses 64 payload bits per [512 × 72 simple dual-port RAMB36](https://docs.amd.com/r/en-US/ug573-ultrascale-memory-resources/Block-RAM-Summary). The 512 × 1,024-bit scratchpad uses 16 blocks in parallel. The sixteen independent 256 × 128-bit TMEM banks use two each, leaving half the depth unused. A 4,096 × 64-bit instruction store uses eight more. These three memories total **56 blocks** under this mapping. Caches, register files, buffering, replication and the platform interconnect add cost. Check actual inference, read latency and byte enables after synthesis. Inspect both physical arithmetic paths, the lane shuffle multiplexers and the 32-lane LSU store-mask chain in the timing and utilization reports.
+One **packing estimate** uses 64 payload bits per [512 × 72 simple dual-port RAMB36](https://docs.amd.com/r/en-US/ug573-ultrascale-memory-resources/Block-RAM-Summary). The 512 × 1,024-bit scratchpad uses 16 blocks in parallel. The sixteen independent 256 × 128-bit TMEM banks use two each, leaving half the depth unused. A 4,096 × 64-bit instruction store uses eight more. These memories total **56 blocks per core and 112 for two cores** under this mapping. Caches, register files, buffering, replication and the platform interconnect add cost. Check actual inference, read latency and byte enables after synthesis. Inspect both physical arithmetic paths, the lane shuffle multiplexers and the 32-lane LSU store-mask chain in the timing and utilization reports.
 
 ## 2. Data flow and ownership
 
-The [OpenBPU3-SM integration](../../integration/openbpu4/README.md) replaces the legacy `MAT4X4` unit with [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The adapter connects the warp execution unit to the same [tensor backend](../../rtl/vortex_blackwell/vbw_subsystem_top.sv) as Vortex. Solid arrows show command and data flow in the proposed U250 system. Dashed arrows show completion and scheduling events.
+The [OpenBPU3-SM integration](../../integration/openbpu4/README.md) replaces the legacy `MAT4X4` unit with [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The adapter connects the warp execution unit to the same [tensor backend](../../rtl/vortex_blackwell/vbw_subsystem_top.sv) as Vortex. The diagram shows the existing single-core datapath with the proposed DDR bridge. In a cluster, the dot array and DDR bridge are shared across core instances. Sections 2 and 3 give single-core, full-width timings. Cluster arbitration adds waiting time and the folded array adds seven row launches per slice. Dashed arrows show completion and scheduling events.
 
 ```mermaid
 flowchart TB
@@ -111,6 +117,7 @@ The [phase unit](../../rtl/openbpu4/openbpu4_phases.sv) combines accepted arriva
 
 Run RTL checks exclusively on the RTX 5080 host. The [full-core and adapter suites](../../test/openbpu4/README.md) specify the commands and directed cases. Use the [E14 procedure](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for the additional board checks.
 
+- **Cluster isolation and progress.** Exercise both profiles with matching local tags, distinct inputs and mixed formats. Stall one writeback, release and relaunch a peer CTA, and verify fair grants, one result per slice and owner-only phase flips. Compare every output against the single-core reference.
 - **Operand and result coverage.** Exercise both formats, both A sources, overwrite and accumulation. Check all 2,048 cells, unequal K32 scales, last legal bases, rejected overlaps, unaligned windows and preservation of inactive lanes. Check that TMEM A generates zero scratchpad A reads.
 - **Ordering and backpressure.** Hold a third MMA at a full queue, delay the oldest completion and check next-edge reuse. Stall a scratchpad response and a window write acknowledgement. Check held payloads, one response per request and no duplicate bank writes.
 - **Shared state.** Run the two copy orders and the conflicting example above. Test coincident credits, late waits, duplicate arrivals, staggered warp exits and CTA isolation. Verify that the final release follows all outstanding operations.

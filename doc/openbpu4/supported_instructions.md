@@ -2,7 +2,7 @@
 
 ## 1. Warp interface
 
-The [OpenBPU4 SM](proposal.md) accepts a single CTA of one to four 32-lane warps. Use the [C wrappers](../../integration/openbpu4/include/openbpu4.h) with the RV64IMAFD_Zicsr, LP64D kernel build. All warps in the CTA address the same scratchpad and TMEM. Each warp has its own registers and may bind one future launch to a phase.
+Each core in the proposed [OpenBPU4 cluster](proposal.md) uses the current single-core instruction interface. Warp IDs, phases, copy descriptors, scratchpad offsets and TMEM columns are core-local. A wait observes only the issuing core’s work. Each core accepts a single CTA of one to four 32-lane warps. Use the [C wrappers](../../integration/openbpu4/include/openbpu4.h) with the RV64IMAFD_Zicsr, LP64D kernel build. All warps in the CTA address the same scratchpad and TMEM. Each warp has its own registers and may bind one future launch to a phase.
 
 The [patched decoder](../../integration/openbpu4/openbpu3.patch) uses CUSTOM-2 R-type instructions (`opcode = 0x5b`). Supply the low 32 bits of integer `rs1` and `rs2` in each lane. Integer results are zero-extended into RV64 `rd`. For `funct7` 0 and 1, execute with **all 32 lanes active** and uniform control arguments. Each lane supplies its own store data. Status-only operations return zero on success. The adapter returns `UINT32_MAX` to each active lane on rejection, including rejected phase operations. A launch status covers admission only. The old `MAT4X4` encoding traps as an illegal instruction.
 
