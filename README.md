@@ -11,7 +11,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Andante cluster indexer proposal](doc/andante/proposal.md) and [supported instructions](doc/andante/supported_instructions.md) | Two-core cluster organization, 32-lane D=128 MXFP4 indexer, two shared merge engines and logical-ID delivery, dual-core broadcast rendezvous, and Vortex instruction encodings. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
-| [OpenBPU4 Blackwell-style tensor path](integration/openbpu4/README.md) | OpenBPU warp instructions, operand layout and full-core regression. |
+| [OpenBPU4 Tensor Core proposal](doc/openbpu4/proposal.md) and [supported instructions](doc/openbpu4/supported_instructions.md) | Single-SM Alveo U250 configuration, RV64 warp operations, panel copies, phase waits and [full-core integration](integration/openbpu4/README.md). |
 | [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
@@ -72,6 +72,7 @@ Andante/
 │   ├── workloads.md                      # Shared workload descriptions
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
 │   ├── andante/                          # Andante cluster indexer proposal and instruction interface
+│   ├── openbpu4/                         # U250 configuration, Tensor Core architecture and warp instructions
 │   └── vortex_blackwell/                 # Vortex Tensor Core proposal and instruction interface
 ├── test/                                 # Testbenches, kernel replay, and synthesis checks
 ├── .gitattributes

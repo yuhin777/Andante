@@ -1,5 +1,7 @@
 # OpenBPU4 Blackwell-style tensor path
 
+See the [microarchitecture and U250 configuration](../../doc/openbpu4/proposal.md) for resource sizing and timing, the [instruction reference](../../doc/openbpu4/supported_instructions.md) for kernel programming, and [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for the proposed board wrapper and readback checks. The build below targets RTL simulation on the RTX 5080 host.
+
 The integration replaces OpenBPU3-SM's legacy `MAT4X4` unit with an asynchronous Blackwell-style tensor unit, native warp shuffle, hardware phase parking, and intra-warp 64-bit LSU coalescing on the 32-lane core. The shared backend (`vbw_subsystem_top`) serves BF16 and block-scaled MXFP4 MMA commands, TMEM, and completion tracking through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv), [openbpu4_panel_copy](../../rtl/openbpu4/openbpu4_panel_copy.sv), [openbpu4_phases](../../rtl/openbpu4/openbpu4_phases.sv), and [openbpu3.patch](openbpu3.patch). The enabled configuration admits one CTA with up to four full 32-lane warps, owning a private 64 KiB operand scratchpad (`512 × 128 B` lines) and a 512-column TMEM partition (`32 × 64` FP32 output tiles).
 
 When `OpenBPU4=true` is enabled (the sole `integrated` target of [build.sh](build.sh); the `baseline` build target has been removed), [openbpu3.patch](openbpu3.patch) removes OpenBPU3's `MAT4X4` instruction (`opcode 0x2b`, `InstrT`): `Decode.scala` switches `RVTInstr.table` to `RVTInstr.openBpu4Table`, `FInstructions.FExtraDecodeTable` omits `RVTInstr.TExtraTable`, `IDU.scala` excludes `InstrT` from `src3fromhead`, and `SIMD_EXU.scala` omits `tensorTop(256)` (`TensorCore`). The elaborated `NutCore.v` contains zero `tensorTop`/`TensorCore` instances, and executing `MAT4X4` raises an illegal-instruction trap (`mcause = 2`).
@@ -31,7 +33,7 @@ Custom-2 (`opcode 0x5b`) R-type instructions decode as `InstrR` across all 32 la
 | 3 | `OP_ARRIVE` — Warp barrier arrival | Uniform phase slot `0..7` | Uniform participant count `1..4` | Pre-arrival phase bit (`0`/`1`) |
 | 4 | `OP_BIND` — Bind next launch to phase slot | Uniform phase slot `0..7` | `x0` (ignored) | Status |
 | 5 | `OP_TEST` — Poll phase change | Uniform phase slot `0..7` | Uniform expected old phase (`0`/`1`) | `1` if flipped, `0` otherwise |
-| 6 | `OP_PHASE_WAIT` — Park warp until phase flip | Uniform phase slot `0..7` | Uniform expected old phase (`0`/`1`) | `1` on wake (`0xffffffff` if illegal) |
+| 6 | `OP_PHASE_WAIT` — Park warp until phase flip | Uniform phase slot `0..7` | Uniform expected old phase (`0`/`1`) | `1` on acceptance, even when parked (`0xffffffff` if illegal) |
 
 (`funct7 = 1, funct3 = 7` is unmapped in `RVTInstr.openBpu4Table`.)
 
@@ -56,7 +58,9 @@ In `ALU_SIMT` (`ALU.scala`), each lane `i` (`0..31`) computes `minLane = i & mas
 - `rs2[29]` (`OB4_MMA_A_TMEM`, wired to `cmd_flags[4]`) selects TMEM as the A operand source (`1`) instead of scratchpad A (`0`) for both BF16 (`ob4_mma_bf16_tmem_a_at`, `ob4_mma_bf16_accum_tmem_a_at`) and MXFP4 (`ob4_issue_mxfp4_tmem_a`, `ob4_mma_mxfp4_tmem_a_at`, `ob4_mma_accum_mxfp4_tmem_a_at`). When `rs2[29] == 1`, `rs1[15:0]` specifies a 4-column-aligned TMEM base column `0..504` (`a + 8 <= 512`) whose eight columns `[a, a+8)` must already be written and disjoint from `[d, d+64)`. When `rs2[29] == 0`, `rs1[15:0]` is a 128-byte-aligned scratchpad A byte offset.
 - In BF16 mode (`rs2[30] == 0`), `rs1[31:25]` and `rs2[28:16]` must be zero; in MXFP4 mode (`rs2[30] == 1`), `scale_a_column = {rs2[26:25], rs1[31:25]}` (`0..511`) and `scale_b_column = rs2[24:16]` (`0..510`) must be written in TMEM outside `[d, d+64)`, and `rs2[28:27]` must be zero.
 
-The backend holds two MMA command records in acceptance order, resolving cross-command `D -> old C` and `D -> TMEM A` dependencies per slice write ACK and `D -> MXFP4 scale` dependencies after all older write ACKs. When both records are occupied, a third MMA stalls until the cycle after the oldest completion transfers. `OP_MMA`, `OP_DXA_DESC`, phase ops (`OP_EXPECT..OP_PHASE_WAIT`), and legal `OP_WAIT_COPY` can issue while MMAs are in flight; `OP_STORE`, `OP_WAIT`, `OP_READ`, `OP_LD16`, and `OP_ST16` wait for `backend_busy` to drain. The scheduler counts warp completions against the accepted START count. An intermediate `END` can retire while a peer is parked. The final `END` waits for `tensorBusy` (`backend_busy || copy_busy || state != IDLE || |warp_waiting`), and CTA release (`cta_clear`) invalidates `written_columns_q`, phase slots, and DXA descriptors.
+The backend holds two MMA records in acceptance order. A younger old-C or TMEM A read waits for the overlapping slice's write acknowledgements. Overlapping MXFP4 scales wait for all older write acknowledgements. A full queue can accept the next MMA on the cycle after the oldest completion transfers. A legal MMA or a malformed MMA with a valid binding can queue behind the first command. An unbound malformed MMA waits for backend drain. Descriptor programming, phase operations and a legal `OP_WAIT_COPY` can proceed during an MMA. Scratchpad stores, new copies, `OP_WAIT`, `OP_READ` and x16 windows wait for `backend_busy` to clear.
+
+The scheduler counts warp completions against the accepted START count. An intermediate `END` can retire while a peer is parked. The final `END` waits for `tensorBusy` (`backend_busy || copy_busy || state != IDLE || |warp_waiting`) to clear. CTA release (`cta_clear`) invalidates `written_columns_q`, phase slots and DXA descriptors.
 
 ### Block-scaled MXFP4
 
@@ -72,12 +76,14 @@ The earlier `slots[64]` staging buffer and `SET`/`GET` opcodes have been removed
 
 ## Programmable 1D DXA and scratchpad overlap
 
+For [copy and compute overlap](../../doc/openbpu4/proposal.md#copy-and-compute-overlap), issue the copy first. A new copy waits for `backend_busy` to clear even when the destination is disjoint. A subsequent legal MMA can run during that copy if its scratchpad operands are disjoint from the destination.
+
 [openbpu4_panel_copy](../../rtl/openbpu4/openbpu4_panel_copy.sv) copies `1..512` 128-byte lines (`2 * tile_lines` sequential 64-byte `SimpleBusCmd.readBurst` transactions, `size = 3`) from physical global memory (arbitrated onto `io.dmem.mem` with `L1D_Cache_simplebus` in `NutCore.scala`) into the private scratchpad:
 
 - `OP_DXA_DESC` programs slot `rs2[2:0]` (`0..7`) with 64-byte-aligned `global_base` (`rs1`), `elem_log2 = rs2[4:3]` (`0..3` for 1/2/4/8B elements), `tile_lines = rs2[14:5]` (`1..512`), and `total_bursts = rs2[31:15]` (`>= 2 * tile_lines`, `global_base + total_bursts * 64 <= 2^32`).
 - `OP_DXA_ISSUE_1D` reads descriptor slot `rs1[18:16]`, computes the 35-bit byte offset `elem_coord << elem_log2` (requiring 64-byte alignment and `(byte_off >> 6) + 2 * tile_lines <= total_bursts`), targets 128-byte-aligned `scratch_offset = rs1[15:0]` (`scratch_offset + tile_lines * 128 <= 65536`), and supports inline barrier binding when `rs1[22] == 1` (`bar_slot = rs1[21:19]`, requiring no active explicit `OP_BIND` on that warp and `unbound_q[bar_slot] != 0`). If rejected while bound, it settles its event without touching DMA or corrupting `unbound_q` or existing explicit bindings.
 - Legacy `OP_COPY` (`funct7 = 1, funct3 = 0`) issues a fixed 24-line (3,072-byte) transfer on the same copy engine.
-- While a copy is active (`copy_busy`), a second copy (`OP_COPY` or `OP_DXA_ISSUE_1D`) stalls until `copy_done`. Disjoint `OP_STORE` instructions (target line outside `[copy_begin, copy_end)`) execute concurrently with active copies, stalling only on `store_copy_conflict` or on the single `copy_write` cycle when the copy writes a line to the single-write-port scratchpad. Conflicting `OP_MMA` instructions wait until `copy_done`; non-conflicting MMAs (including `A_TMEM` MMAs whose B buffer is disjoint) execute concurrently.
+- While a copy is active, the next copy and conflicting legal MMAs wait through `copy_done`. For `A_TMEM` only the B panel can conflict. With the backend idle, `OP_STORE` may write a line outside `[copy_begin, copy_end)` on any edge when `copy_write` leaves the scratchpad write port free.
 
 ## Multi-warp CTA phases and hardware `OP_PHASE_WAIT`
 
