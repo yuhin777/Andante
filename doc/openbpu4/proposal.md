@@ -2,7 +2,7 @@
 
 ## 1. Two-core and four-core clusters
 
-Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Both targets share one square Tensor Core array. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, eight-lane execution path, square array, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
+Use one cluster with **four SIMT cores for architecture simulation** and **two for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up)**. Each cluster distributes 16 K16 dot units across its cores. Each core runs its own CTA and owns its tensor state. The [current build](../../integration/openbpu4/README.md) connects one core directly to one full-width array. The cluster, eight-lane execution path, per-core dot units, XRT wrapper and bitstream are design targets. Neither profile is selectable in RTL yet.
 
 | Resource | OpenBPU4SimConfig | OpenBPU4FPGAConfig |
 | --- | --- | --- |
@@ -13,41 +13,48 @@ Use one cluster with **four SIMT cores for architecture simulation** and **two f
 | Eight-thread groups per full warp | 4 | 4 |
 | Maximum resident threads per cluster | 512 | 256 |
 | Resident CTAs per cluster | Up to 4 | Up to 2 |
-| Physical output array per cluster (M × N) | 16 × 16 | 8 × 8 |
-| BF16 K16 or MXFP4 K64 products per active step | 256 or 1,024 | 64 or 256 |
-| K steps per square tile, either format | 16 | 16 |
-| Square tiles per M32N64 MMA | 2 × 4 = 8 | 4 × 8 = 32 |
-| 8 × 4 writeback fragments per square tile | 8 | 2 |
-| Ideal compute cycles per MMA, exclusive access | 128 | 512 |
+| K16 dot units per core | 4 | 8 |
+| K16 dot units per cluster | 16 | 16 |
+| FP16 products per active cycle, core / cluster | 64 / 256 | 128 / 256 |
+| Proposed FP16 MMA per core | M8N8K16 | M8N8K16 |
+| Ideal issue cycles per M8N8K16 | 16 | 8 |
+| Ideal issue cycles for M32N64K16 on one core | 512 | 256 |
 | Scratchpad + TMEM per core | 64 KiB + 64 KiB | 64 KiB + 64 KiB |
 | Scratchpad + TMEM per cluster | 256 KiB + 256 KiB | 128 KiB + 128 KiB |
 
 The [Virgo artifact](https://zenodo.org/records/14835069) provides two reference points. In Chipyard `aeb45170`, `VirgoHopperConfig` selects four cores and one 16 × 16 FP16 array. At `ef9c9a1a`, the U250 metasim script in FireSim `d314c785` selects `FireSimRadianceClusterSynConfig`, which resolves to two cores and one 8 × 8 FP32 array. The script runs VCS. The [paper, §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11) reports U250 functional verification without identifying the bitstream configuration.
 
-Match Virgo's core count, physical SIMT width per core and square array dimensions. OpenBPU4 keeps BF16 and block-scaled MXFP4 inputs with FP32 results. Virgo's systolic dataflow and input formats are independent of this choice. Virgo uses eight warps of eight threads per core. OpenBPU4 retains four warps of 32 threads, so it stores twice as many thread contexts per core. Account for the register files, group buffers, L1I and L1D separately when estimating area. Product counts alone cannot establish FPGA area or timing.
+Match Virgo's core counts and physical SIMT width per core. OpenBPU4 distributes the arithmetic across cores. Both profiles have the same peak K16 product count as the 16 × 16 FP16 reference. The two-core target doubles each core's dot width, so reducing core count saves SIMT and local storage resources without reducing the cluster's K16 multiplier count. Check FPGA fit independently of Virgo's 8 × 8 FP32 target. Virgo uses eight warps of eight threads per core. OpenBPU4 retains four warps of 32 threads, twice as many thread contexts per core.
 
 ### Eight physical lanes per core
 
-Keep `SIMT_Width=32` and `Warp_Max=4` as required by the [current patch](../../integration/openbpu4/openbpu3.patch). Introduce a separate physical execution width of eight for integer, FP and address generation. For group `g = 0..3`, physical lane `p = 0..7` serves logical thread `8g+p` within the warp. A full warp takes four group launches at best. Latency also depends on operand collection, stalls and writeback. The Tensor Core's physical dot rows are independent of this grouping.
+Keep `SIMT_Width=32` and `Warp_Max=4` as required by the [current patch](../../integration/openbpu4/openbpu3.patch). Introduce a separate physical execution width of eight for integer, FP and address generation. For group `g = 0..3`, physical lane `p = 0..7` serves logical thread `8g+p` within the warp. A full warp takes four group launches at best. Latency also depends on operand collection, stalls and writeback. The number of dot units is independent of this grouping.
 
 - **Warp execution.** Hold the issuing warp's PC, mask and operand versions until all required groups complete. Advance a group only on acceptance. Retire once and prevent younger operations in that warp from observing partial results. Use the full logical mask for control flow and preserve inactive destinations.
 - **Shuffle and memory.** Collect the original 32 source words before any shuffle destination write, including for in-place shuffles across groups. Gather addresses, store data and enables before applying the existing [warp-wide LSU rules](../../integration/openbpu4/README.md#intra-warp-64-bit-simplebus-lsu-coalescing). Preserve lane order for conflicting accesses and route load data by logical thread ID.
 - **Warp commands.** Validate the full mask and uniform controls before issuing a single adapter request. Gather all 32 words into one 128-byte scratchpad store. Distribute `READ` results by logical row. For each x16 window beat, gather or distribute four eight-word groups in logical row order. Buffer a received beat until all four groups consume it. Wait for the final bank acknowledgement before reporting `ST16` success. Preserve rejection and inactive-lane behavior. A retry cannot duplicate a launch, phase credit, arrival or warp exit.
 
-### Square Tensor Core arrays
+### Per-core dot units and MMA shape
 
-Keep the [instruction interface](supported_instructions.md) local to a core. Each core owns its scheduler, copy engine, eight descriptors, eight phase slots, x16 window, scratchpad, TMEM, two ordered MMA records, dependency tracker, two A slots, sixteen B slots, four old-C entries and eight D credits with local writeback. Preserve the 512 TMEM columns because the M3 scale window uses columns 496–511. A core can release and relaunch a CTA while another core is active. Its final `END` waits for all its own work, including shared-array results in flight. Local release cannot clear a peer's state or reset the array.
+Each core issues to its own dot units without cluster arbitration. One pipelined unit accepts a complete length-16 dot product per active cycle and produces one output after pipeline latency. For `P` units and `M=8`, the ideal issue cost is `ceil(8 × N / P)` cycles. K16 describes the work inside each dot. These counts exclude operand stalls, pipeline fill, writeback and completion.
 
-For array side `S`, traverse the M32N64 output in row-major order over square tiles. At tile origin `(m,n)`, processing element `(i,j)` owns output `D[m+i,n+j]` relative to the destination base. At step `t = 0..15`, broadcast A along rows and B along columns. Each element forms one BF16 product at `k=t` or four MXFP4 products at `k=4t..4t+3`. Select the second pair of K32 block scales starting at step 8. Preserve the reference dot reduction, scale application, special values and rounding. Incorporate old C once per output. For BF16, retain products until the common exponent is known and [align each term before reduction](../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack). With C zero and nonzero products +1, −1 and 2^−26 in that order, the reference gives +0 while sequential FP32 additions retain 2^−26. Require bitwise agreement with the full-width reference before accepting either profile.
+| FP16 shape | Outputs | 4 units per core | 8 units per core | FP32 result bytes |
+| --- | ---: | ---: | ---: | ---: |
+| M8N4K16 | 32 | 8 cycles | 4 cycles | 128 |
+| M8N8K16 | 64 | 16 cycles | 8 cycles | 256 |
+| M8N16K16 | 128 | 32 cycles | 16 cycles | 512 |
 
-One accepted step per cycle gives a compute lower bound of `(32/S) × (64/S) × 16` cycles. With all cores continuously eligible, each core receives one tile per round, giving 512 cycles per MMA in simulation and 1,024 on U250 on average. These compute-only bounds exclude operand stalls, reduction, writeback and drain. A SIM tile reserves all eight D credits, so the next tile on that core must wait for all eight to return. The SIM target halves BF16 and MXFP4 product throughput relative to the existing 8 × 4 full-dot RTL. The U250 target preserves the product throughput of the earlier 1 × 4 full-dot proposal.
+Recommend **N = 8** for one instruction shape across both profiles. A and B each occupy 256 bytes. Two existing 8 × 4 fragments hold the FP32 result. An eight-cycle issue budget would instead select N = 4 on the four-core profile and N = 8 on the two-core profile. The proposed FP16 instruction still needs an encoding, operand addressing, row selection and numerical contract. The [implemented instructions](supported_instructions.md) support BF16 and MXFP4. Their format bit does not select FP16.
 
-### Tile admission and writeback
+For a balanced M32N64K16 workload, partition the output into a 4 × 8 grid of M8N8K16 instructions. Assign tile `(i,j)` to core `i mod core_count` with disjoint outputs. Four cores each issue eight tiles in 128 ideal cycles. Two cores each issue sixteen tiles in the same 128 ideal cycles. This example assumes independent work and locally available inputs. It does not imply that cores can access another core's TMEM.
 
-1. Stage a full tile per requesting core. Stage commands in local issue order. Consume A and B by tile coordinates and release each buffered operand after its last staging use. For accumulation, drain the four-entry C FIFO into tile storage as fragments arrive. A 16 × 16 tile needs eight 128-byte C fragments, so waiting for all eight in the FIFO would deadlock. Overwrite uses positive zero.
-2. At a free tile boundary, arbitrate round-robin among cores with staged inputs and enough free local D credits. On acceptance reserve eight credits for SIM or two for U250, capture the owner, record, tile coordinates, format and inputs, then rotate priority. Only the winner advances its tile cursor. Keep the owner through all 16 accepted steps and result drain. A continuously eligible core waits behind at most three peer grants in SIM or one on U250.
-3. Buffer the completed square and enqueue one 8 × 4 fragment at a time into the owner's reserved D entries. Hold the tile until the last fragment transfers. Order fragments by row then column within the tile. Each fragment writes eight 128-bit words. Each MMA still writes 64 fragments and receives 512 word acknowledgements. Route all results and events by core ID and local record, including when two cores use identical local tags.
-4. Track an eight-word acknowledgement mask per logical fragment and record. At local fragment origin `(r,c)`, use ID `16 × (r/8) + c/4`. The first 16 × 16 tile emits IDs 0–3 and 16–19. After the fifth fragment completes, ID 4 is still unwritten. The existing [linear prefix counter](../../rtl/vortex_blackwell/vbw_dep_tracker.sv) would release it too early. Gate overlapping old-C and TMEM A reads on the exact older fragments starting the edge after their last acknowledgements. Keep full-command waits for overlapping scales and retire in local command order.
+### Local execution and writeback
+
+Keep each core's scheduler, copy engine, eight descriptors, eight phase slots, x16 window, scratchpad, TMEM, two ordered MMA records, dependency tracker, two A slots, sixteen B slots, four old-C entries and eight D credits private. Preserve all 512 TMEM columns for the M3 scale window at 496–511. Final `END` waits for local work to drain. A peer can release or relaunch a CTA independently.
+
+For M8N8, issue the left 8 × 4 fragment followed by the right. Within each fragment, group the 32 outputs in row-major order. Four units process one row per accepted group and eight units process two. Reserve one D credit per fragment before its first group, retain operands until their final use and hold the group index on a stall. Assemble the 32 tagged results before enqueueing one 128-byte fragment. Apply C once per output. Wait for both fragments and all 16 word acknowledgements before completing the instruction.
+
+For compatibility, retain the existing M32N64 BF16 K16 and MXFP4 K64 commands on each core. Use the same local fragment schedule over 64 fragments in the original order, with 512 word acknowledgements per command. Preserve [BF16 alignment and reduction](../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack) and the two K32 scale groups for MXFP4. The FP16 issue estimates do not specify MXFP4 throughput. A single legacy command stays on its issuing core. The balanced example above requires explicit partitioning by software.
 
 ### Physical planning
 
@@ -59,7 +66,7 @@ One **packing estimate** uses 64 payload bits per [512 × 72 simple dual-port RA
 
 ## 2. Data flow and ownership
 
-The [OpenBPU3-SM integration](../../integration/openbpu4/README.md) replaces the legacy `MAT4X4` unit with [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The adapter connects the warp execution unit to the same [tensor backend](../../rtl/vortex_blackwell/vbw_subsystem_top.sv) as Vortex. The diagram shows the existing single-core datapath with the proposed DDR bridge. In a cluster, the dot array and DDR bridge are shared across core instances. Sections 2 and 3 give single-core, full-width timings. The proposed clusters use the [tile schedule](#tile-admission-and-writeback) in section 1. The slice issue and completion edges below apply only to the existing RTL. Dashed arrows show completion and scheduling events.
+The [OpenBPU3-SM integration](../../integration/openbpu4/README.md) replaces the legacy `MAT4X4` unit with [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv). The adapter connects the warp execution unit to the same [tensor backend](../../rtl/vortex_blackwell/vbw_subsystem_top.sv) as Vortex. The diagram shows the existing single-core datapath with the proposed DDR bridge. In a cluster, each core has a local tensor path and both U250 cores share the DDR bridge. Sections 2 and 3 give single-core, full-width timings. The proposed clusters use the [local schedule](#local-execution-and-writeback) in section 1. The slice issue and completion edges below apply only to the existing RTL. Dashed arrows show completion and scheduling events.
 
 ```mermaid
 flowchart TB
@@ -138,8 +145,8 @@ The [phase unit](../../rtl/openbpu4/openbpu4_phases.sv) combines accepted arriva
 Run RTL checks exclusively on the RTX 5080 host. The [full-core and adapter suites](../../test/openbpu4/README.md) specify the commands and directed cases. Use the [E14 procedure](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for the additional board checks.
 
 - **Eight-lane execution.** Compare against the full-width core with in-place shuffles across lanes 7 and 8 and lanes 0 and 31, masked destinations, conflicting stores across groups and a stalled final group. Check all 32 TMEM rows and one acceptance per warp command.
-- **Square arrays.** Check both tile grids, every K index, the step 7 to 8 scale change, cancellation, overwrite and accumulation. Stall the fifth SIM fragment and verify that ID 4 remains blocked even after ID 16 completes. Check all 512 word acknowledgements.
-- **Cluster isolation and progress.** Exercise both profiles with matching local tags, distinct inputs and mixed formats. Stall one writeback, release and relaunch a peer CTA, and verify fair grants, one result per fragment and owner-only phase flips. Compare every output against the single-core reference.
+- **Per-core dot units.** Enumerate all 64 outputs of the proposed M8N8 tile at both widths. Stall a group and delay the final acknowledgement. Verify two fragments, one completion and identical results across widths. Check legacy M32N64 commands separately.
+- **Cluster isolation and progress.** Exercise both profiles with matching local tags, distinct inputs and mixed formats. Stall one writeback, release and relaunch a peer CTA, and verify concurrent local issue, fair DDR service and owner-only phase flips. Compare legacy outputs against the single-core reference.
 - **Operand and result coverage.** Exercise both formats, both A sources, overwrite and accumulation. Check all 2,048 cells, unequal K32 scales, last legal bases, rejected overlaps, unaligned windows and preservation of inactive lanes. Check that TMEM A generates zero scratchpad A reads.
 - **Ordering and backpressure.** Hold a third MMA at a full queue, delay the oldest completion and check next-edge reuse. Stall a scratchpad response and a window write acknowledgement. Check held payloads, one response per request and no duplicate bank writes.
 - **Shared state.** Run the two copy orders and the conflicting example above. Test coincident credits, late waits, duplicate arrivals, staggered warp exits and CTA isolation. Verify that the final release follows all outstanding operations.
