@@ -16,6 +16,13 @@ K_STEPS = 448 // 16
 D2_STEPS = 64 // 32
 
 
+def atomic_bank_rounds(instructions, lanes_per_word):
+    """Signed shared maxima on contiguous words, one bank per word."""
+    # A lane update reads and writes one word. Same-word atomic updates
+    # cannot broadcast. Retire at most one such lane per bank per round.
+    return instructions * max(2, lanes_per_word)
+
+
 def _service(h, work, *, chain=0, scalar_loads=0, bank_extra=0):
     """Single resident CTA. Bank rounds constrain service, never payload."""
     tensor = sum(work.get(k, 0) / h[k + "_rate"] for k in ("bf16", "fp8"))
@@ -92,6 +99,9 @@ def native_h64(hw, rows, panels, *, persistent_depth=0, persistent_ctas=None,
     # Each conditional group rescales 7*4 + 4 outputs and two row sums.
     rescale = WARPS * (CHUNKS * 4 + 4 + 2)
     atomics = WG * CHUNKS * 2
+    # gid = lane >> 2. Each instruction addresses eight consecutive
+    # words with four updates per word. Payload already includes two rounds.
+    atomic_rounds = atomic_bank_rounds(atomics, 4)
     weights = dict(ffma=WG * (4 + 6 + 2 + CHUNKS * 6),
                    sfu=WG * 4, shuffle=WG * 4,
                    other=WARPS * CHUNKS * 4 + WG * 4 + atomics,
@@ -140,7 +150,8 @@ def native_h64(hw, rows, panels, *, persistent_depth=0, persistent_ctas=None,
     body = (cost(qk, chain=K_STEPS * hw["bf16_latency"],
                  scalar_loads=WARPS * K_STEPS * 2) +
             cost(maximum, chain=10 * hw["ffma_latency"]) +
-            cost(dict(weights, ffma=weights["ffma"] + rescale_groups * rescale / panels)) +
+            cost(dict(weights, ffma=weights["ffma"] + rescale_groups * rescale / panels),
+                 bank_extra=atomic_rounds - 2*atomics) +
             cost(normalize) + cost(pack) + (CHUNKS-1) * cost(middle, **d2_limits) +
             cost(xv, **d2_limits) + cost(rope_store, bank_extra=WG * 4 * 8 - 32*64*2 // 128) +
             cost(rope, chain=4 * hw["bf16_latency"] + (0 if persistent else hw["l2_latency"]),
@@ -166,6 +177,7 @@ def native_h64(hw, rows, panels, *, persistent_depth=0, persistent_ctas=None,
                  attention_math_barriers=passes * 8 + panels * 13,
                  attention_handoffs=panels * 2, attention_rescale_groups=rescale_groups,
                  attention_atomic_updates=panels * atomics * 32,
+                 attention_atomic_bank_rounds=panels * atomic_rounds,
                  attention_d2_lds=panels * CHUNKS * d2 * 8,
                  attention_d2_prmt=panels * CHUNKS * d2 * 6,
                  attention_dequantized=panels * WARPS * K_STEPS * 4 * 32)

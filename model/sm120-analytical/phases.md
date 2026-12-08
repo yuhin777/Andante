@@ -41,6 +41,17 @@ is also common to both groups. The rotary XV helper reads each 16-bit
 value once for the pair. Its four K steps use separate accumulators for
 each group.
 
+The rotary QK gather issues eight 32-bit loads per lane in each math
+warp. Four lanes share one half sector. Native rotary XV issues sixteen
+16-bit loads per lane and eight lanes share one half sector. Each phase
+therefore references 512 sectors per 64-entry panel with 256 distinct
+sectors for distinct, aligned entries. The diagnostic counts use padded
+geometry before any masking or aliasing. Actual reusable payload remains
+separate. The persistent scenario skips the XV global reread.
+The [indirect-load probe](probes/indirect.md) tests pointer readiness,
+and the [operand pipeline probe](probes/pipe.md) tests conversion and
+shared loads feeding paired HMMA instructions.
+
 The model uses source-level operations. A scalar add, maximum, product
 or fused update takes one FP32 slot. Each exp2, log2 or reciprocal takes
 one SFU slot. Loads, stores, conversions, permutations and atomics take
@@ -109,8 +120,21 @@ times. Scalar BF16 staging stores with 128 or 1024 byte row pitch also
 span eight different words per active bank. For those patterns replace
 ideal payload service with the corresponding bank rounds. Preserve the
 original payload in grid statistics. These are address-derived scenarios.
-Packed stores, matrix transaction decomposition and atomic serialization
-need independent checks.
+Packed stores and matrix transaction decomposition need independent checks.
+
+The two groups each execute seven pairs of signed shared atomic maxima
+per warp. The word index is `112*g + 16*chunk + 8*half + (lane >> 2)`.
+Each instruction covers eight contiguous banks with four updates per
+bank. Atomic updates to the same word cannot use a broadcast. For these
+full-warp contiguous groups let `D` denote lanes per word. Take the larger
+of two bandwidth rounds for a read and a write, and `D` rounds for the
+per-instruction bank conflict. The [independent atomic probe](probes/amax.md)
+tests this envelope against packed and serialized alternatives. The weight
+interval already includes the read and write payload. Charge only
+`8 * 28 * (max(2, D) - 2)` extra rounds per panel. No extra payload enters
+the shared traffic counter. This assumes the same mapping for persistent
+attention. It does not describe arbitrary histograms, return-value atomics
+or partially active warps.
 
 The dependency estimate and grid service compete by maximum in the event
 engine. Adding them would charge the same instructions twice. Grid totals

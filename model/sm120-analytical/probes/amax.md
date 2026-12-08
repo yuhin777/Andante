@@ -71,7 +71,13 @@ sha256sum amax.cu amax amax.sass.gz environment.txt build.log probe.csv check.lo
 sha256sum -c SHA256SUMS
 ```
 
-Keep the files, commands and validation notes under `amax01/` in the
+Use `amax-base/` for this run. Repeat in a new `amax-wide/` directory
+with `-DAMAX_WIDE` added to the compile command. The second grid uses
+three or five chunks and 4, 8 or 16 lanes per word. For the latter two
+widths the private stride can also change the bank index across warps.
+Within each warp the conflict multiplicity stays fixed.
+
+Keep the files, commands and validation notes in the
 local E4 run directory. Inspect the loop back edge, timer placement,
 barriers and atomic offsets in SASS. The executable requires one
 resident CTA per SM with 52 KiB of dynamic shared storage, zero local
@@ -85,14 +91,15 @@ drain. It excludes the validation reads and output stores.
 From `model/sm120-analytical`, use a new output path for the report.
 
 ```bash
-python3 amax_check.py "$DATA/amax01" "$REPORT"
+python3 amax_check.py "$DATA/amax-base" "$REPORT" --database "$DB"
+python3 amax_check.py "$DATA/amax-wide" "$WIDE_REPORT" --database "$DB" --wide
 ```
 
 Pass `--database "$DB"` for a separate hardware database. The default
 uses the uncalibrated [hardware records](../hardware.py). The
 [checker](../amax_check.py) verifies hashes, matching CUDA source,
 the validation marker and spill diagnostics. Each of 24 specializations
-must contain four or 28 `ATOMS.MAX.S32` instructions. The checker
+must contain four `ATOMS.MAX.S32` instructions per chunk. The checker
 validates launch order, register counts, intervals and placement.
 It reports the median of 170 CTA cycle counts per launch and a clock
 cross-check in MHz from `1000*cycles/ns`.
@@ -106,14 +113,18 @@ by repetition for lane multiplicity, cross-warp sharing and barrier
 placement. Arm order is fixed, so comparisons can include clock drift.
 
 The checker enumerates addresses and counts updates to bank
-`word % 32`. It compares the long slope with three service estimates.
-Each charges two bank accesses per update, a read and a write.
+`word % 32`. It compares the long slope with four service estimates.
+Each charges for read and write traffic.
 
 * **Payload** divides total updates by 32 to obtain full bank rounds.
 * **Packed banks** uses the busiest bank's update count, allowing work
   across warp instructions to fill idle banks.
 * **Warp serial** sums each warp instruction's busiest bank count,
   assuming no packing across instructions.
+* **Bank floor** takes the larger of the payload's read and write
+  rounds and one service round per conflicting lane within each
+  instruction. In the formula below its `R` is the larger of the
+  payload count and half the sum of the per-instruction bank counts.
 
 For `R` rounds, each estimate takes the greater of
 `2*R*128/shared_bw` and `warp_instructions/issue_rate`. Only the
@@ -121,5 +132,5 @@ per-step join adds `barrier` to the slope. The single final barrier
 contributes to the intercept. These scenarios omit fixed address
 dependencies, atomic implementation details and loop overhead. A
 difference between shared and private targets at fixed bank mapping
-tests an effect absent from all three. The report leaves the phase
+tests an effect absent from all four. The report leaves the phase
 model and hardware records unchanged.

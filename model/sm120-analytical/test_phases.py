@@ -3,7 +3,7 @@ import unittest
 from collections import defaultdict
 
 from hardware import default
-from phases import _pass_cycles, native_h64
+from phases import _pass_cycles, atomic_bank_rounds, native_h64
 from schema import Unsupported
 
 
@@ -26,6 +26,21 @@ class H64Tests(unittest.TestCase):
         self.assertEqual(stats["attention_qk_rope_references"], panels*64*8)
         self.assertEqual(stats["attention_xv_rope_references"], panels*64*8)
         self.assertEqual(stats["attention_rope_sectors"], panels*64*4*2)
+
+    def test_atomic_bank_rounds(self):
+        # Contending lanes still perform distinct updates, even if the
+        # address is identical. Check all layouts of the independent probe.
+        from amax_check import ARMS, WIDE, geometry, service
+        for fan, chunks, private, join in ARMS + WIDE:
+            geo = geometry(fan, chunks, private)
+            count = atomic_bank_rounds(geo["warp_instructions"], fan)
+            self.assertEqual(count, max(2*geo["lane_updates"]//32, geo["warp_bank_rounds"]))
+            expected = count*128/self.h["shared_bw"] + join*self.h["barrier"]
+            self.assertEqual(service(self.h,geo,join)["bank_floor"], expected)
+        for variant in ({}, dict(persistent_depth=1, persistent_ctas=1)):
+            _, _, stats = native_h64(self.h, 1, 20, **variant)
+            self.assertEqual(stats["attention_atomic_bank_rounds"], 20*8*28*4)
+            self.assertEqual(stats["attention_atomic_updates"], 20*8*28*32)
 
     def test_collectives(self):
         work, _, stats = native_h64(self.h, 1, 20)
