@@ -116,7 +116,8 @@ aggregate shared bytes can use the bank ceiling but lacks a known bank mapping.
 - The converged copy-group limit is a provisional pipeline scenario. Sweep
   outstanding groups, copy widths, producer warps and wait distance before
   interpreting async saturation. Per-repetition extrema omit transfer error.
-- Andante DMA reserves a group of 34 sectors at a time. The database sweeps
+- A full Andante Key group requests 34 sectors. Each sector issue acquires one
+  backend credit. The database sweeps
   through six such groups. Selector bounds follow the four histogram passes,
   compaction, handoff and minimum service gap. Submission, synchronization and
   publication intervals are separate design assumptions with nonzero minima.

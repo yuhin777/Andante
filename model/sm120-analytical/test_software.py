@@ -1,6 +1,12 @@
 """Source-level work checks. No target timing inputs or device required."""
 from dataclasses import replace
+import gzip
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
+
+import extract_grids as eg
 
 from hardware import default
 from schema import Unsupported, Workload
@@ -150,6 +156,53 @@ class SoftwareTests(unittest.TestCase):
         self.assertEqual([t.offset for t in h[-1].traffic if t.tag == "out"], [0, 120*65536])
         with self.assertRaises(Unsupported):
             sw.consume(w2, *args[1:], "native", indices=ix)
+
+    def test_launch_metadata_without_temporal_columns(self):
+        # Synthetic CUTLASS kernels with a two-way parallel reduction of q_a
+        # and a serial split for kv. The schema has no time columns.
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"meta.sqlite"
+            db = sqlite3.connect(path)
+            db.executescript("""
+                CREATE TABLE StringIds(id INTEGER PRIMARY KEY, value TEXT);
+                CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
+                  shortName, demangledName, gridX, gridY, gridZ, blockX, blockY, blockZ,
+                  registersPerThread, staticSharedMemory, dynamicSharedMemory, localMemoryPerThread);
+            """)
+
+            def emit(kernel, symbol, x, z=1):
+                ids = [db.execute("INSERT INTO StringIds(value) VALUES(?)", (value,)).lastrowid
+                       for value in (kernel, symbol)]
+                db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (*ids, x, 1, z, 128, 1, 1, 64, 0, 2048, 0))
+
+            for name in eg.ORDER:
+                if name in eg.VECTOR:
+                    emit(eg.VECTOR[name], "", 128)
+                    continue
+                m, _, d = sw.gemm_shapes(128)[name]
+                layout = "nn" if name.endswith("hadamard") else "tn"
+                emit("Kernel2", f"cutlass_80_tensorop_s16816gemm_bf16_32x32_32x2_{layout}_align8",
+                     (m//32)*(d//32), 2 if name in ("q_a", "kv") else 1)
+                if name == "q_a":
+                    emit("splitKreduce_kernel", "cublasLt::splitKreduce_kernel", 64)
+            db.commit()
+            db.close()
+            packed = path.with_suffix(".sqlite.gz")
+            packed.write_bytes(gzip.compress(path.read_bytes()))
+            a = eg.extract(packed)
+            self.assertEqual(a, eg.extract(path))
+        g = self.graph(gemm=a)
+        self.assertEqual(amount(g, "gemm_macs"), amount(self.graph(), "gemm_macs"))
+        self.assertEqual((amount(g, "split_gemms"), amount(g, "captured_gemms")), (2, 9))
+        self.assertEqual([x.name for x in g if x.name.endswith("_reduce")], ["q_a_reduce"])
+        self.assertEqual(traffic(g, "gemm_partials", True), 128*1024*2*2)
+        self.assertEqual(traffic(g, "gemm_partials"), traffic(g, "gemm_partials", True))
+        self.assertEqual(traffic(g, "kv_raw", True), 128*512*2*2)
+        for bad in (dict(duration=1), dict(gz=0), dict(rows=64), dict(regs=True),
+                    dict(gx=1), dict(reduce_ctas=0)):
+            with self.assertRaises(Unsupported):
+                self.graph(gemm=dict(a, q_a=dict(a["q_a"], **bad)))
 
     def test_fail_closed(self):
         cases = [dict(rows=64), dict(rows=127), dict(length=128), dict(batch=True),

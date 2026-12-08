@@ -28,6 +28,47 @@ def _emit(nodes, name, stage, ctas, work, traffic, *, deps=(), **options):
                       traffic=tuple(t for t in traffic if t.size), **options))
 
 
+# M (as a function of total queries), K, N. CUTLASS names list N before M
+# because the contiguous result width is the first column-major dimension.
+def gemm_shapes(n):
+    return {
+        "q_a": (n, 4096, 1024), "q_b": (n, 1024, 64*512),
+        "kv": (n, 4096, 512), "index_q": (n, 1024, 64*128),
+        "q_hadamard": (n*64, 128, 128), "head_projection": (n, 4096, 64),
+        "kv_compress": (n, 4096, 2048), "key_compress": (n, 4096, 512),
+        "key_hadamard": (n//4, 128, 128),
+    }
+
+
+def validate_gemm(launches, n):
+    shapes = gemm_shapes(n)
+    if not isinstance(launches, dict) or launches.keys() != shapes.keys():
+        raise Unsupported("expected one launch descriptor per preparation GEMM")
+    fields = {"rows", "tile_m", "tile_n", "tile_k", "depth", "gx", "gy", "gz",
+              "threads", "regs", "smem", "reduce_ctas", "reduce_threads", "reduce_regs",
+              "reduce_smem"}
+    for name, (m, k, d) in shapes.items():
+        a = launches[name]
+        if (not isinstance(a, dict) or a.keys() != fields or
+                any(type(v) is not int or v < 0 for v in a.values())):
+            raise Unsupported(f"{name} requires a closed, integer-only launch descriptor")
+        tm, tn, tk = a["tile_m"], a["tile_n"], a["tile_k"]
+        if (a["rows"] != m or not min(tm, tn, tk, a["depth"], a["gz"]) or
+                tm % 16 or tn % 8 or tk % 16 or k % tk or a["gz"] > k//tk or
+                a["gx"]*a["gy"] != ceildiv(m, tm)*ceildiv(d, tn)):
+            raise Unsupported(f"{name} grid does not cover its matrix")
+        if a["reduce_ctas"]:
+            if a["gz"] < 2:
+                raise Unsupported("a reduction requires multiple K slices")
+        elif any(a["reduce_"+field] for field in ("regs", "smem", "threads")):
+            raise Unsupported("stray split-K reducer metadata")
+        for prefix in ("", "reduce_") if a["reduce_ctas"] else ("",):
+            t = a[prefix+"threads"]
+            if (t % 32 or not 32 <= t <= 1024 or not 1 <= a[prefix+"regs"] <= 255
+                    or a[prefix+"smem"] > 99*1024):
+                raise Unsupported(f"invalid CTA resources for {name}")
+
+
 def _check(w):
     if any(type(n) is not int or n <= 0 for n in (w.batch, w.rows, w.length)):
         raise Unsupported("positive integer batch, appended rows and final length required")
@@ -35,6 +76,8 @@ def _check(w):
         raise Unsupported("cached and appended token counts must be positive multiples of four")
     if max(w.total, w.batch * (w.length // 4)) >= 2**31:
         raise Unsupported("cumulative query and key offsets must fit int32")
+    if w.gemm is not None:
+        validate_gemm(w.gemm, w.total)
     if w.locality not in ("random", "linear"):
         raise Unsupported("unknown KV locality")
     if w.addresses is not None and len(w.addresses) != w.total:
@@ -67,21 +110,43 @@ def prepare(w, hw):
 
     def gemm(name, src, dst, m, k, d, tm, tn, *, fp32=False, weight=None):
         # A BF16 MMA covers 16*8 output cells and a depth of 16.
+        a = w.gemm[name] if w.gemm is not None else None
+        if a:
+            tm, tn, tk = a["tile_m"], a["tile_n"], a["tile_k"]
+            threads, regs, smem = a["threads"], a["regs"], a["smem"]
+            stages, splits = a["depth"], a["gz"]
+        else:
+            threads = 256 if tm * tn > 16384 else 128
+            stages, tk, splits = 2, 32, 1
+            regs = tm * tn // threads + 32
+            smem = stages * tk * (tm + tn) * 2
         gm, gn = ceildiv(m, tm), ceildiv(d, tn)
-        threads = 256 if tm * tn > 16384 else 128
-        stages, tk = 2, 32
         ab = 2 * (m * k * gn + k * d * gm)
         c = m * d * (4 if fp32 else 2)
         mma = gm * gn * tm * tn * k // 2048
-        # Each warp accumulates 16x8 fragments. Count staged operand rows
-        # once per CTA as a lower bound on register-fragment reloads.
-        grid(name, gm * gn, dict(bf16=mma, shared=2 * ab,
-                                  other=ceildiv(ab + c, 16 * 32)),
-             [_mem(src, 2 * m * k * gn, 2 * m * k),
-              _mem(weight or name + "_matrix", 2 * k * d * gm, 2 * k * d), _out(dst, c)],
-             threads=threads, regs=tm * tn // threads + 32,
-             smem=stages * tk * (tm + tn) * 2, depth=stages,
-             stats={"gemm_macs": m * k * d, "padded_macs": mma * 2048})
+        # Splitting K partitions the same dot products. Without a distinct
+        # reduction grid assume chained partial updates of the result tile.
+        reduction = a and a["reduce_ctas"]
+        work = dict(bf16=mma, shared=2*ab, other=ceildiv(ab+c*splits, 16*32))
+        traffic = [_mem(src, 2*m*k*gn, 2*m*k),
+                   _mem(weight or name+"_matrix", 2*k*d*gm, 2*k*d)]
+        adds = ceildiv((splits-1)*m*d, 32)
+        if reduction:
+            traffic.append(_out("gemm_partials", c*splits))
+        else:
+            traffic.append(_out(dst, c*splits, c))
+            if splits > 1:
+                traffic.append(_mem(dst, c*(splits-1), c))
+                work.update(ffma=adds)
+        grid(name, gm*gn*splits, work, traffic, threads=threads, regs=regs, smem=smem,
+             depth=stages, stats={"gemm_macs": m*k*d, "padded_macs": mma*2048,
+                                  "captured_gemms": int(a is not None),
+                                  "split_gemms": int(splits > 1)})
+        if reduction:
+            grid(name+"_reduce", reduction,
+                 dict(ffma=adds, other=ceildiv(c*(splits+1), 16*32)),
+                 [_mem("gemm_partials", c*splits), _out(dst, c)],
+                 threads=a["reduce_threads"], regs=a["reduce_regs"], smem=a["reduce_smem"])
 
     def vector(name, count, width, work, traffic):
         grid(name, count, {k: ceildiv(v * count, 32) for k, v in work.items()},

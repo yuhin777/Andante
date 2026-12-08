@@ -1,0 +1,115 @@
+"""Join predictions to visible development observations, outside the model."""
+import argparse
+from collections import defaultdict
+import itertools
+import json
+from math import ceil
+from pathlib import Path
+from statistics import mean, median
+
+import hardware
+from predict import parse, predict
+from engine import STAGES
+
+
+def distribution(items):
+    es = sorted(r["ape"] for r in items)
+    if not es:
+        return {"status": "missing"}
+    return dict(n=len(es), mape=mean(es), median=median(es), p90=es[ceil(.90*len(es))-1],
+                mae_us=mean(r["absolute_us"] for r in items),
+                worst=max(items, key=lambda r: r["ape"]))
+
+
+def error(case, y, estimate):
+    measured = y["median_us"]
+    return dict(case=case, measured_us=measured, predicted_us=estimate, mad_us=y["mad_us"],
+                absolute_us=abs(estimate-measured), ape=abs(estimate/measured-1))
+
+
+def directions(rows):
+    pairs = []
+    for a, b in itertools.combinations(rows, 2):
+        if abs(a["measured_us"] - b["measured_us"]) <= 3*(a["mad_us"] + b["mad_us"]):
+            continue
+        ratio = b["measured_us"] / a["measured_us"]
+        forecast = b["predicted_us"] / a["predicted_us"]
+        pairs.append(dict(left=a["case"], right=b["case"], measured_ratio=ratio,
+                          predicted_ratio=forecast, correct=(forecast-1)*(ratio-1)>0,
+                          ratio_ape=abs(forecast/ratio-1)))
+    return dict(significant=len(pairs), pairs=pairs,
+                accuracy=mean(r["correct"] for r in pairs) if pairs else None,
+                ratio_mape=mean(r["ratio_ape"] for r in pairs) if pairs else None)
+
+
+def legacy():
+    split = json.loads(Path(__file__).with_name("protocol.json").read_text())["development"]["legacy"]
+    for b, k in itertools.product(split["batch"], split["context_k"]):
+        yield f"b{b}-h{k}k", dict(batch=b, rows=128, length=k*1024, seed=713, design="B0")
+
+
+def study(root, out, h, grids=None, fresh=None):
+    out.mkdir(parents=True, exist_ok=False)
+    errors = defaultdict(list)
+    predictions, missing = {}, []
+    cases = [(case, d, root / (case+".json")) for case, d in legacy()]
+    if fresh:
+        split = json.loads(Path(__file__).with_name("protocol.json").read_text())["development"]["fresh"]
+        for b,q,k,loc in itertools.product(*(split[x] for x in ("batch","rows","context_k","locality"))):
+            for design in ("B0", "B1"):
+                name = f"{design}-b{b}-q{q}-h{k}k-{loc}"
+                path = fresh / (name+".json")
+                if not path.exists():
+                    missing.append(name)
+                    continue
+                d = json.loads((fresh / (name+".work.json")).read_text())
+                if (d["batch"], d["rows"], d["length"], d["seed"], d["locality"], d["design"]) != (
+                        b, q, k*1024, split["seed"], loc, design):
+                    raise ValueError("wrong development sidecar")
+                cases.append((name, d, path))
+    # Finish prediction before opening any timing record.
+    for case, d, _ in cases:
+        if grids and case.startswith("b"):
+            d["gemm"] = json.loads((grids / (case+".json")).read_text())
+        predictions[case] = predict(parse(d), h)
+    (out / "predictions.json").write_text(json.dumps(predictions, allow_nan=False))
+    for case, d, path in cases:
+        data = json.loads(path.read_text())
+        env = data["environment"]
+        if (data["status"], data["batch"], data["rows_per_request"], data["length"], data["seed"],
+                env["gpu"], env["sms"], env["flashinfer_revision"]) != (
+                "ok", d["batch"], d["rows"], d["length"], d["seed"], "NVIDIA GeForce RTX 5090", 170,
+                "4f3c43cf9029a5028fb0b8e039e91f75b44d6fee"):
+            raise ValueError(f"identity or measurement failure: {case}")
+        result = predictions[case]
+        actual = data["uninstrumented"]["complete"]
+        if case == "b1-h4k":
+            # Isolated comparator only. Never an input to analytical prediction.
+            anchor = actual["median_us"] / (d["batch"]*d["rows"])
+        else:
+            errors["linear"].append(error(case, actual, anchor*d["batch"]*d["rows"]))
+        errors["roofline"].append(error(case, actual, result["roofline_us"]))
+        errors["complete"].append(error(case, actual, result["complete_us"]))
+        errors["index_to_output"].append(error(case, data["marked"]["index_to_output"],
+                                                 result["index_to_output_us"]))
+        for stage in STAGES:
+            errors[stage].append(error(case, data["marked"][stage], result["stages_us"][stage]))
+    summary = {k: distribution(v) for k,v in errors.items()}
+    report = dict(status="development only", accepted=False, summary=summary, errors=errors,
+                  directions=directions(errors["complete"]), missing_fresh=missing,
+                  pr34="unsupported: requires B32, Q1024 and paper contexts",
+                  unobserved=["internal first QK", "final store acknowledgement"])
+    (out / "development.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+    print({k: round(v["mape"], 4) for k, v in summary.items()})
+    print("P90", summary["complete"]["p90"], "direction", report["directions"]["accuracy"])
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("root", type=Path)
+    p.add_argument("hardware", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--grids", type=Path)
+    p.add_argument("--fresh", type=Path)
+    a = p.parse_args()
+    study(a.root, a.out, hardware.load(a.hardware), a.grids, a.fresh)

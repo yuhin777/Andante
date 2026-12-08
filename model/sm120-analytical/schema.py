@@ -60,3 +60,4 @@ class Node:
     # Optional first arithmetic offset from CTA start, after launch.
     prologue: float = 0
     stats: dict[str, float] = field(default_factory=dict)
+    sectors_per_warp: int = 4

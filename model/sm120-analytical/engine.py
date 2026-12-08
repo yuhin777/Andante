@@ -131,7 +131,7 @@ def demands(node, h, cache, first, last):
     else:
         # One coalesced 128 B transaction per resident warp per pipeline step.
         warps = ceil(node.threads / 32) * count / sms
-        limit = min(limit, warps * 4 * min(node.depth, h["async_groups"]))
+        limit = min(limit, warps * node.sectors_per_warp * min(node.depth, h["async_groups"]))
     miss = traffic["misses"] / max(1, reads)
     latency = h["l2_latency"] + miss * (h["dram_latency"] - h["l2_latency"])
     local["outstanding"] = max(latency, (reads + writes) * latency / (limit * sms)) if l2 else 0
