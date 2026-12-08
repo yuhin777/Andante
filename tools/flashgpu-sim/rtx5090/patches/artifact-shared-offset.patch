@@ -1,0 +1,13 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3781,6 +3781,10 @@ void decode_space(memory_space_t &space, ptx_thread_info *thread,
+       mem = thread->get_param_memory();
+       break;
+     case shared_space:
++      // Explicit CTA offsets are 32-bit. A sub.s32 producer can leave its
++      // carry in bit 32 of the backing register. Keep generic pointers intact.
++      if (addr < SHARED_GENERIC_START)
++        addr = static_cast<uint32_t>(addr);
+       mem = thread->m_shared_mem;
+       break;
+     case sstarr_space:

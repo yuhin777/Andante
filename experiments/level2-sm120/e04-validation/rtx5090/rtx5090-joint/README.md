@@ -2,15 +2,15 @@
 
 Use one simulator binary and one set of architecture parameters for all launches. Choose the clock tuple from the hardware measurement protocol before scoring. The paper metric is the original whole-process cycle count. Andante's metric is elapsed kernel cycles divided by the selected core frequency. Each result has its own acceptance gate. The [publication runtime protocol](release-forward.md) specifies the model, inputs and numerical criteria. The commands below reproduce the historical integrated simulator control.
 
-Run commands from the Andante checkout on Linux with the CUDA toolkit used for the executable. Use fresh output directories under the main checkout's `experiments/level2-sm120/e04-validation/results/<run-id>/`. Set `V=$PWD/experiments/level2-sm120/e04-validation/rtx5090`, `J=$V/rtx5090-joint`, `SHARED=$V/sparse`, `E1=$V/sparse/e1`, and `OUT` to an absolute results directory. Preserve each resolved library, companion file, complete configuration, launcher, device image, input manifest, output check, timer and simulator wall time. [Simulator build](../../../../../model/rtx5090/#build-the-publication-runtime) · [Published FlashGPU-Sim archive](https://zenodo.org/records/21537301)
+Run commands from the Andante checkout on Linux with the CUDA toolkit used for the executable. Use fresh output directories under the main checkout's `experiments/level2-sm120/e04-validation/results/<run-id>/`. Set `V=$PWD/experiments/level2-sm120/e04-validation/rtx5090`, `J=$V/rtx5090-joint`, `SHARED=$V/sparse`, `E1=$V/sparse/e1`, and `OUT` to an absolute results directory. Preserve each resolved library, companion file, complete configuration, launcher, device image, input manifest, output check, timer and simulator wall time. [Simulator build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) · [Published FlashGPU-Sim archive](https://zenodo.org/records/21537301)
 
 ## Paper regressions and cycle boundaries
 
 Set `HISTORICAL` to a separate checkout of Andante at `34be0b5854ea9bbf6e7a96da67d9b93f0d2f6ef3`. Use its integrated simulator with the RTX 5090 preset included in this checkout for the comparisons below. The paper archive supplies the simulator release, E3 GEMM and E5 prefill captures and the original NCU references. The public simulator pin is `b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd`. Use the [E3 capture instructions](../rtx5090-paper/) and [E5 single-launch driver](../rtx5090-calibration/table8-replay.sh). Stage the integrated runtime's complete preset for the two published clock conditions. Give each earlier runtime its own preset and the same clocks as its counterpart.
 
 ```bash
-python3 "$J/stage-control.py" "$PWD/model/rtx5090" "$OUT/e3" --control starting-model --clocks 2580:2580:2580:14001
-python3 "$J/stage-control.py" "$PWD/model/rtx5090" "$OUT/e5" --control starting-model --clocks 1800:1800:1800:14001
+python3 "$J/stage-control.py" "$PWD/tools/flashgpu-sim/rtx5090" "$OUT/e3" --control starting-model --clocks 2580:2580:2580:14001
+python3 "$J/stage-control.py" "$PWD/tools/flashgpu-sim/rtx5090" "$OUT/e5" --control starting-model --clocks 1800:1800:1800:14001
 bash "$V/rtx5090-paper/replay.sh" "$SIM" "$OUT/e3" "$GEMM/m3072_n16_k1024" "$OUT/gemm3072"
 bash "$V/rtx5090-calibration/table8-replay.sh" "$SIM" "$OUT/e5" "$PREFILL" rmsnorm "$OUT/prefill-rms"
 ```
@@ -43,7 +43,7 @@ mkdir "$D"
 python3 "$H/generate.py" "$E1" "$REF" "$D/input" --seed 384619 --rows 83 86
 fixture=ee8eefa60d4824ff1b868df9a37f5788da12b16fbb08eef14313f3b42d29153f
 cfg=24f61b8273942066c6a5a99fb7ea0111b65a196b7a786d05683a338ac2980c51
-bash "$PWD/model/rtx5090/stage.sh" matpool "$D/board"
+bash "$PWD/tools/flashgpu-sim/rtx5090/stage.sh" matpool "$D/board"
 for rows in 83 86; do
     bash "$H/simulate.sh" "$BUNDLE" "$D/input" "$D/board/gpgpusim.config" "$cfg" \
         "$rows" "${CPU_LIST:?set an eight-CPU affinity list}" 8 "$D/q$rows" "$fixture"
@@ -69,7 +69,7 @@ python3 "$J/non-sparse-score.py" "$OUT/decode" \
 
 ## Single-mechanism controls
 
-Stage each experimental preset independently from `model/rtx5090` with `stage-control.py`. Supply the same clock tuple as the paired starting replay. Each intervention uses one architecture rule for all inputs. For launch admission compare startup and active cycles in GEMM3072, prefill RMSNorm and seed-713 one-query attention. For fixed DRAM delay compare memory latency and scoreboard stalls in RMSNorm, GEMM3072 and the one-warp serial K64 register chain. For TMA compare outstanding child requests, transferred sectors and wait behavior in GEMM3072, RMSNorm and one-query attention. Cap each new short simulation at 600 wall seconds.
+Stage each experimental preset independently from `tools/flashgpu-sim/rtx5090` with `stage-control.py`. Supply the same clock tuple as the paired starting replay. Each intervention uses one architecture rule for all inputs. For launch admission compare startup and active cycles in GEMM3072, prefill RMSNorm and seed-713 one-query attention. For fixed DRAM delay compare memory latency and scoreboard stalls in RMSNorm, GEMM3072 and the one-warp serial K64 register chain. For TMA compare outstanding child requests, transferred sectors and wait behavior in GEMM3072, RMSNorm and one-query attention. Cap each new short simulation at 600 wall seconds.
 
 The fixed-work TMA probe compares one warp's 32 KiB copy as 8, 16 and 32 KiB transactions. Compile with CUDA 12.8, run `native` on the board and `sim 8192`, `sim 16384` and `sim 32768` in separate simulator processes. Repeat for the tensor-map build with `-DTMA_PROBE_TENSOR_MAP -L"$CUDA_INSTALL_PATH/lib64/stubs" -lcuda`. Keep the same binary for native and simulated measurements within each arm. The [analysis script](tma-probe-summary.py) checks the launch order, outputs and child-credit counters. Add `--tensor-map` for the tensor-map arms.
 

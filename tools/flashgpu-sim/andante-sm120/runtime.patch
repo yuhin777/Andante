@@ -1,0 +1,271 @@
+diff --git a/libcuda/cuda_runtime_api.cc b/libcuda/cuda_runtime_api.cc
+index ce5a9ed..bf5a11d 100644
+--- a/libcuda/cuda_runtime_api.cc
++++ b/libcuda/cuda_runtime_api.cc
+@@ -159,6 +159,7 @@ typedef enum CUoutput_mode_enum {
+ #include "../src/cuda-sim/ptx_loader.h"
+ #include "../src/cuda-sim/ptx_parser.h"
+ #include "../src/gpgpu-sim/gpu-sim.h"
++#include "../src/gpgpu-sim/andante/runtime.h"
+ #include "../src/gpgpusim_entrypoint.h"
+ #include "../src/stream_manager.h"
+ #include "../src/gpgpu-sim/flash/tensormap.h"
+@@ -723,6 +724,39 @@ static std::string shell_quote(const std::string &text) {
+   return out;
+ }
+ 
++static void andante_manifest(const std::string &binary, const std::string &ptx,
++                             bool modified) {
++  std::ifstream input(ptx);
++  std::string line;
++  bool marked = false;
++  while (std::getline(input, line)) {
++    if (line.find("andante_idx_") != std::string::npos) {
++      marked = true;
++      break;
++    }
++  }
++  if (!marked) return;
++  const char *manifest = getenv("ANDANTE_MANIFEST");
++  if (!manifest || !*manifest || modified)
++    sass_extract_fatal("Andante requires an original image and launch manifest");
++  Dl_info lib;
++  if (!dladdr(reinterpret_cast<void *>(&andante_manifest), &lib) || !lib.dli_fname)
++    sass_extract_fatal("Cannot locate Andante runtime");
++  const std::string runtime = absolute_path_local(lib.dli_fname);
++  const std::string helper = runtime.substr(0, runtime.rfind('/') + 1) + "manifest.py";
++  const std::string command = "python3 -I " + shell_quote(helper) + " verify " +
++      shell_quote(binary) + " " + shell_quote(ptx) + " " + shell_quote(manifest);
++  FILE *pipe = popen(command.c_str(), "r");
++  if (!pipe) sass_extract_fatal("Cannot start Andante verifier");
++  std::string verified;
++  char buffer[4096];
++  while (fgets(buffer, sizeof(buffer), pipe)) verified += buffer;
++  bool ok = !ferror(pipe);
++  if (pclose(pipe) != 0 || !ok || verified.empty())
++    sass_extract_fatal("Invalid Andante manifest");
++  andante::configure(verified);
++}
++
+ static std::string native_k64_guide(const std::string &binary,
+                                     const std::string &selected_ptx) {
+   std::ifstream ptx(selected_ptx.c_str());
+@@ -3023,7 +3057,7 @@ __host__ cudaError_t CUDARTAPI cudaFree(void *devPtr) {
+   if (g_debug_execution >= 3) {
+     announce_call(__my_func__);
+   }
+-  // TODO...  manage g_global_mem space?
++  andante::allocation(reinterpret_cast<uintptr_t>(devPtr), 0);
+   return g_last_cudaError = cudaSuccess;
+ }
+ __host__ cudaError_t CUDARTAPI cudaFreeHost(void *ptr) {
+@@ -4411,6 +4445,8 @@ void gpgpu_context::cuobjdumpParseBinary(unsigned int handle) {
+     const std::string guide = use_selected_ptx_override || ptx_reorder_enabled
+                                   ? ""
+                                   : native_k64_guide(api->app_binary_path.empty() ? get_app_binary() : api->app_binary_path, ptx_filename);
++    andante_manifest(api->app_binary_path.empty() ? get_app_binary() : api->app_binary_path,
++                     ptx_filename, use_selected_ptx_override || ptx_reorder_enabled);
+     flash_gpgpu_sim::scoped_native_k64_guide scope(guide);
+     symtab = gpgpu_ptx_sim_load_ptx_from_filename(parse_filename);
+   }
+diff --git a/src/cuda-sim/cuda-sim.cc b/src/cuda-sim/cuda-sim.cc
+index 4ab2eec..3d37bf5 100644
+--- a/src/cuda-sim/cuda-sim.cc
++++ b/src/cuda-sim/cuda-sim.cc
+@@ -31,6 +31,7 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "cuda-sim.h"
++#include "../gpgpu-sim/andante/runtime.h"
+ 
+ #include "instructions.h"
+ #include "ptx_ir.h"
+@@ -890,7 +891,8 @@ void function_info::ptx_assemble() {
+     return;
+   }
+ 
+-  if (m_symtab->get_ptx_version().is_sm120_target()) {
++  const bool persistent = andante::bind(m_name, m_instructions);
++  if (!persistent && m_symtab->get_ptx_version().is_sm120_target()) {
+     std::map<symbol_table *, unsigned> scope_sizes;
+     for (ptx_instruction *inst : m_instructions) {
+       for (symbol_table *scope = inst->get_symbol_table();
+@@ -919,11 +921,11 @@ void function_info::ptx_assemble() {
+              folded, m_name.c_str());
+   }
+ 
+-  if (m_symtab->get_ptx_version().is_sm120_target())
++  if (!persistent && m_symtab->get_ptx_version().is_sm120_target())
+     lower_shared_word_addresses();
+ 
+   // get the instructions into instruction memory...
+-  if (m_symtab->get_ptx_version().is_sm120_target()) lower_halfword_packs();
++  if (!persistent && m_symtab->get_ptx_version().is_sm120_target()) lower_halfword_packs();
+   unsigned num_inst = m_instructions.size();
+   m_instr_mem_size = MAX_INST_SIZE * (num_inst + 1);
+   m_instr_mem = new ptx_instruction *[m_instr_mem_size];
+@@ -932,7 +934,7 @@ void function_info::ptx_assemble() {
+          m_name.c_str());
+ 
+   recognize_dynamic_shared_mem();
+-  flash_gpgpu_sim::run_ptx_reorder(this);
++  if (!persistent) flash_gpgpu_sim::run_ptx_reorder(this);
+ 
+   fflush(stdout);
+   std::list<ptx_instruction *>::iterator i;
+@@ -1123,6 +1125,7 @@ void *gpgpu_t::gpu_malloc(size_t size) {
+         size, m_dev_malloc);
+     fflush(stdout);
+   }
++  andante::allocation(result, size);
+   m_dev_malloc += size;
+   if (size % 256)
+     m_dev_malloc += (256 - size % 256);  // align to 256 byte boundaries
+@@ -2926,7 +2929,7 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
+ 
+     if (skip) {
+       inst.set_not_active(lane_id);
+-    } else {
++    } else if (!pI->andante_control) {
+       const ptx_instruction *pI_saved = pI;
+       ptx_instruction *pJ = NULL;
+       if (pI->get_opcode() == VOTE_OP || pI->get_opcode() == ACTIVEMASK_OP) {
+diff --git a/src/cuda-sim/instructions.cc b/src/cuda-sim/instructions.cc
+index 16edf67..56c8e19 100644
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -335,8 +335,12 @@ ptx_reg_t ptx_thread_info::get_operand_value(const operand_info &op,
+         const type_info_key &info = type->get_key();
+ 
+         if (info.is_reg()) {
+-          const symbol *name = op.get_symbol();
+-          result.u64 = get_reg(name).u64 + op.get_addr_offset();
++          // Arithmetic may leave a carry in bit 32 of the register container.
++          // Form addresses at the declared width, preserving 64-bit pointers.
++          const ptx_reg_t base = get_reg(sym);
++          result.u64 = sym->get_size_in_bytes() == 4
++                           ? static_cast<uint32_t>(base.u32 + op.get_addr_offset())
++                           : base.u64 + op.get_addr_offset();
+         } else if (info.is_param_kernel()) {
+           result.u64 = sym->get_address() + op.get_addr_offset();
+         } else if (info.is_param_local()) {
+diff --git a/src/cuda-sim/ptx_ir.h b/src/cuda-sim/ptx_ir.h
+index 8b84272..a70c4ee 100644
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1053,6 +1053,8 @@ class ptx_instruction : public warp_inst_t {
+   std::string to_string() const;
+   unsigned inst_size() const { return m_inst_size; }
+   unsigned uid() const { return m_uid; }
++  unsigned andante_control = 0;
++  bool andante_submit() const { return andante_control == 1; }
+   int get_opcode() const { return m_opcode; }
+   const char *get_opcode_cstr() const {
+     if (m_opcode != -1) {
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index ab87e55..c44c2ea 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -43,6 +43,7 @@
+ #include "mem_fetch.h"
+ #include "shader.h"
+ #include "shader_trace.h"
++#include "andante/runtime.h"
+ 
+ #include <time.h>
+ #include "addrdec.h"
+@@ -1007,6 +1008,10 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
+ /////////////////////////////////////////////////////////////////////////////
+ 
+ void gpgpu_sim::launch(kernel_info_t *kinfo) {
++  bool exclusive = true;
++  for (auto *running : m_running_kernels)
++    if (running && !running->done()) exclusive = false;
++  andante::launch(kinfo, *m_shader_config, exclusive);
+   unsigned kernelID = kinfo->get_uid();
+   unsigned long long streamID = kinfo->get_streamID();
+ 
+@@ -1188,6 +1193,7 @@ unsigned gpgpu_sim::finished_kernel() {
+ }
+ 
+ void gpgpu_sim::set_kernel_done(kernel_info_t *kernel) {
++  andante::finish(kernel);
+   unsigned uid = kernel->get_uid();
+   last_uid = uid;
+   unsigned long long streamID = kernel->get_streamID();
+@@ -2436,6 +2442,7 @@ void shader_core_ctx::issue_block2core(kernel_info_t &kernel) {
+ 
+   // initialize the SIMT stacks and fetch hardware
+   init_warps(free_cta_hw_id, start_thread, end_thread, ctaid, cta_size, kernel);
++  andante::resident(ctaid, this, m_cluster, m_memory_config, m_warp);
+   m_n_active_cta++;
+ 
+   shader_CTA_count_log(m_sid, 1);
+@@ -2681,6 +2688,7 @@ void gpgpu_sim::cycle() {
+           gpu_occupancy.aggregate_theoretical_warp_slots);
+     }
+ #endif
++    andante::cycle(gpu_tot_sim_cycle + gpu_sim_cycle);
+     profiler.end_step(profiler.total_core_cycle_time);
+     
+     profiler.start_step();
+@@ -2805,7 +2813,8 @@ void gpgpu_sim::cycle() {
+ 
+     if (!(gpu_sim_cycle % 50000)) {
+       // deadlock detection
+-      if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
++      bool dma_progress = andante::made_progress();
++      if (m_config.gpu_deadlock_detect && !dma_progress && gpu_sim_insn == last_gpu_sim_insn) {
+         gpu_deadlock = true;
+       } else {
+         last_gpu_sim_insn = gpu_sim_insn;
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index 64b0d6b..0da44fa 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -31,6 +31,7 @@
+ // POSSIBILITY OF SUCH DAMAGE.
+ 
+ #include "shader.h"
++#include "andante/runtime.h"
+ #include <float.h>
+ #include <limits.h>
+ #include <stdlib.h>
+@@ -1983,6 +1984,9 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
+   
+   m_stats->shader_cycle_distro[2 + (*pipe_reg)->active_count()]++;
+   func_exec_inst(**pipe_reg);
++  const auto *ptx = static_cast<const ptx_instruction *>(next_inst);
++  if (ptx->andante_control)
++    andante::issue(m_sid, warp_id, ptx, (*pipe_reg)->get_active_mask().to_ulong());
+ 
+   // Add LDGSTS instructions into a buffer
+   unsigned int ldgdepbar_id = m_warp[warp_id]->m_ldgdepbar_id;
+@@ -6008,6 +6012,7 @@ bool shd_warp_t::hardware_done() const {
+ }
+ 
+ bool shd_warp_t::waiting() {
++  if (andante::waiting(m_shader->get_sid(), m_warp_id)) return true;
+   if (functional_done()) {
+     // waiting to be initialized with a kernel
+     return true;
+@@ -6572,6 +6577,7 @@ void simt_core_cluster::cache_invalidate() {
+ }
+ 
+ bool simt_core_cluster::icnt_injection_buffer_full(unsigned size, bool write) {
++  if (andante::reserved(m_cluster_id)) return true;
+   unsigned request_size = size;
+   if (!write) request_size = READ_PACKET_SIZE;
+   return !::icnt_has_buffer(m_cluster_id, request_size);
+@@ -6718,6 +6724,11 @@ void simt_core_cluster::icnt_cycle() {
+   while (!m_response_fifo.empty()) {
+     mem_fetch *mf = m_response_fifo.front();
+     unsigned cid = m_config->sid_to_cid(mf->get_sid());
++    bool accepted;
++    if (andante::response(mf, accepted)) {
++      if (accepted) m_response_fifo.pop_front();
++      break;
++    }
+     if (mf->get_access_type() == TMA_ACC_R ||
+         mf->get_access_type() == TMA_ACC_W ||
+         mf->get_access_type() == CP_ASYNC_ACC_R) {

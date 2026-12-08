@@ -15,7 +15,8 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
-| [Architecture model](model/README.md) | Shared FlashGPU-Sim integration, calibrated SM120 configuration, and modeled Andante units for Level 2. |
+| [Architecture model](model/README.md) | Portable prediction, workload adapters and shared hardware models for Level 2. |
+| [FlashGPU-Sim](tools/flashgpu-sim/) | Instruction validation and calibration for the RTX 5090 baseline and Andante. |
 | [Allegro subsystem RTL](rtl/allegro/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/allegro/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
 | [Allegro cross-MMA design record](doc/allegro/proposals/mma_inter_instruction_pipeline.md) | Instruction sequences, descriptor addresses, and cycle-by-cycle schedules for two FA4 kernels. |
 | [Verification](test/README.md) | Module testbenches and workload replays that check arithmetic results, memory visibility, and handshake timing. |

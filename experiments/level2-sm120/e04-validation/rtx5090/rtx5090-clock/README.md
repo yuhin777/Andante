@@ -9,4 +9,4 @@ From a fresh run directory on the native RTX 5090 host, build the probe with CUD
 python3 "$V/rtx5090-clock/sample.py" > clock-selection.txt
 ```
 
-Use the `sparse-5090` preset from the [publication runtime build](../../../../../model/rtx5090/#build-the-publication-runtime) and run the same prefix and K64 executables. [Attention harness](../rtx5090-attention/) · [K64 controls](../rtx5090-k64/)
+Use the `sparse-5090` preset from the [publication runtime build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) and run the same prefix and K64 executables. [Attention harness](../rtx5090-attention/) · [K64 controls](../rtx5090-k64/)

@@ -1,0 +1,233 @@
+diff --git a/src/cuda-sim/ptx.l b/src/cuda-sim/ptx.l
+index 1e69e74..8256588 100644
+--- a/src/cuda-sim/ptx.l
++++ b/src/cuda-sim/ptx.l
+@@ -239,7 +239,12 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
+ \.m16n8k4 TC; yylval->int_value = MMA_M16N8K4; return CONFIGURATION;
+ \.m16n8k16 TC; yylval->int_value = MMA_M16N8K16; return CONFIGURATION;
+ \.m16n8k32 TC; yylval->int_value = MMA_M16N8K32; return CONFIGURATION;
+-\.kind::mxf4\.block_scale(\.scale_vec::2X)? TC; return MXF4_2X_BLOCK_SCALE;
++\.kind::mxf4nvf4 TC; return MMA_KIND_MXF4NVF4_OPTION;
++\.kind::mxf4 TC; return MMA_KIND_MXF4_OPTION;
++\.kind::mxf8f6f4 TC; return MMA_KIND_MXF8F6F4_OPTION;
++\.block_scale TC; return MMA_BLOCK_SCALE_OPTION;
++\.scale_vec::2X TC; return MMA_SCALE_VEC_2X_OPTION;
++\.scale_vec::1X TC; return MMA_SCALE_VEC_1X_OPTION;
+ \.e2m1 TC; return E2M1_TYPE;
+ \.ue8m0 TC; return UE8M0_TYPE;
+ \.m16n8k64 TC; yylval->int_value = MMA_M16N8K64; return CONFIGURATION;
+diff --git a/src/cuda-sim/ptx.y b/src/cuda-sim/ptx.y
+index 7fc42e9..1e8c31d 100644
+--- a/src/cuda-sim/ptx.y
++++ b/src/cuda-sim/ptx.y
+@@ -289,7 +289,9 @@ class ptx_recognizer;
+ %token	X4_OPTION;
+ %token  E4M3X2_TYPE
+ %token  BF16X2_TYPE
+-%token  MXF4_2X_BLOCK_SCALE E2M1_TYPE UE8M0_TYPE
++%token  MMA_KIND_MXF4_OPTION MMA_KIND_MXF4NVF4_OPTION MMA_KIND_MXF8F6F4_OPTION
++%token  MMA_BLOCK_SCALE_OPTION MMA_SCALE_VEC_2X_OPTION MMA_SCALE_VEC_1X_OPTION
++%token  E2M1_TYPE UE8M0_TYPE
+ %type <int_value> function_decl_header
+ %type <ptr_value> function_decl
+ %type <ptr_value> vector_identifier_list
+@@ -505,6 +507,8 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
+ 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
+ 	| BF16X2_TYPE { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
+ 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
++	| E2M1_TYPE  { recognizer->add_scalar_type_spec( E2M1_TYPE ); }
++	| UE8M0_TYPE { recognizer->add_scalar_type_spec( UE8M0_TYPE ); }
+ 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
+ 	| E4M3X2_TYPE { recognizer->add_scalar_type_spec( E4M3X2_TYPE ); }
+ 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
+@@ -601,6 +605,12 @@ option: type_spec
+ 	| rounding_mode
+ 	| wmma_spec
+ 	| mma_spec
++	| MMA_KIND_MXF4_OPTION { recognizer->add_option(MMA_KIND_MXF4_OPTION); }
++	| MMA_KIND_MXF4NVF4_OPTION { recognizer->add_option(MMA_KIND_MXF4NVF4_OPTION); }
++	| MMA_KIND_MXF8F6F4_OPTION { recognizer->add_option(MMA_KIND_MXF8F6F4_OPTION); }
++	| MMA_BLOCK_SCALE_OPTION { recognizer->add_option(MMA_BLOCK_SCALE_OPTION); }
++	| MMA_SCALE_VEC_2X_OPTION { recognizer->add_option(MMA_SCALE_VEC_2X_OPTION); }
++	| MMA_SCALE_VEC_1X_OPTION { recognizer->add_option(MMA_SCALE_VEC_1X_OPTION); }
+ 	| prmt_spec 
+ 	| SYNC_OPTION { recognizer->add_option(SYNC_OPTION); }
+ 	| ARRIVE_OPTION { recognizer->add_option(ARRIVE_OPTION); }
+@@ -762,17 +772,7 @@ wmma_spec: WMMA_DIRECTIVE LAYOUT CONFIGURATION{recognizer->add_space_spec(global
+ 	| WMMA_DIRECTIVE LAYOUT LAYOUT CONFIGURATION{recognizer->add_wmma_option($1);recognizer->add_wmma_option($2);recognizer->add_wmma_option($3);recognizer->add_wmma_option($4);}
+ 	;
+ 
+-mma_spec: CONFIGURATION LAYOUT LAYOUT scalar_type scalar_type scalar_type scalar_type{recognizer->add_mma_option($1);recognizer->add_mma_option($2);recognizer->add_mma_option($3);}
+-        | CONFIGURATION LAYOUT LAYOUT MXF4_2X_BLOCK_SCALE F32_TYPE E2M1_TYPE E2M1_TYPE F32_TYPE UE8M0_TYPE {
+-                recognizer->add_mma_option($1);
+-                recognizer->add_mma_option($2);
+-                recognizer->add_mma_option($3);
+-                recognizer->add_scalar_type_spec(F32_TYPE);
+-                recognizer->add_scalar_type_spec(E2M1_TYPE);
+-                recognizer->add_scalar_type_spec(E2M1_TYPE);
+-                recognizer->add_scalar_type_spec(F32_TYPE);
+-                recognizer->add_scalar_type_spec(UE8M0_TYPE);
+-        }
++mma_spec: CONFIGURATION LAYOUT LAYOUT {recognizer->add_mma_option($1);recognizer->add_mma_option($2);recognizer->add_mma_option($3);}
+ 	;
+ 
+ vp_spec: WMMA_DIRECTIVE LAYOUT CONFIGURATION{recognizer->add_space_spec(global_space,0);recognizer->add_ptr_spec(global_space);recognizer->add_wmma_option($1);recognizer->add_wmma_option($2);recognizer->add_wmma_option($3);}
+diff --git a/src/cuda-sim/ptx_ir.cc b/src/cuda-sim/ptx_ir.cc
+index f898986..8672fe2 100644
+--- a/src/cuda-sim/ptx_ir.cc
++++ b/src/cuda-sim/ptx_ir.cc
+@@ -1604,6 +1604,12 @@ ptx_instruction::ptx_instruction(
+         assert(m_opcode == MIN_OP && !scalar_type.empty() && scalar_type.front() == S32_TYPE);
+         m_relu = true;
+         break;
++      case MMA_KIND_MXF4_OPTION:
++      case MMA_KIND_MXF4NVF4_OPTION:
++      case MMA_KIND_MXF8F6F4_OPTION:
++      case MMA_BLOCK_SCALE_OPTION:
++      case MMA_SCALE_VEC_2X_OPTION:
++      case MMA_SCALE_VEC_1X_OPTION:
+       case FTZ_OPTION:
+         break;
+       case EXIT_OPTION:
+diff --git a/src/cuda-sim/ptx_ir.h b/src/cuda-sim/ptx_ir.h
+index 0460c4a..ccdb453 100644
+--- a/src/cuda-sim/ptx_ir.h
++++ b/src/cuda-sim/ptx_ir.h
+@@ -1072,6 +1072,10 @@ class ptx_instruction : public warp_inst_t {
+ 
+   const std::list<int> get_scalar_type() const { return m_scalar_type; }
+   const std::list<int> get_options() const { return m_options; }
++  bool has_option(int option) const {
++    for (int opt : m_options) if (opt == option) return true;
++    return false;
++  }
+ 
+   typedef std::vector<operand_info>::const_iterator const_iterator;
+ 
+diff --git a/src/gpgpu-sim/flash/mma/tensor_mma.cc b/src/gpgpu-sim/flash/mma/tensor_mma.cc
+index c7cc0ed..40d2f1c 100644
+--- a/src/gpgpu-sim/flash/mma/tensor_mma.cc
++++ b/src/gpgpu-sim/flash/mma/tensor_mma.cc
+@@ -426,6 +426,91 @@ static void mma_mxf4_k64(const ptx_instruction *inst, core_t *core, unsigned war
+   }
+ }
+ 
++static void mma_mxf8_k32_scale1x(const ptx_instruction *inst, core_t *core,
++                                 unsigned warp_base) {
++  static const auto decode = [] {
++    std::array<float, 256> table{};
++    for (unsigned i = 0; i < table.size(); ++i) table[i] = e4m3_to_f32(i);
++    return table;
++  }();
++  const unsigned widths[] = {4, 4, 2, 4};
++  for (unsigned i = 0; i < 4; ++i) {
++    const auto &op = inst->operand_lookup(i);
++    if (!op.is_vector() || op.get_vect_nelem() != widths[i]) {
++      fprintf(stderr, "Invalid MXFP8 MMA fragment: %s\n", inst->to_string().c_str());
++      abort();
++    }
++  }
++  const auto scalar = [&](ptx_thread_info *thread, unsigned i, int type) {
++    const auto &operand = inst->operand_lookup(i);
++    if (operand.is_vector()) {
++      if (operand.get_vect_nelem() != 1) abort();
++      ptx_reg_t value;
++      thread->get_vector_operand_values(operand, &value, 1);
++      return value;
++    }
++    return thread->get_operand_value(operand, operand, type, thread, 1);
++  };
++
++  float a[16][32], b[8][32];
++  ptx_reg_t accum[32][4];
++  uint32_t scale_a[32], scale_b[32];
++  unsigned byte_a[32], thread_a[32], byte_b[32], thread_b[32];
++  for (unsigned lane = 0; lane < 32; ++lane) {
++    auto *thread = core->get_thread_info()[warp_base + lane];
++    ptx_reg_t ra[4], rb[2];
++    thread->get_vector_operand_values(inst->src1(), ra, 4);
++    thread->get_vector_operand_values(inst->src2(), rb, 2);
++    thread->get_vector_operand_values(inst->src3(), accum[lane], 4);
++    scale_a[lane] = scalar(thread, 4, B32_TYPE).u32;
++    byte_a[lane] = scalar(thread, 5, U16_TYPE).u16;
++    thread_a[lane] = scalar(thread, 6, U16_TYPE).u16;
++    scale_b[lane] = scalar(thread, 7, B32_TYPE).u32;
++    byte_b[lane] = scalar(thread, 8, U16_TYPE).u16;
++    thread_b[lane] = scalar(thread, 9, U16_TYPE).u16;
++    if (byte_a[lane] > 3 || thread_a[lane] > 1 ||
++        byte_b[lane] > 3 || thread_b[lane] > 3) {
++      fprintf(stderr, "Invalid MXFP8 scale selector\n");
++      abort();
++    }
++    const unsigned group = lane / 4;
++    const unsigned col = 4 * (lane % 4);
++    for (unsigned byte = 0; byte < 4; ++byte) {
++      for (unsigned reg = 0; reg < 4; ++reg) {
++        const unsigned row = group + 8 * (reg % 2);
++        const unsigned k = col + 16 * (reg / 2) + byte;
++        a[row][k] = decode[(ra[reg].u32 >> (8 * byte)) & 0xffu];
++      }
++      for (unsigned reg = 0; reg < 2; ++reg) {
++        const unsigned k = col + 16 * reg + byte;
++        b[group][k] = decode[(rb[reg].u32 >> (8 * byte)) & 0xffu];
++      }
++    }
++  }
++
++  const auto scale = [](uint32_t word, unsigned byte) {
++    unsigned exponent = (word >> (8 * byte)) & 255;
++    return exponent == 255 ? double(NAN) : std::ldexp(1.0, int(exponent) - 127);
++  };
++  for (unsigned lane = 0; lane < 32; ++lane) {
++    for (unsigned r = 0; r < 4; ++r) {
++      const unsigned row = lane / 4 + 8 * (r / 2);
++      const unsigned col = 2 * (lane % 4) + r % 2;
++      const unsigned a_lane = 4 * (row % 8) + 2 * thread_a[lane] + row / 8;
++      const unsigned b_lane = 4 * col + thread_b[lane];
++      double dot = 0;
++      for (unsigned k = 0; k < 32; ++k) dot += a[row][k] * b[col][k];
++      double result = accum[lane][r].f32 +
++                      dot * scale(scale_a[a_lane], byte_a[lane]) *
++                          scale(scale_b[b_lane], byte_b[lane]);
++      accum[lane][r].f32 = static_cast<float>(result);
++    }
++    const auto &d = accum[lane];
++    core->get_thread_info()[warp_base + lane]->set_vector_operand_values(
++        inst->dst(), d[0], d[1], d[2], d[3]);
++  }
++}
++
+ // NEW: Tensor MMA instruction implementations (separate from WMMA)
+ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
+                      warp_inst_t inst) {
+@@ -547,7 +632,11 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
+   const operand_info &dst = pI->operand_lookup(0);
+ 
+   if (input_type == E2M1_TYPE) {
++    const bool mxf4_ok = pI->has_option(MMA_KIND_MXF4_OPTION);
++    const bool mxf4nvf4_ok = pI->has_option(MMA_KIND_MXF4NVF4_OPTION) &&
++                             pI->has_option(MMA_SCALE_VEC_2X_OPTION);
+     if (shape != MMA_M16N8K64 || layout_a != MMA_ROW_COL || saturate ||
++        !pI->has_option(MMA_BLOCK_SCALE_OPTION) || !(mxf4_ok || mxf4nvf4_ok) ||
+         scalar_types != std::list<int>{F32_TYPE, E2M1_TYPE, E2M1_TYPE, F32_TYPE, UE8M0_TYPE} ||
+         inst.active_count() != 32 || pI->get_num_operands() != 10) {
+       fprintf(stderr, "Unsupported MXFP4 warp MMA: %s\n", pI->to_string().c_str());
+@@ -558,6 +647,18 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
+   }
+ 
+   if (input_type == E4M3_TYPE) {
++    if (pI->has_option(MMA_BLOCK_SCALE_OPTION)) {
++      if (shape != MMA_M16N8K32 || layout_a != MMA_ROW_COL || saturate ||
++          !pI->has_option(MMA_KIND_MXF8F6F4_OPTION) ||
++          !pI->has_option(MMA_SCALE_VEC_1X_OPTION) ||
++          scalar_types != std::list<int>{F32_TYPE, E4M3_TYPE, E4M3_TYPE, F32_TYPE, UE8M0_TYPE} ||
++          inst.active_count() != 32 || pI->get_num_operands() != 10) {
++        fprintf(stderr, "Unsupported MXFP8 block-scale warp MMA: %s\n", pI->to_string().c_str());
++        abort();
++      }
++      mma_mxf8_k32_scale1x(pI, core, tid);
++      return;
++    }
+     if (shape != MMA_M16N8K32 || layout_a != MMA_ROW_COL || saturate ||
+         scalar_types != std::list<int>{F32_TYPE, E4M3_TYPE, E4M3_TYPE, F32_TYPE} ||
+         inst.active_count() != 32 || pI->get_num_operands() != 4) {

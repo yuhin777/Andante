@@ -1,9 +1,12 @@
 # RTX 5090 experiments
 
-Build the RTX 5090 simulator on Linux, then select the protocol for the workload. The joint protocol runs the published GEMM, prefill and decode captures and Andante sparse-attention prefixes using one runtime. It checks numerical output, launch geometry and timing for each workload. [Model build and clock profiles](../../../../model/rtx5090/) · [Joint replay commands](rtx5090-joint/release-forward.md)
+For standalone workload prediction and native holdouts, follow the [hybrid experiments](../../hybrid/).
+
+For instruction validation and calibration, build FlashGPU-Sim on Linux and select the protocol below. The joint protocol runs the published GEMM, prefill and decode captures and Andante sparse-attention prefixes using one runtime. It checks numerical output, launch geometry and timing for each workload. [Model build and clock profiles](../../../../tools/flashgpu-sim/rtx5090/) · [Joint replay commands](rtx5090-joint/release-forward.md)
 
 | Workload | Procedure |
 | --- | --- |
+| Full B32 CSA | [Resident and sampled indexer routes, mapping and attention](csa/) |
 | FlashGPU-Sim E3 GEMM and E5 prefill | [GEMM captures and clocks](rtx5090-paper/) · [Single-launch prefill replay](rtx5090-calibration/) |
 | Sparse attention | [Seed-713 wave boundary](rtx5090-attention/) · [Independent prefix pair](rtx5090-holdout/) |
 | Board clocks and MXFP4 | [Clock sampling](rtx5090-clock/) · [K64 arithmetic and service](rtx5090-k64/) |
