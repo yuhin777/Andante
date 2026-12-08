@@ -1,5 +1,6 @@
 """Compare the cooperative EXACT grid alone with forced, validated control records."""
 import argparse
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -7,7 +8,9 @@ from statistics import median
 
 from development import distribution, error, directions
 import hardware
-from predict import parse, predict
+from predict import parse
+from software import build
+from engine import run
 from probes.forced import HEADER, PATCH, cases
 
 
@@ -23,7 +26,11 @@ def study(root, h):
             if ((w.design,w.batch,w.rows,w.length,w.locality,w.seed) != ("B1",b,q,k*1024,loc,seed)
                     or w.fallback != {b*q-1:passes} or len(w.candidates) != b*q):
                 raise ValueError(f"unexpected input for {case}")
-            timeline = predict(w,h)["timeline"]
+            # The fixture restores queue state, then replays *only* EXACT.
+            # No preparation or attention graph evicts its hot working set.
+            nodes = [n for n in build(w,h) if n.name.startswith("exact_0")]
+            nodes[0] = replace(nodes[0], deps=())
+            timeline = run(nodes, h, warm=1)["timeline"]
             parts = {name:t["cycles"]/h["mhz"] for name,t in timeline.items() if name.startswith("exact_0")}
             result = json.loads((root/(case+".json")).read_text())
             env = result["environment"]

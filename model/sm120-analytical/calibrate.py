@@ -234,6 +234,32 @@ def verify_probe(root, db, group, source):
         db["evidence"][group+"/"+name] = digest(root/name)
 
 
+def branches(root, db):
+    """Subtract the ungated register loop. Measure the extra partial-warp path separately."""
+    if (root/"check.log").read_text().strip() != "PASS NVIDIA GeForce RTX 5090 register branches and masks":
+        raise ValueError("missing register validation")
+    verify_probe(root, db, "branch", "branch.cu")
+    samples = {}
+    for line in rows(root/"probe.csv"):
+        if (list(line) != "warps gated active steps rep median_cycles max_cycles".split() or
+                not 0 < int(line["median_cycles"]) <= int(line["max_cycles"])):
+            raise ValueError("invalid branch probe")
+        key = tuple(int(line[k]) for k in ("warps","gated","active","steps","rep"))
+        if key in samples:
+            raise ValueError("duplicate branch measurement")
+        samples[key] = int(line["median_cycles"])
+    exp = {(w,g,a,s,r) for w,s,r in product((1,4,8,16),(512,4096),range(13))
+           for g,a in ((0,32),(1,8),(1,16),(1,24),(1,32))}
+    if set(samples) != exp:
+        raise ValueError("incomplete branch sweep")
+    def span(g,a,r):
+        return (samples[1,g,a,4096,r]-samples[1,g,a,512,r]) / (4096-512)
+    for key, hi, lo in (("warp_gate", (1,32), (0,32)), ("partial_mask", (1,16), (1,32))):
+        record(db, key, [span(*hi,r)-span(*lo,r) for r in range(13)], "branch/probe.csv#"+key,
+               "Paired long-short slopes, gated minus plain or half warp minus full warp",
+               "One warp per SM, runtime false alternative, register-only FFMA recurrence")
+
+
 def coop(root, db):
     """Only the 170-CTA arms 0 to 2 are calibration inputs."""
     if (root/"check.log").read_text().strip() != (
@@ -300,12 +326,15 @@ def main():
     parser.add_argument("--loaded", type=Path)
     parser.add_argument("--dependency", type=Path)
     parser.add_argument("--cooperative", type=Path)
+    parser.add_argument("--branch", type=Path)
     args = parser.parse_args()
     db = calibrate(args.results)
     if args.independent:
         supplement(args.independent, db)
     if args.loaded:
         loaded(args.loaded, db)
+    if args.branch:
+        branches(args.branch, db)
     if args.cooperative:
         coop(args.cooperative, db)
     if args.dependency:

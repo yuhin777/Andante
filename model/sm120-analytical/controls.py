@@ -122,6 +122,10 @@ def predict(c, h):
             local["critical"] = stream_floor(batches, ceil(t/32), d, steps, miss, h)
         else:
             local["critical"] = rounds * d * max(64, 16 * h["ffma_latency"]) + batches*h["warp_group"]
+        # The binary branches on the active mask and the competitor
+        # role inside each stripe. The register-only differential already
+        # subtracts a plain loop, so do not add another inner loop cost.
+        local["critical"] += rounds*(h["warp_gate"] + (h["partial_mask"] if t < 32 else 0))
         # Warp groups share native issue, FP32 and integer ports as well as
         # the memory links. Each group's own dependency floor stays private.
         links.update({k: local[k] for k in ("issue", "ffma", "imad")})

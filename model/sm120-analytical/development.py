@@ -1,6 +1,7 @@
 """Join predictions to visible development observations, outside the model."""
 import argparse
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from hashlib import sha256
 import itertools
 import json
@@ -74,7 +75,12 @@ def legacy():
         yield f"b{b}-h{k}k", dict(batch=b, rows=128, length=k*1024, seed=713, design="B0")
 
 
-def study(root, out, h, grids=None, fresh=None):
+def one(entry):
+    case, d, h = entry
+    return case, predict(parse(d), h)
+
+
+def study(root, out, h, grids=None, fresh=None, workers=1):
     out.mkdir(parents=True, exist_ok=False)
     errors = defaultdict(list)
     predictions, missing = {}, []
@@ -102,7 +108,13 @@ def study(root, out, h, grids=None, fresh=None):
     for case, d, _ in cases:
         if grids and case.startswith("b"):
             d["gemm"] = json.loads((grids / (case+".json")).read_text())
-        predictions[case] = predict(parse(d), h)
+    tasks = sorted(((case,d,h) for case,d,_ in cases),
+                   key=lambda x:x[1]["rows"]*x[1]["batch"], reverse=True)
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            predictions.update(pool.map(one, tasks))
+    else:
+        predictions.update(map(one, tasks))
     (out / "predictions.json").write_text(json.dumps(predictions, allow_nan=False))
     for case, d, path in cases:
         data = json.loads(path.read_text())
@@ -159,5 +171,6 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--grids", type=Path)
     p.add_argument("--fresh", type=Path)
+    p.add_argument("--workers", type=int, default=1)
     a = p.parse_args()
-    study(a.root, a.out, hardware.load(a.hardware), a.grids, a.fresh)
+    study(a.root, a.out, hardware.load(a.hardware), a.grids, a.fresh, a.workers)
