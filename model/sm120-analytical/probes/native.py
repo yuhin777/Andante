@@ -1,6 +1,7 @@
 """RTX 5090 development-only fixture. Supply the repository's shared-baseline on PYTHONPATH."""
 import argparse
 import gc
+from hashlib import sha256
 import itertools
 import json
 import math
@@ -15,6 +16,7 @@ from flashinfer.experimental.sm120_dsa_indexer import _api
 from flashinfer.mla import _core
 
 from batch import Batch, digest
+from graph import launches
 import reference as ref
 from sweep import measure
 
@@ -157,6 +159,8 @@ def main():
             checked = case.validate()
             lse = check_lse(case)
             work = untimed(case)
+            geometry = args.out / (tag+".graph.json")
+            save(geometry, launches(case, full=True))
             for design in ("B0", "B1"):
                 name = design+"-"+tag
                 if design == "B1":
@@ -169,7 +173,9 @@ def main():
                           locality=loc, **work))
                 result = dict(environment=env, batch=b, rows_per_request=q, length=k*1024,
                               seed=f["seed"], design=design, locality=loc, correctness=checked,
-                              lse=lse, status="ok")
+                              lse=lse, status="ok",
+                              work_sha256=sha256((args.out/(name+".work.json")).read_bytes()).hexdigest(),
+                              graph_sha256=sha256(geometry.read_bytes()).hexdigest())
                 for key in ("uninstrumented", "marked"):
                     result[key] = measure(case, checked, device, key=="marked")
                 save(args.out / (name+".json"), result)
