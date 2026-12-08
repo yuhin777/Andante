@@ -110,3 +110,24 @@ Collect CUPTI kernel labels separately in the same environment and source
 location as the native run. Keep all timing and activity labels out of
 prediction inputs. Use `--resume` only with native or activity collection.
 Native resume rejects a partial case. Use a fresh destination for that case.
+
+## Untimed numerical replay
+
+In the same isolated environment, run `python "$p/numerical.py" numerical01`
+with a new output directory. This pass opens no old measurement file. It
+regenerates historical fixtures, executes the fused B1 mapping with an
+independent numerical check and exercises the tied last row under the stock
+selector. The lower attention entry exposes a log2 FP32 LSE in a separate
+invocation. The original public path must still produce the same BF16 output.
+
+On the CPU host, compare the evidence against the archived fixture and
+outputs. Use the E1 context sweep for `E1` and the GPU run for `DATA`.
+
+```bash
+python3 numerical_check.py "$DATA/numerical01" "$E1" "$DATA/fresh" "$DATA/forced" "$NEW_REPORT"
+```
+
+A match links an untimed replay to the earlier record. The original E1
+call still did not export LSE. Forced cases bind by the input weights,
+selected IDs, mapping and pass count. They do not establish a complete
+operator measurement or directly observe BF16 output inside a forced grid.
