@@ -1,4 +1,4 @@
-// Shared signed atomic maxima. Each step has 4 or 28 independent rounds.
+// Shared signed atomic maxima. Each step has four rounds per chunk.
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -123,12 +123,21 @@ int main() {
     CHECK(cudaMalloc(&samples,sms*sizeof(Sample)));
     CHECK(cudaMalloc(&output,sms*threads*sizeof(unsigned)));
     puts("lanes,chunks,private,join,steps,rep,cta,sm,cycles,ns,registers");
+#ifdef AMAX_WIDE
+    sweep<4,3>(samples,output);
+    sweep<4,5>(samples,output);
+    sweep<8,3>(samples,output);
+    sweep<8,5>(samples,output);
+    sweep<16,3>(samples,output);
+    sweep<16,5>(samples,output);
+#else
     sweep<1,1>(samples,output);
     sweep<1,7>(samples,output);
     sweep<2,1>(samples,output);
     sweep<2,7>(samples,output);
     sweep<4,1>(samples,output);
     sweep<4,7>(samples,output);
+#endif
     CHECK(cudaFree(output));
     CHECK(cudaFree(samples));
     fprintf(stderr,"PASS %s shared maxima, all lanes and SM placements\n",d.name);

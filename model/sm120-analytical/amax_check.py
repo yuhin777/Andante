@@ -15,6 +15,7 @@ import hardware
 
 SMS = 170
 ARMS = tuple(product((1, 2, 4), (1, 7), (0, 1), (0, 1)))
+WIDE = tuple(product((4, 8, 16), (3, 5), (0, 1), (0, 1)))
 STEPS = (1, 8, 32)
 REPS = range(9)
 FIELDS = "lanes chunks private join steps rep cta sm cycles ns registers".split()
@@ -51,11 +52,15 @@ def service(h, geo, join):
     # All scenarios charge one read and one write per lane update.
     def cycles(rounds):
         return max(issue, 2*rounds*128/h["shared_bw"]) + join*h["barrier"]
-    return dict(payload=cycles(geo["lane_updates"]/32), packed_banks=cycles(geo["busiest_bank"]),
+    # Read and write traffic conserves bytes, while a bank can retire at most
+    # one conflicting lane of a warp instruction per service round.
+    concurrent = max(geo["lane_updates"]/32, geo["warp_bank_rounds"]/2)
+    return dict(bank_floor=cycles(concurrent),
+                payload=cycles(geo["lane_updates"]/32), packed_banks=cycles(geo["busiest_bank"]),
                 warp_serial=cycles(geo["warp_bank_rounds"]))
 
 
-def verify(root):
+def verify(root, arms):
     files = set()
     for line in (root/"SHA256SUMS").read_text().splitlines():
         digest, name = line.split()
@@ -79,7 +84,7 @@ def verify(root):
         name = body.split()[0]
         if "maxima" not in name:
             continue
-        match = re.search(r"maximaILi([124])ELi([17])ELb([01])ELb([01])E", name)
+        match = re.search(r"maximaILi(\d+)ELi(\d+)ELb([01])ELb([01])E", name)
         if not match:
             raise ValueError(f"unknown specialization {name}")
         key = tuple(map(int, match.groups()))
@@ -87,18 +92,18 @@ def verify(root):
         if key in seen or count != 4*key[1]:
             raise ValueError(f"unexpected shared maxima count or duplicate {name}: {count}")
         seen.add(key)
-    if seen != set(ARMS):
+    if seen != set(arms):
         raise ValueError("incomplete shared atomic disassembly")
 
 
-def read(root):
-    verify(root)
+def read(root, arms):
+    verify(root, arms)
     launches, registers = {}, {}
     with (root/"probe.csv").open(newline="") as f:
         reader = csv.reader(f)
         if next(reader, None) != FIELDS:
             raise ValueError("invalid shared atomic header")
-        for arm, rep, slot in product(ARMS, REPS, range(3)):
+        for arm, rep, slot in product(arms, REPS, range(3)):
             steps = STEPS[(slot+rep) % 3]
             key = (*arm, steps, rep)
             seen, ticks, clocks = set(), [], []
@@ -128,10 +133,10 @@ def spread(values):
     return dict(median=m, mad=median(abs(v-m) for v in x), minimum=min(x), maximum=max(x))
 
 
-def compare(root, h):
-    launches = read(root)
+def compare(root, h, arms=ARMS):
+    launches = read(root, arms)
     cases, slopes, contrasts = [], {}, []
-    for arm in ARMS:
+    for arm in arms:
         lanes, chunks, private, join = arm
         geo = geometry(lanes, chunks, private)
         prediction = service(h, geo, join)
@@ -150,8 +155,8 @@ def compare(root, h):
                           single=spread(r["median_cycles"] for r in runs if r["steps"] == 1),
                           short=spread(short), long=spread(long), long_by_rep=long,
                           clock_mhz=spread(r["clock_mhz"] for r in runs), launches=runs))
-    for arm in ARMS:
-        for i, baseline in ((0, 1), (2, 1), (3, 0)):
+    for arm in arms:
+        for i, baseline in ((0, arms[0][0]), (2, 1), (3, 0)):
             if arm[i] == baseline:
                 continue
             ref = arm[:i]+(baseline,)+arm[i+1:]
@@ -167,8 +172,10 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--database", type=Path)
+    parser.add_argument("--wide", action="store_true")
     args = parser.parse_args()
-    report = compare(args.root, hardware.load(args.database) if args.database else hardware.default())
+    report = compare(args.root, hardware.load(args.database) if args.database else hardware.default(),
+                     WIDE if args.wide else ARMS)
     report["database"] = sha256(args.database.read_bytes()).hexdigest() if args.database else "default"
     with args.out.open("x") as f:
         json.dump(report, f, indent=2, allow_nan=False)
