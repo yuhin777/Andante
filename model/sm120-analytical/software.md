@@ -122,9 +122,18 @@ define the following dispatch.
   two-digit floor sample for rows with at least 4096 keys. Rows with at most
   512 keys publish all valid IDs directly. This is an ordinary-path estimate.
   Crowded bins, repeated narrowing, cut-list length, ties and atomic conflicts
-  require additional untimed information. The node aggregates concurrent
-  selector and scoring work over each persistent grid. It cannot resolve
-  per-slot stalls within that grid.
+  require additional untimed information. The [selector recurrence](selection.py) models each CTA's scratch slots.
+  Pair \(i\) starts scoring after both the preceding score block and the last
+  consumers of slot \(i\bmod S\) finish. Three warp claimers take rows in
+  producer order. Eight math warps can take remaining claims after the last
+  score block. For each sweep a warp has 32 values per lane in flight,
+  giving \(\lceil v_r/1024\rceil\) load steps. Each step charges a warm L2
+  trip and a single partition's classification and mask instructions. The
+  bitmap scan switches to lane chunks at 8192 visible keys
+  (16 times Top-K). Report the sum of slot waits separately from the
+  longest CTA. The latter constrains the enclosing grid. This recurrence
+  approximates preclaimed work and does not resolve memory requests inside
+  a warp.
 * Longer histories use chunks of at most 4096 rows. Short pairs still use
   their resident class. SAMPLE visits
   \(a=\min(t,64,\max(\min(32,\max(8,\lfloor t/8\rfloor)),\lceil t/16\rceil))\)
@@ -133,7 +142,12 @@ define the following dispatch.
   work piece. SCAN partitions the remaining full-tile prefix across SMs,
   reloading Q on a split pair. The two-query buffer has two stages and the
   K buffer five. Threshold and finalize phases run after grid barriers when
-  chunk rows fit the SM count, otherwise in their own launches.
+  chunk rows fit the SM count, otherwise in their own launches. Each
+  threshold and ordinary finalizer has four dependent 8-bit radix passes.
+  The critical path includes the 256-bin stride-eight reader, warp prefix,
+  owner comparisons, barriers and final bitmap scans. It omits data-specific
+  shared atomic serialization. A fused grid keeps 384 threads per CTA.
+  Standalone row CTAs use 1024 threads.
 * The ordinary static scenario assumes the threshold hits its target
   \(\min(2K,\lfloor\sqrt{8192K}\rfloor)=1024\) candidates, no boundary
   tie and an empty fallback queue. This is a hypothesis about work, never a

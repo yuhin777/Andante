@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from phases import native_h64
+import selection
 from schema import Node, Traffic, Unsupported
 
 
@@ -421,7 +422,10 @@ def _index(w, hw, deps, *, spill=False):
                             _out("bitmap", words*4, grid*11*stride//8),
                             _mem("bitmap", words*4, grid*11*stride//8),
                             _out("ids", len(lengths)*2048, offset=pairs[0].row*2048)])
-            stats.update(resident_rows=len(lengths), resident_sweep_keys=sweeps)
+            duration, stall = selection.resident(hw, pairs, n, grid, slots, spill)
+            options["floor"] = max(options["floor"], duration)
+            stats.update(resident_rows=len(lengths), resident_sweep_keys=sweeps,
+                         resident_slot_stalls=stall)
         _emit(out, name, "index", grid, work, traffic, stats=stats, **options, threads=384,
               regs=168, smem=88688, depth=5)
 
@@ -447,6 +451,8 @@ def _index(w, hw, deps, *, spill=False):
         _emit(out, f"tau_{short}", "index", grid if fused else size+1, work,
               [_mem("sample", slots*4), _mem("slots", len(rows)*4), _mem("row_ranges", size*8),
                _out("prefix", size*2), _out("threshold", len(rows)*4), _out("queue_count", 8)],
+              floor=max((selection.radix(hw, p.sample*128, 384 if fused else 1024)
+                         for p in pairs), default=0),
               launch=not fused, serial=hw["barrier"] if fused else 0,
               **(regular if fused else dict(threads=1024, regs=48, smem=34816)))
 
@@ -470,6 +476,9 @@ def _index(w, hw, deps, *, spill=False):
                 sum(count[r] for r in ordinary), ordinary[0] if ordinary else first)
         _emit(out, f"finalize_{short}", "index", sms if fused else size, work, traffic,
               launch=not fused, serial=hw["barrier"] if fused else 0,
+              floor=max((selection.radix(hw, count[r], 384 if fused else 1024,
+                                         finalize=True, visible=_visible(w,r))
+                         for r in ordinary), default=0),
               **(regular if fused else dict(threads=1024, regs=48, smem=71680)))
         exact = dict(regular, regs=110)
         _emit(out, f"exact_{short}", "index", sms, dict(imad=sms),
@@ -505,7 +514,8 @@ def _index(w, hw, deps, *, spill=False):
         traffic = []
         _finish(work, traffic, [_visible(w, r) for r in flags], len(flags)*512, flags[0])
         _emit(out, f"exact_{short}_finalize", "index", sms, work, traffic,
-              launch=False, **exact)
+              floor=max(selection.radix(hw, 512, 384, finalize=True, visible=_visible(w,r))
+                        for r in flags)*ceildiv(len(flags), sms), launch=False, **exact)
     return out
 
 
