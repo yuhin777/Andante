@@ -1,12 +1,33 @@
 import unittest
 
 import hardware
-from selection import ring, row, radix, sectors
+from selection import ring, row, radix, sectors, tau_paths
 from schema import Workload
 from software import build
 
 
 class Selector(unittest.TestCase):
+    def test_prefix_placement(self):
+        h = hardware.default()
+        separate, chunks = tau_paths(h, [8192]*2049, 2050, False)
+        prefix = 4*h["barrier"] + 2*h["prefix_latency"]
+        self.assertEqual((chunks,separate[-1]),(2,2*prefix))
+        self.assertEqual(separate[0],radix(h,8192,1024))
+        for rows in (128,170):
+            fused, chunks = tau_paths(h,[8192]*rows,170,True)
+            self.assertEqual(chunks,1)
+            self.assertEqual(fused[-1],prefix+h["barrier"]+(fused[0] if rows==170 else 0))
+
+    def test_radix_pressure(self):
+        h = hardware.default()
+        self.assertGreater(radix(dict(h,mlp=32),8192,1024),radix(h,8192,1024))
+        for b,q in ((2,64),(2,256)):
+            g = {x.name:x for x in build(Workload(b,q,262144),h)}
+            tau = g["tau_0"]
+            threads = 384 if b*q<=170 else 1024
+            self.assertEqual(tau.stats["tau_valid_updates"],threads*b*q)
+            self.assertEqual(tau.work["shuffle"],b*q*20 + 5*(threads//32+1))
+            self.assertEqual(len(tau.cta_cycles),tau.ctas)
     def test_lane_tails(self):
         for n in (512, 513, 1023, 1024, 1025, 4095, 4096, 6143, 6144, 20480):
             if n <= 512:

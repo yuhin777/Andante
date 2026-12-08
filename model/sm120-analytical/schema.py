@@ -63,3 +63,5 @@ class Node:
     prologue: float = 0
     stats: dict[str, float] = field(default_factory=dict)
     sectors_per_warp: int = 4
+    # Optional CTA-indexed dependency paths within a heterogeneous grid.
+    cta_cycles: tuple[float, ...] = ()

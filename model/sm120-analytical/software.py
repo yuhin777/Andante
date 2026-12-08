@@ -387,11 +387,13 @@ def _sample_valid(tiles, samples, start, end):
 
 def _radix(work, rows, count):
     # Four 8-bit passes, with a 256-bin clear and warp-0 prefix each time.
+    updates = count + 3*rows
     work.update(imad=4*ceildiv(3*count + rows*256, 32), shuffle=4*5*rows,
-                shared=4*(4*count + rows*256*8), barriers=12*rows)
+                other=ceildiv(count,32)+3*rows,
+                shared=4*(4*count + rows*256*8)+8*updates, barriers=12*rows)
 
 
-def _finish(work, traffic, vis, count, first):
+def _finish(work, traffic, vis, count, first, threads):
     """Finalize ordinary (no cutoff tie) candidate lists or EXACT output."""
     rows = len(vis)
     words = sum(ceildiv(n, 32) for n in vis if n <= 8192*32)
@@ -399,7 +401,7 @@ def _finish(work, traffic, vis, count, first):
     _radix(work, rows, count)
     work.update(imad=ceildiv(4*count + 4*words + rows*512*4 + sort*45*512, 32),
                 shared=count*16 + words*16 + rows*512*16, barriers=rows*3 + (rows-sort)*5,
-                shuffle=ceildiv(count, 32) + (rows-sort)*5*33 + sort*45*16)
+                shuffle=ceildiv(count, 32) + (rows-sort)*5*(threads//32+1) + sort*45*16)
     traffic.extend([_mem("candidates", count*8), _out("ids", rows*2048, offset=first*2048)])
 
 
@@ -413,7 +415,7 @@ def _index(w, hw, deps, *, spill=False):
           dict(imad=ceildiv(n*((w.batch-1).bit_length()+8), 32),
                reduce=metadata*8, shared=64*metadata, barriers=metadata),
           [_mem("offsets", n*(24+4*(w.batch-1).bit_length()), 16*w.batch+8),
-           _out("row_ranges", 8*n), _out("classes", 4*metadata)], deps=deps, threads=256, smem=32)
+           _out("row_ranges", 8*n), _out("classes", 4*metadata)], deps=deps, threads=256, regs=26, smem=1024)
 
     def score(mode, pairs, grid, **kwargs):
         work, traffic, stats, floor = _score(w, hw, pairs, mode, grid, spill=spill, **kwargs)
@@ -488,11 +490,23 @@ def _index(w, hw, deps, *, spill=False):
               **regular, **options)
         work = Counter(imad=ceildiv(slots*3+size*4, 32), shared=slots*4, barriers=len(rows)*3)
         _radix(work, len(rows), slots)
-        _emit(out, f"tau_{short}", "index", grid if fused else size+1, work,
+        tau_grid = grid if fused else size+1
+        threads = 384 if fused else 1024
+        row_slots = [0]*size
+        for pair in pairs:
+            i = pair.row-first
+            row_slots[i:i+2] = [pair.sample*128]*2
+        paths, chunks = selection.tau_paths(hw, row_slots, tau_grid, fused)
+        valid_updates = len(rows)*threads
+        work.update(shuffle=chunks*5*(threads//32+1), barriers=chunks*4+int(fused),
+                    other=valid_updates//32, shared=8*valid_updates)
+        _emit(out, f"tau_{short}", "index", tau_grid, work,
               [_mem("sample", slots*4), _mem("slots", len(rows)*4), _mem("row_ranges", size*8),
-               _out("prefix", size*2), _out("threshold", len(rows)*4), _out("queue_count", 8)],
-              floor=max((selection.radix(hw, p.sample*128, 384 if fused else 1024)
-                         for p in pairs), default=0),
+               _mem("row_ranges",size*8), _out("prefix", size*2),
+               _out("threshold", len(rows)*4), _out("queue_count", 8)],
+              floor=max(paths) if fused else 0, cta_cycles=paths,
+              stats=dict(tau_prefix_chunks=chunks, tau_valid_updates=valid_updates,
+                         tau_bin_updates_min=slots+3*len(rows), tau_bin_updates_max=4*slots),
               launch=not fused, serial=hw["grid_sync"] if fused else 0,
               **(regular if fused else dict(threads=1024, regs=39, smem=34816)))
 
@@ -513,7 +527,7 @@ def _index(w, hw, deps, *, spill=False):
         traffic = [_mem("candidate_counts", len(rows)*4), _out("queue", len(flags)*4),
                    _out("queue_count", len(flags)*4, 4), _out("hist", len(flags)*8192)]
         _finish(work, traffic, [_visible(w, r) for r in ordinary],
-                sum(count[r] for r in ordinary), ordinary[0] if ordinary else first)
+                sum(count[r] for r in ordinary), ordinary[0] if ordinary else first, threads)
         _emit(out, f"finalize_{short}", "index", sms if fused else size, work, traffic,
               launch=not fused, serial=hw["grid_sync"] if fused else 0,
               floor=max((selection.radix(hw, count[r], 384 if fused else 1024,
@@ -561,7 +575,7 @@ def _index(w, hw, deps, *, spill=False):
                   stats=stats, launch=False, serial=serial, **exact, **options)
         work = Counter()
         traffic = []
-        _finish(work, traffic, [_visible(w, r) for r in flags], len(flags)*512, flags[0])
+        _finish(work, traffic, [_visible(w, r) for r in flags], len(flags)*512, flags[0], 384)
         _emit(out, f"exact_{short}_finalize", "index", sms, work, traffic,
               floor=max(selection.radix(hw, 512, 384, finalize=True, visible=_visible(w,r))
                         for r in flags)*ceildiv(len(flags), sms), launch=False, **exact)
@@ -649,12 +663,13 @@ def consume(w, hw, first, rows, deps, prefix, mode, *, indices=None, ctas=None):
     if persistent:
         allocation = ceildiv(ceildiv(allocation, 128)*128 + 128, 256)*256
     map_opts = (dict(threads=384, regs=168, smem=allocation) if persistent
-                else dict(threads=128, regs=32, smem=16))
+                else dict(threads=128, regs=34))
     fused = w.design != "B0" and not persistent
     if not fused:
         add("count_ids", "count_and_map", ctas if persistent else rows,
             dict(imad=rows*16, reduce=rows*17, barriers=rows, shared=rows*32),
-            matrix("ids", 2048) + matrix("count", 4, write=True), **map_opts)
+            matrix("ids", 2048) + matrix("count", 4, write=True),
+            **(map_opts if persistent else dict(threads=128, regs=13, smem=16)))
     # B1 obtains the length analytically from the causal prefix. Each row
     # still reads all 512 logical IDs and writes both fixed-width lists.
     traffic = matrix("ids", 2048) + matrix("count", 4, write=fused)

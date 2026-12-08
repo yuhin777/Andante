@@ -99,6 +99,8 @@ def demands(node, h, cache, first, last):
                  shared=w["shared"] * frac / (sms * h["shared_bw"]),
                  critical=node.floor, sync=w["barriers"] * h["barrier"] / node.ctas)
     local.update({k: cost[k] for k in ALU})
+    if node.cta_cycles:
+        local["critical"] = max(node.floor, max(node.cta_cycles[first:last]))
     # Test a shared front end. Tensor dispatch reserves its grant slots,
     # while non-MMA instructions need one partition issue slot each.
     scalar = sum(w[k] for k in ALU + ("other",)) * frac / (sms * h["issue_rate"])
@@ -184,8 +186,9 @@ def run(nodes, h, *, warm=0):
     indegree = {}
     for n in nodes:
         if (n.engine not in ("sm", "dma", "control") or n.stage not in STAGES or n.ctas < 1
+                or (n.cta_cycles and len(n.cta_cycles) != n.ctas)
                 or n.depth < 1 or n.sectors_per_warp < 1 or any(not isfinite(x) or x < 0 for x in
-                                      (*n.work.values(), n.serial, n.floor, n.prologue))):
+                                      (*n.work.values(), n.serial, n.floor, n.prologue, *n.cta_cycles))):
             raise Unsupported(f"invalid work in {n.name}")
         if n.engine != "sm" and n.work:
             raise Unsupported("non-SIMT engine cannot consume warp issue")

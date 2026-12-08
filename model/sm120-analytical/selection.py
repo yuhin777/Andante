@@ -25,9 +25,18 @@ def radix(h, entries, threads, *, finalize=False, visible=0):
         return 0
     stripes = ceil(entries/threads)
     # Initial 16-byte load, the four digit-dependent scans, then publication.
-    setup = ceil(entries/(4*threads))*h["l2_latency"] + 3*h["barrier"]
-    per = 3*h["barrier"] + stripes*3*h["imad_latency"] + rank(h)
-    cycles = setup + 4*per
+    sectors = ceil(entries/8)*(2 if finalize else 1)
+    rounds = max(ceil(entries/(4*threads)), sectors/h["mlp"])
+    setup = rounds*h["l2_latency"] + (2 if finalize else 3)*h["barrier"]
+    if not finalize:
+        # Each lane publishes one local valid count to the same shared word.
+        setup += threads*8/h["shared_bw"]
+    # Each pass rereads all keys. The first digit updates the histogram
+    # for every key, while at least the selected key survives later masks.
+    fixed = 3*h["barrier"] + rank(h)
+    cycles = setup + sum(fixed + max(stripes*3*h["imad_latency"],
+                    (4*entries + 8*updates)/h["shared_bw"])
+                    for updates in (entries, 1, 1, 1))
     if finalize:
         # Candidate compaction, per-warp and warp-zero scans, bitmap write.
         words = ceil(visible/32)
@@ -38,6 +47,21 @@ def radix(h, entries, threads, *, finalize=False, visible=0):
             # 512 entries, triangular network of nine bitonic stages.
             cycles += 45*(h["barrier"] + h["imad_latency"])
     return cycles
+
+
+def tau_paths(h, slots, grid, fused):
+    """One prefix owner and one row task for every sampled descriptor."""
+    threads = 384 if fused else 1024
+    chunks = ceil(len(slots)/(2*threads))
+    # Every chunk performs local and cross-warp scans with four CTA barriers.
+    prefix = chunks*(4*h["barrier"] + 2*h["prefix_latency"])
+    costs = [0.] * grid
+    for row, entries in enumerate(slots):
+        costs[row % grid] += radix(h, entries, threads)
+    # The last fused block finishes its own rows before writing the prefix.
+    # In the standalone grid the final CTA owns only the prefix.
+    costs[-1] += prefix + fused*h["barrier"]
+    return tuple(costs), chunks
 
 
 @lru_cache(maxsize=65536)

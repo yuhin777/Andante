@@ -27,6 +27,13 @@ class Service(unittest.TestCase):
             s = run([n], self.h)["stats"]
             self.assertEqual((s["reads"], s["misses"]), (2*repeats, 2))
 
+    def test_heterogeneous_last_block(self):
+        n = replace(self.a, ctas=171, traffic=(), cta_cycles=(5000,)*170+(500,))
+        self.assertAlmostEqual(run([n],self.h)["cycles"], self.h["launch"]+5500)
+        for invalid in ((0,), (0,)*170+(-1,), (0,)*170+(float("nan"),)):
+            with self.assertRaises(Unsupported):
+                run([replace(n,cta_cycles=invalid)], self.h)
+
     def test_eviction(self):
         c = Cache(128)
         self.assertEqual(c.touch("x", 0, 3), 0)
