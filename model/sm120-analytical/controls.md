@@ -113,3 +113,5 @@ slowdown errors, including improvements. Exclude a direction judgment only
 when the two median ± three-MAD intervals overlap. The preregistered control
 direction axes are tile, depth, locality and competitor. Other axes are
 reported separately. A physical bandwidth cap requires its own intervention.
+
+See the [independent loop transition experiment](dependency.md) for the outer-loop component of the recurrence.

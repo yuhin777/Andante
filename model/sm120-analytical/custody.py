@@ -51,7 +51,7 @@ PARAMETERS = set("""registers smem smem_block warps max_blocks thread_limit warp
 l2_bytes dram_bw dram_scatter_bw l2_scatter_bw shared_banks bank_word shared_bw shared_scalar_bw ffma_rate imad_rate shuffle_rate
 sfu_rate issue_rate reduce_rate fp4_rate fp4_latency fp8_rate fp8_latency bf16_rate bf16_latency
 ffma_latency imad_latency l1_latency l2_latency dram_latency barrier mbarrier bulk448 prefix_latency
-launch l2_bw fabric_bw mlp async_groups dma_credits selector_cycles submit_cycles wave_cycles
+launch warp_group l2_bw fabric_bw mlp async_groups dma_credits selector_cycles submit_cycles wave_cycles
 publish_cycles""".split())
 DEV_CONTROL = dict(tile=[16, 64, 128], depth=[1, 2, 4], warps=[4, 8],
                    locality=["random", "contiguous"], competitor=["none", "compute", "memory"],

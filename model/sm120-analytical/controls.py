@@ -10,6 +10,7 @@ from statistics import mean, median
 
 import custody
 import engine
+from dependency import stream_floor
 import hardware
 from schema import Node, Traffic
 
@@ -100,17 +101,17 @@ def predict(c, h):
         local, links, traffic = engine.demands(group, h, cache, 0, 170)
         if traffic["reads"] != sum(traffic[k] for k in ("misses", "hits", "merges")):
             raise AssertionError("control request conservation")
-        # A dependent accumulator transition and the tile warp barrier constrain
+        # A dependent accumulator and the outer-loop transition constrain
         # latency hiding independently of the aggregate issue/MLP ceilings.
         n, d, w, t = c["working_set_mib"] << 18, c["depth"], c["warps"], c["tile"]
-        rounds = ceil(n / (170 * w * d * t)) * ceil(t / 32)
+        batches = ceil(n / (170 * w * d * t))
+        rounds = batches * ceil(t / 32)
         if traffic["reads"]:
             miss = traffic["misses"] / traffic["reads"]
-            lat = h["l2_latency"] + miss * (h["dram_latency"] - h["l2_latency"])
             steps = c["intensity"] if group.name == "foreground" else 1
-            local["critical"] = rounds * (lat + steps * max(d, h["ffma_latency"]))
+            local["critical"] = stream_floor(batches, ceil(t/32), d, steps, miss, h)
         else:
-            local["critical"] = rounds * d * max(64, 16 * h["ffma_latency"])
+            local["critical"] = rounds * d * max(64, 16 * h["ffma_latency"]) + batches*h["warp_group"]
         # Warp groups share native issue, FP32 and integer ports as well as
         # the memory links. Each group's own dependency floor stays private.
         links.update({k: local[k] for k in ("issue", "ffma", "imad")})

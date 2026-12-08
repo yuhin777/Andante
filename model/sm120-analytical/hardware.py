@@ -82,6 +82,8 @@ def database():
         ("mbarrier", 32, (8, 128), "Single-lane phase wait", "Eight control operations at four cycles"),
         ("bulk448", 320, (128, 1024), "Warm 448 B copy with wait", "Nominal L2 trip plus two phase operations"),
         ("prefix_latency", 80, (20, 320), "Five-step inclusive warp scan", "Four dependent instructions per step"),
+        ("warp_group", 64, (8, 256), "Outer loop transition for the stream control",
+         "Two control intervals in the unmeasured scenario, replace using a register contrast"),
         ("launch", 2410, (241, 24100), "Device dispatch gap", "0.1 to 10 us at boost, geometric center"),
     ):
         add(key, value, CYC, meaning, SCENARIO, method, limits)

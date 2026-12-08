@@ -252,12 +252,16 @@ def main():
     parser.add_argument("--validate", type=Path)
     parser.add_argument("--independent", type=Path)
     parser.add_argument("--loaded", type=Path)
+    parser.add_argument("--dependency", type=Path)
     args = parser.parse_args()
     db = calibrate(args.results)
     if args.independent:
         supplement(args.independent, db)
     if args.loaded:
         loaded(args.loaded, db)
+    if args.dependency:
+        from dependency import import_stream
+        import_stream(args.dependency, db)
     hardware.values(db)
     args.output.write_text(json.dumps(db, indent=2, sort_keys=True, allow_nan=False) + "\n")
     if args.validate:
