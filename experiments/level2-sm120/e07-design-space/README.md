@@ -1,6 +1,6 @@
 # E7. SM120 design-space exploration
 
-Use the [unified RTX 5090 study](../hybrid/) for the paper workload, shared controls and local results.
+Use the [unified RTX 5090 study](../hybrid/csa/) for the paper workload, shared controls and local results.
 
 Keep design-space sweep definitions and result aggregation here. Reference the [model revision](../../../model/README.md) used in E4 and E5, and record the parameter overrides for each sweep point.
 

@@ -1,6 +1,6 @@
 # E6. SM120 model ablations
 
-Use the [unified RTX 5090 study](../hybrid/) for the paper workload, shared controls and local results.
+Use the [unified RTX 5090 study](../hybrid/csa/) for the paper workload, shared controls and local results.
 
 Keep ablation configurations and paired-run analysis here. Reuse [E5](../e05-operator/README.md) for replay and timing.
 

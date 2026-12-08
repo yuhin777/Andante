@@ -1,6 +1,6 @@
 # E8. SM120 timing sensitivity
 
-Use the [unified RTX 5090 study](../hybrid/) for the paper workload, shared controls and local results.
+Use the [unified RTX 5090 study](../hybrid/csa/) for the paper workload, shared controls and local results.
 
 Keep perturbations of uncertain model parameters here. Use the same workload and design pair across each sweep.
 

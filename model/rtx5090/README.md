@@ -1,9 +1,13 @@
-# RTX 5090 SM120 models
+# RTX 5090 instruction validation and calibration
 
-## Full CSA software baseline
+The [portable predictor](../hybrid/) runs independently of FlashGPU-Sim.
+Use this toolchain to verify instruction behavior and regenerate calibration
+probes. The [combined build](../andante-sm120/) adds the Andante hooks.
+
+## CSA software instruction probes
 
 Use `bash model/build.sh rtx5090-csa "$BUILD"` in a fresh directory for the
-[B32 prefill model](csa/) and its [E4 validation procedure](../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
+[B32 prefill model](../hybrid/workloads/csa/service.md) and its [E4 validation procedure](../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
 The target adds [CSA instruction support](csa.series) after the release
 patches and [MXF4NVF4 recognition](csa-timing.series) after the timing patches.
 It keeps the published `rtx5090` and `release-forward` patch sequences unchanged.

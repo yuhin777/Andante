@@ -1,6 +1,8 @@
 # Andante evaluation methodology
 
-The current [RTX 5090 study](level2-sm120/hybrid/) assigns the native K64 FP4 throughput budget exclusively to Indexer QK while a scan is active. Independent K16 and K32 service can require extra hardware. Area and power remain design budgets. Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
+The [workload framework](level2-sm120/hybrid/) supports portable prediction and independent validation.
+
+The current [RTX 5090 study](level2-sm120/hybrid/csa/) assigns the native K64 FP4 throughput budget exclusively to Indexer QK while a scan is active. Independent K16 and K32 service can require extra hardware. Area and power remain design budgets. Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
 
 ![Four evaluation levels. RTX 5090 experiments motivate scoring, selection and overlap. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
@@ -18,8 +20,8 @@ The RTX 5080 characterization suite supplies the hardware controls for Level 2. 
 
 ## Level 2. Evaluate Andante on a calibrated SM120 model
 
-For the RTX 5090 paper workload, follow the [common model](../model/sm120-hybrid/)
-and [E4–E8 procedure](level2-sm120/hybrid/). The model uses the RTX 5090
+For the RTX 5090 paper workload, follow the [common model](../model/hybrid/workloads/csa/)
+and [E4–E8 procedure](level2-sm120/hybrid/csa/). The model uses the RTX 5090
 profile and board measurements for both software and the proposed design.
 It records retirement and final-store boundaries separately. The original
 RTX 5080 characterization and corresponding controls below remain a

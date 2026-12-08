@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 
 if __package__:
-    from .check import verify
+    from .check import verify, verify_pair
 else:
-    from check import verify
+    from check import verify, verify_pair
 
 
 def ratio(x, y):
@@ -93,20 +93,9 @@ def summarize(d):
 
 
 def analyze(p2, p3):
-    if not __debug__:
-        raise RuntimeError("Enable Python assertions for validation")
-    assert p2["no_overlap"] and not p3.get("no_overlap", False)
-    assert not p2.get("disjoint_key") and not p3.get("disjoint_key")
-    assert p2["slots"] == p3.get("slots", 6)
-    for k in ("H", "consumer_ms", "clock_scale", "launch_credit", "latency", "efficiency",
-              "panels", "registers", "allocation", "rows", "sms", "groups", "grants", "ranks",
-              "key_useful_bytes", "id_bytes", "maps", "passes", "first_grant", "barrier_sum"):
-        assert p2[k] == p3[k], k
-    for field in ("key", "setup", "ids", "kv", "attention_other", "attention_stores"):
-        assert cache(p2[field])["accepted"] == cache(p3[field])["accepted"], field
+    verify_pair(p2, p3)
     a, b = summarize(p2), summarize(p3)
     assert a["overlap"] == 0
-    assert p2["waves"][0]["scan_end"] == p3["waves"][0]["scan_end"]
     attribution = dict(overlap=b["overlap"], scan_change=a["scan"] - b["scan"],
                        consumer_change=a["consumer"] - b["consumer"],
                        control_change=a["controls"] - b["controls"])

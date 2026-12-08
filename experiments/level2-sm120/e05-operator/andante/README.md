@@ -22,7 +22,7 @@ model=$root/model/andante-sm120
 export PYTHONPATH="$base:$FI${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "$OUT"/{selector,fixtures}
 cp "$d"/selector/* "$OUT/selector/"
-bash "$OUT/selector/build.sh" "$model"
+bash "$OUT/selector/build.sh" "$root/model/hybrid/hardware/andante"
 bash "$d/native/build.sh" "$FI" "$OUT/lib" consumer trace schedule
 python3 -B "$d/native/stock_variants.py" "$FI" "$OUT/stock" --jobs 3
 bash "$d/replay/build.sh" "$OUT/replay"

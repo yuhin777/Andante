@@ -1,6 +1,6 @@
 # E4 · Complete CSA on RTX 5090
 
-This protocol checks the [hybrid software baseline](../../../../../model/rtx5090/csa/).
+This protocol checks the [hybrid software baseline](../../../../../model/hybrid/workloads/csa/service.md).
 It keeps three independent inputs separate. A functional trace supplies the
 workload and observed output hashes. Q2048 hardware profiles and short
 FlashGPU-Sim replays supply timing parameters. Q1024 native measurements
@@ -132,7 +132,7 @@ python3 "$C/evaluate.py" fit "$MATRIX" "$R/joined" "$R/waves/q84" "$R/waves/q86"
     "$HOLDOUT" "$R/calibration.json"
 python3 "$C/evaluate.py" predict "$R/calibration.json" "$R/traces" "$R/predictions"
 python3 "$C/evaluate.py" check "$R/predictions" "$R/native" "$R/validation.json"
-python3 -B -m unittest discover -s model/rtx5090/csa
+python3 -B -m unittest discover -s model/hybrid -t .
 python3 -B -m unittest discover -s "$C"
 python3 -B "$C/test_oracle.py" "$MATRIX/e1"
 ```

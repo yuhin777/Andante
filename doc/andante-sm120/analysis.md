@@ -1,6 +1,6 @@
 # Andante design analysis for RTX 5090
 
-The 2.407 GHz examples below illustrate bandwidth requirements at a design operating point. The [common RTX 5090 evaluation](../../model/sm120-hybrid/) converts measured event durations at 2.895 GHz and uses the same profile for both arms. Recompute rate examples before comparing operating points.
+The 2.407 GHz examples below illustrate bandwidth requirements at a design operating point. The [common RTX 5090 evaluation](../../model/hybrid/workloads/csa/) converts measured event durations at 2.895 GHz and uses the same profile for both arms. Recompute rate examples before comparing operating points.
 
 The [architecture specification](rtx5090.md) defines the service and correctness contracts. This analysis uses binary storage units, decimal link rates and SM cycles. All derived schedules are conditional on their stated service. None measures a modified GPU.
 

@@ -12,7 +12,7 @@ cd "$out"
 python3 -B "$model/attention/adapt.py" "$fi/include" generated
 python3 -B "$here/generate.py" "$model/attention/persistent.cu" . "$@"
 cp "$here/stock.cu" .
-sha256sum "$model"/{types.h,attention/{persistent.cu,tile.h,panels.h,adapt.py}} \
+sha256sum "$model/../hybrid/hardware/andante/types.h" "$model"/attention/{persistent.cu,tile.h,panels.h,adapt.py} \
   "$here"/{entry.cuh,stock.cu,generate.py,build.sh} generated/*.inc *.cu > sources.sha256
 nvcc --version > compiler.txt
 compile() {

@@ -4,7 +4,7 @@ This C++17 host program predicts a B32 cached-prefill schedule on 170 SMs. The o
 
 ## Build and run
 
-Run from this directory with Bash, Python 3 and a C++17 compiler supporting pthreads. The build tests cache behavior, tail placement, staging intervals and differential accounting. It creates a temporary adapter for the checkout's [scan controller](../../../../../model/andante-sm120/scan.h). For a flat remote job, stage all the files here together with `scan.h`, `types.h` and `wave.h` from that same model revision. Alternatively set `MODEL_DIR` to their directory.
+Run from this directory with Bash, Python 3 and a C++17 compiler supporting pthreads. The build tests cache behavior, tail placement, staging intervals and differential accounting. The local build and check commands forward to the [CSA replay engine](../../../../../model/hybrid/workloads/csa/replay/). To build it directly from the checkout root, run `bash model/hybrid/workloads/csa/replay/build.sh "$work/replay"`. This requires no simulator or GPU. For a flat remote build, stage that engine directory with [cache.hpp](../../../../../model/hybrid/hardware/cache.hpp), its `cache_test.cpp`, and `scan.h`, `types.h` and `wave.h` from the same [controller revision](../../../../../model/hybrid/hardware/andante/). Use the engine's own build and check scripts in that directory.
 
 ```bash
 ./build.sh "$work/replay"
@@ -33,7 +33,7 @@ python3 -B contention.py "$results/joint.json" "$adjacent/bench.json" "$framed/b
   --manifest "$fixture/manifest.json" > "$results/contention.json"
 ```
 
-See [joint accounting and limits](../../../../../model/sm120-hybrid/joint.md) for timing edges, P1 scoring, measured pressure transfers, queue statistics and shared tensor dispatch bounds.
+See [joint accounting and limits](../../../../../model/hybrid/workloads/csa/joint.md) for timing edges, P1 scoring, measured pressure transfers, queue statistics and shared tensor dispatch bounds.
 
 ## Accounting
 

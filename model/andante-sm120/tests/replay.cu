@@ -1,7 +1,7 @@
 // Exercise live descriptor loads, asynchronous indexer traffic, and a
 // coherent next-wave consumer. This is a control test, not an attention run.
 #include "../markers.cuh"
-#include "../types.h"
+#include "../../hybrid/hardware/andante/types.h"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>

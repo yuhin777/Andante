@@ -18,7 +18,7 @@ elif [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: model/build.sh {rtx5090|rtx5090-csa|sm120-hybrid|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: model/build.sh {flashgpu-sim|rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -49,7 +49,7 @@ if [[ -n $extension ]]; then
     git apply "$extension/runtime.patch"
     (cd "$extension" && sha256sum runtime.patch) >> "$out/patches.sha256"
     mkdir src/gpgpu-sim/andante
-    cp "$extension"/*.h src/gpgpu-sim/andante/
+    cp "$extension/runtime.h" "$here/../hybrid/hardware/andante/"*.h src/gpgpu-sim/andante/
     cp "$extension/runtime.cc" src/gpgpu-sim/andante.cc
     cp "$extension/manifest.py" libcuda/
 fi

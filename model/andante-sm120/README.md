@@ -6,7 +6,7 @@ alongside a persistent CUDA attention kernel. It starts from the
 timing series, then applies [the simulator hooks](runtime.patch) and copies
 the indexer sources into a fresh build. It uses the baseline `sparse-5090`
 clock, memory and native tensor profile. This is the
-[shared build](../sm120-hybrid/) for unmarked CSA and marked Andante.
+[shared build](../hybrid/workloads/csa/) for unmarked CSA and marked Andante.
 A marked module cannot also issue native K64 instructions. The software-only
 targets omit the hooks.
 
@@ -113,13 +113,13 @@ arrivals and remain required in both modes.
   and L2 path. A denied fragment gets the next injection opportunity.
   Acknowledgements fence ID publication. An abort drains accepted traffic
   and releases the failed wave only after CTA quiescence.
-- [The wave controller](wave.h) checks assignments, positions, epochs,
-  ranges and generation. [The reader](scan.h) handles setup, the six-slot
+- [The wave controller](../hybrid/hardware/andante/wave.h) checks assignments, positions, epochs,
+  ranges and generation. [The reader](../hybrid/hardware/andante/scan.h) handles setup, the six-slot
   Key ring, the eight-sector FIFO, optional peer throttling, private-port
   reservations and export. Staging and grant events follow the frame calendar.
   Each partition issues K64 every 16 cycles and returns results after 25 cycles
   under continuous service.
-- [Scoring and selection](score.h) evaluate both K64 halves with FP32
+- [Scoring and selection](../hybrid/hardware/andante/score.h) evaluate both K64 halves with FP32
   feedback using the baseline's double intermediates. The ordered reduction
   feeds stable radix selection. Equal scores favor larger IDs. Export keeps
   ascending ID order and pads each valid row to 512 words with −1.
