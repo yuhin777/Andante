@@ -11,7 +11,7 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for RTX 5080 profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Andante-Vortex cluster indexer proposal](doc/andante-vortex/proposal.md) and [supported instructions](doc/andante-vortex/supported_instructions.md) | Two-core cluster organization, 32-lane D=128 MXFP4 indexer, two shared merge engines and logical-ID delivery, dual-core broadcast rendezvous, and Vortex instruction encodings. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
-| [OpenBPU4 Tensor Core proposal](doc/openbpu4/proposal.md) and [supported instructions](doc/openbpu4/supported_instructions.md) | Four-core simulation and two-core Alveo U250 baseline clusters, eight-lane RV64 warps, M8 BF16/FP16/MXFP4 MMA, banked SMEM, decoupled DXA/commit barriers and [historical 32-lane prototype](integration/openbpu4/README.md). |
+| [OpenBPU4 Tensor Core proposal](doc/openbpu4/proposal.md), [supported instructions](doc/openbpu4/supported_instructions.md), and [module specifications](doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) | Four-core simulation and two-core Alveo U250 baseline clusters, eight-lane RV64 warps, M8 BF16/FP16/MXFP4 MMA, banked SMEM, decoupled DXA/commit barriers and [historical 32-lane prototype](integration/openbpu4/README.md). |
 | [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
@@ -73,7 +73,7 @@ Andante/
 │   ├── workloads.md                      # Shared workload descriptions
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
 │   ├── andante-vortex/                   # Vortex-based Andante cluster indexer proposal and instruction interface
-│   ├── openbpu4/                         # Baseline cluster architecture, U250 target and eight-lane warp ISA
+│   ├── openbpu4/                         # Baseline cluster architecture, U250 target, eight-lane warp ISA, and RTL module specifications (rtl_specs/)
 │   └── vortex_blackwell/                 # Vortex Tensor Core proposal and instruction interface
 ├── test/                                 # Testbenches, kernel replay, and synthesis checks
 ├── .gitattributes
