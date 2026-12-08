@@ -18,15 +18,6 @@ and experiment-specific overrides with each [local run](../experiments/run-recor
 
 ## Instruction validation and calibration
 
-Use `bash model/build.sh flashgpu-sim NEW_DIRECTORY` on Linux to regenerate
-instruction evidence for CSA. The build joins the [pinned RTX 5090 patches](rtx5090/)
-and [Andante simulator hooks](andante-sm120/). The `sm120-hybrid` and
-`andante-sm120` aliases select the same build. Use separate build directories
-for historical controls. Portable prediction and the CPU joint replay run
-independently of this toolchain.
-
-For software-only instruction checks, `rtx5090-csa` supports the
-[CSA prefix protocol](../experiments/level2-sm120/e04-validation/rtx5090/csa/).
-`rtx5090` and `release-forward` preserve the timing and functional publication
-targets. See [build prerequisites and profiles](rtx5090/) and
-[replay commands](../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md).
+Use the [FlashGPU-Sim tools](../tools/flashgpu-sim/) to regenerate instruction
+evidence. Portable prediction and CPU joint replay run independently of this
+toolchain. The old `model/build.sh` command forwards to the tool entry point.

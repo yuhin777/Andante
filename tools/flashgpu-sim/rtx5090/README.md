@@ -1,13 +1,13 @@
 # RTX 5090 instruction validation and calibration
 
-The [portable predictor](../hybrid/) runs independently of FlashGPU-Sim.
+The [portable predictor](../../../model/hybrid/) runs independently of FlashGPU-Sim.
 Use this toolchain to verify instruction behavior and regenerate calibration
 probes. The [combined build](../andante-sm120/) adds the Andante hooks.
 
 ## CSA software instruction probes
 
-Use `bash model/build.sh rtx5090-csa "$BUILD"` in a fresh directory for the
-[B32 prefill model](../hybrid/workloads/csa/service.md) and its [E4 validation procedure](../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
+Use `bash tools/flashgpu-sim/build.sh rtx5090-csa "$BUILD"` in a fresh directory for the
+[B32 prefill model](../../../model/hybrid/workloads/csa/service.md) and its [E4 validation procedure](../../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
 The target adds [CSA instruction support](csa.series) after the release
 patches and [MXF4NVF4 recognition](csa-timing.series) after the timing patches.
 It keeps the published `rtx5090` and `release-forward` patch sequences unchanged.
@@ -19,7 +19,7 @@ From a clean Andante checkout on Linux, use GCC 13, CUDA 13.2 (including `nvdisa
 
 ```bash
 export BUILD="$PWD/flashgpu-release"
-bash model/build.sh rtx5090 "$BUILD"
+bash tools/flashgpu-sim/build.sh rtx5090 "$BUILD"
 export SIM="$BUILD/simulator"
 (cd "$SIM" && sha256sum -c "$BUILD/runtime.sha256" "$BUILD/runtime-tools.sha256")
 ```
@@ -34,7 +34,7 @@ The build applies the [ordered compatibility patches](release.series) and writes
 | `paper-e5` | Published E5 prefill and decode captures | 1800 / 1800 / 1800 / 14001 |
 | `sparse-5090` | Andante sparse-attention profile | 2895 / 2895 / 2317 / 13801 |
 
-The board entry applies the [functional series](release.series) and the [common timing series](timing.series) from [patches/](patches/), and activates the scalar shared-word service rule in all three clock profiles. Build the functional-only baseline with `bash model/build.sh release-forward "$BUILD"` in a fresh directory. It verifies the library through `runtime.sha256`. Keep the library and its native instruction schedule helper together. Run `sha256sum -c "$BUILD/runtime-tools.sha256"` from the simulator directory to verify the helper. All three profiles retain the release's 5,500-cycle launch latency. To stage another copy after the build, run `bash model/rtx5090/stage.sh paper-e3 NEW_DIRECTORY "$SIM"` with the desired profile. [Replay instructions and acceptance gates](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)
+The board entry applies the [functional series](release.series) and the [common timing series](timing.series) from [patches/](patches/), and activates the scalar shared-word service rule in all three clock profiles. Build the functional-only baseline with `bash tools/flashgpu-sim/build.sh release-forward "$BUILD"` in a fresh directory. It verifies the library through `runtime.sha256`. Keep the library and its native instruction schedule helper together. Run `sha256sum -c "$BUILD/runtime-tools.sha256"` from the simulator directory to verify the helper. All three profiles retain the release's 5,500-cycle launch latency. To stage another copy after the build, run `bash tools/flashgpu-sim/rtx5090/stage.sh paper-e3 NEW_DIRECTORY "$SIM"` with the desired profile. [Replay instructions and acceptance gates](../../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)
 
 ## Instruction and shared-memory timing
 
@@ -44,7 +44,7 @@ For a scalar 32-bit shared load, each bank serves one distinct word per cycle. T
 
 The supported block-scaled MXFP4 K64 instruction uses a result latency of 25 cycles and an initiation interval of 16 cycles. The loader recovers compiler issue constraints from the executable's native function when it can verify its PTX correspondence. For a cubin without line data, the installed helper attempts a source-annotated reassembly and requires identical function text. An unavailable map leaves native issue gaps unknown. The decoded instruction retains its calibrated service parameters. The same verifier maps the supported dense E4M3 K32 instruction. It preserves native instruction order within the register-only sequences that it can prove. A warp can have one mapped tensor request waiting for a physical grant. The tensor unit checks the compiler’s minimum predecessor gap on the successful grant and records it for that warp. A new CTA starts with fresh warp state.
 
-Dense E4M3 K32 uses a 16-cycle shared dispatch interval and a 32-cycle recovery interval between K32 admissions on the same physical unit. This permits overlap with K64 from another warp. Dense BF16 K16 uses the ordinary tensor pipeline with a 32-cycle initiation interval. Both dense instructions use a 32-cycle result-latency assumption. Independent recovery, dependency and cross-warp tests exercise these model choices. [Timing probes](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/timing/) · [Joint replay protocol](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)
+Dense E4M3 K32 uses a 16-cycle shared dispatch interval and a 32-cycle recovery interval between K32 admissions on the same physical unit. This permits overlap with K64 from another warp. Dense BF16 K16 uses the ordinary tensor pipeline with a 32-cycle initiation interval. Both dense instructions use a 32-cycle result-latency assumption. Independent recovery, dependency and cross-warp tests exercise these model choices. [Timing probes](../../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/timing/) · [Joint replay protocol](../../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)
 
 ## Integrated RTX 5090 preset
 
@@ -70,13 +70,13 @@ The integrated preset uses seven timing assumptions for the RTX 5090. These set 
 
 ### Staging an integrated run
 
-Select the operating point that matches the hardware measurement. The `nominal` profile uses the upstream clock tuple. The `matpool` profile changes the four clock domains to 2,895/2,895/2,317/13,801 MHz. Both stage the checked-in opcode rules and interconnect companion. The active network uses the simulator's built-in crossbar. [Clock selection](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-clock/) · [Calibration protocol](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-calibration/)
+Select the operating point that matches the hardware measurement. The `nominal` profile uses the upstream clock tuple. The `matpool` profile changes the four clock domains to 2,895/2,895/2,317/13,801 MHz. Both stage the checked-in opcode rules and interconnect companion. The active network uses the simulator's built-in crossbar. [Clock selection](../../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-clock/) · [Calibration protocol](../../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-calibration/)
 
 From the repository root, stage either profile in a new directory.
 
 ```bash
-bash model/rtx5090/stage.sh nominal "$BUILD/nominal"
-bash model/rtx5090/stage.sh matpool "$BUILD/matpool"
+bash tools/flashgpu-sim/rtx5090/stage.sh nominal "$BUILD/nominal"
+bash tools/flashgpu-sim/rtx5090/stage.sh matpool "$BUILD/matpool"
 ```
 
 [upstream]: https://github.com/FlashGPU-Sim/FlashGPU-Sim/tree/b3378cb9585c7fda0a5088100f7c5cdb60f4b0bd/configs/SM120_RTX5090

@@ -2,7 +2,7 @@
 # Build native-only controls in an external directory. Never launch a marked binary.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-model=$(cd "${MODEL_DIR:-$here/../../../../../model/andante-sm120}" && pwd)
+model=$(cd "${MODEL_DIR:-$here/../../../../../tools/flashgpu-sim/andante-sm120}" && pwd)
 fi=$(cd "${1:?FlashInfer checkout}" && pwd)
 mkdir -p "${2:?Output directory}"
 out=$(cd "$2" && pwd)
@@ -12,7 +12,7 @@ cd "$out"
 python3 -B "$model/attention/adapt.py" "$fi/include" generated
 python3 -B "$here/generate.py" "$model/attention/persistent.cu" . "$@"
 cp "$here/stock.cu" .
-sha256sum "$model/../hybrid/hardware/andante/types.h" "$model"/attention/{persistent.cu,tile.h,panels.h,adapt.py} \
+sha256sum "$model/../../../model/hybrid/hardware/andante/types.h" "$model"/attention/{persistent.cu,tile.h,panels.h,adapt.py} \
   "$here"/{entry.cuh,stock.cu,generate.py,build.sh} generated/*.inc *.cu > sources.sha256
 nvcc --version > compiler.txt
 compile() {

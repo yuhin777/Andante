@@ -1,12 +1,12 @@
 # Andante SM120 for FlashGPU-Sim
 
-This target runs the [SM120 indexer](../../doc/andante-sm120/rtx5090.md)
+This target runs the [SM120 indexer](../../../doc/andante-sm120/rtx5090.md)
 alongside a persistent CUDA attention kernel. It starts from the
 [RTX 5090 baseline](../rtx5090/README.md), applies the release, CSA and
 timing series, then applies [the simulator hooks](runtime.patch) and copies
 the indexer sources into a fresh build. It uses the baseline `sparse-5090`
 clock, memory and native tensor profile. This is the
-[shared build](../hybrid/workloads/csa/) for unmarked CSA and marked Andante.
+[shared build](../../../model/hybrid/workloads/csa/) for unmarked CSA and marked Andante.
 A marked module cannot also issue native K64 instructions. The software-only
 targets omit the hooks.
 
@@ -19,12 +19,12 @@ The host tests need only Python and the C++ compiler. Add `--long` to
 512K context lengths with a synthetic memory backend.
 
 ```bash
-bash model/andante-sm120/tests/check.sh
+bash tools/flashgpu-sim/andante-sm120/tests/check.sh
 export CUDA_INSTALL_PATH=/usr/local/cuda-13.2
 export PATH="$CUDA_INSTALL_PATH/bin:$PATH"
 export BUILD="$PWD/flashgpu-andante"
-bash model/build.sh andante-sm120 "$BUILD"
-bash model/andante-sm120/tests/replay.sh "$BUILD" "$PWD/andante-controls"
+bash tools/flashgpu-sim/build.sh andante-sm120 "$BUILD"
+bash tools/flashgpu-sim/andante-sm120/tests/replay.sh "$BUILD" "$PWD/andante-controls"
 ```
 
 The build records artifact, patch, source, library and helper identities
@@ -43,7 +43,7 @@ Use the original unmarked launcher for native comparisons.
 
 ## Register a launch
 
-Follow the [PTX and descriptor contract](../../doc/andante-sm120/supported_ptx.md).
+Follow the [PTX and descriptor contract](../../../doc/andante-sm120/supported_ptx.md).
 Build one marked `sm_120a` entry with the original PTX 9.2 and cubin images
 in the same binary. Use one submit site and one wave sync site in the loop.
 Create the manifest after linking, then set `ANDANTE_MANIFEST` to its
@@ -66,7 +66,7 @@ every wave and finish with an all-omitted wave. Generations start at one.
 | 2 | Follower | Lower ordinal |
 | 3 | Omitted scan | Ignored, still participates in sync |
 
-`--schedule b32` derives the [170-ordinal mapping](../../doc/andante-sm120/analysis.md#2-finite-wave-model)
+`--schedule b32` derives the [170-ordinal mapping](../../../doc/andante-sm120/analysis.md#2-finite-wave-model)
 for the selected row count. The launcher supplies matching device tile
 pointers and buffers. A null pointer omits the scan. A scheduled tile with
 zero valid rows submits a descriptor. Each CTA consumes only its own
@@ -91,13 +91,13 @@ progress or final reports and never wait for a peer to advance or finish.
 All participants still meet at wave sync. The optional follower start delay
 is independent of this choice.
 
-If [L2 measurements](../../doc/andante-sm120/analysis.md#decision-tests)
+If [L2 measurements](../../../doc/andante-sm120/analysis.md#decision-tests)
 show that reader skew costs cache hits and stalls the scan, add
 `--peer-feedback` to `manifest.py create` for a controlled comparison.
 This sets the launch-wide boolean `peer_feedback`. Omitted fields in older
 manifests default to false. Keep the same pair placement and follower delay
 for both runs. With feedback enabled, paired scans report every 16 staged
-groups and at completion. The [192/128-group limits](../../doc/andante-sm120/rtx5090.md#optional-peer-feedback)
+groups and at completion. The [192/128-group limits](../../../doc/andante-sm120/rtx5090.md#optional-peer-feedback)
 gate new groups, and each peer waits for the other's final report before
 reporting local completion. Singletons always bypass feedback.
 
@@ -113,13 +113,13 @@ arrivals and remain required in both modes.
   and L2 path. A denied fragment gets the next injection opportunity.
   Acknowledgements fence ID publication. An abort drains accepted traffic
   and releases the failed wave only after CTA quiescence.
-- [The wave controller](../hybrid/hardware/andante/wave.h) checks assignments, positions, epochs,
-  ranges and generation. [The reader](../hybrid/hardware/andante/scan.h) handles setup, the six-slot
+- [The wave controller](../../../model/hybrid/hardware/andante/wave.h) checks assignments, positions, epochs,
+  ranges and generation. [The reader](../../../model/hybrid/hardware/andante/scan.h) handles setup, the six-slot
   Key ring, the eight-sector FIFO, optional peer throttling, private-port
   reservations and export. Staging and grant events follow the frame calendar.
   Each partition issues K64 every 16 cycles and returns results after 25 cycles
   under continuous service.
-- [Scoring and selection](../hybrid/hardware/andante/score.h) evaluate both K64 halves with FP32
+- [Scoring and selection](../../../model/hybrid/hardware/andante/score.h) evaluate both K64 halves with FP32
   feedback using the baseline's double intermediates. The ordered reduction
   feeds stable radix selection. Equal scores favor larger IDs. Export keeps
   ascending ID order and pads each valid row to 512 words with −1.

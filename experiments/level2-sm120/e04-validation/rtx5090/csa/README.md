@@ -14,7 +14,7 @@ outputs into the same local run before removing scratch.
 
 ## 1. Build and replay on a Linux CPU host
 
-Follow the [publication prerequisites](../../../../../model/rtx5090/README.md#build-the-publication-runtime).
+Follow the [publication prerequisites](../../../../../tools/flashgpu-sim/rtx5090/README.md#build-the-publication-runtime).
 Use Python 3.10 or newer. Set `FI` to FlashInfer at
 `4f3c43cf9029a5028fb0b8e039e91f75b44d6fee` with its submodules.
 Set `OBJECT` to the registered `attention.o`, `CAP` to the full
@@ -32,7 +32,7 @@ resolve both CUDA API libraries to the selected build.
 set -eo pipefail
 V="$PWD/experiments/level2-sm120/e04-validation/rtx5090"
 C="$V/csa"
-bash model/build.sh rtx5090-csa "$R/build"
+bash tools/flashgpu-sim/build.sh rtx5090-csa "$R/build"
 bash "$V/sparse/build.sh" --object "$OBJECT" "$R/apps"
 bash "$C/build.sh" "$FI" "$CAP" "$R/build" "$OBJECT" "$R/modules"
 bash "$C/run.sh" "$R/build" "$R/modules" "$CAP" "$R/joined" 2

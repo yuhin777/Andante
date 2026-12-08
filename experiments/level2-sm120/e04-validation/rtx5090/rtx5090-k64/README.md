@@ -2,7 +2,7 @@
 
 ## Reproduction
 
-Collect the native and simulated comparisons with the same probe executable. Record the native device UUID, driver, toolkit and clock policy, and the loaded simulator library hash. The probe uses the in-kernel SM clock. [Preset](../../../../../model/rtx5090/README.md) · [Simulator build](../../../../../model/rtx5090/#build-the-publication-runtime)
+Collect the native and simulated comparisons with the same probe executable. Record the native device UUID, driver, toolkit and clock policy, and the loaded simulator library hash. The probe uses the in-kernel SM clock. [Preset](../../../../../tools/flashgpu-sim/rtx5090/README.md) · [Simulator build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime)
 
 From the repository root on the RTX 5090 host, build the shared-runtime fatbinary and collect the native samples. Set `OUT` on each host to an absolute local run directory. Each command creates a fresh subdirectory.
 

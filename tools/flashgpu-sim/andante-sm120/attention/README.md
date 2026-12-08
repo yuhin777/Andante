@@ -6,7 +6,7 @@ same ordinal. Only launch it under the Andante simulator with a matching
 
 ## Build and check
 
-Run these commands from `model/andante-sm120` in a CUDA 13.2 build environment.
+Run these commands from `tools/flashgpu-sim/andante-sm120` in a CUDA 13.2 build environment.
 Set `FI` to a read-only [FlashInfer checkout at 4f3c43c](https://github.com/flashinfer-ai/flashinfer/tree/4f3c43cf9029a5028fb0b8e039e91f75b44d6fee)
 and `OUT` to a fresh absolute build directory outside the source tree.
 The adapter checks the three files from which it extracts native fragments.
@@ -72,7 +72,7 @@ The fault case poisons a scale visible only during the second scan. It checks
 that the already admitted consumer finishes both passes and that the failed
 tile never reaches mapping or attention. Discard all operator outputs on
 failure. The analytic check covers a small exact case. For general inputs, compare
-against the [original consumer](../../../experiments/level2-sm120/e04-validation/rtx5090/sparse/attention.cu)
+against the [original consumer](../../../../experiments/level2-sm120/e04-validation/rtx5090/sparse/attention.cu)
 with identical slots and `lse_scale = 1`.
 
 ## Launch contract
@@ -85,7 +85,7 @@ in `waves` and provide one final status word per ordinal. Each pointer and its
 input ranges must remain valid through consumption. Supply tile-relative
 query and output bases, request-relative page tables, separate page pools
 and disjoint writable ranges. Page entries are nonnegative and mapped slots
-fit signed 32 bits. Follow the [descriptor and residency contract](../../../doc/andante-sm120/supported_ptx.md).
+fit signed 32 bits. Follow the [descriptor and residency contract](../../../../doc/andante-sm120/supported_ptx.md).
 Use 384 threads, one CTA per participant, and the matching dynamic allocation.
 
 | Panels | Scratch byte offset | Dynamic shared bytes |
@@ -109,7 +109,7 @@ the math branch. The I/O group lowers its limit to 72 inside its branch.
 Each group restores 168 before reconvergence. Both arrangements use
 64,512 registers across the CTA. A low limit carried through a common
 loop header can force the compiler to spill math state in both branches.
-Compare the marked image with the [native controls](../../../experiments/level2-sm120/e05-operator/andante/README.md).
+Compare the marked image with the [native controls](../../../../experiments/level2-sm120/e05-operator/andante/README.md).
 
 The input query is already rotated. When its address is 16-byte aligned,
 each lane copies eight BF16 values at a time into the padded non-rotary

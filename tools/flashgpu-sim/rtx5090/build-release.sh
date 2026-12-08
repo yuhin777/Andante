@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Called by model/build.sh after it sets the CUDA and build dependency paths.
+# Called by tools/flashgpu-sim/build.sh after it sets the CUDA and build dependency paths.
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 series=("$here/release.series")
@@ -18,7 +18,7 @@ elif [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: model/build.sh {flashgpu-sim|rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: tools/flashgpu-sim/build.sh {flashgpu-sim|rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -49,7 +49,7 @@ if [[ -n $extension ]]; then
     git apply "$extension/runtime.patch"
     (cd "$extension" && sha256sum runtime.patch) >> "$out/patches.sha256"
     mkdir src/gpgpu-sim/andante
-    cp "$extension/runtime.h" "$here/../hybrid/hardware/andante/"*.h src/gpgpu-sim/andante/
+    cp "$extension/runtime.h" "$here/../../../model/hybrid/hardware/andante/"*.h src/gpgpu-sim/andante/
     cp "$extension/runtime.cc" src/gpgpu-sim/andante.cc
     cp "$extension/manifest.py" libcuda/
 fi

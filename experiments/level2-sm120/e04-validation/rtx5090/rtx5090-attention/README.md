@@ -24,6 +24,6 @@ Collect both output directories on one host. The following commands regenerate t
 
 ```bash
 v="$PWD/experiments/level2-sm120/e04-validation/rtx5090"
-python3 "$v/rtx5090-attention/predictions.py" "$BUILD/simulation" "$BUILD/native" --preset "$PWD/model/rtx5090" > "$BUILD/predictions.csv"
+python3 "$v/rtx5090-attention/predictions.py" "$BUILD/simulation" "$BUILD/native" --preset "$PWD/tools/flashgpu-sim/rtx5090" > "$BUILD/predictions.csv"
 python3 "$v/score-prefix.py" "$BUILD/predictions.csv" "$BUILD/native/blocks.jsonl" --pair 85 86
 ```

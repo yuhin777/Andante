@@ -2,7 +2,7 @@
 # Reuse the verified two-panel object from the tail build.
 set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-model=$(realpath "$here/../../../../../model/andante-sm120")
+model=$(realpath "$here/../../../../../tools/flashgpu-sim/andante-sm120")
 build=$(realpath "${1:?hybrid runtime}")
 tail=$(realpath "${2:?attention build}")
 capture=$(realpath "${3:?seed-713 capture}")

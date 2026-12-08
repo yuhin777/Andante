@@ -102,22 +102,22 @@ builds from the pinned attention object. Set `NATIVE85` to the
 Runtime and apps must have unused output directories.
 
 ```bash
-bash model/build.sh flashgpu-sim "$R/build"
+bash tools/flashgpu-sim/build.sh flashgpu-sim "$R/build"
 bash "$V/sparse/build.sh" --object "$OBJECT" "$R/apps"
 bash "$C/build.sh" "$FI" "$CAP" "$R/build" "$OBJECT" "$R/modules"
 bash "$C/run.sh" "$R/build" "$R/modules" "$CAP" "$R/joined" 2
 CSA_PARALLEL_WAVES=1 bash "$C/waves.sh" "$R/build" "$R/apps/attention_sim" "$HOLDOUT" "$R/waves"
-bash model/andante-sm120/tests/replay.sh "$R/build" "$R/controls"
+bash tools/flashgpu-sim/andante-sm120/tests/replay.sh "$R/build" "$R/controls"
 python3 -B -m unittest discover -v -s model/hybrid -t .
 for suite in "$C" "$H" "$H/../copy"; do
     python3 -B -m unittest discover -v -s "$suite"
 done
 python3 -B "$D/replay/test_diagnostics.py"
-bash model/andante-sm120/tests/check.sh --long
+bash tools/flashgpu-sim/andante-sm120/tests/check.sh --long
 ```
 
 Also run the [address and vector-store controls](../../e04-validation/rtx5090/csa/#1-build-and-replay-on-a-linux-cpu-host).
-For the two-CTA real-data check, first follow the [panel build and tail tests](../../../../model/andante-sm120/attention/)
+For the two-CTA real-data check, first follow the [panel build and tail tests](../../../../tools/flashgpu-sim/andante-sm120/attention/)
 with `BUILD=$R/build` and `OUT=$R/tail`. Reuse its two-panel object.
 Place the inputs at the following paths or link them there in the fresh
 scratch directory. Skip either link if the corresponding input is already

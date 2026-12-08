@@ -17,7 +17,7 @@ echo "1525ea46e4ad7d1b5c319a2e9a68ad80ff228c6c704580cd3cd0e521e4e0eef6  $BUILD/s
 For the historical integrated-model control, set `BUNDLE` to the portable simulator distribution with its manifests, loader, toolkit and launcher. For a source build use the [release runtime replay procedure](../rtx5090-joint/release-forward.md#joint-controls-on-the-frozen-build). The portable runner verifies the bundle and fixture, applies the same CPU affinity to both simulations, and enforces a 35-minute timeout per prefix. Run both simulations once. Set `BUILD` to an absolute work directory and `CPU_LIST` to eight CPUs available to both runs.
 
 ```bash
-bash "$PWD/model/rtx5090/stage.sh" matpool "$BUILD/config"
+bash "$PWD/tools/flashgpu-sim/rtx5090/stage.sh" matpool "$BUILD/config"
 config="$BUILD/config/gpgpusim.config"
 sha=24f61b8273942066c6a5a99fb7ea0111b65a196b7a786d05683a338ac2980c51
 for q in 84 86; do

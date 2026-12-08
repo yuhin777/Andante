@@ -45,7 +45,7 @@ Copy the verified capture and launchers to the appropriate hosts. For independen
 
 ## Replay a freshly built launcher
 
-Set `BUILD` to the [publication runtime build](../../../../../model/rtx5090/#build-the-publication-runtime), `APPS` to the launcher build above, and `RUN` to a fresh absolute E4 results directory. Supply the verified full seed-713 fixture on the simulator host. Record all identities and run the first-query numerical check in a fresh simulator process.
+Set `BUILD` to the [publication runtime build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime), `APPS` to the launcher build above, and `RUN` to a fresh absolute E4 results directory. Supply the verified full seed-713 fixture on the simulator host. Record all identities and run the first-query numerical check in a fresh simulator process.
 
 ```bash
 SIM="$BUILD/simulator"

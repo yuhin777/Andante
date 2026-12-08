@@ -11,7 +11,7 @@ revision=34be0b5854ea9bbf6e7a96da67d9b93f0d2f6ef3
 test "$(git -C "$historical" rev-parse HEAD)" = "$revision"
 git -C "$historical" diff --exit-code "$revision" -- model/flashgpu-sm120.patch
 model="$historical/model"
-preset=$(realpath "${5:-$here/../../../../../model/rtx5090}")
+preset=$(realpath "${5:-$here/../../../../../tools/flashgpu-sim/rtx5090}")
 sim=$(realpath "$1")
 capture=$(realpath "$2")
 app=$(realpath "$3")

@@ -2,7 +2,7 @@
 
 For standalone workload prediction and native holdouts, follow the [hybrid experiments](../../hybrid/).
 
-For instruction validation and calibration, build FlashGPU-Sim on Linux and select the protocol below. The joint protocol runs the published GEMM, prefill and decode captures and Andante sparse-attention prefixes using one runtime. It checks numerical output, launch geometry and timing for each workload. [Model build and clock profiles](../../../../model/rtx5090/) · [Joint replay commands](rtx5090-joint/release-forward.md)
+For instruction validation and calibration, build FlashGPU-Sim on Linux and select the protocol below. The joint protocol runs the published GEMM, prefill and decode captures and Andante sparse-attention prefixes using one runtime. It checks numerical output, launch geometry and timing for each workload. [Model build and clock profiles](../../../../tools/flashgpu-sim/rtx5090/) · [Joint replay commands](rtx5090-joint/release-forward.md)
 
 | Workload | Procedure |
 | --- | --- |

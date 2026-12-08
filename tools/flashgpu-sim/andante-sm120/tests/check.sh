@@ -2,7 +2,7 @@
 # Run the standalone hardware tests followed by panel and image contracts.
 set -euo pipefail
 cd "$(dirname "$0")"
-bash ../../hybrid/hardware/check.sh "$@"
+bash ../../../../model/hybrid/hardware/check.sh "$@"
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
 "${CXX:-g++}" -std=c++17 -O3 -Wall -Wextra -Werror -pedantic \

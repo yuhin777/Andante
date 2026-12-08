@@ -1,6 +1,6 @@
 # Andante B32 experiment
 
-Use the [persistent consumer](../../../../model/andante-sm120/attention/README.md) with 170 independent readers, eight rows per tile, six Key slots and two KV panels. Progress feedback is disabled. Each request appends 1,024 queries to resident history. Final lengths include the appended rows. The fixture uses seed 713, 64 heads, a 128-entry local list and Top-512 compressed entries. The native controls run on one SM120 GPU. Simulator markers must only execute under FlashGPU-Sim.
+Use the [persistent consumer](../../../../tools/flashgpu-sim/andante-sm120/attention/README.md) with 170 independent readers, eight rows per tile, six Key slots and two KV panels. Progress feedback is disabled. Each request appends 1,024 queries to resident history. Final lengths include the appended rows. The fixture uses seed 713, 64 heads, a 128-entry local list and Top-512 compressed entries. The native controls run on one SM120 GPU. Simulator markers must only execute under FlashGPU-Sim.
 
 ## Inputs and build
 
@@ -18,7 +18,7 @@ set -euo pipefail
 root=$PWD
 d=$root/experiments/level2-sm120/e05-operator/andante
 base=$root/experiments/level1-rtx5090/shared-baseline
-model=$root/model/andante-sm120
+model=$root/tools/flashgpu-sim/andante-sm120
 export PYTHONPATH="$base:$FI${PYTHONPATH:+:$PYTHONPATH}"
 mkdir -p "$OUT"/{selector,fixtures}
 cp "$d"/selector/* "$OUT/selector/"
@@ -90,4 +90,4 @@ Pass the same arm names to `native/build.sh` after its output directory and `nat
 | `late_one`, `late_two` | Delay the eighth math warp at each final release. Check a shared canary after the real free barrier. |
 | `schedule` | Carry the previous tile pointer through a 26-wave schedule and stage descriptors. A local row check takes the place of simulated admission. |
 
-These controls isolate software costs. Only the normal two-panel, runtime-mapped, synchronized path supplies the main estimate. For marked instruction replay follow the [attention image and tail procedure](../../../../model/andante-sm120/attention/README.md). Check the PTX and SASS separately for local spills and tensor instructions.
+These controls isolate software costs. Only the normal two-panel, runtime-mapped, synchronized path supplies the main estimate. For marked instruction replay follow the [attention image and tail procedure](../../../../tools/flashgpu-sim/andante-sm120/attention/README.md). Check the PTX and SASS separately for local spills and tensor instructions.

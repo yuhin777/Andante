@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../hybrid/hardware/andante/types.h"
+#include "../../../../model/hybrid/hardware/andante/types.h"
 
 namespace andante {
 

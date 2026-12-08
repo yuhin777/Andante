@@ -4,7 +4,7 @@ The [SM120 architecture](rtx5090.md) assigns the current scan to an autonomous i
 
 ## 1. Execution model
 
-Use the [RTX 5090 publication build](../../model/rtx5090/README.md#build-the-publication-runtime) with the `sparse-5090` profile. Register the persistent entry, participant count, wave assignments, dispatch settings `(R,d)` and panel count `N` before launch. The kernel receives the same schedule or derives it from the same parameters. Kernel arguments supply the cache epoch, input planes, ID ranges, page tables, KV caches, sink, mapping workspace and output ranges. Account for all device accesses to this metadata.
+Use the [RTX 5090 publication build](../../tools/flashgpu-sim/rtx5090/README.md#build-the-publication-runtime) with the `sparse-5090` profile. Register the persistent entry, participant count, wave assignments, dispatch settings `(R,d)` and panel count `N` before launch. The kernel receives the same schedule or derives it from the same parameters. Kernel arguments supply the cache epoch, input planes, ID ranges, page tables, KV caches, sink, mapping workspace and output ranges. Account for all device accesses to this metadata.
 
 The launch manifest boolean `peer_feedback` defaults to false. Use `--peer-feedback` when generating the manifest to enable [peer progress and final reports](rtx5090.md#optional-peer-feedback) for all paired scans. By default readers issue independently after admission with no peer reports, holds or final waits. Singletons always bypass feedback. The setting leaves pair assignments, descriptor fields, follower delay and collective wave release unchanged.
 
@@ -24,7 +24,7 @@ Use the [registered attention image](../../experiments/level2-sm120/e04-validati
 | Panel fill | `cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint` with `createpolicy.fractional.L2::evict_first.b64`. Each issuing lane copies 448 B. Count only active transfers. Exercise [proxy ordering and partial masks](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/bulk-read-lanes.cu#L20-L45). |
 | Panel synchronization | `mbarrier.init.shared::cta.b64`, `mbarrier.arrive.expect_tx.shared::cta.b64`, `mbarrier.try_wait.parity.shared::cta.b64` and `fence.proxy.async.shared::cta`. Follow [panel phase and release rules](rtx5090.md#kv-panel-lifetime). |
 | CTA coordination | Preserve named `barrier.cta.arrive` and `barrier.cta.sync` participant counts. Check register allocation and spills independently of `setmaxnreg.dec.sync.aligned.u32` and `setmaxnreg.inc.sync.aligned.u32`. |
-| Native indexer control | Use [block-scaled MXFP4 K64](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/mxf4-fragments.cu#L16-L26) for native comparisons. Check both intermediate and final FP32 bits. The [functional patch](../../model/rtx5090/patches/artifact-mma-mxf4-k64.patch#L196-L212) uses double intermediates. Native bit equivalence needs separate evidence. |
+| Native indexer control | Use [block-scaled MXFP4 K64](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/mxf4-fragments.cu#L16-L26) for native comparisons. Check both intermediate and final FP32 bits. The [functional patch](../../tools/flashgpu-sim/rtx5090/patches/artifact-mma-mxf4-k64.patch#L196-L212) uses double intermediates. Native bit equivalence needs separate evidence. |
 
 ## 3. Simulator controls
 
@@ -43,9 +43,9 @@ A zero submit result confirms admission while the scan runs asynchronously. Stor
 
 Compile the simulator kernel with volatile inline PTX markers and a compiler memory clobber. Use `mov.u32 status, desc` for submission and `cvt.u32.u64 status, generation` for sync. Supply the scratch offset and initial generation as runtime parameters. Keep the operands live. Only the simulator may launch this entry. Require a launch manifest binding each marker to the PTX and cubin hashes, entry, original PTX byte offset, operation, predicate and typed operands. Reject missing, mismatched or ambiguous sites before issuing the kernel.
 
-Promote only registered sites during decode, before folding or reordering. Preserve register dependencies and ordering across each site. Execute and charge the control once in place of its marker. Check the assembled image for both attention passes, the persistent loop and the status-dependent paths. Constant folding of a marker can remove live work. Reject resource and timing results if the compiler eliminated a required path. Use the original images for resource accounting and [native issue verification](../../model/rtx5090/patches/artifact-k64-native-issue.patch#L81-L90).
+Promote only registered sites during decode, before folding or reordering. Preserve register dependencies and ordering across each site. Execute and charge the control once in place of its marker. Check the assembled image for both attention passes, the persistent loop and the status-dependent paths. Constant folding of a marker can remove live work. Reject resource and timing results if the compiler eliminated a required path. Use the original images for resource accounting and [native issue verification](../../tools/flashgpu-sim/rtx5090/patches/artifact-k64-native-issue.patch#L81-L90).
 
-PTX overrides and reordering disable that guide. The [tensor mapper](../../model/rtx5090/patches/artifact-typed-tensor-handoff.patch#L57-L75) rejects a function with unanchored MMA instructions, including K16. Report uncovered issue gaps as unknown and identify the timing model used. Run the native control through its original launcher.
+PTX overrides and reordering disable that guide. The [tensor mapper](../../tools/flashgpu-sim/rtx5090/patches/artifact-typed-tensor-handoff.patch#L57-L75) rejects a function with unanchored MMA instructions, including K16. Report uncovered issue gaps as unknown and identify the timing model used. Run the native control through its original launcher.
 
 ## 4. Submission descriptor
 

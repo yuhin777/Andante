@@ -103,6 +103,6 @@ components independently of the instruction runtime.
   when workload inputs or hardware assumptions change. The portable pass
   verifies and composes those schedules.
 
-The [FlashGPU-Sim build](../rtx5090/) is an offline source of instruction
+The [FlashGPU-Sim build](../../tools/flashgpu-sim/rtx5090/) is an offline source of instruction
 validation and calibration evidence. Its runtime, log parsers, marker
 protocols and paper-specific gates live outside the prediction interface.

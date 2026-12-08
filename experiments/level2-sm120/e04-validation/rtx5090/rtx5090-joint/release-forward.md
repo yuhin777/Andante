@@ -1,6 +1,6 @@
 # Run the release-forward experiment
 
-Build the publication runtime and all three clock profiles through the repository entry on Linux. Set `BUILD` to a new directory and use the toolchain listed in the build guide. [Build prerequisites and archive identity](../../../../../model/rtx5090/#build-the-publication-runtime) · [RTX 5090 workload and clock protocol](../rtx5090-calibration/protocol.md)
+Build the publication runtime and all three clock profiles through the repository entry on Linux. Set `BUILD` to a new directory and use the toolchain listed in the build guide. [Build prerequisites and archive identity](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) · [RTX 5090 workload and clock protocol](../rtx5090-calibration/protocol.md)
 
 ```bash
 export BUILD="$PWD/flashgpu-release"
@@ -8,12 +8,12 @@ export CUDA_INSTALL_PATH=${CUDA_INSTALL_PATH:-/usr/local/cuda-13.2}
 export PATH="$CUDA_INSTALL_PATH/bin:$PATH"
 export V="$PWD/experiments/level2-sm120/e04-validation/rtx5090" J="$PWD/experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint"
 export SHARED="$V/sparse" E1="$V/sparse/e1"
-bash model/build.sh rtx5090 "$BUILD"
+bash tools/flashgpu-sim/build.sh rtx5090 "$BUILD"
 export SIM="$BUILD/simulator" E3="$BUILD/paper-e3" E5="$BUILD/paper-e5" BOARD="$BUILD/sparse-5090"
 (cd "$SIM" && sha256sum -c "$BUILD/runtime.sha256" "$BUILD/runtime-tools.sha256")
 ```
 
-The build checks the publisher's simulator bytes, applies the [functional](../../../../../model/rtx5090/release.series) and [timing](../../../../../model/rtx5090/timing.series) series in order, and records the resulting source and library identities. To run the functional-only model, select `release-forward` in place of `rtx5090`, verify just `runtime.sha256`, use `ec3f67c99f4956d350ea97ae5a2c84b947b7d4b710bc1150598246cbba06f18a` for the functional sparse preset below, and omit `--shared-word-service` from the scoring commands. For a per-instruction diagnosis, use a separate build for each prefix of the series and record the applied patches, source hash manifest and library hash alongside that round's controls. Use absolute paths for the replay inputs and set `OUT` to a new absolute run directory under the main checkout’s `experiments/level2-sm120/e04-validation/results/`.
+The build checks the publisher's simulator bytes, applies the [functional](../../../../../tools/flashgpu-sim/rtx5090/release.series) and [timing](../../../../../tools/flashgpu-sim/rtx5090/timing.series) series in order, and records the resulting source and library identities. To run the functional-only model, select `release-forward` in place of `rtx5090`, verify just `runtime.sha256`, use `ec3f67c99f4956d350ea97ae5a2c84b947b7d4b710bc1150598246cbba06f18a` for the functional sparse preset below, and omit `--shared-word-service` from the scoring commands. For a per-instruction diagnosis, use a separate build for each prefix of the series and record the applied patches, source hash manifest and library hash alongside that round's controls. Use absolute paths for the replay inputs and set `OUT` to a new absolute run directory under the main checkout’s `experiments/level2-sm120/e04-validation/results/`.
 
 ## Functional gates
 

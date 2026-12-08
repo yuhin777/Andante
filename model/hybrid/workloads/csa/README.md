@@ -18,21 +18,21 @@ The [experiment](../../../../experiments/level2-sm120/hybrid/csa/) prepares
 requests and scores held-out observations separately.
 
 To regenerate instruction calibration and validation evidence, run
-`bash model/build.sh flashgpu-sim "$BUILD"` on Linux using the
-[publication prerequisites](../../../rtx5090/README.md#build-the-publication-runtime).
-The [source loader](../../../rtx5090/release-source.py) verifies the FlashGPU-Sim
+`bash tools/flashgpu-sim/build.sh flashgpu-sim "$BUILD"` on Linux using the
+[publication prerequisites](../../../../tools/flashgpu-sim/rtx5090/README.md#build-the-publication-runtime).
+The [source loader](../../../../tools/flashgpu-sim/rtx5090/release-source.py) verifies the FlashGPU-Sim
 publication archive from Zenodo record 21537301. The shared order is
 `release.series`, `csa.series`, `timing.series`, `csa-timing.series`, then the
-[Andante runtime](../../../andante-sm120/runtime.patch). Preserve the source,
+[Andante runtime](../../../../tools/flashgpu-sim/andante-sm120/runtime.patch). Preserve the source,
 patch, library, helper and profile hashes. The `andante-sm120` alias selects
 this same build. The software-only targets remain available for regression.
 
 Use the same runtime and `sparse-5090` profile for unmarked CSA and marked
 Andante kernels. An unmarked image keeps native K64. A marked image binds
-the original PTX and cubin through its [manifest](../../../andante-sm120/manifest.py).
+the original PTX and cubin through its [manifest](../../../../tools/flashgpu-sim/andante-sm120/manifest.py).
 The verifier rejects a native K64 instruction anywhere in the marked PTX
 module. The supported consumer uses K16 and K32. Never execute markers on
-a real device. [Simulator admission and replay](../../../andante-sm120/README.md)
+a real device. [Simulator admission and replay](../../../../tools/flashgpu-sim/andante-sm120/README.md)
 
 | Layer | Inputs | Result and evidence |
 | --- | --- | --- |
