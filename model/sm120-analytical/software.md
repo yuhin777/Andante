@@ -196,7 +196,7 @@ subsets per row. Linear locality selects the last visible keys. Untimed
 per-request pool, excluding padding. The model computes exact within-grid
 set cardinality for those inputs. It summarizes that union as an interval
 for cache service, losing page ordering, holes and exact inter-grid reuse.
-Short native cache panels model valid traffic and padded arithmetic. The
-native kernel may also gather dummy slots for masked positions. These
+The [phase model](phases.md) charges padded arithmetic and reads of the
+shared zero row in masked slots of short native panels. These
 predictions do not certify IDs, page translation, numerical agreement,
 compiler schedules or measured kernel latency.

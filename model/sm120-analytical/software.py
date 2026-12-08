@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 
+from phases import native_h64
 from schema import Node, Traffic, Unsupported
 
 
@@ -622,19 +623,15 @@ def consume(w, hw, first, rows, deps, prefix, mode, *, indices=None, ctas=None):
     qk = panels*32*64*512//2048
     xv_rope = panels*32*64*64//2048
     xv_fp8 = panels*32*64*448//4096
-    # KV staging + reads, eight warp reads of each Q and weight row,
-    # inter-warp maxima, dequantization and the online denominator update.
-    shared = (rows*65536 + panels*(64*(448*3+8+8) + 8*32*448*2 +
-              9*32*64*(7+2) + 2*32*8*4 + (2*8192 if persistent else 0)))
-    work = dict(bf16=qk+xv_rope, fp8=xv_fp8, shared=shared,
-                ffma=panels*(64*448 + 32*64*(4+7*2) + 32*512*2)//32 + rows*1024,
-                sfu=panels*(32*64 + 32 + 7*32)//32 + rows*4,
-                shuffle=panels*8*2*2*2, imad=panels*64*4//32,
-                other=panels*(64*448 + 32*64*7)//32,
-                barriers=panels*(2+7+2) + rows*2*7)
+    padding = panels*64 - 2*(main+extra)
+    if padding and not persistent:
+        traffic.append(_mem("attention_zero", padding*712, 584))
+    work, floor, phase_stats = native_h64(hw, rows, panels,
+                                          persistent_depth=w.panels if persistent else 0,
+                                          persistent_ctas=ctas if persistent else None)
     add("attention", "attention", ctas if persistent else 2*rows, work, traffic,
         threads=384, regs=168, smem=allocation, depth=w.panels,
-        stats=dict(attention_rows=rows, attention_panels=panels,
+        floor=floor, stats=dict(**phase_stats, attention_rows=rows, attention_panels=panels,
                    local_entries=main, compressed_entries=extra,
                    unique_compressed=extra_set, qk_bf16=qk, pv_bf16=xv_rope, pv_fp8=xv_fp8,
                    address_rows=rows if w.addresses is not None else 0))
