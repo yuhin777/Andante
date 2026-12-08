@@ -127,6 +127,10 @@ def demands(node, h, cache, first, last):
                  shared=w["shared"] * frac / (sms * h["shared_bw"]),
                  critical=node.floor, sync=w["barriers"] * h["barrier"] / node.ctas)
     local.update({k: cost[k] for k in ALU})
+    # Test a shared front end. Tensor dispatch reserves its grant slots,
+    # while non-MMA instructions need one partition issue slot each.
+    scalar = sum(w[k] for k in ALU + ("other",)) * frac / (sms * h["issue_rate"])
+    local["dispatch"] = local["tensor"] + scalar
     traffic = memory(node, cache, first, last, count, h)
     reads, writes = traffic["reads"], traffic["stores"]
     l2 = 32 * (reads + writes)
