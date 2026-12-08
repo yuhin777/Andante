@@ -24,27 +24,27 @@ flowchart TB
     subgraph Core0["Core 0 (mhartid = 0, SIMT_Width = 8, Warp_Max = 8)"]
         IR0["32 KiB I-RAM"] --> RV0["8-lane RV64 SIMT Core"]
         RV0 <--> L10["16 KiB Private L1D"]
-        RV0 <--> SM0["64 KiB 32-bank SMEM"]
+        RV0 <-->|"LSU"| SM0["64 KiB 32-bank SMEM"]
         RV0 --> DXA0["8-entry DXA (8 x 64 B bursts)"]
         RV0 --> MMA0["4-record MMA (8 commit) + 16-slot Barrier"]
         DXA0 -->|"128 B line"| SM0
-        SM0 <--> DOT0["P = 2 Paired Dot Units (2 K16 + 2 K64)"]
+        SM0 --> DOT0["P = 2 Paired Dot Units (2 K16 + 2 K64)"]
         MMA0 --> DOT0
         DOT0 <--> TM0["64 KiB 4-row-group TMEM (L_rd = 3, L_ACK = 3)"]
-        RV0 <-->|"Window / LSU"| TM0
+        RV0 <-->|"8x16 window"| TM0
     end
 
     subgraph Core1["Core 1 (mhartid = 1, SIMT_Width = 8, Warp_Max = 8)"]
         IR1["32 KiB I-RAM"] --> RV1["8-lane RV64 SIMT Core"]
         RV1 <--> L11["16 KiB Private L1D"]
-        RV1 <--> SM1["64 KiB 32-bank SMEM"]
+        RV1 <-->|"LSU"| SM1["64 KiB 32-bank SMEM"]
         RV1 --> DXA1["8-entry DXA (8 x 64 B bursts)"]
         RV1 --> MMA1["4-record MMA (8 commit) + 16-slot Barrier"]
         DXA1 -->|"128 B line"| SM1
-        SM1 <--> DOT1["P = 2 Paired Dot Units (2 K16 + 2 K64)"]
+        SM1 --> DOT1["P = 2 Paired Dot Units (2 K16 + 2 K64)"]
         MMA1 --> DOT1
         DOT1 <--> TM1["64 KiB 4-row-group TMEM (L_rd = 3, L_ACK = 3)"]
-        RV1 <-->|"Window / LSU"| TM1
+        RV1 <-->|"8x16 window"| TM1
     end
 
     L10 <--> L2["128 KiB Non-blocking Cluster L2 (16 MSHRs, 64 B/cycle)"]
@@ -56,7 +56,7 @@ flowchart TB
 
 | Core physical address range (exclusive end) | Target resource and translation | M3 layout and behavior |
 | --- | --- | --- |
-| `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)` | `64 KiB` private 32-bank SMEM | Uncached; shared by LSU, DXA, TC, and reserved Andante port; holds on-chip M3 softmax BF16 `P` weights. |
+| `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)` | `64 KiB` private 32-bank SMEM | Uncached; shared by LSU, DXA, and TC (`TC > DXA > LSU`); holds on-chip M3 softmax BF16 `P` weights. |
 | `[0x0000_0000_8000_0000, 0x0000_0000_8000_8000)` | `32 KiB` preloaded on-chip I-RAM | `0x8000_0000` reset vector, `0x8000_4000` completion loop; out-of-range fetches fault; zero AXI4 instruction refills. |
 | `[0x0000_0001_0000_0000, 0x0000_0001_0000_0000 + ddr_bytes)` | Shared global DDR (`axi_addr = data_buffer + (paddr - 0x1_0000_0000)`) | M3 shared `74,496 B` input pool at `0x1_0000_0000` (`768 B` Q + `49,152 B` case-0/case-1 MXFP4 Keys + `12,288 B` BF16 Keys + `12,288 B` BF16 Values); shared constants at `0x1_0002_0000`; `1 MiB` per-core private workspace at `0x1_0080_0000 + mhartid * 0x0010_0000` (results at `+0x0000`, stacks at `+0x10000`). |
 
