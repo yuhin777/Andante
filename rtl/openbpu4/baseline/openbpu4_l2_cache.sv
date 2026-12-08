@@ -1,0 +1,514 @@
+// Cluster L2. One lookup or fanout grant per cycle, independently draining AXI IDs.
+module openbpu4_l2_cache
+  import openbpu4_pkg::*;
+#(
+  parameter int NUM_CORES = 4,
+  parameter int L2_BYTES  = 262144
+) (
+  input  logic                          clk,
+  input  logic                          rst_n,
+  input  logic                          launch_clear_i,
+  input  logic                          abort_i,
+  input  logic [63:0]                   data_buffer_i,
+  input  logic [NUM_CORES-1:0]          dxa_rd_req_valid,
+  output logic [NUM_CORES-1:0]          dxa_rd_req_ready,
+  input  dxa_l2_rd_req_t [NUM_CORES-1:0] dxa_rd_req,
+  output logic [NUM_CORES-1:0]          dxa_rd_rsp_valid,
+  input  logic [NUM_CORES-1:0]          dxa_rd_rsp_ready,
+  output dxa_l2_rd_rsp_t [NUM_CORES-1:0] dxa_rd_rsp,
+  input  logic [NUM_CORES-1:0]          l1d_rd_req_valid,
+  output logic [NUM_CORES-1:0]          l1d_rd_req_ready,
+  input  l1d_l2_rd_req_t [NUM_CORES-1:0] l1d_rd_req,
+  output logic [NUM_CORES-1:0]          l1d_rd_rsp_valid,
+  input  logic [NUM_CORES-1:0]          l1d_rd_rsp_ready,
+  output l1d_l2_rd_rsp_t [NUM_CORES-1:0] l1d_rd_rsp,
+  input  logic [NUM_CORES-1:0]          l1d_wr_req_valid,
+  output logic [NUM_CORES-1:0]          l1d_wr_req_ready,
+  input  l1d_l2_wr_req_t [NUM_CORES-1:0] l1d_wr_req,
+  output logic [NUM_CORES-1:0]          l2_core_wr_drained_o,
+  output logic                          l2_drained_o,
+  output logic [31:0]                   l2_hit_cnt_o,
+  output logic [31:0]                   l2_miss_cnt_o,
+  output logic [31:0]                   l2_dxa_hit_cnt_o,
+  output logic [31:0]                   l2_l1d_hit_cnt_o,
+  output logic                          l2_axi_err_valid_o,
+  output logic                          l2_axi_err_is_wr_o,
+  output logic [63:0]                   l2_axi_err_addr_o,
+  output logic           m_axi_arvalid,
+  input  logic           m_axi_arready,
+  output logic [3:0]     m_axi_arid,
+  output logic [63:0]    m_axi_araddr,
+  output logic [7:0]     m_axi_arlen,
+  output logic [2:0]     m_axi_arsize,
+  output logic [1:0]     m_axi_arburst,
+  input  logic           m_axi_rvalid,
+  output logic           m_axi_rready,
+  input  logic [3:0]     m_axi_rid,
+  input  logic [511:0]   m_axi_rdata,
+  input  logic [1:0]     m_axi_rresp,
+  input  logic           m_axi_rlast,
+  output logic           m_axi_awvalid,
+  input  logic           m_axi_awready,
+  output logic [3:0]     m_axi_awid,
+  output logic [63:0]    m_axi_awaddr,
+  output logic [7:0]     m_axi_awlen,
+  output logic [2:0]     m_axi_awsize,
+  output logic [1:0]     m_axi_awburst,
+  output logic           m_axi_wvalid,
+  input  logic           m_axi_wready,
+  output logic [511:0]   m_axi_wdata,
+  output logic [63:0]    m_axi_wstrb,
+  output logic           m_axi_wlast,
+  input  logic           m_axi_bvalid,
+  output logic           m_axi_bready,
+  input  logic [3:0]     m_axi_bid,
+  input  logic [1:0]     m_axi_bresp
+);
+
+  localparam int Sets = L2_BYTES / (4 * 64);
+  localparam int SetW = $clog2(Sets);
+  localparam int CoreW = NUM_CORES > 1 ? $clog2(NUM_CORES) : 1;
+  localparam int Ports = NUM_CORES * 3;
+  localparam int PortW = $clog2(Ports);
+  typedef logic [SetW-1:0] set_t;
+  typedef logic [CoreW-1:0] core_t;
+  typedef logic [PortW-1:0] port_t;
+  typedef logic [NUM_CORES-1:0] cores_t;
+  typedef logic [3:0] id_t;
+  typedef struct packed {
+    logic dxa;
+    logic [2:0] tag;
+  } dest_t;
+  typedef struct packed {
+    logic [57:0] line;
+    logic [1:0] way;
+    core_t core;
+    dest_t primary;
+    dest_t [NUM_CORES-1:0] secondary;
+  } miss_t;
+  typedef struct packed {
+    core_t core;
+    l1d_l2_wr_req_t req;
+  } write_t;
+
+  logic [Sets-1:0][3:0] valid_q;
+  logic [Sets-1:0][2:0] plru_q;
+  logic [57:SetW] tags [4][Sets];
+  logic [511:0] data [4][Sets];
+
+  // Separate control from the unreset payload memories. An installed line
+  // can be evicted while its original data is still needed by a waiter.
+  logic [15:0] live_q, ar_sent_q, returned_q, installed_q, primary_q;
+  cores_t [15:0] secondary_q;
+  miss_t miss_q [16];
+  logic [511:0] returned_data [16];
+  id_t ar_rr_q, held_id_q, fill_rr_q, fill_id, free_id;
+  logic ar_held_q, fill, install;
+  logic [15:0] can_fill;
+  logic take_primary;
+  cores_t take_secondary;
+  dest_t [NUM_CORES-1:0] reply_dest;
+  cores_t dxa_q, l1d_q, dxa_space, l1d_space, enq_dxa, enq_l1d;
+  logic [511:0] reply_data;
+
+  logic [15:0] wr_live_q, aw_sent_q, w_sent_q;
+  write_t wr_q [16];
+  id_t wr_fifo [16];
+  id_t head_q, next_q, wr_id, free_wr;
+  logic [4:0] queued_q;
+  logic [NUM_CORES-1:0][4:0] wr_pending_q;
+  logic aw_fire, w_fire, pop, read_err, write_err;
+
+  typedef struct packed {
+    logic present, write;
+    dest_t dest;
+    core_t core;
+    logic [57:0] line;
+  } req_t;
+  req_t requests [Ports];
+  req_t grant;
+  port_t arb_rr_q, grant_port;
+  logic [Ports-1:0] eligible, has_miss;
+  logic [Ports-1:0][3:0] hit_vec;
+  id_t [Ports-1:0] match_id;
+  logic enabled, accept, wr_accept, read_hit, alloc, join_miss;
+  logic [1:0] way;
+  set_t index;
+
+  // Each tree bit points to the less recently used child.
+  function automatic logic [1:0] victim(input logic [3:0] valid, input logic [2:0] tree);
+    logic [1:0] choice;
+    choice = {tree[2], tree[2] ? tree[1] : tree[0]};
+    for (int i = 3; i >= 0; i--) begin
+      if (!valid[i]) choice = 2'(i);
+    end
+    return choice;
+  endfunction
+
+  function automatic logic [2:0] touch(input logic [2:0] tree, input logic [1:0] choice);
+    logic [2:0] next_tree;
+    next_tree = tree;
+    next_tree[2] = !choice[1];
+    next_tree[choice[1] ? 1 : 0] = !choice[0];
+    return next_tree;
+  endfunction
+
+  assign enabled = rst_n && !launch_clear_i && !abort_i;
+  assign dxa_rd_rsp_valid = dxa_q & {NUM_CORES{enabled}};
+  assign l1d_rd_rsp_valid = l1d_q & {NUM_CORES{enabled}};
+  assign dxa_space = ~dxa_q | dxa_rd_rsp_ready;
+  assign l1d_space = ~l1d_q | l1d_rd_rsp_ready;
+
+  // A second waiter for the primary's port gets its own grant. Distinct
+  // response registers can receive the same line on a single edge.
+  always_comb begin
+    can_fill = '0;
+    free_id = '0;
+    free_wr = '0;
+    for (int m = 15; m >= 0; m--) begin
+      if (!live_q[m]) free_id = id_t'(m);
+      if (!wr_live_q[m]) free_wr = id_t'(m);
+      if (live_q[m] && returned_q[m]) begin
+        can_fill[m] = !installed_q[m] ||
+          (primary_q[m] && (miss_q[m].primary.dxa ? dxa_space[miss_q[m].core]
+                                                 : l1d_space[miss_q[m].core]));
+        for (int c = 0; c < NUM_CORES; c++) begin
+          if (secondary_q[m][c] &&
+              (miss_q[m].secondary[c].dxa ? dxa_space[c] : l1d_space[c])) can_fill[m] = 1'b1;
+        end
+      end
+    end
+    fill_id = '0;
+    for (int i = 15; i >= 0; i--) begin
+      if (can_fill[fill_rr_q + id_t'(i)]) fill_id = fill_rr_q + id_t'(i);
+    end
+    fill = enabled && |can_fill;
+    install = fill && !installed_q[fill_id];
+  end
+
+  // Evaluate eligibility before arbitration. A blocked write, a full
+  // destination or an exhausted miss table must not stall unrelated ports.
+  always_comb begin
+    for (int c = 0; c < NUM_CORES; c++) begin
+      requests[3*c] = {dxa_rd_req_valid[c], 1'b0, 1'b1, dxa_rd_req[c].burst_tag,
+                       core_t'(c), dxa_rd_req[c].line_addr};
+      requests[3*c+1] = {l1d_rd_req_valid[c], 1'b0, 4'b0,
+                         core_t'(c), l1d_rd_req[c].line_addr};
+      requests[3*c+2] = {l1d_wr_req_valid[c], 1'b1, 4'b0,
+                         core_t'(c), l1d_wr_req[c].line_addr};
+    end
+    for (int p = 0; p < Ports; p++) begin
+      logic hazard;
+      set_t idx;
+      core_t core;
+      idx = set_t'(requests[p].line);
+      core = requests[p].core;
+      hazard = 1'b0;
+      has_miss[p] = 1'b0;
+      match_id[p] = '0;
+      for (int w = 0; w < 4; w++) begin
+        hit_vec[p][w] = valid_q[idx][w] && tags[w][idx] == requests[p].line[57:SetW];
+      end
+      for (int i = 0; i < 16; i++) begin
+        if (wr_live_q[i] && wr_q[i].req.line_addr == requests[p].line) hazard = 1'b1;
+        if (live_q[i] && miss_q[i].line == requests[p].line) begin
+          has_miss[p] = 1'b1;
+          match_id[p] = id_t'(i);
+        end
+      end
+      eligible[p] = requests[p].present && !hazard;
+      if (requests[p].write) begin
+        eligible[p] &= !has_miss[p] && !(&wr_live_q);
+      end else if (|hit_vec[p]) begin
+        eligible[p] &= requests[p].dest.dxa ? dxa_space[core] : l1d_space[core];
+      end else if (has_miss[p]) begin
+        eligible[p] &= !returned_q[match_id[p]] && !secondary_q[match_id[p]][core];
+      end else begin
+        eligible[p] &= !(&live_q);
+      end
+    end
+  end
+
+  always_comb begin
+    grant_port = '0;
+    for (int i = Ports - 1; i >= 0; i--) begin
+      int p;
+      p = int'(arb_rr_q) + i;
+      if (p >= Ports) p = p - Ports;
+      if (eligible[p]) grant_port = port_t'(p);
+    end
+    grant = requests[grant_port];
+    index = set_t'(grant.line);
+    way = victim(valid_q[index], plru_q[index]);
+    for (int w = 0; w < 4; w++) begin
+      if (hit_vec[grant_port][w]) way = 2'(w);
+    end
+    accept = enabled && !fill && eligible[grant_port] && grant.present;
+    wr_accept = accept && grant.write;
+    read_hit = accept && !grant.write && |hit_vec[grant_port];
+    alloc = accept && !grant.write && !read_hit && !has_miss[grant_port];
+    join_miss = accept && !grant.write && !read_hit && has_miss[grant_port];
+    for (int c = 0; c < NUM_CORES; c++) begin
+      dxa_rd_req_ready[c] = accept && grant_port == port_t'(3*c);
+      l1d_rd_req_ready[c] = accept && grant_port == port_t'(3*c+1);
+      l1d_wr_req_ready[c] = accept && grant_port == port_t'(3*c+2);
+    end
+  end
+
+  // Every reply is enqueued once. A stopped consumer can only pin its
+  // own register and those MSHRs still waiting for that destination.
+  always_comb begin
+    take_primary = fill && primary_q[fill_id] &&
+      (miss_q[fill_id].primary.dxa ? dxa_space[miss_q[fill_id].core]
+                                   : l1d_space[miss_q[fill_id].core]);
+    take_secondary = '0;
+    enq_dxa = '0;
+    enq_l1d = '0;
+    for (int c = 0; c < NUM_CORES; c++) begin
+      logic to_primary;
+      to_primary = take_primary && miss_q[fill_id].core == core_t'(c);
+      reply_dest[c] = grant.dest;
+      if (fill) begin
+        take_secondary[c] = secondary_q[fill_id][c] &&
+          (miss_q[fill_id].secondary[c].dxa ? dxa_space[c] : l1d_space[c]) &&
+          !(to_primary && miss_q[fill_id].primary.dxa == miss_q[fill_id].secondary[c].dxa);
+        enq_dxa[c] = (to_primary && miss_q[fill_id].primary.dxa) ||
+                     (take_secondary[c] && miss_q[fill_id].secondary[c].dxa);
+        enq_l1d[c] = (to_primary && !miss_q[fill_id].primary.dxa) ||
+                     (take_secondary[c] && !miss_q[fill_id].secondary[c].dxa);
+        reply_dest[c] = (to_primary && miss_q[fill_id].primary.dxa) ?
+                         miss_q[fill_id].primary : miss_q[fill_id].secondary[c];
+      end else if (read_hit && grant.core == core_t'(c)) begin
+        enq_dxa[c] = grant.dest.dxa;
+        enq_l1d[c] = !grant.dest.dxa;
+      end
+    end
+    reply_data = fill ? returned_data[fill_id] : data[way][index];
+  end
+
+  always_ff @(posedge clk) begin
+    if (!enabled) begin
+      dxa_q <= '0;
+      l1d_q <= '0;
+    end else begin
+      dxa_q <= (dxa_q & ~dxa_rd_rsp_ready) | enq_dxa;
+      l1d_q <= (l1d_q & ~l1d_rd_rsp_ready) | enq_l1d;
+      for (int c = 0; c < NUM_CORES; c++) begin
+        if (enq_dxa[c]) dxa_rd_rsp[c] <= {reply_dest[c].tag, reply_data, 1'b0};
+        if (enq_l1d[c]) l1d_rd_rsp[c] <= {reply_data, 1'b0};
+      end
+    end
+  end
+
+  for (genvar w = 0; w < 4; w++) begin : gen_way
+    always_ff @(posedge clk) begin
+      if (install && miss_q[fill_id].way == 2'(w)) begin
+        tags[w][set_t'(miss_q[fill_id].line)] <= miss_q[fill_id].line[57:SetW];
+        data[w][set_t'(miss_q[fill_id].line)] <= returned_data[fill_id];
+      end else if (wr_accept && hit_vec[grant_port][w]) begin
+        for (int b = 0; b < 64; b++) begin
+          if (l1d_wr_req[grant.core].wstrb[b]) begin
+            data[w][index][8*b +: 8] <= l1d_wr_req[grant.core].wdata[8*b +: 8];
+          end
+        end
+      end
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n || launch_clear_i) begin
+      valid_q <= '0;
+      plru_q <= '0;
+      arb_rr_q <= '0;
+      fill_rr_q <= '0;
+      l2_hit_cnt_o <= '0;
+      l2_miss_cnt_o <= '0;
+      l2_dxa_hit_cnt_o <= '0;
+      l2_l1d_hit_cnt_o <= '0;
+    end else begin
+      if (fill) fill_rr_q <= fill_id + 4'd1;
+      if (accept) arb_rr_q <= grant_port == port_t'(Ports-1) ? '0 : grant_port + 1'b1;
+      if (install) begin
+        valid_q[set_t'(miss_q[fill_id].line)][miss_q[fill_id].way] <= 1'b1;
+        plru_q[set_t'(miss_q[fill_id].line)] <=
+            touch(plru_q[set_t'(miss_q[fill_id].line)], miss_q[fill_id].way);
+      end else if (read_hit) begin
+        plru_q[index] <= touch(plru_q[index], way);
+        l2_hit_cnt_o <= l2_hit_cnt_o + 32'd1;
+        if (grant.dest.dxa) l2_dxa_hit_cnt_o <= l2_dxa_hit_cnt_o + 32'd1;
+        else l2_l1d_hit_cnt_o <= l2_l1d_hit_cnt_o + 32'd1;
+      end
+      if (alloc) l2_miss_cnt_o <= l2_miss_cnt_o + 32'd1;
+    end
+  end
+
+  // AXI issue is deliberately independent of enabled. Abort cancels internal
+  // delivery, while every accepted miss and split write still drains to DDR.
+  always_comb begin
+    m_axi_arid = '0;
+    for (int i = 15; i >= 0; i--) begin
+      id_t id;
+      id = ar_rr_q + id_t'(i);
+      if (live_q[id] && !ar_sent_q[id]) m_axi_arid = id;
+    end
+    if (ar_held_q) m_axi_arid = held_id_q;
+  end
+  assign m_axi_arvalid = |(live_q & ~ar_sent_q);
+  assign m_axi_araddr = data_buffer_i + ({miss_q[m_axi_arid].line, 6'b0} - DdrBase);
+  assign m_axi_arlen = 8'd0;
+  assign m_axi_arsize = 3'd6;
+  assign m_axi_arburst = 2'd1;
+  assign m_axi_rready = 1'b1;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n || launch_clear_i) begin
+      live_q <= '0;
+      ar_sent_q <= '0;
+      returned_q <= '0;
+      installed_q <= '0;
+      primary_q <= '0;
+      secondary_q <= '0;
+      ar_rr_q <= '0;
+      ar_held_q <= 1'b0;
+    end else begin
+      ar_held_q <= m_axi_arvalid && !m_axi_arready;
+      if (m_axi_arvalid && !m_axi_arready) held_id_q <= m_axi_arid;
+      if (m_axi_arvalid && m_axi_arready) begin
+        ar_sent_q[m_axi_arid] <= 1'b1;
+        ar_rr_q <= m_axi_arid + 4'd1;
+      end
+
+      if (abort_i) begin
+        for (int m = 0; m < 16; m++) begin
+          if (returned_q[m] || (m_axi_rvalid && m_axi_rid == id_t'(m))) live_q[m] <= 1'b0;
+        end
+        primary_q <= '0;
+        secondary_q <= '0;
+      end else begin
+        if (alloc) begin
+          live_q[free_id] <= 1'b1;
+          ar_sent_q[free_id] <= 1'b0;
+          returned_q[free_id] <= 1'b0;
+          installed_q[free_id] <= 1'b0;
+          primary_q[free_id] <= 1'b1;
+          secondary_q[free_id] <= '0;
+          miss_q[free_id].line <= grant.line;
+          miss_q[free_id].way <= way;
+          miss_q[free_id].core <= grant.core;
+          miss_q[free_id].primary <= grant.dest;
+        end
+        if (join_miss) begin
+          secondary_q[match_id[grant_port]][grant.core] <= 1'b1;
+          miss_q[match_id[grant_port]].secondary[grant.core] <= grant.dest;
+        end
+        if (m_axi_rvalid) begin
+          returned_q[m_axi_rid] <= 1'b1;
+          returned_data[m_axi_rid] <= m_axi_rdata;
+        end
+        if (fill) begin
+          installed_q[fill_id] <= 1'b1;
+          primary_q[fill_id] <= primary_q[fill_id] && !take_primary;
+          secondary_q[fill_id] <= secondary_q[fill_id] & ~take_secondary;
+          if ((!primary_q[fill_id] || take_primary) &&
+              !(|(secondary_q[fill_id] & ~take_secondary))) live_q[fill_id] <= 1'b0;
+        end
+      end
+    end
+  end
+
+  // AW and W are two independent obligations for the same FIFO head. An
+  // early W consumes its beat exactly once, even when AW stalls into abort.
+  assign wr_id = wr_fifo[head_q];
+  assign m_axi_awid = wr_id;
+  assign m_axi_awvalid = queued_q != 0 && !aw_sent_q[wr_id];
+  assign m_axi_awaddr = data_buffer_i + ({wr_q[wr_id].req.line_addr, 6'b0} - DdrBase);
+  assign m_axi_awlen = 8'd0;
+  assign m_axi_awsize = 3'd6;
+  assign m_axi_awburst = 2'd1;
+  assign m_axi_wvalid = queued_q != 0 && !w_sent_q[wr_id];
+  assign m_axi_wdata = wr_q[wr_id].req.wdata;
+  assign m_axi_wstrb = wr_q[wr_id].req.wstrb;
+  assign m_axi_wlast = 1'b1;
+  assign m_axi_bready = 1'b1;
+  assign aw_fire = m_axi_awvalid && m_axi_awready;
+  assign w_fire = m_axi_wvalid && m_axi_wready;
+  assign pop = queued_q != 0 && (aw_sent_q[wr_id] || aw_fire) && (w_sent_q[wr_id] || w_fire);
+
+  always_ff @(posedge clk) begin
+    if (!rst_n || launch_clear_i) begin
+      wr_live_q <= '0;
+      aw_sent_q <= '0;
+      w_sent_q <= '0;
+      queued_q <= '0;
+      wr_pending_q <= '0;
+      head_q <= '0;
+      next_q <= '0;
+    end else begin
+      if (wr_accept) begin
+        wr_q[free_wr] <= {grant.core, l1d_wr_req[grant.core]};
+        wr_live_q[free_wr] <= 1'b1;
+        aw_sent_q[free_wr] <= 1'b0;
+        w_sent_q[free_wr] <= 1'b0;
+        wr_fifo[next_q] <= free_wr;
+        next_q <= next_q + 4'd1;
+      end
+      if (aw_fire) aw_sent_q[wr_id] <= 1'b1;
+      if (w_fire) w_sent_q[wr_id] <= 1'b1;
+      if (pop) head_q <= head_q + 4'd1;
+      queued_q <= queued_q + 5'(wr_accept) - 5'(pop);
+      if (m_axi_bvalid) wr_live_q[m_axi_bid] <= 1'b0;
+      for (int c = 0; c < NUM_CORES; c++) begin
+        wr_pending_q[c] <= wr_pending_q[c] + 5'(wr_accept && grant.core == core_t'(c))
+                           - 5'(m_axi_bvalid && wr_q[m_axi_bid].core == core_t'(c));
+      end
+    end
+  end
+
+  for (genvar c = 0; c < NUM_CORES; c++) begin : gen_drain
+    assign l2_core_wr_drained_o[c] = wr_pending_q[c] == 0;
+  end
+  assign l2_drained_o = !(|live_q) && !(|wr_live_q) && !ar_held_q && queued_q == 0 &&
+                        !(|dxa_q) && !(|l1d_q) && (&l2_core_wr_drained_o);
+  assign read_err = m_axi_rvalid && m_axi_rresp != 2'b00;
+  assign write_err = m_axi_bvalid && m_axi_bresp != 2'b00;
+  assign l2_axi_err_valid_o = read_err || write_err;
+  assign l2_axi_err_is_wr_o = !read_err && write_err;
+  assign l2_axi_err_addr_o = read_err ? {miss_q[m_axi_rid].line, 6'b0}
+                                      : {wr_q[m_axi_bid].req.line_addr, 6'b0};
+
+`ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!rst_n)
+      m_axi_arvalid && !m_axi_arready |=> m_axi_arvalid && $stable({m_axi_arid, m_axi_araddr}));
+  assert property (@(posedge clk) disable iff (!rst_n)
+      m_axi_awvalid && !m_axi_awready |=> m_axi_awvalid && $stable({m_axi_awid, m_axi_awaddr}));
+  assert property (@(posedge clk) disable iff (!rst_n)
+      m_axi_wvalid && !m_axi_wready |=> m_axi_wvalid && $stable({m_axi_wdata, m_axi_wstrb}));
+  assert property (@(posedge clk) disable iff (!rst_n)
+      launch_clear_i |=> valid_q == '0 && l2_hit_cnt_o == 0 && l2_miss_cnt_o == 0);
+  always_ff @(posedge clk) begin
+    if (rst_n) begin
+      if (accept) assert ($onehot0(hit_vec[grant_port]));
+      if (m_axi_rvalid) assert (live_q[m_axi_rid] && ar_sent_q[m_axi_rid] &&
+                               !returned_q[m_axi_rid] && m_axi_rlast);
+      if (m_axi_bvalid) assert (wr_live_q[m_axi_bid] && aw_sent_q[m_axi_bid] && w_sent_q[m_axi_bid]);
+      if (abort_i) assert (!accept && !fill && !(|l1d_rd_rsp_valid) && !(|dxa_rd_rsp_valid));
+      if (launch_clear_i) assert (l2_drained_o && !abort_i);
+      for (int c = 0; c < NUM_CORES; c++) begin
+        logic [4:0] pending;
+        pending = '0;
+        for (int m = 0; m < 16; m++) begin
+          pending += 5'(wr_live_q[m] && wr_q[m].core == core_t'(c));
+        end
+        assert (pending == wr_pending_q[c]);
+      end
+      // The only way to create a duplicate is to admit a conflicting line.
+      if (alloc || wr_accept) begin
+        for (int i = 0; i < 16; i++) begin
+          assert (!live_q[i] || miss_q[i].line != grant.line);
+          assert (!wr_live_q[i] || wr_q[i].req.line_addr != grant.line);
+        end
+      end
+    end
+  end
+`endif
+endmodule

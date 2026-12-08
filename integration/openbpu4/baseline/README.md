@@ -1,0 +1,126 @@
+# OpenBPU4 baseline RTL
+
+[RTL sources](../../../rtl/openbpu4/baseline/) · [ISA](../../../doc/openbpu4/supported_instructions.md) · [Module contracts](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](../../../test/openbpu4_baseline/run.sh)
+
+The same `openbpu4_core_top` implements every core. Set `HART_ID` to its
+cluster index and `DOT_P` to the number of paired wide and FP4 dot units.
+The cluster broadcasts the 32 KiB I-RAM image and shares L2 and one 512-bit
+AXI4 master. Each core has its own scheduler, register files, L1D, 64 KiB
+SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
+
+| Build | Entry point | Cores | `DOT_P` | L2 |
+| --- | --- | ---: | ---: | ---: |
+| Single-core verification | `openbpu4_cluster_top` | 1 | 4 | 256 KiB |
+| `OpenBPU4SimConfig` | `openbpu4_cluster_top` | 4 | 4 | 256 KiB |
+| `OpenBPU4FPGAConfig` | `openbpu4_xrt` → `openbpu4_u250_wrapper` | 2 | 2 | 128 KiB |
+
+## Build and run
+
+Use a case-sensitive checkout on the RTX 5080. Install Git, JDK 17, Mill 0.9.3,
+Verilator 5, a C++17 compiler, Python 3, GNU Make and a bare-metal RV64IMAFD
+toolchain with Zicsr. Run from the repository root.
+
+```sh
+test/openbpu4_baseline/run.sh all
+```
+
+| Target | Coverage |
+| --- | --- |
+| `lint` | Elaborate and lint the core, four-core cluster and two-core XRT top with Verilator assertions enabled. |
+| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics and both dot widths. Includes delayed D acknowledgments, partial old-C responses and window stalls. |
+| `single` | Run the one-core profile through the cluster pins. |
+| `sim` | Run the four-core profile. |
+| `fpga` | Run the two-core profile and the AXI4-Lite/preload test. |
+| `u250` | Test the XRT pin adapter, launch rejection, preload, timeout, completion status and restart. |
+
+For a separate synthesis check, run [`test/openbpu4_baseline/synth.sh`](../../../test/openbpu4_baseline/synth.sh)
+with the `openroad/orfs:latest` Docker image. It elaborates both cluster
+profiles and imports the complete XRT hierarchy into Yosys before process
+lowering. It maps the I-RAM, commit tracker and counter bank for UltraScale+
+and checks each mapped netlist. Use the Vitis build for whole-device results.
+
+Each profile runs fault injection and recovery, an [eight-warp CTA followed
+by a fresh one-warp CTA](../../../test/openbpu4_baseline/smoke/smoke.S) and
+both [M3 cases](msa/README.md) with shared and independent pools. The driver
+applies AXI backpressure, returns reads out of order, checks per-core counters
+and compares all 16 MiB of DDR against the oracle, including untouched bytes.
+It only uses the public cluster ports. Pass `+trace` to a built driver to
+trace instructions on core 0, for example
+
+```sh
+out=build/openbpu4-baseline
+"$out/core1/Vopenbpu4_cluster_top" smoke "$out/images1/smoke" "$out/debug.bin" +trace
+```
+
+`JOBS` sets build parallelism. `OB4_BUILD` selects the output directory.
+`CROSS_COMPILE` defaults to `riscv64-unknown-elf-`. The
+[FPU generator](generate-fpu.sh) checks out OpenBPU3-SM at
+`ac278aba83030a5e9eae072d4fb351a00e04ce37`, initializes its pinned difftest
+submodule, applies only the scalar FPU fixes from [the existing patch](../openbpu3.patch)
+and emits `OpenBPU4Float.v`. Override `OPENBPU3_URL`, `DIFFTEST_URL` and
+`MILL` for mirrors or a local Mill executable. To build another harness, use
+that generated file and [files.f](../../../rtl/openbpu4/baseline/files.f)
+from the repository root. The [32-lane prototype](../README.md) has a
+separate file list and incompatible command encodings.
+
+## Execution model
+
+- Eight warps of eight lanes share a round-robin scheduler and synchronous
+  fetch. Each warp has one PC. Use uniform control flow and `SIMTMASK` for
+  predication. The first active lane supplies branch and CSR operands.
+  Explicit mask writes can restore a zero mask. Each allocated warp must set
+  up its own registers, including the stack pointer, before reading them.
+- The integer, CSR and SIMT control paths are SystemVerilog. Eight generated
+  NutCore FP lanes track ready, accepted and completed masks independently.
+  Loads retain the owner and remaining lane set per aperture. Use naturally
+  aligned scalar accesses. A misalignment raises the LSU fault.
+- Commands retire in order within a warp. A waiter remembers the response
+  and wake independently. Window scoreboards allow other registers to proceed
+  while preventing RAW and WAW conflicts. The last `END_WARP` waits for local
+  drain. Warp 0 resumes after its own `END_WARP`.
+- The RV64A path drains ordinary accesses, flushes private caches, serializes
+  ownership across cores and services lanes in ascending order. Ordinary
+  stores can conservatively invalidate LR reservations. The custom SMEM and
+  GMEM fences remain core-local. Use disjoint writable regions across cores.
+- Fetch begins at `0x80000000`. The completion PC is `0x80004000`.
+  I-RAM is instruction-only. SMEM starts at `0x08000000` and logical DDR
+  starts at `0x100000000`. The cluster adds the offset within DDR to the
+  host-provided data buffer address. Any failing active lane cancels the
+  whole access before either memory request is presented.
+
+## U250 host interface
+
+[Build the kernel](u250/build.sh) with Vivado and Vitis for
+`xilinx_u250_gen3x16_xdma_4_1_202210_1`. The [IP packaging script](u250/package.tcl)
+uses the [user-managed kernel protocol](https://docs.amd.com/r/en-US/ug1702-vitis-accelerated-reference/package_xo-Command)
+and associates both [buffer pointers with the memory master](https://docs.amd.com/r/2024.2-English/Vitis-Tutorials-Vitis-Hardware-Acceleration/4-Associate-AXI-Master-Port-to-Pointer-Argument-and-Set-Data-Width).
+The link requests 50 MHz, connects the master to `DDR[0]` and places L2 in
+SLR0. Verify timing and utilization in the linked design before board use.
+
+Use `xrt::ip` to access the 32-bit AXI4-Lite registers. For 64-bit registers,
+write the low word at the listed byte offset and the high word at offset + 4.
+Allocate 64-byte-aligned buffers in DDR[0], synchronize both to the device,
+write configuration while idle and write one to control bit 0. Poll bit 1.
+A new accepted launch clears the previous result. Read the fault before
+copying data back. Discard output after any fault, even when the bus drained.
+
+| Offset | Value |
+| --- | --- |
+| `0x00` | Start [0], done [1], idle [2], ready [3] |
+| `0x10`, `0x18` | Code and data device addresses, 64 bits each |
+| `0x20` | DDR bytes, 64 bits, a multiple of 64 from 16 MiB to 4 GiB |
+| `0x28`, `0x30` | CTA target per core (32 bits) and cycle limit (64 bits). Zero disables each check. |
+| `0x38`, `0x40` | [First fault](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) [3:0], core [8], and 64-bit address |
+| `0x3c` | Core idle [1:0], L1D drained [9:8], L2 drained [16], preload drained [17] |
+| `0x48` | Execution cycles through drain, 64 bits |
+| `0x50..0x5c` | L2 hits, primary misses, DXA hits and L1D hits |
+| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, DXA, barrier, window. |
+| `0x100`, `0x200` | Run counters for cores 0 and 1. Add `0x80` for the last released CTA. |
+
+Each bank contains 18 independent 32-bit words in
+[`core_perf_t`](../../../rtl/openbpu4/baseline/openbpu4_pkg.sv) order from
+least significant to most significant. The first word counts CTA releases,
+followed by DXA commands, bursts and lines, MMA commands, wide and FP4 beats,
+D words, barrier flips, commits, expected bytes, phase waits and tests,
+SMEM and GMEM fences, DXA/MMA and MMA/window overlap cycles and the inclusive
+interval from the first MMA to the last accepted global store.

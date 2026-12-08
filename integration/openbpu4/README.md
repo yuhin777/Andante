@@ -1,6 +1,8 @@
 # OpenBPU4 Blackwell-style tensor path
 
 > [!IMPORTANT]
+> For the eight-lane SIM and FPGA builds, see the [OpenBPU4 baseline RTL](baseline/README.md).
+>
 > This directory documents the **historical single-core 32-lane exploratory prototype** (`openbpu4_tc`, `vbw_subsystem_top`, and `openbpu3.patch`), retained only as a reference for that prototype build. It is superseded by the eight-lane multi-core Blackwell-style baseline specification in [doc/openbpu4/proposal.md](../../doc/openbpu4/proposal.md), [doc/openbpu4/supported_instructions.md](../../doc/openbpu4/supported_instructions.md), and [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up). All module descriptions, opcodes, and cycle counts below describe that historical 32-lane prototype.
 
 The integration replaces OpenBPU3-SM's legacy `MAT4X4` unit with an asynchronous Blackwell-style tensor unit, native warp shuffle, hardware phase parking, and intra-warp 64-bit LSU coalescing on the 32-lane core. The shared backend (`vbw_subsystem_top`) serves BF16 and block-scaled MXFP4 MMA commands, TMEM, and completion tracking through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv), [openbpu4_panel_copy](../../rtl/openbpu4/openbpu4_panel_copy.sv), [openbpu4_phases](../../rtl/openbpu4/openbpu4_phases.sv), and [openbpu3.patch](openbpu3.patch). The enabled configuration admits one CTA with up to four full 32-lane warps, owning a private 64 KiB operand scratchpad (`512 × 128 B` lines) and a 512-column TMEM partition (`32 × 64` FP32 output tiles).

@@ -1,0 +1,275 @@
+// Drive the production cluster through its preload and AXI pins only.
+#include "Vopenbpu4_cluster_top.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using Bytes = std::vector<uint8_t>;
+using Line = std::array<uint8_t, 64>;
+constexpr uint64_t DeviceBase = 0x240000000ULL;
+constexpr size_t DdrBytes = 16 * 1024 * 1024;
+constexpr size_t CodeBytes = 32768;
+constexpr unsigned PerfWords = 18;
+
+void require(bool ok, const std::string& message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+Bytes read_file(const std::string& path, size_t size) {
+    Bytes bytes(size);
+    std::ifstream in(path, std::ios::binary);
+    require(in.read(reinterpret_cast<char*>(bytes.data()), size) && in.peek() == EOF,
+            "Missing or wrong size for " + path);
+    return bytes;
+}
+
+struct Header {
+    unsigned id;
+    size_t offset;
+};
+struct Data {
+    Line bytes;
+    uint64_t mask;
+};
+struct Completion {
+    unsigned id;
+    uint64_t due;
+    Line data;
+};
+
+class Driver {
+    using Top = Vopenbpu4_cluster_top;
+    std::unique_ptr<Top> top{new Top};
+    Top& d = *top;
+    uint64_t tick = 0;
+    std::deque<Header> aw;
+    std::deque<Data> w;
+    std::deque<Completion> r, b;
+    bool inject_read = false, inject_write = false;
+    unsigned hold_w = 0;
+
+    static size_t offset(uint64_t addr) {
+        require(addr >= DeviceBase && addr < DeviceBase + DdrBytes && !(addr & 63),
+                "Bad translated DDR address");
+        return addr - DeviceBase;
+    }
+
+    void cycle() {
+        // Independently stall all three request channels. Newer reads can
+        // return earlier, but a stalled response always keeps its ID and data.
+        d.clk = 0;
+        d.m_axi_arready = tick % 5 != 0;
+        d.m_axi_awready = tick % 7 != 1;
+        d.m_axi_wready = tick % 3 != 2 && !hold_w;
+        if (hold_w && d.core_run_en_i) --hold_w;
+        if (!d.m_axi_rvalid) {
+            const auto it = std::find_if(r.begin(), r.end(),
+                                         [&](const Completion& c){ return c.due <= tick; });
+            if (it != r.end()) {
+                d.m_axi_rvalid = 1;
+                d.m_axi_rid = it->id;
+                d.m_axi_rresp = inject_read ? 2 : 0;
+                std::memcpy(&d.m_axi_rdata[0], it->data.data(), 64);
+                r.erase(it);
+            }
+        }
+        if (!d.m_axi_bvalid && !b.empty() && b.front().due <= tick) {
+            d.m_axi_bvalid = 1;
+            d.m_axi_bid = b.front().id;
+            d.m_axi_bresp = inject_write ? 2 : 0;
+            b.pop_front();
+        }
+        d.eval();
+        bool got_r = d.m_axi_rvalid && d.m_axi_rready;
+        bool got_b = d.m_axi_bvalid && d.m_axi_bready;
+        if (d.m_axi_arvalid && d.m_axi_arready) {
+            require(!d.m_axi_arlen && d.m_axi_arsize == 6 && d.m_axi_arburst == 1,
+                    "Expected a single AXI INCR read");
+            Completion c{d.m_axi_arid, tick + 3 + (d.m_axi_arid * 7) % 11, {}};
+            std::memcpy(c.data.data(), memory.data() + offset(d.m_axi_araddr), 64);
+            r.push_back(c);
+        }
+        if (d.m_axi_awvalid && d.m_axi_awready) {
+            require(!d.m_axi_awlen && d.m_axi_awsize == 6 && d.m_axi_awburst == 1,
+                    "Expected a single AXI INCR write");
+            aw.push_back({d.m_axi_awid, offset(d.m_axi_awaddr)});
+        }
+        if (d.m_axi_wvalid && d.m_axi_wready) {
+            require(d.m_axi_wlast, "Missing WLAST");
+            Data data{{}, d.m_axi_wstrb};
+            std::memcpy(data.bytes.data(), &d.m_axi_wdata[0], 64);
+            w.push_back(data);
+        }
+        if (!aw.empty() && !w.empty()) {
+            for (unsigned i = 0; i < 64; ++i)
+                if ((w.front().mask >> i) & 1)
+                    memory[aw.front().offset + i] = w.front().bytes[i];
+            b.push_back({aw.front().id, tick + 5, {}});
+            aw.pop_front();
+            w.pop_front();
+        }
+        d.clk = 1;
+        d.eval();
+        if (got_r) d.m_axi_rvalid = 0;
+        if (got_b) d.m_axi_bvalid = 0;
+        ++tick;
+    }
+
+    void launch(const Bytes& code, unsigned ctas, uint64_t timeout) {
+        d.core_run_en_i = 0;
+        d.expected_ctas_per_core_i = ctas;
+        d.timeout_cycles_i = timeout;
+        d.launch_clear_i = 1;
+        cycle();
+        d.launch_clear_i = 0;
+        d.preload_drained_i = 0;
+        d.iram_preload_we_i = 1;
+        for (size_t i = 0; i < code.size(); i += 8) {
+            d.iram_preload_addr_i = i / 8;
+            std::memcpy(&d.iram_preload_wdata_i, code.data() + i, 8);
+            cycle();
+        }
+        d.iram_preload_we_i = 0;
+        d.preload_drained_i = 1;
+        d.core_run_en_i = 1;
+        for (uint64_t i = 0; i < timeout + 5000 && !d.cluster_done_o; ++i) cycle();
+        require(d.cluster_done_o, "Cluster did not drain");
+        require(aw.empty() && w.empty() && r.empty() && b.empty() && !d.m_axi_rvalid &&
+                !d.m_axi_bvalid && d.l2_drained_o, "Done with live AXI traffic");
+        d.core_run_en_i = 0;
+        cycle();
+    }
+
+public:
+    Bytes memory = Bytes(DdrBytes);
+    Driver() {
+        d.rst_n = d.launch_clear_i = d.core_run_en_i = d.iram_preload_we_i = 0;
+        d.preload_drained_i = d.m_axi_rlast = 1;
+        d.preload_err_valid_i = d.m_axi_rvalid = d.m_axi_bvalid = 0;
+        d.preload_err_addr_i = d.iram_preload_addr_i = d.iram_preload_wdata_i = 0;
+        d.expected_ctas_per_core_i = d.timeout_cycles_i = 0;
+        d.data_buffer_i = DeviceBase;
+        d.code_buffer_i = DeviceBase - CodeBytes;
+        d.ddr_bytes_i = DdrBytes;
+        cycle();
+        cycle();
+        d.rst_n = 1;
+    }
+    ~Driver() { d.final(); }
+
+    void faults() {
+        auto test = [&](std::initializer_list<uint32_t> insns, unsigned error,
+                        uint64_t address, uint64_t limit = 200) {
+            Bytes code(CodeBytes);
+            std::memcpy(code.data(), insns.begin(), insns.size() * 4);
+            launch(code, 0, limit);
+            require(d.first_err_o == error && d.err_addr_o == address && d.err_core_id_o == 0,
+                    "Wrong first fault, expected " + std::to_string(error) + ", got " +
+                    std::to_string(d.first_err_o) + " at " + std::to_string(d.err_addr_o));
+            require(!d.perf_counters_o[0], "Fault produced a CTA release");
+        };
+        test({0x00000067}, 1, 0);                     // JALR to zero.
+        test({0xfff00093, 0x0000b103}, 2, UINT64_MAX);
+        test({0x00003103}, 3, 0);                     // Unexpected MMIO.
+        // Lane 0 addresses SMEM. Lanes 1..7 address DDR. The entire issue
+        // must fault at lane 1, even though each address is legal by itself.
+        test({0x00100093, 0x02009093, 0x00a0d073, 0x080000b7, 0xfff00193,
+              0x00a19073, 0x0000b103}, 2, 0x100000000ULL);
+        require(!d.l2_miss_cnt_o && !d.l2_hit_cnt_o, "Mixed access reached L2");
+        test({0x0000002b}, 4, 0x80000000);            // Legacy MAT4X4.
+        test({0x0000006f}, 7, 0, 1);
+        // A completed CTA remains visible after a later instruction faults.
+        Bytes partial(CodeBytes);
+        const uint32_t before_fault[] = {0x00c0007b, 0x00e0007b, 0x0000002b};
+        std::memcpy(partial.data(), before_fault, sizeof(before_fault));
+        launch(partial, 2, 200);
+        require(d.first_err_o == 4 && d.err_addr_o == 0x80000008 &&
+                d.perf_counters_o[0] == 1 && d.per_cta_snapshot_o[0] == 1,
+                "Lost a completed CTA during fault cancellation");
+        // li x1,1 followed by slli x1,x1,32 addresses logical DDR offset 0.
+        inject_read = true;
+        test({0x00100093, 0x02009093, 0x0000b103, 0x0000006f}, 5, 0x100000000ULL);
+        inject_read = false;
+        inject_write = true;
+        test({0x00100093, 0x02009093, 0x0000b023, 0x0000006f}, 6, 0x100000000ULL);
+        inject_write = false;
+        hold_w = 60;
+        test({0x00100093, 0x02009093, 0x0000b023, 0x0000006f}, 7, 0, 30);
+        require(d.elapsed_cycles_o > 60, "Timeout lost the second half of a write");
+        test({0x0000406f}, 0, 0);                     // Jump to the completion loop.
+        test({0x0000406f}, 0, 0, d.elapsed_cycles_o); // Normal completion wins a tie.
+        std::cout << "PASS fault priority, split write drain, deadline and restart\n";
+    }
+
+    void run(const std::string& dir, const std::string& out, bool msa) {
+        memory = read_file(dir + "/ddr.bin", DdrBytes);
+        launch(read_file(dir + "/code.bin", CodeBytes), 2, 1000000);
+        std::ofstream dump(out, std::ios::binary);
+        dump.write(reinterpret_cast<const char*>(memory.data()), memory.size());
+        require(dump.good(), "Cannot write " + out);
+        std::cout << TEST_CORES << " cores, " << d.elapsed_cycles_o << " cycles, L2 hits "
+                  << d.l2_hit_cnt_o << ", misses " << d.l2_miss_cnt_o << "\n";
+        for (unsigned c = 0; c < TEST_CORES; ++c) {
+            auto* p = &d.perf_counters_o[c * PerfWords];
+            std::cout << "core " << c << " CTAs " << p[0] << " DXA " << p[1]
+                      << " bursts " << p[2] << " lines " << p[3] << " MMA " << p[4]
+                      << " wide " << p[5] << " FP4 " << p[6] << " D " << p[7]
+                      << " commits " << p[9] << " expected bytes " << p[10]
+                      << " waits " << p[11] << " tests " << p[12]
+                      << " overlap " << p[15] << "/" << p[16]
+                      << " MMA-to-store " << p[17] << "\n";
+        }
+        require(!d.first_err_o, "Cluster fault " + std::to_string(d.first_err_o) +
+                " on core " + std::to_string(d.err_core_id_o) +
+                " at " + std::to_string(d.err_addr_o));
+        require(d.cores_idle_o == (1u << TEST_CORES) - 1 &&
+                d.engines_idle_o == (1u << (5 * TEST_CORES)) - 1, "Lost completion status");
+        for (unsigned c = 0; c < TEST_CORES; ++c) {
+            auto* p = &d.perf_counters_o[c * PerfWords];
+            auto* s = &d.per_cta_snapshot_o[c * PerfWords];
+            require(p[0] == 2 && s[0] == 1, "CTA count or snapshot mismatch");
+            if (msa) {
+                constexpr unsigned P = TEST_CORES == 2 ? 2 : 4;
+                require(s[1] == 49 && s[2] == 652 && s[3] == 326 &&
+                        s[5] == 4096/P && s[6] == 6144/P && s[7] == 2560 &&
+                        s[9] == 16 && s[10] == 41728 && s[11] == 33 && !s[12] &&
+                        s[13] == 2 && s[14] == 1, "M3 snapshot mismatch");
+                require(p[5] == 2*s[5] && p[6] == 2*s[6] && p[7] == 2*s[7] &&
+                        p[15] > s[15] && s[15] && p[16] > s[16] && s[16] &&
+                        p[17] > s[17] && s[17], "M3 tensor or overlap counters");
+                require(p[1] == 98 && p[2] == 1304 && p[3] == 652 && p[4] == 96 &&
+                        p[9] == 32 && p[10] == 83456 && p[11] == 66 && p[12] == 0 &&
+                        p[13] == 4 && p[14] == 2 && s[4] == 48, "M3 counter mismatch");
+            } else {
+                require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
+                        p[9] == 1 && p[10] == 512 && !p[12] && !s[4], "Smoke counter mismatch");
+            }
+        }
+    }
+};
+} // namespace
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    try {
+        Driver driver;
+        if (argc >= 2 && std::string(argv[1]) == "faults") driver.faults();
+        else {
+            require(argc >= 4, "Usage: cluster {smoke|msa} DIR DUMP [+trace] or cluster faults");
+            driver.run(argv[2], argv[3], std::string(argv[1]) == "msa");
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
+}
