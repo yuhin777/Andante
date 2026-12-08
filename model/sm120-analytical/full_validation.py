@@ -1,4 +1,4 @@
-"""Predict all intervened development graphs before reading either timing source."""
+"""Seal all development EXACT forecasts before opening graph or activity timings."""
 import argparse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -80,7 +80,7 @@ def validate_graph(cfg, stock, actual):
     return roster
 
 
-def workload(cfg, d, actual):
+def workload(cfg, d, actual, stock=False):
     require(type(d) is dict and set(d) == WORK and type(d["addresses"]) is list
             and all(type(r) is list for r in d["addresses"]),
             "Unexpected work fields or address format")
@@ -89,7 +89,10 @@ def workload(cfg, d, actual):
             (cfg["batch"], cfg["rows"], cfg["context_k"]*1024, cfg["seed"], cfg["locality"], "B1"),
             "Wrong work configuration")
     require(w.fallback == {w.total-1: int(cfg["path"][-1])} and w.candidates is not None
-            and w.candidates[w.total-1] == 0, "Expected only the final row to have a forced zero count")
+            and set(w.candidates) == set(range(w.total)), "Expected one final-row fallback and all counters")
+    count = w.candidates[w.total-1]
+    expected = (0 < count < 512 if cfg["path"]=="exact4" else count == w.length//4)
+    require(expected if stock else count == 0, "Initial SCAN count disagrees with the intervention")
     software._footprint(w, range(w.total))
     return w
 
@@ -100,11 +103,11 @@ def slot_hashes(w):
 
 
 def forecast(task):
-    root, tag, cfg, h = task
+    root, tag, cfg, h, stock = task
     raw = {key: (root/(tag+ext)).read_bytes() for key, ext in SIDECARS.items()}
     actual = c.parse(raw["b1_graph"])
     roster = validate_graph(cfg, c.parse(raw["graph"]), actual)
-    w = workload(cfg, c.parse(raw["work"]), actual)
+    w = workload(cfg, c.parse(raw["work"]), actual, stock)
     result = predict(w, h)
     nodes = software.build(w, h)
     groups = group(nodes, result["timeline"], h)
@@ -125,7 +128,8 @@ def forecast(task):
         if diff:
             differences[n.name] = diff
     return dict(id=cfg["id"], sidecars={k+"_sha256": digest(v) for k, v in raw.items()},
-                slots=slot_hashes(w), prediction=result, kernels=groups, resource_differences=differences)
+                initial_candidates=w.candidates[w.total-1], slots=slot_hashes(w), prediction=result,
+                kernels=groups, resource_differences=differences)
 
 
 def save(path, data):
@@ -135,12 +139,13 @@ def save(path, data):
     return digest(raw)
 
 
-def seal(root, out, configs, db_path, workers):
-    source = intervention(root)
+def seal(root, out, configs, db_path, workers, stock=False):
+    source = dict(stock_binary=True, source_sha256=SOURCES) if stock else intervention(root)
+    driver = "stock_exact.py" if stock else "full_exact.py"
     database = db_path.read_bytes()
     h = hardware.values(c.parse(database))
     require(h["sms"] == 170 and workers > 0, "Expected 170 SMs and a positive worker count")
-    tasks = [(root, tag, cfg, h) for tag, cfg in configs.items()]
+    tasks = [(root, tag, cfg, h, stock) for tag, cfg in configs.items()]
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             results = dict(zip(configs, pool.map(forecast, tasks), strict=True))
@@ -148,24 +153,62 @@ def seal(root, out, configs, db_path, workers):
         results = dict(zip(configs, map(forecast, tasks), strict=True))
     path = out/"predictions.json"
     seal_hash = save(path, dict(protocol_sha256=c.PROTOCOL_SHA, hardware_sha256=digest(database), intervention=source,
-                                driver_sha256=digest((ROOT/"probes/full_exact.py").read_bytes()), records=results))
+                                driver_sha256=digest((ROOT/"probes"/driver).read_bytes()), records=results))
     (out/"predictions.sha256").write_text(seal_hash+"  predictions.json\n")
     raw = path.read_bytes()
     require(digest(raw) == seal_hash, "Prediction seal changed")
     return c.parse(raw), seal_hash
 
 
+def stock_proof(cfg, p, data):
+    """Cross-check the constructed input, recovered SCAN count and stock threshold."""
+    from probes.stock_exact import SWAPS, sample_plan
+    tied = cfg["path"] == "exact7"
+    row = cfg["batch"]*cfg["rows"]-1
+    n = cfg["context_k"]*256
+    positions, rank = sample_plan(n)
+    iv, proof = data["intervention"], data["candidate_evidence"]
+    count = data["initial_candidates"]
+    require(iv["stock_binary"] is True and iv["source_sha256"] == SOURCES
+            and data["base_queue"]==[] and data["queued_rows"]==1 and data["queued_row"]==row
+            and proof["method"] == "independent_ordered_scores" and proof["visible"] == n
+            and proof["sample_rank"] == rank and proof["sample_slots"] == len(positions)
+            and proof["initial_candidates"] == count == p["initial_candidates"]
+            and isfinite(data["threshold"]) and data["threshold"]==proof["threshold"]
+            and len(bytes.fromhex(proof["scores_sha256"])) == 32
+            and len(bytes.fromhex(data["appended_index_sha256"])) == 32,
+            "Unverified stock count or threshold")
+    if tied:
+        require(iv["kind"] == "zero_last_weight_projection" and count==n and data["threshold"]==0,
+                "Unexpected overflow construction")
+    else:
+        src, dst = iv["source_ids"], iv["destination_ids"]
+        historical = n-cfg["rows"]//4
+        require(iv["kind"] == "sampled_history_permutation" and rank <= count < 512
+                and iv["swaps"] == len(src) == len(dst) == SWAPS and len(set(src+dst)) == 2*SWAPS
+                and not set(src).intersection(positions) and set(dst) <= set(positions)
+                and all(type(i) is int and 0<=i<historical for i in src+dst)
+                and all(len(bytes.fromhex(iv[k]))==32 for k in ("history_before_sha256","history_after_sha256"))
+                and iv["history_before_sha256"]!=iv["history_after_sha256"],
+                "Invalid underflow input permutation")
+
+
 def verify(cfg, p, data, activity, sealed):
     tied = cfg["path"] == "exact7"
     row = cfg["batch"]*cfg["rows"] - 1
     require(p["id"] == cfg["id"] and data["status"] == "ok" and data["path"] == cfg["path"]
-            and data["score_passes"] == int(cfg["path"][-1]) and data["forced_rows"] == 1
-            and data["forced_row"] == row and data["zero_weights"] is tied
-            and data["unforced_queue"] == ([row] if tied else []) and data["forced_threshold"] == "+infinity"
-            and isfinite(data["original_threshold"]) and data["exact_state"][5] == int(tied)
+            and data["score_passes"] == int(cfg["path"][-1]) and data["zero_weights"] is tied
+            and data["exact_state"][5] == int(tied)
             and 512 <= data["collected"] <= 8192, "Unexpected forced or natural queue state")
-    require(data["intervention"] == activity["intervention"] == sealed["intervention"]
-            and data["header_sha256"] == HEADER and data["patch_sha256"] == sealed["intervention"]["patch_sha256"]
+    if sealed["intervention"].get("stock_binary"):
+        stock_proof(cfg,p,data)
+    else:
+        require(data["intervention"] == sealed["intervention"]
+                and data["patch_sha256"] == sealed["intervention"]["patch_sha256"]
+                and data["forced_rows"]==1 and data["forced_row"]==row and isfinite(data["original_threshold"])
+                and data["unforced_queue"]==([row] if tied else []) and data["forced_threshold"]=="+infinity",
+                "Invalid threshold patch evidence")
+    require(data["intervention"] == activity["intervention"] and data["header_sha256"] == HEADER
             and data["driver_sha256"] == sealed["driver_sha256"] and activity["replay_checked"] is True,
             "Wrong intervention or driver")
     require(all(data[k] == activity[k] == v for k, v in p["sidecars"].items()), "Stale observation sidecar")
@@ -212,6 +255,7 @@ def matched(points):
 def score(root, configs, sealed, seal_hash):
     errors, families, identities = defaultdict(list), defaultdict(list), defaultdict(list)
     evidence, fixtures = {}, {}
+    stock = sealed["intervention"].get("stock_binary", False)
     for tag, cfg in configs.items():
         p = sealed["records"][tag]
         raw = (root/(tag+".json")).read_bytes()
@@ -221,10 +265,12 @@ def score(root, configs, sealed, seal_hash):
         labels = c.parse(activity)
         verify(cfg, p, data, labels, sealed)
         pair = tag.rsplit("-", 1)[0]
-        fixture = [data[k] for k in ("fixture_sha256", "environment", "intervention", "pdl")]
+        fixture = [data[k] for k in ("fixture_sha256", "environment", "pdl")]
+        fixture.append(data["appended_index_sha256"] if stock else data["intervention"])
         require(fixtures.setdefault(pair, fixture) == fixture, f"Mismatched fixture pair for {tag}")
         evidence[tag] = dict(record_sha256=digest(raw), activity_sha256=digest(activity),
-                             unforced_queue=data["unforced_queue"], lse_max_abs=data["lse"]["max_abs"])
+                             base_queue=data["base_queue"] if stock else data["unforced_queue"],
+                             initial_candidates=p["initial_candidates"], lse_max_abs=data["lse"]["max_abs"])
         result = p["prediction"]
         errors["complete"].append(error(tag, data["uninstrumented"]["complete"], positive(result["complete_us"])))
         errors["index_to_output"].append(error(tag, data["marked"]["index_to_output"],
@@ -245,24 +291,26 @@ def score(root, configs, sealed, seal_hash):
     failed = [key+"_mape" for key, limit in limits.items() if summary[key]["mape"] > limit]
     if summary["complete"]["p90"] > c.LIMIT["complete_p90"]:
         failed.append("complete_p90")
-    return dict(status="development intervention only", accepted=False, predictions_sha256=seal_hash,
+    return dict(status="development intervention only", stock_binary=stock, accepted=False, predictions_sha256=seal_hash,
                 protocol_sha256=c.PROTOCOL_SHA, hardware_sha256=sealed["hardware_sha256"],
                 evidence=evidence, summary=summary, paths=paths, errors=errors, failed_diagnostics=failed,
                 families={k: distribution(v) for k, v in families.items()},
                 identities={k: distribution(v) for k, v in identities.items()},
                 paired={k: matched(v) for k, v in dict(complete=errors["complete"], index=errors["index"],
                                                        exact_grid=identities["exact_0"]).items()},
-                unsupported=["stock-binary acceptance", "natural fallback frequency", "PR34 at these shapes"],
+                unsupported=([] if stock else ["stock-binary acceptance"])+
+                            ["natural fallback frequency", "PR34 at these shapes"],
                 unobserved=["first QK", "last output store acknowledgement", "individual fused phases"],
-                caveats=["Modified threshold store in both paths", "Separate head projection input in exact7",
-                         "Forced row SCAN count inferred from threshold", "Non-GEMM resources modeled statically"])
+                caveats=["Separate head projection input in exact7", "Non-GEMM resources modeled statically"]+
+                        (["Constructed history permutation in exact4"] if stock else
+                         ["Modified threshold store in both paths", "Forced row SCAN count inferred from threshold"]))
 
 
-def study(root, db, out, workers=1):
+def study(root, db, out, workers=1, stock=False):
     configs = cases()
     inventory(root, configs)
     out.mkdir(parents=True, exist_ok=False)
-    sealed, seal_hash = seal(root, out, configs, db, workers)
+    sealed, seal_hash = seal(root, out, configs, db, workers, stock)
     report = score(root, configs, sealed, seal_hash)
     save(out/"full_validation.json", report)
     return report
@@ -273,7 +321,8 @@ if __name__ == "__main__":
     for name in ("root", "hardware", "out"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--stock", action="store_true", help="Stock binary with deliberate input interventions")
     args = parser.parse_args()
-    report = study(args.root, args.hardware, args.out, args.workers)
+    report = study(args.root, args.hardware, args.out, args.workers, args.stock)
     print({key: (v["n"], v["mape"], v["p90"], v["worst"]["case"]) for key, v in report["summary"].items()})
     print("Failed diagnostics", report["failed_diagnostics"])
