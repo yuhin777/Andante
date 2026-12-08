@@ -2,7 +2,7 @@
 
 ## Description
 
-One Tensor Core MMA engine per OpenBPU4 core executes architectural `M8N{8,16,32}` matrix multiply-accumulate commands across `DOT_P` paired `(wide K16, scaled K64)` dot pipelines (`DOT_P = 4` on `OpenBPU4SimConfig`, `DOT_P = 2` on `OpenBPU4FPGAConfig`). It owns the `4`-record ordered MMA queue (`rec_valid_q[3:0]`, `rec_terminal_q[3:0]`), the slice-level `(rg, cb)` dependency tracker, `1,328 B` of local operand and writeback FIFOs/buffers (`544 B` A ping-pong, `272 B` B ping-pong, `256 B` 2-entry C [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md), and `256 B` 2-entry/2-credit D `blackwell_fifo`, pairing with the `128 B` slice assembler in [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md#slice-assembler) for `1,456 B` total), and the SMEM/TMEM request and writeback handshakes with [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md) and [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md). See [OpenBPU4 microarchitecture](../../proposal.md) and [supported instructions](../../supported_instructions.md).
+One Tensor Core MMA engine per OpenBPU4 core executes architectural `M8N{8,16,32}` matrix multiply-accumulate commands across `DOT_P` paired `(wide K16, scaled K64)` dot pipelines (`DOT_P = 4` on `OpenBPU4SimConfig`, `DOT_P = 2` on `OpenBPU4FPGAConfig`). It owns the `4`-record ordered MMA queue (`rec_valid_q[3:0]`, `rec_terminal_q[3:0]`), the slice-level `(rg, cb)` dependency tracker, `1,328 B` of local operand and writeback FIFOs/buffers (`544 B` A ping-pong, `272 B` B ping-pong, `256 B` in two bank-writable C slots, and `256 B` 2-entry/2-credit D `blackwell_fifo`, pairing with the `128 B` slice assembler in [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md#slice-assembler) for `1,456 B` total), and the SMEM/TMEM request and writeback handshakes with [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md) and [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md). See [OpenBPU4 microarchitecture](../../proposal.md) and [supported instructions](../../supported_instructions.md).
 
 <a id="engine-ports"></a>
 
@@ -15,25 +15,25 @@ One Tensor Core MMA engine per OpenBPU4 core executes architectural `M8N{8,16,32
 | `mma_admit_fire` | Output | 1 bit | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | 1-cycle pulse on `mma_cmd.fire`; sets `uncommitted_mask_q[mma_admit_wid][mma_admit_rec]`. |
 | `mma_admit_wid` | Output | 3 bits | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | Valid with `mma_admit_fire`; warp ID `0..7` of admitted `MMA`. |
 | `mma_admit_rec` | Output | 2 bits | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | Valid with `mma_admit_fire`; allocated queue record index `0..3`. |
-| `engine_done_mask` | Output | 4 bits | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | 1-cycle per-record pulse on `e + 9` when record `rec` settles its final D write ACK. |
+| `engine_done_mask` | Output | 4 bits | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | One-cycle pulse per record on its last D ACK transfer (`e + 9` under unstalled service). |
 | `win_qry_rg` | Input | 2 bits | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) | Level. Row group `0..3` for proposed `LD16`/`ST16`/`READ` gating query. |
 | `win_qry_col` | Input | 9 bits | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) | Level. Base TMEM column `0..511` for proposed `LD16`/`ST16`/`READ`. |
 | `win_qry_is_ld16` | Input | 1 bit | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) | Level. `1` selects `16`-column window (`LD16`/`ST16`); `0` selects `1`-column `READ`. |
 | `mma_live_rd_overlap` | Output | 1 bit | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) | Level. Asserted when any live record has unacknowledged D writes overlapping `(win_qry_rg, [win_qry_col, win_qry_col + (win_qry_is_ld16 ? 15 : 0)])`. |
-| `mma_live_wr_overlap` | Output | 1 bit | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) | Level. Asserted when any live record has unconsumed TMEM sources or unacknowledged D writes overlapping `(win_qry_rg, [win_qry_col, win_qry_col+15])`. |
+| `mma_live_wr_overlap` | Output | 1 bit | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) | Level. Asserted when any live record has unread TMEM sources or unacknowledged D writes overlapping `(win_qry_rg, [win_qry_col, win_qry_col+15])`. |
 | `win_dep_rg_i` | Input | 2 bits | [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) | Combinational row group `0..3` of active window block/range. |
 | `win_dep_col_lo_i` | Input | 9 bits | [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) | Combinational inclusive start column of active window block/range. |
 | `win_dep_col_hi_i` | Input | 9 bits | [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) | Combinational inclusive end column of active window block/range. |
 | `win_dep_is_st16_i` | Input | 1 bit | [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) | Combinational mode (`0 = LD16/READ`, `1 = ST16`). |
-| `win_dep_ok_o` | Output | 1 bit | [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) | Combinational level asserting all older overlapping `MMA` dependencies have settled (`e_ack + 1`). |
+| `win_dep_ok_o` | Output | 1 bit | [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) | High when registered source captures and D ACKs satisfy the [window interlock](#dep-tracker). |
 | `tc_smem_rd_req` | Output | `{line:9, tag:5}` (`14` bits) | [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md#smem-types) | Transfer on `tc_smem_rd_req.fire`. Requests one `128 B` aligned SMEM line (`off[15:7]`); strict `TC > DXA > LSU` bank priority. |
 | `tc_smem_rd_rsp` | Input | `{data:1024, tag:5}` (`1,029` bits) | [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md#smem-types) | Transfer on `tc_smem_rd_rsp.fire` (`ready = 1'b1`). Returns `128 B` line with original `tc_smem_tag_t`. |
 | `tc_c_rd_req[16]` | Output | [tmem_rd_req_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`8 + 6` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank old-C slice read requests (`TC_C_RD_TAG_W = 6`). |
-| `tc_c_rd_rsp[16]` | Input | [tmem_rd_rsp_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`128 + 6` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank old-C returns (`ready = 16'hffff`, `L_rd = 3` cycles after grant). |
+| `tc_c_rd_rsp[16]` | Input | [tmem_rd_rsp_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`128 + 6` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank old-C returns (`ready = 16'hffff`, capture at `g + 2`, usable at `g + 3` for grant `g`). |
 | `tc_scale_rd_req[16]` | Output | [tmem_rd_req_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`8 + 9` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank `MXFP4` `sa`/`sb` scale read requests (`TC_SCALE_RD_TAG_W = 9`). |
-| `tc_scale_rd_rsp[16]` | Input | [tmem_rd_rsp_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`128 + 9` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank scale returns (`ready = 16'hffff`, `L_rd = 3` cycles after grant). |
+| `tc_scale_rd_rsp[16]` | Input | [tmem_rd_rsp_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`128 + 9` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank scale returns (`ready = 16'hffff`, capture at `g + 2`, usable at `g + 3` for grant `g`). |
 | `tc_a_rd_req[16]` | Output | [tmem_rd_req_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`8 + 7` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank `TMEM A` half read requests (`TC_A_RD_TAG_W = 7`). |
-| `tc_a_rd_rsp[16]` | Input | [tmem_rd_rsp_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`128 + 7` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank `TMEM A` returns (`ready = 16'hffff`, `L_rd = 3` cycles after grant). |
+| `tc_a_rd_rsp[16]` | Input | [tmem_rd_rsp_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`128 + 7` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank `TMEM A` returns (`ready = 16'hffff`, capture at `g + 2`, usable at `g + 3` for grant `g`). |
 | `tc_d_wr_req[16]` | Output | [tmem_wr_req_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`140 + 8` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank writes driven by D FIFO head across 8 banks of group `cb[0] ^ rg[0]` (`TC_D_WR_TAG_W = 8`). |
 | `tc_d_wr_ack[16]` | Input | [tmem_wr_ack_t](../tmem/openbpu4_tmem_fabric.md#tmem-transactions) (`8` bits/bank) | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md) | Per-bank write acknowledgements (`ready = 16'hffff`, `L_ACK = 3` cycles after grant). |
 | `wide_beat` | Output | [dot_wide_beat_t](openbpu4_tc_dot_array.md#dot-types) (`274 + 288*DOT_P` bits) | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | Transfer on `wide_beat.fire` when issuing a `BF16`/`FP16` sub-slice beat `(s, j, u)`. |
@@ -48,7 +48,7 @@ flowchart LR
     CMD -->|"mma_admit_fire"| CT["openbpu4_tc_commit_tracker"]
     QUE --> DEP["Slice (rg, cb) dependency tracker"]
     DEP -->|"mma_live_rd/wr_overlap + win_dep_ok_o"| RTR["openbpu4_cmd_router + tmem_window"]
-    QUE & DEP --> BUF["544 B A + 272 B B + 256 B C FIFO"]
+    QUE & DEP --> BUF["544 B A + 272 B B + 256 B C slots"]
     SMEM["128 B/cyc SMEM fabric"] --> BUF
     TMEMR["16-bank TMEM C/scale/A reads"] --> BUF
     BUF -->|"wide_beat / fp4_beat"| DOT["openbpu4_tc_dot_array #(DOT_P) + 128 B assembler"]
@@ -103,9 +103,9 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 |---|---:|---|
 | `A` ping-pong buffer | `544 B` | `2` slots × (`8 × 32 B` A rows + `8 × 2 B` A scales). Active slot serves all `S` slices; alternate slot prefetches the next `MMA`'s A (`2` SMEM lines or `2` TMEM halves + `8` `sa` scales). Released on `(S-1, 3, FOLD_U - 1)` at `e`. |
 | `B` streaming ping-pong | `272 B` | `2` slots (`s[0]`) × (`4 × 32 B` B columns + `4 × 2 B` B scales). Each slot fetches `1` SMEM line (`128 B`) + `4` TMEM `sb` words (`L_rd = 3`). Released on `(s, 3, FOLD_U - 1)` so `slot 0` prefetches `Y`'s slice `0` while `X` executes its final odd slice `S-1` in `slot 1`. |
-| `C` read FIFO ([blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md)) | `256 B` | `DEPTH = 2`, `WIDTH = 1,024` bits (`8 × 4 × 32b`) with 2 reservation slots and per-bank `sent`/`rcvd` tracking for partial-bank stalls. Pops on `(s, 3, FOLD_U - 1)` when `accum == 1`; `accum == 0` bypasses reads and injects `32'h0000_0000`. |
+| Old-C reservations | `2 × 128 B` (`256 B`) | Two ordered slots, each with eight independently writable 128-bit rows and 8-bit `sent` and `rcvd` masks. Reserve in slice issue order for `accum == 1`. Overwrite mode uses no slot and injects FP32 positive zero. |
 | Slice assembler ([openbpu4_tc_dot_array](openbpu4_tc_dot_array.md#slice-assembler)) | `128 B` | Assembles `DOT_P` FP32 outputs/cycle across `4 * FOLD_U` beats; combinationally bypasses final `DOT_P` words onto `d_slice` on `e + 5`. |
-| `D` writeback FIFO ([blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md)) | `256 B` (`1,036b` × `2`) | `DEPTH = 2`, `WIDTH = 1,036` bits (`d_slice_req_t`), `2` pre-issue credits (`d_credits_q`, reset to `2`). Credit decrements on `(s, 0, 0)` issue and increments on `head_done` (`e + 6` grant -> usable on `e + 7`). |
+| `D` writeback FIFO ([blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md)) | `256 B` (`1,036b` × `2`) | `DEPTH = 2`, `WIDTH = 1,036` bits (`d_slice_req_t`), `2` pre-issue credits (`d_credits_q`, reset to `2`). Reserve on `(s, 0, 0)` issue. Pop and restore credit on the last bank grant `g`. Issue can use that credit from `g + 1`. |
 
 #### `d_slice_req_t` (`1,036` bits, high to low)
 
@@ -120,6 +120,8 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 - **SMEM read channel (`128 B/cyc`):** `tc_smem_rd_req` arbitrates oldest command first (`A` lines `a_addr[15:7] + 0/1` and `B` line `b_offset[15:7] + s`) with `tc_smem_tag_t = {rec_id:2, is_b:1, slot_idx:1, half:1}` (`5` bits). Returns arriving on `tc_smem_rd_rsp` write the tagged `A`/`B` slot and can forward directly on the same cycle to unblock the executing beat.
 - **TMEM read channels (`16` banks):**
   - `tc_c_rd_req` (`TC_C_RD_TAG_W = 6`: `{rec_id:2, slot_idx:1, lane_idx:3}`): Reads all 8 rows of `(d_rg, cb)` across `{cb[0] ^ d_rg[0], 0..7}` at word `{d_rg, cb[6:1]}` (`1` cycle grant, `L_rd = 3`).
+    - Before sending bank requests, associate a free slot with the record and slice, clear both masks and reserve all eight rows. Mark `sent[lane_idx]` on each grant. On each tagged response transfer write that slot's row and set `rcvd[lane_idx]`. Never resend a granted row. The last response captured on `r` makes the slice usable on `r + 1`.
+    - Only the oldest reserved slice can supply C and only with all eight rows present. If one bank of the first slice stalls, retain its other seven rows and any completed second slice. Release the head on issue of its last beat `(s, 3, FOLD_U - 1)` and reuse the slot from the next edge. The row storage is the entire 256 B C payload budget.
   - `tc_a_rd_req` (`TC_A_RD_TAG_W = 7`: `{rec_id:2, slot_idx:1, half_idx:1, lane_idx:3}`): Reads halves `h = 0` (`a_col`) and `h = 1` (`a_col + 4`) in opposite bank groups `{col_h[2] ^ a_rg[0], 0..7}` at word `{a_rg, col_h[8:3]}` concurrently across all `16` banks.
   - `tc_scale_rd_req` (`TC_SCALE_RD_TAG_W = 9`: `{is_sb:1, rec_id:2, slot_idx:1, cell_idx:2, lane_idx:3}`): Arbitrates `sa` over `sb` within the engine's scale client (`openbpu4_tmem_fabric` enforces `tc_c_rd > tc_scale_rd > tc_a_rd > win_rd`). `sa` reads 8 banks `{sa_col[2] ^ sa_rg[0], 0..7}` at word `{sa_rg, sa_col[8:3]}`; `sb` slice `s` reads 4 columns `c = 4*s + j` (`j = 0..3`) at `(8*sb_rg + {s[0], j[1:0]}, sb_col + s[2:1])` across 4 distinct banks `{col_sb[2] ^ sb_rg[0], s[0], 0..3}` at word `{sb_rg, col_sb[8:3]}`, extracting `word128[32*cell_idx +: 16]`.
 - **TMEM write channel (`16` banks):** D FIFO head drives `tc_d_wr_req_valid` on the 8 banks `{cb[0] ^ rg[0], 0..7}` masked by `pending_row_mask_q[7:0]`, writing word `{rg, cb[6:1]}` with `cell_en = 4'b1111` and `tc_d_wr_tag_t = {rec_id:2, slice_s:3, row_in_grp:3}` (`8` bits, `slice_s = 3'(cb - rec_cmd_q[rec_id].d_col[8:2])`).
@@ -128,7 +130,7 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 
 ### Slice-level `(rg, cb)` dependency tracker and window gating
 
-`slice_ack_mask_q[3:0][7:0][7:0]` (`256` bits) tracks all `8` bank write acknowledgements per slice `s ∈ {0..S-1}` of each record `rec ∈ {0..3}`. All dependency checks test registered ACK state, making dependent TMEM reads eligible on **`e_ack + 1`**:
+`slice_ack_mask_q[3:0][7:0][7:0]` (`256` bits) tracks all `8` bank write acknowledgements per slice `s ∈ {0..S-1}` of each record `rec ∈ {0..3}`. The 7-bit block index `cb = col >> 2` covers columns `4*cb .. 4*cb + 3`. A D slice holds its dependency from admission through the last ACK transfer for its eight banks on `e_ack`. Registered ACK state first permits a dependent read on **`e_ack + 1`**.
 
 1. **`TMEM A` (`a_tmem == 1`):** Half `h ∈ {0, 1}` of younger record `rec_y` reads `(a_rg_y, cb_y = a_col_y[8:2] + h)`. Blocked iff any older live record `rec_o` has `d_rg_o == a_rg_y` and an unacknowledged slice `s_o` with `d_col_o[8:2] + s_o == cb_y` (`!&slice_ack_mask_q[rec_o][s_o]`).
 2. **`old C` (`accum == 1`):** Slice `s_y ∈ {0..S_y - 1}` of younger record `rec_y` reads `(d_rg_y, cb_y = d_col_y[8:2] + s_y)`. Blocked iff any older live record `rec_o` has `d_rg_o == d_rg_y` and an unacknowledged slice `s_o` with `d_col_o[8:2] + s_o == cb_y`.
@@ -136,7 +138,9 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 4. **D writeback ordering:** All D slices enter the single assembler and `2-entry` D `blackwell_fifo` strictly in issue order and commit per-bank `1R1W` FIFO writes without a separate comparator.
 5. **Router and window interlock (`mma_live_rd_overlap`, `mma_live_wr_overlap`, `win_dep_ok_o`):**
    - `mma_live_rd_overlap` (router query `(win_qry_rg, [win_qry_col, win_qry_col + (win_qry_is_ld16 ? 15 : 0)])`) and `!win_dep_ok_o` (active window `(win_dep_rg_i, [win_dep_col_lo_i, win_dep_col_hi_i])` when `win_dep_is_st16_i == 0`): asserted when any live record `r` has `d_rg_r == query_rg` and an unacknowledged slice `s` overlapping the queried column range.
-   - `mma_live_wr_overlap` (router query `(win_qry_rg, [win_qry_col, win_qry_col + 15])`) and `!win_dep_ok_o` (active window `(win_dep_rg_i, [win_dep_col_lo_i, win_dep_col_hi_i])` when `win_dep_is_st16_i == 1`): asserted when any live record `r` has unacknowledged D writes **or** unconsumed `TMEM A`, `old C`, `sa`, or `sb` sources overlapping the queried `(rg, [col_lo, col_hi])` range whose TMEM read or consuming dot issue has not yet completed.
+   - For `ST16`, both `mma_live_wr_overlap` at admission and `!win_dep_ok_o` during execution test the full 16-column range in the selected row group. Either an unacknowledged D slice or an unread source in that range blocks the store.
+
+Track every required TMEM A half, old-C slice, `sa` column and `sb` slice from admission, including reads still to be issued. For each overlapping source, let `r` be the last required bank response transfer into protected A, B or C storage. The source blocks through `r` and releases on `r + 1` (capture at `g + 2` and release at `g + 3` for a final unstalled grant at `g`). Keep the buffered copy until its last dot use. Any further required read of the same columns retains protection, including the other `sb` slice sharing a scale column. Overlapping D writes remain protected independently through their own ACKs.
 
 <a id="edge-timeline"></a>
 
@@ -144,25 +148,26 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 
 Four ordered records (`rec_valid_q[3:0]`, `rec_terminal_q[3:0]`, `rec_exec_done_q[3:0]`, `rec_cmd_q[3:0]`) allocate at `tail_q` and retire at `head_q`:
 
-- When all `S` slices of live record `rec` settle all 8 bank ACKs (`!rec_terminal_q[rec]`), **`engine_done_mask[rec]` pulses for 1 cycle** and **`rec_terminal_q[rec] <= 1'b1`** (supporting out-of-order younger completion if an older record's ACKs stall on a different bank group).
+- On the transfer that completes all eight ACKs for every required slice, pulse `engine_done_mask[rec]` once and set `rec_terminal_q[rec]`. Include the current edge's ACKs when testing completion.
+- Commands issue in order. Each legal `N` produces `2`, `4` or `8` consecutive slices alternating bank groups, so every command writes all 16 banks. The D FIFO grants older slices first and each bank [returns ACKs in grant order](../tmem/openbpu4_tmem_fabric.md#tmem-transactions). A stalled older ACK on any bank also holds a required younger ACK on that bank. Different bank stalls therefore cannot produce younger-first engine completion.
 - On the next rising edge where `rec_valid_q[head_q] && rec_terminal_q[head_q]`, `head_q` retires (`rec_valid_q[head_q] <= 1'b0`, `rec_terminal_q[head_q] <= 1'b0`, `rec_exec_done_q[head_q] <= 1'b0`, `slice_ack_mask_q[head_q] <= '0`, `head_q <= head_q + 2'd1`, decrementing `rec_count_q`). Because `mma_cmd_ready` samples registered `rec_count_q < 3'd4`, a full 4-record queue accepts a waiting 5th command on the edge **after** `head_q` retires.
 
-Let rising edge `e` be the final sub-slice issue `(S-1, 3, FOLD_U - 1)` of the oldest `MMA`, with empty D FIFO ahead of the final slice, uncontended 8-bank TMEM grant, and `L_ACK = 3`:
+Let rising edge `e` be the final sub-slice issue `(S-1, 3, FOLD_U - 1)` of the oldest `MMA`, with empty D FIFO ahead of the final slice, uncontended 8-bank TMEM grant, all earlier ACKs settled by `e + 9`, and unstalled `L_ACK = 3`:
 
 | Rising edge | Architectural / microarchitectural event |
 |---|---|
 | `e` | Oldest `MMA` issues `(S-1, 3, FOLD_U - 1)` to [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) and reads active `A` and `B` ping-pong slots for the last time; `rec_exec_done_q[head_q]` sets. |
 | `e + 1` | Released `A` and `B` slots become eligible for refill grants; a queued younger `MMA` with ready alternate operands and a free D credit (`e - 1` SIM / `e - 9` U250 from slice `S-2`) issues `(0, 0, 0)` back-to-back. |
 | `e + 5` | Five dot stages finish; the `128 B` slice assembler combinationally pushes `d_slice` (`d_slice_req_t`, `1,036` bits) into the `2-entry` D `blackwell_fifo`. |
-| `e + 6` | D FIFO head issues and grants all eight `16 B` writes in bank group `cb[0] ^ rg[0]` (partial grants retry only ungranted banks). |
-| `e + 7` | D FIFO head pops after the `e + 6` grant and returns its credit (`d_credits_q` increments), authorizing a new slice start (`e_0 + 14 < e_0 + 16` SIM, `e_0 + 22 < e_0 + 32` U250). |
-| `e + 9` | All 8 `L_ACK = 3` bank ACKs arrive (`e + 6 + 3`), settling `(rg, cb)` in `slice_ack_mask_q`, setting `rec_terminal_q[head_q] <= 1'b1`, and pulsing **`engine_done_mask[head_q]`** to [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md). |
-| `e + 10` | Queue head retires (`rec_valid_q[head_q] <= 1'b0`; `valid_q` was already marked at admission in [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md#valid-bitmap)), commit tracker frees `pending_q` bits cleared on `e + 9` and delivers `ARRIVE(1)`, and waiting TMEM reads on `(rg, cb)` become grant-eligible (`e_ack + 1`). Full 4-record queue still blocks a 5th admission on `e + 10`. |
+| `e + 6` | All eight `16 B` writes in bank group `cb[0] ^ rg[0]` grant. On the final grant `g = e + 6`, `head_done` pops the head and restores its credit. Partial grants retry only ungranted banks and defer the pop until the last grant. |
+| `e + 7` | The restored credit first becomes usable for a new slice start at `g + 1` (`e_0 + 14 < e_0 + 16` SIM, `e_0 + 22 < e_0 + 32` U250). |
+| `e + 9` | All 8 `L_ACK = 3` bank ACKs arrive (`e + 6 + 3`), settling `(rg, cb)` in `slice_ack_mask_q`, setting `rec_terminal_q[head_q] <= 1'b1`, and pulsing **`engine_done_mask[head_q]`** to [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md), which clears the corresponding mask bits on this edge. |
+| `e + 10` | The queue head retires. Each commit whose last pending bit cleared on `e + 9` delivers `ARRIVE(1)`, and waiting TMEM reads on `(rg, cb)` become grant-eligible (`e_ack + 1`). Full 4-record queue still blocks a 5th admission on `e + 10`. |
 | `e + 11` | Freed queue slot is empty (`rec_count_q < 4`) and `mma_cmd_ready` admits a waiting `5th` `MMA`. |
 
 ### Reset, drain, and SVA rules
 
-- **Reset and `cta_clear`:** Synchronous `!rst_n` or `cta_clear` clears `rec_valid_q`, `rec_terminal_q`, `rec_exec_done_q`, `slice_ack_mask_q`, queue pointers/count, `C`/`D` FIFO pointers/counts, `pending_row_mask_q <= 8'hFF`, and `d_credits_q <= 2'd2`; payload arrays remain unreset.
+- **Reset and `cta_clear`:** Synchronous `!rst_n` or `cta_clear` clears `rec_valid_q`, `rec_terminal_q`, `rec_exec_done_q`, `slice_ack_mask_q`, queue pointers/count, C slot ownership, order and masks, D FIFO pointers/counts, `pending_row_mask_q <= 8'hFF`, and `d_credits_q <= 2'd2`; payload arrays remain unreset.
 - **Drain (`mma_any_live`):** `rec_count_q != 3'd0` remains asserted through `e + 10` retirement, covering all dot stages, assembler state, D FIFO entries, and unacknowledged D writes.
 - **SVA properties:** Assert `rec_count_q <= 4`, `d_credits_q <= 2`, credit conservation `d_credits_q + inflight_slices + d_fifo_occ == 2`, `d_slice.valid |-> d_slice.ready`, legal pre-validated `mma_cmd_t` fields on `mma_cmd.fire`, single-shot `engine_done_mask` per admitted `rec_id`, and valid `rec_id` on every returning TMEM read/ACK.
 
@@ -171,5 +176,5 @@ Let rising edge `e` be the final sub-slice issue `(S-1, 3, FOLD_U - 1)` of the o
 | Submodule / peer | Instances | Connections and parent control |
 |---|---:|---|
 | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | 1 (peer) | Consumes `wide_beat`/`fp4_beat` (`DOT_P` lanes, `II=1`) and feeds `1,036`-bit `d_slice` into D FIFO on `e + 5`. |
-| [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | 2 | Depth-2 C read FIFO (`WIDTH = 1,024`) and depth-2 D writeback FIFO (`WIDTH = 1,036`). |
+| [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Depth-2 D writeback FIFO (`WIDTH = 1,036`). |
 | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | 1 (peer) | Receives `mma_admit_*` at admission and `engine_done_mask[3:0]` on `e + 9` ACK settlement. |

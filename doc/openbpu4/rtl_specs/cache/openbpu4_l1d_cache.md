@@ -11,14 +11,12 @@ Per-core private `16 KiB` L1 data cache (`64 sets × 4 ways × 64 B` lines) serv
 | `lsu_gmem_req` | Input | [lsu_gmem_req_t](#l1d-types) (`1,049` bits) | `openbpu4_simt_core` LSU | Transfer on `lsu_gmem_req.fire`. Accepts `8`-lane RV64 global loads/stores (`sb`/`sh`/`sw`/`sd`). |
 | `lsu_gmem_rsp` | Output | [lsu_gmem_rsp_t](#l1d-types) (`520` bits) | `openbpu4_simt_core` LSU | Transfer on `lsu_gmem_rsp.fire`. Delivers read lane data (`1` cycle on non-conflicting/coalesced hit). |
 | `l2_rd_req` | Output | [l1d_l2_rd_req_t](#l1d-types) (`58` bits) | [Cluster L2](openbpu4_l2_cache.md#l2-types) | Transfer on `l2_rd_req.fire`. Issues `64 B` read-miss refill (`{line_addr:58}`). |
-| `l2_rd_rsp` | Input | [l1d_l2_rd_rsp_t](#l1d-types) (`513` bits) | [Cluster L2](openbpu4_l2_cache.md#l2-types) | Transfer on `l2_rd_rsp.fire` (`ready = 1'b1`). Returns `{data:512, err:1}` for active refill. |
+| `l2_rd_rsp` | Input | [l1d_l2_rd_rsp_t](#l1d-types) (`513` bits) | [Cluster L2](openbpu4_l2_cache.md#l2-types) | Transfer on `l2_rd_rsp.fire` (`ready = 1'b1`). Returns `{data:512, err:1}` for the active refill. AXI4 errors trigger [L2 abort](openbpu4_l2_cache.md#run-control) before fanout, so delivered responses have `err = 0`. |
 | `l2_wr_req` | Output | [l1d_l2_wr_req_t](#l1d-types) (`634` bits) | [Cluster L2](openbpu4_l2_cache.md#l2-types) | Transfer on `l2_wr_req.fire`. Drains head entry of `4`-entry write buffer (`{line_addr:58, wdata:512, wstrb:64}`). |
 | `l2_core_wr_drained_i` | Input | `1` bit | [Cluster L2](openbpu4_l2_cache.md#axi-ordering) | Level (`l2_core_wr_drained_o[HART_ID]`). Asserted when L2 has `0` pending AXI writes for this core. |
 | `fence_req` | Input | Event without payload | [Command router](../top/openbpu4_cmd_router.md#drain-control) | Transfer on `fence_req.fire` when warp executes `FENCE.GMEM` (`fence_req_ready = (fence_state_q == ST_RUN)`). |
 | `fence_done_o` | Output | `1` bit | [Command router](../top/openbpu4_cmd_router.md#drain-control) | `1`-cycle pulse after write-buffer drain, `l2_core_wr_drained_i`, and `valid_q <= '0` flash clear. |
-| `l1d_err_valid_o` | Output | `1` bit | U250 fault capture | `1`-cycle pulse when `l2_rd_rsp.fire && l2_rd_rsp.err`. |
-| `l1d_err_addr_o` | Output | `64` bits | U250 fault capture | `{refill_line_addr_q, 6'd0}` latched alongside `l1d_err_valid_o`. |
-| `l1d_drained_o` | Output | `1` bit | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Level asserted when LSU replay, refill MSHR, and write buffer are empty and `l2_core_wr_drained_i == 1'b1`. |
+| `l1d_drained_o` | Output | `1` bit | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | High only in `ST_RUN` with no replay, refill, pending LSU response or buffered write, and with `l2_core_wr_drained_i` high. |
 
 ```mermaid
 flowchart LR
@@ -28,7 +26,7 @@ flowchart LR
     TAG -->|"Load miss & !wb_match"| MSHR["1-entry Refill MSHR"]
     MSHR <-->|"58b / 513b"| L2R["Cluster L2 Read"]
     MSHR -->|"Fill way"| TAG
-    COAL -->|"Store & !refill_match"| HITU["Write-Update-on-Hit (Miss = No-Allocate)"]
+    COAL -->|"Store grant after refill priority"| HITU["Write-Update-on-Hit (Miss = No-Allocate)"]
     HITU --> TAG
     HITU -->|"Tail merge if !tail.sent"| WB["4-entry 64 B Coalescing Write Buffer"]
     WB -->|"634b"| L2W["Cluster L2 Write"]
@@ -48,7 +46,7 @@ Clocking, active-low synchronous reset `rst_n`, and `fire = valid && ready` hand
 | Cache geometry | `16 KiB`, `4`-way set-associative | `64` sets (`idx = paddr[11:6]`), `4` ways, `64 B` line (`off = paddr[5:0]`), `52`-bit tag (`paddr[63:12]`). |
 | Line validity (`valid_q`) | `64 × 4 = 256` flip-flops | `valid_q[63:0][3:0]`; cleared synchronously on `!rst_n` or `FENCE.GMEM` flash invalidation (`0` dirty bits). |
 | Tag & replacement state | `64 × 4 × 52b` tag array + `64 × 3b` PLRU | `0` dirty bits. Single-cycle tag compare across all `4` ways; tree-PLRU victim selection on refill. |
-| Data array | `64 × 4 × 512b` (`16 KiB`) with `64`-bit byte enable | Supports full-line (`512`-bit) refill write and byte-masked (`wstrb[63:0]`) in-place write update on store hit. |
+| Data array | `64 × 4 × 512b` (`16 KiB`) with `64`-bit byte enable | Each way has one write port shared by full-line refills and byte-masked store hits. A refill has priority on its way. |
 | Coalescing write buffer | `4` entries (`wb_q[3:0]`) | Holds `{valid:1, sent:1, line_addr:58, wdata:512, wstrb:64}` (`636` bits/entry). |
 | Refill tracker | `1` MSHR entry | Holds `{valid:1, ar_sent:1, line_addr:58, lane_mask:8, lane_off[7:0], lane_size[7:0], victim_way:2}`. |
 
@@ -71,20 +69,24 @@ All packed channel structures order fields high-to-low:
    - On each cycle, select the lowest active lane `i_min` (`0..7`) among remaining pending lanes (`rem_lanes_q` during replay, else `lsu_gmem_req.lane_mask`) and set `target_line = addr[i_min][63:6]`.
    - Build `grp_lanes[i] = active[i] && (addr[i][63:6] == target_line)` (`0..7`):
      - **Single-line / `64 B` contiguous coalescing:** When all active lanes fall within one `64 B` cache line (`grp_lanes == active`, including `8 × 8 B = 64 B` contiguous warp accesses and broadcast subword accesses), the entire warp request serves as **one** `64 B` L1D transaction in **1 cycle** (on load hit or store acceptance).
-     - **Multi-line ascending replay:** When active lanes span `> 1` `64 B` line, `grp_lanes` retires first and `rem_lanes_q <= active & ~grp_lanes` replays remaining lines on subsequent cycles in ascending lane order (`0..7`). For stores, `wdata` (`512` bits) and `wstrb` (`64` bits) merge all lanes in `grp_lanes` in ascending lane order (`0..7`, so higher lane `j > i` wins if two lanes write overlapping bytes of the same `64 B` line).
+     - **Multi-line ascending replay:** When active lanes span `> 1` `64 B` line, service `grp_lanes` first and `rem_lanes_q <= active & ~grp_lanes` replays remaining lines on subsequent cycles in ascending lane order (`0..7`). For stores, `wdata` (`512` bits) and `wstrb` (`64` bits) merge all lanes in `grp_lanes` in ascending lane order (`0..7`, so higher lane `j > i` wins if two lanes write overlapping bytes of the same `64 B` line).
+   - **Load responses.** Return one `lsu_gmem_rsp` per serviced line group with `lane_mask = grp_lanes`. Reserve the single 520-bit reply slot before issuing a hit or allocating a miss. With no refill active, `rsp_space = !lsu_gmem_rsp.valid || lsu_gmem_rsp.ready` permits replacing a transferring hit reply. A pending refill owns the slot until its reply transfers. Without space, hold a new load off or retain the replay group unchanged. Advance `rem_lanes_q` only when the group secures service. Do not accept another LSU request while unissued groups remain.
+   - Hold a stalled response and its mask stable. The [SIMT LSU](../top/openbpu4_cluster_top.md#core-boundary) collects the disjoint masks until all requested lanes return. For a hit on line A followed by a miss on B, stalling A prevents B from allocating a refill. No returning line can overwrite A.
 
 2. **`WT-WNA` (Write-Through, Write-Update-on-Hit, No-Write-Allocate) & hazard interlocks:**
    - **RAW stall on load matching write-buffer entries (`wb_match`):**
      Compare `target_line` against every valid entry in `wb_q[0..3]`:
      `wb_match = |{ wb_q[k].valid && (wb_q[k].line_addr == target_line) | k ∈ 0..3 }`.
      While `wb_match == 1'b1` (or while `refill_valid_q == 1'b1`), a load stalls cleanly (`!load_can_issue`) until all matching write-buffer entries have transferred to Cluster L2 on `l2_wr_req.fire`. Once `wb_match == 1'b0`, Cluster L2's `wr_slot`-vs-read hazard gate ([openbpu4_l2_cache](openbpu4_l2_cache.md#axi-ordering)) guarantees any subsequent `l2_rd_req` observes the committed write data.
-   - **Load hit (`!wb_match && !refill_valid_q && hit`):**
-     Reads the `512`-bit line from the hit way, updates tree-PLRU, extracts each `grp_lanes` lane's `64`-bit aligned doubleword (`rdata[i] = line_data[64*addr[i][5:3] +: 64] >> (8 * addr[i][2:0])`), and drives `lsu_gmem_rsp` (`1`-cycle hit latency).
-   - **Load miss (`!wb_match && !refill_valid_q && !hit`):**
-     Allocates the `1`-entry refill MSHR, selects victim way (first invalid way, else tree-PLRU way; **zero eviction writeback** because `0` dirty bits), issues `l2_rd_req = {target_line}`, captures `l2_rd_rsp` (`{data, err}`), installs `tag[idx][victim_way] <= target_line[57:6]`, `valid_q[idx][victim_way] <= 1'b1`, and `data[idx][victim_way] <= l2_rd_rsp.data` (leaving `valid_q[idx][victim_way] <= 1'b0` if `l2_rd_rsp.err`), and delivers `lsu_gmem_rsp`.
-   - **Store stall on matching active load refill (`refill_match`):**
-     If `refill_valid_q && (refill_line_addr_q == target_line)`, stall the incoming store until the active load refill finishes writing L1D SRAM and delivering `lsu_gmem_rsp` (preventing store-before-refill reordering on the same line).
-   - **Store admission (`!refill_match && can_accept_wb`):**
+   - **Load hit (`!wb_match && !refill_valid_q && rsp_space && hit`):**
+     Read the hit way and update PLRU. For a hit or refill, shift the addressed doubleword right by `8 * addr[i][2:0]` bits, keep the low `8 << size[i]` bits and zero-fill the remaining lane bits. Present a hit reply one edge after service. SIMT applies the instruction's extension rule.
+   - **Load miss (`!wb_match && !refill_valid_q && rsp_space && !hit`):**
+     Record the target line and victim way (first invalid, else tree-PLRU) in the MSHR and issue `l2_rd_req` once. A valid victim retains its old tag until `l2_rd_rsp.fire`. On success install the tag, valid bit and full line together and enqueue the requested lanes in the reserved slot. Keep `refill_valid_q` set through the LSU response transfer and release on the next edge. L2 errors cause cluster abort and cancel the refill.
+   - **Store interlocks and refill priority**
+     - While `refill_match = refill_valid_q && (refill_line_addr_q == target_line)`, hold the store through refill installation and delivery of the load response.
+     - Compare tags and valid bits in the pre-edge state. On `l2_rd_rsp.fire`, the refill reserves the victim way's write port. For a store, set `port_busy = l2_rd_rsp.fire && hit && (hit_way == victim_way)` even for a hit at another set. Other ways have independent write ports.
+     - On either conflict, deassert `lsu_gmem_req_ready` for a new store or retain the current replay group. The group changes no SRAM bytes, write-buffer entries or lane masks. Repeat the lookup from the next cycle. If a refill for X replaced valid Y on that edge, the retried store to Y now misses and only enters the write buffer. All bytes of X come from the refill.
+   - **Store admission (`!refill_match && !port_busy && can_accept_wb`)**
      - **Hit (`hit == 1'b1`):** Update the hit way's Data SRAM bytes selected by `grp_wstrb[63:0]` in-place on the same rising edge (Write-Update-on-Hit), preserving unstrobed bytes.
      - **Miss (`hit == 1'b0`):** **Do not allocate** a way in `valid_q`/Tag/Data SRAM and **do not issue an RFO** (No-Write-Allocate).
      - **Write-buffer tail coalescing (`4` entries):**
@@ -106,13 +108,15 @@ When [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#drain-control) accepts 
 ### Reset, drain, and SVA rules
 
 - `!rst_n` synchronously clears `valid_q <= '0`, `wb_q[*].valid <= 1'b0`, `wb_count_q <= 3'd0`, `refill_valid_q <= 1'b0`, `lsu_replay_valid_q <= 1'b0`, `lsu_rsp_valid_q <= 1'b0`, `fence_state_q <= ST_RUN`, and `plru_q <= '0`, leaving Tag/Data SRAM payload unreset.
+- On a [cluster abort](../top/openbpu4_cluster_top.md#u250-wrapper), the same local synchronous reset cancels outstanding LSU work and discards stores still in the L1D write buffer. L2 blocks new transfers on that edge and [drains previously accepted requests](openbpu4_l2_cache.md#run-control). Only a subset of the failed run’s stores may reach DDR.
 - `l1d_drained_o` asserts when `fence_state_q == ST_RUN && !lsu_replay_valid_q && !refill_valid_q && (wb_count_q == 3'd0) && !lsu_rsp_valid_q && l2_core_wr_drained_i`.
-- Simulation assertions verify on every rising edge:
+- Simulation assertions check these properties during normal operation. Local reset cancels pending internal handshake obligations.
   1. At most one way matches (`$onehot0(hit_vec)`) for every tag lookup on valid lines.
   2. `l2_wr_req.valid && !l2_wr_req.ready |=> $stable(l2_wr_req_payload)` (tail merge never mutates a `sent` entry at head).
   3. No `l2_rd_req.valid` issues while any `wb_q[k]` matches `line_addr` (`!wb_match`); no store updates Data SRAM or enters `wb_q` while `refill_valid_q && (refill_line_addr_q == target_line)`.
   4. `fence_done_o |-> (wb_count_q == 3'd0) && l2_core_wr_drained_i && (valid_q == '0)` (and `fence_done_o |=> valid_q == '0`).
-  5. `lsu_gmem_req.fire` addresses satisfy `paddr >= 64'h0000_0001_0000_0000` (checked pre-L1D in `openbpu4_simt_core`).
+  5. `port_busy` blocks store admission and replay progress. A refill and a store never write the same way on one edge.
+  6. `lsu_gmem_req.fire` addresses satisfy `paddr >= 64'h0000_0001_0000_0000` (checked pre-L1D in `openbpu4_simt_core`).
 
 ## Submodules
 

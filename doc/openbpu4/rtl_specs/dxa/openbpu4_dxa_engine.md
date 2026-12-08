@@ -2,13 +2,13 @@
 
 ## Description
 
-Executes core-local asynchronous 64-bit 1D Direct Xfer Accelerator (`DXA`) transfers from Cluster L2 into Banked Shared Memory (`SMEM`). Maintains `8` 64-bit descriptor slots (`dxa_desc_valid_q[7:0]`, `dxa_desc_q[7:0]`), an `8`-entry transfer snapshot [FIFO](../../../allegro/rtl_specs/base/blackwell_fifo.md) capturing resolved `DXA_ISSUE_1D` parameters, up to `8` outstanding `64 B` L2 read bursts (`burst_tag = 0..7`) backed by a tag-indexed `4 × 128 B` (`8 × 64 B`) out-of-order assembly buffer, aligned `128 B` SMEM line commits (`TC > DXA > LSU`), exact `wr_ack`-edge `dxa_complete_tx` emission, `dxa_bar_slot_busy[15:0]` export for `BAR_INIT` exclusion, and `dxa_drained` for `WAIT_DXA` and `cta_clear`.
+Executes core-local asynchronous 64-bit 1D Direct Xfer Accelerator (`DXA`) transfers from Cluster L2 into Banked Shared Memory (`SMEM`). Maintains `8` 108-bit descriptor slots (`dxa_desc_valid_q[7:0]`, `dxa_desc_q[7:0]`), an `8`-entry transfer snapshot [FIFO](../../../allegro/rtl_specs/base/blackwell_fifo.md) capturing resolved `DXA_ISSUE_1D` parameters, up to `8` outstanding `64 B` L2 read bursts (`burst_tag = 0..7`) backed by a tag-indexed `4 × 128 B` (`8 × 64 B`) out-of-order assembly buffer, aligned `128 B` SMEM line commits (`TC > DXA > LSU`), `dxa_complete_tx` on the registered final write ACK, per-slot line reservations for admission and `BAR_INIT` exclusion, and `dxa_drained` for `WAIT_DXA` and `cta_clear`.
 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
 | --- | --- | --- | --- | --- |
-| `clk` | Input | 1 bit | Core clock / reset | Rising edge samples descriptor registers, FIFO, assembly control, and transfer table. |
-| `rst_n` | Input | 1 bit | Core clock / reset | Active-low synchronous reset; clears `dxa_desc_valid_q`, FIFO, burst slots, and transfer table. |
-| `cta_clear` | Input | 1 bit | [Command router](../top/openbpu4_cmd_router.md#drain-control) | Active-high synchronous CTA teardown pulse; clears `dxa_desc_valid_q` and `dxa_desc_q` after drain. |
+| `clk` | Input | 1 bit | Core clock / reset | Rising edge updates descriptors, FIFO, assembly control, transfer table and reservations. |
+| `rst_n` | Input | 1 bit | Core clock / reset | Active-low synchronous reset clears descriptors, FIFO, burst slots, transfer table and reservations. |
+| `cta_clear` | Input | 1 bit | [Command router](../top/openbpu4_cmd_router.md#drain-control) | Active-high synchronous teardown clears descriptors and reservations after drain. |
 | `dxa_desc_wr_valid` | Input | 1 bit | [Command router](../top/openbpu4_cmd_router.md#admission-order) | Pulse updating `dxa_desc_q[slot]` and `dxa_desc_valid_q[slot]` on legal `DXA_DESC`. |
 | `dxa_desc_wr` | Input | [dxa_desc_wr_t](#dxa-types) (`111` bits) | [Command router](../top/openbpu4_cmd_router.md#admission-order) | Sampled when `dxa_desc_wr_valid` is high (`{slot:3, desc:108}`). |
 | `dxa_desc_valid_o` | Output | `8` bits | [Command router](../top/openbpu4_cmd_router.md#admission-order) | Registered level (`dxa_desc_valid_q[7:0]`). Checked on `DXA_ISSUE_1D` admission. |
@@ -21,11 +21,12 @@ Executes core-local asynchronous 64-bit 1D Direct Xfer Accelerator (`DXA`) trans
 | `dxa_smem_wr_row` | Output | `9` bits | [SMEM fabric](../smem/openbpu4_smem_fabric.md#bank-mapping) | Aligned `128 B` SMEM row `0..511` (`smem_offset[15:7]`), held until `dxa_smem_wr.fire`. |
 | `dxa_smem_wr_data` | Output | `1,024` bits | [SMEM fabric](../smem/openbpu4_smem_fabric.md#smem-types) | Assembled `128 B` payload (`{hi_64B, lo_64B}`), held until `dxa_smem_wr.fire`. |
 | `dxa_smem_wr_tag` | Output | `2` bits | [SMEM fabric](../smem/openbpu4_smem_fabric.md#smem-types) | Transfer table index (`xfer_id = 0..3`), held until `dxa_smem_wr.fire`. |
-| `dxa_smem_wr_ack_valid` | Input | 1 bit | [SMEM fabric](../smem/openbpu4_smem_fabric.md#arbitration) | Single-cycle commit pulse on the rising edge a `128 B` DXA write commits to SMEM. |
+| `dxa_smem_wr_ack_valid` | Input | 1 bit | [SMEM fabric](../smem/openbpu4_smem_fabric.md#arbitration) | Registered ACK on edge `g + 1` for the `128 B` write committed at `dxa_smem_wr.fire` on edge `g`. |
 | `dxa_smem_wr_ack_tag` | Input | `2` bits | [SMEM fabric](../smem/openbpu4_smem_fabric.md#smem-types) | Returning `xfer_id` (`0..3`) matching the committed SMEM write. |
 | `dxa_complete_tx_valid` | Output | 1 bit | [Barrier unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Pulses on the exact `dxa_smem_wr_ack_valid` edge of a bound transfer's final line (`bar_en == 1`). |
 | `dxa_complete_tx` | Output | [dxa_complete_tx_t](#dxa-types) (`21` bits) | [Barrier unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Driven alongside `dxa_complete_tx_valid` (`{bar_slot:4, bytes:17}`). |
-| `dxa_bar_slot_busy_o` | Output | `16` bits | [Barrier unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Level bitmask of barrier slots referenced by any queued or in-flight DXA (`BAR_INIT` exclusion). |
+| `dxa_pending_lines_o` | Output | `16 × 13` bits (unsigned per slot) | [Command router](../top/openbpu4_cmd_router.md#admission-order) | Pre-edge total of bound transfer lengths in `128 B` lines, including transfers completing on this edge. |
+| `dxa_bar_slot_busy_o` | Output | `16` bits | [Barrier unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Bit `s` equals `pending_lines_q[s] != 0` for `BAR_INIT` exclusion. |
 | `dxa_drained_o` | Output | 1 bit | [Command router](../top/openbpu4_cmd_router.md#drain-control), CTA ctrl | Level asserted when FIFO, assembly slots, L2 bursts, and SMEM ACKs are all empty (`WAIT_DXA` / `cta_clear`). |
 
 ```mermaid
@@ -37,7 +38,10 @@ flowchart LR
     L2RSP["dxa_l2_rd_rsp (516b)"] -->|"Tag-indexed write"| BUF["4 x 128 B (8 x 64 B) assembly buffer"]
     BUF -->|"Both 64 B halves ready"| SMWR["dxa_smem_wr (128 B across 32 banks)"]
     SMACK["dxa_smem_wr_ack"] -->|"Final line ack"| CTX["dxa_complete_tx (21b) to barrier"]
-    FIFO & GEN --> BUSY["dxa_bar_slot_busy_o[15:0] & dxa_drained_o"]
+    ISS -->|"bound issue +L"| PEND["16 x 13b pending_lines_q"]
+    CTX -->|"bound completion -L"| PEND
+    PEND --> BUSY["pending lines to router and busy bits to barrier"]
+    FIFO & GEN --> DRAIN["dxa_drained_o"]
 ```
 
 ## Functionality
@@ -46,7 +50,7 @@ flowchart LR
 
 ### Descriptors, issue snapshots, and L2 bus types
 
-All packed fields are ordered high-to-low. Rejected `DXA_DESC` and `DXA_ISSUE_1D` instructions are filtered in [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) (`SIMTMASK == 0xff`, uniformity, zero reserved bits, full 65-bit non-wrapping `[global_base, global_base + 64 * total_bursts)` DRAM aperture check, overflow-free `off = elem_coord << elem_log2`, `off[5:0] == 0`, `(off >> 6) + 2*tile_lines <= total_bursts`, `smem_offset[6:0] == 0`, `smem_offset + 128*tile_lines <= 65536`, `dxa_desc_valid_o[desc_slot] == 1`, and `!bar_en || bar_valid[bar_slot]`) with `UINT32_MAX` and zero state mutation.
+All packed fields are ordered high-to-low. The [command router](../top/openbpu4_cmd_router.md#admission-order) validates operands, descriptor contents, global and SMEM bounds, and any barrier binding, including the [byte reservation](#complete-tx). Rejected instructions return `UINT32_MAX` and cause no descriptor write, FIFO push or reservation.
 
 | Type | Fields (high to low) | Bit counts | Total bits |
 | --- | --- | --- | ---: |
@@ -58,7 +62,8 @@ All packed fields are ordered high-to-low. Rejected `DXA_DESC` and `DXA_ISSUE_1D
 | `dxa_l2_rd_rsp_t` | `burst_tag`, `data`, `err` | `3`, `512`, `1` | `516` |
 
 - **Descriptor updates:** `dxa_desc_wr_valid` updates `dxa_desc_valid_q[dxa_desc_wr.slot] <= 1'b1` and `dxa_desc_q[dxa_desc_wr.slot] <= dxa_desc_wr.desc` synchronously on the rising edge, becoming readable on the next cycle.
-- **Snapshot FIFO:** `blackwell_fifo #(.WIDTH(88), .DEPTH(8))` captures the already-resolved `dxa_issue_req` on `dxa_issue_req.fire`. Subsequent `DXA_DESC` updates to `desc_slot` cannot alter queued snapshots. If all `8` FIFO entries are occupied (and not popping on the same edge), `dxa_issue_req.ready` deasserts, cleanly stalling the issuing warp while other warps and engines proceed.
+- **Snapshot FIFO:** `blackwell_fifo #(.WIDTH(88), .DEPTH(8))` captures the already-resolved `dxa_issue_req` on `dxa_issue_req.fire`. Subsequent `DXA_DESC` updates to `desc_slot` cannot alter queued snapshots. `dxa_issue_req.ready = (fifo_occupancy < 8) || pop.fire`. The generator can pop the pre-edge head only with a free pre-edge transfer entry and an available generator. A full FIFO may accept a replacement on a pop. Neither the incoming issue nor a final ACK provides a same-edge pop opportunity.
+- **SMEM destination ownership.** From issue acceptance through the final write ACK, software must keep each transfer's destination `[smem_offset, smem_offset + 128*tile_lines)` disjoint from all other live DXA destinations across the core, including queued transfers. Before issuing an overlapping transfer, synchronize with `WAIT_DXA` or a `PHASE_WAIT` whose expected bytes and arrivals cover the prior bound transfer and cannot complete early. Ready lines may commit out of issue order. Hardware has no destination overlap CAM or write-order guarantee for conflicting transfers.
 
 <a id="burst-assembly"></a>
 
@@ -69,10 +74,11 @@ To sustain up to `8` outstanding `64 B` Cluster L2 read bursts without head-of-l
 1. **Line-slot-to-burst-tag binding (`burst_tag = {line_slot[1:0], half}`):**
    - Each `line_slot` (`0..3`) holds `{state, xfer_id[1:0], smem_row[8:0], gaddr_hi[57:0], half_sent[1:0], half_rcvd[1:0]}` plus `2 × 512`-bit payload halves `line_buf[slot][1:0]`.
    - When the active transfer generator pops a snapshot from `blackwell_fifo` into a free `xfer_table[xfer_id]` entry (`{valid=1, bar_en, bar_slot, tile_lines, rem_gen_lines=tile_lines, rem_ack_lines=tile_lines}`), it walks `line_idx = 0 .. tile_lines - 1`, allocating any `LINE_FREE` slot (`slot`) per `128 B` line (`smem_row + line_idx`, `gaddr_hi = global_addr[63:6] + 2*line_idx`).
+   - Each allocation decrements `rem_gen_lines` once, clears both half masks and moves the line slot to `LINE_ALLOC`. The generator finishes a snapshot when its last line is allocated. The transfer table retains the original length and barrier binding until the final ACK.
    - Allocating `line_slot` pre-reserves **both** `burst_tag = {slot, 1'b0}` (`gaddr_hi`) and `burst_tag = {slot, 1'b1}` (`gaddr_hi + 1`). Therefore, at most `8` bursts (`burst_tag = 0..7`) can ever be outstanding concurrently, and every L2 response arrives into a dedicated pre-allocated `64 B` half-buffer.
 
 2. **Out-of-order L2 issue and return capture:**
-   - The L2 read issuer selects any `LINE_ALLOC` `(slot, half)` with `!half_sent[half]`, driving `dxa_l2_rd_req = {gaddr_hi[slot] + 58'(half), {slot, half}}` and holding valid/payload stable until `dxa_l2_rd_req.fire` (`64 B/cycle` peak request rate).
+   - The L2 read issuer selects any `LINE_ALLOC` `(slot, half)` with `!half_sent[half]`, driving `dxa_l2_rd_req = {gaddr_hi[slot] + 58'(half), {slot, half}}` and holding valid/payload stable until `dxa_l2_rd_req.fire` (`64 B/cycle` peak request rate). Set the selected `half_sent` bit only on that transfer.
    - `dxa_l2_rd_rsp_ready` is tied `1'b1`. Returning `64 B` bursts may arrive from Cluster L2 in arbitrary out-of-order sequence (hits overtaking misses); on `dxa_l2_rd_rsp.fire`, `line_buf[tag[2:1]][tag[0]] <= rsp.data` and `half_rcvd[tag[2:1]][tag[0]] <= 1'b1`.
 
 3. **Aligned `128 B` SMEM write commit (`TC > DXA > LSU`):**
@@ -82,28 +88,35 @@ To sustain up to `8` outstanding `64 B` Cluster L2 read bursts without head-of-l
 
 <a id="complete-tx"></a>
 
-### Exact `wr_ack` completion, `dxa_bar_slot_busy`, and drain
+### Registered write ACK, bound line reservations, and drain
 
-- **Exact `dxa_complete_tx` edge:** Every `dxa_smem_wr_ack_valid` pulse decrements `xfer_table[dxa_smem_wr_ack_tag].rem_ack_lines` by `1` (tracking all `tile_lines` of the transfer regardless of line-commit order). On the exact rising edge where `dxa_smem_wr_ack_valid` arrives with `rem_gen_lines == 0` and `rem_ack_lines_q == 10'd1`:
-  - `xfer_table[tag].valid <= 1'b0`.
-  - If `xfer_table[tag].bar_en == 1'b1`, `openbpu4_dxa_engine` asserts `dxa_complete_tx_valid = 1'b1` and `dxa_complete_tx = {bar_slot, {tile_lines, 7'd0}}` (`bytes = 128 * tile_lines` in `128..65,536`) on that **exact `dxa_smem_wr_ack_valid` rising edge** so [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) atomically deducts `bytes` from `tx_bytes[bar_slot]` and evaluates phase completion on that same edge.
-- **`dxa_bar_slot_busy_o[15:0]`:** Combinational OR over all valid `blackwell_fifo` entries (`0..7`) and all valid `xfer_table` entries (`0..3`) with `bar_en == 1'b1`. Remains asserted for a bound `bar_slot` from `dxa_issue_req.fire` through the final `dxa_smem_wr_ack_valid` edge (clearing on the edge after `dxa_complete_tx`), preventing `BAR_INIT` from reinitializing a slot with any queued or in-flight DXA reference.
-- **`dxa_drained_o`:** Asserted when `(fifo_occupancy == 4'd0)` and all `xfer_table[0..3].valid == 1'b0` (which implies all `line_slot`s are `LINE_FREE`, zero L2 bursts are outstanding, and all SMEM `wr_ack`s and `dxa_complete_tx` notifications have retired). Static `dxa_desc_valid_q` bits do not deassert `dxa_drained_o`.
+The SMEM fabric commits a line at `dxa_smem_wr.fire` on edge `g` and returns its registered ACK and tag on `g + 1`. Only the ACK updates transfer completion. A final bound line therefore causes `COMPLETE_TX` at `g + 1`, even if another line commits then.
+
+- **Final ACK.** Every `dxa_smem_wr_ack_valid` pulse decrements `xfer_table[dxa_smem_wr_ack_tag].rem_ack_lines` by `1` (tracking all `tile_lines` of the transfer regardless of line-commit order). On the exact rising edge where `dxa_smem_wr_ack_valid` arrives with `rem_gen_lines == 0` and `rem_ack_lines_q == 10'd1`:
+  - Clear `xfer_table[tag].valid`. The entry can be allocated again on the following edge.
+  - For a bound entry, assert `dxa_complete_tx_valid` with `dxa_complete_tx = {bar_slot, {tile_lines, 7'd0}}` from the pre-edge entry. The [barrier unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) subtracts the full byte count and tests for phase completion on this ACK edge.
+- **Line reservations.** For each slot `s`, `dxa_pending_lines_o[s] = pending_lines_q[s]` holds the full lengths of all accepted bound transfers to `s` through their final ACKs. Eight queued and four active transfers of at most 512 lines give a structural bound of `12 × 512 = 6144` lines, requiring 13 unsigned bits per slot. Use a single update per slot on every edge.
+  - `add` is the issued `tile_lines` on `dxa_issue_req.fire && bar_en && bar_slot == s`, otherwise zero. `sub` is the completing transfer's original `tile_lines` on a bound final ACK for `s`, otherwise zero.
+  - Zero-extend all terms to 14 unsigned bits and compute `next = pending_lines_q[s] + add - sub`. Require `sub <= pending_lines_q[s]` and `next <= 6144` before storing `next[12:0]`. Simultaneous issue and completion both contribute, even for one slot. FIFO pops, partial ACKs and unbound transfers contribute zero.
+  - `dxa_bar_slot_busy_o[s] = (pending_lines_q[s] != 0)` covers the full FIFO and active table without reading FIFO internals. A sole completion on edge `t` still excludes `BAR_INIT(s)` on `t`. The first possible reuse is `t + 1` if no reservation remains.
+  - The [router](../top/openbpu4_cmd_router.md#admission-order) reserves signed balance for the proposed length before issue. The final ACK removes `L` lines and debits `128*L` bytes from the barrier together, preserving `tx_bytes - 128*pending_lines` for that completion.
+- **`dxa_drained_o`:** Asserted when `(fifo_occupancy == 4'd0)` and all `xfer_table[0..3].valid == 1'b0` (which implies all `line_slot`s are `LINE_FREE`, zero L2 bursts are outstanding, and all SMEM `wr_ack`s and `dxa_complete_tx` notifications have retired). Descriptor validity has no effect. If the sole remaining transfer commits its last write on `g` and no new issue intervenes, the table is still busy at the ACK on `g + 1`. A parked `WAIT_DXA` first observes drain and wakes on `g + 2`.
 
 ### Reset, drain, and SVA rules
 
-- `!rst_n` clears `dxa_desc_valid_q`, `dxa_desc_q`, `blackwell_fifo`, `line_slot` control state, and `xfer_table`, leaving `line_buf` payload unreset.
-- `cta_clear` requires `dxa_drained_o == 1'b1` and synchronously clears `dxa_desc_valid_q` and `dxa_desc_q`.
-- Simulation assertions verify:
+- `!rst_n` clears `dxa_desc_valid_q`, `dxa_desc_q`, `blackwell_fifo`, `line_slot` control state, `xfer_table`, and `pending_lines_q`, leaving `line_buf` payload unreset.
+- `cta_clear` requires `dxa_drained_o == 1'b1` and synchronously clears `dxa_desc_valid_q`, `dxa_desc_q`, and `pending_lines_q`.
+- Check the following assertions in normal operation. A local reset cancels outstanding requests and their ACK obligations.
   1. `dxa_desc_wr_valid` carries 64B-aligned `global_base`, `1 <= tile_lines <= 512`, `2 * tile_lines <= total_bursts`, and valid non-wrapping 64-bit DRAM bounds.
   2. `dxa_issue_req.fire` carries `1 <= tile_lines <= 512` and `(smem_row + tile_lines) <= 512`.
   3. Every `dxa_l2_rd_rsp.fire` targets a `LINE_ALLOC` slot whose `half_sent` is `1`, `half_rcvd` is `0`, and `err == 0` during error-free operation (AXI read errors surface via `l2_axi_err_valid_o`).
   4. Every `dxa_smem_wr_ack_valid` targets a valid `xfer_table` entry with `rem_ack_lines >= 1`.
-  5. `dxa_complete_tx_valid` fires at most once per bound transfer on its final `dxa_smem_wr_ack_valid` edge, with `bytes == 128 * tile_lines`.
-  6. `cta_clear |-> dxa_drained_o`.
+  5. Every write fire has exactly one matching ACK one edge later and every ACK has such a predecessor. `dxa_complete_tx_valid` is asserted exactly on bound final ACKs, with the original slot and `bytes == 128 * tile_lines`.
+  6. Per slot, the reserved count equals the sum of accepted, uncompleted bound lengths in a verification model, is at most 6144 and drives the corresponding busy bit. Check simultaneous issue and final ACK to both identical and different slots.
+  7. `cta_clear |-> dxa_drained_o` and `dxa_drained_o |-> (dxa_pending_lines_o == '0)`.
 
 ## Submodules
 
 | Submodule | Instances | Connections and parent control |
 | --- | --- | --- |
-| [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Parameterized as `WIDTH = 88` (`$bits(dxa_issue_req_t)`), `DEPTH = 8`. Buffers resolved `DXA_ISSUE_1D` transfer snapshots and exposes occupancy for `dxa_bar_slot_busy_o` and `dxa_drained_o`. |
+| [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Parameterized as `WIDTH = 88` (`$bits(dxa_issue_req_t)`), `DEPTH = 8`. Buffers resolved `DXA_ISSUE_1D` transfer snapshots and exposes occupancy for `dxa_drained_o`. |

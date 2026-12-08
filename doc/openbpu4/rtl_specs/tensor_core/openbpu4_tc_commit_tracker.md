@@ -15,10 +15,10 @@ One commit tracker per OpenBPU4 core decouples `MMA_COMMIT(bar_slot)` synchroniz
 | `mma_admit_fire` | Input | 1 bit | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | 1-cycle pulse on legal `MMA` admission; sets `uncommitted_mask_q[mma_admit_wid][mma_admit_rec]`. |
 | `mma_admit_wid` | Input | 3 bits | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | Valid with `mma_admit_fire`; warp ID `0..7` of admitted `MMA`. |
 | `mma_admit_rec` | Input | 2 bits | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | Valid with `mma_admit_fire`; allocated MMA queue record index `0..3`. |
-| `engine_done_mask` | Input | 4 bits | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | Per-record 1-cycle pulse on `e + 9` when record `rec` settles its final D write ACK; never blocked by `commit_req_ready == 0`. |
+| `engine_done_mask` | Input | 4 bits | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | One-cycle pulse per record on its last D ACK transfer (`e + 9` under unstalled service). Independent of `commit_req_ready`. |
 | `commit_deliver_valid` | Output | 8 bits (`[7:0]`) | [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Level from registered state: `occupied_q[r] && (pending_q[r] == 4'b0000)`. Zero backpressure; delivers `ARRIVE(1)` and clears `occupied_q[r] <= 1'b0` on that rising edge. |
 | `commit_deliver_slot` | Output | `32` bits (`[7:0][3:0]`) | [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Parallel target barrier slot `0..15` (`slot_q[r]`) for each active bit in `commit_deliver_valid`. |
-| `commit_slot_busy` | Output | 16 bits (`[15:0]`) | [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Level. Bit `s` asserted whenever any `occupied_q[r] && (slot_q[r] == s)` (including entries delivering on this edge) to gate `BAR_INIT(s)`. |
+| `commit_slot_count` | Output | `64` bits (`[15:0][3:0]`) | [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Pre-edge number of live records targeting each slot, including records delivering on this edge. The barrier checks initialization and arrival capacity. |
 | `commit_any_live` | Output | 1 bit | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#drain-control) | Level. Asserted when `occupied_q != 8'h00` or `uncommitted_mask_q != '0`. |
 
 ```mermaid
@@ -30,7 +30,7 @@ flowchart LR
     DONE -->|"pending_q[r] & ~engine_done_mask"| CTBL
     CTBL -->|"occupied_q[r] && pending_q[r]==0 (zero backpressure)"| DELIV["commit_deliver_valid[7:0] + slot[7:0]"]
     DELIV -->|"ARRIVE(1) on c+1 or e+10"| BAR["openbpu4_barrier_unit"]
-    CTBL -->|"occupied_q[r] && slot_q[r]==s"| BUSY["commit_slot_busy[15:0]"]
+    CTBL -->|"Count occupied records per slot"| BUSY["commit_slot_count[15:0][3:0]"]
 ```
 
 ## Functionality
@@ -46,7 +46,7 @@ Parameters: `NUM_WARPS = 8`, `NUM_ENGINE_RECS = 4`, `NUM_COMMIT_RECS = 8`, and `
 | Field | Bits | Position | Definition |
 |---|---:|---:|---|
 | `wid` | 3 | `[6:4]` | Issuing warp ID `0..7`. |
-| `bar_slot` | 4 | `[3:0]` | Initialized target barrier slot `0..15` (`valid[bar_slot] == 1` verified by [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) before driving `commit_req_valid`). |
+| `bar_slot` | 4 | `[3:0]` | Initialized target barrier slot `0..15` with an unreserved arrival (`bar_can_arrive_i[bar_slot]` verified by [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#admission-order) before driving `commit_req_valid`). |
 
 Total sequential state is **104 bits**:
 - `uncommitted_mask_q[7:0][3:0]` (`32` bits): per-warp bitmask over the 4 MMA engine records.
@@ -68,11 +68,13 @@ Total sequential state is **104 bits**:
      - `pending_q[r] <= uncommitted_mask_q[commit_req_payload.wid] & ~engine_done_mask`
    - **Cutoff boundary:** Subtracting `engine_done_mask` excludes any covered `MMA` settling its final D ACK on edge `c`, and reading `uncommitted_mask_q` directly excludes any simultaneous `MMA` admitted on edge `c` (`mma_admit_fire`). Once admitted on `c`, `MMA_COMMIT` returns `0` immediately.
 3. **Engine completion updates:**
-   On every rising edge, every occupied record updates `pending_q[r] <= pending_q[r] & ~engine_done_mask`. Out-of-order `engine_done_mask` pulses from younger MMA records clear their pending bits immediately, while [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md#edge-timeline) keeps `rec_valid_q[rec]` occupied until in-order head retirement so a record ID `rec` cannot be re-allocated before its `engine_done_mask[rec]` pulse clears all pending masks.
+   On every rising edge, every occupied record updates `pending_q[r] <= pending_q[r] & ~engine_done_mask`. Clear each indicated bit on that edge, independently of [in-order engine retirement](openbpu4_tc_mma_engine.md#edge-timeline). The engine retains the ID through retirement and can reuse it on the following edge at the earliest.
+
+   A tracker-only test may inject a younger completion first to verify bit selection. For example, with `pending_q[r] = 4'b0011` covering older ID 0 and younger ID 1, injecting `engine_done_mask = 4'b0010` leaves `4'b0001` and delivery stays low. The integrated D path preserves completion order even under per-bank ACK stalls.
 
 <a id="parallel-delivery"></a>
 
-### Parallel zero-backpressure delivery, `commit_slot_busy`, and timing
+### Parallel zero-backpressure delivery, arrival reservations, and timing
 
 - **Parallel delivery without serialization:** For every entry `r ∈ {0..7}` independently:
   - `commit_deliver_valid[r] = occupied_q[r] && (pending_q[r] == 4'b0000)`
@@ -80,8 +82,8 @@ Total sequential state is **104 bits**:
   All entries satisfying `pending_q[r] == 4'b0000` assert `commit_deliver_valid[r] = 1` simultaneously to [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md#same-edge-aggregation) with **zero backpressure**—including multiple entries from the same warp or multiple entries targeting the same barrier slot. On that exact delivery edge `t`, `openbpu4_barrier_unit` accumulates one `ARRIVE(1)` per asserted `commit_deliver_valid[r]`, and `openbpu4_tc_commit_tracker` clears `occupied_q[r] <= 1'b0` (plus `slot_q[r] <= 4'd0`, `pending_q[r] <= 4'd0`) so record `r` is free on **`t + 1`** (retiring entries do not bypass to `commit_req_ready` on `t`).
 - **Delivery edges:**
   - **Empty snapshot** (admitted on `c` with `uncommitted_mask_q[wid] & ~engine_done_mask == 4'b0000`): `pending_q[r]` registers `4'b0000` on `c`, asserts `commit_deliver_valid[r] = 1` for delivery on **`c + 1`**, clears `occupied_q[r] <= 1'b0` on `c + 1`, and frees record `r` on `c + 2`.
-  - **Non-empty snapshot** (whose final covered `MMA` settles its 8 bank ACKs and pulses `engine_done_mask[rec]` on **`e + 9`**): `pending_q[r]` becomes `4'b0000` on `e + 9`, asserts `commit_deliver_valid[r] = 1` for delivery on **`e + 10`**, clears `occupied_q[r] <= 1'b0` on `e + 10`, and frees record `r` on `e + 11`.
-- **Barrier slot exclusion (`commit_slot_busy[15:0]`):** For each barrier slot `s ∈ {0..15}`, `commit_slot_busy[s] = |{ (occupied_q[r] && (slot_q[r] == 4'(s))) | r ∈ 0..7 }`. Because `occupied_q[r]` stays `1` through delivery edge `t`, `BAR_INIT(s)` is excluded until `t + 1` after the arrival commits.
+  - **Non-empty snapshot** clears its final pending bit on the last covered completion pulse at `d`, delivers on `d + 1`, and can reuse the commit record at `d + 2`. With unstalled service these edges are `e + 9`, `e + 10`, and `e + 11`.
+- **Arrival reservations.** For each slot `s`, sum `occupied_q[r] && (slot_q[r] == s)` over all eight records into the 4-bit `commit_slot_count[s]`. This combinational count requires no additional storage. It includes records delivering at `t`, so `BAR_INIT(s)` remains excluded through `t`. The barrier allows another commit or explicit arrival only if the pre-edge remaining arrivals exceed the count. A delivery consumes the reserved arrival and removes the record together. For example, with one arrival left and one pending commit, another commit or `ARRIVE_EXPECT_TX` rejects even before delivery.
 - **Drain status (`commit_any_live`):** `commit_any_live = (|occupied_q) || (|uncommitted_mask_q)`. Combined with `mma_any_live` from [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) to gate `WAIT_MMA` completion and `END_WARP` `cta_clear` drain.
 
 ### Reset, drain, and SVA rules

@@ -97,7 +97,7 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
    | `DXA_WR` vs `LSU_RD` (`dxa_row != lsu_row`, bank free of `TC_RD`) | **Both (`1R + 1W`)** | None. |
 
 3. **1-cycle non-conflicting / broadcast `LSU` and ascending-lane (`0..7`) conflict replay:**
-   - When `lsu_replay_valid_q == 1'b0`, `lsu_smem_req.ready = !lsu_rsp_hold_q_valid` (zero combinational dependence on `lsu_smem_req.valid` or `TC`/`DXA`!). If an accepted `LSU` request cannot retire all active lanes on its first cycle (`grant_lanes != active_lanes`), `lsu_replay_q` latches `{is_write, rem_lanes = active_lanes & ~grant_lanes, addr, size, wdata}` and sets `lsu_smem_req_ready = 1'b0` until `rem_lanes_q == 8'h00`.
+   - Accept a new request only with no replay and space for a response (`lsu_smem_req.ready = !lsu_replay_valid_q && rsp_space`, `rsp_space = !lsu_smem_rsp.valid || lsu_smem_rsp.ready`). Grant only whole lanes, including both banks for a doubleword. Save the original request and `rem_lanes = active_lanes & ~grant_lanes` whenever lanes remain. Replay only those lanes and remove each on grant. Pause read replay while `!rsp_space`. Store grants need no reply.
    - **Ascending-lane (`i = 0..7`) greedy grant selection:**
      - **Broadcast reads:** If multiple active `LSU_RD` lanes target the **same bank `b` and identical `row`** (and identical `8 B` doubleword for `sd`), they **coalesce onto one bank read** with **zero conflict** and receive the sampled `read_q` simultaneously in `1` cycle!
      - **Same-word disjoint-byte writes:** Active `LSU_WR` lanes targeting the same `(b, row)` with **disjoint** byte-mask bits combine their byte masks and payloads in `1` cycle; if two active lanes write **overlapping bytes** on `(b, row)`, the lower lane `i` grants first and higher lane `j > i` replays so higher lanes deterministically overwrite lower lanes in ascending `0..7` order.
@@ -107,7 +107,8 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
      - On rising edge **`g + 1`**:
        - `tc_smem_rd_rsp.valid` drives `1'b1` with the `1,024`-bit `read_q` line (`bank 0` in `[31:0]`..`bank 31` in `[1023:992]`) and `tc_tag_q` (`1`-cycle read latency).
        - `dxa_smem_wr_ack_valid` pulses `1'b1` with `dxa_ack_tag_q` (`1`-cycle write ACK latency, aligned to [DXA `COMPLETE_TX`](../dxa/openbpu4_dxa_engine.md#complete-tx)).
-       - For `LSU_RD`, `lsu_rsp_valid_q` presents the assembled `64-bit` words for `grant_lanes_q` (holding `read_q` / `lsu_rsp_buf_q` across any `!lsu_smem_rsp_ready` stall before allowing the next SRAM read to overwrite `read_q`). Note that a multi-cycle `LSU_RD` delivers each granted subset via `lsu_smem_rsp` as lanes complete (or accumulates into `lsu_rdata_acc_q` and delivers one combined `lsu_smem_rsp` when `rem_lanes_q == 8'h00`; both preserve exact ascending-lane ordering).
+       - For `LSU_RD`, present exactly one `lsu_smem_rsp` per nonempty grant group, with `lane_mask = grant_lanes_q`. For each granted lane, right-align the addressed `1 << size[i]` bytes in little-endian order and zero-fill unused high bits. If stalled, capture the full 520-bit reply before another SRAM read overwrites `read_q` and hold it through transfer. This never stalls a TC read. A transferring reply can be replaced by the next group's response on the following edge.
+       - For example, two `lw` lanes at offsets `0` and `128` use bank zero at distinct rows. With no other traffic and a ready receiver, grants on `g` and `g + 1` produce masks `0x01` and `0x02` on `g + 1` and `g + 2`. The [SIMT LSU](../top/openbpu4_cluster_top.md#core-boundary) retires the load after both replies.
 
 4. **`FENCE.ASYNC.SMEM` store-commit drain tracking (`smem_lsu_wr_drained_o`):**
    - `smem_lsu_wr_drained_o = !(lsu_replay_valid_q && lsu_replay_is_write_q) && !(lsu_smem_req.valid && lsu_smem_req.is_write)` (combined with `!lsu_smem_store_inflight_i` in [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#drain-control)). Because every granted `LSU_WR` commits to `blackwell_banked_sram` on its grant rising edge `g`, asserting `smem_lsu_wr_drained_o` on `g + 1` guarantees every prior warp `LSU` SMEM write is visible to all subsequent `TC` and `DXA` operations.
@@ -115,7 +116,7 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
 ### Reset, drain, and SVA rules
 
 - `!rst_n` synchronously clears `lsu_replay_valid_q`, `tc_rsp_valid_q`, `dxa_ack_valid_q`, and `lsu_rsp_valid_q` without resetting `blackwell_banked_sram` data.
-- `smem_drained_o` asserts when `!tc_rsp_valid_q && !dxa_ack_valid_q && !lsu_replay_valid_q && !lsu_rsp_valid_q`.
+- `lsu_rsp_valid_q` covers a fresh or held response. `smem_drained_o` asserts when `!tc_rsp_valid_q && !dxa_ack_valid_q && !lsu_replay_valid_q && !lsu_rsp_valid_q`.
 - Simulation assertions verify on every rising edge:
   1. `read_enable[b] && write_enable[b] |-> (read_addr[b] != write_addr[b])` for every bank `b = 0..31`.
   2. `tc_smem_rd_req.fire |-> ##1 tc_smem_rd_rsp.valid` and `dxa_smem_wr.fire |-> ##1 dxa_smem_wr_ack_valid`.

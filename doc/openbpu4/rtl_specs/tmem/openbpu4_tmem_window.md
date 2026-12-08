@@ -16,15 +16,15 @@ Executes row-grouped 8-lane TMEM register-window transfers (`LD16`, `ST16`, and 
 | `win_freg_rd_rsp_data` | Input | `256` bits (`8 × 32b`) | Warp FP register file | Valid on the rising edge after `win_freg_rd_req` (`8 × 32b` low payload bits). |
 | `async_ireg_wr` | Output | [async_ireg_wr_t](#window-types) (`528` bits) | `SIMD_WBU` | Transfer on `async_ireg_wr.fire` when `rd != x0`. Delivers status `0` or `READ` cell words. |
 | `win_freg_busy_o` | Output | `8 × 16` bits (`128` bits) | Warp issue scoreboard | Registered level (`win_freg_busy[7:0][15:0]`) stalling dependent same-warp `f0..f15` instructions. |
-| `win_ireg_busy_o` | Output | `8 × 31` bits (`248` bits) | Warp issue scoreboard | Registered level (`win_ireg_busy[7:0][31:1]`) stalling same-warp consumers of pending `rd != x0`. |
+| `win_ireg_busy_o` | Output | `8 × 31` bits (`248` bits) | Warp issue scoreboard | Registered level (`win_ireg_busy[7:0][31:1]`) stalling younger same-warp readers and writers of a pending `rd != x0`. |
 | `valid_map_i` | Input | `4 × 512` bits (`2,048` bits) | [TMEM fabric](openbpu4_tmem_fabric.md#valid-bitmap) | Level (`valid_q`). Checked by `LD16` to mask unwritten columns to `32'hffff_ffff`. |
 | `win_dep_rg_o` | Output | 2 bits | [MMA engine](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) | Combinational row group (`rg_q`) of the active block/window query. |
 | `win_dep_col_lo_o` | Output | 9 bits | [MMA engine](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) | Combinational inclusive start column (`col_lo_q` for `ST16`; `{cur_wcol, 2'b00}` for `LD16`/`READ`). |
 | `win_dep_col_hi_o` | Output | 9 bits | [MMA engine](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) | Combinational inclusive end column (`col_hi_q` for `ST16`; `{cur_wcol, 2'b11}` for `LD16`/`READ`). |
 | `win_dep_is_st16_o` | Output | 1 bit | [MMA engine](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) | Combinational mode flag (`is_st16_q`) selecting D-only vs read+D hazard check. |
-| `win_dep_ok_i` | Input | 1 bit | [MMA engine](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) | Combinational level asserting all older overlapping `MMA` dependencies have settled (`e_ack + 1`). |
+| `win_dep_ok_i` | Input | 1 bit | [MMA engine](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) | High once registered source captures and D ACKs satisfy the [window interlock](#window-interlock). |
 | `win_rd_req[16]` | Output | [tmem_rd_req_t](openbpu4_tmem_fabric.md#tmem-transactions) (`8 + WIN_RD_TAG_W` bits) | [TMEM fabric](openbpu4_tmem_fabric.md) | Transfer on `win_rd_req[b].fire` for the 8 banks of the active `8 × 4` block's bank group. |
-| `win_rd_rsp[16]` | Input | [tmem_rd_rsp_t](openbpu4_tmem_fabric.md#tmem-transactions) (`128 + WIN_RD_TAG_W` bits) | [TMEM fabric](openbpu4_tmem_fabric.md) | Transfer on `win_rd_rsp[b].fire` (`win_rd_rsp_ready = 16'hffff`). Captures into staging buffer. |
+| `win_rd_rsp[16]` | Input | [tmem_rd_rsp_t](openbpu4_tmem_fabric.md#tmem-transactions) (`128 + WIN_RD_TAG_W` bits) | [TMEM fabric](openbpu4_tmem_fabric.md) | Transfer on `win_rd_rsp[b].fire` (`win_rd_rsp_ready = 16'hffff`). For a grant at `g`, capture into staging on `g + 2` and use from `g + 3` under unstalled service. |
 | `win_wr_req[16]` | Output | [tmem_wr_req_t](openbpu4_tmem_fabric.md#tmem-transactions) (`140 + WIN_WR_TAG_W` bits) | [TMEM fabric](openbpu4_tmem_fabric.md) | Transfer on `win_wr_req[b].fire` for the 8 banks of the active `8 × 4` block's bank group. |
 | `win_wr_ack[16]` | Input | [tmem_wr_ack_t](openbpu4_tmem_fabric.md#tmem-transactions) (`WIN_WR_TAG_W` bits) | [TMEM fabric](openbpu4_tmem_fabric.md) | Transfer on `win_wr_ack[b].fire` (`win_wr_ack_ready = 16'hffff`). Tracks `pending_acks_q` to `0`. |
 | `win_st16_valid_set_en` | Output | 1 bit | [TMEM fabric](openbpu4_tmem_fabric.md#valid-bitmap) | Single-cycle pulse on `e_st_ack` setting `valid_q[rg_q][base_q +: 16] <= 16'hffff`. |
@@ -89,13 +89,10 @@ Upon `win_cmd.fire`, the window updates per-warp scoreboards and executes as fol
    - **Clear (`ST16`):** In `ST_ST_COLLECT`, the window issues `win_freg_rd_req = {wid_q, j}` for each register `j` in the active block (`ST_ST_REQ`), then on the next cycle (`ST_ST_CAP`) captures `win_freg_rd_rsp_data` into `stage_buf_q[0..7][cell_q]`, marks `blk_cell_en_q[cell_q] <= 1'b1`, and clears `win_freg_busy_q[wid_q][j] <= 1'b0` once `f[j]` is captured.
 
 2. **`win_ireg_busy[7:0][31:1]`:**
-   - **Set:** On `win_cmd.fire` when `win_cmd.rd != 5'd0`, sets `win_ireg_busy_q[wid][rd] <= 1'b1`. When `win_cmd.rd == 5'd0`, `win_ireg_busy_q` is unchanged.
-   - **Clear and `rd == x0` suppression:**
-     - `ST16` retires status `0` (`64'd0` per lane) at `e_st_ack` (the final bank `wr_ack_valid` edge where `pending_acks_d == 0`).
-     - `LD16` retires status `0` at `e_ld_done` (the completion edge in `ST_LD_DONE` immediately following the 16th `win_freg_wr.fire`).
-     - `READ` retires `{32'd0, cell32}` per lane at `e_rd_done` (in `ST_RD_DONE` after the 8-bank `win_rd_rsp` capture).
-     - If `rd_q == 5'd0`, `async_ireg_wr.valid` is suppressed (`1'b0`) and completion finishes without writing `SIMD_WBU`. If `rd_q != 5'd0`, `win_ireg_busy_q[wid_q][rd_q]` clears to `1'b0` on `async_ireg_wr.fire`.
-     - If `async_ireg_wr_ready == 1'b0` at completion (`e_st_ack`, `e_ld_done`, or `e_rd_done`, with `rd_q != 5'd0`), a 1-entry spill register `ireg_hold_q` captures `{wid_q, rd_q, 8'hff, payload512}` (`512'd0` for `LD16`/`ST16`; `{8{32'd0, cell32}}` for `READ`) and holds `async_ireg_wr.valid` (and `win_ireg_busy_q[wid_q][rd_q]`) until `async_ireg_wr.fire`, while still releasing `win_active_o` on `e_st_ack + 1` (or `e_ld_done + 1` / `e_rd_done + 1`) and gating `win_cmd_ready` until `ireg_hold_q` drains.
+   - On `win_cmd.fire` for any window operation with `rd != x0`, set `win_ireg_busy_q[wid][rd]`. While the bit is set, warp issue blocks every younger instruction of that warp that reads (RAW) or writes (WAW) the register, including an instruction that only writes it. Independent registers and other warps remain eligible.
+   - Present `async_ireg_wr = {wid_q, rd_q, 8'hff, payload512}` at completion. For `ST16` use `512'd0` on the final bank ACK edge `e_st_ack`. For `LD16` use `512'd0` on `e_ld_done`, the edge after the 16th `win_freg_wr.fire`. For `READ` use `payload512[64*i +: 64] = {32'd0, stage_buf_q[i][col_lo_q[1:0]]}` for each lane `i = 0..7` on `e_rd_done`, the edge after the last bank response capture.
+   - If writeback stalls, latch the entire original 528-bit transaction in `ireg_hold_q` and set `ireg_hold_valid_q`. Keep `async_ireg_wr.valid` asserted and every bit stable through transfer. Clear `busy_q` at completion so `win_active_o.busy` is low on the next edge even during a stall. Keep `win_cmd_ready` low while the spill entry is valid.
+   - Only `async_ireg_wr.fire` at edge `t` commits the write and clears the corresponding busy bit and any held valid flag. The first eligible issue edge for a dependent reader or writer is `t + 1`. For `rd == x0`, skip reservation, writeback and spill entirely.
 
 <a id="window-interlock"></a>
 
@@ -113,28 +110,29 @@ Software may issue `ST16` with `rd = x0` or without reading `rd` before issuing 
    - **Second (BEFORE `valid_q` checks!)**, compare the `MMA` against `win_active_o`:
      - If `win_active_o.busy && win_active_o.is_st16`: stall the `MMA` whenever `(rg_q == d_rg)` and `[d_col, d_col + N - 1]` overlaps `[col_lo_q, col_hi_q]` (`D`/`old C`), OR `(a_tmem && rg_q == a_rg)` and `[a_col, a_col + 7]` overlaps `[col_lo_q, col_hi_q]`, OR `(fmt == 2 && rg_q == sa_rg && sa_col >= col_lo_q && sa_col <= col_hi_q)`, OR `(fmt == 2 && rg_q == sb_rg)` and `[sb_col, sb_col + N/8 - 1]` overlaps `[col_lo_q, col_hi_q]`.
      - If `win_active_o.busy && !win_active_o.is_st16` (active `LD16` or `READ`): stall the `MMA` whenever `(rg_q == d_rg)` and `D` range `[d_col, d_col + N - 1]` overlaps `[col_lo_q, col_hi_q]` (protecting in-flight window reads from WAW/WAR overwrites; younger read-only `MMA` overlaps proceed freely).
-     - Stall any younger window op (`LD16`/`ST16`/`READ`) while `!win_cmd.ready` (`busy_q == 1'b1 || ireg_hold_q == 1'b1`).
+     - Stall any younger window op (`LD16`/`ST16`/`READ`) while `!win_cmd.ready` (`busy_q == 1'b1 || ireg_hold_valid_q == 1'b1`).
    - **Third**, only after `win_active_o` clears (or does not overlap), evaluate `valid_map_i` for `MMA` inputs (`TMEM A`, `old C`, `sa`, `sb`) or `READ` target. Checking `win_active_o` *before* `valid_map_i` prevents a younger overlapping `MMA` or `READ` from observing pre-`ST16` zeros in `valid_q` and falsely rejecting while `ST16` is still in flight.
 
 3. **Older-`MMA` dependency check (`win_dep_ok_i`):**
    - For `LD16` and `READ` (`win_dep_is_st16_o == 0`), `win_rd_req_valid` for block `(rg_q, cur_wcol)` is gated by `win_dep_ok_i`, waiting only if an older live `MMA` has an unacknowledged `D` slice overlapping `(rg_q, [4*cur_wcol, 4*cur_wcol + 3])` and releasing on `e_ack + 1`.
-   - For `ST16` (`win_dep_is_st16_o == 1`), `ST_ST_ISSUE` gates `win_wr_req_valid` on `win_dep_ok_i`, waiting if any older live `MMA` still has unread `TMEM A`/`sa`/`sb`/`old C` operands or unacknowledged `D` writes overlapping `(rg_q, [col_lo_q, col_hi_q])`. Because `win_active_o` blocks all younger overlapping `MMA`s while `ST16` is active, every overlapping live `MMA` in the 4-record queue is guaranteed to be older than the active `ST16`.
+   - For `ST16`, the router checks `mma_live_wr_overlap` before admission and `ST_ST_ISSUE` checks `win_dep_ok_i` before writing. Both use the [same dependency rule](../tensor_core/openbpu4_tc_mma_engine.md#dep-tracker) over the requested row group and all 16 target columns. A source releases on the edge after its last required response is captured in protected operand storage, even if dot beats still use that copy. Future reads and outstanding D writes retain their own interlocks.
 
 4. **Exact release edge `e_st_ack + 1`:**
-   - Let `e_st_ack` be the rising edge on which the final `ST16` bank `win_wr_ack_valid` arrives (all `4` or `5` blocks granted and `pending_acks_d == 8'd0`).
+   - Let `e_st_ack` be the rising edge on which the final `ST16` bank `win_wr_ack.fire` occurs (all `4` or `5` blocks granted and `pending_acks_d == 8'd0`).
    - On `e_st_ack`, synchronously update all three state elements with **zero combinational `wr_ack_valid -> MMA` bypass**:
      - [openbpu4_tmem_fabric](openbpu4_tmem_fabric.md#valid-bitmap): `valid_q[rg_q][col_lo_q +: 16] <= 16'hffff` (via `win_st16_valid_set_en`)
      - `openbpu4_tmem_window`: `busy_q <= 1'b0`, `is_st16_q <= 1'b0`, `state_q <= ST_IDLE`
-     - `openbpu4_tmem_window`: retire `async_ireg_wr` status `0` (clearing `win_ireg_busy_q[wid_q][rd_q]` on `async_ireg_wr.fire` or latching `ireg_hold_q` if backpressured, suppressed if `rd_q == 0`).
-   - Consequently, on rising edge **`e_st_ack + 1`**, `openbpu4_cmd_router` and `openbpu4_tmem_window` simultaneously observe registered `win_active_o.busy == 0`, `win_active_o.is_st16 == 0`, `win_cmd.ready == 1` (unless `ireg_hold_q` is stalled), and `valid_map_i[rg_q][col_lo_q +: 16] == 16'hffff`.
+     - `openbpu4_tmem_window`: offer `async_ireg_wr` status `0` (clearing `win_ireg_busy_q[wid_q][rd_q]` on `async_ireg_wr.fire` or latching `ireg_hold_q` if backpressured, suppressed if `rd_q == 0`).
+   - Consequently, on rising edge **`e_st_ack + 1`**, `openbpu4_cmd_router` and `openbpu4_tmem_window` simultaneously observe registered `win_active_o.busy == 0`, `win_active_o.is_st16 == 0`, `win_cmd.ready == 1` (unless `ireg_hold_valid_q` is set), and `valid_map_i[rg_q][col_lo_q +: 16] == 16'hffff`.
 
 ### Reset, drain, and SVA rules
 
-- `!rst_n` clears `state_q` (`ST_IDLE`), `busy_q`, `is_st16_q`, `pending_acks_q`, `ireg_hold_q`, `win_freg_busy_q`, and `win_ireg_busy_q`, leaving `stage_buf_q` payload unreset.
-- `cta_clear` requires `drained_o == 1'b1` (`state_q == ST_IDLE && !ireg_hold_q && win_freg_busy_q == '0 && win_ireg_busy_q == '0`) and resets scoreboards and control state cleanly.
+- `!rst_n` clears `state_q` (`ST_IDLE`), `busy_q`, `is_st16_q`, `pending_acks_q`, `ireg_hold_valid_q`, `win_freg_busy_q`, and `win_ireg_busy_q`, leaving `stage_buf_q` payload unreset.
+- `cta_clear` requires `drained_o == 1'b1` (`state_q == ST_IDLE && !ireg_hold_valid_q && win_freg_busy_q == '0 && win_ireg_busy_q == '0`) and resets scoreboards and control state cleanly.
 - Simulation assertions verify:
   1. Accepted `win_cmd` satisfies `op in {0, 1, 2}`, `col <= 496` for `LD16`/`ST16`, and `valid_map_i[rg][col] == 1'b1` for `READ`.
   2. When `state_q == ST_IDLE`, `pending_acks_q == 0`, `win_rd_rsp_valid == 0`, `win_wr_ack_valid == 0`, `busy_q == 0`, and `is_st16_q == 0`.
   3. Every `win_rd_rsp` matches the active block/lane and arrives only during `ST_LD_BLK` / `ST_RD_BLK`; every `win_wr_ack` satisfies `pending_acks_q >= wr_ack_cnt`.
   4. On `e_st_ack`, `win_st16_valid_set_en` pulses once and `busy_q`/`is_st16_q` drop strictly after the edge (`e_st_ack + 1`).
   5. `rd_q == 5'd0` never asserts `async_ireg_wr.valid` and never sets `win_ireg_busy_q`.
+  6. Hold a `READ` with eight distinct lane words across a writeback stall. Check all 528 bits through transfer and block a younger same-warp reader or writer of the destination through that edge.
