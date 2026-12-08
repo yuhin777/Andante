@@ -293,8 +293,9 @@ def _reader_nodes(w, hw, wave, prefix, deps, submit):
             winner_reads += sum((v + 15) // 16 for v in winners)
             export = max(export, _export(winners, credits, warm))
         else:
-            sent = sum(32 * ((v + 7) // 8) for v in visible)
-            scores.append(Traffic("spill", sent, sent, True, first * w.length))
+            for row, v in enumerate(visible, first):
+                sent = 32 * ((v + 7) // 8)
+                scores.append(Traffic("spill", sent, sent, True, row * w.length))
     # Every reader independently fetches its prefix, even when sectors merge.
     stride = ((w.length // 4 + 15) // 16 * 1088 + 127) // 128 * 128
     reads = [Traffic("packed_key", size, unique, False, req * stride, mergeable=True)

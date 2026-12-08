@@ -67,3 +67,23 @@ class Service(unittest.TestCase):
         self.assertEqual(result["stats"]["misses"], 128)
         self.assertEqual(result["stats"]["merges"], 0)
         self.assertEqual(result["stats"]["scattered_misses"], 128)
+
+    def test_short_waves_share_local_credits(self):
+        h = dict(self.h, mlp=48, dma_credits=48, dram_latency=768)
+        size = 100 * 48 * 32
+        a = replace(self.a, ctas=100, depth=1, launch=False, traffic=(Traffic("a", size, size),))
+        b = replace(a, engine="dma", name="b", traffic=(Traffic("b", size, size),))
+        self.assertAlmostEqual(run([a], h)["cycles"], 768)
+        self.assertAlmostEqual(run([a,b], h)["cycles"], 1536)
+
+    def test_native_grant_ceiling(self):
+        for name, peak in (("fp4_rate", .25), ("bf16_rate", .125), ("fp8_rate", .125)):
+            db = hardware.database()
+            self.assertLessEqual(db["parameters"][name]["high"], peak)
+            db["parameters"][name]["high"] = 2*peak
+            with self.assertRaises(ValueError):
+                hardware.values(db)
+
+    def test_sidecar_cannot_mix_partial_counts_and_defaults(self):
+        with self.assertRaises(Unsupported):
+            parse(dict(batch=1, rows=128, length=262144, candidates={"0": 512}))

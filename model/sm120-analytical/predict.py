@@ -23,7 +23,15 @@ def parse(d):
             d[k] = {int(i): v for i, v in rows.items()}
     if d.get("addresses") is not None:
         d["addresses"] = tuple(tuple(x) for x in d["addresses"])
-    return Workload(**d)
+    w = Workload(**d)
+    if w.candidates is not None:
+        software._check(w)
+        # The second row of each pair determines its dispatch. Only count
+        # sampled pairs after checking every supplied row's class and range.
+        first = max(0, 4*(49152+1) - (w.length-w.rows) - 2)
+        if len(w.candidates) != w.batch*max(0, w.rows-first):
+            raise Unsupported("supply all sampled row counts or omit candidates for static work")
+    return w
 
 
 def roofline(nodes, h):

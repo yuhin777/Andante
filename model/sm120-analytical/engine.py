@@ -124,8 +124,10 @@ def demands(node, h, cache, first, last):
     # only for sectors that cannot share a burst with a neighbor.
     for key, sectors in (("l2", traffic["scattered"]), ("dram", traffic["scattered_misses"])):
         links[key] += 32 * sectors * max(0., 1/h[key+"_scatter_bw"] - 1/h[key+"_bw"])
-    # SM injection credits are shared between distinct engines as well.
-    links["credits"] = (reads + writes) * latency / (h["mlp"] * h["sms"])
+    # Both engines start at SM zero and pack a uniform active prefix.
+    # Concurrent waves share the first SM's injection budget. No reader
+    # can borrow the unused credits of an inactive SM on a short wave.
+    links["credits"] = (reads + writes) * latency / (h["mlp"] * sms)
     return local, links, traffic
 
 

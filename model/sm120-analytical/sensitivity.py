@@ -1,6 +1,7 @@
 """Audit paired model predictions on two fixed development inputs."""
 import argparse
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, replace
 from hashlib import sha256
 from itertools import combinations, product
@@ -200,24 +201,32 @@ def summarize(samples, axes):
     return out
 
 
-def study(case, db, grid=None):
+def sample(args):
+    w, hw = args
+    row = {}
+    for name, (design, mode) in VARIANTS.items():
+        task = replace(w, design=design, mode=mode)
+        try:
+            result = predict(task, hw, warm=1)
+        except Unsupported as exc:
+            row[name] = dict(status="unsupported", reason=str(exc))
+            continue
+        checks = audit(task, hw, result)
+        row[name] = {k: result[k] for k in (*METRICS, "first_qk_to_output_us",
+                     "graph_us", "stages_us", "stats", "work_source", "status")}
+        row[name]["accounting"] = checks
+    return row
+
+
+def study(case, db, grid=None, workers=1):
     w = workload(case, grid)
     h, points, axes = scenarios(db)
-    samples = {}
-    for point, delta in points.items():
-        row = samples[point] = {}
-        hw = h | delta
-        for name, (design, mode) in VARIANTS.items():
-            task = replace(w, design=design, mode=mode)
-            try:
-                result = predict(task, hw, warm=1)
-            except Unsupported as exc:
-                row[name] = dict(status="unsupported", reason=str(exc))
-                continue
-            checks = audit(task, hw, result)
-            row[name] = {k: result[k] for k in (*METRICS, "first_qk_to_output_us",
-                         "graph_us", "stages_us", "stats", "work_source", "status")}
-            row[name]["accounting"] = checks
+    tasks = [(w, h | delta) for delta in points.values()]
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            samples = dict(zip(points, pool.map(sample, tasks), strict=True))
+    else:
+        samples = dict(zip(points, map(sample, tasks), strict=True))
     intervals = {}
     for name in VARIANTS:
         intervals[name] = {}
@@ -241,9 +250,10 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=CASES, required=True)
     parser.add_argument("--grid", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
     raw = args.hardware.read_bytes()
-    report = study(args.case, json.loads(raw), json.loads(args.grid.read_bytes()) if args.grid else None)
+    report = study(args.case, json.loads(raw), json.loads(args.grid.read_bytes()) if args.grid else None, args.workers)
     report["hardware_sha256"] = sha256(raw).hexdigest()
     payload = json.dumps(report, allow_nan=False, sort_keys=True)
     with args.out.open("x") as f:

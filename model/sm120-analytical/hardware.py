@@ -68,7 +68,7 @@ def database():
     # simulator timing or observed kernel durations enter these records.
     for name, k, interval in (("fp4", 64, 16), ("fp8", 32, 32), ("bf16", 16, 32)):
         add(name + "_rate", 4 / interval, RATE, f"m16n8k{k} FP32 accumulate", DESIGN,
-            f"Four partitions, assumed {interval}-cycle grant spacing", (2 / interval, 8 / interval))
+            f"Four partitions, assumed {interval}-cycle grant spacing", (2 / interval, 4 / interval))
         add(name + "_latency", interval, CYC, f"Dependent m16n8k{k}", SCENARIO,
             "One grant interval as provisional feedback depth", (interval / 2, interval * 2))
     for name in ("ffma", "imad"):
@@ -143,6 +143,9 @@ def values(db):
                            for x in ("low", "value", "high"))
                 or not 0 < rec["low"] <= rec["value"] <= rec["high"]):
             raise ValueError(f"Invalid parameter {key}")
+    for name in ("fp4_rate", "bf16_rate", "fp8_rate"):
+        if db["parameters"][name]["high"] > expected[name]["high"]:
+            raise ValueError(f"{name} exceeds native partition capacity")
     return {k: rec["value"] for k, rec in db["parameters"].items()}
 
 

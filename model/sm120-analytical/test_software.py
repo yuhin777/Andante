@@ -219,6 +219,16 @@ class SoftwareTests(unittest.TestCase):
             with self.subTest(kw=kw), self.assertRaises(Unsupported):
                 self.graph(length=262144, **kw)
 
+    def test_spill_sector_pitch(self):
+        import indexer
+        w = Workload(1, 8, 32, design="P1")
+        graph = indexer.build(w, self.hw)
+        streams = [t for node in graph for t in node.traffic if t.tag == "spill"]
+        for write in (False, True):
+            sectors = [i for t in streams if t.write == write
+                       for i in range(t.offset//32, (t.offset+t.size+31)//32)]
+            self.assertEqual(sorted(sectors), list(range(8)))
+
 
 if __name__ == "__main__":
     unittest.main()

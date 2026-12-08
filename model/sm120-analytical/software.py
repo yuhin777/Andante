@@ -79,6 +79,10 @@ def validate_gemm(launches, n):
 def _check(w):
     if any(type(n) is not int or n <= 0 for n in (w.batch, w.rows, w.length)):
         raise Unsupported("positive integer batch, appended rows and final length required")
+    if type(w.seed) is not int or not 0 <= w.seed < 2**63:
+        raise Unsupported("expected a nonnegative 63-bit seed")
+    if any(type(x) is not int or x < 1 for x in (w.tile, w.slots, w.panels)):
+        raise Unsupported("integer tile, slot and panel counts required")
     if w.length <= w.rows or w.length % 4 or w.rows % 4:
         raise Unsupported("cached and appended token counts must be positive multiples of four")
     if max(w.total, w.batch * (w.length // 4)) >= 2**31:
@@ -334,8 +338,19 @@ def _score(w, hw, pairs, mode, grid, *, spill=False, unit=1, splits=1):
     first = min(p.row for p in pairs)
     if spill:
         # The dense read control applies the validity test before loading.
-        return (Counter(imad=ceildiv(lanes, 32), other=ceildiv(valid, 32)),
-                [_mem("spill", valid*4, offset=first*w.length)], diag, 0)
+        # Distinct rows have a fixed pitch, even for a masked tail. In the
+        # fully associative model number each row's sampled sectors first.
+        # Both full passes still access the complete row. The 16-key boxes
+        # are sector aligned. Only the last visible box can end mid-sector.
+        spans = []
+        for p in pairs:
+            for row, n in ((p.row, p.hi),) if exact else ((p.row, p.lo), (p.row+1, p.hi)):
+                if sample:
+                    lo = p.start - p.base
+                    n = _sample_valid(p.tiles, p.sample, lo, lo+n)
+                if n:
+                    spans.append(_mem("spill", n*4, offset=row*w.length))
+        return Counter(imad=ceildiv(lanes, 32), other=ceildiv(valid, 32)), spans, diag, 0
     distinct = _union(ranges)
     first_key = min(a for a, _ in ranges)
     query_pairs = len({p.row//2 for p in pairs})
@@ -463,7 +478,7 @@ def _index(w, hw, deps, *, spill=False):
               floor=max((selection.radix(hw, p.sample*128, 384 if fused else 1024)
                          for p in pairs), default=0),
               launch=not fused, serial=hw["grid_sync"] if fused else 0,
-              **(regular if fused else dict(threads=1024, regs=48, smem=34816)))
+              **(regular if fused else dict(threads=1024, regs=39, smem=34816)))
 
         count = {r: (w.candidates or {}).get(r, 0 if r in (w.fallback or {}) else 1024)
                  for r in rows}
@@ -488,7 +503,7 @@ def _index(w, hw, deps, *, spill=False):
               floor=max((selection.radix(hw, count[r], 384 if fused else 1024,
                                          finalize=True, visible=_visible(w,r))
                          for r in ordinary), default=0),
-              **(regular if fused else dict(threads=1024, regs=48, smem=71680)))
+              **(regular if fused else dict(threads=1024, regs=64, smem=71680)))
         exact = dict(regular, regs=110)
         _emit(out, f"exact_{short}", "index", sms, dict(imad=sms),
               [_mem("queue_count", sms*4, 4)], stats={"fallback_rows": len(flags)}, **exact)
