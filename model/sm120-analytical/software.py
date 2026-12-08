@@ -171,8 +171,14 @@ def prepare(w, hw):
 
     def rotate(name, src, dst, count, d, rows, norm=True):
         # tl.gather partner, two angle streams, and optional weighted RMS.
+        # Two partner elements share each angle. At width 512 the four
+        # scalar angle loads in each warp revisit the same 32 FP32 words.
+        # At width 128 each of the two loads covers 16 FP32 words.
+        if d not in (128, 512):
+            raise Unsupported("no compiled rotation layout for this width")
+        angle_bytes = 4 * (4*32 if d == 512 else 2*16) * 4
         traffic = [_mem(src, count * d * 2), _mem("angles_" + str(rows),
-                   count * d * 8, rows * 32 * 8), _out(dst, count * d * 2)]
+                   count * angle_bytes, rows * 32 * 8), _out(dst, count * d * 2)]
         if norm:
             traffic.append(_mem("gain_" + str(d), count * d * 4, d * 4))
         vector(name, count, d, dict(ffma=3*d + (4*d + 2 if norm else 0),

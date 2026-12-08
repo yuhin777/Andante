@@ -216,3 +216,24 @@ The [phase model](phases.md) charges padded arithmetic and reads of the
 shared zero row in masked slots of short native panels. These
 predictions do not certify IDs, page translation, numerical agreement,
 compiler schedules or measured kernel latency.
+
+### Rotation transactions and spill addresses
+
+In the [preparation source](../../experiments/level1-rtx5090/shared-baseline/prep.py)
+adjacent partners share an angle. A 128-element CTA issues two scalar angle
+loads per warp, each covering sixteen FP32 words. The 512-element layout
+packs four elements per lane and issues four scalar angle loads per warp,
+each covering 32 words. Count distinct sectors within each instruction.
+Repeated instructions remain separate requests to the hierarchy. The
+model does not grant an L1 hit for repeatedly accessed gains or angles.
+[The independent layout check](rotation_check.py) reads matching
+`_normalize_rotate-*.ttgir` and `.sass` files named by compilation hash.
+Use `cuobjdump -sass` on the corresponding Triton cubins. A compiler
+change in vectorization or load selection requires a new check.
+
+P1 writes a sector-rounded FP32 causal prefix at each row's fixed pitch.
+The software reader consumes valid entries only. The fully associative
+cache numbers sampled sectors first within each row. This preserves the
+sector set intersection with full scans and EXACT on that row. It
+approximates the order of evictions within an individual row. Both the
+start of the row and the 16-entry sample boxes are sector aligned.

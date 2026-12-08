@@ -29,6 +29,19 @@ class SoftwareTests(unittest.TestCase):
     def graph(self, **kw):
         return sw.build(replace(self.w, **kw), self.hw)
 
+    def test_angle_transactions(self):
+        graph = self.graph(batch=2)
+        for name, width, heads in (("q_rope", 512, 64), ("index_rope",128,64), ("kv_rope",512,1)):
+            node = next(n for n in graph if n.name == name)
+            # Enumerate distinct scalar angle words per dynamic warp load.
+            vec = width//128
+            total = 0
+            for warp in range(4):
+                for j in range(0, vec, 2):
+                    sectors = {((lane*vec + j) % 64)//2//8 for lane in range(warp*32, warp*32+32)}
+                    total += 2*32*len(sectors)
+            self.assertEqual(traffic([node], "angles_128"), 256*heads*total)
+
     def test_projection_and_update(self):
         g = self.graph(batch=2)
         n = 256
