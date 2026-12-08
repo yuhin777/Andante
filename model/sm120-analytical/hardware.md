@@ -1,21 +1,66 @@
 # SM120 parameter evidence
 
-Run from this directory with Python 3.10 or newer. Set `E3` to the main checkout's
-`experiments/level1-rtx5090/e03-microarchitecture/results`, `RUN` to an existing
-local E4 result directory, and `CAL` to the independent probe output. Use a fresh
-destination for each revision.
+## Build the database on a CPU host
 
-```sh
+Run from `model/sm120-analytical` with Python 3.10 or newer and the standard
+library. Set `E3` to the raw microarchitecture archive described below and
+`RUN` to the local E4 directory populated by the [RTX 5090 probes](probes/README.md).
+Use a new destination for each revision. The importer writes its output files
+directly and can replace existing files.
+
+```bash
 python3 -m unittest test_hardware
-python3 calibrate.py "$E3" --independent "$CAL" \
-  --output "$RUN/hardware.json" --validate "$RUN/shared-development.json"
+python3 calibrate.py "$E3" --independent "$RUN/cal01" \
+  --loaded "$RUN/latency01" --dependency "$RUN/dep01" \
+  --cooperative "$RUN/sync01" --branch "$RUN/branch01" \
+  --dispatch "$RUN/dispatch01" --output "$RUN/db.json" \
+  --validate "$RUN/shared.json"
 ```
 
-The optional `--independent` input comes from [the RTX 5090 runner](probes/run.sh).
-Omitting it leaves explicit scenarios for missing parameters. The optional
-`--validate` step scores the four shared-memory development probes only after
-writing the database. A passing subset cannot satisfy the full microbenchmark
-gate. The frozen [protocol](protocol.json) assigns whole probe types to splits.
+The six supplemental inputs are optional in the CLI. Omitting a group leaves
+its parameters at their scenario values. Use all six for device comparisons.
+The importer matches each captured CUDA file against this checkout and checks
+the device validation logs and repetition grids. Preserve the original source
+names and bytes. For `cal01`, keep `environment.txt`, `SHA256SUMS` and all four
+manifest entries, including the compressed SASS. Each other group requires
+the matching `.cu` file, `probe.csv` and `check.log`. Keep compiler diagnostics
+separate. The `--validate` step scores four shared-memory development probes
+after writing the database. That subset cannot satisfy the full
+[protocol](protocol.json) gate.
+
+## E3 input archive
+
+Use the main checkout's local
+`experiments/level1-rtx5090/e03-microarchitecture/results` if available.
+The required files are `environment.txt`, `validation.log`, `clocks.csv`,
+`samples.csv`, `long-context/prefix.csv` and `long-context/sources.sha256`.
+The historical Git tree lacks the raw clock and sample series.
+A summarized `calibration.csv` cannot replace them.
+
+To regenerate these inputs on a dedicated RTX 5090, set `REPO` to an absolute
+checkout path with the historical commit, `E3` to a new absolute output path
+and `CUDA_HOME` to a toolkit with SM120a support. Select one GPU by UUID in
+`CUDA_VISIBLE_DEVICES` so the archived telemetry loop observes that device.
+Run from an empty scratch directory with Bash. The prefix commands reproduce
+only the independent part of the archived selection runner.
+
+```bash
+set -euo pipefail
+rev=332692984f3eea84861070ea41491f85cc3abbb4
+base=experiments/level1-rtx5090/e03-microarchitecture
+for file in calibration.cu selection_prefix.cu run.sh; do
+    git -C "$REPO" show "$rev:$base/$file" > "$file"
+done
+mkdir "$E3"
+bash run.sh "$E3"
+mkdir "$E3/long-context"
+"$CUDA_HOME/bin/nvcc" -std=c++17 -O3 -arch=sm_120a selection_prefix.cu -o prefix
+sha256sum selection_prefix.cu > "$E3/long-context/sources.sha256"
+./prefix > "$E3/long-context/prefix.csv"
+```
+
+Keep a regenerated series together and record its new run identity, toolkit
+and measurement conditions. The commit identifies the source implementation.
 
 ## Database contract
 
