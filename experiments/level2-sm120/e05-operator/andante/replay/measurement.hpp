@@ -86,7 +86,34 @@ struct Service {
   }
 };
 
+struct Queues {
+  U cycles=0, fifo=0, pending=0, fifo_full=0, pending_full=0, blocked=0;
+  void account(U span, unsigned depth, unsigned outstanding) {
+    assert(depth<=8 && outstanding<=204);
+    cycles+=span;
+    fifo+=span*depth;
+    pending+=span*outstanding;
+    if (depth==8) fifo_full+=span;
+    if (outstanding==204) pending_full+=span;
+  }
+  void add(const Queues& x) {
+    cycles+=x.cycles;
+    fifo+=x.fifo;
+    pending+=x.pending;
+    fifo_full+=x.fifo_full;
+    pending_full+=x.pending_full;
+    blocked+=x.blocked;
+  }
+  void emit(ostream& out) const {
+    out << ",\"fifo_entry_cycles\":" << fifo << ",\"pending_entry_cycles\":" << pending
+        << ",\"fifo_full_sm_cycles\":" << fifo_full
+        << ",\"pending_full_sm_cycles\":" << pending_full
+        << ",\"blocked_replies\":" << blocked;
+  }
+};
+
 struct WaveMetrics {
+  Queues queue;
   U scan_sm_cycles = 0, consumer_sm_cycles = 0, overlap_sm_cycles = 0;
   U attention_sm_cycles = 0, attention_overlap_sm_cycles = 0;
   U selector_tail = 0, export_tail = 0;
@@ -101,6 +128,7 @@ struct WaveMetrics {
     selector_tail += v.selector_tail;
     export_tail += v.export_tail;
     service.add(v.service);
+    queue.add(v.queue);
   }
   void emit(ostream& out) const {
     out << ",\"scan_sm_cycles\":" << scan_sm_cycles
@@ -111,6 +139,7 @@ struct WaveMetrics {
         << ",\"critical_scan_selector_tail\":" << selector_tail
         << ",\"critical_scan_export_tail\":" << export_tail;
     service.emit(out);
+    queue.emit(out);
   }
 };
 

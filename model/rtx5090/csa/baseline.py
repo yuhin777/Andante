@@ -66,8 +66,16 @@ def plan(rows, length):
         raise ValueError("Unsupported B32 launch geometry")
     n = 32 * rows
     work = dispatch(32, rows, length)
+    return work, preparation(n) + post_prepare(work, n)
+
+
+def post_prepare(work, n):
+    """Build the sparse launch sequence for B32 full, non-fused long chunks or resident rows."""
+    if (n != sum(c["rows"] for c in work["chunks"]) or work["fallback_rows"]
+            or work["route"] == "long" and any(c["rows"] != 4096 for c in work["chunks"])):
+        raise ValueError("Unsupported index service geometry")
     chunks = {chunk["first_row"]: chunk for chunk in work["chunks"]}
-    schedule = preparation(n)
+    schedule = []
     for grid in work["launches"]:
         name = grid["stage"]
         kernel, threads = {
@@ -89,7 +97,7 @@ def plan(rows, length):
         schedule.append(Launch("count_and_map", name, name, n, 128, n))
     schedule.append(Launch("attention", "attention", "sparse_mla_prefill_mg_dual_kernel",
                            2 * n, 384, ceil(2 * n / SMS)))
-    return work, schedule
+    return schedule
 
 
 def predict(trace, calibration):

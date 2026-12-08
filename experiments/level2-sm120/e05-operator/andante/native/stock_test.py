@@ -58,7 +58,7 @@ def parse_lse(source):
 
 
 @torch.inference_mode()
-def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False):
+def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False, marked=False):
     torch.backends.cuda.matmul.allow_tf32 = False
     env = reference.metadata()
     cap = json.loads((capture / "manifest.json").read_text())
@@ -127,6 +127,9 @@ def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False
         require(torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32)),
                 f"LSE mismatch or incomplete overwrite for {arm}")
 
+    if marked and not full:
+        raise ValueError("The index interval requires a complete graph")
+    markers = {}
     graphs, libs, records = {}, {}, {}
     for arm in arms:
         image = libdir / (arm + ".so")
@@ -136,31 +139,45 @@ def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False
         lib.stock.restype = ct.c_int
         info = (ct.c_int * 3)()
 
-        def launch():
+        def launch(events=None):
             if full:
                 # The query belongs to this capture's private allocator pool.
                 # Keep it live through the external CUDA launch on this stream.
+                if events:
+                    events[0].record()
                 q, weights = case.prepare()
+                if events:
+                    events[1].record()
                 case.select(weights)
                 args = bind(q)
             else:
                 args = fixed_args
+            if events:
+                events[2].record()
             case.count_and_map()
+            if events:
+                events[3].record()
             stream = ct.c_void_p(torch.cuda.current_stream().cuda_stream)
             code = lib.stock(args, stream, info)
+            if events:
+                events[4].record()
             require(code == 0 and info[2] == 1, f"{arm} launch {code}, resource info {list(info)}")
 
         poison()
         launch()
         verify(arm)
         graph = graphs[arm] = torch.cuda.CUDAGraph()
+        if marked:
+            markers[arm] = [torch.cuda.Event(enable_timing=True, external=True) for _ in range(5)]
         with torch.cuda.graph(graph):
-            launch()
+            launch(markers.get(arm))
         poison()
         graph.replay()
         verify(arm)
         records[arm] = dict(registers=info[0], local_bytes=info[1], occupancy=info[2],
                             samples_ms=[], clocks_mhz=[])
+        if marked:
+            records[arm]["index_to_output"] = dict(samples_ms=[])
         print("Verified eager and graph", k, arm, list(info), flush=True)
 
     # Both arms write the same persistent outputs. Poisoning is outside the events.
@@ -181,11 +198,17 @@ def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False
             for name in order:
                 if full:
                     poison()
-                begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                begin.record()
+                if marked:
+                    begin, index, _, _, end = markers[name]
+                else:
+                    begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    begin.record()
                 graphs[name].replay()
-                end.record()
+                if not marked:
+                    end.record()
                 end.synchronize()
+                if marked:
+                    records[name]["index_to_output"]["samples_ms"].append(index.elapsed_time(end))
                 records[name]["samples_ms"].append(begin.elapsed_time(end))
                 records[name]["clocks_mhz"].append(
                     pynvml.nvmlDeviceGetClockInfo(device, pynvml.NVML_CLOCK_SM))
@@ -196,6 +219,9 @@ def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False
         graphs[name].replay()
         verify(name)
         record.update(summary(record["samples_ms"]))
+        if marked:
+            interval = record["index_to_output"]
+            interval.update(summary(interval["samples_ms"]))
         paired = [v-w for v, w in zip(record["samples_ms"], records["stock"]["samples_ms"])]
         record.update(correct=True, minus_stock=summary(paired))
         print(k, name, record["median_ms"], record["mad_ms"], flush=True)
@@ -209,6 +235,8 @@ def measure(k, capture, libdir, out, expected_lse, vector_only=False, full=False
         audit.update(boundary="Preparation start through Top-K selection, count, mapping, "
                               "BF16 output and FP32 LSE in one native CUDA graph",
                      api_check="measure.py separately checks the intact original API.")
+    if marked:
+        audit["index_boundary"] = "External CUDA events before metadata and after BF16 and LSE"
     (out / "stock.json").write_text(json.dumps(audit, indent=2, allow_nan=False) + "\n")
 
 
@@ -221,6 +249,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--vector-only", action="store_true", help="Measure the three matched staging pairs")
     mode.add_argument("--full", action="store_true", help="Pair full stock and weights_pair_vec graphs")
+    parser.add_argument("--marked", action="store_true",
+                        help="With --full, capture the E4 stage events in a separate run")
     args = parser.parse_args()
     measure(args.context, args.capture, args.libdir, args.output, parse_lse(args.reference_lse),
-            args.vector_only, args.full)
+            args.vector_only, args.full, args.marked)

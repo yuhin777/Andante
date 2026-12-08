@@ -13,7 +13,7 @@ using Pending=pair<U,U>;
 struct Reader {
   Scan main;
   priority_queue<Pending,vector<Pending>,greater<Pending>> replies;
-  U first=0, fence=0;
+  U first=0, fence=0, previous=0;
   vector<Opportunity> attempts;
   unsigned misses=0, first_checks=0;
 
@@ -64,14 +64,16 @@ struct RStats {
 };
 int main(int argc,char**argv) {
   if (argc < 10)
-    throw runtime_error("Expected H_k fixture clocks consumer_ms efficiency latency waves dense output [--serial] [--disjoint-key] [--launch-credit N] [--panels N] [--registers N]");
-  bool serial = false, disjoint_key = false;
+    throw runtime_error("Expected H_k fixture clocks consumer_ms efficiency latency waves dense output [--serial] [--no-overlap] [--slots N] [--disjoint-key] [--launch-credit N] [--panels N] [--registers N]");
+  bool serial = false, disjoint_key = false, no_overlap = false;
   constexpr U launch = 5501, admission = 1337;
   U launch_credit = launch;
-  unsigned panels = 2, regs = 168;
+  unsigned panels = 2, regs = 168, slots = 6;
   for (int i=10; i<argc; ++i) {
     string arg=argv[i];
     if (arg=="--serial") serial=true;
+    else if (arg=="--no-overlap") no_overlap=true;
+    else if (arg=="--slots" && i+1<argc) slots=stoul(argv[++i]);
     else if (arg=="--disjoint-key") disjoint_key=true;
     else if (arg=="--launch-credit" && i+1<argc) launch_credit=stoull(argv[++i]);
     else if (arg=="--panels" && i+1<argc) panels=stoul(argv[++i]);
@@ -98,11 +100,11 @@ int main(int argc,char**argv) {
   RStats sums;
   auto grid=b32_schedule(8);
   assert(grid.size()==26);
-  Wave control(grid,8,6,panels,regs);
+  Wave control(grid,8,slots,panels,regs);
   array<unsigned,B*Q> seen{},used{};
   U origin=launch,first_grant=~U(0),last_output=0,first_key=~U(0);
   U ids=0, nscans=0, ncons=0, active_overrun=0, scan_sum=0, cons_sum=0, sync_sum=0;
-  U expected_shared=0, compulsory=0;
+  U expected_shared=0, compulsory=0, score_sum=0, score_elements=0;
   auto started=chrono::steady_clock::now();
   ofstream out(argv[9]);
   if(!out)throw runtime_error("Open result");
@@ -110,7 +112,8 @@ int main(int argc,char**argv) {
       <<",\"peer_feedback\":false,\"rows\":8,\"sms\":170,\"clock_scale\":"<<data.scale
       <<",\"consumer_ms\":"<<stod(argv[4])<<",\"launch_credit\":"<<launch_credit
       <<",\"panels\":"<<panels<<",\"registers\":"<<regs
-      <<",\"allocation\":"<<control.allocation();
+      <<",\"allocation\":"<<control.allocation()<<",\"slots\":"<<slots
+      <<",\"no_overlap\":"<<(no_overlap?"true":"false");
   if (disjoint_key) out<<",\"disjoint_key\":true";
   out<<",\"waves\":[";
   for(unsigned w=0;w<limit;++w) {
@@ -121,7 +124,7 @@ int main(int argc,char**argv) {
     U accept=origin+admission-1;
     U begin=consumer_open(origin,admission,control.scheduled(0));
     unsigned pending=0, scans=0,cons=0;
-    U max_read=begin,max_cons=begin;
+    U max_read=begin,max_cons=begin,max_rank=begin;
     Counts prev=key;
     U gprev=sums.groups,missprev=sums.misses;
     array<U,32> union_sectors{};
@@ -138,9 +141,12 @@ int main(int argc,char**argv) {
       U n=(visible/16)*34+2*(visible%16)+((visible%16)+7)/8;
       if (!(j%2)) expected_shared+=n;
       union_sectors[req]=max(union_sectors[req],n);
-      for(int i=0;i<8;++i)assert(!seen[row+i]++);
+      for(int i=0;i<8;++i) {
+        assert(!seen[row+i]++);
+        score_elements+=(pos+i+1)/4;
+      }
       Descriptor d{control.generation(),req,0,1,KEY+req*C*68,IQ+row*4096,IS+row*256,
-                   IW+row*256,ID+row*2048,2048,pos,a.pair,a.peer,unsigned(C),8,8,6,0,a.role,0};
+                   IW+row*256,ID+row*2048,2048,pos,a.pair,a.peer,unsigned(C),8,8,slots,0,a.role,0};
       control.submit(j,control.scratch(),d);
     }
     for (U n:union_sectors)compulsory+=n;
@@ -151,6 +157,7 @@ int main(int argc,char**argv) {
         auto& r=readers[j];
         auto& d=control.descriptor(j);
         r.first=d.key;
+        r.previous=begin;
         Scores::binding=&data.ids[(d.output-ID)/4];
         r.main.start(d,j,origin,accept,false);
         assert(r.main.peer_final());
@@ -160,20 +167,31 @@ int main(int argc,char**argv) {
         assert(w>0&&grid[w-1][j].role!=3);
         int row=first_row(grid[w-1][j].pair,j);
         for (int i=0;i<8;++i)assert(seen[row+i]&&!used[row+i]++);
-        // An omitted submission has no acceptance edge to wait for.
-        U start=consumer_open(origin,admission,control.scheduled(j));
-        consumers[j].init(data,w-1,j,start,att);
-        wheel->schedule(SM+j,start);++cons;++pending;
+        assert(cons==j);  // One contiguous active prefix in this schedule.
+        ++cons;
       }
     }
     nscans+=scans;ncons+=cons;
-    // Keep one independent cache warm across all reference waves. If a
-    // previous reference wave ran longer, retain its release as the epoch.
-    U ref_origin=max(origin,control_release);
-    auto reference=async(serial || !cons ? std::launch::deferred : std::launch::async,
-                         [&data,&reference_cache,&reference_stats,w,cons,scans,ref_origin] {
-      return run_control(data,reference_cache,reference_stats,w,cons,scans,ref_origin,admission);
-    });
+    U consumer_start=begin;
+    future<ControlWave> reference;
+    auto open_consumers=[&](U epoch,unsigned submissions) {
+      consumer_start=consumer_open(epoch,admission,cons<=submissions && submissions);
+      for (unsigned j=0;j<cons;++j) {
+        U start=consumer_open(epoch,admission,j<submissions);
+        consumers[j].init(data,w-1,j,start,att);
+        wheel->schedule(SM+j,start);
+        ++pending;
+      }
+      // The independent cache remains warm. Preserve time ordering if the
+      // previous reference wave released later than the joint wave.
+      U ref_origin=max(epoch,control_release);
+      reference=async(serial || !cons ? std::launch::deferred : std::launch::async,
+                      [&data,&reference_cache,&reference_stats,w,cons,submissions,ref_origin,admission] {
+        return run_control(data,reference_cache,reference_stats,w,cons,submissions,ref_origin,admission);
+      });
+    };
+    bool deferred=no_overlap && scans && cons;
+    if (!deferred) open_consumers(origin,scans);
     const uint8_t zeros[32]{};
     for (U now=origin;pending;++now) {
       if (now-origin>100000000)throw runtime_error("Deadlock");
@@ -187,9 +205,15 @@ int main(int argc,char**argv) {
         auto& r=readers[j];
         auto& m=r.main;
         auto& q=r.replies;
+        // State after the previous visit persists through skipped idle edges.
+        metrics.queue.account(now-r.previous,m.queued(),m.pending());
+        r.previous=now;
         m.tick(now);
         r.observe(now);
-        if (!q.empty()&&q.top().first<=now&&m.reply(q.top().second,zeros)) q.pop();
+        if (!q.empty() && q.top().first<=now) {
+          if (m.reply(q.top().second,zeros)) q.pop();
+          else ++metrics.queue.blocked;
+        }
         if(const Request* req=m.request()) {
           auto a=req->address;
           bool k=a>=KEY&&a<2*slab;
@@ -222,6 +246,7 @@ int main(int argc,char**argv) {
           sums.add(m.stats());
           first_grant=min(first_grant,m.stats().first_grant);
           r.fence=now;
+          max_rank=max(max_rank,m.stats().last_rank);
           if (now>max_read) {
             max_read=now;
             const auto& stats=m.stats();
@@ -234,6 +259,13 @@ int main(int argc,char**argv) {
         }
         return m.wake(q.empty()?~U(0):q.top().first,dense);
       });
+      if (!pending && deferred) {
+        // In P2 even consumer-only CTAs wait for the last publication.
+        // No second admission is due after this explicit gate.
+        assert(now==max_read);
+        open_consumers(now+1,0);
+        deferred=false;
+      }
     }
     for (unsigned j=0;j<SM;++j)for (unsigned k=0;k<12;++k)control.arrive(j,k,w+1);
     control.tick();
@@ -261,6 +293,7 @@ int main(int argc,char**argv) {
       metrics.attention_overlap_sm_cycles+=overlap(begin,r.fence,c.first_input,c.done);
       metrics.service.filter(r.attempts,c.first_input,c.done);
     }
+    assert(metrics.queue.cycles==metrics.scan_sm_cycles);
     aggregate.add(metrics);
     U adjusted_end=calibrated_origin+(corrected-origin);
     U adjusted_scan=calibrated_origin+(max_read-origin);
@@ -271,14 +304,17 @@ int main(int argc,char**argv) {
       if (max_read>max_cons) active_overrun+=max_read-max_cons;
       if (max_read>corrected) calibrated_overrun+=max_read-corrected;
     }
-    U consumer_start=cons>scans?origin:begin;
     if (cons) {
       assert(max_cons>=consumer_start && corrected>=consumer_start && max_nominal>=consumer_start);
       cons_sum+=max_cons-consumer_start;
       calibrated_consumer_sum+=corrected-consumer_start;
       native_sum+=max_nominal-consumer_start;
     }
-    if (scans) scan_sum+=max_read-begin;
+    if (scans) {
+      assert(begin<max_rank && max_rank<=max_read);
+      score_sum+=max_rank-begin;
+      scan_sum+=max_read-begin;
+    }
     sync_sum+=barrier;
     U shared=scans && cons ? overlap(begin,max_read,consumer_start,max_cons) : 0;
     concurrent+=shared;
@@ -287,6 +323,7 @@ int main(int argc,char**argv) {
     if (w)out<<",";
     out<<"{\"wave\":"<<w+1<<",\"scans\":"<<scans<<",\"consumers\":"<<cons
        <<",\"origin\":"<<origin<<",\"begin\":"<<begin<<",\"scan_end\":"<<max_read
+       <<",\"score_end\":"<<max_rank
        <<",\"consumer_begin\":"<<consumer_start<<",\"consumer_end\":"<<max_cons<<",\"barrier\":"<<barrier
        <<",\"release\":"<<finish+barrier<<",\"key_hit\":"<<key.h-prev.h
        <<",\"key_merge\":"<<key.m-prev.m<<",\"key_forward\":"<<key.f-prev.f
@@ -335,6 +372,10 @@ int main(int argc,char**argv) {
   key.emit(out,"key");setup.emit(out,"setup");stores.emit(out,"ids");
   att.kv.emit(out,"kv");att.writes.emit(out,"attention_stores");att.misc.emit(out,"attention_other");
 #define FIELD(n,x) out<<",\"" #n "\":"<<(x)
+  FIELD(k64_dispatch_sm_cycles,4*sums.grants);
+  FIELD(native_k64_grants,0);
+  FIELD(attention_dispatch_floor_sm_cycles,110080*att.maps);
+  FIELD(score_sum,score_sum); FIELD(score_elements,score_elements);
   FIELD(first_checks,sums.first_checks);
   FIELD(regular_merges,sums.regular_merges); FIELD(final_merges,sums.final_merges);
   FIELD(calibrated_release,calibrated_origin); FIELD(calibrated_last_output,calibrated_output);

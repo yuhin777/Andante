@@ -35,6 +35,14 @@ class MarkerTest(unittest.TestCase):
         self.assertEqual(b["offset"], PTX.index(b"cvt.u32.u64 %r7"))
         self.assertEqual(b["src"], ["u64", "%rd8"])
 
+    def test_exclusive_k64(self):
+        for form in (b"mma.sync.aligned.m16n8k64.row.col.kind::mxf4",
+                     b"mma.sync.aligned.kind::mxf4nvf4.block_scale.m16n8k64.row.col"):
+            with self.assertRaisesRegex(ValueError, "Native K64"):
+                sites(PTX + b".func helper() { " + form + b" ...; }", "example")
+            sites(PTX + b"// " + form, "example")
+        sites(PTX + b"mma.sync.aligned.m16n8k32.row.col.f32.e4m3;", "example")
+
     def test_reject(self):
         for source in [PTX.replace(b"%rd8", b"%r8"),
                        PTX.replace(b"andante_idx_submit:", b""),

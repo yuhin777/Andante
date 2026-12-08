@@ -29,7 +29,9 @@ ldd "$app" > "$out/ldd.txt"
 lib=$(awk '$1=="libcudart.so.13" {print $3}' "$out/ldd.txt")
 test "$(realpath "$lib")" = "$(realpath "$build/simulator/lib/$GPGPUSIM_CONFIG/libcudart.so")"
 export OMP_NUM_THREADS=${CSA_THREADS:-4}
-for n in 84 86; do
+run_wave() (
+    set -e
+    n=$1
     dir="$out/q$n"
     cp -R "$build/sparse-5090" "$dir"
     cd "$dir"
@@ -41,4 +43,16 @@ for n in 84 86; do
     python3 "$here/../rtx5090-joint/score-release-q1.py" "$dir" \
         "$cap/ref-q$n/bf16.bin" "$cap/ref-q$n/lse.bin" --queries "$n" \
         --manifest "$cap/manifest.json" --shared-word-service >score.json
-done
+)
+if [[ ${CSA_PARALLEL_WAVES:-0} == 1 ]]; then
+    run_wave 84 &
+    a=$!
+    run_wave 86 &
+    b=$!
+    rc=0
+    wait "$a" || rc=$?
+    wait "$b" || rc=$?
+    exit "$rc"
+fi
+run_wave 84
+run_wave 86

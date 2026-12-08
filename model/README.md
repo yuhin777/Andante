@@ -1,9 +1,12 @@
 # SM120 architecture model
 
-The [RTX 5090 model](rtx5090/) is the FlashGPU-Sim baseline. The
-[Andante SM120 extension](andante-sm120/) adds the autonomous indexer and
-persistent attention replay on top of that baseline. Build each target in a
-separate directory so that its runtime and profile stay together.
+Use the [hardware-calibrated SM120 model](sm120-hybrid/) for the RTX 5090
+software baseline and Andante comparison. Build both paths together with
+`bash model/build.sh sm120-hybrid NEW_DIRECTORY` and run the
+[E4–E8 study](../experiments/level2-sm120/hybrid/). The common runtime
+combines the [RTX 5090 instruction model](rtx5090/) with the
+[Andante controller and persistent attention](andante-sm120/).
+Keep separate build directories for historical software-only controls.
 
 The Level 2 experiments consume a specific revision of this model. For example, the default TopK service rate belongs with the modeled unit. The values swept in a sensitivity study, its launch commands, and the resulting curve belong in E8. [Level 2 experiments](../experiments/level2-sm120/)
 
@@ -11,7 +14,7 @@ E4 supplies the measurements and validation record for each calibrated baseline.
 
 ## Build and replay
 
-For the full B32 software CSA comparison, build `rtx5090-csa` and follow the
+For a standalone B32 software CSA control, build `rtx5090-csa` and follow the
 [RTX 5090 operator protocol](../experiments/level2-sm120/e04-validation/rtx5090/csa/).
 It combines a checked FlashGPU-Sim prefix with calibrated graph activity rates
 and an untimed native execution of every request.

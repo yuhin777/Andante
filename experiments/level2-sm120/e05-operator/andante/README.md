@@ -9,7 +9,7 @@ Run in Bash on a little-endian Linux host with CUDA 13.2, a C++17 compiler with 
 - `FI` identifies the read-only FlashInfer source tree.
 - `E3` is the independent RTX 5090 microarchitecture calibration CSV.
 - `PREFIXES` points to the independent E4 native prefix JSON with both attention launch sizes.
-- `E4` holds the matched [validated CSA baseline](https://github.com/yuhin777/Andante/pull/34) with `calibration.json` and `predictions/b32-h{128,256,512}k-q1024.json`. Its workload identities, per-request hashes, calibration and timing boundaries must match. Keep results local under the E5 run directory.
+- `E4` holds the matched [validated CSA baseline](../../e04-validation/rtx5090/csa/) with `calibration.json` and `predictions/b32-h{128,256,512}k-q1024.json`. Its workload identities, per-request hashes, calibration and timing boundaries must match. Keep results local under the E5 run directory.
 
 Start from the repository root. Run each hardware experiment without other GPU jobs. Keep the source revision, command lines, compiler output, driver, clock samples, digests, diagnostics and raw measurements with the run.
 

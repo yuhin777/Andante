@@ -1,0 +1,18 @@
+{
+  "profile": "sparse-5090",
+  "sm": 120,
+  "sms": 170,
+  "mhz": {"core": 2895, "interconnect": 2895, "l2": 2317, "dram": 13801},
+  "l2": {"partitions": 128, "sets": 256, "ways": 24, "line_bytes": 128, "sector_bytes": 32, "mshrs": 192, "merge_limit": 96},
+  "dram": {"channels": 16, "bytes_per_burst": 32, "ticks_per_burst": 4, "calibration": "dram_copy"},
+  "workload": {"batch": 32, "queries": 1024, "contexts_k": [128, 256, 512], "seed": 713, "heads": 64, "top_k": 512, "window": 128, "compression": 4},
+  "andante": {"tile_rows": 8, "panels": 2, "slots": 6, "registers": 168, "peer_feedback": false, "waves": 26, "launch_cycles": 5501, "admission_cycles": 1337, "fifo": 8, "pending": 204},
+  "designs": {
+    "B0": {"native_k64": true, "dedicated_k64": false, "selection": "software", "consumer": "stock", "overlap": false},
+    "B1": {"native_k64": true, "dedicated_k64": false, "selection": "software", "consumer": "weights_pair_vec", "overlap": false},
+    "B1_matched": {"native_k64": true, "dedicated_k64": false, "selection": "software", "consumer": "persistent", "overlap": false},
+    "P1": {"native_k64": false, "dedicated_k64": true, "selection": "software", "consumer": "persistent", "overlap": false},
+    "P2": {"native_k64": false, "dedicated_k64": true, "selection": "streaming", "consumer": "persistent", "overlap": false},
+    "P3": {"native_k64": false, "dedicated_k64": true, "selection": "streaming", "consumer": "persistent", "overlap": true}
+  }
+}

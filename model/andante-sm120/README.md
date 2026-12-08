@@ -2,11 +2,13 @@
 
 This target runs the [SM120 indexer](../../doc/andante-sm120/rtx5090.md)
 alongside a persistent CUDA attention kernel. It starts from the
-[RTX 5090 baseline](../rtx5090/README.md), applies the same release and
+[RTX 5090 baseline](../rtx5090/README.md), applies the release, CSA and
 timing series, then applies [the simulator hooks](runtime.patch) and copies
 the indexer sources into a fresh build. It uses the baseline `sparse-5090`
-clock, memory and native tensor profile. The other build targets do not
-include these hooks.
+clock, memory and native tensor profile. This is the
+[shared build](../sm120-hybrid/) for unmarked CSA and marked Andante.
+A marked module cannot also issue native K64 instructions. The software-only
+targets omit the hooks.
 
 ## Build and check
 

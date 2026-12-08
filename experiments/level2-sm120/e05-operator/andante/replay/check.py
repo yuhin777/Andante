@@ -13,6 +13,8 @@ def verify(data):
         assert data["key"]["forward"] == data["wave_unique_key_sectors"]
         assert data["paired_double_forward"] == data["paired_sectors"]
     assert 1 <= len(waves) <= 26
+    no_overlap = data.get("no_overlap", False)
+    measured = "score_sum" in data
     raw = calibrated = 5501
     mixed = adjusted = 0
     for w, step in enumerate(waves):
@@ -21,7 +23,22 @@ def verify(data):
         assert (step["scans"], step["consumers"]) == (readers, consumers)
         assert step["origin"] == raw and step["calibrated_origin"] == calibrated
         assert step["begin"] == raw + (1337 if readers else 0)
-        assert step["consumer_begin"] == (raw if consumers > readers else step["begin"])
+        if no_overlap and readers and consumers:
+            assert step["consumer_begin"] == step["scan_end"] + 1
+            assert step["control_origin"] >= step["consumer_begin"]
+        else:
+            assert step["consumer_begin"] == (raw if consumers > readers else step["begin"])
+        if no_overlap:
+            assert step["overlap_cycles"] == step["overlap_sm_cycles"] == 0
+            assert step["attention_checks"] == step["attention_misses"] == 0
+        if measured:
+            assert step["begin"] <= step["score_end"] <= step["scan_end"]
+            assert (step["score_end"] > step["begin"]) == bool(readers)
+            for queue, capacity in (("fifo", 8), ("pending", 204)):
+                full = step[queue + "_full_sm_cycles"]
+                integral = step[queue + "_entry_cycles"]
+                assert full * capacity <= integral <= step["scan_sm_cycles"] * capacity
+            assert step["blocked_replies"] <= step["scan_sm_cycles"]
         assert step["calibrated_scan_end"] - calibrated == step["scan_end"] - raw
         assert step["calibrated_consumer_end"] - calibrated <= step["consumer_end"] - raw
         assert step["attention_first_misses"] <= step["attention_first_checks"]
@@ -43,7 +60,29 @@ def verify(data):
     assert data["consumer_sum"] == data["overlap_cycles"] + data["exposed_consumer_cycles"]
     for key in ("hit", "merge", "forward"):
         assert data["key"][key] == sum(s["key_" + key] for s in waves)
+    if measured:
+        assert 4 <= data["slots"] <= 6
+        assert data["score_sum"] == sum(s["score_end"] - s["begin"] for s in waves)
+        assert data["native_k64_grants"] == 0
+        assert data["k64_dispatch_sm_cycles"] == 4*data["grants"] <= data["scan_sm_cycles"]
+        assert data["attention_dispatch_floor_sm_cycles"] == 110080*data["maps"]
+        for field in ("fifo_entry_cycles", "pending_entry_cycles", "fifo_full_sm_cycles",
+                      "pending_full_sm_cycles", "blocked_replies"):
+            assert data[field] == sum(s[field] for s in waves)
+        assert data["dram_reads"] == sum(data[k]["forward"] for k in
+                                         ("key", "setup", "kv", "attention_other"))
+        assert data["control_dram_reads"] == sum(data[k]["forward"] for k in
+                                                 ("control_kv", "control_attention_other"))
+        if no_overlap:
+            assert data["overlap_cycles"] == data["overlap_sm_cycles"] == 0
+            wait = sum(int(bool(s["scans"] and s["consumers"])) for s in waves)
+            overhead = 5501 + 1337*min(25, len(waves)) + data["barrier_sum"] + wait
+            assert data["release"] == overhead + data["scan_sum"] + data["consumer_sum"]
+            assert data["calibrated_release"] == (overhead + data["scan_sum"]
+                                                   + data["calibrated_consumer_sum"])
     if len(waves) == 26:
+        if measured:
+            assert data["score_elements"] == 32*sum((data["H"]-i)//4 for i in range(1024))
         assert data["last_output"] == raw - waves[-1]["barrier"]
         assert data["calibrated_last_output"] == calibrated - waves[-1]["barrier"]
         assert data["consumers"] == data["scans"] == 4096
@@ -62,6 +101,8 @@ def main():
         dense = json.loads(args.dense.read_text())
         verify(dense)
         assert bool(data.get("disjoint_key")) == bool(dense.get("disjoint_key"))
+        assert data.get("no_overlap", False) == dense.get("no_overlap", False)
+        assert data.get("slots", 6) == dense.get("slots", 6)
         n = len(dense["waves"])
         assert dense["waves"] == data["waves"][:n]
         if n == len(data["waves"]):

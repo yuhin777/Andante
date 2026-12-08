@@ -1,6 +1,6 @@
 # Andante evaluation methodology
 
-Andante removes the Tensor Cores' native K64 FP4 dot-product units and reallocates their area budget to a dedicated query-key scoring unit (Indexer QK). Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
+The current [RTX 5090 study](level2-sm120/hybrid/) assigns the native K64 FP4 throughput budget exclusively to Indexer QK while a scan is active. Independent K16 and K32 service can require extra hardware. Area and power remain design budgets. Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
 
 ![Four evaluation levels. RTX 5090 experiments motivate scoring, selection and overlap. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
@@ -16,7 +16,14 @@ The [RTX 5090 experiment plan](level1-rtx5090/README.md) defines three paired co
 
 The RTX 5080 characterization suite supplies the hardware controls for Level 2. E1 profiles the full batch, E2 measures contention, and E3 collects independent microarchitecture calibration inputs. E4 fits on E3 and tests held-out E1 and E2 cases on the same device.
 
-## Level 2. Evaluate Andante on an RTX 5080-calibrated SM120 model
+## Level 2. Evaluate Andante on a calibrated SM120 model
+
+For the RTX 5090 paper workload, follow the [common model](../model/sm120-hybrid/)
+and [E4–E8 procedure](level2-sm120/hybrid/). The model uses the RTX 5090
+profile and board measurements for both software and the proposed design.
+It records retirement and final-store boundaries separately. The original
+RTX 5080 characterization and corresponding controls below remain a
+separate study. Do not transfer timing rates between boards.
 
 Use the same SM120 baseline throughout E4–E8. E4 compares the baseline with physical hardware. E5–E8 predict the effect of reallocating the modeled native K64 FP4 resources to the indexer, then enabling hardware selection and overlap. Document the SM120 resource mapping and its area assumptions. Keep warp scheduling, memory service, and other shared resources fixed except for the resource explicitly varied in a comparison. [FlashGPU-Sim](https://github.com/FlashGPU-Sim/FlashGPU-Sim) · [Upstream validation study](https://arxiv.org/abs/2609.15311)
 

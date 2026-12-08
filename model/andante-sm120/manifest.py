@@ -22,6 +22,11 @@ def sites(data, entry):
     for directive in (".version 9.2", ".target sm_120a", ".address_size 64"):
         if directive not in text.splitlines():
             raise ValueError(f"Expected {directive}")
+    # The marked module owns the reassigned K64 paths for its full lifetime.
+    # Check device functions too. An unmarked CSA image still uses native K64.
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+    if re.search(r"\bmma(?:\.[a-zA-Z0-9_:]+)*\.m16n8k64\b", code):
+        raise ValueError("Native K64 is reserved by the Andante indexer")
     declarations = list(re.finditer(r"\.(entry|func)\s+([^\s(]+)\s*\(", text))
     starts = [d for d in declarations if d[1] == "entry" and d[2] == entry]
     if len(starts) != 1:

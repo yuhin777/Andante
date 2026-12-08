@@ -12,11 +12,16 @@ from statistics import median
 import sys
 import tempfile
 
-from anchors import anchors
-import oracle
+if __package__:
+    from .anchors import anchors
+    from . import oracle
+    from model.rtx5090.csa import baseline
+else:
+    from anchors import anchors
+    import oracle
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "model/rtx5090/csa"))
-import baseline
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "model/rtx5090/csa"))
+    import baseline
 
 
 def read(path):
