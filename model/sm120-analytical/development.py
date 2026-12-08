@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import mean, median
 
 import hardware
+import numerical_check
 from predict import parse, predict
 from engine import STAGES
 from extract_grids import project
@@ -46,16 +47,7 @@ def directions(rows):
 
 
 def check_native(data):
-    n = data["batch"] * data["rows_per_request"]
-    lse = data["lse"]
-    if (lse["elements"] != n*64 or lse["base"] != 2 or not 0 <= lse["max_abs"] < 0.005
-            or len(data["correctness"]) != data["batch"]):
-        raise ValueError("missing or failed native functional evidence")
-    for record in data["correctness"]:
-        att = record["attention"]
-        if (record["unique_winner_lists"] != data["rows_per_request"]
-                or att["fp8_weight_bound_violations"] or att["relative_rms"] > att["relative_rms_limit"]):
-            raise ValueError("winner or numerical check failed")
+    checks = numerical_check.evidence(data, data["rows_per_request"])
     for arm in ("uninstrumented", "marked"):
         for key in ("ids_sha256", "slots_sha256", "output_sha256"):
             expected = [rec[key] for rec in data["correctness"]]
@@ -67,6 +59,7 @@ def check_native(data):
             if (len(raw) != 21 or min(raw) <= 0 or median(raw) != r["median_us"]
                     or median(abs(x-r["median_us"]) for x in raw) != r["mad_us"]):
                 raise ValueError("invalid event series")
+    return checks
 
 
 def legacy():

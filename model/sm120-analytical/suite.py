@@ -30,6 +30,17 @@ def metric(group):
     return "kernel/"+group["family"]+"/"+group["name"]
 
 
+def ordinary(cfg, d):
+    require(type(d) is dict and set(d)==exact.WORK and d["fallback"]=={}
+            and type(d["candidates"]) is dict and type(d["addresses"]) is list
+            and len(d["addresses"])==cfg["batch"]*cfg["rows"]
+            and all(type(row) is list and len(row)==512 for row in d["addresses"])
+            and all(d[k]==cfg[k] for k in ("batch","rows","seed","locality","design"))
+            and d["length"]==1024*cfg["context_k"], "Unexpected ordinary workload")
+    # Parsing also checks the expected candidate key set and valid ranges.
+    return c.checksum({k:v for k,v in d.items() if k!="design"})
+
+
 def forecast(task):
     cfg, data, profiles, h, stock = task
     tag = audit.tag(cfg)
@@ -37,7 +48,7 @@ def forecast(task):
         path = data/("stock-exact" if stock else "full-exact")
         graph = audit.read(path/(tag+".graph.json"))
         return graph, exact.forecast((path,tag,cfg,h,stock))
-    hashes = {}
+    hashes, evidence = {}, {}
     if cfg["family"] == "legacy":
         graph = extract_grids.stock_graph(profiles/(tag+".sqlite.gz"))
         d = dict(batch=cfg["batch"], rows=cfg["rows"], length=cfg["context_k"]*1024,
@@ -48,15 +59,15 @@ def forecast(task):
         dispatch = (path/(tag[3:]+".graph.json")).read_bytes()
         hashes = dict(work_sha256=c.digest(raw), graph_sha256=c.digest(dispatch))
         d, graph = c.parse(raw), c.parse(dispatch)
-        require(set(d)==exact.WORK and not d["fallback"] and
-                all(d[k]==cfg[k] for k in ("batch","rows","seed","locality","design"))
-                and d["length"]==1024*cfg["context_k"], "Unexpected ordinary workload")
+        evidence["pair_sha256"] = ordinary(cfg,d)
     roster = c.launch_roster(cfg,graph)
     w = predict.parse(dict(d, gemm=extract_grids.project(graph)))
+    if cfg["family"]=="operator":
+        evidence["slots"] = exact.slot_hashes(w)
     result = predict.predict(w,h)
     g = kernels.group(software.build(w,h),result["timeline"],h)
     require(list(roster)==[metric(i) for i in g], "Model and captured graph disagree")
-    return graph, dict(id=cfg["id"], sidecars=hashes, prediction=result, kernels=g)
+    return graph, dict(id=cfg["id"], sidecars=hashes, prediction=result, kernels=g, **evidence)
 
 
 def shared(cfg, h):
@@ -123,7 +134,7 @@ def kernel_samples(groups, activity):
     return {metric(g):x["samples_us"] for g,x in zip(groups,activity,strict=True)}
 
 
-def operator(a,cfg,p,proof):
+def operator(a,cfg,p,proof,fixtures):
     tag,family = audit.tag(cfg),cfg["family"]
     g = p["kernels"]
     if family=="exact":
@@ -132,7 +143,9 @@ def operator(a,cfg,p,proof):
         raw = (root/(tag+".activity.json")).read_bytes()
         require(c.digest(raw)==y["activity_sha256"], "Stale EXACT activities")
         act = c.parse(raw)
-        exact.verify(cfg,p,y,act,proof)
+        checks = exact.verify(cfg,p,y,act,proof)
+        exact.check_pair(fixtures, tag, y, a.stock)
+        exact.replay_order(act["kernels"])
         samples = kernel_samples(g,act["kernels"])
     elif family=="legacy":
         y = audit.read(a.e1/(tag+".json"))
@@ -143,7 +156,7 @@ def operator(a,cfg,p,proof):
             require([r[k] for r in y["correctness"]]==[r[k] for r in replay["correctness"]],
                     "Unlinked numerical replay")
         # Historical graph events have no LSE API. Bind only the matching untimed replay.
-        check_native(dict(y,lse=replay["lse"]))
+        checks = check_native(dict(y,lse=replay["lse"]))
         _, actual = kernels.profile(a.profiles/(tag+".sqlite.gz"))
         samples = {}
         for group,(symbol,duration) in zip(g,actual,strict=True):
@@ -155,7 +168,12 @@ def operator(a,cfg,p,proof):
         require(act["replay_checked"] is True and y["design"]==cfg["design"]
                 and y["locality"]==cfg["locality"] and
                 all(y[k]==act[k]==d for k,d in p["sidecars"].items()), "Wrong native sidecars")
-        check_native(y)
+        checks = check_native(y)
+        require(p["slots"] == [x["slots_sha256"] for x in y["correctness"]], "Wrong ordinary slots")
+        pair = [p["pair_sha256"], y["environment"], y["lse"], y["correctness"]]
+        require(fixtures.setdefault(tag[3:], pair) == pair, "Mismatched B0/B1 fixtures")
+        if any("starts_us" in k or "streams" in k for k in act["kernels"]):
+            exact.replay_order(act["kernels"])
         samples = kernel_samples(g,act["kernels"])
     require(y["status"]=="ok" and y["environment"]["gpu"]=="NVIDIA GeForce RTX 5090"
             and y["environment"]["sms"]==170 and y["batch"]==cfg["batch"]
@@ -164,11 +182,6 @@ def operator(a,cfg,p,proof):
     samples.update(complete=y["uninstrumented"]["complete"]["samples_us"],
                    index_to_output=y["marked"]["index_to_output"]["samples_us"])
     samples.update({"stage/"+s:y["marked"][s]["samples_us"] for s in c.P["stages"]})
-    checks = {k:True for k in c.P["functional"]}
-    checks["precision"] = all(v["index_arithmetic"]["winner_substitutions_vs_fp64"]==0
-                              for v in y["correctness"])
-    if family=="exact":
-        checks = {k:checks[k] and y["checks"][k] for k in checks}
     row = dict(id=cfg["id"], times=samples, design=cfg["design"], path=cfg["path"],
                forced_rows=int(family=="exact"), checks=checks)
     if family=="exact":
@@ -190,11 +203,11 @@ def measurements(a, configs, results, h):
     proof = dict(intervention=(dict(stock_binary=True,source_sha256=exact.SOURCES) if a.stock
                                else exact.intervention(a.data/"full-exact")),
                  driver_sha256=c.digest((exact.ROOT/"probes"/driver).read_bytes()))
-    records = []
+    records, fixtures = [], {}
     for cfg in configs:
         key = cfg["id"]
         if "path" in cfg:
-            obs = operator(a,cfg,results[key],proof)
+            obs = operator(a,cfg,results[key],proof,fixtures)
         elif cfg["family"]=="shared":
             payload,_ = shared(cfg,h)
             rates = calibrate.paired(cfg["probe"],[r for r in raw if r["probe"]==cfg["probe"]],h["mhz"])

@@ -61,6 +61,38 @@ class FullValidation(unittest.TestCase):
             with self.subTest(i=i, change=change), self.assertRaises(ValueError):
                 f.validate_graph(self.cfg, template, broken)
 
+    def test_stock_construction(self):
+        from probes.stock_exact import sample_plan
+        for cfg in self.configs.values():
+            n = cfg["context_k"]*256
+            sample, rank = sample_plan(n)
+            self.assertEqual((len(sample),rank), (4096,74) if n==57344 else (5120,64))
+            self.assertEqual(len(sample),len(set(sample)))
+            tied = cfg["path"]=="exact7"
+            count = n if tied else rank
+            p = dict(initial_candidates=count)
+            proof = dict(method="independent_ordered_scores", visible=n, sample_slots=len(sample),
+                         sample_rank=rank, scores_sha256="12"*32, threshold=0, initial_candidates=count)
+            iv = dict(stock_binary=True, source_sha256=f.SOURCES, kind="zero_last_weight_projection")
+            if not tied:
+                stress = set(sample)
+                iv.update(kind="sampled_history_permutation", swaps=96, destination_ids=sample[:96],
+                          source_ids=[i for i in range(256) if i not in stress][:96],
+                          history_before_sha256="ab"*32, history_after_sha256="bc"*32)
+            d = dict(intervention=iv, candidate_evidence=proof, threshold=0, initial_candidates=count,
+                     appended_index_sha256="ac"*32, base_queue=[], queued_rows=1,
+                     queued_row=cfg["batch"]*cfg["rows"]-1)
+            f.stock_proof(cfg,p,d)
+            for change in (dict(initial_candidates=-1),dict(base_queue=[0]),
+                           dict(intervention=dict(iv,stock_binary=False)),
+                           dict(candidate_evidence=dict(proof,sample_rank=rank-1))):
+                with self.assertRaises(ValueError):
+                    f.stock_proof(cfg,p,dict(d,**change))
+            if not tied:
+                iv["source_ids"][0] = n-1
+                with self.assertRaises(ValueError):
+                    f.stock_proof(cfg,p,d)
+
     def test_untimed_projection_and_normalized_queue(self):
         d = inputs(self.cfg)
         _, actual = graphs(self.cfg)
@@ -132,12 +164,13 @@ class FullValidation(unittest.TestCase):
 
     def test_activity_and_pairs(self):
         groups = [dict(name="exact_0", family="indexer", symbol="score_kernel", predicted_us=2)]
-        series = dict(symbol="void score_kernel<64>()", samples_us=[1]*9)
+        series = dict(symbol="void score_kernel<64, (Mode)2, true, 4>()", samples_us=[1]*9)
         a, = f.kernel_points("case-exact4", groups, [series])
         b = dict(a, case="case-exact7", measured_us=2, predicted_us=1)
         self.assertEqual(f.matched([a, b])["accuracy"], 0)
         self.assertEqual(f.matched([a, dict(b, mad_us=1/3)])["significant"], 0)
         for bad in ([], [series, series], [dict(series, samples_us=[1]*8)], [dict(series, symbol="other")],
+                    [dict(series, symbol=series["symbol"].replace(")2",")1"))],
                     [dict(series, samples_us=[1]*8+[float("inf")])]):
             with self.assertRaises(ValueError):
                 f.kernel_points("case", groups, bad)

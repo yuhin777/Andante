@@ -151,6 +151,16 @@ PREPARATION = (
 )
 
 
+def score_identity(symbol, name):
+    """Match the dispatch specialization in driver or CUPTI spelling."""
+    mode = {"sample":0, "scan":1, "exact":2, "resident":3}.get(name.split("_")[0])
+    slots = 2 if name in ("resident_2", "resident_3") else 4
+    image = re.search(r"score_kernel<(?:\(int\))?64,\s*\([^)]*Mode\)(\d+),"
+                      r"\s*(?:true|\(bool\)1),\s*(?:\(int\))?(\d+)>", symbol)
+    require(image and (int(image[1]), int(image[2])) == (mode, slots),
+            f"Unexpected score specialization for {name}")
+
+
 def launch_roster(cfg, graph):
     """Check an untimed stock graph. Return timed identities and fused components."""
     require(type(graph) is list and graph, "Missing stock graph")
@@ -203,15 +213,9 @@ def launch_roster(cfg, graph):
     take("rows_kernel", ceil(n/256))
     add("indexer", "rows")
 
-    def score(name, mode, component=None):
+    def score(name, component=None):
         node = take("score_kernel")
-        slots = 2 if name in ("resident_2", "resident_3") else 4
-        # Nsight Systems prints typed integer literals. The CUDA driver
-        # demangler used by the development fixture prints bare literals.
-        image = re.search(r"score_kernel<(?:\(int\))?64,\s*\([^)]*Mode\)(\d+),"
-                          r"\s*(?:true|\(bool\)1),\s*(?:\(int\))?(\d+)>", node["symbol"])
-        require(image and (int(image[1]), int(image[2])) == (mode, slots),
-                f"Unexpected score specialization for {name}")
+        score_identity(node["symbol"], name)
         add("indexer", name, *([component] if component else []))
 
     # The bound launches empty resident classes too. Only classes reached
@@ -219,19 +223,19 @@ def launch_roster(cfg, graph):
     last = cfg["context_k"] * 1024
     first_class = ceil(((last - cfg["rows"] + 2)//4)/16384)
     for i in range(1, min(3, ceil(last/65536)) + 1):
-        score(f"resident_{i}", 3, "resident_topk" if i >= first_class else None)
+        score(f"resident_{i}", "resident_topk" if i >= first_class else None)
     if last > 192*1024:
         for chunk, first in enumerate(range(0, n, 4096)):
             size = min(4096, n-first)
-            for mode, (grid, phase) in enumerate((("sample", "tau"), ("scan", "finalize"))):
+            for grid, phase in (("sample", "tau"), ("scan", "finalize")):
                 standalone = size > 170
-                score(f"{grid}_{chunk}", mode, None if standalone else f"{phase}_{chunk}")
+                score(f"{grid}_{chunk}", None if standalone else f"{phase}_{chunk}")
                 if standalone:
                     take(phase + "_kernel", size + (phase == "tau"))
                     add("topk", f"{phase}_{chunk}")
             # The empty queue still launches a grid. Only forced cases
             # guarantee that the fused finalization actually runs.
-            score(f"exact_{chunk}", 2, "exact_finalize" if cfg["family"] == "exact" else None)
+            score(f"exact_{chunk}", "exact_finalize" if cfg["family"] == "exact" else None)
 
     take("count_ids", n)
     take("map_batch", n)

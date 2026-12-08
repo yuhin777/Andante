@@ -215,12 +215,29 @@ def verify(cfg, p, data, activity, sealed):
     require(set(data["checks"]) == set(c.P["functional"]) and all(x is True for x in data["checks"].values()),
             "Incomplete functional checks")
     numerical_check.validate(dict(data, rows=data["rows_per_request"], tied=data["zero_weights"]), cfg)
-    check_native(data)
+    checks = check_native(data)
     require(p["slots"] == [x["slots_sha256"] for x in data["correctness"]], "Wrong physical slot bytes")
     for arm in ("marked", "uninstrumented"):
         for key in (("complete", "index_to_output", *c.P["stages"]) if arm == "marked" else ("complete",)):
             for sample in data[arm][key]["samples_us"]:
                 positive(sample)
+    return checks
+
+
+def check_pair(fixtures, tag, data, stock):
+    pair = tag.rsplit("-", 1)[0]
+    fixture = [data[k] for k in ("fixture_sha256", "environment", "pdl")]
+    fixture.append(data["appended_index_sha256"] if stock else data["intervention"])
+    require(fixtures.setdefault(pair, fixture) == fixture, f"Mismatched fixture pair for {tag}")
+
+
+def replay_order(labels):
+    require(labels and all(len(k["starts_us"]) == len(k["streams"]) == 9 for k in labels),
+            "Missing CUPTI start or stream evidence")
+    for r in range(9):
+        starts = [k["starts_us"][r] for k in labels]
+        require(starts[0] == 0 and all(isfinite(t) for t in starts) and starts == sorted(starts)
+                and len({k["streams"][r] for k in labels}) == 1, "Invalid CUPTI replay order")
 
 
 def kernel_points(tag, groups, labels):
@@ -230,6 +247,8 @@ def kernel_points(tag, groups, labels):
         short = name.split("(")[0].split("<")[0].split()[-1].split("::")[-1]
         samples = label["samples_us"]
         require(short == g["symbol"] and len(samples) == 9, f"Wrong CUPTI series for {g['name']}")
+        if short == "score_kernel":
+            c.score_identity(name, g["name"])
         y = median(positive(x) for x in samples)
         point = error(tag, dict(median_us=y, mad_us=median(abs(x-y) for x in samples)), g["predicted_us"])
         rows.append(dict(g, **point))
@@ -264,10 +283,8 @@ def score(root, configs, sealed, seal_hash):
         require(digest(activity) == data["activity_sha256"], f"Stale activity for {tag}")
         labels = c.parse(activity)
         verify(cfg, p, data, labels, sealed)
-        pair = tag.rsplit("-", 1)[0]
-        fixture = [data[k] for k in ("fixture_sha256", "environment", "pdl")]
-        fixture.append(data["appended_index_sha256"] if stock else data["intervention"])
-        require(fixtures.setdefault(pair, fixture) == fixture, f"Mismatched fixture pair for {tag}")
+        check_pair(fixtures, tag, data, stock)
+        replay_order(labels["kernels"])
         evidence[tag] = dict(record_sha256=digest(raw), activity_sha256=digest(activity),
                              base_queue=data["base_queue"] if stock else data["unforced_queue"],
                              initial_candidates=p["initial_candidates"], lse_max_abs=data["lse"]["max_abs"])

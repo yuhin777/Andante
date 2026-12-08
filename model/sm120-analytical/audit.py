@@ -137,7 +137,7 @@ def study(out, profiles, fresh, csv_path, db_path, shared_path):
                   direction=accuracy is not None and accuracy >= lim["direction_accuracy_min"])
     return dict(accepted=False, split="development", protocol_sha256=custody.PROTOCOL_SHA,
                 inventory=dict(Counter(c["family"] for c in split)), metrics=metrics, diagnostic_pass=status,
-                outstanding=["legacy LSE and full forced operator evidence absent",
+                outstanding=["this ordinary audit excludes separate LSE replays and full EXACT graphs",
                              "first QK and last store acknowledgement are estimates",
                              "blind comparison locked until independent complete custody evaluation"],
                 parameter_classes=dict(Counter(p["category"] for p in db["parameters"].values())),
