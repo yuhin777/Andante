@@ -100,6 +100,10 @@ class FunctionalTests(unittest.TestCase):
                        results=dict(stock=dict(correct=True), weights_pair_vec=dict(correct=True)),
                        boundary="Preparation start through output")
         f.check_fair(control, case, "b" * 64, True)
+        marked_arms = dict(control["results"], stock=dict(correct=True, index_to_output={}))
+        for marked in (dict(control, index_boundary="external"), dict(control, results=marked_arms)):
+            with self.assertRaisesRegex(ValueError, "uninstrumented"):
+                f.check_fair(marked, case, "b" * 64, True)
         for field, value in (("actual_lse_sha256", "c" * 64), ("boundary", "Frozen IDs"),
                              ("results", {"stock": {"correct": True}}), ("identity", {"seed": 714})):
             with self.subTest(field=field), self.assertRaises(ValueError):

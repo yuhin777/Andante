@@ -64,6 +64,17 @@ class StudyTest(TestCase):
                 with self.assertRaisesRegex(ValueError, "Stale joint inputs"):
                     replay.receipts(d, d, {})
 
+    def test_hybrid_requires_score_accounting(self):
+        cfg = replay.config()["andante"]
+        data = dict(H=128*1024, sms=170, rows=8, panels=2, registers=168, slots=6,
+                    peer_feedback=False, launch_credit=5501, waves=[{}]*26,
+                    latency=1, efficiency=0.8, consumer_ms=12)
+        for serial in (False, True):
+            schedule = dict(data, no_overlap=serial)
+            arch.replay_identity(dict(schedule, score_sum=100), 128, cfg, 12, 0.8, serialized=serial)
+            with self.subTest(serial=serial), self.assertRaisesRegex(ValueError, "score_sum"):
+                arch.replay_identity(schedule, 128, cfg, 12, 0.8, serialized=serial)
+
     def test_matched_ledger(self):
         # One launch, 25 scans, 25 consumers and a separate consumer-only drain.
         waves = []

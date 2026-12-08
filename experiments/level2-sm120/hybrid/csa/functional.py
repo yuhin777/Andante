@@ -158,11 +158,25 @@ def check_consumer(path, fixture, capture, slots, scheduled):
     require(digest(path.with_name("trace.bin")) == arms["trace"]["sha256"], "consumer trace")
 
 
+def check_boundary(data, full, *, marked=False):
+    """Marked and plain full graphs share a boundary label but use different events."""
+    require(data["boundary"].startswith("Preparation start" if full else "Frozen IDs"),
+            "software control boundary")
+    arms = data["results"].values()
+    if marked:
+        boundary = "External CUDA events before metadata and after BF16 and LSE"
+        require(full and data.get("index_boundary") == boundary, "unexpected optimized index boundary")
+        require(all(isinstance(arm.get("index_to_output"), dict) for arm in arms),
+                "missing marked index interval")
+    else:
+        require("index_boundary" not in data and all("index_to_output" not in arm for arm in arms),
+                "expected an uninstrumented software control")
+
+
 def check_fair(data, fixture, capture, full):
+    check_boundary(data, full)
     require(data["identity"] == fixture["identity"] and data["capture_sha256"] == capture
-            and data["environment"] == fixture["environment"]
-            and data["boundary"].startswith("Preparation start" if full else "Frozen IDs"),
-            "software control identity or boundary")
+            and data["environment"] == fixture["environment"], "software control identity")
     require(data["actual_lse_sha256"] == data["expected_lse_sha256"] == fixture["lse_sha256"],
             "software FP32 LSE")
     arms = data["results"]

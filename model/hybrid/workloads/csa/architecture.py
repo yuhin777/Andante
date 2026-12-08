@@ -61,6 +61,8 @@ def ratios(a, b):
 
 def replay_identity(data, k, arch, ms, eff, *, serialized=False, slots=6, waves=26,
                     latency=1, disjoint=False):
+    # The standalone checker also accepts legacy replays without score accounting.
+    require("score_sum" in data, "Hybrid replay requires score_sum")
     require(data["H"] == 1024*k and data["sms"] == 170 and data["rows"] == arch["tile_rows"]
             and data["panels"] == arch["panels"] and data["registers"] == arch["registers"]
             and data["slots"] == slots and data["peer_feedback"] is False

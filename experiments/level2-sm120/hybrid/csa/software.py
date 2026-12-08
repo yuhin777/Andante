@@ -7,6 +7,7 @@ from math import isfinite
 from pathlib import Path
 from statistics import mean, median
 import sys
+from uuid import UUID
 
 # The experiment owns the E4 archive format and validation dependencies.
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
@@ -14,6 +15,7 @@ try:
     from model.hybrid.workloads.csa.software import CLOCK, CONTEXTS, OPT, group_index, predict
     from model.hybrid.workloads.csa import baseline as csa
     e4 = import_module("experiments.level2-sm120.e04-validation.rtx5090.csa.evaluate")
+    check_boundary = import_module("experiments.level2-sm120.hybrid.csa.functional").check_boundary
 finally:
     sys.path.pop(0)
 
@@ -64,11 +66,10 @@ def _series(record):
     return mid
 
 
-def _control(data, identity, full):
+def _control(data, identity, full, *, marked=False):
     if data["identity"] != identity or data["environment"]["verified_sources"] != oracle.SOURCES:
         raise ValueError("Stock control workload mismatch")
-    if not data["boundary"].startswith("Preparation start" if full else "Frozen IDs"):
-        raise ValueError("Mixed component and complete operator boundaries")
+    check_boundary(data, full, marked=marked)
     if data["expected_lse_sha256"] != data["actual_lse_sha256"] or len(data["actual_lse_sha256"]) != 64:
         raise ValueError("Stock LSE mismatch")
     results = data["results"]
@@ -100,6 +101,34 @@ def _cancellation(errors):
     gross = sum(abs(t) for t in errors)
     net = sum(errors)
     return dict(sum_absolute_us=gross, net_us=net, cancelled_us=(gross - abs(net)) / 2)
+
+
+def _board_uuid(record):
+    env = record.get("environment")
+    value = env.get("uuid") if isinstance(env, dict) else None
+    if not isinstance(value, str) or not value.lower().startswith("gpu-"):
+        raise ValueError("Missing or invalid B0 GPU UUID")
+    try:
+        device = UUID(value[4:])
+    except ValueError as exc:
+        raise ValueError("Invalid B0 GPU UUID") from exc
+    if not device.int or value.lower() != f"gpu-{device}":
+        raise ValueError("Invalid B0 GPU UUID")
+    return f"GPU-{device}"
+
+
+def _check_boards(fresh, archive):
+    """Each sweep must cover all contexts on one distinct physical RTX 5090."""
+    def board(records):
+        if records.keys() != set(CONTEXTS):
+            raise ValueError("Incomplete B0 board sweep")
+        devices = {_board_uuid(record) for record in records.values()}
+        if len(devices) != 1:
+            raise ValueError("B0 sweep spans multiple GPUs")
+        return devices.pop()
+
+    if board(fresh) == board(archive):
+        raise ValueError("B0 validation requires two distinct GPU UUIDs")
 
 
 def _score(prediction, reference):
@@ -147,16 +176,17 @@ def _summary(reports, gates):
 
 
 def _marked_index(data, full):
-    _control(data, full["identity"], True)
-    if data.get("index_boundary") != "External CUDA events before metadata and after BF16 and LSE":
-        raise ValueError("Unexpected optimized index boundary")
+    check_boundary(full, True)
+    _control(data, full["identity"], True, marked=True)
     if any(data[k] != full[k] for k in ("stock_build_sha256", "capture_sha256", "actual_lse_sha256")):
         raise ValueError("Marked B1 does not reproduce the reference fixture")
-    arm = data["results"][OPT]
-    index = arm["index_to_output"]
-    if any(t >= u for t, u in zip(index["samples_ms"], arm["samples_ms"], strict=True)):
-        raise ValueError("Index interval must be inside the marked graph")
-    return _series(index)
+    intervals = {}
+    for name, arm in data["results"].items():
+        index = arm["index_to_output"]
+        intervals[name] = _series(index)
+        if any(t >= u for t, u in zip(index["samples_ms"], arm["samples_ms"], strict=True)):
+            raise ValueError("Index interval must be inside the marked graph")
+    return intervals[OPT]
 
 
 def components(root, loop):
@@ -178,13 +208,19 @@ def evaluate(e4_root, loop, marked=None, *, verified_card):
     predictions = predict(card, traces, controls, map_card)
 
     # Validation starts here. Neither native full-graph file is read by the fit.
+    def sweep(folder):
+        return {k: e4.read(folder / f"b32-h{k}k-q1024.json") for k in CONTEXTS}
+
+    fresh_records = sweep(root / "matpool/artifacts/data/native")
+    archive_records = sweep(root / "matrix/e1")
+    _check_boards(fresh_records, archive_records)
     cases = {}
     for k, case in predictions.items():
         prediction = case["prediction"]
         b1 = case["B1"]
         stem = f"b32-h{k}k-q1024"
-        fresh = _score(prediction, e4.read(root / "matpool/artifacts/data/native" / f"{stem}.json"))
-        archive = _score(prediction, e4.read(root / "matrix/e1" / f"{stem}.json"))
+        fresh = _score(prediction, fresh_records[k])
+        archive = _score(prediction, archive_records[k])
         profile = _index_profile(prediction, case["index_breakdown"],
                                  root / "matrix/profiles" / f"e1-{stem}.sqlite.gz",
                                  archive["native_median_us"]["index"])

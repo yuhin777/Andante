@@ -30,6 +30,14 @@ def check(job):
             return
         raise ValueError(f"Accepted a changed {'/'.join(path)}")
 
+    for name in ("P2", "P3"):
+        path = ("inputs", "schedules", "128", name)
+        incomplete = job["inputs"]["schedules"]["128"][name].copy()
+        del incomplete["score_sum"]
+        reject(path, incomplete)
+        if name == "P3":
+            reject(path, dict(incomplete, calibrated_first_grant=1))
+
     p3 = ("inputs", "schedules", "128", "P3")
     reject((*p3, "calibrated_first_grant"), 1)
     reject((*p3, "clock_scale"), 0.5)
@@ -45,4 +53,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("request", type=Path)
     check(read(parser.parse_args().request))
-    print("Verified six software arms and rejected seven mismatched requests")
+    print("Verified six software arms and rejected ten mismatched requests")

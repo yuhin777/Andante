@@ -24,6 +24,11 @@ def control():
                 results={"stock": arm(10), model.OPT: arm(8)})
 
 
+def full_control():
+    return dict(control(), boundary="Preparation start through outputs", capture_sha256="c"*64,
+                stock_build_sha256="d"*64)
+
+
 class TestHybrid(unittest.TestCase):
     def test_independent_mapping_preserves_calibration(self):
         root = Path("archive")
@@ -49,20 +54,66 @@ class TestHybrid(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 model._control(test, {}, False)
 
+    def test_plain_full_control(self):
+        full = full_control()
+        self.assertEqual(model._control(full, {}, True)["optimized_ms"], 8)
+        with self.assertRaises(ValueError):
+            model._control(dict(full, index_boundary=None), {}, True)
+        for name in full["results"]:
+            mixed = deepcopy(full)
+            mixed["results"][name]["index_to_output"] = dict(samples_ms=[6]*21, median_ms=6, mad_ms=0)
+            with self.subTest(arm=name), self.assertRaises(ValueError):
+                model._control(mixed, {}, True)
+
     def test_marked_index(self):
-        data = dict(control(), boundary="Preparation start through outputs", capture_sha256="c"*64,
-                    stock_build_sha256="d"*64,
-                    index_boundary="External CUDA events before metadata and after BF16 and LSE")
-        full = deepcopy(data)
-        arm = data["results"][model.OPT]
-        arm["index_to_output"] = dict(samples_ms=[6]*21, median_ms=6, mad_ms=0)
+        full = full_control()
+        data = deepcopy(full)
+        data["index_boundary"] = "External CUDA events before metadata and after BF16 and LSE"
+        for name, value in (("stock", 7), (model.OPT, 6)):
+            data["results"][name]["index_to_output"] = dict(
+                samples_ms=[value]*21, median_ms=value, mad_ms=0)
         self.assertEqual(model._marked_index(data, full), 6)
+        with self.assertRaises(ValueError):
+            model._marked_index(data, deepcopy(data))
+        for name in data["results"]:
+            partial = deepcopy(data)
+            del partial["results"][name]["index_to_output"]
+            with self.subTest(arm=name), self.assertRaises(ValueError):
+                model._marked_index(partial, full)
         for key in ("stock_build_sha256", "capture_sha256", "index_boundary"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 model._marked_index(dict(data, **{key: "changed"}), full)
-        arm["index_to_output"]["samples_ms"][2] = 9
-        with self.assertRaises(ValueError):
-            model._marked_index(data, full)
+        for name in data["results"]:
+            invalid = deepcopy(data)
+            invalid["results"][name]["index_to_output"]["samples_ms"][2] = 11
+            with self.subTest(arm=name), self.assertRaisesRegex(ValueError, "inside the marked graph"):
+                model._marked_index(invalid, full)
+
+    def test_independent_boards(self):
+        def native(uuid):
+            return {k: dict(environment=dict(uuid=uuid)) for k in model.CONTEXTS}
+
+        first = "GPU-00112233-4455-6677-8899-aabbccddeeff"
+        second = "GPU-00112233-4455-6677-8899-aabbccddeef0"
+        fresh, archive = native(first), native(second)
+        archive["512"]["environment"]["uuid"] = second.upper()
+        model._check_boards(fresh, archive)
+        for uuid in (first, first.upper(), second[4:], "GPU-invalid", None,
+                     "GPU-00000000-0000-0000-0000-000000000000"):
+            with self.subTest(uuid=uuid), self.assertRaises(ValueError):
+                model._check_boards(fresh, native(uuid))
+        for i, source in enumerate(("fresh", "archive")):
+            pair = deepcopy((fresh, archive))
+            env = pair[i]["512"]["environment"]
+            env["uuid"] = "GPU-00112233-4455-6677-8899-aabbccddeef1"
+            with self.subTest(changed=source), self.assertRaises(ValueError):
+                model._check_boards(*pair)
+            del env["uuid"]
+            with self.subTest(missing=source), self.assertRaises(ValueError):
+                model._check_boards(*pair)
+            del pair[i]["512"]
+            with self.subTest(incomplete=source), self.assertRaises(ValueError):
+                model._check_boards(*pair)
 
     def test_cancellation(self):
         self.assertEqual(model._cancellation([12, -9, -2])["cancelled_us"], 11)

@@ -36,8 +36,10 @@ python3 -B "$H/check_request.py" "$R/joint.json"
 ```
 
 The checker verifies that the joint services preserve all software
-predictions. It changes timing edges, schedule identity, selection work
-and calibration inputs one at a time and requires rejection. The six
+predictions. Both P2 and P3 must include `score_sum` so that the replay
+checks cover first grant, queue capacity and K64 accounting. The checker
+also tests invalid timing edges, schedule identity, selection work
+and calibration inputs. The six
 schedules suffice for prediction. The study below also needs dense prefix
 checks, ablations, sensitivity runs and validation evidence.
 
@@ -163,7 +165,7 @@ with the instruction runtime. Keep these slots below `E4`.
 | `matrix/e1`, `matrix/profiles` | Independent Q2048 sweep and Nsight Systems exports at all five fitting lengths. Include Q1024 native records and matching profile exports at the three paper lengths for retrospective checks. |
 | `evidence/joined-complete`, `evidence/fixed-642807-q84`, `evidence/fixed-642807-q86` | The three simulator run directories used in the fit, including identity files, logs and profiles. |
 | `traces`, `calibration.json`, `predictions` | CSA functional execution and the original `evaluate.py fit` and `predict` outputs. Preserve the exact prediction bytes bound to the capture. |
-| `matpool/artifacts/data/native` and alias `native` | Second intact Q1024 hardware sweep. |
+| `matpool/artifacts/data/native` and alias `native` | Second intact Q1024 hardware sweep on a different RTX 5090 from `matrix/e1`. Each sweep must retain one `environment.uuid` across all three contexts. |
 | `map-matpool/artifacts/data/controls` | [Seed-1009 driver](../../e04-validation/rtx5090/csa/map_control.py) with `--baseline "$E1" --length-k K --rows Q --output DIR` for K in 96, 384 and Q in 768, 1280. |
 
 Follow the [Andante native procedure](../../e05-operator/andante/). Put each
@@ -183,7 +185,9 @@ manifest consumed by native runs belongs under
 For a single new collection, link the fixture directory there as well.
 Capture a separate `stock_test.py ... --full --marked` series into
 `$MARKED/hK` to enable `run.py --marked "$MARKED"`. A marked complete
-duration cannot stand in for the plain graph. The marked path checks the
+duration cannot stand in for the plain graph. The driver rejects
+`index_boundary` or any per-arm `index_to_output` in `fair03` and `fair04`.
+The marked path checks the
 original fixture, stock build, FP32 LSE and the external CUDA event boundary.
 Record board identity separately for the two runs. Run validation on the
 original candidate set before drawing conclusions for another collection.

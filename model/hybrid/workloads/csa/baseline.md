@@ -83,9 +83,10 @@ marked record, `B1_marked_available` is false and the B1 gate covers complete
 only. The separate `b1_index_proxy_us` transfers a measured component delta
 to the original marked index interval. It is excluded from acceptance.
 To score direct B1 index events, pass a directory with `h{k}/stock.json`
-using the full graph schema. Each marked tuned arm must additionally provide
-`index_to_output` with 21 corresponding `samples_ms`, `median_ms` and
-`mad_ms`. The original unmarked series remains the complete reference.
+using the full graph schema with the external CUDA event `index_boundary`.
+Each marked arm must provide `index_to_output` with 21 corresponding
+`samples_ms`, `median_ms` and `mad_ms`. Only the tuned arm's index interval
+enters the B1 gate. The original unmarked series remains the complete reference.
 
 Stage diagnostics report signed and absolute errors in microseconds.
 For signed residuals `r`, the cancelled duration is
