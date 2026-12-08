@@ -47,12 +47,13 @@ python3 custody.py freeze "$BUNDLE" "$REGISTRY"
 ```
 
 The first two commands print public JSON with hashes. The audit reads only
-development observations, predictions, hardware parameters and the review.
+development observations, predictions, untimed launch metadata, hardware
+parameters and the review.
 Only a passing audit and a complete untimed blind prediction set can produce
 a freeze receipt. Store the printed receipt digest separately under custodian
 control. The receipt binds every file under this model directory except Python
 bytecode caches, the protocol, parameters, review, development inputs and report,
-blind manifest and blind predictions. Rebuilds and changes to documentation in
+blind manifest, both launch files and blind predictions. Rebuilds and changes to documentation in
 the model directory also invalidate a freeze.
 
 Only after successful freeze may the custodian acquire the blind measurements.
@@ -87,25 +88,33 @@ following files.
   `evidence` (nonempty reference to the independent audit), and exhaustive
   arrays `simulator_dependencies` and `workload_corrections`. Both arrays must
   be empty. The reviewer must inspect code, run commands, data origins and
-  kernel identities. Digests check consistency and cannot establish that a
-  human attestation is truthful.
+  kernel identities. Include `launches_sha256`, a mapping from `development`
+  and `blind` to the respective `custody.checksum(graphs)` values. The audit
+  needs only the development entry. Digests check consistency and cannot
+  establish that a human attestation is truthful.
+- `development-launches.json` and `blind-launches.json` each contain a JSON
+  object `graphs` keyed by every operator, legacy and forced configuration
+  ID in that split. Each value is the complete ordered, untimed B0 graph
+  described below. Shared probes and controls have no entries. The receipt
+  also binds the raw bytes of both files.
 - `development-predictions.json` and `blind-predictions.json` carry the same
-  three binding hashes, plus `split`, `manifest_sha256` and `records`.
+  three binding hashes, plus `split`, `manifest_sha256`, `launches_sha256`
+  (the checksum of this split's graph object) and `records`.
   Use the developer-independent hashes printed by the manifest command and
   the byte digest of the supplied parameters. Each record has `id` and
   `times`, a mapping of metric names to finite positive numbers.
-- `development-measurements.json` has `split`, `manifest_sha256`, `gpu`
+- `development-measurements.json` has `split`, `manifest_sha256`, the same
+  `launches_sha256` as the predictions for this split, `gpu`
   (NVIDIA GeForce RTX 5090), `sms` (170) and `records`. Each record has `id`
   and `times` with exactly the predicted metric keys and nonempty arrays
   of finite positive values. The separately held blind file follows the same
   schema with its own split and manifest hash.
 
 Operator time keys are `complete`, `index_to_output`, one `stage/<stage>` for each
-protocol stage, and `kernel/<family>/<identity>` for every measured kernel
-identity across all five families. Declare the full executed roster before
-opening timings and use consistent identities for repeated instances. Source
-and launch inspection must establish that the roster is exhaustive. Keep
-the independently measured complete interval separate from marked stages.
+protocol stage, and `kernel/<family>/<identity>` for every launch in
+`custody.launch_roster(config, graphs[config["id"]])`. The returned mapping
+has timed identities as keys and fused component names as values. Keep the
+independently measured complete interval separate from marked stages.
 Predictions also include `first_qk_to_output` as an internal duration and
 `comparators` with positive complete times for `ideal_roofline`, `linear_scaling`
 and `pr34`. PR #34 may instead supply an object with a nonempty `unsupported`
@@ -128,11 +137,56 @@ overlap. The evaluator uses the existing memory arm exactly once for direction
 and retains the ordinary slowdown point. This measures sensitivity to competing
 traffic and cannot establish a physical peak-link bandwidth.
 
+## Untimed launch roster
+
+Use the single-stream stock capture from [graph.py](probes/graph.py) with
+`full=True`. Each kernel supplies exactly `kernel`, `symbol`, `gx`, `gy`, `gz`,
+`threads`, `regs`, `smem` and `local`. Zero fills supply `kernel` equal to
+`memset` and `size` in bytes. For historical E1 exports use the same fields
+and graph order from [the untimed projection](extract_grids.py), including
+fills. A list of GEMMs alone is incomplete. Pair B0 and B1 with the same
+stock capture. The reviewer must check the fixture, complete dependency
+chain, compiler images and measured launch order against this input before
+accepting timing labels. Blind graph capture must avoid timing collection.
+
+The evaluator derives identities independently of the predictor. Unknown,
+missing or extra nodes fail validation. All five families must occur across
+the split. Each configuration contributes exactly the launches it executes.
+
+- Preparation follows the ordered 23 operations in `PREPARATION`. The
+  normalization grid anchors the query count. A multi-slice GEMM requires
+  an adjacent cuBLASLt reduction named `<operation>_reduce` or a preceding
+  serial semaphore fill of four bytes per spatial tile. A fill has no
+  CUPTI kernel interval. Two launches that share a device symbol still
+  have separate identities, for example `pack_q` and `pack_k`.
+- The indexer includes `rows` and each `resident_i` through the dispatch
+  bound, including empty classes. Active classes perform `resident_topk`
+  within their score launch. Above 192 Ki tokens each chunk of up to 4096
+  rows also launches `sample_j`, `scan_j` and `exact_j`, starting at chunk
+  zero. Even an empty EXACT queue has a measured grid. A forced rescan
+  includes its finalization inside that grid.
+- For chunks with more than 170 rows, `kernel/topk/tau_j` and
+  `kernel/topk/finalize_j` are mandatory. Otherwise SAMPLE includes
+  threshold selection and SCAN includes finalization. Each kernel point
+  lists `fused_components`. These components share the enclosing interval
+  and add no separate timing or weight to kernel MAPE.
+- B0 mapping launches `count_ids` and `map_batch`. B1 replaces those
+  two with one `fused_map` identity (device symbol `fused`). Both end
+  with `kernel/attention/attention`. Verify this substitution against
+  the measured sequence for the selected design.
+
+The forced intervention must preserve the specified operator launch recipe
+and provide the full operator, stage, kernel and functional evidence. The
+[isolated EXACT probe](probes/forced.md) covers only one interval. Its
+result cannot substitute for a complete record or authorize a freeze.
+
 ## Statistics
 
 Each configuration and kernel identity contributes one median. The evaluator
 retains all APEs and absolute errors, reports nearest-rank P90, worst cases and
-each stage separately, and checks all numerical protocol thresholds. Concurrent
+each stage and kernel family separately, and checks all numerical protocol
+thresholds. The kernel gate pools every configuration and launch identity
+once, regardless of family or component count. Concurrent
 slowdown is the ratio of matched competing and isolated medians. Direction
 pairs vary one enumerated axis, holding the others fixed within a family and
 design. Blind seeds vary by shape as registered. The direction report includes

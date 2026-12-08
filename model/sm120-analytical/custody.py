@@ -6,6 +6,7 @@ from itertools import combinations, product
 import json
 from math import ceil, isfinite
 import os
+import re
 from pathlib import Path
 from statistics import mean, median
 
@@ -52,7 +53,7 @@ l2_bytes dram_bw dram_scatter_bw l2_scatter_bw shared_banks bank_word shared_bw 
 sfu_rate issue_rate reduce_rate fp4_rate fp4_latency fp8_rate fp8_latency bf16_rate bf16_latency
 ffma_latency imad_latency l1_latency l2_latency dram_latency barrier mbarrier bulk448 prefix_latency
 launch warp_group l2_bw fabric_bw mlp async_groups dma_credits selector_cycles submit_cycles wave_cycles
-publish_cycles""".split())
+publish_cycles grid_sync fence counter_latency""".split())
 DEV_CONTROL = dict(tile=[16, 64, 128], depth=[1, 2, 4], warps=[4, 8],
                    locality=["random", "contiguous"], competitor=["none", "compute", "memory"],
                    intensity=[1, 8], working_set_mib=[16, 256])
@@ -135,7 +136,114 @@ def index(split, dataset):
     return {row["id"]: row for row in records}
 
 
-def metrics(config, pred):
+# A separate copy of the pinned fixture's dispatch contract. The predictor
+# cannot choose which kernel errors enter the denominator.
+PREPARATION = (
+    ("q_a", "Kernel2"), ("norm", "vectorized_layer_norm_kernel"), ("q_b", "Kernel2"),
+    ("q_rope", "_normalize_rotate"), ("kv", "Kernel2"), ("kv_rope", "_normalize_rotate"),
+    ("index_q", "Kernel2"), ("index_rope", "_normalize_rotate"), ("q_hadamard", "Kernel2"),
+    ("head_projection", "Kernel2"), ("scale", "vectorized_elementwise_kernel"),
+    ("cast", "unrolled_elementwise_kernel"), ("kv_compress", "Kernel2"), ("kv_pool", "_pool"),
+    ("kv_compressed_rope", "_normalize_rotate"), ("key_compress", "Kernel2"), ("key_pool", "_pool"),
+    ("key_compressed_rope", "_normalize_rotate"), ("key_hadamard", "Kernel2"),
+    ("pack_q", "pack_index"), ("pack_k", "pack_index"),
+    ("append_local", "append_cache"), ("append_compressed", "append_cache"),
+)
+
+
+def launch_roster(cfg, graph):
+    """Check an untimed stock graph. Return timed identities and fused components."""
+    require(type(graph) is list and graph, "Missing stock graph")
+    n = cfg["batch"] * cfg["rows"]
+    pos, roster = 0, {}
+
+    def peek():
+        return graph[pos]["kernel"] if pos < len(graph) else None
+
+    def take(symbol, ctas=None):
+        nonlocal pos
+        require(peek() == symbol, f"Expected {symbol} at node {pos} in {cfg['id']}")
+        node = graph[pos]
+        pos += 1
+        if symbol == "memset":
+            require(set(node) == {"kernel", "size"} and type(node["size"]) is int,
+                    "Invalid semaphore fill")
+        else:
+            require(set(node) == {"kernel", "symbol", "gx", "gy", "gz", "threads", "regs", "smem", "local"}
+                    and type(node["symbol"]) is str and symbol in node["symbol"]
+                    and all(type(node[k]) is int and node[k] > 0 for k in ("gx", "gy", "gz", "threads", "regs"))
+                    and all(type(node[k]) is int and node[k] >= 0 for k in ("smem", "local")),
+                    f"Invalid launch metadata for {symbol}")
+            if ctas is not None:
+                require(node["gx"]*node["gy"]*node["gz"] == ctas, f"Wrong grid for {symbol}")
+        return node
+
+    def add(family, name, *components):
+        metric = f"kernel/{family}/{name}"
+        require(metric not in roster, "Duplicate launch identity")
+        roster[metric] = list(components)
+
+    for name, symbol in PREPARATION:
+        fill = take("memset") if symbol == "Kernel2" and peek() == "memset" else None
+        node = take(symbol, n if name == "norm" else None)
+        add("preparation", name)
+        if symbol == "Kernel2":
+            image = node["symbol"]
+            require("cutlass_80_" in image and "bf16" in image and not node["local"],
+                    "Unrecognized preparation GEMM")
+            if fill:
+                require(node["gz"] > 1 and fill["size"] == 4*node["gx"]*node["gy"],
+                        "Invalid serial split-K semaphore fill")
+            elif node["gz"] > 1:
+                reducer = take("splitKreduce_kernel")
+                require("cublasLt::splitKreduce_kernel" in reducer["symbol"] and not reducer["local"],
+                        "Unrecognized split-K reducer")
+                add("preparation", name + "_reduce")
+
+    take("rows_kernel", ceil(n/256))
+    add("indexer", "rows")
+
+    def score(name, mode, component=None):
+        node = take("score_kernel")
+        slots = 2 if name in ("resident_2", "resident_3") else 4
+        image = re.search(r"score_kernel<64,\s*\([^)]*Mode\)(\d+),\s*true,\s*(\d+)>", node["symbol"])
+        require(image and (int(image[1]), int(image[2])) == (mode, slots),
+                f"Unexpected score specialization for {name}")
+        add("indexer", name, *([component] if component else []))
+
+    # The bound launches empty resident classes too. Only classes reached
+    # by an actual pair in this uniform chunk perform resident selection.
+    last = cfg["context_k"] * 1024
+    first_class = ceil(((last - cfg["rows"] + 2)//4)/16384)
+    for i in range(1, min(3, ceil(last/65536)) + 1):
+        score(f"resident_{i}", 3, "resident_topk" if i >= first_class else None)
+    if last > 192*1024:
+        for chunk, first in enumerate(range(0, n, 4096)):
+            size = min(4096, n-first)
+            for mode, (grid, phase) in enumerate((("sample", "tau"), ("scan", "finalize"))):
+                standalone = size > 170
+                score(f"{grid}_{chunk}", mode, None if standalone else f"{phase}_{chunk}")
+                if standalone:
+                    take(phase + "_kernel", size + (phase == "tau"))
+                    add("topk", f"{phase}_{chunk}")
+            # The empty queue still launches a grid. Only forced cases
+            # guarantee that the fused finalization actually runs.
+            score(f"exact_{chunk}", 2, "exact_finalize" if cfg["family"] == "exact" else None)
+
+    take("count_ids", n)
+    take("map_batch", n)
+    if cfg["design"] == "B0":
+        add("mapping", "count_ids")
+        add("mapping", "map_batch")
+    else:
+        add("mapping", "fused_map", "count_ids", "map_batch")
+    take("sparse_mla_prefill_mg_dual_kernel", 2*n)
+    add("attention", "attention")
+    require(pos == len(graph), "Unexpected trailing graph nodes")
+    return roster
+
+
+def metrics(config, pred, roster):
     family = config["family"]
     if family in ("shared", "control"):
         keys = {"elapsed"}
@@ -151,23 +259,34 @@ def metrics(config, pred):
             keys.add("capped")
         return keys
     keys = {"complete", "index_to_output"} | {"stage/" + s for s in P["stages"]}
-    kernels = [k.split("/") for k in pred["times"] if k.startswith("kernel/")]
-    require(all(len(k) == 3 and k[2].strip() for k in kernels)
-            and {k[1] for k in kernels} == set(P["kernels"]), "Incomplete kernel families")
-    return keys | {"/".join(k) for k in kernels}
+    return keys | set(roster)
 
 
-def predictions(split, data):
+def predictions(split, data, graphs):
     require(not set(data) - {"split", "manifest_sha256", "records", "source_sha256",
-                             "parameters_sha256", "protocol_sha256"}, "Unexpected prediction payload")
+                             "parameters_sha256", "protocol_sha256", "launches_sha256"},
+            "Unexpected prediction payload")
     table = index(split, data)
+    configs = manifest(split)
+    require(set(graphs) == {c["id"] for c in configs if "path" in c}, "Incomplete or foreign launch roster")
+    require(data.get("launches_sha256") == checksum(graphs), "Stale predicted launch roster")
+    rosters, stock = {}, {}
+    for cfg in configs:
+        if "path" in cfg:
+            graph = graphs[cfg["id"]]
+            if cfg["family"] == "operator":
+                pair = tuple(cfg[k] for k in ("batch", "rows", "context_k", "locality", "seed"))
+                require(stock.setdefault(pair, graph) == graph, "Inconsistent stock graph across B0/B1")
+            rosters[cfg["id"]] = launch_roster(cfg, graph)
+    require({k.split("/")[1] for r in rosters.values() for k in r} == set(P["kernels"]),
+            "Incomplete kernel families across split")
     paths = set()
     caps = 0
-    for cfg in manifest(split):
+    for cfg in configs:
         row = table[cfg["id"]]
         times = row["times"]
         fields = {"id", "times"}
-        require(set(times) == metrics(cfg, row), "Missing or extra predicted boundary")
+        require(set(times) == metrics(cfg, row, rosters.get(cfg["id"])), "Missing or extra predicted boundary")
         for x in times.values():
             positive(x)
         if "complete" in times:
@@ -190,7 +309,7 @@ def predictions(split, data):
         require(set(row) == fields, "Unexpected prediction fields")
     require(paths == set(P["development"]["fresh"]["paths"]), "Incomplete path coverage")
     require(caps, "Missing hardware bandwidth intervention")
-    return table
+    return table, rosters
 
 
 def summarize(values):
@@ -199,10 +318,11 @@ def summarize(values):
                 p90=ordered[ceil(.9 * len(ordered)) - 1], worst=ordered[-1])
 
 
-def evaluate(split, predicted, observed):
+def evaluate(split, predicted, observed, graphs):
     """Recompute every statistic from complete, paired per-config inputs."""
     configs = manifest(split)
-    preds = predictions(split, predicted)
+    preds, rosters = predictions(split, predicted, graphs)
+    require(observed.get("launches_sha256") == predicted["launches_sha256"], "Measured launch roster mismatch")
     require(observed["gpu"] == "NVIDIA GeForce RTX 5090" and observed["sms"] == 170,
             "Wrong measurement device")
     actual = index(split, observed)
@@ -215,8 +335,11 @@ def evaluate(split, predicted, observed):
         errors[group].append(ape)
         if name.startswith("kernel/"):
             errors["kernel"].append(ape)
+            errors[name.rsplit("/", 1)[0]].append(ape)
         rows.append(dict(id=key, metric=name, predicted=estimate, measured=truth,
                          absolute_error=abs(estimate-truth), ape=ape, mad=mad))
+        if name.startswith("kernel/"):
+            rows[-1]["fused_components"] = rosters[key][name]
         scores[key, name] = estimate, truth, mad
 
     for cfg in configs:
@@ -234,7 +357,8 @@ def evaluate(split, predicted, observed):
             require((obs["path"], obs["design"]) == (cfg["path"], cfg["design"]),
                     "Measured execution path mismatch")
             if cfg["family"] == "exact":
-                require(obs["forced_rows"] == 1 and obs["passes"] == int(cfg["path"][-1]),
+                require(obs["forced_rows"] == 1 and type(obs["passes"]) is int
+                        and obs["passes"] == int(cfg["path"][-1]),
                         "Wrong forced fallback execution")
             else:
                 require(obs["forced_rows"] == 0, "Ordinary execution includes forced fallback")
@@ -318,7 +442,8 @@ def evaluate(split, predicted, observed):
 def bound_inputs(bundle):
     """Read only development evidence and untimed inputs from the review bundle."""
     files = {name: (bundle / (name + ".json")).read_bytes() for name in
-             ("parameters", "review", "development-predictions", "development-measurements")}
+             ("parameters", "review", "development-predictions", "development-measurements",
+              "development-launches")}
     data = {k: parse(v) for k, v in files.items()}
     hashes = {k: digest(v) for k, v in files.items()}
     hashes.update(source=source_hash(), protocol=PROTOCOL_SHA)
@@ -342,7 +467,10 @@ def bound_inputs(bundle):
                 f"Incomplete provenance for {name}")
     pred, obs = data["development-predictions"], data["development-measurements"]
     require(all(pred[k] == v for k, v in binding.items()), "Stale development predictions")
-    return binding, hashes, evaluate("development", pred, obs)
+    graphs = data["development-launches"]
+    require(review["launches_sha256"]["development"] == checksum(graphs), "Unreviewed development graph")
+    hashes["reviewed_launches"] = review["launches_sha256"]
+    return binding, hashes, evaluate("development", pred, obs, graphs)
 
 
 def seal(bundle):
@@ -351,14 +479,18 @@ def seal(bundle):
     raw = (bundle / "blind-predictions.json").read_bytes()
     blind = parse(raw)
     require(all(blind[k] == v for k, v in binding.items()), "Stale blind predictions")
-    predictions("blind", blind)
+    launch_bytes = (bundle / "blind-launches.json").read_bytes()
+    graphs = parse(launch_bytes)
+    hashes["blind-launches"] = digest(launch_bytes)
+    require(hashes["reviewed_launches"]["blind"] == checksum(graphs), "Unreviewed blind graph")
+    predictions("blind", blind, graphs)
     grid = manifest("blind")
     shapes = {(r["batch"], r["rows"], r["context_k"]) for r in grid if r["family"] == "operator"}
     require(len(shapes) >= LIMIT["blind_min_configurations"], "Insufficient independent shapes")
     require(not {r["id"] for r in grid}.intersection(r["id"] for r in manifest("development")),
             "Overlapping splits")
     return dict(hashes=hashes, blind_predictions=digest(raw), blind_manifest=checksum(grid),
-                development_report=checksum(dev)), blind
+                development_report=checksum(dev)), blind, graphs
 
 
 def reserve(path, obj):
@@ -383,7 +515,7 @@ def registry_files(registry):
 def freeze(bundle, registry):
     frozen, spent = registry_files(registry)
     require(not spent.exists(), "Spent split is development only")
-    receipt, _ = seal(bundle)
+    receipt, _, _ = seal(bundle)
     registry.mkdir(parents=True, exist_ok=True, mode=0o700)
     reserve(frozen, receipt)
     return checksum(receipt)
@@ -394,12 +526,12 @@ def release(bundle, registry, receipt_sha256, measurements):
     require(not spent.exists(), "Spent split is development only")
     locked = parse(frozen.read_bytes())
     require(checksum(locked) == receipt_sha256, "Untrusted freeze receipt")
-    current, pred = seal(bundle)
+    current, pred, graphs = seal(bundle)
     require(current == locked, "Frozen inputs changed")
     reserve(spent, dict(reclassified="development", receipt_sha256=receipt_sha256))
     # First and only blind data access. Even malformed or partial files consume this split.
     raw = measurements.read_bytes()
-    report = evaluate("blind", pred, parse(raw))
+    report = evaluate("blind", pred, parse(raw), graphs)
     return dict(receipt_sha256=receipt_sha256, measurements_sha256=digest(raw),
                 future_use="development", **report)
 
