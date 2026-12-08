@@ -79,7 +79,7 @@ def _group(c, aux):
     # and mask where applicable. Loop update, branch and sync recur per tile group.
     work = dict(ffma=stripes * intensity, imad=stripes * (1 + 2 * scattered) + tiles,
                 other=stripes * int(not compute) + 2 * tiles)
-    traffic = [] if compute else [Traffic(tag, stripes * sectors * 32, n * 4)]
+    traffic = [] if compute else [Traffic(tag, stripes * sectors * 32, n * 4, scattered=scattered)]
     traffic.append(Traffic(tag + "_sums", 170 * w * 128, 170 * w * 128, True))
     return Node(tag, "index", ctas=170, threads=w * 32, depth=d, sectors_per_warp=sectors,
                 work=work, traffic=tuple(traffic), launch=False)

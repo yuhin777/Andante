@@ -36,6 +36,8 @@ class Traffic:
     unique: int  # distinct bytes in this grid
     write: bool = False
     offset: int = 0  # first byte of the working set in this address space
+    mergeable: bool = False  # synchronized readers of an aligned stream
+    scattered: bool = False  # separate 32 B sectors, not adjacent vector loads
 
 
 @dataclass(frozen=True)

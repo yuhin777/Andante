@@ -30,7 +30,7 @@ class Service(unittest.TestCase):
         self.assertEqual(c.used, 4)
 
     def test_merging_and_contention(self):
-        a = replace(self.a, traffic=(Traffic("x", 4096, 512),))
+        a = replace(self.a, traffic=(Traffic("x", 4096, 512, mergeable=True),))
         self.assertEqual(run([a], self.h)["stats"]["merges"], 112)
         self.assertEqual(run([a], self.h, warm=1)["stats"]["hits"], 128)
         h = dict(self.h, dram_bw=32)
@@ -54,3 +54,10 @@ class Service(unittest.TestCase):
     def test_deny_duration(self):
         with self.assertRaises(Unsupported):
             parse(dict(batch=1, rows=128, length=4096, duration_us=5))
+
+    def test_no_unrelated_merges(self):
+        n = replace(self.a, traffic=(Traffic("z", 4096, 512, scattered=True),))
+        result = run([n], dict(self.h, l2_bytes=256), warm=1)
+        self.assertEqual(result["stats"]["misses"], 128)
+        self.assertEqual(result["stats"]["merges"], 0)
+        self.assertEqual(result["stats"]["scattered_misses"], 128)

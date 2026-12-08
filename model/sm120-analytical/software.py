@@ -15,7 +15,8 @@ def ceildiv(n, d):
 
 
 def _mem(tag, size, unique=None, write=False, offset=0):
-    return Traffic(tag, size, size if unique is None else min(size, unique), write, offset)
+    return Traffic(tag, size, size if unique is None else min(size, unique), write, offset,
+                   mergeable=not write and tag in ("k", "ks", "local_cache", "compressed_cache"))
 
 
 def _out(tag, size, unique=None, offset=0):

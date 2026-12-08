@@ -88,6 +88,11 @@ def database():
     for key, meaning in (("l2_bw", "Device L2 service"), ("fabric_bw", "Device interconnect service")):
         add(key, 170 * 32 / 2, BW, meaning, SCENARIO,
             "One sector per SM every two cycles, sweep 1/8 to 1 per cycle", (170 * 4, 170 * 32))
+    for tier in ("l2", "dram"):
+        peak = records[tier+"_bw"]["value"]
+        add(tier+"_scatter_bw", peak, BW, "Isolated sector service at " + tier, SCENARIO,
+            "Use contiguous ceiling until an independent scattered chase is available",
+            (peak/4, peak))
     add("mlp", 192, "sectors/SM", "Native in-flight sector capacity", SCENARIO,
         "48 warps x one contiguous 128 B request, sweep 1 to 16 sectors/warp", (48, 768))
     add("async_groups", 8, "groups/warp", "Outstanding converged copy groups", SCENARIO,

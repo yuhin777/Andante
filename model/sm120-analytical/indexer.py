@@ -297,7 +297,7 @@ def _reader_nodes(w, hw, wave, prefix, deps, submit):
             scores.append(Traffic("spill", sent, sent, True, first * w.length))
     # Every reader independently fetches its prefix, even when sectors merge.
     stride = ((w.length // 4 + 15) // 16 * 1088 + 127) // 128 * 128
-    reads = [Traffic("packed_key", size, unique, False, req * stride)
+    reads = [Traffic("packed_key", size, unique, False, req * stride, mergeable=True)
              for req, (size, unique) in sorted(keys.items())]
     stats = {"dma_" + k: v for k, v in counters.items()}
     stats.update(max_fifo=peak_fifo, max_pending=peak_pending, max_slots=peak_slots,

@@ -92,12 +92,18 @@ def memory(node, cache, first, last, active, h):
         if t.write:
             # Charge dirty traffic at store time, without a read for ownership.
             continue
+        if width > cache.capacity and distinct == width and not t.mergeable:
+            # In a complete cyclic walk the prior tail is evicted before reuse.
+            hits = 0
         miss = distinct - hits
         repeat = n - distinct
-        merge = min(repeat, miss * max(0, active - 1))
+        merge = min(repeat, miss * max(0, active - 1)) if t.mergeable else 0
         if width > cache.capacity:
             # Beyond capacity only concurrent readers can share a cold fetch.
             miss += repeat - merge
+        if t.scattered:
+            totals["scattered"] += n
+            totals["scattered_misses"] += miss
         totals["misses"] += miss
         totals["merges"] += merge
         totals["hits"] += n - miss - merge
@@ -136,6 +142,10 @@ def demands(node, h, cache, first, last):
     latency = h["l2_latency"] + miss * (h["dram_latency"] - h["l2_latency"])
     local["outstanding"] = max(latency, (reads + writes) * latency / (limit * sms)) if l2 else 0
     links = dict(l2=l2 / h["l2_bw"], fabric=l2 / h["fabric_bw"], dram=dram / h["dram_bw"])
+    # Isolated sectors also use the same links. Charge extra serialization
+    # only for sectors that cannot share a burst with a neighbor.
+    for key, sectors in (("l2", traffic["scattered"]), ("dram", traffic["scattered_misses"])):
+        links[key] += 32 * sectors * max(0., 1/h[key+"_scatter_bw"] - 1/h[key+"_bw"])
     # SM injection credits are shared between distinct engines as well.
     links["credits"] = (reads + writes) * latency / (h["mlp"] * h["sms"])
     return local, links, traffic
@@ -183,7 +193,7 @@ def run(nodes, h, *, warm=0):
     indegree = {}
     for n in nodes:
         if (n.engine not in ("sm", "dma", "control") or n.stage not in STAGES or n.ctas < 1
-                or n.depth < 1 or any(not isfinite(x) or x < 0 for x in
+                or n.depth < 1 or n.sectors_per_warp < 1 or any(not isfinite(x) or x < 0 for x in
                                       (*n.work.values(), n.serial, n.floor, n.prologue))):
             raise Unsupported(f"invalid work in {n.name}")
         if n.engine != "sm" and n.work:

@@ -226,16 +226,38 @@ def validate(root, db):
                 threshold=PROTOCOL["acceptance"]["micro_mape"], complete=False)
 
 
+def loaded(root, db):
+    """Measure saturated sector service using disjoint dependent lane chains."""
+    filename = "latency/probe.csv"
+    if (root / "check.log").read_text().strip() != "PASS NVIDIA GeForce RTX 5090, all dependent chain endpoints":
+        raise ValueError("incomplete or wrong-device chase")
+    db["evidence"][filename] = digest(root / "probe.csv")
+    db["evidence"]["latency/source"] = digest(Path(__file__).parent/"probes"/"latency.cu")
+    data = rows(root / "probe.csv")
+    for mib, key in ((8, "l2"), (512, "dram")):
+        sat = [r for r in data if (int(r["mib"]), int(r["words_per_step"]),
+               int(r["blocks"]), int(r["warps"])) == (mib, 1, 170, 32)]
+        if len(sat) != 9 or {int(r["rep"]) for r in sat} != set(range(9)):
+            raise ValueError("missing or duplicate chase sample")
+        rates = [170*32*32*32/float(r["max_cycles"]) for r in sat]
+        record(db, key + "_scatter_bw", rates, filename+"#"+key,
+               "170 SMs x 32 warps x 32 sectors x 32 bytes / slowest warp cycles per step",
+               f"Dependent irregular .cg sector loads, {mib} MiB shuffled ring, hot repeats")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--validate", type=Path)
     parser.add_argument("--independent", type=Path)
+    parser.add_argument("--loaded", type=Path)
     args = parser.parse_args()
     db = calibrate(args.results)
     if args.independent:
         supplement(args.independent, db)
+    if args.loaded:
+        loaded(args.loaded, db)
     hardware.values(db)
     args.output.write_text(json.dumps(db, indent=2, sort_keys=True, allow_nan=False) + "\n")
     if args.validate:
