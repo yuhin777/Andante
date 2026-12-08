@@ -16,6 +16,7 @@ Choose a fresh output directory in the run archive.
 python3 -B -m unittest -v test_full_validation
 python3 -B full_validation.py "$data/full-exact" "$db" "$out/full-exact" --workers 8
 (cd "$out/full-exact" && sha256sum -c predictions.sha256)
+python3 -B full_validation.py "$data/stock-exact" "$db" "$out/stock-exact" --workers 6 --stock
 ```
 
 The evaluator requires both pass counts for every combination of B2/B4,
@@ -26,7 +27,7 @@ and produces no partial aggregate.
 
 ## Prediction boundary
 
-The evaluator reverses the threshold edit, checks all original source
+For the modified binary the evaluator reverses the threshold edit, checks all original source
 hashes and regenerates the archived patch. Before prediction it reads only
 source, protocol, hardware, work and graph files. It checks both launch
 sequences, including the fused mapping replacement. The actual
@@ -42,6 +43,15 @@ positive-infinity threshold. The post-collection counter serves a different
 purpose. The evaluator checks each request's slot bytes against the replay
 digest after prediction. This diagnostic is conditional on observed work
 and gives no estimate of natural fallback frequency.
+
+The [stock-binary experiment](probes/stock_exact.md) uses a different
+root and the explicit `--stock` switch. The first intervention permutes
+historical index keys and scales. The second changes the last head-weight
+projection. The evaluator checks the actual recovered count against a
+separate ordered-score computation, the sample rank, the untouched append
+range, the queue and the source hashes. The paired ratios compare two
+constructed inputs with different work. Neither run estimates the frequency
+of either path on unconstrained inputs.
 
 All graph, stage and kernel estimates are written to `predictions.json`.
 The evaluator writes `predictions.sha256`, verifies the bytes and scores

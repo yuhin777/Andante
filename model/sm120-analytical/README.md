@@ -163,8 +163,10 @@ The ideal baseline sums per-grid maxima of peak arithmetic and compulsory
 bytes at sustained DRAM rate with perfect within-grid reuse. It assumes no
 reuse between grids, ignores launch and dependency delays and is not a
 universal lower bound on warm-cache execution. The linear baseline scales
-the first historical development measurement by appended row count and
-excludes its own anchor. This is the only comparator that consumes an
+the first historical development measurement by appended row count.
+The ordinary-case diagnostic excludes that anchor from linear error.
+The full development inventory includes it and flags this explicitly.
+This is the only comparator that consumes an
 operator time. PR 34 is explicitly unsupported off its declared family.
 No simulator is called by a comparator.
 
@@ -191,9 +193,10 @@ WORKERS=6 bash reproduce.sh "$E3" "$E1" "$GPU_DATA" "$NEW_OUTPUT"
    [sensitivity](sensitivity.md) diagnostics. A second control capture in
    `repeat/ctrl01` enables an unchanged-parameter repeatability check.
 4. Inspect `development/audit.json` and the full per-sample error files.
-   The [diagnostic audit](audit.py) always reports incomplete acceptance.
-   Archived E1 lacks the required LSE boundary, and the [forced fixtures](probes/forced.md)
-   isolate the EXACT grid. They cannot fill a complete-operator observation.
+   The ordinary-case [diagnostic audit](audit.py) excludes the separate
+   numerical replays and full fallback measurements. To include them, run
+   [the full development suite](suite.md). Choose the stock binary or the
+   threshold intervention explicitly. Keep their reports separate.
    The [custody program](custody.md) is the sole path to a freeze. It requires
    complete functional, launch, comparator and timing evidence. Independent
    blind collection and the paper sweep remain gated. The development

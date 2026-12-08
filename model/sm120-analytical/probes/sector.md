@@ -28,9 +28,9 @@ revision=${ANDANTE_REVISION:-$(git rev-parse HEAD)}
 mkdir "${RUN:?set a new directory}"
 for mode in cg ca; do
     (
-        mkdir "$RUN/$mode"
-        cp probes/sector.cu "$RUN/$mode/"
-        cd "$RUN/$mode"
+        mkdir "$RUN/sector-$mode"
+        cp probes/sector.cu "$RUN/sector-$mode/"
+        cd "$RUN/sector-$mode"
         flags=()
         if [[ $mode == ca ]]; then flags=(-DSECTOR_CA); fi
         {
@@ -71,7 +71,7 @@ the operator. None of its interval values enters the hardware database.
 
 Preserve each source snapshot, exact commands, environment, build log,
 compressed disassembly, samples and validation under the local E4 run's
-`sector01/cg/` and `sector01/ca/` directories. Both executables have the
+`sector-cg/` and `sector-ca/` directories. Both executables have the
 same CLI and CSV schema. Keep the directory name, environment record and
 stderr cache label attached when aggregating results.
 

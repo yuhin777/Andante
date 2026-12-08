@@ -111,6 +111,25 @@ location as the native run. Keep all timing and activity labels out of
 prediction inputs. Use `--resume` only with native or activity collection.
 Native resume rejects a partial case. Use a fresh destination for that case.
 
+## Additional development evidence
+
+Collect the [untimed numerical replay](#untimed-numerical-replay) plus
+the following independent groups for [the complete CPU run](../suite.md).
+The isolated forced control and the two complete fallback graphs have
+different timing boundaries. Use new directories for every capture.
+
+| Directory | Evidence |
+| --- | --- |
+| graph_floor01 | [Empty graph increment and device service](graph_floor.md) |
+| sector-cg, sector-ca, mid-cg, mid-ca | [Warp references and sector sharing](sector.md) |
+| pipe01 | [Warp operand and BF16 dependency contrasts](pipe.md) |
+| indirect01 | [Generic and dependent halfword loads](indirect.md) |
+| corun01 | [Co-resident load and compute warp groups](corun.md) |
+| amax-base, amax-wide | [Shared atomic maxima and independent conflict patterns](amax.md) |
+| pdl | [Paired programmatic dependent launch](pdl.md) |
+| stock-exact | [Unmodified indexer with constructed inputs](stock_exact.md) |
+| full-exact | [Threshold intervention in a separate build](full_exact.md) |
+
 ## Untimed numerical replay
 
 In the same isolated environment, run `python "$p/numerical.py" numerical01`

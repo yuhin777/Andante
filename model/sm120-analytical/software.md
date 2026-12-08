@@ -128,7 +128,15 @@ define the following dispatch.
   producer order. Eight math warps can take remaining claims after the last
   score block. For each sweep a warp has 32 values per lane in flight,
   giving \(\lceil v_r/1024\rceil\) load steps. Each step charges a warm L2
-  trip and a single partition's classification and mask instructions. The
+  trip and a single partition's classification and mask instructions.
+  A full step references eight half sectors per active lane across eight
+  vector instructions. The two sweeps have different scalar cleanups.
+  The sample stride is at least eight words, so all 512 sample words use
+  distinct sectors. For each pass the load floor is the greater of its
+  warm round trips and its unique sectors times warm latency divided by
+  the SM credit count. This optimistic scenario allows complementary
+  halves to merge. [Sector contrasts](probes/sector.md) test that scenario
+  separately from the alternative that forwards all warp requests. The
   bitmap scan switches to lane chunks at 8192 visible keys
   (16 times Top-K). Report the sum of slot waits separately from the
   longest CTA. The latter constrains the enclosing grid. This recurrence
@@ -147,7 +155,23 @@ define the following dispatch.
   The critical path includes the 256-bin stride-eight reader, warp prefix,
   owner comparisons, barriers and final bitmap scans. It omits data-specific
   shared atomic serialization. A fused grid keeps 384 threads per CTA.
-  Standalone row CTAs use 1024 threads.
+  Standalone row CTAs use 1024 threads. Their final prefix CTA has its
+  own dependency path. A fused grid gives the prefix to the last block
+  after its own rows and one barrier. For each chunk of as many two-row
+  blocks as CTA threads, charge a warp scan, a scan of warp totals and
+  four barriers. A wave uses the maximum over its actual CTA indices.
+  Uniform grid totals still approximate wave-level traffic and issue.
+
+  Vector ingress is limited by both rounds of vector instructions and
+  the SM sector window. Threshold reads one array and finalization reads
+  two. Each threshold thread updates the shared valid count once. Four
+  radix passes read every key. For a nonempty selected order statistic,
+  the first pass updates all N keys and each later pass updates at least
+  one. Charge a logical read and write per update at the lower count
+  N + 3 and report the threshold upper count 4N. Repeated updates to one
+  word and simultaneous updates to different words in one bank can have
+  different service. The [atomic probe](probes/histogram.cu) checks that
+  distinction. Actual prefix survival and bank occupancy remain unknown.
 * The ordinary static scenario assumes the threshold hits its target
   \(\min(2K,\lfloor\sqrt{8192K}\rfloor)=1024\) candidates, no boundary
   tie and an empty fallback queue. This is a hypothesis about work, never a
@@ -177,8 +201,10 @@ by [E2](../../experiments/level1-rtx5090/e2-selection/indexer.patch) for the
 stock role. H64 launches use 384 threads. Resident uses 168 registers and
 88688 shared bytes. SAMPLE and SCAN use 168 registers and 72304 bytes. EXACT
 uses 110 registers and 72304 bytes. Each fits one CTA per SM. The threshold
-and finalizer use conservative register allocations for their 1024-thread
-grids. These counts are properties or estimates of the kernel build. They
+and finalizer use the native development build's 39 and 64 registers per
+thread for their 1024-thread grids. The row classifier uses 26 registers
+and 1024 shared bytes. The count and mapping kernels use 13 and 34
+registers respectively. Other compiler builds can differ. These attributes
 do not encode runtime service rates.
 
 ## Count, mapping and sparse attention
