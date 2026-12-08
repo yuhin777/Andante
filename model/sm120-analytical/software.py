@@ -461,7 +461,7 @@ def _index(w, hw, deps, *, spill=False):
                _out("prefix", size*2), _out("threshold", len(rows)*4), _out("queue_count", 8)],
               floor=max((selection.radix(hw, p.sample*128, 384 if fused else 1024)
                          for p in pairs), default=0),
-              launch=not fused, serial=hw["barrier"] if fused else 0,
+              launch=not fused, serial=hw["grid_sync"] if fused else 0,
               **(regular if fused else dict(threads=1024, regs=48, smem=34816)))
 
         count = {r: (w.candidates or {}).get(r, 0 if r in (w.fallback or {}) else 1024)
@@ -483,7 +483,7 @@ def _index(w, hw, deps, *, spill=False):
         _finish(work, traffic, [_visible(w, r) for r in ordinary],
                 sum(count[r] for r in ordinary), ordinary[0] if ordinary else first)
         _emit(out, f"finalize_{short}", "index", sms if fused else size, work, traffic,
-              launch=not fused, serial=hw["barrier"] if fused else 0,
+              launch=not fused, serial=hw["grid_sync"] if fused else 0,
               floor=max((selection.radix(hw, count[r], 384 if fused else 1024,
                                          finalize=True, visible=_visible(w,r))
                          for r in ordinary), default=0),
@@ -516,8 +516,17 @@ def _index(w, hw, deps, *, spill=False):
                 traffic += [_mem("hist", len(active)*8192), _out("hist", len(active)*8192)]
             else:
                 traffic.append(_out("candidates", len(flags)*512*8))
+            # All seven iterations cross a cooperative grid rendezvous, even
+            # skipped ID digits. Active histogram passes have a last-split
+            # path through three fences, a ticket, a global read and prefix.
+            serial = hw["grid_sync"]
+            if active and phase < 6:
+                batches = ceildiv(len(active)*splits, sms)
+                serial += batches*(hw["fence"] + hw["counter_latency"] + 3*hw["barrier"])
+                serial += (2*hw["fence"] + hw["l2_latency"] + hw["prefix_latency"]
+                           + 2*hw["barrier"] + (7+7)*hw["imad_latency"])
             _emit(out, f"exact_{short}_phase_{phase}", "index", sms, work, traffic,
-                  stats=stats, launch=False, **exact, **options)
+                  stats=stats, launch=False, serial=serial, **exact, **options)
         work = Counter()
         traffic = []
         _finish(work, traffic, [_visible(w, r) for r in flags], len(flags)*512, flags[0])

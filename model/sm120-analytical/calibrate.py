@@ -3,6 +3,7 @@ import argparse
 import csv
 from hashlib import sha256
 import json
+from itertools import product
 import math
 from pathlib import Path
 from statistics import mean, median
@@ -226,14 +227,59 @@ def validate(root, db):
                 threshold=PROTOCOL["acceptance"]["micro_mape"], complete=False)
 
 
+def verify_probe(root, db, group, source):
+    if digest(root/source) != digest(Path(__file__).parent/"probes"/source):
+        raise ValueError(f"{source} differs from captured probe")
+    for name in (source, "check.log", "probe.csv"):
+        db["evidence"][group+"/"+name] = digest(root/name)
+
+
+def coop(root, db):
+    """Only the 170-CTA arms 0 to 2 are calibration inputs."""
+    if (root/"check.log").read_text().strip() != (
+            "PASS NVIDIA GeForce RTX 5090 cooperative grids, releases and returned tickets"):
+        raise ValueError("missing cooperative grid validation")
+    verify_probe(root, db, "cooperative", "sync_grid.cu")
+    samples = {}
+    for line in rows(root/"probe.csv"):
+        if (list(line) != "blocks phase steps rep median_cycles max_cycles".split() or
+                not 0 < int(line["median_cycles"]) <= int(line["max_cycles"])):
+            raise ValueError("invalid cooperative grid fields")
+        k = tuple(int(line[x]) for x in ("blocks","phase","steps","rep"))
+        if k in samples:
+            raise ValueError("duplicate grid observation")
+        samples[k] = int(line["median_cycles"])
+    if samples.keys() != set(product((1,85,170), range(4), (64,512), range(13))):
+        raise ValueError("incomplete cooperative grid")
+    def span(phase, rep):
+        return (samples[170,phase,512,rep] - samples[170,phase,64,rep]) / (512-64)
+    for phase,key in enumerate(("grid_sync","fence","counter_latency")):
+        values = [span(phase,i) - (span(0,i) if phase else 0) for i in range(13)]
+        record(db, key, values, "cooperative/probe.csv#"+str(phase),
+               "Median 512 minus 64 iteration slope" + (" minus matched grid barrier" if phase else ""),
+               "170 cooperative 384-thread CTAs, 72 KiB reserved per SM, isolated address per writer")
+
+
 def loaded(root, db):
     """Measure saturated sector service using disjoint dependent lane chains."""
     filename = "latency/probe.csv"
     if (root / "check.log").read_text().strip() != "PASS NVIDIA GeForce RTX 5090, all dependent chain endpoints":
         raise ValueError("incomplete or wrong-device chase")
     db["evidence"][filename] = digest(root / "probe.csv")
-    db["evidence"]["latency/source"] = digest(Path(__file__).parent/"probes"/"latency.cu")
+    verify_probe(root, db, "latency", "latency.cu")
     data = rows(root / "probe.csv")
+    expected = set(product((8,512), (1,32), (1,170), (1,2,4,8,16,32), range(9)))
+    for r in data:
+        if (list(r) != "mib words_per_step blocks warps rep median_cycles max_cycles mhz".split()
+                or not 0 < float(r["median_cycles"]) <= float(r["max_cycles"]) < math.inf
+                or not 0 < float(r["mhz"]) < math.inf):
+            raise ValueError("invalid loaded latency fields")
+        identity = tuple(int(r[k]) for k in ("mib","words_per_step","blocks","warps","rep"))
+        if identity not in expected:
+            raise ValueError("unrecognized or duplicate loaded latency sample")
+        expected.remove(identity)
+    if expected:
+        raise ValueError("missing loaded latency sample")
     for mib, key in ((8, "l2"), (512, "dram")):
         sat = [r for r in data if (int(r["mib"]), int(r["words_per_step"]),
                int(r["blocks"]), int(r["warps"])) == (mib, 1, 170, 32)]
@@ -253,12 +299,15 @@ def main():
     parser.add_argument("--independent", type=Path)
     parser.add_argument("--loaded", type=Path)
     parser.add_argument("--dependency", type=Path)
+    parser.add_argument("--cooperative", type=Path)
     args = parser.parse_args()
     db = calibrate(args.results)
     if args.independent:
         supplement(args.independent, db)
     if args.loaded:
         loaded(args.loaded, db)
+    if args.cooperative:
+        coop(args.cooperative, db)
     if args.dependency:
         from dependency import import_stream
         import_stream(args.dependency, db)
