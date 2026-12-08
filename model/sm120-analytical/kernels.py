@@ -62,9 +62,9 @@ def group(nodes, timeline, h):
             continue
         if n.launch:
             family, symbol = identity(n)
-            groups.append(dict(name=n.name, family=family, symbol=symbol, parts=[],
-                               predicted_us=-h["launch"]/h["mhz"]))
-        # CUPTI kernel duration excludes the device-side gap between launches.
+            groups.append(dict(name=n.name, family=family, symbol=symbol, parts=[], predicted_us=0.0))
+        # Empty-grid chain increments include device service. The independent
+        # serial marker contrast does not identify a separable gap to remove.
         groups[-1]["parts"].append(n.name)
         groups[-1]["predicted_us"] += timeline[n.name]["cycles"] / h["mhz"]
     return groups
@@ -115,7 +115,7 @@ def compare(root, prediction, h, fresh=None, activity=None):
             errors.append(row)
             by_kernel[g["name"]].append(row)
             by_family[g["family"]].append(row)
-    return dict(boundary="CUPTI start to end, one E1 graph or median of nine native replays, no dispatch gap",
+    return dict(boundary="CUPTI start to end, one E1 graph or median of nine native replays, including PDL waits",
                 distribution=distribution(errors), errors=errors,
                 families={k:distribution(v) for k,v in by_family.items()},
                 identities={k:distribution(v) for k,v in by_kernel.items()})

@@ -152,7 +152,10 @@ also covers any remaining release. `index_to_output_us` starts at the index
 stage. `first_qk_to_output_us` starts at a modeled arithmetic grant. Overlap
 makes sums of stage service times exceed elapsed time. GPU graph events
 measure complete replay or marked boundaries. CUPTI measures a kernel
-activity without the dispatch gap. Neither identifies the exact first
+interval that can include a wait for a predecessor. The kernel estimate
+retains the empty-grid increment exactly once. The [independent marker
+contrast](probes/graph_floor.md) tests the assumption that this increment
+belongs inside the interval. Neither instrument identifies the exact first
 multiply or last acknowledged store. The [attention phases](phases.md)
 and [selection work](software.md) describe additional approximations.
 

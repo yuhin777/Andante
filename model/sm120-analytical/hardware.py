@@ -94,7 +94,7 @@ def database():
          "Extra transition to retire lanes that skipped the region"),
         ("warp_group", 64, (8, 256), "Outer loop transition for the stream control",
          "Two control intervals in the unmeasured scenario, replace using a register contrast"),
-        ("launch", 2410, (241, 24100), "Device dispatch gap", "0.1 to 10 us at boost, geometric center"),
+        ("launch", 2410, (241, 24100), "Empty grid increment in a replay chain", "0.1 to 10 us at boost, geometric center"),
     ):
         add(key, value, CYC, meaning, SCENARIO, method, limits)
     for key, meaning in (("l2_bw", "Device L2 service"), ("fabric_bw", "Device interconnect service")):

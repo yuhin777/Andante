@@ -1,5 +1,6 @@
 """CUPTI activity labels for development only. Never feed activity into prediction."""
 import argparse
+from decimal import Decimal
 import gc
 import itertools
 import json
@@ -19,7 +20,8 @@ def activity(case, result):
     torch.cuda.synchronize()
     graph, _ = capture(case, marked=False)
     warm_graph(graph)
-    # Separate replays. Use CUPTI activity for isolated kernel labels only.
+    # A PDL successor may start before a producer finishes. Retain both
+    # boundaries so that a consumer's wait is visible in the same replay.
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         for _ in range(9):
             graph.replay()
@@ -28,18 +30,24 @@ def activity(case, result):
     with tempfile.TemporaryDirectory() as tmp:
         dst = Path(tmp)/"activity.json"
         prof.export_chrome_trace(str(dst))
-        events = [e for e in json.loads(dst.read_text())["traceEvents"]
+        events = [e for e in json.loads(dst.read_text(), parse_float=Decimal)["traceEvents"]
                   if e.get("cat") == "kernel"]
     if len(events) == 0 or len(events)%9:
         raise ValueError(f"incomplete activity series of {len(events)} kernels")
     events.sort(key=lambda x:x["ts"])
     count = len(events)//9
+    roots = [e["ts"] for e in events[::count]]
+    for j in range(8):
+        if max(x["ts"]+x["dur"] for x in events[j*count:(j+1)*count]) > roots[j+1]:
+            raise ValueError("overlap crossed a graph replay boundary")
     rows = []
     for i in range(count):
         copies = events[i::count]
         if len({x["name"] for x in copies}) != 1 or min(x["dur"] for x in copies) <= 0:
             raise ValueError("unstable profiler launch order or lost interval")
-        rows.append(dict(symbol=copies[0]["name"], samples_us=[x["dur"] for x in copies]))
+        rows.append(dict(symbol=copies[0]["name"], samples_us=[float(x["dur"]) for x in copies],
+                         starts_us=[float(x["ts"]-t) for x,t in zip(copies, roots, strict=True)],
+                         streams=[int(x["args"]["stream"]) for x in copies]))
     return rows
 
 
