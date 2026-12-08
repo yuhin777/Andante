@@ -99,7 +99,7 @@ def ordered(db):
     return [nodes[i] for i in sorted(nodes)]
 
 
-def extract(path):
+def stock_graph(path):
     path = Path(path)
     with tempfile.TemporaryDirectory() as tmp:
         if path.suffix == ".gz":
@@ -109,7 +109,11 @@ def extract(path):
             path = raw
         with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
-            return project(ordered(db))
+            return [dict(row) for row in ordered(db)]
+
+
+def extract(path):
+    return project(stock_graph(path))
 
 
 if __name__ == "__main__":
