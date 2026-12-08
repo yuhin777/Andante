@@ -4,15 +4,15 @@ This is a plan for module specifications and later experiments. The [architectur
 
 ## 1. RTL ownership
 
-Use one hierarchy with `ENABLE_IDX` and the existing `NUM_CORES`, `DOT_P` and `L2_BYTES`. Baseline elaboration removes the extension and ties the existing IDX offer low. Keep the [baseline module contracts](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) as the source for unchanged behavior.
+Use one hierarchy with `ENABLE_IDX` and the existing `NUM_CORES`, `DOT_P` and `L2_BYTES`. Baseline elaboration removes the extension and ties the existing IDX offer low. Keep the [baseline module contracts](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) as the source for unchanged behavior, and use the [Indexer module index and ENABLE_IDX delta](rtl_specs/openbpu4_idx_top.md#module-index) for the extension modules.
 
 | New module in each enabled core | State and output responsibility |
 | --- | --- |
-| `openbpu4_idx_ctrl` | Local `1,024`-bit probe/job snapshot, descriptor checks, accepted job, group progress, empty bypass, export sequencer and `57`-bit first numeric fault latch. Own the core-local SMEM request and final ACK pulse. |
-| `openbpu4_idx_fetch` | Ordered plane cursor, four tagged word destinations, operand SRAM write, per-slot received counts and tagged L2 client. |
-| `openbpu4_idx_issue` | Operand read scheduling, Q and B latches, masks, live scale and weight checks, partials, outstanding dot accounting, stable IDX beat and response routing by returned tag. |
-| `openbpu4_idx_reduce` | Max banks, ping-pong high results, weight snapshots, fused reducer, lane sums, live dot and reduction finite checks and rank production. |
-| `openbpu4_idx_select` | Ordered block/region queue, retained W, incoming ranks, histograms, cutoff equality count, ID stream and E14 diagnostic words. |
+| [openbpu4_idx_ctrl](rtl_specs/openbpu4_idx_ctrl.md) | Local `1,024`-bit probe/job snapshot, descriptor checks, accepted job, group progress, empty bypass, export sequencer and `57`-bit first numeric fault latch. Own the core-local SMEM request and final ACK pulse. |
+| [openbpu4_idx_fetch](rtl_specs/openbpu4_idx_fetch.md) | Ordered plane cursor, four tagged word destinations, operand SRAM write, per-slot received counts and tagged L2 client. |
+| [openbpu4_idx_issue](rtl_specs/openbpu4_idx_issue.md) | Operand read scheduling, Q and B latches, masks, live scale and weight checks, partials, outstanding dot accounting, stable IDX beat and response routing by returned tag. |
+| [openbpu4_idx_reduce](rtl_specs/openbpu4_idx_reduce.md) | Max banks, ping-pong high results, weight snapshots, fused reducer, lane sums, live dot and reduction finite checks and rank production. |
+| [openbpu4_idx_select](rtl_specs/openbpu4_idx_select.md) | Ordered block/region queue, retained W, incoming ranks, histograms, cutoff equality count, ID stream and E14 diagnostic words. |
 
 Use the following internal handoffs in addition to the [external channels](proposal.md#4-command-and-data-movement). A ready/valid handoff transfers ownership on fire. Fixed-latency returns use pre-reserved destinations. Each entry below describes a local interface independent of the external L2 tags.
 
@@ -23,6 +23,8 @@ Use the following internal handoffs in addition to the [external channels](propo
 | Issue ↔ reducer | Reserve chunk parity and `P` weights before first CSA high offer. On high response pulse `{tag:17,mask:P,data:32P}`. Derive validity from held group. | Each MSA high updates its row maxima. CSA bank free after its final even-term read. Deassert credit until next edge. |
 | Control/reducer → selector | Reserve 16 or fewer contiguous ranks by `{base_id:32,count:5}` before group start. One rank and valid per edge into the reserved region. For MSA freeze `{block:12,bank:1,rows:6}` on final maximum. | Free the MSA bank after the last row update. Release a CSA region only after compaction drains. |
 | Selector → control → SMEM | Stream 32-bit words in result order including fill and diagnostics. Start a row only with space for 32 words. Stop between rows until previous ACK. | Last ACK and locked-slot arrival are one event. No ready path back into the fixed ACK. |
+
+See the [ENABLE_IDX integration delta](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) for module-level integration specifications across existing owners:
 
 | Existing owner | Required change or invariant |
 | --- | --- |
