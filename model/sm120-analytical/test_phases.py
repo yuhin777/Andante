@@ -23,6 +23,9 @@ class H64Tests(unittest.TestCase):
         self.assertEqual(stats["attention_d2_prmt"], stats["attention_d2_lds"]*3//4)
         # Two XORs per statistic, two statistics per lane, max and sum.
         self.assertEqual(work["shuffle"], panels*8*2*2*2*2)
+        self.assertEqual(stats["attention_qk_rope_references"], panels*64*8)
+        self.assertEqual(stats["attention_xv_rope_references"], panels*64*8)
+        self.assertEqual(stats["attention_rope_sectors"], panels*64*4*2)
 
     def test_collectives(self):
         work, _, stats = native_h64(self.h, 1, 20)

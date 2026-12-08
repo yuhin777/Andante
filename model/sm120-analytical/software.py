@@ -439,7 +439,13 @@ def _index(w, hw, deps, *, spill=False):
             stride = min(ceildiv(bound, 32)*32, (i+1)*16384)
             scratch = grid*slots*2*stride*4
             active = [v for v in lengths if v > 512]
-            sample = 512*sum(v >= 4096 for v in active)
+            sample = first_loads = second_loads = sweep_sectors = 0
+            for length in active:
+                sampled, a, b, unique = selection.sectors(length)
+                sample += sampled
+                first_loads += a
+                second_loads += b
+                sweep_sectors += unique
             words = sum(ceildiv(v, 32) for v in active)
             sweeps = sum(active)*2
             # Ordinary resident path: two sweeps and a direct cut-bin rank.
@@ -448,13 +454,17 @@ def _index(w, hw, deps, *, spill=False):
                         shuffle=len(active)*5, shared=8*2048*len(active)+8*sample,
                         other=ceildiv(sum(lengths) + sweeps + sample, 32))
             traffic.extend([_out("scratch", sum(lengths)*4, scratch),
-                            _mem("scratch", (sweeps+sample)*4, min(scratch, sum(active)*4)),
+                            Traffic("scratch", sample*32, min(sample*32, scratch), scattered=True),
+                            _mem("scratch", sweep_sectors*2*32, min(scratch, sweep_sectors*32)),
                             _out("bitmap", words*4, grid*11*stride//8),
                             _mem("bitmap", words*4, grid*11*stride//8),
                             _out("ids", len(lengths)*2048, offset=pairs[0].row*2048)])
             duration, stall = selection.resident(hw, pairs, n, grid, slots, spill)
             options["floor"] = max(options["floor"], duration)
             stats.update(resident_rows=len(lengths), resident_sweep_keys=sweeps,
+                         resident_sample_sectors=sample,
+                         resident_sweep_references=first_loads+second_loads,
+                         resident_sweep_sectors=2*sweep_sectors,
                          resident_slot_stalls=stall)
         _emit(out, name, "index", grid, work, traffic, stats=stats, **options, threads=384,
               regs=168, smem=88688, depth=5)

@@ -1,12 +1,42 @@
 import unittest
 
 import hardware
-from selection import ring, row, radix
+from selection import ring, row, radix, sectors
 from schema import Workload
 from software import build
 
 
 class Selector(unittest.TestCase):
+    def test_lane_tails(self):
+        for n in (512, 513, 1023, 1024, 1025, 4095, 4096, 6143, 6144, 20480):
+            if n <= 512:
+                self.assertEqual(sectors(n), (0,0,0,0))
+                continue
+            # Independent enumeration of the instructions issued per lane.
+            per = ((n+1023)//1024)*32
+            refs = [0,0]
+            addresses = set()
+            for lane in range(32):
+                start, stop = min(n,lane*per), min(n,(lane+1)*per)
+                for i in range(start,stop,32):
+                    length = min(stop-i,32)
+                    addresses.update(x//8 for x in range(i,i+length))
+                    refs[0] += len(range(i,i+length-3,4)) + length%4
+                    refs[1] += 8 if length==32 else length
+            sample = {i*(n//512)//8 for i in range(512)} if n>=4096 else set()
+            self.assertEqual(sectors(n), (len(sample), *refs, len(addresses)))
+        self.assertEqual(sectors(6144), (512,1536,1536,768))
+
+    def test_scratch_footprint(self):
+        h = hardware.default()
+        n = next(x for x in build(Workload(2,64,24576),h) if x.name == "resident_1")
+        sample, sweeps = (t for t in n.traffic if t.tag == "scratch" and not t.write)
+        self.assertTrue(sample.scattered)
+        self.assertEqual(sample.size,128*512*32)
+        self.assertEqual(sweeps.size,32*n.stats["resident_sweep_sectors"])
+        self.assertGreater(n.stats["resident_sweep_references"],n.stats["resident_sweep_sectors"])
+        self.assertGreater(row(dict(h,mlp=32),6144),row(h,6144))
+
     def test_claimers_and_release(self):
         self.assertEqual(ring([5], [(10,30)], 1), (35,0))
         self.assertEqual(ring([5,5], [(10,30),(1,1)], 1), (41,30))

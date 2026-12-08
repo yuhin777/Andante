@@ -157,6 +157,12 @@ def native_h64(hw, rows, panels, *, persistent_depth=0, persistent_ctas=None,
 
     cycles = bar + ((passes-rem)*duration(n) + (rem*duration(n+1) if rem else 0)) / ctas
     stats = dict(attention_passes=passes, attention_bulk_waits=panels,
+                 # QK issues eight 4-byte instructions, four lanes per
+                 # token. XV issues sixteen 2-byte instructions with eight
+                 # lanes sharing a half sector. Count padded tile geometry.
+                 attention_qk_rope_references=panels*WARPS*8*8,
+                 attention_xv_rope_references=0 if persistent else panels*WARPS*16*4,
+                 attention_rope_sectors=panels*64*4*(1 if persistent else 2),
                  attention_math_barriers=passes * 8 + panels * 13,
                  attention_handoffs=panels * 2, attention_rescale_groups=rescale_groups,
                  attention_atomic_updates=panels * atomics * 32,

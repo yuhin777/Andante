@@ -4,6 +4,7 @@ These are source-level ordinary-path service estimates. The outer engine
 takes the maximum with total instruction, sector and shared-link demands.
 """
 from collections import defaultdict
+from functools import lru_cache
 from heapq import heapify, heapreplace
 from math import ceil
 
@@ -39,19 +40,39 @@ def radix(h, entries, threads, *, finalize=False, visible=0):
     return cycles
 
 
+@lru_cache(maxsize=65536)
+def sectors(n):
+    """Requests before merging, then distinct 32 B sectors per scratch pass."""
+    if n <= 512:
+        return 0, 0, 0, 0
+    # Lanes own disjoint, 32-float-aligned ranges. For n >= 4096 the
+    # sample step is at least eight words. Every sample hits its own sector.
+    sample = 512 if n >= 4096 else 0
+    chunks, tail = divmod(n, 32)
+    # A full chunk issues eight 16 B loads. The single partial lane takes
+    # a vector cleanup in sel_sweep and scalar loads in the bitmap pass.
+    first = 8*chunks + tail//4 + tail%4
+    second = 8*chunks + tail
+    return sample, first, second, (n+7)//8
+
+
 def row(h, n):
     """One selector warp. Count the two score sweeps and bitmap publication."""
     if n <= 512:
         return ceil(n/32)  # contiguous IDs, one warp store per iteration
     steps = ceil(n/1024)
     trip = h["l2_latency"]
-    sample = trip + 2*rank(h) if n >= 4096 else 0
+    sampled, _, _, unique = sectors(n)
+    # These are optimistic lower envelopes for a fully L2-resident pass.
+    # Complementary half sectors may hit the same L1 line. Only unique
+    # sectors require a new credit in this scenario.
+    sample = (max(trip, sampled*trip/h["mlp"]) + 2*rank(h)) if sampled else 0
     # Each step fetches eight vectors per lane. Histogram and bitmap passes
     # classify 32 values using a bin or score order. The second pass also
     # accumulates the above-bin and cut-bin masks. One partition per warp.
     first = 8 + 32*(5+1)
     second = 8 + 32*(5+2+2)
-    sweep = steps*(2*trip + first + second)
+    sweep = 2*max(steps*trip, unique*trip/h["mlp"]) + steps*(first + second)
     # The list is produced and then consumed by the same warp before reading
     # back the bitmap. Direct rank assumes an ordinary small cut list.
     direct = trip + 2*h["imad_latency"]
