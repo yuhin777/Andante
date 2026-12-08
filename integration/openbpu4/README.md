@@ -1,6 +1,7 @@
 # OpenBPU4 Blackwell-style tensor path
 
-See the [microarchitecture and U250 configuration](../../doc/openbpu4/proposal.md) for resource sizing and timing, the [instruction reference](../../doc/openbpu4/supported_instructions.md) for kernel programming, and [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for the proposed board wrapper and readback checks. The build below targets single-core RTL simulation on the RTX 5080 host. The proposed four-core simulator and two-core U250 cluster target four and two local K16 dot units per core respectively. Each core has eight physical SIMT lanes in both proposals. Both preserve 32 logical threads per warp. The implementation and cycle counts below describe the current full-width core.
+> [!IMPORTANT]
+> This directory documents the **historical single-core 32-lane exploratory prototype** (`openbpu4_tc`, `vbw_subsystem_top`, and `openbpu3.patch`), retained only as a reference for that prototype build. It is superseded by the eight-lane multi-core Blackwell-style baseline specification in [doc/openbpu4/proposal.md](../../doc/openbpu4/proposal.md), [doc/openbpu4/supported_instructions.md](../../doc/openbpu4/supported_instructions.md), and [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up). All module descriptions, opcodes, and cycle counts below describe that historical 32-lane prototype.
 
 The integration replaces OpenBPU3-SM's legacy `MAT4X4` unit with an asynchronous Blackwell-style tensor unit, native warp shuffle, hardware phase parking, and intra-warp 64-bit LSU coalescing on the 32-lane core. The shared backend (`vbw_subsystem_top`) serves BF16 and block-scaled MXFP4 MMA commands, TMEM, and completion tracking through [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv), [openbpu4_panel_copy](../../rtl/openbpu4/openbpu4_panel_copy.sv), [openbpu4_phases](../../rtl/openbpu4/openbpu4_phases.sv), and [openbpu3.patch](openbpu3.patch). The enabled configuration admits one CTA with up to four full 32-lane warps, owning a private 64 KiB operand scratchpad (`512 × 128 B` lines) and a 512-column TMEM partition (`32 × 64` FP32 output tiles).
 
@@ -75,8 +76,6 @@ The earlier `slots[64]` staging buffer and `SET`/`GET` opcodes have been removed
 - **Serialization & C wrappers**: `Frontend_SIMD` and `SIMD_ISU` serialize `isTmemWindow` (`isSerialCustom`) instructions so no other FP commit on that warp collides with `freg_wr_valid`. In [openbpu4.h](include/openbpu4.h), `ob4_tmem_ld` and `ob4_tmem_st` move `ob4_window_t`, while `ob4_tmem_ld_word` executes `OP_LD16` and folds out a dynamic index (`index & 15`) across `f0..f15` using only 3 GPRs to avoid spilling all 16 window words under `-O2` (alongside branchless `ob4_window_lane_word` / `ob4_select_word`).
 
 ## Programmable 1D DXA and scratchpad overlap
-
-For [copy and compute overlap](../../doc/openbpu4/proposal.md#copy-and-compute-overlap), issue the copy first. A new copy waits for `backend_busy` to clear even when the destination is disjoint. A subsequent legal MMA can run during that copy if its scratchpad operands are disjoint from the destination.
 
 [openbpu4_panel_copy](../../rtl/openbpu4/openbpu4_panel_copy.sv) copies `1..512` 128-byte lines (`2 * tile_lines` sequential 64-byte `SimpleBusCmd.readBurst` transactions, `size = 3`) from physical global memory (arbitrated onto `io.dmem.mem` with `L1D_Cache_simplebus` in `NutCore.scala`) into the private scratchpad:
 
