@@ -9,6 +9,20 @@ from heapq import heapify, heapreplace
 from math import ceil
 
 
+def exact_prefix(h):
+    """One elected math group reads 2048 descending bins after the last ticket."""
+    owners, per_thread = 256, 8
+    # Each instruction touches one sector per lane. All eight instructions
+    # read different words of the same sector in each lane.
+    unique = owners * per_thread * 4 // 32
+    references = owners * per_thread
+    # Use only the elected SM's credits, even when the other splits are idle.
+    # Keep the two merge scenarios distinct from actual transaction counts.
+    optimistic = h["l2_latency"] * max(1, unique/h["mlp"])
+    unmerged = h["l2_latency"] * max(1, references/h["mlp"])
+    return unique, references, optimistic, unmerged
+
+
 def rank(h):
     """256 bins, eight consecutive hist words per lane, then a warp prefix."""
     # Stride eight maps 32 lanes to four banks at a time, eight rounds.

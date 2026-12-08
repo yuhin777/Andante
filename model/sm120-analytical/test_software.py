@@ -106,6 +106,11 @@ class SoftwareTests(unittest.TestCase):
         self.assertEqual(amount(g, "fallback_rows"), 2)
         self.assertEqual(amount(g, "exact_lanes"), 11*65536)
         self.assertEqual(amount(g, "exact_valid"), 11*((262144-128)//4))
+        # Three score digits for each row, plus three ID digits for the tie.
+        self.assertEqual(amount(g, "exact_prefix_owners"), 9)
+        self.assertEqual(amount(g, "exact_prefix_unique_sectors"), 9*256)
+        self.assertEqual(amount(g, "exact_prefix_references"), 9*2048)
+        self.assertEqual(traffic(g, "hist"), 9*8192)
         self.assertEqual(traffic(g, "ids", True), 128*2048)
         self.assertEqual(sum(x.name.startswith("exact") and x.launch for x in g), 1)
         self.assertEqual([x.stats["exact_lanes"]//65536 for x in g if "phase_" in x.name],
@@ -116,6 +121,24 @@ class SoftwareTests(unittest.TestCase):
         for count in (512, 8192):
             self.assertEqual(amount(self.graph(length=262144, candidates={0: count}),
                                     "fallback_rows"), 0)
+
+    def test_prefix_owner_credits(self):
+        from selection import exact_prefix
+        sectors, issued = set(), 0
+        for warp in range(8):
+            for digit in range(8):
+                step = {(2047 - 8*(32*warp+lane) - digit)//8 for lane in range(32)}
+                sectors.update(step)
+                issued += len(step)
+        for mlp in (32,126,256,512):
+            h = dict(self.hw,mlp=mlp)
+            count, references, first, second = exact_prefix(h)
+            self.assertEqual((count,references),(len(sectors),issued))
+            self.assertEqual(first,h["l2_latency"]*max(1,256/mlp))
+            self.assertEqual(second,h["l2_latency"]*max(1,2048/mlp))
+        g = self.graph(length=262144, fallback={0:4}, candidates={0:0})
+        active = [x for x in g if x.stats.get("exact_prefix_owners")]
+        self.assertEqual([x.name for x in active], ["exact_0_phase_"+str(i) for i in range(3)])
 
     def test_spill_selection(self):
         w = replace(self.w, design="P1", length=262144, fallback={0: 4})

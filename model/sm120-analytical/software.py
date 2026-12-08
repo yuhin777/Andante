@@ -568,8 +568,15 @@ def _index(w, hw, deps, *, spill=False):
             serial = hw["grid_sync"]
             if active and phase < 6:
                 batches = ceildiv(len(active)*splits, sms)
+                bins, refs, owner, unmerged = selection.exact_prefix(hw)
+                work.update(other=8*8*len(active), imad=8*7*len(active))
+                stats.update(exact_prefix_owners=len(active),
+                             exact_prefix_unique_sectors=bins*len(active),
+                             exact_prefix_references=refs*len(active),
+                             exact_prefix_critical_cycles=owner,
+                             exact_prefix_unmerged_cycles=unmerged)
                 serial += batches*(hw["fence"] + hw["counter_latency"] + 3*hw["barrier"])
-                serial += (2*hw["fence"] + hw["l2_latency"] + hw["prefix_latency"]
+                serial += (2*hw["fence"] + owner + hw["prefix_latency"]
                            + 2*hw["barrier"] + (7+7)*hw["imad_latency"])
             _emit(out, f"exact_{short}_phase_{phase}", "index", sms, work, traffic,
                   stats=stats, launch=False, serial=serial, **exact, **options)

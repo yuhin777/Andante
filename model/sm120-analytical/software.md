@@ -191,6 +191,20 @@ define the following dispatch.
   with 512 collected candidates. Extra cutoff ties retained in a four-pass
   collection, data-dependent histogram atomics and a second ordinary ID
   radix selection remain unresolved.
+  At the end of each active histogram pass, the last split for a row
+  reads 2,048 bins. Its 256 math threads each read eight consecutive
+  words in reverse order. Across the warp each scalar instruction touches
+  32 sectors. The group issues 2,048 sector references to 256 distinct
+  sectors. The prefix depends on the full group. With warm latency L
+  and local sector concurrency M, use `L * max(1, 256/M)` on the elected
+  SM. Other splits cannot lend it credits. Keep the alternative with
+  2,048 in the numerator as a diagnostic. Both assume the same concurrency
+  for regular and strided requests. The [reader probe](probes/prefix_load.md)
+  tests that assumption independently. The grid traffic ledger retains
+  the optimistic distinct payload. The owner delay replaces one warm
+  trip in the serial fence and ticket chain. It is charged once per active
+  digit assuming that owners from different rows can overlap. Collection
+  and skipped ID digits do not perform a histogram read.
 * P1 consumes the dedicated producer's dense valid FP32 prefix for each row
   with stride \(L/4\) values. It follows the
   [E2 read control](../../experiments/level1-rtx5090/e2-selection/indexer.patch)
