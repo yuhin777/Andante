@@ -87,3 +87,12 @@ class Service(unittest.TestCase):
     def test_sidecar_cannot_mix_partial_counts_and_defaults(self):
         with self.assertRaises(Unsupported):
             parse(dict(batch=1, rows=128, length=262144, candidates={"0": 512}))
+
+    def test_closed_chain(self):
+        from engine import response
+        self.assertEqual(response(1, 8, 2), 10)
+        self.assertAlmostEqual(response(2, 8, 2), 10.4)
+        for n in range(1,33):
+            self.assertGreaterEqual(response(n, 8, 2)+1e-12, max(n*2, 8))
+        with self.assertRaises(ValueError):
+            response(0, 8, 2)

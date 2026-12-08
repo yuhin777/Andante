@@ -115,3 +115,40 @@ direction axes are tile, depth, locality and competitor. Other axes are
 reported separately. A physical bandwidth cap requires its own intervention.
 
 See the [independent loop transition experiment](dependency.md) for the outer-loop component of the recurrence.
+
+## Finite population of dependent loads
+
+A scattered warp issues a burst, waits for its values and updates dependent
+accumulators before its next burst. The saturated service bound can predict
+an exact tie for very different numbers of outstanding warps. Use a closed
+single-server mean value recurrence for the homogeneous warp groups that
+implement this dependency. Let `Z` be the [dependency floor](dependency.md)
+per stripe, including the load delay, register chain and control. Let
+`S = 32 × sectors_per_warp × depth × SMs × max(1/fabric_bw,
+1/l2_scatter_bw, miss_fraction/dram_scatter_bw)`. This assigns each SM
+an equal share of the limiting link. With `Q(0) = 0`, compute
+
+```text
+R(i) = S × (1 + Q(i-1))
+X(i) = i / (Z + R(i))
+Q(i) = X(i) × R(i)
+cycles = stripes_on_longest_warp × (Z + R(resident_warps))
+```
+
+This is a steady-state approximation with an exponential server and a delay
+center. The empirical load interval in Z already includes some isolated
+service, so the recurrence can overstate low-population delays. The shared
+scheduler still applies the link constraints via a maximum with the local
+floor. Only scattered, round-synchronous streams have this measured template.
+The operator gather includes partially correlated pages and overlapped bulk
+copies, which have different dependencies.
+
+[queue_check.py](queue_check.py) compares the original envelope and queue
+prediction against lower populations of the [pointer chase](probes/latency.cu)
+and a separate [burst experiment](probes/burst.cu). The chase excludes the
+32-warp calibration endpoint. For bursts, every lane issues one, two or four
+independent loads. Each later group depends on the accumulated values of all
+previous groups through an address offset that evaluates to zero. The sum
+oracle checks the low five bits. The maximum CTA interval divided by the
+number of bursts measures the grid tail. Report both footprints separately.
+A better average does not imply agreement about individual hardware queues.

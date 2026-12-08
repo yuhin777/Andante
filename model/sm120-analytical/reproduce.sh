@@ -38,6 +38,8 @@ for name, _ in legacy():
         json.dump(extract(Path(sys.argv[1])/(name+".sqlite.gz")), f, indent=2)
 PY
 python3 mix_check.py "$data/mix01" "$db" > "$out/mixed.json"
+python3 queue_check.py "$data/latency01" "$db" > "$out/queue.json"
+python3 queue_check.py "$data/burst01" "$db" --bursts > "$out/bursts.json"
 python3 histogram_check.py "$data/hist01" > "$out/histogram.json"
 python3 vector_check.py "$data/vector01" "$db" > "$out/vector.json"
 python3 dispatch_check.py "$data/dispatch01" "$db" > "$out/dispatch.json"

@@ -126,6 +126,13 @@ def predict(c, h):
         # role inside each stripe. The register-only differential already
         # subtracts a plain loop, so do not add another inner loop cost.
         local["critical"] += rounds*(h["warp_gate"] + (h["partial_mask"] if t < 32 else 0))
+        if traffic["scattered"]:
+            # Waiting warps repopulate a finite closed stream. Its recurrence
+            # includes arithmetic between bursts. Concurrent work is still
+            # arbitrated on the physical links, never charged a second time.
+            bandwidth = max(1/h["fabric_bw"], 1/h["l2_scatter_bw"], miss/h["dram_scatter_bw"])
+            burst = group.sectors_per_warp*d*32*h["sms"]*bandwidth
+            local["critical"] = rounds*engine.response(w, local["critical"]/rounds, burst)
         # Warp groups share native issue, FP32 and integer ports as well as
         # the memory links. Each group's own dependency floor stays private.
         links.update({k: local[k] for k in ("issue", "ffma", "imad")})

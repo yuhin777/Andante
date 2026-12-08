@@ -131,6 +131,17 @@ def demands(node, h, cache, first, last):
     return local, links, traffic
 
 
+def response(population, delay, service):
+    """Single exponential server with a nonqueued delay, one customer per warp."""
+    if type(population) is not int or population <= 0 or min(delay,service) <= 0:
+        raise ValueError("positive population and service required")
+    queue = 0
+    for n in range(1,population+1):
+        residence = service * (1+queue)
+        queue = n * residence / (delay+residence)
+    return delay+residence
+
+
 def fair_rates(jobs):
     """Max-min fair normalized progress per cycle under linear service constraints."""
     rates = [0.] * len(jobs)

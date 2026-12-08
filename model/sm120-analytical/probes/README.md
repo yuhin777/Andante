@@ -37,6 +37,7 @@ validation log and SHA-256 manifest. Only the FP4 mixed-issue probe requires
 | mix01 | overlap.cu | Tensor and scalar issue comparison |
 | vector01 | vector.cu | Aligned vector stream comparison |
 | hist01 | histogram.cu | Independent shared atomic collision diagnostic |
+| burst01 | burst.cu | Independent multi-load queue contrast |
 
 Copy the results to the main checkout's local
 `experiments/level2-sm120/e04-validation/results/<run-id>/`, preserving
