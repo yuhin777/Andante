@@ -206,7 +206,10 @@ def launch_roster(cfg, graph):
     def score(name, mode, component=None):
         node = take("score_kernel")
         slots = 2 if name in ("resident_2", "resident_3") else 4
-        image = re.search(r"score_kernel<64,\s*\([^)]*Mode\)(\d+),\s*true,\s*(\d+)>", node["symbol"])
+        # Nsight Systems prints typed integer literals. The CUDA driver
+        # demangler used by the development fixture prints bare literals.
+        image = re.search(r"score_kernel<(?:\(int\))?64,\s*\([^)]*Mode\)(\d+),"
+                          r"\s*(?:true|\(bool\)1),\s*(?:\(int\))?(\d+)>", node["symbol"])
         require(image and (int(image[1]), int(image[2])) == (mode, slots),
                 f"Unexpected score specialization for {name}")
         add("indexer", name, *([component] if component else []))

@@ -164,6 +164,17 @@ class CustodyTests(unittest.TestCase):
                     del pred[name], obs[name]
                     c.evaluate("development", p, o, g)
 
+    def test_profiler_literals(self):
+        cfg = c.manifest("development")[0]
+        graph = stock(cfg)
+        expected = c.launch_roster(cfg, graph)
+        n = next(n for n in graph if n["kernel"] == "score_kernel")
+        n["symbol"] = "score_kernel<(int)64, (Mode)3, (bool)1, (int)4>"
+        self.assertEqual(c.launch_roster(cfg, graph), expected)
+        n["symbol"] = n["symbol"].replace("(bool)1", "(bool)0")
+        with self.assertRaises(ValueError):
+            c.launch_roster(cfg, graph)
+
     def test_malformed_metadata_and_stale_rosters(self):
         cfg = c.manifest("development")[0]
         stock_graph = stock(cfg)
