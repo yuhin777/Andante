@@ -126,6 +126,7 @@ different timing boundaries. Use new directories for every capture.
 | indirect01 | [Generic and dependent halfword loads](indirect.md) |
 | corun01 | [Co-resident load and compute warp groups](corun.md) |
 | amax-base, amax-wide | [Shared atomic maxima and independent conflict patterns](amax.md) |
+| prefix_load01 | [Single-owner strided histogram reads](prefix_load.md) |
 | pdl | [Paired programmatic dependent launch](pdl.md) |
 | stock-exact | [Unmodified indexer with constructed inputs](stock_exact.md) |
 | full-exact | [Threshold intervention in a separate build](full_exact.md) |

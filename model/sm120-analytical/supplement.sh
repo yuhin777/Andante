@@ -32,6 +32,7 @@ python3 indirect_check.py "$data/indirect01" "$out/indirect.json"
 python3 corun_check.py "$data/corun01" "$db" "$out/corun.json"
 python3 amax_check.py "$data/amax-base" "$out/amax-base.json" --database "$db"
 python3 amax_check.py "$data/amax-wide" "$out/amax-wide.json" --database "$db" --wide
+python3 prefix_load_check.py "$data/prefix_load01" "$out/prefix.json" --database "$db"
 python3 pdl_check.py "$data/pdl" "$data/fresh" "$out/pdl.json"
 for kind in stock full; do
     flag=()
@@ -39,6 +40,7 @@ for kind in stock full; do
     python3 suite.py "$e3" "$e1" "$profiles" "$data" "$db" "$out/suite-$kind" \
         --workers "$workers" "${flag[@]}"
     (cd "$out/suite-$kind" && sha256sum -c analytical.sha256)
+    python3 review_suite.py "$out/suite-$kind" "$out/review-$kind.json"
     python3 full_validation.py "$data/$kind-exact" "$db" "$out/$kind-exact" \
         --workers "$workers" "${flag[@]}"
     (cd "$out/$kind-exact" && sha256sum -c predictions.sha256)

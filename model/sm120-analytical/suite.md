@@ -87,3 +87,19 @@ also checks resource declarations and the paired path contrasts.
   No observations are trimmed. A checksum supports replay and corruption
   detection. Independent source review and a separate custodian are still
   required for a blind release.
+
+## Matched regression analysis
+
+[The review program](review_suite.py) reconstructs the custody metrics
+and records absolute errors, underprediction counts and worst cases for
+each metric and kernel family. It reports ties and incorrect directions
+by axis. To compare revisions, use archives of the same edition with
+identical measurements and launch projections.
+
+```bash
+python3 -B review_suite.py "$NEW/suite-stock" "$REPORT" --previous "$OLD/suite-stock"
+```
+
+A regression is any increase in per-point absolute percentage error.
+This comparison never drops an unfavorable case. It does not classify
+a change in the model as statistically significant.
