@@ -52,3 +52,5 @@ probe ctrl01 controls sm_120 controls.csv controls.log
 probe mix01 overlap sm_120a mix.csv
 probe vector01 vector
 probe hist01 histogram
+
+probe burst01 burst
