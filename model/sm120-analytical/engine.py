@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import ceil, inf, isfinite
 
 from schema import Unsupported
+from gather import PhysicalGather, SectorCache as Cache
 
 TENSOR = ("fp4", "fp8", "bf16")
 ALU = ("ffma", "imad", "shuffle", "reduce", "sfu")
@@ -27,51 +28,22 @@ def blocks(node, h):
     return int(capacity)
 
 
-class Cache:
-    """LRU of disjoint sector intervals. Touching a range splits prior owners."""
-    def __init__(self, size):
-        self.capacity = int(size // 32)
-        self.lines = deque()
-        self.used = 0
-
-    def touch(self, tag, start, stop):
-        kept = deque()
-        hits = 0
-        for name, a, b in self.lines:
-            if name != tag or a >= stop or b <= start:
-                kept.append((name, a, b))
-                continue
-            hits += min(stop, b) - max(start, a)
-            if a < start:
-                kept.append((tag, a, start))
-            if stop < b:
-                kept.append((tag, stop, b))
-        if kept and kept[-1][0] == tag and kept[-1][2] == start:
-            start = kept.pop()[1]
-        kept.append((tag, start, stop))
-        self.lines = kept
-        self.used = sum(b - a for _, a, b in kept)
-        while self.used > self.capacity:
-            key, a, b = kept.popleft()
-            trim = min(b - a, self.used - self.capacity)
-            self.used -= trim
-            if a + trim < b:
-                kept.appendleft((key, a + trim, b))
-        return hits
-
-
 def memory(node, cache, first, last, active, h):
     """Partition each traffic stream into resident-wave intervals in issue order."""
     totals = Counter()
     for t in node.traffic:
+        if isinstance(t, PhysicalGather):
+            totals.update(t.access(cache, first, last, node.ctas))
+            continue
         if not t.size:
             continue
         if not 0 < t.unique <= t.size or t.offset < 0:
             raise Unsupported(f"{node.name}: invalid traffic range")
         # Place repeated passes back at the start of the same address interval.
         # A single-wave read of the same sector by many CTAs can merge before fill.
-        sectors = ceil(t.size / 32)
+        passes, tail = divmod(t.size, t.unique)
         width = ceil((t.offset % 32 + t.unique) / 32)
+        sectors = passes*width + (ceil((t.offset % 32 + tail)/32) if tail else 0)
         base = t.offset // 32
         a, b = (sectors * x // node.ctas for x in (first, last))
         n = b - a

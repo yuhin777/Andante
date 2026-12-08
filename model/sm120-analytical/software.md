@@ -207,9 +207,11 @@ For random locality the expected distinct compressed slots in a request
 update as \(U'=U+(v_r-U)\min(v_r,512)/v_r\), assuming independent uniform
 subsets per row. Linear locality selects the last visible keys. Untimed
 `addresses` overrides both with physical compressed slots in the correct
-per-request pool, excluding padding. The model computes exact within-grid
-set cardinality for those inputs. It summarizes that union as an interval
-for cache service, losing page ordering, holes and exact inter-grid reuse.
+per-request pool, excluding padding. The [physical gather model](gather.md)
+retains sector identities across waves, including the separate footer.
+Physically linear fixture pages preserve the logical winners. The static
+trailing-key hypothesis represents a different input and cannot validate
+that permutation.
 The [phase model](phases.md) charges padded arithmetic and reads of the
 shared zero row in masked slots of short native panels. These
 predictions do not certify IDs, page translation, numerical agreement,

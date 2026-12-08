@@ -29,6 +29,14 @@ class ControlTests(unittest.TestCase):
                         row.update(change)
                     writer.writerow(row)
 
+    def test_reject_other_address_recipes(self):
+        for cfg in (dict(c.CASES[0], locality="permuted"),
+                    dict(c.CASES[0], locality="random", working_set_mib=12)):
+            with self.assertRaises(c.Unsupported):
+                c.predict(cfg, self.hw)
+            with self.assertRaises(c.Unsupported):
+                c.counts(cfg)
+
     def test_full_matched_family(self):
         self.write()
         report = c.evaluate(self.csv, self.log, self.hw)

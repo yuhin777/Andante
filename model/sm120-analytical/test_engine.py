@@ -21,6 +21,12 @@ class Service(unittest.TestCase):
         self.assertEqual(result["timeline"]["a"]["waves"], 2)
         self.assertEqual(result["stats"]["reads"], 1<<19)
 
+    def test_sector_alignment(self):
+        for repeats in (1, 2):
+            n = replace(self.a, traffic=(Traffic("u", repeats*32, 32, offset=4),))
+            s = run([n], self.h)["stats"]
+            self.assertEqual((s["reads"], s["misses"]), (2*repeats, 2))
+
     def test_eviction(self):
         c = Cache(128)
         self.assertEqual(c.touch("x", 0, 3), 0)

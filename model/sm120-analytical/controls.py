@@ -12,7 +12,7 @@ import custody
 import engine
 from dependency import stream_floor
 import hardware
-from schema import Node, Traffic
+from schema import Node, Traffic, Unsupported
 
 AXES = tuple(custody.DEV_CONTROL)
 CASES = [c for c in custody.manifest("development") if c["family"] == "control"]
@@ -24,7 +24,16 @@ DEVICE = "device=NVIDIA GeForce RTX 5090 SMs=170 l2_bytes=100663296"
 PASS = "PASS 432 development controls, 9 repetitions, per-lane sums and co-residency"
 
 
+def check_locality(c):
+    if c["locality"] not in ("contiguous", "random"):
+        raise Unsupported("this control implements only the development address permutations")
+    n = c["working_set_mib"]
+    if c["locality"] == "random" and (n <= 0 or n & (n-1)):
+        raise Unsupported("the masked affine permutation requires a power-of-two array")
+
+
 def counts(c):
+    check_locality(c)
     n = c["working_set_mib"] << 18
     kind = c["competitor"]
     return dict(words=n, aux_loads=n if kind == "memory" else 0,
@@ -68,6 +77,7 @@ def load(csv_path, log_path):
 
 def _group(c, aux):
     """One warp group on every SM. The kernel also reserves 52 KiB per combined CTA."""
+    check_locality(c)
     n, w, tile, d = c["working_set_mib"] << 18, c["warps"], c["tile"], c["depth"]
     lanes = min(32, tile)
     compute = aux and c["competitor"] == "compute"

@@ -46,7 +46,8 @@ def predict(w, h, warm=1):
         "launch": "extracted" if w.gemm else "static tiling",
         "selection": "supplied" if w.candidates is not None else "static ordinary candidate scenario",
         "fallback": "supplied" if w.fallback is not None else "assume empty",
-        "gather": "physical address union" if w.addresses is not None else w.locality,
+        "gather": "ordered physical compressed slots, anonymous append addresses"
+                  if w.addresses is not None else "static " + w.locality + " winner scenario",
     }
     if model is software:
         result["roofline_us"] = roofline(nodes, h)

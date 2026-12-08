@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from phases import native_h64
+from gather import PhysicalGather
 import selection
 from schema import Node, Traffic, Unsupported
 
@@ -644,7 +645,11 @@ def consume(w, hw, first, rows, deps, prefix, mode, *, indices=None, ctas=None):
     traffic += [_mem("mapped", (main+extra)*4*4, (main+extra)*4, offset=first*2560)]
     for tag, entries, unique in (("local_cache", main, main_set),
                                  ("compressed_cache", extra, extra_set)):
-        traffic += [_mem(tag, entries*2*(584 if persistent else 712), unique*584)]
+        if tag == "compressed_cache" and w.addresses is not None:
+            traffic.append(PhysicalGather(w.addresses, tuple(indices), persistent,
+                                          extra, extra_set, w.tile, w.rows))
+        else:
+            traffic += [_mem(tag, entries*2*(584 if persistent else 712), unique*584)]
     if mode == "remap":
         traffic += [_mem(prefix+"order", rows*8, rows*4)]
     qk = panels*32*64*512//2048
