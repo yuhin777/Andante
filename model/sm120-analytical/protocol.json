@@ -1,0 +1,35 @@
+{
+  "revision": "sm120-independent-1",
+  "units": "raw tokens, microseconds, fractions",
+  "acceptance": {
+    "functional_all": true, "micro_mape": 0.10, "kernel_mape": 0.15,
+    "complete_mape": 0.10, "complete_p90": 0.15, "each_major_stage_mape": 0.15,
+    "slowdown_mape": 0.15, "direction_accuracy_min": 0.90,
+    "provenance_min": 1.0, "simulator_dependencies": 0, "workload_corrections": 0,
+    "blind_min_configurations": 20, "engineering_seconds_per_context": 300
+  },
+  "statistics": {"p90":"nearest rank", "point":"median", "noise":"exclude pair only if median +/- 3 MAD intervals intersect", "missing":"fail closed", "aggregation":"equal weight per configuration and kernel identity, no trimming", "short":"report absolute error for every row"},
+  "functional": ["ids", "pages", "bf16", "fp32_lse", "causal", "precision"],
+  "stages": ["prepare", "index", "count_and_map", "attention"],
+  "kernels": ["preparation","indexer","topk","mapping","attention"],
+  "directions": ["batch","query","context","tile","depth","locality","bandwidth","contention"],
+  "calibration": {
+    "source": "level1-rtx5090/e03-microarchitecture/results/samples.csv",
+    "probes":["fp4_dep","fp4_ind","fp8_dep","fp8_ind","bf16_dep","bf16_ind","ffma_dep","ffma_ind","imad_dep","imad_ind","shared_stride1","l1_ca_16KiB","l2_cg_4MiB","barrier_only","bulk_448B","dram_copy"],
+    "additional": ["long-context/prefix.csv", "gpu-independent:launch,shuffle,reduce,dram_chase,l2_stream,mlp,async_copy,sync,uncontended_stream"]
+  },
+  "development": {
+    "legacy": {"batch":[1,32],"rows":[128],"context_k":[4,8,16,32,64,96,128,256],"seed":713,"source":"level1-rtx5090/e01-full-batch/results/context-sweep"},
+    "micro":["shared_stride2","shared_stride8","shared_stride32","shared_v4","gpu-independent:concurrent_stream,tile_sweep,depth_sweep,locality_sweep,bandwidth_sweep"],
+    "fresh":{"batch":[2,4],"rows":[64,256],"context_k":[24,80,224,320],"seed":27031,"locality":["random","linear"],"paths":["resident","sampled","exact4","exact7"]}
+  },
+  "blind": {
+    "operator_cartesian":{"batch":[3,5,7],"rows":[96,192],"context_k":[44,116,212,348],"seed_base":608300,"seed_rule":"base + zero-based lexicographic ordinal","locality_rule":"random and linear, both per shape"},
+    "control_cartesian":{"tile":[32,64,128],"depth":[1,2],"warps":[4,8],"locality":["permuted","linear"],"competitor":["none","compute","memory"],"intensity":[1,16],"working_set_mib":[12,384]},
+    "exact_forced":{"batch":3,"rows":96,"context_k":276,"seeds":[609101,609102],"paths":["exact4","exact7"]},
+    "custody":"Do not acquire blind timings until a passing development audit and freeze of model, parameter database, protocol and predictions. Any opened split is spent and becomes development for subsequent changes."
+  },
+  "paper": {"batch":32,"rows":1024,"context_k":[128,256,512],"seed":713,"sms":170,"heads":64,"top_k":512,"feedback":false,"designs":["B0","B1","P1","P2","P3"],"usage":"retrospective and post-validation paper only"},
+  "comparators":["ideal_roofline","linear_scaling","pr34","analytical"],
+  "exclusions":"All other historical operator data are retrospective only. No training on target times or simulator outputs. Keep forced fallback distinct from observed queues."
+}
