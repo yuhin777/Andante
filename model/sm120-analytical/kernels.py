@@ -11,7 +11,7 @@ import tempfile
 
 import hardware
 from development import distribution, error, legacy
-from extract_grids import VECTOR, project, QUERY
+from extract_grids import VECTOR, project, QUERY, ordered
 from predict import parse
 from schema import Unsupported
 import software
@@ -28,7 +28,7 @@ def profile(path):
             # The signed duration is an evaluation label only. Match by launch order.
             actual = db.execute("SELECT (end-start)*0.001 FROM CUPTI_ACTIVITY_KIND_KERNEL "
                                 "ORDER BY rowid").fetchall()
-            return project(rows), [(r["kernel"], t[0]) for r,t in zip(rows, actual, strict=True)]
+            return project(ordered(db)), [(r["kernel"], t[0]) for r,t in zip(rows, actual, strict=True)]
 
 
 def identity(n):
@@ -55,6 +55,9 @@ def group(nodes, timeline, h):
     if [n.name for n in nodes] != list(timeline):
         raise Unsupported("model launch order changed")
     for n in nodes:
+        # CUPTI records a device fill in its own table outside kernel intervals.
+        if n.engine == "control" and n.name.endswith("_zero"):
+            continue
         if n.launch:
             family, symbol = identity(n)
             groups.append(dict(name=n.name, family=family, symbol=symbol, parts=[],

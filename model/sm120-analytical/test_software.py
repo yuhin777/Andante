@@ -199,7 +199,9 @@ class SoftwareTests(unittest.TestCase):
         self.assertEqual(traffic(g, "gemm_partials", True), 128*1024*2*2)
         self.assertEqual(traffic(g, "gemm_partials"), traffic(g, "gemm_partials", True))
         self.assertEqual(traffic(g, "kv_raw", True), 128*512*2*2)
-        for bad in (dict(duration=1), dict(gz=0), dict(rows=64), dict(regs=True),
+        fills = self.graph(gemm=dict(a, kv=dict(a["kv"], zero_bytes=4*a["kv"]["gx"])))
+        self.assertEqual([i.name for i in fills if i.engine=="control"], ["kv_zero"])
+        for bad in (dict(zero_bytes=8), dict(duration=1), dict(gz=0), dict(rows=64), dict(regs=True),
                     dict(gx=1), dict(reduce_ctas=0)):
             with self.assertRaises(Unsupported):
                 self.graph(gemm=dict(a, q_a=dict(a["q_a"], **bad)))

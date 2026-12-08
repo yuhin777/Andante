@@ -52,7 +52,7 @@ def validate_gemm(launches, n):
               "reduce_smem"}
     for name, (m, k, d) in shapes.items():
         a = launches[name]
-        if (not isinstance(a, dict) or a.keys() != fields or
+        if (not isinstance(a, dict) or a.keys() - {"zero_bytes"} != fields or
                 any(type(v) is not int or v < 0 for v in a.values())):
             raise Unsupported(f"{name} requires a closed, integer-only launch descriptor")
         tm, tn, tk = a["tile_m"], a["tile_n"], a["tile_k"]
@@ -60,6 +60,9 @@ def validate_gemm(launches, n):
                 tm % 16 or tn % 8 or tk % 16 or k % tk or a["gz"] > k//tk or
                 a["gx"]*a["gy"] != ceildiv(m, tm)*ceildiv(d, tn)):
             raise Unsupported(f"{name} grid does not cover its matrix")
+        if "zero_bytes" in a and (a["zero_bytes"] != 4*a["gx"]*a["gy"]
+                                  or a["gz"] <= 1 or a["reduce_ctas"]):
+            raise Unsupported("expected one serial split-K semaphore per output tile")
         if a["reduce_ctas"]:
             if a["gz"] < 2:
                 raise Unsupported("a reduction requires multiple K slices")
@@ -141,6 +144,11 @@ def prepare(w, hw):
             if splits > 1:
                 traffic.append(_mem(dst, c*(splits-1), c))
                 work.update(ffma=adds)
+        if a and a.get("zero_bytes"):
+            grid(name+"_zero", 1, {}, [_out("semaphores", a["zero_bytes"])],
+                 engine="control", sectors_per_warp=ceildiv(a["zero_bytes"], 32))
+            traffic.extend([_mem("semaphores", gm*gn*splits*4, gm*gn*4),
+                            _out("semaphores", gm*gn*splits*4, gm*gn*4)])
         grid(name, gm*gn*splits, work, traffic, threads=threads, regs=regs, smem=smem,
              depth=stages, sectors_per_warp=16 if a else 4,
              stats={"gemm_macs": m*k*d, "padded_macs": mma*2048,

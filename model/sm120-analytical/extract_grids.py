@@ -48,6 +48,12 @@ def project(records):
     for name in ORDER:
         if pos >= len(records):
             raise Unsupported("truncated preparation launch sequence")
+        zero = 0
+        if records[pos]["kernel"] == "memset":
+            zero = records[pos]["size"]
+            pos += 1
+            if name in VECTOR or not zero or pos == len(records):
+                raise Unsupported("unexpected fill node in the preparation graph")
         r = records[pos]
         pos += 1
         if r["kernel"] != VECTOR.get(name, "Kernel2"):
@@ -70,9 +76,27 @@ def project(records):
                 raise Unsupported("unknown or spilling split-K reduction")
             a.update(reduce_ctas=red["gx"]*red["gy"]*red["gz"], reduce_regs=red["regs"],
                      reduce_smem=red["smem"], reduce_threads=red["threads"])
+        if zero:
+            a["zero_bytes"] = zero
         grids[name] = a
     validate_gemm(grids, n)
     return grids
+
+
+def ordered(db):
+    kernels = db.execute(QUERY).fetchall()
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                      "AND name='CUPTI_ACTIVITY_KIND_MEMSET'").fetchone():
+        return kernels
+    ids = [r[0] for r in db.execute("SELECT graphNodeId FROM CUPTI_ACTIVITY_KIND_KERNEL ORDER BY rowid")]
+    if sorted(ids) != ids or len(ids) != len(set(ids)):
+        raise Unsupported("kernel node IDs do not preserve graph order")
+    nodes = dict(zip(ids, kernels, strict=True))
+    for node, value, size in db.execute("SELECT graphNodeId,value,bytes FROM CUPTI_ACTIVITY_KIND_MEMSET"):
+        if node in nodes or value != 0 or node > ids[-1]:
+            raise Unsupported("unexpected fill identity, position or value")
+        nodes[node] = dict(kernel="memset", size=size)
+    return [nodes[i] for i in sorted(nodes)]
 
 
 def extract(path):
@@ -85,7 +109,7 @@ def extract(path):
             path = raw
         with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
-            return project(db.execute(QUERY).fetchall())
+            return project(ordered(db))
 
 
 if __name__ == "__main__":

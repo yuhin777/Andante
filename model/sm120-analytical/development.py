@@ -1,6 +1,7 @@
 """Join predictions to visible development observations, outside the model."""
 import argparse
 from collections import defaultdict
+from hashlib import sha256
 import itertools
 import json
 from math import ceil
@@ -10,6 +11,7 @@ from statistics import mean, median
 import hardware
 from predict import parse, predict
 from engine import STAGES
+from extract_grids import project
 
 
 def distribution(items):
@@ -42,6 +44,30 @@ def directions(rows):
                 ratio_mape=mean(r["ratio_ape"] for r in pairs) if pairs else None)
 
 
+def check_native(data):
+    n = data["batch"] * data["rows_per_request"]
+    lse = data["lse"]
+    if (lse["elements"] != n*64 or lse["base"] != 2 or not 0 <= lse["max_abs"] < 0.005
+            or len(data["correctness"]) != data["batch"]):
+        raise ValueError("missing or failed native functional evidence")
+    for record in data["correctness"]:
+        att = record["attention"]
+        if (record["unique_winner_lists"] != data["rows_per_request"]
+                or att["fp8_weight_bound_violations"] or att["relative_rms"] > att["relative_rms_limit"]):
+            raise ValueError("winner or numerical check failed")
+    for arm in ("uninstrumented", "marked"):
+        for key in ("ids_sha256", "slots_sha256", "output_sha256"):
+            expected = [rec[key] for rec in data["correctness"]]
+            if data[arm]["replay_hashes"][key] != expected:
+                raise ValueError("graph replay hash mismatch")
+        for key in (("complete",) if arm=="uninstrumented" else ("complete","index_to_output",*STAGES)):
+            r = data[arm][key]
+            raw = r["samples_us"]
+            if (len(raw) != 21 or min(raw) <= 0 or median(raw) != r["median_us"]
+                    or median(abs(x-r["median_us"]) for x in raw) != r["mad_us"]):
+                raise ValueError("invalid event series")
+
+
 def legacy():
     split = json.loads(Path(__file__).with_name("protocol.json").read_text())["development"]["legacy"]
     for b, k in itertools.product(split["batch"], split["context_k"]):
@@ -52,6 +78,7 @@ def study(root, out, h, grids=None, fresh=None):
     out.mkdir(parents=True, exist_ok=False)
     errors = defaultdict(list)
     predictions, missing = {}, []
+    identities = {}
     cases = [(case, d, root / (case+".json")) for case, d in legacy()]
     if fresh:
         split = json.loads(Path(__file__).with_name("protocol.json").read_text())["development"]["fresh"]
@@ -62,7 +89,11 @@ def study(root, out, h, grids=None, fresh=None):
                 if not path.exists():
                     missing.append(name)
                     continue
-                d = json.loads((fresh / (name+".work.json")).read_text())
+                raw = (fresh / (name+".work.json")).read_bytes()
+                graph = (fresh / (name[3:]+".graph.json")).read_bytes()
+                d = json.loads(raw)
+                d["gemm"] = project(json.loads(graph))
+                identities[name] = sha256(raw).hexdigest(), sha256(graph).hexdigest()
                 if (d["batch"], d["rows"], d["length"], d["seed"], d["locality"], d["design"]) != (
                         b, q, k*1024, split["seed"], loc, design):
                     raise ValueError("wrong development sidecar")
@@ -75,6 +106,12 @@ def study(root, out, h, grids=None, fresh=None):
     (out / "predictions.json").write_text(json.dumps(predictions, allow_nan=False))
     for case, d, path in cases:
         data = json.loads(path.read_text())
+        if case in identities:
+            if (data["work_sha256"], data["graph_sha256"]) != identities[case]:
+                raise ValueError("stale graph geometry or sidecar")
+            if (data["design"], data["locality"]) != (d["design"], d["locality"]):
+                raise ValueError("fresh design or locality mismatch")
+            check_native(data)
         env = data["environment"]
         if (data["status"], data["batch"], data["rows_per_request"], data["length"], data["seed"],
                 env["gpu"], env["sms"], env["flashinfer_revision"]) != (
@@ -95,7 +132,18 @@ def study(root, out, h, grids=None, fresh=None):
         for stage in STAGES:
             errors[stage].append(error(case, data["marked"][stage], result["stages_us"][stage]))
     summary = {k: distribution(v) for k,v in errors.items()}
-    report = dict(status="development only", accepted=False, summary=summary, errors=errors,
+    neighbors = {}
+    axes = ("batch", "rows", "length", "locality", "design")
+    for axis in axes:
+        groups = defaultdict(list)
+        for (_, d, _), point in zip(cases, errors["complete"], strict=True):
+            key = (d["seed"],) + tuple(d.get(x, "random") for x in axes if x != axis)
+            groups[key].append(point)
+        pairs = [p for g in groups.values() for p in directions(g)["pairs"]]
+        neighbors[axis] = dict(pairs=pairs, significant=len(pairs),
+                               accuracy=mean(p["correct"] for p in pairs) if pairs else None,
+                               ratio_mape=mean(p["ratio_ape"] for p in pairs) if pairs else None)
+    report = dict(matched=neighbors, status="development only", accepted=False, summary=summary, errors=errors,
                   directions=directions(errors["complete"]), missing_fresh=missing,
                   pr34="unsupported: requires B32, Q1024 and paper contexts",
                   unobserved=["internal first QK", "final store acknowledgement"])

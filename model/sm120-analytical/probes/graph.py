@@ -37,6 +37,12 @@ def launches(case, *, full=False):
         node = following.pop(cursor)
         cursor = int(node)
         kind = call(cu.cuGraphNodeGetType(node))
+        if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
+            a = call(cu.cuGraphMemsetNodeGetParams(node))
+            if a.value != 0:
+                raise ValueError("unsupported nonzero graph fill")
+            records.append(dict(kernel="memset", size=a.width*a.height*a.elementSize))
+            continue
         if kind != cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             raise ValueError(f"unmodeled CUDA graph operation {kind}")
         a = call(cu.cuGraphKernelNodeGetParams(node))

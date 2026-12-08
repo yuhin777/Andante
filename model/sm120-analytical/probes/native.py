@@ -130,6 +130,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("out", type=Path)
     p.add_argument("--only", help="For example b2-q64-h24k-random")
+    p.add_argument("--resume", action="store_true", help="Skip complete pairs, keep partial cases closed")
     p.add_argument("--profile", action="store_true", help="Capture one stock graph, requires --only")
     args = p.parse_args()
     if args.profile and not args.only:
@@ -147,6 +148,13 @@ def main():
             tag = f"b{b}-q{q}-h{k}k-{loc}"
             if args.only and tag != args.only:
                 continue
+            if args.resume:
+                paths = [args.out/(design+"-"+tag+ext) for design in ("B0","B1")
+                         for ext in (".work.json", ".json")] + [args.out/(tag+".graph.json")]
+                if all(path.is_file() for path in paths):
+                    continue
+                if any(path.exists() for path in paths):
+                    raise ValueError(f"partial case needs a fresh directory: {tag}")
             print(tag, flush=True)
             case = Batch(b,k*1024,f["seed"],rows=q,compact=True)
             if loc == "linear":
