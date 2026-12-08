@@ -1,0 +1,42 @@
+--- a/src/cuda-sim/instructions.cc
++++ b/src/cuda-sim/instructions.cc
+@@ -3670,5 +3670,39 @@
+              bool use_carry = false);
+ 
+ void fma_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
++  const auto &types = pI->get_scalar_type();
++  if (types.size() == 1 && pI->get_type() == F32_TYPE) {
++    bool ftz = false;
++    for (int option : pI->get_options()) ftz |= (option == FTZ_OPTION);
++    const auto flush = [ftz](float value) {
++      return ftz && std::fpclassify(value) == FP_SUBNORMAL
++                 ? std::copysign(0.0f, value)
++                 : value;
++    };
++    const ptx_reg_t a =
++        thread->get_operand_value(pI->src1(), pI->dst(), F32_TYPE, thread, 1);
++    const ptx_reg_t b =
++        thread->get_operand_value(pI->src2(), pI->dst(), F32_TYPE, thread, 1);
++    const ptx_reg_t c =
++        thread->get_operand_value(pI->src3(), pI->dst(), F32_TYPE, thread, 1);
++    const unsigned mode = pI->rounding_mode();
++    const int rounding = mode == RZ_OPTION   ? FE_TOWARDZERO
++                         : mode == RM_OPTION ? FE_DOWNWARD
++                         : mode == RP_OPTION ? FE_UPWARD
++                                             : FE_TONEAREST;
++    const int saved = fegetround();
++    fesetround(rounding);
++    volatile float x = flush(a.f32), y = flush(b.f32), z = flush(c.f32);
++    volatile float rounded = std::fma(x, y, z);
++    float result = flush(rounded);
++    fesetround(saved);
++    if (pI->saturation_mode()) {
++      result = !(result > 0.0f) ? 0.0f : (result > 1.0f ? 1.0f : result);
++    }
++    ptx_reg_t out;
++    out.f32 = result;
++    thread->set_operand_value(pI->dst(), out, F32_TYPE, thread, pI);
++    return;
++  }
+   mad_def(pI, thread);
+ }

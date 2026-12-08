@@ -11,6 +11,11 @@ E4 supplies the measurements and validation record for each calibrated baseline.
 
 ## Build and replay
 
+For the full B32 software CSA comparison, build `rtx5090-csa` and follow the
+[RTX 5090 operator protocol](../experiments/level2-sm120/e04-validation/rtx5090/csa/).
+It combines a checked FlashGPU-Sim prefix with calibrated graph activity rates
+and an untimed native execution of every request.
+
 On Linux, run `bash model/build.sh rtx5090 NEW_DIRECTORY` for the RTX 5090 timing model or `bash model/build.sh release-forward NEW_DIRECTORY` for its functional baseline. Both targets build from the pinned publication artifact and stage clock profiles for E3 GEMM, E5 prefill and decode, and Andante sparse attention. [Build prerequisites and profile selection](rtx5090/) · [Replay commands and acceptance gates](../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)
 
 For the [Andante SM120 architecture](../doc/andante-sm120/rtx5090.md), run

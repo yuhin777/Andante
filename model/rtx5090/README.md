@@ -1,5 +1,14 @@
 # RTX 5090 SM120 models
 
+## Full CSA software baseline
+
+Use `bash model/build.sh rtx5090-csa "$BUILD"` in a fresh directory for the
+[B32 prefill model](csa/) and its [E4 validation procedure](../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
+The target adds [CSA instruction support](csa.series) after the release
+patches and [MXF4NVF4 recognition](csa-timing.series) after the timing patches.
+It keeps the published `rtx5090` and `release-forward` patch sequences unchanged.
+The sparse profile and memory configuration are shared across the two timing builds.
+
 ## Build the publication runtime
 
 From a clean Andante checkout on Linux, use GCC 13, CUDA 13.2 (including `nvdisasm`), GNU Make, flex, bison, m4, zlib development headers, Git, curl, and Python 3. Set `BUILD` to a new directory with an existing parent. The build stages every clock profile against one runtime.

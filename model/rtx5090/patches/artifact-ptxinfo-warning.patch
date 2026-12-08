@@ -1,0 +1,9 @@
+--- a/src/cuda-sim/ptxinfo.l
++++ b/src/cuda-sim/ptxinfo.l
+@@ -53,5 +53,6 @@
+ %%
+ "ptxas info    : Function properties for"[^\n]*\n[^\n]*
+ "ptxas info    : ("[A-Z][0-9]+")"[^\n]*
+ "ptxas info    : "[A-Z][0-9]+[^\n]*
++"ptxas "[^\n]*"warning :"[^\n]*
+ "warning"[^\n]* TC; return WARNING;

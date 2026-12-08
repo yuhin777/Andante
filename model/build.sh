@@ -16,6 +16,10 @@ case ${1:-} in
         shift
         exec bash "$model/andante-sm120/build.sh" "$@"
         ;;
+    rtx5090-csa)
+        shift
+        exec bash "$model/rtx5090/build-release.sh" --csa "$@"
+        ;;
     rtx5090)
         shift
         exec bash "$model/rtx5090/build-release.sh" --timing "$@"
@@ -25,7 +29,7 @@ case ${1:-} in
         exec bash "$model/rtx5090/build-release.sh" "$@"
         ;;
     *)
-        echo "Usage: $0 {rtx5090|release-forward|andante-sm120} NEW_DIRECTORY" >&2
+        echo "Usage: $0 {rtx5090|rtx5090-csa|release-forward|andante-sm120} NEW_DIRECTORY" >&2
         exit 2
         ;;
 esac

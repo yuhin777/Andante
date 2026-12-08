@@ -1,0 +1,27 @@
+diff --git a/libcuda/cuda_runtime_api.cc b/libcuda/cuda_runtime_api.cc
+index ce5a9ed..bb2a1fc 100644
+--- a/libcuda/cuda_runtime_api.cc
++++ b/libcuda/cuda_runtime_api.cc
+@@ -731,7 +731,8 @@ static std::string native_k64_guide(const std::string &binary,
+   while (std::getline(ptx, line)) {
+     if (line.find("mma.sync.") != std::string::npos &&
+         ((line.find("m16n8k64") != std::string::npos &&
+-          line.find("kind::mxf4.") != std::string::npos) ||
++          (line.find("kind::mxf4.") != std::string::npos ||
++           line.find("kind::mxf4nvf4.") != std::string::npos)) ||
+          line.find("m16n8k32.row.col.f32.e4m3.e4m3.f32") != std::string::npos)) {
+       has_tensor_candidate = true;
+       break;
+diff --git a/libcuda/native_k64_schedule.py b/libcuda/native_k64_schedule.py
+index d21f384..d0da14d 100644
+--- a/libcuda/native_k64_schedule.py
++++ b/libcuda/native_k64_schedule.py
+@@ -10,7 +10,7 @@ import sys
+ import tempfile
+ from collections import defaultdict
+ 
+-K64 = re.compile(r'mma\.sync\.aligned\.m16n8k64\.row\.col\.kind::mxf4\.block_scale(?:\.scale_vec::2X)?\.f32\.e2m1\.e2m1\.f32\.ue8m0\s')
++K64 = re.compile(r'mma\.sync\.aligned\.(?:(?:kind::mxf4nvf4|kind::mxf4)\.block_scale(?:\.scale_vec::2X)?\.m16n8k64\.row\.col|m16n8k64\.row\.col\.kind::mxf4(?:nvf4)?\.block_scale(?:\.scale_vec::2X)?)\.f32\.e2m1\.e2m1\.f32\.ue8m0\s')
+ K32 = re.compile(r'mma\.sync\.aligned\.m16n8k32\.row\.col\.f32\.e4m3\.e4m3\.f32\s')
+ OMMA = 'OMMA.SF.16864.F32.E2M1.E2M1.E8 '
+ QMMA = 'QMMA.16832.F32.E4M3.E4M3 '

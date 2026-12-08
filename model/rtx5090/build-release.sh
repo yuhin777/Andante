@@ -4,13 +4,17 @@ set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 series=("$here/release.series")
 timing=false
-if [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
+if [[ ${1:-} == --csa ]]; then
+    series+=("$here/csa.series" "$here/timing.series" "$here/csa-timing.series")
+    timing=true
+    shift
+elif [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     series+=("$here/timing.series")
     timing=true
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: model/build.sh {rtx5090|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: model/build.sh {rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
