@@ -327,12 +327,16 @@ def main():
     parser.add_argument("--dependency", type=Path)
     parser.add_argument("--cooperative", type=Path)
     parser.add_argument("--branch", type=Path)
+    parser.add_argument("--dispatch", type=Path)
     args = parser.parse_args()
     db = calibrate(args.results)
     if args.independent:
         supplement(args.independent, db)
     if args.loaded:
         loaded(args.loaded, db)
+    if args.dispatch:
+        import dispatch_check
+        dispatch_check.calibrate(args.dispatch, db)
     if args.branch:
         branches(args.branch, db)
     if args.cooperative:

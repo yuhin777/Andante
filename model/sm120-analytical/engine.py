@@ -103,6 +103,8 @@ def demands(node, h, cache, first, last):
     # while non-MMA instructions need one partition issue slot each.
     scalar = sum(w[k] for k in ALU + ("other",)) * frac / (sms * h["issue_rate"])
     local["dispatch"] = local["tensor"] + scalar
+    if node.launch and node.engine == "sm":
+        local["allocation"] = max(count/h["cta_rate"], count*ceil(node.threads/32)/h["warp_rate"])
     traffic = memory(node, cache, first, last, count, h)
     reads, writes = traffic["reads"], traffic["stores"]
     l2 = 32 * (reads + writes)

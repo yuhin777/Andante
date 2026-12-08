@@ -53,7 +53,7 @@ l2_bytes dram_bw dram_scatter_bw l2_scatter_bw shared_banks bank_word shared_bw 
 sfu_rate issue_rate reduce_rate fp4_rate fp4_latency fp8_rate fp8_latency bf16_rate bf16_latency
 ffma_latency imad_latency l1_latency l2_latency dram_latency barrier mbarrier bulk448 prefix_latency
 launch warp_group warp_gate partial_mask l2_bw fabric_bw mlp async_groups dma_credits selector_cycles submit_cycles wave_cycles
-publish_cycles grid_sync fence counter_latency""".split())
+publish_cycles cta_rate warp_rate grid_sync fence counter_latency""".split())
 DEV_CONTROL = dict(tile=[16, 64, 128], depth=[1, 2, 4], warps=[4, 8],
                    locality=["random", "contiguous"], competitor=["none", "compute", "memory"],
                    intensity=[1, 8], working_set_mib=[16, 256])

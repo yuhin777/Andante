@@ -105,6 +105,10 @@ def database():
         add(tier+"_scatter_bw", peak, BW, "Isolated sector service at " + tier, SCENARIO,
             "Use contiguous ceiling until an independent scattered chase is available",
             (peak/4, peak))
+    add("cta_rate", 1, "CTA/device/cycle", "Device block allocation envelope", SCENARIO,
+        "One global CTA grant per cycle before independent calibration", (0.125, 4))
+    add("warp_rate", 16, "warps/device/cycle", "Device warp admission envelope", SCENARIO,
+        "Half of a maximum-size block per cycle before independent calibration", (2, 64))
     add("mlp", 192, "sectors/SM", "Native in-flight sector capacity", SCENARIO,
         "48 warps x one contiguous 128 B request, sweep 1 to 16 sectors/warp", (48, 768))
     add("async_groups", 8, "groups/warp", "Outstanding converged copy groups", SCENARIO,
