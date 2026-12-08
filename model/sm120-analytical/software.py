@@ -140,7 +140,8 @@ def prepare(w, hw):
                 traffic.append(_mem(dst, c*(splits-1), c))
                 work.update(ffma=adds)
         grid(name, gm*gn*splits, work, traffic, threads=threads, regs=regs, smem=smem,
-             depth=stages, stats={"gemm_macs": m*k*d, "padded_macs": mma*2048,
+             depth=stages, sectors_per_warp=16 if a else 4,
+             stats={"gemm_macs": m*k*d, "padded_macs": mma*2048,
                                   "captured_gemms": int(a is not None),
                                   "split_gemms": int(splits > 1)})
         if reduction:
