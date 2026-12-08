@@ -55,7 +55,7 @@ class Driver {
     std::deque<Data> w;
     std::deque<Completion> r, b;
     bool inject_read = false, inject_write = false;
-    unsigned hold_w = 0;
+    unsigned hold_aw = 0, hold_w = 0;
 
     static size_t offset(uint64_t addr) {
         require(addr >= DeviceBase && addr < DeviceBase + DdrBytes && !(addr & 63),
@@ -68,8 +68,9 @@ class Driver {
         // return earlier, but a stalled response always keeps its ID and data.
         d.clk = 0;
         d.m_axi_arready = tick % 5 != 0;
-        d.m_axi_awready = tick % 7 != 1;
+        d.m_axi_awready = tick % 7 != 1 && !hold_aw;
         d.m_axi_wready = tick % 3 != 2 && !hold_w;
+        if (hold_aw && d.core_run_en_i) --hold_aw;
         if (hold_w && d.core_run_en_i) --hold_w;
         if (!d.m_axi_rvalid) {
             const auto it = std::find_if(r.begin(), r.end(),
@@ -205,9 +206,57 @@ public:
         hold_w = 60;
         test({0x00100093, 0x02009093, 0x0000b023, 0x0000006f}, 7, 0, 30);
         require(d.elapsed_cycles_o > 60, "Timeout lost the second half of a write");
+        hold_aw = 60;
+        test({0x00100093, 0x02009093, 0x0010b023, 0x0000006f}, 7, 0, 30);
+        require(d.elapsed_cycles_o > 60 && memory[4] == 1,
+                "Timeout lost the AW half of a write");
+        // Time out a warp parked in PHASE_WAIT(0, 0) after BAR_INIT(0, 1) with no producer.
+        test({0x00100093, 0x0210005b, 0x0200405b, 0x7f50306f}, 7, 0, 200);
+        require(d.perf_counters_o[11] == 1, "Parked PHASE_WAIT did not execute before timeout");
         test({0x0000406f}, 0, 0);                     // Jump to the completion loop.
         test({0x0000406f}, 0, 0, d.elapsed_cycles_o); // Normal completion wins a tie.
-        std::cout << "PASS fault priority, split write drain, deadline and restart\n";
+
+        // Two launches without reset reusing data_buffer_i must see a rewritten DDR line.
+        std::fill(memory.begin(), memory.end(), 0);
+        const uint64_t pat_a = 0x1122334455667788ULL;
+        const uint64_t pat_b = 0x99aabbccddeeff00ULL;
+        std::memcpy(memory.data(), &pat_a, sizeof(pat_a));
+        Bytes rewrite(CodeBytes);
+        const uint32_t rewrite_insns[] = {
+            0x00100093, // addi x1, x0, 1
+            0x02009093, // slli x1, x1, 32       -> 0x1_0000_0000
+            0x0000b103, // ld   x2, 0(x1)
+            0xf14021f3, // csrr x3, mhartid
+            0x00319193, // slli x3, x3, 3        -> 8 * mhartid
+            0x00308233, // add  x4, x1, x3
+            0x04223023, // sd   x2, 64(x4)
+            0x7e50306f, // jal  x0, +0x3fe4      -> 0x8000_4000
+        };
+        std::memcpy(rewrite.data(), rewrite_insns, sizeof(rewrite_insns));
+        launch(rewrite, 0, 1000);
+        require(!d.first_err_o, "DDR rewrite first launch faulted");
+        require(d.l2_miss_cnt_o >= 1 &&
+                d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,
+                "DDR rewrite first launch L2 counter mismatch");
+        for (unsigned c = 0; c < TEST_CORES; ++c) {
+            uint64_t got = 0;
+            std::memcpy(&got, memory.data() + 64 + 8 * c, sizeof(got));
+            require(got == pat_a, "First launch read wrong DDR word");
+        }
+        std::memcpy(memory.data(), &pat_b, sizeof(pat_b));
+        std::fill(memory.begin() + 64, memory.begin() + 128, 0);
+        launch(rewrite, 0, 1000);
+        require(!d.first_err_o, "DDR rewrite second launch faulted");
+        require(d.l2_miss_cnt_o >= 1 &&
+                d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,
+                "DDR rewrite second launch L2 counter mismatch");
+        for (unsigned c = 0; c < TEST_CORES; ++c) {
+            uint64_t got = 0;
+            std::memcpy(&got, memory.data() + 64 + 8 * c, sizeof(got));
+            require(got == pat_b, "Second launch read stale cached DDR line");
+        }
+        std::cout << "PASS fault priority, split write drain, parked wait timeout, "
+                  << "DDR rewrite, deadline and restart\n";
     }
 
     void run(const std::string& dir, const std::string& out, bool msa) {
@@ -217,15 +266,16 @@ public:
         dump.write(reinterpret_cast<const char*>(memory.data()), memory.size());
         require(dump.good(), "Cannot write " + out);
         std::cout << TEST_CORES << " cores, " << d.elapsed_cycles_o << " cycles, L2 hits "
-                  << d.l2_hit_cnt_o << ", misses " << d.l2_miss_cnt_o << "\n";
+                  << d.l2_hit_cnt_o << " (DXA " << d.l2_dxa_hit_cnt_o << ", L1D "
+                  << d.l2_l1d_hit_cnt_o << "), misses " << d.l2_miss_cnt_o << "\n";
         for (unsigned c = 0; c < TEST_CORES; ++c) {
             auto* p = &d.perf_counters_o[c * PerfWords];
             std::cout << "core " << c << " CTAs " << p[0] << " DXA " << p[1]
                       << " bursts " << p[2] << " lines " << p[3] << " MMA " << p[4]
                       << " wide " << p[5] << " FP4 " << p[6] << " D " << p[7]
-                      << " commits " << p[9] << " expected bytes " << p[10]
-                      << " waits " << p[11] << " tests " << p[12]
-                      << " overlap " << p[15] << "/" << p[16]
+                      << " flips " << p[8] << " commits " << p[9]
+                      << " expected bytes " << p[10] << " waits " << p[11]
+                      << " tests " << p[12] << " overlap " << p[15] << "/" << p[16]
                       << " MMA-to-store " << p[17] << "\n";
         }
         require(!d.first_err_o, "Cluster fault " + std::to_string(d.first_err_o) +
@@ -233,26 +283,40 @@ public:
                 " at " + std::to_string(d.err_addr_o));
         require(d.cores_idle_o == (1u << TEST_CORES) - 1 &&
                 d.engines_idle_o == (1u << (5 * TEST_CORES)) - 1, "Lost completion status");
+        uint64_t total_dxa_bursts = 0;
         for (unsigned c = 0; c < TEST_CORES; ++c) {
             auto* p = &d.perf_counters_o[c * PerfWords];
             auto* s = &d.per_cta_snapshot_o[c * PerfWords];
+            total_dxa_bursts += p[2];
             require(p[0] == 2 && s[0] == 1, "CTA count or snapshot mismatch");
             if (msa) {
                 constexpr unsigned P = TEST_CORES == 2 ? 2 : 4;
                 require(s[1] == 49 && s[2] == 652 && s[3] == 326 &&
                         s[5] == 4096/P && s[6] == 6144/P && s[7] == 2560 &&
-                        s[9] == 16 && s[10] == 41728 && s[11] == 33 && !s[12] &&
-                        s[13] == 2 && s[14] == 1, "M3 snapshot mismatch");
+                        s[8] == 33 && s[9] == 16 && s[10] == 41728 && s[11] == 33 &&
+                        !s[12] && s[13] == 2 && s[14] == 1, "M3 snapshot mismatch");
                 require(p[5] == 2*s[5] && p[6] == 2*s[6] && p[7] == 2*s[7] &&
                         p[15] > s[15] && s[15] && p[16] > s[16] && s[16] &&
                         p[17] > s[17] && s[17], "M3 tensor or overlap counters");
                 require(p[1] == 98 && p[2] == 1304 && p[3] == 652 && p[4] == 96 &&
-                        p[9] == 32 && p[10] == 83456 && p[11] == 66 && p[12] == 0 &&
-                        p[13] == 4 && p[14] == 2 && s[4] == 48, "M3 counter mismatch");
+                        p[8] == 66 && p[9] == 32 && p[10] == 83456 && p[11] == 66 &&
+                        p[12] == 0 && p[13] == 4 && p[14] == 2 && s[4] == 48,
+                        "M3 counter mismatch");
             } else {
                 require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
-                        p[9] == 1 && p[10] == 512 && !p[12] && !s[4], "Smoke counter mismatch");
+                        p[8] == 4 && p[9] == 1 && p[10] == 512 && !p[12] &&
+                        !s[4] && s[8] == 1, "Smoke counter mismatch");
             }
+        }
+        require(d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,
+                "L2 hit counter breakdown mismatch");
+        require(d.l2_dxa_hit_cnt_o <= total_dxa_bursts && d.l2_miss_cnt_o > 0,
+                "L2 counter bound mismatch");
+        if (msa) {
+            require(d.l2_dxa_hit_cnt_o > 0, "Expected M3 L2 DXA reuse hits");
+        } else {
+            require(!d.l2_dxa_hit_cnt_o && d.l2_miss_cnt_o >= 8u * TEST_CORES,
+                    "Smoke L2 counter mismatch");
         }
     }
 };

@@ -12,6 +12,8 @@ while {[gets $src line] >= 0} {
 }
 close $src
 add_files -norecurse [file join $build OpenBPU4Float.v]
+add_files -fileset constrs_1 -norecurse integration/openbpu4/baseline/u250/synth.xdc
+set_property used_in_implementation false [get_files -of_objects [get_filesets constrs_1] *synth.xdc]
 set_property top $top [current_fileset]
 update_compile_order -fileset sources_1
 ipx::package_project -root_dir $ip -vendor andante.org -library rtl \

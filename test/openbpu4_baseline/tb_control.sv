@@ -432,12 +432,195 @@ module tb_control import openbpu4_pkg::*; ();
     if (bar_tx_bytes_i[6] != 25'hff_ffff || !bar_can_arrive_i[6])
       $fatal(1, "rejected credit changed the barrier");
 
+    // Window backpressure stalls valid/invalid window ops while letting
+    // static rejections and non-window commands pass without probe rotation.
+    begin
+      logic [2:0] saved_probe_rr;
+      saved_probe_rr = router.probe_rr_q;
+      win_cmd_ready = 0;
+      enqueue(0, 6, 0, 0); // Legal LD16(0, 0) blocked by win_cmd_ready = 0.
+      if (win_cmd_valid || rsp_valid[0] || router.probe_rr_q != saved_probe_rr)
+        $fatal(1, "window bypassed win_cmd_ready=0");
+      enqueue(3, 3, 99, 0); // Legal READ to invalid col 99 waits on Step 2 capacity.
+      if (win_cmd_valid || rsp_valid[3] || router.probe_rr_q != saved_probe_rr)
+        $fatal(1, "READ rejected before win_cmd_ready=1");
+      execute(1, 6, 500, 0, '1); // Static LD16 > 496 rejection bypasses win_cmd_ready=0.
+      execute(2, 8, 1, 1); // Non-window BAR_INIT(1, 1) bypasses stalled windows.
+      if (rsp_valid[0] || rsp_valid[3] || router.probe_rr_q != saved_probe_rr)
+        $fatal(1, "win_cmd_ready=0 mutated window or probe state");
+      win_cmd_ready = 1;
+      #1;
+      if (!router.have_probe) $fatal(1, "missing probe on win_cmd_ready=1");
+      while (rsp_valid[0] || rsp_valid[3] || router.pending_q[0] || router.pending_q[3]) begin
+        if (rsp_valid[0]) check_rsp(0, 0, 0, 1);
+        if (rsp_valid[3]) check_rsp(3, '1);
+        tick();
+      end
+    end
+
+    // Unblocked window probe losing main arbitration retains probe_rr_q;
+    // blocked probe rotates probe_rr_q and yields to peer window warp.
+    enqueue(2, 3, 64'd0, 64'd0); // READ(0, 0) -> probe_rr_q=3, rr_q=3.
+    check_rsp(2, 0, 0, 1);
+    tick();
+    execute(0, 11, 1, 0); // PHASE_TEST(1, 0) -> rr_q=1, probe_rr_q stays 3.
+    if (router.probe_rr_q != 3'd3 || router.rr_q != 3'd1)
+      $fatal(1, "unexpected RR setup: probe=%0d rr=%0d", router.probe_rr_q, router.rr_q);
+    valid_map_i[0][3:2] = 2'b11;
+    req[1] = {4'd11, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
+    req[3] = {4'd3,  5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
+    req[4] = {4'd3,  5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
+    req_valid = 8'b0001_1010;
+    tick();
+    req_valid = '0;
+    if (win_qry_col != 9'd2 || win_cmd_valid || !rsp_valid[1])
+      $fatal(1, "unblocked probe should have lost main arbitration to warp 1");
+    check_rsp(1, 0);
+    tick();
+    if (router.probe_rr_q != 3'd3 || win_qry_col != 9'd2 || !win_cmd_valid || win_cmd.col != 9'd2)
+      $fatal(1, "probe_rr_q rotated on arbitration loss");
+    check_rsp(3, 0, 0, 1);
+    tick();
+    if (router.probe_rr_q != 3'd4 || !win_cmd_valid || win_cmd.col != 9'd3)
+      $fatal(1, "probe_rr_q failed to advance after dispatch");
+    check_rsp(4, 0, 0, 1);
+    tick();
+    if (router.probe_rr_q != 3'd5) $fatal(1, "probe_rr_q did not advance past warp 4");
+    req[3] = {4'd3, 5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
+    req[4] = {4'd3, 5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
+    req_valid = 8'b0001_1000;
+    mma_live_rd_overlap = 1;
+    tick();
+    req_valid = '0;
+    if (win_qry_col != 9'd2 || win_cmd_valid) $fatal(1, "wrong initial wrapped probe");
+    tick();
+    if (router.probe_rr_q != 3'd4 || win_qry_col != 9'd3)
+      $fatal(1, "blocked probe did not rotate to warp 4");
+    mma_live_rd_overlap = 0;
+    #1;
+    if (!win_cmd_valid || win_cmd.col != 9'd3) $fatal(1, "warp 4 did not dispatch after rotation");
+    check_rsp(4, 0, 0, 1);
+    tick();
+    if (!win_cmd_valid || win_cmd.col != 9'd2) $fatal(1, "warp 3 did not dispatch after warp 4");
+    check_rsp(3, 0, 0, 1);
+    tick();
+
+    // WAIT_MMA rejects nonzero operands, returns immediately when idle, and
+    // otherwise parks until both mma_any_live_i and commit_any_live_i clear.
+    execute(0, 2, 64'd1, 0, '1);
+    execute(0, 2, 0, 64'd1, '1);
+    enqueue(0, 2, 0, 0);
+    check_rsp(0, 0, 0);
+    if (warp_waiting_o[0]) $fatal(1, "WAIT_MMA parked when idle");
+    tick();
+
+    execute(0, 8, 2, 1);
+    mma_admit_wid = 0;
+    admit(0);
+    execute(0, 1, 2, 0);
+    mma_any_live_i = 1;
+    rsp_ready[4] = 0;
+    enqueue(4, 2, 0, 0);
+    check_rsp(4, 0, 1);
+    tick();
+    if (!warp_waiting_o[4] || warp_woke_o[4]) $fatal(1, "WAIT_MMA failed to park");
+    mma_any_live_i = 0;
+    tick();
+    check_rsp(4, 0, 1);
+    if (!warp_waiting_o[4] || warp_woke_o[4]) $fatal(1, "WAIT_MMA woke before commit drain");
+    engine_done_mask = 4'b0001;
+    tick();
+    engine_done_mask = 0;
+    if (!warp_waiting_o[4] || warp_woke_o[4]) $fatal(1, "WAIT_MMA woke before commit delivery");
+    tick();
+    if (!warp_waiting_o[4] || !warp_woke_o[4]) $fatal(1, "WAIT_MMA wake timing");
+    check_rsp(4, 0, 1);
+    tick();
+    if (warp_waiting_o[4] || warp_woke_o[4]) $fatal(1, "WAIT_MMA wake or wait repeated");
+    check_rsp(4, 0, 1);
+    rsp_ready[4] = 1;
+    tick();
+    if (rsp_valid[4]) $fatal(1, "held WAIT_MMA response did not clear");
+
+    // Saturate all 8 commit tracker records; verify stalling of a 9th valid commit,
+    // Step 1/3 rejection bypass, and parallel release on completion.
+    execute(0, 8, 4, 10);
+    for (int i = 0; i < 8; i++) begin
+      mma_admit_wid = 3'(i);
+      admit(i[1:0]);
+      execute(3'(i), 1, 4, 0);
+    end
+    mma_admit_wid = 0;
+    if (commit_req_ready || commit_slot_count[4] != 4'd8)
+      $fatal(1, "commit tracker did not saturate at 8");
+    enqueue(0, 1, 4, 0);
+    if (rsp_valid[0] || commit_req_valid) $fatal(1, "9th commit bypassed full tracker");
+    execute(1, 1, 16, 0, '1);
+    execute(2, 1, 9, 0, '1);
+    if (rsp_valid[0] || commit_req_ready) $fatal(1, "9th commit or ready mutated on bypass");
+    engine_done_mask = 4'b1111;
+    tick();
+    engine_done_mask = 0;
+    if (commit_deliver_valid != 8'hff || commit_req_ready || rsp_valid[0])
+      $fatal(1, "commit_req_ready bypassed during delivery edge");
+    tick();
+    if (!commit_req_ready || commit_slot_count[4] != 0 || !commit_req_valid)
+      $fatal(1, "9th commit did not dispatch after release");
+    check_rsp(0, 0);
+    tick();
+    tick();
+    execute(0, 10, 4, 0);
+    if (commit_any_live_i || !bar_drained_i) $fatal(1, "commit saturation cleanup failed");
+
+    // cta_close_req_i must block new admissions and wait for MMA, commit,
+    // TMEM/window, and DXA drain before asserting cta_clear_o / cta_close_ack_o.
+    execute(0, 4, DdrBase, 64'h2_0040);
+    execute(0, 5, 64'd0, 64'd0);
+    execute(0, 8, 7, 1);
+    mma_admit_wid = 0;
+    admit(0);
+    execute(0, 1, 7, 0);
+    mma_any_live_i = 1;
+    tmem_drained_i = 0;
+    win_drained_i = 0;
     cta_close_req_i = 1;
-    repeat (2) tick();
+    tick();
+    if (req_ready != '0 || cta_clear_o || cta_close_ack_o)
+      $fatal(1, "CTA closed or admitted while MMA/DXA active");
+    mma_any_live_i = 0;
+    tick();
+    if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before TMEM/window/commit drain");
+    tmem_drained_i = 1;
+    win_drained_i = 1;
+    tick();
+    if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before commit/DXA drain");
+    engine_done_mask = 4'b0001;
+    tick();
+    engine_done_mask = 0;
+    tick();
+    if (commit_any_live_i || cta_clear_o || cta_close_ack_o)
+      $fatal(1, "CTA closed before DXA drain");
+    dxa_l2_rd_req_ready = 1;
+    while (!dxa_drained_i) begin
+      logic sent;
+      logic [2:0] tag;
+      sent = dxa_l2_rd_req_valid;
+      tag = dxa_l2_rd_req.burst_tag;
+      if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed while DXA still active");
+      tick();
+      dxa_l2_rd_rsp_valid = sent;
+      dxa_l2_rd_rsp = {tag, 512'd0, 1'b0};
+    end
+    dxa_l2_rd_req_ready = 0;
+    dxa_l2_rd_rsp_valid = 0;
+    if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before post-drain edge");
+    tick();
     if (!cta_clear_o || !cta_close_ack_o) $fatal(1, "CTA release");
     cta_close_req_i = 0;
     tick();
-    if (bar_valid_i != 0 || dxa_desc_valid_i != 0 || cta_clear_o) $fatal(1, "CTA teardown");
+    if (bar_valid_i != 0 || dxa_desc_valid_i != 0 || cta_clear_o || cta_close_ack_o ||
+        req_ready != '1)
+      $fatal(1, "CTA teardown");
     $display("PASS tb_control");
     $finish;
   end

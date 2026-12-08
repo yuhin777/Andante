@@ -73,11 +73,13 @@ module openbpu4_u250_wrapper
   logic [511:0] beat_q;
   logic [63:0] preload_addr;
   logic preload, preload_error, done, idle, config_ok, launch;
-  logic aw_q, w_q, write_pair, write_ok, start, accepted_idle_q;
+  logic aw_q, w_q, aw_fire, w_fire, write_pair, write_ok, start, accepted_idle_q;
   logic [1:0][4:0] engines_idle;
   logic [11:0] awaddr_q;
   logic [31:0] wdata_q, wmask_q, read_data;
-  logic read_ok;
+  logic read_ok, perf_sel;
+  logic [4:0] perf_word;
+  logic [PerfWords-1:0][31:0] perf_bank;
   logic [3:0] first_err;
   logic err_core;
   logic [63:0] err_addr, elapsed;
@@ -104,6 +106,8 @@ module openbpu4_u250_wrapper
   // from launch through the last outstanding R/B, including failed runs.
   assign s_axi_control_awready = !aw_q && !s_axi_control_bvalid;
   assign s_axi_control_wready = !w_q && !s_axi_control_bvalid;
+  assign aw_fire = s_axi_control_awvalid && s_axi_control_awready;
+  assign w_fire = s_axi_control_wvalid && s_axi_control_wready;
   assign write_pair = aw_q && w_q;
   assign start = awaddr_q == 12'h000 && wmask_q[0] && wdata_q[0];
   assign launch = write_pair && start && write_ok;
@@ -127,15 +131,15 @@ module openbpu4_u250_wrapper
       ctas_q <= '0;
       timeout_q <= '0;
     end else begin
-      // Classify a write when the second half transfers. The wrapper can
-      // become idle between that edge and decoding the registered pair.
-      if ((s_axi_control_awvalid && s_axi_control_awready) ||
-          (s_axi_control_wvalid && s_axi_control_wready)) accepted_idle_q <= idle;
-      if (s_axi_control_awvalid && s_axi_control_awready) begin
+      // Require the wrapper to be idle at every arriving write half and on decode.
+      if (aw_fire || w_fire) begin
+        accepted_idle_q <= (!aw_q && !w_q) ? idle : (accepted_idle_q && idle);
+      end
+      if (aw_fire) begin
         aw_q <= 1'b1;
         awaddr_q <= s_axi_control_awaddr;
       end
-      if (s_axi_control_wvalid && s_axi_control_wready) begin
+      if (w_fire) begin
         w_q <= 1'b1;
         wdata_q <= s_axi_control_wdata;
         for (int b = 0; b < 4; b++) wmask_q[8*b +: 8] <= {8{s_axi_control_wstrb[b]}};
@@ -166,6 +170,13 @@ module openbpu4_u250_wrapper
 
   assign s_axi_control_arready = !s_axi_control_rvalid || s_axi_control_rready;
   always_comb begin
+    perf_word = s_axi_control_araddr[6:2];
+    perf_sel = (s_axi_control_araddr[11:10] == 2'b00) &&
+               (s_axi_control_araddr[9:8] inside {2'b01, 2'b10}) &&
+               (s_axi_control_araddr[1:0] == 2'b00) &&
+               (perf_word < 5'(PerfWords));
+    perf_bank = s_axi_control_araddr[7] ? snapshots[s_axi_control_araddr[9]]
+                                        : totals[s_axi_control_araddr[9]];
     read_ok = 1'b1;
     case (s_axi_control_araddr)
       12'h000: read_data = {28'b0, idle, idle, done, 1'b0};
@@ -191,20 +202,8 @@ module openbpu4_u250_wrapper
       12'h060: read_data = totals[0].cta_releases + totals[1].cta_releases;
       12'h064: read_data = {19'b0, engines_idle[1], 3'b0, engines_idle[0]};
       default: begin
-        read_ok = 1'b0;
-        read_data = '0;
-        for (int c = 0; c < 2; c++) begin
-          for (int n = 0; n < PerfWords; n++) begin
-            if (s_axi_control_araddr == 12'(256*(c+1) + 4*n)) begin
-              read_ok = 1'b1;
-              read_data = totals[c][32*n +: 32];
-            end
-            if (s_axi_control_araddr == 12'(256*(c+1) + 128 + 4*n)) begin
-              read_ok = 1'b1;
-              read_data = snapshots[c][32*n +: 32];
-            end
-          end
-        end
+        read_ok = perf_sel;
+        read_data = perf_sel ? perf_bank[perf_word] : 32'b0;
       end
     endcase
   end

@@ -133,7 +133,8 @@ module tb_tensor
   end
 
   task automatic send_mma(input logic [1:0] fmt, n_code, rg, input logic [8:0] base,
-                          input logic accum, a_tmem);
+                          input logic accum, a_tmem,
+                          input logic [1:0] a_rg = 2'd0, input logic [8:0] a_col = 9'd352);
     mma_cmd = '0;
     mma_cmd.wid = 3'd6;
     mma_cmd.fmt = fmt;
@@ -142,7 +143,8 @@ module tb_tensor
     mma_cmd.d_col = base;
     mma_cmd.accum = accum;
     mma_cmd.a_tmem = a_tmem;
-    mma_cmd.a_addr = a_tmem ? 16'd352 : (16'(fmt) << 11);
+    mma_cmd.a_rg = a_tmem ? a_rg : 2'd0;
+    mma_cmd.a_addr = a_tmem ? {7'd0, a_col} : (16'(fmt) << 11);
     mma_cmd.b_offset = (16'(fmt) << 11) + 16'd256;
     if (fmt == 2'd2) begin
       mma_cmd.sa_rg = 2'd3;
@@ -288,6 +290,77 @@ module tb_tensor
     send_mma(0, 2, 2, 128, 1, 0);
     while (mma_any_live) @(negedge clk);
     for (int col = 128; col < 160; col++) read_col(2, 9'(col), 32'h4200_0000, 0);
+
+    // Window overlap queries near the top of TMEM must saturate at 511 rather than wrapping.
+    send_mma(0, 0, 1, 504, 0, 0);
+    win_qry_rg = 2'd1;
+    win_qry_col = 9'd504;
+    win_qry_is_ld16 = 1'b1;
+    #1;
+    if (!mma_live_rd_overlap || !mma_live_wr_overlap) $fatal(1, "504 LD16 query missed 504..511");
+    win_qry_is_ld16 = 1'b0;
+    #1;
+    if (!mma_live_rd_overlap || !mma_live_wr_overlap) $fatal(1, "504 READ/WR query missed 504..511");
+    win_qry_col = 9'd500;
+    win_qry_is_ld16 = 1'b1;
+    #1;
+    if (!mma_live_rd_overlap || !mma_live_wr_overlap) $fatal(1, "500 LD16 query missed 504..511");
+    win_qry_col = 9'd0;
+    win_qry_is_ld16 = 1'b1;
+    #1;
+    if (mma_live_rd_overlap || mma_live_wr_overlap) $fatal(1, "false overlap at col 0");
+    while (mma_any_live) @(negedge clk);
+    win_qry_col = 9'd504;
+    #1;
+    if (mma_live_rd_overlap || mma_live_wr_overlap) $fatal(1, "stale 504 overlap after drain");
+
+    send_mma(0, 0, 1, 0, 0, 0);
+    win_qry_rg = 2'd1;
+    win_qry_col = 9'd504;
+    win_qry_is_ld16 = 1'b1;
+    #1;
+    if (mma_live_rd_overlap || mma_live_wr_overlap) $fatal(1, "504 query wrapped onto col 0..7");
+    win_qry_is_ld16 = 1'b0;
+    #1;
+    if (mma_live_rd_overlap || mma_live_wr_overlap) $fatal(1, "504 WR query wrapped onto col 0..7");
+    while (mma_any_live) @(negedge clk);
+
+    send_mma(0, 0, 2, 200, 0, 1, 2'd1, 9'd504);
+    win_qry_rg = 2'd1;
+    win_qry_col = 9'd504;
+    win_qry_is_ld16 = 1'b1;
+    #1;
+    if (mma_live_rd_overlap || !mma_live_wr_overlap) $fatal(1, "504 TMEM A capture hazard");
+    while (mma_any_live) @(negedge clk);
+
+    // Concurrent TMEM A capture hazard: ST16 reaching ST_ISSUE while MMA 0 retired D
+    // but MMA 1 is still capturing TMEM A (0, 352..359) stalls through g + 2,
+    // releases at g + 3 (+13), and leaves MMA 1's captured TMEM A intact.
+    win_qry_rg = 2'd0;
+    win_qry_col = 9'd352;
+    win_qry_is_ld16 = 1'b1;
+    send_mma(0, 0, 0, 352, 0, 0);
+    send_mma(0, 0, 2, 160, 0, 1);
+    while (!dut.engine.end_cmd) @(negedge clk);
+    first_end = cycles;
+    @(negedge clk);
+    send_win(1, 0, 352, 0);
+    while (cycles < first_end + 10) @(negedge clk);
+    for (int k = 10; k <= 12; k++) begin
+      if (cycles != first_end + k) $fatal(1, "unexpected cycle alignment");
+      if (dut.window.state_q != 4'd7 || mma_live_rd_overlap || !mma_live_wr_overlap ||
+          dut.window.win_dep_ok_i || (|dut.window.win_wr_req_valid))
+        $fatal(1, "ST16 bypassed TMEM A capture hazard at +%0d", k);
+      @(negedge clk);
+    end
+    if (cycles != first_end + 13 || !wide_beat_o || mma_live_rd_overlap ||
+        mma_live_wr_overlap || !dut.window.win_dep_ok_i || !(|dut.window.win_wr_req_valid))
+      $fatal(1, "TMEM A capture hazard did not release at +13");
+    while (mma_any_live || !win_drained_o) @(negedge clk);
+    read_col(2, 167, 32'h4300_0000, 0);
+    read_col(0, 352, 32'hbeef_807f, 0);
+    read_col(0, 356, 32'h1234_7f7f, 0);
+
     if (!win_drained_o || !tmem_drained_o || admissions != completions) $fatal(1, "drain");
     cta_clear = 1'b1;
     @(negedge clk);

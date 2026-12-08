@@ -117,6 +117,36 @@ module tb_u250;
     s_axi_control_bready = 1'b0;
   endtask
 
+  task automatic csr_send_aw(input logic [11:0] addr);
+    s_axi_control_awaddr = addr;
+    s_axi_control_awvalid = 1'b1;
+    #1;
+    if (!s_axi_control_awready) $fatal(1, "Unready split CSR AW at %h", addr);
+    tick();
+    s_axi_control_awvalid = 1'b0;
+  endtask
+
+  task automatic csr_send_w(input logic [31:0] value, input logic [3:0] mask = 4'hf);
+    s_axi_control_wdata = value;
+    s_axi_control_wstrb = mask;
+    s_axi_control_wvalid = 1'b1;
+    #1;
+    if (!s_axi_control_wready) $fatal(1, "Unready split CSR W");
+    tick();
+    s_axi_control_wvalid = 1'b0;
+  endtask
+
+  task automatic csr_expect_b(input logic [1:0] resp);
+    repeat (2) begin
+      tick();
+      if (!s_axi_control_bvalid || s_axi_control_bresp != resp)
+        $fatal(1, "Unexpected split B: got %d, expected %d", s_axi_control_bresp, resp);
+    end
+    s_axi_control_bready = 1'b1;
+    tick();
+    s_axi_control_bready = 1'b0;
+  endtask
+
   task automatic csr_read(input logic [11:0] addr, output logic [31:0] result);
     s_axi_control_araddr = addr;
     s_axi_control_arvalid = 1'b1;
@@ -185,7 +215,7 @@ module tb_u250;
     if (rst_n && (m_axi_awvalid || m_axi_wvalid)) $fatal(1, "Unexpected DDR write");
   end
   initial begin
-    #300000;
+    #500000;
     $fatal(1, "U250 test timed out");
   end
   initial begin
@@ -257,6 +287,51 @@ module tb_u250;
       csr_read(12'h048, value);
       if (value == 0 || (!run[0] && value < 64)) $fatal(1, "Invalid execution count");
     end
+
+    // Split busy-to-idle AW+W must reject with SLVERR without mutating CSRs or launching.
+    csr_write(12'h000, 1);
+    preload(0, 0, 0);
+    while (!m_axi_arvalid) tick();
+    if (dut.kernel.idle) $fatal(1, "Expected busy wrapper during preload");
+    csr_send_aw(12'h014);
+    preload(1, 1, 0);
+    result(5, Code + 64);
+    if (!dut.kernel.idle || s_axi_control_bvalid || m_axi_arvalid)
+      $fatal(1, "Split AW completed early before W");
+    csr_send_w(32'hdead_beef);
+    csr_expect_b(2'b10);
+    csr_read(12'h014, value);
+    if (value != Code[63:32] || m_axi_arvalid)
+      $fatal(1, "Split busy-to-idle write altered code address or launched");
+
+    csr_write(12'h000, 1);
+    for (int n = 0; n < 512; n++) preload(n, 0, 0);
+    if (dut.kernel.idle) $fatal(1, "Expected busy wrapper in EXECUTE");
+    csr_send_aw(12'h000);
+    result(0, '0);
+    if (!dut.kernel.idle || s_axi_control_bvalid || m_axi_arvalid)
+      $fatal(1, "Split start AW completed early before W");
+    csr_send_w(32'd1);
+    csr_expect_b(2'b10);
+    csr_read(12'h000, value);
+    if (value[3:1] != 3'b111 || m_axi_arvalid)
+      $fatal(1, "Split busy-to-idle start launched unintentionally");
+
+    csr_write(12'h000, 1);
+    preload(0, 0, 0);
+    while (!m_axi_arvalid) tick();
+    if (dut.kernel.idle) $fatal(1, "Expected busy wrapper for split W");
+    csr_send_w(32'd1);
+    preload(1, 1, 0);
+    result(5, Code + 64);
+    if (!dut.kernel.idle || s_axi_control_bvalid || m_axi_arvalid)
+      $fatal(1, "Split W completed early before AW");
+    csr_send_aw(12'h000);
+    csr_expect_b(2'b10);
+    csr_read(12'h000, value);
+    if (value[3:1] != 3'b111 || m_axi_arvalid)
+      $fatal(1, "Split busy-to-idle W-then-AW launched unintentionally");
+    csr_write(12'h014, Code[63:32]);
     $display("PASS tb_u250");
     $finish;
   end

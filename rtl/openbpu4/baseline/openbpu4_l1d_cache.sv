@@ -31,8 +31,8 @@ module openbpu4_l1d_cache
 
   logic [63:0][3:0] valid_q;
   logic [63:0][2:0] plru_q;
-  logic [51:0] tags [4][64];
-  logic [511:0] data [4][64];
+  logic [3:0][51:0] way_tags;
+  logic [3:0][511:0] way_rdata;
   lsu_gmem_req_t replay_q, req;
   logic [7:0] remaining_q, group_mask;
   logic [57:0] target;
@@ -50,6 +50,14 @@ module openbpu4_l1d_cache
   logic [7:0] miss_lanes_q;
   logic [7:0][5:0] miss_off_q, offsets;
   logic [7:0][1:0] miss_size_q;
+
+  // Hold synchronous BRAM read metadata for 1-cycle hit delivery and stall stability.
+  logic rsp_is_refill_q;
+  logic [1:0] rsp_way_q;
+  logic [7:0] rsp_lanes_q;
+  logic [7:0][5:0] rsp_off_q;
+  logic [7:0][1:0] rsp_size_q;
+  logic [511:0] refill_data_q, rsp_line;
 
   // The occupied interval [head, next) defines validity. The head is locked
   // from its first presentation, so only a distinct tail can ever merge.
@@ -114,11 +122,6 @@ module openbpu4_l1d_cache
       if (req.lane_mask[i]) target = req.addr[i][63:6];
     end
     set_idx = target[5:0];
-    hit_way = '0;
-    for (int w = 0; w < 4; w++) begin
-      hits[w] = valid_q[set_idx][w] && tags[w][set_idx] == target[57:6];
-      if (hits[w]) hit_way = 2'(w);
-    end
 
     store_data = '0;
     store_mask = '0;
@@ -139,6 +142,14 @@ module openbpu4_l1d_cache
     end
     merge = count_q > 1 && wb_q[tail].line_addr == target;
     refill_match = refill_q && miss_line_q == target;
+  end
+
+  always_comb begin
+    hit_way = '0;
+    for (int w = 0; w < 4; w++) begin
+      hits[w] = valid_q[set_idx][w] && way_tags[w] == target[57:6];
+      if (hits[w]) hit_way = 2'(w);
+    end
     port_busy = l2_rd_rsp_valid && (|hits) && hit_way == miss_way_q;
     if (req.is_write) begin
       can_service = !refill_match && !port_busy && (merge || count_q < 4 || pop);
@@ -174,13 +185,35 @@ module openbpu4_l1d_cache
   end
 
   for (genvar w = 0; w < 4; w++) begin : gen_way
+    (* ram_style = "distributed" *) logic [51:0] tag_mem [0:63];
+    (* ram_style = "block" *) logic [511:0] data_mem [0:63];
+    logic [511:0] data_rdata_q;
+    logic way_refill, way_store, tag_we, data_re, data_we;
+    logic [5:0] data_waddr;
+    logic [511:0] data_wdata;
+    logic [63:0] data_wstrb;
+
+    assign way_refill = l2_rd_rsp_valid && (miss_way_q == 2'(w));
+    assign way_store = store && hits[w];
+    assign tag_we = rst_n && way_refill;
+    assign data_re = rst_n && load && hits[w];
+    assign data_we = rst_n && (way_refill || way_store);
+    assign data_waddr = way_refill ? miss_line_q[5:0] : set_idx;
+    assign data_wdata = way_refill ? l2_rd_rsp.data : store_data;
+    assign data_wstrb = way_refill ? 64'hFFFF_FFFF_FFFF_FFFF : store_mask;
+
+    assign way_tags[w] = tag_mem[set_idx];
+    assign way_rdata[w] = data_rdata_q;
+
     always_ff @(posedge clk) begin
-      if (rst_n && l2_rd_rsp_valid && miss_way_q == 2'(w)) begin
-        tags[w][miss_line_q[5:0]] <= miss_line_q[57:6];
-        data[w][miss_line_q[5:0]] <= l2_rd_rsp.data;
-      end else if (rst_n && store && hits[w]) begin
+      if (tag_we) tag_mem[miss_line_q[5:0]] <= miss_line_q[57:6];
+    end
+
+    always_ff @(posedge clk) begin
+      if (data_re) data_rdata_q <= data_mem[set_idx];
+      if (data_we) begin
         for (int b = 0; b < 64; b++) begin
-          if (store_mask[b]) data[w][set_idx][8*b +: 8] <= store_data[8*b +: 8];
+          if (data_wstrb[b]) data_mem[data_waddr][8*b +: 8] <= data_wdata[8*b +: 8];
         end
       end
     end
@@ -190,6 +223,8 @@ module openbpu4_l1d_cache
   assign fence_done_o = fence_q == ST_FLASH_CLR;
   assign l1d_drained_o = fence_req_ready && !replay && !refill_q &&
                          count_q == 0 && !lsu_gmem_rsp_valid && l2_core_wr_drained_i;
+  assign rsp_line = rsp_is_refill_q ? refill_data_q : way_rdata[rsp_way_q];
+  assign lsu_gmem_rsp = unpack_line(rsp_line, rsp_lanes_q, rsp_off_q, rsp_size_q);
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -200,6 +235,11 @@ module openbpu4_l1d_cache
       refill_q <= 1'b0;
       sent_q <= 1'b0;
       lsu_gmem_rsp_valid <= 1'b0;
+      rsp_is_refill_q <= 1'b0;
+      rsp_way_q <= '0;
+      rsp_lanes_q <= '0;
+      rsp_off_q <= '0;
+      rsp_size_q <= '0;
     end else begin
       case (fence_q)
         ST_RUN: if (fence_req_valid) fence_q <= ST_DRAIN_LSU_WB;
@@ -232,11 +272,19 @@ module openbpu4_l1d_cache
       if (l2_rd_rsp_valid) begin
         valid_q[miss_line_q[5:0]][miss_way_q] <= 1'b1;
         plru_q[miss_line_q[5:0]] <= touch(plru_q[miss_line_q[5:0]], miss_way_q);
-        lsu_gmem_rsp <= unpack_line(l2_rd_rsp.data, miss_lanes_q, miss_off_q, miss_size_q);
+        refill_data_q <= l2_rd_rsp.data;
+        rsp_is_refill_q <= 1'b1;
+        rsp_lanes_q <= miss_lanes_q;
+        rsp_off_q <= miss_off_q;
+        rsp_size_q <= miss_size_q;
         lsu_gmem_rsp_valid <= 1'b1;
       end else if (load && |hits) begin
         plru_q[set_idx] <= touch(plru_q[set_idx], hit_way);
-        lsu_gmem_rsp <= unpack_line(data[hit_way][set_idx], group_mask, offsets, req.size);
+        rsp_is_refill_q <= 1'b0;
+        rsp_way_q <= hit_way;
+        rsp_lanes_q <= group_mask;
+        rsp_off_q <= offsets;
+        rsp_size_q <= req.size;
         lsu_gmem_rsp_valid <= 1'b1;
       end
     end

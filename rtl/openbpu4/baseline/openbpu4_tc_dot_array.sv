@@ -83,12 +83,12 @@ module openbpu4_tc_dot_array
         fp4_req.sa[h] = f_valid ? factor_decode(f.sa[p][8*(h/2)+:8], 1'b0) : '0;
     end
     blackwell_f16tf32_dot wide (
-      .clk, .rst_n(rst_n && !cta_clear), .req_valid(wide_beat_valid),
+      .clk, .rst_n, .req_valid(wide_beat_valid),
       .req_ready(w_ready[p]), .req_payload(wide_req),
       .rsp_valid(w_rsp[p]), .rsp_ready(1'b1), .rsp_payload(w_data[p])
     );
     blackwell_fp4_dot fp4 (
-      .clk, .rst_n(rst_n && !cta_clear), .req_valid(f_valid),
+      .clk, .rst_n, .req_valid(f_valid),
       .req_ready(f_ready[p]), .req_payload(fp4_req),
       .rsp_valid(f_rsp[p]), .rsp_ready(1'b1), .rsp_payload(f_data[p])
     );
@@ -96,8 +96,9 @@ module openbpu4_tc_dot_array
 
   dot_tag_t [4:0] w_tag_q, f_tag_q;
   logic [4:0] w_valid_q, f_valid_q, is_idx_q;
+  // Shared dot stages and indexer tracking must survive CTA teardown.
   always_ff @(posedge clk) begin
-    if (!rst_n || cta_clear) begin
+    if (!rst_n) begin
       w_valid_q <= '0;
       f_valid_q <= '0;
       is_idx_q <= '0;
@@ -137,7 +138,7 @@ module openbpu4_tc_dot_array
   end
 `ifndef SYNTHESIS
   initial assert (DOT_P == 2 || DOT_P == 4);
-  always_ff @(posedge clk) if (rst_n && !cta_clear) begin
+  always_ff @(posedge clk) if (rst_n) begin
     assert (!(wide_beat_valid && fp4_beat_valid));
     assert (!(w_rsp[0] && f_rsp[0] && !is_idx_q[4]));
     assert (wide_beat_ready && fp4_beat_ready);

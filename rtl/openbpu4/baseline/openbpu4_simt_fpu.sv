@@ -1,7 +1,7 @@
 // Each active lane issues once. Divides can finish on different edges, so
 // transaction state (including the rounding mode) outlives the first result.
 module openbpu4_simt_fpu (
-  input  logic clk, rst_n, start_i,
+  input  logic clk, rst_n, start_i, accept_i,
   input  logic [31:0] instr_i,
   input  logic [2:0] frm_i,
   input  logic [7:0] mask_i,
@@ -19,7 +19,7 @@ module openbpu4_simt_fpu (
   logic [7:0][63:0] a_q, b_q, c_q, result;
   logic [7:0][4:0] flags;
   logic [4:0] accrued, flags_q;
-  logic use_rm, move_word, move_word_q;
+  logic use_rm, move_word, move_word_q, done_hold_q, done_now;
   wire dbl = instr_i[25];
   wire [2:0] f3 = instr_i[14:12];
   wire [4:0] rs2 = instr_i[24:20];
@@ -100,9 +100,10 @@ module openbpu4_simt_fpu (
     if (!use_rm) rm = f3;
   end
 
-  assign busy_o = |pending_q;
+  assign done_now = (|pending_q) && ((pending_q & ~done) == 8'd0);
+  assign busy_o = (|pending_q) || done_hold_q;
   assign valid = pending_q & ~sent_q;
-  assign done_o = busy_o && ((pending_q & ~done) == 0);
+  assign done_o = done_hold_q || done_now;
   always_comb begin
     accrued = '0;
     for (int i = 0; i < 8; ++i)
@@ -131,6 +132,7 @@ module openbpu4_simt_fpu (
       sent_q <= '0;
       pending_q <= '0;
       flags_q <= '0;
+      done_hold_q <= 1'b0;
     end else if (start_i) begin
       unit_q <= unit_sel;
       func_q <= func;
@@ -142,10 +144,20 @@ module openbpu4_simt_fpu (
       sent_q <= '0;
       pending_q <= mask_i;
       flags_q <= '0;
+      done_hold_q <= 1'b0;
     end else begin
       sent_q <= sent_q | (valid & ready);
       pending_q <= pending_q & ~done;
       flags_q <= flags_o;
+      // Latch completion if WBU stalls so single-pulse lane results remain valid.
+      done_hold_q <= done_o && !accept_i;
     end
   end
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n) begin
+    if (start_i) assert (!busy_o);
+  end
+  assert property (@(posedge clk) disable iff (!rst_n)
+    done_o && !accept_i |=> done_o && busy_o && $stable(result_o) && $stable(flags_o));
+`endif
 endmodule

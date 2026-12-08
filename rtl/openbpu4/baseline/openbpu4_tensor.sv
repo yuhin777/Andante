@@ -122,4 +122,12 @@ module openbpu4_tensor
     .valid_map_i(valid_map_o), .drained_o(win_drained_o), .*
   );
   openbpu4_tmem_fabric tmem (.drained_o(tmem_drained_o), .*);
+`ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!rst_n)
+      cta_clear |-> (!mma_any_live && dot_empty_i && !d_slice_valid &&
+                     !wide_beat_valid && !fp4_beat_valid &&
+                     tmem_drained_o && win_drained_o));
+  assert property (@(posedge clk) disable iff (!rst_n)
+      !mma_any_live |-> dot_empty_i);
+`endif
 endmodule

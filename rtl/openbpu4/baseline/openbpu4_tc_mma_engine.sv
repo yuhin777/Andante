@@ -201,9 +201,13 @@ module openbpu4_tc_mma_engine
     end
     return hazard;
   endfunction
+  logic [9:0] win_qry_hi_sum;
+  logic [8:0] win_qry_hi16;
+  assign win_qry_hi_sum = {1'b0, win_qry_col} + 10'd15;
+  assign win_qry_hi16 = win_qry_hi_sum[9] ? 9'd511 : win_qry_hi_sum[8:0];
   assign mma_live_rd_overlap = overlap(win_qry_rg, win_qry_col,
-      win_qry_col + (win_qry_is_ld16 ? 9'd15 : 9'd0), 1'b0);
-  assign mma_live_wr_overlap = overlap(win_qry_rg, win_qry_col, win_qry_col + 9'd15, 1'b1);
+      win_qry_is_ld16 ? win_qry_hi16 : win_qry_col, 1'b0);
+  assign mma_live_wr_overlap = overlap(win_qry_rg, win_qry_col, win_qry_hi16, 1'b1);
   assign win_dep_ok_o = !overlap(win_dep_rg_i, win_dep_col_lo_i, win_dep_col_hi_i,
                                  win_dep_is_st16_i);
 
@@ -413,20 +417,42 @@ module openbpu4_tc_mma_engine
 
   // The last successful return ends source protection on the following
   // edge. This is independent of the later release of the actual data slot.
+  logic [3:0][1:0] a_cap_set;
+  logic [3:0] sa_cap_set;
+  logic [3:0][7:0] sb_cap_set;
+  logic [15:0][6:0] a_rsp_tag;
+  logic [15:0][8:0] scale_rsp_tag;
+  logic [15:0][15:0] scale_rsp_data;
   always_comb begin
     a_returns = '0;
     sa_returns = '0;
     sb_returns = '0;
+    a_cap_set = '0;
+    sa_cap_set = '0;
+    sb_cap_set = '0;
     for (int b = 0; b < 16; b++) begin
-      logic [6:0] at;
-      logic [8:0] st;
-      at = tc_a_rd_rsp[b].tag;
-      st = tc_scale_rd_rsp[b].tag;
-      if (tc_a_rd_rsp_valid[b]) a_returns[at[4]][at[3]][b[2:0]] = 1'b1;
+      a_rsp_tag[b] = tc_a_rd_rsp[b].tag;
+      scale_rsp_tag[b] = tc_scale_rd_rsp[b].tag;
+      scale_rsp_data[b] = tc_scale_rd_rsp[b].data[32*int'(scale_rsp_tag[b][4:3])+:16];
+      if (tc_a_rd_rsp_valid[b]) a_returns[a_rsp_tag[b][4]][a_rsp_tag[b][3]][b[2:0]] = 1'b1;
       if (tc_scale_rd_rsp_valid[b]) begin
-        if (st[8]) sb_returns[st[5]][b[1:0]] = 1'b1;
-        else sa_returns[st[5]][b[2:0]] = 1'b1;
+        if (scale_rsp_tag[b][8]) sb_returns[scale_rsp_tag[b][5]][b[1:0]] = 1'b1;
+        else sa_returns[scale_rsp_tag[b][5]][b[2:0]] = 1'b1;
       end
+    end
+    for (int i = 0; i < 2; i++) begin
+      rec_t r;
+      slice_t s;
+      r = a_owner[i].rec;
+      s = b_owner[i].s;
+      if (a_owner[i].valid) begin
+        for (int h = 0; h < 2; h++) begin
+          if (&(a_rcvd_q[r[0]][h] | a_returns[r[0]][h])) a_cap_set[r][h] = 1'b1;
+        end
+        if (&(sa_rcvd_q[r[0]] | sa_returns[r[0]])) sa_cap_set[r] = 1'b1;
+      end
+      if (b_owner[i].valid && (&(sb_rcvd_q[s[0]] | sb_returns[s[0]])))
+        sb_cap_set[b_owner[i].rec][s] = 1'b1;
     end
   end
 
@@ -444,37 +470,24 @@ module openbpu4_tc_mma_engine
       sa_captured_q <= '0;
       sb_captured_q <= '0;
     end else begin
-      if (mma_admit_fire) begin
-        a_captured_q[tail_q] <= '0;
-        sa_captured_q[tail_q] <= '0;
-        sb_captured_q[tail_q] <= '0;
-      end
       a_rcvd_q <= a_rcvd_q | a_returns;
       sa_rcvd_q <= sa_rcvd_q | sa_returns;
       sb_rcvd_q <= sb_rcvd_q | sb_returns;
-      for (int i = 0; i < 2; i++) begin
-        rec_t r;
-        slice_t s;
-        r = a_owner[i].rec;
-        s = b_owner[i].s;
-        if (a_owner[i].valid) begin
-          for (int h = 0; h < 2; h++)
-            if (&(a_rcvd_q[r[0]][h] | a_returns[r[0]][h])) a_captured_q[r][h] <= 1'b1;
-          if (&(sa_rcvd_q[r[0]] | sa_returns[r[0]])) sa_captured_q[r] <= 1'b1;
+      for (int r = 0; r < 4; r++) begin
+        if (mma_admit_fire && tail_q == rec_t'(r)) begin
+          a_captured_q[r] <= a_cap_set[r];
+          sa_captured_q[r] <= sa_cap_set[r];
+          sb_captured_q[r] <= sb_cap_set[r];
+        end else begin
+          a_captured_q[r] <= a_captured_q[r] | a_cap_set[r];
+          sa_captured_q[r] <= sa_captured_q[r] | sa_cap_set[r];
+          sb_captured_q[r] <= sb_captured_q[r] | sb_cap_set[r];
         end
-        if (b_owner[i].valid && (&(sb_rcvd_q[s[0]] | sb_returns[s[0]])))
-          sb_captured_q[b_owner[i].rec][s] <= 1'b1;
       end
 
       if (tc_smem_rd_rsp_valid && !smem_rsp_tag[2])
         a_q[smem_rsp_tag[1]][4*int'(smem_rsp_tag[0])+:4] <= tc_smem_rd_rsp.data;
       for (int b = 0; b < 16; b++) begin
-        logic [6:0] at;
-        logic [8:0] st;
-        logic [15:0] scale;
-        at = tc_a_rd_rsp[b].tag;
-        st = tc_scale_rd_rsp[b].tag;
-        scale = tc_scale_rd_rsp[b].data[32*int'(st[4:3])+:16];
         if (tc_c_rd_req_valid[b] && tc_c_rd_req_ready[b])
           c_sent_q[tc_c_rd_req[b].tag[3]][b[2:0]] <= 1'b1;
         if (tc_a_rd_req_valid[b] && tc_a_rd_req_ready[b])
@@ -488,10 +501,11 @@ module openbpu4_tc_mma_engine
           c_rcvd_q[tc_c_rd_rsp[b].tag[3]][b[2:0]] <= 1'b1;
           c_q[tc_c_rd_rsp[b].tag[3]][b[2:0]] <= tc_c_rd_rsp[b].data;
         end
-        if (tc_a_rd_rsp_valid[b]) a_q[at[4]][b[2:0]][128*int'(at[3])+:128] <= tc_a_rd_rsp[b].data;
+        if (tc_a_rd_rsp_valid[b])
+          a_q[a_rsp_tag[b][4]][b[2:0]][128*int'(a_rsp_tag[b][3])+:128] <= tc_a_rd_rsp[b].data;
         if (tc_scale_rd_rsp_valid[b]) begin
-          if (st[8]) sb_q[st[5]][b[1:0]] <= scale;
-          else sa_q[st[5]][b[2:0]] <= scale;
+          if (scale_rsp_tag[b][8]) sb_q[scale_rsp_tag[b][5]][b[1:0]] <= scale_rsp_data[b];
+          else sa_q[scale_rsp_tag[b][5]][b[2:0]] <= scale_rsp_data[b];
         end
       end
       if (end_slice) begin

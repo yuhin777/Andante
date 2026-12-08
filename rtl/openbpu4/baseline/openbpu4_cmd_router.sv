@@ -73,7 +73,11 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   logic [7:0] drain_active, drain_woke, static_ok, dynamic_ok, is_window;
   logic [7:0][3:0] opcode;
   mma_cmd_t [7:0] decoded;
-  dxa_issue_req_t [7:0] resolved;
+  logic [3:0][127:0] valid_blk;
+  dxa_desc_t picked_desc;
+  logic [66:0] picked_offset;
+  logic win_read_ok, decision_park;
+  logic [31:0] decision_status;
   logic [2:0] rr_q, probe_rr_q, probe, winner;
   logic have_probe, blocked, selected, accepted, closing_q, drained;
   logic mma_idle, smem_idle;
@@ -132,23 +136,39 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
            !source_overlap(m, m.d_rg, m.d_col, d_end);
   endfunction
 
-  function automatic logic valid_sources(input mma_cmd_t m, input logic [3:0][511:0] bitmap);
-    logic c_valid, sb_valid;
+  // Pre-reduce 4-column blocks so MMA validity avoids wide slices and OOB selects.
+  always_comb begin
+    for (int rg = 0; rg < 4; rg++) begin
+      for (int blk = 0; blk < 128; blk++) begin
+        valid_blk[rg][blk] = &valid_map_i[rg][4*blk+:4];
+      end
+    end
+  end
+
+  function automatic logic valid_sources(input mma_cmd_t m, input logic [3:0][127:0] blk_map,
+      input logic [3:0][511:0] bitmap);
+    logic [127:0] c_shift, a_shift;
+    logic [511:0] sb_shift;
+    logic c_valid, a_valid, sb_valid;
+    c_shift = blk_map[m.d_rg] >> m.d_col[8:2];
+    a_shift = blk_map[m.a_rg] >> m.a_addr[8:2];
+    sb_shift = bitmap[m.sb_rg] >> m.sb_col;
     case (m.n_code)
       2'd0: begin
-        c_valid = &bitmap[m.d_rg][m.d_col+:8];
-        sb_valid = bitmap[m.sb_rg][m.sb_col];
+        c_valid = &c_shift[1:0];
+        sb_valid = sb_shift[0];
       end
       2'd1: begin
-        c_valid = &bitmap[m.d_rg][m.d_col+:16];
-        sb_valid = &bitmap[m.sb_rg][m.sb_col+:2];
+        c_valid = &c_shift[3:0];
+        sb_valid = &sb_shift[1:0];
       end
       default: begin
-        c_valid = &bitmap[m.d_rg][m.d_col+:32];
-        sb_valid = &bitmap[m.sb_rg][m.sb_col+:4];
+        c_valid = &c_shift[7:0];
+        sb_valid = &sb_shift[3:0];
       end
     endcase
-    return (!m.accum || c_valid) && (!m.a_tmem || (&bitmap[m.a_rg][m.a_addr[8:0]+:8])) &&
+    a_valid = &a_shift[1:0];
+    return (!m.accum || c_valid) && (!m.a_tmem || a_valid) &&
            (m.fmt != 2'd2 || (bitmap[m.sa_rg][m.sa_col] && sb_valid));
   endfunction
 
@@ -212,7 +232,6 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
       lines = {1'b0, dxa_pending_lines_i[slot]} + {4'd0, desc.tile_lines};
       balance = $signed({bar_tx_bytes_i[slot][24], bar_tx_bytes_i[slot]}) -
                 $signed({5'd0, lines, 7'd0});
-      resolved[w] = {desc.global_base + offset[63:0], a[15:7], desc.tile_lines, a[23], slot};
       hazard = 1'b0;
       capacity = 1'b1;
       dynamic_ok[w] = 1'b1;
@@ -220,7 +239,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
         Mma: begin
           capacity = mma_cmd_ready;
           hazard = window_hazard(decoded[w], win_active_i);
-          dynamic_ok[w] = valid_sources(decoded[w], valid_map_i);
+          dynamic_ok[w] = valid_sources(decoded[w], valid_blk, valid_map_i);
         end
         Commit: begin
           capacity = commit_req_ready;
@@ -228,7 +247,6 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
         end
         Read, Ld16, St16: begin
           hazard = !have_probe || probe != 3'(w) || blocked;
-          dynamic_ok[w] = opcode[w] != Read || valid_map_i[a[17:16]][a[8:0]];
         end
         Issue: begin
           capacity = dxa_issue_req_ready;
@@ -249,7 +267,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   assign winner = first_from(eligible, rr_q);
   assign picked = req_q[winner];
   assign cmd = opcode[winner];
-  assign accepted = selected && static_ok[winner] && dynamic_ok[winner];
+  assign picked_desc = dxa_desc_i[picked.rs1[18:16]];
+  assign picked_offset = {3'd0, picked.rs2} << picked_desc.elem_log2;
+  assign win_read_ok = (cmd != Read) || valid_map_i[picked.rs1[17:16]][picked.rs1[8:0]];
+  assign accepted = selected && static_ok[winner] && dynamic_ok[winner] && win_read_ok;
   assign mma_cmd_valid = accepted && cmd == Mma;
   assign mma_cmd = decoded[winner];
   assign mma_valid_set_en = mma_cmd_valid && mma_cmd_ready;
@@ -265,7 +286,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   assign dxa_desc_wr = {picked.rs2[2:0], picked.rs2[4:3], picked.rs2[15:6],
                         picked.rs2[47:16], picked.rs1};
   assign dxa_issue_req_valid = accepted && cmd == Issue;
-  assign dxa_issue_req = resolved[winner];
+  assign dxa_issue_req = {picked_desc.global_base + picked_offset[63:0],
+                          picked.rs1[15:7], picked_desc.tile_lines,
+                          picked.rs1[23], picked.rs1[22:19]};
   assign bar_router_req_valid = accepted && cmd >= Init && cmd <= PhaseWait;
   assign bar_router_req = {picked.funct3, winner, picked.rs1[3:0], picked.rs2[23:0]};
   assign smem_fence_fire_o = accepted && cmd == FenceSmem;
@@ -284,20 +307,11 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
         default: ;
       endcase
     end
-
-    decision = {winner, picked.rd, win_cmd_valid, park_kind != Idle,
-                accepted ? 32'd0 : 32'hffff_ffff};
-    if (bar_router_req_valid) begin
-      decision.park_warp = bar_router_rsp.park_warp;
-      decision.status = bar_router_rsp.status;
-    end
-    rsp_valid = held_valid_q;
-    rsp = held_q;
-    if (selected) begin
-      rsp_valid[winner] = 1'b1;
-      rsp[winner] = decision;
-    end
   end
+  assign decision_park = bar_router_req_valid ? bar_router_rsp.park_warp : (park_kind != Idle);
+  assign decision_status = bar_router_req_valid ? bar_router_rsp.status :
+                                                  (accepted ? 32'd0 : 32'hffff_ffff);
+  assign decision = {winner, picked.rd, win_cmd_valid, decision_park, decision_status};
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
@@ -319,13 +333,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      pending_q <= '0;
-      req_q <= '0;
-      held_q <= '0;
-      held_valid_q <= '0;
       rr_q <= '0;
       probe_rr_q <= '0;
-      drain_q <= '0;
       closing_q <= 1'b0;
       cta_clear_o <= 1'b0;
       cta_close_ack_o <= 1'b0;
@@ -339,21 +348,35 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
         else probe_rr_q <= probe;
       end
       if (selected) rr_q <= winner + 3'd1;
-      for (int w = 0; w < 8; w++) begin
-        if (req_ready[w] && req_valid[w]) begin
-          pending_q[w] <= 1'b1;
-          req_q[w] <= req[w];
+    end
+  end
+
+  for (genvar w = 0; w < 8; w++) begin : gen_warp_q
+    logic warp_hit;
+    assign warp_hit = selected && (winner == 3'(w));
+    assign rsp_valid[w] = held_valid_q[w] || warp_hit;
+    assign rsp[w] = warp_hit ? decision : held_q[w];
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        pending_q[w] <= 1'b0;
+        req_q[w] <= '0;
+        held_q[w] <= '0;
+        held_valid_q[w] <= 1'b0;
+        drain_q[w] <= Idle;
+      end else begin
+        if (req_ready[w] && req_valid[w]) req_q[w] <= req[w];
+        if (warp_hit) pending_q[w] <= 1'b0;
+        else if (req_ready[w] && req_valid[w]) pending_q[w] <= 1'b1;
+
+        if (warp_hit && !rsp_ready[w]) begin
+          held_q[w] <= decision;
+          held_valid_q[w] <= 1'b1;
+        end else if (held_valid_q[w] && rsp_ready[w]) begin
+          held_valid_q[w] <= 1'b0;
         end
-        if (held_valid_q[w] && rsp_ready[w]) held_valid_q[w] <= 1'b0;
-        if (drain_woke[w]) drain_q[w] <= Idle;
-        if (selected && winner == 3'(w)) begin
-          pending_q[w] <= 1'b0;
-          if (!rsp_ready[w]) begin
-            held_q[w] <= decision;
-            held_valid_q[w] <= 1'b1;
-          end
-          if (park_kind != Idle) drain_q[w] <= park_kind;
-        end
+
+        if (warp_hit && park_kind != Idle) drain_q[w] <= park_kind;
+        else if (drain_woke[w]) drain_q[w] <= Idle;
       end
     end
   end

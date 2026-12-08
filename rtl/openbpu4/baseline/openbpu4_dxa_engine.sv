@@ -168,7 +168,8 @@ module openbpu4_dxa_engine import openbpu4_pkg::*; (
       end
       if (dxa_l2_rd_req_valid) rd_cursor_q <= rd_idx + {2'b0, rd_fire};
       if (rd_fire) line_q[rd_idx[2:1]].sent[rd_idx[0]] <= 1'b1;
-      if (dxa_l2_rd_rsp_valid) line_q[rsp_idx[2:1]].received[rsp_idx[0]] <= 1'b1;
+      if (dxa_l2_rd_rsp_valid && !dxa_l2_rd_rsp.err)
+        line_q[rsp_idx[2:1]].received[rsp_idx[0]] <= 1'b1;
       if (dxa_smem_wr_valid) wr_cursor_q <= wr_idx + {1'b0, wr_fire};
       if (wr_fire) line_q[wr_idx].valid <= 1'b0;
       if (dxa_smem_wr_ack_valid) begin
@@ -179,17 +180,27 @@ module openbpu4_dxa_engine import openbpu4_pkg::*; (
   end
 
   always_ff @(posedge clk) begin
-    if (rst_n && dxa_l2_rd_rsp_valid) line_buf[rsp_idx[2:1]][rsp_idx[0]] <= dxa_l2_rd_rsp.data;
+    if (rst_n && dxa_l2_rd_rsp_valid && !dxa_l2_rd_rsp.err)
+      line_buf[rsp_idx[2:1]][rsp_idx[0]] <= dxa_l2_rd_rsp.data;
   end
 
 `ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!rst_n) dxa_desc_wr_valid |->
+                   dxa_desc_wr.desc.global_base[5:0] == '0 &&
+                   dxa_desc_wr.desc.tile_lines != '0 &&
+                   dxa_desc_wr.desc.tile_lines <= 10'd512 &&
+                   {21'd0, dxa_desc_wr.desc.tile_lines, 1'b0} <= dxa_desc_wr.desc.total_bursts &&
+                   dxa_desc_wr.desc.global_base >= DdrBase &&
+                   ({1'b0, dxa_desc_wr.desc.global_base} +
+                    {27'd0, dxa_desc_wr.desc.total_bursts, 6'd0}) <= {1'b1, 64'd0});
   assert property (@(posedge clk) disable iff (!rst_n) issue |->
                    dxa_issue_req.global_addr[5:0] == '0 && dxa_issue_req.tile_lines != '0 &&
                    {2'd0, dxa_issue_req.smem_row} + {1'b0, dxa_issue_req.tile_lines} <= 11'd512);
   assert property (@(posedge clk) disable iff (!rst_n)
                    dxa_l2_rd_req_valid && !dxa_l2_rd_req_ready |=>
                    dxa_l2_rd_req_valid && $stable(dxa_l2_rd_req));
-  assert property (@(posedge clk) disable iff (!rst_n) dxa_l2_rd_rsp_valid |->
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   dxa_l2_rd_rsp_valid && !dxa_l2_rd_rsp.err |->
                    line_q[rsp_idx[2:1]].valid && line_q[rsp_idx[2:1]].sent[rsp_idx[0]] &&
                    !line_q[rsp_idx[2:1]].received[rsp_idx[0]]);
   assert property (@(posedge clk) disable iff (!rst_n) dxa_smem_wr_valid && !dxa_smem_wr_ready |=>

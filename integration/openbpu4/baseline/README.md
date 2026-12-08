@@ -36,8 +36,13 @@ test/openbpu4_baseline/run.sh all
 For a separate synthesis check, run [`test/openbpu4_baseline/synth.sh`](../../../test/openbpu4_baseline/synth.sh)
 with the `openroad/orfs:latest` Docker image. It elaborates both cluster
 profiles and imports the complete XRT hierarchy into Yosys before process
-lowering. It maps the I-RAM, commit tracker and counter bank for UltraScale+
-and checks each mapped netlist. Use the Vitis build for whole-device results.
+lowering. It maps `openbpu4_iram`, `openbpu4_tc_commit_tracker`,
+`openbpu4_counters`, `openbpu4_l1d_cache`, `openbpu4_l2_cache`,
+`openbpu4_simt_core`, `openbpu4_cmd_router`, `openbpu4_tmem_fabric` and
+`openbpu4_smem_fabric` for UltraScale+ (`xcup`), runs `check -assert` and
+prints cell and RAM (`RAMB*`/`RAM*`) usage summaries. Use the Vitis build
+(with `u250/synth.xdc` applying `RAM_STYLE BLOCK` on `blackwell_banked_sram`
+for Vivado BRAM inference) for whole-device results.
 
 Each profile runs fault injection and recovery, an [eight-warp CTA followed
 by a fresh one-warp CTA](../../../test/openbpu4_baseline/smoke/smoke.S) and
@@ -121,6 +126,6 @@ Each bank contains 18 independent 32-bit words in
 [`core_perf_t`](../../../rtl/openbpu4/baseline/openbpu4_pkg.sv) order from
 least significant to most significant. The first word counts CTA releases,
 followed by DXA commands, bursts and lines, MMA commands, wide and FP4 beats,
-D words, barrier flips, commits, expected bytes, phase waits and tests,
-SMEM and GMEM fences, DXA/MMA and MMA/window overlap cycles and the inclusive
-interval from the first MMA to the last accepted global store.
+D words, barrier flips, commits, `ARRIVE_EXPECT_TX` expected bytes, phase waits
+and tests, SMEM and GMEM fences, DXA/MMA and MMA/window overlap cycles and the
+inclusive interval from the first MMA to the last accepted global store.

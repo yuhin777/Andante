@@ -86,34 +86,39 @@ module openbpu4_l2_cache
     dest_t primary;
     dest_t [NUM_CORES-1:0] secondary;
   } miss_t;
-  typedef struct packed {
-    core_t core;
-    l1d_l2_wr_req_t req;
-  } write_t;
 
   logic [Sets-1:0][3:0] valid_q;
   logic [Sets-1:0][2:0] plru_q;
-  logic [57:SetW] tags [4][Sets];
-  logic [511:0] data [4][Sets];
+  logic [3:0][Ports-1:0][57:SetW] way_tag_rd;
+  logic [3:0][511:0] way_rdata;
 
   // Separate control from the unreset payload memories. An installed line
   // can be evicted while its original data is still needed by a waiter.
   logic [15:0] live_q, ar_sent_q, returned_q, installed_q, primary_q;
   cores_t [15:0] secondary_q;
   miss_t miss_q [16];
-  logic [511:0] returned_data [16];
+  (* ram_style = "distributed" *) logic [511:0] returned_data [0:15];
+  logic returned_data_we;
+  logic [511:0] fill_rdata;
+  set_t fill_set;
   id_t ar_rr_q, held_id_q, fill_rr_q, fill_id, free_id;
   logic ar_held_q, fill, install;
   logic [15:0] can_fill;
   logic take_primary;
   cores_t take_secondary;
   dest_t [NUM_CORES-1:0] reply_dest;
-  cores_t dxa_q, l1d_q, dxa_space, l1d_space, enq_dxa, enq_l1d;
-  logic [511:0] reply_data;
+  cores_t dxa_q, l1d_q, dxa_sram_q, l1d_sram_q, dxa_space, l1d_space, enq_dxa, enq_l1d;
+  logic [1:0] hit_way_q;
+  logic [NUM_CORES-1:0][2:0] dxa_tag_q;
+  logic [NUM_CORES-1:0][511:0] dxa_data_q, l1d_data_q;
 
   logic [15:0] wr_live_q, aw_sent_q, w_sent_q;
-  write_t wr_q [16];
-  id_t wr_fifo [16];
+  logic [15:0][57:0] wr_line_q;
+  core_t [15:0] wr_core_q;
+  (* ram_style = "distributed" *) logic [575:0] wr_payload_mem [0:15];
+  logic [575:0] wr_payload_rd;
+  logic wr_payload_we;
+  id_t wr_fifo [0:15];
   id_t head_q, next_q, wr_id, free_wr;
   logic [4:0] queued_q;
   logic [NUM_CORES-1:0][4:0] wr_pending_q;
@@ -126,6 +131,7 @@ module openbpu4_l2_cache
     logic [57:0] line;
   } req_t;
   req_t requests [Ports];
+  set_t [Ports-1:0] port_idx;
   req_t grant;
   port_t arb_rr_q, grant_port;
   logic [Ports-1:0] eligible, has_miss;
@@ -185,6 +191,8 @@ module openbpu4_l2_cache
     fill = enabled && |can_fill;
     install = fill && !installed_q[fill_id];
   end
+  assign fill_set = set_t'(miss_q[fill_id].line);
+  assign fill_rdata = returned_data[fill_id];
 
   // Evaluate eligibility before arbitration. A blocked write, a full
   // destination or an exhausted miss table must not stall unrelated ports.
@@ -198,19 +206,25 @@ module openbpu4_l2_cache
                          core_t'(c), l1d_wr_req[c].line_addr};
     end
     for (int p = 0; p < Ports; p++) begin
+      port_idx[p] = set_t'(requests[p].line);
+    end
+  end
+
+  always_comb begin
+    for (int p = 0; p < Ports; p++) begin
       logic hazard;
       set_t idx;
       core_t core;
-      idx = set_t'(requests[p].line);
+      idx = port_idx[p];
       core = requests[p].core;
       hazard = 1'b0;
       has_miss[p] = 1'b0;
       match_id[p] = '0;
       for (int w = 0; w < 4; w++) begin
-        hit_vec[p][w] = valid_q[idx][w] && tags[w][idx] == requests[p].line[57:SetW];
+        hit_vec[p][w] = valid_q[idx][w] && way_tag_rd[w][p] == requests[p].line[57:SetW];
       end
       for (int i = 0; i < 16; i++) begin
-        if (wr_live_q[i] && wr_q[i].req.line_addr == requests[p].line) hazard = 1'b1;
+        if (wr_live_q[i] && wr_line_q[i] == requests[p].line) hazard = 1'b1;
         if (live_q[i] && miss_q[i].line == requests[p].line) begin
           has_miss[p] = 1'b1;
           match_id[p] = id_t'(i);
@@ -283,33 +297,86 @@ module openbpu4_l2_cache
         enq_l1d[c] = !grant.dest.dxa;
       end
     end
-    reply_data = fill ? returned_data[fill_id] : data[way][index];
+  end
+
+  for (genvar c = 0; c < NUM_CORES; c++) begin : gen_rsp_out
+    assign dxa_rd_rsp[c] = {dxa_tag_q[c], dxa_sram_q[c] ? way_rdata[hit_way_q] : dxa_data_q[c], 1'b0};
+    assign l1d_rd_rsp[c] = {l1d_sram_q[c] ? way_rdata[hit_way_q] : l1d_data_q[c], 1'b0};
   end
 
   always_ff @(posedge clk) begin
     if (!enabled) begin
       dxa_q <= '0;
       l1d_q <= '0;
+      dxa_sram_q <= '0;
+      l1d_sram_q <= '0;
+      hit_way_q <= '0;
     end else begin
       dxa_q <= (dxa_q & ~dxa_rd_rsp_ready) | enq_dxa;
       l1d_q <= (l1d_q & ~l1d_rd_rsp_ready) | enq_l1d;
+      if (read_hit) hit_way_q <= way;
       for (int c = 0; c < NUM_CORES; c++) begin
-        if (enq_dxa[c]) dxa_rd_rsp[c] <= {reply_dest[c].tag, reply_data, 1'b0};
-        if (enq_l1d[c]) l1d_rd_rsp[c] <= {reply_data, 1'b0};
+        if (enq_dxa[c]) begin
+          dxa_tag_q[c] <= reply_dest[c].tag;
+          dxa_sram_q[c] <= read_hit;
+          if (!read_hit) dxa_data_q[c] <= fill_rdata;
+        end else if (dxa_q[c] && !dxa_rd_rsp_ready[c] && dxa_sram_q[c]) begin
+          // Capture the synchronous BRAM read on the first stalled edge before a later hit overwrites it.
+          dxa_data_q[c] <= way_rdata[hit_way_q];
+          dxa_sram_q[c] <= 1'b0;
+        end else if (dxa_rd_rsp_ready[c]) begin
+          dxa_sram_q[c] <= 1'b0;
+        end
+
+        if (enq_l1d[c]) begin
+          l1d_sram_q[c] <= read_hit;
+          if (!read_hit) l1d_data_q[c] <= fill_rdata;
+        end else if (l1d_q[c] && !l1d_rd_rsp_ready[c] && l1d_sram_q[c]) begin
+          l1d_data_q[c] <= way_rdata[hit_way_q];
+          l1d_sram_q[c] <= 1'b0;
+        end else if (l1d_rd_rsp_ready[c]) begin
+          l1d_sram_q[c] <= 1'b0;
+        end
       end
     end
   end
 
   for (genvar w = 0; w < 4; w++) begin : gen_way
+    (* ram_style = "distributed" *) logic [57:SetW] tag_mem [0:Sets-1];
+    (* ram_style = "block" *) logic [511:0] data_mem [0:Sets-1];
+    logic [Ports-1:0][57:SetW] tag_rd;
+    logic [511:0] data_rdata_q;
+    logic tag_we, way_install, way_wr_hit, data_re, data_we;
+    set_t data_waddr;
+    logic [511:0] data_wdata;
+    logic [63:0] data_wstrb;
+
+    always_comb begin
+      for (int p = 0; p < Ports; p++) begin
+        tag_rd[p] = tag_mem[port_idx[p]];
+      end
+    end
+    assign way_tag_rd[w] = tag_rd;
+    assign way_rdata[w] = data_rdata_q;
+
+    assign tag_we = install && (miss_q[fill_id].way == 2'(w));
     always_ff @(posedge clk) begin
-      if (install && miss_q[fill_id].way == 2'(w)) begin
-        tags[w][set_t'(miss_q[fill_id].line)] <= miss_q[fill_id].line[57:SetW];
-        data[w][set_t'(miss_q[fill_id].line)] <= returned_data[fill_id];
-      end else if (wr_accept && hit_vec[grant_port][w]) begin
+      if (tag_we) tag_mem[fill_set] <= miss_q[fill_id].line[57:SetW];
+    end
+
+    assign way_install = install && (miss_q[fill_id].way == 2'(w));
+    assign way_wr_hit = wr_accept && hit_vec[grant_port][w];
+    assign data_re = read_hit && hit_vec[grant_port][w];
+    assign data_we = way_install || way_wr_hit;
+    assign data_waddr = way_install ? fill_set : index;
+    assign data_wdata = way_install ? fill_rdata : l1d_wr_req[grant.core].wdata;
+    assign data_wstrb = way_install ? 64'hFFFF_FFFF_FFFF_FFFF : l1d_wr_req[grant.core].wstrb;
+
+    always_ff @(posedge clk) begin
+      if (data_re) data_rdata_q <= data_mem[index];
+      if (data_we) begin
         for (int b = 0; b < 64; b++) begin
-          if (l1d_wr_req[grant.core].wstrb[b]) begin
-            data[w][index][8*b +: 8] <= l1d_wr_req[grant.core].wdata[8*b +: 8];
-          end
+          if (data_wstrb[b]) data_mem[data_waddr][8*b +: 8] <= data_wdata[8*b +: 8];
         end
       end
     end
@@ -403,7 +470,6 @@ module openbpu4_l2_cache
         end
         if (m_axi_rvalid) begin
           returned_q[m_axi_rid] <= 1'b1;
-          returned_data[m_axi_rid] <= m_axi_rdata;
         end
         if (fill) begin
           installed_q[fill_id] <= 1'b1;
@@ -416,23 +482,36 @@ module openbpu4_l2_cache
     end
   end
 
+  assign returned_data_we = rst_n && !launch_clear_i && !abort_i && m_axi_rvalid;
+  always_ff @(posedge clk) begin
+    if (returned_data_we) returned_data[m_axi_rid] <= m_axi_rdata;
+  end
+
   // AW and W are two independent obligations for the same FIFO head. An
   // early W consumes its beat exactly once, even when AW stalls into abort.
   assign wr_id = wr_fifo[head_q];
+  assign wr_payload_rd = wr_payload_mem[wr_id];
   assign m_axi_awid = wr_id;
   assign m_axi_awvalid = queued_q != 0 && !aw_sent_q[wr_id];
-  assign m_axi_awaddr = data_buffer_i + ({wr_q[wr_id].req.line_addr, 6'b0} - DdrBase);
+  assign m_axi_awaddr = data_buffer_i + ({wr_line_q[wr_id], 6'b0} - DdrBase);
   assign m_axi_awlen = 8'd0;
   assign m_axi_awsize = 3'd6;
   assign m_axi_awburst = 2'd1;
   assign m_axi_wvalid = queued_q != 0 && !w_sent_q[wr_id];
-  assign m_axi_wdata = wr_q[wr_id].req.wdata;
-  assign m_axi_wstrb = wr_q[wr_id].req.wstrb;
+  assign m_axi_wdata = wr_payload_rd[575:64];
+  assign m_axi_wstrb = wr_payload_rd[63:0];
   assign m_axi_wlast = 1'b1;
   assign m_axi_bready = 1'b1;
   assign aw_fire = m_axi_awvalid && m_axi_awready;
   assign w_fire = m_axi_wvalid && m_axi_wready;
   assign pop = queued_q != 0 && (aw_sent_q[wr_id] || aw_fire) && (w_sent_q[wr_id] || w_fire);
+
+  assign wr_payload_we = rst_n && !launch_clear_i && wr_accept;
+  always_ff @(posedge clk) begin
+    if (wr_payload_we) begin
+      wr_payload_mem[free_wr] <= {l1d_wr_req[grant.core].wdata, l1d_wr_req[grant.core].wstrb};
+    end
+  end
 
   always_ff @(posedge clk) begin
     if (!rst_n || launch_clear_i) begin
@@ -445,7 +524,8 @@ module openbpu4_l2_cache
       next_q <= '0;
     end else begin
       if (wr_accept) begin
-        wr_q[free_wr] <= {grant.core, l1d_wr_req[grant.core]};
+        wr_line_q[free_wr] <= grant.line;
+        wr_core_q[free_wr] <= grant.core;
         wr_live_q[free_wr] <= 1'b1;
         aw_sent_q[free_wr] <= 1'b0;
         w_sent_q[free_wr] <= 1'b0;
@@ -459,7 +539,7 @@ module openbpu4_l2_cache
       if (m_axi_bvalid) wr_live_q[m_axi_bid] <= 1'b0;
       for (int c = 0; c < NUM_CORES; c++) begin
         wr_pending_q[c] <= wr_pending_q[c] + 5'(wr_accept && grant.core == core_t'(c))
-                           - 5'(m_axi_bvalid && wr_q[m_axi_bid].core == core_t'(c));
+                           - 5'(m_axi_bvalid && wr_core_q[m_axi_bid] == core_t'(c));
       end
     end
   end
@@ -474,7 +554,7 @@ module openbpu4_l2_cache
   assign l2_axi_err_valid_o = read_err || write_err;
   assign l2_axi_err_is_wr_o = !read_err && write_err;
   assign l2_axi_err_addr_o = read_err ? {miss_q[m_axi_rid].line, 6'b0}
-                                      : {wr_q[m_axi_bid].req.line_addr, 6'b0};
+                                      : {wr_line_q[m_axi_bid], 6'b0};
 
 `ifndef SYNTHESIS
   assert property (@(posedge clk) disable iff (!rst_n)
@@ -497,7 +577,7 @@ module openbpu4_l2_cache
         logic [4:0] pending;
         pending = '0;
         for (int m = 0; m < 16; m++) begin
-          pending += 5'(wr_live_q[m] && wr_q[m].core == core_t'(c));
+          pending += 5'(wr_live_q[m] && wr_core_q[m] == core_t'(c));
         end
         assert (pending == wr_pending_q[c]);
       end
@@ -505,7 +585,7 @@ module openbpu4_l2_cache
       if (alloc || wr_accept) begin
         for (int i = 0; i < 16; i++) begin
           assert (!live_q[i] || miss_q[i].line != grant.line);
-          assert (!wr_live_q[i] || wr_q[i].req.line_addr != grant.line);
+          assert (!wr_live_q[i] || wr_line_q[i] != grant.line);
         end
       end
     end
