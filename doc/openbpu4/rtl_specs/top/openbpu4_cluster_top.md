@@ -76,7 +76,7 @@ All `12` OpenBPU4 modules follow one uniform clocking, handshake, and packing co
 
 3. **CTA lifecycle (`START_WARP` / `END_WARP` -> `cta_clear`):**
    - `START_WARP` launches `W = (rs1 <= 1) ? 1 : rs1` warps (`1..8`) when no CTA is active (`!cta_active_q`), initializing `SIMTMASK = 8'hFF` and assigning `THREAD_BASEID = 8 * wid` (`0..56`). A uniform `rs1 > 8` or nested `START_WARP` advances PC without allocating a CTA.
-   - Intermediate warps retiring via `END_WARP` deactivate independently. When the final active warp retires, `simt_core` asserts `cta_close_req` and keeps `cta_active_o` high through drain. The command router waits for all core async engines, fabrics and pending window/barrier waiters to drain, then pulses `cta_clear` and `cta_close_ack` together for one cycle. On that edge, the counters latch the CTA snapshot and the core clears TMEM `valid_q[3:0][511:0]`, DXA `dxa_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), all 16 barrier slots and 8 waiter entries.
+   - Intermediate warps retiring via `END_WARP` deactivate independently. When the final active warp retires, `simt_core` asserts `cta_close_req` and keeps `cta_active_o` high through drain. Once all core async engines, fabrics and pending window/barrier waiters have drained, the command router registers `cta_clear` and `cta_close_ack` high for one cycle. On the next edge, the core samples both pulses, latches the CTA snapshot and clears TMEM `valid_q[3:0][511:0]`, DXA `dxa_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), all 16 barrier slots and 8 waiter entries.
 
 <a id="memory-map"></a>
 

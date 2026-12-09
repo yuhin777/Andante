@@ -175,7 +175,8 @@ For the evaluated instruction on warp `w`, checks execute strictly in order **St
    - `cta_closing_q <= 1'b1` blocks new `req[w]` admissions (`req[w].ready = 0`).
    - Wait until **all** core queues, buffers, and fabrics report drained:
      `all_drained = (req_valid_vec == 8'h00) && (rsp_hold_valid_vec == 8'h00) && !mma_any_live_i && !commit_any_live_i && dxa_drained_i && win_drained_i && bar_drained_i && smem_drained_i && tmem_drained_i && (drain_wait_active == 8'h00)`.
-   - On the rising edge `all_drained == 1'b1`, latch per-CTA E14 counters (before reset), pulse **`cta_clear_o = 1'b1`** and **`cta_close_ack_o = 1'b1`** for `1` cycle, and clear `cta_closing_q <= 1'b0` so the next CTA can launch via `START_WARP`.
+   - On edge `e` with `cta_closing_q && all_drained`, the router clears `cta_closing_q` and registers `cta_clear_o` and `cta_close_ack_o` high for one cycle. The CTA remains active and the previous snapshot stays visible.
+   - On edge `e + 1`, the core samples both pulses. The counters include the release event, publish the [per-CTA E14 snapshot](openbpu4_cluster_top.md#u250-wrapper) and clear the accumulator. SIMT releases the CTA and the async modules clear their CTA state. If a fault cancels the release on this edge, the release count and last snapshot stay unchanged.
 
 ### Reset, drain, and SVA rules
 
