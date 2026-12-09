@@ -16,8 +16,8 @@ SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
 
 ## Build and run
 
-Use a case-sensitive checkout on the RTX 5080. Install Git, JDK 17, Mill 0.9.3,
-Verilator 5, a C++17 compiler, Python 3, GNU Make and a bare-metal RV64IMAFD
+Use a case-sensitive checkout on the RTX 5080. Install Git, GNU patch,
+Verilator 5, a C++17 compiler, Python 3.11 or later, GNU Make and a bare-metal RV64IMAFD
 toolchain with Zicsr. Run from the repository root.
 
 ```sh
@@ -27,7 +27,8 @@ test/openbpu4_baseline/run.sh all
 | Target | Coverage |
 | --- | --- |
 | `lint` | Elaborate and lint the core, four-core cluster and two-core XRT top with Verilator assertions enabled. |
-| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics and both dot widths. Includes delayed D acknowledgments, partial old-C responses and window stalls. |
+| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics, scalar FP and both dot widths. Includes blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
+| `fp-diff` | Optional Linux x86-64 differential test against Berkeley SoftFloat. Run separately from `all`. |
 | `single` | Run the one-core profile through the cluster pins. |
 | `sim` | Run the four-core profile. |
 | `fpga` | Run the two-core profile and the AXI4-Lite/preload test. |
@@ -40,7 +41,8 @@ lowering. It maps `openbpu4_iram`, `openbpu4_tc_commit_tracker`,
 `openbpu4_counters`, `openbpu4_l1d_cache`, `openbpu4_l2_cache`,
 `openbpu4_simt_core`, `openbpu4_cmd_router`, `openbpu4_tmem_fabric` and
 `openbpu4_smem_fabric` for UltraScale+ (`xcup`), runs `check -assert` and
-prints cell and RAM (`RAMB*`/`RAM*`) usage summaries. Use the Vitis build
+prints cell and RAM (`RAMB*`/`RAM*`) usage summaries. Pass `fpu` to keep the
+elaboration and hierarchy checks and map only `openbpu4_simt_fpu`. Use the Vitis build
 (with `u250/synth.xdc` applying `RAM_STYLE BLOCK` on `blackwell_banked_sram`
 for Vivado BRAM inference) for whole-device results.
 
@@ -62,17 +64,31 @@ out=build/openbpu4-baseline
 ```
 
 `JOBS` sets build parallelism. `OB4_BUILD` selects the output directory.
-`CROSS_COMPILE` defaults to `riscv64-unknown-elf-`. The
-[FPU generator](generate-fpu.sh) checks out OpenBPU3-SM at
-`ac278aba83030a5e9eae072d4fb351a00e04ce37`, initializes its pinned difftest
-submodule and applies the scalar FPU fixes from [the prototype](../openbpu3.patch)
-followed by [the baseline corrections](nutcore-fpu.patch). Both the regression
-and synthesis scripts regenerate `OpenBPU4Float.v` when either patch changes.
-Override `OPENBPU3_URL`, `DIFFTEST_URL` and
-`MILL` for mirrors or a local Mill executable. To build another harness, use
-that generated file and [files.f](../../../rtl/openbpu4/baseline/files.f)
-from the repository root. The [32-lane prototype](../README.md) has a
-separate file list and incompatible command encodings.
+`CROSS_COMPILE` defaults to `riscv64-unknown-elf-`. The [32-lane prototype](../README.md)
+has a separate file list and incompatible command encodings.
+
+## Scalar floating point
+
+[prepare-fpu.sh](prepare-fpu.sh) reads Vortex v3.0 commit
+`7fe19369587c087f902c3e2bc2add612aa910a95` from `VORTEX_SOURCE` (default
+`build/vortex`, cloned if absent). It exports the pinned sources into a private
+directory, leaving any RV32 configuration and local changes untouched. It sets
+`XLEN=FLEN=64` and selects the eight-lane [Vortex STD backend](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/fpu/VX_fpu_std.sv)
+for simulation and synthesis. The mantissa multiplies allow DSP inference.
+Subnormal arithmetic and all five RISC-V rounding modes remain enabled.
+
+The [integration patch](vortex-fpu.patch) fixes FMA alignment with a zero
+addend, tininess after rounding, the square-root remainder sign, single-precision
+division carry, narrowing overflow and integer saturation. It also disambiguates
+library macros, tree nodes and index widths for Verilator. The build regenerates
+`VortexFPU.sv` when the script or patch changes. Compile this file before
+[files.f](../../../rtl/openbpu4/baseline/files.f) so the Vortex packages are visible.
+
+Run `test/openbpu4_baseline/run.sh fp-diff` for directed and seeded random
+comparisons of FP32 and FP64 results and active-lane flags. It builds Vortex's
+pinned SoftFloat revision with `SPECIALIZE_TYPE=RISCV` in a private directory.
+It uses the Vortex submodule if initialized and otherwise clones SoftFloat.
+Set `SOFTFLOAT_SOURCE` to use another local Git checkout containing that commit.
 
 ## Execution model
 
@@ -81,9 +97,12 @@ separate file list and incompatible command encodings.
   predication. The first active lane supplies branch and CSR operands.
   Explicit mask writes can restore a zero mask. Each allocated warp must set
   up its own registers, including the stack pointer, before reading them.
-- The integer, CSR and SIMT control paths are SystemVerilog. Eight generated
-  NutCore FP lanes track ready, accepted and completed masks independently.
-  Loads retain the owner and remaining lane set per aperture. Use naturally
+- Each core has one eight-lane `VX_fpu_std`. The adapter holds one warp request
+  through acceptance, checks single-precision NaN boxes except on raw moves
+  and holds the result and active-lane flags through writeback stalls. The
+  warp's `fcsr` accrues flags on acceptance by the writeback unit. Other warps
+  can issue non-FP instructions while the FPU is busy.
+- Loads retain the owner and remaining lane set per aperture. Use naturally
   aligned scalar accesses. A misalignment raises the LSU fault.
 - Commands retire in order within a warp. A waiter remembers the response
   and wake independently. Window scoreboards allow other registers to proceed

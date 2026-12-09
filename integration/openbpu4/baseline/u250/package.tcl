@@ -6,12 +6,12 @@ set out [file join $build u250_ip]
 set ip [file join $out ip]
 file mkdir $out
 create_project -force $top [file join $out project] -part xcu250-figd2104-2L-e
+add_files -norecurse [file join $build VortexFPU.sv]
 set src [open rtl/openbpu4/baseline/files.f r]
 while {[gets $src line] >= 0} {
     if {[string trim $line] ne ""} { add_files -norecurse [string trim $line] }
 }
 close $src
-add_files -norecurse [file join $build OpenBPU4Float.v]
 add_files -fileset constrs_1 -norecurse integration/openbpu4/baseline/u250/synth.xdc
 set_property used_in_implementation false [get_files -of_objects [get_filesets constrs_1] *synth.xdc]
 set_property top $top [current_fileset]

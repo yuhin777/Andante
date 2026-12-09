@@ -101,7 +101,8 @@ Every core operates on a unified 64-bit physical address space across instructio
 Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parameter int HART_ID = 0, parameter int DOT_P = 4)` contains four core-local subsystems (`56 RAMB36` primary SRAM budget per core on U250):
 
 1. **`openbpu4_iram` (`32 KiB`, `4,096 × 64b`, `8 RAMB36`):** Synchronous instruction memory preloaded from `code_buffer` during `!core_run_en_i`, read-only during execution at `[0x8000_0000, 0x8000_8000)`.
-2. **`openbpu4_simt_core` (`NutCore`-derived RV64IMAFD_Zicsr, `SIMT_Width = 8`, `Warp_Max = 8`):**
+2. **`openbpu4_simt_core` (RV64IMAFD_Zicsr, `SIMT_Width = 8`, `Warp_Max = 8`):**
+   - One eight-lane Vortex `VX_fpu_std` accepts one scalar FP warp instruction at a time. Capture the mask, operands and resolved rounding mode on issue. Hold the issuing warp until writeback accepts the result and ORs the active lanes' exception flags into that warp's `fcsr`. Another FP instruction can issue on the following edge. Tensor dot units are independent of this FPU.
    - Exposes `mhartid` (`0xf14`) = `HART_ID` (`0..3` SIM / `0..1` FPGA), `THREAD_BASEID` (`0x00e`) = `8 * wid`, `LANE_ID`, and `SIMTMASK` (`0x00a`, reset/entry `8'hFF`; `8'h00` executes ALU/FPU/LSU/`SHFL.*` as zero-mutation no-ops while `funct7 = 0, 1` rejects `SIMTMASK != 0xFF`).
    - Executes `SHFL.{UP, DOWN, BFLY, IDX}` (`funct7 = 2`) in `1` cycle across the `8`-lane crossbar in `ALU_SIMT`.
    - Implements `1`-cycle `64 B` coalescing in `LSU` (up to `8 × 8 B` contiguous line beat), preserving strict ascending lane order (`0..7`) on bank conflicts, uncached serialization, and faults. Routes SMEM `[0x0800_0000, 0x0801_0000)` to `openbpu4_smem_fabric` and DDR `[0x1_0000_0000, ...)` to `openbpu4_l1d_cache`.

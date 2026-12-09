@@ -9,18 +9,17 @@ out=${OB4_BUILD:-"$repo/build/openbpu4-baseline"}
 mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)
 out=$OB4_BUILD
-fpu="$out/OpenBPU4Float.v"
-sources=(-f rtl/openbpu4/baseline/files.f)
+sources=("$out/VortexFPU.sv" -f rtl/openbpu4/baseline/files.f)
 common=(--assert --output-split 18000 --output-split-cfuncs 300 -j "${JOBS:-8}")
 
 prepare() {
-    "$kit/generate-fpu.sh" --if-needed
+    "$kit/prepare-fpu.sh" --if-needed
 }
 
 lint() {
     prepare
     for top in openbpu4_core_top openbpu4_cluster_top openbpu4_xrt; do
-        verilator --lint-only --assert --top-module "$top" "${sources[@]}" "$fpu"
+        verilator --lint-only --assert --top-module "$top" "${sources[@]}"
         echo "PASS lint $top"
     done
 }
@@ -35,11 +34,36 @@ bench() {
 }
 
 unit() {
+    prepare
+    bench tb_fpu fpu
     bench tb_control control
     bench tb_cache cache
     bench tb_amo amo
     bench tb_tensor tensor4 -GDOT_P=4
     bench tb_tensor tensor2 -GDOT_P=2
+}
+
+fp_diff() {
+    prepare
+    # Use the SoftFloat revision from Vortex v3.0. Build the RISC-V
+    # specialization privately, regardless of the source tree's build flags.
+    local pin=b51ef8f3201669b2288104c28546fc72532a1ea4
+    local src=${SOFTFLOAT_SOURCE:-${VORTEX_SOURCE:-$repo/build/vortex}/third_party/softfloat}
+    local sf="$out/softfloat-$pin" dir="$out/fp-diff"
+    if [[ -z ${SOFTFLOAT_SOURCE:-} && ! -e "$src/.git" ]]; then
+        src="$out/softfloat.git"
+        if [[ ! -d $src ]]; then
+            git clone --bare https://github.com/ucb-bar/berkeley-softfloat-3.git "$src"
+        fi
+    fi
+    mkdir -p "$sf"
+    git -C "$src" archive "$pin" | tar xf - -C "$sf"
+    make -C "$sf/build/Linux-x86_64-GCC" -j "${JOBS:-8}" SPECIALIZE_TYPE=RISCV
+    verilator --cc --exe --build "${common[@]}" --top-module openbpu4_simt_fpu \
+        --Mdir "$dir" -CFLAGS "-std=c++17 -I$sf/source/include" \
+        -LDFLAGS "$sf/build/Linux-x86_64-GCC/softfloat.a" \
+        "${sources[@]}" "$repo/$tb/fpu_diff.cpp"
+    "$dir/Vopenbpu4_simt_fpu"
 }
 
 profile() {
@@ -49,7 +73,7 @@ profile() {
     local sim="$dir/V$top" images="$out/images$n"
     prepare
     verilator --cc --build "${common[@]}" --top-module "$top" --Mdir "$dir" \
-        -GNUM_CORES="$n" -GDOT_P="$p" -GL2_BYTES="$l2" "${sources[@]}" "$fpu" \
+        -GNUM_CORES="$n" -GDOT_P="$p" -GL2_BYTES="$l2" "${sources[@]}" \
         --exe "$repo/$tb/cluster.cpp" -CFLAGS "-DTEST_CORES=$n"
     "$sim" faults
     bash "$tb/smoke/build.sh" "$images/smoke"
@@ -65,16 +89,17 @@ profile() {
 
 u250() {
     prepare
-    bench tb_u250 u250 "$fpu"
+    bench tb_u250 u250
 }
 
 case "${1:-all}" in
     lint) lint ;;
     unit) unit ;;
+    fp-diff) fp_diff ;;
     single) profile 1 ;;
     sim) profile 4 ;;
     fpga) profile 2; u250 ;;
     u250) u250 ;;
     all) lint; unit; profile 1; profile 4; profile 2; u250 ;;
-    *) echo "usage: $0 [lint|unit|single|sim|fpga|u250|all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [lint|unit|fp-diff|single|sim|fpga|u250|all]" >&2; exit 2 ;;
 esac
