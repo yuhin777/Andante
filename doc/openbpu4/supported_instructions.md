@@ -4,7 +4,7 @@
 
 Each core in the [OpenBPU4 cluster](proposal.md) executes a single active CTA of `1..8` warps (`wid = 0..W-1`), with `8` lanes (`0..7`) per warp and up to `64` threads per CTA per core. Both `OpenBPU4SimConfig` (`P = 4` K16 dot units per core, 4 cores per cluster) and `OpenBPU4FPGAConfig` (`P = 2` K16 dot units per core, 2 cores per cluster) expose the exact same ISA, descriptor encodings, and programmer-visible semantics; see the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) for hardware interfaces and cycle timing.
 
-All execution and synchronization namespaces are strictly core-local: warp IDs (`0..7`), integer and floating-point register files (`x0..x31`, `f0..f31`), `SIMTMASK`, Banked SMEM (`64 KiB`), TMEM (`4` row groups × `8` rows × `512` columns × `32` bits = `64 KiB`), DXA descriptors (`0..7`), barrier slots (`0..15`), the 4-record MMA command queue, the 8-entry MMA commit tracker, the 8-entry DXA FIFO, and all wait and fence operations. Any wait, barrier, or fence observes only the issuing core's work. Kernels target RV64IMAFD_Zicsr (`LP64D`): integer operands `rs1` and `rs2` are 64-bit, and 32-bit integer status or scalar results returned in `rd` are zero-extended to 64 bits (for example, `UINT32_MAX` returns `0x0000_0000_ffff_ffff`).
+All execution and synchronization namespaces are strictly core-local: warp IDs (`0..7`), integer and floating-point register files (`x0..x31`, `f0..f31`), `SIMTMASK`, Banked SMEM (`64 KiB`), TMEM (`4` row groups × `8` rows × `512` columns × `32` bits = `64 KiB`), DXA descriptors (`0..7`), barrier slots (`0..15`), the 4-record MMA command queue, the 8-entry MMA commit tracker, the 8-entry DXA FIFO, and all wait and fence operations. Any wait, barrier, or fence observes only the issuing core's work. Kernels target RV64IMAFD_Zicsr (`LP64D`): integer operands `rs1` and `rs2` are 64-bit, and 32-bit CUSTOM-2 status or scalar results returned in `rd` are zero-extended to 64 bits (for example, `UINT32_MAX` returns `0x0000_0000_ffff_ffff`).
 
 ### Identification, SIMT mask, and CTA control
 
@@ -15,8 +15,36 @@ All execution and synchronization namespaces are strictly core-local: warp IDs (
 | `THREAD_BASEID` | CSR `0x00e` (read-only) | Returns `8 * wid` in `0..56` (`0, 8, …, 56`). Adding `LANE_ID` yields the CTA-local thread ID `0..63`. |
 | `SIMTMASK` | CSR `0x00a` | 8-bit active-lane mask `[7:0]`, hardware-initialized to `0xff` on reset and `START_WARP` allocation. `0x00` means zero active lanes uniformly everywhere: ALU, FPU, LSU, and `SHFL.*` execute as masked no-ops writing zero destinations, while `CUSTOM-2` `funct7 = 0, 1` instructions reject any `SIMTMASK != 0xff` (including `0x00`) by writing `UINT32_MAX` into `rd` across all 8 lanes with zero architectural state mutation. |
 | `START_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00c`, `rs1`, `rd = x0` | With no active CTA on the core, a uniform `rs1` value of `0` or `1` allocates `1` warp, and `2..8` allocates `2..8` warps (`wid = 0..W-1`) with `SIMTMASK` initialized to `0xff`. A uniform `rs1 > 8` or a nested `START_WARP` (when a CTA is already active) advances the PC without allocating a CTA. |
-| `END_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00e`, `rs1 = x0`, `rd = x0` | Intermediate warps retire normally. On the final active warp of the CTA, `END_WARP` drains all core async queues (4-record MMA command queue, 8-entry MMA commit tracker, 8-entry DXA FIFO and four active transfers), TMEM register windows (`LD16`/`ST16`/`READ`), and parked barrier waits, then fires `cta_clear` to release the CTA and reset descriptor validity, barrier slots, commit state, and TMEM `valid_q` bits. |
+| `END_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00e`, `rs1 = x0`, `rd = x0` | Each warp waits for its own FP results and accrued flags before retiring. On the final active warp of the CTA, `END_WARP` drains all core async queues (4-record MMA command queue, 8-entry MMA commit tracker, 8-entry DXA FIFO and four active transfers), TMEM register windows (`LD16`/`ST16`/`READ`), and parked barrier waits, then fires `cta_clear` to release the CTA and reset descriptor validity, barrier slots, commit state, and TMEM `valid_q` bits. |
 | Legacy `MAT4X4` | `opcode = 0x2b` | Unmapped; traps as an illegal instruction (`mcause = 2`). |
+
+### RV64F and RV64D ordering
+
+The [tagged FP unit](rtl_specs/simt/openbpu4_simt_fpu.md) preserves the
+instruction encodings, 64-bit register precision and in-order operand
+semantics. Up to eight instructions per core can overlap, including
+independent instructions of one warp. Software needs no delay slots or
+extra fences. Hardware interlocks used sources, including the FMA addend,
+and pending destinations in both files. A mask change cannot alter an
+older result. An inactive lane keeps its old register value. A zero-mask
+FP operation contributes no exception or dirty-state update.
+
+- Single-precision results in F are NaN-boxed. An improperly boxed
+  computational input is a canonical quiet NaN. Raw moves preserve the
+  transferred bits. RV64 `FMV.X.W` and both signed and unsigned FP-to-W
+  conversions sign-extend the 32-bit result. Register f0 is writable.
+  Targeting x0 discards the data but preserves exception processing.
+- Dynamic rounding uses the issuing warp's `frm` sampled at issue. The five
+  defined rounding modes and accrued NV, DZ, OF, UF and NX flags are
+  unchanged. A reserved rounding mode on an operation that uses it
+  produces the illegal-instruction fault.
+- Reads and writes of `fflags` (0x001), `frm` (0x002), `fcsr` (0x003)
+  and `mstatus.FS` (0x300) observe older same-warp FP work before younger
+  FP issue. Writeback ORs exceptions across active lanes and sets FS Dirty.
+  FS also observes preceding FP loads and window loads. As before,
+  software initializes its registers and CSR state when reusing a warp.
+  A new launch resets the per-warp CSRs. A normal CTA transition does
+  not clear an already accrued flag.
 
 ### CUSTOM-2 (`opcode = 0x5b`) R-type instructions
 

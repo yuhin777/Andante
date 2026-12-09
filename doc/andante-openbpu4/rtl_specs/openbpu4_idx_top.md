@@ -2,7 +2,7 @@
 
 ## Description
 
-The enabled async subsystem instantiates one `openbpu4_idx_top #(parameter int unsigned DOT_P = 4)` per core. It reads a local descriptor, streams Keys through four L2 tags, borrows unused native K64 issue slots, reduces scores and publishes a list on the final SMEM ACK. The five child modules and the [integration changes](#enable-idx-delta) below target [PR #39 RTL](../../../rtl/openbpu4/baseline/). The parent hierarchy defaults to `ENABLE_IDX=0` to preserve baseline builds.
+The enabled async subsystem instantiates one `openbpu4_idx_top #(parameter int unsigned DOT_P = 4)` per core. It reads a local descriptor, streams Keys through four L2 tags, borrows unused native K64 issue slots, reduces scores and publishes a list on the final SMEM ACK. The [five children](../../../rtl/openbpu4/andante/) and [integration changes](#enable-idx-delta) use the same native core in both builds. The parent hierarchy defaults to `ENABLE_IDX=0` to preserve baseline builds.
 
 See the [architecture](../proposal.md), [instruction contract](../supported_instructions.md), [cycle model](../analysis.md), [verification plan](../verification.md) and [host register map](#csr-map). For channels with ready/valid flow control, append `_valid` and `_ready` to the payload name. The receiver drives ready. Fixed-latency responses, completion and notification pulses have no ready input.
 
@@ -121,9 +121,9 @@ All shared and internal packed structs order fields strictly **high to low (`MSB
 
 <a id="enable-idx-delta"></a>
 
-### Unified integration against PR #39
+### Unified integration with the native core
 
-The implementation reference is [the baseline file list](../../../rtl/openbpu4/baseline/files.f) at `34f28a7`. The following changes apply to one source tree. Signals below are sampled on the same rising edge at both ends. No boundary adds a queue or a clock unless explicitly listed.
+The [file list](../../../rtl/openbpu4/baseline/files.f) builds the native core and the optional Indexer. The following delta describes the IDX feature switch. The SIMT FPU, register scoreboard and writeback arbiters are common to both configurations. Signals below are sampled on the same rising edge at both ends. No boundary adds a queue or a clock unless explicitly listed.
 
 | Elaboration boundary | Required change |
 | --- | --- |
@@ -133,7 +133,7 @@ The implementation reference is [the baseline file list](../../../rtl/openbpu4/b
 | Async → router, barrier, SMEM and [tensor](../../../rtl/openbpu4/baseline/openbpu4_tensor.sv) | Pass the bit to these owners. Generate one `openbpu4_idx_top #(.DOT_P(DOT_P))` per enabled core, beside `u_tensor`. Wire every channel in the [port table](#top-ports), including all ready paths. Pass `DOT_P` to the five private children. Their other geometry and latency constants are local. They need no feature switch. Keep `DOT_P` on tensor, engine and dots. |
 | [Packages](../../../rtl/openbpu4/baseline/openbpu4_pkg.sv) and build | Packages have no per-instance parameter. Compile shared fixed-width types once in `openbpu4_pkg`, preserve [openbpu4_tensor_pkg](../../../rtl/openbpu4/baseline/openbpu4_tensor_pkg.sv). Use local packed views of `DOT_P`-dependent vectors at each endpoint. Add the reducer arithmetic and IDX sources to the common file list after their packages, before async. Keep the [patched Vortex unit](../../../integration/openbpu4/baseline/prepare-fpu.sh) first. No feature macros or duplicated baseline hierarchy. |
 
-In the disabled generate branch omit the Indexer, tie its request valids, reply ready, arrival, busy, probe results, fault and instrumentation to zero and `idx_drained_o` high. Drive unused input payloads to zero. Disable all IDX grants, locks and return valids. Keep the dot array's existing unused-ready convention. Preserve the previous request lookahead, arbitration order, cache geometry, snapshot enables, completion and AXI-Lite response codes cycle for cycle. In the integrated core, an enabled build with no IDX traffic also preserves native service order. Standalone router backpressure can block lookahead in the enabled build as specified below. No assertion in either build may sample a floating input. Update explicit named connections and the `.*` test instances in [control](../../../test/openbpu4_baseline/tb_control.sv), [cache](../../../test/openbpu4_baseline/tb_cache.sv) and [tensor](../../../test/openbpu4_baseline/tb_tensor.sv), including direct engine and dot instances. Compare the disabled build with the unmodified revision under the same stimuli.
+In the disabled generate branch omit the Indexer, tie its request valids, reply ready, arrival, busy, probe results, fault and instrumentation to zero and `idx_drained_o` high. Drive unused input payloads to zero. Disable all IDX grants, locks and return valids. Keep the dot array's existing unused-ready convention. Preserve the previous request lookahead, arbitration order, cache geometry, snapshot enables, completion and AXI-Lite response codes cycle for cycle. In the integrated core, an enabled build with no IDX traffic also preserves native service order. Standalone router backpressure can block lookahead in the enabled build as specified below. No assertion in either build may sample a floating input. Update explicit named connections and the `.*` test instances in [control](../../../test/openbpu4_baseline/tb_control.sv), [cache](../../../test/openbpu4_baseline/tb_cache.sv) and [tensor](../../../test/openbpu4_baseline/tb_tensor.sv), including direct engine and dot instances. Compare native service in disabled and enabled-idle builds under the same stimuli and FP configuration.
 
 #### Decode, ingress and retirement
 
@@ -141,7 +141,7 @@ Replace `funct7_bit` with `funct7_lo[1:0]` in `custom2_req_t`, widening 147 to 1
 
 In [SIMT](../../../rtl/openbpu4/baseline/openbpu4_simt_core.sv), extend `is_cmd` for opcode `7'h5b` from `funct7 <= 1` to also include `ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0`. Preserve the full seven-bit check in `legal`. Function 2 with `fn=0..3` stays on the [integer shuffle path](../../../rtl/openbpu4/baseline/openbpu4_int_lane.sv). All other encodings under that opcode, including disabled submit, produce `error_o=4, bad_addr_o=pc` with no router request or integer write. Recognizing submit only in `legal` would let `writes_x_1cyc` retire a shuffle result. Preserve both operand hazards, destination hazard, eight-lane uniformity checks, mask (including zero), and `cmd_hold_q` across pause until request fire. The extra low-FPR hazard applies only to native function 0 windows.
 
-Request fire advances the PC and sets SIMT `pending_q[w]`. The integrated core drives `rsp_ready='1`. It saves a response in `saved_q/answered_q` even if a higher-priority integer writer wins. Retire a submit only on `retire[w]`, using the existing all-lane `8'hff` zero-extended status write on a grant. An `x0` destination needs no grant but still waits for the decision. Until retirement, block younger instructions from that warp. Preserve `woke_q` for a parked native wait whose wake precedes writeback. Retain the SIMT pending, stable-offer and single-write assertions.
+Request fire advances the PC and sets SIMT `pending_q[w]`. The integrated core drives `rsp_ready='1`. It saves a response in `saved_q/answered_q` while another writer holds the integer port. The [writeback arbiters](../../../rtl/openbpu4/baseline/openbpu4_wb_arbiter.sv) select the command retirement class and then one ready warp, rotating the preferred requester on each grant at each level. Retire a submit only on `retire[w]`, using the existing all-lane `8'hff` zero-extended status write on a grant. An `x0` destination needs no grant but still waits for the decision. Until retirement, block younger instructions from that warp. Preserve `woke_q` for a parked native wait whose wake precedes writeback. Retain the SIMT pending, stable-offer and single-write assertions.
 
 #### Two visits in the command router
 
@@ -252,7 +252,7 @@ Preserve these boundaries in both builds. In particular, the new command, result
 
 | Implemented path | Sampling and ownership to preserve |
 | --- | --- |
-| [IRAM](../../../rtl/openbpu4/baseline/openbpu4_iram.sv), [integer lane](../../../rtl/openbpu4/baseline/openbpu4_int_lane.sv), [divider](../../../rtl/openbpu4/baseline/openbpu4_divider.sv) and [SIMT FPU](../../../rtl/openbpu4/baseline/openbpu4_simt_fpu.sv) | Preload writes one of 4,096 64-bit words. A fetch selects a 32-bit half one edge later. Keep shuffle decode and single-cycle integer writeback unchanged. The eight-lane divider and warp FPU retain independent start, busy, done and accept signals. Hold blocked results until accepted. Reset clears busy state. |
+| [IRAM](../../../rtl/openbpu4/baseline/openbpu4_iram.sv), [integer lane](../../../rtl/openbpu4/baseline/openbpu4_int_lane.sv), [divider](../../../rtl/openbpu4/baseline/openbpu4_divider.sv) and [SIMT FPU](../../../rtl/openbpu4/baseline/openbpu4_simt_fpu.sv) | Preload writes one of 4,096 64-bit words. A fetch selects a 32-bit half one edge later. Preserve the native shuffle decode and one-cycle integer path, including retry on a write-port conflict. Keep the integer divider independent. Preserve the warp FPU's eight live tags, registered request, tagged response and per-warp GPR/FPR hazards. Issue an active FP instruction only on `ready_o`. Accept a completed result on `done_o && accept_i`, retaining its record through that edge. Reset cancels outstanding tags. IDX arithmetic uses none of these ports or tags. |
 | [LSU decode](../../../rtl/openbpu4/baseline/openbpu4_lsu_decode.sv) and [two LSU ports](../../../rtl/openbpu4/baseline/openbpu4_lsu_port.sv) | Preserve all active-lane span and alignment checks, the 1,049-bit global request, 16-bit address narrowing per lane for the 665-bit SMEM request and 520-bit lane-group replies. Each aperture retains one request, one load owner and a held writeback. Allow replacement on the last accepted lane group if the request slot is free or transferring and no writeback is held. |
 | [L1D](../../../rtl/openbpu4/baseline/openbpu4_l1d_cache.sv) and AMO | Keep the 58-bit read, 513-bit reply, 634-bit write, one refill and four write-buffer slots. A pop can supply store capacity. Preserve the locked head, same-line checks and fence through L2 write drain and invalidation. IDX reads go directly to L2. Only the core's local reservation invalidation and memory-idle inputs change. |
 | [DXA](../../../rtl/openbpu4/baseline/openbpu4_dxa_engine.sv) | The eight-entry 88-bit issue FIFO can reuse a pop immediately. Allocate the four transfer records and four line slots from pre-edge free masks. Release a line on its SMEM write grant and the transfer record on its last tagged ACK. Only that ACK can debit a bound barrier. Keep both response sinks independent of IDX. |
@@ -269,7 +269,9 @@ Export router `idx_pending_o` from buffered IDX requests and `probe_valid_q`. Us
 | Async `async_idle_o` | Add `!idx_pending_o && idx_drained_o && dot_empty_o`. Preserve the four engine bit positions and core scheduler bit. The barrier bit reflects its extended drain. |
 | Async `memory_idle_o` | Require no presented IDX command (including `cmd_hold_q`), pending request, probe or job and all IDX memory work drained. Include presentation to prevent racing an AMO flush. Keep this predicate in local RV64 FENCE start, `lock_ready_o` and `release_o`. Preserve router GMEM fence precedence and cache-flush ownership. |
 
-Pause must allow held command ingress, arbitration, fetch, dot issue, reduction, publication and retirement to progress. Waiting for resume to finish an older job can deadlock a local fence or AMO. Parked warps own no datapath credits. Reads and dots have reserved sinks. Selection and publication can finish without further input. Assume finite higher-priority TC, DXA, native FP4 and WBU work, fair service of eligible requests, eventual AXI responses and software supplying promised arrivals. Strict priority gives no bound under perpetual native K64 traffic.
+The issuing warp waits for its own outstanding SIMT FP operations before `END_WARP`. By final close all FP records have retired. A status write targeting a nonzero GPR competes with FP integer results and other writers. A submit using an outstanding FP-to-integer destination as a source or destination waits through the accepting writeback edge. An unrelated FP operation may coexist with the submitted job. The native `LD16` and `ST16` hazard check covers live FP destinations in `f0..f15` as well as older windows.
+
+Pause must allow held command ingress, arbitration, fetch, dot issue, reduction, publication, FP writeback and retirement to progress. Waiting for resume to finish an older job can deadlock a local fence or AMO. Parked warps own no datapath credits. Reads and dots have reserved sinks. Selection and publication can finish without further input. Assume finite higher-priority TC, DXA, native FP4 and WBU work, fair service of eligible requests, eventual AXI responses and software supplying promised arrivals. Strict priority gives no bound under perpetual native K64 traffic.
 
 After final `END_WARP` the router registers `closing_q` on the close request and drains queued work. Sampling `closing_q && drained` at `d` produces registered `cta_close_ack_o` and `cta_clear_o` sampled at `d+1`. If already closing with only final IDX publication left at `e_ack`, drain first succeeds at `e_ack+1` and release occurs at `e_ack+2`. Capture on release and reopen scheduling afterward. A fault cancels release and snapshot. No consumer acknowledgment is required.
 
@@ -321,6 +323,8 @@ The native order is the low-to-high word order of `core_perf_t`. Indices 0..5 ar
 ### Storage budgets, register payloads, and E12/E14 counters
 
 #### Per-core `12,928 B` SRAM budget (`OpenBPU4SimConfig` & `OpenBPU4FPGAConfig`)
+
+All IDX deltas use the same native FP configuration as the disabled build. The eight shared SIMT destination records (`8 × 18` bits plus eight live bits), request and response buffering, serializer tags and writeback arbitration are common costs. Count the separate seven-stage arithmetic and its tags only in the enabled build.
 
 | Memory array | Owner | Logical geometry | Bytes/core | U250 SDP mapping (packed / conservative) |
 | --- | --- | --- | ---: | --- |
@@ -416,7 +420,7 @@ Check the following at rising edges in addition to the existing native assertion
 
 ### Module index
 
-Use the six IDX specifications together with the following native contracts. The [integration delta](#enable-idx-delta) identifies the concrete PR #39 hierarchy and takes precedence for changed behavior.
+Use the six IDX specifications together with the following native contracts. The [integration delta](#enable-idx-delta) specifies the changed behavior when enabling IDX.
 
 #### Andante-OpenBPU4 Indexer RTL specifications
 
@@ -434,6 +438,7 @@ Use the six IDX specifications together with the following native contracts. The
 | Subsystem | OpenBPU4 baseline specification | `ENABLE_IDX = 1` integration status |
 | --- | --- | --- |
 | `top` | [openbpu4_cluster_top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md), [openbpu4_cmd_router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md) | Modified (`openbpu4_pkg`, `simt_core`, `cmd_router`, `async_subsystem_top`, `core_top`, `cluster_top`, `u250_wrapper`, `openbpu4_xrt`). See [integration delta](#enable-idx-delta). |
+| `simt` | [openbpu4_simt_fpu](../../openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md) | Shared native FP execution, tag lifetime and writeback arbitration in both builds. Only the dedicated reducer has a seven-stage FP32 interface. |
 | `barrier` | [openbpu4_barrier_unit](../../openbpu4/rtl_specs/barrier/openbpu4_barrier_unit.md) | Modified (`idx_claimable_o`, `bar_parity_o`, `idx_locked_o`, locked-slot exclusion, `idx_arrive` on `e_ack`). |
 | `smem` | [openbpu4_smem_fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md) | Modified (full-row `idx_smem_rd`/`wr` ports, work-conserving `TC > DXA > IDX > LSU`, `smem_drained_o`). |
 | `tensor_core` | [openbpu4_tc_dot_array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md) | Connect via `openbpu4_tensor`. Route native empty to the engine and combined empty to teardown. |

@@ -4,6 +4,10 @@ Keep Verilator workload configurations and paired timing reports here. Select ve
 
 For baseline and Andante, record the three timestamps, both elapsed cycle counts, and each design’s clock when converting to time. Identify the sparse-path ratio and its tested scale for any E15 comparison.
 
+## OpenBPU4 scalar execution
+
+Use the [SIMT microbenchmarks](simt-fpu/) for matched instruction streams and tag sensitivity on the eight-lane core. The [analytical model](openbpu4_cycles.py) estimates prepared-input operator costs under the [documented schedules](../../../doc/andante-openbpu4/analysis.md). Neither exercise supplies complete-operator timing.
+
 ## Paired operator replays
 
 At final context lengths of 32 and 128 Ki original tokens, run the following cases on the fastest legal two-native-core schedule and on Andante. Use the same sequence positions and causal bounds for both. A prefill case uses the last 128 consecutive queries of one sequence. A decode case starts with a populated cache and computes only the final query. Report completed query positions over all required heads. Keep independent-sequence throughput as a separate measurement.

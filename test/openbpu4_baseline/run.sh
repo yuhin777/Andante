@@ -44,6 +44,7 @@ bench() {
 unit() {
     prepare
     bench "$tb/tb_fpu.sv" fpu
+    bench "$tb/tb_simt_fp.sv" simt-fp "$feature"
     bench "$tb/tb_control.sv" control "$feature"
     bench "$tb/tb_cache.sv" cache "$feature"
     bench "$tb/tb_amo.sv" amo

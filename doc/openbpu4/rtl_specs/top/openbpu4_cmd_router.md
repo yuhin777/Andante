@@ -102,6 +102,8 @@ Each response describes the decision on the selected command edge. The wait and 
 
 Each warp has one input register `req_q[w]` and one response register `rsp_hold_q[w]`. The router drives `req[w].ready = !req_q[w].valid && !cta_closing_q` and captures the request on `req[w].fire`. On selection, consume the request once and present `rsp[w].valid` and the decision independently of WBU readiness. If the response stalls, capture the entire payload and hold it unchanged until `rsp[w].fire`. Block reselection of that warp while its response is held. A delayed handshake cannot repeat any command effect.
 
+The [SIMT interlocks](../simt/openbpu4_simt_fpu.md#dependencies-and-progress) include FP-to-X producers of either command operand and of any nonzero status destination. A response can transfer while FP owns the integer write port. SIMT retains the status until the command wins a writeback grant.
+
 Before presenting `READ`, `LD16` or `ST16`, SIMT waits for any earlier synchronous response of this warp and resolves earlier same-warp writes to the nonzero `rd` and older conflicting FP accesses (`LD16` writes and `ST16` reads `f0..f15`). Hold younger issue in that warp from presentation through `rsp[w].fire`, including time spent waiting for this window's admission. On `win_cmd.fire` the [window scoreboards](../tmem/openbpu4_tmem_window.md#freg-scoreboard) take over pending FP and GPR hazards. An `is_async_win` response acknowledges dispatch without writing `rd` or rearming a busy bit, even if the asynchronous write already transferred. A rejection writes status through the synchronous path.
 
 #### Non-blocking warp eligibility (zero head-of-line blocking)

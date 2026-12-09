@@ -76,6 +76,7 @@ All `12` OpenBPU4 modules follow one uniform clocking, handshake, and packing co
 
 3. **CTA lifecycle (`START_WARP` / `END_WARP` -> `cta_clear`):**
    - `START_WARP` launches `W = (rs1 <= 1) ? 1 : rs1` warps (`1..8`) when no CTA is active (`!cta_active_q`), initializing `SIMTMASK = 8'hFF` and assigning `THREAD_BASEID = 8 * wid` (`0..56`). A uniform `rs1 > 8` or nested `START_WARP` advances PC without allocating a CTA.
+   - Before allocating a CTA, drain any pre-CTA FP instructions. A nested start never waits for peer FP traffic. A warp waits for its own live FP tags, including outstanding flag updates, before exit. The completion PC cannot declare idle with a pending FP result.
    - Intermediate warps retiring via `END_WARP` deactivate independently. When the final active warp retires, `simt_core` asserts `cta_close_req` and keeps `cta_active_o` high through drain. Once all core async engines, fabrics and pending window/barrier waiters have drained, the command router registers `cta_clear` and `cta_close_ack` high for one cycle. On the next edge, the core samples both pulses, latches the CTA snapshot and clears TMEM `valid_q[3:0][511:0]`, DXA `dxa_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), all 16 barrier slots and 8 waiter entries.
 
 <a id="memory-map"></a>
@@ -103,7 +104,7 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
 
 1. **`openbpu4_iram` (`32 KiB`, `4,096 × 64b`, `8 RAMB36`):** Synchronous instruction memory preloaded from `code_buffer` during `!core_run_en_i`, read-only during execution at `[0x8000_0000, 0x8000_8000)`.
 2. **`openbpu4_simt_core` (RV64IMAFD_Zicsr, `SIMT_Width = 8`, `Warp_Max = 8`):**
-   - One eight-lane Vortex `VX_fpu_std` accepts one scalar FP warp instruction at a time. Capture the mask, operands and resolved rounding mode on issue. Hold the issuing warp until writeback accepts the result and ORs the active lanes' exception flags into that warp's `fcsr`. Another FP instruction can issue on the following edge. Tensor dot units are independent of this FPU.
+   - The [SIMT FPU](../simt/openbpu4_simt_fpu.md) shares eight tagged slots across warps. Fetch and execute permit one independent instruction every two clocks. Sample all operands, mask and rounding on issue. Check X and F destinations through accepted writeback, which updates the originating warp's flags and FS. Rotate admission among capacity waiters and arbitrate one write per file. The optional IDX reducer and native tensor dot units consume no SIMT FP slots.
    - Exposes `mhartid` (`0xf14`) = `HART_ID` (`0..3` SIM / `0..1` FPGA), `THREAD_BASEID` (`0x00e`) = `8 * wid`, `LANE_ID`, and `SIMTMASK` (`0x00a`, reset/entry `8'hFF`; `8'h00` executes ALU/FPU/LSU/`SHFL.*` as zero-mutation no-ops while `funct7 = 0, 1` rejects `SIMTMASK != 0xFF`).
    - Executes `SHFL.{UP, DOWN, BFLY, IDX}` (`funct7 = 2`) in `1` cycle across the `8`-lane crossbar in `ALU_SIMT`.
    - Implements `1`-cycle `64 B` coalescing in `LSU` (up to `8 × 8 B` contiguous line beat), preserving strict ascending lane order (`0..7`) on bank conflicts, uncached serialization, and faults. Routes SMEM `[0x0800_0000, 0x0801_0000)` to `openbpu4_smem_fabric` and DDR `[0x1_0000_0000, ...)` to `openbpu4_l1d_cache`.
@@ -133,7 +134,7 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
 2. **First fault and abort.**
    - Cluster top latches the first fault once. For simultaneous events choose preload error first, then a core fault (lowest core ID, then lowest error code), then L2 read before write, then timeout. Core codes are `ERR_FETCH_OOB = 1`, `ERR_LSU_OOB = 2`, `ERR_MMIO = 3` and `ERR_ILLEGAL_INSTR = 4`. Record the core ID and offending PC or lane address. For preload and L2 use core ID zero, `ERR_AXI_RD_ERR = 5` or `ERR_AXI_WR_ERR = 6` and the preload device address or L2 physical line address. An invalid DXA command returns status locally without raising a cluster fault.
    - Count execution edges from the first `core_run_en_i` edge as one. If `timeout_cycles_i = N > 0` and normal completion is still false on edge `N`, latch `ERR_TIMEOUT = 7` with ID and address zero. Normal completion on the deadline wins over timeout. Any other fault on that edge wins over normal completion.
-   - Assert L2 `abort_i` on the detection edge and through failed drain. Suppress new core transfers on that edge and synchronously reset all cores, including parked waits, pending writebacks, engines, fabrics and L1D. Discard local work that L2 has not accepted. Do not synthesize an `END_WARP`, CTA release or barrier arrival. Keep the first error and already latched cluster counters outside local reset.
+   - Assert L2 `abort_i` on the detection edge and through failed drain. Suppress new core transfers on that edge and synchronously reset all cores, including the FP tag pool, pending FP requests and returns, parked waits, pending writebacks, engines, fabrics and L1D. Discard local work that L2 has not accepted. Do not synthesize an `END_WARP`, CTA release or barrier arrival. Keep the first error and already latched cluster counters outside local reset.
    - Keep the L2 master and response paths live. Finish every accepted L2 transaction, including stalled requests and partially transferred `AW`/`W` pairs, through `R` or `B`. L2 discards core replies during abort. Its error detection is independent of `abort_i`. The host must treat output from a failed run as invalid because accepted writes can still reach DDR.
 3. **Synthesizable E14 performance counter ports**
    - Each core counts events throughout a launch in `perf_counters_o`. The per-CTA bank counts from the first edge after a successful `START_WARP` allocation through the edge that samples `cta_clear`, including the drain and release events. On that edge, publish the completed bank in `per_cta_snapshot_o` before clearing the accumulator. Hold the snapshot until the next release or launch clear. A `FENCE.GMEM` accepted between CTAs increments only the run total. The cumulative MMA-to-store interval sums the intervals measured within CTAs.
@@ -165,11 +166,12 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
 
 ### Module index
 
-All `12` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` documented in [core boundary](#core-boundary)) and `9` reused Allegro primitive specifications are listed below:
+All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` documented in [core boundary](#core-boundary)) and `9` reused Allegro primitive specifications are listed below:
 
 | Subsystem | OpenBPU4 RTL specification |
 | --- | --- |
 | `top` | [openbpu4_cluster_top](openbpu4_cluster_top.md), [openbpu4_cmd_router](openbpu4_cmd_router.md) |
+| `simt` | [openbpu4_simt_fpu, issue scoreboard and writeback](../simt/openbpu4_simt_fpu.md) |
 | `smem` | [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md) |
 | `cache` | [openbpu4_l1d_cache](../cache/openbpu4_l1d_cache.md), [openbpu4_l2_cache](../cache/openbpu4_l2_cache.md) |
 | `dxa` | [openbpu4_dxa_engine](../dxa/openbpu4_dxa_engine.md) |

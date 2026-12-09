@@ -1,26 +1,48 @@
-// One warp operation at a time. Requires Vortex STD with XLEN = FLEN = 64.
-module openbpu4_simt_fpu (
+// Track each transaction from issue through architectural writeback. The live
+// destination records double as the scoreboard for the warp in decode.
+module openbpu4_simt_fpu #(
+  parameter int unsigned TAG_BITS = 3
+) (
   input  logic clk, rst_n, start_i, accept_i,
   input  logic [31:0] instr_i,
-  input  logic [2:0] frm_i,
+  input  logic [2:0] wid_i, frm_i,
   input  logic [7:0] mask_i,
   input  logic [7:0][63:0] a_i, b_i, c_i,
   output logic legal_o, src_int_o, dst_int_o, uses_b_o, uses_c_o,
-  output logic busy_o, done_o,
+  output logic ready_o, busy_o, done_o,
+  output logic warp_busy_o,
+  output logic [31:0] x_busy_o, f_busy_o,
+  output logic [2:0] wb_wid_o,
+  output logic [4:0] wb_rd_o,
+  output logic [7:0] wb_mask_o,
+  output logic wb_fp_o,
   output logic [7:0][63:0] result_o,
   output logic [4:0] flags_o
 );
   import VX_gpu_pkg::*;
 
-  typedef enum logic [1:0] {Idle, Send, WaitResult, Hold} state_t;
-  state_t state_q;
+  typedef struct packed {
+    logic [2:0] wid;
+    logic [4:0] rd;
+    logic [7:0] mask;
+    logic fp, accrue;
+  } record_t;
+  localparam int unsigned Slots = 1 << TAG_BITS;
+  record_t [Slots-1:0] records_q;
+  record_t wb;
+  logic [Slots-1:0] live_q;
+  logic [TAG_BITS-1:0] alloc_tag, req_tag_q, rsp_tag;
+  logic req_valid_q;
   logic [INST_FPU_BITS-1:0] op, op_q;
   logic [INST_FMT_BITS-1:0] fmt, fmt_q;
   logic [INST_FRM_BITS-1:0] rm, rm_q;
   logic [7:0] mask_q;
-  logic [7:0][63:0] a_q, b_q, c_q, result;
-  logic [4:0] vx_flags, flags, flags_q;
-  logic use_rm, check_a, ready, valid, has_flags;
+  logic [7:0][63:0] a_q, b_q, c_q;
+  logic [7:0][63:0] vx_result;
+  logic [4:0] vx_flags, rsp_flags_q;
+  logic [TAG_BITS-1:0] vx_tag;
+  logic vx_valid, rsp_ready;
+  logic use_rm, check_a, ready, has_flags;
   wire dbl = instr_i[25];
   wire [2:0] f3 = instr_i[14:12];
   wire [4:0] rs2 = instr_i[24:20];
@@ -110,67 +132,97 @@ module openbpu4_simt_fpu (
     return (check_box && !(&data[63:32])) ? 64'hffff_ffff_7fc0_0000 : data;
   endfunction
 
-  // The serializer can hold ready low across several batches. Keep the
-  // entire request stable until it has consumed the last batch.
-  VX_fpu_std #(.NUM_LANES(8), .TAG_WIDTH(1)) fpu (
+  // Only pre-edge free tags are allocatable. A blocked response retains its
+  // record, even for x0 (the flags and FS update are still outstanding).
+  assign busy_o = |live_q;
+  assign ready_o = !(&live_q) && (!req_valid_q || ready);
+  always_comb begin
+    alloc_tag = '0;
+    warp_busy_o = 1'b0;
+    x_busy_o = '0;
+    f_busy_o = '0;
+    for (int i = Slots-1; i >= 0; --i) begin
+      if (!live_q[i]) alloc_tag = TAG_BITS'(i);
+      if (live_q[i] && records_q[i].wid == wid_i) begin
+        warp_busy_o = 1'b1;
+        if (records_q[i].fp) f_busy_o[records_q[i].rd] = 1'b1;
+        else if (records_q[i].rd != 0) x_busy_o[records_q[i].rd] = 1'b1;
+      end
+    end
+  end
+
+  // One registered operand bundle, replaceable on backend acceptance. Each
+  // serializer carries its own tag. Register the shared round-robin winner
+  // before the WBU so a newly arriving unit cannot change a blocked reply.
+  VX_fpu_std #(.NUM_LANES(8), .TAG_WIDTH(TAG_BITS)) fpu (
     .clk(clk), .reset(!rst_n),
-    .valid_in(state_q == Send), .ready_in(ready),
-    .mask_in(mask_q), .tag_in(1'b0), .op_type(op_q), .fmt(fmt_q), .frm(rm_q),
+    .valid_in(req_valid_q), .ready_in(ready),
+    .mask_in(mask_q), .tag_in(req_tag_q), .op_type(op_q), .fmt(fmt_q), .frm(rm_q),
     .dataa(a_q), .datab(b_q), .datac(c_q),
-    .result(result), .has_fflags(has_flags), .fflags(vx_flags), .tag_out(),
-    .ready_out(1'b1), .valid_out(valid)
+    .result(vx_result), .has_fflags(has_flags), .fflags(vx_flags), .tag_out(vx_tag),
+    .ready_out(rsp_ready), .valid_out(vx_valid)
   );
+  assign rsp_ready = !done_o || accept_i;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      done_o <= 1'b0;
+    end else if (rsp_ready) begin
+      done_o <= vx_valid;
+      if (vx_valid) begin
+        result_o <= vx_result;
+        rsp_flags_q <= has_flags ? vx_flags : 5'd0;
+        rsp_tag <= vx_tag;
+      end
+    end
+  end
 
-  // Vortex has already reduced flags across active lanes. Sign injection,
-  // classification and raw moves never update architectural fflags.
-  assign flags = has_flags && (op_q != INST_FPU_MISC || rm_q >= 3'd6) ? vx_flags : 5'd0;
-
-  assign busy_o = state_q != Idle;
-  assign done_o = state_q == Hold || (state_q == WaitResult && valid);
-  assign result_o = state_q == Hold ? a_q : result;
-  assign flags_o = state_q == Hold ? flags_q : flags;
+  assign wb = records_q[rsp_tag];
+  assign wb_wid_o = wb.wid;
+  assign wb_rd_o = wb.rd;
+  assign wb_mask_o = wb.mask;
+  assign wb_fp_o = wb.fp;
+  assign flags_o = wb.accrue ? rsp_flags_q : 5'd0;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      state_q <= Idle;
+      live_q <= '0;
+      req_valid_q <= 1'b0;
     end else begin
-      case (state_q)
-        Idle: if (start_i && |mask_i) begin
-          state_q <= Send;
-          op_q <= op;
-          fmt_q <= fmt;
-          rm_q <= rm;
-          mask_q <= mask_i;
-          for (int i = 0; i < 8; ++i) begin
-            a_q[i] <= operand(a_i[i], check_a);
-            b_q[i] <= operand(b_i[i], !dbl);
-            c_q[i] <= operand(c_i[i], !dbl);
-          end
+      if (done_o && accept_i) live_q[rsp_tag] <= 1'b0;
+      if (ready) req_valid_q <= 1'b0;
+      if (start_i) begin
+        live_q[alloc_tag] <= 1'b1;
+        records_q[alloc_tag] <= {wid_i, instr_i[11:7], mask_i, !dst_int_o,
+                                 op != INST_FPU_MISC || rm >= 3'd6};
+        req_valid_q <= 1'b1;
+        req_tag_q <= alloc_tag;
+        op_q <= op;
+        fmt_q <= fmt;
+        rm_q <= rm;
+        mask_q <= mask_i;
+        for (int i = 0; i < 8; ++i) begin
+          a_q[i] <= operand(a_i[i], check_a);
+          b_q[i] <= operand(b_i[i], !dbl);
+          c_q[i] <= operand(c_i[i], !dbl);
         end
-        Send: if (ready) state_q <= WaitResult;
-        WaitResult: if (valid) begin
-          // Always drain Vortex. The first operand register is free by now
-          // and can hold a blocked response without a WBU-to-FPU ready path.
-          if (accept_i) begin
-            state_q <= Idle;
-          end else begin
-            a_q <= result;
-            flags_q <= flags;
-            state_q <= Hold;
-          end
-        end
-        Hold: if (accept_i) state_q <= Idle;
-        default: state_q <= Idle;
-      endcase
+      end
     end
   end
 
 `ifndef SYNTHESIS
+  initial assert (TAG_BITS >= 1 && TAG_BITS <= 4);
   always_ff @(posedge clk) if (rst_n) begin
-    if (start_i) assert (!busy_o);
-    if (valid) assert (state_q == WaitResult);
+    if (start_i) assert (ready_o && legal_o && |mask_i && !live_q[alloc_tag]);
+    if (req_valid_q) assert (live_q[req_tag_q]);
+    if (done_o) begin
+      assert (live_q[rsp_tag] && |wb.mask);
+      if (start_i) assert (alloc_tag != rsp_tag);
+    end
   end
   assert property (@(posedge clk) disable iff (!rst_n)
-    done_o && !accept_i |=> done_o && busy_o && $stable(result_o) && $stable(flags_o));
+    req_valid_q && !ready |=> req_valid_q &&
+      $stable({op_q, fmt_q, rm_q, req_tag_q, mask_q, a_q, b_q, c_q}));
+  assert property (@(posedge clk) disable iff (!rst_n)
+    done_o && !accept_i |=> done_o && $stable({rsp_tag, wb, result_o, flags_o}));
 `endif
 endmodule

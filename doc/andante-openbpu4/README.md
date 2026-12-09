@@ -2,7 +2,7 @@
 
 Andante overlaps sparse-attention **selection for the next job** with **attention for the current job** inside one OpenBPU4 CTA. A per-core Indexer streams MXFP4 Keys, issues two K64 halves per score on the existing dot array, selects exact winners and publishes logical IDs through a local phase barrier. Software gathers BF16 KV through the existing DXA. Each core owns its jobs from submission through output.
 
-The reference is [OpenBPU4 baseline RTL](../../rtl/openbpu4/baseline/) at `34f28a7` (PR #39). The [integration contract](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) follows the implemented hierarchy and preserves `ENABLE_IDX=0` as the default. It defines a proposed extension for MiniMax M3 MSA, DeepSeek V4 Flash CSA and reduced E14 acceptance. This directory contains specifications and analytical predictions only.
+The [OpenBPU4 core](../../rtl/openbpu4/baseline/) and [optional IDX modules](../../rtl/openbpu4/andante/) share one build. The [integration contract](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) preserves `ENABLE_IDX=0` as the default. Both configurations use the same pipelined SIMT FPU. The full MiniMax M3 MSA and DeepSeek V4 Flash CSA cycle estimates are analytical predictions. E14 uses a reduced diagnostic kernel.
 
 | Design question | Reference |
 | --- | --- |
@@ -27,8 +27,8 @@ The reference is [OpenBPU4 baseline RTL](../../rtl/openbpu4/baseline/) at `34f28
 | Reserved existing SMEM for descriptor and lists | 4,224 B | 4,224 B |
 | Cluster L2 / shared MSHRs | 256 KiB / 16 | 128 KiB / 16 |
 
-The [CSA reducer](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) uses seven-stage FP32 arithmetic at II 1. Moving the final adder passes forward by one edge preserves the earliest group intervals of 648 cycles on Sim and 1,160 on FPGA. The [native warp FPU](analysis.md#scalar-service) has a separate service model.
+The [SIMT FPU](analysis.md#scalar-service) keeps up to eight warp instructions live per core. Independent FP instructions can issue two clocks apart under the shared fetch/execute limit. Native scoring and both BF16 attention paths use this service. The [dedicated CSA reducer](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) retains seven-stage FP32 arithmetic at II 1 and earliest group intervals of 648 cycles on Sim and 1,160 on FPGA.
 
-For [128 Ki prefill](analysis.md#6-fill-steady-state-and-drain), the model predicts M3 speedups of **1.126× on Sim** and **1.149× on FPGA** against the grouped native schedule. Pricing native indexing at its cold-read or issue floor with free software selection reduces those ratios to **1.020× and 1.047×**. Shared-memory service and the native software schedule both matter. The [sensitivity study](analysis.md#sensitivity) includes a slowdown case.
+For [128 Ki prefill](analysis.md#6-fill-steady-state-and-drain), the model predicts **1.185× / 1.231×** MSA speedup and **4.696× / 4.385×** CSA speedup on Sim / FPGA against the matched native schedule. Pricing native indexing at its cold-read or issue floor with free software selection reduces those ratios to **1.041× / 1.101×** and **1.256× / 1.455×** respectively. The [sensitivity study](analysis.md#sensitivity) includes a slowdown under sustained contention.
 
 Start verification with [E14](verification.md#e14). Check exact scores, IDs, BF16 outputs, transaction counts and fresh CTA state before interpreting overlap counters. A single-job run tests the producer and its dependency. A multi-job CTA is needed to demonstrate the pipeline.

@@ -244,7 +244,45 @@ public:
         std::cout << "PASS RV64 FENCE write drain and private cache invalidation\n";
     }
 
+    void fp_abort() {
+        // Both younger requests can issue before the invalid 0/0 returns.
+        // Abort once on decode and once at the launch deadline. Relaunch
+        // without a platform reset, reuse f1 and check both f1 and fcsr.
+        for (bool timeout : {false, true}) {
+            const uint32_t program[] = {
+                0x00c0007b, // start_warp x0
+                0xf2000053, // fmv.d.x f0,x0
+                0x1a0000d3, // fdiv.d f1,f0,f0
+                0x02000153, // fadd.d f2,f0,f0
+                0x120001d3, // fmul.d f3,f0,f0
+                timeout ? 0x0000006fu : 0x0000002bu
+            };
+            Bytes code(CodeBytes);
+            std::memcpy(code.data(), program, sizeof(program));
+            launch(code, 1, timeout ? 19 : 200);
+            require(d.first_err_o == (timeout ? 7 : 4) && d.elapsed_cycles_o < 35 &&
+                    (timeout || d.err_addr_o == 0x80000014) && !d.perf_counters_o[0],
+                    "Expected abort with outstanding FP, without CTA release");
+
+            std::vector<uint32_t> clean = {0x00004297, 0xf20000d3}; // done PC, f1 = +0
+            clean.insert(clean.end(), 24, 0x00000013); // span the old divider latency
+            clean.insert(clean.end(), {
+                0xe20080d3, // fmv.x.d x1,f1
+                0x00302173, // frcsr x2
+                0x0020e0b3, // or x1,x1,x2
+                0x00008463, // beqz x1,+8
+                0x0000002b, // unexpected data or exception
+                0x00028067  // jalr x0,0(x5)
+            });
+            std::memcpy(code.data(), clean.data(), clean.size() * 4);
+            launch(code, 0, 200);
+            require(!d.first_err_o, "FP writeback or flags survived abort");
+        }
+        std::cout << "PASS in-flight FP fault, timeout and clean relaunch\n";
+    }
+
     void faults() {
+        fp_abort();
         local_fence();
         auto test = [&](std::initializer_list<uint32_t> insns, unsigned error,
                         uint64_t address, uint64_t limit = 200) {

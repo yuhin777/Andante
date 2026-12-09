@@ -59,7 +59,7 @@ test/openbpu4_baseline/run.sh fp-diff
 | Target | Coverage |
 | --- | --- |
 | `lint` | Elaborate and lint the core, four-core cluster and two-core XRT top with Verilator assertions enabled. |
-| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics, scalar FP and both dot widths. Includes blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
+| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics, scalar FP and both dot widths. Includes [SIMT dependency, saturation, writeback and restart tests](../../../test/openbpu4_baseline/tb_simt_fp.sv), blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
 | `fp-diff` | Linux x86-64 differential tests for the SIMT adapter and both concurrent seven-stage CSA leaf streams against Berkeley SoftFloat. Run separately from `all`. |
 | `single` | Run the one-core profile through the cluster pins. |
 | `sim` | Run the four-core profile. |
@@ -135,10 +135,14 @@ library macros, tree nodes and index widths for Verilator. The build regenerates
 [files.f](../../../rtl/openbpu4/baseline/files.f) so the Vortex packages are visible.
 
 Run `test/openbpu4_baseline/run.sh fp-diff` for directed and seeded random
-comparisons of FP32 and FP64 results and active-lane flags. It builds Vortex's
+comparisons of FP32 and FP64 results and active-lane flags. The mixed
+stream also checks multiple in-flight results by destination with randomized
+backpressure and cancellation. The differential test builds Vortex's
 pinned SoftFloat revision with `SPECIALIZE_TYPE=RISCV` in a private directory.
 It uses the Vortex submodule if initialized and otherwise clones SoftFloat.
 Set `SOFTFLOAT_SOURCE` to use another local Git checkout containing that commit.
+Use the [microbenchmark driver](../../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/)
+for matched program timing and the isolated capacity sweep.
 
 ## Execution model
 
@@ -147,11 +151,14 @@ Set `SOFTFLOAT_SOURCE` to use another local Git checkout containing that commit.
   predication. The first active lane supplies branch and CSR operands.
   Explicit mask writes can restore a zero mask. Each allocated warp must set
   up its own registers, including the stack pointer, before reading them.
-- Each core has one eight-lane `VX_fpu_std`. The adapter holds one warp request
-  through acceptance, checks single-precision NaN boxes except on raw moves
-  and holds the result and active-lane flags through writeback stalls. The
-  warp's `fcsr` accrues flags on acceptance by the writeback unit. Other warps
-  can issue non-FP instructions while the FPU is busy.
+- The [SIMT FPU](../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md)
+  shares eight tagged records across the warps on one eight-lane
+  `VX_fpu_std`. An independent instruction can issue every two clocks.
+  The input slot snapshots all operands and rounding. A held return
+  retains its mask and register hazard until writeback, which accrues
+  exceptions in the original warp. Dependent FP, integer, command and
+  memory instructions wait for their operands. Ordered FP CSRs and
+  `END_WARP` drain the issuing warp's outstanding FP results.
 - Loads retain the owner and remaining lane set per aperture. Use naturally
   aligned scalar accesses. A misalignment raises the LSU fault.
 - Commands retire in order within a warp. A waiter remembers the response

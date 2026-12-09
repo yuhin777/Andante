@@ -1,8 +1,10 @@
 // Round-robin warp scheduling with synchronous fetch and in-order issue per
-// warp. A busy functional unit blocks only its owner and competing users.
+// warp. The FP tag store tracks independent destinations across all warps.
 module openbpu4_simt_core import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
-  parameter bit ENABLE_IDX = 1'b0
+  parameter bit ENABLE_IDX = 1'b0,
+  // Only the isolated capacity sweep overrides the production eight slots.
+  parameter int unsigned FP_TAG_BITS = 3
 ) (
   input logic clk,
   input logic rst_n,
@@ -84,6 +86,12 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic [7:0][31:0] words;
   logic [7:0] take;
   logic fp_legal, src_int, dst_int, use_b, use_c, fp_busy, fp_done, fp_start, fp_accept;
+  logic fp_ready, fp_warp_busy, fp_csr, retry_x_q;
+  logic [31:0] fp_x_busy, fp_f_busy;
+  logic [7:0] fp_wait_q;
+  logic [2:0] fp_turn_q, fp_next;
+  logic fp_denied;
+  logic [7:0] retire_x_grant;
   logic div_start, div_done, div_busy, div_accept;
   logic sm_wb_valid, sm_wb_ready, gm_wb_valid, gm_wb_ready;
   logic [4:0] flags;
@@ -158,8 +166,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
 
     assign win_freg_rd_rsp_data[32*l +: 32] = win_rd_q;
   end
-  assign x_busy = {win_ireg_busy_i[wid], 1'b0};
-  assign f_busy = {16'b0, win_freg_busy_i[wid]};
+  assign x_busy = fp_x_busy | {win_ireg_busy_i[wid], 1'b0};
+  assign f_busy = fp_f_busy | {16'b0, win_freg_busy_i[wid]};
   // The CTA remains active while its final END_WARP drains pending work.
   assign cta_active_o = cta_q;
   assign cta_close_req_o = closing_q;
@@ -170,7 +178,6 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
 
   always_comb begin
     eligible = active_q & ~(pending_q | warp_waiting_i | smem_blocked | gmem_blocked);
-    if (fp_busy) eligible[fp_dst_q.wid] = 1'b0;
     if (div_busy) eligible[div_dst_q.wid] = 1'b0;
     chosen = rr_q;
     first = 0;
@@ -194,14 +201,39 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     .rem_i(fn[1]), .a_i(a), .b_i(b), .busy_o(div_busy), .done_o(div_done),
     .result_o(div_result)
   );
-  openbpu4_simt_fpu fpu (
+  openbpu4_simt_fpu #(.TAG_BITS(FP_TAG_BITS)) fpu (
     .clk, .rst_n, .start_i(fp_start), .accept_i(fp_accept),
-    .instr_i, .frm_i(fcsr_q[wid][7:5]),
+    .instr_i, .wid_i(wid), .frm_i(fcsr_q[wid][7:5]),
     .mask_i(mask), .a_i(src_int ? a : fa), .b_i(fb), .c_i(fc),
     .legal_o(fp_legal), .src_int_o(src_int), .dst_int_o(dst_int),
     .uses_b_o(use_b), .uses_c_o(use_c), .busy_o(fp_busy), .done_o(fp_done),
+    .ready_o(fp_ready), .warp_busy_o(fp_warp_busy),
+    .x_busy_o(fp_x_busy), .f_busy_o(fp_f_busy),
+    .wb_wid_o(fp_dst_q.wid), .wb_rd_o(fp_dst_q.rd),
+    .wb_mask_o(fp_dst_q.mask), .wb_fp_o(fp_dst_q.fp),
     .result_o(fp_result), .flags_o(flags)
   );
+
+  // Scheduling visits alone do not guarantee access to an intermittently
+  // free tag. Remember only operand-ready contenders. They retain their PC
+  // and cannot acquire a new dependency before this instruction issues.
+  always_comb begin
+    fp_next = fp_turn_q;
+    for (int i = 7; i >= 0; --i) begin
+      if (fp_wait_q[fp_turn_q + i[2:0]]) fp_next = fp_turn_q + i[2:0];
+    end
+  end
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      fp_wait_q <= '0;
+      fp_turn_q <= '0;
+    end else if (fp_start) begin
+      fp_wait_q[wid] <= 1'b0;
+      fp_turn_q <= wid + 3'd1;
+    end else if (exec_q && !cmd_hold_q && !pause_i && !done_pc && fp_denied) begin
+      fp_wait_q[wid] <= 1'b1;
+    end
+  end
 
   // Every memory instruction is validated as a vector before issue. Store
   // acceptance and data return are tracked separately for the two apertures.
@@ -276,6 +308,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign start_warp = opcode == 7'h7b && csr == 12'h00c && fn == 0 && rd == 0;
   assign end_warp = insn == 32'h00e0007b;
   assign is_csr = opcode == 7'h73;
+  assign fp_csr = is_csr && csr inside {12'h001, 12'h002, 12'h003, 12'h300};
   assign is_fp = opcode inside {7'h43, 7'h47, 7'h4b, 7'h4f, 7'h53};
   assign is_div = opcode inside {7'h33, 7'h3b} && funct7 == 1 && fn[2];
   assign command = {insn[26:25], fn, rd, mask, a == {8{a[0]}}, b == {8{b[0]}}, a[0], b[0]};
@@ -295,7 +328,14 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
              (reads_fb && f_busy[rs2]) || (is_fp && use_c && f_busy[rs3]) ||
              (writes_f && f_busy[rd]);
     if (is_cmd && funct7 == 0 && fn >= 6 && |f_busy[15:0]) hazard = 1'b1;
-    if (is_fp && fp_busy) hazard = 1'b1;
+    // Sources are captured at issue. A younger writer cannot clobber an
+    // older operand, even if the Vortex request is still backpressured.
+    fp_denied = is_fp && |mask && !hazard &&
+                (!fp_ready || (|fp_wait_q && fp_next != wid));
+    if (fp_denied) hazard = 1'b1;
+    if ((fp_csr || end_warp) && fp_warp_busy) hazard = 1'b1;
+    if (is_csr && csr == 12'h300 && |win_freg_busy_i[wid]) hazard = 1'b1;
+    if (start_warp && !cta_q && fp_busy) hazard = 1'b1;
     if (is_div && div_busy) hazard = 1'b1;
     legal = 1'b1;
     next_pc = pc + 64'd4;
@@ -360,8 +400,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     end
   end
 
-  // Loop-free WBU arbitration: async sources depend only on registered state,
-  // and 1-cycle integer issue yields via wb_stall whenever x_wbu_valid is set.
+  // The WBU takes one winner per file. AMO cannot retry. A one-cycle
+  // integer writer that lost a grant holds execute for the next X slot.
+  // The reservation never blocks a drain while the scheduler is paused.
   assign sm_wb_valid = |sm_dst.mask;
   assign gm_wb_valid = |gm_dst.mask;
 
@@ -374,28 +415,30 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign fp_x_req = fp_done && !fp_dst_q.fp && (fp_dst_q.rd != 5'd0) && (|fp_dst_q.mask);
   assign retire_x_any = |retire_x_req;
 
-  // AMO pulses for one cycle with no accept port, so give it strict priority.
   assign amo_x_grant = amo_req;
-  assign async_x_grant = !amo_req && async_req;
-  assign sm_x_grant = !amo_req && !async_req && sm_x_req;
-  assign gm_x_grant = !amo_req && !async_req && !sm_x_req && gm_x_req;
-  assign div_x_grant = !amo_req && !async_req && !sm_x_req && !gm_x_req && div_x_req;
-  assign fp_x_grant = !amo_req && !async_req && !sm_x_req && !gm_x_req &&
-                      !div_x_req && fp_x_req;
-  assign retire_x_grant_any = !amo_req && !async_req && !sm_x_req && !gm_x_req &&
-                              !div_x_req && !fp_x_req && retire_x_any;
-  assign x_wbu_valid = amo_req || async_req || sm_x_req || gm_x_req ||
-                       div_x_req || fp_x_req || retire_x_any;
+  openbpu4_wb_arbiter #(.N(6)) x_arb (
+    .clk, .rst_n, .enable_i(!amo_req && !(retry_x_q && !pause_i)),
+    .req_i({retire_x_any, fp_x_req, div_x_req, gm_x_req, sm_x_req, async_req}),
+    .grant_o({retire_x_grant_any, fp_x_grant, div_x_grant, gm_x_grant, sm_x_grant,
+              async_x_grant})
+  );
+  openbpu4_wb_arbiter #(.N(8)) retire_arb (
+    .clk, .rst_n, .enable_i(retire_x_grant_any),
+    .req_i(retire_x_req), .grant_o(retire_x_grant)
+  );
+  assign x_wbu_valid = amo_x_grant || async_x_grant || sm_x_grant || gm_x_grant ||
+                       div_x_grant || fp_x_grant || retire_x_grant_any;
 
   assign fp_f_req = fp_done && fp_dst_q.fp && (|fp_dst_q.mask);
   assign sm_f_req = sm_wb_valid && sm_dst.fp;
   assign gm_f_req = gm_wb_valid && gm_dst.fp;
   assign win_f_req = win_freg_wr_valid && (|win_freg_wr.lane_mask);
 
-  assign fp_f_grant = fp_f_req;
-  assign sm_f_grant = !fp_f_req && sm_f_req;
-  assign gm_f_grant = !fp_f_req && !sm_f_req && gm_f_req;
-  assign win_f_grant = !fp_f_req && !sm_f_req && !gm_f_req && win_f_req;
+  openbpu4_wb_arbiter #(.N(4)) f_arb (
+    .clk, .rst_n, .enable_i(1'b1),
+    .req_i({win_f_req, gm_f_req, sm_f_req, fp_f_req}),
+    .grant_o({win_f_grant, gm_f_grant, sm_f_grant, fp_f_grant})
+  );
   assign f_wbu_valid = fp_f_req || sm_f_req || gm_f_req || win_f_req;
 
   assign async_ireg_wr_ready = !async_req || async_x_grant;
@@ -408,7 +451,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   always_comb begin
     retire_win_w = 3'd0;
     for (int w = 7; w >= 0; --w) begin
-      if (retire_x_req[w]) retire_win_w = 3'(w);
+      if (retire_x_grant[w]) retire_win_w = 3'(w);
     end
   end
 
@@ -429,7 +472,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assign retire_x_req[w] = retire_ready[w] && !answer[w].is_async_win &&
                              (answer[w].rd != 5'd0);
     assign retire[w] = retire_ready[w] &&
-                       (!retire_x_req[w] || (retire_x_grant_any && (retire_win_w == 3'(w))));
+                       (!retire_x_req[w] || retire_x_grant[w]);
   end
 
   always_comb begin
@@ -521,6 +564,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       exec_q <= 1'b0;
       cmd_hold_q <= 1'b0;
       cmd_req_q <= '0;
+      retry_x_q <= 1'b0;
       idle_o <= 1'b0;
       cta_q <= 1'b0;
       closing_q <= 1'b0;
@@ -542,19 +586,22 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       end else if (exec_q && !pause_i) begin
         // Skip a resource hazard and retry when this warp next wins the grant.
         // A presented command keeps the instruction and operands until fire.
-        if (offer && is_cmd && !req_ready[wid]) begin
+        retry_x_q <= 1'b0;
+        if (wb_stall && !hazard && !done_pc && error_o == 0) begin
+          retry_x_q <= 1'b1;
+          exec_q <= 1'b1;
+        end else if (offer && is_cmd && !req_ready[wid]) begin
           cmd_hold_q <= 1'b1;
           cmd_req_q <= command;
           exec_q <= 1'b1;
         end else begin
           exec_q <= 1'b0;
         end
-        if (done_pc) idle_o <= 1'b1;
+        if (done_pc && !fp_busy) idle_o <= 1'b1;
       end
       if (issue) begin
         pc_q[wid] <= cmd_hold_q ? next_pc : target;
         if (!is_cmd && !cmd_hold_q) retired_q[wid] <= retired_q[wid] + 1'b1;
-        if (fp_start) fp_dst_q <= {wid, rd, mask, !dst_int};
         if (div_start) div_dst_q <= {wid, rd, mask, 1'b0};
         if (amo_issue_o) amo_dst_q <= {wid, rd, mask, 1'b0};
         if (!cmd_hold_q && is_csr && csr_write) begin
@@ -621,6 +668,23 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assert ((warp_woke_i & ~pending_q) == 0);
     assert (!cta_close_ack_i || (closing_q && cta_q));
     assert (!(issue && pending_q[wid]));
+    if (closing_q || idle_o || cta_close_ack_i) assert (!fp_busy && fp_wait_q == '0);
+    assert ((fp_wait_q & ~active_q) == '0);
+    if (exec_q && fp_wait_q[wid]) assert (is_fp && |mask && (fp_denied || !hazard));
+    if (issue && !cmd_hold_q && (fp_csr || end_warp)) assert (!fp_warp_busy);
+    if (fp_start) begin
+      assert (fp_ready && !(dst_int ? x_busy[rd] : f_busy[rd]));
+      assert (!(src_int ? x_busy[rs1] : f_busy[rs1]));
+      assert (!(use_b && f_busy[rs2]) && !(use_c && f_busy[rs3]));
+    end
+    if (fp_done && fp_accept) begin
+      if (fp_dst_q.fp) begin
+        assert (fp_f_grant);
+      end else if (fp_dst_q.rd != 0) begin
+        assert (fp_x_grant);
+      end
+      assert (active_q[fp_dst_q.wid]);
+    end
     assert (!(x_wbu_valid && issue && writes_x_1cyc));
     assert ($onehot0({amo_x_grant, async_x_grant, sm_x_grant, gm_x_grant,
                       div_x_grant, fp_x_grant, retire_x_grant_any, issue && writes_x_1cyc}));
