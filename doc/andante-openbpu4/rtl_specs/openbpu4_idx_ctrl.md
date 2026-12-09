@@ -10,10 +10,10 @@ Per-core Indexer controller and sequencer inside `openbpu4_idx_top #(DOT_P)` (`E
 | --- | --- | --- | --- | --- |
 | `clk` | Input | `1` bit | Core clock / reset | Rising edge samples FSM state, `desc_snap_q`, validator steps, `out_row_buf_q`, fault latch, and counters. |
 | `rst_n` | Input | `1` bit | Core clock / reset | Active-low core synchronous reset (including cluster abort); clears FSM, probe/job state, SMEM request state, and `idx_busy_o` without clearing `idx_fault_info_q`. |
-| `platform_rst_n` | Input | `1` bit | Platform reset | Active-low platform synchronous reset; clears `err_latched_q`, `idx_fault_info_q`, and cumulative perf state alongside `rst_n`. |
-| `launch_clear_i` | Input | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Single-cycle pulse on an accepted, drained launch; clears `err_latched_q`, `idx_fault_info_q`, and run-scoped counters. |
+| `platform_rst_n` | Input | `1` bit | Platform reset | Active-low synchronous platform reset. Clear `err_latched_q` and `idx_fault_info_q` independently of local reset. |
+| `launch_clear_i` | Input | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | A pulse on an accepted, drained launch clears `err_latched_q` and `idx_fault_info_q`. The cluster clears its run totals on this edge. |
 | `abort_i` | Input | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Cluster fault abort level; suppresses new SMEM, fetch, execute, reservation, and barrier actions while fault detection remains independent of `abort_i`. |
-| `cta_clear` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | `1`-cycle CTA teardown pulse asserted only when `idx_drained_o == 1'b1`; clears CTA-scoped control/snapshot state while preserving `idx_fault_info_q`. |
+| `cta_clear` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | `1`-cycle CTA teardown pulse asserted only when `idx_drained_o == 1'b1`; clears live CTA state after the cluster takes its snapshot and preserves `idx_fault_info_q`. |
 | `ddr_bytes_i` | Input | `64` bits | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#memory-map) | Static `64 B`-aligned DDR aperture size (`16 MiB .. 4 GiB`); checked in `65`-bit non-wrapping plane bounds during `ST_PROBE_CHK`. |
 | `idx_probe_req` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | `1`-cycle pulse on Visit 1 (`e_probe`) when `ST_IDLE` accepts a statically legal probe; transitions `ST_IDLE -> ST_PROBE_RD`. |
 | `idx_probe_done` | Output | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | Registered level (`ST_PROBE_WAIT`); held high once descriptor validation completes until Visit 2 (`idx_start_valid` or `idx_probe_abort`). |
@@ -34,11 +34,11 @@ Per-core Indexer controller and sequencer inside `openbpu4_idx_top #(DOT_P)` (`E
 | `grp_fetch_req` | Output (`valid`/`ready`) | [`idx_grp_req_t`](#ctrl-types) (`22` bits: `{group:16, slot:1, live:5}`) | [openbpu4_idx_fetch](openbpu4_idx_fetch.md#fetch-ports) | Transfer on `grp_fetch_req.fire`; requests group `0` (`slot 0`) on `ST_SETUP -> ST_FILL` and `group + 1` (`~slot`) when `group` starts in `ST_SCAN`. |
 | `setup_ready_i` | Input | `1` bit | [openbpu4_idx_fetch](openbpu4_idx_fetch.md#fetch-ports) | Registered level asserted after all Q value, Q scale, and CSA weight setup lines have landed in Operand SRAM. |
 | `slot_ready_i` | Input | `2` bits (`[1:0]`) | [openbpu4_idx_fetch](openbpu4_idx_fetch.md#fetch-ports) | Registered per-slot Key readiness (`slot 0`, `slot 1`); asserted when all `17` (`16` in E14) Key lines have landed. |
-| `slot_busy_i` | Input | `2` bits (`[1:0]`) | [openbpu4_idx_fetch](openbpu4_idx_fetch.md#fetch-ports) | Registered per-slot busy flags (`slot 0`, `slot 1`); set on `grp_fetch_req.fire`, cleared on `e + 1` after `slot_release` on `grp_exec_done_i` (`e`). |
+| `slot_busy_i` | Input | `2` bits (`[1:0]`) | [openbpu4_idx_fetch](openbpu4_idx_fetch.md#fetch-ports) | Registered per-slot busy flags (`slot 0`, `slot 1`); set on `grp_fetch_req.fire` and cleared by `slot_release` on `grp_exec_done_i` (`e`), first reusable at `e + 1`. |
 | `fetch_drained_i` | Input | `1` bit | [openbpu4_idx_fetch](openbpu4_idx_fetch.md#fetch-ports) | Registered-state level asserted when Setup cursor, held L2 offer, all `4` tags, and both Key slots are idle. |
 | `grp_exec_start` | Output | `1` bit | [openbpu4_idx_issue](openbpu4_idx_issue.md#issue-ports), [openbpu4_idx_reduce](openbpu4_idx_reduce.md#reduce-ports) | `1`-cycle pulse starting group `grp_exec_cfg` execution (`ST_FILL -> ST_SCAN` for group `0`, or next ready group in `ST_SCAN`). |
 | `grp_exec_cfg` | Output | [`idx_grp_req_t`](#ctrl-types) (`22` bits) | [openbpu4_idx_issue](openbpu4_idx_issue.md#issue-ports), [openbpu4_idx_reduce](openbpu4_idx_reduce.md#reduce-ports) | Sampled on `grp_exec_start` (`{group:16, slot:1, live:5}`). |
-| `grp_exec_done_i` | Input | `1` bit | [openbpu4_idx_reduce](openbpu4_idx_reduce.md#reduce-ports) | `1`-cycle pulse on edge `e` indicating active group completion (`rel 14 + 32*G` for MSA/E14 so `grp_exec_start` on `e + 1 = rel 15 + 32*G` yields exact `T_M = 16 + 32*G` cadence; `t_last + 119 <= T_C = 10 + 32*G + 128` for CSA). |
+| `grp_exec_done_i` | Input | `1` bit | [openbpu4_idx_reduce](openbpu4_idx_reduce.md#reduce-ports) | `1`-cycle pulse on edge `e` indicating active group completion (`rel 14 + 32*G` for MSA/E14 so `grp_exec_start` on `e + 1 = rel 15 + 32*G` yields exact `T_M = 16 + 32*G` cadence; `t_last + 119` for CSA, two edges of margin in the start-to-start budget when unstalled). |
 | `msa_bank_ready_i` | Input | `2` bits (`[1:0]`) | [openbpu4_idx_reduce](openbpu4_idx_reduce.md#reduce-ports) | Registered `msa_bank_free_o[1:0]`; bit `group[3]` must be `1` before starting an MSA/E14 **block-start** group (`group[2:0] == 3'd0`) into `max_bank[group[3]]`; groups `1..7` of the same block continue using the already-locked active bank. |
 | `issue_num_fault_i` | Input | [`idx_num_fault_t`](#ctrl-types) (`26` bits) | [openbpu4_idx_issue](openbpu4_idx_issue.md#issue-ports) | Detection pulse `{valid:1, group:16, lane:6, field:3}` (`field in {0, 1, 2}`); sampled independently of `abort_i`. |
 | `reduce_num_fault_i` | Input | [`idx_num_fault_t`](#ctrl-types) (`26` bits) | [openbpu4_idx_reduce](openbpu4_idx_reduce.md#reduce-ports) | Detection pulse `{valid:1, group:16, lane:6, field:3}` (`field in {3, 4}`); sampled independently of `abort_i`. |
@@ -54,9 +54,10 @@ Per-core Indexer controller and sequencer inside `openbpu4_idx_top #(DOT_P)` (`E
 | `exp_word_idx` | Input | `5` bits | [openbpu4_idx_select](openbpu4_idx_select.md#select-ports) | Word offset `0..31` within `out_row_buf_q`, valid alongside `exp_word_valid`. |
 | `exp_word_data` | Input | `32` bits | [openbpu4_idx_select](openbpu4_idx_select.md#select-ports) | Little-endian ID, `32'hffff_ffff` padding, or E14 FP32 maximum written to `out_row_buf_q[32*exp_word_idx +: 32]`. |
 | `exp_row_done_i` | Input | `1` bit | [openbpu4_idx_select](openbpu4_idx_select.md#select-ports) | `1`-cycle pulse on the final word (`exp_word_idx == 5'd31`) completing row assembly; transitions `ST_EXPORT_BUILD -> ST_EXPORT_WR`. |
-| `idx_err_valid_o` | Output | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Combinational `1`-cycle trigger (`!err_latched_q && (issue_num_fault_i.valid || reduce_num_fault_i.valid)`) raising `ERR_IDX_DATA = 4'd8` independently of `abort_i`. |
-| `idx_fault_info_o` | Output | [`idx_fault_info_t`](#ctrl-types) (`57` bits: `{cookie:32, group:16, lane:6, field:3}`) | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Latched outside core `rst_n` on first `idx_err_valid_o` (bypassed on detection edge, then held in `idx_fault_info_q`); cleared only on `!platform_rst_n || launch_clear_i`. |
-| `idx_ctrl_perf_o` | Output | [`idx_ctrl_perf_t`](#ctrl-types) (`320` bits) | [openbpu4_idx_top](openbpu4_idx_top.md#storage-and-counters) | Ten `32`-bit CTA-scoped control/SMEM/stall counters snapshotted before `cta_clear` and cleared on `!platform_rst_n || launch_clear_i` (`cta_clear` resets CTA counters). |
+| `idx_err_valid_o` | Output | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Combinational `1`-cycle trigger (`!err_latched_q && (issue_num_fault_i.valid \|\| reduce_num_fault_i.valid)`) raising `ERR_IDX_DATA = 4'd8` independently of `abort_i`. |
+| `idx_fault_info_o` | Output | [`idx_fault_info_t`](#ctrl-types) (`57` bits: `{cookie:32, group:16, lane:6, field:3}`) | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Latched outside core `rst_n` on first `idx_err_valid_o` (bypassed on detection edge, then held in `idx_fault_info_q`); cleared only on `!platform_rst_n \|\| launch_clear_i`. |
+| `idx_ctrl_perf_o` | Output | [`idx_ctrl_perf_t`](#ctrl-types) (`640` bits) | [openbpu4_idx_top](openbpu4_idx_top.md#storage-and-counters) | Ten 64-bit CTA counters. Sample before `cta_clear` and reset on `!rst_n` or `cta_clear`. |
+| `ctrl_stall_mask_o` | Output | `4` bits | `openbpu4_idx_top` | Same-edge `{waiting_for_fetch, waiting_for_sink, smem_grant, no_slot}` indications for stall attribution. |
 
 ```mermaid
 flowchart LR
@@ -95,9 +96,16 @@ All packed structs order fields strictly **high to low (`MSB..LSB`)**:
 | `idx_num_fault_t` | `valid` (`[25]`), `group` (`[24:9]`), `lane` (`[8:3]`), `field` (`[2:0]`) | `1, 16, 6, 3` | `26` |
 | `idx_csa_rsv_t` | `base_id` (`[36:5]`), `count` (`[4:0]`) | `32, 5` | `37` |
 | `idx_fault_info_t` | `cookie` (`[56:25]`), `group` (`[24:9]`), `lane` (`[8:3]`), `field` (`[2:0]`) | `32, 16, 6, 3` | `57` |
-| `idx_ctrl_perf_t` | `idx_accept_cnt` (`[319:288]`), `idx_reject_cnt` (`[287:256]`), `idx_groups_cnt` (`[255:224]`), `idx_smem_rd_cnt` (`[223:192]`), `idx_smem_wr_cnt` (`[191:160]`), `idx_smem_ack_cnt` (`[159:128]`), `idx_arrive_cnt` (`[127:96]`), `stall_setup_fetch_cycles` (`[95:64]`), `stall_sink_cycles` (`[63:32]`), `stall_smem_grant_cycles` (`[31:0]`) | `10 × 32` | `320` |
+| `idx_ctrl_perf_t` | `idx_accept_cnt` (`[639:576]`), `idx_reject_cnt` (`[575:512]`), `idx_groups_cnt` (`[511:448]`), `idx_smem_rd_cnt` (`[447:384]`), `idx_smem_wr_cnt` (`[383:320]`), `idx_smem_ack_cnt` (`[319:256]`), `idx_arrive_cnt` (`[255:192]`), `stall_setup_fetch_cycles` (`[191:128]`), `stall_sink_cycles` (`[127:64]`), `stall_smem_grant_cycles` (`[63:0]`) | `10 × 64` | `640` |
 
-- `idx_ctrl_perf_o` increments on rising edges (`rst_n && !abort_i && !idx_err_valid_o`): `idx_accept_cnt` on `idx_start_valid`; `idx_reject_cnt` on `idx_probe_abort` (paired with router Step-1 rejections in `openbpu4_idx_top`); `idx_groups_cnt` on `grp_exec_start`; `idx_smem_rd_cnt` on `idx_smem_rd_req.fire`; `idx_smem_wr_cnt` on `idx_smem_wr.fire`; `idx_smem_ack_cnt` on `idx_smem_wr_ack_valid`; `idx_arrive_cnt` on `idx_arrive_valid`; `stall_setup_fetch_cycles` in `ST_SETUP` (`!setup_ready_i`), `ST_FILL` (`!slot_ready_i[0]`), or `ST_SCAN` (`!exec_active_q && !slot_ready_i[~exec_slot_q]`); `stall_sink_cycles` when ready for group start except `!csa_rsv_ready` / `((cand_group[2:0] == 3'd0) && !msa_bank_ready_i[cand_group[3]])`; and `stall_smem_grant_cycles` on `(idx_smem_rd_req_valid && !idx_smem_rd_req_ready) || (idx_smem_wr_valid && !idx_smem_wr_ready)`.
+Count only on `rst_n && !abort_i && !cta_clear`. Increment the first seven fields on `idx_start_valid`, `idx_probe_abort`, `grp_exec_start`, `idx_smem_rd_req.fire`, `idx_smem_wr.fire`, `idx_smem_wr_ack_valid` and `idx_arrive_valid`, respectively. The router sends Step 1 rejections separately to `openbpu4_idx_top`. Never reset CTA counts at job admission.
+
+Drive `ctrl_stall_mask_o` from the same pre-edge conditions. Its first three fields increment the corresponding local stall counters. All four bits are zero on cancelled edges.
+
+- `waiting_for_fetch` covers `ST_SETUP` without `setup_ready_i`, `ST_FILL` without `slot_ready_i[0]`, or `ST_SCAN` with no active group and no ready successor slot.
+- `waiting_for_sink` covers a candidate ready to start except for CSA rank capacity or a required MSA block-start bank, and `ST_FINISH` edges waiting for reducer or selector drain.
+- `smem_grant` indicates a held descriptor read or export write without a grant.
+- `no_slot` indicates a pending group fetch blocked by an occupied Key slot, or a ready successor waiting for its own successor's Key slot under condition 3 of `ST_SCAN`. This bit carries no information about software readers of result slots.
 
 <a id="descriptor-format"></a>
 
@@ -201,8 +209,8 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
    - On `grp_fetch_req.fire`, latch `cand_group_q <= 16'd0`, `cand_slot_q <= 1'b0`, `exec_active_q <= 1'b0`, `fetch_req_pending_q <= 1'b0`, and transition **`ST_SETUP -> ST_FILL`**.
 3. **`ST_FILL -> ST_SCAN`:**
    - Wait in `ST_FILL` for group `0` (`slot 0`):
-     - Require `slot_ready_i[0] == 1'b1`, AND
-     - If `mode == 2'd1` (`CSA`): assert `csa_rsv_valid = 1'b1` with `csa_rsv_payload = {base_id: 32'd0, count: live(0)}` once `slot_ready_i[0]` holds (holding stable until `csa_rsv_ready == 1'b1`), and proceed on `csa_rsv.fire`;
+     - Require `slot_ready_i[0] && issue_drained_i`.
+     - If `mode == 2'd1` (`CSA`): assert `csa_rsv_valid = 1'b1` with `csa_rsv_payload = {base_id: 32'd0, count: live(0)}` once both conditions hold (holding stable until `csa_rsv_ready == 1'b1`), and proceed on `csa_rsv.fire`;
      - If `mode inside {2'd0, 2'd2}` (`MSA`/`E14`): require `msa_bank_ready_i[0] == 1'b1` (`max_bank[0]` free).
    - On that start edge:
      - Pulse `grp_exec_start = 1'b1` with `grp_exec_cfg = {group: 16'd0, slot: 1'b0, live: live(0)}`.
@@ -216,14 +224,15 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
      - If `exec_group_q + 16'd1 == total_groups`, transition **`ST_SCAN -> ST_FINISH`** on edge `e`.
    - **Next group start (`!exec_active_q`, `next_grp = exec_group_q + 16'd1 < total_groups`, `next_slot = ~exec_slot_q`):**
      - Require ALL four pre-edge conditions:
-       1. `!exec_active_q` (prior group retired at `e`, so earliest next-group start is `e + 1`),
+       1. `!exec_active_q && issue_drained_i` (the prior group retired at `e`, so the earliest next start is `e + 1`),
        2. `slot_ready_i[next_slot] == 1'b1` (prefetched Keys in `~slot` complete),
        3. `!(next_grp + 16'd1 < total_groups) || (!slot_busy_i[exec_slot_q] && !fetch_req_pending_q)` (when `group + 2 < total_groups`, alternate slot `slot` must already report `!slot_busy_i[slot]`, guaranteed from `e + 1` onward after `slot_release` on `e`),
-       4. Sink readiness: in `CSA`, assert `csa_rsv_valid = 1'b1` (`{base_id: {12'd0, next_grp, 4'd0}, count: live(next_grp)}`) once (1)–(3) hold and proceed on `csa_rsv_ready == 1'b1`; in `MSA`/`E14`, require `(next_grp[2:0] != 3'd0) || msa_bank_ready_i[next_grp[3]] == 1'b1` (only block-start groups with `group[2:0] == 3'd0` acquire a free `max_bank`; groups `1..7` proceed into the already-locked bank). With `grp_exec_done_i` + `slot_release` pulsing on `rel 14 + 32*G`, `openbpu4_idx_ctrl` sees `!exec_active_q`, `issue_drained_i`, `!slot_busy_i[exec_slot_q]`, and `(next_grp[2:0] != 3'd0) || msa_bank_ready_i[next_grp[3]]` on the single handoff edge `rel 15 + 32*G` and pulses the next `grp_exec_start` on `rel 15 + 32*G` (`16 + 32*G` exact start-to-start MSA group cadence).
+       4. Sink readiness: in `CSA`, assert `csa_rsv_valid = 1'b1` (`{base_id: {12'd0, next_grp, 4'd0}, count: live(next_grp)}`) once (1)–(3) hold and proceed on `csa_rsv_ready == 1'b1`; in `MSA`/`E14`, require `(next_grp[2:0] != 3'd0) || msa_bank_ready_i[next_grp[3]] == 1'b1` (only block-start groups with `group[2:0] == 3'd0` acquire a free `max_bank`; groups `1..7` proceed into the already-locked bank). For MSA/E14 with a ready successor and no stalls, `grp_exec_done_i` and `slot_release` pulse on `rel 14 + 32*G`. `openbpu4_idx_ctrl` sees `!exec_active_q`, `issue_drained_i`, `!slot_busy_i[exec_slot_q]`, and `(next_grp[2:0] != 3'd0) || msa_bank_ready_i[next_grp[3]]` on the single handoff edge `rel 15 + 32*G` and pulses the next `grp_exec_start` on `rel 15 + 32*G` (`16 + 32*G` exact start-to-start MSA group cadence).
      - On that start edge (`>= e + 1`):
        - Pulse `grp_exec_start = 1'b1` with `grp_exec_cfg = {group: next_grp, slot: next_slot, live: live(next_grp)}`.
        - Update `exec_group_q <= next_grp`, `exec_slot_q <= next_slot`, `exec_active_q <= 1'b1`.
        - If `next_grp + 16'd1 < total_groups` (`group + 2 < total_groups`): immediately issue `grp_fetch_req` for `{group: next_grp + 16'd1, slot: ~next_slot, live: live(next_grp + 1)}` (holding in `fetch_req_pending_q` if `!grp_fetch_req_ready`).
+   - **CSA spacing.** From `grp_exec_start` at `s`, relative edge 0 is `s + 1`. The last high fire is `s + 10 + 32*G`, then `t_last` is six edges later. Retire on `t_last + 119` and start a ready successor one edge later. With no stalls this gives `136 + 32*G` edges between starts (648 Sim, 1,160 FPGA). The model budgets `138 + 32*G` without inserting two idle cycles.
 5. **`ST_FINISH -> ST_EXPORT_BUILD`:**
    - Wait in `ST_FINISH` until `fetch_drained_i && issue_drained_i && reduce_drained_i && select_drained_i` (all outstanding L2 tags, dot beats, reductions, MSA block updates, and CSA 16-bin radix merges quiescent in Winner SRAM `W`).
    - Transition **`ST_FINISH -> ST_EXPORT_BUILD`** with `row_idx_q <= 4'd0`, `exp_started_q <= 1'b0`, `exp_word_mask_q <= 32'd0`, and `wr_granted_q <= 1'b0`.
@@ -255,10 +264,9 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
 ### Live numeric fault combiner and `57`-bit fault latch
 
 1. **Combinational priority combiner (independent of `abort_i`):**
-   - `issue_num_fault_i` reports live `Q scale` (`field = 3'd0`), `K scale` (`3'd1`), or `weight` (`3'd2`) faults detected strictly when consumed in `openbpu4_idx_issue` (never on prefetched L2 replies). `reduce_num_fault_i` reports live `dot` (`3'd3`) or `reduction` (`3'd4`) nonfinite results on capture in `openbpu4_idx_reduce`.
-   - Combine both channels **independently of `abort_i`**. When both `issue_num_fault_i.valid` and `reduce_num_fault_i.valid` assert on the same rising edge, select the minimum `25`-bit unsigned tuple `{group, lane, field}` (`lowest group`, then `lowest lane`, then `lowest field` `0..4`):
+   - `issue_num_fault_i` reports live `Q scale` (`field = 3'd0`), `K scale` (`3'd1`), or `weight` (`3'd2`) faults on [`would_fire`](openbpu4_idx_issue.md#live-fault-checks), the issue decision before abort suppression. This path ignores prefetched L2 replies. `reduce_num_fault_i` reports live `dot` (`3'd3`) or `reduction` (`3'd4`) nonfinite results on capture in `openbpu4_idx_reduce`.
+   - Evaluate both channels independently of `abort_i` and abort-driven core reset. A clean candidate drives zero valid. A fault cancels the actual beat transfer on the detection edge. When both `issue_num_fault_i.valid` and `reduce_num_fault_i.valid` assert on the same rising edge, select the minimum `25`-bit unsigned tuple `{group, lane, field}` (`lowest group`, then `lowest lane`, then `lowest field` `0..4`):
      ```systemverilog
-     both_fault     = issue_num_fault_i.valid && reduce_num_fault_i.valid;
      pick_issue     = issue_num_fault_i.valid && (!reduce_num_fault_i.valid ||
                       ({issue_num_fault_i.group, issue_num_fault_i.lane, issue_num_fault_i.field} <=
                        {reduce_num_fault_i.group, reduce_num_fault_i.lane, reduce_num_fault_i.field}));
@@ -267,7 +275,7 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
      ```
 2. **First-fault `57`-bit latch outside local core reset:**
    - On the first detection edge (`idx_err_valid_o == 1'b1`), latch `err_latched_q <= 1'b1` and `idx_fault_info_q <= {desc_snap_q[127:96], win_fault.group, win_fault.lane, win_fault.field}` (`57` bits: `{cookie:32, group:16, lane:6, field:3}`).
-   - Drive `idx_fault_info_o = err_latched_q ? idx_fault_info_q : {desc_snap_q[127:96], win_fault.group, win_fault.lane, win_fault.field}` so `openbpu4_cluster_top` can capture `idx_fault_info_o` on either the detection edge or after abort drain (paired with `ERR_IDX_DATA = 4'd8` and `err_addr = 64'h0000_0000_0800_ff80` in the core-fault tier).
+   - Drive `idx_fault_info_o = idx_err_valid_o ? {desc_snap_q[127:96], win_fault.group, win_fault.lane, win_fault.field} : idx_fault_info_q`. Only the detection edge bypasses the register. The output is zero before the first fault even when an unreset descriptor still contains a prior cookie. The cluster samples this tuple on the winning edge with `ERR_IDX_DATA = 4'd8` and `err_addr = 64'h0000_0000_0800_ff80`.
    - **Reset scoping:** `err_latched_q` and `idx_fault_info_q` reset **ONLY on `!platform_rst_n || launch_clear_i`**. They are **preserved** across core-local `rst_n` (including cluster abort) and across `cta_clear`.
    - **Same-edge action suppression:** Whenever `idx_err_valid_o || abort_i`, combinationally suppress `idx_smem_rd_req_valid`, `idx_smem_wr_valid`, `grp_fetch_req_valid`, `grp_exec_start`, `csa_rsv_valid`, `exp_row_start`, `idx_arrive_valid`, and `job_init_valid` (`0`) on that exact edge while core `rst_n` / abort clears active job state and Cluster L2 finishes in-flight AXI4 traffic.
 
@@ -275,8 +283,8 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
 
 - **Reset hierarchy:**
   - **`!rst_n`** (core synchronous reset, including cluster abort): clears `state_q <= ST_IDLE`, `probe_done_q`, `probe_ok_q`, `probe_rd_sent_q`, `probe_chk_step_q`, `probe_acc_ok_q`, `idx_busy_q`, `active_*_q`, `exec_active_q`, `exec_group_q`, `exec_slot_q`, `fetch_req_pending_q`, `row_idx_q`, `exp_last_row_q`, `exp_started_q`, `exp_word_mask_q`, and `wr_granted_q` to `0` (`desc_snap_q` and `out_row_buf_q` payloads may stay unreset behind invalid state; `err_latched_q` and `idx_fault_info_q` are **not** reset by `rst_n`).
-  - **`!platform_rst_n || launch_clear_i`**: synchronously clears `err_latched_q <= 1'b0`, `idx_fault_info_q <= 57'd0`, and run-level counters.
-  - **`cta_clear`**: asserts only when `idx_drained_o == 1'b1`; clears CTA-scoped control/counter snapshots while preserving `err_latched_q` and `idx_fault_info_q`.
+  - **`!platform_rst_n || launch_clear_i`** synchronously clears `err_latched_q <= 1'b0` and `idx_fault_info_q <= 57'd0`. The cluster resets run totals on these same events.
+  - **`cta_clear`**: asserts only when `idx_drained_o == 1'b1`; clears live CTA state after capture and preserves `err_latched_q` and `idx_fault_info_q`.
 - **`idx_drained_o` definition:**
   ```systemverilog
   idx_drained_o = (state_q == ST_IDLE) && !idx_busy_q && !probe_done_q &&
@@ -285,17 +293,18 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
                   fetch_drained_i && issue_drained_i &&
                   reduce_drained_i && select_drained_i;
   ```
-- **SVA assertions (checked on every rising edge under `rst_n == 1'b1` unless noted):**
+- **Rising-edge assertions.** Cancel normal transfer and progress obligations when reset or abort intervenes. Check fault detection, suppression and metadata in rules 9 and 11 even on the edge where abort drives `rst_n` low.
   1. `idx_probe_req |-> (state_q == ST_IDLE) && !idx_busy_o` and `idx_busy_o |-> !(state_q inside {ST_PROBE_RD, ST_PROBE_CHK, ST_PROBE_WAIT})`.
   2. `(state_q == ST_IDLE) && idx_probe_req |-> !idx_smem_rd_req_valid`, and `idx_smem_rd_req_valid |-> (state_q == ST_PROBE_RD) && !probe_rd_sent_q && (idx_smem_rd_req_row == 9'd511)`.
   3. `idx_probe_done && !(idx_start_valid || idx_probe_abort) |=> idx_probe_done && $stable(idx_probe_ok)`.
   4. `!(idx_smem_rd_req_valid && idx_smem_wr_valid)`, `idx_smem_wr_valid |-> (state_q == ST_EXPORT_WR) && !wr_granted_q`, and stalled SMEM valid/payload remain `$stable` until `.fire` (or `!rst_n || abort_i || idx_err_valid_o`).
   5. `(state_q == ST_EXPORT_WR) && idx_smem_wr.fire |-> !idx_arrive_valid`; `(state_q == ST_PUBLISH) && idx_smem_wr_ack_valid && !abort_i && !idx_err_valid_o |-> idx_arrive_valid && (idx_arrive_slot == active_slot_q)` and `|=> (state_q == ST_IDLE) && !idx_busy_o`.
   6. `idx_start_valid && (job_cfg.live_keys_j == 20'd0) && !abort_i && !idx_err_valid_o |=> (state_q == ST_EXPORT_BUILD)` with zero `grp_fetch_req_valid`, zero `grp_exec_start`, and zero `csa_rsv_valid`.
-  7. `grp_exec_start |-> !exec_active_q && slot_ready_i[grp_exec_cfg.slot]` and `(job_cfg.mode == 2'd1) ? (csa_rsv_valid && csa_rsv_ready) : ((grp_exec_cfg.group[2:0] != 3'd0) || msa_bank_ready_i[grp_exec_cfg.group[3]])`.
+  7. `grp_exec_start |-> !exec_active_q && issue_drained_i && slot_ready_i[grp_exec_cfg.slot]` and `(job_cfg.mode == 2'd1) ? (csa_rsv_valid && csa_rsv_ready) : ((grp_exec_cfg.group[2:0] != 3'd0) || msa_bank_ready_i[grp_exec_cfg.group[3]])`.
   8. `(state_q == ST_EXPORT_BUILD) && exp_row_done_i |-> (&(exp_word_mask_q | (exp_word_valid ? (32'd1 << exp_word_idx) : 32'd0)))`.
   9. `idx_err_valid_o |-> !err_latched_q && (issue_num_fault_i.valid || reduce_num_fault_i.valid)`; `(idx_err_valid_o || abort_i) |-> !idx_smem_rd_req_valid && !idx_smem_wr_valid && !grp_fetch_req_valid && !grp_exec_start && !csa_rsv_valid && !exp_row_start && !idx_arrive_valid && !job_init_valid`; and across core `rst_n` or `cta_clear` (`platform_rst_n && !launch_clear_i`): `err_latched_q |=> err_latched_q && $stable(idx_fault_info_q)`.
   10. `cta_clear |-> idx_drained_o`.
+  11. Check fault metadata even under core reset. `launch_clear_i |=> (idx_fault_info_o == '0)`, `!err_latched_q && !idx_err_valid_o |-> (idx_fault_info_o == '0)` after platform initialization, and `idx_err_valid_o |=> err_latched_q && (idx_fault_info_q == $past(idx_fault_info_o))` unless platform reset or a new launch intervenes.
 
 ## Submodules
 

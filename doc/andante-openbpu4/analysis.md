@@ -78,8 +78,8 @@ These **three** logical banks suffice. The parallel primitive slices and separat
 ### Reducer and selector
 
 - MSA has `P` simultaneous final dots on every high beat. Use `P` running max comparators. For 32 rows, eight groups per block cost `8 × (16+32 × 32/P) = 2176 / 4224` cycles. Arrival is at most 0.01471 / 0.00758 block maxima per cycle. One retained-list engine at `1/36 = 0.02778` updates/cycle covers both. Even an all-replacement stream fits. A 32-way Top-16 network would be idle most of the time.
-- Each CSA chunk produces `16P` head dots in 32 cycles. Pairing needs exactly `16P` multiply/FMA operations and `8P` additions per chunk before the tree. Thus `P/2` II-1 multiplier lanes and one adder cover `P=4,2`. One multiplier at `P=4` would stretch the 32-edge interval to at least 64. The [reduction tail](proposal.md#5-dot-issue-and-reduction) brings a group to 650 / 1,162 cycles. Demand is 0.02462 / 0.01377 scores/cycle. Buffer the short one-score/cycle write burst.
-- A scalar 16-bin radix merge has capacity `256/7168 = 0.03571` incoming scores/cycle. A 128-entry batch would allow only `8 × 650 = 5200` cycles on Sim. Nine scans of at most 640 entries plus overhead require `8(640+2+16)+640+2 = 5906`. A 256-entry batch is the smallest power of two that fits both rates at this port width. FPGA alone could use 128 entries because eight groups allow 9,296 cycles. Two 128-entry regions still need the same half-BRAM width as two 256-entry regions. Doubling the merge lanes cannot improve the long-run group rate here.
+- Each CSA chunk produces `16P` head dots in 32 cycles. Pairing needs exactly `16P` multiply/FMA operations and `8P` additions per chunk before the tree. Thus `P/2` II-1 multiplier lanes and one adder cover `P=4,2`. One multiplier at `P=4` would stretch the 32-edge interval to at least 64. The [reduction tail](proposal.md#5-dot-issue-and-reduction) allows successive groups to start 648 / 1,160 cycles apart with operands and sinks ready. Peak sustained demand is 0.02469 / 0.01379 scores/cycle. The stage model budgets 650 / 1,162 cycles per group. Buffer the short one-score/cycle write burst.
+- A scalar 16-bin radix merge has capacity `256/7168 = 0.03571` incoming scores/cycle. A 128-entry batch would allow only `8 × 648 = 5184` cycles on Sim. Nine scans of at most 640 entries plus overhead require `8(640+2+16)+640+2 = 5906`. A 256-entry batch is the smallest power of two that fits both rates at this port width. FPGA alone could use 128 entries because eight groups allow 9,280 cycles. Two 128-entry regions still need the same half-BRAM width as two 256-entry regions. Doubling the merge lanes cannot improve the long-run group rate here.
 
 ## 3. SMEM and TMEM feasibility
 
@@ -115,14 +115,14 @@ IDX rate per core ≤ 4/Li, DXA rate per core ≤ 8/Ld
 
 ### Concurrency check
 
-The following table prices Key traffic against the scanner's own cadence, without Q startup. A full M3 or CSA consumer needs 8 / 4 B per ideal K16 issue edge from L2 for KV. The sum in the last column assumes both stages try to run at their respective unthrottled rates on every core. Compare that simultaneous demand to the cold 32 B/edge ceiling to locate infeasible cases.
+The following table prices Key traffic at the fastest unstalled group cadence (648 / 1,160 cycles for CSA), without Q startup. A full M3 or CSA consumer needs 8 / 4 B per ideal K16 issue edge from L2 for KV. The sum in the last column assumes both stages try to run at their respective unthrottled rates on every core. Compare that simultaneous demand to the cold 32 B/edge ceiling to locate infeasible cases.
 
 | Job | Key B/edge per core `1088/T`, Sim / FPGA | Concurrent cluster demand including attention, Sim / FPGA |
 | --- | ---: | ---: |
 | MSA 32 rows | 4.00 / 2.06 | 48.00 / 12.12 |
 | MSA 8 rows | 13.60 / 7.56 | 86.40 / 23.11 |
 | MSA one row | 22.67 / 22.67 | 122.67 / 53.33 |
-| CSA one row | 1.67 / 0.94 | 38.70 / 9.87 |
+| CSA one row | 1.68 / 0.94 | 38.72 / 9.88 |
 
 For `H=128 Ki`, one simultaneous MSA 32-row job per core requires at least `2N(139162 + 524288) = 5307600 / 2653800` cold grants for scan and KV. This already exceeds the 4,194,304 Sim attention issue edges. A decode wave's four distinct index streams alone require `2 × 4 × 139137 = 1113096` shared cycles across the request, whether scheduled as one four-core wave or two two-core waves. An all-cold concurrent CSA prefill step at the final-row extent needs `2N(34888+81920) = 934464 / 467232` grants. These examples omit attention Q, translations and output. A same-sequence CSA schedule can benefit from shared Keys. A four-way L2 can also evict a line before another reader arrives. Measure lookup, coalescing, miss and DDR counters separately.
 
@@ -142,7 +142,7 @@ All times below are cycles. Keep `P` fixed for the machine. `W≤P` is the numbe
 
 ### Asynchronous scan
 
-For `g=ceil(J/16)` groups define `Q` as setup lines, `L=D(17,d)` and `T` as `16+32 ceil(R/W)` for MSA or `138+32(64/W)` for CSA. Let the finish time of group `i`, numbered from one, be
+For `g=ceil(J/16)` groups define `Q` as setup lines, `L=D(17,d)` and `T` as `16+32 ceil(R/W)` for MSA or `138+32(64/W)` for CSA. This CSA budget includes two slack cycles beyond the earliest next start. The [executable estimates](model.md) use the budget throughout. Let the finish time of group `i`, numbered from one, be
 
 ```text
 E(i) = D(Q,d) + L + T + (i−1) max(L,T)

@@ -9,11 +9,11 @@ Per-core asynchronous Indexer wrapper `openbpu4_idx_top #(parameter int DOT_P = 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
 | --- | --- | --- | --- | --- |
 | `clk` | Input | `1` bit | Core clock (`50 MHz` on U250) | Rising edge samples all `openbpu4_idx_*` control, pipeline, SRAM, and counter state. |
-| `rst_n` | Input | `1` bit | Core synchronous reset | Active-low core synchronous reset (`!rst_n` when `!platform_rst_n || !core_run_en_i || cluster_abort`); clears all `openbpu4_idx_*` active state without clearing `idx_fault_info_o` or bulk SRAM payloads. |
-| `platform_rst_n` | Input | `1` bit | Platform reset | Active-low platform synchronous reset; clears the `57`-bit `idx_fault_info_o` latch and cumulative `idx_perf_o` counters alongside `launch_clear_i`. |
-| `launch_clear_i` | Input | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Single-cycle pulse on an accepted, drained launch; clears `idx_fault_info_o` and cumulative run counters in `idx_perf_o`. |
+| `rst_n` | Input | `1` bit | Core synchronous reset | Active-low core synchronous reset (`!rst_n` when `!platform_rst_n \|\| !core_run_en_i \|\| cluster_abort`); clears all `openbpu4_idx_*` active state without clearing `idx_fault_info_o` or bulk SRAM payloads. |
+| `platform_rst_n` | Input | `1` bit | Platform reset | Active-low platform synchronous reset; clears the 57-bit fault latch. The cluster clears saved snapshots and totals on the same reset. |
+| `launch_clear_i` | Input | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Single-cycle pulse on an accepted, drained launch; clears `idx_fault_info_o` and the cluster’s saved snapshots and run totals. |
 | `abort_i` | Input | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Cluster fault abort level; suppresses new SMEM, L2, fetch, execute, reservation, and barrier actions on the fault edge while `idx_err_valid_o` remains independent of `abort_i`. |
-| `cta_clear` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | `1`-cycle CTA teardown pulse asserted only when `idx_drained_o == 1'b1` (`cta_clear |-> idx_drained_o`); resets per-CTA snapshot latches after capture. |
+| `cta_clear` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | `1`-cycle CTA teardown pulse asserted only when `idx_drained_o == 1'b1` (`cta_clear \|-> idx_drained_o`); resets CTA counters and timestamp state after capture. |
 | `ddr_bytes_i` | Input | `64` bits | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#memory-map) | Static DDR aperture size (`16 MiB .. 4 GiB`, `64 B`-aligned); checked in `65`-bit non-wrapping span arithmetic during descriptor validation. |
 | `idx_probe_req` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | `1`-cycle pulse from Visit 1 RR when `!probe_valid_q && !idx_busy_i`; initiates row-`511` SMEM descriptor snapshot read. |
 | `idx_probe_done` | Output | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | Held level asserted once the `1,024`-bit descriptor snapshot is captured and widened validation completes, until `idx_start_valid` or `idx_probe_abort`. |
@@ -29,20 +29,23 @@ Per-core asynchronous Indexer wrapper `openbpu4_idx_top #(parameter int DOT_P = 
 | `idx_smem_rd_rsp_valid`, `idx_smem_rd_rsp` | Input | `1` bit, `1,024` bits | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#smem-types) | Non-stalling registered `1,024`-bit SMEM line return at `g + 1` after `idx_smem_rd_req.fire` on `g` (bank `0` in `[31:0]`..bank `31` in `[1023:992]`). |
 | `idx_smem_wr` | Output | [idx_smem_wr_req_t](#idx-types) (`1,033` bits, `valid`/`ready`) | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) | Aligned `128 B` result row write (`{row:9, data:1024}`) targeting `0xe000 + 0x800*dest`; mutually exclusive with `idx_smem_rd_req`. |
 | `idx_smem_wr_ack_valid` | Input | `1` bit | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) | Registered `1`-cycle commit ACK at `g + 1` after `idx_smem_wr.fire` on `g`. Final row ACK is `e_ack`. |
-| `idx_fp4_beat` | Output | [dot_fp4_beat_t](#idx-types) (`289 + 304*DOT_P` bits, `valid`/`ready`) | [TC dot array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md#dot-array-ports) | `K64` beat (`tag`, `DOT_P` Q halves, broadcast Key half, scales, C); `idx_fp4_ready = !fp4_beat_valid && (&fp4_leaf_req_ready)`. |
+| `idx_fp4_beat` | Output | [dot_fp4_beat_t](#idx-types) (`289 + 304*DOT_P` bits, `valid`/`ready`) | [TC dot array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md#dot-array-ports) | `K64` beat. `idx_fp4_ready` reflects [raw arbitration](#raw-arbitration) before abort suppression. |
 | `idx_fp4_rsp_valid`, `idx_fp4_rsp` | Input | `1` bit, [idx_fp4_rsp_t](#idx-types) (`17 + 32*DOT_P` bits) | [TC dot array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md#dot-array-ports) | Non-stalling `DOT_P` FP32 `K64` returns at `l + 5` (`{tag:17, data[DOT_P]:32*DOT_P}`) isolated via `fp4_is_idx_q[4]`. |
 | `idx_rd_req` | Output | [idx_l2_rd_req_t](#idx-types) (`61` bits, `valid`/`ready`) | [Cluster L2](../../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#l2-types) | `64 B` DDR read request (`{line_addr:58, burst_tag:3}` with tags `0..3`); transfers on `idx_rd_req.fire`. |
 | `idx_rd_rsp` | Input | [idx_l2_rd_rsp_t](#idx-types) (`516` bits, `valid`/`ready`) | [Cluster L2](../../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#l2-types) | `64 B` DDR reply (`{burst_tag:3, data:512, err:1}`); `idx_rd_rsp.ready = 1'b1` during normal execution (pre-reserved SRAM words). |
 | `idx_err_valid_o` | Output | `1` bit | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | `1`-cycle pulse on the detection edge of a live numeric error (`ERR_IDX_DATA = 4'd8`, recorded `err_addr = 64'h0000_0000_0800_ff80`), independent of `abort_i`. |
-| `idx_fault_info_o` | Output | [idx_fault_info_t](#idx-types) (`57` bits) | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Latched outside core-local `rst_n` on first `idx_err_valid_o` (`{cookie:32, group:16, lane:6, field:3}`); cleared only on `!platform_rst_n || launch_clear_i`. |
-| `idx_perf_o` | Output | Synthesizable `idx_perf_t` bundle | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | E12/E14 per-core Indexer counters, blocked-edge attributions, and job event timestamps (snapshotted before `cta_clear`, cleared on `!platform_rst_n || launch_clear_i`). |
+| `idx_fault_info_o` | Output | [idx_fault_info_t](#idx-types) (`57` bits) | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Latched outside core-local `rst_n` on first `idx_err_valid_o` (`{cookie:32, group:16, lane:6, field:3}`); cleared only on `!platform_rst_n \|\| launch_clear_i`. |
+| `idx_step1_reject_i` | Input | `1` bit | `openbpu4_cmd_router` | Selected IDX static rejection pulse, independent of WBU acceptance. |
+| `native_k16_fire_i`, `native_k64_fire_i` | Input | `1` bit each | `openbpu4_tc_dot_array` | Committed native `wide_beat.fire` and `fp4_beat.fire` on this edge. |
+| `idx_waiter_wake_i` | Input | `1` bit | `openbpu4_barrier_unit` | An earlier waiter wakes on the locked slot's final arrival. |
+| `idx_perf_o` | Output | [`idx_perf_t`](#storage-and-counters) (`2,183` bits) | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) | Current CTA counters, last job timestamps and live stall mask. The cluster captures the CTA and adds its counts to run totals before `cta_clear` resets local state. |
 
 ```mermaid
 flowchart TB
     RTR["openbpu4_cmd_router (Visit 1/2, 14b probe)"] <-->|"idx_probe_req, idx_probe_done/ok, idx_start (9b), idx_probe_abort, idx_busy_o, idx_drained_o"| CTRL
     SMEM["openbpu4_smem_fabric (TC > DXA > IDX > LSU)"] <-->|"idx_smem_rd_req (9b) / rsp (1024b), idx_smem_wr (1033b) / ack"| CTRL
     CTRL -->|"idx_arrive_valid, idx_arrive_slot (4b) on e_ack"| BAR["openbpu4_barrier_unit (idx_claimable, bar_parity, idx_locked)"]
-    CTRL -->|"idx_err_valid_o (code 8), idx_fault_info_o (57b), idx_perf_o"| CLU["openbpu4_core_top / openbpu4_cluster_top"]
+    CTRL -->|"idx_err_valid_o (code 8), idx_fault_info_o (57b)"| CLU["openbpu4_core_top / openbpu4_cluster_top"]
 
     subgraph IDX["openbpu4_idx_top (DOT_P, ENABLE_IDX = 1)"]
         CTRL["openbpu4_idx_ctrl (1,024b probe, 351b job_cfg, 57b fault)"]
@@ -55,7 +58,8 @@ flowchart TB
         CTRL -->|"job_cfg (351b), grp_exec_cfg (22b)"| ISSUE
         CTRL -->|"job_cfg (351b), grp_exec_cfg (22b)"| REDUCE
         CTRL -->|"job_cfg (351b), csa_rsv (37b), exp_row_start"| SELECT
-        FETCH -->|"op_sram_rd (7b -> 512b at a+1), setup/slot ready"| ISSUE
+        FETCH -->|"setup/slot ready, slot busy"| CTRL
+        FETCH <-->|"op_sram_rd (7b -> 512b at a+1)"| ISSUE
         ISSUE -->|"dot_rsp (17+33*DOT_P), hi_bank_alloc"| REDUCE
         REDUCE -->|"hi_bank_free (2b)"| ISSUE
         REDUCE -->|"slot_release (2b)"| FETCH
@@ -63,8 +67,13 @@ flowchart TB
         REDUCE -->|"reduce_num_fault (26b), msa_bank_free (2b)"| CTRL
         REDUCE -->|"msa_blk_ready (19b), csa_rank_wr (32b)"| SELECT
         SELECT -->|"exp_word (32b), select_drained_o"| CTRL
+    CTRL & FETCH & ISSUE & SELECT -->|"CTA counters, stall and timestamp events"| PERF["Indexer performance counters"]
     end
 
+    RTR -->|"Step 1 reject"| PERF
+    BAR -->|"IDX waiter wake"| PERF
+    DOT -->|"Native K16 and K64 fires"| PERF
+    PERF -->|"idx_perf_o (2183b)"| CLU
     FETCH <-->|"idx_rd_req (61b) / idx_rd_rsp (516b)"| L2["openbpu4_l2_cache (src=IDX, 16 MSHRs)"]
     ISSUE <-->|"idx_fp4_beat (289+304*DOT_P) / idx_fp4_rsp (17+32*DOT_P)"| DOT["openbpu4_tc_dot_array (DOT_P, native K64 > IDX K64)"]
 ```
@@ -103,7 +112,7 @@ All shared and internal packed structs order fields strictly **high to low (`MSB
 - **Internal `openbpu4_idx_*` interconnect contract:**
   - `ctrl` sequences Setup (bypassed when `total_groups == 16'd0`), issues `grp_fetch_req` (`idx_grp_req_t`, `22` bits) per `16`-Key group to `fetch` (and for CSA reserves `{base_id, count}` via `csa_rsv` `idx_csa_rsv_t`, `37` bits, into `select`), starts group execution on `issue` and `reduce` via `grp_exec_start`/`grp_exec_cfg` (`22` bits), and streams result words (`exp_word_valid/idx/data` `32` bits/cycle from `select` on `exp_row_start`/`exp_row_idx`) to SMEM in `128 B` rows, firing `idx_arrive_valid` on the final row's ACK edge `e_ack`.
   - `fetch` drives `setup_ready_o`, `slot_ready_o[1:0]`, and `slot_busy_o[1:0]`, and services `issue`'s `1`-read/cycle Operand SRAM port (`op_sram_rd_en/addr[6:0]` at `a`, `512`-bit `op_sram_rd_data_o` at `a + 1`, usable at `a + 2`).
-  - `issue` reads ready operands, gates CSA `beat_q == 16` high offers on `hi_bank_free_i[chunk[0]]` (`hi_bank_alloc_valid/par/weights` to `reduce`), checks live `Q scale` (`field = 0`), `K scale` (`field = 1`), and `weight` (`field = 2`) on `idx_fp4_beat.fire` (`issue_num_fault_o`), and forwards `l + 5` `idx_fp4_rsp` returns paired with live lane masks (`dot_rsp_valid_o`/`dot_rsp_o` as `idx_dot_chk_rsp_t`).
+  - `issue` checks bank availability before offering CSA beat 16, then transfers the bank and weights to `reduce` on the committed fire. It tests live scale and weight candidates on [`would_fire`](openbpu4_idx_issue.md#live-fault-checks) and forwards due `l + 5` responses with tag-derived masks to `reduce`. Both detection paths remain independent of abort.
   - `reduce` checks live `dot` (`field = 3`) and `reduction` (`field = 4`) outputs on capture (`reduce_num_fault_o`, resolved alongside `issue_num_fault_o` in `ctrl` by lowest `(group, lane, field)`), pulses `grp_exec_done_o` to `ctrl` and `slot_release_o[1:0]` to `fetch` on group completion (freeing the Key slot at `e + 1`), drives `msa_bank_free[1:0]` (`2` bits) to `ctrl` and `msa_blk_ready` (`idx_msa_blk_t`, `19` bits) to `select` on MSA block completion (`msa_bank_rel_i` releases the bank at `e + 1`), and streams ordered `32`-bit unsigned CSA ranks (`csa_rank_wr_valid/last_grp/data`) into `select`'s reserved Rank SRAM region.
 
 <a id="enable-idx-delta"></a>
@@ -116,7 +125,7 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 | --- | --- | --- |
 | 1. `openbpu4_pkg` | Defines `custom2_req_t` (`148b` with `funct7_lo = instr[26:25]`), `l2_src_e` (`0=L1D, 1=DXA, 2=IDX, 3=rsv`), `ERR_IDX_DATA = 4'd8`, and all IDX structs. | Same unified package (`funct7_lo[1]` always `0` on routed baseline commands; `l2_src_e` never sees `2`). |
 | 2. `openbpu4_simt_core` | Full `opcode = 0x5b` decode (`instr[31:27] == 0`): routes `funct7 = 3, funct3 = 0` (`IDX_SUBMIT`) to `custom2_req`; warps hold issue through `rsp.fire` even for `rd = x0`; writes `0`/`UINT32_MAX` to all 8 lanes. | `funct7 = 3, funct3 = 0` traps as `ERR_ILLEGAL_INSTR = 4`; `funct7 = 2` shuffle and `funct7 in {0, 1}` unchanged (`funct7 >= 4` or `funct7 = 3, funct3 != 0` always trap). |
-| 3. `openbpu4_cmd_router` | Two-visit `IDX_SUBMIT` via `14b` `probe_ctx_q`; `req[w].ready` gated on `probe_wid_q`; Step 1 immediate reject; Step 3 bound-DXA `!idx_locked_i`; `all_drained` adds `!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i`. | `probe_valid_q == 0`, `idx_busy_i == 0`, `idx_drained_i == 1`, `idx_locked_i == 16'h0000`; `funct7_lo == 3` impossible (Step 1 reject defense). |
+| 3. `openbpu4_cmd_router` | Two-visit `IDX_SUBMIT` via `14b` `probe_ctx_q`; `req[w].ready` gated on `probe_wid_q`; Step 1 immediate reject; Step 3 bound-DXA `!idx_locked_i`; `all_drained` adds `!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i`. | Preserve baseline ingress during held responses. `probe_valid_q == 0`, `idx_busy_i == 0`, `idx_drained_i == 1`, `idx_locked_i == 16'h0000`. `funct7_lo == 3` impossible (Step 1 reject defense). |
 | 4. `openbpu4_barrier_unit` | Exports `idx_claimable_o`, `bar_parity_o`, `idx_locked_o`; sets `idx_locked_q[slot]` on `idx_start_valid`; blocks mutating ops while locked; applies `idx_arrive` on `e_ack` and clears lock on `e_ack + 1`. | `idx_start_valid = 0`, `idx_arrive_valid = 0`, `idx_locked_q = 16'h0000`; `bar_can_arrive_o`, `req_legal`, and `bar_drained_o` behave identically to PR #37. |
 | 5. `openbpu4_smem_fabric` | Adds full-row `idx_smem_rd_req` (`9b`) and `idx_smem_wr` (`1,033b`), work-conserving `TC > DXA > IDX > LSU` arbitration, `g + 1` registered rsp/ack, and extended `smem_drained_o`. | Ties `idx_smem_rd_req_valid = 0`, `idx_smem_wr_valid = 0`; `TC > DXA > LSU` grants and `smem_drained_o` collapse to PR #37. |
 | 6. `openbpu4_tc_dot_array` | Connects `idx_fp4_beat` / `idx_fp4_rsp` (`l + 5` via `fp4_is_idx_q[4]`); routes `empty_o` to router teardown; counts native vs IDX K64 and concurrent `K16 + IDX K64` fires. | Ties `idx_fp4_beat_valid = 0`; `fp4_is_idx_q` remains `'0`; all K64 cycles belong exclusively to native `fp4_beat`. |
@@ -130,7 +139,7 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 - Widen `custom2_req_t` from `147` to **`148` bits** by replacing `funct7_bit` (`instr[25]`) with `funct7_lo` (`instr[26:25]`).
 - Define `typedef enum logic [1:0] { L2_SRC_L1D = 2'd0, L2_SRC_DXA = 2'd1, L2_SRC_IDX = 2'd2, L2_SRC_RSV = 2'd3 } l2_src_e;` replacing the `1`-bit `is_dxa` encoding across Cluster L2 MSHRs.
 - Extend `cluster_err_e` (`4` bits) with **`ERR_IDX_DATA = 4'd8`** alongside baseline codes `0..7` (`ERR_NONE = 0`, `ERR_FETCH_OOB = 1`, `ERR_LSU_OOB = 2`, `ERR_MMIO = 3`, `ERR_ILLEGAL_INSTR = 4`, `ERR_AXI_RD_ERR = 5`, `ERR_AXI_WR_ERR = 6`, `ERR_TIMEOUT = 7`).
-- Add all shared and internal packed struct typedefs listed in [IDX packed types](#idx-types) (`idx_probe_ctx_t`, `idx_start_t`, `idx_smem_wr_req_t`, `idx_l2_rd_req_t`, `idx_l2_rd_rsp_t`, `idx_dot_tag_t`, `idx_fp4_rsp_t`, `idx_fault_info_t`, `idx_job_cfg_t`, `idx_grp_req_t`, `idx_dot_chk_rsp_t`, `idx_num_fault_t`, `idx_msa_blk_t`, `idx_csa_rsv_t`, and `idx_perf_t`).
+- Add all shared and internal packed struct typedefs listed in [IDX packed types](#idx-types) (`idx_probe_ctx_t`, `idx_start_t`, `idx_smem_wr_req_t`, `idx_l2_rd_req_t`, `idx_l2_rd_rsp_t`, `idx_dot_tag_t`, `idx_fp4_rsp_t`, `idx_fault_info_t`, `idx_job_cfg_t`, `idx_grp_req_t`, `idx_dot_chk_rsp_t`, `idx_num_fault_t`, `idx_msa_blk_t`, `idx_csa_rsv_t`, `idx_ctrl_perf_t`, `idx_fetch_perf_t`, `idx_issue_perf_t`, `idx_select_perf_t` and [`idx_perf_t`](#storage-and-counters)).
 
 #### 2. `openbpu4_simt_core`
 - **Full `opcode = 0x5b` (`CUSTOM-2`) EXU decode:** Check all `7` bits of `funct7` (`instr[31:25]`) and `funct3` (`instr[14:12]`):
@@ -145,10 +154,11 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 #### 3. `openbpu4_cmd_router`
 - **Probe ownership state (`probe_valid_q`, `probe_ctx_q`):** Holds `1`-bit `probe_valid_q` and `14`-bit `probe_ctx_q : idx_probe_ctx_t` (`{wid:3, rd:5, slot:4, dest:1, parity:1}`), cleared on `!rst_n` (and `0` permanently when `ENABLE_IDX = 0`).
 - **Updated `req[w].ready`:**
-  `req[w].ready = !req_q[w].valid && !(probe_valid_q && (probe_ctx_q.wid == w)) && !rsp_hold_q[w].valid && !cta_closing_q`
-  Blocking `req[w].ready` while `w` owns `probe_ctx_q` ensures warp `w` cannot overwrite or re-enter `req_q[w]` between Visit 1 and Visit 2.
+  `req[w].ready = !req_q[w].valid && !cta_closing_q && !(ENABLE_IDX && ((probe_valid_q && (probe_ctx_q.wid == w)) || rsp_hold_q[w].valid))`
+  With IDX enabled a held response or owned probe prevents a second capture for that warp. With IDX disabled, preserve the [baseline](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) one-entry lookahead. A stalled native response still blocks reselection, but an empty request register can buffer the next request.
 - **Step 1 immediate rejection for `IDX_SUBMIT` (`funct7_lo == 2'd3 && funct3 == 3'd0`):**
   - Require `simt_mask == 8'hFF && rs1_uniform && rs2_uniform && (rs1 == 64'h0000_0000_0800_ff80) && (rs2[63:6] == 58'd0)`. (Under `ENABLE_IDX == 0`, reject any `funct7_lo == 2'd3` immediately in Step 1 as defense-in-depth.)
+  - Pulse `idx_step1_reject_o` to `idx_step1_reject_i` only when the arbiter selects a static IDX failure. A pending, unselected request and a held status produce no pulse.
   - Any failing command is **immediately eligible** (`eligible[w] = 1'b1`) even while `probe_valid_q` or `idx_busy_i` is high, returning `UINT32_MAX` into `rsp_hold_q[w]` with zero SMEM read, zero probe allocation, and zero state mutation.
 - **Visit 1 (Probe start, `ENABLE_IDX == 1`):**
   - A statically legal `IDX_SUBMIT` in `req_q[w]` (`!rsp_hold_q[w].valid`) is eligible (`eligible[w] = 1'b1`) when `!probe_valid_q && !idx_busy_i`.
@@ -176,6 +186,7 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
   - Reject `BAR_INIT`, `EXPECT_TX`, and `ARRIVE_EXPECT_TX` targeting `idx_locked_q[s] == 1` (`req_legal == 0` -> `UINT32_MAX`, zero mutation), **including on the exact `e_ack` edge** (and reject bound `DXA_ISSUE_1D` via `!idx_locked_o[bar_slot]` in the router). **`PHASE_TEST` and `PHASE_WAIT` remain legal** on a locked slot under baseline rules.
 - **Same-edge aggregation on `e_ack` (`idx_arrive_valid`, `idx_arrive_slot`):**
   - On the final SMEM write ACK edge `e_ack`, `idx_arrive_valid` subtracts `1` arrival (`idx_arr_dec = (idx_arrive_valid && (idx_arrive_slot == 4'(s))) ? 8'd1 : 8'd0`) and `0` bytes in the single-cycle aggregator (`rem_arrivals_mid[s] = rem_arrivals_q[s] - {4'd0, commit_arr_cnt[s]} - router_arr_dec - idx_arr_dec`), flipping `parity_d[s] = ~parity_q[s]`, reloading `rem_arrivals_d[s] = init_arrivals_q[s]` (`8'd1`), waking parked `PHASE_WAIT` waiters (`warp_woke_o`), allowing a same-edge `PHASE_WAIT` on the old phase to pass with `park_warp = 0`, and clearing **`idx_locked_q[s] <= 1'b0`** so slot `s` becomes reusable on **`e_ack + 1`**. All unlocked slots continue accepting simultaneous native commit and DXA arrivals normally.
+- Pulse `idx_waiter_wake_o` to `idx_waiter_wake_i` on `idx_arrive_valid && warp_waiting_on_slot[idx_arrive_slot]`. Use pre-edge parked waiters. A passing same-edge wait alone does not produce this event.
 - **Extended `bar_drained_o` and `cta_clear` SVA:** Extend `bar_drained_o` with **`&& (idx_locked_q == 16'h0000) && !idx_arrive_valid && !idx_start_valid`**; extend `cta_clear` SVA to assert `(idx_locked_q == 16'h0000) && !idx_arrive_valid && !idx_start_valid` alongside `(warp_waiting_q == 8'h00) && (commit_slot_count_i == '0) && (dxa_bar_slot_busy_i == 16'h0000)`.
 
 #### 5. `openbpu4_smem_fabric`
@@ -186,12 +197,15 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
   - Thus `IDX_WR` executes concurrently (`1R + 1W`) with `TC_RD` whenever `tc_row != idx_wr_row`, **including** when `dxa_smem_wr_valid` is asserted but same-row-blocked by `tc_rd_grant` on `dxa_row == tc_row`!
 - **`LSU` deferral and drain:** Define `full_rd_grant = tc_rd_grant || idx_rd_grant` (`full_rd_row = tc_rd_grant ? tc_row : idx_rd_row`) and `full_wr_grant = dxa_wr_grant || idx_wr_grant` (`full_wr_row = dxa_wr_grant ? dxa_row : idx_wr_row`). `LSU_RD` grants only when `!full_rd_grant` and defers per bank against `full_wr_grant && (lsu_row == full_wr_row)`; `LSU_WR` grants only when `!full_wr_grant` and defers per bank against `full_rd_grant && (lsu_row == full_rd_row)`. Extend `smem_drained_o` with **`&& !idx_rd_rsp_valid_q && !idx_wr_ack_valid_q`** (`smem_lsu_wr_drained_o` for `FENCE.ASYNC.SMEM` remains LSU-only).
 
+<a id="raw-arbitration"></a>
+
 #### 6. `openbpu4_tc_dot_array`
 - **`K64` input mux & `l + 5` isolation (`ENABLE_IDX = 1` vs `0`):** Connect `openbpu4_idx_issue` to `idx_fp4_beat` (`289 + 304*DOT_P` bits) and `idx_fp4_rsp_valid` / `idx_fp4_rsp` (`17 + 32*DOT_P` bits) when `ENABLE_IDX = 1` (tie `idx_fp4_beat_valid = 1'b0` when `ENABLE_IDX = 0`).
-- Native `fp4_beat` retains strict `K64` priority (`fp4_beat_ready = &fp4_leaf_req_ready`); `idx_fp4_ready = !fp4_beat_valid && (&fp4_leaf_req_ready)`. Native `wide_beat` (`K16`) issues concurrently on the same cycle.
+- Use the native offer before cancellation (`fp4_beat_valid_raw`) and the K64 leaf ready vector before cancellation (`fp4_leaf_req_ready_raw`). The raw offer is the existing native producer's request before any abort gate. Readiness comes from registered pipeline occupancy and always-ready sinks. Neither path depends on the resolved abort or abort-driven core reset. Drive `fp4_beat_ready = &fp4_leaf_req_ready_raw` and `idx_fp4_ready = !fp4_beat_valid_raw && (&fp4_leaf_req_ready_raw)`. The latter connects to `idx_fp4_beat_ready` on `issue`. Native K16 can issue concurrently.
+- `issue` derives `would_fire = issue_candidate && idx_fp4_ready` before cancellation. Only a live invalid operand on `would_fire` can raise an issue fault. Keep due dot responses and reducer results visible to detection even on the abort edge. Resolve faults before committing transfers. Suppress all new beat valids into the array on `abort_i`, including `idx_fp4_beat_valid`, and cancel allocations, writes and retirement. Synchronous reset discards pending responses. No cancelled beat creates a return obligation.
 - Internal 5-stage `fp4_is_idx_q[4:0]` tracks `idx_fp4_beat.fire` through `S0..S4` so at `l + 5`, responses with `fp4_is_idx_q[4] == 1'b1` route exclusively to `idx_fp4_rsp_valid` / `idx_fp4_rsp` with zero effect on `asm_buf_q`, `d_slice`, D FIFO, TMEM, MMA dependencies, or commit masks.
 - Route `empty_o` directly to `openbpu4_cmd_router.dot_empty_i` (alongside `openbpu4_tc_mma_engine.dot_empty_i`) so `cta_clear` waits for any active `K64` pipeline stage.
-- Export/count native `K16` beats, native `K64` beats, `IDX` `K64` beats, and simultaneous `K16 + IDX K64` beat cycles separately.
+- Route `native_k16_fire_o = wide_beat.fire` and `native_k64_fire_o = fp4_beat.fire` after cancellation to the corresponding `idx_top` inputs. Count simultaneous wide and IDX transfers at `idx_top`.
 
 #### 7. `openbpu4_l2_cache`
 - **Per-core IDX ports (`ENABLE_IDX = 1` active; `idx_rd_req_valid = '0`, `idx_rd_rsp_ready = '0` when `ENABLE_IDX = 0`):** Add `idx_rd_req[NUM_CORES]` (`idx_l2_rd_req_t`, `61` bits) and `idx_rd_rsp[NUM_CORES]` (`idx_l2_rd_rsp_t`, `516` bits).
@@ -205,7 +219,7 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 
 #### 8. `openbpu4_async_subsystem_top` and `openbpu4_core_top`
 - Propagate `parameter bit ENABLE_IDX = 1` through `openbpu4_core_top #(HART_ID, DOT_P, ENABLE_IDX)` into `openbpu4_async_subsystem_top #(DOT_P, ENABLE_IDX)` using **`generate if (ENABLE_IDX) ... else ... endgenerate`** (zero `#ifdef` forks).
-- **`ENABLE_IDX == 1`:** Instantiates `openbpu4_idx_top #(.DOT_P(DOT_P))`, connects router, barrier, SMEM fabric, `tc_dot_array`, and L2 channels, routes `tc_dot_array.empty_o` to `openbpu4_cmd_router.dot_empty_i`, and exports `idx_err_valid_o`, `idx_fault_info_o`, and `idx_perf_o` (with `idx_fault_info_o` clocked outside core-local reset).
+- **`ENABLE_IDX == 1`:** Instantiates `openbpu4_idx_top #(.DOT_P(DOT_P))`, connects router, barrier, SMEM fabric, `tc_dot_array` and L2 channels, routes the four event pulses in [top ports](#top-ports) and the same-edge `abort_i` to their consumers, routes `tc_dot_array.empty_o` to `openbpu4_cmd_router.dot_empty_i`, and exports `idx_err_valid_o`, `idx_fault_info_o`, and `idx_perf_o` (with `idx_fault_info_o` clocked outside core-local reset).
 - **`ENABLE_IDX == 0`:** Omits `openbpu4_idx_top` completely and drives deterministic tie-offs (`idx_probe_done = 1'b0`, `idx_probe_ok = 1'b0`, `idx_busy = 1'b0`, `idx_drained = 1'b1`, `idx_arrive_valid = 1'b0`, `idx_smem_rd_req_valid = 1'b0`, `idx_smem_wr_valid = 1'b0`, `idx_fp4_beat_valid = 1'b0`, `idx_rd_req_valid = 1'b0`, `idx_rd_rsp_ready = 1'b0`, `idx_err_valid = 1'b0`, `idx_fault_info = '0`, `idx_perf = '0`).
 - **Unchanged baseline siblings:** **`openbpu4_tc_mma_engine`**, **`openbpu4_tc_commit_tracker`**, **`openbpu4_dxa_engine`**, **`openbpu4_l1d_cache`**, **`openbpu4_tmem_fabric`**, and **`openbpu4_tmem_window`** retain **zero new data ports and zero scoreboard/datapath modifications**.
 
@@ -260,27 +274,48 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 
 #### Synthesizable E12/E14 counters and timestamps (`idx_perf_o` & Cluster L2)
 
-| Group | Signal / field | Width | Sampling / lifecycle rule |
-| --- | --- | --- | --- |
-| Submission & L2 fetch | `idx_submit_accept_cnt`, `idx_submit_reject_cnt`, `idx_rd_req_cnt`, `idx_rd_rsp_cnt`, `idx_rd_bytes` (`64 * rsp`) | `64` bits each | Increments on Visit 2 `idx_start_valid` vs Step 1 / Visit 2 rejection, `idx_rd_req.fire`, and `idx_rd_rsp.fire`. Snapshotted on CTA close; cleared on `!platform_rst_n || launch_clear_i`. |
-| Dot execution | `idx_k64_beat_cnt`, `idx_k64_useful_lane_cnt`, `native_k16_beat_cnt`, `native_k64_beat_cnt`, `simul_k16_idx_k64_cnt` | `64` bits each | Counts accepted IDX `K64` beats, live lane sum per IDX beat, native `K16`/`K64` beats, and edges where `wide_beat.fire && idx_fp4_beat.fire`. |
-| Groups, selection & SMEM | `idx_groups_cnt`, `idx_csa_regions_cnt`, `idx_winners_cnt`, `idx_smem_wr_cnt`, `idx_smem_wr_ack_cnt`, `idx_arrive_cnt` | `64` bits each | Counts processed 16-Key groups, completed CSA regions, published non-padding winners, `idx_smem_wr.fire`, `idx_smem_wr_ack_valid`, and `idx_arrive_valid`. |
-| Blocked-edge attribution | `stall_no_tag_cnt`, `stall_l2_wait_cnt`, `stall_missing_op_cnt`, `stall_native_prio_cnt`, `stall_reduce_select_cnt`, `stall_smem_grant_cnt`, `stall_no_slot_cnt`, `stall_reason_mask` | `64` bits each (+ `7b` mask) | Records active-job stall edges by documented priority (`no_tag > l2_wait > missing_op > native_prio > reduce_select > smem_grant > no_slot`) plus per-cycle multi-cause mask. Software separately times waiting for consumer-held destination slots. |
-| Job event timestamps | `ts_idx_admit`, `ts_first_key_rsp`, `ts_last_key_rsp`, `ts_first_dot_issue`, `ts_last_dot_issue`, `ts_last_sel_close`, `ts_last_sel_merge`, `ts_last_smem_grant`, `ts_last_smem_ack`, `ts_barrier_wake` | `64` bits each | Cycle timestamps from `core_run_en_i` assertion, latched per job/CTA for E12 (`first_idx_dot_to_last_store`, `prep_to_drain`) and E14 (`first_mma_to_last_store`, `reset_release_to_ddr_drain`). |
-| Cluster L2 (`src`-disaggregated) | `l2_hit_cnt[L1D, DXA, IDX]`, `l2_miss_cnt[L1D, DXA, IDX]`, `l2_coal_cnt[L1D, DXA, IDX]`, `l2_install_cnt`, `l2_extra_fanout_cnt`, `l2_axi_rd_bytes`, `l2_axi_wr_bytes` | `32`/`64` bits | Disaggregates primary misses, hits, and coalesced secondary hits by `l2_src_e`, plus SRAM installs, multi-waiter fanouts, and AXI4 byte totals; reset on `!platform_rst_n || launch_clear_i`. |
+`openbpu4_idx_top` assembles `idx_perf_t` from the four [external event inputs](#top-ports), local transfer events and the [controller](openbpu4_idx_ctrl.md#ctrl-types), [fetch](openbpu4_idx_fetch.md#fetch-types), [issue](openbpu4_idx_issue.md#latches-and-beat) and [selector](openbpu4_idx_select.md#winner-rank-sram) outputs. Pack the following rows and their fields high to low. The 24 counters and ten timestamps are unsigned 64-bit values. The live mask occupies the low seven bits, giving `34 × 64 + 7 = 2,183` bits.
+
+| Bits | Fields in `idx_perf_o` | Source and sampling rule |
+| --- | --- | --- |
+| `[2182:1799]` | `idx_submit_accept_cnt`, `idx_submit_reject_cnt`, `idx_rd_req_cnt`, `idx_rd_rsp_cnt`, `idx_rd_req_bytes`, `idx_rd_bytes` | Use the controller's accept count. Add the count of `idx_step1_reject_i` pulses to its Visit 2 reject count. Count request and reply fires separately and take byte totals from fetch in the same order. |
+| `[1798:1479]` | `idx_k64_beat_cnt`, `idx_k64_useful_lane_cnt`, `native_k16_beat_cnt`, `native_k64_beat_cnt`, `simul_k16_idx_k64_cnt` | Use the issuer's fire and useful-lane counts. Count `native_k16_fire_i`, `native_k64_fire_i` and `native_k16_fire_i && idx_fp4_beat.fire` independently. |
+| `[1478:1095]` | `idx_groups_cnt`, `idx_csa_regions_cnt`, `idx_winners_cnt`, `idx_smem_wr_cnt`, `idx_smem_wr_ack_cnt`, `idx_arrive_cnt` | Use the controller's group, write, ACK and arrival counts and the selector's `csa_regions_done` and `winner_count`. Count retained winners once at first row start, excluding forced IDs, diagnostics and padding. |
+| `[1094:647]` | `stall_no_tag_cnt`, `stall_l2_wait_cnt`, `stall_missing_op_cnt`, `stall_native_prio_cnt`, `stall_reduce_select_cnt`, `stall_smem_grant_cnt`, `stall_no_slot_cnt` | Increment only the first matching stall reason in this order. |
+| `[646:7]` | `ts_idx_admit`, `ts_first_key_rsp`, `ts_last_key_rsp`, `ts_first_dot_issue`, `ts_last_dot_issue`, `ts_last_sel_close`, `ts_last_sel_merge`, `ts_last_smem_grant`, `ts_last_smem_ack`, `ts_barrier_wake` | Sample `idx_start_valid`, `key_rsp_o`, `idx_fp4_beat.fire`, `sel_close_o`, `sel_merge_o`, `idx_smem_wr.fire`, `idx_smem_wr_ack_valid` and `idx_waiter_wake_i`. Keep first and last values separately where specified. |
+| `[6:0]` | `stall_reason_mask` | Same-edge reasons in counter order with the highest priority at bit 6. All applicable bits may be set. |
+
+Use `{wait_fetch, wait_sink, smem, no_slot} = ctrl_stall_mask_o`, `{no_tag, l2_wait} = fetch_stall_mask_o` and `{missing, native, credit} = issue_stall_mask_o`. Form the live mask before priority encoding.
+
+```text
+stall_reason_mask = {wait_fetch && no_tag,
+                     wait_fetch && l2_wait,
+                     missing || (wait_fetch && !no_tag && !l2_wait),
+                     native, wait_sink || credit, smem, no_slot}
+```
+
+An overlapped prefetch alone does not count as a stall. `no_slot` refers to a hardware Key slot. Software separately measures delays waiting for readers to release result destinations. Preserve the independent source counters even if several mask bits coincide.
+
+The first execution edge out of core reset is cycle 1. Advance the timestamp clock across CTA boundaries. At each successful admission record `ts_idx_admit` and clear the other nine fields. Zero denotes an event that has not occurred, including a job without a parked waiter. Keep the latest job visible until the next admission or CTA clear. Simulation monitors may record every event directly. E12 panel and output-store times and the native E14 intervals remain with their baseline owners.
+
+Count on uncancelled edges only. Every CTA source accumulates in 64 bits across jobs. At a successful close the cluster samples the pre-clear bundle once, saves the CTA snapshot and adds only the 24 counters to run totals. Local `cta_clear` resets live counts and job timestamps. Abort discards the unfinished CTA and preserves earlier snapshots. Platform reset and `launch_clear_i` clear cluster snapshots and totals. The disabled build ties the bundle to zero and retains baseline native instrumentation.
+
+Cluster L2 separately exports `l2_hit_cnt`, `l2_miss_cnt` and `l2_coal_cnt` by source, `l2_install_cnt`, `l2_extra_fanout_cnt`, `l2_axi_rd_bytes` and `l2_axi_wr_bytes`. Preserve their [run lifetime](#enable-idx-delta) across CTA changes.
 
 ### Reset, drain, and SVA rules
 
 - **Reset hierarchy (`rst_n` vs `platform_rst_n` vs `launch_clear_i` vs `cta_clear`):**
   - Core-local `!rst_n` (`!platform_rst_n || !core_run_en_i || cluster_abort`) synchronously clears all active state across `ctrl`, `fetch`, `issue`, `reduce`, and `select` (probe valid, `idx_busy_q`, tag/slot allocations, Operand/W/Rank control state, dot tracking, reduction valid bits, and SMEM export FSM) while leaving bulk SRAM data untouched.
-  - **`idx_fault_info_o`** (`57` bits) and cumulative E14/E12 registers sit **outside core-local `rst_n`**, resetting only on `!platform_rst_n || launch_clear_i` so `cluster_abort` preserves first-fault metadata for host readback.
-  - **`cta_clear`** asserts only after `all_drained == 1'b1` (requiring `idx_drained_o == 1'b1 && !idx_busy_i && !probe_valid_q && dot_empty_i`) and synchronously clears per-CTA snapshot registers without clearing `idx_fault_info_o`, L2 lines, or cumulative run counters.
-- **Mandatory SVA properties (`ENABLE_IDX = 1` & `ENABLE_IDX = 0`):**
+  - **`idx_fault_info_o`** (`57` bits), saved CTA snapshots and cumulative E14/E12 registers sit **outside core-local `rst_n`**, resetting only on `!platform_rst_n || launch_clear_i` so `cluster_abort` preserves first-fault metadata for host readback.
+  - **`cta_clear`** asserts only after `all_drained == 1'b1` (requiring `idx_drained_o == 1'b1 && !idx_busy_i && !probe_valid_q && dot_empty_i`) and synchronously clears live CTA registers after capture without clearing `idx_fault_info_o`, L2 lines, or cumulative run counters.
+- **Mandatory SVA properties (`ENABLE_IDX = 1` and `ENABLE_IDX = 0`).** Disable normal transfer, stability, release and delayed-return obligations if local reset or abort intervenes. Check launch clearing, raw fault detection and abort suppression independently of local reset.
   1. **Unified reset & teardown:** `cta_clear |-> (!probe_valid_q && !idx_busy_i && idx_drained_o && dot_empty_i)` and `launch_clear_i |=> (idx_fault_info_o == '0)`.
   2. **Router two-visit exclusion:** `!(idx_probe_req && idx_start_valid)`, `!(idx_probe_req && idx_probe_abort)`, `!(idx_start_valid && idx_probe_abort)`, `idx_probe_req |-> (!probe_valid_q && !idx_busy_o)`, and `(idx_start_valid || idx_probe_abort) |-> (probe_valid_q && idx_probe_done)`.
   3. **Barrier lock & `e_ack -> e_ack + 1` release:** `$onehot0(idx_locked_o)`, `idx_arrive_valid |-> (idx_locked_o[idx_arrive_slot] && idx_busy_o)`, `idx_arrive_valid |=> (!idx_locked_o[$past(idx_arrive_slot)] && !idx_busy_o)`, and `cta_clear |-> (idx_locked_o == 16'h0000) && !idx_arrive_valid`.
   4. **SMEM mutual exclusion & priority:** `!(idx_smem_rd_req.valid && idx_smem_wr.valid)`, `idx_smem_rd_req.fire |-> ##1 idx_smem_rd_rsp_valid`, `idx_smem_wr.fire |-> ##1 idx_smem_wr_ack_valid`, and `idx_smem_wr_valid && !dxa_wr_grant && !(tc_rd_grant && (tc_row == idx_smem_wr.row)) |-> idx_smem_wr_ready`.
   5. **Dot mux & L2 client:** `!(fp4_beat.valid && idx_fp4_beat.fire)`, `idx_fp4_beat.fire |-> ##5 idx_fp4_rsp_valid`, `idx_rd_req.fire |-> (idx_rd_req.burst_tag < 3'd4)`, and when `ENABLE_IDX == 0`: `!idx_probe_done && !idx_busy_o && idx_drained_o && !idx_arrive_valid && !idx_smem_rd_req.valid && !idx_smem_wr.valid && !idx_fp4_beat.valid && !idx_rd_req.valid && !idx_err_valid_o && (idx_fault_info_o == '0)`.
+  6. **Abort ordering.** A live invalid operand on `would_fire` raises `issue_num_fault_o.valid` even on a simultaneous L2 error. `abort_i |-> !idx_fp4_beat.valid && !hi_bank_alloc_valid_o && !idx_arrive_valid`. A native K64 winner prevents `would_fire` even if that native transfer is later cancelled.
+  7. **Ingress.** `!ENABLE_IDX |-> (req[w].ready == (!req_q[w].valid && !cta_closing_q))` in normal operation. A held response always precludes reselection for that warp.
 
 ## Submodules
 
