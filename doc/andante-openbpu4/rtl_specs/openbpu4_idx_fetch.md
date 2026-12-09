@@ -62,7 +62,7 @@ All packed interface structures order fields high-to-low (`MSB..LSB`):
 
 On each uncancelled edge, add 64 to the respective byte counter for each request or response transfer. Increment the three raw stall counters for (1) a pending cursor with no staged offer and all four tags busy, (2) a staged request without a grant and (3) at least one transferred tag still awaiting reply with no reply transferring this edge. Exclude the tag held by an untransferred offer from (3). Send (1) as `no_tag` and the OR of (2) and (3) as `l2_wait`. [Top](openbpu4_idx_top.md#storage-and-counters) qualifies both bits with demand so hidden prefetch does not count as a job stall. Drive both low during reset or `cta_clear`.
 
-- **Job configuration consistency (`idx_job_cfg_t`):** `openbpu4_idx_ctrl` pulses `job_init_valid` on every admission (`idx_start_valid`); `openbpu4_idx_fetch` registers `job_cfg` on `job_init_valid` and activates the Setup cursor **only** when `job_cfg.live_keys_j > 20'd0` (remaining idle and drained with zero L2 requests when `live_keys_j == 20'd0`). Setup line counts obey `qval_lines = (mode == 2'd1) ? 7'd64 : (8 * ceil(rows/8))`, `qscale_lines = (mode == 2'd2) ? 3'd0 : ((mode == 2'd1) ? 3'd4 : ceil(rows/16))`, and `weight_lines = (mode == 2'd1) ? 3'd4 : 3'd0`.
+- **Job configuration consistency (`idx_job_cfg_t`):** `openbpu4_idx_ctrl` pulses `job_init_valid` on every admission (`idx_start_valid`); `openbpu4_idx_fetch` registers `job_cfg` on `job_init_valid` and activates the Setup cursor **only** when `job_cfg.live_keys_j > 20'd0` (remaining idle and drained with zero L2 requests when `live_keys_j == 20'd0`). For a nonempty job derive the seven-bit vector count `U` from the mode and validated row count. MSA uses `U = rows`, CSA uses `U = 64` with `rows = 1`, and E14 uses `U = 1`. The table below gives the three cursor lengths.
 
 <a id="plane-cursors"></a>
 
@@ -74,9 +74,9 @@ On `job_init_valid`, `openbpu4_idx_fetch` clears `setup_ready_q <= 1'b0` (and `s
 
 | Order | Plane | Line count by mode (`MSA` / `CSA` / `E14`) | L2 `line_addr` (`k = 0 .. N-1`) | Operand SRAM destination word (`0..71`) | Physical layout formula ([planes](../supported_instructions.md#planes)) |
 | ---: | --- | --- | --- | --- | --- |
-| `1` | `qval` | `8 * ceil(rows/8)` (`8..32` / `64` / `8`) | `qval_line + 58'(k)` | `k` (`0..63`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` (`Q(v,z) / 64`) |
-| `2` | `qscale` | `ceil(rows/16)` (`1..2` / `4` / `0`) | `qscale_line + 58'(k)` | `64 + k` (`64..67`) | `64 + floor(v/16)` (`scale(v, 0..127) / 64`) |
-| `3` | `weight` | `4` (`0` / `4` / `0`) | `weight_line + 58'(k)` | `68 + k` (`68..71`) | `68 + floor(v/16)` (`weight(v) / 64`, `CSA` only) |
+| `1` | `qval` | `8 * ceil(U/8)` (`8..32` / `64` / `8`) | `qval_line + 58'(k)` | `k` (`0..63`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` (`Q(v,z) / 64`) |
+| `2` | `qscale` | `mode == 2 ? 0 : ceil(U/16)` (`1..2` / `4` / `0`) | `qscale_line + 58'(k)` | `64 + k` (`64..67`) | `64 + floor(v/16)` (`scale(v, 0..127) / 64`) |
+| `3` | `weight` | `mode == 1 ? 4 : 0` (`0` / `4` / `0`) | `weight_line + 58'(k)` | `68 + k` (`68..71`) | `68 + floor(v/16)` (`weight(v) / 64`, `CSA` only) |
 
 - **Phase transitions on `idx_rd_req.fire`:**
   - From `SETUP_QVAL`: when `k == qval_lines - 1` fires, advance to `SETUP_QSCALE` (`k <= 0`) if `mode != 2'd2` (`qscale_lines > 0`), else clear `setup_req_active_q <= 1'b0` (`E14` skips `qscale` and `weight`).

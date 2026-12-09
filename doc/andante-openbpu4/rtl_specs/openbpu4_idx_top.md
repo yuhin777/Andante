@@ -159,7 +159,7 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 - **Step 1 immediate rejection for `IDX_SUBMIT` (`funct7_lo == 2'd3 && funct3 == 3'd0`):**
   - Require `simt_mask == 8'hFF && rs1_uniform && rs2_uniform && (rs1 == 64'h0000_0000_0800_ff80) && (rs2[63:6] == 58'd0)`. (Under `ENABLE_IDX == 0`, reject any `funct7_lo == 2'd3` immediately in Step 1 as defense-in-depth.)
   - Pulse `idx_step1_reject_o` to `idx_step1_reject_i` only when the arbiter selects a static IDX failure. A pending, unselected request and a held status produce no pulse.
-  - Any failing command is **immediately eligible** (`eligible[w] = 1'b1`) even while `probe_valid_q` or `idx_busy_i` is high, returning `UINT32_MAX` into `rsp_hold_q[w]` with zero SMEM read, zero probe allocation, and zero state mutation.
+  - Any failing command is **immediately eligible** (`eligible[w] = 1'b1`) even while `probe_valid_q` or `idx_busy_i` is high, returning `UINT32_MAX` into `rsp_hold_q[w]` without reading SMEM, allocating a probe or changing job or barrier state.
 - **Visit 1 (Probe start, `ENABLE_IDX == 1`):**
   - A statically legal `IDX_SUBMIT` in `req_q[w]` (`!rsp_hold_q[w].valid`) is eligible (`eligible[w] = 1'b1`) when `!probe_valid_q && !idx_busy_i`.
   - When selected by the main round-robin arbiter (`rr_ptr_q`), consume `req_q[w]` (`req_q[w].valid <= 1'b0`), latch `probe_valid_q <= 1'b1` and `probe_ctx_q <= {w, req_q[w].rd, rs2[3:0], rs2[4], rs2[5]}`, pulse `idx_probe_req = 1'b1` to `openbpu4_idx_ctrl`, advance `rr_ptr_q <= (w + 1) mod 8`, and leave `rsp_hold_q[w]` unpopulated. Other warps remain fully eligible in RR while `openbpu4_idx_ctrl` reads SMEM row `511` and validates the descriptor.
@@ -235,7 +235,7 @@ No baseline PR #37 document under `doc/openbpu4/**` is modified by this contract
 
 #### 10. `openbpu4_u250_wrapper`
 - **Capability & fault CSRs:** Exposes a read-only `ENABLE_IDX` capability CSR bit (`1` on IDX builds, `0` on baseline builds), the `4`-bit `first_err_o` fault code register (`0..8`), and two 32-bit AXI4-Lite fault metadata CSRs exporting the `57`-bit `idx_fault_info_o` (`cookie[31:0]` and `{7'd0, group[15:0], lane[5:0], field[2:0]}`) cleared on `!platform_rst_n || launch_clear_i`.
-- **Extended E12/E14 counter CSRs:** Exposes per-core `idx_perf_o` snapshots/totals and Cluster L2 `IDX` disaggregated counters via AXI4-Lite alongside baseline E14 registers.
+- **Extended E12/E14 counter CSRs.** Expose per-core snapshots and totals and the [Cluster L2 counters](#storage-and-counters) alongside the baseline E14 registers. Preserve each 64-bit value through readback as two 32-bit AXI4-Lite words, bits `[31:0]` and `[63:32]`. Read both after drain and before the next launch.
 - **Floorplan & U250 BRAM prediction (`OpenBPU4FPGAConfig`, `50 MHz` / `20 ns`, `ENABLE_TEST_STALLS = 0`):** Places `openbpu4_l2_cache` and the `512`-bit AXI4 master in **SLR0** adjacent to `DDR[0]`, keeping `openbpu4_tc_dot_array` K64 muxes, `openbpu4_idx_issue` latches, and `openbpu4_idx_reduce` local to each core. Splitting Operand SRAM (`7 RAMB36E2 + 1 RAMB18E2`), Winner SRAM (`1 RAMB36E2`), and Rank SRAM (`1 RAMB18E2` paired into the same `RAMB36` site) yields **`9.0` physical `RAMB36` sites/core (`18` `RAMB36` sites across 2 cores)**, with **`9.5` equivalents/core (`19` equivalents across 2 cores; allow `20` sites if `RAMB18E2` halves do not share)** as the conservative bound (analytical predictions per [AMD UG573](https://docs.amd.com/r/en-US/ug573-ultrascale-memory-resources/Simple-Dual-Port-Block-RAM); excludes L1D, L2, RFs, FIFOs, and interconnect).
 
 <a id="storage-and-counters"></a>
@@ -300,7 +300,10 @@ The first execution edge out of core reset is cycle 1. Advance the timestamp clo
 
 Count on uncancelled edges only. Every CTA source accumulates in 64 bits across jobs. At a successful close the cluster samples the pre-clear bundle once, saves the CTA snapshot and adds only the 24 counters to run totals. Local `cta_clear` resets live counts and job timestamps. Abort discards the unfinished CTA and preserves earlier snapshots. Platform reset and `launch_clear_i` clear cluster snapshots and totals. The disabled build ties the bundle to zero and retains baseline native instrumentation.
 
-Cluster L2 separately exports `l2_hit_cnt`, `l2_miss_cnt` and `l2_coal_cnt` by source, `l2_install_cnt`, `l2_extra_fanout_cnt`, `l2_axi_rd_bytes` and `l2_axi_wr_bytes`. Preserve their [run lifetime](#enable-idx-delta) across CTA changes.
+With IDX enabled, Cluster L2 exports the following unsigned 64-bit run counters alongside the baseline registers. Reset them on platform reset or `launch_clear_i` and preserve them across `cta_clear`. Do not add these shared totals into per-core CTA counts.
+
+- Increment `l2_hit_cnt`, `l2_miss_cnt` or `l2_coal_cnt` for the requesting source on each accepted read lookup according to its outcome. Count each installation once in `l2_install_cnt` and each subsequent grant for pending replies in `l2_extra_fanout_cnt`.
+- Count actual L2 bus traffic, excluding wrapper preload. Add `64'd64` to `l2_axi_rd_bytes` on each `m_axi_r.fire` and independently to `l2_axi_wr_bytes` on each `m_axi_w.fire`, including transfers during drain. A partial `WSTRB` still uses a full beat. AR, AW and B handshakes do not add bytes.
 
 ### Reset, drain, and SVA rules
 

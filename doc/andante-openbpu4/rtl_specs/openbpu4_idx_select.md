@@ -14,9 +14,9 @@ Owns the core-private scalar retained selection engine, `512 × 64`-bit Winner S
 | `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on final job admission; initializes `msa_len_q`, `w_len_q`, `diag_max_q`, region state, `fill_reg_q`, `merge_ptr_q`, and `hist_bin_q`. |
 | `job_cfg` | Input | [`idx_job_cfg_t`](#winner-rank-sram) (`351` bits) | `openbpu4_idx_ctrl` | Latched on `job_init_valid` and held stable across the active job (`mode`, `rows`, `last_chunk`, `forced_block`, `total_groups`, `live_keys_j`, and plane lines). |
 | `csa_rsv_valid_i` | Input | `1` bit | `openbpu4_idx_ctrl` | Pre-group CSA rank reservation offer (`csa_rsv.fire = csa_rsv_valid_i && csa_rsv_ready_o`). |
-| `csa_rsv_ready_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Pre-edge capacity level: `(region_state_q[fill_reg_q] inside {REG_FREE, REG_FILLING}) && ({4'd0, rsv_cnt_q[fill_reg_q]} + {4'd0, csa_rsv_payload_i.count} <= 9'd256)`. |
+| `csa_rsv_ready_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Pre-edge capacity is `(reg_state_q[fill_reg_q] inside {REG_FREE, REG_FILLING}) && (({1'b0, rsv_cnt_q[fill_reg_q]} + {5'd0, csa_rsv_payload_i.count}) <= 10'd256)`. |
 | `csa_rsv_payload_i` | Input | [`idx_csa_rsv_t`](#winner-rank-sram) (`37` bits) | `openbpu4_idx_ctrl` | Registered pre-group `{base_id:32, count:5}` (`1 <= count <= 16`) held stable while `csa_rsv_valid_i && !csa_rsv_ready_o`. |
-| `exp_row_start_i` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse starting export word streaming for `exp_row_idx_i` after `select_drained_o == 1` (or on `J = 0` empty bypass). |
+| `exp_row_start_i` | Input | `1` bit | `openbpu4_idx_ctrl` | Pulse in `ST_EXPORT_BUILD` on cycle `0` of the `34`-edge stream for `exp_row_idx_i`. |
 | `exp_row_idx_i` | Input | `4` bits | `openbpu4_idx_ctrl` | Target `128 B` SMEM row index `0..15` (`0..ceil(rows/2)-1` MSA, `0..15` CSA, `0` E14), valid on `exp_row_start_i`. |
 | `exp_word_valid_o` | Output | `1` bit | `openbpu4_idx_ctrl` | `32` registered `1`-cycle pulses per row (`a + 2` for words `0..31`); zero backpressure (`idx_ctrl` holds an empty `128 B` row buffer). |
 | `exp_word_idx_o` | Output | `5` bits | `openbpu4_idx_ctrl` | Word offset `0..31` within the `128 B` SMEM row, valid alongside `exp_word_valid_o`. |
@@ -43,7 +43,7 @@ flowchart LR
     RCTL -->|"REG_QUEUED -> REG_MERGING"| CFSM["8-pass radix + Pass 9 compaction FSM"]
     MFSM -->|"Exclusive phase 1R1W"| WSRAM["512x64b Winner SRAM W ({rank:32, id:32})"]
     CFSM -->|"Exclusive phase 1R1W (a+2 write)"| WSRAM
-    WSRAM -->|"32 reads + 2 drain (after drained)"| EXP["Export word streamer (MSA / CSA / E14 / J=0)"]
+    WSRAM -->|"32 word slots + 2 drain"| EXP["Export word streamer (MSA / CSA / E14 / J=0)"]
     MFSM -->|"diag_max_q[0..2]"| EXP
     EXP -->|"exp_word_valid_o / exp_row_done_o"| CTRL["openbpu4_idx_ctrl"]
     MFSM & RCTL & CFSM -->|"close / release"| PERF["CTA counters and event pulses"]
@@ -161,10 +161,10 @@ Triggered by `msa_blk_ready_valid_i`, which latches `{block_q, bank_q, rows_q} <
 
 1. **Region reservation and sequential rank intake:**
    - Before a CSA group starts (`openbpu4_idx_ctrl`), `openbpu4_idx_ctrl` presents `csa_rsv_valid_i` with `csa_rsv_payload_i = {base_id, count}` (`1 <= count <= 16`).
-   - `csa_rsv_ready_o = (region_state_q[fill_reg_q] inside {REG_FREE, REG_FILLING}) && ({4'd0, rsv_cnt_q[fill_reg_q]} + {4'd0, csa_rsv_payload_i.count} <= 9'd256)`. Because `count` comes from registered group state in `openbpu4_idx_ctrl`, `csa_rsv_ready_o` has no combinational loop back from `csa_rsv_valid_i`.
+   - `csa_rsv_ready_o = (reg_state_q[fill_reg_q] inside {REG_FREE, REG_FILLING}) && (({1'b0, rsv_cnt_q[fill_reg_q]} + {5'd0, csa_rsv_payload_i.count}) <= 10'd256)`. Because `count` comes from registered group state in `openbpu4_idx_ctrl`, `csa_rsv_ready_o` has no combinational loop back from `csa_rsv_valid_i`.
    - On `csa_rsv.fire`:
      - If `reg_state_q[fill_reg_q] == REG_FREE`: latch `reg_base_id_q[fill_reg_q] <= csa_rsv_payload_i.base_id` and transition `reg_state_q[fill_reg_q] <= REG_FILLING`.
-     - Update `rsv_cnt_q[fill_reg_q] <= rsv_cnt_q[fill_reg_q] + {4'd0, csa_rsv_payload_i.count}`.
+     - Store the low `9` bits of the unsigned `10`-bit sum in `rsv_cnt_q[fill_reg_q]`. An accepted sum is at most `256`, so bit `9` is zero.
    - On each `csa_rank_wr_valid_i` pulse (`1..16` sequential pulses per reserved group):
      - Write `RankSRAM[{fill_reg_q, wr_cnt_q[fill_reg_q][7:0]}] <= csa_rank_wr_data_i` and increment `wr_cnt_q[fill_reg_q] <= wr_cnt_q[fill_reg_q] + 9'd1`.
      - If `(wr_cnt_q[fill_reg_q] + 9'd1 == 9'd256) || (csa_rank_wr_last_grp_i && (wr_cnt_q[fill_reg_q] + 9'd1 == rsv_cnt_q[fill_reg_q]))`: freeze `reg_count_q[fill_reg_q] <= wr_cnt_q[fill_reg_q] + 9'd1`, latch `reg_last_grp_q[fill_reg_q] <= csa_rank_wr_last_grp_i`, transition `reg_state_q[fill_reg_q] <= REG_QUEUED`, and toggle `fill_reg_q <= ~fill_reg_q`.
@@ -204,9 +204,11 @@ Triggered by `msa_blk_ready_valid_i`, which latches `{block_q, bank_q, rows_q} <
 
 ### Export word streaming and `J = 0` empty-history bypass
 
-After `select_drained_o == 1` (or immediately in `Setup -> Export` on `J = 0`), `openbpu4_idx_ctrl` triggers `exp_row_start_i` once per `128 B` SMEM result row `r = exp_row_idx_i` (`0..ceil(rows/2)-1` for MSA, `0..15` for CSA, `0` for E14) and collects `32` sequential `32`-bit words into its holding row buffer before granting SMEM write.
+For `J > 0`, the [controller](openbpu4_idx_ctrl.md#job-fsm) waits for drain before `ST_FINISH -> ST_EXPORT_BUILD`. For `J == 0`, admission takes `ST_PROBE_WAIT -> ST_EXPORT_BUILD` directly. On the edge after empty-job admission, the controller pulses the first `exp_row_start_i` in `ST_EXPORT_BUILD` with the initialized zero lengths.
 
-- **Pipeline timing (`32` reads + `2` drain edges = `34` edges):**
+Each `exp_row_start_i` marks cycle `0` of the `34`-edge row stream. The controller pulses it once per `128 B` SMEM result row `r = exp_row_idx_i` (`0..ceil(rows/2)-1` for MSA, `0..15` for CSA, `0` for E14) and collects `32` sequential `32`-bit words into its holding row buffer before requesting the SMEM write.
+
+- **Pipeline timing (`32` word slots + `2` drain edges = `34` edges)**
   - Cycles `0..31` (`j = 0..31`): issue `W` read at `a` whenever word `j` selects a retained `W` ID (`w_rd_en = 1'b1`); otherwise `w_rd_en = 1'b0` and synthesize the constant/register word directly.
   - Cycles `1..32` (`a + 1`): capture `w_sram_q[31:0]` (for `W` words) or the synthesized `32`-bit word into `exp_word_data_q`, alongside `exp_word_valid_q <= 1'b1`, `exp_word_idx_q <= j[4:0]`, and `exp_row_done_q <= (j == 5'd31)`.
   - Cycles `2..33` (`a + 2`): drive registered `exp_word_valid_o`, `exp_word_idx_o`, `exp_word_data_o`, and `exp_row_done_o` (`1` on `j = 31`). `w_wr_en == 1'b0` throughout export.
@@ -239,7 +241,7 @@ After `select_drained_o == 1` (or immediately in `Setup -> Export` on `J = 0`), 
   - On `!rst_n || cta_clear`, reset takes priority over all updates. Suppress SRAM enables, release and export pulses, `sel_close_o`, `sel_merge_o` and counter increments. Cluster abort asserts core reset on the detection edge and discards the unfinished CTA without a successful close.
   - `job_init_valid` initializes job-scoped state (`job_cfg_q`, `msa_len_q`, `w_len_q`, `diag_max_q`, `reg_state_q`, `rsv_cnt_q`, `wr_cnt_q`, `reg_count_q`, `reg_last_grp_q`, `fill_reg_q`, `merge_ptr_q`, `hist_bin_q`) while preserving CTA-scoped perf counters across sequential jobs within one CTA.
 - **`select_drained_o` predicate:**
-  - `select_drained_o = (msa_state_q == MSA_IDLE) && !msa_pend_vld_q && (reg_state_q[0] == REG_FREE) && (reg_state_q[1] == REG_FREE) && (merge_state_q == MERGE_IDLE) && (exp_state_q == EXP_IDLE)` (derived purely from registered state; gates `openbpu4_idx_ctrl`'s `Finish -> Export` transition and `END_WARP -> cta_clear` teardown).
+  - `select_drained_o = (msa_state_q == MSA_IDLE) && !msa_pend_vld_q && (reg_state_q[0] == REG_FREE) && (reg_state_q[1] == REG_FREE) && (merge_state_q == MERGE_IDLE) && (exp_state_q == EXP_IDLE)` (derived purely from registered state; gates `openbpu4_idx_ctrl`'s `ST_FINISH -> ST_EXPORT_BUILD` transition and `END_WARP -> cta_clear` teardown).
 - **SVA properties.** Check normal operation on `rst_n && !cta_clear` edges. Cancel pending progress obligations on reset or teardown, and check suppression on that edge.
   1. `w_rd_en && w_wr_en |-> (w_rd_addr != w_wr_addr)` (never read and write the same `W` word on one edge across MSA Pass 2, CSA Pass 9, and Export).
   2. `r_rd_en && r_wr_en |-> (r_rd_addr != r_wr_addr)` and `(r_rd_addr[8] != r_wr_addr[8])` (Rank SRAM reads and writes always address opposite `256`-word regions).

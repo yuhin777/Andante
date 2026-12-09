@@ -138,7 +138,7 @@ Little-endian ascending bytes occupy ascending bit slices in `desc_snap_q[1023:0
 
 From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
 
-- **Query vector count `U` (`7` bits, `1..64`):** `U = (mode == 2'd0) ? rows[6:0] : ((mode == 2'd1) ? 7'd64 : 7'd1)` (`rows` in `1..32` for MSA, `64` for CSA, `1` for E14).
+- **Query vector count `U` (`7` bits, `1..64`):** `U = (mode == 2'd0) ? {1'b0, rows[5:0]} : ((mode == 2'd1) ? 7'd64 : 7'd1)`. The six-bit `job_cfg.rows` always carries the validated descriptor row count. For CSA it is `1` and the mode selects `64` query heads.
 - **Live Key count `J` (`live_keys_j`, `20` bits, `0..524,160`):**
   - `MSA` (`mode == 2'd0`): `J = {q0[18:7], 7'd0}` (`128 * floor(q0 / 128)`).
   - `CSA` (`mode == 2'd1`): compute `q_avail_33 = ({1'b0, q0} + 33'd1) >> 2` (`floor((q0 + 1) / 4)`); `J = ({1'b0, C} <= q_avail_33) ? C[19:0] : q_avail_33[19:0]` (`min(C, floor((q0 + 1) / 4))`, `<= 131,072`).
@@ -252,7 +252,7 @@ From a validated `desc_snap_q` (`mode <= 2`), `openbpu4_idx_ctrl` derives:
   - On `exp_row_done_i == 1'b1` (concurrent with the `32`nd word `exp_word_idx == 5'd31`), capture that word into `out_row_buf_q`, clear `wr_granted_q <= 1'b0`, and transition **`ST_EXPORT_BUILD -> ST_EXPORT_WR`**.
 - **`ST_EXPORT_WR` (aligned `128 B` SMEM write and ACK wait):**
   - Drive `idx_smem_wr_valid = (state_q == ST_EXPORT_WR) && !wr_granted_q && !abort_i && !idx_err_valid_o` with `row = 9'd448 + {4'd0, dest_q, row_idx_q[3:0]}` (byte offset `0xe000 + 0x800*dest_q + 128*row_idx_q`) and `data = out_row_buf_q`. Hold valid and payload unchanged through `idx_smem_wr.fire` (`g`).
-  - **Non-final row (`row_idx_q != exp_last_row_q`):** On grant `g`, set `wr_granted_q <= 1'b1`. On `idx_smem_wr_ack_valid` at `g + 1`, increment `row_idx_q <= row_idx_q + 4'd1`, clear `wr_granted_q`, `exp_started_q`, and `exp_word_mask_q`, and return **`ST_EXPORT_WR -> ST_EXPORT_BUILD`**. Under immediate grant (`TC_RD` idle or distinct row and `DXA_WR` not granting), each row completes in **`36` cycles** (`32` W reads + `2` pipeline/drain edges + `1` grant + `1` ACK).
+  - **Non-final row (`row_idx_q != exp_last_row_q`):** On grant `g`, set `wr_granted_q <= 1'b1`. On `idx_smem_wr_ack_valid` at `g + 1`, increment `row_idx_q <= row_idx_q + 4'd1`, clear `wr_granted_q`, `exp_started_q`, and `exp_word_mask_q`, and return **`ST_EXPORT_WR -> ST_EXPORT_BUILD`**. Under immediate grant (`TC_RD` idle or distinct row and `DXA_WR` not granting), each row completes in **`36` cycles** (`32` word slots + `2` pipeline/drain edges + `1` grant + `1` ACK).
   - **Final row (`row_idx_q == exp_last_row_q`):** On grant `g`, transition **`ST_EXPORT_WR -> ST_PUBLISH`** (**never assert `idx_arrive_valid` on `g`**).
 - **`ST_PUBLISH` (barrier arrival on `e_ack = g + 1`):**
   - `idx_smem_wr_valid` stays `0`. On `idx_smem_wr_ack_valid` at **`e_ack = g + 1`**:

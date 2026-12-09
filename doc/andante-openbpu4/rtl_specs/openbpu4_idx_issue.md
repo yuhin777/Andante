@@ -13,7 +13,7 @@ Executes the per-core Indexer `MXFP4` operand scheduling, latch staging, `K64` b
 | `abort_i` | Input | `1` bit | [IDX top](openbpu4_idx_top.md) | Includes the same-edge cluster fault. Cancels new actions and held offers while preserving combinational fault detection and responses due on this edge. |
 | `cta_clear` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | Active-high synchronous CTA teardown pulse after full drain (`issue_drained_o == 1`); clears residual job/group state and CTA-scoped perf counters. |
 | `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on job admission (`idx_start_valid`); latches `mode_q`, `U_q`, and `last_chunk_q` from `job_cfg` while preserving CTA-scoped perf counters (`J == 0` never asserts `grp_exec_start`). |
-| `job_cfg` | Input | [`idx_job_cfg_t`](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sampled on `job_init_valid`; supplies `mode` (`0=MSA, 1=CSA, 2=E14`), `rows` (`U = rows` for MSA, `64` for CSA, `1` for E14), `last_chunk`, and `live_keys_j`. |
+| `job_cfg` | Input | [`idx_job_cfg_t`](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sample `mode`, `rows[5:0]`, `last_chunk` and `live_keys_j` on `job_init_valid`. MSA (mode 0) zero-extends `rows` (1..32) to `U_q[6:0]`. CSA (mode 1) and E14 (mode 2) both encode `rows = 1`. Mode selects `U_q = 7'd64` for CSA and `7'd1` for E14. |
 | `grp_exec_start` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse starting execution of one ready `16`-Key group when `issue_drained_o == 1`; transitions `ST_IDLE -> ST_STARTUP` (`init_step_q <= 0`). |
 | `grp_exec_cfg` | Input | [`idx_grp_req_t`](#latches-and-beat) (`22` bits) | `openbpu4_idx_ctrl` | Sampled on `grp_exec_start` (`{group:16, slot:1, live:5}`), fixing logical group ID, Operand SRAM Key slot `0/1`, and live Key count `1..16`. |
 | `issue_num_fault_o` | Output | [`idx_num_fault_t`](#latches-and-beat) (`26` bits) | `openbpu4_idx_ctrl` | Combinational live input fault on `would_fire`, independent of `abort_i` and local `rst_n`. Drive zero when no fault qualifies. |
@@ -90,7 +90,7 @@ Only `idx_fp4_beat.fire` advances the beat, launches an issue-stage prefetch or 
 
 #### Operand SRAM address decode (`0..105`)
 
-Let `slot_base = key_slot_q ? 7'd89 : 7'd72` (`slot 0` = words `72..88`; `slot 1` = words `89..105`). For vector pair start `v_pair = {chunk, p_pair, 1'b0}` (even vector index `0, 2, ..., 62`) and half `z ∈ {0, 1}`, and for `v_base = chunk * DOT_P`:
+Let `slot_base = key_slot_q ? 7'd89 : 7'd72` (`slot 0` = words `72..88`; `slot 1` = words `89..105`). For each half `z ∈ {0, 1}`, use six-bit vector indices `v_base = chunk * DOT_P` and `v_pair = v_base + 2 * p_pair`. The pair index `p_pair` ranges from `0` through `DOT_P / 2 - 1` (only `0` for `DOT_P = 2`, `0` or `1` for `DOT_P = 4`).
 
 - **Q values (`words 0..63`):** `addr_q(v_pair, z) = 7'({v_pair[5:3], z[0], v_pair[2:1]})`, matching `8 * floor(v_pair / 8) + 4 * z + floor((v_pair mod 8) / 2)`. Even vector `v_pair` occupies `[255:0]`; odd vector `v_pair + 1` occupies `[511:256]`.
 - **Q scales (`words 64..67`):** `addr_qscale(v_base) = 7'd64 + {5'd0, v_base[5:4]}` (`64 + (v_base >> 4)`). Vector `v = v_base + p` extracts `[32 * v[3:0] +: 32]` (`[15:0]` for `z = 0`, `[31:16]` for `z = 1`). Because `DOT_P ∈ {2, 4}` divides `16`, all `DOT_P` vectors of one chunk share one `qscale` line.
