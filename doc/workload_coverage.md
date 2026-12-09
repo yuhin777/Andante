@@ -53,7 +53,7 @@ none of these; their own validation is described in their sections below.
 | DRAM and L2 shared links | DRAM read and per-CTA DRAM writes, issued at CTA completion | Yes | No | No |
 | Occupancy and waves (`BoardConfig.occupancy`) | Yes | Yes | No | No |
 | Custom Andante pools (`andante_k64`, selector) | No | No | No | No |
-| Hardware validation against the frozen protocol | Not yet measured against the frozen protocol | No | No | No |
+| Hardware validation against the frozen protocol | Measured on one RTX 5090; every in-scope point misses the frozen 10% threshold | No | No | No |
 
 The common engine uses the byte-retention model in `L2WorkingSetState`: a
 traffic cursor and per-buffer records, with no tag array, no MSHRs and no
@@ -95,12 +95,15 @@ than with `services.py`.
 `engine.py` also runs the serial calibrated schedule through `execute_dag`, one
 stage per grid with `compute_cycles_override`, and a test checks it against the
 baseline. That path covers the serial schedule only. The replay-backed arms
-overlap two kernels that are co-resident on one SM, which `execute_dag` cannot
-express, so they stay in `architecture.py`. Decided 2026-12-09: those arms are
-not moved onto the engine. Adding a co-resident-stage construct would change
-the engine contract and change what those arms are pinned against, so the
-missing construct is a recorded engine gap, not a pending migration. No engine
-file was changed.
+overlap two kernels that are co-resident on one SM, with the overlap gated part
+way through and the waves separated by barriers. `execute_dag` runs independent
+stages concurrently and shares the per-SM pools between them, but it cannot
+gate that overlap part way through or place a barrier between the two, so the
+arms stay in `architecture.py`. Decided 2026-12-09: those arms are not moved
+onto the engine. Adding a co-resident-stage construct would change the engine
+contract and change what those arms are pinned against, so the missing
+construct is a recorded engine gap, not a pending migration. No engine file was
+changed.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/csa/__init__.py`

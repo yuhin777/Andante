@@ -19,14 +19,16 @@ records which workloads do.
 ## What the engine does not model
 
 **Two kernels co-resident on one SM.** `after` is a full precedence: a stage
-starts only once every stage it names has finished. Nothing expresses two
-stages that occupy the same SM at the same time, share its resource pools, and
-synchronize part way through. CSA's replay-backed arms depend on exactly this.
-The scan grid and the consumer grid overlap, the overlap is gated by the
-replay's `no_overlap` flag, and waves are separated by barriers. Those arms
-stay in `model/hybrid/workloads/csa/architecture.py`. Decided 2026-12-09: they
-are not moved onto the engine, because a co-resident-stage construct would
-change the engine contract and change what those arms are pinned against.
+starts only once every stage it names has finished. Two stages that name
+nothing do run at the same time, and they draw CTAs from the same per-SM
+resource pools, so the engine does model two stages sharing an SM. What it
+does not model is the overlap being gated part way through, or a barrier
+between the two. CSA's replay-backed arms depend on exactly that: the scan
+grid and the consumer grid overlap, the overlap is gated by the replay's
+`no_overlap` flag, and waves are separated by barriers. Those arms stay in
+`model/hybrid/workloads/csa/architecture.py`. Decided 2026-12-09: they are not
+moved onto the engine, because a co-resident-stage construct would change the
+engine contract and change what those arms are pinned against.
 
 The accuracy evidence is the replay itself. `architecture.py` does not
 resimulate the overlap; it reads the counters from the C++ replay of the

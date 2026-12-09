@@ -18,10 +18,12 @@ from ...hardware_model import BoardConfig
 from ...sim import OperatorStage, execute_dag
 from .baseline import plan, service_cycles
 
-# The smallest card `execute_dag` accepts. Every bandwidth is unused, because
-# no stage reads or writes, and every stage sets `launch_mode="none"`, so the
-# launch cycles are unused too. The values are round powers of ten so a change
-# in the result cannot be hiding inside them.
+# The smallest card `execute_dag` accepts. No stage reads or writes and every
+# stage sets `launch_mode="none"`, so the bandwidths and the launch cycles do
+# not change `complete_cycles`. They are not inert everywhere: `execute_dag`
+# prices the shared links from `dram_read_gbs` and `l2_bw_gbs` and reports
+# their utilization in the summary. The values are round powers of ten so a
+# change in the cycle count cannot be hiding inside them.
 _NEUTRAL_CARD = {
     "dram_read_gbs": 1000.0,
     "dram_write_gbs": 1000.0,
