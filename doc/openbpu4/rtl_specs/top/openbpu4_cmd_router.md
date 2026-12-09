@@ -50,11 +50,10 @@ flowchart LR
     REQ["req[0..7] (147b)"] --> REQQ["8x req_q[w]"]
     REQQ --> S1["Step 1: Static legality & bounds"]
     REQQ --> S2["Step 2: win_active / mma_blocks_win / cap"]
-    S1 & S2 --> ARB["Non-blocking RR Arbiter (eligible warps only)"]
-    ARB -->|"Step 1 fail"| REJ["Immediate UINT32_MAX (zero mutation)"]
-    ARB -->|"Legal"| S3["Step 3: valid_q / descriptor / arrival and byte budgets"]
-    S3 -->|"Pass"| DIS["mma_cmd / commit_req / win_cmd / dxa / bar / drain"]
-    S3 -->|"Fail"| REJ
+    REQQ --> S3["Step 3: valid_q / descriptor / arrival and byte budgets"]
+    S1 & S2 & S3 --> ARB["Non-blocking RR arbiter (eligible warps only)"]
+    ARB -->|"Step 1 or Step 3 failure"| REJ["Immediate UINT32_MAX (zero mutation)"]
+    ARB -->|"Admit"| DIS["mma_cmd / commit_req / win_cmd / dxa / bar / drain"]
     DIS & REJ --> RSPH["rsp_hold_q[0..7] -> rsp[0..7] (42b)"]
     RSPH -->|"rsp.fire"| CTL["SIMT pending wait and CTA control"]
     DRAIN["Drain FSM (WAIT / FENCE / END_WARP)"] -->|"warp_waiting_o / warp_woke_o / cta_clear_o"| CTL
@@ -116,6 +115,15 @@ On every rising edge, each warp `w` with `req_q[w].valid && !rsp_hold_q[w].valid
   - Advance `win_probe_rr_q` past the probe on overlap or whenever the main arbiter selects it for dispatch or rejection. If an unblocked probe loses main arbitration, keep the cursor on that warp and recheck hazards next cycle. Hold the cursor when no probe is possible. Two warps continuously requesting valid `READ x0` operations therefore alternate under uncontended service.
 - The main arbiter scans `w = (rr_ptr_q + k) mod 8` (`k = 0..7`) and selects the first warp with `eligible[w] == 1'b1`, advancing `rr_ptr_q <= (winner + 1) mod 8` on admission/rejection.
 
+#### Parallel checks and payload selection
+
+The three steps define decision priority. Combinational checks may run in parallel on the same pre-edge state. For each round-robin scan, take the lowest eligible index at or above the cursor, wrapping to the lowest eligible index if needed. Only the main one-hot grant consumes a request or authorizes a side effect. The following selections use no additional state or cycles.
+
+- Every pending `DXA_DESC` without a held response is eligible, including malformed descriptors. The first such request in main cursor order is the only possible descriptor winner. One 65-bit aperture check therefore serves all eight warps. A different main winner ignores that result.
+- A legal `READ` can win only when it owns the window probe. Read the validity bit at the probe address in parallel with the overlap query. A blocked probe cannot trigger a rejection.
+- Select the first statically legal, hazard-free MMA payload in main cursor order. When the queue has space, every such MMA is eligible, including one with invalid sources. When the queue is full, only rejections can win among them. In both cases the main grant and source validity determine dispatch. On every `mma_cmd.fire`, the selected payload and TMEM validity update belong to the main winner.
+- Check each warp's MMA sources independently so a full queue cannot hide an invalid source in a later warp. Reduce every aligned four-column block once for A and old C. Interleave these blocks across two banks for A and eight for old C. Interleave individual columns across four banks for SB. Each span reads at most one element per bank. Banks below the starting bank read the next row, and only elements within the requested span participate in the result. SA reads one column directly. These banks are combinational views of the registered TMEM bitmap.
+
 #### Strict 3-step check order
 
 For the evaluated instruction on warp `w`, checks execute strictly in order **Step 1 -> Step 2 -> Step 3**:
@@ -148,6 +156,7 @@ For the evaluated instruction on warp `w`, checks execute strictly in order **St
    - **`LD16` / `ST16`:** Fire `win_cmd` and return `is_async_win = 1, status = 0` (`LD16` masks unwritten columns to `32'hffff_ffff` inside `openbpu4_tmem_window`).
    - **`MMA_COMMIT`.** Require `bar_can_arrive_i[bar_slot]`. Reject with `UINT32_MAX` and no snapshot when the slot is invalid or every remaining arrival is reserved by live commits, including commits delivering on this edge. Otherwise `commit_req.fire` snapshots the MMA mask, reserves one arrival in the tracker and returns `0`.
    - **`DXA_ISSUE_1D`:** Let `L = tile_lines` and `T = total_bursts`. Verify `dxa_desc_valid_i[desc_slot] == 1'b1`, `!bar_en || bar_valid_i[bar_slot] == 1'b1`, overflow-free `off = elem_coord << elem_log2`, `off[5:0] == 0`, overflow-free `(off >> 6) + 2*L <= T`, and `smem_offset + 128*L <= 65536`. For `bar_en == 1`, also apply the following guard on `s = bar_slot`.
+     - The 32-bit burst limit implies `off < 2^38` bytes. Reject any coordinate with bits `[63:38]` set, shift the low 38 bits in 41 bits, then reject shifted bits `[40:38]` or `[5:0]` if nonzero. Compare the 33-bit sum of `off[37:6]` and `2*L` with zero-extended `T` to retain the carry.
      - Compute `lines_u14 = {1'b0, dxa_pending_lines_i[s]} + {4'b0, L}`. Form `balance_s26 = $signed({bar_tx_bytes_i[s][24], bar_tx_bytes_i[s]}) - $signed({5'b0, lines_u14, 7'b0})`. This subtracts `128*(pending_lines + L)` in signed 26-bit arithmetic.
      - Require `balance_s26 >= -26'sd16777216`. Both inputs are pre-edge values. A concurrent completion debits the barrier and releases its reservation together, so no other adjustment is needed.
      - If any check fails, return `UINT32_MAX` even when the FIFO is full. The rejected issue performs no push, reservation or barrier update. Independent completions still retire. Otherwise `dxa_issue_req.fire` enqueues the snapshot, reserves `L` lines if bound and returns `0`.

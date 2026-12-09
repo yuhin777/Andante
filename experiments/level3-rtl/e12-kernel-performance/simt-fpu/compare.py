@@ -10,22 +10,21 @@ def load(directory, idx):
         return {row["case"]: row for row in csv.DictReader(stream)}
 
 
-def check_production(old, updated):
-    """Check the isolated issue, dependency and writeback contract."""
-    # Prior and new FMA, DIV, CVT and NCP paths share the same dependency
-    # spacing. The new held response consumes one additional edge.
-    gap = dict(add=16, mul=16, fma=16, multi=16, chain=16, div=36, cvt=10, max=6)
+def check_production(old, updated, shared=False):
+    """Check isolated latency, initiation interval and dependency spacing."""
+    gap = dict(add=16, mul=16, fma=16, multi=16, chain=16, div=36, divchain=36, cvt=10, max=6)
     for case, spacing in gap.items():
         a, b = old[case], updated[case]
-        for row, latency in ((a, spacing - 2), (b, spacing - 1)):
+        serialized = shared and case in ("div", "divchain")
+        for row, latency in ((a, spacing - 2), (b, 42 if serialized else spacing - 1)):
             if any(int(row[key]) != latency for key in ("latency_min", "latency_max")):
-                raise ValueError(f"{case} did not preserve the specified latency")
-        if case == "div":
-            continue  # Eight tags cannot cover the full divide path.
-        interval = spacing if case == "chain" else 2
+                raise ValueError(f"{case} did not meet the specified latency of {latency}")
+        if case == "div" and not shared:
+            continue  # Eight tags cannot cover the full-width divide path.
+        interval = (44 if serialized else spacing) if case.endswith("chain") else (8 if serialized else 2)
         if int(b["min_issue_gap"]) != interval or float(b["mean_issue_gap"]) != interval:
             raise ValueError(f"{case} failed to sustain an issue interval of {interval}")
-        peak = spacing // interval
+        peak = (int(b["latency_max"]) + interval - 1) // interval
         if int(a["peak_inflight"]) != 1 or int(b["peak_inflight"]) != peak:
             raise ValueError(f"unexpected overlap in {case}")
     if int(updated["chain"]["total_cycles"]) > int(old["chain"]["total_cycles"]):
@@ -38,7 +37,11 @@ if __name__ == "__main__":
     parser.add_argument("new")
     parser.add_argument("--check-production", action="store_true",
                         help="check the single-entry to eight-entry timing contract")
+    parser.add_argument("--check-shared", action="store_true",
+                        help="check the two-core FPGA class widths and divider timing")
     args = parser.parse_args()
+    if args.check_shared and args.check_production:
+        parser.error("select one timing profile")
     writer = csv.writer(sys.stdout)
     writer.writerow(["idx", "case", "base_total", "new_total", "total_speedup",
                      "fp_speedup", "base_peak", "new_peak"])
@@ -46,8 +49,8 @@ if __name__ == "__main__":
         old, updated = load(args.base, idx), load(args.new, idx)
         if not old or old.keys() != updated.keys():
             raise ValueError(f"unpaired cases for idx{idx}")
-        if args.check_production:
-            check_production(old, updated)
+        if args.check_production or args.check_shared:
+            check_production(old, updated, args.check_shared)
         for case, a in old.items():
             b = updated[case]
             if any(a[k] != b[k] for k in ("input_sha256", "warps", "operations")):

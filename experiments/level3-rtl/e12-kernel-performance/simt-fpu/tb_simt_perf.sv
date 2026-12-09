@@ -16,8 +16,14 @@ module tb_simt_perf import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
 `ifdef BENCH_FP_TAG_BITS
     .FP_TAG_BITS(`BENCH_FP_TAG_BITS),
 `endif
+`ifdef BENCH_SHARED_PES
+    .SHARE_PES(1'b1),
+`endif
     .ENABLE_IDX(ENABLE_IDX)
   ) dut (
+`ifdef BENCH_HAS_CANCEL
+    .cancel_i(1'b0),
+`endif
     .clk, .rst_n, .ddr_bytes_i('0), .req_valid(), .req_ready('0), .req(),
     .rsp_valid('0), .rsp_ready(), .rsp('0), .warp_waiting_i('0), .warp_woke_i('0),
     .lsu_smem_store_inflight_o(), .lsu_gmem_store_inflight_o(),

@@ -52,19 +52,37 @@ module openbpu4_tmem_fabric
   input logic [15:0] win_wr_ack_ready,
   output win_wr_ack_t [15:0] win_wr_ack
 );
+  // A legal MMA updates 2, 4 or 8 groups of four columns. Decode the
+  // within-segment mask independently of the row and admission pulse.
+  // Each update can touch only its starting segment and the next one.
   logic [3:0][511:0] mma_set, st_set;
+  logic [15:0] mma_span;
+  wire [31:0] st_span = 32'h0000_ffff << win_st16_base[3:0];
   always_comb begin
-    mma_set = '0;
-    st_set = '0;
-    if (mma_valid_set_en) begin
-      case (mma_valid_n_code)
-        2'd0: mma_set[mma_valid_d_rg][mma_valid_d_col+:8] = '1;
-        2'd1: mma_set[mma_valid_d_rg][mma_valid_d_col+:16] = '1;
-        2'd2: mma_set[mma_valid_d_rg][mma_valid_d_col+:32] = '1;
-        default: ;
-      endcase
+    case (mma_valid_n_code)
+      2'd0: mma_span = 16'h0003 << mma_valid_d_col[4:2];
+      2'd1: mma_span = 16'h000f << mma_valid_d_col[4:2];
+      2'd2: mma_span = 16'h00ff << mma_valid_d_col[4:2];
+      default: mma_span = '0;
+    endcase
+  end
+  for (genvar rg = 0; rg < 4; ++rg) begin : gen_valid_row
+    for (genvar seg = 0; seg < 16; ++seg) begin : gen_mma_segment
+      wire hit = mma_valid_set_en && mma_valid_d_rg == 2'(rg);
+      wire here = hit && mma_valid_d_col[8:5] == 4'(seg);
+      wire prev = hit && seg != 0 && mma_valid_d_col[8:5] == 4'(seg - 1);
+      for (genvar b = 0; b < 8; ++b) begin : gen_block
+        assign mma_set[rg][seg*32+b*4+:4] =
+            {4{(here && mma_span[b]) || (prev && mma_span[8+b])}};
+      end
     end
-    if (win_st16_valid_set_en) st_set[win_st16_rg][win_st16_base+:16] = '1;
+    for (genvar seg = 0; seg < 32; ++seg) begin : gen_st_segment
+      wire hit = win_st16_valid_set_en && win_st16_rg == 2'(rg);
+      wire here = hit && win_st16_base[8:4] == 5'(seg);
+      wire prev = hit && seg != 0 && win_st16_base[8:4] == 5'(seg - 1);
+      assign st_set[rg][seg*16+:16] = ({16{here}} & st_span[15:0]) |
+                                       ({16{prev}} & st_span[31:16]);
+    end
   end
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) valid_map_o <= '0;
@@ -211,6 +229,24 @@ module openbpu4_tmem_fabric
 `endif
   end
 `ifndef SYNTHESIS
+  // The equivalent flat masks are verification-only.
+  always_ff @(posedge clk) if (rst_n && !cta_clear) begin
+    for (int g = 0; g < 4; ++g) begin
+      logic [511:0] mma_ref, st_ref;
+      mma_ref = '0;
+      st_ref = '0;
+      if (mma_valid_set_en && mma_valid_d_rg == 2'(g)) begin
+        assert (mma_valid_d_col[1:0] == 0 && mma_valid_n_code != 3 &&
+                {1'b0, mma_valid_d_col} + (10'd8 << mma_valid_n_code) <= 10'd512);
+        mma_ref = (512'hffff_ffff >> (32 - (32'd8 << mma_valid_n_code))) << mma_valid_d_col;
+      end
+      if (win_st16_valid_set_en && win_st16_rg == 2'(g)) begin
+        assert (win_st16_base <= 496);
+        st_ref = 512'hffff << win_st16_base;
+      end
+      assert (mma_set[g] == mma_ref && st_set[g] == st_ref);
+    end
+  end
   always_ff @(posedge clk) if (rst_n) begin
     if (cta_clear) assert (drained_o);
     if (mma_valid_set_en)

@@ -1,5 +1,5 @@
 // Check the writeback payload on every stalled cycle and on the accepting edge.
-module tb_fpu;
+module tb_fpu #(parameter bit SHARE_PES = 1'b0);
   typedef logic [63:0] word_t;
   logic clk = 1'b0;
   always #5 clk = !clk;
@@ -14,7 +14,7 @@ module tb_fpu;
   logic [7:0][63:0] a_i, b_i, c_i, result_o, expected;
   logic legal_o, src_int_o, dst_int_o, uses_b_o, uses_c_o, busy_o, done_o;
   logic [4:0] flags_o;
-  openbpu4_simt_fpu dut (.*);
+  openbpu4_simt_fpu #(.SHARE_PES(SHARE_PES)) dut (.*);
 
   function automatic logic [31:0] op(input logic [4:0] fn, input logic dbl,
                                      input logic [4:0] rs2, input logic [2:0] rm = 0);

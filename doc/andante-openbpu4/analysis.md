@@ -164,20 +164,21 @@ At `128 Ki` on Sim, `R=32` gives `T=272`, `D(34,8)=288` and `D(17,8)=152`. Thus 
 
 The [SIMT FPU](../openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md) has eight live tags per core, shared by all warps and operation classes. The same implementation runs with either value of `ENABLE_IDX`. An active warp instruction processes up to eight lanes. A single active lane still needs a tag and an issue slot. The [dedicated IDX reducer](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) has its own fixed seven-stage pipelines at II 1 and consumes no SIMT issue slots or tags.
 
-The [pinned RV64D build](../../integration/openbpu4/baseline/prepare-fpu.sh) has eight physical lanes per class. A single instruction enters the registered request slot on execute edge `e`. With no stalls the backend consumes it on `e+1`. The arithmetic depth, one serializer output stage and the shared registered response determine the **instruction latency** to architectural writeback. A dependent instruction can first sample the result on the next edge. There is no same-edge register or full-table tag bypass. For this schedule the first possible consumer execute slot coincides with that next edge.
+The [pinned RV64D build](../../integration/openbpu4/baseline/prepare-fpu.sh) uses eight logical lanes in both profiles. Sim has eight PEs per class. FPGA has four FMA, four conversion, four NCP and one DIV/SQRT PE. Each warp instruction occupies the registered input from execute edge `e` until its last batch enters the arithmetic. Each class retains its full arithmetic depth. Two-batch classes omit the private output stage and both profiles use a two-entry registered response buffer. The following table assumes no stalls. A dependent reads the result strictly after accepted writeback, at the first available execute slot.
 
 | Warp instruction | Arithmetic stages | Issue → accepted writeback | Issue → dependent issue | Independent stream ceiling, warp instructions/clock |
 | --- | ---: | ---: | ---: | ---: |
 | ADD, SUB, MUL, FMA | 12 | 15 | 16 | 1/2 |
-| DIV, SQRT | 32 | 35 | 36 | 8/36 |
+| DIV, SQRT on Sim | 32 | 35 | 36 | 8/36 |
+| DIV, SQRT on FPGA | 32 | 42 | 44 | 1/8 |
 | Conversion, including the RV64 stage | 6 | 9 | 10 | 1/2 |
 | Max, compare, raw move (NCP) | 2 | 5 | 6 | 1/2 |
 
-These are **unstalled timing assumptions and structural ceilings**. Each lane pipeline can accept independent work at II 1. Synchronous fetch and execute limit the whole core to **one instruction every two clocks**, shared with integer, LSU and command traffic. The steady rate for `k` independent chains of one class with dependent gap `g` is at most `min(1/2, min(k,8)/g)` on this two-edge issue grid. For example eight divides at 0, 2, …, 14 fill the table. The first writeback at 35 permits the ninth issue at 36, even with a ninth destination. One dependent FMA chain sustains at most 1/16 warp instructions per clock. Eight independent chains can reach 1/2, or four lane FMAs per clock at full mask. Adding warps alone cannot exceed the shared front end. Return collisions, writeback stalls, register and window dependencies, branch/control work and short batches reduce achieved warp throughput. Measure it as accepted FP instructions per elapsed core clock, reporting masks and the code mix.
+These are **unstalled timing assumptions and structural ceilings**. Each lane pipeline can accept independent work at II 1. Synchronous fetch and execute limit the whole core to **one instruction every two clocks**, shared with integer, LSU and command traffic. The steady rate for `k` independent chains of one class with dependent gap `g` and minimum issue spacing `i` is at most `min(1/i, min(k,8)/g)` on this grid. Use `i=8` for FPGA division and square root and `i=2` otherwise. A shared divide can also delay the next independent FMA. For example on Sim eight divides at 0, 2, …, 14 fill the table. The first writeback at 35 permits the ninth issue at 36, even with a ninth destination. One dependent FMA chain sustains at most 1/16 warp instructions per clock. Eight independent chains can reach 1/2, or four lane FMAs per clock at full mask. Adding warps alone cannot exceed the shared front end. Return collisions, writeback stalls, register and window dependencies, branch/control work and short batches reduce achieved warp throughput. Measure it as accepted FP instructions per elapsed core clock, reporting masks and the code mix.
 
 ```mermaid
 flowchart LR
-    E["FP issue e<br/>reserve tag"] --> V["Backend e+1"]
+    E["FP issue e<br/>reserve tag"] --> V["First batch e+1<br/>FPGA FMA last batch e+2"]
     E --> I["Independent issue e+2<br/>if ready and a tag is free"]
     V --> R["Arithmetic and response buffers"]
     R --> W["FMA writeback e+15<br/>release tag on acceptance"]
@@ -188,11 +189,12 @@ For predictions, interleave `k` independent vector chains in one warp, one opera
 
 ```text
 Wave(k,g,r) = (r−1) max(2k,g) + 2(k−1) + g     for 1 ≤ k ≤ 8
-A(k,r) = Wave(k,16,r)    Dv(k) = Wave(k,36,1)
+A(k,r) = Wave(k,16,r)    Dv(k) = Wave(k,36,1) on Sim
+                         Dv(k) = 8(k−1) + 44 on FPGA
 C(k,r) = Wave(k,10,r)    N(k,r) = Wave(k,6,r)
 ```
 
-Omitted `r` means one. The first term prices dependent rounds or front-end saturation, whichever limits progress. The last two terms cover final issue and drain. Four independent MUL → MADD → ADD chains take `A(4,3)=54` clocks. Charging twelve full latencies loses their overlap. Pricing at twelve issue slots alone would miss both dependencies and the tail. Add integer, memory and control allowances separately. The [executable model](model.md) compares this schedule with the earlier RTL and historical software prices separately.
+Omitted `r` means one. An eight-vector divide batch costs 50 cycles on Sim and 100 on FPGA. A single divide costs 36 and 44 respectively. Reprice both native and IDX consumers with their common profile. The first term prices dependent rounds or front-end saturation, whichever limits progress. The last two terms cover final issue and drain. Four independent MUL → MADD → ADD chains take `A(4,3)=54` clocks. Charging twelve full latencies loses their overlap. Pricing at twelve issue slots alone would miss both dependencies and the tail. Add integer, memory and control allowances separately. The [executable model](model.md) compares this schedule with the earlier RTL and historical software prices separately.
 
 ### Matched native scoring
 
@@ -247,7 +249,7 @@ Logits(128) = 17,850                 Logits(640) = 89,146
 For MSA use 16 blocks per row, two eight-head groups and 128 dimensions. Per block, run two trains of four panels with 16 commands apiece, 32 logit windows and 16 output windows. Normalize partial outputs and round to BF16 in groups of eight dimensions. Allow 24 clocks per vector for packing, scratch reads and numerator stores. On later blocks the running peak precedes two independent differences and exponentials. Compute `b` and `a × Z` independently and add. Update each numerator with two distinct multiplies and an add. Finish with one division and BF16 conversion per vector.
 
 ```text
-DIM8 = Dv(8) + 2 N(8) + 8 × 24 = 282
+DIM8 = Dv(8) + 2 N(8) + 8 × 24 = 282 (Sim) or 332 (FPGA)
 MASS = N(1) + A(2) + EXP(2) + A(2) + A(1) + 16 = 348
 K_M = Train(4, D(128,d)+16, 4096/P+32)
 block = 2 K_M + 48 LD + 2 Logits(128) + 32 DIM8
@@ -256,22 +258,22 @@ finish = 32 [Dv(8) + N(8) + 8 × 16]
 A_M = R × [128 + D(64,d) + 16 block + combine + finish + D(128,d)]
 ```
 
-Allow 128 setup edges, 4 KiB of Q and 128 output stores of 32 B per row. Sim isolated has `K_M=5280` and `A_M/R=977896`. FPGA gives `K_M=8864` and 1,091,816 per row. At mixed service the per-row estimates are 1,110,504 and 1,108,968.
+Allow 128 setup edges, 4 KiB of Q and 128 output stores of 32 B per row. Sim isolated has `K_M=5280` and `A_M/R=977896`. FPGA gives `K_M=8864` and 1,119,016 per row. At mixed service the per-row estimates are 1,110,504 and 1,136,168.
 
 For CSA the sink contributes to the maximum and sum, with no V. The [base-two LSE](supported_instructions.md#42-csa-attention) begins with independent `u−1` and `u+1`. Charge the two divides, square, seven Horner FMAs, scaling, exponent restoration, maximum addition, conversion, bit moves and integer decomposition.
 
 ```text
 SINK = EXP(1) + 2 A(1) + N(1) + 8 = 284
-LSE  = A(2) + 12 A(1) + 2 Dv(1) + C(1) + 2 N(1) + 16 = 320
+LSE  = A(2) + 12 A(1) + 2 Dv(1) + C(1) + 2 N(1) + 16 = 320 (Sim) or 336 (FPGA)
 L_C  = D(256,d) + 16 × 8
 QK   = Train(40, L_C, 8192/P + 32(128+32))
 PV   = Train(40, L_C, 8192/P + 16(512+32))
-scalar = 2 [Logits(640) + SINK + LSE] + 160 Dv(8) + 128 [N(8) + 8 × 16] = 206,444
+scalar = 2 [Logits(640) + SINK + LSE] + 160 Dv(8) + 128 [N(8) + 8 × 16] = 206,444 (Sim) or 214,476 (FPGA)
 A_C  = 128 + D(644,max(d,16)) + 640 × 8
        + 4 × [D(256,d) + QK + PV + 80(3 LD+ST) + 64 LD + scalar + D(514,d)]
 ```
 
-Charge 640 cold page lookups, four sink lines, eight edges per translation and 128 setup edges. Cache slot numbers locally. Allow 16 copies per raw panel, 16 contiguous 32 B row copies per QK tile and 16 tokens × four eight-feature groups per PV transpose, each at eight edges including bank replay. Add 32 per scratch fence and command pair through release. Per batch include three logit reads, an exponential store and one output read per corresponding window, 1,280 normalizations, 1,024 BF16 output conversions, 512 output stores and two LSE stores. Sim isolated QK and PV trains take 288,912 and 432,272 clocks per batch. FPGA gives 369,808 and 513,168. Total isolated prefill attention per query is 3,817,408 / 4,452,256. Reprice both arms together when the transpose or scalar schedule changes.
+Charge 640 cold page lookups, four sink lines, eight edges per translation and 128 setup edges. Cache slot numbers locally. Allow 16 copies per raw panel, 16 contiguous 32 B row copies per QK tile and 16 tokens × four eight-feature groups per PV transpose, each at eight edges including bank replay. Add 32 per scratch fence and command pair through release. Per batch include three logit reads, an exponential store and one output read per corresponding window, 1,280 normalizations, 1,024 BF16 output conversions, 512 output stores and two LSE stores. Sim isolated QK and PV trains take 288,912 and 432,272 clocks per batch. FPGA gives 369,808 and 513,168. Total isolated prefill attention per query is 3,817,408 / 4,484,384. Reprice both arms together when the transpose or scalar schedule changes.
 
 ## 6. Fill, steady state and drain
 
@@ -309,37 +311,37 @@ All times below are **million core clocks on the critical path**, rounded to thr
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | MSA P128 | Sim | 32 | 4 | 0.557 | 94.089 | 31.293 | 131.872 | 127.399 | 125.940 | 1.047 | 1.010 |
 | MSA P128 | Sim | 128 | 4 | 2.228 | 94.723 | 31.293 | 152.024 | 134.084 | 128.245 | 1.185 | 1.041 |
-| MSA P128 | FPGA | 32 | 8 | 1.079 | 244.684 | 34.938 | 297.079 | 288.138 | 280.702 | 1.058 | 1.026 |
-| MSA P128 | FPGA | 128 | 8 | 4.323 | 245.035 | 34.938 | 349.967 | 314.091 | 284.297 | 1.231 | 1.101 |
+| MSA P128 | FPGA | 32 | 8 | 1.079 | 250.774 | 35.809 | 304.042 | 295.102 | 287.662 | 1.057 | 1.025 |
+| MSA P128 | FPGA | 128 | 8 | 4.323 | 251.116 | 35.809 | 356.930 | 321.054 | 291.249 | 1.226 | 1.099 |
 | MSA D1 | Sim | 32 | 1 | 0.310 | 0 | 0.978 | 1.489 | 1.288 | 1.288 | 1.156 | 0.974 |
 | MSA D1 | Sim | 128 | 1 | 1.244 | 0 | 0.978 | 3.025 | 2.222 | 2.222 | 1.361 | 0.941 |
-| MSA D1 | FPGA | 32 | 2 | 0.172 | 1.097 | 1.092 | 3.466 | 2.527 | 2.360 | 1.469 | 1.146 |
-| MSA D1 | FPGA | 128 | 2 | 0.688 | 1.184 | 1.092 | 7.325 | 3.559 | 2.963 | 2.472 | 1.444 |
+| MSA D1 | FPGA | 32 | 2 | 0.172 | 1.124 | 1.119 | 3.521 | 2.581 | 2.414 | 1.458 | 1.143 |
+| MSA D1 | FPGA | 128 | 2 | 0.688 | 1.196 | 1.119 | 7.379 | 3.613 | 3.003 | 2.458 | 1.443 |
 | CSA P128 | Sim | 32 | 32 | 0.341 | 118.452 | 3.817 | 235.361 | 133.071 | 122.613 | 1.920 | 1.065 |
 | CSA P128 | Sim | 128 | 32 | 1.339 | 118.781 | 3.817 | 582.079 | 165.020 | 123.941 | 4.696 | 1.256 |
-| CSA P128 | FPGA | 32 | 64 | 0.601 | 280.666 | 4.452 | 525.882 | 323.508 | 285.725 | 1.841 | 1.115 |
-| CSA P128 | FPGA | 128 | 64 | 2.386 | 281.182 | 4.452 | 1,262.965 | 437.737 | 288.026 | 4.385 | 1.455 |
+| CSA P128 | FPGA | 32 | 64 | 0.601 | 282.689 | 4.484 | 527.938 | 325.564 | 287.780 | 1.835 | 1.114 |
+| CSA P128 | FPGA | 128 | 64 | 2.386 | 283.201 | 4.484 | 1,265.022 | 439.793 | 290.077 | 4.361 | 1.452 |
 | CSA D1 | Sim | 32 | 1 | 0.341 | 0 | 3.797 | 7.300 | 4.138 | 4.138 | 1.764 | 0.981 |
 | CSA D1 | Sim | 128 | 1 | 1.339 | 0 | 3.797 | 18.030 | 5.136 | 5.136 | 3.510 | 0.943 |
-| CSA D1 | FPGA | 32 | 1 | 0.603 | 0 | 4.452 | 8.217 | 5.055 | 5.055 | 1.625 | 0.984 |
-| CSA D1 | FPGA | 128 | 1 | 2.388 | 0 | 4.452 | 19.734 | 6.840 | 6.840 | 2.885 | 0.957 |
+| CSA D1 | FPGA | 32 | 1 | 0.603 | 0 | 4.484 | 8.250 | 5.088 | 5.088 | 1.622 | 0.984 |
+| CSA D1 | FPGA | 128 | 1 | 2.388 | 0 | 4.484 | 19.767 | 6.872 | 6.872 | 2.876 | 0.958 |
 
 The totals include `96t` outside the three stage columns. For CSA D1 only one core has work. The other cores do not create fictitious parallelism. For CSA prefill each core visits its own sequence of causal lengths. At 128 Ki, taking the last position for every job would overprice earlier rows. All tables use the actual counts.
 
-**Interpretation.** Most MSA time goes to the common consumer. Overlap alone (`S/X`) predicts 1.046× / 1.105× for 128 Ki MSA prefill and 1.331× / 1.520× for CSA. The larger matched CSA ratios include replacing substantial software reduction and selection work. Several decode rows have `F/X<1`. A faster native kernel can beat these IDX predictions.
+**Interpretation.** Most MSA time goes to the common consumer. Overlap alone (`S/X`) predicts 1.046× / 1.102× for 128 Ki MSA prefill and 1.331× / 1.516× for CSA. The larger matched CSA ratios include replacing substantial software reduction and selection work. Several decode rows have `F/X<1`. A faster native kernel can beat these IDX predictions.
 
 ### Separating FP service from software changes
 
-At revision `0cdb125` the single outstanding instruction wrote back after 14/34/8/4 clocks for arithmetic, division, conversion and NCP respectively. The owner could only fetch again **after** that writeback, making the single-warp issue gaps 16/36/10/6 even before an independent instruction, a non-FP operation or a fence. The serial model charges the gap for the final FP instruction before entering the next phase. The new response register adds one edge to individual writeback. The scoreboard lets a warp fetch while a result is pending, retaining those unstalled dependent gaps and allowing independent work in between.
+At revision `0cdb125` the single outstanding instruction wrote back after 14/34/8/4 clocks for arithmetic, division, conversion and NCP respectively. The owner could only fetch again **after** that writeback, making the single-warp issue gaps 16/36/10/6 even before an independent instruction, a non-FP operation or a fence. The serial model charges the gap for the final FP instruction before entering the next phase. The registered shared output adds one edge to full-width writeback. The scoreboard lets a warp fetch while a result is pending, retaining the unstalled dependent gaps on Sim. The FPGA profile keeps those gaps except for DIV/SQRT, whose shared PE raises the dependent gap to 44.
 
 For 128 Ki prefill hold the revised operation counts, selection, memory service and overlap policy fixed. The `0cdb125` prediction replaces each `Wave(k,g,r)` by `krg` for one active warp. The historical sensitivity instead uses `kr` times the old allowances of 18/38/12/8. Those allowances included estimated overhead and were never measured instruction latencies. Times below are **predicted million clocks**. The table isolates FP service from software changes, including the faster native selector.
 
 | Workload | Profile | Historical B / X times | `0cdb125` B / X times | Pipelined B / X times | B/X `0cdb125` | B/X pipelined |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | MSA | Sim | 337.163 / 300.415 | 302.215 / 269.960 | 152.024 / 128.245 | 1.119 | 1.185 |
-| MSA | FPGA | 720.244 / 629.307 | 650.349 / 568.338 | 349.967 / 284.297 | 1.144 | 1.231 |
+| MSA | FPGA | 720.244 / 629.307 | 650.349 / 568.338 | 356.930 / 291.249 | 1.144 | 1.226 |
 | CSA | Sim | 871.665 / 169.220 | 813.528 / 161.169 | 582.079 / 123.941 | 5.048 | 4.696 |
-| CSA | FPGA | 1,842.136 / 378.656 | 1,725.862 / 362.544 | 1,262.965 / 288.026 | 4.760 | 4.385 |
+| CSA | FPGA | 1,842.136 / 378.656 | 1,725.862 / 362.544 | 1,265.022 / 290.077 | 4.760 | 4.361 |
 
 The [original schedule at `0cdb125`](https://github.com/yuhin777/Andante/blob/0cdb1252df38a390150bbdbb1929594cf82acd96/doc/andante-openbpu4/analysis.md#6-fill-steady-state-and-drain) predicted MSA ratios of 1.126× / 1.149× and CSA ratios of 5.693× / 5.345× on Sim / FPGA. Comparing those numbers with the last column includes changes to the software schedule and Top-K estimates as well as FP service. Only the last **two** columns isolate the FP change under the revised schedule.
 
@@ -353,15 +355,15 @@ Vary one input at a time at 128 Ki prefill. Values are predicted `X` in million 
 
 | Variant | Sim MSA | FPGA MSA | Sim CSA | FPGA CSA |
 | --- | ---: | ---: | ---: | ---: |
-| Reference `W=P` | 128.245 | 284.297 | 123.941 | 288.026 |
-| `W=1` | 136.735 | 288.941 | — | — |
-| `W=2` | 131.043 | 284.297 | 125.334 | 288.026 |
-| One Key slot | 130.286 | 285.119 | 124.446 | 288.288 |
-| Twice the request spacing | 147.157 | 289.128 | 127.575 | 290.017 |
-| Fixed contention throughout a pair | 140.130 | 287.671 | 124.771 | 288.628 |
+| Reference `W=P` | 128.245 | 291.249 | 123.941 | 290.077 |
+| `W=1` | 136.735 | 295.882 | — | — |
+| `W=2` | 131.043 | 291.249 | 125.334 | 290.077 |
+| One Key slot | 130.286 | 292.068 | 124.446 | 290.338 |
+| Twice the request spacing | 147.157 | 296.070 | 127.575 | 292.063 |
+| Fixed contention throughout a pair | 140.130 | 294.634 | 124.771 | 290.685 |
 
-- **Width.** Narrowing the Sim producer from four lanes to two removes one multiply/FMA pipeline, two max comparators and `2 × 408 = 816` B of named register payload. It saves no native dots or principal SRAM width. At 512 Ki CSA prefill this raises `X` from 174.491 to 308.694 million cycles. With full width the final-row `I_C(dx)` is 5.334 / 9.528 million against `A_C(dx)` of 3.858 / 4.473 million. The scan is exposed, especially on FPGA. Two lanes are the smallest paired design.
-- **Buffer depth and grouping.** Reducing MSA `R` from 32 to 16 to 8 changes `X` to 128.245, 128.388 and 130.640 on Sim and 284.297, 282.250 and 281.284 on FPGA. The small differences depend on refill and software assumptions. Keep the 32-row comparison for matched reuse and sweep both arms. CSA sets both SRAM maxima even if MSA is limited to 16 rows.
+- **Width.** Narrowing the Sim producer from four lanes to two removes one multiply/FMA pipeline, two max comparators and `2 × 408 = 816` B of named register payload. It saves no native dots or principal SRAM width. At 512 Ki CSA prefill this raises `X` from 174.491 to 308.694 million cycles. With full width the final-row `I_C(dx)` is 5.334 / 9.528 million against `A_C(dx)` of 3.858 / 4.505 million. The scan is exposed, especially on FPGA. Two lanes are the smallest paired design.
+- **Buffer depth and grouping.** Reducing MSA `R` from 32 to 16 to 8 changes `X` to 128.245, 128.388 and 130.640 on Sim and 291.249, 289.201 and 288.233 on FPGA. The small differences depend on refill and software assumptions. Keep the 32-row comparison for matched reuse and sweep both arms. CSA sets both SRAM maxima even if MSA is limited to 16 rows.
 - **Contention.** With no service recovery, 32 Ki Sim MSA prefill predicts `131.872/138.458 = 0.952×` against matched native, versus 1.047× with service recovery. In that case serialization is faster than sustained mixed service. Record client time series before choosing a policy.
 - **Area versus service.** A single Key slot loses refill overlap without saving a width slice. A second scan context would compete for the same K64 beats, result slots and miss capacity. One context and one radix engine meet the stated arrivals. Revisit them if measured stalls show that selection or job transitions dominate.
 

@@ -135,6 +135,7 @@ end
 
 - **Legal `MMA` admission (`mma_valid_set_en`):** When `openbpu4_cmd_router` admits a legal `MMA` command (`n_code` mapping `0 -> 8`, `1 -> 16`, `2 -> 32`), `mma_set_mask[mma_valid_d_rg][mma_valid_d_col +: N]` sets `N` contiguous bits to `1'b1` on the admission rising edge, enabling back-to-back dependent `MMA`s without waiting for `D` writebacks to finish.
 - **`ST16` final bank ACK (`win_st16_valid_set_en`):** On edge `e_st_ack` when the final `ST16` bank `wr_ack_valid` retires and `win_st16_valid_set_en` pulses from `openbpu4_tmem_window`, `win_st16_set_mask[win_st16_rg][win_st16_base +: 16]` sets `16'hffff` synchronously on `e_st_ack` so `valid_map_o` reflects all `16` columns on `e_st_ack + 1`.
+- **Segment decoding.** For MMA, form one 16-bit mask in units of four columns from `n_code` and `d_col[4:2]`. The lower and upper eight bits apply to the selected 32-column segment and its successor. For an unaligned `ST16`, form a 32-bit mask with 16 set bits shifted by `base[3:0]` and select two adjacent 16-column segments. Decode the row and high bits independently. OR both updates with the old map on the same edge. Neither update wraps to segment zero. A reset or CTA clear wins over both.
 - **Rejections:** Rejected `MMA`, `LD16`, `ST16`, and `READ` instructions never assert `mma_valid_set_en` or `win_st16_valid_set_en`, guaranteeing zero mutation to `valid_q`.
 - **Reset and `cta_clear`:** Both `!rst_n` and `cta_clear` synchronously clear all `2,048` bits of `valid_q` to `0`.
 

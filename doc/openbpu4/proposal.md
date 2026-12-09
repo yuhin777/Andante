@@ -47,8 +47,10 @@ FP instructions on consecutive execute opportunities, interleave other
 instructions or yield to other warps. Eight shared tags retain destinations,
 masks and flag policy until writeback. The same warp may own all eight.
 
-For an unstalled FMA, issue at 0 captures the operands, backend acceptance
-is at 1, writeback is at 15 and the first dependent issue is at 16.
+For an unstalled FMA, issue at 0 captures the operands. The full-width
+profile consumes all lanes at 1. U250 consumes four lanes at 1 and four
+at 2, matching the shared front end. Both write at 15 and permit the
+first dependent issue at 16.
 Independent instructions can issue at 2, 4, …, 14. This is why eight tags
 cover the FMA stream even though its arithmetic alone has twelve stages.
 The shared issue limit is four active lane FMAs or eight FLOPs per clock
@@ -57,9 +59,12 @@ non-FP instructions can lower it. The [sizing comparison](rtl_specs/simt/openbpu
 and [software model](../andante-openbpu4/analysis.md#scalar-service)
 separate these limits from predictions for complete schedules.
 
-The [logical state estimate](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification)
-adds 803 bits per core over the serial adapter. Both arms pay the same
-cost. The register files retain two X and three F instruction reads per
+For [U250](rtl_specs/simt/openbpu4_simt_fpu.md#physical-lanes-on-u250)
+use 4 FMA, 1 DIV/SQRT, 4 conversion and 4 miscellaneous PEs per core.
+The eight-batch divider holds the common request slot for eight enabled
+clocks. Its unstalled writeback moves to 42, and an isolated dependent
+chain can issue every 44 clocks. Both arms use the same [tag and buffer
+budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
 The separate [seven-stage IDX arithmetic](../andante-openbpu4/rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline)
 keeps II 1. Native K64 offers retain strict priority over IDX.
@@ -130,12 +135,14 @@ Each core's pipelined DXA sustains up to **`8` outstanding `64 B` bursts**, feed
 
 For FPGA implementation, target `xilinx_u250_gen3x16_xdma_4_1_202210_1` ([U250 XDMA 4_1 platform](https://docs.amd.com/r/en-US/ug1120-alveo-platforms/U250-Gen3x16-XDMA-4_1-Platform)), whose dynamic region provides **`1,456K` LUTs, `2,915K` FFs, `2,384` BRAMs, `1,068` URAMs, and `10,634` DSPs**. Request a **`50 MHz` kernel clock** independently of the platform's 300 MHz default ([requested kernel clock](https://docs.amd.com/r/2023.2-English/ug1393-vitis-application-acceleration/Identifying-Platform-Clocks)), and place Cluster L2 and the 512-bit AXI4 bridge in **SLR0** adjacent to `DDR[0]` so cross-SLR wiring remains narrow.
 
-Under UltraScale+ BRAM packing, the primary per-core SRAMs map as follows:
+For a two-core baseline including L2, use 380–450 kLUT as a placement planning range. Check each core against 40–50% of one physical SLR and report the available sites after the shell separately. Check the SLL load at each boundary, setup and hold after routing, and local congestion. A count of elaborated arithmetic units alone cannot predict any of these results.
+
+Under an all-BRAM packing assumption, the primary per-core SRAMs map as follows.
 - **Banked SMEM (`64 KiB`, `32 × 512 × 32b`)**: `32` independent `512 × 36` `RAMB18E2` primitives = **`16` `RAMB36`** per core (with native 4-bit byte-write enables).
 - **TMEM (`64 KiB`, `16 × 256 × 128b` `1R1W`)**: `2` `512 × 72` simple dual-port `RAMB36` primitives per bank (half depth unused) = **`32` `RAMB36`** per core.
 - **I-RAM (`32 KiB`, `4,096 × 64b`)**: **`8` `RAMB36`** per core.
 
-These primary arrays consume **`56` `RAMB36` per core (`112` `RAMB36` for 2 cores)**. Per-core `16 KiB` L1D caches, the `128 KiB` Cluster L2, integer/FP register files, operand/DXA/D FIFOs, and AXI interconnect add extra BRAM, URAM, and logic cost to be verified from post-synthesis utilization and timing reports.
+This budget gives **`56` `RAMB36` equivalents per core (`112` for two cores)**. I-RAM has no forced implementation. If each 4,096 × 64 array maps to one UltraRAM, budget 48 BRAM equivalents and one URAM per core (96 BRAM equivalents and two URAM for the pair). Per-core `16 KiB` L1D caches, the `128 KiB` Cluster L2, integer/FP register files, operand/DXA/D FIFOs, and AXI interconnect add extra BRAM, URAM, and logic cost to be verified from post-synthesis utilization and timing reports.
 
 ## 2. Decoupled engines, banked SMEM and data flow
 
@@ -251,4 +258,4 @@ Use ICT server 32 by default for RTL lint, unit, full-core and cluster simulatio
 4. **Cross-engine overlap and hazard interlocks.** Exercise concurrent 3-way **`DXA(t+1) + MMA(t) + LD16/ST16(t-1)`** execution under SMEM bank contention, verify `LD16`/`ST16`/`READ` overlapping live `MMA` on disjoint `(rg, col)` ranges, and verify `win_freg_busy[wid][15:0]` stalls only conflicting `f0..f15` instructions in the issuing warp while sibling warps and independent registers run uninterrupted.
 5. **Slice timing, queue backpressure, and dependency tracking.** Confirm the exact `e`, `e+1`, `e+5`, `e+6`, `e+7`, `e+9`, `e+10`, `e+11` progression, back-to-back `e + 1` cross-MMA issue, 4-record MMA queue saturation with `e + 11` fifth-command admission, `(rg, cb)` ACK dependency eligibility at `e_ack + 1` for TMEM A / old C vs full-drain for overlapping scales, and FIFO write order under stalled bank ACKs.
 6. **Commit tracking and 16-slot barriers.** Verify the shared eight-record tracker with per-warp snapshots, parallel delivery and rejection when all arrivals are reserved. Stall one bank and check completion order in the integrated engine. Inject younger-first completions only at the tracker unit boundary. Exercise early `COMPLETE_TX`, reserving the last representable bytes, simultaneous completion and issue, and `BAR_INIT` with a bound command still queued. Test `PHASE_TEST` against `PHASE_WAIT` on a flip edge. Delay the wait response past a wake one edge after parking and check for exactly one retirement.
-7. **Cluster isolation, U250 synthesis, and M3 workload.** Run multi-core workloads on both 4-core SIM and 2-core U250 with distinct DDR images and matching local slot IDs, verify independent peer CTA release/relaunch, check U250 XDMA `4_1` `@ 50 MHz` SLR0 `DDR[0]` placement and BRAM packing (`56` `RAMB36`/core, `112` for 2 cores) per [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up), and complete the end-to-end M3 sparse-attention replay matching the [E14 M3 acceptance](../../experiments/level3-rtl/e14-fpga/README.md#synthesizable-instrumentation-acceptance-and-measurement) counts and the independent golden reference from the [historical 32-lane M3 replay](../../integration/openbpu4/msa/README.md).
+7. **Cluster isolation, U250 synthesis, and M3 workload.** Run multi-core workloads on both 4-core SIM and 2-core U250 with distinct DDR images and matching local slot IDs, verify independent peer CTA release/relaunch, check U250 XDMA `4_1` `@ 50 MHz` SLR0 `DDR[0]` placement and actual SMEM, TMEM and I-RAM primitive packing per [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up), and complete the end-to-end M3 sparse-attention replay matching the [E14 M3 acceptance](../../experiments/level3-rtl/e14-fpga/README.md#synthesizable-instrumentation-acceptance-and-measurement) counts and the independent golden reference from the [historical 32-lane M3 replay](../../integration/openbpu4/msa/README.md).

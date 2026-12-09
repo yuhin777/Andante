@@ -15,6 +15,14 @@ def wave(k, gap, rounds=1):
     return (rounds - 1) * max(ISSUE * k, gap) + ISSUE * (k - 1) + gap
 
 
+def fpga_wave(k, gap, rounds=1):
+    """The P=2 divider needs eight batches and writes on the even edge 42."""
+    if gap != DIV:
+        return wave(k, gap, rounds)
+    assert 1 <= k <= TAGS and rounds >= 1
+    return (rounds - 1) * max(8 * k, 44) + 8 * (k - 1) + 44
+
+
 def serial(k, gap, rounds=1):
     """0cdb125, one active warp blocked until the previous result is accepted."""
     return k * rounds * gap
@@ -155,11 +163,13 @@ def pair(a, ax, i, ix):
 
 
 def predict(mode, n, p, kib, decode=False, rows=32, lanes=None,
-            slow=1, slots=2, merge=MERGE, cost=wave):
+            slow=1, slots=2, merge=MERGE, cost=None):
     assert mode in ("M", "C") and (n, p) in ((4, 4), (2, 2))
     assert rows in (8, 16, 32) and kib in (32, 128, 512)
     lanes = p if lanes is None else lanes
     assert lanes in (1, 2, 4) and lanes <= p and (mode == "M" or lanes >= 2)
+    if cost is None:
+        cost = fpga_wave if p == 2 else wave
     sw = software(cost)
     H = kib * 1024
     msa = mode == "M"
@@ -211,6 +221,16 @@ def check():
                     ready[i] = issue + gap
                     free[free.index(min(free))] = ready[i]
                 assert wave(k, gap, r) == max(ready)
+        # Keep write visibility (issue + 43) distinct from the first
+        # available even execute edge (issue + 44) in the shared divider.
+        visible = [0] * k
+        next_input = 0
+        for r in range(1, 10):
+            for i in range(k):
+                issue = max(next_input, div(visible[i], ISSUE) * ISSUE)
+                visible[i] = issue + 43
+                next_input = issue + 8
+            assert fpga_wave(k, DIV, r) == div(max(visible), ISSUE) * ISSUE
     assert top512(512) == 1024 and top512(513) == 1024 + 8 * (65 * 32 + 512) + 65 * 96
     for mode in ("M", "C"):
         for n in (4, 2):
@@ -226,8 +246,8 @@ def check():
 
 
 def report():
-    sw = software(wave)
-    print("Predicted software cycles", sw)
+    print("Predicted software cycles P=4", software(wave))
+    print("Predicted software cycles P=2", software(fpga_wave))
     for mode in ("M", "C"):
         for decode in (False, True):
             for n in (4, 2):
@@ -251,7 +271,7 @@ def report():
             else:
                 print("long", n, predict(mode, n, n, 512)[:3])
                 print("long sensitivity", n, predict(mode, n, n, 512, lanes=2)[2],
-                      scan(mode, 131072, 1, n, 4 * n), attention(mode, 1, n, 4 * n, sw))
+                      scan(mode, 131072, 1, n, 4 * n), attention(mode, 1, n, 4 * n, software(fpga_wave if n == 2 else wave)))
 
 
 if __name__ == "__main__":

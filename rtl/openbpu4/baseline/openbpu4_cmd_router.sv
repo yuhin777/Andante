@@ -78,13 +78,19 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   drain_t [7:0] drain_q;
   drain_t park_kind;
   logic [7:0] pending_q, held_valid_q, candidate, probe_candidates, eligible;
-  logic [7:0] drain_active, drain_woke, static_ok, dynamic_ok, is_window;
+  logic [7:0] drain_active, drain_woke, early_ok, dynamic_ok, is_window;
+  logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
+  logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
+  custom2_req_t desc_pick;
+  logic desc_ok, probe_read_ok;
   logic [7:0][3:0] opcode;
   mma_cmd_t [7:0] decoded;
-  logic [3:0][127:0] valid_blk;
+  logic [1:0][255:0] a_bank;
+  logic [7:0][63:0] c_bank;
+  logic [3:0][511:0] sb_bank;
   dxa_desc_t picked_desc;
   logic [66:0] picked_offset;
-  logic win_read_ok, decision_park;
+  logic decision_park;
   logic [31:0] decision_status;
   logic [2:0] rr_q, probe_rr_q, probe, winner;
   logic have_probe, blocked, selected, accepted, closing_q, drained;
@@ -95,12 +101,24 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   custom2_req_t picked;
   logic [3:0] cmd;
 
-  function automatic logic [2:0] first_from(input logic [7:0] mask, input logic [2:0] start);
-    logic [2:0] result;
-    result = start;
-    for (int k = 7; k >= 0; k--)
-      if (mask[start + 3'(k)]) result = start + 3'(k);
-    return result;
+  // Two fixed-priority scans in parallel. Prefer the suffix at or above
+  // the cursor and wrap to the first set bit only when the suffix is empty.
+  function automatic logic [7:0] rr_grant(input logic [7:0] mask, input logic [2:0] start);
+    logic [7:0] suffix;
+    suffix = mask & (8'hff << start);
+    return (|suffix) ? (suffix & (~suffix + 8'd1)) : (mask & (~mask + 8'd1));
+  endfunction
+
+  function automatic logic [2:0] grant_id(input logic [7:0] g);
+    return {|(g & 8'hf0), |(g & 8'hcc), |(g & 8'haa)};
+  endfunction
+
+  function automatic custom2_req_t select_req(input logic [7:0] g,
+      input custom2_req_t [7:0] requests);
+    custom2_req_t [7:0] gated;
+    for (int w = 0; w < 8; w++) gated[w] = g[w] ? requests[w] : '0;
+    return ((gated[0] | gated[1]) | (gated[2] | gated[3])) |
+           ((gated[4] | gated[5]) | (gated[6] | gated[7]));
   endfunction
 
   function automatic mma_cmd_t decode_mma(input logic [2:0] w, input custom2_req_t r);
@@ -147,58 +165,70 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
            !source_overlap(m, m.d_rg, m.d_col, d_end);
   endfunction
 
-  // Pre-reduce 4-column blocks so MMA validity avoids wide slices and OOB selects.
-  always_comb begin
-    for (int rg = 0; rg < 4; rg++) begin
-      for (int blk = 0; blk < 128; blk++) begin
-        valid_blk[rg][blk] = &valid_map_i[rg][4*blk+:4];
-      end
+  // Each maximum-length span touches each bank at most once. A and C
+  // share the reduction of each aligned group of four columns. SB can
+  // start at any column, so it needs individual bits even at N=32.
+  for (genvar blk = 0; blk < 512; blk++) begin : gen_valid_banks
+    logic full_block;
+    assign full_block = &valid_map_i[blk / 128][4 * (blk % 128) +: 4];
+    assign a_bank[blk % 2][blk / 2] = full_block;
+    assign c_bank[blk % 8][blk / 8] = full_block;
+    for (genvar col = 0; col < 4; col++) begin : gen_sb
+      assign sb_bank[col][blk] = valid_map_i[blk / 128][4 * (blk % 128) + col];
     end
   end
 
-  function automatic logic valid_sources(input mma_cmd_t m, input logic [3:0][127:0] blk_map,
-      input logic [3:0][511:0] bitmap);
-    logic [127:0] c_shift, a_shift;
-    logic [511:0] sb_shift;
-    logic c_valid, a_valid, sb_valid;
-    c_shift = blk_map[m.d_rg] >> m.d_col[8:2];
-    a_shift = blk_map[m.a_rg] >> m.a_addr[8:2];
-    sb_shift = bitmap[m.sb_rg] >> m.sb_col;
-    case (m.n_code)
-      2'd0: begin
-        c_valid = &c_shift[1:0];
-        sb_valid = sb_shift[0];
-      end
-      2'd1: begin
-        c_valid = &c_shift[3:0];
-        sb_valid = &sb_shift[1:0];
-      end
-      default: begin
-        c_valid = &c_shift[7:0];
-        sb_valid = &sb_shift[3:0];
-      end
-    endcase
-    a_valid = &a_shift[1:0];
-    return (!m.accum || c_valid) && (!m.a_tmem || a_valid) &&
-           (m.fmt != 2'd2 || (bitmap[m.sa_rg][m.sa_col] && sb_valid));
+  function automatic logic valid_sources(input mma_cmd_t m);
+    logic [1:0] a_valid;
+    logic [7:0] c_valid;
+    logic [3:0] sb_valid;
+    // Banks below the starting bank use the following row. The modular
+    // distance masks unused banks. Step 1 excludes any out-of-range span.
+    a_valid[0] = a_bank[0][{m.a_rg, m.a_addr[8:3] + {5'd0, m.a_addr[2]}}];
+    a_valid[1] = a_bank[1][{m.a_rg, m.a_addr[8:3]}];
+    for (int b = 0; b < 8; b++) begin
+      logic [2:0] delta;
+      logic [3:0] row;
+      delta = 3'(b) - m.d_col[4:2];
+      row = m.d_col[8:5] + 4'(3'(b) < m.d_col[4:2]);
+      c_valid[b] = c_bank[b][{m.d_rg, row}] ||
+                   (m.n_code == 2'd0 && |delta[2:1]) || (m.n_code == 2'd1 && delta[2]);
+    end
+    for (int b = 0; b < 4; b++) begin
+      logic [1:0] delta;
+      logic [6:0] row;
+      delta = 2'(b) - m.sb_col[1:0];
+      row = m.sb_col[8:2] + 7'(2'(b) < m.sb_col[1:0]);
+      sb_valid[b] = sb_bank[b][{m.sb_rg, row}] ||
+                    (m.n_code == 2'd0 && |delta) || (m.n_code == 2'd1 && delta[1]);
+    end
+    return (!m.accum || (&c_valid)) && (!m.a_tmem || (&a_valid)) &&
+           (m.fmt != 2'd2 || (valid_map_i[m.sa_rg][m.sa_col] && (&sb_valid)));
   endfunction
 
-  function automatic logic legal_static(input logic [3:0] op, input custom2_req_t r,
-      input mma_cmd_t m, input logic [63:0] aperture);
-    logic [63:0] a, b;
+  // Every descriptor is eligible, including malformed ones. Only the first
+  // descriptor in main RR order could win, so one aperture check suffices.
+  function automatic logic legal_desc(input custom2_req_t r, input logic [63:0] aperture);
     logic [64:0] limit;
+    limit = {1'b0, r.rs1} + {27'b0, r.rs2[47:16], 6'b0};
+    return !r.rs2[5] && r.rs2[63:48] == '0 && r.rs1[5:0] == '0 &&
+           r.rs2[15:6] != '0 && r.rs2[15:6] <= 10'd512 &&
+           r.rs2[47:16] >= {21'd0, r.rs2[15:6], 1'b0} &&
+           r.rs1 >= DdrBase && limit <= {1'b0, DdrBase} + {1'b0, aperture};
+  endfunction
+
+  function automatic logic legal_early(input logic [3:0] op, input custom2_req_t r,
+      input mma_cmd_t m);
+    logic [63:0] a, b;
     logic ok;
     a = r.rs1;
     b = r.rs2;
-    limit = {1'b0, a} + {27'b0, b[47:16], 6'b0};
     case (op)
       Mma: ok = legal_mma(r, m);
       Commit: ok = a[63:4] == '0 && b == '0;
       Read, Ld16, St16: ok = a[63:18] == '0 && a[15:9] == '0 && b == '0 &&
                              (op == Read || a[8:0] <= 9'd496);
-      Desc: ok = !b[5] && b[63:48] == '0 && a[5:0] == '0 && b[15:6] != '0 &&
-                 b[15:6] <= 10'd512 && b[47:16] >= {21'd0, b[15:6], 1'b0} &&
-                 a >= DdrBase && limit <= {1'b0, DdrBase} + {1'b0, aperture};
+      Desc: ok = 1'b1; // The shared check runs in parallel with arbitration.
       Issue: ok = a[63:24] == '0 && a[6:0] == '0 && (a[23] || a[22:19] == '0);
       Init: ok = a[63:4] == '0 && b[63:8] == '0 && b[7:0] != '0;
       ExpectTx, Arrive: ok = a[63:4] == '0 && b[63:24] == '0;
@@ -222,26 +252,36 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                               req_q[w].rs1 == SmemBase + 64'hff80 && req_q[w].rs2[63:6] == '0;
     assign opcode[w] = {req_q[w].funct7_lo[0], req_q[w].funct3};
     assign decoded[w] = decode_mma(3'(w), req_q[w]);
-    assign static_ok[w] = !non_native[w] &&
-                          legal_static(opcode[w], req_q[w], decoded[w], ddr_bytes_i);
+    assign early_ok[w] = !non_native[w] && legal_early(opcode[w], req_q[w], decoded[w]);
+    assign desc_candidates[w] = candidate[w] && !non_native[w] && opcode[w] == Desc;
+    assign mma_hazard[w] = window_hazard(decoded[w], win_active_i);
+    assign mma_sources_ok[w] = valid_sources(decoded[w]);
+    assign mma_candidates[w] = candidate[w] && early_ok[w] && opcode[w] == Mma && !mma_hazard[w];
+    assign dispatch_ok[w] = candidate[w] && early_ok[w] && dynamic_ok[w] &&
+                            (opcode[w] != Desc || desc_ok) && (opcode[w] != Read || probe_read_ok);
     assign is_window[w] = !non_native[w] &&
                           (opcode[w] == Read || opcode[w] == Ld16 || opcode[w] == St16);
   end
 
+  assign desc_grant = rr_grant(desc_candidates, rr_q);
+  assign desc_pick = select_req(desc_grant, req_q);
+  assign desc_ok = legal_desc(desc_pick, ddr_bytes_i);
+
   // A single dependency query serves the legal window candidates. A blocked
   // probe rotates independently so a disjoint sibling can reach arbitration.
-  assign probe_candidates = candidate & static_ok & is_window;
+  assign probe_candidates = candidate & early_ok & is_window;
   assign have_probe = win_cmd_ready && (|probe_candidates);
-  assign probe = first_from(probe_candidates, probe_rr_q);
+  assign probe = (|probe_candidates) ? grant_id(rr_grant(probe_candidates, probe_rr_q)) : probe_rr_q;
   assign win_qry_rg = req_q[probe].rs1[17:16];
   assign win_qry_col = req_q[probe].rs1[8:0];
+  assign probe_read_ok = valid_map_i[win_qry_rg][win_qry_col];
   assign win_qry_is_ld16 = opcode[probe] != Read;
   assign blocked = opcode[probe] == St16 ? mma_live_wr_overlap : mma_live_rd_overlap;
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
       logic [63:0] a;
-      logic [66:0] offset;
+      logic [40:0] offset;
       logic [3:0] slot;
       logic [13:0] lines;
       logic signed [25:0] balance;
@@ -250,7 +290,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       a = req_q[w].rs1;
       slot = a[22:19];
       desc = dxa_desc_i[a[18:16]];
-      offset = {3'd0, req_q[w].rs2} << desc.elem_log2;
+      // A 32-bit burst count cannot contain a nonzero byte offset above
+      // bit 37. Reject high coordinate bits before the narrow shift.
+      offset = {3'd0, req_q[w].rs2[37:0]} << desc.elem_log2;
       lines = {1'b0, dxa_pending_lines_i[slot]} + {4'd0, desc.tile_lines};
       balance = $signed({bar_tx_bytes_i[slot][24], bar_tx_bytes_i[slot]}) -
                 $signed({5'd0, lines, 7'd0});
@@ -260,8 +302,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       if (!non_native[w]) case (opcode[w])
         Mma: begin
           capacity = mma_cmd_ready;
-          hazard = window_hazard(decoded[w], win_active_i);
-          dynamic_ok[w] = valid_sources(decoded[w], valid_blk, valid_map_i);
+          hazard = mma_hazard[w];
+          dynamic_ok[w] = mma_sources_ok[w];
         end
         Commit: begin
           capacity = commit_req_ready;
@@ -272,9 +314,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         end
         Issue: begin
           capacity = dxa_issue_req_ready;
-          dynamic_ok[w] = dxa_desc_valid_i[a[18:16]] && offset[66:64] == '0 && offset[5:0] == '0 &&
-                          {1'b0, offset[63:6]} + {48'd0, desc.tile_lines, 1'b0} <=
-                          {27'd0, desc.total_bursts} &&
+          dynamic_ok[w] = dxa_desc_valid_i[a[18:16]] && req_q[w].rs2[63:38] == '0 &&
+                          offset[40:38] == '0 && offset[5:0] == '0 &&
+                          {1'b0, offset[37:6]} + {22'd0, desc.tile_lines, 1'b0} <=
+                          {1'b0, desc.total_bursts} &&
                           {2'd0, a[15:7]} + {1'b0, desc.tile_lines} <= 11'd512 &&
                           (!a[23] || (bar_valid_i[slot] && !(ENABLE_IDX && idx_locked_i[slot]) &&
                                       balance >= -26'sd16777216));
@@ -284,17 +327,18 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       endcase
       eligible[w] = visit2[w] || (candidate[w] && (non_native[w] ?
                     (!idx_static_ok[w] || (!probe_valid_q && !idx_busy_i)) :
-                    (!static_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)))));
+                    (!early_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)))));
     end
   end
 
   assign selected = |eligible;
-  assign winner = first_from(eligible, rr_q);
-  assign picked = req_q[winner];
+  assign grant = rr_grant(eligible, rr_q);
+  assign winner = grant_id(grant);
+  assign picked = select_req(grant, req_q);
   // A first visit consumes the request without answering it. The second
   // competes in the same arbitration using only the retained context.
-  assign first_visit = selected && candidate[winner] && idx_static_ok[winner];
-  assign final_visit = selected && visit2[winner];
+  assign first_visit = |(grant & candidate & idx_static_ok);
+  assign final_visit = |(grant & visit2);
   assign claim_ok = idx_probe_ok && idx_claimable_i[probe_ctx_q.slot] &&
                     bar_parity_i[probe_ctx_q.slot] == probe_ctx_q.parity;
   assign idx_probe_req = rst_n && first_visit;
@@ -314,21 +358,23 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     end
   end
 
-  assign cmd = opcode[winner];
+  assign cmd = {picked.funct7_lo[0], picked.funct3};
   assign picked_desc = dxa_desc_i[picked.rs1[18:16]];
   assign picked_offset = {3'd0, picked.rs2} << picked_desc.elem_log2;
-  assign win_read_ok = (cmd != Read) || valid_map_i[picked.rs1[17:16]][picked.rs1[8:0]];
-  assign accepted = selected && candidate[winner] && static_ok[winner] &&
-                    dynamic_ok[winner] && win_read_ok;
-  assign mma_cmd_valid = accepted && cmd == Mma;
-  assign mma_cmd = decoded[winner];
+  assign accepted = |(grant & dispatch_ok);
+  // Whenever the queue is ready, all hazard-free legal MMAs compete,
+  // even those that will reject. Form their first payload independently
+  // of DXA, source validity and the main grant. Only the main grant fires.
+  assign mma_grant = rr_grant(mma_candidates, rr_q);
+  assign mma_cmd = decode_mma(grant_id(mma_grant), select_req(mma_grant, req_q));
+  assign mma_cmd_valid = |(grant & mma_candidates & mma_sources_ok);
   assign mma_valid_set_en = mma_cmd_valid && mma_cmd_ready;
   assign mma_valid_d_rg = mma_cmd.d_rg;
   assign mma_valid_d_col = mma_cmd.d_col;
   assign mma_valid_n_code = mma_cmd.n_code;
   assign commit_req_valid = accepted && cmd == Commit;
   assign commit_req = {winner, picked.rs1[3:0]};
-  assign win_cmd_valid = accepted && is_window[winner];
+  assign win_cmd_valid = |(grant & dispatch_ok & is_window);
   assign win_cmd = {winner, picked.rd, cmd == Read ? 2'd2 : (cmd == St16 ? 2'd1 : 2'd0),
                     picked.rs1[17:16], picked.rs1[8:0]};
   assign dxa_desc_wr_valid = accepted && cmd == Desc;
@@ -405,7 +451,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
   for (genvar w = 0; w < 8; w++) begin : gen_warp_q
     logic warp_hit, consume;
-    assign consume = selected && winner == 3'(w) && candidate[w];
+    assign consume = grant[w] && candidate[w];
     assign warp_hit = (consume && !first_visit) || (final_visit && owns[w]);
     assign rsp_valid[w] = (!ENABLE_IDX || rst_n) && (held_valid_q[w] || warp_hit);
     assign rsp[w] = warp_hit ? decision : held_q[w];
@@ -443,6 +489,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assert property (@(posedge clk) disable iff (!rst_n) idx_start_valid || idx_probe_abort |->
                    probe_valid_q && idx_probe_done && rsp_valid[probe_ctx_q.wid]);
   assert property (@(posedge clk) disable iff (!rst_n) selected |-> !held_valid_q[winner]);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   $onehot0(grant) && ((|grant) == selected) && (grant & ~eligible) == '0);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   |(grant & desc_candidates) |-> grant == desc_grant);
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear_o |->
                    drained && !probe_valid_q && !idx_start_valid);
   if (!ENABLE_IDX) begin : gen_disabled
@@ -451,7 +501,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                      !(idx_probe_req || idx_start_valid || idx_probe_abort || idx_step1_reject_o));
   end
   assert property (@(posedge clk) disable iff (!rst_n) mma_cmd_valid |->
-                   mma_cmd_ready && !window_hazard(mma_cmd, win_active_i));
+                   mma_cmd_ready && !window_hazard(mma_cmd, win_active_i) &&
+                   grant == mma_grant && mma_cmd == decode_mma(winner, picked));
   assert property (@(posedge clk) disable iff (!rst_n) commit_req_valid |->
                    commit_req_ready && bar_can_arrive_i[commit_req.bar_slot]);
   for (genvar w = 0; w < 8; w++) begin : gen_hold
