@@ -64,6 +64,20 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
   logic [831:0] l2_idx_perf_o;
   openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX)) l2 (.*);
 
+  // Only the enabled L2 has these registers. Release the preload before
+  // any AXI handshake so that both carries come from the actual counters.
+  logic seed_bytes = 0;
+  if (ENABLE_IDX) begin : gen_seed
+    initial begin
+      @(posedge seed_bytes);
+      force l2.gen_perf.rd_bytes_q = 64'hffff_ffc0;
+      force l2.gen_perf.wr_bytes_q = 64'hffff_ffc0;
+      #1;
+      release l2.gen_perf.rd_bytes_q;
+      release l2.gen_perf.wr_bytes_q;
+    end
+  end
+
   task automatic tick;
     @(negedge clk);
   endtask
@@ -414,6 +428,33 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     check(l2_drained_o, "all write IDs returned");
 
     if (ENABLE_IDX) begin
+      fresh_run();
+      seed_bytes = 1;
+      #2;
+      m_axi_wready = 0;
+      m_axi_awready = 1;
+      m_axi_arready = 1;
+      idx_rd_rsp_ready = '1;
+      idx(Base + 4, 0);
+      write_line(1, Base + 5, 8'h77);
+      tick();
+      check(m_axi_wvalid && m_axi_wstrb == 1 && !m_axi_awvalid &&
+            l2_idx_perf_o[127:0] == {2{64'hffff_ffc0}}, "AW and stalled W");
+      m_axi_rvalid = 1;
+      m_axi_rid = 0;
+      m_axi_wready = 1;
+      #1;
+      check(m_axi_rready && m_axi_wvalid, "simultaneous R and W");
+      tick();
+      m_axi_rvalid = 0;
+      m_axi_bvalid = 1;
+      m_axi_bid = 0;
+      tick();
+      m_axi_bvalid = 0;
+      tick();
+      check(l2_drained_o && l2_idx_perf_o[127:0] == {2{64'h1_0000_0000}},
+            "64-bit R and partial-strobe W byte counters");
+
       // Same core and line, distinct clients. A secondary can still join on R.
       fresh_run();
       idx_rd_rsp_ready = '1;

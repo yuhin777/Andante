@@ -277,9 +277,14 @@ module tb_idx_compute
     tick();
     reset_n = 1;
     init_job(1, 1, 2, NORMAL);
+    // Two groups contribute (16+5) * 128 useful lanes. Cross the low
+    // word on the last active beat, then check the next CTA starts at zero.
+    force issue.idx_issue_perf_o.useful_lanes = 64'h1_0000_0000 - 64'd2688;
+    #1;
+    release issue.idx_issue_perf_o.useful_lanes;
     run_group(0, 16, 0);
     run_group(1, 5, 1);
-    assert (perf.k64_fires == (DOT_P == 4 ? 64'd1024 : 64'd2048) && perf.useful_lanes == 64'd2688);
+    assert (perf.k64_fires == (DOT_P == 4 ? 64'd1024 : 64'd2048) && perf.useful_lanes == 64'h1_0000_0000);
     assert (perf.stall_hi_bank_credit_cycles == 1);
     assert (perf.stall_missing_operand_cycles == 20 && perf.stall_native_prio_cycles == 6);
     for (int mode = 0; mode <= 2; mode += 2) begin
