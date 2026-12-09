@@ -2,7 +2,7 @@
 
 ## Description
 
-Executes the per-core Indexer `MXFP4` operand scheduling, latch staging, `K64` beat assembly, `low_part_q` partial accumulation, and live numeric scale/weight fault detection inside `openbpu4_core_top #(HART_ID, DOT_P)`. Parameterized by `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`) from one unified SystemVerilog hierarchy with **zero `#ifdef` forks** (`ENABLE_IDX` gates core-level instantiation and ties off `idx_fp4_beat` when disabled), the module drives all `DOT_P` existing `K64` pipelines in [openbpu4_tc_dot_array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md#allegro-adaptation) at initiation interval `II = 1` concurrently with native `K16` attention while yielding strict `K64` arbitration priority to native `fp4_beat`. For each active `16`-Key group triggered by `openbpu4_idx_ctrl`, `openbpu4_idx_issue` steps through `G = ceil(U / DOT_P)` `32`-beat chunks (`16` low `K[0:64]` beats followed by `16` high `K[64:128]` beats per chunk) over a `10`-cycle startup and `a -> a + 1 -> a + 2` registered Operand SRAM read pipeline (`<= 1` read/edge, stall-safe capture, zero speculative reads, and BRAM address setup independent of native `K64` arbitration). It injects constant `E14` mode-2 scales (`qs = [126, 128, 126, 128]`, `ks = [127, 127, 127, 127]`), applies safe zero/unit-scale masking to inactive Q lanes and padding Keys, gates CSA `beat_q == 16` on `hi_bank_free_i`, detects live `ERR_IDX_DATA` faults (`Q scale`, `K scale`, `weight`) on the [pre-abort arbitration result](#live-fault-checks), captures `l + 5` low-half partials into `16 × DOT_P` FP32 registers, and forwards both halves (`high = 0, 1`) with tag-derived live lane/key masks to `openbpu4_idx_reduce`. See [Andante-OpenBPU4 proposal](../proposal.md), [instruction ABI](../supported_instructions.md#planes), and [E14 verification](../verification.md#e14).
+The issue unit reads the [fetcher's operand SRAM](openbpu4_idx_fetch.md), stages the active Q vectors and Key pairs, and drives the existing [K64 port](../../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv). One group contains up to 16 live Keys. Let `U` be the number of MSA rows, 64 CSA heads or one E14 row. After ten startup edges, each of `G = ceil(U / DOT_P)` chunks launches 16 low halves followed by 16 high halves. The unit stores low results for feedback and forwards both halves with live masks to [the reducer](openbpu4_idx_reduce.md). A single implementation supports `DOT_P = 4` (Sim) and `2` (FPGA).
 
 <a id="issue-ports"></a>
 
@@ -11,9 +11,10 @@ Executes the per-core Indexer `MXFP4` operand scheduling, latch staging, `K64` b
 | `clk` | Input | `1` bit | Core top | Rising edge samples FSM state, SRAM read pipeline, operand latches, `low_part_q`, `outstanding_rsp_cnt_q`, and performance counters. |
 | `rst_n` | Input | `1` bit | Core top | Active-low synchronous local reset, including cluster abort. Clears control, outstanding responses and CTA counters while bulk payloads may remain stale. |
 | `abort_i` | Input | `1` bit | [IDX top](openbpu4_idx_top.md) | Includes the same-edge cluster fault. Cancels new actions and held offers while preserving combinational fault detection and responses due on this edge. |
+| `cta_active_i` | Input | `1` bit | [IDX top](openbpu4_idx_top.md) | Qualifies updates to local CTA counters only. |
 | `cta_clear` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | Active-high synchronous CTA teardown pulse after full drain (`issue_drained_o == 1`); clears residual job/group state and CTA-scoped perf counters. |
 | `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on job admission (`idx_start_valid`); latches `mode_q`, `U_q`, and `last_chunk_q` from `job_cfg` while preserving CTA-scoped perf counters (`J == 0` never asserts `grp_exec_start`). |
-| `job_cfg` | Input | [`idx_job_cfg_t`](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sample `mode`, `rows[5:0]`, `last_chunk` and `live_keys_j` on `job_init_valid`. MSA (mode 0) zero-extends `rows` (1..32) to `U_q[6:0]`. CSA (mode 1) and E14 (mode 2) both encode `rows = 1`. Mode selects `U_q = 7'd64` for CSA and `7'd1` for E14. |
+| `job_cfg` | Input | [`idx_job_cfg_t`](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sample `mode`, `rows[5:0]` and `last_chunk` on `job_init_valid`. MSA (mode 0) zero-extends `rows` (1..32) to `U_q[6:0]`. CSA (mode 1) and E14 (mode 2) both encode `rows = 1`. Mode selects `U_q = 7'd64` for CSA and `7'd1` for E14. |
 | `grp_exec_start` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse starting execution of one ready `16`-Key group when `issue_drained_o == 1`; transitions `ST_IDLE -> ST_STARTUP` (`init_step_q <= 0`). |
 | `grp_exec_cfg` | Input | [`idx_grp_req_t`](#latches-and-beat) (`22` bits) | `openbpu4_idx_ctrl` | Sampled on `grp_exec_start` (`{group:16, slot:1, live:5}`), fixing logical group ID, Operand SRAM Key slot `0/1`, and live Key count `1..16`. |
 | `issue_num_fault_o` | Output | [`idx_num_fault_t`](#latches-and-beat) (`26` bits) | `openbpu4_idx_ctrl` | Combinational live input fault on `would_fire`, independent of `abort_i` and local `rst_n`. Drive zero when no fault qualifies. |
@@ -21,8 +22,9 @@ Executes the per-core Indexer `MXFP4` operand scheduling, latch staging, `K64` b
 | `op_sram_rd_en_o` | Output | `1` bit | `openbpu4_idx_fetch` | Read enable for scheduled startup steps or a scheduled prefetch on `idx_fp4_beat.fire`. Suppressed on reset or abort. |
 | `op_sram_rd_addr_o` | Output | `7` bits | `openbpu4_idx_fetch` | Word address `0..105` decoded purely from registered `{state_q, init_step_q, chunk_q, beat_q, key_slot_q}` (`mode_q`); independent of native `K64` arbitration. |
 | `op_sram_rd_data_i` | Input | `512` bits | `openbpu4_idx_fetch` | Synchronous Operand SRAM read data arriving at `a + 1` for a read granted at `a`; captured into the pre-reserved latch at `a + 1`. |
+| `idx_fp4_beat_valid` | Output | `1` bit | Dot array via IDX top and tensor | Offer the payload when eligible and uncancelled. |
 | `idx_fp4_beat` | Output | [`dot_fp4_beat_t`](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md#dot-types) (`289 + 304*DOT_P` bits, `1,505` / `897`) | [Dot array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md) | Hold valid and payload through stalls until fire or cancellation. Only a committed fire creates a response obligation. |
-| `idx_fp4_beat_ready` | Input | `1` bit | Dot array | Raw arbitration result (`idx_fp4_ready` at top) from native K64 priority and leaf capacity, independent of IDX valid, `abort_i` and local `rst_n`. |
+| `idx_fp4_beat_ready` | Input | `1` bit | Dot array | Raw arbitration result from the tensor wrapper based on native K64 priority and leaf capacity, independent of IDX valid, `abort_i` and local `rst_n`. |
 | `idx_fp4_rsp_valid` | Input | `1` bit | Dot array | Non-stalling return at `l + 5` for each fire at `l` unless cancelled earlier. A return already due is visible even on the abort edge. |
 | `idx_fp4_rsp` | Input | [`idx_fp4_rsp_t`](#latches-and-beat) (`17 + 32*DOT_P` bits: `145` / `81`) | [openbpu4_tc_dot_array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md) | Delivered at `l + 5` alongside `idx_fp4_rsp_valid` (`{tag:17, data[DOT_P]:32*DOT_P}`). |
 | `hi_bank_free_i` | Input | `2` bits | `openbpu4_idx_reduce` | Pre-edge availability level for CSA `16 × DOT_P` high-result banks `0` and `1`; gates CSA `beat_q == 16` offer (`hi_bank_free_i[chunk_q[0]]`). |
@@ -32,6 +34,7 @@ Executes the per-core Indexer `MXFP4` operand scheduling, latch staging, `K64` b
 | `dot_rsp_valid_o` | Output | `1` bit | `openbpu4_idx_reduce` | `1`-cycle pulse forwarding every `l + 5` `idx_fp4_rsp_valid` (both `high == 0` and `high == 1`) with zero backpressure. |
 | `dot_rsp_o` | Output | [`idx_dot_chk_rsp_t`](#latches-and-beat) (`17 + 33*DOT_P` bits: `149` / `83`) | `openbpu4_idx_reduce` | Driven alongside `dot_rsp_valid_o` (`{tag:17, mask:DOT_P, data:32*DOT_P}`); `mask[p]` derived from `tag.chunk` and `tag.t`. |
 | `idx_issue_perf_o` | Output | [`idx_issue_perf_t`](#latches-and-beat) (`320` bits) | `openbpu4_idx_top` | Five registered `64`-bit CTA counters for K64 fires, useful lanes and three stall causes. |
+| `useful_lanes_inc_o[2:0]` | Output | `3` bits | `openbpu4_idx_top` | Number of live lanes on a committed fire, zero otherwise. |
 | `issue_stall_mask_o[2:0]` | Output | `3` bits | `openbpu4_idx_top` | Combinational `{missing_operand, native_prio, hi_bank_credit}` for same-edge attribution. |
 
 ```mermaid
@@ -57,7 +60,7 @@ flowchart LR
 
 ## Functionality
 
-Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`) with **zero `#ifdef` forks**, `MAX_U = 64`, `KEY_GRP_SIZE = 16`, `BEATS_PER_CHUNK = 32`, and `DOT_LATENCY = 5`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
+Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `MAX_U = 64`, `KEY_GRP_SIZE = 16`, `BEATS_PER_CHUNK = 32`, and `DOT_LATENCY = 5`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
 ### Arbitration, cancellation and issue progress
 
@@ -69,14 +72,31 @@ credit_ok           = !needs_bank || hi_bank_free_i[chunk_q[0]]
 issue_candidate     = (state_q == ST_ISSUE) && operands_valid && credit_ok
 idx_fp4_beat_ready  = !fp4_beat_valid_raw && (&fp4_leaf_req_ready_raw)
 would_fire          = issue_candidate && idx_fp4_beat_ready
-cancel              = !rst_n || abort_i
+cancel              = !rst_n || abort_i || cta_clear
 idx_fp4_beat_valid  = issue_candidate && !cancel
 idx_fp4_beat.fire   = idx_fp4_beat_valid && idx_fp4_beat_ready
 ```
 
-The raw native offer and leaf capacity precede all abort and local reset gates. Neither `issue_candidate` nor `would_fire` depends on `cancel` or the committed beat. A [live fault](#live-fault-checks) can therefore assert `abort_i` on its detection edge without removing its own cause.
+In the [MMA engine](../../../rtl/openbpu4/baseline/openbpu4_tc_mma_engine.sv), `fp4_beat_valid_raw` denotes the existing `operands_ready && cmd.fmt == 2'd2`. Include same-edge SMEM forwarding, registered TMEM operands and first-beat D credit. A queued native command without those operands or credit does not claim K64. The [dot array](../../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv) connects every leaf's response ready to one. Each [elastic stage](../../../rtl/allegro/common/blackwell_pipeline_reg.sv) computes `in_ready = !out_valid || out_ready`, so all lanes are ready every edge. The raw native offer and leaf capacity precede all abort and local reset gates. Neither `issue_candidate` nor `would_fire` depends on `cancel` or the committed beat. A [live fault](#live-fault-checks) can therefore assert `abort_i` on its detection edge without removing its own cause.
 
 Only `idx_fp4_beat.fire` advances the beat, launches an issue-stage prefetch or allocates a CSA high bank. Beat `31` advances to beat `0` of the next chunk or returns to `ST_IDLE` after the last chunk. Keep group metadata valid through the final response. Cancellation suppresses startup reads too and discards pending local work at the edge. The schedules below assume no cancellation.
+
+#### Shared issue and independent returns
+
+The [baseline tensor wrapper](../../../rtl/openbpu4/baseline/openbpu4_tensor.sv) ties off the IDX ports. With IDX enabled route them through tensor and the asynchronous subsystem without adding a request or response register. Preserve the native wide path and K64 priority mux. With IDX disabled retain the tie-offs.
+
+| Native offer | IDX candidate on a normal edge | Accepted transactions | Responses five edges later |
+| --- | --- | --- | --- |
+| None | Yes | IDX K64 | IDX only |
+| K16 | Yes | Native K16 and IDX K64 | Native assembler and IDX, independently |
+| K64 | Yes | Native K64, IDX holds its offer | Native assembler only |
+| Either format | No | Native only | Native assembler only |
+
+At fire `l`, the array shifts the K64 source into `is_idx_q[0]` and the opaque tag into `f_tag_q[0]`. The five [FP4 stages](../../../rtl/allegro/dot/blackwell_fp4_dot.sv) and matching metadata advance through `l+4`. At `l+5`, route `f_rsp[0] && is_idx_q[4]` to IDX with `{f_tag_q[4], f_data}`. The native assembler sees only `w_rsp[0] || (f_rsp[0] && !is_idx_q[4])`. The native issuer offers one format per edge, so the two native sources cannot collide. If a K16 slice ends on an IDX return, enqueue its D slice even when the IDX tag's low bit is zero. An IDX return alone leaves a partially assembled native slice unchanged, even if its tag looks like a native last beat. IDX consumes no D credit, dependency record, TMEM port or native commit bit.
+
+For example, with no native work, launch one IDX beat at `l`. At `l+1`, [WAIT_MMA](../../../rtl/openbpu4/baseline/openbpu4_cmd_router.sv) sees `!mma_any_live_i && !commit_any_live_i`, while combined `empty_o` stays low through `l+5`. In the [tensor integration](openbpu4_idx_top.md#raw-arbitration), drive `native_empty_o = !(|w_valid_q) && !(|(f_valid_q & ~is_idx_q)) && !assembling_q` at the array. Use it for the tensor's native assertion and the engine's `dot_empty_i`, preserving the existing D-FIFO check. Route combined `empty_o` through `tensor.dot_empty_o` to `router.dot_empty_i`. Require both combined emptiness and IDX drain for CTA close. A final launch can see pre-edge emptiness, so emptiness by itself cannot authorize teardown. Ordinary `cta_clear` leaves the shared stages intact. Synchronous core reset invalidates both pipelines and source history, including on abort.
+
+Without cancellation, one K64 opportunity per pending IDX beat suffices for progress. The timed attention consumer issues K16 only. A continuous stream of native K64 offers can starve IDX. There is no finite bound under arbitrary contention. No native requester waits for IDX to surrender a credit or complete a return.
 
 <a id="sram-read-schedule"></a>
 
@@ -154,9 +174,9 @@ Within each chunk `chunk_q = 0..last_chunk_q`, define `high = beat_q[4]`, `t = b
 | `low_part_q[0:15][0:DOT_P-1]` | `16 × DOT_P × 32` bits | `256 B` / `128 B` | FP32 low-half intermediates `u_t[p] = R_DOT64(Q[0:64], K[0:64], qs[0:2], ks[0:2], +0)` written at `e_lo(t) + 5` and read at `e_hi(t)`. |
 | **Total named storage** | `192 + 208 * DOT_P` bytes | **`1,024 B` / `608 B`** | Matches [U250 storage budget](../verification.md#2-u250-implementation-prediction) (`144P + 64P + 192` bytes). |
 
-#### Packed interface types (`openbpu4_pkg`, high to low)
+#### Packed interface types and local views
 
-All fields pack MSB-to-LSB with array element `0` in low bits and little-endian byte order:
+Fields pack MSB-to-LSB with element 0 in the low bits. Use the package for fixed widths. Define `dot_fp4_beat_t`, `idx_fp4_rsp_t` and `idx_dot_chk_rsp_t` locally at the endpoints of their `DOT_P`-dependent packed vectors. In the array, the request is a packed vector. Its local native `dot_fp4_beat_t` has an identically sized tag with different semantics. The internal source bit travels separately. No extra tag bit crosses the interface. For half `z`, each scale byte `i=0,1` covers low-to-high nibble indices `32i..32i+31`. The existing decoder replicates that byte for both 16-element groups. Preserve the native fixed-point alignment and [truncating FP32 pack](../../../rtl/allegro/dot/blackwell_dot_fp32_pack.sv) on **each** half, including signed underflow. Feed the low FP32 bits unchanged to the high half.
 
 1. **`idx_grp_req_t` (`22` bits):**
 
@@ -188,7 +208,7 @@ All fields pack MSB-to-LSB with array element `0` in low bits and little-endian 
 
 #### CTA accounting and stall attribution
 
-On each uncancelled `ST_STARTUP` or `ST_ISSUE` edge, increment exactly one of the four cycle counters by `64'd1`. Drive `issue_stall_mask_o[2:0] = {missing_operand, native_prio, hi_bank_credit}` combinationally on that edge, zero during idle, reset, abort or `cta_clear`.
+On each uncancelled `ST_STARTUP` or `ST_ISSUE` edge with `cta_active_i`, increment exactly one of the four local cycle counters by `64'd1`. Drive `issue_stall_mask_o[2:0] = {missing_operand, native_prio, hi_bank_credit}` on every uncancelled startup or issue edge regardless of CTA ownership. Drive zero otherwise.
 
 | Cycle counter | Condition | Mask |
 | --- | --- | --- |
@@ -197,7 +217,7 @@ On each uncancelled `ST_STARTUP` or `ST_ISSUE` edge, increment exactly one of th
 | `stall_native_prio_cycles` | `issue_candidate && !idx_fp4_beat_ready` | `010` |
 | `k64_fires` | `idx_fp4_beat.fire` | `000` |
 
-On each fire, also add the zero-extended popcount of `lane_live & {DOT_P{key_live}}` to `useful_lanes`. This counts live lane operations independently of the cycle partition. Preserve all five counters across jobs. [IDX top](openbpu4_idx_top.md#storage-and-counters) attributes stalls on the same edge, counts simultaneous `native_k16_fire_i && idx_fp4_beat.fire`, and sends the assembled `idx_perf_o` bundle to the cluster. At successful CTA close the cluster captures the pre-clear snapshot once and adds its counters to launch totals outside local reset. Then `cta_clear` clears the local CTA counters.
+Drive `useful_lanes_inc_o` with the three-bit popcount of `lane_live & {DOT_P{key_live}}` on each fire and zero otherwise. With `cta_active_i`, zero-extend it to 64 bits and add it to the local `useful_lanes` counter. Preserve all five counters across jobs until `cta_clear` or reset. The fire, lane increment and stall mask reach [IDX top](openbpu4_idx_top.md#storage-and-counters) on the event edge regardless of `cta_active_i`. They also account for work outside a CTA in the run totals. A pre-clear snapshot must never be added a second time. Count overlap only on `native_k16_fire_i && idx_fp4_beat.fire`.
 
 #### E14 mode-2 override, beat construction, and safe masking
 
@@ -221,7 +241,7 @@ On each fire, also add the zero-extended popcount of `lane_live & {DOT_P{key_liv
 
 1. **Intra-chunk and inter-chunk `low_part_q` hazard safety:**
    - Within chunk `chunk_q`, low beat `t` fires at `e_lo(t)` and writes `low_part_q[t]` on rising edge `e_lo(t) + 5` (register value visible at `e_lo(t) + 6`). Because beats `0..31` issue strictly sequentially, high beat `t` (`beat_q = 16 + t`) fires at `e_hi(t) >= e_lo(t) + 16`, providing **`>= 11` cycles** of margin from capture (`e_lo(t) + 5`) to read (`e_hi(t)`) with zero intra-chunk feedback bubbles.
-   - Across consecutive chunks `chunk_q -> chunk_q + 1`, chunk `chunk_q + 1` starts `beat_q = 0` only after chunk `chunk_q` has fired all `16` high beats (`e_hi(15)`). Even with zero inter-chunk bubble (beat `0` of `chunk_q + 1` firing at `e_hi(15) + 1`), all `16` prior high responses from `chunk_q` return by `e_hi(15) + 5`, strictly before `chunk_q + 1`'s earliest `low_part_q[0]` capture at `e_hi(15) + 6` (`e_next_lo(t) + 5 >= e_hi(t) + 21`). `openbpu4_idx_issue` maintains `outstanding_rsp_cnt_q[2:0]` (`0..5`, updated on every `idx_fp4_beat.fire` / `idx_fp4_rsp_valid`) and per-beat `hi_rsp_pending_q[15:0]` (for the *current* chunk's `t = 0..15`) alongside `prev_hi_rsp_pending_q[15:0]` (tracking unreturned high responses from the *previous* chunk) to assert that every `low_part_q[t]` write sees zero unreturned prior-chunk high responses and zero unreturned same-index (`t`) current-chunk high responses. Groups never overlap in issue. The last response must drain before `grp_exec_start` can recur.
+   - Across consecutive chunks `chunk_q -> chunk_q + 1`, chunk `chunk_q + 1` starts `beat_q = 0` only after chunk `chunk_q` has fired all `16` high beats (`e_hi(15)`). Even with zero inter-chunk bubble (beat `0` of `chunk_q + 1` firing at `e_hi(15) + 1`), all `16` prior high responses from `chunk_q` return by `e_hi(15) + 5`, strictly before `chunk_q + 1`'s earliest `low_part_q[0]` capture at `e_hi(15) + 6` (`e_next_lo(t) + 5 >= e_hi(t) + 21`). Track outstanding IDX returns with `outstanding_rsp_cnt_q[2:0]` in `0..5`. Increment for fire alone, decrement for response alone and hold for both or neither. A response requires a nonzero pre-edge count, including when a new beat fires. At count five the oldest return is due on this edge, so a simultaneous fire needs no bubble. The counter falls to zero on the last response edge. Only the following edge sees drain. Group state stays live across any issue-idle response tail.
 
    With uninterrupted issue and fixed-latency returns, the last beat fires at relative edge `9 + 32*G` and returns at `14 + 32*G`. A successor may start one edge after [reduction completes](openbpu4_idx_reduce.md), provided its Keys, any required alternate slot and its sink are ready. Measured from `grp_exec_start` at relative edge `-1`, the resulting spacing is as follows.
 
@@ -266,15 +286,15 @@ Drive `issue_num_fault_o = {1'b1, active_group_q, min_lane, min_field}` exactly 
 
 ### Reset, drain, and SVA rules
 
-- **`rst_n` and `cta_clear`:** Synchronous active-low `!rst_n` and synchronous `cta_clear` reset `state_q <= ST_IDLE`, `init_step_q <= 4'd0`, `chunk_q <= 5'd0`, `beat_q <= 5'd0`, `mode_q <= 2'd0`, `U_q <= 7'd0`, `last_chunk_q <= 5'd0`, `active_group_q <= 16'd0`, `key_slot_q <= 1'b0`, `active_live_q <= 5'd0`, `sram_rd_pipe_valid_q <= 1'b0`, `sram_rd_pipe_dst_q <= '0`, `outstanding_rsp_cnt_q <= 3'd0`, `hi_rsp_pending_q <= 16'h0000`, `prev_hi_rsp_pending_q <= 16'h0000`, and all five `idx_issue_perf_o` counters to `'0`. Bulk operand latches (`b_latch_q`, `k_scale_latch_q`, `q_latch_q`, `low_part_q`) need no reset. `job_init_valid` updates `mode_q`, `U_q`, and `last_chunk_q` without resetting CTA-scoped `idx_issue_perf_o` counters.
+- **`rst_n` and `cta_clear`:** On `cancel` synchronously reset `state_q <= ST_IDLE`, `init_step_q <= 4'd0`, `chunk_q <= 5'd0`, `beat_q <= 5'd0`, `mode_q <= 2'd0`, `U_q <= 7'd0`, `last_chunk_q <= 5'd0`, `active_group_q <= 16'd0`, `key_slot_q <= 1'b0`, `active_live_q <= 5'd0`, `sram_rd_pipe_valid_q <= 1'b0`, `sram_rd_pipe_dst_q <= '0`, `outstanding_rsp_cnt_q <= 3'd0`, and all five `idx_issue_perf_o` counters to `'0`. Bulk operand latches (`b_latch_q`, `k_scale_latch_q`, `q_latch_q`, `low_part_q`) need no reset. `job_init_valid` updates `mode_q`, `U_q`, and `last_chunk_q` without resetting CTA-scoped `idx_issue_perf_o` counters.
 - **Drain predicate (`issue_drained_o`):** `issue_drained_o = (state_q == ST_IDLE) && !sram_rd_pipe_valid_q && (outstanding_rsp_cnt_q == 3'd0)`. `openbpu4_idx_ctrl` asserts `grp_exec_start` only when `issue_drained_o == 1'b1`, and CTA teardown (`cta_clear`) requires `issue_drained_o == 1'b1` (which covers `J = 0` empty bypass where `state_q` remains `ST_IDLE`).
 - **Rising-edge assertions.** Check the raw detection and suppression rules even on the abort edge using valid pre-edge state. Cancel outstanding hold, read, response and progress obligations on `cancel`. A response due on the cancellation edge still participates in fault detection.
   1. Assert `issue_num_fault_o.valid == (would_fire && (best_p_valid || kscale_err))`. Check the selected tuple and all-zero invalid record. Neither local reset nor abort may affect this result or the forwarding of a due response.
   2. Assert `cancel |-> !idx_fp4_beat_valid && !op_sram_rd_en_o && !hi_bank_alloc_valid_o`. Otherwise permit at most one read, only at a scheduled startup step or on a scheduled issue fire. Address decode is independent of ready.
-  3. Assert `(idx_fp4_beat_valid && !idx_fp4_beat_ready) |=> cancel || (idx_fp4_beat_valid && $stable(idx_fp4_beat_payload))`. Check `hi_bank_alloc_valid_o == (idx_fp4_beat.fire && needs_bank)` and `!credit_ok |-> !idx_fp4_beat_valid`.
-  4. On a candidate, each `!lane_beat_live[p]` gives `a[p] == 256'd0 && sa[p] == 16'h7f7f && c[p] == 32'd0`. A padding Key gives `b == 256'd0 && sb == 16'h7f7f`. Masked inputs and E14 constants cannot raise an input fault.
-  5. During normal execution check `outstanding_rsp_cnt_q <= 3'd5`, a matching response five edges after each fire, `e_hi(t) >= e_lo(t) + 16`, and `(idx_fp4_rsp_valid && !idx_fp4_rsp.tag.high) |-> (!hi_rsp_pending_q[idx_fp4_rsp.tag.t] && (prev_hi_rsp_pending_q == 16'h0000))`. Both `grp_exec_start` and `cta_clear` require `issue_drained_o`.
-  6. On each uncancelled startup or issue edge, assert `$onehot({idx_fp4_beat.fire, issue_stall_mask_o})`. Count useful lanes only on a fire.
+  3. Assert `(idx_fp4_beat_valid && !idx_fp4_beat_ready) |=> cancel || (idx_fp4_beat_valid && $stable(idx_fp4_beat))`. Check `hi_bank_alloc_valid_o == (idx_fp4_beat.fire && needs_bank)` and `!credit_ok |-> !idx_fp4_beat_valid`.
+  4. On a candidate, each `!lane_beat_live[p]` gives `a[p] == 256'd0 && sa[p] == 16'h7f7f && c[p] == 32'd0`. A padding Key gives `b == 256'd0 && sb == 16'h7f7f`. Masked inputs and E14 constants cannot raise an input fault. A faulty shared B scale cancels the entire live offer.
+  5. During normal execution check `outstanding_rsp_cnt_q <= 3'd5`, a matching response five edges after each fire, `e_hi(t) >= e_lo(t) + 16`, and no outstanding high response from the previous chunk on any low capture. Check this with a verification-only five-edge fire/tag history. No synthesized per-Key pending bitmap is needed. Both `grp_exec_start` and `cta_clear` require `issue_drained_o`.
+  6. On each uncancelled startup or issue edge, assert `$onehot({idx_fp4_beat.fire, issue_stall_mask_o})`. Check that `useful_lanes_inc_o` is zero without fire and bounded by `DOT_P` on fire. Assert no local increment while `!cta_active_i`.
 
 ## Submodules
 

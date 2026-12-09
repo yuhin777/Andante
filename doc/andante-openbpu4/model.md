@@ -2,11 +2,23 @@
 
 This executable arithmetic accompanies the [derivation](analysis.md). Copy the single Python 3 block into a temporary file and run it with the standard library. It consumes no measurements and generates no repository artifacts. Use the default constants for the tables. A step is one core clock shared by the cluster.
 
-The scheduler follows the critical core, using the service class for the participating cores throughout each interval. Equal work per core is exact for the tabulated MSA shapes. CSA positions differ slightly across cores. Compute every local sequence, charge the nominal number of contenders even for the last straggler and take the maximum for each arm. `B` is the matched native schedule. `S` serializes the new producer with the consumer. `X` overlaps them. `F` replaces native indexing by its ideal issue or independent-cold-read floor in the same serial schedule. This deliberately aggressive sensitivity omits all native reduction and selection overhead.
+The [scalar service assumptions](analysis.md#scalar-service) distinguish the single-instruction warp FPU from the dedicated IDX reducer. The scheduler follows the critical core, using the service class for the participating cores throughout each interval. Equal work per core is exact for the tabulated MSA shapes. CSA positions differ slightly across cores. Compute every local sequence, charge the nominal number of contenders even for the last straggler and take the maximum for each arm. `B` is the matched native schedule. `S` serializes the new producer with the consumer. `X` overlaps them. `F` replaces native indexing by its ideal issue or independent-cold-read floor in the same serial schedule. This deliberately aggressive sensitivity omits all native reduction and selection overhead.
 
 ```python
+# CTL includes two edges for the final selector handoff to export.
 LD, ST, CTL = 40, 56, 96
 MERGE = 7168
+# Predicted warp costs, including dispatch and writeback.
+FP, DIV, CVT, NCP = 18, 38, 12, 8
+EXP = 11 * FP + 2 * CVT + 3 * NCP + 24
+LOGIT = 4 * FP + EXP + 2 * NCP + 16
+DIM = DIV + 2 * NCP + 16
+MASS = 2 * EXP + 5 * FP + NCP + 16
+SINK = EXP + 2 * FP + NCP + 8
+LSE = 14 * FP + 2 * DIV + CVT + 2 * NCP + 16
+SCALE = NCP + 8
+PAIR = 2 * NCP + 3 * FP + 24
+TREE = 5 * NCP + 2 * FP + 16
 
 
 def div(x, y):
@@ -29,7 +41,8 @@ def scan(mode, live, rows, lanes, d, slots=2, merge=MERGE):
     if not live:
         return export
     groups = div(live, 16)
-    work = 16 + 32 * div(rows, lanes) if msa else 138 + 32 * (64 // lanes)
+    cadence = 16 + 32 * div(rows, lanes) if msa else 136 + 32 * (64 // lanes)
+    work = cadence if msa else cadence + 2
     load = dma(17, d)
     step = max(load, work) if slots == 2 else load + work
     first = dma(lines, d) + load + work
@@ -37,7 +50,7 @@ def scan(mode, live, rows, lanes, d, slots=2, merge=MERGE):
     if msa:
         return end + 36 * rows + export
     # Charge the entire reservation, even on direct append or a short tail.
-    assert merge <= 16 * step
+    assert merge <= 16 * cadence
     done = 0
     for start in range(0, groups, 16):
         close = first + (min(start + 16, groups) - 1) * step
@@ -49,11 +62,12 @@ def native(mode, live, rows, p, d):
     blocks = div(live, 128)
     if mode == "M":
         w = div(rows, 8)
-        setup = dma(8 * w + div(rows, 16), d) + w * (ST + 16)
-        use = 32 + 2 * ST + 96 + w * (2048 // p + 8 * LD + 128 + 192)
+        setup = dma(8 * w + div(rows, 16), d) + w * (ST + 2 * SCALE)
+        use = (32 + 2 * ST + 32 * SCALE
+               + w * (2048 // p + 8 * LD + 128 * NCP + NCP + 32 * 12))
         return CTL + setup + train(blocks, dma(136, d) + 32, use) + 36 * div(rows, 2)
-    use = (dma(136, d) + 32 + 10 * ST + 224 + 2 * 32
-           + 16384 // p + 64 * LD + 1024 + 64 * 8 * 24)
+    use = (dma(136, d) + 32 + 10 * ST + 48 * SCALE + 2 * 32
+           + 16384 // p + 64 * LD + 1024 * 4 + 64 * (8 * PAIR + TREE))
     return CTL + dma(72, d) + blocks * use + div(live, 256) * 8 * MERGE + 576
 
 
@@ -61,13 +75,16 @@ def attention(mode, rows, p, d):
     # The study shapes always have 16 MSA blocks or 640 CSA entries.
     if mode == "M":
         phase = train(4, dma(128, d) + 16, 4096 // p + 32)
-        block = 2 * phase + 48 * LD + 256 * (32 + 12)
-        return rows * (128 + dma(64, d) + 16 * block + dma(128, d))
+        block = 2 * phase + 48 * LD + 256 * (LOGIT + DIM)
+        combine = 256 * (FP + 15 * 3 * FP) + 2 * 15 * MASS
+        finish = 256 * (DIV + NCP + 8)
+        return rows * (128 + dma(64, d) + 16 * block + combine + finish + dma(128, d))
     raw = dma(256, d) + 16 * 8
     qk = train(40, raw, 8192 // p + 32 * (128 + 32))
     pv = train(40, raw, 8192 // p + 16 * (512 + 32))
     windows = 80 * (3 * LD + ST) + 64 * LD
-    batch = dma(256, d) + qk + pv + windows + 1280 * 34 + dma(514, d)
+    scalar = 1280 * (LOGIT + DIV) + 2 * (SINK + LSE) + 1024 * (NCP + 8)
+    batch = dma(256, d) + qk + pv + windows + scalar + dma(514, d)
     return 128 + dma(644, max(d, 16)) + 640 * 8 + 4 * batch
 
 
@@ -142,6 +159,6 @@ for mode in ("M", "C"):
                   scan(mode, 131072, 1, n, 4*n), attention(mode, 1, n, 4*n))
 ```
 
-The final four fields are summed mixed time, isolated final attention, job count and mixed-rate attention time. The preceding field is isolated first scan. Separate column maxima in CSA are diagnostics, so rounded stage sums need not reproduce a maximum if different cores dominate. The `fixed` column retains mixed service for the whole pair. The `slow` option dilates request spacing while holding arithmetic constant. The `slots=1` option serializes Key refill and use. For `lanes < P` mask unused physical lanes. Keep the native machine and its attention unchanged.
+The final four fields are summed mixed time, isolated final attention, job count and mixed-rate attention time. The preceding field is isolated first scan. Separate column maxima in CSA are diagnostics, so rounded stage sums need not reproduce a maximum if different cores dominate. The `fixed` column retains mixed service for the whole pair. The `slow` option dilates request spacing while holding arithmetic constant. The `slots=1` option serializes Key refill and use. For `lanes < P`, model a narrower logical scheduler with more chunks, repacked lane indices and matching reduction routing. Merely masking physical lanes without changing the schedule would drop work. Keep native dot width and attention unchanged. This sensitivity does not introduce a supported RTL profile.
 
 The model is scoped to prepared E12-sized inputs and the indicated long-context sensitivity, with all lists full. It uses padded native 128-Key work on a CSA tail. The empty-scan path in `scan` describes publication only. Tiny jobs, diagnostic mode, partial attention panels, extra CTA transitions and actual cache hits require the event accounting in the [validation plan](verification.md).

@@ -2,14 +2,9 @@
 
 ## Description
 
-One per-core asynchronous reduction unit inside the Andante Indexer subsystem reduces `K64` `MXFP4` dot responses from [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) (via `openbpu4_idx_issue`) for both `MSA`/`E14` signed block-maxima selection and `CSA` fused per-head weighted scoring, sharing one unified SystemVerilog hierarchy parameterized by `DOT_P` (`DOT_P = 4` on `OpenBPU4SimConfig`, `DOT_P = 2` on `OpenBPU4FPGAConfig`) with **zero `#ifdef` forks**.
+Each core reduces the [issue unit's](openbpu4_idx_issue.md) K64 responses. MSA and E14 compute one signed maximum per row and block. CSA fuses weighted head pairs, sums them in the prescribed lane order and emits a rank per live Key. The same implementation serves `DOT_P = 4` (Sim) and `2` (FPGA). The [arithmetic schedule](#csa-reduction) uses dedicated seven-stage FP32 pipelines. Neither the native warp FPU nor the K64 leaves perform the weighted reduction.
 
-It owns:
-- One mutually exclusive shared `64 × 32`-bit flip-flop accumulator array (`acc_arr_q[0:63]`, `256 B = 2,048` FFs, saving `2,048` FFs/core vs separate MSA max banks and CSA accumulators per [U250 resource planning](../verification.md#2-u250-implementation-prediction)), addressed as `{bank:1, row:5}` in `MSA`/`E14` and `{lane:2, key:4}` in `CSA`.
-- `DOT_P` signed IEEE binary32 max comparators (`MSA` mode `0` and `E14` diagnostic mode `2`).
-- `2 × 16 × DOT_P` FP32 ping-pong high-result registers (`hi_bank_q[1:0][15:0][DOT_P-1:0]`, `128*DOT_P` B), `2 × DOT_P` FP32 weight snapshot registers (`weight_snap_q[1:0][DOT_P-1:0]`, `8*DOT_P` B), `16 × (DOT_P/2)` odd-product registers (`odd_reg_q`, `32*DOT_P` B), and `16 × (DOT_P/2)` fused-term registers with independent per-Key write enables `key_we[15:0]` (`fused_reg_q`, `32*DOT_P` B).
-- `DOT_P/2` `6`-stage `II = 1` IEEE binary32 round-to-nearest-even (`RN`) Mul/FMA units (`2` on `OpenBPU4SimConfig`, `1` on `OpenBPU4FPGAConfig`) and `1` `6`-stage `II = 1` IEEE binary32 `RN` FP32 adder (`acc_add`).
-- Live nonfinite error detection on capture for `dot` (`field = 3'd3`) and `reduction` (`field = 3'd4`) resolved by lowest `(group, lane, field)` and `-0.0 -> +0.0` canonicalized ascending 32-bit rank generation for `openbpu4_idx_select`.
+The two modes share a 64-word FP32 accumulator file. MSA uses two banks of 32 rows, CSA uses four lanes of 16 Keys. Mode changes require a drained job. Sharing saves 2,048 payload bits per core relative to separate arrays. Keep the [nonfinite checks](#live-fault-checks) active for all due results, including the edge that triggers an abort.
 
 See [Andante-OpenBPU4 architecture](../proposal.md), [instruction and kernel ABI](../supported_instructions.md), and [common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
@@ -22,7 +17,7 @@ See [Andante-OpenBPU4 architecture](../proposal.md), [instruction and kernel ABI
 | `cta_clear` | Input | `1` bit | [openbpu4_cmd_router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | Synchronous CTA teardown pulse after drain (`reduce_drained_o == 1'b1`); resets active job/group control and bank ownership. |
 | `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | Single-cycle pulse on job admission; latches `job_cfg` and resets `msa_bank_q <= 1'b0`, `msa_bank_free_o <= 2'b11`, `hi_bank_free_o <= 2'b11` (`J == 0` triggers no `grp_exec_start`). |
 | `job_cfg` | Input | [idx_job_cfg_t](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sampled on `job_init_valid`. Supplies validated job mode (`0 = MSA`, `1 = CSA`, `2 = E14`), query row count (`1..32` MSA, `1` E14 or CSA), and total group count. |
-| `grp_exec_start` | Input | `1` bit | `openbpu4_idx_ctrl` | Single-cycle pulse starting one `16`-Key group when `idx_reduce` is ready (`msa_bank_free_o[msa_bank_q]` for MSA/E14 block start; idle CSA tree/rank output). |
+| `grp_exec_start` | Input | `1` bit | `openbpu4_idx_ctrl` | Single-cycle pulse starting one `16`-Key group when `idx_reduce` is ready (`msa_bank_free_o[msa_bank_q]` for MSA/E14 block start, idle CSA tree/rank output). |
 | `grp_exec_cfg` | Input | [idx_grp_req_t](#reduce-types) (`22` bits) | `openbpu4_idx_ctrl` | Sampled on `grp_exec_start`; packed `{group:16, slot:1, live:5}` (`1..16` live Keys in `group`). |
 | `grp_exec_done_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Pulses on the final MSA/E14 high response (`rel 14 + 32*G` without stalls) or at `t_last + 119` in CSA. |
 | `reduce_num_fault_o` | Output | [idx_num_fault_t](#reduce-types) (`26` bits) | `openbpu4_idx_ctrl` | Combinational on capture edge: `{valid:1, group:16, lane:6, field:3}` reporting lowest `(group, lane, field)` live `dot` (`3'd3`) or `reduction` (`3'd4`) nonfinite fault, independent of `abort_i`. |
@@ -37,7 +32,7 @@ See [Andante-OpenBPU4 architecture](../proposal.md), [instruction and kernel ABI
 | `msa_bank_free_o` | Output | `2` bits | `openbpu4_idx_ctrl` | Registered level (`msa_bank_free_q[1:0]`). Bit `b` clears when bank `b` starts a block (`group[2:0] == 3'd0`) and sets on `msa_bank_rel_i[b]` (usable on the following edge). |
 | `msa_blk_ready_valid_o` | Output | `1` bit | `openbpu4_idx_select` | Pulses one edge after the final high response of a block-ending group (`group[2:0] == 3'd7`, handoff at `rel 15 + 32*G` without stalls). |
 | `msa_blk_ready_o` | Output | [idx_msa_blk_t](#reduce-types) (`19` bits) | `openbpu4_idx_select` | Valid with `msa_blk_ready_valid_o`; packed `{block:12, bank:1, rows:6}`. |
-| `msa_max_rd_addr_i` | Input | `6` bits | `openbpu4_idx_select` | Combinational read address `{bank:1, row:5}` indexing `acc_arr_q[{bank, row}]` while `!msa_bank_free_o[bank]`. |
+| `msa_max_rd_addr_i` | Input | `6` bits | `openbpu4_idx_select` | Combinational read address `{bank:1, row:5}` indexing `acc_arr_q[{bank, row}]` only for a frozen bank after its handoff and through the last selector read. |
 | `msa_max_rd_data_o` | Output | `32` bits | `openbpu4_idx_select` | Combinational read data directly from `acc_arr_q[msa_max_rd_addr_i]`. |
 | `msa_bank_rel_i` | Input | `2` bits | `openbpu4_idx_select` | One-hot single-cycle pulse releasing `msa_bank_free_q[b] <= 1'b1` (usable on the following edge). |
 | `csa_rank_wr_valid_o` | Output | `1` bit | `openbpu4_idx_select` | Single-cycle pulse per live Key (`k = 0 .. active_live - 1`) during `t_last + 103..118`, writing one rank/cycle into the reserved rank SRAM region. |
@@ -49,11 +44,11 @@ flowchart LR
     DRSP["dot_rsp_i (17 + 33*DOT_P bits)"] -->|"l+5 capture"| DCHK["Live dot finite check (field = 3)"]
     DRSP -->|"tag.high == 1, mode 0/2"| MMAX["DOT_P signed FP32 max (-0 -> +0)"]
     DRSP -->|"tag.high == 1, mode 1"| HBNK["hi_bank_q[0:1] + weight_snap_q[0:1]"]
-    HBNK -->|"t_c + 0..31"| MFMA["DOT_P/2 x 6-stage II=1 RN Mul/FMA"]
-    MFMA -->|"t_c + 6..21"| ODD["odd_reg_q (16 x DOT_P/2)"]
+    HBNK -->|"t_c + 0..31"| MFMA["DOT_P/2 x 7-stage II=1 RN Mul/FMA"]
+    MFMA -->|"t_c + 7..22"| ODD["odd_reg_q (16 x DOT_P/2)"]
     ODD -->|"t_c + 16..31"| MFMA
-    MFMA -->|"t_c + 22..37 (key_we[15:0])"| FUSED["fused_reg_q (16 x DOT_P/2)"]
-    FUSED -->|"t_c + 24..55"| ADD["1 x 6-stage II=1 RN FP32 acc_add"]
+    MFMA -->|"t_c + 23..38 (key_we[15:0])"| FUSED["fused_reg_q (16 x DOT_P/2)"]
+    FUSED -->|"t_c + 24..55"| ADD["1 x 7-stage II=1 RN FP32 acc_add"]
     MMAX -->|"MSA/E14 write"| ACC["Shared 64 x 32b acc_arr_q[0:63]"]
     ADD <-->|"CSA lane sums and tree"| ACC
     DCHK & MMAX & MFMA & ADD -->|"capture nonfinite"| FAULT["reduce_num_fault_o (lowest group, lane, field)"]
@@ -64,7 +59,7 @@ flowchart LR
 
 ## Functionality
 
-Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`), `PAIR_LANES = DOT_P / 2` (`2` for Sim, `1` for FPGA), `CSA_CHUNKS = 64 / DOT_P` (`16` for Sim, `32` for FPGA), and `FP_LAT = 6` (`II = 1`, input accepted at `s`, captured at `s + 6`, reusable at `s + 7`). All packed structs order fields high-to-low with index `0` in low bits.
+Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `PAIR_LANES = DOT_P / 2` (`2` for Sim, `1` for FPGA), `CSA_CHUNKS = 64 / DOT_P` (`16` for Sim, `32` for FPGA), and `FP_LAT = 7` (`II = 1`, input accepted at `s`, captured at `s + 7`, reusable at `s + 8`). All packed structs order fields high-to-low with index `0` in low bits.
 
 <a id="reduce-types"></a>
 
@@ -77,7 +72,7 @@ Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`),
 | `idx_dot_chk_rsp_t` | `tag` (`{zero:6, key_slot:1, chunk:5, high:1, t:4}`), `mask`, `data` | `17, DOT_P, 32*DOT_P` | `17 + 33*DOT_P` |
 | `idx_msa_blk_t` | `block`, `bank`, `rows` | `12, 1, 6` | `19` |
 
-On `job_init_valid`, latch `mode_q[1:0]` and `live_rows_q[5:0] = job_cfg.rows` from [`idx_job_cfg_t`](openbpu4_idx_ctrl.md#ctrl-types). MSA has `1..32` query rows. E14 and CSA each have one. CSA derives `U = 64` heads from the mode and uses `G = 64 / DOT_P` independently of the row count. For nonempty jobs latch `last_grp_idx_q[15:0] = total_groups - 1`.
+On `job_init_valid`, latch `mode_q[1:0]` and `live_rows_q[5:0] = job_cfg.rows` from [`idx_job_cfg_t`](openbpu4_idx_ctrl.md#ctrl-types). MSA has `1..32` query rows. E14 and CSA each have one. CSA derives `U = 64` heads from the mode and uses `G = 64 / DOT_P` independently of the row count. For nonempty jobs latch `last_grp_idx_q[15:0] = job_cfg.total_groups - 16'd1`. On each `grp_exec_start`, latch `{active_group_q, active_slot_q, active_live_q} = grp_exec_cfg` and whether this is the last group. Retain this context through completion. A start cannot overlap the previous group's completion. A pending MSA handoff has its own saved context and can coincide with the next start.
 
 <a id="msa-reduction"></a>
 
@@ -104,81 +99,76 @@ In `MSA` (`mode_q == 2'd0`) and diagnostic `E14` (`mode_q == 2'd2`), each 128-to
 
 ### CSA fused reduction, pipeline timing, and hazard proofs
 
-In `CSA` (`mode_q == 2'd1`), each group evaluates `64` index heads (`G = 64 / DOT_P` chunks: `16` Sim, `32` FPGA) against up to `16` compressed Keys (`active_live_q = grp_exec_cfg.live ∈ {1..16}`). Every operation follows IEEE 754 binary32 round-to-nearest-even (`RN`) with gradual underflow (`blackwell_fp4_dot` retains signed underflow `-0.0`; only `fma` contracts), matching the software `FMUL.S` -> `FMADD.S` -> `FADD.S` order in [Andante-OpenBPU4 §3](../proposal.md#3-score-and-selection-semantics).
+A group covers 64 heads in `G = 64 / DOT_P` chunks and 1 to 16 live Keys. Always schedule all 16 Key positions. On a high return write the addressed bank and Key, replacing each masked datum with positive zero. A padding Key has no numeric checks or rank write. Masking never shortens the schedule. The [score definition](../proposal.md#3-score-and-selection-semantics) fixes the order of binary32 operations.
 
-#### Dedicated CSA storage and arithmetic resources
+<a id="fp32-pipeline"></a>
 
-| Structure / unit | Dimensions / count | Payload (`DOT_P = 4` / `2`) | Access & write-enable contract |
-|---|---|---|---|
-| `hi_bank_q[1:0][15:0][DOT_P-1:0]` | `2 × 16 × DOT_P × 32b` | `512 B` / `256 B` | Indexed by `{chunk[0], t[3:0], p}`. Check registered availability before offering beat `16` of chunk `c`. Allocate only when that beat fires. Release on `t_c + 31` (`hi_bank_free_o[c[0]] <= 1'b1`, usable `t_c + 32`). |
-| `weight_snap_q[1:0][DOT_P-1:0]` | `2 × DOT_P × 32b` | `32 B` / `16 B` | Latched once on `hi_bank_alloc_valid_i` at beat `16` fire and held with `hi_bank_q[c[0]]` through `t_c + 31`. |
-| `odd_reg_q[15:0][PAIR_LANES-1:0]` | `16 × (DOT_P/2) × 32b` | `128 B` / `64 B` | Stores `odd = RN(max(+0.0, d[2l+1]) * w[2l+1])` per Key `t = 0..15`. |
-| `fused_reg_q[15:0][PAIR_LANES-1:0]` | `16 × (DOT_P/2) × 32b` | `128 B` / `64 B` | Stores `fused = fma(max(+0.0, d[2l]), w[2l], odd_reg_q[t])` with **independent per-Key `key_we[15:0]`**. |
-| `Mul/FMA` units (`mul_fma[PAIR_LANES-1:0]`) | `DOT_P / 2` (`6`-stage, `II = 1`) | `2` / `1` units | Input at `s`, captured at `s + 6`, reusable at `s + 7`. Preserves exact `max(+0.0, d)` (`max(+0.0, -0.0) = +0.0`, `max(+0.0, -x) = +0.0`) and IEEE sign-of-zero (`+0.0 * (-w) = -0.0`, `fma(-0.0, ...)`). |
-| `acc_add` | `1` (`6`-stage, `II = 1`) | `1` unit | IEEE binary32 `RN` adder (`s[l]` accumulation and final-chunk 3-stage tree); input at `s`, captured at `s + 6`, reusable at `s + 7`. |
+#### Dedicated FP32 pipelines
 
-#### Exact CSA cycle-offset schedule (`t_c = l_hi15(c) + 6`)
+Use the FP32 `VX_fma_unit_rtl` leaf in the baseline's [prepared Vortex sources](../../../integration/openbpu4/baseline/prepare-fpu.sh). The script pins Vortex v3.0 at `7fe19369587c087f902c3e2bc2add612aa910a95`, includes [the FMA fixes](../../../integration/openbpu4/baseline/vortex-fpu.patch) for zero addends and subnormal alignment, and packages the leaf with its dependencies. The existing [SIMT FPU](../../../rtl/openbpu4/baseline/openbpu4_simt_fpu.sv) holds a warp operation through acceptance of its result. Sharing that wrapper would stall this schedule and concurrent attention.
 
-Before offering the first high beat (`beat_q == 5'd16`, `t == 0`), issue checks `hi_bank_free_o[c[0]]`. A stalled offer leaves ownership and weights unchanged. Only the committed fire pulses `hi_bank_alloc_valid_i`, clears the free bit, and snapshots the weights. Later high beats use that allocation.
+Instantiate `PAIR_LANES = DOT_P/2` instances for MUL/MADD and one dedicated ADD instance. Set `MAN_BITS=23`, `EXP_BITS=8`, `SUBNORM_ENABLE=1`, `EXCEPT_ENABLE=1`, `USE_DSP=1`, `LATENCY=7`, `fmt=2'b00` and `frm=INST_FRM_RNE`. Use raw 32-bit operands. For finite `d`, form `x = d[31] ? 32'd0 : d` before MUL or MADD. For pair `j` in the chunk, let `o = 2j+1`, `i = 2j`, and `w` be the snapshot for that chunk.
 
-Let `l_hi15(c)` be the rising edge on which chunk `c`'s 16th high beat (`t = 15`) fires into [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md). Its response returns on `dot_rsp_valid_i` at `l_hi15(c) + 5` (capturing `hi_bank_q[c[0]][15]` on that edge), so **all 16 Keys of `hi_bank_q[c[0]][0..15]` are registered and ready on `t_c = l_hi15(c) + 6`**. Because chunk `c + 1` issues at least `16` low beats plus `16` high beats after `l_hi15(c)`, consecutive chunks satisfy **`t_{c+1} >= t_c + 32`** (stalls only increase spacing).
+| Operation | `op_type` | `dataa`, `datab`, `datac` | Result |
+| --- | --- | --- | --- |
+| Odd head | `INST_FPU_MUL` | `x[o], w[o], 0` | Round the product once, preserving its sign even for zero. |
+| Even head | `INST_FPU_MADD` | `x[i], w[i], odd` | Add the registered odd term to the unrounded product, then round once. |
+| Accumulation and tree | `INST_FPU_ADD` | `lhs, rhs, 0` | The leaf forms `lhs × 1 + rhs` internally, with exactly one rounding. |
 
-For each Key `t = 0..15` (`k = 0..15` in the final-chunk tree):
+Preserve gradual underflow and signed zeros through every operation. MUL supplies its own product-signed zero addend. Replacing it with MADD and a positive zero would turn `(+0) × (−1)` into positive zero. Canonicalize the **final** signed zero only at rank conversion. Ignore `fflags` for architectural state. Test result bits for nonfinite values before committing any dependent action.
 
-| Offset from `t_c` (or `t_last`) | Resource driven | Operation and operands | Capture edge | Destination / side effect |
-|---|---|---|---|---|
-| `t_c + 0..15` | `mul_fma[0..PAIR_LANES-1]` | `odd[l] = RN(max(+0.0, hi_bank_q[c[0]][t][2l+1]) * weight_snap_q[c[0]][2l+1])` | `t_c + 6..21` | Writes `odd_reg_q[t][l]` (first readable `t_c + 7..22`). |
-| `t_c + 16..31` | `mul_fma[0..PAIR_LANES-1]` | `fused[l] = fma(max(+0.0, hi_bank_q[c[0]][t][2l]), weight_snap_q[c[0]][2l], odd_reg_q[t][l])` | `t_c + 22..37` | Writes `fused_reg_q[t][l]` via **`key_we[t]`** (readable `t_c + 23..38`). On **`t_c + 31`**, registers **`hi_bank_free_q[c[0]] <= 1'b1`** (first usable `t_c + 32`). |
-| `t_c + 24..39` | `acc_add` | Pair `0`: `RN((first_visit ? +0.0 : acc_arr_q[lane0][t]) + fused_reg_q[t][0])` (`lane0 = (DOT_P == 4) ? {c[0], 1'b0} : c[1:0]`) | `t_c + 30..45` | Writes `acc_arr_q[lane0][t]` (first readable `t_c + 31..46`). |
-| `t_c + 40..55` (`DOT_P == 4` only) | `acc_add` | Pair `1`: `RN((first_visit ? +0.0 : acc_arr_q[lane1][t]) + fused_reg_q[t][1])` (`lane1 = {c[0], 1'b1}`) | `t_c + 46..61` | Writes `acc_arr_q[lane1][t]` (first readable `t_c + 47..62`). |
-| `t_last + 64..79` | `acc_add` | Final-chunk tree stage 1: `p01[k] = RN(s[k][0] + s[k][1])` (`acc_arr_q[0][k] + acc_arr_q[1][k]`) | `t_last + 70..85` | Writes dead **`acc_arr_q[{2'd0, k}]` (`s[k][0]`)** (readable `t_last + 71..86`). |
-| `t_last + 80..95` | `acc_add` | Final-chunk tree stage 2: `p23[k] = RN(s[k][2] + s[k][3])` (`acc_arr_q[2][k] + acc_arr_q[3][k]`) | `t_last + 86..101` | Writes dead **`acc_arr_q[{2'd2, k}]` (`s[k][2]`)** (readable `t_last + 87..102`). |
-| `t_last + 96..111` | `acc_add` | Final-chunk tree stage 3: `score[k] = RN(p01[k] + p23[k])` (`acc_arr_q[0][k] + acc_arr_q[2][k]`) | `t_last + 102..117` | Writes dead **`acc_arr_q[{2'd1, k}]` (`s[k][1]`)** (readable `t_last + 103..118`). |
-| `t_last + 103..118` | Rank converter | Stream registered `s[k][1]` for `k = 0 .. active_live_q - 1`, canonicalize `-0.0 -> +0.0`, map `x[31] ? ~x : (x ^ 32'h8000_0000)` | Edge `t_last + 103..118` | Pulses `csa_rank_wr_valid_o` (`csa_rank_wr_last_grp_o = (grp_is_last_q && k == active_live_q - 1)`), followed by `grp_exec_done_o` at `t_last + 119`. |
+For FP32 the leaf computes `MUL_LATENCY = LATENCY − (1 + 1 + 1 + 1 + 2)` and requires at least one multiply stage. The nominal default of six fails this check. Seven gives one register each for classification, 24 × 24 multiplication, alignment, accumulation and normalization, followed by two round/pack registers. The 48-bit product feeds 51-bit aligned terms and a 52-bit accumulator, with 10-bit signed internal exponents. Removing the last register could put the final subnormal rounding, exception mux and fault detection on one path to the destination write enables. That would require a modified leaf and timing validation. The schedule below fits the unmodified seven-stage interface.
 
-Notes on CSA initialization and `-0.0` boundaries:
-- `first_visit` is `c < 2` for `DOT_P = 4` (`c == 0` initializes `lanes 0, 1`; `c == 1` initializes `lanes 2, 3`) and `c < 4` for `DOT_P = 2` (`c == 0..3` initializes `lanes 0..3`). Injecting `+0.0` (`32'h0000_0000`) directly into `acc_add` avoids any pre-group clear cycle on `acc_arr_q`.
-- All CSA intermediates (`odd`, `fused`, `s[l]`, `p01`, `p23`, `score`) preserve exact IEEE binary32 `RN` sign-of-zero without canonicalization (`+0.0 * (-w) = -0.0`, `fma(-0.0, ...)`). **`-0.0 -> +0.0` canonicalization is applied exclusively at the rank-conversion output** (`t_last + 103..118`) immediately prior to `x[31] ? ~x : (x ^ 32'h8000_0000)`.
+Tie `enable=1`. Drive `reset = !rst_n || cta_clear` and assert `mask` only for an uncancelled launch. Advance a seven-stage valid and destination pipeline every edge, including bubbles. All pair lanes share a launch and destination Key. Carry MUL versus MADD and the Key for that pipeline, and the six-bit physical destination for ADD. The leaf has no response handshake. An input sampled at `s` advances through the seven registers on `s..s+6`. Sample `result` with its delayed tag and valid at `s+7`, then read the destination FF from `s+8`. New operands may launch at `s+1`. Never infer validity from retained payload or gate a due result with the current input mask.
 
-#### Zero-hazard proofs across chunk transitions and tree drain
+The seven source-level register widths are `101, 48+53, 123, 78, 70, 105, 37` bits, including operation metadata and flags. Each leaf also has seven mask bits, giving `615+7=622` bits before constant propagation or mapping into DSP registers. This excludes the external valid and destination pipelines. The ADD operand fixed at 1.0 permits multiplier simplification. See the [resource estimates](../verification.md#2-u250-implementation-prediction) for assumptions to check in synthesis.
 
-1. **`hi_bank[0:1]` credit release (`t_c + 31` -> usable `t_c + 32`):**
-   - Chunk `c` performs its final read of `hi_bank_q[c[0]]` and `weight_snap_q[c[0]]` on **`t_c + 31`** (Key `15`, even term) and sets `hi_bank_free_q[c[0]] <= 1'b1` with **no combinational bypass**, so `hi_bank_free_o[c[0]]` first reads `1'b1` on **`t_c + 32`**.
-   - The next chunk targeting bank `c[0]` is `c + 2`. Under zero stalls, `c + 1` issues `32` beats (`l_hi15(c+1) = l_hi15(c) + 32`) and `c + 2` issues `16` low beats (`l_hi15(c) + 33 .. + 48`), making `c + 2`'s earliest first high beat `l_hi0(c+2) >= l_hi15(c) + 49 = t_c + 43` (and earliest capture `t_c + 48`). Because `hi_bank[c[0]]` is already free on `t_c + 32` (`11` cycles ahead of `l_hi0(c+2)`), `openbpu4_idx_issue` never stalls on `hi_bank_free_o` and can never overwrite `hi_bank_q[c[0]]` or `weight_snap_q[c[0]]` before `t_c + 32`.
-2. **`odd_reg_q` R/W isolation:**
-   - Chunk `c` writes `odd_reg_q[t]` at `t_c + 6 + t` (usable `t_c + 7 + t`), and `fused` reads `odd_reg_q[t]` at `t_c + 16 + t` (`9` cycles of margin after becoming readable).
-   - Chunk `c`'s last `odd_reg_q` read (`t = 15`) completes on `t_c + 31`, whereas Chunk `c + 1` cannot write `odd_reg_q[0]` until `>= t_{c+1} + 6 >= t_c + 38` (`7` idle cycles between chunks).
-3. **`fused_reg_q` per-Key `key_we[15:0]` overlap safety at `t_c + 54..55` (`DOT_P = 4`):**
-   - Within chunk `c`, `fused_reg_q[t]` is captured at `t_c + 22 + t` (usable `t_c + 23 + t`). Pair `0` reads `fused_reg_q[t][0]` at `t_c + 24 + t` (`1` cycle after becoming readable), and Pair `1` reads `fused_reg_q[t][1]` at `t_c + 40 + t`.
-   - With minimum spacing `t_{c+1} >= t_c + 32`, Chunk `c + 1` captures `fused_reg_q[k]` (`k = 0..15`) at `>= t_c + 54 + k`, overlapping Chunk `c`'s Pair `1` reads (`t_c + 40..55`) on **`t_c + 54..55`**:
-     - On **`t_c + 54`**: Chunk `c + 1` writes **`Key 0`** (`key_we = 16'h0001`), while Chunk `c` reads **`Key 14`** (`fused_reg_q[14][1]`).
-     - On **`t_c + 55`**: Chunk `c + 1` writes **`Key 1`** (`key_we = 16'h0002`), while Chunk `c` reads **`Key 15`** (`fused_reg_q[15][1]`).
-     - For every Key `k ∈ {0..15}`, Chunk `c + 1`'s write (`>= t_c + 54 + k`) occurs at least `14` edges after Chunk `c`'s last read (`t_c + 40 + k`). Independent per-Key write enables `key_we[15:0]` therefore prevent any R/W hazard. (On `DOT_P = 2`, there is no Pair `1`; reads finish at `t_c + 39`, `15` cycles before `>= t_c + 54`.)
-4. **`acc_add` collision freedom and lane revisit spacing:**
-   - Chunk `c` uses `acc_add` inputs over `t_c + 24..55` (`DOT_P = 4`) or `t_c + 24..39` (`DOT_P = 2`). Chunk `c + 1` uses `acc_add` inputs at `>= t_{c+1} + 24 >= t_c + 56`. Zero input collision across chunks.
-   - Same-lane revisit spacing on `acc_arr_q[lane][t]` is **`>= 64` edges** for `DOT_P = 4` (`c` and `c + 2` share parity `c[0]`; `t_{c+2} >= t_c + 64`) and **`>= 128` edges** for `DOT_P = 2` (`c` and `c + 4` share `c[1:0]`; `t_{c+4} >= t_c + 128`).
-   - Within `acc_arr_q`, pre-tree `acc_add` reads and captures on the same edge always target distinct `(lane, key)` addresses: at `t_c + 30..39` write `Key 0..9` vs read `Key 6..15` (`lane 0/2`); at `t_c + 40..45` write `Key 10..15` (`lane 0/2`) vs read `Key 0..5` (`lane 1/3`); at `t_c + 46..55` write `Key 0..9` vs read `Key 6..15` (`lane 1/3`); at `t_c + 56..61` write `Key 10..15` (`lane 1/3` of `c`) vs read `Key 0..5` (`lane 2/0` of `c + 1`).
-   - The last pre-tree capture completes at **`t_last + 61`** (`DOT_P = 4`) or `t_last + 45` (`DOT_P = 2`), settling by `t_last + 62` ahead of tree start at `t_last + 64` (`grp_exec_done_o` gates any next group until after `t_last + 118`).
-5. **Group cycle budget `T_C = 10 + 32*G + 128`:**
-   - With `32*G` consecutive fires from `rel 10`, `l_hi15(last_chunk) = rel 9 + 32*G` and `t_last = rel 15 + 32*G`. The last live rank writes by `t_last + 118`. Completion and slot release occur at `e = t_last + 119 = rel 134 + 32*G`, including for a short group.
-   - When the next group exists, its Keys and any required fetch slot are ready, issue has drained and the CSA reservation fires on `e + 1`, the next start is at `rel 135 + 32*G`. The current start was at `rel -1`, so the unstalled interval is `136 + 32*G` (`648` Sim / `1,160` FPGA), two cycles inside the planning budget `T_C` (`650` / `1,162`). Stalls move the last fire or delay the next start. The offsets from the actual `t_last` stay fixed.
+#### Storage and ownership
+
+| Per-core storage | Payload in bytes, Sim / FPGA | Lifetime |
+| --- | ---: | --- |
+| `hi_bank_q[2][16][DOT_P]` | 512 / 256 | Check registered free bit for parity `c[0]` before offering high Key 0. Allocate only on its fire. Capture all high responses by Key. |
+| `weight_snap_q[2][DOT_P]` | 32 / 16 | Sample on the same allocation edge, release with that bank after the final even-head read. |
+| `odd_reg_q[16][PAIR_LANES]` | 128 / 64 | Write MUL products and read for MADD. |
+| `fused_reg_q[16][PAIR_LANES]` | 128 / 64 | Write both pairs together when present, using a separate enable per Key. Read one pair per edge. |
+
+The total is `200 × DOT_P` bytes plus the shared 256-byte accumulator file. Use independent enables for the two high banks. A release of one bank may coincide with a stalled chunk finally acquiring the other.
+
+#### Cycle offsets and control
+
+Let `l_hi15(c)` be the actual fire of chunk `c`'s last high beat. Its [five-edge return](openbpu4_idx_issue.md#latches-and-beat) completes the bank at `l_hi15(c)+5`. Start the arithmetic at `t_c = l_hi15(c)+6`. Define `t_last` as the final chunk's `t_c`. Consecutive starts are at least 32 edges apart since the next chunk issues 16 low and 16 high beats. Use the **returned** chunk number. Native contention can lengthen the interval arbitrarily.
+
+Launch a 32-edge pair sequence from the registered high-Key-15 event. Launch the adder sequence from its offset 24 with a separate latched chunk number and counter. Keep both sequences running independently of dot stalls. At minimum spacing the next pair sequence begins while the previous adder sequence is still active. Allow back-to-back sequences on each unit, retaining the previous operation's writeback tag through all seven stages. Use the final-chunk flag to schedule the three tree passes and rank stream.
+
+Each range iterates Key `k = 0..15` in order. Let `lane(j) = (c × PAIR_LANES + j) mod 4`. For `c < 4/PAIR_LANES` the prior lane sum is positive zero. Subsequent visits use the registered value for that lane and Key.
+
+| Input edges | Operation | Capture edges | Destination |
+| --- | --- | --- | --- |
+| `t_c + 0..15` | MUL for every odd head | `t_c + 7..22` | `odd_reg_q[k][j]` |
+| `t_c + 16..31` | MADD for every even head with `odd_reg_q[k][j]` | `t_c + 23..38` | `fused_reg_q[k][j]` with `key_we[k]` |
+| `t_c + 24..39` | ADD prior sum and pair 0 | `t_c + 31..46` | `s[k][lane(0)]` |
+| `t_c + 40..55` for `DOT_P = 4` | ADD prior sum and pair 1 | `t_c + 47..62` | `s[k][lane(1)]` |
+| `t_last + 63..78` | ADD `s[k][0] + s[k][1]` | `t_last + 70..85` | `p01[k]` in dead `s[k][0]` |
+| `t_last + 79..94` | ADD `s[k][2] + s[k][3]` | `t_last + 86..101` | `p23[k]` in dead `s[k][2]` |
+| `t_last + 95..110` | ADD `p01[k] + p23[k]` | `t_last + 102..117` | `score[k]` in dead `s[k][1]` |
+
+At `t_last + 103 + k`, read the registered score and present one rank iff `k < active_live_q`. For the canonicalized score `x`, use `x[31] ? ~x : (x ^ 32'h8000_0000)`. Pulse `csa_rank_wr_last_grp_o` only with the last live rank of the job. The selector also closes a full region independently. Complete and release the slot at `t_last + 119`, including for a short group.
+
+#### Resource hazards and cadence
+
+1. **High banks.** Release parity `c[0]` on the last MADD input at `t_c+31`. The free bit is readable at `t_c+32`. The first high fire of `c+2` is at least `l_hi15(c)+49 = t_c+43`, leaving 11 edges of margin. Neither weight nor data need a bypass.
+2. **Odd products.** Key `k` is readable at `t_c+8+k` and consumed at `t_c+16+k`. The last read at `t_c+31` precedes the earliest next write at `t_c+39`.
+3. **Fused terms.** Key `k` becomes readable at `t_c+24+k`, exactly when pair 0 needs it. Pair 1 reads at `t_c+40+k`. The next chunk writes this Key no earlier than `t_c+55+k`. At minimum spacing, offset 55 reads Key 15 of the old chunk and writes Key 0 of the new chunk. A whole-array write enable would corrupt the remaining data. With two dot lanes there is only pair 0.
+4. **Lane sums.** The next adder sequence begins no earlier than `t_c+56`. A given lane and Key is revisited after at least 64 edges for four lanes or 128 for two. Concurrent adder read and write within a pass differ by seven Keys. Across consecutive pair passes they target distinct lanes. Even with a variable gap, the next chunk accesses a different lane set. The last capture at offset 62 (46 for two lanes) is readable before or on the first tree input at 63.
+5. **Group timing.** With the group start at relative edge `−1`, the first fire is at 10, the last at `9+32G`, and `t_last = 15+32G`. Completion at `134+32G` permits the next start at `135+32G` if all [start conditions](openbpu4_idx_ctrl.md#job-fsm) hold. This is `136+32G` start-to-start, 648 or 1,160 cycles. The [planning budget](../analysis.md) adds two cycles. Never insert them in hardware.
 
 <a id="shared-acc-array"></a>
 
-### Shared `64 × 32`-bit FF accumulator array (`acc_arr_q[0:63]`)
+### Shared accumulator access
 
-`acc_arr_q[0:63]` (`256 B = 2,048` FFs) is mutually exclusive by job mode (`job_init_valid` initializes only when `reduce_drained_o == 1'b1`):
+Use 64 FP32 FF words with combinational reads and independent write enables. MSA addresses `{bank, row[4:0]}`, supporting up to `DOT_P` simultaneous read-modify-writes and an independent selector read from the frozen bank. CSA addresses `{lane[1:0], key[3:0]}`, with one adder write, up to two adder reads and one rank read per edge. The peak three reads coincide at `t_last+103..110`. Payload sharing does not reduce the read-port requirement.
 
-| Mode | Logical indexing | Physical `acc_arr_q[5:0]` index | Concurrent R/W ports and separation |
-|---|---|---|---|
-| `MSA` (`0`), `E14` (`2`) | `bank ∈ {0, 1}`, `row ∈ {0..31}` | `{bank, row[4:0]}` | Each max comparator may read and update the same FF at `{msa_bank_q, row}` using its pre-edge value. Concurrent selector reads target only the frozen bank, disjoint from active updates. |
-| `CSA` (`1`) | `lane ∈ {0..3}`, `key ∈ {0..15}` | `{lane[1:0], key[3:0]}` | Pre-tree accumulation (`t_c + 24..61`) and final-chunk tree (`t_last + 64..118`) access distinct `(lane, key)` indices on every edge. |
-
-**Dead-entry reuse invariants in the CSA final-chunk tree:**
-1. **`t_last + 64..79` (`p01`):** Reads `s[k][0]` and `s[k][1]`. Both inputs are dead after `t_last + 64 + k`; `p01[k]` captures into dead `s[k][0]` (`{2'd0, k}`) at `t_last + 70..85` (`key_wr = key_rd - 6` during `t_last + 70..79`).
-2. **`t_last + 80..95` (`p23`):** Reads `s[k][2]` and `s[k][3]` while Stage 1 finishes writing `p01[10..15]` (`lane 0` vs `lanes 2, 3`). Both inputs are dead after `t_last + 80 + k`; `p23[k]` captures into dead `s[k][2]` (`{2'd2, k}`) at `t_last + 86..101` (`key_wr = key_rd - 6` during `t_last + 86..95`).
-3. **`t_last + 96..111` (`score`):** Reads registered `p01[k]` (ready since `t_last + 71 + k`) and `p23[k]` (ready since `t_last + 87 + k`) while Stage 2 finishes writing `p23[10..15]` (`key_rd = 0..5` vs `key_wr = 10..15`). Captures `score[k]` into dead `s[k][1]` (`{2'd1, k}`, unused since `t_last + 64 + k`) at `t_last + 102..117` (`lane 1` vs read `lanes 0, 2`).
-4. **`t_last + 103..118` (rank stream):** Reads registered `acc_arr_q[{2'd1, k}]` (`1` edge after capture at `t_last + 102 + k`) while Stage 3 writes `score[k + 1]` into `{2'd1, k + 1}` — always distinct adjacent Keys.
+Each tree pass finishes reading a Key before overwriting its dead input seven edges later. The first and second passes read disjoint lane pairs. At offset `95+k`, both partials have been readable since offsets `71+k` and `87+k` respectively. Any simultaneous second-pass write targets a later Key. The last pass reads lanes 0 and 2 while overwriting lane 1. On a full group, offsets 103 through 117 read lane 1 Key `k` for ranking while writing Key `k+1`. Offset 118 reads Key 15 with no simultaneous write. No multiported SRAM or same-address bypass is assumed.
 
 <a id="live-fault-checks"></a>
 
@@ -189,7 +179,7 @@ Live scale (`0`, `1`) and weight (`2`) faults are checked on active-chunk consum
 | `field` | Checked event (on capture edge) | Live guard | Trigger condition | Exported `lane[5:0]` |
 |---|---|---|---|---|
 | `3'd3` (`dot`) | Every `dot_rsp_valid_i` (`l + 5` capture), for **both** intermediate `u` (`tag.high == 0`) and final `d` (`tag.high == 1`) | `dot_rsp_i.mask[p] == 1'b1` | `dot_rsp_i.data[p][30:23] == 8'hFF` | `6'(dot_rsp_i.tag.chunk * DOT_P + p)` (`v ∈ 0..63`) |
-| `3'd4` (`reduction`) | CSA captures: `odd` (`t_c + 6..21`), `fused` (`t_c + 22..37`), `s[l]` (`t_c + 30..45`, `46..61`), `p01` (`t_last + 70..85`), `p23` (`t_last + 86..101`), `score` (`t_last + 102..117`) | Capture Key index `k < active_live_q` | `result[30:23] == 8'hFF` | `{2'b00, k[3:0]}` (`t ∈ 0..15`) |
+| `3'd4` (`reduction`) | CSA captures: `odd` (`t_c + 7..22`), `fused` (`t_c + 23..38`), `s[l]` (`t_c + 31..46`, `47..62`), `p01` (`t_last + 70..85`), `p23` (`t_last + 86..101`), `score` (`t_last + 102..117`) | Delayed valid and destination Key `k < active_live_q` | `result[30:23] == 8'hFF` | `{2'b00, k[3:0]}` (`t ∈ 0..15`) |
 | `3'd4` (`reduction`) | `MSA`/`E14` max capture on `dot_rsp_valid_i && dot_rsp_i.tag.high` | `(\|dot_rsp_i.mask) && (dot_rsp_i.tag.t < active_live_q)` | Any live lane `p` (`mask[p] == 1`) updated/selected max `next_max[p][30:23] == 8'hFF` | `{2'b00, dot_rsp_i.tag.t[3:0]}` (`t ∈ 0..15`) |
 
 - **Simultaneous fault resolution:** Across all active `dot` lanes and live `reduction` capture ports firing on the same edge (for example, `fused` capture on Key `8 + j` coinciding with `s[l]` capture on Key `j` and a `dot_rsp_valid_i` capture for chunk `c + 1`), `openbpu4_idx_reduce` selects the candidate with the lowest `(group, lane, field)` (`group = active_group_q`, lowest `lane[5:0]`, then `field = 3'd3` ahead of `3'd4`). `openbpu4_idx_ctrl` applies the identical `(group, lane, field)` total order against `openbpu4_idx_issue` (`fields 0..2`).
@@ -202,12 +192,12 @@ Live scale (`0`, `1`) and weight (`2`) faults are checked on active-chunk consum
 - **Drain (`reduce_drained_o`):** Asserted iff no group is active (`!active_q`), no `mul_fma` or `acc_add` stage holds valid work, no rank stream, done/ready pulse, or MSA block handoff is pending (`!msa_blk_handoff_pend_q`, so `ST_FINISH` waits for the pending handoff), `hi_bank_free_o == 2'b11`, and `msa_bank_free_o == 2'b11` (all frozen MSA banks released by `openbpu4_idx_select`).
 - **SVA assertions for `DOT_P ∈ {2, 4}`.** Cancel outstanding normal timing and ownership obligations on `!rst_n || cta_clear`. Check fault detection and action suppression on the cancellation edge itself.
   1. **No `hi_bank` overwrite before `t_c + 32`:** `hi_bank_alloc_valid_i |-> hi_bank_free_o[hi_bank_alloc_par_i]`; `dot_rsp_valid_i && (mode_q == 2'd1) && dot_rsp_i.tag.high |-> !hi_bank_free_o[dot_rsp_i.tag.chunk[0]]`; and `hi_bank_free_o[b]` remains `0` through `t_c + 31`, transitioning `0 -> 1` only from `t_c + 32` (never bypassed combinationally on `t_c + 31`).
-  2. **No `fused_reg_q` same-Key R/W hazard:** On any edge where `fused_cap_valid` drives `key_we[k_wr]` (`1'b1`) and `acc_add` reads `fused_reg_q[k_rd]`, assert `k_wr != k_rd` (covering `t_c + 54..55` for `DOT_P = 4`), and assert `odd_reg_q` capture Key != read Key.
+  2. **No `fused_reg_q` same-Key R/W hazard:** On any edge where `fused_cap_valid` drives `key_we[k_wr]` (`1'b1`) and `acc_add` reads `fused_reg_q[k_rd]`, assert `k_wr != k_rd` (covering `t_c + 55` for `DOT_P = 4`), and assert `odd_reg_q` capture Key != read Key.
   3. **Independent accesses.** At most one requester drives `acc_add` per edge. For each enabled `acc_arr_q` write, require a distinct address for every concurrent independent read, including active selector reads against MSA writes and CSA accumulation, tree and rank reads against adder writeback. A max comparator's own read of the pre-edge FF and conditional writeback to that row form one legal read-modify-write.
   4. **MSA/E14.** On the actual final high response `e`, assert completion and slot release. At `e + 1` require `msa_blk_ready_valid_o` iff the completed group had `group[2:0] == 3'd7`. For `0..6` assert no handoff and no bank toggle. Every handoff must follow a block-ending completion. At block start require `msa_bank_q == grp_exec_cfg.group[3]` and `msa_bank_free_o[msa_bank_q]`. Require `msa_bank_rel_i[b] |-> !msa_bank_free_o[b]`.
   5. **CSA and cadence.** Require exactly `active_live_q` ordered rank writes from `t_last + 103` and completion and slot release at `t_last + 119`. Check start intervals of `16 + 32*G` for MSA/E14 and `136 + 32*G` for CSA only with uninterrupted issue from `rel 10`, `l + 5` returns and all successor start conditions met at `e + 1`.
-  6. **Drain and faults.** Require `cta_clear |-> reduce_drained_o`. On every live nonfinite due event, assert the winning fault on that edge even on abort. On `!rst_n || cta_clear`, assert no payload writes, completion, release, handoff or rank pulses.
+  6. **Drain and faults.** Require `cta_clear |-> reduce_drained_o`. On every live nonfinite due event, assert the winning fault on that edge even on abort. On `!rst_n || cta_clear`, assert no owned-array writes, completion, release, handoff or rank pulses. Internal leaf payload registers may retain or advance invalid data under reset. Assert that every arithmetic capture matches a launch seven edges earlier without an intervening reset, and that bubbles never publish stale payloads.
 
 ## Submodules
 
-None. `openbpu4_idx_reduce` is a self-contained leaf module instantiating parameterized IEEE binary32 `RN` arithmetic pipelines (`DOT_P/2` `Mul/FMA` units and `1` `acc_add` adder) and the shared `64 × 32`-bit `acc_arr_q` FF array.
+Instantiate `DOT_P/2 + 1` [FP32 Vortex leaves](#fp32-pipeline). The accumulator file, schedule, validity tracking and fault logic are local to the reducer.
