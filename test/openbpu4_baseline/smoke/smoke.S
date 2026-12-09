@@ -216,6 +216,8 @@ finish:
     .insn r 0x5b, 7, 1, x0, x0, x0     // FENCE.GMEM
     .insn i 0x7b, 0, x0, x0, 14         // END_WARP
 
+    // Warp 0 resumes with all lanes active. Only the launch total counts this fence.
+    .insn r 0x5b, 7, 1, x0, x0, x0     // FENCE.GMEM between CTAs
     li t0, 1
     csrw 0x00a, t0
     .insn i 0x7b, 0, x0, t0, 12         // START_WARP(1) restores all lanes.

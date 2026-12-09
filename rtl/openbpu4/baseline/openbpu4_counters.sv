@@ -1,7 +1,7 @@
 // Counters survive local fault cancellation. Sum fields independently so a
 // 32-bit wrap cannot carry into a neighboring counter in the AXI-Lite bank.
 module openbpu4_counters import openbpu4_pkg::*; (
-  input logic clk, clear_i, enable_i,
+  input logic clk, clear_i, enable_i, cta_active_i,
   input core_perf_t events_i,
   input logic store_i,
   output core_perf_t totals_o, snapshot_o
@@ -16,7 +16,7 @@ module openbpu4_counters import openbpu4_pkg::*; (
       current_next[i*32 +: 32] = current_q[i*32 +: 32] + events_i[i*32 +: 32];
       total_next[i*32 +: 32] = totals_o[i*32 +: 32] + events_i[i*32 +: 32];
     end
-    if (store_i && (timing_q || events_i.mma_commands != 0)) begin
+    if (cta_active_i && store_i && (timing_q || events_i.mma_commands != 0)) begin
       current_next.mma_to_store_cycles = interval;
       total_next.mma_to_store_cycles = totals_o.mma_to_store_cycles +
                                        interval - current_q.mma_to_store_cycles;
@@ -30,12 +30,14 @@ module openbpu4_counters import openbpu4_pkg::*; (
       timing_q <= 1'b0;
       age_q <= '0;
     end else if (enable_i) begin
+      // Warp 0 can issue commands between CTAs. Only the run bank counts
+      // those events. The releasing CTA still owns the close-ack edge.
       totals_o <= total_next;
       if (events_i.cta_releases != 0) begin
         snapshot_o <= current_next;
         current_q <= '0;
         timing_q <= 1'b0;
-      end else begin
+      end else if (cta_active_i) begin
         current_q <= current_next;
         if (events_i.mma_commands != 0) timing_q <= 1'b1;
         age_q <= interval;

@@ -43,6 +43,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic [7:0] warp_woke;
   logic lsu_smem_store_inflight;
   logic lsu_gmem_store_inflight;
+  logic cta_active;
   logic cta_close_req;
   logic cta_close_ack;
   logic simt_lsu_smem_req_valid;
@@ -124,6 +125,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .warp_woke_i(warp_woke),
     .lsu_smem_store_inflight_o(lsu_smem_store_inflight),
     .lsu_gmem_store_inflight_o(lsu_gmem_store_inflight),
+    .cta_active_o(cta_active),
     .cta_close_req_o(cta_close_req),
     .cta_close_ack_i(cta_close_ack),
     .lsu_smem_req_valid(simt_lsu_smem_req_valid),
@@ -343,7 +345,8 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   assign lsu_gmem_rsp_ready = grant_i ? atomic_rsp_ready : simt_lsu_gmem_rsp_ready;
 
   openbpu4_counters u_counters (
-    .clk, .clear_i(counter_reset_i), .enable_i(rst_n), .events_i(events),
+    .clk, .clear_i(counter_reset_i), .enable_i(rst_n), .cta_active_i(cta_active),
+    .events_i(events),
     .store_i(global_store_o), .totals_o(perf_counters_o), .snapshot_o(per_cta_snapshot_o)
   );
 `ifndef SYNTHESIS

@@ -342,6 +342,9 @@ public:
                 require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
                         p[8] == 4 && p[9] == 1 && p[10] == 512 && !p[12] &&
                         !s[4] && s[8] == 1, "Smoke counter mismatch");
+                // Eight warps fence in CTA 1, then warp 0 fences between CTAs and in CTA 2.
+                require(p[14] == 10, "Smoke FENCE.GMEM launch total mismatch");
+                require(s[14] == 1, "Smoke FENCE.GMEM second CTA snapshot mismatch");
             }
         }
         require(d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,

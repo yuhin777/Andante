@@ -160,3 +160,9 @@ followed by DXA commands, bursts and lines, MMA commands, wide and FP4 beats,
 D words, barrier flips, commits, `ARRIVE_EXPECT_TX` expected bytes, phase waits
 and tests, SMEM and GMEM fences, DXA/MMA and MMA/window overlap cycles and the
 inclusive interval from the first MMA to the last accepted global store.
+
+The run bank counts events before, during and between CTAs. The snapshot
+includes only events after a successful `START_WARP` allocation through the
+CTA release edge, including drain cycles. A `FENCE.GMEM` between two CTAs
+increments the run count and leaves both snapshots unchanged. The run's
+MMA-to-store interval is the sum of the per-CTA intervals.

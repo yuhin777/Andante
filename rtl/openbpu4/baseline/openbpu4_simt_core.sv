@@ -16,6 +16,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   input logic [7:0] warp_woke_i,
   output logic lsu_smem_store_inflight_o,
   output logic lsu_gmem_store_inflight_o,
+  output logic cta_active_o,
   output logic cta_close_req_o,
   input logic cta_close_ack_i,
   output logic lsu_smem_req_valid,
@@ -158,6 +159,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   end
   assign x_busy = {win_ireg_busy_i[wid], 1'b0};
   assign f_busy = {16'b0, win_freg_busy_i[wid]};
+  // The CTA remains active while its final END_WARP drains pending work.
+  assign cta_active_o = cta_q;
   assign cta_close_req_o = closing_q;
   assign done_pc = !cta_q && pc == DonePc;
   assign bad_pc = pc < IramBase || {1'b0, pc} + 65'd4 > {1'b0, IramBase} + 65'h8000 ||
@@ -613,7 +616,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
                cycles_q, wid, pc, insn, mask, a[0], b[0], result[0]);
     assert ((rsp_valid & ~pending_q) == 0);
     assert ((warp_woke_i & ~pending_q) == 0);
-    assert (!cta_close_ack_i || closing_q);
+    assert (!cta_close_ack_i || (closing_q && cta_q));
     assert (!(issue && pending_q[wid]));
     assert (!(x_wbu_valid && issue && writes_x_1cyc));
     assert ($onehot0({amo_x_grant, async_x_grant, sm_x_grant, gm_x_grant,
