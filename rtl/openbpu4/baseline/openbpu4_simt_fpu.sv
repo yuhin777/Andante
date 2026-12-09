@@ -1,7 +1,8 @@
 // Track each transaction from issue through architectural writeback. The live
 // destination records double as the scoreboard for the warp in decode.
 module openbpu4_simt_fpu #(
-  parameter int unsigned TAG_BITS = 3
+  parameter int unsigned TAG_BITS = 3,
+  parameter bit SHARE_PES = 1'b0
 ) (
   input  logic clk, rst_n, start_i, accept_i,
   input  logic [31:0] instr_i,
@@ -38,10 +39,7 @@ module openbpu4_simt_fpu #(
   logic [INST_FRM_BITS-1:0] rm, rm_q;
   logic [7:0] mask_q;
   logic [7:0][63:0] a_q, b_q, c_q;
-  logic [7:0][63:0] vx_result;
-  logic [4:0] vx_flags, rsp_flags_q;
-  logic [TAG_BITS-1:0] vx_tag;
-  logic vx_valid, rsp_ready;
+  logic [4:0] vx_flags;
   logic use_rm, check_a, ready, has_flags;
   wire dbl = instr_i[25];
   wire [2:0] f3 = instr_i[14:12];
@@ -151,37 +149,26 @@ module openbpu4_simt_fpu #(
     end
   end
 
-  // One registered operand bundle, replaceable on backend acceptance. Each
-  // serializer carries its own tag. Register the shared round-robin winner
-  // before the WBU so a newly arriving unit cannot change a blocked reply.
-  VX_fpu_std #(.NUM_LANES(8), .TAG_WIDTH(TAG_BITS)) fpu (
+  // Each serializer retains the request through its final batch. The
+  // Vortex response arbiter's two-entry buffer registers both data and
+  // ready, so WBU backpressure cannot feed combinationally into issue.
+  VX_fpu_std #(
+    .NUM_LANES(8), .TAG_WIDTH(TAG_BITS), .OUT_BUF(3), .SHARE_PES(SHARE_PES)
+  ) fpu (
     .clk(clk), .reset(!rst_n),
     .valid_in(req_valid_q), .ready_in(ready),
     .mask_in(mask_q), .tag_in(req_tag_q), .op_type(op_q), .fmt(fmt_q), .frm(rm_q),
     .dataa(a_q), .datab(b_q), .datac(c_q),
-    .result(vx_result), .has_fflags(has_flags), .fflags(vx_flags), .tag_out(vx_tag),
-    .ready_out(rsp_ready), .valid_out(vx_valid)
+    .result(result_o), .has_fflags(has_flags), .fflags(vx_flags), .tag_out(rsp_tag),
+    .ready_out(accept_i), .valid_out(done_o)
   );
-  assign rsp_ready = !done_o || accept_i;
-  always_ff @(posedge clk) begin
-    if (!rst_n) begin
-      done_o <= 1'b0;
-    end else if (rsp_ready) begin
-      done_o <= vx_valid;
-      if (vx_valid) begin
-        result_o <= vx_result;
-        rsp_flags_q <= has_flags ? vx_flags : 5'd0;
-        rsp_tag <= vx_tag;
-      end
-    end
-  end
 
   assign wb = records_q[rsp_tag];
   assign wb_wid_o = wb.wid;
   assign wb_rd_o = wb.rd;
   assign wb_mask_o = wb.mask;
   assign wb_fp_o = wb.fp;
-  assign flags_o = wb.accrue ? rsp_flags_q : 5'd0;
+  assign flags_o = wb.accrue && has_flags ? vx_flags : 5'd0;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin

@@ -220,6 +220,34 @@ void jobs(const std::string& dir) {
                   << d.elapsed_cycles_o << " cycles)" << std::endl;
     };
 
+    // Replay one descriptor at the same AXI stall phase. Cancel on the
+    // first successful Visit 2, then one edge later. Board-visible counters
+    // must distinguish a cancelled claim from an admitted, aborted job.
+    reset();
+    add(false, 1, 128, 0);
+    const uint64_t phase = tick % 105; // request-channel periods 3, 5 and 7
+    run("probe deadline reference");
+    uint64_t admit = field(d.idx_snapshot_o, 34, 0, 24);
+    for (unsigned c = 1; c < TEST_CORES; ++c) {
+        admit = std::min(admit, field(d.idx_snapshot_o, 34, c, 24));
+    }
+    for (unsigned extra : {0, 1}) {
+        reset();
+        add(false, 1, 128, 0);
+        tick += (phase + 105 - tick % 105) % 105; // previous launch fully drained
+        launch(code, 1, admit + extra);
+        require(d.first_err_o == 7, "Expected timeout at IDX admission");
+        uint64_t claims = 0;
+        for (unsigned c = 0; c < TEST_CORES; ++c) {
+            claims += field(d.idx_totals_o, 24, c, 0);
+            require(!field(d.idx_totals_o, 24, c, 16) &&
+                    !field(d.idx_snapshot_o, 34, c, 0) && !d.perf_counters_o[c*PerfWords],
+                    "Cancelled claim published a result");
+        }
+        require((claims != 0) == (extra != 0), "Incorrect claim on Visit 2 timeout");
+    }
+    std::cout << "PASS IDX cancellation at Visit 2 and the following edge" << std::endl;
+
     reset();
     add(false, 3, 0, 0, Reservation);
     add(true, 1, 2, 1);

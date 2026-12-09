@@ -15,6 +15,14 @@ case ${FP_SLOTS:-default} in
     *) echo "Expected FP_SLOTS in {2,4,8,16}" >&2; exit 2 ;;
 esac
 cd "$repo"
+if grep -q 'cancel_i' rtl/openbpu4/baseline/openbpu4_simt_core.sv; then
+    settings+=(-DBENCH_HAS_CANCEL)
+fi
+case ${FP_SHARED:-0} in
+    0) ;;
+    1) settings+=(-DBENCH_SHARED_PES) ;;
+    *) echo "Expected FP_SHARED in {0,1}" >&2; exit 2 ;;
+esac
 integration/openbpu4/baseline/prepare-fpu.sh
 for idx in 0 1; do
     out=$OB4_BUILD/idx$idx

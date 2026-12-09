@@ -343,8 +343,10 @@ void concurrent(Dut &t) {
             continue;
         }
         Pending next{};
-        if (issued < count && t.ready_o && (cycle < 8 || rng() % 5)) {
-            Op op = ops[rng() % std::size(ops)];
+        if (issued < count && t.ready_o && (issued < 8 || rng() % 5)) {
+            // Eight independent FADDs fill both lane configurations before
+            // the reset, with a blocked response at the head of the queue.
+            Op op = issued < 8 ? ops[0] : ops[rng() % std::size(ops)];
             unsigned d = rng() & 1, rm = rng() % 5;
             unsigned rs2 = op.kind == F2F ? 1 - d : op.rs2;
             unsigned f3 = op.kind <= F2F ? (rng() & 1 ? rm : 7) : op.f3;
@@ -404,7 +406,9 @@ void concurrent(Dut &t) {
         tick(t);
         if (issued == count && pending.empty()) {
             check(!t.busy_o && !t.done_o && retired + canceled == count, "drain");
-            check(full && blocked && blocked_reset && overtakes && simultaneous, "coverage");
+            check(full && blocked, "full pool and stalled writeback");
+            check(blocked_reset, "reset with a blocked response and eight live tags");
+            check(overtakes && simultaneous, "overtake and simultaneous issue/writeback");
             std::printf("PASS concurrent FP issued=%u retired=%u canceled=%u out_of_order=%u "
                         "simultaneous_issue_write=%u\n", issued, retired, canceled, overtakes, simultaneous);
             return;

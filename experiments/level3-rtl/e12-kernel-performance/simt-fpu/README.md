@@ -12,6 +12,8 @@ out=$(mktemp -d)
 "$bench/run.sh" /path/to/original "$out/base"
 "$bench/run.sh" /path/to/candidate "$out/new"
 python3 "$bench/compare.py" --check-production "$out/base" "$out/new" > "$out/paired.csv"
+FP_SHARED=1 "$bench/run.sh" /path/to/candidate "$out/fpga"
+python3 "$bench/compare.py" --check-shared "$out/base" "$out/fpga" > "$out/paired-fpga.csv"
 for n in 2 4 16; do
     FP_SLOTS=$n "$bench/run.sh" /path/to/candidate "$out/$n"
     python3 "$bench/compare.py" "$out/base" "$out/$n" > "$out/paired-$n.csv"
@@ -21,7 +23,10 @@ done
 Each run builds `openbpu4_simt_core` with `ENABLE_IDX=0` and `1` and requires
 identical timing and inputs across settings. Leave `FP_SLOTS` unset for
 the original checkout and the production candidate (eight slots).
-The optional overrides change only the candidate's tag width and table size.
+`FP_SLOTS` overrides the tag width and table size. `FP_SHARED=1` selects
+the two-core U250 PE counts. Leave it unset for the full-width profile.
+The fixture detects whether the checkout provides a fault cancellation
+input and holds it inactive during measurement.
 The testbench loads FP32 operands through the register window while paused,
 then serves synchronous instruction reads. All eight lanes participate.
 The CTA closes as soon as the last warp ends. There is no memory traffic,
@@ -33,6 +38,8 @@ writeback and exclude operand preparation and full-operator timing.
   `multi` interleaves eight independent warps of FMADD.S.
 - `div`, `cvt` and `max` exercise FDIV.S, FCVT.W.S and FMAX.S separately
   to distinguish their service times. They also rotate 16 destinations.
+  `divchain` keeps a single dependent divider chain to distinguish
+  eight-cycle batch spacing from the 44-cycle consumer gap on U250.
 - `mixed` repeats FADD.S, FMUL.S, FMADD.S, FDIV.S and FCVT.W.S.
 - `csa64` computes eight Keys in parallel from rotating synthetic dots and
   signed weights. It follows the [64-head reduction order](../../../../doc/andante-openbpu4/proposal.md#csa)
@@ -47,7 +54,8 @@ and checks every writeback by warp, register file, register and lane, including
 NaN boxing. It checks the CSA sums independently with exact binary fractions
 and the normalized softmax against double-precision exp with absolute error
 below 1e-6. The comparison requires identical instruction and operand hashes.
-For the production pair, `--check-production` also checks class latency,
+Use `--check-production` for full width and `--check-shared` for the FPGA
+profile. Each checks class latency,
 independent issue intervals, peak overlap and the dependent chain against
 the [SIMT timing contract](../../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md#latency-and-sizing).
 

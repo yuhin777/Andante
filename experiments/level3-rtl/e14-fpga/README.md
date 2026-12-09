@@ -6,11 +6,13 @@ Report output checks, board cycles, post-route frequency, runtime, and resource 
 
 ## OpenBPU4 bring-up
 
-This section specifies the U250 FPGA wrapper, memory architecture, synthesizable instrumentation, acceptance tests, and measurement methodology for the 2-core, 8-lane, `P = 2` (`2 K16 + 2 K64` per core) OpenBPU4 baseline defined in the [two-core U250 baseline configuration](../../../doc/openbpu4/proposal.md#1-two-core-and-four-core-clusters), [instruction interface](../../../doc/openbpu4/supported_instructions.md), and [RTL module specifications](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index). There is no U250 build target or board result yet.
+This section specifies the U250 FPGA wrapper, memory architecture, synthesizable instrumentation, acceptance tests, and measurement methodology for the 2-core, 8-lane, `P = 2` (`2 K16 + 2 K64` per core) OpenBPU4 baseline defined in the [two-core U250 baseline configuration](../../../doc/openbpu4/proposal.md#1-two-core-and-four-core-clusters), [instruction interface](../../../doc/openbpu4/supported_instructions.md), and [RTL module specifications](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index). The [U250 build target](../../../integration/openbpu4/baseline/u250/build.sh) requests a platform link. RTL acceptance alone makes no claim about board operation.
 
 For RTL acceptance, run the [two-core profile](../../../integration/openbpu4/baseline/README.md#build-and-run)
 with both values of `ENABLE_IDX`. Each core has the same [eight-tag SIMT
-FPU](../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md). Check the
+FPU](../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md) with four
+FMA, one DIV/SQRT, four CVT and four NCP processing elements. Use
+`FP_SHARED=1` in the isolated comparison for this profile. Check the
 native images with IDX disabled and idle, then compare the enabled
 diagnostic images against the same oracle. Use the same code and initial
 DDR image across RTL revisions for each path. Check the full DDR dumps
@@ -18,6 +20,17 @@ from the cluster and XRT pin replays, including unwritten bytes. Run the
 [isolated FP comparison](../e12-kernel-performance/simt-fpu/) separately
 for issue intervals, stalls and tag occupancy. The existing hardware
 counters and host layout are unchanged.
+
+Run `test/openbpu4_baseline/run.sh pe-count` for each feature setting
+to check the elaborated native instance counts. For a later physical check,
+use the [standalone 20 ns constraints](../../../integration/openbpu4/baseline/u250/ooc_50mhz.xdc)
+only in the out-of-context XRT run. Report LUT, RAM and DSP usage per core,
+the full kernel including L2 and each SLR separately. Compare the two-core
+baseline with the 380–450 kLUT planning range. In the linked design, record
+shell occupancy, local SLL demand, congestion and routed setup and hold.
+Inspect paths from tensor admission to SMEM, from the command router to
+TMEM validity, and from faults to local cancellation. Include I-RAM's
+actual RAM type and distinguish storage from adjacent flattened logic.
 
 ### Kernel wrapper, memory map and Cluster L2
 

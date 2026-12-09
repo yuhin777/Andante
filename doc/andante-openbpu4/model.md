@@ -4,7 +4,9 @@
 
 Use this path for the [executable native and IDX schedules](supported_instructions.md#44-executable-csa-schedule). The cost model from PR #45 remains available below to explain the change in assumptions. Its retained-batch Top-512 estimate does not price the new global radix search.
 
-Run the [E12 replay matrix](../../experiments/level3-rtl/e12-kernel-performance/csa/) on ICT 32. Point the model at the directory containing the completed per-case directories.
+Run the [E12 replay matrix](../../experiments/level3-rtl/e12-kernel-performance/csa/) on ICT 32, with the RTX 5080 host as the fallback when ICT 32 is unreachable. Use `--suite calibration` to regenerate the production pairs, two edge controls and the single-core holdouts. Run `--suite all` for the additional scheduling and input controls. Point the model at a fresh directory containing only the completed cases from one build.
+
+Both arms on a two-core cluster use four native FMA PEs, one shared DIV/SQRT PE, four conversion PEs and four miscellaneous PEs per core. The one- and four-core builds use full width. Refit the gap and drain after changes to the request, writeback or memory paths. Even common attention can contend differently with the two producers. Keep earlier traces separate and compare matched instruction, input and output hashes before attributing a cycle change to hardware.
 
 ```sh
 python3 experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py --csa-rtl "$RUNS"
@@ -57,6 +59,6 @@ The model checks the [FP schedule](analysis.md#scalar-service) against a separat
 
 ### Scope of the reference
 
-`wave` prices one homogeneous batch from first issue until the last result is readable. `software` groups independent chains and charges explicit drains between batches. `native` and `attention` use the same prices in every arm. `scan` retains the dedicated IDX rates. `predict` combines the stages using the [mixed-service rule](analysis.md#6-fill-steady-state-and-drain). Change issue cadence, completion gaps, buffering or workload grouping only with corresponding changes to the schedule and its checks. A smaller tag table may require splitting batches.
+`wave` prices one full-width homogeneous batch from first issue to the next usable execute slot. `predict` selects `fpga_wave` at `P=2`. The FPGA divider uses eight clocks per independent vector and writes at 42. A serial dependent issues at 44 on the two-clock grid. Every other class retains the full-width schedule. The model checks both against issue-by-issue recurrences. Historical and single-entry sensitivities retain their original physical widths. `software` groups independent chains and charges explicit drains between batches. `native` and `attention` use the same prices in every arm. `scan` retains the dedicated IDX rates. `predict` combines the stages using the [mixed-service rule](analysis.md#6-fill-steady-state-and-drain). Change issue cadence, completion gaps, buffering or workload grouping only with corresponding changes to the schedule and its checks. A smaller tag table may require splitting batches.
 
 The study covers prepared E12-sized inputs and the 512 Ki sensitivity with full winner lists. Native CSA pads its last 128-Key panel for compute and selects only live ranks. The empty-scan branch describes publication only. Tiny jobs, the reduced E14 diagnostic, partial attention panels, extra CTA transitions and cache hits require separate event accounting.

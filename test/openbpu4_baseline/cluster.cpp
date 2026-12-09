@@ -170,7 +170,13 @@ class Driver {
         d.iram_preload_we_i = 0;
         d.preload_drained_i = 1;
         d.core_run_en_i = 1;
-        for (uint64_t i = 0; i < timeout + 5000 && !d.cluster_done_o; ++i) cycle();
+        uint64_t first_fault = 0;
+        for (uint64_t i = 0; i < timeout + 5000 && !d.cluster_done_o; ++i) {
+            cycle();
+            if (d.first_err_o && !first_fault) first_fault = d.elapsed_cycles_o;
+        }
+        if (first_fault)
+            require(d.elapsed_cycles_o >= first_fault + 2, "Failed drain preceded local reset");
         require(d.cluster_done_o, "Cluster did not drain");
         require(aw.empty() && w.empty() && r.empty() && b.empty() && !d.m_axi_rvalid &&
                 !d.m_axi_bvalid && d.l2_drained_o, "Done with live AXI traffic");
@@ -245,7 +251,8 @@ public:
     }
 
     void fp_abort() {
-        // Both younger requests can issue before the invalid 0/0 returns.
+        // The eight-batch path can still hold a younger request at timeout.
+        // Both profiles have an unretired invalid 0/0 on the fault edge.
         // Abort once on decode and once at the launch deadline. Relaunch
         // without a platform reset, reuse f1 and check both f1 and fcsr.
         for (bool timeout : {false, true}) {

@@ -37,6 +37,7 @@ def workloads():
     for op in ("add", "mul", "fma", "div", "cvt", "max"):
         yield op, 1, [(op, 16 + i % 16, 1 + i % 15, 2, 3) for i in range(128)]
     yield "chain", 1, [("fma", 1, 1, 4, 3)] * 128
+    yield "divchain", 1, [("div", 1, 1, 2, 0)] * 64
     yield "multi", 8, [("fma", 16 + i % 16, 1 + i % 15, 2, 3) for i in range(64)]
     yield "mixed", 1, [(op, 16 + i % 16, 1 + i % 15, 2, 3)
                        for i, op in enumerate(("add", "mul", "fma", "div", "cvt") * 32)]

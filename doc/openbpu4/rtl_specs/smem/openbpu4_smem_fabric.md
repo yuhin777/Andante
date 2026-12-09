@@ -83,7 +83,8 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
 1. **Strict priority and `1R + 1W` concurrency (`TC > DXA > LSU`):**
    - **Priority 0 (`TC_RD`):** Whenever `tc_smem_rd_req.valid` is asserted (and the `1`-cycle output register `tc_rsp_q` is ready, guaranteed since `tc_smem_rd_rsp_ready == 1'b1`), `TC_RD` unconditionally wins the read ports across all `32` banks at `tc_row = tc_smem_rd_req.line` (`tc_smem_rd_req_ready = 1'b1`).
    - **Priority 1 (`DXA_WR`):** Whenever `dxa_smem_wr_valid` is asserted, `DXA_WR` wins the write ports across all `32` banks at `dxa_row = dxa_smem_wr_row` **unless** `TC_RD` is simultaneously granting on the **exact same row** (`tc_rd_grant && (tc_row == dxa_row)`). When `tc_row != dxa_row` (normal `DXA(t+1) + MMA(t)` overlap), `TC_RD` (`1R`) and `DXA_WR` (`1W`) execute **concurrently in the same cycle** (`256 B/cycle` aggregate!).
-   - **Priority 2 (`LSU`):** Operates on banks not claimed by `TC_RD` (for `LSU_RD`) or `DXA_WR` (for `LSU_WR`), subject to same-word exclusion below.
+   - **Optional [IDX full-line port](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#smem-lsu-replay-and-atomics):** With `ENABLE_IDX = 1`, one IDX read or write may use the port left free by TC and DXA, ahead of LSU. A DXA offer blocked by TC leaves the write port available to IDX on a different row. IDX returns read data or a write ACK at `g + 1`.
+   - **LSU:** A granted full-line transfer excludes every LSU lane in the same direction. In the opposite direction it excludes only lanes on its row. An LSU request can be accepted even if no lane grants on that edge.
 
 2. **Same-word `read_addr != write_addr` resolution matrix (per bank `b`):**
 
@@ -102,6 +103,8 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
      - **Broadcast reads:** If multiple active `LSU_RD` lanes target the **same bank `b` and identical `row`** (and identical `8 B` doubleword for `sd`), they **coalesce onto one bank read** with **zero conflict** and receive the sampled `read_q` simultaneously in `1` cycle!
      - **Same-word disjoint-byte writes:** Active `LSU_WR` lanes targeting the same `(b, row)` with **disjoint** byte-mask bits combine their byte masks and payloads in `1` cycle; if two active lanes write **overlapping bytes** on `(b, row)`, the lower lane `i` grants first and higher lane `j > i` replays so higher lanes deterministically overwrite lower lanes in ascending `0..7` order.
      - **Distinct-row bank conflicts:** If lane `j > i` targets a bank `b` already claimed by lower lane `i` at a **different** `row`, lane `j` is excluded from `grant_lanes` on this cycle and remains set in `rem_lanes_q` for ascending replay on subsequent cycles.
+     - **Deferred pair:** Suppose lanes 0, 1 and 2 store a word at offset 132, a doubleword at offset 0 and a byte at offset 0. Lane 0 claims bank 1 at row 1. Lane 1 must wait for both banks 0 and 1 at row 0. Its pending store also blocks lane 2. A fourth lane can still use bank 0 at row 2 on this first edge. With no further contenders, lanes 1 and 2 commit on the next two edges, in that order.
+   - **Parallel bank selection:** Decode each lane's row, bank pair, word position and byte mask once. For each of the 28 ordered pairs of lanes, compute whether the lanes share a bank at different rows or overlap bytes at the same row. Only an already selected lower lane blocks a different row. Any active lower store blocks overlapping bytes, including when it must replay. The ascending dependency therefore passes only through eight selection bits. Each bank combines the selected rows, masks and masked data in parallel. All contributors agree on the row and at most one store supplies each byte. A full-line grant selects its own bank inputs. Neither arbitration nor merging adds a register before SRAM.
    - **Return and ACK timing (`1`-cycle SMEM latency):**
      - `blackwell_banked_sram` samples `read_enable`/`read_addr` and commits `write_enable`/`write_addr`/`write_data`/`write_byte_mask` on grant edge `g`.
      - On rising edge **`g + 1`**:
@@ -115,8 +118,8 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
 
 ### Reset, drain, and SVA rules
 
-- `!rst_n` synchronously clears `lsu_replay_valid_q`, `tc_rsp_valid_q`, `dxa_ack_valid_q`, and `lsu_rsp_valid_q` without resetting `blackwell_banked_sram` data.
-- `lsu_rsp_valid_q` covers a fresh or held response. `smem_drained_o` asserts when `!tc_rsp_valid_q && !dxa_ack_valid_q && !lsu_replay_valid_q && !lsu_rsp_valid_q`.
+- The cluster cancels this fabric locally on the fault edge. `!rst_n` blocks every SRAM write enable and synchronously clears `lsu_replay_valid_q`, `tc_rsp_valid_q`, `dxa_ack_valid_q`, and `lsu_rsp_valid_q` plus both IDX response and ACK valid bits without resetting `blackwell_banked_sram` data.
+- `lsu_rsp_valid_q` covers a fresh or held response. `smem_drained_o` asserts when `!tc_rsp_valid_q && !dxa_ack_valid_q && !idx_smem_rd_rsp_valid && !idx_smem_wr_ack_valid && !lsu_replay_valid_q && !lsu_rsp_valid_q`.
 - Simulation assertions verify on every rising edge:
   1. `read_enable[b] && write_enable[b] |-> (read_addr[b] != write_addr[b])` for every bank `b = 0..31`.
   2. `tc_smem_rd_req.fire |-> ##1 tc_smem_rd_rsp.valid` and `dxa_smem_wr.fire |-> ##1 dxa_smem_wr_ack_valid`.

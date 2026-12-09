@@ -31,6 +31,18 @@ lint() {
     done
 }
 
+pe_count() {
+    prepare
+    local top cores
+    for top in openbpu4_cluster_top openbpu4_xrt; do
+        cores=4
+        if [[ $top == openbpu4_xrt ]]; then cores=2; fi
+        verilator --xml-only --assert --xml-output "$out/$top.xml" \
+            --top-module "$top" "$feature" "${sources[@]}"
+        python3 "$tb/check_pe.py" "$out/$top.xml" "$cores"
+    done
+}
+
 bench() {
     local source=$1 name=$2
     shift 2
@@ -44,7 +56,14 @@ bench() {
 unit() {
     prepare
     bench "$tb/tb_fpu.sv" fpu
+    bench "$tb/tb_fpu.sv" fpu-shared "-GSHARE_PES=1'b1"
     bench "$tb/tb_simt_fp.sv" simt-fp "$feature"
+    bench "$tb/tb_simt_fp.sv" simt-fp-shared "$feature" "-GSHARE_PES=1'b1"
+    bench "$tb/tb_mul_lane.sv" mul-lane
+    bench "$tb/tb_lsu_decode.sv" lsu-decode
+    bench "$tb/tb_l1d_parallel.sv" l1d-parallel
+    bench "$tb/tb_smem_parallel.sv" smem-parallel "$feature"
+    bench "$tb/tb_router_parallel.sv" router-parallel "$feature"
     bench "$tb/tb_control.sv" control "$feature"
     bench "$tb/tb_cache.sv" cache "$feature"
     bench "$tb/tb_amo.sv" amo
@@ -64,7 +83,7 @@ fp_diff() {
     # specialization privately, regardless of the source tree's build flags.
     local pin=b51ef8f3201669b2288104c28546fc72532a1ea4
     local src=${SOFTFLOAT_SOURCE:-${VORTEX_SOURCE:-$repo/build/vortex}/third_party/softfloat}
-    local sf="$out/softfloat-$pin" dir="$out/fp-diff"
+    local sf="$out/softfloat-$pin" dir shared
     if [[ -z ${SOFTFLOAT_SOURCE:-} && ! -e "$src/.git" ]]; then
         src="$out/softfloat.git"
         if [[ ! -d $src ]]; then
@@ -74,11 +93,14 @@ fp_diff() {
     mkdir -p "$sf"
     git -C "$src" archive "$pin" | tar xf - -C "$sf"
     make -C "$sf/build/Linux-x86_64-GCC" -j "${JOBS:-8}" SPECIALIZE_TYPE=RISCV
-    verilator --cc --exe --build "${common[@]}" --top-module openbpu4_simt_fpu \
-        --Mdir "$dir" -CFLAGS "-std=c++17 -I$sf/source/include" \
-        -LDFLAGS "$sf/build/Linux-x86_64-GCC/softfloat.a" \
-        "${sources[@]}" "$repo/$tb/fpu_diff.cpp"
-    "$dir/Vopenbpu4_simt_fpu"
+    for shared in 0 1; do
+        dir="$out/fp-diff-$shared"
+        verilator --cc --exe --build "${common[@]}" --top-module openbpu4_simt_fpu \
+            "-GSHARE_PES=1'b$shared" --Mdir "$dir" -CFLAGS "-std=c++17 -I$sf/source/include" \
+            -LDFLAGS "$sf/build/Linux-x86_64-GCC/softfloat.a" \
+            "${sources[@]}" "$repo/$tb/fpu_diff.cpp"
+        "$dir/Vopenbpu4_simt_fpu"
+    done
     # Exercise the exact seven-stage, constant-opcode leaf through bubbles.
     verilator --cc --exe --build "${common[@]}" -fno-gate --top-module tb_idx_fp \
         --Mdir "$out/idx-fp-diff" -CFLAGS "-std=c++17 -I$sf/source/include" \
@@ -142,6 +164,7 @@ xrt() {
 
 case "${1:-all}" in
     lint) lint ;;
+    pe-count) pe_count ;;
     unit) unit ;;
     fp-diff) fp_diff ;;
     single) profile 1 ;;
@@ -149,5 +172,5 @@ case "${1:-all}" in
     fpga) profile 2; u250; xrt ;;
     u250) u250 ;;
     all) lint; unit; profile 1; profile 4; profile 2; u250; xrt ;;
-    *) echo "usage: $0 [lint|unit|fp-diff|single|sim|fpga|u250|all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [lint|pe-count|unit|fp-diff|single|sim|fpga|u250|all]" >&2; exit 2 ;;
 esac

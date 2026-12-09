@@ -2,9 +2,9 @@
 
 Run the same prepared DeepSeek CSA inputs on the [production RTL](../../../../rtl/openbpu4/baseline/) with and without the Indexer. Every measured row computes 64 MXFP4 index heads, chooses 512 compressed Keys, gathers a separate 128-token local window and computes all 64 BF16 attention heads of width 512. Index-only controls stop after exporting the ordered IDs. The [schedule and ownership rules](../../../../doc/andante-openbpu4/supported_instructions.md#44-executable-csa-schedule) describe the native producer and the [model](../../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) defines the timing boundaries.
 
-## Reproduce on ICT 32
+## Reproduce the RTL measurements
 
-Use Python 3.10 or later, Verilator, GNU Make, a C++17 compiler and the RV64 bare-metal GCC and binutils tools. Point `VORTEX_SOURCE` at a Git repository containing the pinned v3.0 commit used by [prepare-fpu.sh](../../../../integration/openbpu4/baseline/prepare-fpu.sh). The simulated system uses the unmodified production cluster with assertions enabled. No host call implements a device operation.
+Use ICT 32 by default and the RTX 5080 host if ICT 32 is unreachable. Use Python 3.10 or later, Verilator, GNU Make, a C++17 compiler and the RV64 bare-metal GCC and binutils tools. Point `VORTEX_SOURCE` at a Git repository containing the pinned v3.0 commit used by [prepare-fpu.sh](../../../../integration/openbpu4/baseline/prepare-fpu.sh). The simulated system uses the unmodified production cluster with assertions enabled. No host call implements a device operation.
 
 From the repository root, choose a fresh directory for intermediate files on the server.
 
@@ -28,7 +28,11 @@ python3 "$src/matrix.py" "$build" "$runs" --jobs 4
 python3 "$src/timing.py" "$runs" --json > "$tmp/timing.json"
 ```
 
-`matrix.py --plan` lists the commands. Use `--suite edge`, `--suite index` or `--suite full` to run a subset. Each replay creates a fresh directory. The runner records source and image hashes, command arguments, configuration, diagnostics and validation status. Build and replay from the same clean revision. The matrix records the RTL file list and source hashes, packaged Vortex and binary hashes in `build.json`. A standalone pair has no matrix inventory and should retain its own build log and revision. It keeps per-hart score and gather traces and discards the two 66 MiB DDR images after success unless given `--keep-ddr`. Transfer completed runs, build logs, revisions, environment, timing summary and claim notes to the main checkout under `experiments/level3-rtl/e12-kernel-performance/results/<run-id>/`. Keep this generated directory out of Git.
+`matrix.py --plan` lists the commands. Use `--suite edge`, `--suite index` or `--suite full` for one group. The default `all` runs 55 cases.
+
+Use `--suite calibration` with a fresh run directory to refresh the 28 cases needed for a hardware comparison and two edge checks. The suite includes all 20 two- and four-core production runs, the six one-core 128 Ki two- and three-query runs, and the native and IDX three-row edge controls. It checks the case set, 24 comparison rows and three holdouts. It omits the remaining index and short-input controls. Keep their older results separate when comparing revisions.
+
+Each replay creates a fresh directory. The runner records source and image hashes, command arguments, configuration, diagnostics and validation status. Build and replay from the same clean revision. The matrix records the RTL file list and source hashes, packaged Vortex and binary hashes in `build.json`. A standalone pair has no matrix inventory and should retain its own build log and revision. It keeps per-hart score and gather traces and discards the two 66 MiB DDR images after success unless given `--keep-ddr`. Transfer completed runs, build logs, revisions, environment, timing summary and claim notes to the main checkout under `experiments/level3-rtl/e12-kernel-performance/results/<run-id>/`. Keep this generated directory out of Git.
 
 For a single A/B pair with one active hart on a real two-core cluster, use a fresh output root.
 
@@ -41,7 +45,7 @@ python3 "$src/timing.py" "$tmp/pair"
 ## Workload and variants
 
 - The history is the number of original tokens including the last query. `--rows R` uses the final R consecutive positions of one sequence. Use one query or an equal number per hart, up to 128 total. The replay requires `floor((H-R+1)/4) >= 512` and `H <= 131072`. The two-wave cases have two rows on each physical core. The single-core 128 Ki set adds an independent three-row holdout for the fitted recurrence. A 128-row forecast remains distinct from an actual `--rows 128` run.
-- The one-core P=4 build isolates scheduling. The production configurations have four cores with P=4 and a 256 KiB L2, or two cores with P=2 and a 128 KiB L2. For decode the other harts run an empty CTA to meet the launch count. No idle hart reads or writes tensors.
+- The one-core P=4 build isolates scheduling. The production configurations have four cores with P=4 and a 256 KiB L2, or two cores with P=2 and a 128 KiB L2. Both arms use the same [native PE profile](../../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md#physical-lanes-on-u250). The P=2 build executes a warp FMA in two batches and a divide in eight. P=4 uses one batch for either operation. For decode the other harts run an empty CTA to meet the launch count. No idle hart reads or writes tensors.
 - `native` defaults to four direct workers, block overlap, candidate compaction and `ENABLE_IDX=0`. Change one factor with `--workers 1|2|4`, `--staged`, `--serial`, `--rescan` or `--enable-idx`. The staged alternative uses a reader warp and two scratch tiles. It still runs the new global radix selector. There was no complete executable CSA kernel in the analytical reference.
 - `idx` runs one CTA per active hart. It alternates two lists, publishing the next job while the current consumer runs. `--serial` delays that submission until return. Single-query decode cannot hide a later scan.
 - `--index-only` omits the common consumer. `--ties` sets all weights to zero. The matrix checks non-power-of-two live counts, score workspace reuse and a third submission that must recover the first destination with opposite barrier parity.

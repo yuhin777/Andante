@@ -3,11 +3,12 @@
 module openbpu4_simt_core import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
   parameter bit ENABLE_IDX = 1'b0,
+  parameter bit SHARE_PES = 1'b0,
   // Only the isolated capacity sweep overrides the production eight slots.
   parameter int unsigned FP_TAG_BITS = 3
 ) (
   input logic clk,
-  input logic rst_n,
+  input logic rst_n, cancel_i,
   input logic [63:0] ddr_bytes_i,
   output logic [7:0] req_valid,
   input logic [7:0] req_ready,
@@ -93,6 +94,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic fp_denied;
   logic [7:0] retire_x_grant;
   logic div_start, div_done, div_busy, div_accept;
+  logic is_mul, mul_start, mul_valid_q, mul_grant;
+  destination_t mul_dst_q;
+  lanes_t mul_result;
   logic sm_wb_valid, sm_wb_ready, gm_wb_valid, gm_wb_ready;
   logic [4:0] flags;
   logic [6:0] opcode, funct7;
@@ -179,18 +183,23 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   always_comb begin
     eligible = active_q & ~(pending_q | warp_waiting_i | smem_blocked | gmem_blocked);
     if (div_busy) eligible[div_dst_q.wid] = 1'b0;
+    // Other capacity waiters cannot win until fp_next issues. Avoid
+    // spending fetch beats on them during a multi-batch divide.
+    if (SHARE_PES && |fp_wait_q) eligible &= ~fp_wait_q | (8'b1 << fp_next);
     chosen = rr_q;
     first = 0;
     for (int i = 7; i >= 0; --i) begin
       if (eligible[rr_q + i[2:0]]) chosen = rr_q + i[2:0];
       if (mask[i]) first = i[2:0];
     end
-    available = |eligible && !closing_q && !idle_o && !pause_i;
+    available = |eligible && !closing_q && !idle_o && !pause_i &&
+                (!mul_valid_q || mul_grant);
     fetch_o = exec_q ? pc_q[wid][14:2] : pc_q[chosen][14:2];
   end
   for (genvar i = 0; i < 8; ++i) begin : gen_alu
     assign words[i] = a[i][31:0];
     openbpu4_int_lane #(.LANE(i)) lane (
+      .clk, .mul_start_i(mul_start), .mul_result_o(mul_result[i]),
       .instr_i, .a_i(a[i]), .b_i(b[i]), .words_i(words), .mask_i(mask),
       .result_o(alu[i]), .take_o(take[i])
     );
@@ -201,7 +210,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     .rem_i(fn[1]), .a_i(a), .b_i(b), .busy_o(div_busy), .done_o(div_done),
     .result_o(div_result)
   );
-  openbpu4_simt_fpu #(.TAG_BITS(FP_TAG_BITS)) fpu (
+  openbpu4_simt_fpu #(.TAG_BITS(FP_TAG_BITS), .SHARE_PES(SHARE_PES)) fpu (
     .clk, .rst_n, .start_i(fp_start), .accept_i(fp_accept),
     .instr_i, .wid_i(wid), .frm_i(fcsr_q[wid][7:5]),
     .mask_i(mask), .a_i(src_int ? a : fa), .b_i(fb), .c_i(fc),
@@ -310,6 +319,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign is_csr = opcode == 7'h73;
   assign fp_csr = is_csr && csr inside {12'h001, 12'h002, 12'h003, 12'h300};
   assign is_fp = opcode inside {7'h43, 7'h47, 7'h4b, 7'h4f, 7'h53};
+  assign is_mul = opcode inside {7'h33, 7'h3b} && funct7 == 1 && !fn[2];
   assign is_div = opcode inside {7'h33, 7'h3b} && funct7 == 1 && fn[2];
   assign command = {insn[26:25], fn, rd, mask, a == {8{a[0]}}, b == {8{b[0]}}, a[0], b[0]};
   assign reads_a = is_fp ? src_int : (is_csr ? !fn[2] :
@@ -319,7 +329,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign reads_fb = (is_fp && use_b) || opcode == 7'h27;
   assign writes_x = is_fp ? dst_int : !(opcode inside {7'h63, 7'h23, 7'h27, 7'h07, 7'h7b, 7'h0f});
   assign writes_f = (is_fp && !dst_int) || opcode == 7'h07;
-  assign writes_x_1cyc = !cmd_hold_q && writes_x && !is_cmd && !is_fp && !is_div &&
+  assign writes_x_1cyc = !cmd_hold_q && writes_x && !is_cmd && !is_fp && !is_div && !is_mul &&
                          !mem && (rd != 5'd0) && (|mask);
   assign wb_stall = x_wbu_valid && writes_x_1cyc;
   always_comb begin
@@ -415,9 +425,20 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign fp_x_req = fp_done && !fp_dst_q.fp && (fp_dst_q.rd != 5'd0) && (|fp_dst_q.mask);
   assign retire_x_any = |retire_x_req;
 
+  // Reserve the following fetch beat for MUL. If a non-retryable AMO
+  // completion wins, hold the product and delay fetch until its write.
+  assign mul_start = !cmd_hold_q && issue && is_mul && |mask && rd != 0;
+  assign mul_grant = mul_valid_q && !amo_req;
+  always_ff @(posedge clk) begin
+    if (!rst_n) mul_valid_q <= 1'b0;
+    else if (mul_start) begin
+      mul_valid_q <= 1'b1;
+      mul_dst_q <= {wid, rd, mask, 1'b0};
+    end else if (mul_grant) mul_valid_q <= 1'b0;
+  end
   assign amo_x_grant = amo_req;
   openbpu4_wb_arbiter #(.N(6)) x_arb (
-    .clk, .rst_n, .enable_i(!amo_req && !(retry_x_q && !pause_i)),
+    .clk, .rst_n, .enable_i(!amo_req && !mul_valid_q && !(retry_x_q && !pause_i)),
     .req_i({retire_x_any, fp_x_req, div_x_req, gm_x_req, sm_x_req, async_req}),
     .grant_o({retire_x_grant_any, fp_x_grant, div_x_grant, gm_x_grant, sm_x_grant,
               async_x_grant})
@@ -426,7 +447,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     .clk, .rst_n, .enable_i(retire_x_grant_any),
     .req_i(retire_x_req), .grant_o(retire_x_grant)
   );
-  assign x_wbu_valid = amo_x_grant || async_x_grant || sm_x_grant || gm_x_grant ||
+  assign x_wbu_valid = amo_x_grant || mul_grant || async_x_grant || sm_x_grant || gm_x_grant ||
                        div_x_grant || fp_x_grant || retire_x_grant_any;
 
   assign fp_f_req = fp_done && fp_dst_q.fp && (|fp_dst_q.mask);
@@ -480,12 +501,17 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     x_waddr = '0;
     x_wmask = '0;
     x_wdata = '0;
-    if (rst_n) begin
+    if (rst_n && !cancel_i) begin
       if (amo_x_grant) begin
         x_we = 1'b1;
         x_waddr = {amo_dst_q.wid, amo_dst_q.rd};
         x_wmask = amo_dst_q.mask;
         x_wdata = amo_result_i;
+      end else if (mul_grant) begin
+        x_we = 1'b1;
+        x_waddr = {mul_dst_q.wid, mul_dst_q.rd};
+        x_wmask = mul_dst_q.mask;
+        x_wdata = mul_result;
       end else if (async_x_grant) begin
         x_we = 1'b1;
         x_waddr = {async_ireg_wr.wid, async_ireg_wr.rd};
@@ -526,7 +552,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   end
 
   always_comb begin
-    f_we = rst_n && f_wbu_valid;
+    f_we = rst_n && !cancel_i && f_wbu_valid;
     f_waddr = '0;
     f_wmask = '0;
     f_wdata = '0;
@@ -686,7 +712,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       assert (active_q[fp_dst_q.wid]);
     end
     assert (!(x_wbu_valid && issue && writes_x_1cyc));
-    assert ($onehot0({amo_x_grant, async_x_grant, sm_x_grant, gm_x_grant,
+    if (mul_valid_q) assert (!exec_q && !mul_start && mul_dst_q.rd != 0);
+    if (cancel_i) assert (!x_we && !f_we);
+    assert ($onehot0({amo_x_grant, mul_grant, async_x_grant, sm_x_grant, gm_x_grant,
                       div_x_grant, fp_x_grant, retire_x_grant_any, issue && writes_x_1cyc}));
     assert ($onehot0({fp_f_grant, sm_f_grant, gm_f_grant, win_f_grant}));
     if (issue && csr == 12'hf14 && is_csr && !cmd_hold_q) assert (result[0] == 64'(HART_ID));

@@ -27,7 +27,7 @@ The [OpenBPU4 core](../../rtl/openbpu4/baseline/) and [optional IDX modules](../
 | Reserved existing SMEM for descriptor and lists | 4,224 B | 4,224 B |
 | Cluster L2 / shared MSHRs | 256 KiB / 16 | 128 KiB / 16 |
 
-The [SIMT FPU](analysis.md#scalar-service) keeps up to eight warp instructions live per core. Independent FP instructions can issue two clocks apart under the shared fetch/execute limit. Native scoring and both BF16 attention paths use this service. The [dedicated CSA reducer](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) retains seven-stage FP32 arithmetic at II 1 and earliest group intervals of 648 cycles on Sim and 1,160 on FPGA.
+The [SIMT FPU](analysis.md#scalar-service) keeps up to eight warp instructions live per core. Both profiles can start independent FMAs two clocks apart under the shared fetch/execute limit. The U250 divider occupies the input for eight enabled clocks. Native scoring and both BF16 attention paths use this service. The [dedicated CSA reducer](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) retains seven-stage FP32 arithmetic at II 1 and earliest group intervals of 648 cycles on Sim and 1,160 on FPGA.
 
 Use the [replay-calibrated CSA comparison](model.md#replay-calibrated-csa-model) for current work. Transposing native K64 operands puts all heads of a Key in one lane. Independent warps read alternate TMEM result banks and reduce while the producer issues more MMA work. A global radix cutoff replaces the earlier repeated merges. Report separately how much time changes with the producer, and how much lookahead hides. The earlier [analytical table](analysis.md#6-fill-steady-state-and-drain) remains a reference for MSA and for understanding the previous CSA assumptions.
 

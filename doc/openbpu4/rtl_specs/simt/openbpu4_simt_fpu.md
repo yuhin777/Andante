@@ -11,8 +11,8 @@ There is no instruction reordering queue or speculative execution.
 ## Basis in Vortex v3.0
 
 [prepare-fpu.sh](../../../../integration/openbpu4/baseline/prepare-fpu.sh)
-archives commit `7fe19369587c087f902c3e2bc2add612aa910a95`, applies the existing
-[numerical and portability fixes](../../../../integration/openbpu4/baseline/vortex-fpu.patch)
+archives commit `7fe19369587c087f902c3e2bc2add612aa910a95`, applies the
+[numerical, portability and PE configuration patch](../../../../integration/openbpu4/baseline/vortex-fpu.patch)
 and packages the STD arithmetic with XLEN and FLEN 64. DSP inference applies
 to multiplication. The soft FP32 and FP64 paths retain subnormal support.
 The following comparison uses that arithmetic configuration throughout.
@@ -28,8 +28,8 @@ The Vortex core control files are reference designs outside the package.
 [VX_fpu_std](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/fpu/VX_fpu_std.sv)
 routes requests to four independently enabled classes. Each
 [serializer](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/libs/VX_pe_serializer.sv)
-has eight PEs for eight lanes, no input PE register and a two-entry
-stream buffer at the output. Valid, mask and tag advance with the arithmetic.
+in the full-width reference has eight PEs for eight lanes, no input PE
+register and a two-entry stream buffer at the output. Valid, mask and tag advance with the arithmetic.
 The [FMA](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/fpu/VX_fma_unit_rtl.sv)
 uses initialization, multiplication, alignment, accumulation, normalization
 and rounding. Their depths are `1+6+1+1+1+2` for S and `1+5+2+1+1+2` for D.
@@ -63,6 +63,8 @@ for a homogeneous class. This bound excludes dispatch, scoreboard and
 operand collection delays. It does not predict whole-core Vortex IPC.
 The original OpenBPU4 single-warp FMA stream was limited to 1/16.
 
+The first table describes the full-width `P=4` configuration.
+
 | Class | L | Prior issue to writeback | New issue to writeback | Earliest new dependent issue | Long independent stream, warp instructions/clock |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | FADD, FSUB, FMUL, fused operations | 12 | 14 | 15 | 16 | 1/2 |
@@ -90,8 +92,39 @@ costs in the [operator model](../../../andante-openbpu4/analysis.md#scalar-servi
 A through H are independent FMAs. I may use A or its tag. With a backlog,
 the next eligible issue depends on scheduling as well as the release edge.
 A younger move at 2 would instead write at 7, ahead of A. Simultaneous
-class returns queue at their serializers. Stalls can change the winner
-before capture, so only the registered winner drives the writeback unit.
+class returns wait at their serializers. Only the registered head of
+the shared response buffer drives the writeback unit.
+
+### Physical lanes on U250
+
+`openbpu4_core_top` sets `SHARE_PES` when `DOT_P=2`. This applies to
+both settings of `ENABLE_IDX`. Neither a narrow mask nor fewer resident
+warps change the batch count. Every enabled PE accepts one lane per
+clock. Four FMA PEs therefore match eight lanes per two-clock issue slot.
+A second divider would only benefit sufficiently dense DIV/SQRT streams.
+The FPGA profile chooses one for area, while the full-width profile
+retains the original eight. Neither choice changes S/D precision, rounding,
+exception handling or the separate IDX arithmetic.
+
+| Class | PEs per core, Sim / FPGA | Batches, FPGA | FPGA writeback | Next dependent slot | Minimum independent gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ADD, SUB, MUL, fused | 8 / 4 | 2 | 15 | 16 | 2 |
+| DIV, SQRT | 8 / 1 | 8 | 42 | 44 | 8 |
+| CVT | 8 / 4 | 2 | 9 | 10 | 2 |
+| Non-computational | 8 / 4 | 2 | 5 | 6 | 2 |
+
+At `e` issue captures the entire vector. For the two-batch classes,
+lanes 0–3 enter at `e+1` and 4–7 at `e+2`. Only the latter edge can
+replace the input. The second batch occupies the cycle formerly used
+by the class output buffer. The shared arbiter captures the assembled
+FMA at `e+14` for writeback at `e+15`. Conversion and comparison follow
+the same rule. DIV/SQRT retains its own class buffer. The eight lanes
+enter at `e+1..e+8`, so the full-width writeback at 35 moves to 42.
+The result is readable at 43. An isolated warp retrying on even clocks
+issues the dependent instruction at 44. Six independent divides can
+overlap at issue edges 0, 8, 16, 24, 32 and 40. A divide holds the sole
+input through its last batch, so even a younger FMA can wait. Bubbles,
+a blocked final batch and simultaneous returns can extend these intervals.
 
 For a homogeneous stream with tag count `T`, issue interval `I` and
 writeback latency `W`, a tag can serve again on the first issue edge
@@ -101,7 +134,7 @@ clock would need sixteen for this complete path. With this
 scheduler even four fully active cores still issue at most two warp FMAs
 per clock in total. These are structural limits under the stated service.
 
-| T | Tag bits | Records with valid, bits/core | Independent FMA rate | Independent DIV rate |
+| T | Tag bits | Records with valid, bits/core | Independent FMA rate | Full-width DIV rate |
 | ---: | ---: | ---: | ---: | ---: |
 | 2 | 1 | 38 | 2/16 | 2/36 |
 | 4 | 2 | 76 | 4/16 | 4/36 |
@@ -112,7 +145,9 @@ Eight is the smallest depth covering both the full FMA issue stream and
 eight resident warps with one outstanding operation each. A deeper table
 helps division-heavy mixtures, at the cost of more comparisons, return
 multiplexing and wider tags in all four pipelines. Even sixteen falls
-short of the eighteen credits for an unrestricted DIV stream at II 2.
+short of the eighteen credits for a full-width DIV stream at II 2.
+For shared DIV the corresponding limit is `min(1/8,T/44)` on this grid.
+The FMA stream still sets the common depth.
 The [capacity sweep](../../../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/)
 overrides `FP_TAG_BITS` on the isolated core. The cluster fixes it at three.
 The independent-rate column assumes enough distinct destinations and no
@@ -136,7 +171,8 @@ opcode check. The adapter decodes the FP suboperation combinationally.
 | --- | --- | --- |
 | Tag, destination and exception policy | Start chooses the lowest free tag and captures `{wid:3, rd:5, mask:8, fp:1, accrue:1}`. | Keep live across all queues. Accepted WB at `w` clears only its own tag. No same-edge recycle. A different free tag can issue on `w`. A full pool at `w` first admits at `w+1`. |
 | Request | Start samples all operands, decoded operation, format, resolved rounding and tag. | Hold until STD input fire. The old request can transfer on the edge that captures its replacement. |
-| Serializer / shared response | STD output transfers into the response register if empty or the old response transfers. | When full and blocked, keep data, flags and tag unchanged. Backpressure propagates into the per-class buffers and their enables. No early scoreboard clear on arithmetic completion. |
+| Serializer | Use one tag and stable operands for every batch. Advance only when enabled. | Ready marks the final input batch. A stalled serializer holds all partial results and mask information. |
+| Shared response | The Vortex round-robin arbiter feeds `OUT_BUF=3`, a registered head plus one skid entry. | An empty skid slot can capture another winner while the head stalls. A full buffer can pop but cannot refill on that edge because ready is registered. Head data, flags and tag stay stable until accepted. Neither capture frees the tag. |
 | Register and CSR | The tag covers the entire destination register for the issuing warp, even with a partial mask. | WB writes exactly the captured lanes. It also ORs the active-lane flags and sets FS Dirty. A dependent use, overwrite or ordered CSR can execute from `w+1`. |
 
 ## Dependencies and progress
@@ -167,6 +203,8 @@ opcode check. The adapter decodes the FP suboperation combinationally.
   A waiter cannot acquire a new dependency while holding its PC. No peer
   can pass it twice. Non-FP work remains eligible. This avoids repeatedly
   missing a periodic free slot at the same point in the fetch rotation.
+  During FPGA serialization skip other recorded waiters in the fetch
+  rotation until their turn. A new nonwaiting warp can still run.
 - Each file retains **one** masked eight-lane write port. The
   [arbiter](../../../../rtl/openbpu4/baseline/openbpu4_wb_arbiter.sv) rotates
   a one-hot preference on each grant. If the preferred client is absent,
@@ -175,8 +213,8 @@ opcode check. The adapter decodes the FP suboperation combinationally.
 
 | Port | Service and fallback order |
 | --- | --- |
-| X | A non-retryable AMO pulse wins first. After losing to a writeback, a ready one-cycle integer writer holds execute and reserves the next unpaused, non-AMO edge. Otherwise rotate among async window, SMEM, GMEM, integer DIV, FP and synchronous command retirement. Rotate separately among eight retiring warps. |
-| F | Rotate among FP, SMEM, GMEM and window. X and F can transfer together. The one FP response register supplies at most one of them. |
+| X | A non-retryable AMO pulse wins first. A pending MUL takes the next available edge and holds fetch until granted. After losing to a writeback, a ready one-cycle integer writer holds execute and reserves the next unpaused, non-AMO edge. Otherwise rotate among async window, SMEM, GMEM, integer DIV, FP and synchronous command retirement. Rotate separately among eight retiring warps. |
+| F | Rotate among FP, SMEM, GMEM and window. X and F can transfer together. The FP response head supplies at most one of them. |
 
 A paused scheduler lets writebacks drain, including the X port during a
 pending retry. The retry cannot claim consecutive service edges after a
@@ -194,26 +232,30 @@ The completion PC outside a CTA cannot assert idle with a live tag.
 Normal teardown preserves the pre-existing register and CSR lifetime.
 Software initializes registers and sets or clears accrued flags as needed.
 
-On a [cluster fault or timeout](../top/openbpu4_cluster_top.md), the local
-synchronous reset wins on the detection edge. Suppress both RF write
-enables, flush all STD valids, request and response valid, tag ownership,
-admission waiters, writeback arbitration state and per-warp CSRs. Payload
-arrays need no reset. There is no external FP return after reset.
-Discard the failed launch and drain accepted AXI traffic independently.
+On a [cluster fault or timeout](../top/openbpu4_cluster_top.md) at `e`,
+`cancel_i` suppresses X and F writes immediately. Local bookkeeping on
+that edge cannot publish a CTA or survive the synchronous reset on `e+1`.
+That reset invalidates all STD pipelines, both response slots, the input,
+tags, waiters, pending MUL, writeback preferences and per-warp CSRs.
+Data arrays need no reset. Accepted AXI traffic drains independently.
 No abandoned result can acquire a new CTA's tag or raise a late flag.
 
 ## Predicted cost and verification
 
-Relative to the single-operation adapter, replace 17 destination bits
-with 152 bits including validity and flag policy. Add 512 bits for a
-separate result, two three-bit local tags and two additional tag bits at
-each of `12+32+6+2+4×2=60` upstream storage positions. Request and response
-valid replace two FSM bits and the flag latch stays five bits. Add 11 bits
-for pending admission and cursor, 18 for the three rotating preferences and
-one for integer retry. This gives **803 additional logical state bits per
-core** before synthesis, counting the old tied tag as one source bit.
-Physical cost depends on constant removal, shift-register mapping and RF
-replication. Arithmetic, RF access counts and tensor pipelines are unchanged.
+The logical allocation per core includes 152 bits for the live table,
+an eight-lane three-source operand register (1,536 data bits), its
+three-bit tag, and two shared response entries. Each entry carries
+512 result bits, five flag bits, a flag enable and a three-bit tag
+(521 bits before stream control or arbiter metadata). Admission uses
+an eight-bit waiter map and a three-bit cursor. The write ports use
+18 rotating preference bits and a retry bit. These counts describe logical payloads only. PE sharing removes seven
+of eight fully unrolled FP64 SRT pipelines and half of the FMA, conversion
+and miscellaneous datapaths on U250. It adds operand selection and partial
+result assembly. The three two-batch classes omit their private output
+queues. The shared response queue cuts the combinational path from
+writeback through the serializer enable back to issue. Neither profile
+adds RF ports. Check actual LUT, FF, DSP and routing cost with the target
+toolchain and placement constraints.
 
 Check the eight comparisons and busy-mask decode into issue, the destination
 mux through port selection, and WBU backpressure into the

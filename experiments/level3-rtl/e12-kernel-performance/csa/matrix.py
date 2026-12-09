@@ -81,18 +81,36 @@ def cases():
                     yield "full", f"p{cores}q{rows}k{kib}_{arm}", spec
 
 
+def selected(suite):
+    """Calibration overlaps the edge and full groups. Keep their case definitions shared."""
+    for group, name, spec in cases():
+        if suite == "calibration":
+            if name in ("native_edge", "idx_edge") or (
+                    group == "full" and name.startswith(("p2", "p4", "p1q2k128_", "p1q3k128_"))):
+                yield name, spec
+        elif suite in ("all", group):
+            yield name, spec
+
+
+def check_calibration(data):
+    expected = {name for name, _ in selected("calibration")}
+    if not data["build_inventory"] or {run["name"] for run in data["runs"]} != expected:
+        raise ValueError("calibration requires the selected cases from one fresh matrix build")
+    if len(data["comparisons"]) != 24 or {x["arm"] for x in data["holdout"]} != {
+            "native", "serial", "idx"}:
+        raise ValueError("missing production comparison or holdout")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--suite", choices=("edge", "index", "full", "all"), default="all")
+    parser.add_argument("--suite", choices=("edge", "index", "full", "calibration", "all"), default="all")
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args()
     commands = []
-    for suite, name, spec in cases():
-        if args.suite not in ("all", suite):
-            continue
+    for name, spec in selected(args.suite):
         cmd = [sys.executable, str(HERE / "replay.py"), str(args.build),
                str(args.output / name), *spec.split()]
         if args.plan:
@@ -105,7 +123,9 @@ def main():
         futures = [pool.submit(subprocess.run, cmd, check=True) for cmd in commands]
         for future in concurrent.futures.as_completed(futures):
             print("PASS", future.result().args[3], flush=True)
-    analyze(args.output)
+    data = analyze(args.output)
+    if args.suite == "calibration":
+        check_calibration(data)
 
 
 if __name__ == "__main__":

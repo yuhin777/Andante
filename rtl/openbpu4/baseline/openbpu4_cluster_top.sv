@@ -63,7 +63,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
 );
   typedef logic [NUM_CORES-1:0] Cores;
   Cores lock_req, lock_ready, flush_done, lock_release, global_store, grant, picked;
-  logic paused, flush, core_rst_n, abort_run;
+  logic paused, flush, core_rst_n, abort_run, kill_now, abort_reset_seen_q;
   Cores core_idle, saved_idle_q;
   Cores idx_rd_req_valid, idx_rd_req_ready, idx_rd_rsp_valid, idx_rd_rsp_ready;
   idx_l2_rd_req_t [NUM_CORES-1:0] idx_rd_req;
@@ -290,8 +290,14 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       fault_addr = preload_err_addr_i;
     end
   end
-  assign abort_run = !launch_clear_i && (fault != 0 || first_err_o != 0);
-  assign core_rst_n = rst_n && core_run_en_i && !launch_clear_i && !abort_run;
+  // Stop externally visible effects on the detecting edge. Only the
+  // registered failure drives the distributed synchronous core resets.
+  // Fault classification and hart/address priority are off both paths.
+  assign kill_now = preload_err_valid_i ||
+                    (running && ((deadline && !normal) || l2_axi_err_valid_o ||
+                                 (|idx_error) || (|errors)));
+  assign abort_run = !launch_clear_i && (kill_now || first_err_o != 0);
+  assign core_rst_n = rst_n && core_run_en_i && !launch_clear_i && first_err_o == 0;
 
   always_ff @(posedge clk) begin
     if (!rst_n || launch_clear_i) begin
@@ -302,6 +308,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       err_core_id_o <= '0;
       elapsed_cycles_o <= '0;
       started_q <= 1'b0;
+      abort_reset_seen_q <= 1'b0;
       saved_idle_q <= '0;
       saved_engines_q <= '0;
     end else if (!cluster_done_o) begin
@@ -310,7 +317,9 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       if (running) started_q <= 1'b1;
       if (running || started_q) elapsed_cycles_o <= elapsed_cycles_o + 1'b1;
       if (first_err_o != 0) begin
-        if (drained) cluster_done_o <= 1'b1;
+        // Sample drain and idle only after a full edge of local reset.
+        abort_reset_seen_q <= 1'b1;
+        if (abort_reset_seen_q && drained) cluster_done_o <= 1'b1;
       end else if (fault != 0) begin
         first_err_o <= fault;
         err_addr_o <= fault_addr;
@@ -325,6 +334,10 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     assert (DOT_P == 2 || DOT_P == 4);
   end
   always_ff @(posedge clk) if (rst_n) begin
+    assert (kill_now == (fault != 0));
+    if (abort_run) assert (!(|perf_release));
+    if (first_err_o != 0) assert (!core_rst_n);
+    if (cluster_done_o && first_err_o != 0) assert (abort_reset_seen_q);
     if (launch_clear_i) assert (drained && !abort_run && !core_run_en_i);
     if (abort_run || !core_run_en_i) begin
       assert (!(|(idx_rd_req_valid & idx_rd_req_ready)));

@@ -155,8 +155,11 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   logic [17+32*DOT_P-1:0] idx_fp4_rsp;
 
   if (ENABLE_IDX) begin : gen_idx
+    // The optional IDX leaves cancel even private bank ownership and
+    // outstanding probes on the fault edge. Keep this reset local to IDX.
     openbpu4_idx_top #(.DOT_P(DOT_P)) u_idx (
-      .clk, .rst_n, .platform_rst_n, .launch_clear_i, .abort_i, .cta_active_i, .cta_clear,
+      .clk, .rst_n(rst_n && !abort_i), .platform_rst_n, .launch_clear_i,
+      .abort_i, .cta_active_i, .cta_clear,
       .ddr_bytes_i, .idx_probe_req, .idx_probe_done, .idx_probe_ok, .idx_probe_abort,
       .idx_start_valid, .idx_start, .idx_busy_o(idx_busy), .idx_drained_o(idx_drained),
       .idx_arrive_valid, .idx_arrive_slot, .idx_smem_rd_req_valid, .idx_smem_rd_req_ready,
@@ -194,13 +197,15 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     assign idx_totals_o = '0;
   end
 
+  // A failed second visit must neither return success nor acquire the
+  // barrier lock. Cancel both ends with the same edge as the IDX leaves.
   openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) u_cmd_router (
     .idx_probe_req, .idx_probe_done, .idx_probe_ok, .idx_start_valid, .idx_start,
     .idx_probe_abort, .idx_busy_i(idx_busy), .idx_drained_i(idx_drained), .dot_empty_i(dot_empty),
     .idx_claimable_i(idx_claimable), .bar_parity_i(bar_parity), .idx_locked_i(idx_locked),
     .idx_step1_reject_o(idx_step1_reject), .idx_pending_o(idx_pending),
     .clk,
-    .rst_n,
+    .rst_n(rst_n && !(ENABLE_IDX && abort_i)),
     .ddr_bytes_i,
     .req_valid,
     .req_ready,
@@ -270,7 +275,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .idx_claimable_o(idx_claimable), .bar_parity_o(bar_parity), .idx_locked_o(idx_locked),
     .idx_waiter_wake_o(idx_waiter_wake),
     .clk,
-    .rst_n,
+    .rst_n(rst_n && !(ENABLE_IDX && abort_i)),
     .cta_clear,
     .bar_router_req_valid,
     .bar_router_req,
@@ -343,7 +348,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .idx_smem_rd_rsp_valid, .idx_smem_rd_rsp, .idx_smem_wr_valid, .idx_smem_wr_ready,
     .idx_smem_wr, .idx_smem_wr_ack_valid, .idx_store_o,
     .clk,
-    .rst_n,
+    .rst_n(rst_n && !abort_i),
     .tc_smem_rd_req_valid,
     .tc_smem_rd_req_ready,
     .tc_smem_rd_req,
@@ -452,6 +457,13 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     events_o.mma_window_cycles = 32'(mma_any_live && win_active.busy);
   end
 `ifndef SYNTHESIS
+  if (ENABLE_IDX) begin : gen_abort_checks
+    assert property (@(posedge clk) disable iff (!platform_rst_n || launch_clear_i)
+      abort_i |-> !(idx_probe_req || idx_start_valid || idx_probe_abort ||
+                    idx_step1_reject || (|rsp_valid)));
+    assert property (@(posedge clk) disable iff (!platform_rst_n || launch_clear_i)
+      abort_i |=> idx_locked == '0);
+  end
   // Optional replay checks count commands at the window input, separately
   // from the register writes and the MMA overlap counters.
   int unsigned expected_ld, expected_st, loads_q, stores_q;

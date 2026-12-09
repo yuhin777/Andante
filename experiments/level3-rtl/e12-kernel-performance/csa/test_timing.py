@@ -2,6 +2,7 @@
 import unittest
 from copy import deepcopy
 
+import matrix
 import timing
 
 
@@ -22,6 +23,25 @@ def anchor(mode="idx", serial=False):
 
 
 class TimingTests(unittest.TestCase):
+    def test_calibration_selection(self):
+        all_cases = dict(matrix.selected("all"))
+        picks = dict(matrix.selected("calibration"))
+        self.assertEqual(len(all_cases), 55)
+        expected = {"native_edge", "idx_edge"}
+        for cores, histories, lengths in ((1, (128,), (2, 3)), (2, (32, 128), (1, 4)),
+                                           (4, (32, 128), (1, 8))):
+            for history in histories:
+                for rows in lengths:
+                    for arm in (("native", "idx") if rows == 1 else ("native", "idx", "serial")):
+                        expected.add(f"p{cores}q{rows}k{history}_{arm}")
+        self.assertEqual(picks, {name: all_cases[name] for name in expected})
+        data = dict(build_inventory=True, runs=[dict(name=n) for n in picks],
+                    comparisons=[{}]*24, holdout=[dict(arm=a) for a in ("native", "idx", "serial")])
+        matrix.check_calibration(data)
+        for field in ("runs", "comparisons", "holdout"):
+            with self.assertRaises(ValueError):
+                matrix.check_calibration({**data, field: data[field][:-1]})
+
     def test_terminal_gap(self):
         for mode, serial in (("native", False), ("idx", True), ("idx", False)):
             x = anchor(mode, serial)

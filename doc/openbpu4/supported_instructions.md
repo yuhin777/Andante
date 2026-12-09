@@ -18,6 +18,15 @@ All execution and synchronization namespaces are strictly core-local: warp IDs (
 | `END_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00e`, `rs1 = x0`, `rd = x0` | Each warp waits for its own FP results and accrued flags before retiring. On the final active warp of the CTA, `END_WARP` drains all core async queues (4-record MMA command queue, 8-entry MMA commit tracker, 8-entry DXA FIFO and four active transfers), TMEM register windows (`LD16`/`ST16`/`READ`), and parked barrier waits, then fires `cta_clear` to release the CTA and reset descriptor validity, barrier slots, commit state, and TMEM `valid_q` bits. |
 | Legacy `MAT4X4` | `opcode = 0x2b` | Unmapped; traps as an illegal instruction (`mcause = 2`). |
 
+### Integer multiplication
+
+`MUL`, `MULH`, `MULHSU`, `MULHU` and `MULW` capture operands on execute
+and write the active lanes on the next available fetch edge. The core
+interlocks the next instruction until that write. No software delay slot
+is required. The architectural results and `x0` suppression are unchanged.
+Both profiles execute eight logical FP lanes. The [FPGA serializer](rtl_specs/simt/openbpu4_simt_fpu.md#physical-lanes-on-u250)
+can delay younger work, including an independent operation following a divide.
+
 ### RV64F and RV64D ordering
 
 The [tagged FP unit](rtl_specs/simt/openbpu4_simt_fpu.md) preserves the

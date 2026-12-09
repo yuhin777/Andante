@@ -1,6 +1,8 @@
 // Exercise the scheduler, synchronous fetch, two RF write ports and FP
 // return path. Only the memory, router and atomic peers are testbench models.
-module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
+module tb_simt_fp import openbpu4_pkg::*; #(
+  parameter bit ENABLE_IDX = 1'b0, parameter bit SHARE_PES = 1'b0
+);
   typedef logic [31:0] insn_t;
   typedef logic [4:0] reg_t;
   typedef logic [63:0] word_t;
@@ -9,7 +11,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
   localparam word_t Two = 64'h4000_0000_0000_0000;
   localparam word_t Inf = 64'h7ff0_0000_0000_0000;
 
-  logic clk = 0, rst_n = 0, pause_i, cta_close_ack_i;
+  logic clk = 0, rst_n = 0, cancel_i = 0, pause_i, cta_close_ack_i;
   always #5 clk = !clk;
   logic [12:0] fetch_o;
   logic [3:0] error_o;
@@ -30,7 +32,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
   insn_t rom [0:8191], instr_i;
   always_ff @(posedge clk) instr_i <= rom[fetch_o];
 
-  openbpu4_simt_core #(.ENABLE_IDX(ENABLE_IDX)) dut (
+  openbpu4_simt_core #(.ENABLE_IDX(ENABLE_IDX), .SHARE_PES(SHARE_PES)) dut (
     .ddr_bytes_i(64'h10000), .req_ready('1), .req(), .rsp_ready(),
     .warp_waiting_i('0), .warp_woke_i('0), .lsu_smem_store_inflight_o(),
     .lsu_gmem_store_inflight_o(), .lsu_smem_req_ready(1'b1), .lsu_gmem_req_ready(1'b1),
@@ -70,6 +72,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
 
   task automatic reset_core;
     rst_n = 0;
+    cancel_i = 0;
     pause_i = 0;
     cta_close_ack_i = 0;
     amo_done_i = 0;
@@ -449,6 +452,62 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
     check(0, 26, 3);
   endtask
 
+  task automatic multiply;
+    reset_core();
+    start_cta(1);
+    emit(32'h0800_00b7);                    // x1 = SmemBase
+    emit(addi(2, 0, 12'hffd));              // -3
+    emit(addi(3, 0, 7));
+    emit({7'd0, 5'd0, 5'd1, 3'd3, 5'd9, 7'h2f});
+    emit({7'd1, 5'd3, 5'd2, 3'd0, 5'd4, 7'h33});
+    emit({7'd1, 5'd3, 5'd4, 3'd0, 5'd5, 7'h3b});
+    emit(addi(6, 5, 1));
+    emit({7'd1, 5'd3, 5'd4, 3'd0, 5'd0, 7'h33});
+    emit(addi(7, 0, 17));
+    emit(csr('h00a, 0, 5, 5));              // lanes 0 and 2 only
+    emit({7'd1, 5'd3, 5'd2, 3'd1, 5'd7, 7'h33});
+    emit(EndWarp);
+    // Inject a non-retryable port owner while the first product waits.
+    while (!dut.mul_valid_q) @(negedge clk);
+    amo_done_i = 1;
+    @(posedge clk);
+    assert (dut.amo_x_grant && !dut.mul_grant && !dut.available);
+    @(negedge clk);
+    amo_done_i = 0;
+    @(posedge clk);
+    assert (dut.mul_grant && dut.available && dut.x_waddr == 4);
+    @(posedge clk);
+    assert (dut.mul_start && dut.a[0] == -64'd21);
+    @(posedge clk);
+    assert (dut.mul_grant && dut.available && dut.x_waddr == 5);
+    @(posedge clk);
+    assert (dut.issue && dut.a[0] == -64'd147);
+    closed();
+    check(0, 9, 'hcafe);
+    check(0, 6, -64'd146);
+    probe = 7;
+    #1;
+    for (int i = 0; i < 8; ++i)
+      assert (xr[i] == (i inside {0, 2} ? '1 : 64'd17));
+  endtask
+
+  task automatic cancel_product;
+    reset_core();
+    start_cta(1);
+    emit(addi(2, 0, 6));
+    emit(addi(3, 0, 17));
+    emit({7'd1, 5'd2, 5'd2, 3'd0, 5'd3, 7'h33});
+    emit(EndWarp);
+    while (!dut.mul_valid_q) @(negedge clk);
+    cancel_i = 1;
+    @(posedge clk);
+    assert (rst_n && dut.mul_grant && !dut.x_we);
+    @(negedge clk);
+    reset_core();
+    assert (!dut.mul_valid_q && !dut.x_we);
+    check(0, 3, 17);
+  endtask
+
   task automatic fault_reset;
     reset_core();
     start_cta(1);
@@ -480,6 +539,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
   task automatic saturate;
     int issued[8];
     bit full, overlap;
+    int max_live;
     logic [7:0] nested;
     reset_core();
     start_cta(8);
@@ -494,6 +554,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
     emit(EndWarp);
     foreach (issued[w]) issued[w] = 0;
     full = 0;
+    max_live = 0;
     overlap = 0;
     nested = '0;
     while (!cta_close_req_o) begin
@@ -505,13 +566,18 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
           if (dut.wid != 3'(w) && pf[w][0]) overlap = 1;
       end
       if (dut.fp_start && dut.funct7 == 7'h0d) issued[dut.wid]++;
+      if (starts - returns > max_live) max_live = starts - returns;
       if (starts - returns == 8) begin
         full = 1;
         assert (!dut.fp_start);
       end
     end
     assert ((&nested) && overlap) else $fatal(1, "nested START_WARP drained peer divides");
-    assert (full && (&saw_wait) && starts == 8 * 18 && returns == starts);
+    // The FPGA divider accepts one warp per eight clocks. With a
+    // 42-cycle latency it can overlap six requests including the input.
+    assert ((SHARE_PES ? max_live == 6 : full) && (&saw_wait) &&
+            starts == 8 * 18 && returns == starts)
+      else $fatal(1, "peak=%0d waiters=%h issued=%0d returned=%0d", max_live, saw_wait, starts, returns);
     for (int w = 0; w < 8; ++w) begin
       assert (issued[w] == 16);
       for (int r = 0; r < 16; ++r)
@@ -601,6 +667,8 @@ module tb_simt_fp import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
   initial begin
     int unsigned seed;
     if (!$value$plusargs("seed=%d", seed)) seed = 32'h5be2_44b9;
+    cancel_product();
+    multiply();
     dependencies();
     collisions();
     window_lsu();
