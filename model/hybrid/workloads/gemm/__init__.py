@@ -99,6 +99,12 @@ def evaluate(hardware, calibration, inputs):
             tile_m, tile_n, tile_k = 128, 128, 32
         elif precision in ("fp16", "bf16"):
             tile_m, tile_n, tile_k = 128, 128, 64
+        elif precision == "fp8":
+            tile_m, tile_n, tile_k = 128, 128, 128
+        elif precision == "int8":
+            tile_m, tile_n, tile_k = 128, 128, 128
+        elif precision == "int4":
+            tile_m, tile_n, tile_k = 128, 128, 256
         else:
             raise ValueError(f"Unsupported precision {precision!r}")
 
@@ -113,15 +119,22 @@ def evaluate(hardware, calibration, inputs):
 
         # Calculate memory traffic (read A, B, write C)
         # Assuming optimal K-dimension tiling with reuse
-        bytes_per_elem = 2 if precision in ("fp16", "bf16") else 4
+        if precision in ("fp16", "bf16"):
+            bytes_per_elem = 2
+        elif precision in ("fp8", "int8"):
+            bytes_per_elem = 1
+        elif precision == "int4":
+            bytes_per_elem = 0.5
+        else:
+            bytes_per_elem = 4
         read_a_per_tile = tile_m * tile_k * bytes_per_elem  # Read A tile
         read_b_per_tile = tile_k * tile_n * bytes_per_elem  # Read B tile
         write_c_per_tile = tile_m * tile_n * bytes_per_elem  # Write C tile
 
         # For K-dimension tiling, A and B are read once per K-tile
         # C is read-modify-write for each K-tile except the last
-        read_bytes = (read_a_per_tile + read_b_per_tile) * num_tiles_k * num_tiles_m * num_tiles_n * batch
-        write_bytes = write_c_per_tile * num_tiles_m * num_tiles_n * batch
+        read_bytes = int((read_a_per_tile + read_b_per_tile) * num_tiles_k * num_tiles_m * num_tiles_n * batch)
+        write_bytes = int(write_c_per_tile * num_tiles_m * num_tiles_n * batch)
 
         # Build a simple GEMM DAG: single stage with tiles as work items
         # In reality, GEMM has complex pipelining, but we start with simple model

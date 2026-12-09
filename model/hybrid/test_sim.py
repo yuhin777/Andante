@@ -224,6 +224,22 @@ class TestServices(unittest.TestCase):
         self.assertGreater(index_transform_cycles(board, card, 1024, 512, 128, "tail_append", 170), 0)
         self.assertGreater(index_transform_cycles(board, card, 1024, 16, 4096, "invert_csr", 170), 0)
 
+    def test_two_stage_topk_no_merge_when_single_chunk(self):
+        # When n_cand <= 2*k, chunks=1 and stage-2 merge cost is zero.
+        board = BoardConfig.from_profile("rtx5090_sm120")
+        card = base_cal_card()
+
+        # Single-chunk case: n_cand=100, k_select=64 -> 2*eff_k=128 >= 100 -> chunks=1.
+        single = selection_cycles(board, card, 1024, 100, 64, "two_stage_topk", 170)
+
+        # Multi-chunk case: n_cand=4096, k_select=512 -> 2*eff_k=1024 < 4096 -> chunks>1.
+        multi = selection_cycles(board, card, 1024, 4096, 512, "two_stage_topk", 170)
+
+        # Single-chunk has no stage-2 merge so it must be cheaper than multi-chunk.
+        self.assertLess(single, multi)
+        # Stage-1 is still counted, so the result must be positive.
+        self.assertGreater(single, 0)
+
 
 class TestDAGSimulation(unittest.TestCase):
     def test_double_buffering_and_determinism(self):

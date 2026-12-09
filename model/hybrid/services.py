@@ -234,7 +234,10 @@ def selection_cycles(
         per_elem = require_calibration(cal, SERVICE_CALIBRATION_KEYS[mode])
         eff_k = max(1, min(k_val, n_cand))
         chunks = max(1, ceil(n_cand / max(1, 2 * eff_k)))
-        stage2_elems = n_rows * chunks * eff_k * max(1, ceil(log2(max(2, chunks))))
+        if chunks == 1:
+            stage2_elems = 0
+        else:
+            stage2_elems = n_rows * chunks * eff_k * max(1, ceil(log2(max(2, chunks))))
         total_elems = elems + stage2_elems
         return max(1, ceil((total_elems * per_elem) / active_sms))
 

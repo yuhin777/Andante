@@ -159,6 +159,63 @@ class TestGEMMWorkload(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate(job)
 
+    def test_fp8_precision_no_crash(self):
+        """fp8 precision evaluates without raising and returns a positive cycle count."""
+        inputs = {
+            'problems': [
+                {
+                    'id': 'fp8_test',
+                    'M': 256,
+                    'N': 256,
+                    'K': 256,
+                    'batch': 1,
+                    'precision': 'fp8',
+                }
+            ]
+        }
+        job = request('gemm', self.hardware, self.calibration, inputs)
+        result, _analysis = evaluate(job)
+        self.assertEqual(len(result['results']), 1)
+        self.assertGreater(result['results'][0]['cycles']['complete'], 0)
+
+    def test_int8_precision_no_crash(self):
+        """int8 precision evaluates without raising and returns a positive cycle count."""
+        inputs = {
+            'problems': [
+                {
+                    'id': 'int8_test',
+                    'M': 256,
+                    'N': 256,
+                    'K': 256,
+                    'batch': 1,
+                    'precision': 'int8',
+                }
+            ]
+        }
+        job = request('gemm', self.hardware, self.calibration, inputs)
+        result, _analysis = evaluate(job)
+        self.assertEqual(len(result['results']), 1)
+        self.assertGreater(result['results'][0]['cycles']['complete'], 0)
+
+    def test_int4_precision_no_crash(self):
+        """int4 precision evaluates without raising and returns a positive cycle count."""
+        inputs = {
+            'problems': [
+                {
+                    'id': 'int4_test',
+                    'M': 256,
+                    'N': 256,
+                    'K': 256,
+                    'batch': 1,
+                    'precision': 'int4',
+                }
+            ]
+        }
+        job = request('gemm', self.hardware, self.calibration, inputs)
+        result, _analysis = evaluate(job)
+        self.assertEqual(len(result['results']), 1)
+        self.assertGreater(result['results'][0]['cycles']['complete'], 0)
+
     def test_invalid_dimensions(self):
         """Test that invalid dimensions raise errors."""
         # Zero dimension
