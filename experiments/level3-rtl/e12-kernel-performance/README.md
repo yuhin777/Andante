@@ -8,6 +8,10 @@ For baseline and Andante, record the three timestamps, both elapsed cycle counts
 
 Use the [SIMT microbenchmarks](simt-fpu/) for matched instruction streams and tag sensitivity on the eight-lane core. The [analytical model](openbpu4_cycles.py) estimates prepared-input operator costs under the [documented schedules](../../../doc/andante-openbpu4/analysis.md). Neither exercise supplies complete-operator timing.
 
+## OpenBPU4 CSA
+
+Use the [executable native and IDX replays](csa/) to measure prepared-input CSA, including exact 64-head selection and the shared BF16 consumer. The [calibration procedure](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) separates the observed launch, sparse interval and two-wave extrapolation. The earlier analytical CSA schedule remains available for comparison.
+
 ## Paired operator replays
 
 At final context lengths of 32 and 128 Ki original tokens, run the following cases on the fastest legal two-native-core schedule and on Andante. Use the same sequence positions and causal bounds for both. A prefill case uses the last 128 consecutive queries of one sequence. A decode case starts with a populated cache and computes only the final query. Report completed query positions over all required heads. Keep independent-sequence throughput as a separate measurement.

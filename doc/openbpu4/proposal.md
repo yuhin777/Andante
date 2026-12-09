@@ -64,6 +64,14 @@ lane, a separate synchronous low-word F window read and one write per file.
 The separate [seven-stage IDX arithmetic](../andante-openbpu4/rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline)
 keeps II 1. Native K64 offers retain strict priority over IDX.
 
+The [native CSA kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/)
+uses these units without an ISA change. It places eight Keys in A and
+32 heads in B, so each lane can read 16 heads directly from a window.
+[Software barriers](../andante-openbpu4/supported_instructions.md#44-executable-csa-schedule)
+separate Key-panel reuse after MMA completion from result reuse after
+every reader finishes. One producer and four workers fit within a CTA.
+The same native image also runs on an IDX-enabled build.
+
 ### Paired dot units and M8 MMA shapes
 
 Each core owns `P` paired `(wide K16, scaled K64)` dot units (`P = 4` on `OpenBPU4SimConfig`, `P = 2` on `OpenBPU4FPGAConfig`) feeding a shared `128 B` slice assembler. The `wide K16` datapath implements [BF16/FP16 decode, align, reduce and pack](../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack) with runtime 1-bit dtype selection (`BF16` or `FP16`) producing an `FP32` result. The `MXFP4 K64` datapath implements [scaled FP4 arithmetic](../allegro/rtl_specs/dot/blackwell_fp4_dot.md), reducing two `K32` `UE8M0` scale groups (`K0–31` in bits `[7:0]`, `K32–63` in bits `[15:8]`) per `K64` vector into `FP32`. Both profiles execute the identical architectural `M8` shapes defined in [supported instructions](supported_instructions.md):

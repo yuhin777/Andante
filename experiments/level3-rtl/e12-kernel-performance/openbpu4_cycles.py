@@ -255,5 +255,20 @@ def report():
 
 
 if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--csa-rtl", type=Path, help="calibrate with verified E12 replay directories")
+    args = parser.parse_args()
     check()
-    report()
+    if args.csa_rtl:
+        from csa.timing import analyze
+        calibration = analyze(args.csa_rtl)
+        for row in calibration["holdout"]:
+            print("Holdout", row)
+        for row in calibration["comparisons"]:
+            print(row)
+    else:
+        print("Analytical reference. Use --csa-rtl for the executable CSA schedule.")
+        report()

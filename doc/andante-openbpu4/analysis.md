@@ -6,7 +6,15 @@ These are three different kinds of numbers.
 
 - **Structural peaks and floors** follow from [the ISA](../openbpu4/supported_instructions.md) and [module specifications](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index). They exclude unpromised service.
 - **Predictions** use the explicit service and software costs in sections 4–7. The [executable arithmetic](model.md) reproduces every scenario. Change the constants to test a different implementation.
-- **Measurements** of the complete E12 operator are pending. The [register-only RTL microbenchmarks](../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/) test FP issue and dependency behavior. Their timing, [SM120 calibration](../../model/hybrid/workloads/csa/baseline.md) and historical 32-lane replay time are excluded from the operator estimates.
+- **Measurements** of the prepared CSA path come from [full-cluster replays](../../experiments/level3-rtl/e12-kernel-performance/csa/). Upstream preparation and the complete E12 operator remain outside those measurements. The [register-only RTL microbenchmarks](../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/) test FP issue and dependency behavior. Their timing, [SM120 calibration](../../model/hybrid/workloads/csa/baseline.md) and historical 32-lane replay time are excluded from the operator estimates.
+
+### Executable CSA alternative
+
+Use the [replay-calibrated model](model.md#replay-calibrated-csa-model) when assessing the [optimized native kernel](supported_instructions.md#44-executable-csa-schedule). The old CSA rows in sections 5–7 provide a historical reference for the former 128-Key staging and repeated 256-Key merge assumptions. They should not be used as the expected speedup of the executable kernel.
+
+The direct schedule issues 32 M8N32K64 commands for 64 Keys, with a dot issue floor of `8192/P` clocks. Eight eight-Key packets need four windows each. A packet initializes four sums and performs `4 × (16 MAX + 8 MUL + 8 FMA + 8 ADD)` plus three final additions, or 167 warp FP instructions. The four sums preserve the required order. Per block the workers therefore issue 1,336 FP instructions, 512 scalar weight loads, 32 windows and eight score stores. Including just these instructions, 32 MMA requests, eight scale reads, 16 scale moves and one scale window gives a second floor of `2 × 1945 = 3890` clocks at one instruction every two clocks. Use the larger of the two floors. Both omit loop control, packet addressing, joins, uncovered memory latency, scoreboard hazards and the selector. A larger worker count cannot raise the single issue ceiling.
+
+The previous model summed long chains of dot, window, scratch-store and scalar costs. With two D banks the native producer can work on one block while independent workers read and reduce the preceding block. The direct variant removes the intermediate dot stores and quartet shuffles. Its cost includes the once-per-row Q gather, weight loads, the score workspace and a variable number of radix passes. The selector can terminate on an exact prefix or compact to a smaller list. A new score distribution can alter its cost even at fixed length. Use true score-ready, selection, QK, softmax, PV and output events to calibrate both sides. Keep the simultaneous-fire counters as evidence of overlap and count each elapsed edge only once.
 
 ## 1. Work and issue floors
 
@@ -211,7 +219,7 @@ B_M = 96 + D(Q,d) + w(ST + SA) + Train(J/128,L_B,U_B) + 36 ceil(R/2)
 
 The lane-local Top-15 budget allows two scans of 15 retained entries and two control or append steps, at 12 clocks per step for integer rank comparison, ID maintenance and SMEM. Append the forced block last. This is a software estimate, independent of the IDX selector. On Sim at 128 Ki with 32 rows, `L_B=1136`, `U_B=6560` and `B_M=704+1136+1023 × 6560+576=6713296`. FPGA gives `L_B=592`, `U_B=8608` and `B_M=8807720`.
 
-**CSA.** Score eight Q groups in two waves using one 128-Key buffer, eight A windows and two B windows. Read 64 result windows into 1,024 vector stores at four cycles each. Pad compute to `b=ceil(J/128)` blocks. Process four independent token pairs together, with four lanes per token. Each of the eight head groups covers one even/odd pair per lane. Batch the eight ReLUs, then interleave the four MUL → MADD → ADD chains, preserving the accumulation order across groups. Allow 24 clocks per token pair and head group for loads, bank replay and control. Two XOR shuffles per pair cross the integer file, with a move each way and one ADD per round. Include one final rank move and 16 clocks per pair for integer shuffles, ranking and stores.
+**CSA reference from PR #45.** Score eight Q groups in two waves using one 128-Key buffer, eight A windows and two B windows. Read 64 result windows into 1,024 vector stores at four cycles each. Pad compute to `b=ceil(J/128)` blocks. Process four independent token pairs together, with four lanes per token. Each of the eight head groups covers one even/odd pair per lane. Batch the eight ReLUs, then interleave the four MUL → MADD → ADD chains, preserving the accumulation order across groups. Allow 24 clocks per token pair and head group for loads, bank replay and control. Two XOR shuffles per pair cross the integer file, with a move each way and one ADD per round. Include one final rank move and 16 clocks per pair for integer shuffles, ranking and stores.
 
 ```text
 PAIR4 = N(8) + A(4,3) + 4 × 24 = 170
@@ -302,6 +310,8 @@ flowchart LR
 For MSA Sim 128 Ki prefill the isolated native job costs `6713296+31292672` cycles. In mixed service the next scan takes 2,359,552 cycles and attention takes 35,536,128. The pair estimate is `2359552 + ceil(31292672 × (35536128−2359552)/35536128) = 31574432`. Four jobs give `X=4 × 96+2228216+3 × 31574432+31292672=128244568`. The matched native estimate is `4 × 38005968=152023872`. A one-job core has zero mixed intervals. FPGA MSA decode has one because a second independent KV stream resides on each core.
 
 ### Predicted prepared-path time
+
+The CSA entries below price the pre-optimization reference. Use [measured anchors](model.md#forecast-from-two-measured-waves) for the current native implementation.
 
 All times below are **million core clocks on the critical path**, rounded to three decimals. Each row covers all required heads and positions. `P128` here means the final 128-query prefill, `D1` the final one-query decode. `B/X` compares to the costed native schedule. `F/X` uses an optimistic serial native control with the **entire** index stage replaced by `max(padded native issue, 2n × index lines)`, retaining the same attention. Its memory term assumes distinct cold lines. This tests sensitivity to cheap software. An interleaved or cache-sharing kernel can do better. `S/X` can be computed directly to isolate overlap.
 

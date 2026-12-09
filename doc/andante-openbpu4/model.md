@@ -1,5 +1,44 @@
 # Reproducing the cycle estimates
 
+## Replay-calibrated CSA model
+
+Use this path for the [executable native and IDX schedules](supported_instructions.md#44-executable-csa-schedule). The cost model from PR #45 remains available below to explain the change in assumptions. Its retained-batch Top-512 estimate does not price the new global radix search.
+
+Run the [E12 replay matrix](../../experiments/level3-rtl/e12-kernel-performance/csa/) on ICT 32. Point the model at the directory containing the completed per-case directories.
+
+```sh
+python3 experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py --csa-rtl "$RUNS"
+python3 experiments/level3-rtl/e12-kernel-performance/csa/timing.py "$RUNS" --json
+```
+
+The [trace reader](../../experiments/level3-rtl/e12-kernel-performance/csa/timing.py) checks file hashes, validation results, causal Key counts, native packet counts, IDX read, rank, merge, publication and dot counts, common K16 work and stage ordering. It compares runs only at equal input hashes, software sources, host oracle, linked attention bytes, active positions and cluster size. Serialized and overlapped IDX use the same simulator binary. The matrix archives the RTL file-list hashes, packaged Vortex hash and executable identities in `build.json`. The one-core P=4 replay isolates software choices. Use the production two- and four-core runs for cluster comparisons. The measurement includes the fixed AXI stalls specified by the replay. It gives cycles at one common clock, without a frequency or power assumption.
+
+### Observed boundaries
+
+- `launch` covers core enable through the cluster completion and memory drain. It includes software setup, score spill, selected-ID diagnostics, result writes, CTA transitions and idle-hart participation. Host fixture generation, IRAM preload, upstream projections, cache compression and host readback lie outside this interval.
+- `sparse` spans the first accepted native or IDX K64 beat through the final accepted attention output or LSE store at the core's global interface, inclusive. Take the earliest start and latest end over active harts. Keep the later memory drain in `launch`. A score-only case has no sparse output endpoint.
+- Native `score` spans the owner's row setup through the score-ready marker after all worker fences. `mma_span`, optional `reader_span` and `worker_span` overlap. The producer span ends at return after the MMA drain. The reader span ends at its final join code. The worker span runs from the first ready packet to the last worker’s global-fence issue. The owner’s score-ready marker also includes fence completion and the final join. `topk` covers the selector call. The probe also counts actual cycles in which a worker launches FP work while a K64 beat transfers, a window is busy, or both. No interval union is inferred by summing the spans.
+- IDX `score_select` runs from the first dot to the actual final list acknowledgement. The wait-return marker can lag a completed publication. Report the admit, Key, dot, rank, selector close and merge, SMEM grant, acknowledgement and arrival spans for each job. The K16 and IDX K64 simultaneous-fire count measures a stricter event than attention and scan lifetimes overlapping. The intersection is time with both stages live. Only a paired comparison measures clocks saved.
+- In both arms, `attention` starts at the common routine and ends at its return marker. It partitions exactly into setup/translation and four batches of QK, softmax including LSE and normalization, PV, and output including loop control. PC markers use issue edges and half-open intervals. The final sparse store can precede the return marker.
+
+For a causal sequence, measure `B` on native hardware, `S` with serialized IDX and `X` with one-job lookahead. Report `B/S`, `S/X` and `B/X` at identical boundaries. A single-row decode has no next job. Only the normal IDX entry is measured for decode. It skips lookahead after a last-row branch. Recompute both arms whenever the shared consumer changes.
+
+### Forecast from two measured waves
+
+For each context and each cluster configuration, run two consecutive rows per hart. Let `d` be the hart's first K64 offset from the earliest cluster K64, `F` the time from that hart's first K64 to its first attention start, `G` the interval between its two attention starts, and `D` the interval from its second attention start through its last output acceptance. For `t` rows per hart the prediction in sparse clocks is
+
+```text
+T(t) = max_h [ d_h + F_h + (t − 1) G_h + D_h + adjustment_h ]
+```
+
+Each arm gets its own measured fill, gap and drain. In particular `G_X` already contains concurrent memory contention and any exposed tail of the next scan. The first join includes submission of the second job. The final join skips submission, so repeating only that terminal gap would omit the cost of later submissions. Estimate a submission from the difference of the first and second join-return to ID-export intervals. Add `(t−2)` times that estimate to X. Never apply a second overlap credit. With two rows per hart, the model must reproduce the measured sparse interval exactly. This identity checks the timing boundaries only. Use a separate three-row P=4 single-core run at 128 Ki to test each two-row fit against a measured interior interval. It tests short-run extrapolation on that geometry. Cluster skew and longer cache histories remain outside that check.
+
+For the last 128 queries at 32 or 128 Ki, recompute `J=floor((q+1)/4)` at every position. All rows still issue the same number of 64-Key native panels. Scale the observed Top-512 interval by the ratio of live eight-Key vector counts. On IDX scale the observed first-to-last dot span by the change in 16-Key group count. Limit any saving to the part of the scan exposed after the previous attention. Use the first measured row for fill and the second for steady state. Leave the common consumer at its observed service. The calibration predicts a repeated two-wave schedule. It does not capture a change in score distribution, digit cutoff, cache state, inter-hart skew or later-wave contention. Keep a continuous 128-query run separate from this forecast. A change of geometry, AXI service, precision or workload requires new anchors.
+
+Calibrated numbers, per-case event traces and validation artifacts belong in the main checkout's local E12 results. No fitted cycle or speedup constant is an input to the checked-in model.
+
+## Analytical reference from PR #45
+
 Run the [Python 3 model](../../experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py) from the repository root. It uses only the standard library and writes analytical predictions to standard output. No timing measurements are inputs.
 
 ```sh
@@ -8,7 +47,7 @@ python3 experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py
 
 The model checks the [FP schedule](analysis.md#scalar-service) against a separate issue-by-issue recurrence. It tracks each chain's next readable edge and each of eight tags' first free edge. It also checks direct append and the first cutoff batch in Top-512, equal consumer savings in both serialized arms and the absence of overlap for one job. These are formula checks. The [verification plan](verification.md) describes the RTL and kernel evidence needed to replace the assumptions.
 
-## Reading the output
+### Reading the analytical output
 
 - `M` and `C` denote MSA and CSA. The next fields are core count (also native dot width), prefill `P` or decode `D`, and final context in Ki tokens. Times are integer core clocks.
 - `B`, `S` and `X` give matched native, serialized IDX and overlapped IDX time. `F` replaces native indexing with its padded issue or independent cold-read floor, whichever is larger. It omits all native reduction and selection overhead. `fixed` keeps both clients at mixed service throughout a pair.
@@ -16,7 +55,7 @@ The model checks the [FP schedule](analysis.md#scalar-service) against a separat
 - `B/X`, `F/X` and `S/X` isolate the three [comparisons](analysis.md#6-fill-steady-state-and-drain). `0cdb125 B, X` uses the old one-outstanding RTL's single-warp issue gaps. `historical B, X` uses the former 18/38/12/8 per-instruction estimates. Both sensitivities keep the **same revised software**, including vectorized native selection.
 - `width`, `variant`, `rows` and `long` correspond to the [sensitivity study](analysis.md#sensitivity). A narrower logical Indexer repacks lane indices and reduction routing and issues more chunks. Native dots and attention retain the physical width. Merely masking physical lanes would drop work. A single slot serializes Key refill and use. `slow=2` doubles request spacing.
 
-## Scope and changes
+### Scope of the reference
 
 `wave` prices one homogeneous batch from first issue until the last result is readable. `software` groups independent chains and charges explicit drains between batches. `native` and `attention` use the same prices in every arm. `scan` retains the dedicated IDX rates. `predict` combines the stages using the [mixed-service rule](analysis.md#6-fill-steady-state-and-drain). Change issue cadence, completion gaps, buffering or workload grouping only with corresponding changes to the schedule and its checks. A smaller tag table may require splitting batches.
 
