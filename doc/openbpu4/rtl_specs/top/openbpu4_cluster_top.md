@@ -21,7 +21,8 @@ Top-level cluster RTL specification parameterizing both OpenBPU4 cluster profile
 | `m_axi_aw*`, `m_axi_w*`, `m_axi_b*` | Output / Input | `512`-bit AXI4 (`AWID[3:0]`, `AWADDR[63:0]`) | `DDR[0]` via `openbpu4_u250_wrapper` | Write master (`16` IDs, `AWLEN=0`, `WLAST=1`, `WSTRB[63:0]`) driven by `openbpu4_l2_cache`. |
 | `cluster_done_o` | Output | `1` bit | `openbpu4_u250_wrapper` | Latched after [normal or failed drain](#u250-wrapper). Read `first_err_o` to distinguish the outcome. |
 | `first_err_o`, `err_core_id_o`, `err_addr_o` | Output | `4`, `clog2(NUM_CORES)`, `64` bits | `openbpu4_u250_wrapper` | Latched once per run under [fault priority and address rules](#u250-wrapper). |
-| `perf_counters_o` | Output | Synthesizable counter bundle | `openbpu4_u250_wrapper` | Per-CTA latched and cumulative E14 counters (CTA releases, L2 hit/miss, DXA, dot beats, D words, barriers, overlap). |
+| `perf_counters_o` | Output | `core_perf_t` per core | `openbpu4_u250_wrapper` | Cumulative E14 counters for the current launch. |
+| `per_cta_snapshot_o` | Output | `core_perf_t` per core | `openbpu4_u250_wrapper` | E14 counters for the last CTA released on each core. |
 
 ```mermaid
 flowchart TB
@@ -75,7 +76,7 @@ All `12` OpenBPU4 modules follow one uniform clocking, handshake, and packing co
 
 3. **CTA lifecycle (`START_WARP` / `END_WARP` -> `cta_clear`):**
    - `START_WARP` launches `W = (rs1 <= 1) ? 1 : rs1` warps (`1..8`) when no CTA is active (`!cta_active_q`), initializing `SIMTMASK = 8'hFF` and assigning `THREAD_BASEID = 8 * wid` (`0..56`). A uniform `rs1 > 8` or nested `START_WARP` advances PC without allocating a CTA.
-   - Intermediate warps retiring via `END_WARP` deactivate independently (`warp_active_q[wid] <= 0`). When the final active warp retires via `END_WARP`, `simt_core` asserts `cta_close_req` to `openbpu4_cmd_router`, which waits for all core async engines, fabrics, and pending window/barrier waiters to drain, latches per-CTA E14 performance snapshots, and pulses `cta_clear` for `1` cycle—synchronously clearing TMEM `valid_q[3:0][511:0]`, DXA `dxa_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), and all `16` barrier slots + `8` waiter entries before acknowledging `cta_close_ack`.
+   - Intermediate warps retiring via `END_WARP` deactivate independently. When the final active warp retires, `simt_core` asserts `cta_close_req` and keeps `cta_active_o` high through drain. Once all core async engines, fabrics and pending window/barrier waiters have drained, the command router registers `cta_clear` and `cta_close_ack` high for one cycle. On the next edge, the core samples both pulses, latches the CTA snapshot and clears TMEM `valid_q[3:0][511:0]`, DXA `dxa_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), all 16 barrier slots and 8 waiter entries.
 
 <a id="memory-map"></a>
 
@@ -101,7 +102,8 @@ Every core operates on a unified 64-bit physical address space across instructio
 Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parameter int HART_ID = 0, parameter int DOT_P = 4)` contains four core-local subsystems (`56 RAMB36` primary SRAM budget per core on U250):
 
 1. **`openbpu4_iram` (`32 KiB`, `4,096 × 64b`, `8 RAMB36`):** Synchronous instruction memory preloaded from `code_buffer` during `!core_run_en_i`, read-only during execution at `[0x8000_0000, 0x8000_8000)`.
-2. **`openbpu4_simt_core` (`NutCore`-derived RV64IMAFD_Zicsr, `SIMT_Width = 8`, `Warp_Max = 8`):**
+2. **`openbpu4_simt_core` (RV64IMAFD_Zicsr, `SIMT_Width = 8`, `Warp_Max = 8`):**
+   - One eight-lane Vortex `VX_fpu_std` accepts one scalar FP warp instruction at a time. Capture the mask, operands and resolved rounding mode on issue. Hold the issuing warp until writeback accepts the result and ORs the active lanes' exception flags into that warp's `fcsr`. Another FP instruction can issue on the following edge. Tensor dot units are independent of this FPU.
    - Exposes `mhartid` (`0xf14`) = `HART_ID` (`0..3` SIM / `0..1` FPGA), `THREAD_BASEID` (`0x00e`) = `8 * wid`, `LANE_ID`, and `SIMTMASK` (`0x00a`, reset/entry `8'hFF`; `8'h00` executes ALU/FPU/LSU/`SHFL.*` as zero-mutation no-ops while `funct7 = 0, 1` rejects `SIMTMASK != 0xFF`).
    - Executes `SHFL.{UP, DOWN, BFLY, IDX}` (`funct7 = 2`) in `1` cycle across the `8`-lane crossbar in `ALU_SIMT`.
    - Implements `1`-cycle `64 B` coalescing in `LSU` (up to `8 × 8 B` contiguous line beat), preserving strict ascending lane order (`0..7`) on bank conflicts, uncached serialization, and faults. Routes SMEM `[0x0800_0000, 0x0801_0000)` to `openbpu4_smem_fabric` and DDR `[0x1_0000_0000, ...)` to `openbpu4_l1d_cache`.
@@ -133,13 +135,14 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
    - Count execution edges from the first `core_run_en_i` edge as one. If `timeout_cycles_i = N > 0` and normal completion is still false on edge `N`, latch `ERR_TIMEOUT = 7` with ID and address zero. Normal completion on the deadline wins over timeout. Any other fault on that edge wins over normal completion.
    - Assert L2 `abort_i` on the detection edge and through failed drain. Suppress new core transfers on that edge and synchronously reset all cores, including parked waits, pending writebacks, engines, fabrics and L1D. Discard local work that L2 has not accepted. Do not synthesize an `END_WARP`, CTA release or barrier arrival. Keep the first error and already latched cluster counters outside local reset.
    - Keep the L2 master and response paths live. Finish every accepted L2 transaction, including stalled requests and partially transferred `AW`/`W` pairs, through `R` or `B`. L2 discards core replies during abort. Its error detection is independent of `abort_i`. The host must treat output from a failed run as invalid because accepted writes can still reach DDR.
-3. **Synthesizable E14 performance counter ports (latched before `cta_clear`):**
-   - Each core exports CTA-scoped counters latched into `per_cta_snapshot` right before `cta_clear` pulses (plus cumulative totals across CTAs), exposed via AXI4-Lite alongside `openbpu4_l2_cache` counters:
+3. **Synthesizable E14 performance counter ports**
+   - Each core counts events throughout a launch in `perf_counters_o`. The per-CTA bank counts from the first edge after a successful `START_WARP` allocation through the edge that samples `cta_clear`, including the drain and release events. On that edge, publish the completed bank in `per_cta_snapshot_o` before clearing the accumulator. Hold the snapshot until the next release or launch clear. A `FENCE.GMEM` accepted between CTAs increments only the run total. The cumulative MMA-to-store interval sums the intervals measured within CTAs.
+   - AXI4-Lite exposes these counters alongside the `openbpu4_l2_cache` counters.
      - Per-core `cta_release_cnt[c]`, engine idle bits, and L1D/L2/AXI drain flags
      - Cluster L2 `l2_hit_cnt`, `l2_miss_cnt`, `l2_dxa_hit_cnt`, `l2_l1d_hit_cnt`
      - DXA commands, `64 B` bursts, and `128 B` SMEM line writes
      - Accepted dot-pair beats (`K64` vs `K16`) and acknowledged `128`-bit TMEM D words
-     - Barrier flips, `MMA_COMMIT`, `ARRIVE_EXPECT_TX` bytes, `PHASE_WAIT`, and `PHASE_TEST` polls
+     - Barrier flips, `MMA_COMMIT`, `ARRIVE_EXPECT_TX` bytes, `PHASE_WAIT`, `PHASE_TEST` polls and SMEM and GMEM fences
      - Concurrent `DXA+MMA` and `MMA+Window` overlap cycles, first-`MMA`-to-last-store elapsed cycles, and reset-release-to-DDR-drain cycle count.
 4. **Completion and restart.**
    - Both paths require `preload_drained_i`, every `l1d_drained_o`, `l2_drained_o` and no outstanding AXI4 work, including held requests and pending responses. The wrapper reports `ap_done` on the rising transition of `cluster_done_o`. Hold the result and run status until the next accepted launch.
