@@ -47,6 +47,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   output logic [3:0] error_o,
   output logic [63:0] bad_addr_o,
   input logic pause_i,
+  output logic fence_issue_o,
   output logic amo_issue_o,
   output logic amo_global_o,
   output logic [2:0] amo_wid_o,
@@ -207,12 +208,12 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     .instr_i, .mask_i(mask), .base_i(a), .data_i(mem_fp ? fb : b), .ddr_bytes_i,
     .mem_o(op), .global_o(global_addr), .error_o(mem_error), .bad_addr_o(bad_addr)
   );
-  assign amo_issue_o = !cmd_hold_q && issue && (atomic || opcode == 7'h0f) && |mask;
-  assign amo_global_o = global_addr || opcode == 7'h0f;
+  assign fence_issue_o = !cmd_hold_q && issue && opcode == 7'h0f && |mask;
+  assign amo_issue_o = !cmd_hold_q && issue && atomic && |mask;
+  assign amo_global_o = global_addr;
   assign amo_op_o = op;
   assign amo_wid_o = wid;
-  // All-ones is reserved here for the standard RISC-V FENCE instruction.
-  assign amo_fn_o = atomic ? insn[31:27] : 5'h1f;
+  assign amo_fn_o = insn[31:27];
   assign mem_issue = !cmd_hold_q && issue && mem && !atomic && |mask;
   openbpu4_lsu_port smem_port (
     .clk, .rst_n, .issue_i(mem_issue && !global_addr), .ready_o(sm_ready),
@@ -550,7 +551,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         if (!is_cmd && !cmd_hold_q) retired_q[wid] <= retired_q[wid] + 1'b1;
         if (fp_start) fp_dst_q <= {wid, rd, mask, !dst_int};
         if (div_start) div_dst_q <= {wid, rd, mask, 1'b0};
-        if (amo_issue_o) amo_dst_q <= {wid, atomic ? rd : 5'b0, mask, 1'b0};
+        if (amo_issue_o) amo_dst_q <= {wid, rd, mask, 1'b0};
         if (!cmd_hold_q && is_csr && csr_write) begin
           case (csr)
             12'h001: fcsr_q[wid][4:0] <= csr_new[4:0];

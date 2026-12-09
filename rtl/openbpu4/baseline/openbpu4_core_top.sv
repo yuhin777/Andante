@@ -71,6 +71,9 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic [12:0] fetch;
   logic [31:0] instr;
   logic simt_idle;
+  logic fence_issue, fence_pending_q, local_fence_start;
+  typedef enum logic [1:0] {NoFence, RouterFence, LocalFence, ClusterFlush} fence_owner_t;
+  fence_owner_t fence_owner_q;
   logic amo_issue;
   logic amo_global;
   logic [2:0] amo_wid;
@@ -151,7 +154,8 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .idle_o(simt_idle),
     .error_o,
     .bad_addr_o,
-    .pause_i,
+    .pause_i(pause_i || fence_pending_q),
+    .fence_issue_o(fence_issue),
     .amo_issue_o(amo_issue),
     .amo_global_o(amo_global),
     .amo_wid_o(amo_wid),
@@ -238,12 +242,35 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
 
   assign engines_idle_o[0] = simt_idle && simt_lsu_idle && !lock_req_o;
   assign idle_o = engines_idle_o[0] && async_idle;
+  // RV64 FENCE pauses only this scheduler. Let older LSU requests reach
+  // their fabrics before the cache blocks new traffic and drains through B.
+  // A buffered FENCE.GMEM wins a tie. A concurrent AMO waits for this core
+  // to finish, so the local drain must keep progressing even under pause_i.
+  assign local_fence_start = fence_pending_q && simt_lsu_idle && memory_idle &&
+                             cache_fence_req_ready && !l1d_fence_req_valid;
   assign lock_ready_o = simt_lsu_idle && memory_idle && l1d_drained_o &&
-                        !l1d_fence_req_valid;
-  assign cache_fence_req_valid = flush_i || l1d_fence_req_valid;
+                        !l1d_fence_req_valid && !fence_pending_q;
+  assign cache_fence_req_valid = flush_i || l1d_fence_req_valid || local_fence_start;
   assign l1d_fence_req_ready = cache_fence_req_ready;
-  assign l1d_fence_done = cache_fence_done;
-  assign flush_done_o = cache_fence_done;
+  assign l1d_fence_done = cache_fence_done && fence_owner_q == RouterFence;
+  assign flush_done_o = cache_fence_done && fence_owner_q == ClusterFlush;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      fence_pending_q <= 1'b0;
+      fence_owner_q <= NoFence;
+    end else begin
+      if (fence_issue) fence_pending_q <= 1'b1;
+      if (cache_fence_req_valid && cache_fence_req_ready) begin
+        if (flush_i) fence_owner_q <= ClusterFlush;
+        else if (local_fence_start) fence_owner_q <= LocalFence;
+        else fence_owner_q <= RouterFence;
+      end else if (cache_fence_done) begin
+        fence_owner_q <= NoFence;
+        if (fence_owner_q == LocalFence) fence_pending_q <= 1'b0;
+      end
+    end
+  end
 
   // The scheduler stops at an atomic instruction. Drain both ordinary ports,
   // invalidate stale private copies, then use the existing lane replay paths.
@@ -253,14 +280,13 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   lsu_gmem_req_t op_q, atomic_req;
   lsu_smem_req_t atomic_smem;
   logic atomic_valid, atomic_ready, atomic_rsp_ready;
-  wire run_amo = grant_i && !started_q && fn_q != 5'h1f;
+  wire run_amo = grant_i && !started_q;
   wire normal_local_write = simt_lsu_smem_req_valid && simt_lsu_smem_req_ready &&
                             simt_lsu_smem_req.is_write;
   wire normal_global_write = simt_lsu_gmem_req_valid && simt_lsu_gmem_req_ready &&
                              simt_lsu_gmem_req.is_write;
   assign global_store_o = lsu_gmem_req_valid && lsu_gmem_req_ready && lsu_gmem_req.is_write;
-  assign release_o = grant_i && (finished_q || fn_q == 5'h1f) &&
-                     l1d_drained_o && memory_idle;
+  assign release_o = grant_i && finished_q && l1d_drained_o && memory_idle;
   always_ff @(posedge clk) begin
     if (!rst_n || release_o) begin
       lock_req_o <= 1'b0;
@@ -323,7 +349,9 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
 `ifndef SYNTHESIS
   always_ff @(posedge clk) if (rst_n) begin
     if (amo_busy) assert (grant_i);
-    if (flush_i) assert (cache_fence_req_ready && !l1d_fence_req_valid);
+    assert ($onehot0({flush_i, l1d_fence_req_valid, local_fence_start}));
+    if (flush_i) assert (cache_fence_req_ready);
+    if (cache_fence_done) assert (fence_owner_q != NoFence);
     if (grant_i) assert (simt_lsu_idle && pause_i);
   end
 `endif

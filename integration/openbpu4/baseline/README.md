@@ -31,7 +31,7 @@ test/openbpu4_baseline/run.sh all
 | `single` | Run the one-core profile through the cluster pins. |
 | `sim` | Run the four-core profile. |
 | `fpga` | Run the two-core profile and the AXI4-Lite/preload test. |
-| `u250` | Test the XRT pin adapter, launch rejection, preload, timeout, completion status and restart. |
+| `u250` | Test the XRT pin adapter, stalled and consecutive CSR reads, launch rejection, preload, timeout, completion status and restart. |
 
 For a separate synthesis check, run [`test/openbpu4_baseline/synth.sh`](../../../test/openbpu4_baseline/synth.sh)
 with the `openroad/orfs:latest` Docker image. It elaborates both cluster
@@ -49,6 +49,10 @@ by a fresh one-warp CTA](../../../test/openbpu4_baseline/smoke/smoke.S) and
 both [M3 cases](msa/README.md) with shared and independent pools. The driver
 applies AXI backpressure, returns reads out of order, checks per-core counters
 and compares all 16 MiB of DDR against the oracle, including untouched bytes.
+The smoke kernel checks single- and double-precision results and exception
+flags for fused subtraction, overflow, underflow, exact subnormal products
+and comparisons with quiet and signaling NaNs. The cluster driver checks
+that a standard fence invalidates only the issuing core's private cache.
 It only uses the public cluster ports. Pass `+trace` to a built driver to
 trace instructions on core 0, for example
 
@@ -61,8 +65,10 @@ out=build/openbpu4-baseline
 `CROSS_COMPILE` defaults to `riscv64-unknown-elf-`. The
 [FPU generator](generate-fpu.sh) checks out OpenBPU3-SM at
 `ac278aba83030a5e9eae072d4fb351a00e04ce37`, initializes its pinned difftest
-submodule, applies only the scalar FPU fixes from [the existing patch](../openbpu3.patch)
-and emits `OpenBPU4Float.v`. Override `OPENBPU3_URL`, `DIFFTEST_URL` and
+submodule and applies the scalar FPU fixes from [the prototype](../openbpu3.patch)
+followed by [the baseline corrections](nutcore-fpu.patch). Both the regression
+and synthesis scripts regenerate `OpenBPU4Float.v` when either patch changes.
+Override `OPENBPU3_URL`, `DIFFTEST_URL` and
 `MILL` for mirrors or a local Mill executable. To build another harness, use
 that generated file and [files.f](../../../rtl/openbpu4/baseline/files.f)
 from the repository root. The [32-lane prototype](../README.md) has a
@@ -85,8 +91,11 @@ separate file list and incompatible command encodings.
   drain. Warp 0 resumes after its own `END_WARP`.
 - The RV64A path drains ordinary accesses, flushes private caches, serializes
   ownership across cores and services lanes in ascending order. Ordinary
-  stores can conservatively invalidate LR reservations. The custom SMEM and
-  GMEM fences remain core-local. Use disjoint writable regions across cores.
+  stores can conservatively invalidate LR reservations. RV64 `FENCE` and
+  `FENCE.I` pause the issuing core, drain its memory requests through write
+  acknowledgment and invalidate its L1D. Instruction memory is immutable
+  during execution. The custom SMEM and GMEM fences also remain core-local.
+  Use disjoint writable regions across cores.
 - Fetch begins at `0x80000000`. The completion PC is `0x80004000`.
   I-RAM is instruction-only. SMEM starts at `0x08000000` and logical DDR
   starts at `0x100000000`. The cluster adds the offset within DDR to the
@@ -108,6 +117,9 @@ Allocate 64-byte-aligned buffers in DDR[0], synchronize both to the device,
 write configuration while idle and write one to control bit 0. Poll bit 1.
 A new accepted launch clears the previous result. Read the fault before
 copying data back. Discard output after any fault, even when the bus drained.
+The read channel samples a register on the address handshake and holds the
+response until accepted. It accepts the next address on the cycle after the
+response handshake, allowing one read every two cycles with no stalls.
 
 | Offset | Value |
 | --- | --- |

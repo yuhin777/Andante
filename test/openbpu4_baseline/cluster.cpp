@@ -55,7 +55,8 @@ class Driver {
     std::deque<Data> w;
     std::deque<Completion> r, b;
     bool inject_read = false, inject_write = false;
-    unsigned hold_aw = 0, hold_w = 0;
+    unsigned hold_aw = 0, hold_w = 0, b_delay = 5;
+    uint64_t last_ar = 0, last_b = 0;
 
     static size_t offset(uint64_t addr) {
         require(addr >= DeviceBase && addr < DeviceBase + DdrBytes && !(addr & 63),
@@ -92,7 +93,9 @@ class Driver {
         d.eval();
         bool got_r = d.m_axi_rvalid && d.m_axi_rready;
         bool got_b = d.m_axi_bvalid && d.m_axi_bready;
+        if (got_b) last_b = tick;
         if (d.m_axi_arvalid && d.m_axi_arready) {
+            last_ar = tick;
             require(!d.m_axi_arlen && d.m_axi_arsize == 6 && d.m_axi_arburst == 1,
                     "Expected a single AXI INCR read");
             Completion c{d.m_axi_arid, tick + 3 + (d.m_axi_arid * 7) % 11, {}};
@@ -114,7 +117,7 @@ class Driver {
             for (unsigned i = 0; i < 64; ++i)
                 if ((w.front().mask >> i) & 1)
                     memory[aw.front().offset + i] = w.front().bytes[i];
-            b.push_back({aw.front().id, tick + 5, {}});
+            b.push_back({aw.front().id, tick + b_delay, {}});
             aw.pop_front();
             w.pop_front();
         }
@@ -127,6 +130,7 @@ class Driver {
 
     void launch(const Bytes& code, unsigned ctas, uint64_t timeout) {
         d.core_run_en_i = 0;
+        last_ar = last_b = 0;
         d.expected_ctas_per_core_i = ctas;
         d.timeout_cycles_i = timeout;
         d.launch_clear_i = 1;
@@ -167,7 +171,39 @@ public:
     }
     ~Driver() { d.final(); }
 
+    void local_fence() {
+        // Each hart warms a distinct line. Only hart 0 fences, then reads a
+        // cold line unrelated to its store so L2 alias checks cannot order it.
+        std::vector<uint32_t> program = {
+            0x00004297, // auipc x5, 4           -> completion PC
+            0x00100093, // addi x1, x0, 1
+            0x02009093, // slli x1, x1, 32      -> DDR base
+            0xf14021f3, // csrr x3, mhartid
+            0x00619193, // slli x3, x3, 6
+            0x00308233, // add x4, x1, x3       -> private line
+            0x00023103, // ld x2, 0(x4)
+            0x00019863, // bnez x3, +16         -> delay
+            0x1010b023, // sd x1, 256(x1)
+            0x0330000f, // fence rw, rw
+            0x1400b103, // ld x2, 320(x1)
+        };
+        program.insert(program.end(), 48, 0x00000013); // nop
+        program.push_back(0x00023103); // ld x2, 0(x4)
+        program.push_back(0x00028067); // jalr x0, 0(x5)
+        Bytes code(CodeBytes);
+        std::memcpy(code.data(), program.data(), program.size() * 4);
+        b_delay = 48;
+        launch(code, 0, 1000);
+        b_delay = 5;
+        require(!d.first_err_o && last_b && last_ar > last_b,
+                "FENCE failed to order the younger load after the store response");
+        require(d.l2_miss_cnt_o == TEST_CORES + 1 && d.l2_l1d_hit_cnt_o == 1,
+                "FENCE must invalidate only the issuing hart's L1D");
+        std::cout << "PASS RV64 FENCE write drain and private cache invalidation\n";
+    }
+
     void faults() {
+        local_fence();
         auto test = [&](std::initializer_list<uint32_t> insns, unsigned error,
                         uint64_t address, uint64_t limit = 200) {
             Bytes code(CodeBytes);
