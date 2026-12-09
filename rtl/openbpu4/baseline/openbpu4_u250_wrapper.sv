@@ -168,7 +168,9 @@ module openbpu4_u250_wrapper
     end
   end
 
-  assign s_axi_control_arready = !s_axi_control_rvalid || s_axi_control_rready;
+  // Accept one read at a time. The response handshake frees the slot for
+  // the following cycle, keeping ARREADY independent of the RREADY input.
+  assign s_axi_control_arready = !s_axi_control_rvalid;
   always_comb begin
     perf_word = s_axi_control_araddr[6:2];
     perf_sel = (s_axi_control_araddr[11:10] == 2'b00) &&
@@ -210,12 +212,12 @@ module openbpu4_u250_wrapper
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       s_axi_control_rvalid <= 1'b0;
-    end else if (s_axi_control_arready) begin
-      s_axi_control_rvalid <= s_axi_control_arvalid;
-      if (s_axi_control_arvalid) begin
-        s_axi_control_rdata <= read_data;
-        s_axi_control_rresp <= read_ok ? 2'b00 : 2'b10;
-      end
+    end else if (s_axi_control_arvalid && s_axi_control_arready) begin
+      s_axi_control_rvalid <= 1'b1;
+      s_axi_control_rdata <= read_data;
+      s_axi_control_rresp <= read_ok ? 2'b00 : 2'b10;
+    end else if (s_axi_control_rready) begin
+      s_axi_control_rvalid <= 1'b0;
     end
   end
 

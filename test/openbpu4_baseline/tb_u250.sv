@@ -162,6 +162,38 @@ module tb_u250;
     s_axi_control_rready = 1'b0;
   endtask
 
+  // Keep ARVALID high across three reads. The first two sample the same
+  // register on opposite sides of a write while the first response stalls.
+  task automatic csr_read_sequence;
+    s_axi_control_araddr = 12'h030;
+    s_axi_control_arvalid = 1'b1;
+    if (!s_axi_control_arready) $fatal(1, "First CSR read blocked");
+    tick();
+    if (!s_axi_control_rvalid || s_axi_control_rdata != 0 || s_axi_control_rresp != 0 ||
+        s_axi_control_arready) $fatal(1, "Missing first CSR response");
+    csr_write(12'h030, 32'd64);
+    if (!s_axi_control_rvalid || s_axi_control_rdata != 0 || s_axi_control_rresp != 0 ||
+        s_axi_control_arready) $fatal(1, "Write changed the stalled CSR response");
+    s_axi_control_rready = 1'b1;
+    #1;
+    if (s_axi_control_arready) $fatal(1, "RREADY raised ARREADY before the clock edge");
+    tick();
+    if (s_axi_control_rvalid || !s_axi_control_arready) $fatal(1, "Read slot did not reopen");
+    tick();
+    if (!s_axi_control_rvalid || s_axi_control_rdata != 32'd64 || s_axi_control_rresp != 0 ||
+        s_axi_control_arready) $fatal(1, "Second CSR read missed the write");
+    s_axi_control_araddr = 12'hffc;
+    tick();
+    if (s_axi_control_rvalid || !s_axi_control_arready) $fatal(1, "Third CSR read blocked");
+    tick();
+    s_axi_control_arvalid = 1'b0;
+    if (!s_axi_control_rvalid || s_axi_control_rresp != 2'b10 || s_axi_control_arready)
+      $fatal(1, "Missing SLVERR for unmapped CSR");
+    tick();
+    s_axi_control_rready = 1'b0;
+    if (s_axi_control_rvalid || !s_axi_control_arready) $fatal(1, "Extra CSR response");
+  endtask
+
   task automatic preload(input int line, input logic error, input logic spin);
     while (!m_axi_arvalid) tick();
     repeat (2) begin
@@ -249,7 +281,7 @@ module tb_u250;
     csr_write(12'h018, 32'h81);
     csr_write(12'h000, 1, 2'b10); // Data not aligned.
     csr_write(12'h018, 32'h80, 0, 4'b0001);
-    csr_write(12'h030, 32'd64);
+    csr_read_sequence();
     if (m_axi_arvalid) $fatal(1, "Rejected launch started preload");
 
     csr_write(12'h000, 1);
