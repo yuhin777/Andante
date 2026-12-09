@@ -6,15 +6,24 @@ This document describes the workloads implemented in the unified framework and w
 
 ## Workload Summary
 
-| Workload | Maturity | Hardware Validated | Description |
-|----------|----------|-------------------|-------------|
-| **CSA** (Cluster Sparse Attention) | L2+ | Numerical baselines | Sparse memory access patterns with K64 tensor partitions |
-| **Copy** | L2+ | Numerical baselines | Dense memory bandwidth test |
-| **GEMM** | L1 → L2+ | Validation framework ready | Dense matrix multiplication with tensor cores |
+| Workload | Maturity | Common engine | Description |
+|----------|----------|---------------|-------------|
+| **CSA** (Cluster Sparse Attention) | L3 for its own model | No — own service model | Sparse attention, compressed KV plus a local window |
+| **Copy** | L2 for its own model | No — one `transfer()` call | Dense memory bandwidth |
+| **GEMM** | L1 | Yes — `execute_dag` | Synthetic dense GEMM, onboarding test only |
+| **DSA** (DeepSeek-V3.2) | L2 | Yes — `execute_dag` | Per-token sparse gather |
 
-**Maturity Levels:**
-- **L1 (Basic Bring-Up):** Workload evaluator implemented, unit tests passing, synthetic calibration
-- **L2+ (Calibrated + Validated):** Calibrated against real hardware, validated with <10% prediction error
+**Maturity levels:**
+
+- **L0** — requirements and an algorithm description only.
+- **L1** — a functional reference with correctness tests.
+- **L2** — performance prediction through the common model.
+- **L3** — calibrated and validated against real hardware.
+- **L4** — supports fair architecture comparison, ablation and paper claims.
+
+A synthetic or simplified workload is not a complete real workload. GEMM uses
+fixed problem sizes, a fixed tile and no K-loop pipeline, so it is an
+onboarding test (Target 5) and stays at L1.
 
 ---
 
@@ -139,7 +148,8 @@ This document describes the workloads implemented in the unified framework and w
 - Only workload with multi-stage DAGs
 - Only workload using custom accelerator extensions
 
-**Maturity:** L2+ (numerical baselines committed)
+**Maturity:** L3 for its own model. CSA does not use the common engine; its
+predictions come from `baseline.py` and `architecture.py`.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/csa/__init__.py`
@@ -160,7 +170,8 @@ This document describes the workloads implemented in the unified framework and w
 - Only compute-free workload (pure memory bandwidth baseline)
 - Simplest DAG structure (useful for isolating memory hierarchy behavior)
 
-**Maturity:** L2+ (numerical baselines committed)
+**Maturity:** L2 for its own model. Copy does not use the common engine; it
+makes one `transfer()` call.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/copy/__init__.py`
@@ -186,12 +197,41 @@ This document describes the workloads implemented in the unified framework and w
 **Key Finding from Round 2:**
 "ZERO engine modifications required" for GEMM bring-up validates the framework's workload-agnostic design claim.
 
-**Maturity:** L1 → L2+ (validation framework ready, awaiting hardware measurements)
+**Maturity:** L1. The problem sizes, tile and lack of a K-loop pipeline make
+this a synthetic onboarding test, not a complete workload.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/gemm/__init__.py`
 - Tests: `test_gemm.py`, `test_validate_predictions.py`
 - Validation: `benchmark_gemm.py`, `validate_predictions.py`, `validation_utils.py`
+
+---
+
+### DSA (DeepSeek-V3.2 sparse attention)
+
+**What it models:** per-query FP8 indexer scoring over the visible history,
+a per-query Top-2048 selection, and a BF16 attention stage that gathers one KV
+entry per selected token.
+
+**Common mechanisms reused:** `OperatorStage` and `execute_dag` for the
+two-stage DAG, `mma_cycles` (`fp8_k32`) for the indexer, `selection_cycles`
+(`two_stage_topk`) for the Top-k, `AccessPattern` for the per-token gather,
+and the L2 gather-rate scaling for the transaction amplification. No engine
+file was modified to add it.
+
+**Gather amplification:** a selected token is one 576-byte KV entry. That is an
+exact multiple of the 32-byte sector, so the sector count matches the useful
+bytes, but it is not a multiple of the 128-byte line. `analyze_access_pattern`
+reports a line amplification of 1.111 from that geometry, and the engine times
+the L2 traffic at `l2_gather_gbs` because of it. The evaluator hardcodes no
+amplification factor.
+
+**Maturity:** L2. It predicts performance through the common model on a
+synthetic calibration card. It is not hardware-validated, so it is not L3.
+
+**Files:**
+- Evaluator: `model/hybrid/workloads/dsa/__init__.py`
+- Tests: `model/hybrid/workloads/dsa/test_dsa.py`
 
 ---
 
@@ -242,25 +282,32 @@ This document describes the workloads implemented in the unified framework and w
 
 ---
 
-## Cross-Workload Validation
+## Common-engine reuse
 
-### Common Engine Validation
-All three workloads successfully use the same common engine components:
-- ✅ `execute_dag` scheduler (zero modifications for GEMM)
-- ✅ `sim.py` discrete-event simulation
-- ✅ `cache_sim.py` cache modeling
-- ✅ `services.py` hardware service estimators
-- ✅ `hardware_model.py` BoardConfig factory
-- ✅ Standard calibration schema
+Only workloads that call `execute_dag` count as using the common engine.
+Earlier revisions of this document said all three workloads shared DAG
+execution; that was wrong.
 
-**Key Finding:** Framework's "workload-agnostic" design validated through GEMM onboarding with zero engine changes.
+| Mechanism | GEMM | DSA | CSA | Copy |
+|-----------|------|-----|-----|------|
+| `execute_dag` scheduler | Yes | Yes | No | No |
+| Discrete-event simulation (`sim.py`) | Yes | Yes | No | No |
+| Cache and gather model (`cache_sim.py`) | No | Yes | No | No |
+| Service estimators (`services.py`) | Yes | Yes | No | No |
+| `BoardConfig` (`hardware_model.py`) | Yes | Yes | No | No |
+| Standard calibration card | Yes | Yes | No | No |
 
-### Capability Reuse Statistics
-- **Used by all 3 workloads:** DAG execution, kernel launch, DRAM/L2 bandwidth, cache modeling, resource contention
-- **Used by 2 workloads:** Tensor cores (CSA + GEMM), multi-precision (CSA + GEMM), K-dimension reuse (CSA + GEMM)
-- **Used by 1 workload:** Sparse patterns (CSA only), multi-stage DAG (CSA only), custom resources (CSA only), hardware validation framework (GEMM only)
+CSA predicts through `workloads/csa/baseline.py` and `architecture.py`, which
+use the linear and wave models in `service.py`. Copy predicts through a single
+`transfer()` call in `workloads/copy/__init__.py`. Both are validated against
+their own models, not the common engine, so neither counts toward common-engine
+reuse.
 
-**Reuse Success:** Core framework mechanisms (compute, memory, scheduling) successfully shared across diverse workload types.
+DSA reuses the common engine without modification: `OperatorStage` and
+`execute_dag` for the two-stage DAG, `mma_cycles` at `fp8_k32` for the indexer
+scoring, `selection_cycles` in `two_stage_topk` mode for the per-query Top-k,
+`AccessPattern` for the per-token KV gather, and the L2 gather-rate scaling for
+the resulting transaction amplification.
 
 ---
 
@@ -268,36 +315,36 @@ All three workloads successfully use the same common engine components:
 
 This capability matrix supports the following framework targets:
 
-- **Target 2 (One compute + one sparse workload at L2+):** ⚠️ Partial
-  - CSA (sparse) at L2+ with numerical baselines ✅
-  - GEMM (compute) at L1, validation framework ready ⚠️
-  
-- **Target 4 (Common mechanisms reused):** ✅ Complete
-  - All workloads use same engine components
-  - Zero engine changes for GEMM validates reuse
-  
-- **Target 5 (Onboarding test):** ✅ Complete
-  - GEMM demonstrated zero-engine-change onboarding
+- **Target 2 (one compute and one sparse real workload at L2):** Partial
+  - DSA, per-token sparse gather, predicts through the common engine (L2)
+  - No compute workload is at L2 yet. GEMM is a synthetic onboarding test at L1
 
-- **Target 6 (Capability coverage matrix):** ✅ Complete
-  - This document provides comprehensive capability analysis
+- **Target 4 (common mechanisms reused):** Partial
+  - GEMM and DSA both run on `execute_dag`; CSA and Copy do not
+
+- **Target 5 (onboarding test):** Complete
+  - GEMM was added without changing the engine
+
+- **Target 6 (capability coverage matrix):** Complete
+  - This document, corrected for which workloads actually use the engine
 
 ---
 
 ## Conclusion
 
-The unified framework demonstrates strong cross-workload reuse of core mechanisms (compute, memory, scheduling) while supporting diverse workload characteristics:
-- **Sparse vs Dense memory patterns** (CSA vs GEMM/Copy)
-- **Compute-bound vs Memory-bound** (GEMM vs Copy)
-- **Simple vs Complex DAGs** (GEMM single-stage vs CSA multi-stage)
-- **Custom extensions vs Standard features** (CSA vs GEMM)
+Two workloads, GEMM and DSA, predict through the common engine, and they
+exercise different memory behaviour: GEMM is dense and regular, DSA gathers
+individual KV entries. GEMM was added without modifying the engine, which
+supports the onboarding claim, but it is a synthetic workload and stays at L1.
 
-The GEMM workload successfully validated the framework's workload-agnostic design through zero-engine-change onboarding, demonstrating that new workload authors can extend the framework without modifying the common engine.
+CSA and Copy do not use the common engine. Their results say nothing about it.
 
-Future work should focus on hardware validation for all workloads, multi-workload concurrency scenarios, and broader operator coverage (convolutions, reductions, etc.).
+What is still missing is a real compute workload at L2 or above, hardware
+validation of any common-engine workload, and a second review cycle with no new
+P0 or P1 issues.
 
 ---
 
 **Last Updated:** 2026-12-09  
 **Branch:** `model/unified-framework`  
-**Commit:** `54b7396`
+**Commit:** see git log
