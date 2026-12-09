@@ -83,7 +83,11 @@ from `baseline.py` and `architecture.py`, and those files are unchanged.
 stage per grid with `compute_cycles_override`, and a test checks it against the
 baseline. That path covers the serial schedule only. The replay-backed arms
 overlap two kernels that are co-resident on one SM, which `execute_dag` cannot
-express, so they stay in `architecture.py`. No engine file was changed.
+express, so they stay in `architecture.py`. Decided 2026-12-09: those arms are
+not moved onto the engine. Adding a co-resident-stage construct would change
+the engine contract and change what those arms are pinned against, so the
+missing construct is a recorded engine gap, not a pending migration. No engine
+file was changed.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/csa/__init__.py`
