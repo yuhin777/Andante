@@ -1,0 +1,27 @@
+{
+ "archive_runs": [
+  "level2-sm120/e04-validation/results/20261208-framework-zDEgSOGo/verification/offline",
+  "level2-sm120/e04-validation/results/20261208-framework-zDEgSOGo/verification/funhpc/qa"
+ ],
+ "calibration_sha256": "2cbe81b9fbebbc62a0856456400186f4a46b80099e9365c6eca7cbad1fccc8fe",
+ "hardware": "rtx5090",
+ "hardware_sha256": "f8c92147feb5de67934dd755c84063be84b21ae8d27df5a22c0de3097e138ee4",
+ "kind": "archived_request",
+ "prediction_sha256": "58eeb63162fbf9cee838218a637096bd321f0a891bd5a51a89a57bbe0ae0a991",
+ "request_file": "copy.request.json",
+ "request_file_sha256": "b3465c51ddb0ede0db58f14c3597a4a5a3103f67e173e1b908dd13bf0a9cb71f",
+ "request_sha256": "e4f3d0ec085fe3b22617af5660ed39e9b98be6a6deb848e58fee58c36b2e0369",
+ "results": [
+  {
+   "case": "536870912",
+   "cycles": {
+    "complete": 2055343
+   },
+   "design": "stream_copy",
+   "method": "calibrated_service"
+  }
+ ],
+ "schema": "andante.golden.v1",
+ "source_revision": "0ab0945",
+ "workload": "copy"
+}
