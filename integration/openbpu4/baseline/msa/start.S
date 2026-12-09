@@ -5,8 +5,12 @@ _start:
     .word 0x00c0007b               // START_WARP x0
     .insn r 0x33, 0, 0x60, a1, x0, x0
     csrr a2, mhartid
-    // Eight private 2 KiB lane stacks at the top of 64 KiB SMEM.
+    // Eight descending 2 KiB stacks. IDX reserves the upper SMEM region.
+#ifdef M3_IDX
+    li sp, 0x08008800
+#else
     li sp, 0x0800c800
+#endif
     slli t0, a1, 11
     add sp, sp, t0
     li a0, \id

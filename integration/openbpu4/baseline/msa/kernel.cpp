@@ -1,5 +1,5 @@
 #include "layout.h"
-// Only the register-window encoding and word conversions carry over from M32.
+// The register-window encoding and word conversions carry over from M32.
 #include "openbpu4.h"
 
 namespace {
@@ -7,16 +7,23 @@ using namespace m3;
 constexpr unsigned copy_slot = 0, compute_slot = 1;
 constexpr unsigned staged = 0x1000, weights = 0x4000;
 constexpr unsigned smem = 0x08000000;
+#ifdef M3_IDX
+constexpr unsigned idx_slot = 2, query_lines = 2;
+constexpr uintptr_t descriptor = smem + 0xff80, idx_result = smem + 0xe000;
+#else
+constexpr unsigned query_lines = query_bytes / 128;
+#endif
 
 // CUSTOM-2 operation number is (funct7 << 3) | funct3.
 enum operation {
     mma_cmd = 0, mma_commit = 1, dxa_desc = 4, dxa_issue = 5,
     bar_init = 8, arrive_expect_tx = 10, phase_wait = 12,
-    fence_async_smem = 14, fence_gmem = 15, shfl_bfly = 18
+    fence_async_smem = 14, fence_gmem = 15, shfl_bfly = 18, idx_submit = OB4_IDX_SUBMIT_OP
 };
 
 template<operation op>
 inline unsigned command(uint64_t a, uint64_t b) {
+    if constexpr (op == idx_submit) return ob4_idx_submit(a, b);
     uint64_t status;
     asm volatile(".insn r 0x5b, %3, %4, %0, %1, %2"
                  : "=r"(status) : "r"(a), "r"(b), "i"(op & 7), "i"(op >> 3) : "memory");
@@ -36,8 +43,11 @@ struct pipeline {
     void init(uintptr_t pool) {
         errors |= command<bar_init>(copy_slot, 1);
         errors |= command<bar_init>(compute_slot, 1);
+#ifdef M3_IDX
+        errors |= command<bar_init>(idx_slot, 1);
+#endif
         for (unsigned i = 0; i < 3; ++i) {
-            const unsigned lines = i == 0 ? 6 : i == 1 ? 8 : 4;
+            const unsigned lines = i == 0 ? query_lines : i == 1 ? 8 : 4;
             errors |= command<dxa_desc>(pool, i | (lines << 6) | ((pool_bytes/64) << 16));
         }
     }
@@ -120,6 +130,42 @@ float exp_weight(float x) {
     return __builtin_fmaf(y, r, literal(1.0f)) * ob4_word_as_float(unsigned(n + 127) << 23);
 }
 
+#ifdef M3_IDX
+void prepare_idx(uintptr_t pool, unsigned hart, unsigned c) {
+    auto* d = reinterpret_cast<volatile uint32_t*>(descriptor);
+    store_scalar(d, 1u | (2u << 16) | (1u << 24));  // Version, E14 mode, rows.
+    store_scalar(d + 1, 383);
+    store_scalar(d + 2, 0);
+    store_scalar(d + 3, 2*hart + c);
+    store_scalar(d + 4, uint32_t(pool));
+    store_scalar(d + 5, pool >> 32);
+    for (unsigned i = 6; i < 10; ++i) store_scalar(d + i, 0);
+    const uintptr_t kval = pool + mx_keys + c*blocks*2*block_bytes;
+    store_scalar(d + 10, uint32_t(kval));
+    store_scalar(d + 11, kval >> 32);
+    for (unsigned i = 12; i < 32; ++i) store_scalar(d + i, 0);
+}
+
+unsigned read_idx(volatile result& out, unsigned logical_case, unsigned* ids) {
+    const auto* row = reinterpret_cast<volatile const uint32_t*>(idx_result);
+    ids[0] = row[0];
+    ids[1] = row[1];
+    store_scalar(&out.ids[0], ids[0]);
+    store_scalar(&out.ids[1], ids[1]);
+    unsigned errors = (ids[0] != (logical_case ^ 1u)) | (ids[1] != blocks - 1);
+    for (unsigned i = kept; i < 16; ++i) errors |= row[i] != UINT32_MAX;
+    for (unsigned b = 0; b < blocks; ++b) {
+        const unsigned bits = row[16 + b];
+        store_scalar(&out.scores[b], bits);
+        const unsigned expected = b == blocks - 1 ? ob4_float_as_word(-10.75f)
+                                : b == logical_case ? ob4_float_as_word(17.f)
+                                                    : ob4_float_as_word(48.f);
+        errors |= bits != expected;
+    }
+    for (unsigned i = 16 + blocks; i < 32; ++i) errors |= row[i] != 0;
+    return errors;
+}
+#else
 float score(pipeline& pipe, unsigned src, unsigned lane) {
     float best = literal(-__builtin_inff());
     for (unsigned t = 0; t <= 4; ++t) {
@@ -149,6 +195,7 @@ float score(pipeline& pipe, unsigned src, unsigned lane) {
     }
     return reduce(best, false);
 }
+#endif
 }
 
 extern "C" void kernel_main(unsigned c, unsigned lane, unsigned hart) {
@@ -158,6 +205,22 @@ extern "C" void kernel_main(unsigned c, unsigned lane, unsigned hart) {
     mark(begin);
     pipeline pipe;
     pipe.init(ddr + hart*stride);
+#ifdef M3_IDX
+    pipe.copy(0, 512, 512, 256, 1);
+    prepare_idx(ddr + hart*stride, hart, c);
+    mark(scales_ready);
+    pipe.errors |= command<fence_async_smem>(0, 0);
+    const unsigned status = command<idx_submit>(descriptor, idx_slot);
+    pipe.errors |= status;
+    unsigned ids[kept];
+    if (!status) pipe.errors |= command<phase_wait>(idx_slot, 0) != 1;
+    if (!pipe.errors) pipe.errors |= read_idx(out, c ^ (stride ? hart & 1u : 0u), ids);
+    if (pipe.errors) {
+        store_scalar(&out.errors, pipe.errors);
+        command<fence_gmem>(0, 0);
+        return;
+    }
+#else
     pipe.copy(0, 0, 0, query_bytes, 1);
     ob4_window_t scales{};
     // Q scales are 0.5 and 2.0. Four columns cover 32 unit-scaled keys.
@@ -174,11 +237,16 @@ extern "C" void kernel_main(unsigned c, unsigned lane, unsigned hart) {
     const unsigned winner = scores[1] > scores[0];
     store_scalar(&out.ids[0], winner);
     store_scalar(&out.ids[1], blocks - 1);
+#endif
     mark(selected);
 
     float partial[kept][2], peaks[kept], sums[kept];
     for (unsigned i = 0; i < kept; ++i) {
+#ifdef M3_IDX
+        const unsigned id = ids[i];
+#else
         const unsigned id = i ? blocks - 1 : winner;
+#endif
         pipe.copy(1, keys + id*block_bytes, staged, 1024, 4);
         for (unsigned j = 0; j < 4; ++j)
             pipe.mma(512, staged + j*1024, j*32, qk_k16, false);

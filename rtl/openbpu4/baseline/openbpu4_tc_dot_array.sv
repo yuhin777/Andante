@@ -1,7 +1,10 @@
 module openbpu4_tc_dot_array
   import openbpu4_pkg::*;
   import openbpu4_tensor_pkg::*;
-#(parameter int unsigned DOT_P = 4) (
+#(
+  parameter int unsigned DOT_P = 4,
+  parameter bit ENABLE_IDX = 1'b0
+) (
   input logic clk,
   input logic rst_n,
   input logic cta_clear,
@@ -14,7 +17,7 @@ module openbpu4_tc_dot_array
   output logic d_slice_valid,
   input logic d_slice_ready,
   output d_slice_req_t d_slice,
-  output logic empty_o,
+  output logic empty_o, native_empty_o,
   input logic idx_fp4_beat_valid,
   output logic idx_fp4_beat_ready,
   input logic [289+304*DOT_P-1:0] idx_fp4_beat,
@@ -41,7 +44,7 @@ module openbpu4_tc_dot_array
 
   dot_wide_beat_t w;
   dot_fp4_beat_t f;
-  logic f_valid;
+  logic f_valid, idx_fire;
   logic [DOT_P-1:0] w_ready, f_ready, w_rsp, f_rsp;
   logic [DOT_P-1:0][31:0] w_data, f_data;
   wide_t [15:0] w_b;
@@ -49,7 +52,8 @@ module openbpu4_tc_dot_array
   factor_t [3:0] f_sb;
   assign w = wide_beat;
   assign f = fp4_beat_valid ? fp4_beat : idx_fp4_beat;
-  assign f_valid = fp4_beat_valid || idx_fp4_beat_valid;
+  assign f_valid = fp4_beat_valid || (ENABLE_IDX && idx_fp4_beat_valid);
+  assign idx_fire = ENABLE_IDX && idx_fp4_beat_valid && idx_fp4_beat_ready;
   assign wide_beat_ready = &w_ready;
   assign fp4_beat_ready = &f_ready;
   assign idx_fp4_beat_ready = !fp4_beat_valid && (&f_ready);
@@ -105,7 +109,7 @@ module openbpu4_tc_dot_array
     end else begin
       w_valid_q <= {w_valid_q[3:0], wide_beat_valid && wide_beat_ready};
       f_valid_q <= {f_valid_q[3:0], f_valid && fp4_beat_ready};
-      is_idx_q <= {is_idx_q[3:0], idx_fp4_beat_valid && idx_fp4_beat_ready};
+      is_idx_q <= {is_idx_q[3:0], idx_fire};
     end
     w_tag_q <= {w_tag_q[3:0], w.tag};
     f_tag_q <= {f_tag_q[3:0], f.tag};
@@ -120,6 +124,8 @@ module openbpu4_tc_dot_array
   assign cta_rsp = w_rsp[0] || (f_rsp[0] && !is_idx_q[4]);
   assign tag = w_rsp[0] ? w_tag_q[4] : f_tag_q[4];
   assign data = w_rsp[0] ? w_data : f_data;
+  // Native retirement ignores unrelated IDX beats in the shared pipeline.
+  assign native_empty_o = !(|w_valid_q) && !(|(f_valid_q & ~is_idx_q)) && !assembling_q;
   assign empty_o = !(|w_valid_q) && !(|f_valid_q) && !assembling_q;
   assign d_slice_valid = cta_rsp && tag.last_beat;
   always_comb begin
@@ -138,6 +144,23 @@ module openbpu4_tc_dot_array
   end
 `ifndef SYNTHESIS
   initial assert (DOT_P == 2 || DOT_P == 4);
+  logic [4:0] idx_history_q;
+  always_ff @(posedge clk) begin
+    if (!rst_n) idx_history_q <= '0;
+    else idx_history_q <= {idx_history_q[3:0], idx_fire};
+  end
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   idx_fp4_rsp_valid == idx_history_q[4]);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   idx_fire |-> !fp4_beat_valid);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   idx_fp4_rsp_valid && !w_rsp[0] |-> !d_slice_valid && !cta_rsp);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   cta_clear |-> empty_o && native_empty_o && !idx_fire);
+  if (!ENABLE_IDX) begin : gen_disabled
+    assert property (@(posedge clk) disable iff (!rst_n)
+                     native_empty_o == empty_o && !idx_fp4_rsp_valid);
+  end
   always_ff @(posedge clk) if (rst_n) begin
     assert (!(wide_beat_valid && fp4_beat_valid));
     assert (!(w_rsp[0] && f_rsp[0] && !is_idx_q[4]));

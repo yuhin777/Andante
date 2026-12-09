@@ -1,5 +1,5 @@
 // Directed edge checks for the private cache and the shared DDR bridge.
-module tb_cache;
+module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
   import openbpu4_pkg::*;
   localparam logic [57:0] Base = DdrBase[63:6];
   localparam logic [63:0] Device = 64'h2_1000_0000;
@@ -58,7 +58,11 @@ module tb_cache;
   logic           m_axi_bready;
   logic [3:0]     m_axi_bid;
   logic [1:0]     m_axi_bresp;
-  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072)) l2 (.*);
+  logic [1:0] idx_rd_req_valid, idx_rd_req_ready, idx_rd_rsp_valid, idx_rd_rsp_ready;
+  idx_l2_rd_req_t [1:0] idx_rd_req;
+  idx_l2_rd_rsp_t [1:0] idx_rd_rsp;
+  logic [831:0] l2_idx_perf_o;
+  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX)) l2 (.*);
 
   task automatic tick;
     @(negedge clk);
@@ -87,6 +91,15 @@ module tb_cache;
     dxa_rd_req_valid[core] = 1'b0;
   endtask
 
+  task automatic idx(input logic [57:0] line, input logic [2:0] tag);
+    idx_rd_req_valid[0] = 1'b1;
+    idx_rd_req[0] = {line, tag};
+    #1;
+    check(idx_rd_req_ready[0], "expected IDX admission");
+    tick();
+    idx_rd_req_valid[0] = 1'b0;
+  endtask
+
   task automatic write_line(input logic core, input logic [57:0] line, input logic [7:0] value);
     l1d_wr_req_valid[core] = 1'b1;
     l1d_wr_req[core] = {line, 504'b0, value, 64'd1};
@@ -103,7 +116,8 @@ module tb_cache;
     tick();
     launch_clear_i = 1'b0;
     #1;
-    check(l2_drained_o && l2_hit_cnt_o == 0 && l2_miss_cnt_o == 0, "fresh L2");
+    check(l2_drained_o && l2_hit_cnt_o == 0 && l2_miss_cnt_o == 0 &&
+          l2_idx_perf_o == '0, "fresh L2");
   endtask
 
   initial begin
@@ -125,6 +139,9 @@ module tb_cache;
     l2_wr_req_ready = 1'b0;
     l2_core_wr_drained_i = 1'b1;
     fence_req_valid = 1'b0;
+    idx_rd_req_valid = '0;
+    idx_rd_req = '0;
+    idx_rd_rsp_ready = '0;
     dxa_rd_req_valid = '0;
     dxa_rd_req = '0;
     dxa_rd_rsp_ready = '0;
@@ -396,25 +413,83 @@ module tb_cache;
     m_axi_bvalid = 1'b0;
     check(l2_drained_o, "all write IDs returned");
 
+    if (ENABLE_IDX) begin
+      // Same core and line, distinct clients. A secondary can still join on R.
+      fresh_run();
+      idx_rd_rsp_ready = '1;
+      dxa(0, Base, 6);
+      tick();
+      m_axi_rvalid = 1;
+      m_axi_rid = 0;
+      m_axi_rdata = 512'h1100;
+      idx(Base, 1);
+      m_axi_rvalid = 0;
+      tick();
+      check(dxa_rd_rsp_valid == 1 && dxa_rd_rsp[0] == {3'd6, 512'h1100, 1'b0} &&
+            idx_rd_rsp_valid == 1 && idx_rd_rsp[0] == {3'd1, 512'h1100, 1'b0},
+            "distinct DXA/IDX tags in a shared fill");
+      tick();
+      check(l2_drained_o, "no spurious fanout");
+
+      // A primary and secondary on one IDX port take separate grants.
+      idx(Base + 1, 2);
+      idx(Base + 1, 3);
+      m_axi_rvalid = 1;
+      m_axi_rdata = 512'h2200;
+      tick();
+      m_axi_rvalid = 0;
+      tick();
+      idx_rd_rsp_ready[0] = 0;
+      repeat (2) begin
+        check(idx_rd_rsp_valid == 1 && idx_rd_rsp[0] == {3'd2, 512'h2200, 1'b0},
+              "stalled primary IDX reply");
+        tick();
+      end
+      idx_rd_rsp_ready[0] = 1;
+      tick();
+      check(idx_rd_rsp_valid == 1 && idx_rd_rsp[0] == {3'd3, 512'h2200, 1'b0},
+            "same-edge transfer and refill");
+      idx(Base, 0);
+      idx_rd_rsp_ready[0] = 0;
+      dxa(1, Base + 1, 5);
+      check(dxa_rd_rsp_valid[1] && dxa_rd_rsp[1].data == 512'h2200 &&
+            idx_rd_rsp_valid[0] && idx_rd_rsp[0] == {3'd0, 512'h1100, 1'b0},
+            "stalled IDX hit survives a later hit");
+      idx_rd_rsp_ready[0] = 1;
+      tick();
+      check(l2_drained_o && l2_hit_cnt_o == 2 && l2_l1d_hit_cnt_o == 0 && l2_dxa_hit_cnt_o == 1,
+            "IDX hit must not inflate L1D subtotal");
+      check(l2_idx_perf_o == {64'd0, 64'd1, 64'd1, 64'd0, 64'd1, 64'd1,
+                              64'd0, 64'd0, 64'd2, 64'd2, 64'd1, 64'd128, 64'd0},
+            "source counts and extra fanout grants");
+    end else begin
+      check(l2_idx_perf_o == '0 && idx_rd_req_ready == '0 && idx_rd_rsp_valid == '0,
+            "disabled IDX port");
+    end
+
     // Abort must preserve a held AR and whichever write half has stalled.
     for (int side = 0; side < 2; side++) begin
       fresh_run();
       m_axi_arready = 1'b0;
       m_axi_awready = side[0];
       m_axi_wready = !side[0];
-      dxa(0, Base, 0);
+      if (ENABLE_IDX) idx(Base, 0);
+      else dxa(0, Base, 0);
       write_line(1, Base + 1, 8'h77);
       tick();
       abort_i = 1'b1;
       l1d_rd_req_valid = '1;
+      idx_rd_req_valid = {2{ENABLE_IDX}};
       repeat (3) begin
         #1;
         check(!l2_drained_o && m_axi_arvalid && m_axi_araddr == Device &&
               m_axi_awvalid == !side[0] && m_axi_wvalid == side[0] &&
-              l1d_rd_req_ready == 0 && dxa_rd_rsp_valid == 0, "abort keeps split obligations");
+              l1d_rd_req_ready == 0 && dxa_rd_rsp_valid == 0 &&
+              idx_rd_req_ready == 0 && idx_rd_rsp_valid == 0, "abort keeps split obligations");
         tick();
       end
       l1d_rd_req_valid = '0;
+      idx_rd_req_valid = '0;
       m_axi_arready = 1'b1;
       m_axi_awready = 1'b1;
       m_axi_wready = 1'b1;
@@ -436,7 +511,9 @@ module tb_cache;
       m_axi_bvalid = 1'b0;
       m_axi_rresp = '0;
       m_axi_bresp = '0;
-      check(l2_drained_o && dxa_rd_rsp_valid == 0, "abort drain");
+      check(l2_drained_o && dxa_rd_rsp_valid == 0 && idx_rd_rsp_valid == 0, "abort drain");
+      if (ENABLE_IDX)
+        check(l2_idx_perf_o[127:0] == {64'd64, 64'd64}, "count R and partial W through abort");
     end
     fresh_run();
     $display("PASS tb_cache");

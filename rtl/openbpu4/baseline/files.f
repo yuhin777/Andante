@@ -34,6 +34,12 @@ rtl/openbpu4/baseline/openbpu4_tc_mma_engine.sv
 rtl/openbpu4/baseline/openbpu4_tmem_fabric.sv
 rtl/openbpu4/baseline/openbpu4_tmem_window.sv
 rtl/openbpu4/baseline/openbpu4_tensor.sv
+rtl/openbpu4/baseline/openbpu4_idx_ctrl.sv
+rtl/openbpu4/baseline/openbpu4_idx_fetch.sv
+rtl/openbpu4/baseline/openbpu4_idx_issue.sv
+rtl/openbpu4/baseline/openbpu4_idx_reduce.sv
+rtl/openbpu4/baseline/openbpu4_idx_select.sv
+rtl/openbpu4/baseline/openbpu4_idx_top.sv
 rtl/openbpu4/baseline/openbpu4_async_subsystem_top.sv
 rtl/openbpu4/baseline/openbpu4_l1d_cache.sv
 rtl/openbpu4/baseline/openbpu4_counters.sv

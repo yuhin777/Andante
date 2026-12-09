@@ -1,5 +1,7 @@
 // One pending request and one independent writeback holding register per warp.
-module openbpu4_cmd_router import openbpu4_pkg::*; (
+module openbpu4_cmd_router import openbpu4_pkg::*; #(
+  parameter bit ENABLE_IDX = 1'b0
+) (
   input logic clk, rst_n,
   input logic [63:0] ddr_bytes_i,
   input logic [7:0] req_valid,
@@ -12,6 +14,12 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   input logic lsu_smem_store_inflight_i, lsu_gmem_store_inflight_i,
   input logic cta_close_req_i,
   output logic cta_close_ack_o, cta_clear_o,
+
+  input logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i,
+  input logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i,
+  output logic idx_probe_req, idx_probe_abort, idx_start_valid,
+  output idx_start_t idx_start,
+  output logic idx_step1_reject_o, idx_pending_o,
 
   output logic mma_cmd_valid,
   input logic mma_cmd_ready,
@@ -81,6 +89,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   logic [2:0] rr_q, probe_rr_q, probe, winner;
   logic have_probe, blocked, selected, accepted, closing_q, drained;
   logic mma_idle, smem_idle;
+  idx_probe_ctx_t probe_ctx_q;
+  logic [7:0] owns, visit2, non_native, idx_static_ok;
+  logic probe_valid_q, first_visit, final_visit, claim_ok;
   custom2_req_t picked;
   logic [3:0] cmd;
 
@@ -197,13 +208,24 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
     return ok && (&r.simt_mask) && r.rs1_uniform && r.rs2_uniform;
   endfunction
 
-  assign req_ready = ~pending_q & {8{!closing_q}};
+  assign req_ready = ~pending_q & {8{!closing_q}} &
+                     ~(ENABLE_IDX ? (owns | held_valid_q) : 8'd0);
+  assign idx_pending_o = ENABLE_IDX && (probe_valid_q || |(pending_q & non_native));
   assign candidate = pending_q & ~held_valid_q;
   for (genvar w = 0; w < 8; w++) begin : gen_decode
-    assign opcode[w] = {req_q[w].funct7_bit, req_q[w].funct3};
+    assign owns[w] = probe_valid_q && probe_ctx_q.wid == 3'(w);
+    assign visit2[w] = owns[w] && idx_probe_done && !held_valid_q[w];
+    assign non_native[w] = req_q[w].funct7_lo[1];
+    assign idx_static_ok[w] = ENABLE_IDX && req_q[w].funct7_lo == 2'd3 &&
+                              req_q[w].funct3 == 3'd0 && (&req_q[w].simt_mask) &&
+                              req_q[w].rs1_uniform && req_q[w].rs2_uniform &&
+                              req_q[w].rs1 == SmemBase + 64'hff80 && req_q[w].rs2[63:6] == '0;
+    assign opcode[w] = {req_q[w].funct7_lo[0], req_q[w].funct3};
     assign decoded[w] = decode_mma(3'(w), req_q[w]);
-    assign static_ok[w] = legal_static(opcode[w], req_q[w], decoded[w], ddr_bytes_i);
-    assign is_window[w] = opcode[w] == Read || opcode[w] == Ld16 || opcode[w] == St16;
+    assign static_ok[w] = !non_native[w] &&
+                          legal_static(opcode[w], req_q[w], decoded[w], ddr_bytes_i);
+    assign is_window[w] = !non_native[w] &&
+                          (opcode[w] == Read || opcode[w] == Ld16 || opcode[w] == St16);
   end
 
   // A single dependency query serves the legal window candidates. A blocked
@@ -235,7 +257,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
       hazard = 1'b0;
       capacity = 1'b1;
       dynamic_ok[w] = 1'b1;
-      case (opcode[w])
+      if (!non_native[w]) case (opcode[w])
         Mma: begin
           capacity = mma_cmd_ready;
           hazard = window_hazard(decoded[w], win_active_i);
@@ -254,23 +276,50 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
                           {1'b0, offset[63:6]} + {48'd0, desc.tile_lines, 1'b0} <=
                           {27'd0, desc.total_bursts} &&
                           {2'd0, a[15:7]} + {1'b0, desc.tile_lines} <= 11'd512 &&
-                          (!a[23] || (bar_valid_i[slot] && balance >= -26'sd16777216));
+                          (!a[23] || (bar_valid_i[slot] && !(ENABLE_IDX && idx_locked_i[slot]) &&
+                                      balance >= -26'sd16777216));
         end
         FenceGmem: capacity = !lsu_gmem_store_inflight_i && l1d_fence_req_ready;
         default: ;
       endcase
-      eligible[w] = candidate[w] && (!static_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)));
+      eligible[w] = visit2[w] || (candidate[w] && (non_native[w] ?
+                    (!idx_static_ok[w] || (!probe_valid_q && !idx_busy_i)) :
+                    (!static_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)))));
     end
   end
 
   assign selected = |eligible;
   assign winner = first_from(eligible, rr_q);
   assign picked = req_q[winner];
+  // A first visit consumes the request without answering it. The second
+  // competes in the same arbitration using only the retained context.
+  assign first_visit = selected && candidate[winner] && idx_static_ok[winner];
+  assign final_visit = selected && visit2[winner];
+  assign claim_ok = idx_probe_ok && idx_claimable_i[probe_ctx_q.slot] &&
+                    bar_parity_i[probe_ctx_q.slot] == probe_ctx_q.parity;
+  assign idx_probe_req = rst_n && first_visit;
+  assign idx_start_valid = rst_n && final_visit && claim_ok;
+  assign idx_probe_abort = rst_n && final_visit && !claim_ok;
+  assign idx_step1_reject_o = ENABLE_IDX && rst_n && selected && candidate[winner] &&
+                              non_native[winner] && !idx_static_ok[winner];
+  assign idx_start = {probe_ctx_q.wid, probe_ctx_q.slot, probe_ctx_q.dest, probe_ctx_q.parity};
+
+  always_ff @(posedge clk) begin
+    if (!rst_n || final_visit) begin
+      probe_valid_q <= 1'b0;
+      probe_ctx_q <= '0;
+    end else if (first_visit) begin
+      probe_valid_q <= 1'b1;
+      probe_ctx_q <= {winner, picked.rd, picked.rs2[3:0], picked.rs2[4], picked.rs2[5]};
+    end
+  end
+
   assign cmd = opcode[winner];
   assign picked_desc = dxa_desc_i[picked.rs1[18:16]];
   assign picked_offset = {3'd0, picked.rs2} << picked_desc.elem_log2;
   assign win_read_ok = (cmd != Read) || valid_map_i[picked.rs1[17:16]][picked.rs1[8:0]];
-  assign accepted = selected && static_ok[winner] && dynamic_ok[winner] && win_read_ok;
+  assign accepted = selected && candidate[winner] && static_ok[winner] &&
+                    dynamic_ok[winner] && win_read_ok;
   assign mma_cmd_valid = accepted && cmd == Mma;
   assign mma_cmd = decoded[winner];
   assign mma_valid_set_en = mma_cmd_valid && mma_cmd_ready;
@@ -311,7 +360,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   assign decision_park = bar_router_req_valid ? bar_router_rsp.park_warp : (park_kind != Idle);
   assign decision_status = bar_router_req_valid ? bar_router_rsp.status :
                                                   (accepted ? 32'd0 : 32'hffff_ffff);
-  assign decision = {winner, picked.rd, win_cmd_valid, decision_park, decision_status};
+  assign decision = final_visit ?
+                    {probe_ctx_q.wid, probe_ctx_q.rd, 2'b00, claim_ok ? 32'd0 : 32'hffff_ffff} :
+                    {winner, picked.rd, win_cmd_valid, decision_park, decision_status};
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
@@ -329,7 +380,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   assign warp_woke_o = bar_warp_woke_i | drain_woke;
   assign drained = pending_q == '0 && held_valid_q == '0 && drain_active == '0 &&
                    mma_idle && dxa_drained_i && win_drained_i && bar_drained_i &&
-                   smem_drained_i && tmem_drained_i;
+                   smem_drained_i && tmem_drained_i &&
+                   (!ENABLE_IDX || (!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i));
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -352,9 +404,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   end
 
   for (genvar w = 0; w < 8; w++) begin : gen_warp_q
-    logic warp_hit;
-    assign warp_hit = selected && (winner == 3'(w));
-    assign rsp_valid[w] = held_valid_q[w] || warp_hit;
+    logic warp_hit, consume;
+    assign consume = selected && winner == 3'(w) && candidate[w];
+    assign warp_hit = (consume && !first_visit) || (final_visit && owns[w]);
+    assign rsp_valid[w] = (!ENABLE_IDX || rst_n) && (held_valid_q[w] || warp_hit);
     assign rsp[w] = warp_hit ? decision : held_q[w];
     always_ff @(posedge clk) begin
       if (!rst_n) begin
@@ -365,7 +418,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
         drain_q[w] <= Idle;
       end else begin
         if (req_ready[w] && req_valid[w]) req_q[w] <= req[w];
-        if (warp_hit) pending_q[w] <= 1'b0;
+        if (consume) pending_q[w] <= 1'b0;
         else if (req_ready[w] && req_valid[w]) pending_q[w] <= 1'b1;
 
         if (warp_hit && !rsp_ready[w]) begin
@@ -382,7 +435,21 @@ module openbpu4_cmd_router import openbpu4_pkg::*; (
   end
 
 `ifndef SYNTHESIS
-  assert property (@(posedge clk) disable iff (!rst_n) cta_clear_o |-> drained);
+  initial assert ($bits(req_q[0]) == 148 && $bits(decision) == 42 && $bits(probe_ctx_q) == 14);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   $onehot0({idx_probe_req, idx_start_valid, idx_probe_abort}));
+  assert property (@(posedge clk) disable iff (!rst_n) idx_probe_req |->
+                   !probe_valid_q && !idx_busy_i && !rsp_valid[winner]);
+  assert property (@(posedge clk) disable iff (!rst_n) idx_start_valid || idx_probe_abort |->
+                   probe_valid_q && idx_probe_done && rsp_valid[probe_ctx_q.wid]);
+  assert property (@(posedge clk) disable iff (!rst_n) selected |-> !held_valid_q[winner]);
+  assert property (@(posedge clk) disable iff (!rst_n) cta_clear_o |->
+                   drained && !probe_valid_q && !idx_start_valid);
+  if (!ENABLE_IDX) begin : gen_disabled
+    assert property (@(posedge clk) disable iff (!rst_n)
+                     req_ready == (~pending_q & {8{!closing_q}}) &&
+                     !(idx_probe_req || idx_start_valid || idx_probe_abort || idx_step1_reject_o));
+  end
   assert property (@(posedge clk) disable iff (!rst_n) mma_cmd_valid |->
                    mma_cmd_ready && !window_hazard(mma_cmd, win_active_i));
   assert property (@(posedge clk) disable iff (!rst_n) commit_req_valid |->

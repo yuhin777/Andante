@@ -1,7 +1,8 @@
 // Round-robin warp scheduling with synchronous fetch and in-order issue per
 // warp. A busy functional unit blocks only its owner and competing users.
 module openbpu4_simt_core import openbpu4_pkg::*; #(
-  parameter int unsigned HART_ID = 0
+  parameter int unsigned HART_ID = 0,
+  parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk,
   input logic rst_n,
@@ -270,13 +271,14 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     endcase
   end
 
-  assign is_cmd = opcode == 7'h5b && funct7 <= 1;
+  assign is_cmd = opcode == 7'h5b &&
+                  (funct7 <= 7'd1 || (ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0));
   assign start_warp = opcode == 7'h7b && csr == 12'h00c && fn == 0 && rd == 0;
   assign end_warp = insn == 32'h00e0007b;
   assign is_csr = opcode == 7'h73;
   assign is_fp = opcode inside {7'h43, 7'h47, 7'h4b, 7'h4f, 7'h53};
   assign is_div = opcode inside {7'h33, 7'h3b} && funct7 == 1 && fn[2];
-  assign command = {insn[25], fn, rd, mask, a == {8{a[0]}}, b == {8{b[0]}}, a[0], b[0]};
+  assign command = {insn[26:25], fn, rd, mask, a == {8{a[0]}}, b == {8{b[0]}}, a[0], b[0]};
   assign reads_a = is_fp ? src_int : (is_csr ? !fn[2] :
                    !(opcode inside {7'h37, 7'h17, 7'h6f, 7'h0f}));
   assign reads_b = opcode inside {7'h33, 7'h3b, 7'h5b, 7'h63, 7'h23, 7'h2f};
@@ -610,6 +612,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     end
   end
 `ifndef SYNTHESIS
+  initial assert ($bits(command) == 148 && $bits(rsp[0]) == 42);
   always_ff @(posedge clk) if (rst_n) begin
     if ($test$plusargs("trace") && HART_ID == 0 && issue)
       $display("issue %d warp=%0d pc=%h insn=%h mask=%h a=%h b=%h dst=%h",

@@ -1,6 +1,14 @@
 // Aggregate all sources before testing for a phase transition.
-module openbpu4_barrier_unit import openbpu4_pkg::*; (
+module openbpu4_barrier_unit import openbpu4_pkg::*; #(
+  parameter bit ENABLE_IDX = 1'b0
+) (
   input logic clk, rst_n, cta_clear,
+  input logic idx_start_valid,
+  input idx_start_t idx_start,
+  input logic idx_arrive_valid,
+  input logic [3:0] idx_arrive_slot,
+  output logic [15:0] idx_claimable_o, bar_parity_o, idx_locked_o,
+  output logic idx_waiter_wake_o,
   input logic bar_router_req_valid,
   input bar_router_req_t bar_router_req,
   output bar_router_rsp_t bar_router_rsp,
@@ -29,15 +37,27 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; (
   logic [3:0] target;
   logic [2:0] op, wid;
   logic [23:0] arg;
-  logic legal, has_waiter;
+  logic legal;
+  logic [15:0] waiter;
   logic signed [25:0] sum;
 
   assign {op, wid, target, arg} = bar_router_req;
   assign warp_waiting_o = waiting_q;
   assign bar_drained_o = !(|waiting_q) && !(|commit_deliver_valid) &&
-                         !dxa_complete_tx_valid && !bar_router_req_valid;
+                         !dxa_complete_tx_valid && !bar_router_req_valid && !(|idx_locked_o);
+  assign idx_waiter_wake_o = ENABLE_IDX && idx_arrive_valid && waiter[idx_arrive_slot] &&
+                             phase_flip_o[idx_arrive_slot];
+
+  always_ff @(posedge clk) begin
+    if (!rst_n || cta_clear || !ENABLE_IDX) idx_locked_o <= '0;
+    else if (idx_start_valid) idx_locked_o <= 16'b1 << idx_start.slot;
+    else if (idx_arrive_valid) idx_locked_o <= '0;
+  end
 
   always_comb begin
+    waiter = '0;
+    for (int w = 0; w < 8; w++)
+      if (waiting_q[w]) waiter[wait_slot_q[w]] = 1'b1;
     deliveries = '0;
     for (int r = 0; r < 8; r++) begin
       if (commit_deliver_valid[r])
@@ -46,20 +66,22 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; (
     for (int s = 0; s < 16; s++) begin
       bar_valid_o[s] = slot_q[s].valid;
       bar_tx_bytes_o[s] = slot_q[s].balance;
-      bar_can_arrive_o[s] = slot_q[s].valid &&
+      bar_parity_o[s] = slot_q[s].parity;
+      idx_claimable_o[s] = ENABLE_IDX && slot_q[s].valid &&
+                           slot_q[s].initial_count == 8'd1 && slot_q[s].remaining == 8'd1 &&
+                           slot_q[s].balance == 25'sd0 && commit_slot_count_i[s] == '0 &&
+                           !dxa_bar_slot_busy_i[s] && !waiter[s] && !idx_locked_o[s];
+      bar_can_arrive_o[s] = slot_q[s].valid && !idx_locked_o[s] &&
                             slot_q[s].remaining > {4'd0, commit_slot_count_i[s]};
     end
   end
 
   // Check the pre-edge count and balance, including reservations that retire now.
   always_comb begin
-    has_waiter = 1'b0;
-    for (int w = 0; w < 8; w++)
-      if (waiting_q[w] && wait_slot_q[w] == target) has_waiter = 1'b1;
     sum = $signed({slot_q[target].balance[24], slot_q[target].balance}) +
           $signed({2'b00, arg});
     case (op)
-      3'd0: legal = arg[23:8] == '0 && arg[7:0] != '0 && !has_waiter &&
+      3'd0: legal = arg[23:8] == '0 && arg[7:0] != '0 && !waiter[target] &&
                     !dxa_bar_slot_busy_i[target] && commit_slot_count_i[target] == '0;
       3'd1: legal = bar_valid_o[target] && sum <= 26'sd16777215;
       3'd2: legal = bar_can_arrive_o[target] && sum <= 26'sd16777215;
@@ -67,6 +89,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; (
       3'd4: legal = bar_valid_o[target] && arg[23:1] == '0 && !waiting_q[wid];
       default: legal = 1'b0;
     endcase
+    if (op <= 3'd2 && idx_locked_o[target]) legal = 1'b0;
   end
 
   always_comb begin
@@ -76,7 +99,9 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; (
       logic apply_req, arrive;
       logic signed [25:0] credit, debit, balance;
       apply_req = bar_router_req_valid && legal && target == 4'(s);
-      arrive = apply_req && op == 3'd2;
+      // The lock excludes an explicit arrival even on the final ACK.
+      arrive = (apply_req && op == 3'd2) ||
+               (ENABLE_IDX && idx_arrive_valid && idx_arrive_slot == 4'(s));
       credit = apply_req && (op == 3'd1 || op == 3'd2) ? $signed({2'b00, arg}) : 26'sd0;
       debit = dxa_complete_tx_valid && dxa_complete_tx.bar_slot == 4'(s) ?
               $signed({9'b0, dxa_complete_tx.bytes}) : 26'sd0;
@@ -139,7 +164,19 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; (
   end
 
 `ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!rst_n) $onehot0(idx_locked_o));
+  if (ENABLE_IDX) begin : gen_lock_checks
+    assert property (@(posedge clk) disable iff (!rst_n) idx_start_valid |->
+                     !(|idx_locked_o) && idx_claimable_o[idx_start.slot] &&
+                     bar_parity_o[idx_start.slot] == idx_start.parity);
+    assert property (@(posedge clk) disable iff (!rst_n) idx_arrive_valid |->
+                     idx_locked_o[idx_arrive_slot] && phase_flip_o[idx_arrive_slot]);
+    assert property (@(posedge clk) disable iff (!rst_n) idx_arrive_valid |=> !(|idx_locked_o));
+  end
   for (genvar s = 0; s < 16; s++) begin : gen_bounds
+    assert property (@(posedge clk) disable iff (!rst_n) idx_locked_o[s] |->
+                     deliveries[s] == '0 && !(dxa_complete_tx_valid && dxa_complete_tx.bar_slot == 4'(s)) &&
+                     !(bar_router_req_valid && legal && target == 4'(s) && op <= 3'd2));
     assert property (@(posedge clk) disable iff (!rst_n)
                      deliveries[s] <= commit_slot_count_i[s] &&
                      {4'b0, commit_slot_count_i[s]} <= slot_q[s].remaining);
@@ -158,6 +195,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; (
   assert property (@(posedge clk) disable iff (!rst_n) dxa_complete_tx_valid |->
                    bar_valid_o[dxa_complete_tx.bar_slot] && dxa_bar_slot_busy_i[dxa_complete_tx.bar_slot]);
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |->
-                   waiting_q == '0 && commit_slot_count_i == '0 && dxa_bar_slot_busy_i == '0);
+                   waiting_q == '0 && commit_slot_count_i == '0 && dxa_bar_slot_busy_i == '0 &&
+                   idx_locked_o == '0 && !(ENABLE_IDX && (idx_start_valid || idx_arrive_valid)));
 `endif
 endmodule

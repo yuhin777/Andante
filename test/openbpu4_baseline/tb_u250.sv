@@ -1,5 +1,5 @@
 // AXI4-Lite launch, instruction preload, error drain and restart without reset.
-module tb_u250;
+module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
   localparam logic [63:0] Code = 64'h5_4000_0000;
   logic clk = 1'b0;
   logic rst_n;
@@ -51,7 +51,7 @@ module tb_u250;
   logic [3:0]     m_axi_bid;
   logic [1:0]     m_axi_bresp;
 
-  openbpu4_xrt dut (
+  openbpu4_xrt #(.ENABLE_IDX(ENABLE_IDX)) dut (
     .ap_clk(clk),
     .ap_rst_n(rst_n),
     .m_axi_gmem_arvalid(m_axi_arvalid),
@@ -147,7 +147,8 @@ module tb_u250;
     s_axi_control_bready = 1'b0;
   endtask
 
-  task automatic csr_read(input logic [11:0] addr, output logic [31:0] result);
+  task automatic csr_read(input logic [11:0] addr, output logic [31:0] result,
+                          input logic [1:0] resp = 0);
     s_axi_control_araddr = addr;
     s_axi_control_arvalid = 1'b1;
     if (!s_axi_control_arready) $fatal(1, "Unready CSR read at %h", addr);
@@ -155,7 +156,7 @@ module tb_u250;
     s_axi_control_arvalid = 1'b0;
     result = s_axi_control_rdata;
     tick();
-    if (!s_axi_control_rvalid || s_axi_control_rresp != 0 || s_axi_control_rdata != result)
+    if (!s_axi_control_rvalid || s_axi_control_rresp != resp || s_axi_control_rdata != result)
       $fatal(1, "Stalled CSR read changed at %h", addr);
     s_axi_control_rready = 1'b1;
     tick();
@@ -239,15 +240,42 @@ module tb_u250;
     if (error == 0) begin
       if (value[1:0] != 2'b11) $fatal(1, "Lost final core status");
       csr_read(12'h064, value);
-      if (value != 32'h1f1f) $fatal(1, "Lost engine idle bits");
+      if (value != {ENABLE_IDX, 31'h1f1f}) $fatal(1, "Lost engine idle bits");
     end
+  endtask
+
+  // Inject simultaneous fault indications at the cluster arbiter. The
+  // real numeric detector is exercised separately by the RV64 job suite.
+  task automatic check_priority(input logic same_hart);
+    logic [31:0] value;
+    csr_write(12'h000, 1);
+    csr_read(12'h068, value);
+    if (value != 0) $fatal(1, "Launch retained an old IDX cookie");
+    for (int n = 0; n < 512; n++) preload(n, 0, 1);
+    force dut.kernel.cluster.idx_error = 2'b01;
+    force dut.kernel.cluster.idx_detail = {57'd0, 32'hfeca_1234, 16'h1a2b, 6'd59, 3'd2};
+    force dut.kernel.cluster.errors = same_hart ? 8'h04 : 8'h40;
+    force dut.kernel.cluster.bad_addr = {64'd0, 64'h8000_0030};
+    force dut.kernel.cluster.l2_axi_err_valid_o = 1'b1;
+    tick();
+    release dut.kernel.cluster.idx_error;
+    release dut.kernel.cluster.idx_detail;
+    release dut.kernel.cluster.errors;
+    release dut.kernel.cluster.bad_addr;
+    release dut.kernel.cluster.l2_axi_err_valid_o;
+    result(same_hart ? 4'd4 : 4'd8, same_hart ? 64'h8000_0030 : 64'h0800_ff80);
+    csr_read(12'h068, value);
+    if (value != (same_hart ? 32'd0 : 32'hfeca_1234)) $fatal(1, "Winning cookie");
+    csr_read(12'h06c, value);
+    if (value != (same_hart ? 32'd0 : {7'd0, 16'h1a2b, 6'd59, 3'd2}))
+      $fatal(1, "Winning fault location");
   endtask
 
   always_ff @(posedge clk) begin
     if (rst_n && (m_axi_awvalid || m_axi_wvalid)) $fatal(1, "Unexpected DDR write");
   end
   initial begin
-    #500000;
+    #700000;
     $fatal(1, "U250 test timed out");
   end
   initial begin
@@ -282,6 +310,19 @@ module tb_u250;
     csr_write(12'h000, 1, 2'b10); // Data not aligned.
     csr_write(12'h018, 32'h80, 0, 4'b0001);
     csr_read_sequence();
+    // Sweep both complete banks, including the last high words and holes.
+    for (int i = 0; i <= 12'h868; i += 4) begin
+      if (i == 'h68 || i == 'h6c || i >= 'h400) begin
+        logic mapped;
+        mapped = ENABLE_IDX && (i < 'h400 || (i < 'h800 && i % 512 < 'h1d0) ||
+                                (i >= 'h800 && i <= 'h864));
+        csr_read(12'(i), value, mapped ? 2'b00 : 2'b10);
+        if (value != 0) $fatal(1, "Nonzero initial IDX CSR at %h", i);
+      end
+    end
+    csr_read(12'h401, value, 2'b10);
+    csr_write(12'h400, 1, 2'b10);
+    csr_write(12'h068, 1, 2'b10);
     if (m_axi_arvalid) $fatal(1, "Rejected launch started preload");
 
     csr_write(12'h000, 1);
@@ -364,6 +405,26 @@ module tb_u250;
     if (value[3:1] != 3'b111 || m_axi_arvalid)
       $fatal(1, "Split busy-to-idle W-then-AW launched unintentionally");
     csr_write(12'h014, Code[63:32]);
+    if (ENABLE_IDX) begin
+      check_priority(1'b0);
+      check_priority(1'b1);
+      // Realistic replays do not reach 2^32 events. Exercise each high
+      // word decoder with distinct values at the ends of the banks.
+      force dut.kernel.idx_totals = {64'h12345678_9abcdef0, 3008'd0};
+      force dut.kernel.idx_snapshots = {4288'd0, 64'hfedcba98_76543210};
+      force dut.kernel.l2_idx_perf = {768'd0, 64'h5a5a5a5a_a5a5a5a5};
+      csr_read(12'h600, value);
+      if (value != 32'h9abcdef0) $fatal(1, "Run low");
+      csr_read(12'h604, value);
+      if (value != 32'h12345678) $fatal(1, "Run high");
+      csr_read(12'h5cc, value);
+      if (value != 32'hfedcba98) $fatal(1, "Snapshot high");
+      csr_read(12'h864, value);
+      if (value != 32'h5a5a5a5a) $fatal(1, "L2 high");
+      release dut.kernel.idx_totals;
+      release dut.kernel.idx_snapshots;
+      release dut.kernel.l2_idx_perf;
+    end
     $display("PASS tb_u250");
     $finish;
   end

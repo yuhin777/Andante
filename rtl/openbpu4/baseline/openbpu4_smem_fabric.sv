@@ -1,5 +1,7 @@
 // One read and one write per bank, never to the same word.
-module openbpu4_smem_fabric import openbpu4_pkg::*; (
+module openbpu4_smem_fabric import openbpu4_pkg::*; #(
+  parameter bit ENABLE_IDX = 1'b0
+) (
   input logic clk, rst_n,
   input logic tc_smem_rd_req_valid,
   output logic tc_smem_rd_req_ready,
@@ -14,6 +16,15 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
   input logic [1:0] dxa_smem_wr_tag,
   output logic dxa_smem_wr_ack_valid,
   output logic [1:0] dxa_smem_wr_ack_tag,
+  input logic idx_smem_rd_req_valid,
+  output logic idx_smem_rd_req_ready,
+  input logic [8:0] idx_smem_rd_req,
+  output logic idx_smem_rd_rsp_valid,
+  output logic [1023:0] idx_smem_rd_rsp,
+  input logic idx_smem_wr_valid,
+  output logic idx_smem_wr_ready,
+  input idx_smem_wr_req_t idx_smem_wr,
+  output logic idx_smem_wr_ack_valid, idx_store_o,
   input logic lsu_smem_req_valid,
   output logic lsu_smem_req_ready,
   input lsu_smem_req_t lsu_smem_req,
@@ -27,6 +38,8 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
   logic [31:0][31:0] read_q, write_data;
   logic [31:0][3:0] write_byte_mask;
   logic [4:0] tc_tag_q;
+  logic idx_read_fire, full_read, full_write;
+  logic [8:0] read_row, write_row;
   logic tc_fire, dxa_fire, lsu_fire, replay, rsp_space;
   lsu_smem_req_t replay_req_q, work;
   logic [7:0] active, granted, remaining_q, load_mask_q;
@@ -45,6 +58,18 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
   assign tc_smem_rd_rsp = {read_q, tc_tag_q};
   assign dxa_smem_wr_ready = !tc_fire || tc_smem_rd_req.line != dxa_smem_wr_row;
   assign dxa_fire = dxa_smem_wr_valid && dxa_smem_wr_ready;
+  // A DXA offer that lost to TC leaves the write port available.
+  assign idx_smem_rd_req_ready = ENABLE_IDX && !tc_fire &&
+                                 !(dxa_fire && dxa_smem_wr_row == idx_smem_rd_req);
+  assign idx_smem_wr_ready = ENABLE_IDX && !dxa_fire &&
+                             !(tc_fire && tc_smem_rd_req.line == idx_smem_wr.row);
+  assign idx_read_fire = idx_smem_rd_req_valid && idx_smem_rd_req_ready;
+  assign idx_store_o = idx_smem_wr_valid && idx_smem_wr_ready;
+  assign idx_smem_rd_rsp = read_q;
+  assign full_read = tc_fire || idx_read_fire;
+  assign full_write = dxa_fire || idx_store_o;
+  assign read_row = idx_read_fire ? idx_smem_rd_req : tc_smem_rd_req.line;
+  assign write_row = idx_store_o ? idx_smem_wr.row : dxa_smem_wr_row;
   assign replay = |remaining_q;
   assign rsp_space = !lsu_smem_rsp_valid || lsu_smem_rsp_ready;
   assign lsu_smem_req_ready = !replay && rsp_space;
@@ -54,6 +79,7 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
   assign smem_lsu_wr_drained_o = !(replay && replay_req_q.is_write) &&
                                  !(lsu_smem_req_valid && lsu_smem_req.is_write);
   assign smem_drained_o = !tc_smem_rd_rsp_valid && !dxa_smem_wr_ack_valid &&
+                          !idx_smem_rd_rsp_valid && !idx_smem_wr_ack_valid &&
                           !replay && !lsu_smem_rsp_valid;
 
   function automatic logic [3:0] byte_mask(input logic [1:0] size, offset);
@@ -67,12 +93,12 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
   // Probe both banks of a doubleword before granting either. Lower lanes
   // establish the row and byte ownership seen by the remaining lanes.
   always_comb begin
-    read_enable = {32{tc_fire}};
-    read_addr = {32{tc_smem_rd_req.line}};
-    write_enable = {32{dxa_fire}};
-    write_addr = {32{dxa_smem_wr_row}};
-    write_data = dxa_smem_wr_data;
-    write_byte_mask = {128{dxa_fire}};
+    read_enable = {32{full_read}};
+    read_addr = {32{read_row}};
+    write_enable = {32{full_write}};
+    write_addr = {32{write_row}};
+    write_data = idx_store_o ? idx_smem_wr.data : dxa_smem_wr_data;
+    write_byte_mask = {128{full_write}};
     granted = '0;
     for (int i = 0; i < 8; i++) begin
       logic [4:0] bank, upper;
@@ -87,7 +113,7 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
       data = work.wdata[i][31:0] << {work.addr[i][1:0], 3'd0};
       pair = work.size[i] == 2'd3;
       if (work.is_write) begin
-        allow_lane = !dxa_fire && !(tc_fire && tc_smem_rd_req.line == row) &&
+        allow_lane = !full_write && !(full_read && read_row == row) &&
                      (!write_enable[bank] || (write_addr[bank] == row &&
                       (write_byte_mask[bank] & mask) == '0)) && (!pair || !write_enable[upper]);
         // A deferred doubleword still precedes a later overlapping store.
@@ -113,7 +139,7 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
           end
         end
       end else begin
-        allow_lane = rsp_space && !tc_fire && !(dxa_fire && dxa_smem_wr_row == row) &&
+        allow_lane = rsp_space && !full_read && !(full_write && write_row == row) &&
                      (!read_enable[bank] || read_addr[bank] == row) &&
                      (!pair || !read_enable[upper] || read_addr[upper] == row);
         if (active[i] && allow_lane) begin
@@ -160,12 +186,16 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
       held_q <= 1'b0;
       tc_smem_rd_rsp_valid <= 1'b0;
       dxa_smem_wr_ack_valid <= 1'b0;
+      idx_smem_rd_rsp_valid <= 1'b0;
+      idx_smem_wr_ack_valid <= 1'b0;
     end else begin
       remaining_q <= active & ~granted;
       if (lsu_fire && (|(active & ~granted))) replay_req_q <= lsu_smem_req;
       tc_smem_rd_rsp_valid <= tc_fire;
       if (tc_fire) tc_tag_q <= tc_smem_rd_req.tag;
       dxa_smem_wr_ack_valid <= dxa_fire;
+      idx_smem_rd_rsp_valid <= idx_read_fire;
+      idx_smem_wr_ack_valid <= idx_store_o;
       if (dxa_fire) dxa_smem_wr_ack_tag <= dxa_smem_wr_tag;
       held_q <= !rsp_space;
       if (!rsp_space && !held_q) held_rsp_q <= fresh_rsp;
@@ -178,6 +208,20 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; (
   end
 
 `ifndef SYNTHESIS
+  for (genvar b = 0; b < 32; b++) begin : gen_row_check
+    assert property (@(posedge clk) disable iff (!rst_n)
+                     !(read_enable[b] && write_enable[b] && read_addr[b] == write_addr[b]));
+  end
+  assert property (@(posedge clk) disable iff (!rst_n) 1'b1 |=>
+                   {idx_smem_rd_rsp_valid, idx_smem_wr_ack_valid} ==
+                   $past({idx_read_fire, idx_store_o}));
+  if (ENABLE_IDX) begin : gen_idx_checks
+    assert property (@(posedge clk) disable iff (!rst_n)
+                     !(idx_smem_rd_req_valid && idx_smem_wr_valid));
+    assert property (@(posedge clk) disable iff (!rst_n)
+                     tc_fire && dxa_smem_wr_valid && tc_smem_rd_req.line == dxa_smem_wr_row &&
+                     idx_smem_wr_valid && idx_smem_wr.row != dxa_smem_wr_row |-> idx_store_o);
+  end
   assert property (@(posedge clk) disable iff (!rst_n) tc_smem_rd_rsp_valid |-> tc_smem_rd_rsp_ready);
   assert property (@(posedge clk) disable iff (!rst_n) tc_fire |=> tc_smem_rd_rsp_valid);
   assert property (@(posedge clk) disable iff (!rst_n) dxa_fire |=> dxa_smem_wr_ack_valid);
