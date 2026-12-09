@@ -25,8 +25,23 @@ _SM120_DEFAULTS: dict[str, Any] = {
     "max_ctas_per_sm": 24,
     "tensor_partitions_per_sm": 4,
     # FLOPs (2 * MACs) per core cycle per SM across all tensor partitions.
+    # Source: NVIDIA, "NVIDIA RTX Blackwell GPU Architecture", Appendix A,
+    # Table 3, "GeForce RTX 5090 vs GeForce RTX 4090 vs GeForce RTX 3090
+    # Specs", GB202 column (page 46). Footnote 1 states that peak rates are
+    # based on the GPU boost clock, which the same table gives as 2407 MHz;
+    # footnote 2 marks the larger number of each pair as the sparsity rate, so
+    # the smaller number is the dense rate.
+    #
+    # Dense BF16 tensor throughput with FP32 accumulate is 209.5 TFLOPS:
+    #   209.5e12 / (170 SMs * 2407e6 Hz) = 512 FLOPs per SM per cycle.
+    # The same table lists TF32 at 104.8 TFLOPS dense, which is exactly half:
+    #   104.8e12 / (170 SMs * 2407e6 Hz) = 256 FLOPs per SM per cycle.
+    # TF32 therefore keeps its own entry instead of borrowing the BF16 rate.
+    # (FP16 with FP16 accumulate is 419 TFLOPS, twice the FP32-accumulate
+    # rate; this model uses the FP32-accumulate rate.)
     "tensor_rates": {
         "bf16_k16": 512,
+        "tf32_k16": 256,
         "fp16_k16": 512,
         "fp8_k32": 1024,
         "mxfp4_k64": 4096,

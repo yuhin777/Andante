@@ -1,5 +1,5 @@
 {
- "calibration_sha256": "adfe71a7063f6c9bfda94543b2c389291913ad443b26afe1511d05f629d7bc7b",
+ "calibration_sha256": "ed7c6ccb9954ffcda8e08a0df9793ffc5475fc576c1c84f90f44bb27bcfe3c95",
  "cases": {
   "andante_k64_base": {
    "andante_pools": false,
@@ -240,7 +240,7 @@
     "overlap_cycles": 3,
     "resource_utilization": {
      "alu": 1.309204672330441e-05,
-     "dram": 0.9364036150606306,
+     "dram": 0.9364036150606307,
      "l2": 0.0,
      "sfu": 0.0,
      "sm_slots": 0.001182765671251278,
@@ -260,7 +260,7 @@
       "launch_cycles": 0,
       "name": "single",
       "start": 62065,
-      "starvation_cycles": 41707.142857142855,
+      "starvation_cycles": 41707.14285714286,
       "useful_bytes": 20000000,
       "waves": 1
      },
@@ -292,36 +292,36 @@
    "profile": "rtx5090_sm120",
    "summary": {
     "backpressure_stall_cycles": 90622.4342857147,
-    "complete_cycles": 252949,
-    "compute_only_cycles": 191266,
+    "complete_cycles": 252475,
+    "compute_only_cycles": 190593,
     "dram_read_bytes": 12782347.696281275,
     "dram_write_bytes": 3489792.0,
     "issued_sector_bytes": 22331392,
     "l2_hit_bytes": 9549044.303718727,
-    "memory_only_cycles": 37379,
-    "overlap_cycles": 6500,
+    "memory_only_cycles": 36906,
+    "overlap_cycles": 7171,
     "resource_utilization": {
-     "alu": 0.2443185827043024,
-     "dram": 0.13302468205260548,
-     "l2": 0.033164554777808254,
-     "sfu": 0.004831013366330762,
-     "sm_slots": 0.011912861596716501,
-     "tensor_core": 0.07732518970924854
+     "alu": 0.2447772697355009,
+     "dram": 0.13327442440053272,
+     "l2": 0.033226818364162074,
+     "sfu": 0.004840083176552137,
+     "sm_slots": 0.011935226965156321,
+     "tensor_core": 0.07747036107244165
     },
     "stages": {
      "combine": {
       "backpressure_stall_cycles": 90622.4342857147,
       "ctas": 170,
       "ctas_per_sm": 4,
-      "cycles": 11738,
+      "cycles": 11737,
       "dram_read_bytes": 0.0,
       "dram_write_bytes": 0.0,
-      "end": 66035,
+      "end": 65560,
       "issued_sector_bytes": 4177920,
       "l2_hit_bytes": 4177920.0,
       "launch_cycles": 5500,
       "name": "combine",
-      "start": 54297,
+      "start": 53823,
       "starvation_cycles": 197187.5657142853,
       "useful_bytes": 4177920,
       "waves": 1
@@ -333,12 +333,12 @@
       "cycles": 174283,
       "dram_read_bytes": 0.0,
       "dram_write_bytes": 2097152.0,
-      "end": 240317,
+      "end": 239843,
       "issued_sector_bytes": 0,
       "l2_hit_bytes": 0.0,
       "launch_cycles": 5500,
       "name": "index",
-      "start": 66034,
+      "start": 65560,
       "starvation_cycles": 0.0,
       "useful_bytes": 0,
       "waves": 1
@@ -367,12 +367,12 @@
       "cycles": 12632,
       "dram_read_bytes": 199435.69628127545,
       "dram_write_bytes": 1392640.0,
-      "end": 252949,
+      "end": 252475,
       "issued_sector_bytes": 5570560,
       "l2_hit_bytes": 5371124.303718728,
       "launch_cycles": 5500,
       "name": "output",
-      "start": 240317,
+      "start": 239843,
       "starvation_cycles": 663380.6728750411,
       "useful_bytes": 5570560,
       "waves": 1
@@ -381,10 +381,10 @@
       "backpressure_stall_cycles": 0.0,
       "ctas": 96,
       "ctas_per_sm": 4,
-      "cycles": 54298,
+      "cycles": 53824,
       "dram_read_bytes": 6291456.0,
       "dram_write_bytes": 0.0,
-      "end": 54298,
+      "end": 53824,
       "issued_sector_bytes": 6291456,
       "l2_hit_bytes": 0.0,
       "launch_cycles": 5500,
@@ -1254,5 +1254,5 @@
  },
  "kind": "execute_dag",
  "schema": "andante.golden.v1",
- "source_revision": "72efb22"
+ "source_revision": "15f5153"
 }

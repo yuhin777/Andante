@@ -77,8 +77,11 @@ def evaluate(hardware, calibration, inputs):
 
         # Map common precision names to hardware-specific tensor rates
         # RTX 5090 uses _k16/_k32/_k64 suffixes for inner dimension sizes
+        # tf32 has its own published rate (tf32_k16). fp32 has no tensor
+        # path on this board and is mapped to the BF16 rate as a stand-in;
+        # that mapping is an assumption, not a published figure.
         precision_map = {
-            'tf32': 'bf16_k16',  # TF32 issues on the BF16 tensor path
+            'tf32': 'tf32_k16',
             'fp32': 'bf16_k16',
             'bf16': 'bf16_k16',
             'fp16': 'fp16_k16',
@@ -129,9 +132,6 @@ def evaluate(hardware, calibration, inputs):
             bytes_per_elem = 0.5
         else:
             bytes_per_elem = 4
-        read_a_per_tile = tile_m * tile_k * bytes_per_elem  # Read A tile
-        read_b_per_tile = tile_k * tile_n * bytes_per_elem  # Read B tile
-        write_c_per_tile = tile_m * tile_n * bytes_per_elem  # Write C tile
 
         # A and B are read in full once and then reused from L2 across the
         # output tiles, so the DRAM traffic is one read of each input matrix

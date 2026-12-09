@@ -48,6 +48,7 @@ def base_cal_card() -> dict:
         "graph_launch_cycles": 1200.0,
         "mma_efficiency": {
             "bf16_k16": 0.85,
+            "tf32_k16": 0.85,
             "fp16_k16": 0.85,
             "fp8_k32": 0.80,
             "mxfp4_k64": 0.90,

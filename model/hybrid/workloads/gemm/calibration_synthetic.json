@@ -17,6 +17,7 @@
   "sfu_cycles_per_op": 8,
   "alu_cycles_per_op": 1,
   "mma_efficiency": {
+    "tf32_k16": 0.85,
     "bf16_k16": 0.85,
     "fp16_k16": 0.85,
     "fp8_k32": 0.8,
@@ -29,6 +30,7 @@
     "Memory bandwidth values based on RTX 5090 specs",
     "Should be replaced with measured calibration from real workloads",
     "bf16_k16 and fp16_k16 efficiencies are the sustained fraction of the modelled per-SM tensor peak, not fitted to end-to-end latency.",
-    "DRAM bandwidth is the sustained device-to-device copy measured on the RTX 5090 (run gemm-copy-r5, 2026-12-09): 760 GB/s."
+    "DRAM bandwidth is the sustained device-to-device copy measured on the RTX 5090. The measurement and the run that produced it are recorded under experiments/, not here.",
+    "tf32_k16 efficiency is the same 0.85 sustained fraction as bf16_k16 and fp16_k16, not fitted to end-to-end latency."
   ]
 }

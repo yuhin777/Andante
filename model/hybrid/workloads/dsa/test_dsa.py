@@ -52,32 +52,46 @@ class TestDSAWorkload(unittest.TestCase):
     def test_gather_amplification_comes_from_geometry(self):
         _, analysis = self._run(1024, 8192)
         gather = analysis["gather"]
-        # 576 useful bytes per token against 32-byte sectors and 128-byte lines.
-        # A 576-byte entry is an exact multiple of the 32-byte sector, so the
-        # sector count matches the useful bytes. The amplification appears at
-        # line granularity: 128-byte lines overshoot the entry.
+        # The default entry is the BF16 sparse-prefill token: 576 elements,
+        # 1152 bytes. That is an exact multiple of both the 32-byte sector and
+        # the 128-byte line, so the geometry gives no amplification at all.
+        self.assertEqual(gather["useful_bytes_per_query"], 1152 * 2048)
         self.assertEqual(gather["issued_sector_bytes"], gather["useful_bytes"])
-        self.assertGreater(gather["line_amplification"], 1.0)
+        self.assertEqual(gather["line_amplification"], 1.0)
         # The reported amplification must equal the geometry model, not a constant.
-        board_sector, board_line = 32, 128
         summary = analyze_access_pattern(
-            entry_bytes=576, tokens_per_block=1, alignment_bytes=576,
-            sector_bytes=board_sector, line_bytes=board_line,
+            entry_bytes=1152, tokens_per_block=1, alignment_bytes=1152,
+            sector_bytes=32, line_bytes=128,
             num_selected_blocks=2048, total_pool_entries=8192, sharing_queries=64,
         )
         self.assertEqual(gather["issued_sector_bytes"],
                          summary.issued_sector_bytes * analysis["num_ctas"])
         self.assertAlmostEqual(gather["line_amplification"],
                                summary.line_amplification, places=6)
-        # The line overshoot drives the L2 gather-rate scaling, which changes
-        # timing rather than the reported byte counts. Collapsing the gather
-        # bandwidth to the dense bandwidth must therefore make attention faster.
+
+    def test_unaligned_entry_is_timed_at_the_gather_rate(self):
+        # An entry that is not a multiple of the line overshoots it, and the
+        # engine times that stage at the gather rate. 576 bytes is 4.5 lines.
+        inputs = {"queries": 1024, "history_tokens": 8192, "kv_entry_bytes": 576}
+        job = request("dsa", self.hardware, self.calibration, inputs)
+        _, analysis = evaluate(job)
+        gather = analysis["gather"]
+        self.assertEqual(gather["issued_sector_bytes"], gather["useful_bytes"])
+        self.assertGreater(gather["line_amplification"], 1.0)
+        summary = analyze_access_pattern(
+            entry_bytes=576, tokens_per_block=1, alignment_bytes=576,
+            sector_bytes=32, line_bytes=128,
+            num_selected_blocks=2048, total_pool_entries=8192, sharing_queries=64,
+        )
+        self.assertAlmostEqual(gather["line_amplification"],
+                               summary.line_amplification, places=6)
+        # The overshoot changes timing, not the reported byte counts, so
+        # collapsing the gather bandwidth to the dense bandwidth must make the
+        # attention stage faster.
         dense = dict(self.calibration)
         dense["l2_gather_gbs"] = dense["l2_bw_gbs"]
-        job = request("dsa", self.hardware, dense,
-                      {"queries": 1024, "history_tokens": 8192})
-        dense_result, _ = evaluate(job)
-        base_result, _ = self._run(1024, 8192)
+        dense_result, _ = evaluate(request("dsa", self.hardware, dense, inputs))
+        base_result, _ = evaluate(job)
         self.assertLess(dense_result["results"][0]["cycles"]["attention"],
                         base_result["results"][0]["cycles"]["attention"])
 

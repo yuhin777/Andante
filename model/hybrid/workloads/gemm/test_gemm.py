@@ -14,6 +14,7 @@ class TestGEMMWorkload(unittest.TestCase):
             'graph_launch_cycles': 10000,
             'mma_efficiency': {
                 'bf16_k16': 0.85,
+                'tf32_k16': 0.85,
                 'fp16_k16': 0.90,
                 'fp8_k32': 0.88,
                 'int8_k32': 0.87,

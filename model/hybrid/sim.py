@@ -964,43 +964,67 @@ def execute_dag(
                 if total_cold_dram > 0:
                     working_set.advance_traffic(total_cold_dram)
 
+            # Writes are the epilogue of each CTA, so each CTA submits its own
+            # write when it finishes and the stage ends when the last write
+            # does. Submitting the whole stage's output as one transfer after
+            # every CTA had finished serialized it behind the compute instead
+            # of overlapping it with the later waves. The destination and the
+            # total byte count are unchanged: the link is chosen once from the
+            # stage total, and the per-CTA sizes sum to that total.
+            write_sizes = [it.write_bytes for it in items]
+            total_write = sum(write_sizes)
+            # The destination is a property of the stage total, so it is chosen
+            # once before any CTA runs. The working-set registration itself
+            # still happens at stage end, as it did when the whole output was
+            # submitted as one transfer: registering at launch would count the
+            # output as intervening traffic for reads issued by earlier CTAs.
+            write_on_l2 = False
+            if total_write > 0 and not stage.pin_write_onchip_sram:
+                write_on_l2 = bool(
+                    stage.write_buffer and total_write <= working_set.l2_effective_bytes
+                )
+
+            pending_writes = 0
+
             def on_all_ctas_done() -> None:
-                nonlocal stage_summaries
-                total_write = sum(it.write_bytes for it in items)
                 if total_write > 0:
                     if stage.pin_write_onchip_sram:
                         if stage.write_buffer:
                             working_set.write_buffer(
                                 stage.write_buffer, total_write, pin_onchip_sram=True
                             )
-                        finish_stage_record()
-                        return
-                    if stage.write_buffer and total_write <= working_set.l2_effective_bytes:
-                        working_set.write_buffer(
-                            stage.write_buffer, total_write, pin_onchip_sram=False
-                        )
-                        mem_t0 = engine.now
-                        l2_link.submit(total_write, lambda: on_write_done(mem_t0, dram_write=0.0))
-                        return
-                    # Write-back / large output spills to DRAM.
-                    if stage.write_buffer:
+                    elif stage.write_buffer:
                         working_set.write_buffer(
                             stage.write_buffer, total_write, pin_onchip_sram=False
                         )
                     else:
                         working_set.advance_traffic(total_write)
-                    mem_t0 = engine.now
-                    dram_link.submit(
-                        total_write, lambda: on_write_done(mem_t0, dram_write=float(total_write))
-                    )
-                    return
                 finish_stage_record()
 
+            def on_writes_drained() -> None:
+                """Close the stage once every CTA has finished and every write has landed."""
+                if completed_ctas == n_ctas and pending_writes == 0:
+                    on_all_ctas_done()
+
             def on_write_done(mem_t0: int | float, dram_write: float) -> None:
+                nonlocal pending_writes
                 if engine.now > mem_t0:
                     memory_intervals.append((round(mem_t0), ceil(engine.now)))
                 stage_stats["dram_write_bytes"] += dram_write
-                finish_stage_record()
+                pending_writes -= 1
+                on_writes_drained()
+
+            def submit_cta_write(nbytes: int) -> None:
+                """Issue one CTA's epilogue write; the stage ends with the last one."""
+                nonlocal pending_writes
+                pending_writes += 1
+                mem_t0 = engine.now
+                if write_on_l2:
+                    l2_link.submit(nbytes, lambda: on_write_done(mem_t0, dram_write=0.0))
+                else:
+                    dram_link.submit(
+                        nbytes, lambda: on_write_done(mem_t0, dram_write=float(nbytes))
+                    )
 
             def finish_stage_record() -> None:
                 end_t = ceil(engine.now)
@@ -1026,13 +1050,18 @@ def execute_dag(
                     if unmet_deps[child_name] == 0:
                         run_stage(stage_map[child_name])
 
+            def on_cta_finished(item: TileWorkItem) -> None:
+                if item.write_bytes > 0 and not stage.pin_write_onchip_sram:
+                    submit_cta_write(item.write_bytes)
+                on_writes_drained()
+
             for idx, item in enumerate(items):
-                launch_cta(item, cta_mem_plans[idx], on_all_ctas_done)
+                launch_cta(item, cta_mem_plans[idx], on_cta_finished)
 
         def launch_cta(
             item: TileWorkItem,
             mem_plan: tuple[int, int, float, float, float, float],
-            on_all_ctas_done: Callable[[], None],
+            on_cta_finished: Callable[[TileWorkItem], None],
         ) -> None:
             def after_sm_slot() -> None:
                 nonlocal completed_ctas
@@ -1177,8 +1206,7 @@ def execute_dag(
                     sm_active_counts[sm_id] -= 1
                     sm_pool.release()
                     completed_ctas += 1
-                    if completed_ctas == n_ctas:
-                        on_all_ctas_done()
+                    on_cta_finished(item)
 
                 pipeline.run(panels, on_cta_done)
 

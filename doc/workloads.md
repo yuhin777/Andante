@@ -22,112 +22,41 @@ This document describes the workloads implemented in the unified framework and w
 - **L4** — supports fair architecture comparison, ablation and paper claims.
 
 A synthetic or simplified workload is not a complete real workload. GEMM uses
-fixed problem sizes, a fixed tile and no K-loop pipeline, so it is an
+fixed problem sizes, a fixed tile and a pipelined K loop, so it is an
 onboarding test (Target 5) and stays at L1.
 
 ---
 
 ## Capability Coverage Matrix
 
-### Compute Resources
+Each cell says whether the workload exercises the capability **through the
+common engine** (`execute_dag`, `sim.py`, `services.py`, `cache_sim.py`,
+`BoardConfig`). CSA and Copy predict through their own models, so they exercise
+none of these; their own validation is described in their sections below.
 
-| Capability | CSA | Copy | GEMM | Notes |
-|------------|-----|------|------|-------|
-| **Tensor Core Operations** | ✅ | ❌ | ✅ | MMA FLOPs and precision-specific throughput |
-| **MMA Precision Support** | | | | |
-| - TF32 / BF16 | ✅ | ❌ | ✅ | High-throughput mixed precision |
-| - FP16 | ✅ | ❌ | ✅ | High-throughput native precision |
-| - FP32 | ❌ | ❌ | ✅ | Lower-throughput fallback |
-| - INT8 / FP8 / INT4 | ❌ | ❌ | ✅ | GEMM evaluator handles fp8/int8/int4 end to end; hardware validation pending |
-| **Multi-Precision in One Workload** | ✅ | ❌ | ✅ | Different problem sizes with different precisions |
-| **Tensor Core Efficiency** | ✅ | ❌ | ✅ | `mma_efficiency` calibration parameter |
-| **CTA Count / Parallelism** | ✅ | ✅ | ✅ | All workloads spawn multiple CTAs |
-| **Occupancy Modeling** | ✅ | ✅ | ✅ | Register and shared memory constraints |
+| Capability | GEMM | DSA | CSA | Copy |
+|------------|------|-----|-----|------|
+| Tensor-core MMA (`mma_cycles`) | Yes (fp16, bf16, tf32 at its own published rate) | Yes (fp8 indexer, bf16 attention) | No | No |
+| Low precisions fp8 / int8 / int4 | Evaluates; not hardware-validated | fp8 indexer | No | No |
+| Selection service (`selection_cycles`) | No | Yes (`two_stage_topk`) | No | No |
+| Multi-stage DAG with dependencies | No (one stage) | Yes (indexer then attention) | No | No |
+| K-loop panel pipeline (`TilePipeline`) | Yes (one panel per K step, double-buffered) | No (one panel) | No | No |
+| Sparse gather geometry (`AccessPattern`) | No | Yes (1152-byte BF16 KV entry) | No | No |
+| L2 gather-rate scaling | No | Wired; idle at the default geometry (1152-byte entry, line amplification 1.0) | No | No |
+| L2 working-set retention (`read_buffer`) | No | No | No | No |
+| DRAM and L2 shared links | DRAM read; per-CTA epilogue writes overlapping the later waves | Yes | No | No |
+| Occupancy and waves (`BoardConfig.occupancy`) | Yes | Yes | No | No |
+| Custom Andante pools (`andante_k64`, selector) | No | No | No | No |
+| Hardware validation against the frozen protocol | Not yet measured against the frozen protocol | No | No | No |
 
-**Key Findings:**
-- GEMM and CSA both exercise tensor core compute with multiple precisions
-- Copy provides compute-free memory bandwidth baseline
-- INT8/FP8/INT4 support exists in the GEMM evaluator with regression tests; hardware validation pending
-
----
-
-### Memory Hierarchy
-
-| Capability | CSA | Copy | GEMM | Notes |
-|------------|-----|------|------|-------|
-| **DRAM Bandwidth** | ✅ | ✅ | ✅ | All workloads stress DRAM |
-| **L2 Cache Modeling** | ✅ | ✅ | ✅ | Tag array, data array, MSHRs |
-| **L2 Hit/Miss Latency** | ✅ | ✅ | ✅ | Separate calibration for hit and miss |
-| **L1 Cache Modeling** | ✅ | ⚠️ | ⚠️ | CSA exercises L1, Copy/GEMM minimal L1 impact |
-| **Cache Sector Invalidation** | ✅ | ❌ | ❌ | CSA uses irregular access patterns that stress invalidation |
-| **Cache Hash Function Selection** | ✅ | ✅ | ✅ | RTX 5090 vs generic hash modes |
-| **Memory Coalescing** | ⚠️ | ✅ | ✅ | Copy/GEMM have perfect coalescing, CSA has irregular access |
-| **Sparse Memory Patterns** | ✅ | ❌ | ❌ | CSA exercises attention masks and sparse indexing |
-| **Dense Memory Patterns** | ❌ | ✅ | ✅ | Copy/GEMM exercise regular tiled access |
-| **K-Dimension Reuse** | ✅ | ❌ | ✅ | Both CSA and GEMM reuse data across tiles |
-
-**Key Findings:**
-- CSA is the only workload exercising sparse and irregular memory patterns
-- GEMM and Copy exercise dense, regular memory access with high coalescing
-- L1 cache modeling is most stressed by CSA; GEMM/Copy are L2-dominated
-
----
-
-### Scheduling and Concurrency
-
-| Capability | CSA | Copy | GEMM | Notes |
-|------------|-----|------|------|-------|
-| **DAG Execution** | ✅ | ✅ | ✅ | All use `execute_dag` scheduler |
-| **Kernel Launch Overhead** | ✅ | ✅ | ✅ | `kernel_launch_cycles` calibration |
-| **Multi-Stage DAGs** | ✅ | ⚠️ | ❌ | CSA has multiple dependent stages, GEMM single-stage |
-| **Stage Dependencies** | ✅ | ⚠️ | ❌ | CSA models data dependencies between stages |
-| **Resource Contention** | ✅ | ✅ | ✅ | All workloads share SM resources, bandwidth |
-| **Bounded Queue Modeling** | ✅ | ✅ | ✅ | Discrete-event simulation with capacity constraints |
-| **Shared Bandwidth Links** | ✅ | ✅ | ✅ | DRAM and L2 bandwidth shared across CTAs |
-| **Custom Resource Pools** | ✅ | ❌ | ❌ | CSA uses `dedicated_k64` and `streaming_selector` |
-
-**Key Findings:**
-- CSA is the only workload with multi-stage DAGs and explicit dependencies
-- GEMM provides single-stage baseline for comparison
-- Custom resource pools are exercised only by CSA (Andante-specific extensions)
-
----
-
-### Hardware Configuration
-
-| Capability | CSA | Copy | GEMM | Notes |
-|------------|-----|------|------|-------|
-| **Hardware Profiles** | ✅ | ✅ | ✅ | All use `BoardConfig.from_hardware()` |
-| **RTX 5090 Profile** | ✅ | ✅ | ✅ | Primary target hardware |
-| **SM120 Extensions** | ✅ | ❌ | ❌ | CSA exercises SM120-specific features |
-| **Precision-Specific Tensor Rates** | ✅ | ❌ | ✅ | `board.tensor_rates` lookup |
-| **Calibration Cards** | ✅ | ✅ | ✅ | All use standard calibration schema |
-| **Custom Accelerator Extensions** | ✅ | ❌ | ❌ | CSA uses `AndanteExtensionConfig` |
-| **Cache Hash Mode Selection** | ✅ | ✅ | ✅ | Explicit parameter in cache configuration |
-
-**Key Findings:**
-- All workloads support multiple hardware profiles via `BoardConfig`
-- SM120 extensions and custom accelerator features only exercised by CSA
-- GEMM validates that framework works without custom extensions
-
----
-
-### Calibration and Validation
-
-| Capability | CSA | Copy | GEMM | Notes |
-|------------|-----|------|------|-------|
-| **MMA Efficiency Mapping** | ✅ | ❌ | ✅ | `mma_efficiency` per-precision calibration |
-| **Memory Bandwidth Calibration** | ✅ | ✅ | ✅ | DRAM and L2 bandwidth parameters |
-| **Kernel Launch Calibration** | ✅ | ✅ | ✅ | Measured launch overhead |
-| **Cache Latency Calibration** | ✅ | ✅ | ✅ | L1 and L2 hit/miss cycles |
-| **Numerical Regression Baselines** | ✅ | ✅ | ⚠️ | CSA/Copy have committed baselines, GEMM validation in progress |
-| **Hardware Validation Framework** | ⚠️ | ⚠️ | ✅ | GEMM has benchmark and validation scripts |
-| **Point-Wise Error Measurement** | ❌ | ❌ | ✅ | GEMM validation script calculates per-problem error |
-
-**Key Findings:**
-- GEMM has the most complete validation infrastructure (benchmark + validation scripts)
-- CSA and Copy have numerical baselines but no hardware validation yet
-- Standard calibration schema successfully reused across all workloads
+The common engine uses the byte-retention model in `L2WorkingSetState`: a
+traffic cursor and per-buffer records, with no tag array, no MSHRs and no
+hash function. `cache_sim.py` also contains `AddressSetCache`, an exact
+set-associative LRU with tags and per-sector valid masks, but no workload
+or engine path calls it. Neither model has MSHRs; the cycle-level cache in
+`model/hybrid/hardware/cache.hpp` does. The custom Andante pools are
+exercised only by the synthetic golden DAG cases in `test_golden.py` and by
+`test_sim.py`, not by any workload.
 
 ---
 
@@ -197,8 +126,8 @@ makes one `transfer()` call.
 **Key Finding from Round 2:**
 "ZERO engine modifications required" for GEMM bring-up validates the framework's workload-agnostic design claim.
 
-**Maturity:** L1. The problem sizes, tile and lack of a K-loop pipeline make
-this a synthetic onboarding test, not a complete workload.
+**Maturity:** L1. The problem sizes and fixed tile make this a synthetic onboarding test, not a
+complete workload. The K loop is pipelined (one panel per K step).
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/gemm/__init__.py`
@@ -210,21 +139,36 @@ this a synthetic onboarding test, not a complete workload.
 ### DSA (DeepSeek-V3.2 sparse attention)
 
 **What it models:** per-query FP8 indexer scoring over the visible history,
-a per-query Top-2048 selection, and a BF16 attention stage that gathers one KV
+a per-query Top-k selection, and a BF16 attention stage that gathers one KV
 entry per selected token.
+
+**Default configuration** (each value is overridable in the request), from the
+DeepSeek-V3.2-Exp published `config.json`
+(`index_n_heads` 64, `index_head_dim` 128, `index_topk` 2048,
+`num_attention_heads` 128, `kv_lora_rank` 512, `qk_rope_head_dim` 64;
+https://huggingface.co/deepseek-ai/DeepSeek-V3.2-Exp/raw/main/config.json):
+64 index heads, index head dim 128, Top-k 2048, 128 attention heads, and a
+1152-byte KV entry. The entry is the BF16 sparse-prefill token, 576 elements
+of bfloat16 (512-d `kv_lora` plus 64-d RoPE); the FP8 KV cache used by the
+decoding path is a different layout at 656 bytes per token and is not what
+this workload models. The kernel sources are the SM100 FP8 MQA logits kernel
+and the SM100 BF16 sparse prefill kernel linked from the workload survey on `origin/main` (`doc/workloads.md`).
 
 **Common mechanisms reused:** `OperatorStage` and `execute_dag` for the
 two-stage DAG, `mma_cycles` (`fp8_k32`) for the indexer, `selection_cycles`
 (`two_stage_topk`) for the Top-k, `AccessPattern` for the per-token gather,
-and the L2 gather-rate scaling for the transaction amplification. No engine
-file was modified to add it.
+and the L2 gather-rate scaling, which the entry geometry drives. Adding DSA
+changed no engine file; the engine changes in the same revision belong to the
+GEMM write overlap, not to DSA.
 
-**Gather amplification:** a selected token is one 576-byte KV entry. That is an
-exact multiple of the 32-byte sector, so the sector count matches the useful
-bytes, but it is not a multiple of the 128-byte line. `analyze_access_pattern`
-reports a line amplification of 1.111 from that geometry, and the engine times
-the L2 traffic at `l2_gather_gbs` because of it. The evaluator hardcodes no
-amplification factor.
+**Gather amplification:** a selected token is one 1152-byte KV entry, contiguous
+and aligned to its own size. That is an exact multiple of both the 32-byte
+sector and the 128-byte line, so `analyze_access_pattern` reports a line
+amplification of exactly 1.0 and the stage is timed at the dense L2 rate. The
+engine's gather-rate scaling is wired and gated on `line_amplification > 1.0`,
+so an entry that is not a multiple of the line (the request overrides
+`kv_entry_bytes`) is timed at `l2_gather_gbs` instead. The evaluator hardcodes
+no amplification factor; both outcomes come from the geometry.
 
 **Maturity:** L2. It predicts performance through the common model on a
 synthetic calibration card. It is not hardware-validated, so it is not L3.
@@ -306,8 +250,16 @@ reuse.
 DSA reuses the common engine without modification: `OperatorStage` and
 `execute_dag` for the two-stage DAG, `mma_cycles` at `fp8_k32` for the indexer
 scoring, `selection_cycles` in `two_stage_topk` mode for the per-query Top-k,
-`AccessPattern` for the per-token KV gather, and the L2 gather-rate scaling for
-the resulting transaction amplification.
+`AccessPattern` for the per-token KV gather, and the L2 gather-rate scaling,
+which that geometry drives.
+
+GEMM did require one engine change. Its output write used to be submitted as
+one transfer after every CTA had finished, which serialized the whole write
+behind the compute. Each CTA now submits its own epilogue write when it
+finishes, so the write of an early wave overlaps the compute of a later wave.
+The destination link is still chosen once from the stage total, the per-CTA
+sizes still sum to that total, and the working set is still registered when
+the stage ends.
 
 ---
 
@@ -323,7 +275,7 @@ This capability matrix supports the following framework targets:
   - GEMM and DSA both run on `execute_dag`; CSA and Copy do not
 
 - **Target 5 (onboarding test):** Complete
-  - GEMM was added without changing the engine
+  - GEMM was added as the onboarding test; one later engine change overlaps its epilogue writes
 
 - **Target 6 (capability coverage matrix):** Complete
   - This document, corrected for which workloads actually use the engine
@@ -334,8 +286,9 @@ This capability matrix supports the following framework targets:
 
 Two workloads, GEMM and DSA, predict through the common engine, and they
 exercise different memory behaviour: GEMM is dense and regular, DSA gathers
-individual KV entries. GEMM was added without modifying the engine, which
-supports the onboarding claim, but it is a synthetic workload and stays at L1.
+individual KV entries. GEMM is a synthetic workload and stays at L1. One
+engine change was later made for it: each CTA submits its own epilogue write
+so the output of an early wave overlaps the compute of a later one.
 
 CSA and Copy do not use the common engine. Their results say nothing about it.
 
