@@ -110,7 +110,9 @@ static U service(double eff, double scale) {
 static void parameterized_and_write_pending() {
     // Default CacheConfig matches Cache() and RTX 5090 hashing.
     Cache def_ctor;
-    Cache def_cfg(CacheConfig{});
+    CacheConfig rtx5090_cfg;
+    rtx5090_cfg.use_rtx5090_hash = true;
+    Cache def_cfg(rtx5090_cfg);
     for (U a = 0; a < 4096; a += 128) {
         CHECK(def_cfg.partition_of(a) == Cache::partition(a));
         CHECK(def_cfg.set_of(a) == Cache::set_index(a));

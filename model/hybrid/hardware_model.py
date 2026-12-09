@@ -333,6 +333,18 @@ class BoardConfig:
             return float(val)
         return self.core_mhz
 
+    def has_dedicated_k64(self) -> bool:
+        """Return True if dedicated K64 tensor partitions are available."""
+        return self.extensions.enabled and self.extensions.dedicated_k64
+
+    def has_streaming_selector(self) -> bool:
+        """Return True if streaming selector hardware is available."""
+        return self.extensions.enabled and self.extensions.streaming_selector
+
+    def get_k64_precisions(self) -> tuple[str, ...]:
+        """Return tuple of tensor precision names that use K64 partitions."""
+        return tuple(k for k in self.tensor_rates if k.endswith("_k64"))
+
     def ms(self, cycles: float, cal_card: Mapping[str, Any] | None = None) -> float:
         return cycles / (self.effective_core_mhz(cal_card) * 1000.0)
 

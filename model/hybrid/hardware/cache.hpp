@@ -23,6 +23,7 @@ struct CacheConfig {
     double rop_cycles = 260.0, dram_base_cycles = 254.0, dram_cas_ticks = 24.0,
            dram_ticks_per_burst = 4.0;
     double dram_efficiency = 0.8, latency_scale = 1.0;
+    bool use_rtx5090_hash = false;
 };
 
 class Cache {
@@ -48,6 +49,7 @@ class Cache {
         CacheConfig c;
         c.dram_efficiency = dram_efficiency;
         c.latency_scale = latency_scale;
+        c.use_rtx5090_hash = true;
         return c;
     }
 
@@ -143,7 +145,7 @@ class Cache {
 public:
     explicit Cache(const CacheConfig &config)
         : cfg(validated(config)),
-          use_rtx5090_hash(cfg.parts == 128 && cfg.sets == 256),
+          use_rtx5090_hash(config.use_rtx5090_hash),
           part_bits(static_cast<unsigned>(__builtin_ctz(cfg.parts))),
           cache(std::size_t(cfg.parts) * cfg.sets, Set(cfg.ways)),
           banks(cfg.parts, Bank(cfg.entries)),

@@ -2,7 +2,7 @@
  "entry": "core.evaluate",
  "kind": "synthetic",
  "schema": "andante.golden.v1",
- "source_revision": "0ab0945",
+ "source_revision": "72efb22",
  "workloads": {
   "copy": {
    "analysis": {},

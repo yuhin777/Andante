@@ -733,8 +733,7 @@ class _SMResources:
     tensor_core: ResourcePool
     sfu: ResourcePool
     alu: ResourcePool
-    andante_k64: ResourcePool
-    andante_selector: ResourcePool
+    custom_pools: dict[str, ResourcePool] = field(default_factory=dict)
 
 
 def _topological_validate(stages: Sequence[OperatorStage]) -> list[OperatorStage]:
@@ -808,17 +807,22 @@ def execute_dag(
     selector_available = board.extensions.enabled and board.extensions.streaming_selector
     k64_partitions = board.extensions.k64_partitions if k64_available else board.tensor_partitions_per_sm
 
-    sm_resources = [
-        _SMResources(
-            sm_id=i,
-            tensor_core=ResourcePool(engine, f"sm{i}.tensor_core", capacity=1),
-            sfu=ResourcePool(engine, f"sm{i}.sfu", capacity=1),
-            alu=ResourcePool(engine, f"sm{i}.alu", capacity=1),
-            andante_k64=ResourcePool(engine, f"sm{i}.andante_k64", capacity=1),
-            andante_selector=ResourcePool(engine, f"sm{i}.andante_selector", capacity=1),
+    sm_resources = []
+    for i in range(board.sms):
+        custom_pools: dict[str, ResourcePool] = {}
+        if k64_available:
+            custom_pools["andante_k64"] = ResourcePool(engine, f"sm{i}.andante_k64", capacity=1)
+        if selector_available:
+            custom_pools["andante_selector"] = ResourcePool(engine, f"sm{i}.andante_selector", capacity=1)
+        sm_resources.append(
+            _SMResources(
+                sm_id=i,
+                tensor_core=ResourcePool(engine, f"sm{i}.tensor_core", capacity=1),
+                sfu=ResourcePool(engine, f"sm{i}.sfu", capacity=1),
+                alu=ResourcePool(engine, f"sm{i}.alu", capacity=1),
+                custom_pools=custom_pools,
+            )
         )
-        for i in range(board.sms)
-    ]
 
     working_set = (
         l2_state
@@ -1040,7 +1044,7 @@ def execute_dag(
                 if item.compute_cycles_override is not None:
                     override_splits = _split_even(item.compute_cycles_override, n_panels)
                     mma_pool = (
-                        sm.andante_k64
+                        sm.custom_pools.get("andante_k64")
                         if (stage.use_andante_k64 and k64_available)
                         else sm.tensor_core
                     )
@@ -1064,7 +1068,7 @@ def execute_dag(
                         and k64_available
                         and item.mma_precision in ("mxfp4_k64", "nvfp4_k64", "int4_k64")
                     )
-                    mma_pool = sm.andante_k64 if use_k64_pool else sm.tensor_core
+                    mma_pool = sm.custom_pools.get("andante_k64") if use_k64_pool else sm.tensor_core
                     mma_parts = k64_partitions if use_k64_pool else board.tensor_partitions_per_sm
                     sel_mode = (
                         "hw_streaming_radix"
@@ -1072,7 +1076,7 @@ def execute_dag(
                         else item.selection_mode
                     )
                     sel_pool = (
-                        sm.andante_selector
+                        sm.custom_pools.get("andante_selector")
                         if (stage.use_andante_selector and selector_available)
                         else sm.alu
                     )
@@ -1192,6 +1196,15 @@ def execute_dag(
             total_busy += pool.busy_time
         return min(1.0, total_busy / (board.sms * complete))
 
+    def _agg_custom_util(pool_name: str) -> float:
+        total_busy = 0.0
+        for sm in sm_resources:
+            if pool_name in sm.custom_pools:
+                pool = sm.custom_pools[pool_name]
+                pool._flush(max(engine.now, complete))
+                total_busy += pool.busy_time
+        return min(1.0, total_busy / (board.sms * complete))
+
     sm_slot_util = 0.0
     if sm_slot_pools:
         denom = sum(p.capacity * complete for p in sm_slot_pools)
@@ -1205,11 +1218,13 @@ def execute_dag(
         "tensor_core": _agg_sm_util("tensor_core"),
         "sfu": _agg_sm_util("sfu"),
         "alu": _agg_sm_util("alu"),
-        "andante_k64": _agg_sm_util("andante_k64"),
-        "andante_selector": _agg_sm_util("andante_selector"),
         "l2": l2_link.utilization(complete),
         "dram": dram_link.utilization(complete),
     }
+    if k64_available:
+        res_util["andante_k64"] = _agg_custom_util("andante_k64")
+    if selector_available:
+        res_util["andante_selector"] = _agg_custom_util("andante_selector")
 
     return SimulationSummary(
         complete_cycles=complete,

@@ -17,8 +17,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.02695304274584123,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.0,
      "l2": 0.0,
      "sfu": 0.013476521372920615,
@@ -152,8 +150,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.9908602763966139,
      "l2": 0.0,
      "sfu": 0.0,
@@ -199,8 +195,6 @@
     "overlap_cycles": 1500,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.9948717265374863,
      "l2": 0.0,
      "sfu": 0.0,
@@ -246,8 +240,6 @@
     "overlap_cycles": 3,
     "resource_utilization": {
      "alu": 1.309204672330441e-05,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.9364036150606306,
      "l2": 0.0,
      "sfu": 0.0,
@@ -310,8 +302,6 @@
     "overlap_cycles": 6500,
     "resource_utilization": {
      "alu": 0.24431665095797442,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.13302363027038636,
      "l2": 0.03316429255662883,
      "sfu": 0.004830975169103898,
@@ -442,8 +432,6 @@
     "overlap_cycles": 78,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.019504761904761962,
      "l2": 0.0032507936507936387,
      "sfu": 0.0,
@@ -510,8 +498,6 @@
     "overlap_cycles": 78,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.019504761904761962,
      "l2": 0.0032507936507936387,
      "sfu": 0.0,
@@ -574,8 +560,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.0,
      "l2": 0.0,
      "sfu": 0.0,
@@ -621,8 +605,6 @@
     "overlap_cycles": 3,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.9640359639413438,
      "l2": 0.015302158190841152,
      "sfu": 0.0,
@@ -702,8 +684,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.0,
      "l2": 0.6966000144373059,
      "sfu": 0.0,
@@ -766,8 +746,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.7889567699126856,
      "l2": 0.06024334990517251,
      "sfu": 0.0,
@@ -830,8 +808,6 @@
     "overlap_cycles": 4,
     "resource_utilization": {
      "alu": 0.0007617689908329264,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.27421594246467634,
      "l2": 0.0,
      "sfu": 0.0,
@@ -877,8 +853,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.0,
      "l2": 0.0,
      "sfu": 0.0,
@@ -1013,8 +987,6 @@
     "overlap_cycles": 8186,
     "resource_utilization": {
      "alu": 0.0,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.9963241427998005,
      "l2": 0.0027707046709540255,
      "sfu": 0.0,
@@ -1094,8 +1066,6 @@
     "overlap_cycles": 0,
     "resource_utilization": {
      "alu": 0.9302330268295755,
-     "andante_k64": 0.0,
-     "andante_selector": 0.0,
      "dram": 0.0,
      "l2": 0.0,
      "sfu": 0.0,
@@ -1284,5 +1254,5 @@
  },
  "kind": "execute_dag",
  "schema": "andante.golden.v1",
- "source_revision": "0ab0945"
+ "source_revision": "72efb22"
 }
