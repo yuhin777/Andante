@@ -1,6 +1,6 @@
 # OpenBPU4 baseline and Andante RTL
 
-[RTL sources](../../../rtl/openbpu4/baseline/) · [ISA](../../../doc/openbpu4/supported_instructions.md) · [Module contracts](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](../../../test/openbpu4_baseline/run.sh)
+[Baseline RTL](../../../rtl/openbpu4/baseline/) · [Andante RTL](../../../rtl/openbpu4/andante/) · [ISA](../../../doc/openbpu4/supported_instructions.md) · [Module contracts](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](../../../test/openbpu4_baseline/run.sh)
 
 The same `openbpu4_core_top` implements every core. Set `HART_ID` to its
 cluster index and `DOT_P` to the number of paired wide and FP4 dot units.
@@ -16,8 +16,15 @@ SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
 
 ## Andante option
 
-The hierarchy defaults to `ENABLE_IDX=0`. Set it to `1` at the selected
-top to add one Indexer per core. The [revision 1 contract](https://github.com/yuhin777/Andante/pull/43)
+Both builds use the same [source list](../../../rtl/openbpu4/baseline/files.f).
+The baseline directory contains the shared packages, SIMT and memory paths,
+Tensor Core and cluster wrappers. The sibling [Andante directory](../../../rtl/openbpu4/andante/)
+contains the [Indexer top](../../../rtl/openbpu4/andante/openbpu4_idx_top.sv),
+descriptor control, fetch, issue, reduction and selection. The default
+`ENABLE_IDX=0` reads the same sources and instantiates no Indexer. Set
+`ENABLE_IDX=1` at the selected top to instantiate one per core.
+
+The [revision 1 contract](https://github.com/yuhin777/Andante/pull/43)
 defines submission, descriptor layout and the cycle model. The revision 1
 RV64 command uses `.insn r 0x5b, 0, 3`. A disabled core reports an illegal
 instruction. On an enabled core, inspect the uniform status before waiting.
@@ -60,9 +67,11 @@ test/openbpu4_baseline/run.sh fp-diff
 | `u250` | Test the XRT pin adapter, stalled and consecutive CSR reads, launch rejection, preload, timeout, completion status and restart. |
 
 Enabled profiles repeat the native images before exercising diagnostic M3,
-then run [directed RV64 jobs](../../../test/openbpu4_baseline/idx/jobs.S)
+then run [directed RV64 jobs](../../../test/openbpu4_andante/jobs.S)
 for MSA, CSA, masked tails, numeric faults, overlap, teardown, atomics and
-relaunch. The enabled build appends `/idx` to the build directory. Use
+relaunch. [Indexer unit tests and the FP32 differential driver](../../../test/openbpu4_andante/)
+share the baseline regression entry point. The enabled build appends `/idx`
+to the build directory. Use
 `IDX_LONG=1 ENABLE_IDX=1 test/openbpu4_baseline/run.sh single` to include the
 131,072-Key CSA case. Pass `+idx-trace` to the cluster executable to trace the
 job admissions, Key replies, dot issues, selector boundaries, writes and

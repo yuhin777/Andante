@@ -209,7 +209,9 @@ public:
     }
     ~Driver() { d.final(); }
 
-#include "idx/jobs.h"
+#if TEST_IDX
+#include "../openbpu4_andante/jobs.h"
+#endif
 
     void local_fence() {
         // Each hart warms a distinct line. Only hart 0 fences, then reads a
@@ -437,7 +439,9 @@ int main(int argc, char** argv) {
     try {
         Driver driver;
         if (argc >= 2 && std::string(argv[1]) == "faults") driver.faults();
+#if TEST_IDX
         else if (argc >= 3 && std::string(argv[1]) == "jobs") driver.jobs(argv[2]);
+#endif
         else {
             require(argc >= 4, "Usage: cluster {smoke|msa|idx} DIR DUMP [+trace] or cluster faults");
             std::string mode(argv[1]);

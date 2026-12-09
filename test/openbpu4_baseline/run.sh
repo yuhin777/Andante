@@ -4,6 +4,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
 tb=test/openbpu4_baseline
+idx_tb=test/openbpu4_andante
 kit=integration/openbpu4/baseline
 idx=${ENABLE_IDX:-0}
 [[ $idx == 0 || $idx == 1 ]] || { echo "ENABLE_IDX must be 0 or 1" >&2; exit 2; }
@@ -31,26 +32,27 @@ lint() {
 }
 
 bench() {
-    local top=$1 name=$2
+    local source=$1 name=$2
     shift 2
-    local dir="$out/$name"
+    local dir="$out/$name" top=${source##*/}
+    top=${top%.sv}
     verilator --binary --timing "${common[@]}" --top-module "$top" --Mdir "$dir" \
-        "${sources[@]}" "$tb/$top.sv" "$@"
+        "${sources[@]}" "$source" "$@"
     "$dir/V$top"
 }
 
 unit() {
     prepare
-    bench tb_fpu fpu
-    bench tb_control control "$feature"
-    bench tb_cache cache "$feature"
-    bench tb_amo amo
-    bench tb_tensor tensor4 -GDOT_P=4 "$feature"
-    bench tb_tensor tensor2 -GDOT_P=2 "$feature"
+    bench "$tb/tb_fpu.sv" fpu
+    bench "$tb/tb_control.sv" control "$feature"
+    bench "$tb/tb_cache.sv" cache "$feature"
+    bench "$tb/tb_amo.sv" amo
+    bench "$tb/tb_tensor.sv" tensor4 -GDOT_P=4 "$feature"
+    bench "$tb/tb_tensor.sv" tensor2 -GDOT_P=2 "$feature"
     if [[ $idx == 1 ]]; then
         for p in 2 4; do
-            bench tb_idx_compute "compute$p" -GDOT_P="$p"
-            bench tb_idx_storage "storage$p" -GDOT_P="$p"
+            bench "$idx_tb/tb_idx_compute.sv" "compute$p" -GDOT_P="$p"
+            bench "$idx_tb/tb_idx_storage.sv" "storage$p" -GDOT_P="$p"
         done
     fi
 }
@@ -80,7 +82,7 @@ fp_diff() {
     verilator --cc --exe --build "${common[@]}" -fno-gate --top-module tb_idx_fp \
         --Mdir "$out/idx-fp-diff" -CFLAGS "-std=c++17 -I$sf/source/include" \
         -LDFLAGS "$sf/build/Linux-x86_64-GCC/softfloat.a" "$out/VortexFPU.sv" \
-        "$repo/$tb/tb_idx_fp.sv" "$repo/$tb/idx_fp_diff.cpp"
+        "$repo/$idx_tb/tb_idx_fp.sv" "$repo/$idx_tb/idx_fp_diff.cpp"
     "$out/idx-fp-diff/Vtb_idx_fp"
 }
 
@@ -113,13 +115,13 @@ profile() {
     cmp "$images/shared/code.bin" "$images/distinct/code.bin"
     if [[ $idx == 1 ]]; then
         cmp "$images/shared-idx/code.bin" "$images/distinct-idx/code.bin"
-        bash "$tb/idx/run.sh" "$sim" "$images/jobs" "$n"
+        bash "$idx_tb/run_jobs.sh" "$sim" "$images/jobs" "$n"
     fi
 }
 
 u250() {
     prepare
-    bench tb_u250 u250 "$feature"
+    bench "$tb/tb_u250.sv" u250 "$feature"
 }
 
 # Replay the same validated images via AXI-Lite through the packaged top.
