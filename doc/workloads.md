@@ -77,8 +77,13 @@ exercised only by the synthetic golden DAG cases in `test_golden.py` and by
 - Only workload with multi-stage DAGs
 - Only workload using custom accelerator extensions
 
-**Maturity:** L3 for its own model. CSA does not use the common engine; its
-predictions come from `baseline.py` and `architecture.py`.
+**Maturity:** L3 for its own model. The predictions the golden files pin come
+from `baseline.py` and `architecture.py`, and those files are unchanged.
+`engine.py` also runs the serial calibrated schedule through `execute_dag`, one
+stage per grid with `compute_cycles_override`, and a test checks it against the
+baseline. That path covers the serial schedule only. The replay-backed arms
+overlap two kernels that are co-resident on one SM, which `execute_dag` cannot
+express, so they stay in `architecture.py`. No engine file was changed.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/csa/__init__.py`
@@ -276,7 +281,7 @@ This capability matrix supports the following framework targets:
   - No compute workload is at L2 yet. GEMM is a synthetic onboarding test at L1
 
 - **Target 4 (common mechanisms reused):** Partial
-  - GEMM and DSA both run on `execute_dag`; CSA and Copy do not
+  - GEMM, DSA and CSA's serial schedule run on `execute_dag`; Copy does not, and CSA's replay-backed arms do not
 
 - **Target 5 (onboarding test):** Complete
   - GEMM was added as the onboarding test; one later engine change submits its epilogue writes per CTA
