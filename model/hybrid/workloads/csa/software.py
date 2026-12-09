@@ -85,7 +85,8 @@ def predict(card, traces, controls, alternative_card=None):
         if traces[k]["identity"]["length"] != int(k) * 1024:
             raise ValueError("Mismatched CSA trace")
         c = controls[k]
-        if not isfinite(c["paired_delta_ms"]) or not isfinite(c["optimized_ms"]) or c["optimized_ms"] <= 0:
+        if any(type(c[field]) not in (int, float) or not isfinite(c[field])
+               for field in ("paired_delta_ms", "optimized_ms")) or c["optimized_ms"] <= 0:
             raise ValueError("Invalid frozen consumer timing")
 
     cases = {}

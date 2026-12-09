@@ -139,7 +139,7 @@ def predict(trace, calibration):
     for g in schedule:
         duration = service_cycles(g, calibration)
         interval = graph.place(duration)
-        if qk is None and g.name in ("resident_2", "sample"):
+        if qk is None and g.name in ("resident_4", "resident_2", "sample"):
             if a["qk_offset"] >= duration:
                 raise ValueError("First QK lies outside its grid")
             qk = interval.start + a["qk_offset"]
@@ -147,6 +147,8 @@ def predict(trace, calibration):
                              start=interval.start, end=interval.end))
         phases[g.phase] = phases.get(g.phase, 0) + duration
     cursor = graph.complete
+    if qk is None:
+        raise ValueError("First QK grid missing")
     if a["ack_tail"] >= phases["attention"]:
         raise ValueError("Last ACK lies outside attention")
     publication = cursor - a["ack_tail"]

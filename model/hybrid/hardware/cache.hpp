@@ -1,15 +1,14 @@
 #pragma once
-// Trace-level model for Andante sparse-5090. Times at the API are core cycles.
+// Trace-level model for Andante L2/DRAM hierarchy. Times at the API are core cycles.
 // Each request covers one complete aligned 32-byte sector. A Forward is a
 // first-touch sector miss, including lazy store allocation. Count actual DRAM
 // sectors with dram_reads() and dram_writes(). No final dirty flush is implied.
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -17,31 +16,70 @@ namespace sim {
 enum class Outcome { Hit, Merge, Forward, Retry };
 struct Answer { uint64_t ready; Outcome outcome; };
 
+struct CacheConfig {
+    unsigned parts = 128, sets = 256, ways = 24, entries = 192, merge_limit = 96,
+             lookup_queue = 64, dram_channels = 16;
+    unsigned core_mhz = 2895, l2_mhz = 2317, dram_mhz = 13801;
+    double rop_cycles = 260.0, dram_base_cycles = 254.0, dram_cas_ticks = 24.0,
+           dram_ticks_per_burst = 4.0;
+    double dram_efficiency = 0.8, latency_scale = 1.0;
+};
+
 class Cache {
     using U = uint64_t;
-    static constexpr unsigned parts = 128, sets = 256, ways = 24, entries = 192;
-    static constexpr unsigned core = 2895, l2 = 2317, dram = 13801;
     static constexpr U unit = 65536; // fractional core cycles for the channel service clock
     static constexpr U ceildiv(U x, U d) { return (x + d - 1) / d; }
-    static constexpr U ticks(U cycles) { return ceildiv(cycles * l2, core); }
-    static constexpr U cycles(U t) { return ceildiv(t * core, l2); }
+    static bool is_pow2(unsigned n) { return n != 0 && (n & (n - 1)) == 0; }
+    static CacheConfig validated(const CacheConfig &c) {
+        if (!is_pow2(c.parts) || !is_pow2(c.sets) ||
+            c.ways == 0 || c.ways > 31 || c.entries == 0 || c.entries > 255 ||
+            c.merge_limit == 0 || c.lookup_queue == 0 || c.dram_channels == 0 ||
+            c.core_mhz == 0 || c.l2_mhz == 0 || c.dram_mhz == 0 ||
+            !(std::isfinite(c.rop_cycles) && c.rop_cycles >= 0) ||
+            !(std::isfinite(c.dram_base_cycles) && c.dram_base_cycles >= 0) ||
+            !(std::isfinite(c.dram_cas_ticks) && c.dram_cas_ticks >= 0) ||
+            !(std::isfinite(c.dram_ticks_per_burst) && c.dram_ticks_per_burst > 0) ||
+            !(std::isfinite(c.dram_efficiency) && c.dram_efficiency > 0 && c.dram_efficiency <= 1) ||
+            !(std::isfinite(c.latency_scale) && c.latency_scale > 0 && c.latency_scale <= 10000.0))
+            throw std::invalid_argument("Invalid cache configuration");
+        return c;
+    }
+    static CacheConfig default_config(double dram_efficiency, double latency_scale) {
+        CacheConfig c;
+        c.dram_efficiency = dram_efficiency;
+        c.latency_scale = latency_scale;
+        return c;
+    }
+
+    U ticks(U cycles) const { return ceildiv(cycles * cfg.l2_mhz, cfg.core_mhz); }
+    U cycles(U t) const { return ceildiv(t * cfg.core_mhz, cfg.l2_mhz); }
+    unsigned channel_of(unsigned p) const {
+        return static_cast<unsigned>((U(p) * cfg.dram_channels) / cfg.parts);
+    }
+
     struct Line {
         // Zero means absent. A nonzero timestamp becomes readable at that tick.
+        // pending_until keeps the line pinned against eviction until a DRAM fill completes.
         U fill[4]{};
+        U pending_until[4]{};
         uint8_t slot[4]{};
         uint8_t dirty = 0;
         U unlocked() const {
-            return std::max(std::max(fill[0], fill[1]), std::max(fill[2], fill[3]));
+            U ready = 0;
+            for (unsigned i = 0; i < 4; ++i)
+                ready = std::max(ready, std::max(fill[i], pending_until[i]));
+            return ready;
         }
     };
     struct Set {
         // MRU first. The low five spare bits of each line address select the
         // payload slot. Reordering tags never moves in-flight sector state.
-        U tags[ways]{};
-        Line lines[ways];
+        std::vector<U> tags;
+        std::vector<Line> lines;
         unsigned count = 0;
+        explicit Set(unsigned ways = 0) : tags(ways, 0), lines(ways) {}
         void promote(unsigned pos, U tag) {
-            if (pos) std::memmove(tags + 1, tags, pos * sizeof(U));
+            if (pos) std::memmove(tags.data() + 1, tags.data(), pos * sizeof(U));
             tags[0] = tag;
         }
     };
@@ -75,38 +113,55 @@ class Cache {
     struct Bank {
         U lookup = 0, fill = 0;
         Calendar drain;
-        Mshr mshr[entries];
+        std::vector<Mshr> mshr;
         unsigned cursor = 0;
+        explicit Bank(unsigned entries = 0) : mshr(entries) {}
     };
-    std::unique_ptr<Set[]> cache{new Set[parts * sets]};
-    std::unique_ptr<Bank[]> banks{new Bank[parts]};
-    U channels[16]{}, reads = 0, writes = 0, rop, memory, service;
+
+    CacheConfig cfg;
+    bool use_rtx5090_hash;
+    unsigned part_bits;
+    std::vector<Set> cache;
+    std::vector<Bank> banks;
+    std::vector<U> channels;
+    U reads = 0, writes = 0, rop = 0, memory = 0, service = 0;
 
     Answer retry(U now, U tick) const {
         // Earliest issue whose ROP arrival can use the requested lookup tick.
-        U first = (tick - 2) * core / l2 + 1;
+        U first = tick >= 2 ? (tick - 2) * cfg.core_mhz / cfg.l2_mhz + 1 : 0;
         return {std::max(now + 1, first > rop ? first - rop : 0), Outcome::Retry};
     }
     U transfer(unsigned ch, U lookup, unsigned sectors) {
         // FCFS reservation per channel. Efficiency represents bank scheduling,
         // row locality and read/write switch costs. No per-command FR-FCFS.
         U &tail = channels[ch];
-        U arrival = ceildiv((lookup + 1) * (core * unit), l2) + memory;
+        U arrival = ceildiv((lookup + 1) * (U(cfg.core_mhz) * unit), cfg.l2_mhz) + memory;
         tail = std::max(tail, arrival) + sectors * service;
-        return ceildiv(tail * l2, core * unit);
+        return ceildiv(tail * cfg.l2_mhz, U(cfg.core_mhz) * unit);
     }
 
 public:
-    explicit Cache(double dram_efficiency = 0.8, double latency_scale = 1.0) {
-        if (!(dram_efficiency > 0 && dram_efficiency <= 1) ||
-            !(latency_scale > 0 && std::isfinite(latency_scale)))
-            throw std::invalid_argument("Invalid memory model parameters");
-        rop = std::llround(260 * latency_scale);
+    explicit Cache(const CacheConfig &config)
+        : cfg(validated(config)),
+          use_rtx5090_hash(cfg.parts == 128 && cfg.sets == 256),
+          part_bits(static_cast<unsigned>(__builtin_ctz(cfg.parts))),
+          cache(std::size_t(cfg.parts) * cfg.sets, Set(cfg.ways)),
+          banks(cfg.parts, Bank(cfg.entries)),
+          channels(cfg.dram_channels, 0) {
+        rop = static_cast<U>(std::llround(cfg.rop_cycles * cfg.latency_scale));
         // Fixed DRAM transport delay in core cycles plus CAS in DRAM ticks.
-        memory = std::llround((254.0 + 24.0 * core / dram) * unit * latency_scale);
-        // 16 channels x 32 B x 13.801 GHz / 4 = 1766.528 GB/s.
-        service = std::llround(4.0 * core * unit / (dram * dram_efficiency));
+        memory = static_cast<U>(std::llround(
+            (cfg.dram_base_cycles + cfg.dram_cas_ticks * double(cfg.core_mhz) / double(cfg.dram_mhz))
+            * unit * cfg.latency_scale));
+        // Default: 16 channels x 32 B x 13.801 GHz / 4 = 1766.528 GB/s.
+        service = static_cast<U>(std::llround(
+            cfg.dram_ticks_per_burst * double(cfg.core_mhz) * unit
+            / (double(cfg.dram_mhz) * cfg.dram_efficiency)));
     }
+    explicit Cache(double dram_efficiency = 0.8, double latency_scale = 1.0)
+        : Cache(default_config(dram_efficiency, latency_scale)) {}
+
+    const CacheConfig &config() const { return cfg; }
     U dram_reads() const { return reads; }
     U dram_writes() const { return writes; }
 
@@ -129,21 +184,29 @@ public:
                         (a >> 17) ^ (a >> 18) ^ (a >> 19) ^ (a << 4);
         return (unsigned(line) ^ fold) & 255;
     }
+    unsigned partition_of(U addr) const {
+        if (use_rtx5090_hash) return partition(addr);
+        return static_cast<unsigned>((addr >> 7) & U(cfg.parts - 1));
+    }
+    unsigned set_of(U addr) const {
+        if (use_rtx5090_hash) return set_index(addr);
+        return static_cast<unsigned>((addr >> (7 + part_bits)) & U(cfg.sets - 1));
+    }
     Answer access(U cycle, U address, bool write = false) {
         assert(!(address & 31));
-        unsigned p = partition(address), s = (address >> 5) & 3;
+        unsigned p = partition_of(address), s = (address >> 5) & 3;
         Bank &b = banks[p];
         // The first L2 edge after ROP admission transfers the queued request.
         U arrival = ticks(cycle + rop) + 1;
         U t = std::max(arrival, b.lookup);
-        if (t >= arrival + 64) return retry(cycle, t - 63);
-        Set &set = cache[p * sets + set_index(address)];
+        if (t >= arrival + cfg.lookup_queue) return retry(cycle, t - (cfg.lookup_queue - 1));
+        Set &set = cache[std::size_t(p) * cfg.sets + set_of(address)];
         U tag = address & ~U(127);
         unsigned pos = 0;
         while (pos < set.count && (set.tags[pos] & ~U(127)) != tag) ++pos;
         bool fresh = pos == set.count;
         unsigned way = fresh ? pos : set.tags[pos] & 31;
-        if (fresh && pos == ways) {
+        if (fresh && pos == cfg.ways) {
             U earliest = ~U(0);
             do {
                 way = set.tags[--pos] & 31;
@@ -161,21 +224,21 @@ public:
         if (!write && !fill) {
             if (b.mshr[id].release > t) {
                 U earliest = b.mshr[id].release;
-                for (id = 0; id < entries && b.mshr[id].release > t; ++id)
+                for (id = 0; id < cfg.entries && b.mshr[id].release > t; ++id)
                     earliest = std::min(earliest, b.mshr[id].release);
-                if (id == entries) return retry(cycle, earliest);
+                if (id == cfg.entries) return retry(cycle, earliest);
             }
-        } else if (!write && fill > t && b.mshr[line.slot[s]].readers == 96) {
+        } else if (!write && fill > t && b.mshr[line.slot[s]].readers == cfg.merge_limit) {
             return retry(cycle, fill);
         }
 
         // Every backpressure check precedes all state changes.
         b.lookup = t + 1;
         if (fresh) {
-            if (set.count < ways) ++set.count;
+            if (set.count < cfg.ways) ++set.count;
             if (line.dirty) {
                 unsigned n = __builtin_popcount(unsigned(line.dirty));
-                transfer(p >> 3, t, n);
+                transfer(channel_of(p), t, n);
                 writes += n;
             }
             line = Line{};
@@ -191,11 +254,12 @@ public:
         if (outcome == Outcome::Hit) return {cycles(t + 1), outcome};
         if (!fill) {
             ++reads;
-            fill = std::max(b.fill, transfer(p >> 3, t, 1));
+            fill = std::max(b.fill, transfer(channel_of(p), t, 1));
             b.fill = fill + 1;
             line.fill[s] = fill;
+            line.pending_until[s] = fill;
             line.slot[s] = uint8_t(id);
-            b.cursor = id + 1 == entries ? 0 : id + 1;
+            b.cursor = id + 1 == cfg.entries ? 0 : id + 1;
             b.mshr[id] = Mshr{};
         }
         Mshr &m = b.mshr[line.slot[s]];

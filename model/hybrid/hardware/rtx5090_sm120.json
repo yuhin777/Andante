@@ -1,0 +1,59 @@
+{
+  "sm_version": 120,
+  "sm": 120,
+  "sms": 170,
+  "warps_per_sm": 48,
+  "warp_size": 32,
+  "regs_per_sm": 65536,
+  "reg_alloc_granularity": 256,
+  "max_regs_per_thread": 255,
+  "smem_per_sm": 101376,
+  "smem_alloc_granularity": 128,
+  "max_ctas_per_sm": 24,
+  "tensor_partitions_per_sm": 4,
+  "tensor_rates": {
+    "bf16_k16": 512,
+    "fp16_k16": 512,
+    "fp8_k32": 1024,
+    "mxfp4_k64": 4096,
+    "nvfp4_k64": 4096,
+    "int8_k32": 1024,
+    "int4_k64": 2048
+  },
+  "fp32_alus_per_sm": 128,
+  "sfu_pipes_per_sm": 16,
+  "smem_bytes_per_cycle_per_sm": 128,
+  "mhz": {
+    "core": 2895,
+    "interconnect": 2895,
+    "l2": 2317,
+    "dram": 13801
+  },
+  "l2": {
+    "partitions": 128,
+    "sets": 256,
+    "ways": 24,
+    "line_bytes": 128,
+    "sector_bytes": 32,
+    "mshrs": 192,
+    "merge_limit": 96
+  },
+  "dram": {
+    "channels": 16,
+    "bytes_per_burst": 32,
+    "ticks_per_burst": 4,
+    "calibration": "dram_copy"
+  },
+  "extensions": {
+    "enabled": false,
+    "dedicated_k64": false,
+    "streaming_selector": false,
+    "selector_merge_cycles": 32,
+    "private_sram_bytes": 94976,
+    "key_ring_slots": 6,
+    "dma_fifo_depth": 8,
+    "dma_pending_credits": 136,
+    "onchip_index_sram_bytes": 0,
+    "k64_partitions": 4
+  }
+}

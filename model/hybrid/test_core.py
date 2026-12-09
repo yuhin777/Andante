@@ -43,9 +43,30 @@ class TestServices(unittest.TestCase):
 
     def test_intervals(self):
         for spans in ({}, {"complete": 0}, {"complete": True}, {"complete": 1.2},
-                      {"part": 3, "complete": 2}, {"complete": 8, "other": -1}):
+                      {"part": 3, "complete": 2}, {"complete": 8, "other": -1},
+                      {"complete": 8, "other": False}, {"complete": 8, "other": 0.0}):
             with self.subTest(spans=spans), self.assertRaises(ValueError):
                 Prediction("input", "arm", "service", spans).record(DEVICE)
+        recorded = Prediction("input", "arm", "service", {"complete": 8, "zero": 0, "full": 8}).record(DEVICE)
+        self.assertEqual(recorded["cycles"], {"complete": 8, "zero": 0, "full": 8})
+        self.assertEqual(recorded["ms"]["zero"], 0.0)
+
+    def test_hardware_custom_and_validation(self):
+        custom = Hardware.from_spec("custom_board", DEVICE.spec)
+        self.assertEqual(custom.peak_gbs, DEVICE.peak_gbs)
+        modified = DEVICE.with_overrides(dram={"ticks_per_burst": 0}, mhz={"core": 3000})
+        self.assertEqual(DEVICE.spec["dram"]["ticks_per_burst"], 4)
+        self.assertEqual(DEVICE.mhz, 2895)
+        self.assertEqual(modified.mhz, 3000)
+        self.assertEqual(modified.spec["dram"]["channels"], 16)
+        with self.assertRaises(ValueError):
+            _ = modified.peak_gbs
+        for bad in (dict(dram={"channels": 0}), dict(dram={"bytes_per_burst": False}),
+                    dict(mhz={"dram": -1})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                _ = DEVICE.with_overrides(**bad).peak_gbs
+        with self.assertRaises(ValueError):
+            Hardware.from_spec("", DEVICE.spec)
 
 
 class TestWorkloads(unittest.TestCase):

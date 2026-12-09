@@ -48,8 +48,25 @@ class ArchitectureTest(unittest.TestCase):
         self.assertLess(model.critical_path(data, scan_scale=factor-1e-6)[0], 101)
         self.assertGreaterEqual(model.critical_path(data, scan_scale=factor+1e-6)[0], 101)
         self.assertIsNone(model.break_even(data, 10, "scan_scale"))
-        with self.assertRaises(ValueError):
-            model.critical_path(data, consumer_scale=float("nan"))
+        for bad in (float("nan"), True, False):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                model.critical_path(data, consumer_scale=bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                model.critical_path(data, scan_scale=bad)
+
+        zero_scan = dict(launch_credit=5, waves=[wave(0, 20, 0, 3)])
+        self.assertIsNone(model.break_even(zero_scan, 1000, "scan_scale"))
+
+        # Serialized (no_overlap=True) P2-like wave: delay == scan + 1 at nominal scale.
+        p2 = dict(launch_credit=5, no_overlap=True,
+                  waves=[wave(12, 23, 13, 3), wave(0, 20, 0, 3)])
+        # Wave 1: scan = 12, delay = 13 (= scan + 1), consumer = 13 + 10 = 23; wave 2: 20.
+        self.assertEqual(model.critical_path(p2), (5 + 23 + 3 + 20 + 3, 0))
+        # Scaling scan by 2 makes scan = 2 + 10*2 = 22, pushing serialized consumer start to 23.
+        self.assertEqual(model.critical_path(p2, scan_scale=2), (5 + 33 + 3 + 20 + 3, 0))
+        # Scaling consumer by 0.5 while scan=2 still starts consumer after scan + 1 = 23.
+        self.assertEqual(model.critical_path(p2, scan_scale=2, consumer_scale=0.5),
+                         (5 + 28 + 3 + 10 + 3, 0))
 
     def test_carry_and_zero_work(self):
         waves = [dict(groups=i) for i in (2, 2, 1, 0)]

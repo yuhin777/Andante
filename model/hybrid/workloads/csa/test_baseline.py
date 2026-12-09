@@ -1,7 +1,9 @@
 """Exercise the complete graph without CUDA or access to any timing reference."""
 
 import unittest
+from unittest.mock import patch
 
+from model.hybrid.workloads.csa import baseline
 from model.hybrid.workloads.csa.baseline import FLASHINFER, MHz, TRAIN_K, plan, predict
 
 
@@ -76,6 +78,23 @@ class TestBaseline(unittest.TestCase):
         card["cycles_per_unit"]["resident_2"] = float("nan")
         with self.assertRaises(ValueError):
             predict(trace, card)
+
+    def test_resident_4_only_and_missing_qk(self):
+        trace, card = case(64)
+        with patch.object(baseline, "CONTEXTS", (64, 128, 256, 512)):
+            out = predict(trace, card)
+            launches = out["launches"]
+            self.assertEqual([g["name"] for g in launches if g["name"].startswith("resident_")], ["resident_4"])
+            first = next(g for g in launches if g["name"] == "resident_4")
+            self.assertEqual(out["estimated_edges"]["first_qk"], first["start"] + 20)
+            self.assertEqual(out["estimated_edges"]["qk_source"], "resident")
+            self.assertIs(type(out["estimated_edges"]["sparse_cycles"]), int)
+
+            work, launches = plan(1024, 64 * 1024)
+            no_qk = [g for g in launches if g.name != "resident_4"]
+            with patch.object(baseline, "plan", return_value=(work, no_qk)):
+                with self.assertRaisesRegex(ValueError, "First QK grid missing"):
+                    predict(trace, card)
 
 
 if __name__ == "__main__":

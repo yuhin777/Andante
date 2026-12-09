@@ -174,9 +174,11 @@ def attribution(software, p2, p3, control, sampled_lanes, mhz, sustained_gbs):
 
 def critical_path(data, scan_scale=1.0, consumer_scale=1.0):
     """Fixed-trajectory sensitivity. Recompute every wave maximum and retain the drain."""
-    require(all(isfinite(x) and x > 0 for x in (scan_scale, consumer_scale)), "Invalid service factor")
+    require(all(type(x) in (int, float) and isfinite(x) and x > 0
+                for x in (scan_scale, consumer_scale)), "Invalid service factor")
     elapsed = data["launch_credit"]
     mixed_scan_later = 0
+    no_overlap = data.get("no_overlap", False)
     for w in data["waves"]:
         origin = w["calibrated_origin"]
         scan = consumer = 0
@@ -185,7 +187,8 @@ def critical_path(data, scan_scale=1.0, consumer_scale=1.0):
             scan = setup + round((w["calibrated_scan_end"] - origin - setup) * scan_scale)
         if w["consumers"]:
             delay = w["consumer_begin"] - w["origin"]
-            consumer = delay + round((w["calibrated_consumer_end"] - origin - delay) * consumer_scale)
+            start = max(scan + 1, delay) if no_overlap and w["scans"] else delay
+            consumer = start + round((w["calibrated_consumer_end"] - origin - delay) * consumer_scale)
         mixed_scan_later += bool(w["scans"] and w["consumers"] and scan > consumer)
         elapsed += max(scan, consumer) + w["barrier"]
     return elapsed, mixed_scan_later
@@ -200,6 +203,8 @@ def break_even(data, limit, parameter):
         return None
     lo, hi = 0., 1.
     while cost(hi) < limit:
+        if hi > 1e12:
+            return None
         hi *= 2
     for _ in range(50):
         mid = (lo + hi) / 2

@@ -2,9 +2,12 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
+#include <stdexcept>
 
 using sim::Cache;
+using sim::CacheConfig;
 using sim::Outcome;
 using U = uint64_t;
 #define CHECK(expr) do { if (!(expr)) { std::cerr << "Failed line " << __LINE__ \
@@ -104,11 +107,93 @@ static U service(double eff, double scale) {
     return finish;
 }
 
+static void parameterized_and_write_pending() {
+    // Default CacheConfig matches Cache() and RTX 5090 hashing.
+    Cache def_ctor;
+    Cache def_cfg(CacheConfig{});
+    for (U a = 0; a < 4096; a += 128) {
+        CHECK(def_cfg.partition_of(a) == Cache::partition(a));
+        CHECK(def_cfg.set_of(a) == Cache::set_index(a));
+    }
+    CHECK(def_ctor.access(0, 0).ready == def_cfg.access(0, 0).ready);
+
+    // Invalid configurations throw std::invalid_argument.
+    auto expect_invalid = [](const CacheConfig &bad) {
+        bool threw = false;
+        try {
+            Cache tmp(bad);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    { CacheConfig c; c.parts = 0; expect_invalid(c); }
+    { CacheConfig c; c.parts = 3; expect_invalid(c); }
+    { CacheConfig c; c.sets = 6; expect_invalid(c); }
+    { CacheConfig c; c.ways = 0; expect_invalid(c); }
+    { CacheConfig c; c.ways = 32; expect_invalid(c); }
+    { CacheConfig c; c.entries = 0; expect_invalid(c); }
+    { CacheConfig c; c.entries = 256; expect_invalid(c); }
+    { CacheConfig c; c.merge_limit = 0; expect_invalid(c); }
+    { CacheConfig c; c.lookup_queue = 0; expect_invalid(c); }
+    { CacheConfig c; c.dram_channels = 0; expect_invalid(c); }
+    { CacheConfig c; c.core_mhz = 0; expect_invalid(c); }
+    { CacheConfig c; c.l2_mhz = 0; expect_invalid(c); }
+    { CacheConfig c; c.dram_mhz = 0; expect_invalid(c); }
+    { CacheConfig c; c.dram_efficiency = 0.0; expect_invalid(c); }
+    { CacheConfig c; c.dram_efficiency = 1.1; expect_invalid(c); }
+    { CacheConfig c; c.latency_scale = 0.0; expect_invalid(c); }
+    { CacheConfig c; c.latency_scale = 10001.0; expect_invalid(c); }
+    { CacheConfig c; c.latency_scale = std::numeric_limits<double>::infinity(); expect_invalid(c); }
+    { CacheConfig c; c.rop_cycles = -1.0; expect_invalid(c); }
+    { CacheConfig c; c.dram_ticks_per_burst = 0.0; expect_invalid(c); }
+
+    // Custom geometry uses mask-based partition_of / set_of and enforces custom limits.
+    CacheConfig custom;
+    custom.parts = 4;
+    custom.sets = 8;
+    custom.ways = 2;
+    custom.entries = 3;
+    custom.merge_limit = 2;
+    custom.lookup_queue = 2;
+    custom.dram_channels = 2;
+    Cache g(custom);
+    for (U a = 0; a < 8192; a += 128) {
+        CHECK(g.partition_of(a) == ((a >> 7) & 3));
+        CHECK(g.set_of(a) == ((a >> 9) & 7));
+    }
+    CHECK(g.access(0, 0).outcome == Outcome::Forward);
+    CHECK(g.access(0, 0).outcome == Outcome::Merge);
+    CHECK(g.access(0, 0).outcome == Outcome::Retry); // lookup_queue == 2
+    CHECK(g.access(10, 0).outcome == Outcome::Retry); // merge_limit == 2
+
+    // Write during pending read must hit on subsequent reads AND protect line from eviction
+    // until the pending DRAM read completes (ISS-010).
+    CacheConfig small;
+    small.parts = 1;
+    small.sets = 1;
+    small.ways = 1;
+    small.entries = 4;
+    small.dram_channels = 1;
+    Cache s(small);
+    auto r_miss = s.access(0, 0, false);
+    CHECK(r_miss.outcome == Outcome::Forward);
+    CHECK(s.access(1, 0, true).outcome == Outcome::Merge);
+    CHECK(s.access(2, 0, false).outcome == Outcome::Hit);
+    auto blocked = s.access(2, 128, false);
+    CHECK(blocked.outcome == Outcome::Retry);
+    CHECK(s.dram_writes() == 0);
+    auto evict = s.access(blocked.ready, 128, false);
+    CHECK(evict.outcome == Outcome::Forward);
+    CHECK(s.dram_writes() == 1 && s.dram_reads() == 2);
+}
+
 int main(int argc, char **argv) {
     decoder();
     sectors();
     replacement();
     pressure();
+    parameterized_and_write_pending();
     U fast = service(1, 1), slow = service(0.5, 1);
     CHECK(slow - fast >= 320 && slow - fast <= 325);
     CHECK(service(1, 2) > fast + 510);

@@ -90,6 +90,11 @@ class TestSoftware(unittest.TestCase):
         controls["128"]["paired_delta_ms"] = float("nan")
         with self.assertRaisesRegex(ValueError, "Invalid frozen"):
             model.predict(card, traces, controls)
+        for field, value in (("paired_delta_ms", True), ("paired_delta_ms", False), ("optimized_ms", True)):
+            _, _, bad_controls = inputs()
+            bad_controls["128"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "Invalid frozen"):
+                model.predict(card, traces, bad_controls)
 
     def test_fused_grid_stays_whole(self):
         names = ["rows", "empty_resident", "sample", "tau", "scan", "finalize", "exact"]

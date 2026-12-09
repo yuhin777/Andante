@@ -1,5 +1,6 @@
 """Pure workload evaluation. Collection, calibration and scoring run outside this module."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
@@ -16,6 +17,16 @@ def digest(value):
     return sha256(data.encode()).hexdigest()
 
 
+def _deep_merge(base, updates):
+    merged = deepcopy(base)
+    for key, value in updates.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
 @dataclass(frozen=True)
 class Hardware:
     name: str
@@ -28,6 +39,15 @@ class Hardware:
             raise ValueError(f"Unknown hardware profile {name!r}")
         return cls(name, json.loads((root / f"{name}.json").read_text()))
 
+    @classmethod
+    def from_spec(cls, name, spec):
+        if not isinstance(name, str) or not name.strip() or not isinstance(spec, dict):
+            raise ValueError("Expected hardware name and specification mapping")
+        return cls(name, deepcopy(spec))
+
+    def with_overrides(self, **overrides):
+        return type(self)(self.name, _deep_merge(self.spec, overrides))
+
     @property
     def mhz(self):
         return positive(self.spec["mhz"]["core"], "core MHz")
@@ -35,8 +55,11 @@ class Hardware:
     @property
     def peak_gbs(self):
         mem = self.spec["dram"]
-        return (mem["channels"] * mem["bytes_per_burst"] * self.spec["mhz"]["dram"]
-                / (1000 * mem["ticks_per_burst"]))
+        channels = positive(mem["channels"], "DRAM channels")
+        bytes_per_burst = positive(mem["bytes_per_burst"], "bytes per burst")
+        dram_mhz = positive(self.spec["mhz"]["dram"], "DRAM MHz")
+        ticks_per_burst = positive(mem["ticks_per_burst"], "ticks per burst")
+        return channels * bytes_per_burst * dram_mhz / (1000 * ticks_per_burst)
 
     def ms(self, cycles):
         return cycles / (self.mhz * 1000)
@@ -55,10 +78,11 @@ class Prediction:
     def record(self, device):
         if not all(isinstance(x, str) and x.strip() for x in (self.case, self.design, self.method)):
             raise ValueError("Expected a case, design and estimation method")
-        if not isinstance(self.cycles, dict) or type(self.cycles.get("complete")) is not int or any(
-                not isinstance(k, str) or not k or type(t) is not int or t <= 0 or t > self.cycles["complete"]
+        complete = self.cycles.get("complete") if isinstance(self.cycles, dict) else None
+        if type(complete) is not int or complete <= 0 or any(
+                not isinstance(k, str) or not k or type(t) is not int or t < 0 or t > complete
                 for k, t in self.cycles.items()):
-            raise ValueError("Report positive integer intervals within complete service")
+            raise ValueError("Report non-negative integer intervals within positive complete service")
         return dict(case=self.case, design=self.design, method=self.method, cycles=self.cycles,
                     ms={name: device.ms(t) for name, t in self.cycles.items()})
 
