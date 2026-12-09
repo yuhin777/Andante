@@ -2,7 +2,7 @@
 
 Andante overlaps sparse-attention **selection for the next job** with **attention for the current job** inside one OpenBPU4 CTA. A per-core Indexer streams MXFP4 Keys, issues two K64 halves per score on the existing dot array, selects exact winners and publishes logical IDs through a local phase barrier. Software gathers BF16 KV through the existing DXA. Each core owns its jobs from submission through output.
 
-This proposal targets the [OpenBPU4 baseline](../openbpu4/proposal.md) and [RTL specifications](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) from PR #37. It covers MiniMax M3 MSA, DeepSeek V4 Flash CSA and the reduced E14 acceptance fixture. It contains no RTL or measured performance results.
+This proposal targets the [OpenBPU4 baseline](../openbpu4/proposal.md) and [RTL specifications](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) from PR #37, with per-module Andante RTL contracts in the [Indexer RTL specifications](rtl_specs/openbpu4_idx_top.md#module-index). It covers MiniMax M3 MSA, DeepSeek V4 Flash CSA and the reduced E14 acceptance fixture. It contains no RTL or measured performance results.
 
 | Design question | Reference |
 | --- | --- |
@@ -12,6 +12,7 @@ This proposal targets the [OpenBPU4 baseline](../openbpu4/proposal.md) and [RTL 
 | How can a reviewer reproduce or change the assumptions? | [Executable cycle formulas](model.md) |
 | Which modules change, and what must pass before timing? | [RTL ownership, U250 planning and acceptance](verification.md) |
 | Which baseline boundaries need special care? | [Integration issues and minimal witnesses](verification.md#4-baseline-issues-affecting-integration) |
+| What are the port, timing, and `ENABLE_IDX = 1` integration contracts per module? | [Indexer module specifications and ENABLE_IDX delta](rtl_specs/openbpu4_idx_top.md#module-index) |
 
 ## First implementation point
 
