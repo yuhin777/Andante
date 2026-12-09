@@ -12,9 +12,9 @@ This integration kit patches Vortex v3.0 (pinned at commit `7fe19369587c087f902c
 - **Instruction encodings**: CUSTOM-0 (`0x0b`), funct7 `0x35`, funct3 `{3: MMA, 5: TMEM LD, 6: TMEM ST}`; upstream TCU (`7'h02`) is disabled when `VX_CFG_VORTEX_BLACKWELL_ENABLE` is set. CSR `0xCCF` (`vx_blackwell_columns()`) returns `512`.
 - **CTA lifecycle**: `VX_cta_dispatch` admits one active CTA at a time and holds the next CTA until all warps commit (`VX_scheduler`) and all in-flight MMAs, explicit windows, and pending CTA transaction-barrier releases drain (`blackwell_backend_busy`).
 
-## Building and Running on the RTX 5080 Host
+## Building and Running on the RTL Verification Host
 
-Run all RTL builds and simulations on the RTX 5080 machine (never locally on macOS). Override `VORTEX_SOURCE`, `VORTEX_BUILD`, and `VORTEX_TOOLS` if using custom absolute paths.
+Run all RTL builds and simulations on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified; never run locally on macOS). Override `VORTEX_SOURCE`, `VORTEX_BUILD`, and `VORTEX_TOOLS` if using custom absolute paths.
 
 ```bash
 export VORTEX_TOOLS="$HOME/tools"
@@ -41,7 +41,7 @@ integration/vortex/run-smoke.sh
 
 ## Checking hardware handshakes
 
-Run the integrated smoke and the focused scoreboard regression on the RTX 5080 after preparing the pinned Vortex tree. The two defines enable simulation observers. The integrated subsystem uses the production fixed-latency TMEM path.
+Run the integrated smoke and the focused scoreboard regression on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified) after preparing the pinned Vortex tree. The two defines enable simulation observers. The integrated subsystem uses the production fixed-latency TMEM path.
 
 ```bash
 VORTEX_BLACKWELL_CONFIGS="-DVX_BLACKWELL_TRACE -DVX_BLACKWELL_METRICS" integration/vortex/run-smoke.sh

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Execute on the RTX 5080 verification host. Build products stay under build/.
+# Execute on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 is unreachable, unless another server is specified). Build products stay under build/.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"

@@ -4,9 +4,9 @@ This replay runs the two [Vortex sparse-attention cases](../../vortex/msa/README
 
 The 54 packed panels occupy global physical addresses starting at `0x10000000`. Compiled with `-O2` ([run.sh](run.sh)), [kernel.cpp](kernel.cpp) programs 1D DXA descriptor slot 0 (`ob4_dxa_program_1d` for 3,072-byte panels), initializes E8M0 scales at column `496` via `ob4_tmem_st(496, &scales)`, scores three 128-token blocks with twelve MXFP4 MMAs overlapping upper score panel transfers (`ob4_dxa_issue_1d` with inline barrier binding and hardware `ob4_phase_wait`), reduces block scores via 1-cycle `ob4_shfl_bfly` (`SHFL.BFLY`), writes selected IDs, fetches the selected K/V panels via 1D DXA, computes BF16 QK (`ob4_mma_bf16`), normalizes logits and repacks BF16 weights (`ob4_tmem_ld_word` + `ob4_store_line`), runs BF16 PV (`ob4_mma_bf16` / `ob4_mma_accum_bf16`), and combines partials into 16 BF16 outputs written by lanes `0..15` using masked `sh` stores (coalesced into 64-bit `SimpleBus` stores). No weights, selected indices, or expected outputs reside in the instruction or data image.
 
-## Run on the RTX 5080
+## Run on the RTL verification host
 
-Build the integrated core using the [OpenBPU4 instructions](../README.md), then run from the repository root (`CROSS_COMPILE` defaults to `riscv64-unknown-elf-`):
+Run on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified). Build the integrated core using the [OpenBPU4 instructions](../README.md), then run from the repository root (`CROSS_COMPILE` defaults to `riscv64-unknown-elf-`):
 
 ```sh
 integration/openbpu4/msa/run.sh build/openbpu4/integrated/kernel/obj/Vkernel_tb build/openbpu4-msa

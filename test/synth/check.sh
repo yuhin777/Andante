@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run representative synthesis checks inside the 5080 ORFS image.
+# Run representative synthesis checks inside the ORFS image (ICT server 32 by default; fall back to RTX 5080 if unreachable, unless another server is specified).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"

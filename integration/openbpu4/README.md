@@ -101,9 +101,9 @@ In `SIMD_EXU.scala` (when `OpenBPU4=true`), `new_SIMD_EXU` coalesces naturally a
 - **Stores (`isStore`)**: merges non-overlapping lane byte masks (`accMask`) and shifted payloads (`accData`) across active coalesced lanes and emits one 64-bit `SimpleBus` write (`size = 3`, `addr = baseDwordAddr`, `wmask = accMask`, `wdata = accData`) whenever multiple lanes coalesce.
 - **Loads (`!isStore`)**: issues one 64-bit `ld` (`LSUOpType.ld`) at `baseDwordAddr` and extracts/sign-or-zero-extends each coalesced lane's subword or word (`lb`/`lh`/`lw`/`ld`/`lbu`/`lhu`/`lwu`) in parallel.
 
-## Run on the RTX 5080
+## Run on the RTL verification host
 
-Use a case-sensitive Linux filesystem, Git, JDK 17, Mill 0.9.3, Verilator 5, Icarus Verilog (`iverilog`/`vvp`), Python 3, and a C++ / bare-metal RV64 toolchain. The build pins [OpenBPU3-SM](https://gitee.com/OpenBPU/OpenBPU3-SM/tree/ac278aba83030a5e9eae072d4fb351a00e04ce37) and its difftest submodule under `build/openbpu4/integrated/`. Set `OPENBPU3_URL` to use a local Git mirror or `MILL` for a specific Mill executable. Use a fresh `OPENBPU4_BUILD` directory when changing the host patch revision. From the repository root, run:
+Run on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified). Use a case-sensitive Linux filesystem, Git, JDK 17, Mill 0.9.3, Verilator 5, Icarus Verilog (`iverilog`/`vvp`), Python 3, and a C++ / bare-metal RV64 toolchain. The build pins [OpenBPU3-SM](https://gitee.com/OpenBPU/OpenBPU3-SM/tree/ac278aba83030a5e9eae072d4fb351a00e04ce37) and its difftest submodule under `build/openbpu4/integrated/`. Set `OPENBPU3_URL` to use a local Git mirror or `MILL` for a specific Mill executable. Use a fresh `OPENBPU4_BUILD` directory when changing the host patch revision. From the repository root, run:
 
 ```bash
 integration/openbpu4/build.sh integrated

@@ -1,8 +1,8 @@
-# OpenBPU4 RTL verification on the RTX 5080
+# OpenBPU4 RTL verification
 
 ## Build and verification suites
 
-Run all OpenBPU4 elaboration, lint, unit, full-core, and kernel tests on the RTX 5080 verification host. `integration/openbpu4/build.sh` supports only the `integrated` target (`OpenBPU4=true` in `OpenBPU4Main.scala`; the `baseline` target has been removed). From the repository root:
+Run all OpenBPU4 elaboration, lint, unit, full-core, and kernel tests on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified). `integration/openbpu4/build.sh` supports only the `integrated` target (`OpenBPU4=true` in `OpenBPU4Main.scala`; the `baseline` target has been removed). From the repository root:
 
 ```bash
 # 1. Elaborate NutCore.v with OpenBPU4=true (zero tensorTop / TensorCore instances)
