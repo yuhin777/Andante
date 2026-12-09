@@ -4,6 +4,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   parameter int unsigned NUM_CORES = 4,
   parameter int unsigned DOT_P = 4,
   parameter int unsigned L2_BYTES = 262144,
+  parameter bit ENABLE_IDX = 1'b0,
   localparam int unsigned CoreW = NUM_CORES > 1 ? $clog2(NUM_CORES) : 1
 ) (
   input logic clk, rst_n,
@@ -14,6 +15,10 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   input logic iram_preload_we_i,
   input logic [11:0] iram_preload_addr_i,
   input logic [63:0] iram_preload_wdata_i,
+  output idx_totals_t [NUM_CORES-1:0] idx_totals_o,
+  output idx_snapshot_t [NUM_CORES-1:0] idx_snapshot_o,
+  output logic [831:0] l2_idx_perf_o,
+  output idx_fault_info_t idx_fault_info_o,
   output logic cluster_done_o,
   output logic [3:0] first_err_o,
   output logic [CoreW-1:0] err_core_id_o,
@@ -60,6 +65,12 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   Cores lock_req, lock_ready, flush_done, lock_release, global_store, grant, picked;
   logic paused, flush, core_rst_n, abort_run;
   Cores core_idle, saved_idle_q;
+  Cores idx_rd_req_valid, idx_rd_req_ready, idx_rd_rsp_valid, idx_rd_rsp_ready;
+  idx_l2_rd_req_t [NUM_CORES-1:0] idx_rd_req;
+  idx_l2_rd_rsp_t [NUM_CORES-1:0] idx_rd_rsp;
+  Cores idx_error, perf_release;
+  idx_fault_info_t [NUM_CORES-1:0] idx_detail;
+  idx_perf_t [NUM_CORES-1:0] idx_perf;
   logic [NUM_CORES-1:0][4:0] engines_idle, saved_engines_q;
   assign cores_idle_o = cluster_done_o ? saved_idle_q : core_idle;
   assign engines_idle_o = cluster_done_o ? saved_engines_q : engines_idle;
@@ -86,7 +97,21 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   logic [63:0] l2_axi_err_addr_o;
 
   for (genvar c = 0; c < NUM_CORES; ++c) begin : gen_core
-    openbpu4_core_top #(.HART_ID(c), .DOT_P(DOT_P)) core (
+    if (ENABLE_IDX) begin : gen_snapshot
+      always_ff @(posedge clk) begin
+        if (!rst_n || launch_clear_i) idx_snapshot_o[c] <= '0;
+        else if (core_rst_n && perf_release[c]) idx_snapshot_o[c] <= idx_perf[c][2182:7];
+      end
+    end else begin : gen_no_snapshot
+      assign idx_snapshot_o[c] = '0;
+    end
+    openbpu4_core_top #(.HART_ID(c), .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) core (
+      .platform_rst_n(rst_n), .launch_clear_i, .abort_i(abort_run),
+      .idx_rd_req_valid(idx_rd_req_valid[c]), .idx_rd_req_ready(idx_rd_req_ready[c]),
+      .idx_rd_req(idx_rd_req[c]), .idx_rd_rsp_valid(idx_rd_rsp_valid[c]),
+      .idx_rd_rsp_ready(idx_rd_rsp_ready[c]), .idx_rd_rsp(idx_rd_rsp[c]),
+      .idx_err_valid_o(idx_error[c]), .idx_fault_info_o(idx_detail[c]),
+      .idx_perf_o(idx_perf[c]), .idx_totals_o(idx_totals_o[c]), .perf_release_o(perf_release[c]),
       .clk,
       .rst_n(core_rst_n),
       .counter_reset_i(!rst_n || launch_clear_i),
@@ -129,7 +154,11 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     );
   end
 
-  openbpu4_l2_cache #(.NUM_CORES(NUM_CORES), .L2_BYTES(L2_BYTES)) u_l2_cache (
+  openbpu4_l2_cache #(
+    .NUM_CORES(NUM_CORES), .L2_BYTES(L2_BYTES), .ENABLE_IDX(ENABLE_IDX)
+  ) u_l2_cache (
+    .idx_rd_req_valid, .idx_rd_req_ready, .idx_rd_req,
+    .idx_rd_rsp_valid, .idx_rd_rsp_ready, .idx_rd_rsp, .l2_idx_perf_o,
     .clk,
     .rst_n,
     .launch_clear_i,
@@ -242,6 +271,12 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
         fault_addr = l2_axi_err_addr_o;
       end
       for (int c = NUM_CORES - 1; c >= 0; --c) begin
+        // Lowest hart wins. A SIMT fault on that hart takes priority.
+        if (idx_error[c]) begin
+          fault = 4'd8;
+          fault_core = CoreW'(c);
+          fault_addr = SmemBase + 64'hff80;
+        end
         if (errors[c] != 0) begin
           fault = errors[c];
           fault_core = CoreW'(c);
@@ -263,6 +298,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       cluster_done_o <= 1'b0;
       first_err_o <= '0;
       err_addr_o <= '0;
+      idx_fault_info_o <= '0;
       err_core_id_o <= '0;
       elapsed_cycles_o <= '0;
       started_q <= 1'b0;
@@ -278,6 +314,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       end else if (fault != 0) begin
         first_err_o <= fault;
         err_addr_o <= fault_addr;
+        if (fault == 4'd8) idx_fault_info_o <= idx_detail[fault_core];
         err_core_id_o <= fault_core;
       end else if (normal) cluster_done_o <= 1'b1;
     end
@@ -290,6 +327,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   always_ff @(posedge clk) if (rst_n) begin
     if (launch_clear_i) assert (drained && !abort_run && !core_run_en_i);
     if (abort_run || !core_run_en_i) begin
+      assert (!(|(idx_rd_req_valid & idx_rd_req_ready)));
       assert (!(|(dxa_rd_req_valid & dxa_rd_req_ready)));
       assert (!(|(l1d_rd_req_valid & l1d_rd_req_ready)));
       assert (!(|(l1d_wr_req_valid & l1d_wr_req_ready)));
@@ -298,6 +336,6 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     assert ($onehot0(grant));
   end
   assert property (@(posedge clk) disable iff (!rst_n || launch_clear_i)
-    first_err_o != 0 |=> $stable({first_err_o, err_core_id_o, err_addr_o}));
+    first_err_o != 0 |=> $stable({first_err_o, err_core_id_o, err_addr_o, idx_fault_info_o}));
 `endif
 endmodule

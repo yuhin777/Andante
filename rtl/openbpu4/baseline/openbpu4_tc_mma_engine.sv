@@ -485,8 +485,12 @@ module openbpu4_tc_mma_engine
         end
       end
 
-      if (tc_smem_rd_rsp_valid && !smem_rsp_tag[2])
-        a_q[smem_rsp_tag[1]][4*int'(smem_rsp_tag[0])+:4] <= tc_smem_rd_rsp.data;
+      // Vivado 2021.2 cannot assign a variable part-select of packed rows
+      // after a dynamic index. Each half still captures on the return edge.
+      if (tc_smem_rd_rsp_valid && !smem_rsp_tag[2]) begin
+        if (smem_rsp_tag[0]) a_q[smem_rsp_tag[1]][7:4] <= tc_smem_rd_rsp.data;
+        else a_q[smem_rsp_tag[1]][3:0] <= tc_smem_rd_rsp.data;
+      end
       for (int b = 0; b < 16; b++) begin
         if (tc_c_rd_req_valid[b] && tc_c_rd_req_ready[b])
           c_sent_q[tc_c_rd_req[b].tag[3]][b[2:0]] <= 1'b1;
@@ -544,7 +548,8 @@ module openbpu4_tc_mma_engine
     // always come from the already registered, completely received slot.
     if (tc_smem_rd_rsp_valid && smem_rsp_tag[4:3] == exec_q) begin
       if (!smem_rsp_tag[2]) begin
-        a_rows[4*int'(smem_rsp_tag[0])+:4] = tc_smem_rd_rsp.data;
+        if (smem_rsp_tag[0]) a_rows[7:4] = tc_smem_rd_rsp.data;
+        else a_rows[3:0] = tc_smem_rd_rsp.data;
         a_ready[smem_rsp_tag[0]] = 1'b1;
       end else if (smem_rsp_tag[1] == s_q[0]) begin
         b_columns = tc_smem_rd_rsp.data;

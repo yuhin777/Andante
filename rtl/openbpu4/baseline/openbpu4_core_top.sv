@@ -1,8 +1,21 @@
 module openbpu4_core_top import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
-  parameter int unsigned DOT_P = 4
+  parameter int unsigned DOT_P = 4,
+  parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk, rst_n,
+  input logic platform_rst_n, launch_clear_i, abort_i,
+  output logic idx_rd_req_valid,
+  input logic idx_rd_req_ready,
+  output idx_l2_rd_req_t idx_rd_req,
+  input logic idx_rd_rsp_valid,
+  output logic idx_rd_rsp_ready,
+  input idx_l2_rd_rsp_t idx_rd_rsp,
+  output logic idx_err_valid_o,
+  output idx_fault_info_t idx_fault_info_o,
+  output idx_perf_t idx_perf_o,
+  output idx_totals_t idx_totals_o,
+  output logic perf_release_o,
   input logic counter_reset_i,
   input logic [63:0] ddr_bytes_i,
   input logic iram_preload_we_i,
@@ -94,7 +107,8 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   lsu_smem_rsp_t lsu_smem_rsp;
   logic async_idle;
   logic memory_idle;
-  logic dxa_store;
+  logic dxa_store, idx_store;
+  assign perf_release_o = cta_close_ack;
   core_perf_t events;
   logic lsu_gmem_req_valid;
   logic lsu_gmem_req_ready;
@@ -111,7 +125,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .wdata_i(iram_preload_wdata_i), .fetch_i(fetch), .instr_o(instr)
   );
 
-  openbpu4_simt_core #(.HART_ID(HART_ID)) u_simt_core (
+  openbpu4_simt_core #(.HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX)) u_simt_core (
     .clk,
     .rst_n,
     .ddr_bytes_i,
@@ -168,7 +182,11 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .lsu_idle_o(simt_lsu_idle)
   );
 
-  openbpu4_async_subsystem_top #(.DOT_P(DOT_P)) u_async_subsystem_top (
+  openbpu4_async_subsystem_top #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) u_async_subsystem_top (
+    .platform_rst_n, .launch_clear_i, .abort_i, .cta_active_i(cta_active),
+    .idx_rd_req_valid, .idx_rd_req_ready, .idx_rd_req,
+    .idx_rd_rsp_valid, .idx_rd_rsp_ready, .idx_rd_rsp, .idx_store_o(idx_store),
+    .idx_err_valid_o, .idx_fault_info_o, .idx_perf_o, .idx_totals_o,
     .clk,
     .rst_n,
     .ddr_bytes_i,
@@ -311,7 +329,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic invalidate_global_q, invalidate_local_q;
   always_ff @(posedge clk) begin
     invalidate_global_q <= rst_n && (foreign_store_i || normal_global_write);
-    invalidate_local_q <= rst_n && (normal_local_write || dxa_store);
+    invalidate_local_q <= rst_n && (normal_local_write || dxa_store || idx_store);
   end
   openbpu4_amo u_amo (
     .clk, .rst_n, .cta_clear(cta_close_ack), .start_i(run_amo), .global_i(global_q),

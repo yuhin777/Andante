@@ -1,6 +1,6 @@
 // Exercise the five control modules together. Stand-ins for SIMT, tensor and
 // L2 drive only the interfaces that cross this boundary.
-module tb_control import openbpu4_pkg::*; ();
+module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   logic clk, rst_n;
   logic [63:0] ddr_bytes_i;
   logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
@@ -59,11 +59,24 @@ module tb_control import openbpu4_pkg::*; ();
   lsu_smem_req_t lsu_smem_req;
   lsu_smem_rsp_t lsu_smem_rsp;
 
-  openbpu4_cmd_router router (.*);
+  logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i;
+  logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i;
+  logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
+  idx_start_t idx_start;
+  logic idx_arrive_valid, idx_waiter_wake_o;
+  logic [3:0] idx_arrive_slot;
+  logic idx_smem_rd_req_valid, idx_smem_rd_req_ready, idx_smem_rd_rsp_valid;
+  logic [8:0] idx_smem_rd_req;
+  logic [1023:0] idx_smem_rd_rsp;
+  logic idx_smem_wr_valid, idx_smem_wr_ready, idx_smem_wr_ack_valid, idx_store_o;
+  idx_smem_wr_req_t idx_smem_wr;
+
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.*);
   openbpu4_tc_commit_tracker tracker (
     .cta_clear(cta_clear_o), .commit_any_live(commit_any_live_i), .*
   );
-  openbpu4_barrier_unit barriers (
+  openbpu4_barrier_unit #(.ENABLE_IDX(ENABLE_IDX)) barriers (
+    .idx_claimable_o(idx_claimable_i), .bar_parity_o(bar_parity_i), .idx_locked_o(idx_locked_i),
     .cta_clear(cta_clear_o), .commit_slot_count_i(commit_slot_count),
     .bar_valid_o(bar_valid_i), .bar_can_arrive_o(bar_can_arrive_i),
     .bar_tx_bytes_o(bar_tx_bytes_i), .warp_waiting_o(bar_warp_waiting_i),
@@ -74,7 +87,7 @@ module tb_control import openbpu4_pkg::*; ();
     .dxa_pending_lines_o(dxa_pending_lines_i), .dxa_bar_slot_busy_o(dxa_bar_slot_busy_i),
     .dxa_drained_o(dxa_drained_i), .*
   );
-  openbpu4_smem_fabric smem (
+  openbpu4_smem_fabric #(.ENABLE_IDX(ENABLE_IDX)) smem (
     .smem_lsu_wr_drained_o(smem_lsu_wr_drained_i), .smem_drained_o(smem_drained_i), .*
   );
 
@@ -88,7 +101,7 @@ module tb_control import openbpu4_pkg::*; ();
                          input logic [63:0] a, b);
     if (!req_ready[w]) $fatal(1, "warp %d unexpectedly busy", w);
     req_valid[w] = 1'b1;
-    req[w] = {op, 5'd9, 8'hff, 2'b11, a, b};
+    req[w] = {1'b0, op, 5'd9, 8'hff, 2'b11, a, b};
     tick();
     req_valid[w] = 1'b0;
     #1;
@@ -105,6 +118,107 @@ module tb_control import openbpu4_pkg::*; ();
                          input logic [63:0] a, b, input logic [31:0] status = '0);
     enqueue(w, op, a, b);
     check_rsp(w, status);
+    tick();
+  endtask
+
+  task automatic submit(input logic [2:0] w, input logic [63:0] bits);
+    if (!req_ready[w]) $fatal(1, "submit owner blocked at ingress");
+    req[w] = {5'h18, 5'd9, 8'hff, 2'b11, SmemBase + 64'hff80, bits};
+    req_valid[w] = 1;
+    tick();
+    req_valid[w] = 0;
+    #1;
+  endtask
+
+  task automatic check_idx_control();
+    // Mutate the slot while the descriptor is being validated. The saved
+    // owner must compete again and reject the now stale parity.
+    execute(1, 8, 5, 1);
+    submit(0, 5);
+    if (!idx_probe_req || rsp_valid[0] || !idx_pending_o) $fatal(1, "first visit");
+    tick();
+    if (req_ready[0] || idx_probe_req || rsp_valid[0]) $fatal(1, "lost probe ownership");
+    execute(1, 10, 5, 0);
+    idx_probe_done = 1;
+    idx_probe_ok = 1;
+    #1;
+    check_rsp(0, '1);
+    if (!idx_probe_abort || idx_start_valid || !bar_parity_i[5]) $fatal(1, "stale claim");
+    tick();
+    idx_probe_done = 0;
+
+    submit(0, 64'h35);
+    if (!idx_probe_req || rsp_valid[0]) $fatal(1, "second probe");
+    tick();
+    rsp_ready[0] = 0;
+    idx_probe_done = 1;
+    #1;
+    check_rsp(0, 0);
+    if (!idx_start_valid || idx_start != {3'd0, 4'd5, 2'b11}) $fatal(1, "promotion");
+    tick();
+    idx_probe_done = 0;
+    idx_busy_i = 1;
+    idx_drained_i = 0;
+    #1;
+    if (idx_pending_o || req_ready[0] || !idx_locked_i[5] || bar_can_arrive_i[5] ||
+        idx_claimable_i[5] || bar_drained_i || idx_start_valid) $fatal(1, "slot lock");
+
+    // Static rejection bypasses busy. The lock excludes every native producer.
+    submit(1, 64'h45);
+    check_rsp(1, '1);
+    if (!idx_step1_reject_o || idx_probe_req || bar_router_req_valid) $fatal(1, "static reject");
+    tick();
+    execute(1, 8, 5, 1, '1);
+    execute(1, 9, 5, 1, '1);
+    execute(1, 1, 5, 0, '1);
+    execute(1, 4, DdrBase, 64'h2_0040);
+    execute(1, 5, 64'ha8_0000, 0, '1);
+    if (!dxa_drained_i || commit_any_live_i) $fatal(1, "lock leaked a reservation");
+    execute(1, 2, 0, 0);
+    execute(1, 13, 0, 0);
+    enqueue(2, 12, 5, 1);
+    check_rsp(2, 1, 1);
+    tick();
+    enqueue(1, 10, 5, 0);
+    idx_arrive_slot = 5;
+    idx_arrive_valid = 1;
+    #1;
+    check_rsp(1, '1);
+    if (!idx_waiter_wake_o || !warp_woke_o[2] || !phase_flip_o[5])
+      $fatal(1, "lost ACK edge wake");
+    tick();
+    idx_arrive_valid = 0;
+    idx_busy_i = 0;
+    idx_drained_i = 1;
+    #1;
+    check_rsp(0, 0);
+    if (idx_waiter_wake_o || bar_parity_i[5] || !idx_claimable_i[5] || idx_locked_i != 0)
+      $fatal(1, "post-ACK reuse");
+    rsp_ready[0] = 1;
+    execute(1, 8, 5, 1);
+    if (rsp_valid[0] || !req_ready[0]) $fatal(1, "held status replay");
+
+    // A close requested during a probe waits for promotion and publication.
+    submit(0, 5);
+    cta_close_req_i = 1;
+    tick();
+    idx_probe_done = 1;
+    #1;
+    if (!idx_start_valid || req_ready != '0 || cta_clear_o) $fatal(1, "closing probe");
+    tick();
+    idx_probe_done = 0;
+    idx_busy_i = 1;
+    idx_drained_i = 0;
+    tick();
+    idx_arrive_valid = 1;
+    tick();
+    idx_arrive_valid = 0;
+    idx_busy_i = 0;
+    idx_drained_i = 1;
+    if (cta_clear_o) $fatal(1, "premature ACK release");
+    tick();
+    if (!cta_clear_o || !cta_close_ack_o) $fatal(1, "missing ACK+2 release");
+    cta_close_req_i = 0;
     tick();
   endtask
 
@@ -177,6 +291,17 @@ module tb_control import openbpu4_pkg::*; ();
     ddr_bytes_i = 64'h100_0000;
     req_valid = '0;
     req = '0;
+    idx_probe_done = 0;
+    idx_probe_ok = 0;
+    idx_busy_i = 0;
+    idx_drained_i = 1;
+    dot_empty_i = 1;
+    idx_arrive_valid = 0;
+    idx_arrive_slot = '0;
+    idx_smem_rd_req_valid = 0;
+    idx_smem_rd_req = '0;
+    idx_smem_wr_valid = 0;
+    idx_smem_wr = '0;
     rsp_ready = '1;
     lsu_smem_store_inflight_i = 0;
     lsu_gmem_store_inflight_i = 0;
@@ -292,7 +417,14 @@ module tb_control import openbpu4_pkg::*; ();
     #1;
     if (!dxa_smem_wr_valid || dxa_smem_wr_ready || dxa_smem_wr_row != 1)
       $fatal(1, "TC read did not defer DXA");
+    // The losing DXA write cannot block a disjoint IDX write.
+    idx_smem_wr = {9'd448, {32{32'hca11_ab1e}}};
+    idx_smem_wr_valid = ENABLE_IDX;
+    #1;
+    if (idx_store_o != ENABLE_IDX) $fatal(1, "IDX write blocked by deferred DXA");
     burst(1, 32'h11);
+    idx_smem_wr_valid = 0;
+    if (idx_smem_wr_ack_valid != ENABLE_IDX) $fatal(1, "IDX write ACK timing");
     tc_smem_rd_req.line = 9'd7;
     burst(0, 32'h00);
     tc_smem_rd_req_valid = 0;
@@ -317,6 +449,18 @@ module tb_control import openbpu4_pkg::*; ();
     if (!warp_woke_o[2] || !dxa_drained_i || dxa_pending_lines_i[5] != 0 ||
         $signed(bar_tx_bytes_i[5]) != -25'sd256) $fatal(1, "early debit or wake timing");
     execute(0, 10, 5, 256, 1);
+
+    if (ENABLE_IDX) begin
+      idx_smem_rd_req = 9'd448;
+      idx_smem_rd_req_valid = 1;
+      #1;
+      if (!idx_smem_rd_req_ready) $fatal(1, "IDX read grant");
+      tick();
+      idx_smem_rd_req_valid = 0;
+      if (!idx_smem_rd_rsp_valid || idx_smem_rd_rsp !== {32{32'hca11_ab1e}} || smem_drained_i)
+        $fatal(1, "IDX read response");
+      tick();
+    end
 
     // Two same-row lanes broadcast and a different row replays. Hold the
     // first group across a TC read that replaces all 32 SRAM outputs.
@@ -371,8 +515,8 @@ module tb_control import openbpu4_pkg::*; ();
     // An overlapping window candidate rotates away from the single probe.
     // An unblocked sibling can dispatch before it.
     valid_map_i[0][1:0] = 2'b11;
-    req[0] = {4'd3, 5'd9, 8'hff, 2'b11, 64'd0, 64'd0};
-    req[1] = {4'd3, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
+    req[0] = {1'b0, 4'd3, 5'd9, 8'hff, 2'b11, 64'd0, 64'd0};
+    req[1] = {1'b0, 4'd3, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
     req_valid = 3;
     mma_live_rd_overlap = 1;
     tick();
@@ -467,9 +611,9 @@ module tb_control import openbpu4_pkg::*; ();
     if (router.probe_rr_q != 3'd3 || router.rr_q != 3'd1)
       $fatal(1, "unexpected RR setup: probe=%0d rr=%0d", router.probe_rr_q, router.rr_q);
     valid_map_i[0][3:2] = 2'b11;
-    req[1] = {4'd11, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
-    req[3] = {4'd3,  5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
-    req[4] = {4'd3,  5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
+    req[1] = {1'b0, 4'd11, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
+    req[3] = {1'b0, 4'd3,  5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
+    req[4] = {1'b0, 4'd3,  5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
     req_valid = 8'b0001_1010;
     tick();
     req_valid = '0;
@@ -486,8 +630,8 @@ module tb_control import openbpu4_pkg::*; ();
     check_rsp(4, 0, 0, 1);
     tick();
     if (router.probe_rr_q != 3'd5) $fatal(1, "probe_rr_q did not advance past warp 4");
-    req[3] = {4'd3, 5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
-    req[4] = {4'd3, 5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
+    req[3] = {1'b0, 4'd3, 5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
+    req[4] = {1'b0, 4'd3, 5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
     req_valid = 8'b0001_1000;
     mma_live_rd_overlap = 1;
     tick();
@@ -621,7 +765,28 @@ module tb_control import openbpu4_pkg::*; ();
     if (bar_valid_i != 0 || dxa_desc_valid_i != 0 || cta_clear_o || cta_close_ack_o ||
         req_ready != '1)
       $fatal(1, "CTA teardown");
-    $display("PASS tb_control");
+    // Only the disabled build can buffer behind a held response.
+    rsp_ready[3] = 0;
+    enqueue(3, 8, 1, 1);
+    tick();
+    check_rsp(3, 0);
+    if (req_ready[3] == ENABLE_IDX) $fatal(1, "held lookahead");
+    req[3] = {5'd10, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
+    req_valid[3] = 1;
+    tick();
+    if (bar_router_req_valid || phase_flip_o[1]) $fatal(1, "redispatch while held");
+    if (!ENABLE_IDX) req_valid[3] = 0;
+    rsp_ready[3] = 1;
+    tick();
+    if (ENABLE_IDX) begin
+      tick();
+      req_valid[3] = 0;
+    end
+    check_rsp(3, 0);
+    if (!phase_flip_o[1]) $fatal(1, "lost buffered arrival");
+    tick();
+    if (ENABLE_IDX) check_idx_control();
+    $display("PASS tb_control ENABLE_IDX=%0d", ENABLE_IDX);
     $finish;
   end
 endmodule

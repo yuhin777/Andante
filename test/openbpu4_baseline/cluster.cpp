@@ -19,6 +19,16 @@ constexpr uint64_t DeviceBase = 0x240000000ULL;
 constexpr size_t DdrBytes = 16 * 1024 * 1024;
 constexpr size_t CodeBytes = 32768;
 constexpr unsigned PerfWords = 18;
+constexpr unsigned P = TEST_CORES == 2 ? 2 : 4;
+enum class Image { Smoke, Native, Diagnostic };
+
+// IDX CSR fields are MSB first within each hart. Each 64-bit field is
+// exported by Verilator as two adjacent little-endian words.
+template<class Bank>
+uint64_t field(const Bank& bank, unsigned fields, unsigned hart, unsigned index) {
+    const auto word = 2 * ((hart + 1) * fields - index - 1);
+    return uint64_t(bank[word+1]) << 32 | bank[word];
+}
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -56,7 +66,9 @@ class Driver {
     std::deque<Completion> r, b;
     bool inject_read = false, inject_write = false;
     unsigned hold_aw = 0, hold_w = 0, b_delay = 5;
-    uint64_t last_ar = 0, last_b = 0;
+    uint64_t last_ar = 0, last_b = 0, read_bytes = 0, write_bytes = 0;
+    bool check_records = false;
+    std::array<std::array<bool, 192>, TEST_CORES> written{};
 
     static size_t offset(uint64_t addr) {
         require(addr >= DeviceBase && addr < DeviceBase + DdrBytes && !(addr & 63),
@@ -94,6 +106,7 @@ class Driver {
         bool got_r = d.m_axi_rvalid && d.m_axi_rready;
         bool got_b = d.m_axi_bvalid && d.m_axi_bready;
         if (got_b) last_b = tick;
+        if (got_r) read_bytes += 64;
         if (d.m_axi_arvalid && d.m_axi_arready) {
             last_ar = tick;
             require(!d.m_axi_arlen && d.m_axi_arsize == 6 && d.m_axi_arburst == 1,
@@ -108,15 +121,25 @@ class Driver {
             aw.push_back({d.m_axi_awid, offset(d.m_axi_awaddr)});
         }
         if (d.m_axi_wvalid && d.m_axi_wready) {
+            write_bytes += 64;
             require(d.m_axi_wlast, "Missing WLAST");
             Data data{{}, d.m_axi_wstrb};
             std::memcpy(data.bytes.data(), &d.m_axi_wdata[0], 64);
             w.push_back(data);
         }
         if (!aw.empty() && !w.empty()) {
-            for (unsigned i = 0; i < 64; ++i)
-                if ((w.front().mask >> i) & 1)
-                    memory[aw.front().offset + i] = w.front().bytes[i];
+            for (unsigned i = 0; i < 64; ++i) {
+                if (!((w.front().mask >> i) & 1)) continue;
+                const auto addr = aw.front().offset + i;
+                if (check_records) {
+                    const auto c = (addr - 0x800000) / 0x100000;
+                    const auto pos = addr % 0x100000;
+                    require(c < TEST_CORES && pos < 192 && !written[c][pos],
+                            "Duplicate or stray M3 output strobe at " + std::to_string(addr));
+                    written[c][pos] = true;
+                }
+                memory[addr] = w.front().bytes[i];
+            }
             b.push_back({aw.front().id, tick + b_delay, {}});
             aw.pop_front();
             w.pop_front();
@@ -130,7 +153,8 @@ class Driver {
 
     void launch(const Bytes& code, unsigned ctas, uint64_t timeout) {
         d.core_run_en_i = 0;
-        last_ar = last_b = 0;
+        last_ar = last_b = read_bytes = write_bytes = 0;
+        written = {};
         d.expected_ctas_per_core_i = ctas;
         d.timeout_cycles_i = timeout;
         d.launch_clear_i = 1;
@@ -152,6 +176,20 @@ class Driver {
                 !d.m_axi_bvalid && d.l2_drained_o, "Done with live AXI traffic");
         d.core_run_en_i = 0;
         cycle();
+        if (TEST_IDX) {
+            auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
+            require(l2(11) == read_bytes && l2(12) == write_bytes, "AXI byte count including drain");
+            require(l2(0) + l2(1) + l2(2) == d.l2_hit_cnt_o && l2(0) == d.l2_l1d_hit_cnt_o &&
+                    l2(1) == d.l2_dxa_hit_cnt_o && l2(3) + l2(4) + l2(5) == d.l2_miss_cnt_o,
+                    "L2 source counts");
+            if (!d.first_err_o) {
+                // One install can satisfy several distinct ports. Only later
+                // fill grants consume extra cycles, each serving at least one waiter.
+                require(l2(9) == d.l2_miss_cnt_o && l2(9) * 64 == read_bytes &&
+                        l2(10) <= l2(9) + l2(6) + l2(7) + l2(8), "MSHR installs or fanout");
+            }
+        }
+        if (d.first_err_o != 8) require(!d.idx_fault_info_o, "Stale numeric fault detail");
     }
 
 public:
@@ -170,6 +208,10 @@ public:
         d.rst_n = 1;
     }
     ~Driver() { d.final(); }
+
+#if TEST_IDX
+#include "../openbpu4_andante/jobs.h"
+#endif
 
     void local_fence() {
         // Each hart warms a distinct line. Only hart 0 fences, then reads a
@@ -223,6 +265,8 @@ public:
               0x00a19073, 0x0000b103}, 2, 0x100000000ULL);
         require(!d.l2_miss_cnt_o && !d.l2_hit_cnt_o, "Mixed access reached L2");
         test({0x0000002b}, 4, 0x80000000);            // Legacy MAT4X4.
+        if (!TEST_IDX) test({0x0600005b}, 4, 0x80000000);
+        test({0x0600105b}, 4, 0x80000000); // Invalid IDX subfunction.
         test({0x0000006f}, 7, 0, 1);
         // A completed CTA remains visible after a later instruction faults.
         Bytes partial(CodeBytes);
@@ -295,7 +339,11 @@ public:
                   << "DDR rewrite, deadline and restart\n";
     }
 
-    void run(const std::string& dir, const std::string& out, bool msa) {
+    void run(const std::string& dir, const std::string& out, Image image) {
+        const bool msa = image != Image::Smoke;
+        const bool idx = image == Image::Diagnostic;
+        require(!idx || TEST_IDX, "Diagnostic image needs ENABLE_IDX=1");
+        check_records = msa;
         memory = read_file(dir + "/ddr.bin", DdrBytes);
         launch(read_file(dir + "/code.bin", CodeBytes), 2, 1000000);
         std::ofstream dump(out, std::ios::binary);
@@ -326,18 +374,39 @@ public:
             total_dxa_bursts += p[2];
             require(p[0] == 2 && s[0] == 1, "CTA count or snapshot mismatch");
             if (msa) {
-                constexpr unsigned P = TEST_CORES == 2 ? 2 : 4;
-                require(s[1] == 49 && s[2] == 652 && s[3] == 326 &&
-                        s[5] == 4096/P && s[6] == 6144/P && s[7] == 2560 &&
-                        s[8] == 33 && s[9] == 16 && s[10] == 41728 && s[11] == 33 &&
-                        !s[12] && s[13] == 2 && s[14] == 1, "M3 snapshot mismatch");
-                require(p[5] == 2*s[5] && p[6] == 2*s[6] && p[7] == 2*s[7] &&
-                        p[15] > s[15] && s[15] && p[16] > s[16] && s[16] &&
-                        p[17] > s[17] && s[17], "M3 tensor or overlap counters");
-                require(p[1] == 98 && p[2] == 1304 && p[3] == 652 && p[4] == 96 &&
-                        p[8] == 66 && p[9] == 32 && p[10] == 83456 && p[11] == 66 &&
-                        p[12] == 0 && p[13] == 4 && p[14] == 2 && s[4] == 48,
-                        "M3 counter mismatch");
+                const unsigned native[] = {1,49,652,326,48,4096/P,6144/P,2560,33,16,41728,33,0,2,1};
+                const unsigned diag[] = {1,25,260,130,24,4096/P,0,1024,10,4,16640,10,0,3,1};
+                for (unsigned i = 0; i < 15; ++i) {
+                    const auto expected = idx ? diag[i] : native[i];
+                    require(s[i] == expected && p[i] == 2 * expected,
+                            "M3 total or snapshot field " + std::to_string(i));
+                }
+                for (unsigned i : {15u, 16u})
+                    require(idx ? !s[i] && !p[i] : s[i] && p[i] > s[i], "M3 overlap");
+                require(p[17] > s[17] && s[17], "M3 MMA-to-store interval");
+                for (bool byte : written[c]) require(byte, "Missing M3 output strobe");
+                auto run = [&](unsigned i) { return field(d.idx_totals_o, 24, c, i); };
+                auto last = [&](unsigned i) { return field(d.idx_snapshot_o, 34, c, i); };
+                const unsigned diag_idx[] = {1,0,392,392,25088,25088,768,768,4096/P,0,0,24,0,1,1,1,1};
+                for (unsigned i = 0; i < 17; ++i) {
+                    unsigned expected = idx ? diag_idx[i] : (TEST_IDX && i == 8 ? 4096/P :
+                                                            TEST_IDX && i == 9 ? 6144/P : 0);
+                    require(last(i) == expected && run(i) == 2 * expected,
+                            "M3 IDX total or snapshot field " + std::to_string(i) + " got " +
+                            std::to_string(run(i)) + "/" + std::to_string(last(i)));
+                }
+                if (idx) {
+                    require(last(24) && last(24) < last(25) && last(25) < last(26) &&
+                            last(25) < last(27) && last(27) < last(28) && last(26) < last(28) &&
+                            last(28) < last(29) && last(29) < last(30) && last(30) < last(31) &&
+                            last(31)+1 == last(32) && last(32) <= d.elapsed_cycles_o &&
+                            (!last(33) || last(33) == last(32)), "IDX timestamp ordering");
+                    std::cout << "IDX core " << c << " requests " << run(2) << " K64 " << run(6)
+                              << " last admit " << last(24) << " last ACK " << last(32) << "\n";
+                } else {
+                    for (unsigned i = 17; i < 34; ++i)
+                        require(!last(i) && (i >= 24 || !run(i)), "Inactive IDX counter");
+                }
             } else {
                 require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
                         p[8] == 4 && p[9] == 1 && p[10] == 512 && !p[12] &&
@@ -347,8 +416,12 @@ public:
                 require(s[14] == 1, "Smoke FENCE.GMEM second CTA snapshot mismatch");
             }
         }
-        require(d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,
+        auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
+        require(d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o + l2(2),
                 "L2 hit counter breakdown mismatch");
+        require(l2(2) + l2(5) + l2(8) == (idx ? 784 * TEST_CORES : 0), "IDX L2 requests");
+        if (TEST_IDX)
+            require(l2(1) + l2(4) + l2(7) == total_dxa_bursts, "DXA L2 requests");
         require(d.l2_dxa_hit_cnt_o <= total_dxa_bursts && d.l2_miss_cnt_o > 0,
                 "L2 counter bound mismatch");
         if (msa) {
@@ -366,9 +439,15 @@ int main(int argc, char** argv) {
     try {
         Driver driver;
         if (argc >= 2 && std::string(argv[1]) == "faults") driver.faults();
+#if TEST_IDX
+        else if (argc >= 3 && std::string(argv[1]) == "jobs") driver.jobs(argv[2]);
+#endif
         else {
-            require(argc >= 4, "Usage: cluster {smoke|msa} DIR DUMP [+trace] or cluster faults");
-            driver.run(argv[2], argv[3], std::string(argv[1]) == "msa");
+            require(argc >= 4, "Usage: cluster {smoke|msa|idx} DIR DUMP [+trace] or cluster faults");
+            std::string mode(argv[1]);
+            require(mode == "smoke" || mode == "msa" || mode == "idx", "Unknown image " + mode);
+            driver.run(argv[2], argv[3], mode == "idx" ? Image::Diagnostic :
+                       mode == "msa" ? Image::Native : Image::Smoke);
         }
         return 0;
     } catch (const std::exception& e) {

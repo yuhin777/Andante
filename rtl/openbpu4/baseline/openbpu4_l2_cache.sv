@@ -3,13 +3,21 @@ module openbpu4_l2_cache
   import openbpu4_pkg::*;
 #(
   parameter int NUM_CORES = 4,
-  parameter int L2_BYTES  = 262144
+  parameter int L2_BYTES  = 262144,
+  parameter bit ENABLE_IDX = 1'b0
 ) (
   input  logic                          clk,
   input  logic                          rst_n,
   input  logic                          launch_clear_i,
   input  logic                          abort_i,
   input  logic [63:0]                   data_buffer_i,
+  input  logic [NUM_CORES-1:0]          idx_rd_req_valid,
+  output logic [NUM_CORES-1:0]          idx_rd_req_ready,
+  input  idx_l2_rd_req_t [NUM_CORES-1:0] idx_rd_req,
+  output logic [NUM_CORES-1:0]          idx_rd_rsp_valid,
+  input  logic [NUM_CORES-1:0]          idx_rd_rsp_ready,
+  output idx_l2_rd_rsp_t [NUM_CORES-1:0] idx_rd_rsp,
+  output logic [831:0]                  l2_idx_perf_o,
   input  logic [NUM_CORES-1:0]          dxa_rd_req_valid,
   output logic [NUM_CORES-1:0]          dxa_rd_req_ready,
   input  dxa_l2_rd_req_t [NUM_CORES-1:0] dxa_rd_req,
@@ -68,7 +76,9 @@ module openbpu4_l2_cache
   localparam int Sets = L2_BYTES / (4 * 64);
   localparam int SetW = $clog2(Sets);
   localparam int CoreW = NUM_CORES > 1 ? $clog2(NUM_CORES) : 1;
-  localparam int Ports = NUM_CORES * 3;
+  localparam int Stride = ENABLE_IDX ? 4 : 3;
+  localparam int Ports = NUM_CORES * Stride;
+  localparam logic [1:0] SrcL1d = 2'd0, SrcDxa = 2'd1, SrcIdx = 2'd2;
   localparam int PortW = $clog2(Ports);
   typedef logic [SetW-1:0] set_t;
   typedef logic [CoreW-1:0] core_t;
@@ -76,7 +86,7 @@ module openbpu4_l2_cache
   typedef logic [NUM_CORES-1:0] cores_t;
   typedef logic [3:0] id_t;
   typedef struct packed {
-    logic dxa;
+    logic [1:0] src;
     logic [2:0] tag;
   } dest_t;
   typedef struct packed {
@@ -106,7 +116,10 @@ module openbpu4_l2_cache
   logic [15:0] can_fill;
   logic take_primary;
   cores_t take_secondary;
-  dest_t [NUM_CORES-1:0] reply_dest;
+  logic [NUM_CORES-1:0][2:0] reply_dxa_tag, reply_idx_tag;
+  cores_t idx_q, idx_sram_q, idx_space, enq_idx;
+  logic [NUM_CORES-1:0][2:0] idx_tag_q;
+  logic [NUM_CORES-1:0][511:0] idx_data_q;
   cores_t dxa_q, l1d_q, dxa_sram_q, l1d_sram_q, dxa_space, l1d_space, enq_dxa, enq_l1d;
   logic [1:0] hit_way_q;
   logic [NUM_CORES-1:0][2:0] dxa_tag_q;
@@ -160,10 +173,21 @@ module openbpu4_l2_cache
   endfunction
 
   assign enabled = rst_n && !launch_clear_i && !abort_i;
+  assign idx_rd_rsp_valid = idx_q & {NUM_CORES{enabled && ENABLE_IDX}};
+  assign idx_space = ~idx_q | idx_rd_rsp_ready;
   assign dxa_rd_rsp_valid = dxa_q & {NUM_CORES{enabled}};
   assign l1d_rd_rsp_valid = l1d_q & {NUM_CORES{enabled}};
   assign dxa_space = ~dxa_q | dxa_rd_rsp_ready;
   assign l1d_space = ~l1d_q | l1d_rd_rsp_ready;
+
+  function automatic logic has_space(input dest_t dest, input core_t core);
+    case (dest.src)
+      SrcL1d: return l1d_space[core];
+      SrcDxa: return dxa_space[core];
+      SrcIdx: return ENABLE_IDX && idx_space[core];
+      default: return 1'b0;
+    endcase
+  endfunction
 
   // A second waiter for the primary's port gets its own grant. Distinct
   // response registers can receive the same line on a single edge.
@@ -176,11 +200,10 @@ module openbpu4_l2_cache
       if (!wr_live_q[m]) free_wr = id_t'(m);
       if (live_q[m] && returned_q[m]) begin
         can_fill[m] = !installed_q[m] ||
-          (primary_q[m] && (miss_q[m].primary.dxa ? dxa_space[miss_q[m].core]
-                                                 : l1d_space[miss_q[m].core]));
+          (primary_q[m] && has_space(miss_q[m].primary, miss_q[m].core));
         for (int c = 0; c < NUM_CORES; c++) begin
-          if (secondary_q[m][c] &&
-              (miss_q[m].secondary[c].dxa ? dxa_space[c] : l1d_space[c])) can_fill[m] = 1'b1;
+          if (secondary_q[m][c] && has_space(miss_q[m].secondary[c], core_t'(c)))
+            can_fill[m] = 1'b1;
         end
       end
     end
@@ -196,18 +219,27 @@ module openbpu4_l2_cache
 
   // Evaluate eligibility before arbitration. A blocked write, a full
   // destination or an exhausted miss table must not stall unrelated ports.
-  always_comb begin
-    for (int c = 0; c < NUM_CORES; c++) begin
-      requests[3*c] = {dxa_rd_req_valid[c], 1'b0, 1'b1, dxa_rd_req[c].burst_tag,
-                       core_t'(c), dxa_rd_req[c].line_addr};
-      requests[3*c+1] = {l1d_rd_req_valid[c], 1'b0, 4'b0,
-                         core_t'(c), l1d_rd_req[c].line_addr};
-      requests[3*c+2] = {l1d_wr_req_valid[c], 1'b1, 4'b0,
-                         core_t'(c), l1d_wr_req[c].line_addr};
+  for (genvar c = 0; c < NUM_CORES; c++) begin : gen_ports
+    localparam int Base = Stride*c;
+    assign requests[Base] = {dxa_rd_req_valid[c], 1'b0, SrcDxa, dxa_rd_req[c].burst_tag,
+                             core_t'(c), dxa_rd_req[c].line_addr};
+    assign requests[Base+1] = {l1d_rd_req_valid[c], 1'b0, SrcL1d, 3'd0,
+                               core_t'(c), l1d_rd_req[c].line_addr};
+    assign requests[Base+2] = {l1d_wr_req_valid[c], 1'b1, SrcL1d, 3'd0,
+                               core_t'(c), l1d_wr_req[c].line_addr};
+    assign dxa_rd_req_ready[c] = accept && grant_port == port_t'(Base);
+    assign l1d_rd_req_ready[c] = accept && grant_port == port_t'(Base+1);
+    assign l1d_wr_req_ready[c] = accept && grant_port == port_t'(Base+2);
+    if (ENABLE_IDX) begin : gen_idx_port
+      assign requests[Base+3] = {idx_rd_req_valid[c], 1'b0, SrcIdx, idx_rd_req[c].burst_tag,
+                                 core_t'(c), idx_rd_req[c].line_addr};
+      assign idx_rd_req_ready[c] = accept && grant_port == port_t'(Base+3);
+    end else begin : gen_no_idx_port
+      assign idx_rd_req_ready[c] = 1'b0;
     end
-    for (int p = 0; p < Ports; p++) begin
-      port_idx[p] = set_t'(requests[p].line);
-    end
+  end
+  for (genvar p = 0; p < Ports; p++) begin : gen_index
+    assign port_idx[p] = set_t'(requests[p].line);
   end
 
   always_comb begin
@@ -234,7 +266,7 @@ module openbpu4_l2_cache
       if (requests[p].write) begin
         eligible[p] &= !has_miss[p] && !(&wr_live_q);
       end else if (|hit_vec[p]) begin
-        eligible[p] &= requests[p].dest.dxa ? dxa_space[core] : l1d_space[core];
+        eligible[p] &= has_space(requests[p].dest, core);
       end else if (has_miss[p]) begin
         eligible[p] &= !returned_q[match_id[p]] && !secondary_q[match_id[p]][core];
       end else begin
@@ -262,62 +294,76 @@ module openbpu4_l2_cache
     read_hit = accept && !grant.write && |hit_vec[grant_port];
     alloc = accept && !grant.write && !read_hit && !has_miss[grant_port];
     join_miss = accept && !grant.write && !read_hit && has_miss[grant_port];
-    for (int c = 0; c < NUM_CORES; c++) begin
-      dxa_rd_req_ready[c] = accept && grant_port == port_t'(3*c);
-      l1d_rd_req_ready[c] = accept && grant_port == port_t'(3*c+1);
-      l1d_wr_req_ready[c] = accept && grant_port == port_t'(3*c+2);
-    end
   end
 
   // Every reply is enqueued once. A stopped consumer can only pin its
   // own register and those MSHRs still waiting for that destination.
   always_comb begin
     take_primary = fill && primary_q[fill_id] &&
-      (miss_q[fill_id].primary.dxa ? dxa_space[miss_q[fill_id].core]
-                                   : l1d_space[miss_q[fill_id].core]);
-    take_secondary = '0;
-    enq_dxa = '0;
-    enq_l1d = '0;
+                   has_space(miss_q[fill_id].primary, miss_q[fill_id].core);
     for (int c = 0; c < NUM_CORES; c++) begin
-      logic to_primary;
+      dest_t primary, secondary;
+      logic to_primary, to_secondary;
+      primary = miss_q[fill_id].primary;
+      secondary = miss_q[fill_id].secondary[c];
       to_primary = take_primary && miss_q[fill_id].core == core_t'(c);
-      reply_dest[c] = grant.dest;
-      if (fill) begin
-        take_secondary[c] = secondary_q[fill_id][c] &&
-          (miss_q[fill_id].secondary[c].dxa ? dxa_space[c] : l1d_space[c]) &&
-          !(to_primary && miss_q[fill_id].primary.dxa == miss_q[fill_id].secondary[c].dxa);
-        enq_dxa[c] = (to_primary && miss_q[fill_id].primary.dxa) ||
-                     (take_secondary[c] && miss_q[fill_id].secondary[c].dxa);
-        enq_l1d[c] = (to_primary && !miss_q[fill_id].primary.dxa) ||
-                     (take_secondary[c] && !miss_q[fill_id].secondary[c].dxa);
-        reply_dest[c] = (to_primary && miss_q[fill_id].primary.dxa) ?
-                         miss_q[fill_id].primary : miss_q[fill_id].secondary[c];
-      end else if (read_hit && grant.core == core_t'(c)) begin
-        enq_dxa[c] = grant.dest.dxa;
-        enq_l1d[c] = !grant.dest.dxa;
+      to_secondary = fill && secondary_q[fill_id][c] && has_space(secondary, core_t'(c)) &&
+                     !(to_primary && primary.src == secondary.src);
+      take_secondary[c] = to_secondary;
+      // Distinct ports can both take the returned data, with different tags.
+      enq_dxa[c] = (to_primary && primary.src == SrcDxa) ||
+                   (to_secondary && secondary.src == SrcDxa);
+      enq_idx[c] = ENABLE_IDX && ((to_primary && primary.src == SrcIdx) ||
+                                  (to_secondary && secondary.src == SrcIdx));
+      enq_l1d[c] = (to_primary && primary.src == SrcL1d) ||
+                   (to_secondary && secondary.src == SrcL1d);
+      reply_dxa_tag[c] = to_primary && primary.src == SrcDxa ? primary.tag : secondary.tag;
+      reply_idx_tag[c] = to_primary && primary.src == SrcIdx ? primary.tag : secondary.tag;
+      if (read_hit && grant.core == core_t'(c)) begin
+        enq_dxa[c] = grant.dest.src == SrcDxa;
+        enq_idx[c] = ENABLE_IDX && grant.dest.src == SrcIdx;
+        enq_l1d[c] = grant.dest.src == SrcL1d;
+        reply_dxa_tag[c] = grant.dest.tag;
+        reply_idx_tag[c] = grant.dest.tag;
       end
     end
   end
 
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_rsp_out
+    assign idx_rd_rsp[c] = ENABLE_IDX ?
+      {idx_tag_q[c], idx_sram_q[c] ? way_rdata[hit_way_q] : idx_data_q[c], 1'b0} : '0;
     assign dxa_rd_rsp[c] = {dxa_tag_q[c], dxa_sram_q[c] ? way_rdata[hit_way_q] : dxa_data_q[c], 1'b0};
     assign l1d_rd_rsp[c] = {l1d_sram_q[c] ? way_rdata[hit_way_q] : l1d_data_q[c], 1'b0};
   end
 
   always_ff @(posedge clk) begin
     if (!enabled) begin
+      idx_q <= '0;
+      idx_sram_q <= '0;
       dxa_q <= '0;
       l1d_q <= '0;
       dxa_sram_q <= '0;
       l1d_sram_q <= '0;
       hit_way_q <= '0;
     end else begin
+      idx_q <= (idx_q & ~idx_rd_rsp_ready) | enq_idx;
       dxa_q <= (dxa_q & ~dxa_rd_rsp_ready) | enq_dxa;
       l1d_q <= (l1d_q & ~l1d_rd_rsp_ready) | enq_l1d;
       if (read_hit) hit_way_q <= way;
       for (int c = 0; c < NUM_CORES; c++) begin
+        if (enq_idx[c]) begin
+          idx_tag_q[c] <= reply_idx_tag[c];
+          idx_sram_q[c] <= read_hit;
+          if (!read_hit) idx_data_q[c] <= fill_rdata;
+        end else if (idx_q[c] && !idx_rd_rsp_ready[c] && idx_sram_q[c]) begin
+          idx_data_q[c] <= way_rdata[hit_way_q];
+          idx_sram_q[c] <= 1'b0;
+        end else if (idx_rd_rsp_ready[c]) begin
+          idx_sram_q[c] <= 1'b0;
+        end
+
         if (enq_dxa[c]) begin
-          dxa_tag_q[c] <= reply_dest[c].tag;
+          dxa_tag_q[c] <= reply_dxa_tag[c];
           dxa_sram_q[c] <= read_hit;
           if (!read_hit) dxa_data_q[c] <= fill_rdata;
         end else if (dxa_q[c] && !dxa_rd_rsp_ready[c] && dxa_sram_q[c]) begin
@@ -402,11 +448,46 @@ module openbpu4_l2_cache
       end else if (read_hit) begin
         plru_q[index] <= touch(plru_q[index], way);
         l2_hit_cnt_o <= l2_hit_cnt_o + 32'd1;
-        if (grant.dest.dxa) l2_dxa_hit_cnt_o <= l2_dxa_hit_cnt_o + 32'd1;
-        else l2_l1d_hit_cnt_o <= l2_l1d_hit_cnt_o + 32'd1;
+        if (grant.dest.src == SrcDxa) l2_dxa_hit_cnt_o <= l2_dxa_hit_cnt_o + 32'd1;
+        if (grant.dest.src == SrcL1d) l2_l1d_hit_cnt_o <= l2_l1d_hit_cnt_o + 32'd1;
       end
       if (alloc) l2_miss_cnt_o <= l2_miss_cnt_o + 32'd1;
     end
+  end
+
+  if (ENABLE_IDX) begin : gen_perf
+    logic [2:0][63:0] hits_q, misses_q, joins_q;
+    logic [63:0] installs_q, extra_grants_q, rd_bytes_q, wr_bytes_q;
+    assign l2_idx_perf_o = {hits_q[0], hits_q[1], hits_q[2],
+                            misses_q[0], misses_q[1], misses_q[2],
+                            joins_q[0], joins_q[1], joins_q[2],
+                            installs_q, extra_grants_q, rd_bytes_q, wr_bytes_q};
+    always_ff @(posedge clk) begin
+      if (!rst_n || launch_clear_i) begin
+        hits_q <= '0;
+        misses_q <= '0;
+        joins_q <= '0;
+        installs_q <= '0;
+        extra_grants_q <= '0;
+        rd_bytes_q <= '0;
+        wr_bytes_q <= '0;
+      end else begin
+        for (int src = 0; src < 3; src++) begin
+          if (grant.dest.src == 2'(src)) begin
+            if (read_hit) hits_q[src] <= hits_q[src] + 64'd1;
+            if (alloc) misses_q[src] <= misses_q[src] + 64'd1;
+            if (join_miss) joins_q[src] <= joins_q[src] + 64'd1;
+          end
+        end
+        if (install) installs_q <= installs_q + 64'd1;
+        if (fill && !install) extra_grants_q <= extra_grants_q + 64'd1;
+        // Accepted bus beats, including errors and split writes draining after abort.
+        if (m_axi_rvalid && m_axi_rready) rd_bytes_q <= rd_bytes_q + 64'd64;
+        if (w_fire) wr_bytes_q <= wr_bytes_q + 64'd64;
+      end
+    end
+  end else begin : gen_no_perf
+    assign l2_idx_perf_o = '0;
   end
 
   // AXI issue is deliberately independent of enabled. Abort cancels internal
@@ -548,7 +629,7 @@ module openbpu4_l2_cache
     assign l2_core_wr_drained_o[c] = wr_pending_q[c] == 0;
   end
   assign l2_drained_o = !(|live_q) && !(|wr_live_q) && !ar_held_q && queued_q == 0 &&
-                        !(|dxa_q) && !(|l1d_q) && (&l2_core_wr_drained_o);
+                        !(|dxa_q) && !(|l1d_q) && !(|idx_q) && (&l2_core_wr_drained_o);
   assign read_err = m_axi_rvalid && m_axi_rresp != 2'b00;
   assign write_err = m_axi_bvalid && m_axi_bresp != 2'b00;
   assign l2_axi_err_valid_o = read_err || write_err;
@@ -557,6 +638,17 @@ module openbpu4_l2_cache
                                       : {wr_line_q[m_axi_bid], 6'b0};
 
 `ifndef SYNTHESIS
+  initial assert ($bits(dest_t) == 5 && Ports == (ENABLE_IDX ? 4 : 3) * NUM_CORES);
+  for (genvar c = 0; c < NUM_CORES; c++) begin : gen_idx_checks
+    assert property (@(posedge clk) disable iff (!enabled)
+                     idx_rd_rsp_valid[c] && !idx_rd_rsp_ready[c] |=>
+                     idx_rd_rsp_valid[c] && $stable(idx_rd_rsp[c]));
+    assert property (@(posedge clk) disable iff (!enabled)
+                     idx_rd_req_ready[c] |-> ENABLE_IDX && !idx_rd_req[c].burst_tag[2]);
+    assert property (@(posedge clk) disable iff (!enabled)
+                     take_primary && miss_q[fill_id].core == core_t'(c) && take_secondary[c] |->
+                     miss_q[fill_id].primary.src != miss_q[fill_id].secondary[c].src);
+  end
   assert property (@(posedge clk) disable iff (!rst_n)
       m_axi_arvalid && !m_axi_arready |=> m_axi_arvalid && $stable({m_axi_arid, m_axi_araddr}));
   assert property (@(posedge clk) disable iff (!rst_n)
@@ -571,7 +663,8 @@ module openbpu4_l2_cache
       if (m_axi_rvalid) assert (live_q[m_axi_rid] && ar_sent_q[m_axi_rid] &&
                                !returned_q[m_axi_rid] && m_axi_rlast);
       if (m_axi_bvalid) assert (wr_live_q[m_axi_bid] && aw_sent_q[m_axi_bid] && w_sent_q[m_axi_bid]);
-      if (abort_i) assert (!accept && !fill && !(|l1d_rd_rsp_valid) && !(|dxa_rd_rsp_valid));
+      if (abort_i) assert (!accept && !fill && !(|l1d_rd_rsp_valid) && !(|dxa_rd_rsp_valid) &&
+                           !(|idx_rd_rsp_valid) && !(|idx_rd_req_ready));
       if (launch_clear_i) assert (l2_drained_o && !abort_i);
       for (int c = 0; c < NUM_CORES; c++) begin
         logic [4:0] pending;

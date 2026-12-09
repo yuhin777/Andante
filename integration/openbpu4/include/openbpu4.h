@@ -5,6 +5,19 @@
 
 #define OB4_MMA_A_TMEM UINT32_C(0x20000000)
 
+#if defined(__riscv) && __riscv_xlen == 64
+// Eight-lane baseline with ENABLE_IDX. Pass the full physical address and
+// {parity, destination, slot[3:0]}. Only a zero return promises an arrival.
+#define OB4_IDX_SUBMIT_OP 24
+static inline uint32_t ob4_idx_submit(uint64_t descriptor, uint64_t binding) {
+    uint64_t status;
+    __asm__ volatile (".insn r 0x5b, %3, %4, %0, %1, %2"
+                      : "=r"(status) : "r"(descriptor), "r"(binding),
+                        "i"(OB4_IDX_SUBMIT_OP & 7), "i"(OB4_IDX_SUBMIT_OP >> 3) : "memory");
+    return (uint32_t)status;
+}
+#endif
+
 // All 32 lanes execute together. Scratchpad, TMEM base columns, DXA
 // descriptors and phase slots are uniform across the warp.
 static inline uint32_t ob4_store_line(uint32_t byte_address, uint32_t lane_word) {

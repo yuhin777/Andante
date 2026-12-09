@@ -1,25 +1,44 @@
 # Run in batch mode from the repository root. The AXI-Lite controller owns
 # launch and completion, so software accesses this kernel through xrt::ip.
 set top openbpu4_xrt
+set enabled 0
+if {[info exists ::env(ENABLE_IDX)]} { set enabled $::env(ENABLE_IDX) }
+if {$enabled ni {0 1}} { error "ENABLE_IDX must be 0 or 1" }
 set build [file normalize $::env(OB4_BUILD)]
 set out [file join $build u250_ip]
 set ip [file join $out ip]
 file mkdir $out
 create_project -force $top [file join $out project] -part xcu250-figd2104-2L-e
-add_files -norecurse [file join $build VortexFPU.sv]
+set files [list [file join $build VortexFPU.sv]]
 set src [open rtl/openbpu4/baseline/files.f r]
 while {[gets $src line] >= 0} {
-    if {[string trim $line] ne ""} { add_files -norecurse [string trim $line] }
+    if {[string trim $line] ne ""} { lappend files [string trim $line] }
 }
 close $src
+add_files -norecurse $files
 add_files -fileset constrs_1 -norecurse integration/openbpu4/baseline/u250/synth.xdc
 set_property used_in_implementation false [get_files -of_objects [get_filesets constrs_1] *synth.xdc]
 set_property top $top [current_fileset]
+set_property generic ENABLE_IDX=$enabled [current_fileset]
 update_compile_order -fileset sources_1
 ipx::package_project -root_dir $ip -vendor andante.org -library rtl \
     -taxonomy /KernelIP -import_files -set_current true
 set core [ipx::current_core]
 set_property name $top $core
+# Vitis instantiates the packaged model. A fileset override alone does
+# not propagate into the kernel IP that v++ links.
+set feature [ipx::get_user_parameters ENABLE_IDX -of_objects $core]
+set model [ipx::get_hdl_parameters ENABLE_IDX -of_objects $core]
+if {[llength $feature] != 1 || [llength $model] != 1} {
+    error "Missing packaged ENABLE_IDX parameter"
+}
+foreach param [list $feature $model] {
+    set value $enabled
+    if {[get_property value_format $param] eq "bitString"} {
+        set value [format {"%d"} $enabled]
+    }
+    set_property value $value $param
+}
 set_property sdx_kernel true $core
 set_property sdx_kernel_type rtl $core
 set_property supported_families {} $core
@@ -52,6 +71,43 @@ foreach {name offset bits} {
     if {$name in {code_buffer data_buffer}} {
         set param [ipx::add_register_parameter ASSOCIATED_BUSIF $reg]
         set_property value m_axi_gmem $param
+    }
+}
+proc readonly_reg {block name offset bits} {
+    set reg [ipx::add_register $name $block]
+    set_property address_offset $offset $reg
+    set_property size $bits $reg
+    set_property access read-only $reg
+}
+if {$enabled} {
+    readonly_reg $block idx_cookie 0x68 32
+    readonly_reg $block idx_location 0x6c 32
+    set i 0
+    foreach field {hit_l1d hit_dxa hit_idx miss_l1d miss_dxa miss_idx join_l1d join_dxa
+                   join_idx installs extra_grants read_bytes write_bytes} {
+        readonly_reg $block l2_$field [expr {0x800 + 8*$i}] 64
+        incr i
+    }
+}
+for {set c 0} {$c < 2} {incr c} {
+    set i 0
+    foreach field {releases copies bursts lines mma wide fp4 d_words flips commits expected_bytes
+                   waits tests smem_fences gmem_fences dxa_mma mma_window mma_to_store} {
+        set offset [expr {0x100 + 0x100*$c + 4*$i}]
+        readonly_reg $block core${c}_run_$field $offset 32
+        readonly_reg $block core${c}_last_$field [expr {$offset + 0x80}] 32
+        incr i
+    }
+    if {!$enabled} continue
+    set i 0
+    foreach field {accept reject requests replies request_bytes reply_bytes k64 useful native_k16
+                   native_k64 overlap groups regions winners grants acks arrivals no_tag l2_wait
+                   missing native_priority sink smem no_slot admit first_key last_key first_dot
+                   last_dot last_close last_merge last_grant last_ack wake} {
+        set offset [expr {0x400 + 0x200*$c + 8*$i}]
+        if {$i < 24} { readonly_reg $block idx${c}_run_$field $offset 64 }
+        readonly_reg $block idx${c}_last_$field [expr {$offset + 0xc0}] 64
+        incr i
     }
 }
 ipx::create_xgui_files $core
