@@ -237,6 +237,14 @@ Lane vector_for(Op op, bool d, unsigned n) {
     } else if (op.kind == F2F && !d && n < 96) {
         const int boundary[] = {-150, -149, -127, -126, 127, 128, -24, 0};
         v.a = f.pow2(boundary[(n - 72) / 3]) + (n % 3) - 1;
+    } else if (op.kind >= MADD && op.kind <= NMADD && n < 80) {
+        // The shifted product exceeds an integral number of subnormal ULPs
+        // by just one discarded bit. Check both sides of cancellation.
+        U units = d ? 0x1aaaaaaaaaaabULL : 0xb7172;
+        U sub[] = {1, units - 1, units, units + 1};
+        v = {d ? 0x0010000000000003ULL : 0x0080004f,
+             d ? 0x3fbaaaaaaaaaaaabULL : 0x3db716af,
+             sub[n % 4] | (n >= 76 ? s : 0)};
     } else if (n < 112 && n >= 96) {
         // Some of these results round to the minimum normal but remain tiny
         // at full precision. Others lose only a sticky bit to the aligner.

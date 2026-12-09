@@ -184,7 +184,58 @@ diff --git a/hw/rtl/fpu/VX_fma_unit_rtl.sv b/hw/rtl/fpu/VX_fma_unit_rtl.sv
                                          : clss_c0.is_subnormal ? EXP_IWIDTH'(1)
                                          : clss_c0.is_normal    ? EXP_IWIDTH'(e_c0)
                                          :                        EXP_IWIDTH'(0);
-@@ -657,7 +653,9 @@
+@@ -327,7 +323,11 @@
+     // Place C significand aligned with product: implicit-1 at bit (ALN_BITS-2)
+     wire [ALN_BITS-1:0] c_aligned_full = {1'b0, s1_sig_c, {(ALN_BITS-SIG_BITS-1){1'b0}}};
+ 
+-    // Shift the smaller operand right; the larger one passes through unchanged.
++    // Shift by exponent difference. A subnormal can have the larger
++    // exponent yet smaller magnitude. Jam the tail into the shifted
++    // operand's low guard bit before comparing and subtracting. The fixed
++    // operand has at least three trailing zeros, so a tail breaks ties in
++    // the correct direction even under near cancellation.
+     // The full variable shift is split into a coarse stage (high shift bits) and
+     // a fine stage (low FINE_BITS), with a register between them: a single wide
+     // barrel shifter is the FMA's routing-critical path at the F64 width, so two
+@@ -380,7 +380,7 @@
+ 
+         // Fine shift completes the alignment; sticky from the residual low bits.
+         wire [2*ALN_BITS-1:0] fine_sh = a1_coarse >> a1_fine;
+-        wire [ALN_BITS-1:0] shift_out = fine_sh[2*ALN_BITS-1 : ALN_BITS];
++        wire [ALN_BITS-1:0] shift_out = {fine_sh[2*ALN_BITS-1:ALN_BITS+1], |fine_sh[ALN_BITS:0]};
+ 
+         assign aln_sticky  = |fine_sh[ALN_BITS-1:0];
+         assign aln_prod    = a1_prod_ge_c ? a1_fixed  : shift_out;
+@@ -395,7 +395,7 @@
+         // F32: single barrel shifter — not routing-critical, no inter-shift register.
+         wire [2*ALN_BITS-1:0] shift_ext = {shift_in, {ALN_BITS{1'b0}}};
+         wire [2*ALN_BITS-1:0] full_sh   = shift_ext >> shift_amt;
+-        wire [ALN_BITS-1:0] shift_out   = full_sh[2*ALN_BITS-1 : ALN_BITS];
++        wire [ALN_BITS-1:0] shift_out = {full_sh[2*ALN_BITS-1:ALN_BITS+1], |full_sh[ALN_BITS:0]};
+ 
+         assign aln_sticky  = |full_sh[ALN_BITS-1:0];
+         assign aln_prod    = prod_ge_c ? fixed_op : shift_out;
+@@ -450,18 +450,11 @@
+     wire [ACC_BITS-1:0] sub_ab     = {1'b0, s2_aln_prod} - {1'b0, s2_aln_c};
+     wire [ACC_BITS-1:0] sub_mag    = prod_gte_c ? sub_ab : (~sub_ab + ACC_BITS'(1));
+ 
+-    // Effective subtraction: bits shifted out of the smaller operand (s2_sticky)
+-    // lie below the kept window and must BORROW from the magnitude; the residual
+-    // (1 ULP - tail) keeps sticky set. Without this borrow the rounder sees the
+-    // windowed magnitude (too large by up to ~1 ULP), so directed rounding can
+-    // wrongly round the result up — even to infinity (e.g. 1.0 + (-3.4e38), RDN).
+-    wire sub_borrow = s2_eff_sub & s2_sticky;
+-
+     // For subtraction with |C| > |prod|: negate (serial, OK — LZA is slower)
+     wire [ACC_BITS-1:0] acc_sum;
+     wire                acc_sign;
+ 
+-    assign acc_sum  = s2_eff_sub ? (sub_mag - ACC_BITS'(sub_borrow)) : add_result;
++    assign acc_sum  = s2_eff_sub ? sub_mag : add_result;
+     assign acc_sign = s2_eff_sub ? (prod_gte_c ? s2_s_prod : s2_s_c) : s2_s_prod;
+ 
+     // Leading zero count on accumulated result; provides shift count for normalization.
+@@ -657,7 +650,9 @@
      wire sub_inexact = sub_g | sub_s;
      wire ftz_flush = result_sub & (SUBNORM_ENABLE == 0);          // FTZ when subnormals disabled
  

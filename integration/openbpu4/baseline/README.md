@@ -77,9 +77,9 @@ directory, leaving any RV32 configuration and local changes untouched. It sets
 for simulation and synthesis. The mantissa multiplies allow DSP inference.
 Subnormal arithmetic and all five RISC-V rounding modes remain enabled.
 
-The [integration patch](vortex-fpu.patch) fixes FMA alignment with a zero
-addend, tininess after rounding, the square-root remainder sign, single-precision
-division carry, narrowing overflow and integer saturation. It also disambiguates
+The [integration patch](vortex-fpu.patch) fixes FMA alignment with zero and
+subnormal addends, tininess after rounding, the square-root remainder sign,
+single-precision division carry, narrowing overflow and integer saturation. It also disambiguates
 library macros, tree nodes and index widths for Verilator. The build regenerates
 `VortexFPU.sv` when the script or patch changes. Compile this file before
 [files.f](../../../rtl/openbpu4/baseline/files.f) so the Vortex packages are visible.

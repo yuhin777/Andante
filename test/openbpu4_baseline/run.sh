@@ -10,7 +10,9 @@ mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)
 out=$OB4_BUILD
 sources=("$out/VortexFPU.sv" -f rtl/openbpu4/baseline/files.f)
-common=(--assert --output-split 18000 --output-split-cfuncs 300 -j "${JOBS:-8}")
+# Verilator 5.020 can abort when tearing down its parallel elaboration pool.
+# Keep C++ compilation parallel and use the default single elaboration job.
+common=(--assert --output-split 18000 --output-split-cfuncs 300 --build-jobs "${JOBS:-8}")
 
 prepare() {
     "$kit/prepare-fpu.sh" --if-needed
