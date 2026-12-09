@@ -78,7 +78,7 @@ def evaluate(hardware, calibration, inputs):
         # Map common precision names to hardware-specific tensor rates
         # RTX 5090 uses _k16/_k32/_k64 suffixes for inner dimension sizes
         precision_map = {
-            'tf32': 'bf16_k16',  # TF32 uses same hardware as BF16
+            'tf32': 'bf16_k16',  # TF32 issues on the BF16 tensor path
             'fp32': 'bf16_k16',
             'bf16': 'bf16_k16',
             'fp16': 'fp16_k16',
@@ -114,8 +114,10 @@ def evaluate(hardware, calibration, inputs):
         num_tiles_k = (K + tile_k - 1) // tile_k
         num_tiles = num_tiles_m * num_tiles_n * batch
 
-        # Calculate FLOPS per tile
-        flops_per_tile = 2 * tile_m * tile_n * tile_k
+        # FLOPs for one output tile, i.e. the whole K reduction. The K loop is
+        # pipelined inside the tile rather than issued as separate panels,
+        # because each panel pays the full DRAM base latency.
+        flops_per_tile = 2 * tile_m * tile_n * K
 
         # Calculate memory traffic (read A, B, write C)
         # Assuming optimal K-dimension tiling with reuse
@@ -131,10 +133,14 @@ def evaluate(hardware, calibration, inputs):
         read_b_per_tile = tile_k * tile_n * bytes_per_elem  # Read B tile
         write_c_per_tile = tile_m * tile_n * bytes_per_elem  # Write C tile
 
-        # For K-dimension tiling, A and B are read once per K-tile
-        # C is read-modify-write for each K-tile except the last
-        read_bytes = int((read_a_per_tile + read_b_per_tile) * num_tiles_k * num_tiles_m * num_tiles_n * batch)
-        write_bytes = int(write_c_per_tile * num_tiles_m * num_tiles_n * batch)
+        # A and B are read in full once and then reused from L2 across the
+        # output tiles, so the DRAM traffic is one read of each input matrix
+        # plus one write of the output. The per-tile figure is that total
+        # spread over the tiles.
+        total_read = int((M * K + K * N) * bytes_per_elem * batch)
+        total_write = int(M * N * bytes_per_elem * batch)
+        read_per_tile = total_read // num_tiles
+        write_per_tile = total_write // num_tiles
 
         # Build a simple GEMM DAG: single stage with tiles as work items
         # In reality, GEMM has complex pipelining, but we start with simple model
@@ -145,10 +151,14 @@ def evaluate(hardware, calibration, inputs):
             regs_per_thread=128,  # Moderate register usage
             smem_bytes=64 * 1024,  # Shared memory for tiles
             num_ctas=num_tiles,
-            mma_flops=flops_per_tile * num_tiles_k,  # Total FLOPS per output tile
-            mma_precision=hw_precision,  # Use hardware-specific precision string
-            read_bytes=read_bytes // num_tiles,  # Per-CTA read
-            write_bytes=write_bytes // num_tiles,  # Per-CTA write
+            mma_flops=flops_per_tile,
+            mma_precision=hw_precision,
+            read_bytes=read_per_tile,
+            write_bytes=write_per_tile,
+            # One panel per K step with a double buffer, so the next K step's
+            # operands are fetched while the current one computes.
+            num_panels=num_tiles_k,
+            panel_buffer_depth=2,
             after=[],
         )
 
@@ -182,12 +192,11 @@ def evaluate(hardware, calibration, inputs):
             },
             "flops": {
                 "per_tile": flops_per_tile,
-                "total": flops_per_tile * num_tiles * num_tiles_k,
+                "total": flops_per_tile * num_tiles,
             },
             "memory": {
-                "read_bytes": read_bytes,
-                "write_bytes": write_bytes,
-                "total_bytes": read_bytes + write_bytes,
+                "read_bytes": total_read,
+                "write_bytes": total_write,
             },
             "simulation": {
                 "waves": stage_summary.waves,

@@ -1069,7 +1069,20 @@ def execute_dag(
                         for p in range(n_panels)
                     ]
                 else:
-                    mma_splits = _split_even(item.mma_flops, n_panels)
+                    # Compute the MMA duration once for the whole item, then
+                    # split it. Rounding each panel up on its own inflates the
+                    # total once the K loop is cut into many short panels.
+                    mma_total = mma_cycles(
+                        board, cal, item.mma_flops, item.mma_precision,
+                        active_ctas=1,
+                        tensor_partitions=(
+                            k64_partitions
+                            if (stage.use_andante_k64 and k64_available
+                                and item.mma_precision in ("mxfp4_k64", "nvfp4_k64", "int4_k64"))
+                            else board.tensor_partitions_per_sm
+                        ),
+                    ) if item.mma_flops > 0 else 0
+                    mma_splits = _split_even(mma_total, n_panels)
                     sfu_splits = _split_even(item.sfu_ops, n_panels)
                     alu_splits = _split_even(item.alu_ops, n_panels)
                     sel_cands = _split_even(item.selection_candidates, n_panels)
@@ -1097,19 +1110,7 @@ def execute_dag(
                     for p in range(n_panels):
                         steps: list[tuple[ResourcePool, int]] = []
                         if mma_splits[p] > 0:
-                            steps.append(
-                                (
-                                    mma_pool,
-                                    mma_cycles(
-                                        board,
-                                        cal,
-                                        mma_splits[p],
-                                        item.mma_precision,
-                                        active_ctas=1,
-                                        tensor_partitions=mma_parts,
-                                    ),
-                                )
-                            )
+                            steps.append((mma_pool, mma_splits[p]))
                         if sfu_splits[p] > 0:
                             steps.append(
                                 (sfu_pool := sm.sfu, sfu_cycles(board, cal, sfu_splits[p], active_ctas=1))
