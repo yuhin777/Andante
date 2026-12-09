@@ -1,0 +1,32 @@
+{
+  "schema": "andante.calibration.v1",
+  "description": "Synthetic calibration for RTX 5090 GEMM validation - Level 1 baseline",
+  "hardware": "rtx5090",
+  "calibrated_core_mhz": 2895,
+  "kernel_launch_cycles": 15000,
+  "graph_launch_cycles": 5000,
+  "cooperative_launch_cycles": 20000,
+  "dram_read_gbs": 800,
+  "dram_write_gbs": 800,
+  "dram_copy_gbs": 900,
+  "dram_gather_gbs": 400,
+  "dram_latency_cycles": 300,
+  "l2_bw_gbs": 2000,
+  "l2_gather_gbs": 1000,
+  "l2_latency_cycles": 100,
+  "sfu_cycles_per_op": 8,
+  "alu_cycles_per_op": 1,
+  "mma_efficiency": {
+    "bf16_k16": 0.85,
+    "fp16_k16": 0.85,
+    "fp8_k32": 0.80,
+    "int8_k32": 0.80,
+    "int4_k64": 0.75
+  },
+  "notes": [
+    "Synthetic baseline calibration for initial GEMM validation",
+    "MMA efficiency values are conservative estimates",
+    "Memory bandwidth values based on RTX 5090 specs",
+    "Should be replaced with measured calibration from real workloads"
+  ]
+}
