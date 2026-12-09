@@ -48,3 +48,22 @@ Decoder 可另做层级筛选实验。第 20 层按每 8 个历史位置的最�
 1. **先比较 QSA 和 MSA 的块粒度。** 长历史下，两者覆盖的原始 token 预算都约为 2,048，但分别来自 `512 × 4` 和 `16 × 128`。各自固定 Query、KV、候选规则和页布局，对照本算法的基线与优化实现；统计事务数、实际传输字节、有效 KV 字节和等待周期。保留各自的尾部及强制可见块规则。
 2. **分开测评分和搬运。** 回放同一候选列表可单测地址映射、TMA 与精算。测完整算子时，由各配置自行评分并选取，计入量化、归并、索引格式转换和必要的数据搬运。先核对候选与输出，再比较吞吐、延迟和能耗。
 3. **用不同模型检验收益边界。** SALE 改变候选数量，DSA 把读取粒度缩至单 token，V4 改为读取压缩 KV，V4.1 进一步复用跨层索引。分别记录收益来自评分、传输或等待的哪一部分；V4.1 同时报告生成索引层与整组复用层的结果。
+
+---
+
+## Workload maturity
+
+Maturity levels follow the definitions in `doc/workload_coverage.md`. The revised L2 (2026-12-09) requires prediction through the shared base: `BoardConfig`, the standard calibration card, the `core.py` request and prediction protocol, and the estimators in `services.py`. A workload can reach L2 through `execute_dag` or through its own model, but that model must use the shared base and must not carry its own hardware parameters or its own calibration format.
+
+| Workload | Target | Current | Gap |
+|----------|--------|---------|-----|
+| **CSA** | L3 | Below the revised L2 | Its own model predicts through `service.py` with a private calibration card; `validate_calibration_card` would reject that card. The serial schedule runs through `execute_dag` with `compute_cycles_override`, but the overlap arms use `architecture.py` and are not on the engine. Bring-up path: migrate calibration to the standard card, replace `service.py` timing with `services.py` estimators, then run against real hardware. |
+| **Copy** | L3 | Below the revised L2 | Predicts through one `transfer()` call with its own calibration card (`logical_gbs`, `calibration_bytes`). Bring-up path: express as an `OperatorStage` with `read_bytes` and `write_bytes`, use the standard card's `dram_copy_gbs`, then validate against hardware. |
+| **GEMM** | L1 | L1 | Synthetic onboarding test with fixed problem sizes and a fixed tile. Not a real workload; not targeted for further maturity promotion. |
+| **DSA** | L3 | L2 | Predicts through `execute_dag` with the standard calibration card. Not yet validated against real hardware. Frozen protocol is a prerequisite for L3. |
+| **QSA** | L2 | L2 | Predicts through `execute_dag` with the standard calibration card, added in round 09. Not hardware-validated. L3 requires hardware measurements on the frozen protocol. |
+| **MSA** | L2 | L2 | Predicts through `execute_dag` with the standard calibration card, added in round 09. Not hardware-validated. L3 requires hardware measurements on the frozen protocol. |
+| **SALE** | L1 | L0 | Description only. Blocker: the reference implementation targets Ada Lovelace; at `q_len <= 1024` its entry point falls through to dense attention, so the existing 1,024-token test cases never trigger the sparse path. SM100 porting and numerical acceptance are prerequisites for L1. |
+| **CSA2** | L2 | L0 | Description only. Next step: implement the indexer (FP4 scoring, Top-k, one round of index reuse across six layers) using the shared base, then add correctness tests for L1. L2 follows once the per-layer cost is predicted through `execute_dag`. |
+
+**Last Updated:** 2026-12-09

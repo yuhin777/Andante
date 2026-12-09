@@ -12,6 +12,10 @@ This document describes the workloads implemented in the unified framework and w
 | **Copy** | Below the revised L2 | No — one `transfer()` call | Dense memory bandwidth |
 | **GEMM** | L1 | Yes — `execute_dag` | Synthetic dense GEMM, onboarding test only |
 | **DSA** (DeepSeek-V3.2) | L2 | Yes — `execute_dag` | Per-token sparse gather |
+| **QSA** (Qwen3.8-Flash-Next) | L2 | Yes — `execute_dag` | 4-token block FP8 indexer, Top-k up to 512 blocks, BF16 sparse attention |
+| **MSA** (MiniMax M3) | L2 | Yes — `execute_dag` | 128-token block NVFP4 indexer, Top-k 16, CSR inversion, BF16 sparse attention |
+| **SALE** | L0 | — | INT4 QK threshold sparse attention; Ada-only reference, SM100 port pending |
+| **CSA2** (DeepSeek-V4.1-Flash) | L0 | — | FP4 indexer with cross-layer index reuse; description only |
 
 **Maturity levels:**
 
@@ -40,20 +44,21 @@ common engine** (`execute_dag`, `sim.py`, `services.py`, `cache_sim.py`,
 `BoardConfig`). CSA and Copy predict through their own models, so they exercise
 none of these; their own validation is described in their sections below.
 
-| Capability | GEMM | DSA | CSA | Copy |
-|------------|------|-----|-----|------|
-| Tensor-core MMA (`mma_cycles`) | Yes (fp16, bf16, tf32 at its own published rate) | Yes (fp8 indexer, bf16 attention) | No | No |
-| Low precisions fp8 / int8 / int4 | Evaluates; not hardware-validated | fp8 indexer | No | No |
-| Selection service (`selection_cycles`) | No | Yes (`two_stage_topk`) | No | No |
-| Multi-stage DAG with dependencies | No (one stage) | Yes (indexer then attention) | No | No |
-| K-loop panel pipeline (`TilePipeline`) | Yes, but the panels are equal slices of the whole tile, not one K step's operands | No (one panel) | No | No |
-| Sparse gather geometry (`AccessPattern`) | No | Yes (1152-byte BF16 KV entry) | No | No |
-| L2 gather-rate scaling | No | Wired; idle at the default geometry (1152-byte entry, line amplification 1.0) | No | No |
-| L2 working-set retention (`read_buffer`) | No | No | No | No |
-| DRAM and L2 shared links | DRAM read and per-CTA DRAM writes, issued at CTA completion | Yes | No | No |
-| Occupancy and waves (`BoardConfig.occupancy`) | Yes | Yes | No | No |
-| Custom Andante pools (`andante_k64`, selector) | No | No | No | No |
-| Hardware validation against the frozen protocol | Measured on one RTX 5090; every in-scope point misses the frozen 10% threshold | No | No | No |
+| Capability | GEMM | DSA | QSA | MSA | CSA | Copy |
+|------------|------|-----|-----|-----|-----|------|
+| Tensor-core MMA (`mma_cycles`) | Yes (fp16, bf16, tf32 at its own published rate) | Yes (fp8 indexer, bf16 attention) | Yes (fp8 indexer, bf16 attention) | Yes (nvfp4 indexer, bf16 attention) | No | No |
+| Low precisions fp8 / int8 / int4 | Evaluates; not hardware-validated | fp8 indexer | fp8 indexer | nvfp4 indexer | No | No |
+| Selection service (`selection_cycles`) | No | Yes (`two_stage_topk`) | Yes (`radix_topk`) | Yes (`two_stage_topk`) | No | No |
+| Index transform service (`index_transform_cycles`) | No | Yes (`page_map`) | Yes (`page_map`) | Yes (`invert_csr`) | No | No |
+| Multi-stage DAG with dependencies | No (one stage) | Yes (indexer → attention) | Yes (indexer → attention) | Yes (indexer → csr → attention) | No | No |
+| K-loop panel pipeline (`TilePipeline`) | Yes, but the panels are equal slices of the whole tile, not one K step's operands | No (one panel) | No (one panel) | No (one panel) | No | No |
+| Sparse gather geometry (`AccessPattern`) | No | Yes (1152-byte BF16 KV entry) | Yes (512-byte BF16 entry per 4-token block) | Yes (1024-byte BF16 entry per 128-token block) | No | No |
+| L2 gather-rate scaling | No | Wired; idle at the default geometry (1152-byte entry, line amplification 1.0) | Wired; idle at the default geometry (512-byte entry, line amplification 1.0) | Wired; idle at the default geometry (1024-byte entry, line amplification 1.0) | No | No |
+| L2 working-set retention (`read_buffer`) | No | No | No | Yes (index-K shared buffer, `reuse_factor` = num_ctas) | No | No |
+| DRAM and L2 shared links | DRAM read and per-CTA DRAM writes, issued at CTA completion | Yes | Yes | Yes | No | No |
+| Occupancy and waves (`BoardConfig.occupancy`) | Yes | Yes | Yes | Yes | No | No |
+| Custom Andante pools (`andante_k64`, selector) | No | No | No | No | No | No |
+| Hardware validation against the frozen protocol | Measured on one RTX 5090; every in-scope point misses the frozen 10% threshold | No | No | No | No | No |
 
 The common engine uses the byte-retention model in `L2WorkingSetState`: a
 traffic cursor and per-buffer records, with no tag array, no MSHRs and no
@@ -262,14 +267,14 @@ Only workloads that call `execute_dag` count as using the common engine.
 Earlier revisions of this document said all three workloads shared DAG
 execution; that was wrong.
 
-| Mechanism | GEMM | DSA | CSA | Copy |
-|-----------|------|-----|-----|------|
-| `execute_dag` scheduler | Yes | Yes | No | No |
-| Discrete-event simulation (`sim.py`) | Yes | Yes | No | No |
-| Cache and gather model (`cache_sim.py`) | No | Yes | No | No |
-| Service estimators (`services.py`) | Yes | Yes | No | No |
-| `BoardConfig` (`hardware_model.py`) | Yes | Yes | No | No |
-| Standard calibration card | Yes | Yes | No | No |
+| Mechanism | GEMM | DSA | QSA | MSA | CSA | Copy |
+|-----------|------|-----|-----|-----|-----|------|
+| `execute_dag` scheduler | Yes | Yes | Yes | Yes | No | No |
+| Discrete-event simulation (`sim.py`) | Yes | Yes | Yes | Yes | No | No |
+| Cache and gather model (`cache_sim.py`) | No | Yes | Yes | Yes | No | No |
+| Service estimators (`services.py`) | Yes | Yes | Yes | Yes | No | No |
+| `BoardConfig` (`hardware_model.py`) | Yes | Yes | Yes | Yes | No | No |
+| Standard calibration card | Yes | Yes | Yes | Yes | No | No |
 
 CSA predicts through `workloads/csa/baseline.py` and `architecture.py`, which
 use the linear and wave models in `service.py`. Copy predicts through a single
@@ -299,10 +304,10 @@ the last wave's write overlaps nothing.
 
 This capability matrix supports the following framework targets:
 
-- **Target 2 (paper workloads at the revised L2):** Open. The paper workload
-  list is not confirmed yet. Of the workloads in this document, only DSA meets
-  the revised L2, and it is sparse rather than compute. GEMM is a synthetic
-  onboarding test at L1.
+- **Target 2 (paper workloads at the revised L2):** Partial. The paper workload
+  list is confirmed: QSA, MSA, SALE, DSA, CSA, CSA2. Of these, only DSA, QSA and
+  MSA currently meet the revised L2 (prediction through the shared base). GEMM is
+  a synthetic onboarding test at L1 and is not a paper workload.
 
 - **Target 4 (shared base reused):** Partial. GEMM and DSA use the hardware
   profile, the calibration card, the request protocol and `services.py`. Copy
