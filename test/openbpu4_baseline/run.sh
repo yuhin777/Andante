@@ -14,10 +14,7 @@ sources=(-f rtl/openbpu4/baseline/files.f)
 common=(--assert --output-split 18000 --output-split-cfuncs 300 -j "${JOBS:-8}")
 
 prepare() {
-    if [[ ! -s $fpu || $kit/OpenBPU4Float.scala -nt $fpu ||
-          $kit/generate-fpu.sh -nt $fpu || integration/openbpu4/openbpu3.patch -nt $fpu ]]; then
-        "$kit/generate-fpu.sh"
-    fi
+    "$kit/generate-fpu.sh" --if-needed
 }
 
 lint() {

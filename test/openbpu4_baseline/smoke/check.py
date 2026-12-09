@@ -72,6 +72,29 @@ def apply_results(image, core):
         lines(0x4800, i, [*(BOX | x for x in row), *([MASK64] * 8), 0, 0, *row])
         lines(0x5000, i, [255, 0, REJECT, REJECT, REJECT, 0, 0, 1])
 
+        # Each result is followed by its isolated fflags value.
+        nx, uf, of, nv = 1, 2, 4, 16
+        comparisons = [
+            0, 0,   # FEQ with qNaN
+            0, nv,  # FLT with qNaN
+            0, nv,  # FLE with qNaN
+            0, nv,  # FEQ with sNaN
+        ]
+        lines(0x6000, i, [
+            BOX | bits(3), 0,
+            BOX | 0x7F800000, of | nx,
+            BOX, uf | nx,
+            BOX | 0x00200000, 0,
+            *comparisons,
+        ])
+        lines(0x6400, i, [
+            bits(3, "d"), 0,
+            0x7FF0000000000000, of | nx,
+            0, uf | nx,
+            0x0004000000000000, 0,
+            *comparisons,
+        ])
+
 
 def compare(expected, actual):
     if len(actual) != DDR_BYTES:
@@ -87,8 +110,11 @@ def compare(expected, actual):
         core, local = divmod(offset, 65536)
         block, pos = divmod(local, 2048)
         field, lane = divmod(pos // 8, 8)
-        area = {8: "tensor", 9: "window", 10: "second CTA", 11: "atomic"}.get(
+        area = {8: "tensor", 9: "window", 10: "second CTA", 11: "atomic", 12: "FP"}.get(
             block, f"warp {block}" if block < 8 else "guard")
+        if block == 12:
+            precision, field = divmod(field, 16)
+            area = ("FP32", "FP64")[precision]
         location = f"core {core - 1} {area} field {field} lane {lane}" if 1 <= core <= 4 else "input/guard"
         errors.append(f"DDR+0x{offset:06x} ({location}) expected 0x{want:016x}, got 0x{got:016x}")
         if len(errors) == 12:

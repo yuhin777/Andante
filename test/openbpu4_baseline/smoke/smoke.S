@@ -11,6 +11,49 @@
     record \field, t6
     .endm
 
+    // Keep the raw result (including S NaN boxing) and the warp's flags
+    // on adjacent lines. Clear accrued flags between operations.
+    .macro fp_result field, store=fsd, result=f3
+    frflags t0
+    \store \result, (64 * \field)(s6)
+    record (\field+1), t0
+    fsflags zero
+    .endm
+
+    .macro fp_cases fmt, move, max_finite, min_normal, quarter, qnan, snan
+    li t0, 1
+    li t1, 4
+    fcvt.\fmt\().w f0, t0
+    fcvt.\fmt\().w f1, t1
+    fsflags zero
+    fnmsub.\fmt f3, f0, f0, f1, rne    // -(1 * 1) + 4
+    fp_result 0
+    li t0, \max_finite
+    \move f2, t0
+    fadd.\fmt f3, f2, f2, rne
+    fp_result 2
+    li t0, \min_normal
+    \move f2, t0
+    fmul.\fmt f3, f2, f2, rne          // Inexact underflow to zero.
+    fp_result 4
+    li t0, \quarter
+    \move f1, t0
+    fmul.\fmt f3, f2, f1, rne          // Exact subnormal after a right shift.
+    fp_result 6
+    li t0, \qnan
+    \move f2, t0
+    feq.\fmt t1, f2, f0
+    fp_result 8, sd, t1
+    flt.\fmt t1, f2, f0
+    fp_result 10, sd, t1
+    fle.\fmt t1, f2, f0
+    fp_result 12, sd, t1
+    li t0, \snan
+    \move f2, t0
+    feq.\fmt t1, f0, f2
+    fp_result 14, sd, t1
+    .endm
+
     .macro identify
     csrr s0, mhartid
     .insn r 0x33, 0, 0x60, s1, x0, x0
@@ -189,6 +232,12 @@ finish:
     command 5, 1, 0, x0, t0
     command 6, 1, 2
     command 7, 1, 4
+
+    li s6, 0x6000
+    add s6, s6, s5
+    fp_cases s, fmv.w.x, 0x7f7fffff, 0x00800000, 0x3e800000, 0x7fc00000, 0x7f800001
+    addi s6, s6, 1024
+    fp_cases d, fmv.d.x, 0x7fefffffffffffff, 0x0010000000000000, 0x3fd0000000000000, 0x7ff8000000000000, 0x7ff0000000000001
     .insn r 0x5b, 7, 1, x0, x0, x0
     .insn i 0x7b, 0, x0, x0, 14
     j done

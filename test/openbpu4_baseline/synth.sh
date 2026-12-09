@@ -7,9 +7,7 @@ out=${OB4_BUILD:-"$root/build/openbpu4-baseline"}
 mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)
 out=$OB4_BUILD
-if [[ ! -s $out/OpenBPU4Float.v ]]; then
-    integration/openbpu4/baseline/generate-fpu.sh
-fi
+integration/openbpu4/baseline/generate-fpu.sh --if-needed
 tools=/OpenROAD-flow-scripts/tools/install/yosys
 run() {
     docker run --rm -v "$root:/design:ro" -v "$out:/generated:ro" -w /design \
