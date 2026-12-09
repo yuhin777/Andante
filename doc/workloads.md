@@ -29,7 +29,7 @@ This document describes the workloads implemented in the unified framework and w
 | - TF32 / BF16 | ✅ | ❌ | ✅ | High-throughput mixed precision |
 | - FP16 | ✅ | ❌ | ✅ | High-throughput native precision |
 | - FP32 | ❌ | ❌ | ✅ | Lower-throughput fallback |
-| - INT8 / FP8 | ❌ | ❌ | ⚠️ | Supported by GEMM evaluator, not yet tested |
+| - INT8 / FP8 / INT4 | ❌ | ❌ | ✅ | GEMM evaluator handles fp8/int8/int4 end to end; hardware validation pending |
 | **Multi-Precision in One Workload** | ✅ | ❌ | ✅ | Different problem sizes with different precisions |
 | **Tensor Core Efficiency** | ✅ | ❌ | ✅ | `mma_efficiency` calibration parameter |
 | **CTA Count / Parallelism** | ✅ | ✅ | ✅ | All workloads spawn multiple CTAs |
@@ -38,7 +38,7 @@ This document describes the workloads implemented in the unified framework and w
 **Key Findings:**
 - GEMM and CSA both exercise tensor core compute with multiple precisions
 - Copy provides compute-free memory bandwidth baseline
-- INT8/FP8 support exists but not yet validated with real workloads
+- INT8/FP8/INT4 support exists in the GEMM evaluator with regression tests; hardware validation pending
 
 ---
 
@@ -225,7 +225,7 @@ This document describes the workloads implemented in the unified framework and w
    - Benefit: Broader sparse workload coverage
 
 6. **Lower Precisions:**
-   - Current: INT8/FP8 supported but not validated
+   - Current: INT8/FP8/INT4 supported with regression tests, hardware validation pending
    - Needed: Workloads using lower precisions with accuracy testing
    - Benefit: Enable low-precision inference modeling
 
@@ -300,4 +300,4 @@ Future work should focus on hardware validation for all workloads, multi-workloa
 
 **Last Updated:** 2026-12-09  
 **Branch:** `model/unified-framework`  
-**Commit:** `52d3bb4`
+**Commit:** `54b7396`
