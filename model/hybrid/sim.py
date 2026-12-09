@@ -884,7 +884,7 @@ def execute_dag(
 
             # Precompute per-CTA memory split once at stage start so concurrent CTAs
             # see a consistent L2 working-set snapshot without false intra-stage aliasing.
-            cta_mem_plans: list[tuple[int, int, float, float, float]] = []
+            cta_mem_plans: list[tuple[int, int, float, float, float, float]] = []
             total_stage_issued = 0
             pat_summaries = [
                 analyze_access_pattern(it.access_pattern) if it.access_pattern is not None else None
@@ -922,13 +922,19 @@ def execute_dag(
                             if pat_sum.line_amplification > 1.0
                             else 1.0
                         )
+                        l2_g_scale = (
+                            cal["l2_bw_gbs"] / cal["l2_gather_gbs"]
+                            if pat_sum.line_amplification > 1.0
+                            else 1.0
+                        )
                     else:
                         u_bytes = it.read_bytes
                         i_bytes = it.read_bytes
                         g_scale = 1.0
+                        l2_g_scale = 1.0
                     c_l2 = i_bytes * l2_frac
                     c_dram = i_bytes * dram_frac
-                    cta_mem_plans.append((u_bytes, i_bytes, c_l2, c_dram, c_dram * g_scale))
+                    cta_mem_plans.append((u_bytes, i_bytes, c_l2, c_l2 * l2_g_scale, c_dram, c_dram * g_scale))
             else:
                 total_cold_dram = 0.0
                 for it, pat_sum in zip(items, pat_summaries):
@@ -942,14 +948,19 @@ def execute_dag(
                             if pat_sum.line_amplification > 1.0
                             else 1.0
                         )
-                        cta_mem_plans.append((u_bytes, i_bytes, c_l2, c_dram, c_dram * g_scale))
+                        l2_g_scale = (
+                            cal["l2_bw_gbs"] / cal["l2_gather_gbs"]
+                            if pat_sum.line_amplification > 1.0
+                            else 1.0
+                        )
+                        cta_mem_plans.append((u_bytes, i_bytes, c_l2, c_l2 * l2_g_scale, c_dram, c_dram * g_scale))
                         total_cold_dram += c_dram
                     elif it.read_bytes > 0:
                         c_dram = float(it.read_bytes)
-                        cta_mem_plans.append((it.read_bytes, it.read_bytes, 0.0, c_dram, c_dram))
+                        cta_mem_plans.append((it.read_bytes, it.read_bytes, 0.0, 0.0, c_dram, c_dram))
                         total_cold_dram += c_dram
                     else:
-                        cta_mem_plans.append((0, 0, 0.0, 0.0, 0.0))
+                        cta_mem_plans.append((0, 0, 0.0, 0.0, 0.0, 0.0))
                 if total_cold_dram > 0:
                     working_set.advance_traffic(total_cold_dram)
 
@@ -1020,7 +1031,7 @@ def execute_dag(
 
         def launch_cta(
             item: TileWorkItem,
-            mem_plan: tuple[int, int, float, float, float],
+            mem_plan: tuple[int, int, float, float, float, float],
             on_all_ctas_done: Callable[[], None],
         ) -> None:
             def after_sm_slot() -> None:
@@ -1029,7 +1040,7 @@ def execute_dag(
                 sm_active_counts[sm_id] += 1
                 sm = sm_resources[sm_id]
 
-                cta_useful, cta_issued, l2_hit, dram_read, effective_dram_link_bytes = mem_plan
+                cta_useful, cta_issued, l2_hit, effective_l2_link_bytes, dram_read, effective_dram_link_bytes = mem_plan
 
                 stage_stats["useful_bytes"] += cta_useful
                 stage_stats["issued_sector_bytes"] += cta_issued
@@ -1037,17 +1048,18 @@ def execute_dag(
                 stage_stats["dram_read_bytes"] += dram_read
 
                 n_panels = item.num_panels
-                l2_splits = _split_even_float(l2_hit, n_panels)
+                l2_splits = _split_even_float(effective_l2_link_bytes, n_panels)
                 dram_splits = _split_even_float(effective_dram_link_bytes, n_panels)
 
                 # Compute cycles per panel for each unit.
                 if item.compute_cycles_override is not None:
                     override_splits = _split_even(item.compute_cycles_override, n_panels)
-                    mma_pool = (
-                        sm.custom_pools.get("andante_k64")
-                        if (stage.use_andante_k64 and k64_available)
-                        else sm.tensor_core
+                    use_k64_pool = (
+                        stage.use_andante_k64
+                        and k64_available
+                        and item.mma_precision in ("mxfp4_k64", "nvfp4_k64", "int4_k64")
                     )
+                    mma_pool = sm.custom_pools.get("andante_k64") if use_k64_pool else sm.tensor_core
                     panels = [
                         {
                             "l2_read_bytes": l2_splits[p],

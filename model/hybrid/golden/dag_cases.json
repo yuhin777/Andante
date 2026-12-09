@@ -977,21 +977,21 @@
    "profile": "rtx5090_sm120",
    "summary": {
     "backpressure_stall_cycles": 0.0,
-    "complete_cycles": 1260599,
+    "complete_cycles": 1260608,
     "compute_only_cycles": 3010,
     "dram_read_bytes": 303687617.5,
     "dram_write_bytes": 0.0,
     "issued_sector_bytes": 308230528,
     "l2_hit_bytes": 4542910.5,
-    "memory_only_cycles": 1249403,
+    "memory_only_cycles": 1249412,
     "overlap_cycles": 8186,
     "resource_utilization": {
      "alu": 0.0,
-     "dram": 0.9963241427998005,
-     "l2": 0.0027707046709540255,
+     "dram": 0.9963170296311666,
+     "l2": 0.0037642890264629383,
      "sfu": 0.0,
-     "sm_slots": 0.04998033329143593,
-     "tensor_core": 0.008615325403427493
+     "sm_slots": 0.04997999332444871,
+     "tensor_core": 0.008615263895069121
     },
     "stages": {
      "gather_cold": {
@@ -1015,16 +1015,16 @@
       "backpressure_stall_cycles": 0.0,
       "ctas": 8,
       "ctas_per_sm": 8,
-      "cycles": 523,
+      "cycles": 532,
       "dram_read_bytes": 0.0,
       "dram_write_bytes": 0.0,
-      "end": 1260599,
+      "end": 1260608,
       "issued_sector_bytes": 32768,
       "l2_hit_bytes": 32768.0,
       "launch_cycles": 0,
       "name": "gather_resident",
       "start": 1260076,
-      "starvation_cycles": 1780.6921142861247,
+      "starvation_cycles": 1852.968960000202,
       "useful_bytes": 32768,
       "waves": 1
      },
@@ -1032,10 +1032,10 @@
       "backpressure_stall_cycles": 0.0,
       "ctas": 8,
       "ctas_per_sm": 8,
-      "cycles": 1339,
+      "cycles": 1650,
       "dram_read_bytes": 0.0,
       "dram_write_bytes": 0.0,
-      "end": 1339,
+      "end": 1650,
       "issued_sector_bytes": 0,
       "l2_hit_bytes": 0.0,
       "launch_cycles": 0,
@@ -1046,7 +1046,7 @@
       "waves": 1
      }
     },
-    "starvation_cycles": 212371257.76729244,
+    "starvation_cycles": 212371330.04413813,
     "useful_bytes": 308089088
    }
   },
