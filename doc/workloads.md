@@ -40,11 +40,11 @@ none of these; their own validation is described in their sections below.
 | Low precisions fp8 / int8 / int4 | Evaluates; not hardware-validated | fp8 indexer | No | No |
 | Selection service (`selection_cycles`) | No | Yes (`two_stage_topk`) | No | No |
 | Multi-stage DAG with dependencies | No (one stage) | Yes (indexer then attention) | No | No |
-| K-loop panel pipeline (`TilePipeline`) | Yes (one panel per K step, double-buffered) | No (one panel) | No | No |
+| K-loop panel pipeline (`TilePipeline`) | Yes, but the panels are equal slices of the whole tile, not one K step's operands | No (one panel) | No | No |
 | Sparse gather geometry (`AccessPattern`) | No | Yes (1152-byte BF16 KV entry) | No | No |
 | L2 gather-rate scaling | No | Wired; idle at the default geometry (1152-byte entry, line amplification 1.0) | No | No |
 | L2 working-set retention (`read_buffer`) | No | No | No | No |
-| DRAM and L2 shared links | DRAM read; per-CTA epilogue writes overlapping the later waves | Yes | No | No |
+| DRAM and L2 shared links | DRAM read and per-CTA DRAM writes, issued at CTA completion | Yes | No | No |
 | Occupancy and waves (`BoardConfig.occupancy`) | Yes | Yes | No | No |
 | Custom Andante pools (`andante_k64`, selector) | No | No | No | No |
 | Hardware validation against the frozen protocol | Not yet measured against the frozen protocol | No | No | No |
@@ -127,7 +127,9 @@ makes one `transfer()` call.
 "ZERO engine modifications required" for GEMM bring-up validates the framework's workload-agnostic design claim.
 
 **Maturity:** L1. The problem sizes and fixed tile make this a synthetic onboarding test, not a
-complete workload. The K loop is pipelined (one panel per K step).
+complete workload. The tile is issued as one panel per K step with a double buffer, but each
+panel carries an equal slice of the whole tile's FLOPs and bytes, so a panel is not one K step's
+operands and the buffer does not overlap a K step's fetch with the previous step's compute.
 
 **Files:**
 - Evaluator: `model/hybrid/workloads/gemm/__init__.py`
@@ -254,12 +256,14 @@ scoring, `selection_cycles` in `two_stage_topk` mode for the per-query Top-k,
 which that geometry drives.
 
 GEMM did require one engine change. Its output write used to be submitted as
-one transfer after every CTA had finished, which serialized the whole write
-behind the compute. Each CTA now submits its own epilogue write when it
-finishes, so the write of an early wave overlaps the compute of a later wave.
-The destination link is still chosen once from the stage total, the per-CTA
-sizes still sum to that total, and the working set is still registered when
-the stage ends.
+one transfer after every CTA had finished. Each CTA now submits its own write
+when it finishes. The destination is still chosen once from the stage total,
+the per-CTA sizes still sum to that total, and the working set is still
+registered when the stage ends. GEMM sets no `write_buffer`, so its writes go
+to the DRAM link, and a transfer joins that link only after
+`dram_latency_cycles`. The write is therefore overlapped with later waves
+only to the extent that those waves are still running after that delay, and
+the last wave's write overlaps nothing.
 
 ---
 
@@ -275,7 +279,7 @@ This capability matrix supports the following framework targets:
   - GEMM and DSA both run on `execute_dag`; CSA and Copy do not
 
 - **Target 5 (onboarding test):** Complete
-  - GEMM was added as the onboarding test; one later engine change overlaps its epilogue writes
+  - GEMM was added as the onboarding test; one later engine change submits its epilogue writes per CTA
 
 - **Target 6 (capability coverage matrix):** Complete
   - This document, corrected for which workloads actually use the engine
@@ -288,7 +292,8 @@ Two workloads, GEMM and DSA, predict through the common engine, and they
 exercise different memory behaviour: GEMM is dense and regular, DSA gathers
 individual KV entries. GEMM is a synthetic workload and stays at L1. One
 engine change was later made for it: each CTA submits its own epilogue write
-so the output of an early wave overlaps the compute of a later one.
+when it finishes, instead of the whole output being submitted once after the
+last CTA.
 
 CSA and Copy do not use the common engine. Their results say nothing about it.
 

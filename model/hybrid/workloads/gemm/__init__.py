@@ -117,9 +117,11 @@ def evaluate(hardware, calibration, inputs):
         num_tiles_k = (K + tile_k - 1) // tile_k
         num_tiles = num_tiles_m * num_tiles_n * batch
 
-        # FLOPs for one output tile, i.e. the whole K reduction. The K loop is
-        # pipelined inside the tile rather than issued as separate panels,
-        # because each panel pays the full DRAM base latency.
+        # FLOPs for one output tile, i.e. the whole K reduction. The stage
+        # below splits this tile into one panel per K step, but the engine
+        # divides the tile's FLOPs and bytes evenly across those panels, so a
+        # panel is an equal slice of the whole tile rather than one K step's
+        # operands.
         flops_per_tile = 2 * tile_m * tile_n * K
 
         # Calculate memory traffic (read A, B, write C)
@@ -155,8 +157,8 @@ def evaluate(hardware, calibration, inputs):
             mma_precision=hw_precision,
             read_bytes=read_per_tile,
             write_bytes=write_per_tile,
-            # One panel per K step with a double buffer, so the next K step's
-            # operands are fetched while the current one computes.
+            # One panel per K step with a double buffer. The panels split the
+            # tile evenly; they do not each carry one K step's operands.
             num_panels=num_tiles_k,
             panel_buffer_depth=2,
             after=[],

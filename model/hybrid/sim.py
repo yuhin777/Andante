@@ -1123,7 +1123,6 @@ def execute_dag(
                         and item.mma_precision in ("mxfp4_k64", "nvfp4_k64", "int4_k64")
                     )
                     mma_pool = sm.custom_pools.get("andante_k64") if use_k64_pool else sm.tensor_core
-                    mma_parts = k64_partitions if use_k64_pool else board.tensor_partitions_per_sm
                     sel_mode = (
                         "hw_streaming_radix"
                         if (stage.use_andante_selector and selector_available)
