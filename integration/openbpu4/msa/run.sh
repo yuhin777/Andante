@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 is unreachable, unless another server is specified) after the integrated host regression has built Vkernel_tb.
+# Run after the integrated core regression builds Vkernel_tb.
 set -euo pipefail
 if [[ $# != 2 ]]; then
     echo "usage: $0 PATH_TO_Vkernel_tb OUTPUT_DIRECTORY" >&2

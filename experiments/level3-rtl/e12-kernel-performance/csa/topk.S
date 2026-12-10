@@ -1,0 +1,348 @@
+// Exact Top-512 for one full OpenBPU4 warp. The caller fences global stores
+// before entry. a0 points to finite binary32 scores (128 B aligned and
+// allocated up to a whole DXA line), a1 = J, a2 = lane, a3 = SMEM ID list.
+// Clobbers all GPRs except ra and x0. No stack or constant pool is used.
+// Build with -DCSA_TOPK_COMPACT=0 for the same radix search with full scans.
+#ifndef CSA_TOPK_COMPACT
+#define CSA_TOPK_COMPACT 1
+#endif
+
+    .section .text
+    .balign 4
+    .globl csa_topk
+    .type csa_topk, @function
+    .option push
+    .option norvc
+    .option norelax
+
+// Signed raw bits f map to 0x80000000 +/- abs_bits(f), including both
+// zeros. The sign-extended 32-bit keys still sort correctly under SLTU.
+    .macro key_from_raw
+    sraiw t1, t0, 31
+    or    t2, t1, a4
+    xor   t0, t0, t2
+    subw  t0, t0, t1
+    .endm
+
+// Histogram layout is bin-major, with a private word per lane. Different
+// lanes always address different banks, even for an all-equal vector.
+    .macro first_digit save
+    lw    t0, 0(s9)
+    addi  s9, s9, 32
+    key_from_raw
+    .if \save
+    sw    t0, -32(s9)
+    .endif
+    srliw t1, t0, 23
+    slli  t1, t1, 5
+    add   t1, t1, s1
+    lw    t2, 0(t1)
+    addi  t2, t2, 1
+    sw    t2, 0(t1)
+    .endm
+
+// XOR cancels the chosen high bits. Any other high prefix leaves a
+// digit greater than s7. Its increment is zero, even after masking.
+    .macro refine_digit raw
+    lw    t0, 0(s9)
+    addi  s9, s9, 32
+    .if \raw
+    key_from_raw
+    .endif
+    xor   t1, t0, s5
+    srlw  t1, t1, s4
+    sltu  t2, s7, t1
+    and   t1, t1, s7
+    slli  t1, t1, 5
+    add   t1, t1, s1
+    lw    t3, 0(t1)
+    xori  t2, t2, 1
+    add   t3, t3, t2
+    sw    t3, 0(t1)
+    .endm
+
+// Inclusive scan of t1. SHFL.UP falls back to self below each distance.
+// sp/gp/tp exclude these contributions. t2 receives the warp total.
+    .macro inclusive
+    li    t2, 449
+    .insn r 0x5b, 0, 2, t3, t1, t2
+    and   t3, t3, sp
+    add   t1, t1, t3
+    li    t2, 450
+    .insn r 0x5b, 0, 2, t3, t1, t2
+    and   t3, t3, gp
+    add   t1, t1, t3
+    li    t2, 452
+    .insn r 0x5b, 0, 2, t3, t1, t2
+    and   t3, t3, tp
+    add   t1, t1, t3
+    li    t2, 455
+    .insn r 0x5b, 3, 2, t2, t1, t2
+    .endm
+
+csa_topk:
+    slli  a5, a2, 2
+    li    t0, 512
+    bltu  t0, a1, .Lsearch
+    // Small rows have no cutoff and issue no score reads.
+    add   a3, a3, a5
+    mv    t1, a2
+.Lappend:
+    sltu  t2, t1, a1
+    addi  t2, t2, -1
+    or    t2, t2, t1
+    sw    t2, 0(a3)
+    addi  a3, a3, 32
+    addi  t1, t1, 8
+    bltu  t1, t0, .Lappend
+    ret
+
+.Lsearch:
+    lui   a4, 0x80000
+    li    a6, 16
+    sll   a6, a6, a2
+    addi  a6, a6, 1
+    sltiu sp, a2, 1
+    addi  sp, sp, -1
+    sltiu gp, a2, 2
+    addi  gp, gp, -1
+    sltiu tp, a2, 4
+    addi  tp, tp, -1
+    // s11 = 0 for raw DDR tiles, 1 for a cached row, 2 for compacted
+    // keys and IDs. Each iteration resolves the next 9/8/8/7 high bits.
+    li    s11, 0
+    li    s0, 0x08000000
+    add   s0, s0, a5
+    li    s4, 23
+    li    s5, 0
+    li    s6, 512
+    li    s7, 511
+.Lhistogram:
+    li    s1, 0x08008000
+    li    t0, 2
+    bne   s11, t0, .Lclear
+    li    s1, 0x08000000
+.Lclear:
+    add   s1, s1, a5
+    mv    t0, s1
+    addi  t1, s7, 1
+    slli  t1, t1, 5
+    add   t1, t1, s1
+.Lzero:
+    .irp off,0,32,64,96,128,160,192,224
+    sw    zero, \off(t0)
+    .endr
+    addi  t0, t0, 256
+    bne   t0, t1, .Lzero
+
+    li    s2, 0
+.Lcount_tile:
+    jal   a7, .Ltile
+    li    t0, 23
+    bne   s4, t0, .Lrefine
+    li    t0, 8192
+    bltu  t0, a1, .Lstream_first
+    // A row fitting in one tile pays for conversion only once.
+    li    s11, 1
+.Lcache_first:
+    first_digit 1
+    bltu  s9, s10, .Lcache_first
+    j     .Lcutoff
+.Lstream_first:
+    first_digit 0
+    bltu  s9, s10, .Lstream_first
+    j     .Lcount_next
+.Lrefine:
+    beqz  s11, .Lstream_refine
+.Lcached_refine:
+    refine_digit 0
+    bltu  s9, s10, .Lcached_refine
+    j     .Lcutoff
+.Lstream_refine:
+    refine_digit 1
+    bltu  s9, s10, .Lstream_refine
+.Lcount_next:
+    bltu  s2, a1, .Lcount_tile
+
+.Lcutoff:
+    slli  t0, s7, 5
+    add   t0, t0, s1
+    li    t3, 449
+    li    t4, 450
+    li    t5, 452
+.Lbin:
+    lw    t1, 0(t0)
+    addi  t0, t0, -32
+    .insn r 0x5b, 2, 2, t2, t1, t3
+    add   t1, t1, t2
+    .insn r 0x5b, 2, 2, t2, t1, t4
+    add   t1, t1, t2
+    .insn r 0x5b, 2, 2, t2, t1, t5
+    add   t1, t1, t2
+    bgeu  t1, s6, .Lfound
+    sub   s6, s6, t1
+    addi  s7, s7, -1
+    j     .Lbin
+.Lfound:
+    sllw  t0, s7, s4
+    or    s5, s5, t0
+    sub   s8, t1, s6
+    // Exactly 512 keys at or above this prefix ends the search early.
+    beqz  s8, .Lpublish
+    beqz  s4, .Lpublish
+#if CSA_TOPK_COMPACT
+    // There are 512 + surplus qualifying keys. Compact once, retaining
+    // both the known winners and unresolved ties in ascending ID order.
+    li    t0, 2
+    beq   s11, t0, .Lnext_digit
+    li    t0, 2560
+    bltu  t0, s8, .Lnext_digit
+    // Avoid copying a dense prefix when another scan is cheaper.
+    slli  t0, s8, 1
+    addi  t0, t0, 1024
+    bltu  a1, t0, .Lnext_digit
+    li    s7, 0x08008000
+    li    s8, 0
+    j     .Lemit
+#endif
+.Lnext_digit:
+    addi  s4, s4, -8
+    li    s7, 255
+    bgez  s4, .Lhistogram
+    li    s4, 0
+    li    s7, 127
+    j     .Lhistogram
+
+.Lpublish:
+    mv    s7, a3
+.Lemit:
+    addi  s1, s7, -4
+    li    s2, 0
+.Lemit_tile:
+    jal   a7, .Ltile
+.Lemit_vec:
+    lw    t0, 0(s9)
+    bnez  s11, .Lkey_ready
+    key_from_raw
+.Lkey_ready:
+    sltu  t4, t0, s5
+    beqz  s8, .Lpack
+    // Consume the earliest surplus cutoff equals across whole vectors.
+    // Once the budget is exhausted, all later equal IDs qualify.
+    xor   t1, t0, s5
+    seqz  t1, t1
+    mv    t5, t1
+    inclusive
+    sltu  t3, s8, t1
+    xori  t3, t3, 1
+    and   t5, t5, t3
+    or    t4, t4, t5
+    sub   s8, s8, t2
+    bgez  s8, .Lpack
+    li    s8, 0
+.Lpack:
+    // Pack a lane bit above a four-bit count. One scan produces both the
+    // write mask and the destination offsets. t4 is zero for winners.
+    addi  t1, t4, -1
+    and   t1, t1, a6
+    inclusive
+    beqz  t2, .Ladvance
+    andi  t1, t1, 15
+    slli  t1, t1, 2
+    add   t1, t1, s1
+    andi  t3, t2, 15
+    slli  t3, t3, 2
+    add   s1, s1, t3
+    srli  t2, t2, 4
+    li    t3, 255
+    li    t4, 2
+    bne   s11, t4, .Llinear
+    li    t5, 0x3000
+    add   t5, t5, s9
+    lw    t5, 0(t5)
+    j     .Lstore_id
+.Llinear:
+    mv    t5, s3
+    beq   s7, a3, .Lstore_id
+    // Candidate planes occupy [0x8000,0xb000) and [0xb000,0xe000).
+    li    t6, 0x3000
+    add   t6, t6, t1
+    csrw  0x00a, t2
+    sw    t0, 0(t1)
+    sw    t5, 0(t6)
+    csrw  0x00a, t3
+    j     .Ladvance
+.Lstore_id:
+    csrw  0x00a, t2
+    sw    t5, 0(t1)
+    csrw  0x00a, t3
+.Ladvance:
+    addi  s9, s9, 32
+    addi  s3, s3, 8
+    bltu  s9, s10, .Lemit_vec
+    bltu  s2, a1, .Lemit_tile
+    beq   s7, a3, .Ldone
+    // Mask just the invalid lanes in the last compacted vector. A zero
+    // key is strictly below all finite ranks and the first chosen prefix.
+    addi  s1, s1, 4
+    sub   a1, s1, s7
+    srli  a1, a1, 2
+    add   s0, s7, a5
+    li    s11, 2
+    andi  t0, a1, 7
+    beqz  t0, .Lnext_digit
+    li    t1, 255
+    sll   t2, t1, t0
+    andi  s1, s1, -32
+    add   s1, s1, a5
+    csrw  0x00a, t2
+    sw    zero, 0(s1)
+    csrw  0x00a, t1
+    j     .Lnext_digit
+.Ldone:
+    ret
+
+// Stage up to 8192 raw words in [0,0x8000). A resident key array takes
+// the same path through s9..s10 without issuing DXA. s2 advances by the
+// live count. s3 starts at the original ID of each lane in the new tile.
+.Ltile:
+    mv    s9, s0
+    add   s3, s2, a2
+    sub   t0, a1, s2
+    li    t1, 8192
+    bgeu  t1, t0, .Lextent
+    mv    t0, t1
+.Lextent:
+    addi  s10, t0, 7
+    andi  s10, s10, -8
+    slli  s10, s10, 2
+    add   s10, s10, s9
+    slli  t1, s2, 2
+    add   s2, s2, t0
+    bnez  s11, .Ltile_done
+    add   t1, t1, a0
+    addi  t2, t0, 31
+    srli  t2, t2, 5
+    slli  t3, t2, 17
+    slli  t2, t2, 6
+    or    t2, t2, t3
+    .insn r 0x5b, 4, 0, t6, t1, t2
+    bnez  t6, .Lreject
+    .insn r 0x5b, 5, 0, t6, zero, zero
+    bnez  t6, .Lreject
+    .insn r 0x5b, 5, 1, t6, zero, zero
+    bnez  t6, .Lreject
+    andi  t0, t0, 7
+    beqz  t0, .Ltile_done
+    // Raw all-ones maps to rank 1. Ignore arbitrary bytes in DXA padding.
+    li    t1, -1
+    sll   t2, t1, t0
+    csrw  0x00a, t2
+    sw    t1, -32(s10)
+    csrw  0x00a, t1
+.Ltile_done:
+    jr    a7
+.Lreject:
+    .word 0
+    .size csa_topk, .-csa_topk
+    .option pop

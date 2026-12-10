@@ -169,7 +169,7 @@ At 16, 32 and 64 D=128 lanes, the four-row CSA scan requires 16, 8 and 4 issues 
 
 ### Required implementation checks
 
-Run RTL lint, simulation, kernel replay and synthesis **on ICT server 32 by default** (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified). These are acceptance cases for an implementation.
+Acceptance requires RTL lint, simulation, kernel replay and synthesis.
 
 1. Compare each D=128 lane with the baseline two-command overwrite/accumulate reference and compare both reducers bit-for-bit against fixed-tree FP32 models. Cover scale 0x00 and 0xFF, subnormals, ±0, infinities, all-NaN blocks, H=64 cancellation and NaN weights. Vary R, row visibility, issue stalls and repeated command boundaries.
 2. Check all legal row/selector partitions and both tie rules with monotone replacements, all-equal scores, NaNs vs −Inf, row 31 visible, short runs of 1/63/64/65/255/256/257 candidates, empty rows, all-invisible commands and K larger than history. Against a full software sort check counts, every ascending ID and padding. Verify round-by-round 256-candidate tile throughput at 4×512 for sufficient producer service, FIFO credits and an empty finalization path. Count the actual final-sort, fill and per-target drain cycles.

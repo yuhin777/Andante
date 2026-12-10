@@ -2,7 +2,7 @@
 
 ## Description
 
-Owns the core-local Indexer operand ingress and staging memory inside each enabled core (`openbpu4_core_top #(HART_ID, DOT_P)`), parameterizing both **`OpenBPU4SimConfig` (`DOT_P = 4`)** and **`OpenBPU4FPGAConfig` (`DOT_P = 2`)** from one unified SystemVerilog hierarchy with **zero `#ifdef` forks** (`openbpu4_idx_fetch` storage and `64 B/cycle` L2 client geometry remain identical across both `DOT_P` profiles). Issues ordered `64 B` cache-line read requests across the Setup (`qval`, `qscale`, `weight`) and per-group Key (`kval`, `kscale`) planes to [Cluster L2](../../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) over a non-blocking **`4`-tag** read client (`burst_tag = 0..3`) with pre-reserved SRAM destinations, accepts arbitrary out-of-order returns into a **`106 × 512`-bit (`6,784 B`) synchronous `1R1W` Operand SRAM** (`7 RAMB36E2 + 1 RAMB18E2` U250 SDP mapping), and exposes double-buffered Key readiness (`slot_ready_o[1:0]`) and Q readiness (`setup_ready_o`) so `openbpu4_idx_issue` reads any ready word unconditionally without same-address read/write conflicts. See [architecture proposal](../proposal.md), [plane layout](../supported_instructions.md#planes), and [U250 BRAM planning](../verification.md#2-u250-implementation-prediction).
+Each enabled core uses this four-tag read client and a 106 × 512-bit synchronous 1R1W Operand SRAM. Setup loads Q values, scales and optional weights. During execution one Key slot serves [issue](openbpu4_idx_issue.md#issue-ports) while the other refills. The address and tag rules are identical for Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). Both ports can move one 64 B word per edge. Sustained service depends on [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) and the [tag lifetime](../analysis.md#service).
 
 <a id="fetch-ports"></a>
 
@@ -10,10 +10,11 @@ Owns the core-local Indexer operand ingress and staging memory inside each enabl
 | --- | --- | --- | --- | --- |
 | `clk` | Input | `1` bit | Core clock / reset | Rising edge samples cursors, `4`-tag table, `req_valid_q`, ready/busy state, Operand SRAM, and counters. |
 | `rst_n` | Input | `1` bit | Core clock / reset | Active-low synchronous reset (also asserted by core local abort); clears all control, tags, ownership, and counters. |
-| `cta_clear` | Input | `1` bit | `openbpu4_cmd_router` | `1`-cycle synchronous CTA teardown pulse (`fetch_drained_o == 1'b1`); clears setup/slot readiness, ownership and CTA counters after capture. SRAM payload is preserved. |
+| `cta_active_i` | Input | 1 bit | [Top](openbpu4_idx_top.md#storage-and-counters) | Gate local CTA counting only. |
+| `cta_clear` | Input | 1 bit | Router | Synchronous close pulse after drain. Clear ownership, readiness and CTA counters, preserving SRAM payloads. |
 | `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on job admission; latches `job_cfg`, clears `setup_ready_o`/`slot_*`, and starts Setup cursor iff `job_cfg.live_keys_j > 0` (`0` L2 reads when `live_keys_j == 0`). |
 | `job_cfg` | Input | [idx_job_cfg_t](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sampled on `job_init_valid`; supplies `mode`, `rows`, `last_chunk`, `forced_block`, `total_groups`, `live_keys_j`, and `5 × 58`-bit DDR line bases. |
-| `grp_fetch_req` | Input | [idx_grp_req_t](#fetch-types) (`22` bits) | `openbpu4_idx_ctrl` | Transfer on `grp_fetch_req.fire` (`{group:16, slot:1, live:5}`); `ready = !slot_busy_o[slot] && !job_init_valid && !cta_clear`. |
+| `grp_fetch_req` | Input payload and valid, output ready | [idx_grp_req_t](#fetch-types) (22 bits) | Controller | Sample on fire. Readiness requires a free target slot and completed setup on an enabled edge. |
 | `setup_ready_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Registered level; asserts at `e_rsp_last + 1` once all Setup lines have transferred and returned. |
 | `slot_ready_o` | Output | `2` bits (`[1:0]`) | `openbpu4_idx_ctrl` | Registered levels per Key slot `0..1`; bit `s` asserts at `e_rsp_last + 1` once all lines of `slot s` have returned and clears on `slot_release_i[s]`. |
 | `slot_busy_o` | Output | `2` bits (`[1:0]`) | `openbpu4_idx_ctrl` | Registered levels per Key slot `0..1`; bit `s` sets on `grp_fetch_req.fire` (`slot == s`) and clears on `slot_release_i[s]` (`e + 1` available). |
@@ -22,8 +23,8 @@ Owns the core-local Indexer operand ingress and staging memory inside each enabl
 | `op_sram_rd_en_i` | Input | `1` bit | `openbpu4_idx_issue` | Unconditional `1R1W` read enable sampled on rising edge `a` (always granted; reader owns ready region only). |
 | `op_sram_rd_addr_i` | Input | `7` bits (`0..105`) | `openbpu4_idx_issue` | Operand SRAM read word index sampled alongside `op_sram_rd_en_i` on edge `a`. |
 | `op_sram_rd_data_o` | Output | `512` bits | `openbpu4_idx_issue` | Registered synchronous read output valid on rising edge **`a + 1`** for a read granted on edge `a`. |
-| `idx_rd_req` | Output | [idx_l2_rd_req_t](#fetch-types) (`61` bits) | [Cluster L2](../../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#l2-types) | Transfer on `idx_rd_req.fire`; drives `{line_addr:58, burst_tag:3}` from registered `req_valid_q` (`burst_tag = 0..3`). |
-| `idx_rd_rsp` | Input | [idx_l2_rd_rsp_t](#fetch-types) (`516` bits) | [Cluster L2](../../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#l2-types) | Transfer on `idx_rd_rsp.fire` (`idx_rd_rsp.ready = rst_n`, i.e., `1'b1` during normal execution, `0` on reset/abort); writes `sram[tag_dest_word_q[tag]]`. |
+| `idx_rd_req` | Output payload and valid, input ready | [idx_l2_rd_req_t](#fetch-types) (61 bits) | [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) | Transfer the registered line and reserved tag on fire. |
+| `idx_rd_rsp` | Input payload and valid, output ready | [idx_l2_rd_rsp_t](#fetch-types) (516 bits) | [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) | Always ready on enabled edges. Write the pre-reserved destination on fire. |
 | `idx_fetch_perf_o` | Output | [idx_fetch_perf_t](#fetch-types) (`320` bits) | `openbpu4_idx_top` | Five 64-bit CTA counters sampled before `cta_clear`. |
 | `fetch_stall_mask_o` | Output | `2` bits | `openbpu4_idx_top` | Same-edge `{no_tag, l2_wait}` for demand-stall attribution. |
 | `key_rsp_o` | Output | `1` bit | `openbpu4_idx_top` | Pulse on `idx_rd_rsp.fire` with a pre-edge tag owner of `SLOT0` or `SLOT1`. Excludes all Setup replies. |
@@ -31,8 +32,8 @@ Owns the core-local Indexer operand ingress and staging memory inside each enabl
 ```mermaid
 flowchart LR
     INIT["job_init_valid + job_cfg (351b)"] --> SCUR["Setup Cursor (qval, qscale, weight)"]
-    GREQ["grp_fetch_req (22b: group, slot, live)"] --> GCUR["Group Key Cursors (Slot 0 / Slot 1)"]
-    SCUR & GCUR -->|"Priority: Setup then Slot"| ARB["Cursor Select and 4-Tag Allocator (~tag_busy_q, no bypass)"]
+    GREQ["grp_fetch_req (22b)"] --> GCUR["Key cursor (slot 0 or 1)"]
+    SCUR & GCUR -->|"One active cursor"| ARB["Lowest free tag from pre-edge state"]
     ARB -->|"Pre-reserve tag and 7b dest_word"| REGO["Registered Offer (req_valid_q, line_addr, burst_tag 0..3)"]
     REGO -->|"idx_rd_req.fire advances cursor"| L2REQ["idx_rd_req (61b) to Cluster L2"]
     L2RSP["idx_rd_rsp (516b, ready=1)"] -->|"Tag-indexed write at e_rsp"| SRAM["106 x 512b 1R1W Operand SRAM (7 RAMB36E2 + 1 RAMB18E2)"]
@@ -44,7 +45,7 @@ flowchart LR
 
 ## Functionality
 
-Parameters: `DOT_P` (`4` on `OpenBPU4SimConfig`, `2` on `OpenBPU4FPGAConfig`, unified SystemVerilog hierarchy with zero `#ifdef` forks), `NUM_TAGS = 4`, `SRAM_WORDS = 106`, `WORD_BITS = 512`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
+Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `NUM_TAGS = 4`, `SRAM_WORDS = 106`, `WORD_BITS = 512`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
 <a id="fetch-types"></a>
 
@@ -55,12 +56,12 @@ All packed interface structures order fields high-to-low (`MSB..LSB`):
 | Type | Fields (high to low) | Bit counts | Total bits | Owner / peer |
 | --- | --- | --- | ---: | --- |
 | `idx_job_cfg_t` | `mode` (`0=MSA, 1=CSA, 2=E14`), `rows` (`1..32`), `last_chunk`, `forced_block`, `total_groups`, `live_keys_j`, `qval_line`, `qscale_line`, `weight_line`, `kval_line`, `kscale_line` | `2`, `6`, `5`, `12`, `16`, `20`, `58`, `58`, `58`, `58`, `58` | `351` | `openbpu4_idx_ctrl` -> `openbpu4_idx_fetch` |
-| `idx_grp_req_t` | `group` (`0..65,535`), `slot` (`0..1`), `live` (`1..16`) | `16`, `1`, `5` | `22` | `openbpu4_idx_ctrl` -> `openbpu4_idx_fetch` |
+| `idx_grp_req_t` | `group` (0 through `total_groups - 1`, at most 32,759), `slot` (group parity), `live` (1 through 16) | 16, 1, 5 | 22 | Controller to fetch |
 | `idx_l2_rd_req_t` | `line_addr` (`paddr[63:6]`), `burst_tag` (`{1'b0, tag[1:0]}`, `0..3`) | `58`, `3` | `61` | `openbpu4_idx_fetch` -> `openbpu4_l2_cache` |
 | `idx_l2_rd_rsp_t` | `burst_tag` (`0..3`), `data` (`64 B` line), `err` (`AXI` error flag) | `3`, `512`, `1` | `516` | `openbpu4_l2_cache` -> `openbpu4_idx_fetch` |
 | `idx_fetch_perf_t` | `l2_rd_req_bytes`, `l2_rd_rsp_bytes`, `stall_tag_busy_cycles`, `stall_l2_req_cycles`, `stall_miss_wait_cycles` | `64`, `64`, `64`, `64`, `64` | `320` | `openbpu4_idx_fetch` -> `openbpu4_idx_top` |
 
-On each uncancelled edge, add 64 to the respective byte counter for each request or response transfer. Increment the three raw stall counters for (1) a pending cursor with no staged offer and all four tags busy, (2) a staged request without a grant and (3) at least one transferred tag still awaiting reply with no reply transferring this edge. Exclude the tag held by an untransferred offer from (3). Send (1) as `no_tag` and the OR of (2) and (3) as `l2_wait`. [Top](openbpu4_idx_top.md#storage-and-counters) qualifies both bits with demand so hidden prefetch does not count as a job stall. Drive both low during reset or `cta_clear`.
+Let `run = rst_n && !cta_clear`. On each `run && cta_active_i` edge add 64 to the matching byte counter for each request or response fire, independently. Count raw stalls for a pending cursor with no staged offer and all four tags busy, a staged request without a grant, and at least one transferred tag awaiting reply with no reply transferring this edge, respectively. Use pre-edge owners. Exclude a staged offer from the transferred set. On every `run` edge, even between CTAs, expose the first stall condition as `no_tag` and the OR of the other two as `l2_wait`. [Top](openbpu4_idx_top.md#storage-and-counters) sees the transfers and `key_rsp_o` directly and qualifies stalls with demand. Reset and close suppress all events.
 
 - **Job configuration consistency (`idx_job_cfg_t`):** `openbpu4_idx_ctrl` pulses `job_init_valid` on every admission (`idx_start_valid`); `openbpu4_idx_fetch` registers `job_cfg` on `job_init_valid` and activates the Setup cursor **only** when `job_cfg.live_keys_j > 20'd0` (remaining idle and drained with zero L2 requests when `live_keys_j == 20'd0`). For a nonempty job derive the seven-bit vector count `U` from the mode and validated row count. MSA uses `U = rows`, CSA uses `U = 64` with `rows = 1`, and E14 uses `U = 1`. The table below gives the three cursor lengths.
 
@@ -85,7 +86,7 @@ On `job_init_valid`, `openbpu4_idx_fetch` clears `setup_ready_q <= 1'b0` (and `s
 
 #### 2. Per-group Key sequence (`grp_fetch_req.fire` for `{group:16, slot:1, live:5}`)
 
-Each accepted `grp_fetch_req` (`grp_fetch_req.ready = !slot_busy_o[slot] && !job_init_valid && !cta_clear`) allocates Key slot `s = slot` (`0` or `1`), sets `slot_busy_q[s] <= 1'b1`, `slot_ready_q[s] <= 1'b0`, `slot_fetching_q[s] <= 1'b1`, latches `slot_group_q[s] <= group`, initializes `slot_req_idx_q[s] <= 5'd0`, and initializes `slot_rsp_rem_q[s] <= (mode_q == 2'd2) ? 5'd16 : 5'd17`.
+Drive `grp_fetch_req.ready = run && !job_init_valid && setup_ready_o && !slot_busy_o[grp_fetch_req.slot]`. Allocate slot `s` on fire. Set its busy and fetching bits, clear its ready bit, save `group`, set `slot_req_idx_q[s]` to zero and initialize `slot_rsp_rem_q[s]` to 16 in E14 or 17 otherwise. A release on this edge cannot make the slot ready for allocation. The [controller](openbpu4_idx_ctrl.md#job-fsm) supplies the slot and group from registered state and only requests group 0 after setup or the successor of a starting group.
 
 The per-group cursor walks `line_idx = slot_req_idx_q[s]` in ascending order. Increment it only on a transfer from slot `s`. On transfer of the last line (index 16, or 15 in E14), clear `slot_fetching_q[s]` and leave the cursor at that index until reallocation. The slot remains busy until group retirement.
 
@@ -108,8 +109,9 @@ The per-group cursor walks `line_idx = slot_req_idx_q[s]` in ascending order. In
 
 #### 3. Strict cursor advance on `idx_rd_req.fire`
 
-- **Cursor priority:** `Setup` holds strict priority over Key slots (`setup_req_active_q` first, then `slot_fetching_q[1:0]` using a 1-bit `slot_rr_q` / older-slot tie-breaker; normally at most one Key slot fetches at a time).
-- **Fire-only advance and stall invariance:** The active source cursor (`setup_phase_q`/`setup_idx_q` or `slot_req_idx_q[s]`) points to the next un-transferred line and advances **exclusively on `idx_rd_req.fire`** (`req_valid_q && idx_rd_req_ready`). Whenever `req_valid_q && !idx_rd_req_ready`, no cursor advances, no new tag is allocated, and `idx_rd_req` holds `{line_addr, burst_tag}` stable until `idx_rd_req.fire` or local reset. Drive `idx_rd_req.valid = rst_n && req_valid_q` so a cluster abort cancels a held offer.
+The controller waits for all Setup replies before requesting group 0. It requests another group only when the current slot is fully populated and the previous slot is free. Consequently at most one of `setup_req_active_q`, `slot_fetching_q[0]` and `slot_fetching_q[1]` is high. Their offsets can share a single cursor. The destination slot remains owned independently of the cursor.
+
+The cursor points at the next untransferred line. Advance it only on `idx_rd_req.fire`. A stalled offer holds the cursor, tag, owner, destination and address stable. A reply for another tag can still transfer. On initialization at `i` (`job_init_valid` for a nonempty job or `grp_fetch_req.fire`), the new cursor becomes visible at `i + 1`. With a free tag stage the first offer then, so the earliest transfer is `i + 2`.
 
 <a id="l2-tag-alloc"></a>
 
@@ -123,18 +125,13 @@ The per-group cursor walks `line_idx = slot_req_idx_q[s]` in ascending order. In
 | `tag_dest_word_q[3:0]` | `4 × 7` | Pre-reserved Operand SRAM word address (`0..105`) written when tag `t` returns. |
 | `tag_owner_q[3:0]` | `4 × 2` | Phase/slot owner `{2'd0: SETUP, 2'd1: SLOT0, 2'd2: SLOT1}` for remaining-response accounting. |
 
-1. **Tag pre-reservation and `req_valid_q` staging (zero same-edge bypass):**
-   - Select the lowest free tag `free_tag[1:0]` with `tag_busy_q[free_tag] == 1'b0` strictly from **pre-edge `~tag_busy_q`** (ignoring any `idx_rd_rsp.fire` clearing a tag on the current edge — **no same-edge tag bypass**).
-   - **Pre-reserve before asserting `idx_rd_req.valid`:** When `req_valid_q == 1'b0`, a pending cursor candidate exists, and `~tag_busy_q != 4'b0000`, the rising edge reserves `free_tag` (`tag_busy_q[free_tag] <= 1'b1`, `tag_dest_word_q[free_tag] <= cand_dest_word`, `tag_owner_q[free_tag] <= cand_owner`) and simultaneously latches `req_valid_q <= 1'b1`, `req_line_addr_q <= cand_line_addr`, and `req_tag_q <= free_tag` (driving `idx_rd_req.burst_tag = {1'b0, req_tag_q}`).
-   - **Held offers count as busy:** Because `tag_busy_q[req_tag_q]` is set before `req_valid_q` asserts, any held offer (`req_valid_q && !idx_rd_req_ready`) has `tag_busy_q[req_tag_q] == 1'b1` and cannot be re-allocated.
-   - **Sustained `64 B/cycle` streaming on `idx_rd_req.fire`:** When `req_valid_q && idx_rd_req_ready` transfers the offered line, the active cursor advances on that rising edge; if the post-advance cursor still has a pending line and a free tag exists in pre-edge `~tag_busy_q` (necessarily distinct from `req_tag_q`, whose `tag_busy_q` bit is already `1`), `req_valid_q` immediately reloads the next line and pre-reserves that free tag on the same clock edge, sustaining `1` request/cycle across up to `4` outstanding tags. If no pending line remains or pre-edge `tag_busy_q == 4'b1111`, `req_valid_q <= 1'b0`.
+1. **Offer.** Drive `idx_rd_req.valid = run && req_valid_q`. When the register is empty, or its current request fires, select the next untransferred line. On fire use the advanced cursor, including a phase change. If a line remains and there is a pre-edge free tag, take the lowest numbered one. Set its busy bit, owner and destination and stage the line and zero-extended tag. Otherwise clear `req_valid_q`. Never reload a stalled offer. This permits consecutive transfers when space is available.
 
-2. **Out-of-order L2 return capture (`idx_rd_rsp.fire` at edge `e_rsp`):**
-   - `idx_rd_rsp.ready` is tied `1'b1` throughout normal execution (`rst_n == 1'b1`) and cleared (`1'b0`) under `!rst_n` / cluster abort. Because destinations are pre-reserved in `tag_dest_word_q` and `openbpu4_idx_issue` never stalls returns, Cluster L2 replies may arrive in arbitrary out-of-order tag sequence.
-   - On `idx_rd_rsp.fire` at rising edge `e_rsp` (with `rsp_tag = idx_rd_rsp.burst_tag[1:0]`):
-     - Write `idx_rd_rsp.data` (`512` bits) into Operand SRAM at `tag_dest_word_q[rsp_tag]` (`l2_sram_wr_en = 1'b1`). (AXI read errors set `abort_i` inside `openbpu4_l2_cache` before response delivery, so normal-execution replies carry `err == 1'b0`.)
-     - Decrement the owner's remaining-response counter (`setup_rsp_rem_q` if `OWNER_SETUP`, `slot_rsp_rem_q[0]` if `OWNER_SLOT0`, `slot_rsp_rem_q[1]` if `OWNER_SLOT1`).
-     - Clear `tag_busy_q[rsp_tag] <= 1'b0`. Because pre-edge `tag_busy_q[rsp_tag]` remains `1` throughout `e_rsp`, `rsp_tag` is **first re-allocatable on `e_rsp + 1`** (staging on `e_rsp + 1` to assert `idx_rd_req.valid` on `e_rsp + 2`).
+2. **Reply.** Drive `idx_rd_rsp.ready = run` independently of offers, issue and selector progress. A hit can return as early as the edge following its request. Miss and coalesced returns can arrive out of issue order. A transferred tag is busy and distinct from the pre-edge staged tag if there is one. Derive this set by masking out `req_tag_q` when `req_valid_q` is high. A busy bit by itself is insufficient to authorize a reply.
+
+   On `idx_rd_rsp.fire` require `burst_tag[2] == 0`, a transferred tag and `err == 0`. Use the pre-edge mapping to write the whole word, decrement exactly its owner's remaining count and clear the busy bit. Pulse `key_rsp_o` only for Key owners. Apply a simultaneous allocation of another free tag in the same state update. A response on `e_rsp` frees its tag for staging at `e_rsp + 1` and another transfer at `e_rsp + 2` at the earliest. If all tags were busy on a request fire, a simultaneous reply cannot refill the request register on that edge.
+
+   For example, four primary lookups spaced four edges apart at 0, 4, 8 and 12 with replies ten edges later allow tag 0 to be staged on 12 for a fifth lookup at 16. The [reference service trace](../analysis.md#service) assumes this spacing. It gives no guarantee under arbitrary AXI stalls. An AXI error is reported by L2 to the cluster. Cluster abort cancels local traffic on the detection edge, including an unrelated due reply. Failed data never reaches Operand SRAM.
 
 3. **Registered readiness and slot release (`e_rsp_last + 1` and `e + 1`):**
    - **`setup_ready_o`:** Asserts (`setup_ready_q <= 1'b1`) only after all Setup lines have **both** transferred (`!setup_req_active_q`, or `setup_req_active_q` has completed all `idx_rd_req.fire` beats) and returned (`setup_rsp_rem_q == 7'd1` on an `OWNER_SETUP` `idx_rd_rsp.fire` at `e_rsp_last`), becoming visible high to `openbpu4_idx_ctrl` on **`e_rsp_last + 1`**.
@@ -155,13 +152,11 @@ The per-group cursor walks `line_idx = slot_req_idx_q[s]` in ascending order. In
 | `72..88` | `17` | `SLOT0` (`SLOT0`) | Group Key slot `0` (`16` Keys `t = 0..15`, `z = 0, 1` + `16` scale words) | `kval`: `72 + 8*z + floor(t/2)` (`72..87`); `kscale`: `88` | `kval`: even `t` (`t[0] == 0`) in `[255:0]`, odd `t` (`t[0] == 1`) in `[511:256]`; `kscale` (`88`): Key `t` scales in `[32*t +: 32]`. |
 | `89..105` | `17` | `SLOT1` (`SLOT1`) | Group Key slot `1` (`16` Keys `t = 0..15`, `z = 0, 1` + `16` scale words) | `kval`: `89 + 8*z + floor(t/2)` (`89..104`); `kscale`: `105` | `kval`: even `t` (`t[0] == 0`) in `[255:0]`, odd `t` (`t[0] == 1`) in `[511:256]`; `kscale` (`105`): Key `t` scales in `[32*t +: 32]`. |
 
-- **Synchronous `1R1W` read/write timing:** A read sampled on rising edge `a` (`op_sram_rd_en_i`, `op_sram_rd_addr_i`) drives `op_sram_rd_data_o` on **`a + 1`** (feeding `openbpu4_idx_issue` latches at `a + 1` and dot offers at `a + 2`). An L2 return write (`l2_sram_wr_en` at `e_rsp`) commits to the array on `e_rsp` and is readable beginning on **`e_rsp + 1`**.
+- **Read timing.** A read sampled at `a` returns at `a + 1` for capture into the reserved issue latch, even if dot issue stalls. Its value is usable at `a + 2`. A reply write at `e_rsp` makes that word readable from `e_rsp + 1`. Issue owns the pending read metadata and includes it in `issue_drained_o`.
 
 #### 2. U250 Simple Dual-Port (SDP) Block RAM mapping
 
-Per [U250 BRAM planning](../verification.md#2-u250-implementation-prediction) (AMD UG573 SDP mode, ECC off), `106 × 512` bits fits within depth `512` using **`7 RAMB36E2` (`512 × 72`) + `1 RAMB18E2` (`512 × 36`)**:
-- `7 × 72 + 1 × 36 = 540` SDP data bits (`>= 512` bits required; `28` spare bits tied `0` on write and ignored on read), equal to **`7.5` `RAMB36` equivalents** (`8` whole `RAMB36` sites if the `RAMB18E2` is unshared).
-- Pairing that `1 × RAMB18E2` with `openbpu4_idx_select`'s `512 × 32` (`1 × RAMB18E2`) Rank SRAM into one shared `RAMB36` tile alongside Winner SRAM (`512 × 64` = `1 × RAMB36E2`) yields **`9.0` whole `RAMB36` sites/core** (`18` sites across `OpenBPU4FPGAConfig`), while retaining `9.5` equivalents as the conservative unshared bound.
+This [implementation prediction](../verification.md#2-u250-implementation-prediction) uses ECC-off SDP slices at depth 512. Seven RAMB36E2 slices at 72 bits and one RAMB18E2 at 36 bits give 540 bits. Tie 28 spare bits low on write and ignore them on read. This is 7.5 RAMB36 equivalents for Operand SRAM. Including the [selector](openbpu4_idx_select.md#winner-rank-sram) adds one RAMB36E2 and one RAMB18E2. The total is 9 equivalents per core, occupying 9 physical sites if the two halves share a site, or 10 if placed separately. Inferring eight full RAMB36E2 slices for Operand SRAM instead gives 9.5 equivalents per core. Placement and timing remain unverified.
 
 #### 3. Strict `read_addr != write_addr` disjointness proof
 
@@ -184,17 +179,16 @@ Because SDP BRAM forbids simultaneous read and write to the same word address, `
   fetch_drained_o = !setup_req_active_q && !req_valid_q && (tag_busy_q == 4'b0000) && (slot_busy_q == 2'b00)
   ```
   (Which guarantees `slot_fetching_q == 2'b00`, `slot_ready_q == 2'b00`, `setup_rsp_rem_q == 7'd0`, and `slot_rsp_rem_q[1:0] == '{0, 0}` under normal operation.)
-- **`!rst_n` vs `cta_clear`:**
-  - **`!rst_n`** (including core local reset asserted on cluster abort) synchronously clears all cursor state (`setup_req_active_q`, `setup_phase_q`, `setup_idx_q`, `setup_rsp_rem_q`, `setup_ready_q`), both Key slots (`slot_busy_q`, `slot_ready_q`, `slot_fetching_q`, `slot_req_idx_q`, `slot_rsp_rem_q`, `slot_group_q`), `req_valid_q` / `req_*_q`, `tag_busy_q` / `tag_dest_word_q` / `tag_owner_q`, `job_cfg_q`, `slot_rr_q`, and all `idx_fetch_perf_o` counters (`0`), leaving the `106 × 512`-bit Operand SRAM payload unreset. Drives `idx_rd_rsp.ready = 1'b0` whenever `!rst_n`.
-  - **`cta_clear`** requires `fetch_drained_o == 1'b1` and synchronously clears `setup_ready_q`, `slot_ready_q`, `slot_busy_q`, `slot_fetching_q`, `setup_req_active_q`, `req_valid_q`, `tag_busy_q`, and `job_cfg_q` (cleaning up any unconsumed job/setup state), and clears `idx_fetch_perf_o` after the cluster samples the CTA. The cluster retains cumulative totals. Operand SRAM payload stays unreset.
-- **Simulation assertions (SVA, active when `rst_n == 1'b1`):**
+- **Reset and close.** On `!rst_n`, including same-edge cluster abort, cancel the offer and any due reply, drop group ready, suppress both SRAM enables and clear cursor, counts, tag validity, slot ownership and readiness. Apply the same control reset on `cta_clear` after drain. Preserve bulk SRAM and ignore invalid payloads. A new job requires drain and initializes its cursors and readiness without clearing CTA counters.
+- **Abort recovery.** L2 discards local waiter and reply state while draining outstanding bus traffic. No cancelled request can return in a later launch. The cluster requires drain before restart, so the local tag does not need an epoch field. Local fetch drain by itself cannot certify cluster drain.
+- **Assertions.** Cancel normal progress and stability checks on reset or close. Check action suppression on the cancellation edge. On enabled edges require the following properties.
   1. `idx_rd_req.valid |-> (idx_rd_req.burst_tag < 3'd4) && tag_busy_q[idx_rd_req.burst_tag[1:0]]`.
   2. `idx_rd_req.valid && !idx_rd_req.ready |=> idx_rd_req.valid && $stable({idx_rd_req_line_addr, idx_rd_req_burst_tag})` unless local reset cancels the offer. Each active cursor holds while its own request does not fire. Exclude cursor initialization on `job_init_valid` or `grp_fetch_req.fire` and teardown on `cta_clear`.
-  3. `idx_rd_rsp.fire |-> (idx_rd_rsp.burst_tag < 3'd4) && tag_busy_q[idx_rd_rsp.burst_tag[1:0]] && (tag_dest_word_q[idx_rd_rsp.burst_tag[1:0]] < 7'd106) && !idx_rd_rsp.err`.
+  3. Every response must match a previously transferred, unanswered tag in 0..3 with a destination below 106 and zero error. Assert that the held offer is excluded, including on its own fire. Compare each remaining count with its untransferred plus unanswered lines.
   4. **No tag bypass on `e_rsp`:** `idx_rd_rsp.fire |-> !(tag_alloc_en && (tag_alloc_id == idx_rd_rsp.burst_tag[1:0]))`, and `tag_busy_q[idx_rd_rsp.burst_tag[1:0]]` is first observable as `1'b0` on `e_rsp + 1`.
   5. **SRAM bounds & strict `1R1W` disjointness:** `op_sram_rd_en_i |-> (op_sram_rd_addr_i < 7'd106)`, `l2_sram_wr_en |-> (l2_sram_wr_addr < 7'd106)`, and `op_sram_rd_en_i && l2_sram_wr_en |-> (op_sram_rd_addr_i != l2_sram_wr_addr)`.
   6. **Region ownership:** `l2_sram_wr_en && (l2_sram_wr_addr <= 7'd71) |-> !setup_ready_o`; `l2_sram_wr_en && (l2_sram_wr_addr inside {[72:88]}) |-> (slot_busy_o[0] && !slot_ready_o[0])`; `l2_sram_wr_en && (l2_sram_wr_addr inside {[89:105]}) |-> (slot_busy_o[1] && !slot_ready_o[1])`; `op_sram_rd_en_i && (op_sram_rd_addr_i <= 7'd71) |-> setup_ready_o`; `op_sram_rd_en_i && (op_sram_rd_addr_i inside {[72:88]}) |-> slot_ready_o[0]`; `op_sram_rd_en_i && (op_sram_rd_addr_i inside {[89:105]}) |-> slot_ready_o[1]`.
-  7. **Admission, release, and drain:** `job_init_valid |-> fetch_drained_o && (job_cfg.mode inside {2'd0, 2'd1, 2'd2})`; `grp_fetch_req.fire |-> !slot_busy_o[grp_fetch_req.slot] && (grp_fetch_req.live inside {[5'd1:5'd16]})`; `slot_release_i[s] |-> slot_busy_o[s] && slot_ready_o[s]` and `slot_release_i[s] |=> !slot_busy_o[s] && !slot_ready_o[s]`; `cta_clear |-> fetch_drained_o && !op_sram_rd_en_i`.
+  7. Check `job_init_valid |-> fetch_drained_o`, mutual exclusion of the three active cursors and the registered ready transition after the last reply. Require `grp_fetch_req.fire` to target a free slot with `live` in 1..16. Require `slot_release_i[s]` to target a busy, ready slot and observe both bits clear on the next edge. On `cta_clear` require fetch drain and no operand read.
 
 ## Submodules
 

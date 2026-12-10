@@ -2,10 +2,11 @@
 
 ## Running the suites
 
-Run these commands from the repository root on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified). The v1 acceptance configuration shares the wide/K32 arithmetic pipeline. The dot suite also exercises the experimental independent configuration.
+Run these commands from the repository root. The v1 acceptance configuration shares the wide/K32 arithmetic pipeline. The dot suite also exercises the experimental independent configuration.
 
 | Command | What it checks |
 | --- | --- |
+| [`test/openbpu4_baseline/run.sh all`](../integration/openbpu4/baseline/README.md) | OpenBPU4 single-core, four-core SIM and two-core U250 tests, including M3 replay and whole-buffer readback. |
 | `test/run.sh lint` | Verilator elaboration and lint of `blackwell_async_subsystem_top` (`rtl/allegro/files.f`) and waiver-free `--assert -Wall` lint of `vbw_subsystem_top` (`rtl/vortex_blackwell/files.f`, both `ENABLE_TEST_STALLS=0` and `ENABLE_TEST_STALLS=1`). |
 | `test/run.sh unit` | Self-checking Allegro SystemVerilog benches, both dot configurations, simulation-assertion cases, SMEM/TMA/mbarrier cocotb integration tests, and the standalone Vortex Blackwell acceptance suite. |
 | `test/run.sh vortex_blackwell` | Waiver-free `--assert -Wall` lint, independent `reference.py` golden vector generation, six standalone Vortex Blackwell benches (`tb_ack_boundary`, `tb_row_group_transition`, `tb_layout_arithmetic`, `tb_arbitration_stress`, `tb_cross_cmd_handoff`, `tb_delayed_completion`, with `tb_arbitration_stress` and `tb_cross_cmd_handoff` running in both `ENABLE_TEST_STALLS=1` and production `ENABLE_TEST_STALLS=0` configurations), and the `+CORRUPT_VEC` negative check. |
@@ -126,7 +127,7 @@ For complete grid traversal, set `FA4_BATCH=all FA4_HEAD=all`. For a failing rep
 
 ## Vortex Blackwell standalone acceptance suite (`test/vortex_blackwell/`)
 
-Run `test/run.sh vortex_blackwell` (or `test/vortex_blackwell/run.sh`) on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 cannot be reached, unless another server is explicitly specified). Vectors are generated deterministically by [reference.py](vortex_blackwell/reference.py), which implements bit-exact integer-significand FP32 semantics for BF16 K16 and MXFP4 K64 + E8M0 scales.
+Run `test/run.sh vortex_blackwell` (or `test/vortex_blackwell/run.sh`). Vectors are generated deterministically by [reference.py](vortex_blackwell/reference.py), which implements bit-exact integer-significand FP32 semantics for BF16 K16 and MXFP4 K64 + E8M0 scales.
 
 | Bench | What it verifies |
 | --- | --- |

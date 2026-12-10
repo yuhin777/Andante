@@ -30,7 +30,7 @@ The build checks the publisher's simulator bytes, applies the [functional](../..
 | [mma-e4m3.cu](mma-e4m3.cu) | Compare all 128 accumulator results of a dense K32 tile against an independent matrix product. |
 | [bit-predicates.cu](bit-predicates.cu) | Build with `-DBIT_WIDTH=16`, `32` and `64`. Check EQ and NE when arithmetic carries beyond the declared operand width. |
 
-Build each applicable device probe once with the native toolkit. Run the identical binary first on RTX 5090 and then against the patched release runtime in a new directory containing its full preset. Confirm the resolved `libcudart` with `ldd`. The probes use asymmetric inputs, compute independent expected words, and exit with an error on a numerical discrepancy.
+Build each applicable device probe once with the native toolkit. Run the same binary first with the native CUDA runtime and then with the patched release runtime in a new directory containing its full preset. Confirm the resolved `libcudart` with `ldd`. The probes use asymmetric inputs, compute independent expected words, and exit with an error on a numerical discrepancy.
 
 ```bash
 mkdir -p "$OUT"
@@ -120,7 +120,7 @@ Save the per-case scores, process exits, wall times and numerical checks with th
 
 After freezing the q1 runtime and checking all five paper cases, retain the same executable, observer, release preset and full 1,024-query allocation layout. Run 85 and 86 in fresh processes with explicit query counts. These launch 170 and 172 CTAs. Set `CPU_LIST` to the same eight assigned CPUs for both. The per-case budget is 2,100 wall seconds. The original full capture or its byte-verified 86-row prefix supplies the same uploads and device allocation sizes. [Launcher allocation code](../sparse/attention_row.cu) · [Capture and native reference procedure](../rtx5090-attention/)
 
-On a host with the native simulator build, first source the simulator environment and confirm with `ldd` that `APP` resolves the library that passed q1. For a [portable replay](../rtx5090-holdout/), use its loader, toolkit and launcher-identity shim. Copy the verified native K64 schedule helper next to the actual library file. Put the frozen release library ahead of the portable bundle libraries in the loader's library path and preload the release-built observer alongside the shim. Inspect the loader's `--list` output and hash the resolved library before launching.
+For a native simulator build, source its environment and confirm with `ldd` that `APP` resolves the library that passed q1. For a [portable replay](../rtx5090-holdout/), use its loader, toolkit and launcher-identity shim. Copy the verified native K64 schedule helper next to the actual library file. Put the frozen release library ahead of the portable bundle libraries in the loader's library path and preload the release-built observer alongside the shim. Inspect the loader's `--list` output and hash the resolved library before launching.
 
 ```bash
 pair_status=0
@@ -190,7 +190,7 @@ python3 "$J/score-release-q1.py" --shared-word-service "$run" "$CAP/ref-q$rows/b
     "$CAP/ref-q$rows/lse.bin" --queries "$rows" --manifest "$CAP/manifest.json" > "$run/score.json" || exit 1
 ```
 
-For a blind comparison, use a new absolute `PAIR_OUT` containing `q$LOW` and `q86` from the two completed simulations. Save both unrounded predictions and seal their evidence before native collection. Set `NATIVE_APP` to the frozen native timing executable, `NSYS` to the Nsight Systems CLI and `NATIVE_PYTHON` to a Python 3.11 or later interpreter on the GPU host. The command below checks the registered native executable hash. [Holdout profiling procedure](../rtx5090-holdout/)
+For a blind comparison, use a new absolute `PAIR_OUT` containing `q$LOW` and `q86` from the two completed simulations. Save both unrounded predictions and seal their evidence before native collection. Set `NATIVE_APP` to the frozen native timing executable, `NSYS` to the Nsight Systems CLI and `NATIVE_PYTHON` to a Python 3.11 or later interpreter. The command below checks the registered native executable hash. [Holdout profiling procedure](../rtx5090-holdout/)
 
 ```bash
 cd "$PAIR_OUT" || exit 1

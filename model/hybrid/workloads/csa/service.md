@@ -12,7 +12,7 @@ All fitted parameters and measurements stay in the experiment run directory.
 ## What executes
 
 - The [native graph](../../../../experiments/level1-rtx5090/shared-baseline/batch.py)
-  runs every query on the RTX 5090. It produces its own projections, compressed
+  executes all queries and produces its own projections, compressed
   updates, packed operands, selected IDs, physical page mappings and BF16 outputs.
   Per-request hashes bind this execution to the independently checked E1 reference.
 - The `rtx5090-csa` FlashGPU-Sim build executes a cold resident prefix starting

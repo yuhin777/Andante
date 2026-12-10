@@ -1,147 +1,64 @@
 # Reproducing the cycle estimates
 
-This executable arithmetic accompanies the [derivation](analysis.md). Copy the single Python 3 block into a temporary file and run it with the standard library. It consumes no measurements and generates no repository artifacts. Use the default constants for the tables. A step is one core clock shared by the cluster.
+## Replay-calibrated CSA model
 
-The scheduler follows the critical core, using the service class for the participating cores throughout each interval. Equal work per core is exact for the tabulated MSA shapes. CSA positions differ slightly across cores. Compute every local sequence, charge the nominal number of contenders even for the last straggler and take the maximum for each arm. `B` is the matched native schedule. `S` serializes the new producer with the consumer. `X` overlaps them. `F` replaces native indexing by its ideal issue or independent-cold-read floor in the same serial schedule. This deliberately aggressive sensitivity omits all native reduction and selection overhead.
+Use this path for the [executable native and IDX schedules](supported_instructions.md#44-executable-csa-schedule). The cost model from PR #45 remains available below to explain the change in assumptions. Its retained-batch Top-512 estimate does not price the new global radix search.
 
-```python
-LD, ST, CTL = 40, 56, 96
-MERGE = 7168
+Run the [E12 replay matrix](../../experiments/level3-rtl/e12-kernel-performance/csa/) with `--suite calibration` to regenerate the production pairs, two edge controls and the single-core holdouts. Run `--suite all` for the additional scheduling and input controls. Point the model at a fresh directory containing only the completed cases from one build.
 
+Both arms on a two-core cluster use four native FMA PEs, one shared DIV/SQRT PE, four conversion PEs and four miscellaneous PEs per core. The one- and four-core builds use full width. Refit the gap and drain after changes to the request, writeback or memory paths. Even common attention can contend differently with the two producers. Keep earlier traces separate and compare matched instruction, input and output hashes before attributing a cycle change to hardware.
 
-def div(x, y):
-    return (x + y - 1) // y
-
-
-def dma(lines, d):
-    return lines * d + 16 if lines else 0
-
-
-def train(n, load, use):
-    return load + (n - 1) * max(load, use) + use if n else 0
-
-
-def scan(mode, live, rows, lanes, d, slots=2, merge=MERGE):
-    # Excludes the explicitly serialized CTL per submission.
-    msa = mode == "M"
-    lines = 8 * div(rows, 8) + div(rows, 16) if msa else 72
-    export = 36 * (div(rows, 2) if msa else 16)
-    if not live:
-        return export
-    groups = div(live, 16)
-    work = 16 + 32 * div(rows, lanes) if msa else 138 + 32 * (64 // lanes)
-    load = dma(17, d)
-    step = max(load, work) if slots == 2 else load + work
-    first = dma(lines, d) + load + work
-    end = first + (groups - 1) * step
-    if msa:
-        return end + 36 * rows + export
-    # Charge the entire reservation, even on direct append or a short tail.
-    assert merge <= 16 * step
-    done = 0
-    for start in range(0, groups, 16):
-        close = first + (min(start + 16, groups) - 1) * step
-        done = max(done, close) + merge
-    return done + export
-
-
-def native(mode, live, rows, p, d):
-    blocks = div(live, 128)
-    if mode == "M":
-        w = div(rows, 8)
-        setup = dma(8 * w + div(rows, 16), d) + w * (ST + 16)
-        use = 32 + 2 * ST + 96 + w * (2048 // p + 8 * LD + 128 + 192)
-        return CTL + setup + train(blocks, dma(136, d) + 32, use) + 36 * div(rows, 2)
-    use = (dma(136, d) + 32 + 10 * ST + 224 + 2 * 32
-           + 16384 // p + 64 * LD + 1024 + 64 * 8 * 24)
-    return CTL + dma(72, d) + blocks * use + div(live, 256) * 8 * MERGE + 576
-
-
-def attention(mode, rows, p, d):
-    # The study shapes always have 16 MSA blocks or 640 CSA entries.
-    if mode == "M":
-        phase = train(4, dma(128, d) + 16, 4096 // p + 32)
-        block = 2 * phase + 48 * LD + 256 * (32 + 12)
-        return rows * (128 + dma(64, d) + 16 * block + dma(128, d))
-    raw = dma(256, d) + 16 * 8
-    qk = train(40, raw, 8192 // p + 32 * (128 + 32))
-    pv = train(40, raw, 8192 // p + 16 * (512 + 32))
-    windows = 80 * (3 * LD + ST) + 64 * LD
-    batch = dma(256, d) + qk + pv + windows + 1280 * 34 + dma(514, d)
-    return 128 + dma(644, max(d, 16)) + 640 * 8 + 4 * batch
-
-
-def pair(a, ax, i, ix):
-    # Consume at the mixed rates until one stage finishes.
-    if ax <= ix:
-        return ax + div((ix - ax) * i, ix)
-    return ix + div((ax - ix) * a, ax)
-
-
-def predict(mode, n, p, kib, decode=False, rows=32, lanes=None,
-            slow=1, slots=2, merge=MERGE):
-    assert mode in ("M", "C") and (n, p) in ((4, 4), (2, 2))
-    assert rows in (8, 16, 32) and kib in (32, 128, 512)
-    lanes = p if lanes is None else lanes
-    assert lanes in (1, 2, 4) and lanes <= p and (mode == "M" or lanes >= 2)
-    H = kib * 1024
-    msa = mode == "M"
-    active = 1 if decode and not msa else n
-    r = rows if msa and not decode else 1
-    d = max(4, 2 * active) * slow
-    dx = 4 * active * slow
-    a = attention(mode, r, p, d)
-    ax = attention(mode, r, p, dx)
-    results = []
-    for core in range(active):
-        if msa:
-            jobs = [H - 128] * ((4 // n) * (1 if decode else 128 // r))
-        elif decode:
-            jobs = [H // 4]
-        else:
-            jobs = [(q + 1) // 4 for q in range(H - 128 + core, H, n)]
-        t = len(jobs)
-        b = s = floor = mixed = fixed = 0
-        for j, live in enumerate(jobs):
-            i = scan(mode, live, r, lanes, d, slots, merge)
-            ix = scan(mode, live, r, lanes, dx, slots, merge)
-            b += native(mode, live, r, p, d) + a
-            s += CTL + i + a
-            lines = 17 * div(live, 16) + (8 * div(r, 8) + div(r, 16) if msa else 72)
-            issue = div(live, 32) * (div(r, 8) if msa else 8) * 512 // p
-            floor += max(issue, 2 * active * lines) + a
-            if j == 0:
-                fill = i
-            else:
-                mixed += pair(a, ax, i, ix)
-                fixed += max(ax, ix)
-        x = CTL * t + fill + mixed + a
-        results.append((b, s, x, floor, CTL * t + fill + fixed + a,
-                        fill, mixed, a, t, ax))
-    return tuple(map(max, zip(*results)))
-
-
-for mode in ("M", "C"):
-    for n in (4, 2):
-        for decode in (False, True):
-            for kib in (32, 128):
-                b, s, x, f, fixed, *stages = predict(mode, n, n, kib, decode)
-                print(mode, n, "D" if decode else "P", kib, b, s, x,
-                      round(b / x, 3), round(f / x, 3), fixed, *stages)
-        for w in ([1, 2, 4] if mode == "M" else [2, 4]):
-            if w <= n:
-                print("width", mode, n, w, predict(mode, n, n, 128, lanes=w)[2])
-        for opt in (dict(slots=1), dict(slow=2)):
-            print("variant", mode, n, opt, predict(mode, n, n, 128, **opt)[:3])
-        if mode == "M":
-            for r in (8, 16, 32):
-                print("rows", n, r, predict(mode, n, n, 128, rows=r)[:3])
-        else:
-            print("long", n, predict(mode, n, n, 512)[:3])
-            print("long sensitivity", n, predict(mode, n, n, 512, lanes=2)[2],
-                  scan(mode, 131072, 1, n, 4*n), attention(mode, 1, n, 4*n))
+```sh
+python3 experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py --csa-rtl "$RUNS"
+python3 experiments/level3-rtl/e12-kernel-performance/csa/timing.py "$RUNS" --json
 ```
 
-The final four fields are summed mixed time, isolated final attention, job count and mixed-rate attention time. The preceding field is isolated first scan. Separate column maxima in CSA are diagnostics, so rounded stage sums need not reproduce a maximum if different cores dominate. The `fixed` column retains mixed service for the whole pair. The `slow` option dilates request spacing while holding arithmetic constant. The `slots=1` option serializes Key refill and use. For `lanes < P` mask unused physical lanes. Keep the native machine and its attention unchanged.
+The [trace reader](../../experiments/level3-rtl/e12-kernel-performance/csa/timing.py) checks file hashes, validation results, causal Key counts, native packet counts, IDX read, rank, merge, publication and dot counts, common K16 work and stage ordering. It compares runs only at equal input hashes, software sources, host oracle, linked attention bytes, active positions and cluster size. Serialized and overlapped IDX use the same simulator binary. The matrix archives the RTL file-list hashes, packaged Vortex hash and executable identities in `build.json`. The one-core P=4 replay isolates software choices. Use the production two- and four-core runs for cluster comparisons. The measurement includes the fixed AXI stalls specified by the replay. It gives cycles at one common clock, without a frequency or power assumption.
 
-The model is scoped to prepared E12-sized inputs and the indicated long-context sensitivity, with all lists full. It uses padded native 128-Key work on a CSA tail. The empty-scan path in `scan` describes publication only. Tiny jobs, diagnostic mode, partial attention panels, extra CTA transitions and actual cache hits require the event accounting in the [validation plan](verification.md).
+### Observed boundaries
+
+- `launch` covers core enable through the cluster completion and memory drain. It includes software setup, score spill, selected-ID diagnostics, result writes, CTA transitions and idle-hart participation. Host fixture generation, IRAM preload, upstream projections, cache compression and host readback lie outside this interval.
+- `sparse` spans the first accepted native or IDX K64 beat through the final accepted attention output or LSE store at the core's global interface, inclusive. Take the earliest start and latest end over active harts. Keep the later memory drain in `launch`. A score-only case has no sparse output endpoint.
+- Native `score` spans the owner's row setup through the score-ready marker after all worker fences. `mma_span`, optional `reader_span` and `worker_span` overlap. The producer span ends at return after the MMA drain. The reader span ends at its final join code. The worker span runs from the first ready packet to the last worker’s global-fence issue. The owner’s score-ready marker also includes fence completion and the final join. `topk` covers the selector call. The probe also counts actual cycles in which a worker launches FP work while a K64 beat transfers, a window is busy, or both. No interval union is inferred by summing the spans.
+- IDX `score_select` runs from the first dot to the actual final list acknowledgement. The wait-return marker can lag a completed publication. Report the admit, Key, dot, rank, selector close and merge, SMEM grant, acknowledgement and arrival spans for each job. The K16 and IDX K64 simultaneous-fire count measures a stricter event than attention and scan lifetimes overlapping. The intersection is time with both stages live. Only a paired comparison measures clocks saved.
+- In both arms, `attention` starts at the common routine and ends at its return marker. It partitions exactly into setup/translation and four batches of QK, softmax including LSE and normalization, PV, and output including loop control. PC markers use issue edges and half-open intervals. The final sparse store can precede the return marker.
+
+For a causal sequence, measure `B` on native hardware, `S` with serialized IDX and `X` with one-job lookahead. Report `B/S`, `S/X` and `B/X` at identical boundaries. A single-row decode has no next job. Only the normal IDX entry is measured for decode. It skips lookahead after a last-row branch. Recompute both arms whenever the shared consumer changes.
+
+### Forecast from two measured waves
+
+For each context and each cluster configuration, run two consecutive rows per hart. Let `d` be the hart's first K64 offset from the earliest cluster K64, `F` the time from that hart's first K64 to its first attention start, `G` the interval between its two attention starts, and `D` the interval from its second attention start through its last output acceptance. For `t` rows per hart the prediction in sparse clocks is
+
+```text
+T(t) = max_h [ d_h + F_h + (t − 1) G_h + D_h + adjustment_h ]
+```
+
+Each arm gets its own measured fill, gap and drain. In particular `G_X` already contains concurrent memory contention and any exposed tail of the next scan. The first join includes submission of the second job. The final join skips submission, so repeating only that terminal gap would omit the cost of later submissions. Estimate a submission from the difference of the first and second join-return to ID-export intervals. Add `(t−2)` times that estimate to X. Never apply a second overlap credit. With two rows per hart, the model must reproduce the measured sparse interval exactly. This identity checks the timing boundaries only. Use a separate three-row P=4 single-core run at 128 Ki to test each two-row fit against a measured interior interval. It tests short-run extrapolation on that geometry. Cluster skew and longer cache histories remain outside that check.
+
+For the last 128 queries at 32 or 128 Ki, recompute `J=floor((q+1)/4)` at every position. All rows still issue the same number of 64-Key native panels. Scale the observed Top-512 interval by the ratio of live eight-Key vector counts. On IDX scale the observed first-to-last dot span by the change in 16-Key group count. Limit any saving to the part of the scan exposed after the previous attention. Use the first measured row for fill and the second for steady state. Leave the common consumer at its observed service. The calibration predicts a repeated two-wave schedule. It does not capture a change in score distribution, digit cutoff, cache state, inter-hart skew or later-wave contention. Keep a continuous 128-query run separate from this forecast. A change of geometry, AXI service, precision or workload requires new anchors.
+
+Calibrated numbers, per-case event traces and validation artifacts belong in the main checkout's local E12 results. No fitted cycle or speedup constant is an input to the checked-in model.
+
+## Analytical reference from PR #45
+
+Run the [Python 3 model](../../experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py) from the repository root. It uses only the standard library and writes analytical predictions to standard output. No timing measurements are inputs.
+
+```sh
+python3 experiments/level3-rtl/e12-kernel-performance/openbpu4_cycles.py
+```
+
+The model checks the [FP schedule](analysis.md#scalar-service) against a separate issue-by-issue recurrence. It tracks each chain's next readable edge and each of eight tags' first free edge. It also checks direct append and the first cutoff batch in Top-512, equal consumer savings in both serialized arms and the absence of overlap for one job. These are formula checks. The [verification plan](verification.md) describes the RTL and kernel evidence needed to replace the assumptions.
+
+### Reading the analytical output
+
+- `M` and `C` denote MSA and CSA. The next fields are core count (also native dot width), prefill `P` or decode `D`, and final context in Ki tokens. Times are integer core clocks.
+- `B`, `S` and `X` give matched native, serialized IDX and overlapped IDX time. `F` replaces native indexing with its padded issue or independent cold-read floor, whichever is larger. It omits all native reduction and selection overhead. `fixed` keeps both clients at mixed service throughout a pair.
+- `fill`, `mixed`, `a`, `t` and `ax` give isolated first scan, sum of mixed pairs, isolated last attention, jobs per core and mixed-rate attention. The model evaluates each core's causal sequence, charges the nominal contender count through the last job and returns a maximum for each column. CSA diagnostic maxima may come from different cores.
+- `B/X`, `F/X` and `S/X` isolate the three [comparisons](analysis.md#6-fill-steady-state-and-drain). `0cdb125 B, X` uses the old one-outstanding RTL's single-warp issue gaps. `historical B, X` uses the former 18/38/12/8 per-instruction estimates. Both sensitivities keep the **same revised software**, including vectorized native selection.
+- `width`, `variant`, `rows` and `long` correspond to the [sensitivity study](analysis.md#sensitivity). A narrower logical Indexer repacks lane indices and reduction routing and issues more chunks. Native dots and attention retain the physical width. Merely masking physical lanes would drop work. A single slot serializes Key refill and use. `slow=2` doubles request spacing.
+
+### Scope of the reference
+
+`wave` prices one full-width homogeneous batch from first issue to the next usable execute slot. `predict` selects `fpga_wave` at `P=2`. The FPGA divider uses eight clocks per independent vector and writes at 42. A serial dependent issues at 44 on the two-clock grid. Every other class retains the full-width schedule. The model checks both against issue-by-issue recurrences. Historical and single-entry sensitivities retain their original physical widths. `software` groups independent chains and charges explicit drains between batches. `native` and `attention` use the same prices in every arm. `scan` retains the dedicated IDX rates. `predict` combines the stages using the [mixed-service rule](analysis.md#6-fill-steady-state-and-drain). Change issue cadence, completion gaps, buffering or workload grouping only with corresponding changes to the schedule and its checks. A smaller tag table may require splitting batches.
+
+The study covers prepared E12-sized inputs and the 512 Ki sensitivity with full winner lists. Native CSA pads its last 128-Key panel for compute and selects only live ranks. The empty-scan branch describes publication only. Tiny jobs, the reduced E14 diagnostic, partial attention panels, extra CTA transitions and cache hits require separate event accounting.

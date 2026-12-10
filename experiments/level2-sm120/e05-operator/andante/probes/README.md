@@ -1,6 +1,6 @@
 # Independent SM120 probes
 
-On an idle RTX 5090 with CUDA 13.2, Python 3 and the toolkit on PATH, expose only the target GPU. Run the following command from this directory with an empty destination outside the source tree.
+Expose one idle GPU matching the SM120 model. With CUDA 13.2 and Python 3 on `PATH`, run from this directory with an empty destination outside the source tree.
 
 ```sh
 bash run.sh /absolute/path/to/output

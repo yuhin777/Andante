@@ -6,10 +6,10 @@ trace and a [sector cache](../../hardware/cache.hpp).
 The [replay driver](../../../../experiments/level2-sm120/e05-operator/andante/replay/)
 runs on a CPU. Full-size timing consumes prevalidated IDs. Validate the
 actual ranks, IDs, translation, BF16 output and FP32 LSE separately with
-the [functional checks](functional.md). A trace records the timing of the
-software component that can run on an RTX 5090. No device runs the proposed
-Indexer. Small FlashGPU-Sim runs exercise instruction behavior, admission,
-publication and wave sequencing separately.
+the [functional checks](functional.md). The trace measures only the native
+software component. The model predicts Indexer timing. Small FlashGPU-Sim
+runs exercise instruction behavior, admission, publication and wave
+sequencing separately.
 
 ## Inputs and timing boundaries
 

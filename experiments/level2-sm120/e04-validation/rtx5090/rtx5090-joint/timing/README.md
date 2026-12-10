@@ -1,6 +1,6 @@
 # RTX 5090 timing controls
 
-Build each short program with the same native CUDA 13.2 toolkit on the RTX 5090. Use shared CUDA runtime linkage and include both PTX and machine code, so exactly the same executable can run against the release simulator. Save the executable digest and the three staged profile files for each replay. Compile with each source's own name. [Release build, observer and replay commands](../release-forward.md)
+Build each probe with the same native CUDA 13.2 toolkit. Use shared CUDA runtime linkage and include both PTX and machine code, so exactly the same executable can run against the release simulator. Save the executable digest and the three staged profile files for each replay. Compile with each source's own name. [Release build, observer and replay commands](../release-forward.md)
 
 ```bash
 mkdir "$OUT/images"

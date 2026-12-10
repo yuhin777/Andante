@@ -4,6 +4,14 @@ Keep Verilator workload configurations and paired timing reports here. Select ve
 
 For baseline and Andante, record the three timestamps, both elapsed cycle counts, and each design’s clock when converting to time. Identify the sparse-path ratio and its tested scale for any E15 comparison.
 
+## OpenBPU4 scalar execution
+
+Use the [SIMT microbenchmarks](simt-fpu/) for matched instruction streams and tag sensitivity on the eight-lane core. The [analytical model](openbpu4_cycles.py) estimates prepared-input operator costs under the [documented schedules](../../../doc/andante-openbpu4/analysis.md). Neither exercise supplies complete-operator timing.
+
+## OpenBPU4 CSA
+
+Use the [executable native and IDX replays](csa/) to measure prepared-input CSA, including exact 64-head selection and the shared BF16 consumer. The [calibration procedure](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) separates the observed launch, sparse interval and two-wave extrapolation. The earlier analytical CSA schedule remains available for comparison.
+
 ## Paired operator replays
 
 At final context lengths of 32 and 128 Ki original tokens, run the following cases on the fastest legal two-native-core schedule and on Andante. Use the same sequence positions and causal bounds for both. A prefill case uses the last 128 consecutive queries of one sequence. A decode case starts with a populated cache and computes only the final query. Report completed query positions over all required heads. Keep independent-sequence throughput as a separate measurement.
@@ -21,7 +29,7 @@ Start complete-operator timing at preparation for the new queries and cache upda
 
 For the gather-only control, replay the same recorded DeepSeek CSA Top-512 lists, page tables, KV layout and local windows through the kernel and the existing DXA. Program descriptor slots for the source layouts before the timed gather. Check every accepted copy against the reference physical slot, source element coordinate, destination panel and byte count. The compressed global pool and the contiguous logical local window use their respective page tables. Split a window at physical discontinuities. For MiniMax, check 128-token block expansion, the forced local block and the causal tail.
 
-One reproducible input is the archived RTX 5080 capture `csa-sm120-20261129T082233Z`, using the last 128 query rows of `h128k.jsonl` with its `h128k.inputs` manifest and page maps. In the recorded winner order the 65,536 global IDs form 64,507 physically consecutive runs when counted separately per row. A run continues if the next physical slot is exactly the previous slot plus one. These are slot-locality counts. Descriptor extent, data and scale layout, and the destination panel determine which copies the kernel can combine.
+One reproducible input is the archived capture `csa-sm120-20261129T082233Z`, using the last 128 query rows of `h128k.jsonl` with its `h128k.inputs` manifest and page maps. In the recorded winner order the 65,536 global IDs form 64,507 physically consecutive runs when counted separately per row. A run continues if the next physical slot is exactly the previous slot plus one. These are slot-locality counts. Descriptor extent, data and scale layout, and the destination panel determine which copies the kernel can combine.
 
 For the [area and reuse comparison](../e13-ppa/README.md), record how many ready queries share the same physical index Key stream, L2-to-indexer bytes versus DRAM bytes, and the first and last publication and consumption times. Count distinct copies within a group, including scales. For MSA also record the number of queries consuming each *selected attention* panel, useful BF16 M rows per issued MMA, and actual MMA count. Queries can share the candidate scan and still select disjoint KV blocks. For CSA, trace the final input tile, last retained merge, ID reorder, slot fill, target SMEM grants, local barrier and first panel readiness. Attribute stalls on a full FIFO, both occupied result slots and an unavailable merge engine separately.
 

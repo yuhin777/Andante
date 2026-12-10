@@ -35,8 +35,6 @@
 
 每推进 4 个历史 token，产生一个压缩 KV 条目。官方参考 `Indexer` 模拟 FP4 Q/K 评分，主 `sparse_attn_kernel` 按全局入选条目和局部窗口索引做 gather，采用 BF16 输入、FP32 累加。与 QSA 同样选择 512 项时，CSA 读取 512 个压缩向量，QSA 则展开最多 512 个原始 KV 块。测原生 FP4 指令性能时需要使用优化后端。V4 的 HCA 是另一条路径：它做 128 倍压缩并关注全部可见压缩条目，可用于观察省去动态 Top‑k 后的开销。[参考 Indexer 与 CSA/HCA 分支](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/model.py) · [attention kernel](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/kernel.py) · [发布配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/inference/config.json)
 
-单 SM 的双单元配置、容量–流量前沿、RTX 5080 gather 计数与逐组交付节拍见 2026-11-30 本地实验归档中的《V4 CSA 的 Orojenesis 分析》。
-
 ### DeepSeek‑V4.1‑Flash CSA2
 
 长 prompt 的 prefill 以 encoder 为主。按从 0 开始的层号，encoder 的第 2、8、14 层生成索引。可选第 2–7 层作为一组：第 2 层用 FP4 量化的 index Q/K 选出 Top‑k，第 3–7 层复用这些索引。六层分别执行 attention，一组只计一次选取。官方参考 attention kernel 按 `topk_idxs` 读取 BF16 Q/KV，以 FP32 累加；发布模型的全局主 KV 缓存采用 FP4 存储。实验记录需分别注明缓存格式和计算精度。[模型与缓存说明](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) · [各层配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/config.json) · [Indexer 与复用逻辑](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/model.py) · [attention kernel](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/inference/kernel.py#L305-L361)

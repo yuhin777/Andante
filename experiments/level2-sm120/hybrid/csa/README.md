@@ -3,7 +3,7 @@
 Use this entry point for the [common SM120 model](../../../../model/hybrid/workloads/csa/).
 The code has no dependency on another PR checkout. A prediction requires
 verified workload captures and independent calibrations. Keep inputs,
-generated outputs and machine records outside source control. All paths
+generated outputs and run records outside source control. All paths
 below are absolute unless explicitly relative to the checkout.
 
 ## Predict from frozen inputs
@@ -51,8 +51,8 @@ Keep the study records for input hashes, raw validation and attribution.
 
 ## Replay an existing collection
 
-Start at the repository root on a little-endian Linux CPU host with Python
-3.10 or newer, Bash and a C++17 compiler. Python assertions must be enabled.
+Run from the repository root on little-endian Linux with Python 3.10 or
+newer, Bash and a C++17 compiler. Enable Python assertions.
 Set `A` to the experiments directory in the main checkout, or a read-only
 mirror with the relative paths below. Set `R` to new scratch space.
 The CPU replay needs no CUDA installation when using completed prefix logs.
@@ -118,7 +118,7 @@ python3 -B "$D/replay/test_diagnostics.py"
 bash tools/flashgpu-sim/andante-sm120/tests/check.sh --long
 ```
 
-Also run the [address and vector-store controls](../../e04-validation/rtx5090/csa/#1-build-and-replay-on-a-linux-cpu-host).
+Also run the [address and vector-store controls](../../e04-validation/rtx5090/csa/#1-build-and-replay-in-the-simulator).
 For the two-CTA real-data check, first follow the [panel build and tail tests](../../../../tools/flashgpu-sim/andante-sm120/attention/)
 with `BUILD=$R/build` and `OUT=$R/tail`. Reuse its two-panel object.
 Place the inputs at the following paths or link them there in the fresh
@@ -144,12 +144,11 @@ Omitting `--fresh` checks the original calibration evidence only.
 ## Hardware collection and input slots
 
 Keep the archival names below as input slots in a separate collection root.
-They identify the reference experiment. Preserve actual run dates and
-machine identities in the new records. Never overwrite a historical run.
+Record the actual run date and environment separately. Never overwrite a historical run.
 Linux symlinks can map collection directories into these slots. Use the
 [functional manifest contract](../../../../model/hybrid/workloads/csa/functional.md)
 and [calibration split](../../../../model/hybrid/workloads/csa/baseline.md).
-Collect on an idle RTX 5090 with the pinned [Level 1 environment](../../../level1-rtx5090/).
+Use the pinned [Level 1 environment](../../../level1-rtx5090/) on an idle GPU matching the model.
 Keep raw samples, clock telemetry, profiler exports, source revisions and
 the build evidence. No performance-counter permission is required.
 
@@ -214,7 +213,7 @@ For E1 through E3 use B32 at 128K and 512K with the same Q1024 matrix
 records. Each path below starts at
 `$A/level1-rtx5090/EXPERIMENT/results/20261204-pr25-39ce381/`.
 Set `E1=$PWD/experiments/level1-rtx5090/shared-baseline` and use
-`PYTHONPATH=$E1:$FI` on the GPU host.
+`PYTHONPATH=$E1:$FI` for native runs.
 
 - `e1-scoring/data/b32-hKk.json` comes from the [single-pass control](../../../level1-rtx5090/e1-scoring/)
   with `FLASHINFER_SRC=$FI`, `CUDA_HOME` set, its `build.sh` and
@@ -270,7 +269,7 @@ Install each generated stage directory under the main checkout's
 `experiments/level2-sm120/STAGE/results/RUN_ID/`. Keep one run ID across
 E4–E8. When using `--runs`, copy the independent replay directory to
 E5 as well. Preserve the original archive and the profile, build receipts,
-jobs, host identities and logs. The self-contained E5 `REPORT.html` and companion `REPORT.md` combine the validation
+jobs, run records and logs. The E5 `REPORT.html` and `REPORT.md` combine the validation
 tables, graph intervals, attribution, finite-resource counters, two vector
 figures, uncertainties and break-even conditions. Every stage has a
 `summary.json`, `record.json`, `RUN.md`, `tables.md` and separate CSV tables.

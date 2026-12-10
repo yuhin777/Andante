@@ -15,4 +15,4 @@ Record the measured or predicted quantities, units, timing boundaries, correctne
 
 ## Artifacts
 
-Link the input configuration, raw output, and analysis behind the reported values. For remote artifacts, include the host, run directory, and filenames.
+Link the input configuration, raw outputs and analysis files for each reported value. Include the full location of remote artifacts in the local record.

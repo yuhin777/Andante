@@ -1,4 +1,4 @@
-# E4 · Complete CSA on RTX 5090
+# E4 · Validate the RTX 5090 CSA model
 
 This protocol checks the [hybrid software baseline](../../../../../model/hybrid/workloads/csa/service.md).
 It keeps three independent inputs separate. A functional trace supplies the
@@ -9,13 +9,13 @@ supply the verification cases.
 Use an absolute, new run directory under the main checkout's
 `experiments/level2-sm120/e04-validation/results/<run-id>/`. Preserve the
 source revisions, build hashes, environment, commands and results there.
-Use separate scratch directories on the simulator and GPU hosts. Copy the
-outputs into the same local run before removing scratch.
+Use separate scratch directories for simulation and native execution.
+Collect both sets of outputs before removing scratch.
 
-## 1. Build and replay on a Linux CPU host
+## 1. Build and replay in the simulator
 
 Follow the [publication prerequisites](../../../../../tools/flashgpu-sim/rtx5090/README.md#build-the-publication-runtime).
-Use Python 3.10 or newer. Set `FI` to FlashInfer at
+Use Linux and Python 3.10 or newer. Set `FI` to FlashInfer at
 `4f3c43cf9029a5028fb0b8e039e91f75b44d6fee` with its submodules.
 Set `OBJECT` to the registered `attention.o`, `CAP` to the full
 [seed-713 capture](../sparse/), and `HOLDOUT` to the
@@ -90,12 +90,12 @@ nvcc -std=c++17 -O3 -cudart shared -gencode arch=compute_120a,code=sm_120a \
 )
 ```
 
-## 2. Execute and measure on an RTX 5090
+## 2. Measure native execution
 
 Use the [Level 1 environment](../../../../level1-rtx5090/) with the same
 FlashInfer revision, PyTorch 2.13.0+cu130, Triton 3.7.1, pynvml and NumPy.
-Run on an idle board without concurrent benchmarks. Leave Python assertions
-enabled. Set `R` to an existing absolute run directory on this host.
+The collector checks for the full 170-SM configuration. Use an idle GPU,
+keep Python assertions enabled and set `R` to an existing absolute run directory.
 
 ```bash
 C="$PWD/experiments/level2-sm120/e04-validation/rtx5090/csa"

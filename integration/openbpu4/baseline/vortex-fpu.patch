@@ -1,0 +1,320 @@
+diff --git a/hw/rtl/fpu/VX_fcvt_unit.sv b/hw/rtl/fpu/VX_fcvt_unit.sv
+--- a/hw/rtl/fpu/VX_fcvt_unit.sv
++++ b/hw/rtl/fpu/VX_fcvt_unit.sv
+@@ -370,6 +370,16 @@
+         end
+     end
+ 
++    // Test tininess at full F32 precision before the subnormal shift costs
++    // a bit. A midpoint can pack as min-normal and still be tiny.
++    wire f2f_nearest_s4 = (frm_s4 == INST_FRM_RNE) || (frm_s4 == INST_FRM_RMM);
++    wire f2f_away_s4 = (frm_s4 == INST_FRM_RUP && !input_sign_s4)
++                    || (frm_s4 == INST_FRM_RDN &&  input_sign_s4);
++    wire f2f_promote_s4 = (&fp_trunc_s4[F32_MAN-1:0]) && fp_guard_s4
++                        && ((f2f_nearest_s4 && aligned_mant_s4[S_MAN_WIDTH-F32_MAN-3])
++                         || (f2f_away_s4 && sticky_red_s4));
++    wire f2f_promote_s5;
++
+     // Stage 4 -> Stage 5
+     wire is_itof_s5, is_ftoi_s5, is_f2f_s5, is_signed_s5, is_int64_s5, input_sign_s5, mant_is_zero_s5, src_d_s5, dst_d_s5;
+     wire f2f_uf_s5, f2f_of_s5;
+@@ -381,14 +391,14 @@
+     wire signed [S_EXP_WIDTH-1:0] unpacked_exp_s5;
+ 
+     VX_pipe_register #(
+-        .DATAW (11 + INST_FRM_BITS + $bits(fclass_t) + 2 + S_MAN_WIDTH + SUPER_EXP + S_EXP_WIDTH),
++        .DATAW (12 + INST_FRM_BITS + $bits(fclass_t) + 2 + S_MAN_WIDTH + SUPER_EXP + S_EXP_WIDTH),
+         .DEPTH (LATENCY > 1)
+     ) pipe_reg5 (
+         .clk      (clk),
+         .reset    (reset),
+         .enable   (enable && mask_pipe[LATENCY-3]),
+-        .data_in  ({is_itof_s4, is_ftoi_s4, is_f2f_s4, is_signed_s4, is_int64_s4, input_sign_s4, mant_is_zero_s4, src_d_s4, dst_d_s4, f2f_uf_s4, f2f_of_s4, frm_s4, fclass_s4, round_sticky_bits_s4, pre_round_abs_s4, final_exp_s4, unpacked_exp_s4}),
+-        .data_out ({is_itof_s5, is_ftoi_s5, is_f2f_s5, is_signed_s5, is_int64_s5, input_sign_s5, mant_is_zero_s5, src_d_s5, dst_d_s5, f2f_uf_s5, f2f_of_s5, frm_s5, fclass_s5, round_sticky_bits_s5, pre_round_abs_s5, final_exp_s5, unpacked_exp_s5})
++        .data_in  ({is_itof_s4, is_ftoi_s4, is_f2f_s4, is_signed_s4, is_int64_s4, input_sign_s4, mant_is_zero_s4, src_d_s4, dst_d_s4, f2f_uf_s4, f2f_of_s4, f2f_promote_s4, frm_s4, fclass_s4, round_sticky_bits_s4, pre_round_abs_s4, final_exp_s4, unpacked_exp_s4}),
++        .data_out ({is_itof_s5, is_ftoi_s5, is_f2f_s5, is_signed_s5, is_int64_s5, input_sign_s5, mant_is_zero_s5, src_d_s5, dst_d_s5, f2f_uf_s5, f2f_of_s5, f2f_promote_s5, frm_s5, fclass_s5, round_sticky_bits_s5, pre_round_abs_s5, final_exp_s5, unpacked_exp_s5})
+     );
+ 
+     // ======================================================================
+@@ -425,7 +435,9 @@
+ 
+     // ---- Float pack (I2F / F2F), per destination format ----
+     // F32 result, NaN-boxed when XLEN>32. F64 result fills the full width.
+-    wire f32_man_ovf = rounded_abs_s5[F32_MAN + 1];
++    wire f32_man_ovf = f2f_uf_s5 ? rounded_abs_s5[F32_MAN] : rounded_abs_s5[F32_MAN + 1];
++    wire f32_overflow = f2f_of_s5 || (is_f2f_s5 && !dst_d_s5 && f32_man_ovf
++                                      && final_exp_s5 == SUPER_EXP'(254));
+     wire [F32_EXP-1:0] fp32_exp = safe_dst_exp[F32_EXP-1:0] + F32_EXP'(f32_man_ovf);
+     wire [F32_MAN-1:0] fp32_man = f32_man_ovf ? '0 : safe_rounded_abs[F32_MAN-1:0];
+     wire [31:0] fp_32_res = {rounded_sign_s5, fp32_exp, fp32_man};
+@@ -444,6 +456,11 @@
+         // Canonical specials for F2F (NaN/Inf/Zero propagation in float domain)
+         wire [31:0] f2f_qnan_32 = 32'h7FC00000;
+         wire [31:0] f2f_inf_32  = {rounded_sign_s5, 8'hFF, 23'd0};
++
++        wire saturate = (frm_s5 == INST_FRM_RTZ)
++                     || (frm_s5 == INST_FRM_RDN && !rounded_sign_s5)
++                     || (frm_s5 == INST_FRM_RUP &&  rounded_sign_s5);
++        wire [31:0] overflow_32 = saturate ? {rounded_sign_s5, 31'h7F7FFFFF} : f2f_inf_32;
+ 
+         wire [63:0] f2f_qnan_64 = 64'h7FF8000000000000;
+         wire [63:0] f2f_inf_64  = {rounded_sign_s5, 11'h7FF, 52'd0};
+@@ -468,8 +485,8 @@
+             else if (is_zero_src)
+                 dst_r = dst_d_s5 ? `VX_CFG_XLEN'(f2f_zero_64)
+                                  : ((`VX_CFG_XLEN > 32) ? {{(`VX_CFG_XLEN-32){1'b1}}, input_sign_s5, 31'd0} : `VX_CFG_XLEN'({input_sign_s5, 31'd0}));
+-            else if (f2f_of_s5) // FCVT.S.D overflow -> F32 inf
+-                dst_r = (`VX_CFG_XLEN > 32) ? {{(`VX_CFG_XLEN-32){1'b1}}, f2f_inf_32} : `VX_CFG_XLEN'(f2f_inf_32);
++            else if (f32_overflow)
++                dst_r = {{(`VX_CFG_XLEN-32){1'b1}}, overflow_32};
+             else
+                 dst_r = normal_dst;
+         end
+@@ -500,7 +517,8 @@
+     // all-ones magnitude (e.g. 2^32-1 rounding up to 2^32).
+     wire round_carry_out_s5 = (rounded_abs_s5 == '0) && (|pre_round_abs_s5);
+     wire f2i_u32_pos_ovf = !is_signed_s5 && !is_int64_s5 && !input_sign_s5
+-                         && ((unpacked_exp_s5 >= S_EXP_WIDTH'(32)) || round_carry_out_s5);
++                         && ((unpacked_exp_s5 >= S_EXP_WIDTH'(32)) || round_carry_out_s5
++                             || (|safe_rounded_abs[63:32]));
+     wire f2i_u64_pos_ovf;
+     if (`VX_CFG_XLEN == 64) begin : g_f2i_u64pos
+         assign f2i_u64_pos_ovf = !is_signed_s5 && is_int64_s5 && !input_sign_s5
+@@ -513,7 +531,8 @@
+     wire f2i_s64_pos_ovf, f2i_s64_neg_ovf, f2i_u64_neg_ovf;
+     if (`VX_CFG_XLEN == 64) begin : g_f2i_64ovf
+         assign f2i_s64_pos_ovf = is_signed_s5 && is_int64_s5 && !input_sign_s5 && (|rounded_abs_s5[S_MAN_WIDTH-1:63]);
+-        assign f2i_s64_neg_ovf = is_signed_s5 && is_int64_s5 &&  input_sign_s5 && (rounded_abs_s5 > S_MAN_WIDTH'(64'h8000000000000000));
++        assign f2i_s64_neg_ovf = is_signed_s5 && is_int64_s5 &&  input_sign_s5 && ((unpacked_exp_s5 >= S_EXP_WIDTH'(64))
++                                   || rounded_abs_s5 > S_MAN_WIDTH'(64'h8000000000000000));
+         assign f2i_u64_neg_ovf = !is_signed_s5 && is_int64_s5 && rounded_sign_s5 && (|rounded_abs_s5);
+     end else begin : g_f2i_no64ovf
+         assign f2i_s64_pos_ovf = 1'b0;
+@@ -550,7 +569,7 @@
+                 res_val_32 = '0;
+             end else if (f2i_u32_pos_ovf) begin
+                 final_fflags_s5.NV = 1'b1;
+-                res_val_64 = {32'h00000000, 32'hFFFFFFFF};
++                res_val_64 = 64'hFFFFFFFFFFFFFFFF; // RV64 sign-extends WU on overflow too.
+                 res_val_32 = 32'hFFFFFFFF;
+             end else if (f2i_u64_pos_ovf) begin
+                 final_fflags_s5.NV = 1'b1;
+@@ -578,9 +597,9 @@
+             res_val_64 = 64'(fp_dst_res);
+             res_val_32 = fp_dst_res[31:0];
+             final_fflags_s5.NV = f2f_nv_s5;
+-            final_fflags_s5.OF = f2f_of_s5;
+-            final_fflags_s5.UF = f2f_uf_s5 & (|round_sticky_bits_s5);
+-            final_fflags_s5.NX = is_f2f_s5 ? (f2f_nx_s5 | f2f_of_s5 | (f2f_uf_s5 & (|round_sticky_bits_s5)))
++            final_fflags_s5.OF = f32_overflow;
++            final_fflags_s5.UF = f2f_uf_s5 & ~f2f_promote_s5 & (|round_sticky_bits_s5);
++            final_fflags_s5.NX = is_f2f_s5 ? (f2f_nx_s5 | f32_overflow)
+                                            : (|round_sticky_bits_s5);
+         end
+     end
+diff --git a/hw/rtl/fpu/VX_fdivsqrt_unit.sv b/hw/rtl/fpu/VX_fdivsqrt_unit.sv
+--- a/hw/rtl/fpu/VX_fdivsqrt_unit.sv
++++ b/hw/rtl/fpu/VX_fdivsqrt_unit.sv
+@@ -434,7 +434,7 @@
+ 
+     wire signed [CS_BITS:0] W_cv_sum = $signed(Ws_cv) + $signed(Wc_cv);
+     wire [W_BITS-1:0] W_cv = W_cv_sum[W_BITS-1:0];
+-    `UNUSED_VAR (W_cv_sum[CS_BITS:W_BITS])
++    `UNUSED_VAR (W_cv_sum[CS_BITS])
+ 
+     // ---- DIV CONV ----
+     wire [NR_BITS:0] Q_frac = {qb_cv, 1'b0} - {1'b0, {NR_BITS{1'b1}}};
+@@ -463,11 +463,13 @@
+     wire        sticky_div_s = (|Q_rnd[NR_BITS - 26 : 0]) | sticky_div_r;
+ 
+     // ---- SQRT CONV ----
+-    wire              W_neg_sq  = W_cv[W_BITS-1];
++    // With no root offset, W can fall below -2^(W_BITS-1) at FLEN=64.
++    // Keep the full carry-save width for the sign test and restoration.
++    wire              W_neg_sq  = W_cv_sum[W_BITS];
+     wire [W_BITS-1:0] ulp_last  = nro_cv ? W_BITS'(1) : W_BITS'(2);
+     wire [W_BITS-1:0] S_corr    = W_neg_sq ? (DS_cv - ulp_last) : DS_cv;
+ 
+-    wire [W_BITS:0]   W_cv_sx   = {W_cv[W_BITS-1], W_cv};
++    wire [W_BITS:0]   W_cv_sx   = W_cv_sum[W_BITS:0];
+     wire [W_BITS:0]   W_D_sq    = nro_cv ? ({1'b0, DS_cv} - {1'b0, ulp_last})
+                                          : ({DS_cv, 1'b0}  - {1'b0, ulp_last});
+     wire [W_BITS:0]   W_corr_sq31 = W_neg_sq ? (W_cv_sx + W_D_sq) : W_cv_sx;
+@@ -567,7 +569,7 @@
+         .exact_zero_o           (exact_zero)
+     );
+ 
+-    wire sub_carry = abs_rounded[SUPER_MAN];
++    wire sub_carry = act_d ? abs_rounded[SUPER_MAN] : abs_rounded[23];
+     wire norm_carry;
+     if (HAS_D) begin : g_rcarry_d
+         wire rc_d = (abs_rounded == '0) & (sub_man != '0); // 53-bit wrap (F64)
+diff --git a/hw/rtl/fpu/VX_fma_unit_rtl.sv b/hw/rtl/fpu/VX_fma_unit_rtl.sv
+--- a/hw/rtl/fpu/VX_fma_unit_rtl.sv
++++ b/hw/rtl/fpu/VX_fma_unit_rtl.sv
+@@ -150,7 +150,6 @@
+         .exp_i(e_c0), .man_i(m_c0), .clss_o(clss_c0));
+     `UNUSED_VAR ({clss_a0.is_quiet,
+                   clss_b0.is_quiet,
+-                  clss_c0.is_zero,
+                   clss_c0.is_quiet})
+ 
+     // Significands: hidden bit = 1 only for normals, 0 for zero/subnormal/inf/nan
+@@ -162,19 +161,16 @@
+     // Biased exponents — no subnormal LZC adjustment
+     // IEEE 754: subnormal has biased exponent 0 but true exponent = 1 - bias,
+     // so we use biased exponent 1 for subnormals (matching the hidden-bit=0 convention).
+-    // For zero/inf/nan the exponent value doesn't matter (handled by exception path).
++    // The zero product is handled below. Inf/NaN use the exception path.
+     wire signed [EXP_IWIDTH-1:0] exp_a = clss_a0.is_subnormal ? EXP_IWIDTH'(1)
+                                         : clss_a0.is_normal    ? EXP_IWIDTH'(e_a0)
+                                         :                        EXP_IWIDTH'(0);
+     wire signed [EXP_IWIDTH-1:0] exp_b = clss_b0.is_subnormal ? EXP_IWIDTH'(1)
+                                         : clss_b0.is_normal    ? EXP_IWIDTH'(e_b0)
+                                         :                        EXP_IWIDTH'(0);
+-    // MUL's artificial zero addend must never win the prod/c alignment, else a
+-    // product with a negative biased exponent (a representable subnormal) would be
+-    // shifted out and flushed to zero. Use a sentinel exponent below any product
+-    // exponent (-EXP_BIAS <= min exp_prod0); the +-0 addend then aligns away
+-    // harmlessly and the product drives max_exp.
+-    wire signed [EXP_IWIDTH-1:0] exp_c = is_mul ? -$signed(EXP_IWIDTH'(EXP_BIAS))
++    // Any zero addend, including MUL's implicit zero, must align away so a tiny
++    // product retains its full precision. Keep the addend sign for exact zeros.
++    wire signed [EXP_IWIDTH-1:0] exp_c = clss_c0.is_zero      ? -$signed(EXP_IWIDTH'(EXP_BIAS))
+                                         : clss_c0.is_subnormal ? EXP_IWIDTH'(1)
+                                         : clss_c0.is_normal    ? EXP_IWIDTH'(e_c0)
+                                         :                        EXP_IWIDTH'(0);
+@@ -327,7 +323,11 @@
+     // Place C significand aligned with product: implicit-1 at bit (ALN_BITS-2)
+     wire [ALN_BITS-1:0] c_aligned_full = {1'b0, s1_sig_c, {(ALN_BITS-SIG_BITS-1){1'b0}}};
+ 
+-    // Shift the smaller operand right; the larger one passes through unchanged.
++    // Shift by exponent difference. A subnormal can have the larger
++    // exponent yet smaller magnitude. Jam the tail into the shifted
++    // operand's low guard bit before comparing and subtracting. The fixed
++    // operand has at least three trailing zeros, so a tail breaks ties in
++    // the correct direction even under near cancellation.
+     // The full variable shift is split into a coarse stage (high shift bits) and
+     // a fine stage (low FINE_BITS), with a register between them: a single wide
+     // barrel shifter is the FMA's routing-critical path at the F64 width, so two
+@@ -380,7 +380,7 @@
+ 
+         // Fine shift completes the alignment; sticky from the residual low bits.
+         wire [2*ALN_BITS-1:0] fine_sh = a1_coarse >> a1_fine;
+-        wire [ALN_BITS-1:0] shift_out = fine_sh[2*ALN_BITS-1 : ALN_BITS];
++        wire [ALN_BITS-1:0] shift_out = {fine_sh[2*ALN_BITS-1:ALN_BITS+1], |fine_sh[ALN_BITS:0]};
+ 
+         assign aln_sticky  = |fine_sh[ALN_BITS-1:0];
+         assign aln_prod    = a1_prod_ge_c ? a1_fixed  : shift_out;
+@@ -395,7 +395,7 @@
+         // F32: single barrel shifter — not routing-critical, no inter-shift register.
+         wire [2*ALN_BITS-1:0] shift_ext = {shift_in, {ALN_BITS{1'b0}}};
+         wire [2*ALN_BITS-1:0] full_sh   = shift_ext >> shift_amt;
+-        wire [ALN_BITS-1:0] shift_out   = full_sh[2*ALN_BITS-1 : ALN_BITS];
++        wire [ALN_BITS-1:0] shift_out = {full_sh[2*ALN_BITS-1:ALN_BITS+1], |full_sh[ALN_BITS:0]};
+ 
+         assign aln_sticky  = |full_sh[ALN_BITS-1:0];
+         assign aln_prod    = prod_ge_c ? fixed_op : shift_out;
+@@ -450,18 +450,11 @@
+     wire [ACC_BITS-1:0] sub_ab     = {1'b0, s2_aln_prod} - {1'b0, s2_aln_c};
+     wire [ACC_BITS-1:0] sub_mag    = prod_gte_c ? sub_ab : (~sub_ab + ACC_BITS'(1));
+ 
+-    // Effective subtraction: bits shifted out of the smaller operand (s2_sticky)
+-    // lie below the kept window and must BORROW from the magnitude; the residual
+-    // (1 ULP - tail) keeps sticky set. Without this borrow the rounder sees the
+-    // windowed magnitude (too large by up to ~1 ULP), so directed rounding can
+-    // wrongly round the result up — even to infinity (e.g. 1.0 + (-3.4e38), RDN).
+-    wire sub_borrow = s2_eff_sub & s2_sticky;
+-
+     // For subtraction with |C| > |prod|: negate (serial, OK — LZA is slower)
+     wire [ACC_BITS-1:0] acc_sum;
+     wire                acc_sign;
+ 
+-    assign acc_sum  = s2_eff_sub ? (sub_mag - ACC_BITS'(sub_borrow)) : add_result;
++    assign acc_sum  = s2_eff_sub ? sub_mag : add_result;
+     assign acc_sign = s2_eff_sub ? (prod_gte_c ? s2_s_prod : s2_s_c) : s2_s_prod;
+ 
+     // Leading zero count on accumulated result; provides shift count for normalization.
+@@ -657,7 +650,9 @@
+     wire sub_inexact = sub_g | sub_s;
+     wire ftz_flush = result_sub & (SUBNORM_ENABLE == 0);          // FTZ when subnormals disabled
+ 
+-    wire uf_flag = result_sub & sub_inexact & ~is_nan_result & ~is_inf_result;
++    // Detect tininess after rounding at full precision. A carry here can
++    // reach min-normal before the subnormal pack discards another bit.
++    wire uf_flag = result_sub & sub_inexact & ($signed(final_exp_s) <= 0);
+     wire nx_flag = (gen_sub ? sub_inexact : (guard_bit | round_bit | sticky_sum)) & ~is_nan_result & ~is_inf_result;
+ 
+     // On overflow, IEEE/RISC-V picks the magnitude-largest finite vs infinity per
+diff --git a/hw/rtl/libs/VX_async_ram_patch.sv b/hw/rtl/libs/VX_async_ram_patch.sv
+--- a/hw/rtl/libs/VX_async_ram_patch.sv
++++ b/hw/rtl/libs/VX_async_ram_patch.sv
+@@ -275,3 +275,5 @@
+ 
+ endmodule
+ `TRACING_ON
++
++`undef RAM_INITIALIZATION
+diff --git a/hw/rtl/libs/VX_find_first.sv b/hw/rtl/libs/VX_find_first.sv
+--- a/hw/rtl/libs/VX_find_first.sv
++++ b/hw/rtl/libs/VX_find_first.sv
+@@ -28,8 +28,8 @@
+     localparam TL   = (1 << LOGN) - 1;
+     localparam TN   = (1 << (LOGN+1)) - 1;
+ 
+-    wire s_n [TN];
+-    wire [DATAW-1:0] d_n [TN];
++    wire s_n [TN] /* verilator split_var */;
++    wire [DATAW-1:0] d_n [TN] /* verilator split_var */;
+ 
+     for (genvar i = 0; i < N; ++i) begin : g_fill
+         assign s_n[TL+i] = REVERSE ? valid_in[N-1-i] : valid_in[i];
+diff --git a/hw/rtl/libs/VX_pipe_register.sv b/hw/rtl/libs/VX_pipe_register.sv
+--- a/hw/rtl/libs/VX_pipe_register.sv
++++ b/hw/rtl/libs/VX_pipe_register.sv
+@@ -95,7 +95,7 @@
+             assign pipe_out = pipe;
+         end
+ 
+-        assign data_out = pipe_out[DEPTH-1];
++        assign data_out = pipe_out[int'(DEPTH)-1];
+     end
+ 
+ endmodule
+diff --git a/hw/rtl/fpu/VX_fpu_std.sv b/hw/rtl/fpu/VX_fpu_std.sv
+--- a/hw/rtl/fpu/VX_fpu_std.sv
++++ b/hw/rtl/fpu/VX_fpu_std.sv
+@@ -20,3 +20,4 @@
+     parameter TAG_WIDTH = 4,
+-    parameter OUT_BUF   = 0
++    parameter OUT_BUF   = 0,
++    parameter bit SHARE_PES = 1'b0
+ ) (
+@@ -56,6 +57,6 @@
+ 
+-    localparam NUM_PES_FMA  = `UP(NUM_LANES / `VX_CFG_FMA_PE_RATIO);
+-    localparam NUM_PES_DIV  = `UP(NUM_LANES / `VX_CFG_FDIV_PE_RATIO);
+-    localparam NUM_PES_CVT  = `UP(NUM_LANES / `VX_CFG_FCVT_PE_RATIO);
+-    localparam NUM_PES_NCP  = `UP(NUM_LANES / `VX_CFG_FNCP_PE_RATIO);
++    localparam NUM_PES_FMA  = `UP(NUM_LANES / (SHARE_PES ? 2 : `VX_CFG_FMA_PE_RATIO));
++    localparam NUM_PES_DIV  = `UP(NUM_LANES / (SHARE_PES ? 8 : `VX_CFG_FDIV_PE_RATIO));
++    localparam NUM_PES_CVT  = `UP(NUM_LANES / (SHARE_PES ? 2 : `VX_CFG_FCVT_PE_RATIO));
++    localparam NUM_PES_NCP  = `UP(NUM_LANES / (SHARE_PES ? 2 : `VX_CFG_FNCP_PE_RATIO));
+ 
+@@ -149,3 +150,5 @@
+             .PE_REG         (0),
+-            .OUT_BUF        (2)
++            // The second batch takes the place of the output buffer cycle.
++            // The shared response arbiter has a registered skid buffer.
++            .OUT_BUF        (SHARE_PES ? 0 : 2)
+         ) pe_ser (
+@@ -381,3 +384,3 @@
+             .PE_REG         (0),
+-            .OUT_BUF        (2)
++            .OUT_BUF        (SHARE_PES ? 0 : 2)
+         ) pe_ser (
+@@ -483,3 +486,3 @@
+             .PE_REG         (0),
+-            .OUT_BUF        (2)
++            .OUT_BUF        (SHARE_PES ? 0 : 2)
+         ) pe_ser (

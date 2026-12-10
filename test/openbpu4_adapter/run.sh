@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run on ICT server 32 by default (fall back to the RTX 5080 server only if ICT server 32 is unreachable, unless another server is specified).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 build=${BUILD_DIR:-build/regression/openbpu4_adapter}
