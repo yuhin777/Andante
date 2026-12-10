@@ -9,6 +9,7 @@ These exporters write untimed, numerically validated capture bundles conforming 
 | [capture_csa.py](capture_csa.py) | Exports CSA `Batch` bundles from [shared-baseline/batch.py](../../../level1-rtx5090/shared-baseline/batch.py) after `Batch.validate()` and poisoned CUDA-graph replay |
 | [capture_msa.py](capture_msa.py) | Exports MSA bundles from [control-minimax-msa/measure.py](../../../level1-rtx5090/control-minimax-msa/measure.py) after `measure.validate()` and poisoned CUDA-graph replay |
 | [_export.py](_export.py) | Shared tensor serialization (raw little-endian C-order bytes, raw 2-byte `bfloat16`), endpoint resolution from `endpoints.json`, git/device metadata, and bundle writer dispatch |
+| [occupancy/](occupancy/README.md) | Probes RTX 5090 CUDA device attributes and occupancy sweeps (`probe.cu`, `build.sh`) and fits `model/sm120/engine.md` admission rules (`compare.py`) |
 
 ## Required environment
 
