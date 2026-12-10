@@ -1,6 +1,6 @@
 # Execution plan, board profile and event engine
 
-This is Stage 1 of the [RTX 5090 native model](README.md). The C++ engine in [`runtime/`](runtime/) consumes a validated execution plan and a frozen board profile and predicts elapsed core cycles. The engine has no workload registry and reads no names: Python validates the plan and profile, strips labels and lowers both to integer records. This change covers grid launches, shared per-SM admission, warp scheduling, pipelined execution units, dependency tokens and named barriers. Memory operations are rejected until the memory path is added.
+This is Stage 1 of the [RTX 5090 native model](README.md). The C++ engine in [`runtime/`](runtime/) consumes a validated execution plan and a frozen board profile and predicts elapsed core cycles. The engine has no workload registry and reads no names: Python validates the plan and profile, strips labels and lowers both to integer records. This change covers grid launches, shared per-SM admission, warp scheduling, pipelined execution units, dependency tokens and named barriers. Global loads and stores follow the [global memory path](memory.md).
 
 ```mermaid
 flowchart LR
@@ -14,12 +14,13 @@ flowchart LR
 
 ## Execution plan
 
-`andante.sm120.plan.v1` is a JSON object with exactly these keys.
+`andante.sm120.plan.v2` is a JSON object with exactly these keys.
 
 | Key | Meaning |
 |---|---|
-| `schema` | `andante.sm120.plan.v1` |
+| `schema` | `andante.sm120.plan.v2` |
 | `labels` | Free-form descriptive object. Never lowered. |
+| `buffers` | Object from buffer ID to global buffer, possibly empty. See [memory.md](memory.md#plan-additions). |
 | `templates` | Object from template ID to CTA template |
 | `grids` | List of grid launches in host submission order |
 
@@ -54,13 +55,14 @@ A program is a list of operations executed in order by every warp of the role.
 | `wait` | `tokens` | Block until every listed token is visible |
 | `barrier` | `id`, `warps` | Arrive at named barrier `id` (0 to `barriers_per_cta - 1`) of the CTA. Release every arrived warp once `warps` warps have arrived. All roles using one barrier ID must declare the same `warps`. |
 | `loop` | `count`, `body` | Run `body` `count >= 1` times. Tokens defined in the body are local to the iteration. A body may only reference its own tokens and tokens defined before the loop. |
-| `load`, `store`, `cp_async`, `atomic`, `shuffle` | | Rejected: `unsupported operation <op> at template <t> role <r> op <i>` |
+| `load`, `store` | | Global memory operations defined in [memory.md](memory.md#plan-additions) |
+| `cp_async`, `atomic`, `shuffle`, `shared_load`, `shared_store` | | Rejected: `unsupported operation <op> at template <t> role <r> op <i>` |
 
 Tokens are warp-local. A token must be defined before it is referenced. A name that is already visible in the current or an enclosing scope cannot be defined again, so shadowing is rejected. Sibling loops may reuse a name. A token that is never referenced is allowed. `wait.tokens` must be non-empty. Duplicate names in `after`, `tokens` or a grid's `after` are rejected. An empty `program` or loop `body` is allowed. A plan must have at least one grid, and every template must be used by a grid.
 
 ## Board profile
 
-`andante.sm120.profile.v1` is a JSON object holding `"schema": "andante.sm120.profile.v1"` and one entry for each row below: board facts, allocation rules and service parameters. Each entry is `{"value": v, "unit": u, "source": s, "evidence": e}`. `source` is `device_attribute`, `probe`, `fit` or `assumption`. `evidence` is a string. It must be non-empty for `device_attribute`, `probe` and `fit`, such as an attribute name or probe ID and run ID, and may be empty for `assumption`. Unknown and missing entries are rejected. Values are integers except `arbitration` and `units`. `warp_size` must be 32. Counts, limits and allocation units are at least 1. Cycle delays, shared-memory sizes and `barriers_per_cta` are at least 0. Measured profiles live in local run directories. The repository holds only the schema and synthetic test profiles whose entries all have `source` `assumption`.
+`andante.sm120.profile.v2` is a JSON object holding `"schema": "andante.sm120.profile.v2"` and one entry for each row below and each row of the [memory profile additions](memory.md#profile-additions): board facts, allocation rules and service parameters. Each entry is `{"value": v, "unit": u, "source": s, "evidence": e}`. `source` is `device_attribute`, `probe`, `fit` or `assumption`. `evidence` is a string. It must be non-empty for `device_attribute`, `probe` and `fit`, such as an attribute name or probe ID and run ID, and may be empty for `assumption`. Unknown and missing entries are rejected. Values are integers except `arbitration` and `units`. `warp_size` must be 32. Counts, limits and allocation units are at least 1. Cycle delays, shared-memory sizes and `barriers_per_cta` are at least 0. Measured profiles live in local run directories. The repository holds only the schema and synthetic test profiles whose entries all have `source` `assumption`.
 
 | Entry | Unit | Meaning |
 |---|---|---|
@@ -112,7 +114,7 @@ Partition registers bound occupancy more tightly than an SM-wide pool. For a sin
 Time advances in integer core cycles. Within one cycle the engine performs these phases in order. Every list is visited in the stated stable order, so results never depend on container iteration or labels.
 
 1. **Completions.** Tokens whose visibility time is the current cycle become visible. Unit instances whose interval has elapsed become free.
-2. **Retirement.** A CTA retires when all its warps have finished their programs and every token they defined is visible. A warp that finishes in phase 6 of cycle `t` can therefore retire its CTA no earlier than cycle `t + 1`. A retired CTA stops counting as resident immediately, but its ledger resources return only at the end of this cycle. A grid completes when all its CTAs have retired.
+2. **Retirement.** A CTA retires when all its warps have finished their programs and every token they defined is visible, including the implicit tokens of memory ops. A warp that finishes in phase 6 of cycle `t` can therefore retire its CTA no earlier than cycle `t + 1`. A retired CTA stops counting as resident immediately, but its ledger resources return only at the end of this cycle. A grid completes when all its CTAs have retired.
 3. **Grid launch.** A grid becomes launchable when its stream predecessor and every `after` grid have completed, which can happen in phase 2 of the same cycle. In submission order, a launchable grid is assigned `dispatch_ready = launchable_cycle + grid_launch_cycles`.
 4. **CTA dispatch.** Among grids with `dispatch_ready <= now`, in submission order, CTAs are dispatched in index order. Each CTA goes to the first SM that can admit it in the order `last_sm + 1, last_sm + 2, ...` modulo `sms`. `last_sm` is the SM of the previous admission on the device and starts at `sms - 1`. The device admits at most `cta_dispatch_per_cycle` CTAs per cycle. If the next CTA of a grid cannot be admitted anywhere, later CTAs of that grid wait. A later grid may still fill an SM that the earlier grid's CTA cannot use. An admitted CTA's warps become eligible at `now + cta_launch_cycles`.
 5. **Barrier release.** A barrier generation closes at the arrival that brings its count to `warps`, in phase 6 visiting order. Later arrivals in the same cycle start the next generation. In phase 5 of the following cycle, the closed generation releases its warps, which become eligible at `now + barrier_release_cycles`.
@@ -131,8 +133,9 @@ From its eligibility cycle through its finish cycle, a warp records exactly one 
 1. `issued`
 2. `dependency`: waiting on a token at a `wait` or at an `issue`'s `after`
 3. `barrier`: arrived and not yet eligible again, including the release delay
-4. `unit_busy`: the needed unit instances are all busy
-5. `issue_slot`: ready, but the partition had no issue slot left
+4. `memory_queue`: a ready memory op whose sectors do not fit in the SM request port
+5. `unit_busy`: the needed unit instances are all busy
+6. `issue_slot`: ready, but the partition had no issue slot left
 
 A finish cycle in which the warp neither issued nor stalled records nothing.
 
@@ -151,17 +154,21 @@ The lowered file is ASCII text with one record per line, fields separated by sin
 - References only to slots already defined in scope. A slot defined inside a loop body cannot be referenced after the loop, and an op cannot reference its own token.
 - No duplicate deps or duplicate grid predecessors.
 
-Every integer is at most `2^31 - 1`, and `barriers_per_cta` is at most 1,024, so time arithmetic cannot overflow.
+Every integer is at most `2^31 - 1`, except in `buffer` and `mem` records, which may reach `2^47` in magnitude ([memory.md](memory.md#lowered-additions)). `barriers_per_cta` is at most 1,024. These bounds keep time arithmetic from overflowing.
 
 ```text
-andante.sm120.lowered.v1
+andante.sm120.lowered.v2
 profile <core_mhz> <sms> <partitions> <warp_size> <max_threads_per_block> <max_blocks_per_sm> <max_warps_per_sm> <regs_per_sm> <max_regs_per_thread> <reg_alloc_unit> <smem_per_sm> <smem_per_block_optin> <smem_reserved_per_block> <smem_alloc_unit> <barriers_per_cta> <grid_launch_cycles> <cta_launch_cycles> <cta_dispatch_per_cycle> <issue_per_partition> <barrier_release_cycles> <arbitration:0=oldest,1=round_robin>
+memory <15 integers, see memory.md>
 units <U>
 unit <scope:0=partition,1=sm> <count> <interval> <latency>            (U lines, unit index = line order)
+buffers <B>
+buffer <base> <bytes>                                                  (B lines, sorted buffer ID order)
 templates <T>
 template <threads> <regs_per_thread> <static_smem> <dynamic_smem> <roles R> <ops N>
 role <warps> <first_op> <op_count>                                     (R lines)
 op <kind> <a> <b> <c> <d> <deps K> <dep_1> ... <dep_K>                 (N lines, flat op array for the template)
+mem <bytes> <lanes> <offset> <cta> <warp> <lane> <depth D> <c_1> ... <c_D>   (after each load or store op)
 grids <G>
 grid <stream> <template> <ctas> <after K> <grid_1> ... <grid_K>
 end
@@ -175,21 +182,24 @@ Op kinds and fields:
 | 1 | `wait` | 0 | 0 | -1 | 0 |
 | 2 | `barrier` | barrier ID | `warps` | -1 | 0 |
 | 3 | `loop` | `count` | body op count | -1 | 0 |
+| 4 | `load` | unit index | buffer index | token slot or -1 | 0 |
+| 5 | `store` | unit index | buffer index | token slot or -1 | 0 |
 
-For `issue` the deps are token slots in `after`, and for `wait` they are the listed tokens. Other kinds have no deps. Token slots are small integers assigned per role in definition order and never reused within the role. A loop's body is the next `b` ops in the flat array. Loops may nest, and a role's `op_count` includes body ops. Each loop iteration starts with its body's token slots invisible again.
+For `issue`, `load` and `store`, the deps are token slots in `after`, and for `wait` they are the listed tokens. Other kinds have no deps. A `mem` record follows each `load` or `store` op and does not count toward the template's `ops N`. Token slots are small integers assigned per role in definition order and never reused within the role. A loop's body is the next `b` ops in the flat array. Loops may nest, and a role's `op_count` includes body ops. Each loop iteration starts with its body's token slots invisible again.
 
 ## Engine output
 
 `runtime/build/sm120-engine run <lowered.txt>` prints one JSON object to stdout and exits 0. On a malformed file, an unsupported record or a deadlock it prints a one-line message to stderr and exits 2. `sm120-engine occupancy <lowered.txt>` prints `{"schema":"andante.sm120.occupancy.v1","templates":[{"occupancy":N,"limit":"..."}]}`. The Python reference produces the same object, and tests require exact equality.
 
 ```json
-{"schema": "andante.sm120.engine-output.v1",
+{"schema": "andante.sm120.engine-output.v2",
  "cycles": 0,
  "grids": [{"start": 0, "end": 0}],
  "templates": [{"occupancy": 0, "limit": "blocks",
-                "stalls": {"launch": 0, "issued": 0, "dependency": 0, "barrier": 0, "unit_busy": 0, "issue_slot": 0}}],
+                "stalls": {"launch": 0, "issued": 0, "dependency": 0, "barrier": 0, "memory_queue": 0, "unit_busy": 0, "issue_slot": 0}}],
  "ctas_per_sm": [0],
- "peak_resident_ctas": 0}
+ "peak_resident_ctas": 0,
+ "memory": {"useful_bytes": 0, "load_sectors": 0, "store_sectors": 0, "l2_hits": 0, "l2_merges": 0, "l2_misses": 0, "retries": 0, "dram_read_sectors": 0, "dram_write_sectors": 0}}
 ```
 
 - A grid's `start` is the cycle its first CTA is admitted, and its `end` is the cycle it completes.
@@ -201,11 +211,11 @@ For `issue` the deps are token slots in `after`, and for `wait` they are the lis
 
 ## Prediction
 
-`python3 -B -m model.sm120 predict <plan.json> <profile.json> <prediction.json>` validates, lowers, runs the engine binary and writes `andante.sm120.prediction.v1`. Its keys, in order, are `schema`, `plan_sha256`, `profile_sha256`, `lowered_sha256`, `engine_sha256`, `cycles`, `microseconds`, `grids`, `templates`, `ctas_per_sm` and `peak_resident_ctas`.
+`python3 -B -m model.sm120 predict <plan.json> <profile.json> <prediction.json>` validates, lowers, runs the engine binary and writes `andante.sm120.prediction.v2`. Its keys, in order, are `schema`, `plan_sha256`, `profile_sha256`, `lowered_sha256`, `engine_sha256`, `cycles`, `microseconds`, `grids`, `templates`, `ctas_per_sm`, `peak_resident_ctas` and `memory`.
 
 - Plan and profile digests are the canonical JSON digest of the parsed object, so renaming labels changes `plan_sha256` and nothing else.
 - `lowered_sha256` and `engine_sha256` hash the file bytes.
-- The last five fields copy the engine output.
+- The last six fields copy the engine output.
 - The prediction holds no labels and no measured timing.
 
 `lower`, `predict` and `occupancy` write to a new file (mode `x`), or to stdout for `-`. `occupancy <plan> <profile>` is a diagnostic. It prints `{"templates": [{"id": ..., "occupancy": ..., "limit": ...}]}` in lowered template order.

@@ -1,6 +1,8 @@
 #ifndef ANDANTE_SM120_RUNTIME_LOWERED_HPP
 #define ANDANTE_SM120_RUNTIME_LOWERED_HPP
 
+#include "memory/l2.hpp"
+
 #include <cstdint>
 #include <istream>
 #include <string>
@@ -23,6 +25,8 @@ enum class OpKind : int {
   Wait = 1,
   Barrier = 2,
   Loop = 3,
+  Load = 4,
+  Store = 5,
 };
 
 struct Profile {
@@ -49,11 +53,44 @@ struct Profile {
   Arbitration arbitration = Arbitration::Oldest;
 };
 
+struct MemoryProfile {
+  int64_t l2_mhz = 0;
+  int64_t l2_partitions = 0;
+  int64_t l2_sets = 0;
+  int64_t l2_ways = 0;
+  int64_t l2_mshrs = 0;
+  int64_t l2_merge_limit = 0;
+  int64_t l2_lookup_queue = 0;
+  memory::L2Hash l2_hash = memory::L2Hash::Linear;
+  int64_t dram_channels = 0;
+  int64_t rop_cycles = 0;
+  int64_t return_cycles = 0;
+  int64_t dram_latency_q16 = 0;
+  int64_t dram_service_q16 = 0;
+  int64_t sm_sectors_per_cycle = 0;
+  int64_t sm_queue_sectors = 0;
+};
+
 struct UnitSpec {
   UnitScope scope = UnitScope::Partition;
   int64_t count = 0;
   int64_t interval = 0;
   int64_t latency = 0;
+};
+
+struct BufferSpec {
+  int64_t base = 0;
+  int64_t bytes = 0;
+};
+
+struct MemAccessSpec {
+  int64_t bytes = 0;
+  int64_t lanes = 0;
+  int64_t offset = 0;
+  int64_t cta = 0;
+  int64_t warp = 0;
+  int64_t lane = 0;
+  std::vector<int64_t> loop_coeffs;
 };
 
 struct OpSpec {
@@ -65,6 +102,8 @@ struct OpSpec {
   std::vector<int32_t> deps;
   // Precomputed for Loop ops: distinct token slots defined inside this loop body.
   std::vector<int32_t> body_slots;
+  // Populated for Load/Store ops.
+  MemAccessSpec mem;
 };
 
 struct RoleSpec {
@@ -101,7 +140,9 @@ struct GridSpec {
 
 struct LoweredPlan {
   Profile profile;
+  MemoryProfile memory;
   std::vector<UnitSpec> units;
+  std::vector<BufferSpec> buffers;
   std::vector<TemplateSpec> templates;
   std::vector<GridSpec> grids;
 };
@@ -116,7 +157,7 @@ bool compute_occupancy(const Profile& profile,
                        OccupancyInfo& out,
                        std::string& err);
 
-// Strictly parses and validates a lowered plan from stream or file.
+// Strictly parses and validates an andante.sm120.lowered.v2 stream or file.
 // On failure, returns false and sets a one-line diagnostic in err.
 bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err);
 bool parse_lowered_file(const std::string& path, LoweredPlan& out, std::string& err);

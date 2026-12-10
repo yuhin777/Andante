@@ -13,17 +13,36 @@ from .ir.lower import LoweredPlan, format_lowered, lower_to_plan, ordered_templa
 from .ir.plan import ExecutionPlan, load_plan, occupancy
 from .ir.profile import BoardProfile, load_profile
 
-ENGINE_OUTPUT_SCHEMA = "andante.sm120.engine-output.v1"
-PREDICTION_SCHEMA = "andante.sm120.prediction.v1"
+ENGINE_OUTPUT_SCHEMA = "andante.sm120.engine-output.v2"
+PREDICTION_SCHEMA = "andante.sm120.prediction.v2"
 
 _ENGINE_OUTPUT_KEYS = frozenset(
-    {"schema", "cycles", "grids", "templates", "ctas_per_sm", "peak_resident_ctas"}
+    {"schema", "cycles", "grids", "templates", "ctas_per_sm", "peak_resident_ctas", "memory"}
 )
 _GRID_OUT_KEYS = frozenset({"start", "end"})
 _TMPL_OUT_KEYS = frozenset({"occupancy", "limit", "stalls"})
-_STALL_KEYS = frozenset(
-    {"launch", "issued", "dependency", "barrier", "unit_busy", "issue_slot"}
+_STALL_ORDER = (
+    "launch",
+    "issued",
+    "dependency",
+    "barrier",
+    "memory_queue",
+    "unit_busy",
+    "issue_slot",
 )
+_STALL_KEYS = frozenset(_STALL_ORDER)
+_MEMORY_ORDER = (
+    "useful_bytes",
+    "load_sectors",
+    "store_sectors",
+    "l2_hits",
+    "l2_merges",
+    "l2_misses",
+    "retries",
+    "dram_read_sectors",
+    "dram_write_sectors",
+)
+_MEMORY_KEYS = frozenset(_MEMORY_ORDER)
 _LIMIT_NAMES = frozenset({"blocks", "warps", "regs", "smem"})
 
 DEFAULT_RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
@@ -162,7 +181,7 @@ def _validate_engine_output(
             raise EngineError(f"Invalid engine output templates[{idx}].stalls keys")
         norm_stalls = {
             key: _require_nonneg_int(stalls[key], f"engine.templates[{idx}].stalls.{key}")
-            for key in ("launch", "issued", "dependency", "barrier", "unit_busy", "issue_slot")
+            for key in _STALL_ORDER
         }
         norm_templates.append({"occupancy": occ, "limit": limit, "stalls": norm_stalls})
 
@@ -180,12 +199,21 @@ def _validate_engine_output(
         data["peak_resident_ctas"], "engine.peak_resident_ctas"
     )
 
+    memory = data["memory"]
+    if not isinstance(memory, dict) or set(memory) != _MEMORY_KEYS:
+        raise EngineError("Invalid engine output 'memory' keys")
+    norm_memory = {
+        key: _require_nonneg_int(memory[key], f"engine.memory.{key}")
+        for key in _MEMORY_ORDER
+    }
+
     return {
         "cycles": cycles,
         "grids": norm_grids,
         "templates": norm_templates,
         "ctas_per_sm": norm_ctas_per_sm,
         "peak_resident_ctas": peak_resident_ctas,
+        "memory": norm_memory,
     }
 
 
@@ -209,7 +237,7 @@ def predict_plan(
     *,
     engine_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate, lower, run the SM120 C++ engine and return andante.sm120.prediction.v1."""
+    """Validate, lower, run the SM120 C++ engine and return andante.sm120.prediction.v2."""
     prof = load_profile(profile)
     exec_plan = load_plan(plan, profile=prof)
     lowered = lower_to_plan(exec_plan, prof)
@@ -251,4 +279,5 @@ def predict_plan(
         "templates": engine_out["templates"],
         "ctas_per_sm": engine_out["ctas_per_sm"],
         "peak_resident_ctas": engine_out["peak_resident_ctas"],
+        "memory": engine_out["memory"],
     }

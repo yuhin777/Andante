@@ -1,6 +1,6 @@
 # SM120 C++17 Event Engine
 
-This directory contains the C++17 event-driven execution engine for Stage 1 of the RTX 5090 (`sm_120`) native model, implementing the contract in [../engine.md](../engine.md).
+This directory contains the C++17 event-driven execution engine for Stage 1 of the RTX 5090 (`sm_120`) native model, implementing the contracts in [../engine.md](../engine.md) and [../memory.md](../memory.md).
 
 ## Build
 
@@ -27,18 +27,16 @@ Run the unit and differential tests:
 ./model/sm120/runtime/build/sm120-engine occupancy <lowered.txt>
 ```
 
-- `run` prints a compact single-line JSON object matching schema `andante.sm120.engine-output.v1` to stdout and exits `0`.
+- `run` prints a compact single-line JSON object matching schema `andante.sm120.engine-output.v2` (including `stalls.memory_queue` and the `memory` summary) to stdout and exits `0`.
 - `occupancy` prints a compact single-line JSON object matching schema `andante.sm120.occupancy.v1` (`{"schema":"andante.sm120.occupancy.v1","templates":[{"occupancy":N,"limit":"..."}]}`) to stdout and exits `0`.
-- On invalid CLI arguments, malformed lowered files, unlaunchable templates, or simulation deadlock (`deadlock at cycle <c>: <reasons>`), both commands print a one-line message to stderr and exit `2`.
+- On invalid CLI arguments, malformed lowered files, unlaunchable templates, unsupported partial-sector stores (`unsupported partial-sector store at template <t> role <r> op <i>`), or simulation deadlock (`deadlock at cycle <c>: <reasons>`), both commands print a one-line message to stderr and exit `2`.
 
-## Invariants
+## Layout & Invariants
 
-- **Strict lowered input only:** The runtime consumes only integer records in `andante.sm120.lowered.v1` and contains no workload registry or labels.
-- **Exact six-phase cycle semantics:** Every processed cycle executes (1) completions, (2) CTA retirement and grid completion, (3) grid launch readiness, (4) CTA dispatch, (5) barrier release, and (6) partition issue (with pre- and post-grant zero-cost steps).
-- **Shared per-SM admission & per-partition register ledger:** All grids share one ledger per SM holding free `blocks`, `warps`, and `smem` SM-wide plus free registers per partition (`regs_per_sm / partitions`, which must divide evenly). At admission, warps are tentatively placed in index order onto the partition with the most free registers (ties to lowest partition index), committed atomically, and scheduled on the partition holding their registers. Retired CTAs leave the resident count in Phase 2 (`peak_resident_ctas` excludes them), while their SM and per-partition register resources return at the end of the retirement cycle so they become available on the next cycle.
-- **Bounded memory:** Grids keep only $O(1)$ counters; only currently resident CTAs, active warps, and pending events are instantiated.
-- **Exact event-skipping stall accounting:** When no grant, retirement, dispatch throttling, or barrier closure forces `now + 1`, the engine jumps directly to the minimum scheduled future event (`next_event`). Across `[now + 1, next_event - 1]`, every unfinished resident warp remains in a constant skippable state (`launch`, `dependency`, `barrier`, or `unit_busy`), so multiplying by `next_event - now - 1` produces bit-for-bit identical totals to cycle-stepped execution.
+- **`lowered.hpp` / `lowered.cpp`:** Strict reader for `andante.sm120.lowered.v2` enforcing profile/memory bounds, power-of-two L2 geometry (`xor7` requiring 128 partitions and 256 sets), non-overlapping 256B-aligned buffers up to `2^47`, coefficient alignment, loop-nesting depth matching `mem` records, and 128-bit exact affine buffer bounds checking.
+- **`memory/l2.hpp` / `memory/l2.cpp`:** Integer-only sectored L2/DRAM model (`L2Cache`) with `linear` and `xor7` hashing, per-partition lookup queues, MSHRs, merge limits, drain calendars, write-back on dirty line eviction, q16 DRAM channel tails, and backpressure retry cycle calculation.
+- **`engine.hpp` / `engine.cpp`:** Six-phase event engine with per-partition register allocation/scheduling, warp coalescing into ascending 32-byte sectors with byte masks, per-SM FIFO request ports submitting at the end of phase 6 in SM index order, `memory_queue` stall accounting (`issued > dependency > barrier > memory_queue > unit_busy > issue_slot`), implicit and explicit load/store completion tokens gating CTA retirement, bounded memory instantiation, and exact event-skipping (never skipping past `max(now + 1, port.retry_at)` while any SM port holds sectors, nor past any port acceptance that frees queue space).
 
 ## Not Modeled Yet
 
-- Memory operations (`load`, `store`, `cp_async`, `atomic`, `shuffle`) and the sector cache / global memory return path (`runtime/memory/`) are outside Stage 1 and are rejected prior to lowering.
+- `cp_async`, atomics, warp shuffles, shared memory loads/stores (`shared_load`, `shared_store`), L1 data caching, and partial-sector stores are outside the current contract and remain rejected.

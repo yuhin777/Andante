@@ -1,9 +1,10 @@
-"""Deterministic lowering to and strict parsing of andante.sm120.lowered.v1.
+"""Deterministic lowering to and strict parsing of andante.sm120.lowered.v2.
 
 Indexing rules (order-preserving and plan-label-independent):
 - Units: sorted by unit name in the board profile (profile keys are hardware
   names, not plan labels; sorting by name makes unit indices independent of
   profile JSON key order and independent of all plan labels/IDs).
+- Buffers: sorted lexicographically by buffer ID in the plan's ``buffers`` map.
 - Templates: indexed by order of first reference in the plan's ``grids`` list
   (unused templates are rejected during plan validation).
 - Grids: indexed in ``grids`` list order.
@@ -11,27 +12,35 @@ Indexing rules (order-preserving and plan-label-independent):
   order (including nested loop bodies) and never reused within the role.
 - Ops: flattened per template in role order, with ``first_op``/``op_count``
   giving each role's contiguous slice and loop ``b`` giving the flattened op
-  count of that loop's body.
+  count of that loop's body. Each ``load`` or ``store`` op is followed by a
+  ``mem`` record that does not count toward ``ops`` or loop body counts.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Any, Mapping
+from typing import Any
 
 from .plan import (
+    BUFFER_ALIGN,
+    MAX_ADDR,
+    VALID_ACCESS_BYTES,
+    AddressSpec,
     BarrierOp,
     ExecutionPlan,
     IssueOp,
+    LoadOp,
     LoopOp,
     PlanOp,
+    StoreOp,
     WaitOp,
+    _affine_extrema,
     load_plan,
 )
 from .profile import BoardProfile, load_profile
 
-LOWERED_SCHEMA = "andante.sm120.lowered.v1"
+LOWERED_SCHEMA = "andante.sm120.lowered.v2"
 MAX_INT32 = (1 << 31) - 1
 MAX_BARRIERS_PER_CTA = 1024
 
@@ -39,7 +48,7 @@ _STRICT_INT_RE = re.compile(r"(?:0|-?[1-9][0-9]*)")
 
 
 class LowerError(ValueError):
-    """Raised when reading or lowering an andante.sm120.lowered.v1 artifact fails."""
+    """Raised when reading or lowering an andante.sm120.lowered.v2 artifact fails."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +87,27 @@ class LoweredProfile:
 
 
 @dataclass(frozen=True)
+class LoweredMemory:
+    """Lowered global memory, L2 and DRAM parameters."""
+
+    l2_mhz: int
+    l2_partitions: int
+    l2_sets: int
+    l2_ways: int
+    l2_mshrs: int
+    l2_merge_limit: int
+    l2_lookup_queue: int
+    l2_hash: int  # 0=linear, 1=xor7
+    dram_channels: int
+    rop_cycles: int
+    return_cycles: int
+    dram_latency_q16: int
+    dram_service_q16: int
+    sm_sectors_per_cycle: int
+    sm_queue_sectors: int
+
+
+@dataclass(frozen=True)
 class LoweredUnit:
     """Lowered unit service parameters."""
 
@@ -85,6 +115,27 @@ class LoweredUnit:
     count: int
     interval: int
     latency: int
+
+
+@dataclass(frozen=True)
+class LoweredBuffer:
+    """Lowered global buffer placement."""
+
+    base: int
+    bytes: int
+
+
+@dataclass(frozen=True)
+class LoweredMem:
+    """Lowered affine memory descriptor attached to a load or store op."""
+
+    bytes: int
+    lanes: int
+    offset: int
+    cta: int
+    warp: int
+    lane: int
+    loop: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -100,12 +151,13 @@ class LoweredRole:
 class LoweredOp:
     """Lowered operation record."""
 
-    kind: int  # 0=issue, 1=wait, 2=barrier, 3=loop
+    kind: int  # 0=issue, 1=wait, 2=barrier, 3=loop, 4=load, 5=store
     a: int
     b: int
     c: int
     d: int
     deps: tuple[int, ...]
+    mem: LoweredMem | None = None
 
 
 @dataclass(frozen=True)
@@ -132,11 +184,13 @@ class LoweredGrid:
 
 @dataclass(frozen=True)
 class LoweredPlan:
-    """In-memory representation of an andante.sm120.lowered.v1 file."""
+    """In-memory representation of an andante.sm120.lowered.v2 file."""
 
     schema: str
     profile: LoweredProfile
+    memory: LoweredMemory
     units: tuple[LoweredUnit, ...]
+    buffers: tuple[LoweredBuffer, ...]
     templates: tuple[LoweredTemplate, ...]
     grids: tuple[LoweredGrid, ...]
 
@@ -152,10 +206,16 @@ def ordered_template_ids(plan: ExecutionPlan) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def ordered_buffer_ids(plan: ExecutionPlan) -> tuple[str, ...]:
+    """Return buffer IDs in deterministic sorted order."""
+    return tuple(sorted(plan.buffers))
+
+
 def _lower_role_ops(
     ops: tuple[PlanOp, ...],
     *,
     unit_indices: dict[str, int],
+    buffer_indices: dict[str, int],
     scopes: list[dict[str, int]],
     next_slot: list[int],
     out_ops: list[LoweredOp],
@@ -185,6 +245,34 @@ def _lower_role_ops(
                     deps=deps,
                 )
             )
+        elif isinstance(op, (LoadOp, StoreOp)):
+            deps = tuple(lookup_slot(tok) for tok in op.after)
+            if op.token is not None:
+                slot = next_slot[0]
+                next_slot[0] += 1
+                scopes[-1][op.token] = slot
+            else:
+                slot = -1
+            kind = 4 if isinstance(op, LoadOp) else 5
+            out_ops.append(
+                LoweredOp(
+                    kind=kind,
+                    a=unit_indices[op.unit],
+                    b=buffer_indices[op.buffer],
+                    c=slot,
+                    d=0,
+                    deps=deps,
+                    mem=LoweredMem(
+                        bytes=op.bytes,
+                        lanes=op.lanes,
+                        offset=op.address.offset,
+                        cta=op.address.cta,
+                        warp=op.address.warp,
+                        lane=op.address.lane,
+                        loop=op.address.loop,
+                    ),
+                )
+            )
         elif isinstance(op, WaitOp):
             deps = tuple(lookup_slot(tok) for tok in op.tokens)
             out_ops.append(LoweredOp(kind=1, a=0, b=0, c=-1, d=0, deps=deps))
@@ -199,6 +287,7 @@ def _lower_role_ops(
                 _lower_role_ops(
                     op.body,
                     unit_indices=unit_indices,
+                    buffer_indices=buffer_indices,
                     scopes=scopes,
                     next_slot=next_slot,
                     out_ops=out_ops,
@@ -250,6 +339,24 @@ def lower_to_plan(
         arbitration=0 if prof.arbitration == "oldest" else 1,
     )
 
+    lowered_memory = LoweredMemory(
+        l2_mhz=prof.l2_mhz,
+        l2_partitions=prof.l2_partitions,
+        l2_sets=prof.l2_sets,
+        l2_ways=prof.l2_ways,
+        l2_mshrs=prof.l2_mshrs,
+        l2_merge_limit=prof.l2_merge_limit,
+        l2_lookup_queue=prof.l2_lookup_queue,
+        l2_hash=0 if prof.l2_hash == "linear" else 1,
+        dram_channels=prof.dram_channels,
+        rop_cycles=prof.rop_cycles,
+        return_cycles=prof.return_cycles,
+        dram_latency_q16=prof.dram_latency_q16,
+        dram_service_q16=prof.dram_service_q16,
+        sm_sectors_per_cycle=prof.sm_sectors_per_cycle,
+        sm_queue_sectors=prof.sm_queue_sectors,
+    )
+
     sorted_units = prof.sorted_unit_names()
     unit_indices = {name: idx for idx, name in enumerate(sorted_units)}
     lowered_units = tuple(
@@ -260,6 +367,16 @@ def lower_to_plan(
             latency=prof.units[name].latency,
         )
         for name in sorted_units
+    )
+
+    sorted_buffers = ordered_buffer_ids(exec_plan)
+    buffer_indices = {bid: idx for idx, bid in enumerate(sorted_buffers)}
+    lowered_buffers = tuple(
+        LoweredBuffer(
+            base=exec_plan.buffers[bid].base,
+            bytes=exec_plan.buffers[bid].bytes,
+        )
+        for bid in sorted_buffers
     )
 
     tmpl_ids = ordered_template_ids(exec_plan)
@@ -274,6 +391,7 @@ def lower_to_plan(
             _lower_role_ops(
                 role.program,
                 unit_indices=unit_indices,
+                buffer_indices=buffer_indices,
                 scopes=[{}],
                 next_slot=[0],
                 out_ops=flat_ops,
@@ -307,15 +425,18 @@ def lower_to_plan(
     return LoweredPlan(
         schema=LOWERED_SCHEMA,
         profile=lowered_profile,
+        memory=lowered_memory,
         units=lowered_units,
+        buffers=lowered_buffers,
         templates=tuple(lowered_templates),
         grids=lowered_grids,
     )
 
 
 def format_lowered(lowered: LoweredPlan) -> str:
-    """Serialize a LoweredPlan to the canonical andante.sm120.lowered.v1 ASCII format."""
+    """Serialize a LoweredPlan to the canonical andante.sm120.lowered.v2 ASCII format."""
     p = lowered.profile
+    m = lowered.memory
     lines: list[str] = [
         lowered.schema,
         " ".join(
@@ -345,10 +466,35 @@ def format_lowered(lowered: LoweredPlan) -> str:
                 p.arbitration,
             )
         ),
+        " ".join(
+            str(v)
+            for v in (
+                "memory",
+                m.l2_mhz,
+                m.l2_partitions,
+                m.l2_sets,
+                m.l2_ways,
+                m.l2_mshrs,
+                m.l2_merge_limit,
+                m.l2_lookup_queue,
+                m.l2_hash,
+                m.dram_channels,
+                m.rop_cycles,
+                m.return_cycles,
+                m.dram_latency_q16,
+                m.dram_service_q16,
+                m.sm_sectors_per_cycle,
+                m.sm_queue_sectors,
+            )
+        ),
         f"units {len(lowered.units)}",
     ]
     for unit in lowered.units:
         lines.append(f"unit {unit.scope} {unit.count} {unit.interval} {unit.latency}")
+
+    lines.append(f"buffers {len(lowered.buffers)}")
+    for buf in lowered.buffers:
+        lines.append(f"buffer {buf.base} {buf.bytes}")
 
     lines.append(f"templates {len(lowered.templates)}")
     for tmpl in lowered.templates:
@@ -366,6 +512,21 @@ def format_lowered(lowered: LoweredPlan) -> str:
                 )
             else:
                 lines.append(f"op {op.kind} {op.a} {op.b} {op.c} {op.d} 0")
+            if op.kind in (4, 5):
+                if op.mem is None:
+                    raise LowerError("Memory op is missing LoweredMem record")
+                mm = op.mem
+                loop_tail = " ".join(str(coef) for coef in mm.loop)
+                if loop_tail:
+                    lines.append(
+                        f"mem {mm.bytes} {mm.lanes} {mm.offset} {mm.cta} "
+                        f"{mm.warp} {mm.lane} {len(mm.loop)} {loop_tail}"
+                    )
+                else:
+                    lines.append(
+                        f"mem {mm.bytes} {mm.lanes} {mm.offset} {mm.cta} "
+                        f"{mm.warp} {mm.lane} 0"
+                    )
 
     lines.append(f"grids {len(lowered.grids)}")
     for grid in lowered.grids:
@@ -385,7 +546,7 @@ def lower(
     plan: ExecutionPlan | str | Any,
     profile: BoardProfile | str | Any,
 ) -> str:
-    """Validate and lower a plan and profile into canonical andante.sm120.lowered.v1 text."""
+    """Validate and lower a plan and profile into canonical andante.sm120.lowered.v2 text."""
     return format_lowered(lower_to_plan(plan, profile))
 
 
@@ -400,12 +561,34 @@ def _parse_int_token(token: str, label: str, line_no: int) -> int:
     return value
 
 
+def _parse_addr_token(
+    token: str,
+    label: str,
+    line_no: int,
+    *,
+    min_val: int,
+    max_val: int = MAX_ADDR,
+) -> int:
+    if not _STRICT_INT_RE.fullmatch(token):
+        raise LowerError(f"Line {line_no}: expected integer for {label}, got {token!r}")
+    value = int(token)
+    if value < min_val or value > max_val:
+        raise LowerError(
+            f"Line {line_no}: integer {value} for {label} outside [{min_val}, {max_val}]"
+        )
+    return value
+
+
 def _ceil_div(num: int, den: int) -> int:
     return (num + den - 1) // den
 
 
 def _round_up(num: int, unit: int) -> int:
     return _ceil_div(num, unit) * unit
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value >= 1 and (value & (value - 1)) == 0
 
 
 def _validate_lowered_role_slice(
@@ -415,6 +598,7 @@ def _validate_lowered_role_slice(
     *,
     tmpl_idx: int,
     role_idx: int,
+    loop_depth: int,
     used_slots: set[int],
     visible_slots: frozenset[int],
     barrier_warps: dict[int, int],
@@ -423,12 +607,22 @@ def _validate_lowered_role_slice(
     idx = start
     while idx < end:
         op = ops[idx]
-        if op.kind == 0:
+        if op.kind in (0, 4, 5):
             for dep in op.deps:
                 if dep not in visible_slots and dep not in local_slots:
                     raise LowerError(
                         f"Template {tmpl_idx} role {role_idx} op {idx}: "
                         f"token slot {dep} is not defined in current scope"
+                    )
+            if op.kind in (4, 5):
+                if op.mem is None:
+                    raise LowerError(
+                        f"Template {tmpl_idx} role {role_idx} op {idx}: missing mem record"
+                    )
+                if len(op.mem.loop) != loop_depth:
+                    raise LowerError(
+                        f"Template {tmpl_idx} role {role_idx} op {idx}: "
+                        f"mem loop depth {len(op.mem.loop)} != enclosing loop depth {loop_depth}"
                     )
             if op.c >= 0:
                 if op.c in used_slots:
@@ -469,6 +663,7 @@ def _validate_lowered_role_slice(
                 body_end,
                 tmpl_idx=tmpl_idx,
                 role_idx=role_idx,
+                loop_depth=loop_depth + 1,
                 used_slots=used_slots,
                 visible_slots=visible_slots | local_slots,
                 barrier_warps=barrier_warps,
@@ -478,8 +673,75 @@ def _validate_lowered_role_slice(
             raise LowerError(f"Unknown op kind {op.kind}")
 
 
+def _check_lowered_mem_bounds(
+    ops: tuple[LoweredOp, ...],
+    start: int,
+    end: int,
+    *,
+    tmpl_idx: int,
+    role_idx: int,
+    role_first_warp: int,
+    role_warps: int,
+    max_ctas: int,
+    buffers: tuple[LoweredBuffer, ...],
+    loop_counts: tuple[int, ...],
+) -> None:
+    idx = start
+    while idx < end:
+        op = ops[idx]
+        if op.kind in (4, 5):
+            assert op.mem is not None
+            mm = op.mem
+            buf = buffers[op.b]
+            addr = AddressSpec(
+                offset=mm.offset,
+                cta=mm.cta,
+                warp=mm.warp,
+                lane=mm.lane,
+                loop=mm.loop,
+            )
+            lo, hi = _affine_extrema(
+                addr,
+                base=buf.base,
+                max_ctas=max_ctas,
+                role_first_warp=role_first_warp,
+                role_warps=role_warps,
+                lanes=mm.lanes,
+                loop_counts=loop_counts,
+            )
+            if lo < buf.base:
+                raise LowerError(
+                    f"Template {tmpl_idx} role {role_idx} op {idx}: "
+                    f"address lower bound {lo} is below buffer {op.b} base {buf.base}"
+                )
+            if hi + mm.bytes > buf.base + buf.bytes:
+                raise LowerError(
+                    f"Template {tmpl_idx} role {role_idx} op {idx}: "
+                    f"address upper bound {hi + mm.bytes} exceeds buffer {op.b} end {buf.base + buf.bytes}"
+                )
+            idx += 1
+        elif op.kind == 3:
+            body_start = idx + 1
+            body_end = body_start + op.b
+            _check_lowered_mem_bounds(
+                ops,
+                body_start,
+                body_end,
+                tmpl_idx=tmpl_idx,
+                role_idx=role_idx,
+                role_first_warp=role_first_warp,
+                role_warps=role_warps,
+                max_ctas=max_ctas,
+                buffers=buffers,
+                loop_counts=loop_counts + (op.a,),
+            )
+            idx = body_end
+        else:
+            idx += 1
+
+
 def read_lowered(text: str) -> LoweredPlan:
-    """Strictly parse and validate andante.sm120.lowered.v1 ASCII text."""
+    """Strictly parse and validate andante.sm120.lowered.v2 ASCII text."""
     if not isinstance(text, str):
         raise LowerError(f"Expected lowered plan text as str, got {type(text).__name__}")
     if not text.isascii():
@@ -624,7 +886,85 @@ def read_lowered(text: str) -> LoweredPlan:
         arbitration=arbitration,
     )
 
-    # 3. Units
+    # 3. Memory
+    mem_line_no, mem_parts = next_line("memory")
+    if len(mem_parts) != 16:
+        raise LowerError(
+            f"Line {mem_line_no}: 'memory' requires 15 integer fields, got {len(mem_parts) - 1}"
+        )
+    m_ints = [_parse_int_token(tok, f"memory[{i}]", mem_line_no) for i, tok in enumerate(mem_parts[1:])]
+    (
+        l2_mhz,
+        l2_partitions,
+        l2_sets,
+        l2_ways,
+        l2_mshrs,
+        l2_merge_limit,
+        l2_lookup_queue,
+        l2_hash,
+        dram_channels,
+        rop_cycles,
+        return_cycles,
+        dram_latency_q16,
+        dram_service_q16,
+        sm_sectors_per_cycle,
+        sm_queue_sectors,
+    ) = m_ints
+
+    if not (100 <= l2_mhz <= 5000):
+        raise LowerError(f"Line {mem_line_no}: l2_mhz ({l2_mhz}) must be in [100, 5000]")
+    if not _is_power_of_two(l2_partitions):
+        raise LowerError(f"Line {mem_line_no}: l2_partitions ({l2_partitions}) must be a power of two")
+    if not _is_power_of_two(l2_sets):
+        raise LowerError(f"Line {mem_line_no}: l2_sets ({l2_sets}) must be a power of two")
+    if not (1 <= l2_ways <= 31):
+        raise LowerError(f"Line {mem_line_no}: l2_ways ({l2_ways}) must be in [1, 31]")
+    if not (1 <= l2_mshrs <= 255):
+        raise LowerError(f"Line {mem_line_no}: l2_mshrs ({l2_mshrs}) must be in [1, 255]")
+    for field_name, val in (
+        ("l2_merge_limit", l2_merge_limit),
+        ("l2_lookup_queue", l2_lookup_queue),
+        ("dram_channels", dram_channels),
+        ("sm_sectors_per_cycle", sm_sectors_per_cycle),
+    ):
+        if val < 1:
+            raise LowerError(f"Line {mem_line_no}: {field_name} ({val}) must be >= 1")
+    if sm_queue_sectors < 32:
+        raise LowerError(f"Line {mem_line_no}: sm_queue_sectors ({sm_queue_sectors}) must be >= 32")
+    if l2_hash not in (0, 1):
+        raise LowerError(f"Line {mem_line_no}: l2_hash ({l2_hash}) must be 0 or 1")
+    if l2_hash == 1 and (l2_partitions != 128 or l2_sets != 256):
+        raise LowerError(
+            f"Line {mem_line_no}: xor7 l2_hash requires l2_partitions=128 and l2_sets=256"
+        )
+    for field_name, val in (
+        ("rop_cycles", rop_cycles),
+        ("return_cycles", return_cycles),
+        ("dram_latency_q16", dram_latency_q16),
+        ("dram_service_q16", dram_service_q16),
+    ):
+        if val < 0:
+            raise LowerError(f"Line {mem_line_no}: {field_name} ({val}) must be >= 0")
+
+    lowered_memory = LoweredMemory(
+        l2_mhz=l2_mhz,
+        l2_partitions=l2_partitions,
+        l2_sets=l2_sets,
+        l2_ways=l2_ways,
+        l2_mshrs=l2_mshrs,
+        l2_merge_limit=l2_merge_limit,
+        l2_lookup_queue=l2_lookup_queue,
+        l2_hash=l2_hash,
+        dram_channels=dram_channels,
+        rop_cycles=rop_cycles,
+        return_cycles=return_cycles,
+        dram_latency_q16=dram_latency_q16,
+        dram_service_q16=dram_service_q16,
+        sm_sectors_per_cycle=sm_sectors_per_cycle,
+        sm_queue_sectors=sm_queue_sectors,
+    )
+
+    # 4. Units
     u_hdr_line, u_hdr_parts = next_line("units")
     if len(u_hdr_parts) != 2:
         raise LowerError(f"Line {u_hdr_line}: 'units' requires 1 field, got {len(u_hdr_parts) - 1}")
@@ -655,7 +995,45 @@ def read_lowered(text: str) -> LoweredPlan:
             )
         units_list.append(LoweredUnit(scope=scope, count=count, interval=interval, latency=latency))
 
-    # 4. Templates
+    # 5. Buffers
+    b_hdr_line, b_hdr_parts = next_line("buffers")
+    if len(b_hdr_parts) != 2:
+        raise LowerError(f"Line {b_hdr_line}: 'buffers' requires 1 field, got {len(b_hdr_parts) - 1}")
+    num_buffers = _parse_int_token(b_hdr_parts[1], "buffers count", b_hdr_line)
+    if num_buffers < 0:
+        raise LowerError(f"Line {b_hdr_line}: buffers count ({num_buffers}) must be >= 0")
+
+    buffers_list: list[LoweredBuffer] = []
+    for b_idx in range(num_buffers):
+        b_line, b_parts = next_line("buffer")
+        if len(b_parts) != 3:
+            raise LowerError(
+                f"Line {b_line}: 'buffer' requires 2 fields, got {len(b_parts) - 1}"
+            )
+        b_base = _parse_addr_token(b_parts[1], f"buffer[{b_idx}].base", b_line, min_val=0)
+        b_bytes = _parse_addr_token(b_parts[2], f"buffer[{b_idx}].bytes", b_line, min_val=1)
+        if b_base % BUFFER_ALIGN != 0:
+            raise LowerError(
+                f"Line {b_line}: buffer[{b_idx}] base ({b_base}) must be aligned to {BUFFER_ALIGN}"
+            )
+        if b_base + b_bytes > MAX_ADDR:
+            raise LowerError(
+                f"Line {b_line}: buffer[{b_idx}] end ({b_base + b_bytes}) exceeds 2^47 ({MAX_ADDR})"
+            )
+        buffers_list.append(LoweredBuffer(base=b_base, bytes=b_bytes))
+
+    sorted_buffers = sorted(enumerate(buffers_list), key=lambda item: (item[1].base, item[0]))
+    for idx in range(len(sorted_buffers) - 1):
+        i0, b0 = sorted_buffers[idx]
+        i1, b1 = sorted_buffers[idx + 1]
+        if b0.base + b0.bytes > b1.base:
+            raise LowerError(
+                f"Buffers {i0} [{b0.base}, {b0.base + b0.bytes}) and "
+                f"{i1} [{b1.base}, {b1.base + b1.bytes}) overlap"
+            )
+    buffers_tuple = tuple(buffers_list)
+
+    # 6. Templates
     t_hdr_line, t_hdr_parts = next_line("templates")
     if len(t_hdr_parts) != 2:
         raise LowerError(
@@ -784,6 +1162,7 @@ def read_lowered(text: str) -> LoweredPlan:
             if len(set(deps)) != len(deps):
                 raise LowerError(f"Line {op_line}: op[{op_idx}] contains duplicate dep slots")
 
+            mem_rec: LoweredMem | None = None
             if kind == 0:  # issue
                 if not (0 <= a < num_units):
                     raise LowerError(
@@ -820,10 +1199,92 @@ def read_lowered(text: str) -> LoweredPlan:
                     raise LowerError(
                         f"Line {op_line}: invalid loop fields a={a}, b={b}, c={c}, d={d}, deps={deps_count}"
                     )
+            elif kind in (4, 5):  # load / store
+                if not (0 <= a < num_units):
+                    raise LowerError(
+                        f"Line {op_line}: mem unit index {a} out of range [0, {num_units})"
+                    )
+                if not (0 <= b < num_buffers):
+                    raise LowerError(
+                        f"Line {op_line}: mem buffer index {b} out of range [0, {num_buffers})"
+                    )
+                if c < -1 or d != 0:
+                    raise LowerError(
+                        f"Line {op_line}: invalid mem op fields c={c}, d={d}"
+                    )
+                if any(dep < 0 for dep in deps):
+                    raise LowerError(f"Line {op_line}: negative dep slot in mem op")
+
+                mem_line, mem_parts = next_line("mem")
+                if len(mem_parts) < 8:
+                    raise LowerError(
+                        f"Line {mem_line}: 'mem' requires at least 7 fields, got {len(mem_parts) - 1}"
+                    )
+                acc_bytes = _parse_int_token(mem_parts[1], f"mem[{op_idx}].bytes", mem_line)
+                if acc_bytes not in VALID_ACCESS_BYTES:
+                    raise LowerError(
+                        f"Line {mem_line}: invalid mem bytes {acc_bytes}; "
+                        f"expected one of {sorted(VALID_ACCESS_BYTES)}"
+                    )
+                lanes = _parse_int_token(mem_parts[2], f"mem[{op_idx}].lanes", mem_line)
+                if not (1 <= lanes <= 32):
+                    raise LowerError(
+                        f"Line {mem_line}: mem lanes ({lanes}) must be in [1, 32]"
+                    )
+                offset = _parse_addr_token(
+                    mem_parts[3], f"mem[{op_idx}].offset", mem_line, min_val=-MAX_ADDR
+                )
+                cta_c = _parse_addr_token(
+                    mem_parts[4], f"mem[{op_idx}].cta", mem_line, min_val=-MAX_ADDR
+                )
+                warp_c = _parse_addr_token(
+                    mem_parts[5], f"mem[{op_idx}].warp", mem_line, min_val=-MAX_ADDR
+                )
+                lane_c = _parse_addr_token(
+                    mem_parts[6], f"mem[{op_idx}].lane", mem_line, min_val=-MAX_ADDR
+                )
+                depth = _parse_int_token(mem_parts[7], f"mem[{op_idx}].depth", mem_line)
+                if depth < 0:
+                    raise LowerError(f"Line {mem_line}: mem depth ({depth}) must be >= 0")
+                if len(mem_parts) != 8 + depth:
+                    raise LowerError(
+                        f"Line {mem_line}: mem declares depth {depth}, "
+                        f"expected {8 + depth} tokens, got {len(mem_parts)}"
+                    )
+                loop_coefs = tuple(
+                    _parse_addr_token(
+                        tok, f"mem[{op_idx}].loop[{k}]", mem_line, min_val=-MAX_ADDR
+                    )
+                    for k, tok in enumerate(mem_parts[8:])
+                )
+                for cname, cval in (
+                    ("offset", offset),
+                    ("cta", cta_c),
+                    ("warp", warp_c),
+                    ("lane", lane_c),
+                ):
+                    if cval % acc_bytes != 0:
+                        raise LowerError(
+                            f"Line {mem_line}: mem {cname} ({cval}) is not a multiple of bytes={acc_bytes}"
+                        )
+                for k, cval in enumerate(loop_coefs):
+                    if cval % acc_bytes != 0:
+                        raise LowerError(
+                            f"Line {mem_line}: mem loop[{k}] ({cval}) is not a multiple of bytes={acc_bytes}"
+                        )
+                mem_rec = LoweredMem(
+                    bytes=acc_bytes,
+                    lanes=lanes,
+                    offset=offset,
+                    cta=cta_c,
+                    warp=warp_c,
+                    lane=lane_c,
+                    loop=loop_coefs,
+                )
             else:
                 raise LowerError(f"Line {op_line}: unknown op kind {kind}")
 
-            ops_list.append(LoweredOp(kind=kind, a=a, b=b, c=c, d=d, deps=deps))
+            ops_list.append(LoweredOp(kind=kind, a=a, b=b, c=c, d=d, deps=deps, mem=mem_rec))
 
         ops_tuple = tuple(ops_list)
         barrier_warps: dict[int, int] = {}
@@ -834,6 +1295,7 @@ def read_lowered(text: str) -> LoweredPlan:
                 role.first_op + role.op_count,
                 tmpl_idx=t_idx,
                 role_idx=r_idx,
+                loop_depth=0,
                 used_slots=set(),
                 visible_slots=frozenset(),
                 barrier_warps=barrier_warps,
@@ -850,7 +1312,7 @@ def read_lowered(text: str) -> LoweredPlan:
             )
         )
 
-    # 5. Grids
+    # 7. Grids
     g_hdr_line, g_hdr_parts = next_line("grids")
     if len(g_hdr_parts) != 2:
         raise LowerError(
@@ -861,6 +1323,7 @@ def read_lowered(text: str) -> LoweredPlan:
         raise LowerError(f"Line {g_hdr_line}: grids count ({num_grids}) must be >= 1")
 
     grids_list: list[LoweredGrid] = []
+    max_ctas_by_template: dict[int, int] = {}
     for g_idx in range(num_grids):
         g_line, g_parts = next_line("grid")
         if len(g_parts) < 5:
@@ -899,11 +1362,13 @@ def read_lowered(text: str) -> LoweredPlan:
                 raise LowerError(
                     f"Line {g_line}: grid[{g_idx}] after index {dep} out of range [0, {g_idx})"
                 )
+        if tmpl_idx not in max_ctas_by_template or ctas > max_ctas_by_template[tmpl_idx]:
+            max_ctas_by_template[tmpl_idx] = ctas
         grids_list.append(
             LoweredGrid(stream=stream, template=tmpl_idx, ctas=ctas, after=after)
         )
 
-    # 6. End
+    # 8. End
     end_line, end_parts = next_line("end")
     if len(end_parts) != 1:
         raise LowerError(f"Line {end_line}: 'end' takes no arguments")
@@ -911,10 +1376,33 @@ def read_lowered(text: str) -> LoweredPlan:
         extra_line, extra_parts = tokens_per_line[pos]
         raise LowerError(f"Line {extra_line}: unexpected trailing record {extra_parts[0]!r} after 'end'")
 
+    # 9. Affine bounds on lowered mem records using each template's max CTAs and role warp ranges
+    for t_idx, tmpl in enumerate(templates_list):
+        if t_idx not in max_ctas_by_template:
+            raise LowerError(f"Template {t_idx} is not used by any grid")
+        max_ctas = max_ctas_by_template[t_idx]
+        first_warp = 0
+        for r_idx, role in enumerate(tmpl.roles):
+            _check_lowered_mem_bounds(
+                tmpl.ops,
+                role.first_op,
+                role.first_op + role.op_count,
+                tmpl_idx=t_idx,
+                role_idx=r_idx,
+                role_first_warp=first_warp,
+                role_warps=role.warps,
+                max_ctas=max_ctas,
+                buffers=buffers_tuple,
+                loop_counts=(),
+            )
+            first_warp += role.warps
+
     return LoweredPlan(
         schema=LOWERED_SCHEMA,
         profile=lowered_profile,
+        memory=lowered_memory,
         units=tuple(units_list),
+        buffers=buffers_tuple,
         templates=tuple(templates_list),
         grids=tuple(grids_list),
     )
