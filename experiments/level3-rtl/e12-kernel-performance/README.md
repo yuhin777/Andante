@@ -14,7 +14,7 @@ Use the [executable native and IDX replays](csa/) to measure prepared-input CSA,
 
 ### Trimmed RTL simulation plan
 
-For fast-turnaround `ENABLE_IDX=0` vs. `ENABLE_IDX=1` Verilator sweeps across the `2-core, DOT_P=2, 128 KiB L2` and `4-core, DOT_P=4, 256 KiB L2` clusters, follow the [OpenBPU4 trimmed RTL simulation plan](openbpu4-rtl-sim-plan.md) and its companion [E11 subsystem timing](../e11-subsystem-timing/README.md) campaign. That plan pairs `2`-wave-per-core trimming (`Q = 2 * NUM_CORES`, plus `Q = 1` decode and `1c Q = 3` holdouts) with ratio-preserving `CSA-Fast` and `MSA-Fast` co-scaling above hardware selector thresholds, while keeping trimmed `2`-wave cycles, calibrated `128`-query forecasts, and full-attention anchors strictly separate.
+For fast-turnaround `ENABLE_IDX=0` vs. `ENABLE_IDX=1` Verilator sweeps across the `2-core, DOT_P=2, 128 KiB L2` and `4-core, DOT_P=4, 256 KiB L2` clusters, follow the [OpenBPU4 trimmed RTL simulation plan](openbpu4-rtl-sim-plan.md) and its companion [E11 subsystem timing](../e11-subsystem-timing/README.md) campaign. That plan pairs `2`-wave-per-core trimming (`Q = 2 * NUM_CORES`, plus `Q = 1` decode and `1-core Q = 3` holdouts) with ratio-preserving `4× co-scaled CSA` and `32× co-scaled MSA` above hardware selector thresholds, while keeping trimmed `2`-wave cycles, calibrated `128`-query forecasts, and full-attention anchors strictly separate.
 
 ## Paired operator replays
 
