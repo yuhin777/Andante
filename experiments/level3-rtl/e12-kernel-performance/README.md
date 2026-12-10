@@ -12,6 +12,10 @@ Use the [SIMT microbenchmarks](simt-fpu/) for matched instruction streams and ta
 
 Use the [executable native and IDX replays](csa/) to measure prepared-input CSA, including exact 64-head selection and the shared BF16 consumer. The [calibration procedure](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) separates the observed launch, sparse interval and two-wave extrapolation. The earlier analytical CSA schedule remains available for comparison.
 
+### Trimmed RTL simulation plan
+
+For fast-turnaround `ENABLE_IDX=0` vs. `ENABLE_IDX=1` Verilator sweeps across both `2-core, DOT_P=2, 128 KiB L2` and `4-core, DOT_P=4, 256 KiB L2` clusters, follow the [OpenBPU4 trimmed RTL simulation plan](openbpu4-rtl-sim-plan.md) and its companion [E11 subsystem timing](../e11-subsystem-timing/README.md) campaign. The plan combines `2`-wave-per-core trimming (`Q = 2 * NUM_CORES`, plus `Q = 1` decode and `1c Q = 3` holdouts) with ratio-preserving scan/attention co-scaling above hardware selector cutoffs: **`CSA-Fast`** (`H = 32 Ki`, `J = 8,192`, `1` attention batch of `16` heads at full `D = 512`, `L = 640`, preserving the exact `1.600` `IDX/Attention` beat ratio at `64×–128×` fewer cycles than `128`-query `128 Ki`) and **`MSA-Fast`** (`R = 8`, `b = 128` historical blocks at `H = 16,512`, `H_attn = 8`, `K_sel = 4` with all `16` exported IDs oracle-checked, matching the `128 Ki` `0.4995` dot ratio at `0.500` with `32×` smaller per-job work). Keep trimmed `2`-wave cycles, calibrated `128`-query forecasts, and unscaled full-attention anchors strictly separate.
+
 ## Paired operator replays
 
 At final context lengths of 32 and 128 Ki original tokens, run the following cases on the fastest legal two-native-core schedule and on Andante. Use the same sequence positions and causal bounds for both. A prefill case uses the last 128 consecutive queries of one sequence. A decode case starts with a populated cache and computes only the final query. Report completed query positions over all required heads. Keep independent-sequence throughput as a separate measurement.
