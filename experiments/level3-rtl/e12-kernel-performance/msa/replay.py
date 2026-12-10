@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
 """Run one self-checking OpenBPU4 MiniMax MSA (mode=0) image against the cluster."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
+import platform
 import shlex
 import subprocess
 import time
 
+from build import records, sha
+
 HERE = Path(__file__).resolve().parent
-
-
-def sha(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as src:
-        for block in iter(lambda: src.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def run(args):
@@ -33,13 +27,13 @@ def run(args):
         raise ValueError(f"invalid K_SEL: {args.k_sel}")
 
     out = args.output.resolve()
-    out.mkdir(parents=True, exist_ok=False)
     cfg = f"c{args.cores}i{int(args.mode == 'idx' or args.enable_idx)}"
     sim = args.build.resolve() / cfg / "obj" / "Vtb_msa"
     host = args.build.resolve() / "fixture"
+    provenance = records(args.build, cfg)
+    out.mkdir(parents=True, exist_ok=False)
     shape = [args.blocks, args.rows, args.cores, args.jobs]
     data = [*shape, int(not args.index_only), int(args.ties), int(args.distinct_kv)]
-    ctas = max(args.jobs // args.cores, 1) if args.mode == "native" else 1
     flags = [
         f"-DFULL={int(not args.index_only)}",
         f"-DSERIAL_PIPE={int(args.serial)}",
@@ -52,12 +46,13 @@ def run(args):
     commands = [
         [HERE / "image.sh", out, *shape, args.mode, *flags],
         [host, "prepare", out, *data],
-        [sim, out, out, out, ctas],
+        [sim, out, out, out, 1],
         [host, args.mode, out, *data],
     ]
     manifest = dict(
         vars(args),
         config=cfg,
+        host=platform.node(),
         started=time.time(),
         status="running",
         commands=[shlex.join(map(str, cmd)) for cmd in commands],
@@ -66,8 +61,10 @@ def run(args):
             for p in sorted(HERE.iterdir())
             if p.suffix in {".S", ".h", ".ld", ".cpp", ".sv", ".sh"}
         },
-        executable=sha(sim),
-        fixture=sha(host),
+        ctas_per_core=1,
+        build_records=provenance,
+        executable=provenance["simulator"]["executable"],
+        fixture=provenance["fixture"]["executable"],
     )
     report = out / "run.json"
 
@@ -79,6 +76,8 @@ def run(args):
         for cmd, logfile in zip(commands, ("build.log", "input.log", "events.log", "check.log")):
             with (out / logfile).open("w") as log:
                 subprocess.run(list(map(str, cmd)), stdout=log, stderr=subprocess.STDOUT, check=True)
+        if records(args.build, cfg) != provenance:
+            raise ValueError("build changed during replay")
         tracked = [
             "code.bin", "input.bin", "output.bin", "events.log", "check.log",
             *(f"{kind}{h}.bin" for h in range(args.cores) for kind in ("scores", "copies")),
@@ -97,7 +96,7 @@ def run(args):
         record()
 
 
-def main():
+def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("build", type=Path, help="fixture and cNiI/obj/Vtb_msa build root")
     p.add_argument("output", type=Path, help="fresh per-run directory")
@@ -113,7 +112,11 @@ def main():
     p.add_argument("--serial", action="store_true", help="disable IDX descriptor lookahead")
     p.add_argument("--ties", action="store_true", help="repeat block-0 keys across all blocks to force ties")
     p.add_argument("--keep-ddr", action="store_true")
-    run(p.parse_args())
+    return p
+
+
+def main():
+    run(parser().parse_args())
 
 
 if __name__ == "__main__":

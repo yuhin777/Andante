@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -73,43 +74,35 @@ inline uint32_t canonical_fp32(float x) {
     return b == 0x80000000u ? 0u : b;
 }
 
-inline uint32_t ordered_rank(uint32_t canon) {
-    return (canon >> 31) ? ~canon : (canon ^ 0x80000000u);
+uint32_t native_rank(uint32_t canon) {
+    // The native reducer negates a negative FP32 bit pattern as an unsigned
+    // integer. Both signed zeros have rank 0x80000000.
+    return (canon >> 31) ? 0u - canon : (canon ^ 0x80000000u);
 }
 
-std::vector<uint32_t> select_msa_row(const std::vector<uint32_t>& ranks, unsigned blocks) {
-    std::vector<uint32_t> ids, win_ranks;
-    ids.reserve(15);
-    win_ranks.reserve(15);
-    for (unsigned blk = 0; blk < blocks; ++blk) {
-        const uint32_t r = ranks[blk];
-        if (ids.size() < 15u) {
-            ids.push_back(blk);
-            win_ranks.push_back(r);
-            continue;
-        }
-        uint32_t worst_rank = win_ranks[0];
-        unsigned worst_idx = 0;
-        for (unsigned k = 1; k < 15u; ++k) {
-            if (win_ranks[k] <= worst_rank) {
-                worst_rank = win_ranks[k];
-                worst_idx = k;
-            }
-        }
-        if (r > worst_rank) {
-            for (unsigned k = worst_idx; k < 14u; ++k) {
-                ids[k] = ids[k + 1u];
-                win_ranks[k] = win_ranks[k + 1u];
-            }
-            ids[14] = blk;
-            win_ranks[14] = r;
-        }
+int block_max(const Vector& query, const std::vector<Vector>& keys, unsigned blk) {
+    int best = std::numeric_limits<int>::min();
+    for (unsigned u = 0; u < 128u; ++u) {
+        const int dot = std::inner_product(query.begin(), query.end(), keys[128u * blk + u].begin(), 0);
+        best = std::max(best, dot);
     }
-    std::vector<uint32_t> out(16u, 0xffffffffu);
-    const unsigned len = std::min(15u, blocks);
-    for (unsigned k = 0; k < len; ++k) out[k] = ids[k];
-    out[len] = blocks;
-    return out;
+    return best;
+}
+
+std::vector<uint32_t> select_msa_row(const std::vector<int>& maxima) {
+    const unsigned blocks = maxima.size();
+    std::vector<uint32_t> ids(blocks);
+    std::iota(ids.begin(), ids.end(), 0u);
+    const auto end = ids.begin() + std::min(15u, blocks);
+    std::partial_sort(ids.begin(), end, ids.end(), [&](unsigned a, unsigned b) {
+        if (maxima[a] == maxima[b]) return a < b;
+        return maxima[a] > maxima[b];
+    });
+    std::sort(ids.begin(), end);
+    ids.erase(end, ids.end());
+    ids.push_back(blocks);
+    ids.resize(16u, 0xffffffffu);
+    return ids;
 }
 
 void process(const std::string& action, const std::string& dir, unsigned blocks, unsigned rows,
@@ -157,14 +150,15 @@ void process(const std::string& action, const std::string& dir, unsigned blocks,
     const unsigned qscale_pad_bytes = 4u * round_up(rows, 16u);
     uint32_t q_rng = 0x9b4d21f3u;
     std::vector<std::vector<Vector>> job_queries(jobs);
-    std::vector<unsigned> job_q0(jobs), job_pool(jobs);
+    std::vector<unsigned> job_pool(jobs);
 
     for (unsigned j = 0; j < jobs; ++j) {
         const unsigned pool = distinct_kv ? (j % cores) : 0u;
-        const unsigned q0 = 128u * blocks + (j % per_block) * rows;
+        const unsigned pool_job = distinct_kv ? j / cores : j;
+        const unsigned first_token = full && rows == 1 ? 127u : (pool_job % per_block) * rows;
+        const unsigned q0 = 128u * blocks + first_token;
         const unsigned qval_off = MSA_QVAL_BASE + j * MSA_QVAL_STRIDE;
         const unsigned qscale_off = MSA_QSCALE_BASE + j * MSA_QSCALE_STRIDE;
-        job_q0[j] = q0;
         job_pool[j] = pool;
 
         std::fill(m.begin() + qscale_off, m.begin() + qscale_off + qscale_pad_bytes, 127u);
@@ -193,31 +187,45 @@ void process(const std::string& action, const std::string& dir, unsigned blocks,
         return;
     }
 
+    Bytes out;
+    if (!selftest) {
+        out.resize(Size);
+        std::ifstream file(dir + "/output.bin", std::ios::binary);
+        check(file.read(reinterpret_cast<char*>(out.data()), Size) && file.peek() == EOF,
+              "missing or incomplete RTL output");
+    }
+
+    // Check the descriptor that actually reached the simulator. The attention
+    // oracle takes its prefix from the workload contract, independently of q0.
+    const auto& image = selftest ? m : out;
+    std::vector<unsigned> first_prefix(jobs), next_token(active_pools, 0u);
+    for (unsigned j = 0; j < jobs; ++j) {
+        const unsigned pool = job_pool[j];
+        if (next_token[pool] + rows > 128u) next_token[pool] = 0u;
+        first_prefix[j] = full && rows == 1u ? 128u : next_token[pool] + 1u;
+        next_token[pool] += rows;
+        const unsigned desc_off = MSA_DESC_BASE + 128u * j;
+        const unsigned q0 = load<uint32_t>(&image.at(desc_off + 4u));
+        equal(q0, 128u * blocks + first_prefix[j] - 1u, j, 0, "descriptor query position");
+        std::cout << "CAUSAL_PREFIX " << j << ' ' << pool << ' ' << first_prefix[j] << ' '
+                  << first_prefix[j] + rows - 1u << '\n';
+    }
+
     if (selftest) {
         for (unsigned j = 0; j < jobs; ++j) {
             const auto& keys = pool_keys[job_pool[j]];
             for (unsigned r = 0; r < rows; ++r) {
-                std::vector<uint32_t> blk_ranks(blocks);
-                for (unsigned blk = 0; blk < blocks; ++blk) {
-                    uint32_t best_rank = 0;
-                    for (unsigned u = 0; u < 128u; ++u) {
-                        const int dot = std::inner_product(
-                            job_queries[j][r].begin(), job_queries[j][r].end(),
-                            keys[128u * blk + u].begin(), 0);
-                        const uint32_t c = canonical_fp32(float(dot));
-                        const uint32_t rk = ordered_rank(c);
-                        if (u == 0 || rk > best_rank) best_rank = rk;
-                    }
-                    blk_ranks[blk] = best_rank;
-                }
-                const auto exp_ids = select_msa_row(blk_ranks, blocks);
+                std::vector<int> maxima(blocks);
+                for (unsigned blk = 0; blk < blocks; ++blk)
+                    maxima[blk] = block_max(job_queries[j][r], keys, blk);
+                const auto exp_ids = select_msa_row(maxima);
                 if (ties && blocks >= 15u) {
                     for (unsigned k = 0; k < 15u; ++k) check(exp_ids[k] == k, "tie break selftest failed");
                 }
                 check(exp_ids[std::min(15u, blocks)] == blocks, "forced block selftest failed");
                 if (full) {
                     const auto res = msa_attn::reference(
-                        m.data(), j, rows, job_pool[j], job_q0[j], exp_ids.data(), r, k_sel);
+                        m.data(), j, rows, job_pool[j], blocks, first_prefix[j] + r, exp_ids.data(), r, k_sel);
                     check(res.max_abs_error < 0.05, "unexpected attention numerical error in selftest");
                 }
             }
@@ -227,11 +235,6 @@ void process(const std::string& action, const std::string& dir, unsigned blocks,
                   << ' ' << (distinct_kv ? "distinct" : "shared") << '\n';
         return;
     }
-
-    Bytes out(Size);
-    std::ifstream file(dir + "/output.bin", std::ios::binary);
-    check(file.read(reinterpret_cast<char*>(out.data()), Size) && file.peek() == EOF,
-          "missing or incomplete RTL output");
 
     std::vector<std::ifstream> ranks(cores), copies(cores);
     for (unsigned h = 0; h < cores; ++h) {
@@ -252,39 +255,38 @@ void process(const std::string& action, const std::string& dir, unsigned blocks,
         const unsigned pool = job_pool[j];
         const auto& keys = pool_keys[pool];
 
-        std::vector<std::vector<uint32_t>> blk_canon(rows, std::vector<uint32_t>(blocks));
-        std::vector<std::vector<uint32_t>> blk_rank(rows, std::vector<uint32_t>(blocks));
+        std::vector<std::vector<int>> maxima(rows, std::vector<int>(blocks));
+        const unsigned stored_rows = action == "native" ? round_up(rows, 8u) : rows;
         for (unsigned blk = 0; blk < blocks; ++blk) {
-            for (unsigned r = 0; r < rows; ++r) {
-                uint32_t best_c = 0, best_rk = 0;
-                for (unsigned u = 0; u < 128u; ++u) {
-                    const int dot = std::inner_product(
-                        job_queries[j][r].begin(), job_queries[j][r].end(),
-                        keys[128u * blk + u].begin(), 0);
-                    const uint32_t c = canonical_fp32(float(dot));
-                    const uint32_t rk = ordered_rank(c);
-                    if (u == 0 || rk > best_rk) {
-                        best_c = c;
-                        best_rk = rk;
-                    }
+            for (unsigned r = 0; r < stored_rows; ++r) {
+                if (action == "native") {
+                    const unsigned addr = 0x7000u + 4u * (blk * stored_rows + r);
+                    equal(word(ranks[h]), addr, j * rows + r, blk, "native rank store address");
                 }
-                blk_canon[r][blk] = best_c;
-                blk_rank[r][blk] = best_rk;
-                if (action == "idx")
-                    equal(word(ranks[h]), best_c, j * rows + r, blk, "block max canon");
+                const uint32_t observed = word(ranks[h]);
+                if (r >= rows) continue;  // The native SW includes the unused lanes of the final group.
+                maxima[r][blk] = block_max(job_queries[j][r], keys, blk);
+                const uint32_t canon = canonical_fp32(float(maxima[r][blk]));
+                if (action == "native")
+                    equal(observed, native_rank(canon), j * rows + r, blk, "native block max rank");
+                else
+                    equal(observed, canon, j * rows + r, blk, "IDX block max canon");
             }
         }
 
         const unsigned ids_base = MSA_IDS_OUT + j * MSA_IDS_STRIDE;
         std::vector<std::vector<uint32_t>> expected_ids(rows);
         for (unsigned r = 0; r < rows; ++r) {
-            expected_ids[r] = select_msa_row(blk_rank[r], blocks);
+            expected_ids[r] = select_msa_row(maxima[r]);
             for (unsigned w = 0; w < 16u; ++w) {
                 equal(load<uint32_t>(&out.at(ids_base + 64u * r + 4u * w)),
                       expected_ids[r][w], j * rows + r, w, "exported ID");
             }
         }
-        for (unsigned off = 64u * rows; off < MSA_IDS_STRIDE; ++off)
+        const unsigned ids_extent = 64u * round_up(rows, 2u);
+        for (unsigned off = 64u * rows; off < ids_extent; off += 4u)
+            equal(load<uint32_t>(&out.at(ids_base + off)), 0xffffffffu, j, off, "ID half-row padding");
+        for (unsigned off = ids_extent; off < MSA_IDS_STRIDE; ++off)
             equal<unsigned>(out.at(ids_base + off), 0xa5u, j, off, "untouched ID sentinel");
 
         if (full) {
@@ -306,7 +308,7 @@ void process(const std::string& action, const std::string& dir, unsigned blocks,
                     }
                 }
                 const auto expected = msa_attn::reference(
-                    m.data(), j, rows, pool, job_q0[j], expected_ids[r].data(), r, k_sel);
+                    m.data(), j, rows, pool, blocks, first_prefix[j] + r, expected_ids[r].data(), r, k_sel);
                 const auto got = msa_attn::read_output(out.data(), j * rows + r);
                 for (unsigned i = 0; i < 1024u; ++i)
                     equal(got.output[i], expected.output[i], j * rows + r, i, "BF16 output");

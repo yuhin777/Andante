@@ -8,35 +8,25 @@ import shlex
 import subprocess
 import sys
 
-from replay import sha
-from timing import analyze
+from build import records
+from replay import parser as replay_parser
+from timing import analyze, arm, shape
 
 HERE = Path(__file__).resolve().parent
 
 
-def inventory(build, output):
-    """Record the exact simulator set and common build inputs with the runs."""
-    repo = HERE.parents[3]
-    rtl = repo / "rtl/openbpu4/baseline/files.f"
-    paths = [
-        rtl,
-        *(repo / line for line in rtl.read_text().splitlines() if line.strip()),
-        repo / "integration/openbpu4/baseline/prepare-fpu.sh",
-        repo / "integration/openbpu4/baseline/vortex-fpu.patch",
-        repo / "integration/vortex/msa/stable_exp.h",
-        *(HERE / name for name in ("tb_msa.sv", "sim.cpp", "sim.sh", "fixture.cpp",
-                                   "attention_ref.h", "msa.h")),
-    ]
-    binaries = {p.parents[1].name: sha(p) for p in sorted(build.glob("c?i?/obj/Vtb_msa"))}
-    fpu = {sha(build / cfg / "VortexFPU.sv") for cfg in binaries}
-    if len(fpu) != 1:
-        raise ValueError("expected simulators with identical packaged FPU sources")
-    info = dict(
-        inputs={str(p.relative_to(repo)): sha(p) for p in paths},
-        executables=binaries,
-        fpu=fpu.pop(),
-        fixture=sha(build / "fixture"),
-    )
+def inventory(build, output, configs):
+    """Collect the configurations used by this suite from their compile-time records."""
+    simulators = {}
+    common = fixture = None
+    for cfg in sorted(configs):
+        record = records(build, cfg)
+        sim = record["simulator"]
+        if simulators and (common != sim["common"] or fixture != record["fixture"]):
+            raise ValueError("different common simulator inputs or fixtures in matrix")
+        common, fixture = sim["common"], record["fixture"]
+        simulators[cfg] = sim
+    info = dict(version=2, simulators=simulators, fixture=fixture)
     output.mkdir(parents=True, exist_ok=True)
     manifest = output / "build.json"
     if manifest.exists() and json.loads(manifest.read_text()) != info:
@@ -126,71 +116,51 @@ def selected(suite):
         yield from trimmed_cases("trimmed-4c")
 
 
-def _check_idle_idx(by_name, base_name, idx_name):
-    base, idx = by_name[base_name], by_name[idx_name]
-    if base["launch"] != idx["launch"] or base.get("first") != idx.get("first"):
-        raise ValueError(
-            f"non-zero Idle-IDX delta between {base_name} and {idx_name}: "
-            f"launch {base['launch']} vs {idx['launch']}"
-        )
+def plan(suite):
+    parser = replay_parser()
+    return {name: vars(parser.parse_args([".", name, *spec.split()]))
+            for name, spec in selected(suite)}
 
 
-def check_trimmed(data):
-    expected = {name for name, _ in selected("trimmed")}
-    if not data["build_inventory"] or {run["name"] for run in data["runs"]} != expected:
-        raise ValueError("trimmed requires the exact 31 cases from one fresh matrix build")
-    expected_comparisons = {
-        (1, 128, 8, 2, False, 4, "launch"),
-        (1, 128, 8, 2, False, 4, "sparse"),
-        (1, 128, 8, 3, False, 4, "launch"),
-        (1, 128, 8, 3, False, 4, "sparse"),
-        (2, 128, 1, 1, False, 4, "launch"),
-        (2, 128, 1, 1, False, 4, "sparse"),
-        (2, 128, 1, 2, True, 4, "launch"),
-        (2, 128, 1, 2, True, 4, "sparse"),
-        (2, 128, 8, 4, False, 4, "launch"),
-        (2, 128, 8, 4, False, 4, "sparse"),
-        (2, 128, 8, 4, True, 4, "launch"),
-        (2, 128, 8, 4, True, 4, "sparse"),
-    }
-    got_comparisons = {
-        (c["cores"], c["blocks"], c["rows"], c["jobs"], c["distinct_kv"], c.get("k_sel", 4), c["metric"])
-        for c in data["comparisons"]
-    }
-    if len(data["comparisons"]) != 12 or got_comparisons != expected_comparisons:
-        raise ValueError("missing trimmed comparison")
-    expected_holdout = {(arm, 128, 8, 4) for arm in ("native", "serial", "idx")}
-    got_holdout = {(h["arm"], h["blocks"], h["rows"], h.get("k_sel", 4)) for h in data["holdout"]}
-    if len(data["holdout"]) != 3 or got_holdout != expected_holdout:
-        raise ValueError("missing trimmed holdout")
-    _check_idle_idx(
-        {run["name"]: run for run in data["runs"]},
-        "p2r8b64j4_native_io",
-        "p2r8b64j4_native_idle_idx_io",
-    )
+def check_suite(data, suite):
+    expected = plan(suite)
+    runs = {run["name"]: run for run in data["runs"]}
+    if (not data["build_inventory"] or data["build_provenance"] != "verified"
+            or set(runs) != set(expected) or len(runs) != len(data["runs"])):
+        raise ValueError(f"{suite} requires its exact cases from verified builds")
 
+    groups = {}
+    for name, spec in expected.items():
+        key, tag = shape(spec), arm(spec)
+        if shape(runs[name]["meta"]) != key or arm(runs[name]["meta"]) != tag:
+            raise ValueError(f"wrong run configuration for {name}")
+        arms = groups.setdefault(key, {})
+        if tag in arms:
+            raise ValueError(f"duplicate planned arm for {name}")
+        arms[tag] = name
 
-def check_trimmed_4c(data):
-    expected = {name for name, _ in selected("trimmed-4c")}
-    if not data["build_inventory"] or {run["name"] for run in data["runs"]} != expected:
-        raise ValueError("trimmed-4c requires the exact 8 cases from one fresh matrix build")
-    expected_comparisons = {
-        (4, 128, 8, 8, False, 4, "launch"),
-        (4, 128, 8, 8, False, 4, "sparse"),
-        (4, 128, 8, 8, True, 4, "launch"),
-        (4, 128, 8, 8, True, 4, "sparse"),
-    }
-    got_comparisons = {
-        (c["cores"], c["blocks"], c["rows"], c["jobs"], c["distinct_kv"], c.get("k_sel", 4), c["metric"])
-        for c in data["comparisons"]
-    }
-    if len(data["comparisons"]) != 4 or got_comparisons != expected_comparisons:
-        raise ValueError("missing trimmed-4c comparison")
-    _check_idle_idx(
-        {run["name"]: run for run in data["runs"]},
-        "p4r8b64j8_native_io",
-        "p4r8b64j8_native_idle_idx_io",
-    )
+    comparisons, controls, holdouts = set(), set(), set()
+    for key, arms in groups.items():
+        n, b, rows, jobs, distinct_kv, k_sel, index_only, ties = key
+        if "idle" in arms:
+            controls.add((arms["B"], arms["idle"]))
+        if "X" in arms:
+            anchors = tuple(sorted((tag, name) for tag, name in arms.items() if tag != "idle"))
+            for metric in (("launch",) if index_only or b == 0 else ("launch", "sparse")):
+                comparisons.add((key, metric, anchors))
+        if n == 1 and b == 128 and rows == 8 and jobs == 3 and not (distinct_kv or index_only or ties):
+            for tag, label in (("B", "native"), ("S", "serial"), ("X", "idx")):
+                if tag in arms:
+                    holdouts.add((label, b, rows, k_sel))
+
+    for rows, required in (
+        ([(shape(row), row["metric"], tuple(sorted(row["anchors"].items())))
+          for row in data["comparisons"]], comparisons),
+        ([(c["native"], c["idle"]) for c in data["idle_controls"]], controls),
+        ([(h["arm"], h["blocks"], h["rows"], h["k_sel"]) for h in data["holdout"]], holdouts),
+    ):
+        if len(rows) != len(required) or set(rows) != required:
+            raise ValueError(f"incomplete or mismatched {suite} comparisons or controls")
 
 
 def main():
@@ -214,16 +184,15 @@ def main():
         commands.append(cmd)
     if args.plan:
         return
-    inventory(args.build, args.output)
+    configs = {f"c{m['cores']}i{int(m['mode'] == 'idx' or m['enable_idx'])}"
+               for m in plan(args.suite).values()}
+    inventory(args.build, args.output, configs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(subprocess.run, cmd, check=True) for cmd in commands]
         for future in concurrent.futures.as_completed(futures):
             print("PASS", future.result().args[3], flush=True)
     data = analyze(args.output)
-    if args.suite == "trimmed":
-        check_trimmed(data)
-    elif args.suite == "trimmed-4c":
-        check_trimmed_4c(data)
+    check_suite(data, args.suite)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import build as compile_tools
 import matrix
 import replay
 import timing
@@ -238,6 +239,26 @@ class MsaTimingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 timing.summarize(bad_k16)
 
+    def test_historical_single_warp_marker_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d = write_synthetic_msa_run(root, "old", mode="native", index_only=True)
+            trace = d / "events.log"
+            trace.write_text("".join(line for line in trace.read_text().splitlines(True)
+                                     if not any(m in line for m in ("msa_reduce", "msa_topk"))))
+            m = json.loads((d / "run.json").read_text())
+            m["hashes"]["events.log"] = compile_tools.sha(trace)
+            (d / "run.json").write_text(json.dumps(m))
+            with self.assertRaisesRegex(ValueError, "lost reduce block"):
+                timing.analyze(root)
+            m["sources"]["producer.S"] = timing.SINGLE_WARP_PRODUCER
+            (d / "run.json").write_text(json.dumps(m))
+            report = timing.analyze(root)
+            self.assertEqual(report["build_provenance"], "unverified (historical)")
+            job = report["runs"][0]["harts"][0]["rows"][0]
+            self.assertIn("producer_to_done_span", job)
+            self.assertNotIn("reduce_span", job)
+
     def test_pairing_and_distinct_kv_isolation(self):
         b_sh = synthetic_anchor("native", distinct_kv=False)
         s_sh = synthetic_anchor("idx", serial=True, distinct_kv=False)
@@ -317,50 +338,109 @@ class MsaTimingTests(unittest.TestCase):
         self.assertEqual(len(plan_2c), 31)
         self.assertEqual(len(plan_4c), 8)
 
-        runs = []
-        for name in trimmed:
-            entry = dict(name=name)
-            if name in ("p2r8b64j4_native_io", "p2r8b64j4_native_idle_idx_io"):
-                entry.update(launch=1234, first=10)
-            runs.append(entry)
-        comparisons = [
-            dict(cores=c, blocks=128, rows=r, jobs=j, distinct_kv=dkv, k_sel=4, metric=m)
-            for c, r, j, dkv in (
-                (1, 8, 2, False), (1, 8, 3, False),
-                (2, 1, 1, False), (2, 1, 2, True),
-                (2, 8, 4, False), (2, 8, 4, True),
-            )
-            for m in ("launch", "sparse")
-        ]
-        holdout = [dict(arm=a, blocks=128, rows=8, k_sel=4) for a in ("native", "serial", "idx")]
-        data = dict(build_inventory=True, runs=runs, comparisons=comparisons, holdout=holdout)
-        matrix.check_trimmed(data)
+        # Exercise the same reports consumed by matrix.py for every suite.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = {}
+            for name, m in matrix.plan("all").items():
+                d = write_synthetic_msa_run(root, name, **{
+                    k: m[k] for k in ("mode", "cores", "blocks", "rows", "jobs", "serial",
+                                      "index_only", "enable_idx", "distinct_kv", "k_sel", "ties")
+                }, launch_cycles=100000)
+                runs[name] = timing.summarize(d)
+                meta = runs[name]["meta"]
+                cfg = meta["executable"]
+                meta.update(config=cfg, ctas_per_core=1, host="ict",
+                            build_records=dict(
+                                simulator=dict(config=cfg, executable=cfg, common={"inputs": {}},
+                                               dot_p=2 if m["cores"] == 2 else 4,
+                                               l2_bytes=131072 if m["cores"] == 2 else 262144),
+                                fixture=dict(executable="oracle", common={"inputs": {}})))
+            full_report = timing.analyze(root)
+            self.assertEqual(full_report["build_provenance"], "unverified (historical)")
+            for suite in ("edge", "index", "full", "trimmed", "trimmed-4c", "all"):
+                part = [runs[name] for name in matrix.plan(suite)]
+                data = dict(build_inventory=True, build_provenance="verified", runs=part,
+                            comparisons=timing.compare(part), idle_controls=timing.idle_controls(part),
+                            holdout=full_report["holdout"] if suite in ("trimmed", "full", "all") else [])
+                matrix.check_suite(data, suite)
+                self.assertEqual(len(data["comparisons"]), {
+                    "edge": 2, "index": 5, "full": 16, "trimmed": 19, "trimmed-4c": 4, "all": 23,
+                }[suite])
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    matrix.check_suite({**data, "comparisons": data["comparisons"][1:]}, suite)
+                if data["idle_controls"]:
+                    with self.assertRaisesRegex(ValueError, "incomplete"):
+                        matrix.check_suite({**data, "idle_controls": []}, suite)
+            pair = [runs[n] for n in ("p2r8b64j4_native_io", "p2r8b64j4_idx_io")]
+            self.assertEqual([r["metric"] for r in timing.compare(pair)], ["launch"])
+            for key, value in (("fixture", "other"), ("sources", {"main.S": "other"}),
+                               ("host", "other"), ("executable", "other")):
+                bad = deepcopy(pair)
+                bad[1]["meta"][key] = value
+                with self.assertRaises(ValueError):
+                    timing.compare(bad)
+            bad = deepcopy(pair)
+            bad[1]["meta"]["hashes"]["input.bin"] = "other"
+            with self.assertRaisesRegex(ValueError, "unmatched input"):
+                timing.compare(bad)
+            bad = deepcopy(pair)
+            bad[1]["meta"]["build_records"]["simulator"]["common"]["fpu"] = "other"
+            with self.assertRaisesRegex(ValueError, "mixed build inputs"):
+                timing.compare(bad)
+            idle = [pair[0], runs["p2r8b64j4_native_idle_idx_io"]]
+            for key in ("launch", "first"):
+                bad = deepcopy(idle)
+                bad[1][key] += 1
+                with self.assertRaisesRegex(ValueError, "non-zero Idle-IDX"):
+                    timing.idle_controls(bad)
+            bad = deepcopy(idle)
+            bad[1]["meta"]["hashes"]["code.bin"] = "different"
+            with self.assertRaisesRegex(ValueError, "different native images"):
+                timing.idle_controls(bad)
 
-        for field in ("runs", "comparisons", "holdout"):
-            with self.assertRaises(ValueError):
-                matrix.check_trimmed({**data, field: data[field][:-1]})
-        bad_idle = deepcopy(data)
-        next(r for r in bad_idle["runs"] if r["name"] == "p2r8b64j4_native_idle_idx_io")["launch"] = 1235
-        with self.assertRaises(ValueError):
-            matrix.check_trimmed(bad_idle)
+    @staticmethod
+    def write_build_records(directory, cfg):
+        for kind, binary, target in (
+            ("fixture", directory / "fixture", directory / "fixture.json"),
+            ("simulator", directory / cfg / "obj/Vtb_msa", directory / cfg / "simulator.json"),
+        ):
+            info = dict(common=dict(inputs=compile_tools.inputs(kind)), executable=compile_tools.sha(binary))
+            if kind == "simulator":
+                info["config"] = cfg
+            target.write_text(json.dumps(info))
 
-        runs_4c = []
-        for name in trimmed_4c:
-            entry = dict(name=name)
-            if name in ("p4r8b64j8_native_io", "p4r8b64j8_native_idle_idx_io"):
-                entry.update(launch=1500, first=12)
-            runs_4c.append(entry)
-        comps_4c = [
-            dict(cores=4, blocks=128, rows=8, jobs=8, distinct_kv=dkv, k_sel=4, metric=m)
-            for dkv in (False, True)
-            for m in ("launch", "sparse")
-        ]
-        data_4c = dict(build_inventory=True, runs=runs_4c, comparisons=comps_4c, holdout=[])
-        matrix.check_trimmed_4c(data_4c)
-        bad_4c = deepcopy(data_4c)
-        next(r for r in bad_4c["runs"] if r["name"] == "p4r8b64j8_native_idle_idx_io")["launch"] = 1501
-        with self.assertRaises(ValueError):
-            matrix.check_trimmed_4c(bad_4c)
+    def test_matrix_requires_compile_records_and_matching_binaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "fixture").write_bytes(b"host")
+            for cfg in ("c2i0", "c2i1"):
+                sim = root / cfg / "obj/Vtb_msa"
+                sim.parent.mkdir(parents=True)
+                sim.write_bytes(cfg.encode())
+                with self.assertRaisesRegex(ValueError, "missing compile-time record"):
+                    compile_tools.records(root, cfg)
+                self.write_build_records(root, cfg)
+            out = root / "runs"
+            matrix.inventory(root, out, {"c2i0", "c2i1"})
+            inventory = json.loads((out / "build.json").read_text())
+            self.assertEqual(set(inventory["simulators"]), {"c2i0", "c2i1"})
+            receipt = root / "c2i1/simulator.json"
+            old = json.loads(receipt.read_text())
+            old["common"]["fpu"] = "unmatched"
+            receipt.write_text(json.dumps(old))
+            with self.assertRaisesRegex(ValueError, "different common simulator"):
+                matrix.inventory(root, out, {"c2i0", "c2i1"})
+            old["common"]["inputs"]["stale.sv"] = "old"
+            receipt.write_text(json.dumps(old))
+            with self.assertRaisesRegex(ValueError, "stale simulator"):
+                compile_tools.records(root, "c2i1")
+            (root / "c2i0/obj/Vtb_msa").write_bytes(b"replacement")
+            with self.assertRaisesRegex(ValueError, "stale simulator"):
+                compile_tools.records(root, "c2i0")
+            (root / "fixture").write_bytes(b"replacement")
+            with self.assertRaisesRegex(ValueError, "stale fixture"):
+                compile_tools.records(root, "c2i0")
 
     def test_replay_cli_and_summary_print(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -369,6 +449,7 @@ class MsaTimingTests(unittest.TestCase):
             (build / "c2i0" / "obj").mkdir(parents=True)
             (build / "c2i0" / "obj" / "Vtb_msa").write_bytes(b"sim")
             (build / "fixture").write_bytes(b"host")
+            self.write_build_records(build, "c2i0")
 
             def invoke(argv, name):
                 out = root / name
@@ -396,6 +477,8 @@ class MsaTimingTests(unittest.TestCase):
                 "run_dkv",
             )
             self.assertEqual((meta["jobs"], meta["distinct_kv"], meta["k_sel"]), (4, True, 4))
+            self.assertEqual(cmds[2][-1], "1")
+            self.assertEqual(meta["ctas_per_core"], 1)
             self.assertIn("-DDISTINCT_KV=1", cmds[0])
             self.assertEqual(cmds[1][-3:], ["1", "0", "1"])
 

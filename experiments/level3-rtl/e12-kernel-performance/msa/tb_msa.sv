@@ -66,6 +66,10 @@ module tb_msa import openbpu4_pkg::*; #(
   output logic [31:0] copy_addr_o [NUM_CORES],
   output logic [19:0] copy_o [NUM_CORES],
   output logic [31:0] rank_o [NUM_CORES],
+  input logic [31:0] native_rank_pc_i,
+  output logic native_rank_fire_o [NUM_CORES],
+  output logic [15:0] native_rank_addr_o [NUM_CORES][8],
+  output logic [31:0] native_rank_data_o [NUM_CORES][8],
   output logic [9:0] idx_o [NUM_CORES]
 );
   openbpu4_cluster_top #(.NUM_CORES(NUM_CORES), .DOT_P(DOT_P),
@@ -79,6 +83,25 @@ module tb_msa import openbpu4_pkg::*; #(
     assign copy_addr_o[c] = `ASYNC.dxa_issue_req.global_addr[31:0];
     assign copy_o[c] = {`ASYNC.dxa_issue_req_valid && `ASYNC.dxa_issue_req_ready,
                         `ASYNC.dxa_issue_req.smem_row, `ASYNC.dxa_issue_req.tile_lines};
+    // Tag the same elastic slot as the SMEM LSU. An accepted store can coincide
+    // with issue of its successor, and the executing warp can change while stalled.
+    logic native_rank_q;
+    always_ff @(posedge clk) begin
+      if (!rst_n) native_rank_q <= 1'b0;
+      else if (`CPU.mem_issue && !`CPU.global_addr)
+        native_rank_q <= `CPU.wid == 3'd1 && pc_o[c] == native_rank_pc_i;
+      else if (`CPU.lsu_smem_req_ready) native_rank_q <= 1'b0;
+    end
+    assign native_rank_fire_o[c] = native_rank_q && `CPU.lsu_smem_req_valid &&
+                                   `CPU.lsu_smem_req_ready;
+    always_ff @(posedge clk) if (native_rank_fire_o[c])
+      assert (`CPU.lsu_smem_req.is_write && `CPU.lsu_smem_req.lane_mask == 8'hff);
+    for (genvar lane = 0; lane < 8; ++lane) begin : gen_rank_lane
+      assign native_rank_addr_o[c][lane] = `CPU.lsu_smem_req.addr[lane];
+      assign native_rank_data_o[c][lane] = `CPU.lsu_smem_req.wdata[lane][31:0];
+      always_ff @(posedge clk) if (native_rank_fire_o[c])
+        assert (`CPU.lsu_smem_req.size[lane] == 2'd2);
+    end
     if (ENABLE_IDX) begin : gen_events
       `define SCAN `ASYNC.gen_idx.u_idx
       assign rank_o[c] = `SCAN.select_ids.canon;

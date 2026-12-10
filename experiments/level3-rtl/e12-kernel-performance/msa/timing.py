@@ -11,6 +11,8 @@ HART = ("issued fp mma_live window dxa k64 k16 idx_dots idx_busy mma_window mma_
 OVERLAP = "worker_fp worker_fp_dot worker_fp_window triple idx_dot_k16".split()
 SCAN = "rank response request arrival ack grant merge close key admit dot".split()
 PHASES = ("qk", "softmax", "pv", "combine", "output")
+# The original f1389fd producer had neither a reducer warp nor a topk marker.
+SINGLE_WARP_PRODUCER = "3d50e6f45e48f491def7d88e44df495d6bf6219f5fc9735488bb975263af2e2f"
 
 
 def require(ok, message):
@@ -105,6 +107,8 @@ def summarize(path):
     k_sel = meta.get("k_sel", 4)
     require(1 <= k_sel <= 16, f"bad k_sel {k_sel}")
     native, full = meta["mode"] == "native", not meta["index_only"]
+    single_warp = ("build_records" not in meta and
+                   meta["sources"].get("producer.S") == SINGLE_WARP_PRODUCER)
     p = 2 if n == 2 else 4
     require(set(harts) == set(range(n)), "hart count")
     active = min(n, jobs)
@@ -130,10 +134,12 @@ def summarize(path):
             require(data["k64"] == t * 2 * live_keys * 8 * ((rows + 7) // 8) // p
                     and not data["idx_dots"], "native K64 count")
             require(len(e["mma_block"]) == t * blocks, "lost MMA block")
-            require(len(e["reduce_block"]) == t * blocks, "lost reduce block")
-            require(len(e["reduce_done"]) == (t if blocks > 0 else 0), "reducer boundary count")
-            require(len(e["producer"]) == len(e["topk"]) == len(e["selected"]) == len(e["producer_done"]) == t,
-                    "producer boundary count")
+            require(len(e["native"]) == len(e["producer"]) == len(e["selected"])
+                    == len(e["producer_done"]) == t, "producer boundary count")
+            if not single_warp:
+                require(len(e["reduce_block"]) == t * blocks, "lost reduce block")
+                require(len(e["reduce_done"]) == (t if blocks > 0 else 0), "reducer boundary count")
+                require(len(e["topk"]) == t, "topk boundary count")
         else:
             require(data["idx_dots"] == t * 2 * live_keys * ((rows + p - 1) // p)
                     and not data["k64"], "IDX K64 count")
@@ -142,19 +148,17 @@ def summarize(path):
         for i, jid in enumerate(job_ids):
             item = dict(job_id=jid, blocks=blocks, rows=rows, export=e["export"][i])
             if native:
-                require(
-                    e["producer"][i] < e["topk"][i] < e["selected"][i]
-                    < e["producer_done"][i] < e["export"][i],
-                    "out-of-order native producer markers",
-                )
-                item.update(
-                    start=e["native"][i],
-                    producer_span=e["topk"][i] - e["producer"][i],
-                    topk_span=e["selected"][i] - e["topk"][i],
-                    topk_export_span=e["selected"][i] - e["producer"][i],
-                )
-                if blocks > 0:
-                    item["reduce_span"] = e["reduce_done"][i] - e["reduce_block"][i * blocks]
+                start, selected, done = e["producer"][i], e["selected"][i], e["producer_done"][i]
+                require(start < selected < done < item["export"], "out-of-order native producer markers")
+                item.update(start=e["native"][i], topk_export_span=selected - start)
+                if single_warp:
+                    item["producer_to_done_span"] = done - start
+                else:
+                    topk = e["topk"][i]
+                    require(start < topk < selected, "out-of-order topk marker")
+                    item.update(producer_span=topk - start, topk_span=selected - topk)
+                    if blocks > 0:
+                        item["reduce_span"] = e["reduce_done"][i] - e["reduce_block"][i * blocks]
             else:
                 scan = scans[h][i]
                 check_scan(scan, blocks, rows, p)
@@ -232,7 +236,7 @@ def summarize(path):
                     "sparse partition")
 
     total.update(
-        harts=list(harts.values())[:active],
+        harts=[harts[h] for h in range(active)],
         first=min(harts[h]["first_dot"] for h in range(active)) if blocks > 0 else 0,
     )
     if full:
@@ -268,51 +272,90 @@ def project(run, target=8):
     return max(endpoints)
 
 
+def shape(meta):
+    return (meta["cores"], meta["blocks"], meta["rows"], meta.get("jobs", meta["cores"]),
+            bool(meta.get("distinct_kv", False)), meta.get("k_sel", 4),
+            meta["index_only"], meta["ties"])
+
+
+def arm(meta):
+    if meta["enable_idx"]:
+        require(meta["mode"] == "native", "Idle-IDX requires a native image")
+        return "idle"
+    if meta["mode"] == "native":
+        require(not meta["serial"], "--serial requires an IDX image")
+        return "B"
+    require(meta["mode"] == "idx", "unknown replay mode")
+    return "S" if meta["serial"] else "X"
+
+
+def verified_build(meta):
+    if "build_records" not in meta:
+        return False
+    sim = meta["build_records"]["simulator"]
+    host = meta["build_records"]["fixture"]
+    cfg = f"c{meta['cores']}i{int(meta['mode'] == 'idx' or meta['enable_idx'])}"
+    dot_p, l2_bytes = (2, 131072) if meta["cores"] == 2 else (4, 262144)
+    require(sim["config"] == meta["config"] == cfg and sim["executable"] == meta["executable"]
+            and (sim["dot_p"], sim["l2_bytes"]) == (dot_p, l2_bytes), "incorrect simulator identity")
+    require(host["executable"] == meta["fixture"], "incorrect fixture identity")
+    require(meta["ctas_per_core"] == 1, "expected one persistent CTA per core")
+    for record in (sim, host):
+        for path, digest in record["common"]["inputs"].items():
+            name = Path(path).name
+            if name in meta["sources"]:
+                require(meta["sources"][name] == digest, f"build mismatch {path}")
+    return True
+
+
+def matched(runs, *, same_input=True):
+    """Validate identities that must agree across a pair (or B/S/X triple)."""
+    base = runs[0]
+    verified = verified_build(base["meta"])
+    by_config = {}
+    for run in runs:
+        m = run["meta"]
+        require(verified_build(m) == verified, "mixed verified and historical builds")
+        if same_input:
+            require(m["hashes"]["input.bin"] == base["meta"]["hashes"]["input.bin"],
+                    "unmatched input images")
+        require(m["sources"] == base["meta"]["sources"], "mixed source revisions")
+        require(m["fixture"] == base["meta"]["fixture"], "mixed host oracles")
+        require(run["consumer_sha256"] == base["consumer_sha256"], "different consumer images")
+        cfg = (m["cores"], m["mode"] == "idx" or m["enable_idx"])
+        require(by_config.setdefault(cfg, m["executable"]) == m["executable"],
+                "different simulators for one configuration")
+        if verified:
+            rec, ref = m["build_records"], base["meta"]["build_records"]
+            require(rec["simulator"]["common"] == ref["simulator"]["common"] and
+                    rec["fixture"] == ref["fixture"] and m["host"] == base["meta"]["host"],
+                    "mixed build inputs or replay hosts")
+    return "verified" if verified else "unverified (historical)"
+
+
 def compare(runs):
     groups = defaultdict(dict)
     for run in runs:
         m = run["meta"]
-        if m["index_only"] or m["ties"] or m["enable_idx"] or (m["mode"] == "native" and m["serial"]):
+        tag = arm(m)
+        if tag == "idle":
             continue
-        key = (
-            m["cores"],
-            m["blocks"],
-            m["rows"],
-            m.get("jobs", m["cores"]),
-            bool(m.get("distinct_kv", False)),
-            m.get("k_sel", 4),
-        )
-        arm = "B" if m["mode"] == "native" else "S" if m["serial"] else "X"
-        require(arm not in groups[key], f"duplicate arm {key} {arm}")
-        groups[key][arm] = run
+        key = shape(m)
+        require(tag not in groups[key], f"duplicate arm {key} {tag}")
+        groups[key][tag] = run
 
     report = []
-    for (n, blocks, rows, jobs, distinct_kv, k_sel), arms in sorted(groups.items()):
+    for (n, blocks, rows, jobs, distinct_kv, k_sel, index_only, ties), arms in sorted(groups.items()):
         if not {"B", "X"}.issubset(arms):
             continue
-        require(len({r["meta"]["hashes"]["input.bin"] for r in arms.values()}) == 1,
-                "unmatched input images")
-        require(all(r["meta"]["sources"] == arms["B"]["meta"]["sources"] for r in arms.values()),
-                "mixed source revisions")
-        require(len({r["consumer_sha256"] for r in arms.values()}) == 1, "different consumer images")
-        require(len({r["meta"]["fixture"] for r in arms.values()}) == 1, "mixed host oracles")
-        if "S" in arms:
-            require(arms["S"]["meta"]["executable"] == arms["X"]["meta"]["executable"],
-                    "different IDX simulators")
-        for metric in ("launch", "sparse"):
-            if metric not in arms["B"] or metric not in arms["X"]:
-                continue
+        status = matched(list(arms.values()))
+        metrics = ("launch",) if index_only or blocks == 0 else ("launch", "sparse")
+        for metric in metrics:
             times = {a: r[metric] for a, r in arms.items()}
             item = dict(
-                cores=n,
-                blocks=blocks,
-                rows=rows,
-                jobs=jobs,
-                distinct_kv=distinct_kv,
-                k_sel=k_sel,
-                metric=metric,
-                anchors={a: r["name"] for a, r in arms.items()},
-                **times,
+                cores=n, blocks=blocks, rows=rows, jobs=jobs, distinct_kv=distinct_kv,
+                k_sel=k_sel, index_only=index_only, ties=ties, metric=metric,
+                build_provenance=status, anchors={a: r["name"] for a, r in arms.items()}, **times,
             )
             item["B/X"] = times["B"] / times["X"]
             if "S" in times:
@@ -322,19 +365,48 @@ def compare(runs):
     return report
 
 
+def idle_controls(runs):
+    bases = {shape(r["meta"]): r for r in runs if arm(r["meta"]) == "B"}
+    controls = []
+    for idle in runs:
+        if arm(idle["meta"]) != "idle":
+            continue
+        key = shape(idle["meta"])
+        require(key in bases, f"missing native match for Idle-IDX {idle['name']}")
+        base = bases[key]
+        status = matched([base, idle])
+        require(base["meta"]["hashes"]["code.bin"] == idle["meta"]["hashes"]["code.bin"],
+                "different native images in Idle-IDX control")
+        require(base["launch"] == idle["launch"] and base["first"] == idle["first"],
+                f"non-zero Idle-IDX delta between {base['name']} and {idle['name']}")
+        controls.append(dict(native=base["name"], idle=idle["name"], launch=idle["launch"],
+                             first=idle["first"], build_provenance=status))
+    return controls
+
+
 def analyze(root):
     runs = [summarize(path.parent) for path in sorted(root.glob("*/run.json"))]
     require(runs, "no measured runs")
+    verified = {verified_build(r["meta"]) for r in runs}
+    require(len(verified) == 1, "mixed verified and historical runs")
+    status = "verified" if True in verified else "unverified (historical)"
     inventory = root / "build.json"
     if inventory.exists():
         build = json.loads(inventory.read_text())
         for run in runs:
             m = run["meta"]
-            require(m["executable"] == build["executables"][m["config"]], "simulator changed")
-            require(m["fixture"] == build["fixture"], "host oracle changed")
-            for path, digest in build["inputs"].items():
-                if Path(path).name in m["sources"]:
-                    require(m["sources"][Path(path).name] == digest, f"build mismatch {path}")
+            cfg = m["config"]
+            if build.get("version") == 2:
+                require(verified == {True} and m["build_records"] ==
+                        {"fixture": build["fixture"], "simulator": build["simulators"][cfg]},
+                        "run differs from matrix build records")
+            else:
+                require(verified == {False}, "historical inventory for verified run")
+                require(m["executable"] == build["executables"][cfg], "simulator changed")
+                require(m["fixture"] == build["fixture"], "host oracle changed")
+                for path, digest in build["inputs"].items():
+                    if Path(path).name in m["sources"]:
+                        require(m["sources"][Path(path).name] == digest, f"build mismatch {path}")
 
     table = compare(runs)
 
@@ -357,26 +429,21 @@ def analyze(root):
     for (blocks, rows, k_sel, arm), pair in sorted(holdout_groups.items()):
         anchor, observed = pair.get(2), pair.get(3)
         if anchor and observed:
-            require(
-                all(anchor["meta"][k] == observed["meta"][k]
-                    for k in ("sources", "fixture", "executable", "blocks", "rows",
-                              "mode", "serial", "cores", "ties", "distinct_kv"))
-                and anchor["meta"].get("k_sel", 4) == observed["meta"].get("k_sel", 4)
-                and anchor["consumer_sha256"] == observed["consumer_sha256"],
-                "holdout mismatch",
-            )
+            matched([anchor, observed], same_input=False)
             predicted = project(anchor, target=3)
             holdout.append(dict(
                 blocks=blocks,
                 rows=rows,
                 k_sel=k_sel,
                 arm=arm,
+                build_provenance=status,
                 predicted=predicted,
                 observed=observed["sparse"],
                 relative_error=predicted / observed["sparse"] - 1,
             ))
 
-    return dict(runs=runs, comparisons=table, holdout=holdout, build_inventory=inventory.exists())
+    return dict(runs=runs, comparisons=table, idle_controls=idle_controls(runs), holdout=holdout,
+                build_inventory=inventory.exists(), build_provenance=status)
 
 
 def main():
@@ -388,16 +455,20 @@ def main():
     if args.json:
         print(json.dumps(report, indent=2))
         return
+    print("Build provenance:", report["build_provenance"])
     for r in report["runs"]:
         m = r["meta"]
         kv = "distinct" if m.get("distinct_kv") else "shared"
         print(r["name"], f"c{m['cores']}j{m.get('jobs', m['cores'])}b{m['blocks']}r{m['rows']}",
               kv, "launch", r["launch"], "sparse", r.get("sparse", "-"))
+    for row in report["idle_controls"]:
+        print("Idle-IDX", row)
     for row in report["holdout"]:
         print("holdout", row)
     for row in report["comparisons"]:
         kv = "distinct" if row["distinct_kv"] else "shared"
-        print(row["metric"], f"c{row['cores']}j{row['jobs']}b{row['blocks']}r{row['rows']}", kv,
+        print("index-only" if row["index_only"] else "full", "ties" if row["ties"] else "dense",
+              row["metric"], f"c{row['cores']}j{row['jobs']}b{row['blocks']}r{row['rows']}", kv,
               *(f"{k}={v:.6g}" for k, v in row.items() if "/" in k))
 
 

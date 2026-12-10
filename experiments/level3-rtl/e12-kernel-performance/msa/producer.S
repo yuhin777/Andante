@@ -5,13 +5,13 @@
 // a2 = lane (0..7), a3 = ROWS (R). Preserves ra; clobbers temporaries and s0..s11.
 // Warp 1 (msa_reducer): a1 = BLOCKS (b), a2 = lane (0..7), a3 = ROWS (R).
 // Runs concurrent LD16 + 8-way fmax.s reduction across blocks 0..b-1, writes
-// canonical unsigned ranks into SMEM [0x7000, 0xb000), fences SMEM, arrives on
-// barrier 8, and exits via END_WARP. Warp 0 then runs post-loop exact Top-15
-// selection, Batcher sort, and export to SMEM 0x0800e000 + 64*v.
+// canonical unsigned ranks into SMEM [0x7000, 0xb000), and fences SMEM before
+// signaling Warp 0 on barrier 8. Warp 0 selects, sorts, and exports at
+// 0x0800e000 + 64*row. Both warps stay in the CTA for the hart's job stream.
     .section .text.msa_producer,"ax",@progbits
     .option norvc
     .globl msa_producer, msa_mma_block, msa_topk, msa_selected
-    .globl msa_reducer, msa_reduce_block, msa_reduce_done
+    .globl msa_reducer, msa_reduce_block, msa_rank_store, msa_reduce_done
     .type msa_producer, @function
     .type msa_reducer, @function
 
@@ -200,7 +200,10 @@ msa_producer:
     init_bar 5, 1
     init_bar 6, 1
     init_bar 7, 1
-    init_bar 8, 1                  // LAST: releases Warp 1 PHASE_TEST(8, 0)
+    // Slot 8 starts at parity 0 once per CTA. After each job's panel slots
+    // are ready, flip 0 -> 1 to release Warp 1. Its completion flips 1 -> 0.
+    li t0, 8
+    expect t0, zero
 
     // Configure DXA descriptors 0 (qval), 1 (kval), 2 (kscale) and start qval + blk 0 keys
     // before loading Q scales from DDR so DXA transfers overlap LSU + ST16 staging.
@@ -357,7 +360,8 @@ msa_mma_block:
 
     checked 2, 0, zero, zero       // WAIT_MMA: drain final commits
     li t0, 8
-    wait_phase t0, zero            // join Warp 1 after all b block ranks are fenced in SMEM
+    li t1, 1
+    wait_phase t0, t1              // join Warp 1 after all b block ranks are fenced in SMEM
 
 msa_topk:
     li t0, 15
@@ -492,6 +496,14 @@ msa_topk:
     add t0, t0, t1
     li t1, EXP_SMEM
     add t2, t1, t0
+#if ROWS % 8
+    // Each lane owns one output row. Only the final group can be partial.
+    li t0, (W_GROUPS - 1)
+    bne s11, t0, .Lstore_winners
+    li t0, ((1 << (ROWS % 8)) - 1)
+    csrw 0x00a, t0
+.Lstore_winners:
+#endif
     sw a0,   0(t2)
     sw a1,   4(t2)
     sw a2,   8(t2)
@@ -508,42 +520,47 @@ msa_topk:
     sw s9,  52(t2)
     sw s10, 56(t2)
     sw s1,  60(t2)
+#if ROWS % 8
+    li t0, 255
+    csrw 0x00a, t0
+#endif
 
     addi sp, sp, 32
     addi s11, s11, 1
     bltu s11, s6, .Ltopk_wg
-    j .Ltopk_fence
+    j .Lfinish_ids
 
 .Lsmall_b:
+    // For b <= 15 the output is 0..b, then -1. Each lane writes columns
+    // lane and lane+8 of the same live row, including the forced ID at b.
     andi t0, s2, 31                // 4 * lane
-    slli t0, t0, 4                 // 64 * lane
     li t1, EXP_SMEM
-    add t6, t1, t0                 // exp_base + 64*lane
-    li t4, -1
-    li a6, 0                       // wg = 0
-.Lsmall_wg:
-    mv a0, t6
-    li t5, 0                       // k = 0..15
-.Lsmall_word:
-    bltu t5, s1, .Lsmall_hist
-    beq t5, s1, .Lsmall_forced
-    sw t4, 0(a0)
-    j .Lsmall_next_w
-.Lsmall_hist:
-    sw t5, 0(a0)
-    j .Lsmall_next_w
-.Lsmall_forced:
-    sw s1, 0(a0)
-.Lsmall_next_w:
-    addi a0, a0, 4
-    addi t5, t5, 1
-    li t0, 16
-    bne t5, t0, .Lsmall_word
-    addi t6, t6, 512
-    addi a6, a6, 1
-    bltu a6, s6, .Lsmall_wg
+    add t2, t1, t0
+    srli a0, t0, 2
+    addi a1, a0, 8
+    sltu t0, s1, a0
+    neg t0, t0
+    or a0, a0, t0
+    sltu t0, s1, a1
+    neg t0, t0
+    or a1, a1, t0
+    li t3, ROWS
+.Lsmall_row:
+    sw a0, 0(t2)
+    sw a1, 32(t2)
+    addi t2, t2, 64
+    addi t3, t3, -1
+    bnez t3, .Lsmall_row
 
-.Ltopk_fence:
+.Lfinish_ids:
+#if ROWS % 2
+    andi t0, s2, 31
+    slli t0, t0, 1                 // 8 * lane
+    li t1, (EXP_SMEM + 64 * ROWS)
+    add t0, t1, t0
+    li t1, -1
+    sd t1, 0(t0)                   // unused 64 B half of the final 128 B packet
+#endif
     checked 6, 1, zero, zero       // FENCE.ASYNC.SMEM
 msa_selected:
     mv ra, s7
@@ -551,20 +568,27 @@ msa_selected:
 
 // Warp 1 reducer: consumes TMEM D bank p for blk = 0..b-1, signals bar 6+p immediately
 // after the final LD16 of blk, reduces 8-way maxima -> canonical unsigned rank (> 0),
-// stores to SMEM 0x7000 + 32*(w*blk + wg) + 4*lane, fences SMEM, arrives on bar 8, exits.
+// stores to SMEM 0x7000 + 32*(w*blk + wg) + 4*lane, fences SMEM, and signals bar 8.
 msa_reducer:
     li t0, 8
-.Lred_start_wait:
+.Lred_bar_valid:
     .insn r 0x5b, 3, 1, t1, t0, zero
-    bnez t1, .Lred_start_wait
+    srliw t1, t1, 1                // PHASE_TEST returns UINT32_MAX until first BAR_INIT
+    bnez t1, .Lred_bar_valid
 
     mv s1, a1                      // b (1..128)
-    slli s2, a2, 2
-    li t0, (0x08000000 + RANK_SMEM)
-    add s2, s2, t0                 // running rank_ptr = 0x08007000 + 4*lane
     addi t0, a3, 7
     srli s6, t0, 3                 // W_GROUPS = (ROWS + 7) >> 3
     lui s7, 0x80000                // 0xffff_ffff_8000_0000 for key_from_raw
+#if JOBS > CORES
+    csrr s8, mhartid
+#endif
+.Lreduce_job:
+    li t0, 8
+    wait_phase t0, zero            // Warp 0 initialized this job's panel slots
+    slli s2, a2, 2
+    li t0, (0x08000000 + RANK_SMEM)
+    add s2, s2, t0                 // running rank_ptr = 0x08007000 + 4*lane
     li s0, 0                       // blk = 0..b-1
 
 msa_reduce_block:
@@ -641,6 +665,7 @@ msa_reduce_block:
     or t2, t1, s7
     xor t0, t0, t2
     subw t0, t0, t1
+msa_rank_store:
     sw t0, 0(t5)
     bltu a6, s6, .Lred_wg
 
@@ -651,6 +676,11 @@ msa_reduce_block:
     li t0, 8
     expect t0, zero                // ARRIVE_EXPECT_TX(8, 0)
 msa_reduce_done:
+#if JOBS > CORES
+    addi s8, s8, CORES
+    li t0, JOBS
+    bltu s8, t0, .Lreduce_job
+#endif
     .word 0x00e0007b               // END_WARP
 
 .Lreject:

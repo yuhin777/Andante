@@ -1,7 +1,7 @@
 #include "msa.h"
 // Dispatcher for OpenBPU4 MiniMax MSA (mode=0) on up to 4 cores.
-// Native launches one CTA per job per hart; IDX overlaps descriptor submission
-// with the preceding job's attention consumer inside a persistent CTA.
+// Each active hart runs its jobs inside one CTA. IDX can submit the next job
+// while the current job consumes its published IDs.
 .option norvc
 .option norelax
 .section .text.boot,"ax",@progbits
@@ -89,15 +89,16 @@ msa_published:
     li a0, 0x0800e000
     add a0, a0, s1
 #else
-.Lnative_job:
 #if BLOCKS > 0
     li t0, 2
     .word 0x00c2807b
     csrr s10, 0x00e
     bnez s10, .Lmsa_helper
+    init 8, 1
 #else
     .word 0x00c0007b
 #endif
+.Lnative_job:
 .globl msa_native
 msa_native:
     save_job s11
@@ -115,7 +116,8 @@ msa_producer_done:
 #endif
 .globl msa_export
 msa_export:
-    // Copy exact active ID rows (ROWS * 64 B) to DDR validation area.
+    // Each 128 B packet contains two 64 B ID rows. Export the padding half of
+    // the final packet for odd ROWS so the host can check every published byte.
     li t0, row_word
     lw s11, 0(t0)
     lane t0
@@ -125,7 +127,7 @@ msa_export:
     add t2, t2, t0
     li t0, (ddr + MSA_IDS_OUT)
     add t2, t2, t0
-    .rept ROWS
+    .rept ((ROWS + 1) & ~1)
     ld t3, 0(t1)
     sd t3, 0(t2)
     addi t1, t1, 64
@@ -151,21 +153,19 @@ msa_export_done:
 msa_row_done:
     addi s11, s11, CORES
     li t0, JOBS
-#if USE_IDX
     bgeu s11, t0, .Lfinish
+#if USE_IDX
 #if SERIAL_PIPE
     mv a0, s11
     call .Lsubmit
 #endif
     j .Lidx_job
+#else
+    j .Lnative_job
+#endif
 .Lfinish:
     fence_gmem
     .word 0x00e0007b
-#else
-    fence_gmem
-    .word 0x00e0007b
-    bltu s11, t0, .Lnative_job
-#endif
     j done
 
 #if USE_IDX

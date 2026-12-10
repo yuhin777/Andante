@@ -137,15 +137,14 @@ inline void prepare_kv_pool(uint8_t* mem, unsigned pool, unsigned max_block) {
 }
 
 inline Result reference(const uint8_t* mem, unsigned job_id, unsigned rows, unsigned pool,
-                        unsigned q0, const uint32_t* row_ids, unsigned row_idx,
+                        unsigned b, unsigned forced_prefix, const uint32_t* row_ids, unsigned row_idx,
                         unsigned k_sel = 4) {
     using namespace detail;
-    const unsigned b = q0 >> 7;
     if (k_sel == 0 || k_sel > 16 || b < k_sel - 1)
         throw std::out_of_range("invalid MSA attention selection geometry");
     const unsigned forced_idx = std::min(15u, b);
-    const unsigned q_local = (q0 & 127u) + row_idx;
-    if (q_local >= 128u) throw std::out_of_range("q_local exceeds block capacity");
+    if (forced_prefix < 1u || forced_prefix > 128u)
+        throw std::out_of_range("forced-block prefix outside 1..128");
     const float inv_sqrt_128 = fp(0x3db504f3u);
 
     std::vector<unsigned> blks(k_sel);
@@ -173,7 +172,7 @@ inline Result reference(const uint8_t* mem, unsigned job_id, unsigned rows, unsi
         std::vector<double> dense_logits, dense_v_flat;
 
         for (unsigned ks = 0; ks < k_sel; ++ks) {
-            const unsigned q_limit = (ks + 1 == k_sel) ? q_local : 127u;
+            const unsigned q_limit = (ks + 1 == k_sel) ? forced_prefix - 1u : 127u;
             const auto& k_blk = k_blks[ks];
             const auto& v_blk = v_blks[ks];
 

@@ -2,7 +2,7 @@
 
 Andante overlaps sparse-attention **selection for the next job** with **attention for the current job** inside one OpenBPU4 CTA. A per-core Indexer streams MXFP4 Keys, issues two K64 halves per score on the existing dot array, selects exact winners and publishes logical IDs through a local phase barrier. Software gathers BF16 KV through the existing DXA. Each core owns its jobs from submission through output.
 
-The [OpenBPU4 core](../../rtl/openbpu4/baseline/) and [optional IDX modules](../../rtl/openbpu4/andante/) share one build. The [integration contract](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) preserves `ENABLE_IDX=0` as the default. Both configurations use the same pipelined SIMT FPU. The [CSA replays](../../experiments/level3-rtl/e12-kernel-performance/csa/) exercise the production cluster from prepared inputs through all 64 output heads. MSA estimates remain analytical. E14 uses a reduced diagnostic kernel.
+The [OpenBPU4 core](../../rtl/openbpu4/baseline/) and [optional IDX modules](../../rtl/openbpu4/andante/) share one build. The [integration contract](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) preserves `ENABLE_IDX=0` as the default. Both configurations use the same pipelined SIMT FPU. The [CSA replays](../../experiments/level3-rtl/e12-kernel-performance/csa/) exercise the production cluster from prepared inputs through all 64 output heads. The [trimmed MSA replays](../../experiments/level3-rtl/e12-kernel-performance/msa/) cover eight attention heads and check BF16 output. Full-scale MSA estimates remain analytical. E14 uses a reduced diagnostic kernel.
 
 | Design question | Reference |
 | --- | --- |

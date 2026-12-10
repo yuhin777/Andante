@@ -1,6 +1,6 @@
 # Native and IDX MiniMax MSA (`mode=0`) on the OpenBPU4 cluster
 
-Run identical MiniMax MSA inputs (`mode=0`) on the [production RTL](../../../../rtl/openbpu4/baseline/) with and without the Indexer. Each job evaluates `R` query rows (`R in 1..32`, `1` warpgroup of `H_attn = 8` BF16 heads per job in full attention) across `b` historical 128-Key MXFP4 blocks (`J = 128 * b`), selects the ascending Top-15 block IDs (smaller block ID winning ties after canonicalizing `-0.0` to `+0.0`) plus the forced causal block `b`, and consumes `K_sel = 4` BF16 KV blocks (`D = 128`) in the common attention consumer ([supported_instructions.md](../../../../doc/andante-openbpu4/supported_instructions.md)). Index-only controls stop after exporting the ordered `16 * R` IDs.
+Run the same prepared MiniMax MSA inputs (`mode=0`) on the [production cluster](../../../../rtl/openbpu4/baseline/) with native instructions, serial IDX or overlapped IDX. Each job scores `R = 1..32` query rows against `b = 0..128` historical blocks of 128 MXFP4 keys. The selector takes up to 15 historical winners by block maximum, breaks ties by smaller block ID, publishes those IDs in ascending order and appends forced block `b`. Index-only runs end after ID export. The full consumer uses eight BF16 attention heads and `D = 128`. With the default `K_sel = 4`, it reads the three lowest published historical IDs and the forced block. With `K_sel = 16` it reads all 15 winners and the forced block. Full runs require at least `K_sel - 1` historical blocks.
 
 ## Reproduce the RTL measurements
 
@@ -15,8 +15,7 @@ tmp=$(mktemp -d)
 build=$tmp/build
 runs=$tmp/runs
 mkdir -p "$build"
-g++ -std=c++17 -O3 -march=native -ffp-contract=off -Wall -Wextra -Werror \
-    "$src/fixture.cpp" -o "$build/fixture"
+python3 "$src/build.py" fixture "$build"
 for n in 1 2 4; do
     for i in 0 1; do
         "$src/sim.sh" "$build/c${n}i${i}" "$n" "$i"
@@ -32,9 +31,9 @@ python3 "$src/timing.py" "$runs" --json > "$tmp/timing.json"
 
 ## Workload and variants
 
-- **Job distribution**: Active harts iterate over `j = mhartid, mhartid + CORES, ... < JOBS`. When `JOBS < CORES` (e.g., `Q = 1`), inactive harts execute an empty CTA without issuing memory traffic.
-- **Native producer** ([producer.S](producer.S)): Launches one CTA per job on active harts (`warp 0` producer + `warp 1` reducer for `b > 0`). `warp 0` overlaps Q-scale staging with initial DXAs and 64-line Key DXAs with `(R + 7) / 8` × 8 `M8N32K64` MMAs across double-buffered Key/TMEM panels (`bar 0..7`); `warp 1` reads `D` windows via `LD16`, releases `bar 6+p` immediately after the final `LD16`, reduces 8-way `fmax.s` accumulators, converts canonicalized `-0.0 -> +0.0` maxima to monotonic unsigned ranks in SMEM `[0x7000, 0xb000)`, fences SMEM, arrives on `bar 8`, and exits via `END_WARP`. `warp 0` then runs 15-pass branchless exact Top-15 selection with smallest-ID tie breaking (`> 0` rank vs. cleared `0`), Batcher-sorts the 15 IDs, and exports ascending winners plus forced block `b` to `0x0800_e000`.
-- **Hardware IDX** ([main.S](main.S)): Runs one persistent CTA per active hart alternating barrier slots `14/15` (`dest=0/1` at `0x0800_e000`/`0x0800_e800`). With default lookahead (`--serial` unset), job `i+1` is submitted before job `i` calls the common consumer.
+- Active harts process jobs `j = mhartid, mhartid + CORES, ... < JOBS` in one persistent CTA and fence GMEM once at exit. Each inactive hart completes one empty CTA. In full `R = 1` decode, every participating stream queries the final token `H - 1 = 128 * b + 127`, so all 128 tokens in its forced block are visible. Prefill advances by `R` rows within each KV stream.
+- The [native producer](producer.S) uses warp 0 for double-buffered Key DXA and TMEM staging, `M8N32K64` MMAs, and exact Top-15 selection. For nonempty histories, warp 1 reads the `D` windows via `LD16`, reduces the 128 keys of each block and stores per-row ranks in SMEM `[0x7000, 0xb000)`. Warp 1 fences these stores and signals barrier 8 before selection. The same two warps handle the next job. Histories of at most 15 blocks publish every historical ID.
+- The [IDX dispatcher](main.S) alternates barrier slots 14 and 15 and destinations `0x0800_e000` and `0x0800_e800`. Overlapped IDX submits the next job before starting the current attention consumer. Serial IDX submits it after the current job finishes.
 - **Common BF16 attention consumer** ([attention.S](attention.S)): Uses compile flags `-DROWS` and `-DK_SEL` only (`consumer_sha256` is byte-identical across native, serial IDX, overlapped IDX, shared-KV, and distinct-KV). Streams 4 K panels and 4 V panels per selected block (`8,192 B` DXAs, `M8N32K16` MMAs), scales QK by `1/sqrt(128)`, applies causal masking (`t <= (q0 & 127) + r_q`) on the forced block, accumulates in FP32 with BF16-rounded `PV/s` intermediate projection (`BF16(PV/s)`), and stores `BF16(Y/Z)` to `0x110000`.
 - **Shared vs. distinct KV** (`--distinct-kv`): All cores share pool `0` by default (`--distinct-kv` assigns core `h` to independent pool `h` across both FP4 index keys and BF16 K/V panels).
 
@@ -51,4 +50,6 @@ python3 "$src/timing.py" "$runs" --json > "$tmp/timing.json"
 | `0x110000..0x15ffff` | Output BF16 attention tensors (`2,048 B` per `(job, row)`, `0xa5` sentinel initialized) |
 | `0x200000..0x29fffff` | Up to 4 independent `10 MiB` (`0x00a00000`) KV pools (`kval`, `kscale`, packed `K_bf16`, `V_bf16`) |
 
-[fixture.cpp](fixture.cpp) and [attention_ref.h](attention_ref.h) generate deterministic `xorshift32` inputs (repeating block-0 keys under `--ties` to force equal-score block ties across all blocks), verify IDX pre-selector canonical block maxima (`scores*.bin`), every exported ID word and `0xa5` sentinel byte, every DXA attention KV gather `(addr, row, len)` (`copies*.bin`), and every BF16 attention output word bit-for-bit against the hardware dot16/online-combine reference while reporting error against dense double-precision attention.
+[fixture.cpp](fixture.cpp) generates deterministic inputs and checks the descriptor query positions and forced-block prefixes. It compares an independent integer dot-product reference with every live row/block maximum captured before selection. Native traces record the accepted SMEM store address and rank per lane. IDX traces record the selector input. Both paths check every published ID, the all-ones half-row of an odd final 128 B packet and the trailing `0xa5` sentinel. Full runs also check each DXA KV gather (address, destination row and length) and each BF16 attention output word against the [attention reference](attention_ref.h), and report error against dense double-precision attention.
+
+Each compiler invocation records its source and executable hashes. Replays verify their simulator and fixture against these records. The matrix checks matched inputs and consumer images and includes index-only launch comparisons and Idle-IDX controls. Historical runs without compile-time records can be inspected with `timing.py` and are marked as having unverified build provenance.

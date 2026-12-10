@@ -98,6 +98,12 @@ class Driver {
                     if ((bits >> i) & 1) s.idx_events[i].sample(time);
             }
             if (ix & 1) s.scores.push_back(d.rank_o[h]);
+            if (d.native_rank_fire_o[h]) {
+                for (unsigned lane = 0; lane < 8; ++lane) {
+                    s.scores.push_back(d.native_rank_addr_o[h][lane]);
+                    s.scores.push_back(d.native_rank_data_o[h][lane]);
+                }
+            }
             if (ix & 8) {
                 std::cout << "X " << h << ' ' << s.rows++;
                 for (const auto& span : s.idx_events)
@@ -257,6 +263,7 @@ public:
     Bytes memory;
     Driver() {
         d.rst_n = d.launch_clear_i = d.core_run_en_i = d.iram_preload_we_i = 0;
+        d.native_rank_pc_i = 0;
         d.preload_drained_i = d.m_axi_rlast = 1;
         d.preload_err_valid_i = d.m_axi_rvalid = d.m_axi_bvalid = 0;
         d.preload_err_addr_i = d.iram_preload_addr_i = d.iram_preload_wdata_i = 0;
@@ -279,7 +286,9 @@ public:
         uint64_t address;
         std::string type, name;
         while (names >> std::hex >> address >> type >> name) {
-            if (type == "T" && name.rfind("msa_", 0) == 0)
+            if (type == "T" && name == "msa_rank_store")
+                d.native_rank_pc_i = static_cast<uint32_t>(address);
+            else if (type == "T" && name.rfind("msa_", 0) == 0)
                 symbols[(address & (CodeBytes - 1)) / 4] = name;
         }
         auto timeout = std::getenv("MSA_TIMEOUT");
