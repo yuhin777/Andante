@@ -1,6 +1,6 @@
 # E11. RTL subsystem timing and backpressure
 
-E11 measures when the Indexer can start its next 16-Key group, what delays publication of selected IDs, and which native operations can proceed on the same edge. These measurements support the planned full 32 Ki-token MSA and CSA request comparisons in [E12](../e12-kernel-performance/README.md). E12 also covers the existing 128 Ki CSA anchors and the planned 128 Ki MSA extension.
+E11 measures when the Indexer can start its next 16-Key group, what delays publication of selected IDs, and which native operations can proceed on the same edge. E12 uses these timings to interpret single-request latency and four-request decode throughput for CSA and MSA at 32 Ki and 128 Ki tokens. [E12 request matrix](../e12-kernel-performance/README.md#paired-operator-replays)
 
 Start with one enabled core at each paired dot width (`P = DOT_P = 2, 4`). For shared-L2 contention, use the two-core U250 profile (`P=2`, 128 KiB L2) and the four-core simulation profile (`P=4`, 256 KiB L2). Hold the profile and native traffic fixed for idle-IDX controls with `ENABLE_IDX=0/1`. The [compute bench](../../../test/openbpu4_andante/tb_idx_compute.sv) exercises issue and reduction. The [storage bench](../../../test/openbpu4_andante/tb_idx_storage.sv) includes MSA with 17 historical blocks, CSA with 512/513 entries, probe validation and fetch-tag checks. The integrated timing matrix below is planned. Cycle counts in this plan are contract targets or model predictions.
 
