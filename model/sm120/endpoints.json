@@ -1,0 +1,47 @@
+{
+  "schema": "andante.sm120.endpoints.v1",
+  "workloads": {
+    "csa": {
+      "driver": "experiments/level1-rtx5090/shared-baseline/batch.py",
+      "stages": [
+        {"name": "prepare", "native": "Prepared.run, pack_index and append_cache", "reads": [], "writes": [],
+         "note": "Projects, compresses, packs the FP4 index and appends to both pools in place. Captured tables are unchanged by the append."},
+        {"name": "select", "native": "flashinfer.dsa_indexer.dsa_indexer_det_topk", "reads": [], "writes": ["ids", "scores"]},
+        {"name": "count", "native": "reference.count_ids", "reads": ["ids"], "writes": ["counts"]},
+        {"name": "map", "native": "batch.map_batch", "reads": ["ids", "counts", "table_main", "table_extra"], "writes": ["local", "extra", "lens"]},
+        {"name": "attend", "native": "flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4", "reads": ["local", "extra", "lens", "counts"], "writes": ["out"]}
+      ],
+      "endpoints": {
+        "complete": {"first": "prepare", "status": "available",
+                     "begins": "Projected new-token inputs and resident history before preparation.",
+                     "ends": "Attention output after preparation, scoring, selection, counting, mapping and attention."},
+        "index_to_output": {"first": "select", "status": "available",
+                            "begins": "Prepared FP4 index operands and appended caches.",
+                            "ends": "Attention output."},
+        "consumer_only": {"first": "attend", "status": "available",
+                          "begins": "Mapped local and compressed slots and their valid counts.",
+                          "ends": "Attention output. The public call does not return the LSE."}
+      }
+    },
+    "msa": {
+      "driver": "experiments/level1-rtx5090/control-minimax-msa/measure.py",
+      "stages": [
+        {"name": "score", "native": "flashinfer.msa_ops.msa_proxy_score_fp4", "reads": [], "writes": ["scores"]},
+        {"name": "select", "native": "flashinfer.msa_ops.msa_topk_select", "reads": ["scores", "visible"], "writes": ["ids"]},
+        {"name": "layout", "native": "torch permute and contiguous copy", "reads": ["ids"], "writes": ["q2k"]},
+        {"name": "attend", "native": "flashinfer.msa_ops.msa_sparse_attention", "reads": ["q2k"], "writes": ["union_blocks", "union_masks", "union_count", "out"],
+         "note": "Builds the tile union and runs BF16 attention in one call. Union construction belongs to the consumer."}
+      ],
+      "endpoints": {
+        "complete": {"first": null, "status": "unavailable",
+                     "reason": "The archived driver starts from packed NVFP4 index operands. Input preparation is not yet implemented."},
+        "index_to_output": {"first": "score", "status": "available",
+                            "begins": "Packed NVFP4 index operands and resident BF16 Q, K and V.",
+                            "ends": "Attention output. The driver labels this graph complete."},
+        "consumer_only": {"first": "attend", "status": "available",
+                          "begins": "Transposed per-query block lists.",
+                          "ends": "Attention output, including union construction."}
+      }
+    }
+  }
+}

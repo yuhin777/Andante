@@ -7,6 +7,7 @@ Run `python3 -B -m model.hybrid list` from this checkout.
 
 | Task | Entry point |
 | --- | --- |
+| Validate an untimed SM120 capture bundle | [SM120 native capture](sm120/) |
 | Predict a captured workload or add a new one | [Request, result and adapter contract](hybrid/) |
 | Check a simple memory service against a held-out size | [Streaming copy](../experiments/level2-sm120/hybrid/copy/) |
 | Compare the RTX 5090 software baseline with Andante | [CSA model](hybrid/workloads/csa/) and [E4–E8 reproduction](../experiments/level2-sm120/hybrid/csa/) |

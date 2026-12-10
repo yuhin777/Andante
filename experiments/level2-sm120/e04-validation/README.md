@@ -7,3 +7,5 @@ Keep calibration drivers and held-out workload configurations here. Save measure
 Record instruction coverage and substitutions, reference index/output checks, and measured versus predicted cycles and slowdowns by shape. Identify the paths covered by E5.
 
 Use the [RTX 5090 validation protocols](rtx5090/) for publication kernel replays, sparse-attention prefixes and instruction timing checks.
+
+Use the [native capture exporters](native/) to write untimed, validated SM120 CSA and MSA bundles for `model.sm120`.
