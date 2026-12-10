@@ -31,6 +31,9 @@ def run(args):
     flags = [f"-DREDUCE_WARPS={args.workers}", f"-DDIRECT={int(not args.staged)}",
              f"-DCSA_TOPK_COMPACT={int(not args.rescan)}", f"-DSERIAL_PIPE={int(args.serial)}",
              f"-DPREFETCH_IDX={int(not args.serial)}", f"-DFULL={int(not args.index_only)}"]
+    if args.attn_batches != 4 and not args.index_only:
+        flags.append(f"-DATTN_BATCHES={args.attn_batches}")
+        data.append(args.attn_batches)
     commands = [
         [HERE / "image.sh", out, *shape, args.mode, *flags],
         [host, "prepare", out, *data],
@@ -76,6 +79,7 @@ def main():
     p.add_argument("--cores", type=int, choices=(1, 2, 4), default=1)
     p.add_argument("--rows", type=int, default=1)
     p.add_argument("--workers", type=int, choices=(1, 2, 4), default=4)
+    p.add_argument("--attn-batches", type=int, choices=(1, 2, 3, 4), default=4)
     p.add_argument("--enable-idx", action="store_true", help="native ISA on an IDX-enabled build")
     p.add_argument("--index-only", action="store_true")
     p.add_argument("--staged", action="store_true", help="route windows through shared memory")

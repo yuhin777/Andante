@@ -81,8 +81,44 @@ def cases():
                     yield "full", f"p{cores}q{rows}k{kib}_{arm}", spec
 
 
+def trimmed_cases(suite):
+    cores = 2 if suite == "trimmed" else 4
+    if suite == "trimmed":
+        for group, name, spec in cases():
+            if group == "edge" or name == "p2_d4":
+                yield name, spec
+    else:
+        yield "p4_d4", "native 32768 --cores 4 --index-only"
+    yield f"p{cores}_d4_idx", f"native 32768 --cores {cores} --index-only --enable-idx"
+    for kib in (4, 16, 32):
+        for rows in (1, 2 * cores):
+            for mode in ("native", "idx"):
+                if kib == 32 and rows == 1 and mode == "native":
+                    continue
+                yield (f"p{cores}q{rows}k{kib}_{mode}_io",
+                       f"{mode} {1024*kib} --cores {cores} --rows {rows} --index-only")
+    for rows in (1, 2 * cores):
+        for arm in ("native", "serial", "idx"):
+            if rows == 1 and arm == "serial":
+                continue
+            mode = "native" if arm == "native" else "idx"
+            serial = " --serial" if arm == "serial" else ""
+            yield (f"p{cores}q{rows}k32_b1_{arm}",
+                   f"{mode} 32768 --cores {cores} --rows {rows}{serial} --attn-batches 1")
+    if suite == "trimmed":
+        for rows in (2, 3):
+            for arm in ("native", "serial", "idx"):
+                mode = "native" if arm == "native" else "idx"
+                serial = " --serial" if arm == "serial" else ""
+                yield (f"p1q{rows}k32_b1_{arm}",
+                       f"{mode} 32768 --cores 1 --rows {rows}{serial} --attn-batches 1")
+
+
 def selected(suite):
     """Calibration overlaps the edge and full groups. Keep their case definitions shared."""
+    if suite in ("trimmed", "trimmed-4c"):
+        yield from trimmed_cases(suite)
+        return
     for group, name, spec in cases():
         if suite == "calibration":
             if name in ("native_edge", "idx_edge") or (
@@ -90,6 +126,14 @@ def selected(suite):
                 yield name, spec
         elif suite in ("all", group):
             yield name, spec
+
+
+def _check_idle_idx(by_name, base_name, idx_name):
+    base, idx = by_name[base_name], by_name[idx_name]
+    if base["launch"] != idx["launch"] or base.get("first") != idx.get("first"):
+        raise ValueError(
+            f"non-zero Idle-IDX delta between {base_name} and {idx_name}: "
+            f"launch {base['launch']} vs {idx['launch']}")
 
 
 def check_calibration(data):
@@ -101,12 +145,55 @@ def check_calibration(data):
         raise ValueError("missing production comparison or holdout")
 
 
+def check_trimmed(data):
+    expected = {name for name, _ in selected("trimmed")}
+    if not data["build_inventory"] or {run["name"] for run in data["runs"]} != expected:
+        raise ValueError("trimmed requires the selected cases from one fresh matrix build")
+    expected_comparisons = {
+        (1, 32768, 2, 1, "launch"), (1, 32768, 2, 1, "sparse"),
+        (1, 32768, 3, 1, "launch"), (1, 32768, 3, 1, "sparse"),
+        (2, 32768, 1, 1, "launch"), (2, 32768, 1, 1, "sparse"),
+        (2, 32768, 4, 1, "launch"), (2, 32768, 4, 1, "sparse"),
+        (2, 32768, 128, 1, "projection"),
+    }
+    got_comparisons = {
+        (c["cores"], c["history"], c["rows"], c.get("attn_batches", 4), c["metric"])
+        for c in data["comparisons"]
+    }
+    if len(data["comparisons"]) != 9 or got_comparisons != expected_comparisons:
+        raise ValueError("missing trimmed comparison")
+    expected_holdout = {(arm, 32768, 1) for arm in ("native", "serial", "idx")}
+    got_holdout = {(h["arm"], h.get("history"), h.get("attn_batches")) for h in data["holdout"]}
+    if len(data["holdout"]) != 3 or got_holdout != expected_holdout:
+        raise ValueError("missing trimmed holdout")
+    _check_idle_idx({run["name"]: run for run in data["runs"]}, "p2_d4", "p2_d4_idx")
+
+
+def check_trimmed_4c(data):
+    expected = {name for name, _ in selected("trimmed-4c")}
+    if not data["build_inventory"] or {run["name"] for run in data["runs"]} != expected:
+        raise ValueError("trimmed-4c requires the selected cases from one fresh matrix build")
+    expected_comparisons = {
+        (4, 32768, 1, 1, "launch"), (4, 32768, 1, 1, "sparse"),
+        (4, 32768, 8, 1, "launch"), (4, 32768, 8, 1, "sparse"),
+        (4, 32768, 128, 1, "projection"),
+    }
+    got_comparisons = {
+        (c["cores"], c["history"], c["rows"], c.get("attn_batches", 4), c["metric"])
+        for c in data["comparisons"]
+    }
+    if len(data["comparisons"]) != 5 or got_comparisons != expected_comparisons:
+        raise ValueError("missing trimmed-4c comparison")
+    _check_idle_idx({run["name"]: run for run in data["runs"]}, "p4_d4", "p4_d4_idx")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
-    parser.add_argument("--suite", choices=("edge", "index", "full", "calibration", "all"), default="all")
+    parser.add_argument("--suite", choices=("edge", "index", "full", "calibration", "all",
+                                            "trimmed", "trimmed-4c"), default="all")
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args()
     commands = []
@@ -126,6 +213,10 @@ def main():
     data = analyze(args.output)
     if args.suite == "calibration":
         check_calibration(data)
+    elif args.suite == "trimmed":
+        check_trimmed(data)
+    elif args.suite == "trimmed-4c":
+        check_trimmed_4c(data)
 
 
 if __name__ == "__main__":

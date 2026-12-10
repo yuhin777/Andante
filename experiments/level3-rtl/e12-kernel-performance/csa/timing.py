@@ -75,6 +75,8 @@ def summarize(path):
     total, harts, names, scans = events(path / "events.log")
     total["consumer_sha256"] = hashlib.sha256(code[0x4004:]).hexdigest()
     n, rows, history = meta["cores"], meta["rows"], meta["history"]
+    batches = meta.get("attn_batches", 4)
+    require(batches in (1, 2, 3, 4), f"bad attn_batches {batches}")
     native, full = meta["mode"] == "native", not meta["index_only"]
     p = 2 if n == 2 else 4
     require(set(harts) == set(range(n)), "hart count")
@@ -88,7 +90,7 @@ def summarize(path):
         t = len(live)
         require(len(e["row_done"]) == len(e["export"]) == t, "missing row")
         require(data["first_dot"] > 0 and bool(data["last_store"]) == full, "timing boundary")
-        require(data["k16"] == int(full)*t*2*640*512*64//(16*p), "K16 count")
+        require(data["k16"] == int(full)*t*2*640*512*(16*batches)//(16*p), "K16 count")
         data["live"] = live
         data["rows"] = detail = []
         if native:
@@ -130,14 +132,18 @@ def summarize(path):
                             publish_control=e["export"][i]-e["published"][i])
                 require(item["join_lag"] >= 0, "joined before publication")
             if full:
+                if i == 0:
+                    require(len(e["attention"]) == len(e["attention_done"]) == t, "missing attention")
+                    for k in PHASES:
+                        require(len(e[k]) == t*batches, f"bad {k} marker count")
                 start, done = e["attention"][i], e["attention_done"][i]
                 item.update(attention_start=start, attention_done=done, attention=done-start,
-                            translation=e["qk"][4*i]-start, export_control=start-item["export"])
+                            translation=e["qk"][batches*i]-start, export_control=start-item["export"])
                 for phase in PHASES:
                     item[phase] = 0
-                for batch in range(4):
-                    markers = [e[k][i*4+batch] for k in PHASES]
-                    markers.append(e["qk"][i*4+batch+1] if batch < 3 else done)
+                for batch in range(batches):
+                    markers = [e[k][i*batches+batch] for k in PHASES]
+                    markers.append(e["qk"][i*batches+batch+1] if batch + 1 < batches else done)
                     for k, a, z in zip(PHASES, markers, markers[1:]):
                         require(a < z, "out-of-order attention markers")
                         item[k] += z-a
@@ -225,12 +231,12 @@ def compare(runs):
         if (m["index_only"] or m["ties"] or m["staged"] or m["rescan"] or m["enable_idx"]
                 or m["workers"] != 4 or (m["mode"] == "native" and m["serial"])):
             continue
-        key = m["cores"], m["history"], m["rows"]
+        key = m["cores"], m["history"], m["rows"], m.get("attn_batches", 4)
         arm = "B" if m["mode"] == "native" else "S" if m["serial"] else "X"
         require(arm not in groups[key], f"duplicate arm {key} {arm}")
         groups[key][arm] = run
     report = []
-    for (n, history, rows), arms in sorted(groups.items()):
+    for (n, history, rows, attn_batches), arms in sorted(groups.items()):
         if not {"B", "X"}.issubset(arms):
             continue
         require(len({r["meta"]["hashes"]["input.bin"] for r in arms.values()}) == 1,
@@ -252,6 +258,7 @@ def compare(runs):
             else:
                 times = {a: r[metric] for a, r in arms.items()}
             item = dict(cores=n, history=history, rows=128 if metric == "projection" else rows,
+                        attn_batches=attn_batches,
                         metric=metric, anchors={a: r["name"] for a, r in arms.items()}, **times)
             item["B/X"] = times["B"]/times["X"]
             if "S" in times:
@@ -276,17 +283,30 @@ def analyze(root):
                     require(m["sources"][Path(path).name] == digest, f"build mismatch {path}")
     table = compare(runs)
     # The one-core three-row case is held out from the two-row fit.
-    by_name = {run["name"]: run for run in runs}
+    holdout_groups = defaultdict(dict)
+    for run in runs:
+        m = run["meta"]
+        if (m["cores"] != 1 or m["rows"] not in (2, 3) or m["history"] not in (32768, 131072)
+                or m["index_only"] or m["ties"] or m["staged"] or m["rescan"] or m["enable_idx"]
+                or m["workers"] != 4 or (m["mode"] == "native" and m["serial"])):
+            continue
+        arm = "native" if m["mode"] == "native" else "serial" if m["serial"] else "idx"
+        key = m["history"], m.get("attn_batches", 4), arm
+        require(m["rows"] not in holdout_groups[key], f"duplicate holdout {key} rows={m['rows']}")
+        holdout_groups[key][m["rows"]] = run
     holdout = []
-    for arm in ("native", "idx", "serial"):
-        anchor = by_name.get("p1q2k128_" + arm)
-        observed = by_name.get("p1q3k128_" + arm)
+    for (history, attn_batches, arm), pair in sorted(holdout_groups.items()):
+        anchor, observed = pair.get(2), pair.get(3)
         if anchor and observed:
             require(all(anchor["meta"][k] == observed["meta"][k] for k in
                         ("sources", "fixture", "executable", "history", "mode", "serial",
-                         "cores", "workers", "staged", "rescan", "ties")), "holdout mismatch")
+                         "cores", "workers", "staged", "rescan", "ties"))
+                    and anchor["meta"].get("attn_batches", 4) == observed["meta"].get("attn_batches", 4)
+                    and anchor["consumer_sha256"] == observed["consumer_sha256"],
+                    "holdout mismatch")
             predicted = project(anchor, target=3)
-            holdout.append(dict(arm=arm, predicted=predicted, observed=observed["sparse"],
+            holdout.append(dict(history=history, attn_batches=attn_batches, arm=arm,
+                                predicted=predicted, observed=observed["sparse"],
                                 relative_error=predicted/observed["sparse"]-1))
     return dict(runs=runs, comparisons=table, holdout=holdout, build_inventory=inventory.exists())
 
@@ -300,12 +320,16 @@ def main():
     if args.json:
         print(json.dumps(report, indent=2))
         return
+    show_batches = any(r["meta"].get("attn_batches", 4) != 4 for r in report["runs"])
     for r in report["runs"]:
-        print(r["name"], "launch", r["launch"], "sparse", r.get("sparse", "-"))
+        batches = (("batches", r["meta"].get("attn_batches", 4))
+                   if show_batches and not r["meta"]["index_only"] else ())
+        print(r["name"], *batches, "launch", r["launch"], "sparse", r.get("sparse", "-"))
     for row in report["holdout"]:
         print("holdout", row)
     for row in report["comparisons"]:
-        print(row["metric"], row["cores"], row["history"], row["rows"],
+        batches = ("batches", row["attn_batches"]) if show_batches else ()
+        print(row["metric"], row["cores"], row["history"], row["rows"], *batches,
               *(f"{k}={v:.6g}" for k, v in row.items() if "/" in k))
 
 

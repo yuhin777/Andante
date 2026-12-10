@@ -1,4 +1,10 @@
 #include "attention.h"
+#ifndef ATTN_BATCHES
+#define ATTN_BATCHES 4
+#endif
+#if ATTN_BATCHES < 1 || ATTN_BATCHES > 4
+#error ATTN_BATCHES must be between 1 and 4
+#endif
 // Shared consumer for full CSA rows. a0 = selected-ID SMEM pointer, a1 = row,
 // a2 = lane, a3 = DDR, a4 = live compressed keys. Private ABI, preserves ra.
 // gp = lane, tp = Q byte offset within row, s0/s1/s2 = per-lane sink, O, LSE.
@@ -577,7 +583,7 @@ csa_output:
     li t0, 16384
     add s1, s1, t0
     add tp, tp, t0
-    li t0, 65536
+    li t0, ATTN_BATCHES * 16384
     bne tp, t0, csa_qk
 csa_attention_done:
     li a0, 0
