@@ -1,0 +1,1279 @@
+"""Synthetic board profiles, execution plan fixtures and hand-derived expectations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..ir.lower import lower
+from ..ir.profile import PROFILE_SCHEMA
+
+
+@dataclass(frozen=True)
+class FixtureCase:
+    """One test fixture with (plan, profile) and hand-derived reference expectations."""
+
+    name: str
+    plan: dict[str, Any]
+    profile: dict[str, Any]
+    expected: dict[str, Any] | None
+    expected_error: str | None = None
+
+
+def _entry(value: Any, unit: str) -> dict[str, Any]:
+    return {"value": value, "unit": unit, "source": "assumption", "evidence": ""}
+
+
+def make_profile(
+    *,
+    core_mhz: int = 1000,
+    sms: int = 2,
+    partitions_per_sm: int = 4,
+    warp_size: int = 32,
+    max_threads_per_block: int = 128,
+    max_blocks_per_sm: int = 4,
+    max_warps_per_sm: int = 8,
+    regs_per_sm: int = 16384,
+    max_regs_per_thread: int = 64,
+    reg_alloc_unit: int = 256,
+    smem_per_sm: int = 16384,
+    smem_per_block_optin: int = 16384,
+    smem_reserved_per_block: int = 0,
+    smem_alloc_unit: int = 128,
+    barriers_per_cta: int = 4,
+    grid_launch_cycles: int = 0,
+    cta_launch_cycles: int = 0,
+    cta_dispatch_per_cycle: int = 8,
+    issue_per_partition: int = 1,
+    barrier_release_cycles: int = 0,
+    arbitration: str = "oldest",
+    units: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a synthetic andante.sm120.profile.v1 profile with source='assumption'."""
+    if units is None:
+        units = {"u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 1}}
+    return {
+        "schema": PROFILE_SCHEMA,
+        "core_mhz": _entry(core_mhz, "MHz"),
+        "sms": _entry(sms, "count"),
+        "partitions_per_sm": _entry(partitions_per_sm, "count"),
+        "warp_size": _entry(warp_size, "threads"),
+        "max_threads_per_block": _entry(max_threads_per_block, "threads"),
+        "max_blocks_per_sm": _entry(max_blocks_per_sm, "count"),
+        "max_warps_per_sm": _entry(max_warps_per_sm, "count"),
+        "regs_per_sm": _entry(regs_per_sm, "registers"),
+        "max_regs_per_thread": _entry(max_regs_per_thread, "registers"),
+        "reg_alloc_unit": _entry(reg_alloc_unit, "registers"),
+        "smem_per_sm": _entry(smem_per_sm, "bytes"),
+        "smem_per_block_optin": _entry(smem_per_block_optin, "bytes"),
+        "smem_reserved_per_block": _entry(smem_reserved_per_block, "bytes"),
+        "smem_alloc_unit": _entry(smem_alloc_unit, "bytes"),
+        "barriers_per_cta": _entry(barriers_per_cta, "count"),
+        "grid_launch_cycles": _entry(grid_launch_cycles, "cycles"),
+        "cta_launch_cycles": _entry(cta_launch_cycles, "cycles"),
+        "cta_dispatch_per_cycle": _entry(cta_dispatch_per_cycle, "count"),
+        "issue_per_partition": _entry(issue_per_partition, "count"),
+        "barrier_release_cycles": _entry(barrier_release_cycles, "cycles"),
+        "arbitration": _entry(arbitration, "policy"),
+        "units": _entry(units, "table"),
+    }
+
+
+def op_issue(
+    unit: str = "u0",
+    n: int = 1,
+    after: list[str] | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    return {"op": "issue", "unit": unit, "n": n, "after": [] if after is None else list(after), "token": token}
+
+
+def op_wait(tokens: list[str]) -> dict[str, Any]:
+    return {"op": "wait", "tokens": list(tokens)}
+
+
+def op_barrier(bid: int, warps: int) -> dict[str, Any]:
+    return {"op": "barrier", "id": bid, "warps": warps}
+
+
+def op_loop(count: int, body: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"op": "loop", "count": count, "body": list(body)}
+
+
+def make_role(warps: int, program: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"warps": warps, "program": program}
+
+
+def make_template(
+    *,
+    threads: int = 32,
+    regs_per_thread: int = 1,
+    static_smem: int = 0,
+    dynamic_smem: int = 0,
+    roles: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "threads": threads,
+        "regs_per_thread": regs_per_thread,
+        "static_smem": static_smem,
+        "dynamic_smem": dynamic_smem,
+        "roles": roles,
+    }
+
+
+def make_grid(
+    gid: str,
+    template: str,
+    *,
+    stream: int = 0,
+    after: list[str] | None = None,
+    ctas: int = 1,
+) -> dict[str, Any]:
+    return {
+        "id": gid,
+        "stream": stream,
+        "after": [] if after is None else list(after),
+        "template": template,
+        "ctas": ctas,
+    }
+
+
+def make_plan(
+    *,
+    templates: dict[str, dict[str, Any]],
+    grids: list[dict[str, Any]],
+    labels: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema": "andante.sm120.plan.v1",
+        "labels": {} if labels is None else labels,
+        "templates": templates,
+        "grids": grids,
+    }
+
+
+def lower_fixture(plan: dict[str, Any], profile: dict[str, Any]) -> str:
+    """Lower (plan, profile) using model.sm120.ir.lower.lower."""
+    return lower(plan, profile)
+
+
+def _stalls(
+    *,
+    launch: int = 0,
+    issued: int = 0,
+    dependency: int = 0,
+    barrier: int = 0,
+    unit_busy: int = 0,
+    issue_slot: int = 0,
+) -> dict[str, int]:
+    return {
+        "launch": launch,
+        "issued": issued,
+        "dependency": dependency,
+        "barrier": barrier,
+        "unit_busy": unit_busy,
+        "issue_slot": issue_slot,
+    }
+
+
+def _output(
+    *,
+    cycles: int,
+    grids: list[dict[str, int]],
+    templates: list[dict[str, Any]],
+    ctas_per_sm: list[int],
+    peak_resident_ctas: int,
+) -> dict[str, Any]:
+    return {
+        "schema": "andante.sm120.engine-output.v1",
+        "cycles": cycles,
+        "grids": grids,
+        "templates": templates,
+        "ctas_per_sm": ctas_per_sm,
+        "peak_resident_ctas": peak_resident_ctas,
+    }
+
+
+def fixture_two_grids_last_cta_slot() -> FixtureCase:
+    """Two independent grids competing for the last CTA slot on a 1-SM, 2-block device.
+
+    Hand derivation (sms=1, max_blocks_per_sm=2, u0: count=1 interval=1 latency=1):
+    - T: 32 threads (1 warp), occupancy=2 (limit="blocks"), program=[issue u0 n=2].
+    - Cycle 0: g0 CTA 0 takes slot 0 (start=0); g1 CTA 0 takes the last slot 1 (start=0).
+      g1 CTA 1 waits because blocks_used==2. Both resident CTAs issue group 1 (issued=2).
+    - Cycle 1: both issue group 2 and finish (issued=4).
+    - Cycle 2: both retire (g0.end=2, g1.retired=1); resources return at end of cycle 2.
+    - Cycle 3: g1 CTA 1 admitted (seq=2), issues group 1 (issued=5).
+    - Cycle 4: g1 CTA 1 issues group 2 and finishes (issued=6).
+    - Cycle 5: g1 CTA 1 retires (g1.end=5).
+    """
+    profile = make_profile(sms=1, max_blocks_per_sm=2)
+    plan = make_plan(
+        labels={"case": "two_grids_last_cta_slot"},
+        templates={"T": make_template(roles=[make_role(1, [op_issue("u0", n=2)])])},
+        grids=[
+            make_grid("g0", "T", stream=0, ctas=1),
+            make_grid("g1", "T", stream=1, ctas=2),
+        ],
+    )
+    expected = _output(
+        cycles=5,
+        grids=[{"start": 0, "end": 2}, {"start": 0, "end": 5}],
+        templates=[{"occupancy": 2, "limit": "blocks", "stalls": _stalls(issued=6)}],
+        ctas_per_sm=[3],
+        peak_resident_ctas=2,
+    )
+    return FixtureCase("two_grids_last_cta_slot", plan, profile, expected)
+
+
+def fixture_grid_skip_backfill() -> FixtureCase:
+    """Later grid fills the remaining SM warp slot that an earlier grid's CTA cannot fit into.
+
+    Hand derivation (sms=1, max_blocks_per_sm=4, max_warps_per_sm=4):
+    - T_small: 32 threads (1 warp), occ=4 ("blocks"), issue u0 n=1.
+    - T_big: 64 threads (2 warps), occ=2 ("warps"), issue u0 n=2.
+    - Cycle 0: g0 (T_small, 1w) admitted; g1 CTA 0 (T_big, 2w) admitted -> 3/4 warps used.
+      g1 CTA 1 (2w) cannot fit; dispatch moves on to g2 (T_small, 1w) which fits (4/4 warps).
+      peak_resident_ctas=3. g0 & g2 finish in cycle 0; g1 CTA 0 issues group 1.
+    - Cycle 1: g0 & g2 retire (end=1); ledger returns at end of cycle 1. g1 CTA 0 issues group 2, finishes.
+    - Cycle 2: g1 CTA 0 retires; g1 CTA 1 admitted, issues group 1.
+    - Cycle 3: g1 CTA 1 issues group 2, finishes.
+    - Cycle 4: g1 CTA 1 retires (g1.end=4).
+    """
+    profile = make_profile(sms=1, max_blocks_per_sm=4, max_warps_per_sm=4)
+    plan = make_plan(
+        labels={"case": "grid_skip_backfill"},
+        templates={
+            "T_small": make_template(threads=32, roles=[make_role(1, [op_issue("u0", n=1)])]),
+            "T_big": make_template(threads=64, roles=[make_role(2, [op_issue("u0", n=2)])]),
+        },
+        grids=[
+            make_grid("g0", "T_small", stream=0, ctas=1),
+            make_grid("g1", "T_big", stream=1, ctas=2),
+            make_grid("g2", "T_small", stream=2, ctas=1),
+        ],
+    )
+    expected = _output(
+        cycles=4,
+        grids=[{"start": 0, "end": 1}, {"start": 0, "end": 4}, {"start": 0, "end": 1}],
+        templates=[
+            {"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=2)},
+            {"occupancy": 2, "limit": "warps", "stalls": _stalls(issued=8)},
+        ],
+        ctas_per_sm=[4],
+        peak_resident_ctas=3,
+    )
+    return FixtureCase("grid_skip_backfill", plan, profile, expected)
+
+
+def fixture_wave_break_small_pair() -> list[FixtureCase]:
+    """Wave break with occupancy=1 on N=4 SMs: N-2 (2 CTAs) vs N+2 (6 CTAs).
+
+    Hand derivation (sms=4, max_blocks_per_sm=1, occ=1, program=[issue u0 n=4]):
+    - 2 CTAs: dispatched at cycle 0 to SM 0..1; issue at cycles 0..3; retire at cycle 4 -> cycles=4.
+    - 6 CTAs: CTAs 0..3 dispatched at cycle 0 to SM 0..3, issue 0..3, retire at cycle 4 (resources free end of 4).
+      CTAs 4..5 dispatched at cycle 5 to SM 0..1, issue 5..8, retire at cycle 9 -> cycles=9.
+    """
+    cases: list[FixtureCase] = []
+    for ctas in (2, 6):
+        profile = make_profile(sms=4, max_blocks_per_sm=1, cta_dispatch_per_cycle=8)
+        plan = make_plan(
+            labels={"case": f"wave_break_4sm_{ctas}"},
+            templates={"T": make_template(threads=32, roles=[make_role(1, [op_issue("u0", n=4)])])},
+            grids=[make_grid("g0", "T", ctas=ctas)],
+        )
+        if ctas == 2:
+            expected = _output(
+                cycles=4,
+                grids=[{"start": 0, "end": 4}],
+                templates=[{"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=8)}],
+                ctas_per_sm=[1, 1, 0, 0],
+                peak_resident_ctas=2,
+            )
+        else:
+            expected = _output(
+                cycles=9,
+                grids=[{"start": 0, "end": 9}],
+                templates=[{"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=24)}],
+                ctas_per_sm=[2, 2, 1, 1],
+                peak_resident_ctas=4,
+            )
+        cases.append(FixtureCase(f"wave_break_4sm_{ctas}ctas", plan, profile, expected))
+    return cases
+
+
+def fixture_wave_break_170sm_pair() -> list[FixtureCase]:
+    """Real 170-SM wave break: occupancy=1, single-warp CTAs, 168 vs 172 CTAs.
+
+    Hand derivation (sms=170, max_blocks_per_sm=1, cta_dispatch_per_cycle=256, program=[issue u0 n=4]):
+    - 168 CTAs: all 168 admit at cycle 0 (SM 0..167), issue 0..3, retire at cycle 4 -> cycles=4.
+    - 172 CTAs: 170 admit at cycle 0 (SM 0..169), issue 0..3, retire at cycle 4;
+      remaining 2 admit at cycle 5 (SM 0..1), issue 5..8, retire at cycle 9 -> cycles=9.
+    """
+    cases: list[FixtureCase] = []
+    for ctas in (168, 172):
+        profile = make_profile(sms=170, max_blocks_per_sm=1, cta_dispatch_per_cycle=256)
+        plan = make_plan(
+            labels={"case": f"wave_break_170sm_{ctas}"},
+            templates={"T": make_template(threads=32, roles=[make_role(1, [op_issue("u0", n=4)])])},
+            grids=[make_grid("g0", "T", ctas=ctas)],
+        )
+        if ctas == 168:
+            expected = _output(
+                cycles=4,
+                grids=[{"start": 0, "end": 4}],
+                templates=[{"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=168 * 4)}],
+                ctas_per_sm=[1] * 168 + [0, 0],
+                peak_resident_ctas=168,
+            )
+        else:
+            expected = _output(
+                cycles=9,
+                grids=[{"start": 0, "end": 9}],
+                templates=[{"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=172 * 4)}],
+                ctas_per_sm=[2, 2] + [1] * 168,
+                peak_resident_ctas=170,
+            )
+        cases.append(FixtureCase(f"wave_break_170sm_{ctas}ctas", plan, profile, expected))
+    return cases
+
+
+def fixture_partial_final_warp() -> FixtureCase:
+    """Partial final warp: 33 threads -> ceil(33/32)=2 warps, limiting occupancy to 1.
+
+    Hand derivation (sms=1, max_blocks_per_sm=4, max_warps_per_sm=3, partitions_per_sm=4):
+    - 33 threads => 2 warps => 3 // 2 = 1 CTA per SM (limit="warps").
+    - 2 CTAs execute in 2 waves:
+      - CTA 0: admitted cycle 0 (warps on partitions 0, 1); issues at 0, 1; retires at 2.
+      - CTA 1: admitted cycle 3 (warps on partitions 1, 2); issues at 3, 4; retires at 5.
+    - Total issued = 2 CTAs * 2 warps * 2 ops = 8.
+    """
+    profile = make_profile(sms=1, max_blocks_per_sm=4, max_warps_per_sm=3, partitions_per_sm=4)
+    plan = make_plan(
+        labels={"case": "partial_final_warp"},
+        templates={"T": make_template(threads=33, roles=[make_role(2, [op_issue("u0", n=2)])])},
+        grids=[make_grid("g0", "T", ctas=2)],
+    )
+    expected = _output(
+        cycles=5,
+        grids=[{"start": 0, "end": 5}],
+        templates=[{"occupancy": 1, "limit": "warps", "stalls": _stalls(issued=8)}],
+        ctas_per_sm=[2],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("partial_final_warp", plan, profile, expected)
+
+
+def fixture_reg_alloc_rounding() -> FixtureCase:
+    """Register allocation rounding drops occupancy from 2 to 1 under per-partition registers.
+
+    Hand derivation (sms=1, partitions_per_sm=2, regs_per_sm=4608 -> 2304/part, reg_alloc_unit=256):
+    - threads=64 (2 warps), regs_per_thread=33 -> 33 * 32 = 1056 raw regs/warp.
+    - Rounded up to 256: ceil(1056/256)*256 = 1280 regs/warp.
+    - Per-partition limit: floor(2 * floor(2304 / 1280) / 2) = 1 CTA
+      (whereas unrounded 1056 would yield floor(2 * floor(2304 / 1056) / 2) = 2). limit="regs".
+    - 2 CTAs of [issue u0 n=1]:
+      - CTA 0 admitted cycle 0 (warps on partitions 0, 1), issues at 0 (issued=2), retires at 1.
+      - CTA 1 admitted cycle 2 (warps on partitions 0, 1), issues at 2 (issued=4), retires at 3.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=2,
+        max_blocks_per_sm=8,
+        max_warps_per_sm=8,
+        regs_per_sm=4608,
+        max_regs_per_thread=64,
+        reg_alloc_unit=256,
+    )
+    plan = make_plan(
+        labels={"case": "reg_alloc_rounding"},
+        templates={
+            "T": make_template(
+                threads=64,
+                regs_per_thread=33,
+                roles=[make_role(2, [op_issue("u0", n=1)])],
+            )
+        },
+        grids=[make_grid("g0", "T", ctas=2)],
+    )
+    expected = _output(
+        cycles=3,
+        grids=[{"start": 0, "end": 3}],
+        templates=[{"occupancy": 1, "limit": "regs", "stalls": _stalls(issued=4)}],
+        ctas_per_sm=[2],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("reg_alloc_rounding", plan, profile, expected)
+
+
+def fixture_smem_reserved_occupancy() -> FixtureCase:
+    """Driver smem_reserved_per_block pushes CTA smem over half of smem_per_sm.
+
+    Hand derivation (sms=1, smem_per_sm=8192, smem_reserved_per_block=1024, smem_alloc_unit=512):
+    - static_smem=3072, dynamic_smem=512 -> requested=3584 <= smem_per_block_optin (8192).
+    - Total with reservation = 3584 + 1024 = 4608 (aligned to 512).
+    - 8192 // 4608 = 1 CTA (without reservation 8192 // 3584 = 2). limit="smem".
+    - 2 CTAs of [issue u0 n=1]: CTA 0 runs cycle 0 -> retires cycle 1; CTA 1 runs cycle 2 -> retires cycle 3.
+    """
+    profile = make_profile(
+        sms=1,
+        max_blocks_per_sm=8,
+        max_warps_per_sm=8,
+        smem_per_sm=8192,
+        smem_per_block_optin=8192,
+        smem_reserved_per_block=1024,
+        smem_alloc_unit=512,
+    )
+    plan = make_plan(
+        labels={"case": "smem_reserved_occupancy"},
+        templates={
+            "T": make_template(
+                threads=32,
+                static_smem=3072,
+                dynamic_smem=512,
+                roles=[make_role(1, [op_issue("u0", n=1)])],
+            )
+        },
+        grids=[make_grid("g0", "T", ctas=2)],
+    )
+    expected = _output(
+        cycles=3,
+        grids=[{"start": 0, "end": 3}],
+        templates=[{"occupancy": 1, "limit": "smem", "stalls": _stalls(issued=2)}],
+        ctas_per_sm=[2],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("smem_reserved_occupancy", plan, profile, expected)
+
+
+def fixture_occupancy_tie_break() -> FixtureCase:
+    """Occupancy tie-break precedence: blocks > warps > regs > smem, plus zero-smem CTA.
+
+    Hand derivation (sms=1, partitions_per_sm=3, max_blocks_per_sm=4, max_warps_per_sm=6,
+    regs_per_sm=3072 -> 1024/part, reg_alloc_unit=256, smem_per_sm=3072, smem_reserved_per_block=0, smem_alloc_unit=512):
+    - T_blocks: 1w (6), regs=1 (256/w -> 3*4//1=12), smem=0 -> min(4, 6, 12) = 4 -> "blocks"
+    - T_warps:  2w (6//2=3), regs=9 (512/w -> 3*2//2=3), smem=1024 (3) -> min(4, 3, 3, 3) = 3 -> "warps"
+    - T_regs:   1w (6), regs=17 (768/w -> 3*1//1=3), smem=1024 (3) -> min(4, 6, 3, 3) = 3 -> "regs"
+    - T_smem:   1w (6), regs=1 (12), smem=1536 (2) -> min(4, 6, 12, 2) = 2 -> "smem"
+    Four sequential 1-CTA grids on stream 0, each with empty program (runs cycle c, retires c+1):
+    - g0: start=0, end=1; g1: start=1, end=2; g2: start=2, end=3; g3: start=3, end=4.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=3,
+        max_blocks_per_sm=4,
+        max_warps_per_sm=6,
+        regs_per_sm=3072,
+        reg_alloc_unit=256,
+        smem_per_sm=3072,
+        smem_per_block_optin=3072,
+        smem_reserved_per_block=0,
+        smem_alloc_unit=512,
+    )
+    plan = make_plan(
+        labels={"case": "occupancy_tie_break"},
+        templates={
+            "T_blocks": make_template(threads=32, regs_per_thread=1, static_smem=0, roles=[make_role(1, [])]),
+            "T_warps": make_template(threads=64, regs_per_thread=9, static_smem=1024, roles=[make_role(2, [])]),
+            "T_regs": make_template(threads=32, regs_per_thread=17, static_smem=1024, roles=[make_role(1, [])]),
+            "T_smem": make_template(threads=32, regs_per_thread=1, static_smem=1536, roles=[make_role(1, [])]),
+        },
+        grids=[
+            make_grid("g0", "T_blocks", stream=0),
+            make_grid("g1", "T_warps", stream=0),
+            make_grid("g2", "T_regs", stream=0),
+            make_grid("g3", "T_smem", stream=0),
+        ],
+    )
+    expected = _output(
+        cycles=4,
+        grids=[
+            {"start": 0, "end": 1},
+            {"start": 1, "end": 2},
+            {"start": 2, "end": 3},
+            {"start": 3, "end": 4},
+        ],
+        templates=[
+            {"occupancy": 4, "limit": "blocks", "stalls": _stalls()},
+            {"occupancy": 3, "limit": "warps", "stalls": _stalls()},
+            {"occupancy": 3, "limit": "regs", "stalls": _stalls()},
+            {"occupancy": 2, "limit": "smem", "stalls": _stalls()},
+        ],
+        ctas_per_sm=[4],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("occupancy_tie_break", plan, profile, expected)
+
+
+def fixture_pipelined_unit() -> FixtureCase:
+    """Pipelined unit: independent issues every interval=2, dependent use at latency=6.
+
+    Hand derivation (sms=1, partitions_per_sm=1, pipe: count=1 interval=2 latency=6):
+    - Program: issue t0; issue t1; issue t2; issue(after=[t0, t1, t2]).
+    - Cycle 0: t0 granted (free@2, visible@6) -> issued=1.
+    - Cycle 1: t1 sees pipe busy -> unit_busy=1.
+    - Cycle 2: t1 granted (free@4, visible@8) -> issued=2.
+    - Cycle 3: t2 sees pipe busy -> unit_busy=2.
+    - Cycle 4: t2 granted (free@6, visible@10) -> issued=3.
+    - Cycles 5..9: final issue waits on [t0, t1, t2] (dependency takes precedence over unit_busy at cycle 5!) -> dependency=5.
+    - Cycle 10: t2 visible -> final issue granted, finishes -> issued=4.
+    - Cycle 11: CTA retires -> cycles=11.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        units={"pipe": {"scope": "partition", "count": 1, "interval": 2, "latency": 6}},
+    )
+    plan = make_plan(
+        labels={"case": "pipelined_unit"},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_issue("pipe", token="t0"),
+                            op_issue("pipe", token="t1"),
+                            op_issue("pipe", token="t2"),
+                            op_issue("pipe", after=["t0", "t1", "t2"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=11,
+        grids=[{"start": 0, "end": 11}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=5, unit_busy=2)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("pipelined_unit", plan, profile, expected)
+
+
+def fixture_same_edge_reuse() -> FixtureCase:
+    """SM-scoped unit instance becomes free and is reused on the exact t + interval edge.
+
+    Hand derivation (sms=1, partitions_per_sm=2, u: scope="sm" count=1 interval=3 latency=5):
+    - Warp 0 (part 0): [issue u -> t0, wait([t0])].
+    - Warp 1 (part 1): [issue u].
+    - Cycle 0: Warp 0 grants u (free@3, t0@5) -> issued=1. Warp 1 sees u busy -> unit_busy=1.
+    - Cycle 1: Warp 0 dependency=1; Warp 1 unit_busy=2.
+    - Cycle 2: Warp 0 dependency=2; Warp 1 unit_busy=3.
+    - Cycle 3: Phase 1 frees u! Warp 0 dependency=3; Warp 1 reuses u at t+3=3 (issued=2), finishes!
+    - Cycle 4: Warp 0 dependency=4.
+    - Cycle 5: Phase 1 makes t0 visible; Phase 6 Warp 0 passes wait and finishes (records nothing).
+    - Cycle 6: CTA retires -> cycles=6.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=2,
+        units={"u": {"scope": "sm", "count": 1, "interval": 3, "latency": 5}},
+    )
+    plan = make_plan(
+        labels={"case": "same_edge_reuse"},
+        templates={
+            "T": make_template(
+                threads=64,
+                roles=[
+                    make_role(1, [op_issue("u", token="t0"), op_wait(["t0"])]),
+                    make_role(1, [op_issue("u")]),
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=6,
+        grids=[{"start": 0, "end": 6}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=2, dependency=4, unit_busy=3)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("same_edge_reuse", plan, profile, expected)
+
+
+def fixture_barrier_subset_and_release() -> FixtureCase:
+    """Barrier with subset of warps (only declared participants wait) + release latency.
+
+    Hand derivation (sms=1, partitions_per_sm=4, barrier_release_cycles=2):
+    Units: fast (interval=1, latency=1), slow (interval=1, latency=3).
+    Template: 96 threads (3 warps):
+    - Warp 0: [barrier(0, 2), issue fast]
+    - Warp 1: [issue slow -> ts, wait([ts]), barrier(0, 2), issue fast]
+    - Warp 2: [issue fast n=2] (non-participant!)
+    Trace:
+    - Cycle 0: W0 arrives at barrier (barrier=1). W1 issues slow (issued=1, ts@3). W2 issues fast g1 (issued=2).
+    - Cycle 1: W0 barrier=2. W1 dependency=1. W2 issues fast g2, finishes (issued=3).
+    - Cycle 2: W0 barrier=3. W1 dependency=2.
+    - Cycle 3: ts visible! W0 barrier=4. W1 passes wait and arrives at barrier (closes gen @3, barrier=5).
+    - Cycle 4: Phase 5 schedules release for 4 + 2 = 6. W0 barrier=6, W1 barrier=7.
+    - Cycle 5: W0 barrier=8, W1 barrier=9.
+    - Cycle 6: Phase 5 releases W0 & W1; both issue fast and finish (issued=5).
+    - Cycle 7: CTA retires -> cycles=7.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=4,
+        barrier_release_cycles=2,
+        units={
+            "fast": {"scope": "partition", "count": 1, "interval": 1, "latency": 1},
+            "slow": {"scope": "partition", "count": 1, "interval": 1, "latency": 3},
+        },
+    )
+    plan = make_plan(
+        labels={"case": "barrier_subset_and_release"},
+        templates={
+            "T": make_template(
+                threads=96,
+                roles=[
+                    make_role(1, [op_barrier(0, 2), op_issue("fast")]),
+                    make_role(1, [op_issue("slow", token="ts"), op_wait(["ts"]), op_barrier(0, 2), op_issue("fast")]),
+                    make_role(1, [op_issue("fast", n=2)]),
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=7,
+        grids=[{"start": 0, "end": 7}],
+        templates=[{"occupancy": 2, "limit": "warps", "stalls": _stalls(issued=5, dependency=2, barrier=9)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("barrier_subset_and_release", plan, profile, expected)
+
+
+def fixture_barrier_multi_generation() -> FixtureCase:
+    """Two generations on the same barrier ID across consecutive/same cycles with release delay=0.
+
+    Hand derivation (sms=1, partitions_per_sm=4, barrier_release_cycles=0, u0: lat=2):
+    - Warps 0,1,2: [barrier(0, 2), issue u0]
+    - Warp 3: [issue u0 -> t, wait([t]), barrier(0, 2), issue u0]
+    Trace:
+    - Cycle 0: W0 & W1 arrive (close gen 1 @0, barrier=2); W2 arrives (starts gen 2 open=1, barrier=3);
+      W3 issues u0 (issued=1, t@2), stops at wait([t]).
+    - Cycle 1: Phase 5 releases gen 1 (W0, W1 eligible @1+0=1); W0 & W1 issue u0 and finish (issued=3).
+      W2 still waiting in gen 2 (barrier=4). W3 dependency=1.
+    - Cycle 2: t visible! W2 barrier=5. W3 passes wait and arrives at barrier 0 (closes gen 2 @2, barrier=6).
+    - Cycle 3: Phase 5 releases gen 2 (W2, W3 eligible @3+0=3); W2 & W3 issue u0 and finish (issued=5).
+    - Cycle 4: CTA retires -> cycles=4.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=4,
+        barrier_release_cycles=0,
+        units={"u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 2}},
+    )
+    plan = make_plan(
+        labels={"case": "barrier_multi_generation"},
+        templates={
+            "T": make_template(
+                threads=128,
+                roles=[
+                    make_role(3, [op_barrier(0, 2), op_issue("u0")]),
+                    make_role(1, [op_issue("u0", token="t"), op_wait(["t"]), op_barrier(0, 2), op_issue("u0")]),
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=4,
+        grids=[{"start": 0, "end": 4}],
+        templates=[{"occupancy": 2, "limit": "warps", "stalls": _stalls(issued=5, dependency=1, barrier=6)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("barrier_multi_generation", plan, profile, expected)
+
+
+def fixture_barrier_in_loop() -> FixtureCase:
+    """Barrier inside a loop with per-iteration token wait and barrier_release_cycles=1.
+
+    Hand derivation (sms=1, partitions_per_sm=2, barrier_release_cycles=1, u0: interval=1 latency=2):
+    - Role 0 (warp 0, part 0): loop(2, [issue(u0) -> t, wait([t]), barrier(0, 2)])
+    - Role 1 (warp 1, part 1): loop(2, [barrier(0, 2), issue(u0)])
+    Trace:
+    - Cycle 0: W0 issues u0 (issued=1, t@2), stops at wait([t]). W1 arrives at barrier 0 (open=1, barrier=1).
+    - Cycle 1: W0 dependency=1. W1 barrier=2.
+    - Cycle 2: t visible; W0 passes wait and arrives at barrier 0 (closes gen 1 @2, barrier=3); W1 barrier=4.
+    - Cycle 3: Phase 5 schedules release for 3+1=4; W0 barrier=5, W1 barrier=6.
+    - Cycle 4: Phase 5 releases gen 1. W0 starts iter 1 (resets t), issues u0 (issued=2, t@6), stops at wait.
+      W1 issues u0 (issued=3), post-grant starts iter 1 and arrives at barrier 0 (open=1; counts issued for cycle 4).
+    - Cycle 5: W0 dependency=2. W1 barrier=7.
+    - Cycle 6: t visible; W0 passes wait and arrives at barrier 0 (closes gen 2 @6, barrier=8); W1 barrier=9.
+    - Cycle 7: Phase 5 schedules release for 7+1=8; W0 barrier=10, W1 barrier=11.
+    - Cycle 8: Phase 5 releases gen 2. W0 exits loop and finishes (records nothing). W1 issues u0 (issued=4), finishes.
+    - Cycle 9: CTA retires -> cycles=9.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=2,
+        barrier_release_cycles=1,
+        units={"u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 2}},
+    )
+    plan = make_plan(
+        labels={"case": "barrier_in_loop"},
+        templates={
+            "T": make_template(
+                threads=64,
+                roles=[
+                    make_role(1, [op_loop(2, [op_issue("u0", token="t"), op_wait(["t"]), op_barrier(0, 2)])]),
+                    make_role(1, [op_loop(2, [op_barrier(0, 2), op_issue("u0")])]),
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=9,
+        grids=[{"start": 0, "end": 9}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=2, barrier=11)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("barrier_in_loop", plan, profile, expected)
+
+
+def fixture_loop_per_iteration_tokens() -> FixtureCase:
+    """Loop with per-iteration tokens, outer token capture, and sibling loop token name reuse.
+
+    Hand derivation (sms=1, partitions_per_sm=1, u0: count=1 interval=1 latency=3):
+    Program: [issue u0 -> outer, loop(2, [issue u0(after=[outer]) -> t, wait([t])]), loop(1, [issue u0(after=[outer]) -> t])]
+    - Cycle 0: issues outer (visible@3) -> issued=1; post-grant enters loop 1 iter 0, stops at issue.
+    - Cycles 1..2: dependency=2 (waiting on outer).
+    - Cycle 3: outer visible! loop 1 iter 0 issues t (visible@6) -> issued=2; stops at wait([t]).
+    - Cycles 4..5: dependency=4.
+    - Cycle 6: t visible! passes wait, starts iter 1 (resets t!), issues t (visible@9) -> issued=3; stops at wait([t]).
+    - Cycles 7..8: dependency=6.
+    - Cycle 9: t visible! passes wait, exits loop 1, enters loop 2 iter 0, issues t (visible@12) -> issued=4; finishes!
+    - Cycles 10..11: warp finished, waiting for t@12 before retirement.
+    - Cycle 12: t visible -> CTA retires -> cycles=12.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        units={"u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 3}},
+    )
+    plan = make_plan(
+        labels={"case": "loop_per_iteration_tokens"},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_issue("u0", token="outer"),
+                            op_loop(2, [op_issue("u0", after=["outer"], token="t"), op_wait(["t"])]),
+                            op_loop(1, [op_issue("u0", after=["outer"], token="t")]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=12,
+        grids=[{"start": 0, "end": 12}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=6)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("loop_per_iteration_tokens", plan, profile, expected)
+
+
+def fixture_loop_stale_completion() -> FixtureCase:
+    """Stale completion from loop iteration 0 must not retire CTA before iteration 1's token is visible.
+
+    Hand derivation (sms=1, partitions_per_sm=1, u0: count=1 interval=1 latency=5):
+    Program: [loop(2, [issue u0 -> t])]
+    - Cycle 0: iter 0 issues t (gen 1 visible@5) -> issued=1; post-grant enters iter 1, resets t (gen 2).
+    - Cycle 1: iter 1 issues t (gen 2 visible@6) -> issued=2; post-grant exits loop, finishes.
+    - Cycle 5: gen 1 completion arrives, ignored because gen 2 is active!
+    - Cycle 6: gen 2 completion arrives -> Phase 2 retires CTA -> cycles=6.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        units={"u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 5}},
+    )
+    plan = make_plan(
+        labels={"case": "loop_stale_completion"},
+        templates={"T": make_template(roles=[make_role(1, [op_loop(2, [op_issue("u0", token="t")])])])},
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=6,
+        grids=[{"start": 0, "end": 6}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=2)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("loop_stale_completion", plan, profile, expected)
+
+
+def fixture_arbitration_pair() -> list[FixtureCase]:
+    """Difference between oldest and round_robin arbitration on one partition.
+
+    Hand derivation (sms=1, partitions_per_sm=1, issue_per_partition=1,
+    fast: interval=1 latency=1, slow: interval=1 latency=10):
+    Template: 64 threads (2 warps on partition 0):
+    - Warp 0: [issue fast n=3]
+    - Warp 1: [issue slow -> ts, wait([ts])]
+    Under oldest:
+    - Cycles 0, 1, 2: Warp 0 wins all 3 slots, finishes at 2 (issued=3); Warp 1 gets issue_slot=3.
+    - Cycle 3: Warp 1 issues slow (ts@13) -> issued=4.
+    - Cycles 4..12: Warp 1 waits on ts -> dependency=9.
+    - Cycle 13: ts visible -> Warp 1 finishes.
+    - Cycle 14: CTA retires -> cycles=14.
+    Under round_robin:
+    - Cycle 0: Warp 0 issues fast g1 (last=(0,0)), Warp 1 issue_slot=1.
+    - Cycle 1: Warp 1 issues slow (last=(0,1), ts@11), Warp 0 issue_slot=2.
+    - Cycle 2: Warp 0 issues fast g2 (last=(0,0)), Warp 1 dependency=1.
+    - Cycle 3: Warp 0 issues fast g3, finishes; Warp 1 dependency=2.
+    - Cycles 4..10: Warp 1 dependency=9 total.
+    - Cycle 11: ts visible -> Warp 1 finishes.
+    - Cycle 12: CTA retires -> cycles=12.
+    """
+    units = {
+        "fast": {"scope": "partition", "count": 1, "interval": 1, "latency": 1},
+        "slow": {"scope": "partition", "count": 1, "interval": 1, "latency": 10},
+    }
+    plan = make_plan(
+        labels={"case": "arbitration_pair"},
+        templates={
+            "T": make_template(
+                threads=64,
+                roles=[
+                    make_role(1, [op_issue("fast", n=3)]),
+                    make_role(1, [op_issue("slow", token="ts"), op_wait(["ts"])]),
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    prof_oldest = make_profile(sms=1, partitions_per_sm=1, arbitration="oldest", units=units)
+    exp_oldest = _output(
+        cycles=14,
+        grids=[{"start": 0, "end": 14}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=9, issue_slot=3)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    prof_rr = make_profile(sms=1, partitions_per_sm=1, arbitration="round_robin", units=units)
+    exp_rr = _output(
+        cycles=12,
+        grids=[{"start": 0, "end": 12}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=9, issue_slot=2)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+    )
+    return [
+        FixtureCase("arbitration_oldest", plan, prof_oldest, exp_oldest),
+        FixtureCase("arbitration_round_robin", plan, prof_rr, exp_rr),
+    ]
+
+
+def fixture_cross_stream_and_same_stream() -> FixtureCase:
+    """Cross-stream `after` dependencies combined with implicit same-stream ordering.
+
+    Hand derivation (sms=2, max_blocks_per_sm=2, grid_launch_cycles=1):
+    - T1: [issue u0 n=2], T2: [issue u0 n=4]
+    - g0 (stream 0, T1): launchable@0, ready@1 -> start=1, issues 1..2, end=3 (SM 0).
+    - g1 (stream 0, T2, waits stream pred g0) & g2 (stream 1, T1, after=[g0]):
+      both launchable@3, ready@4.
+      - g1 admits SM 1 (start=4), issues 4..7, end=8.
+      - g2 admits SM 0 (start=4), issues 4..5, end=6.
+    - g3 (stream 1, T1, waits stream pred g2): launchable@6, ready@7 -> admits SM 1 (start=7), issues 7..8, end=9.
+    - g4 (stream 0, T1, waits stream pred g1 AND after=[g2]): launchable@8, ready@9 -> admits SM 0 (start=9), issues 9..10, end=11.
+    """
+    profile = make_profile(sms=2, max_blocks_per_sm=2, grid_launch_cycles=1)
+    plan = make_plan(
+        labels={"case": "cross_stream_and_same_stream"},
+        templates={
+            "T1": make_template(roles=[make_role(1, [op_issue("u0", n=2)])]),
+            "T2": make_template(roles=[make_role(1, [op_issue("u0", n=4)])]),
+        },
+        grids=[
+            make_grid("g0", "T1", stream=0),
+            make_grid("g1", "T2", stream=0),
+            make_grid("g2", "T1", stream=1, after=["g0"]),
+            make_grid("g3", "T1", stream=1),
+            make_grid("g4", "T1", stream=0, after=["g2"]),
+        ],
+    )
+    expected = _output(
+        cycles=11,
+        grids=[
+            {"start": 1, "end": 3},
+            {"start": 4, "end": 8},
+            {"start": 4, "end": 6},
+            {"start": 7, "end": 9},
+            {"start": 9, "end": 11},
+        ],
+        templates=[
+            {"occupancy": 2, "limit": "blocks", "stalls": _stalls(issued=8)},
+            {"occupancy": 2, "limit": "blocks", "stalls": _stalls(issued=4)},
+        ],
+        ctas_per_sm=[3, 2],
+        peak_resident_ctas=2,
+    )
+    return FixtureCase("cross_stream_and_same_stream", plan, profile, expected)
+
+
+def fixture_cta_dispatch_per_cycle() -> FixtureCase:
+    """Device cta_dispatch_per_cycle throttles admission across 4 SMs.
+
+    Hand derivation (sms=4, max_blocks_per_sm=2, cta_dispatch_per_cycle=2, program=[issue u0 n=3], ctas=5):
+    - Cycle 0: CTAs 0, 1 admit SM 0, SM 1; issue g1.
+    - Cycle 1: CTAs 2, 3 admit SM 2, SM 3 (resident=4); 0,1 issue g2; 2,3 issue g1.
+    - Cycle 2: CTA 4 admits SM 0 (resident=5 = peak!); 0,1 finish; 2,3 issue g2; 4 issues g1.
+    - Cycle 3: CTAs 0, 1 retire (resident=3); 2,3 finish; 4 issues g2.
+    - Cycle 4: CTAs 2, 3 retire (resident=1); 4 finishes.
+    - Cycle 5: CTA 4 retires -> cycles=5.
+    """
+    profile = make_profile(sms=4, max_blocks_per_sm=2, cta_dispatch_per_cycle=2)
+    plan = make_plan(
+        labels={"case": "cta_dispatch_per_cycle"},
+        templates={"T": make_template(roles=[make_role(1, [op_issue("u0", n=3)])])},
+        grids=[make_grid("g0", "T", ctas=5)],
+    )
+    expected = _output(
+        cycles=5,
+        grids=[{"start": 0, "end": 5}],
+        templates=[{"occupancy": 2, "limit": "blocks", "stalls": _stalls(issued=15)}],
+        ctas_per_sm=[2, 1, 1, 1],
+        peak_resident_ctas=5,
+    )
+    return FixtureCase("cta_dispatch_per_cycle", plan, profile, expected)
+
+
+def fixture_grid_and_cta_launch_cycles() -> FixtureCase:
+    """Both grid_launch_cycles=3 and cta_launch_cycles=2 across two sequential grids.
+
+    Hand derivation (sms=1, grid_launch_cycles=3, cta_launch_cycles=2, 2 warps, [issue u0 n=1]):
+    - g0: launchable@0 -> ready@3 -> start=3. Launch cycles 3, 4 (launch=2*2=4).
+      Eligible@5: both warps issue (issued=2). Retire@6 (g0.end=6).
+    - g1: launchable@6 -> ready@9 -> start=9. Launch cycles 9, 10 (launch=8 total).
+      Eligible@11: both warps issue (issued=4). Retire@12 (g1.end=12).
+    """
+    profile = make_profile(sms=1, grid_launch_cycles=3, cta_launch_cycles=2)
+    plan = make_plan(
+        labels={"case": "grid_and_cta_launch_cycles"},
+        templates={"T": make_template(threads=64, roles=[make_role(2, [op_issue("u0", n=1)])])},
+        grids=[
+            make_grid("g0", "T", stream=0),
+            make_grid("g1", "T", stream=0),
+        ],
+    )
+    expected = _output(
+        cycles=12,
+        grids=[{"start": 3, "end": 6}, {"start": 9, "end": 12}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(launch=8, issued=4)}],
+        ctas_per_sm=[2],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("grid_and_cta_launch_cycles", plan, profile, expected)
+
+
+def fixture_empty_program_role() -> FixtureCase:
+    """Empty program role finishes in its eligibility cycle with zero active stalls.
+
+    Hand derivation (sms=1, cta_launch_cycles=2):
+    - T_mixed (64 threads): Role 0 (1 warp, program=[]), Role 1 (1 warp, [issue u0 n=2]).
+      - Cycles 0, 1: both warps in launch (launch=4).
+      - Cycle 2: Role 0 finishes in eligibility cycle (records nothing); Role 1 issues g1 (issued=1).
+      - Cycle 3: Role 1 issues g2, finishes (issued=2).
+      - Cycle 4: CTA retires -> g0.end=4.
+    - T_empty (32 threads): Role 0 (1 warp, program=[]).
+      - Cycles 4, 5: launch=2.
+      - Cycle 6: eligible, finishes immediately.
+      - Cycle 7: CTA retires -> g1.end=7.
+    """
+    profile = make_profile(sms=1, cta_launch_cycles=2)
+    plan = make_plan(
+        labels={"case": "empty_program_role"},
+        templates={
+            "T_mixed": make_template(
+                threads=64,
+                roles=[make_role(1, []), make_role(1, [op_issue("u0", n=2)])],
+            ),
+            "T_empty": make_template(threads=32, roles=[make_role(1, [])]),
+        },
+        grids=[
+            make_grid("g0", "T_mixed", stream=0),
+            make_grid("g1", "T_empty", stream=0),
+        ],
+    )
+    expected = _output(
+        cycles=7,
+        grids=[{"start": 0, "end": 4}, {"start": 4, "end": 7}],
+        templates=[
+            {"occupancy": 4, "limit": "blocks", "stalls": _stalls(launch=4, issued=2)},
+            {"occupancy": 4, "limit": "blocks", "stalls": _stalls(launch=2)},
+        ],
+        ctas_per_sm=[2],
+        peak_resident_ctas=1,
+    )
+    return FixtureCase("empty_program_role", plan, profile, expected)
+
+
+def fixture_deadlock_barrier_mismatch() -> FixtureCase:
+    """Legal plan that deadlocks: Role A (2 warps) waits for 3 warps at barrier 0, Role B (1 warp) never arrives.
+
+    Validated by plan validator (Role B does not declare barrier 0, so warps=3 is consistent and <= cta_warps=3).
+    At cycle 0, Role A warps block on barrier 0; Role B finishes after issuing u0 (free@1).
+    At cycle 1, u0 frees and no future events remain while Role A warps are stuck -> deadlock at cycle 1.
+    """
+    profile = make_profile(sms=1, partitions_per_sm=4)
+    plan = make_plan(
+        labels={"case": "deadlock_barrier_mismatch"},
+        templates={
+            "T": make_template(
+                threads=96,
+                roles=[
+                    make_role(2, [op_barrier(0, 3)]),
+                    make_role(1, [op_issue("u0", n=1)]),
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    return FixtureCase(
+        "deadlock_barrier_mismatch",
+        plan,
+        profile,
+        expected=None,
+        expected_error="deadlock at cycle 1:",
+    )
+
+
+def fixture_deadlock_throttled_dispatch_1grid() -> FixtureCase:
+    """Throttled dispatch deadlock (1 grid, 2 CTAs): un-admittable CTA 1 must report deadlock at cycle 0.
+
+    Profile: sms=1, max_blocks_per_sm=1, cta_dispatch_per_cycle=1, launch delays 0.
+    Template: 64 threads, Role 0 [barrier(0, 2)], Role 1 [].
+    Cycle 0: CTA 0 admits on SM 0 (blocks_used=1), Role 0 blocks at barrier 0, Role 1 finishes.
+    CTA 1 cannot admit because SM 0 is full; no future events remain -> deadlock at cycle 0.
+    """
+    profile = make_profile(
+        sms=1,
+        max_blocks_per_sm=1,
+        cta_dispatch_per_cycle=1,
+        grid_launch_cycles=0,
+        cta_launch_cycles=0,
+    )
+    plan = make_plan(
+        labels={"case": "deadlock_throttled_dispatch_1grid"},
+        templates={
+            "T": make_template(
+                threads=64,
+                roles=[make_role(1, [op_barrier(0, 2)]), make_role(1, [])],
+            )
+        },
+        grids=[make_grid("g0", "T", ctas=2)],
+    )
+    return FixtureCase(
+        "deadlock_throttled_dispatch_1grid",
+        plan,
+        profile,
+        expected=None,
+        expected_error="deadlock at cycle 0:",
+    )
+
+
+def fixture_deadlock_throttled_dispatch_2grids() -> FixtureCase:
+    """Throttled dispatch deadlock (2 grids on 2 streams): blocked second grid reports deadlock at cycle 0."""
+    profile = make_profile(
+        sms=1,
+        max_blocks_per_sm=1,
+        cta_dispatch_per_cycle=1,
+        grid_launch_cycles=0,
+        cta_launch_cycles=0,
+    )
+    plan = make_plan(
+        labels={"case": "deadlock_throttled_dispatch_2grids"},
+        templates={
+            "T": make_template(
+                threads=64,
+                roles=[make_role(1, [op_barrier(0, 2)]), make_role(1, [])],
+            )
+        },
+        grids=[
+            make_grid("g0", "T", stream=0, ctas=1),
+            make_grid("g1", "T", stream=1, ctas=1),
+        ],
+    )
+    return FixtureCase(
+        "deadlock_throttled_dispatch_2grids",
+        plan,
+        profile,
+        expected=None,
+        expected_error="deadlock at cycle 0:",
+    )
+
+
+def fixture_per_partition_regs_pair() -> list[FixtureCase]:
+    """Distinguish per-partition register allocation from an SM-wide register pool.
+
+    Profile: sms=1, partitions_per_sm=4, regs_per_sm=65536 (16384/partition), reg_alloc_unit=256,
+    max_regs_per_thread=256, max_blocks_per_sm=32, max_warps_per_sm=48, cta_dispatch_per_cycle=32.
+    - Case A (threads=96, regs_per_thread=96): 3 warps, reg_per_warp=3072.
+      - SM-wide pool: floor(65536 / 9216) = 7 CTAs (7 CTAs would finish in 1 wave).
+      - Per-partition: floor(4 * floor(16384 / 3072) / 3) = 20 // 3 = 6 CTAs!
+      - With ctas=7: wave 1 admits 6 CTAs (cycle 0, issued=18, retires cycle 1);
+        wave 2 admits 1 CTA (cycle 2, issued=21, retires cycle 3). peak_resident_ctas=6.
+    - Case B (threads=32, regs_per_thread=112): 1 warp, reg_per_warp=3584.
+      - SM-wide pool: floor(65536 / 3584) = 18 CTAs.
+      - Per-partition: floor(4 * floor(16384 / 3584) / 1) = 16 CTAs!
+      - With ctas=17: wave 1 admits 16 CTAs (cycle 0, issued=16, retires cycle 1);
+        wave 2 admits 1 CTA (cycle 2, issued=17, retires cycle 3). peak_resident_ctas=16.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=4,
+        max_blocks_per_sm=32,
+        max_warps_per_sm=48,
+        regs_per_sm=65536,
+        max_regs_per_thread=256,
+        reg_alloc_unit=256,
+        cta_dispatch_per_cycle=32,
+        issue_per_partition=8,
+        units={"u0": {"scope": "partition", "count": 8, "interval": 1, "latency": 1}},
+    )
+    plan_96 = make_plan(
+        labels={"case": "per_partition_regs_t96_r96"},
+        templates={
+            "T": make_template(
+                threads=96,
+                regs_per_thread=96,
+                roles=[make_role(3, [op_issue("u0", n=1)])],
+            )
+        },
+        grids=[make_grid("g0", "T", ctas=7)],
+    )
+    exp_96 = _output(
+        cycles=3,
+        grids=[{"start": 0, "end": 3}],
+        templates=[{"occupancy": 6, "limit": "regs", "stalls": _stalls(issued=21)}],
+        ctas_per_sm=[7],
+        peak_resident_ctas=6,
+    )
+    plan_112 = make_plan(
+        labels={"case": "per_partition_regs_t32_r112"},
+        templates={
+            "T": make_template(
+                threads=32,
+                regs_per_thread=112,
+                roles=[make_role(1, [op_issue("u0", n=1)])],
+            )
+        },
+        grids=[make_grid("g0", "T", ctas=17)],
+    )
+    exp_112 = _output(
+        cycles=3,
+        grids=[{"start": 0, "end": 3}],
+        templates=[{"occupancy": 16, "limit": "regs", "stalls": _stalls(issued=17)}],
+        ctas_per_sm=[17],
+        peak_resident_ctas=16,
+    )
+    return [
+        FixtureCase("per_partition_regs_t96_r96", plan_96, profile, exp_96),
+        FixtureCase("per_partition_regs_t32_r112", plan_112, profile, exp_112),
+    ]
+
+
+def fixture_mixed_template_partition_placement() -> FixtureCase:
+    """Mixed templates where greedy most-free-register placement changes partition contention and cycles.
+
+    Hand derivation (sms=1, partitions_per_sm=2, regs_per_sm=2048 -> 1024/part, reg_alloc_unit=256,
+    max_blocks_per_sm=4, max_warps_per_sm=8, issue_per_partition=1, u0: count=2 interval=1 latency=1):
+    - T_heavy: 1w, regs_per_thread=24 (768 regs/warp), occ=2 ("regs"), [issue u0 n=3].
+    - T_light: 1w, regs_per_thread=8 (256 regs/warp), occ=4 ("blocks"), [issue u0 n=2].
+    - Cycle 0 Phase 4:
+      - g0 (T_heavy, 768) -> Partition 0 (free=[256, 1024]).
+      - g1 (T_light, 256) -> Partition 1 (1024 > 256; free=[256, 768]).
+      - g2 (T_light, 256) -> Partition 1 (768 > 256; free=[256, 512]).
+      (Contrast: modulo placement would put g2 on Partition 0 with g0, causing 5 total cycles.)
+    - Cycle 0: g0 issues on P0 (heavy.issued=1); g1 wins P1 (light.issued=1), g2 loses P1 (light.issue_slot=1).
+    - Cycle 1: g0 issues on P0 (heavy.issued=2); g1 issues & finishes on P1 (light.issued=2), g2 loses P1 (light.issue_slot=2).
+    - Cycle 2: g1 retires (g1.end=2). g0 issues & finishes on P0 (heavy.issued=3); g2 issues g1 on P1 (light.issued=3).
+    - Cycle 3: g0 retires (g0.end=3). g2 issues g2 & finishes on P1 (light.issued=4).
+    - Cycle 4: g2 retires (g2.end=4).
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=2,
+        max_blocks_per_sm=4,
+        max_warps_per_sm=8,
+        regs_per_sm=2048,
+        reg_alloc_unit=256,
+        issue_per_partition=1,
+        units={"u0": {"scope": "partition", "count": 2, "interval": 1, "latency": 1}},
+    )
+    plan = make_plan(
+        labels={"case": "mixed_template_partition_placement"},
+        templates={
+            "T_heavy": make_template(threads=32, regs_per_thread=24, roles=[make_role(1, [op_issue("u0", n=3)])]),
+            "T_light": make_template(threads=32, regs_per_thread=8, roles=[make_role(1, [op_issue("u0", n=2)])]),
+        },
+        grids=[
+            make_grid("g0", "T_heavy", stream=0),
+            make_grid("g1", "T_light", stream=1),
+            make_grid("g2", "T_light", stream=2),
+        ],
+    )
+    expected = _output(
+        cycles=4,
+        grids=[{"start": 0, "end": 3}, {"start": 0, "end": 2}, {"start": 0, "end": 4}],
+        templates=[
+            {"occupancy": 2, "limit": "regs", "stalls": _stalls(issued=3)},
+            {"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, issue_slot=2)},
+        ],
+        ctas_per_sm=[3],
+        peak_resident_ctas=3,
+    )
+    return FixtureCase("mixed_template_partition_placement", plan, profile, expected)
+
+
+def all_valid_fixtures() -> list[FixtureCase]:
+    """Return all deterministic fixtures expected to succeed."""
+    cases: list[FixtureCase] = [
+        fixture_two_grids_last_cta_slot(),
+        fixture_grid_skip_backfill(),
+        *fixture_wave_break_small_pair(),
+        *fixture_wave_break_170sm_pair(),
+        fixture_partial_final_warp(),
+        fixture_reg_alloc_rounding(),
+        fixture_smem_reserved_occupancy(),
+        fixture_occupancy_tie_break(),
+        *fixture_per_partition_regs_pair(),
+        fixture_mixed_template_partition_placement(),
+        fixture_pipelined_unit(),
+        fixture_same_edge_reuse(),
+        fixture_barrier_subset_and_release(),
+        fixture_barrier_multi_generation(),
+        fixture_barrier_in_loop(),
+        fixture_loop_per_iteration_tokens(),
+        fixture_loop_stale_completion(),
+        *fixture_arbitration_pair(),
+        fixture_cross_stream_and_same_stream(),
+        fixture_cta_dispatch_per_cycle(),
+        fixture_grid_and_cta_launch_cycles(),
+        fixture_empty_program_role(),
+    ]
+    return cases
+
+
+def deadlock_fixtures() -> list[FixtureCase]:
+    """Return legal plan fixtures expected to fail with deadlock."""
+    return [
+        fixture_deadlock_barrier_mismatch(),
+        fixture_deadlock_throttled_dispatch_1grid(),
+        fixture_deadlock_throttled_dispatch_2grids(),
+    ]

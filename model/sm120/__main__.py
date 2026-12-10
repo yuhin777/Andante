@@ -1,4 +1,4 @@
-"""Check SM120 untimed capture bundles or inspect supported workload endpoints."""
+"""CLI for SM120 untimed captures, plan/profile validation, lowering, occupancy and prediction."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from .frontend import check_bundle
-from .ir import CaptureError, load_endpoints
+from .ir import CaptureError, load_endpoints, lower
+from .predict import predict_plan, template_occupancy_report
 
 
 def _format_endpoints() -> str:
@@ -27,10 +28,20 @@ def _format_endpoints() -> str:
     return "\n".join(lines)
 
 
+def _write_text_or_stdout(payload: str, target: str) -> None:
+    if target == "-":
+        print(payload, end="")
+    else:
+        with Path(target).open("x", encoding="utf-8") as handle:
+            handle.write(payload)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+
     sub.add_parser("endpoints", help="List workloads, endpoints and availability status")
+
     check_cmd = sub.add_parser("check", help="Validate a capture bundle and write its report")
     check_cmd.add_argument("bundle", type=Path)
     check_cmd.add_argument(
@@ -39,6 +50,41 @@ def main() -> None:
         default="-",
         help="Output JSON path (created exclusively) or '-' for stdout",
     )
+
+    lower_cmd = sub.add_parser("lower", help="Validate and lower a plan and profile")
+    lower_cmd.add_argument("plan", type=Path)
+    lower_cmd.add_argument("profile", type=Path)
+    lower_cmd.add_argument(
+        "output",
+        nargs="?",
+        default="-",
+        help="Output lowered text path (created exclusively) or '-' for stdout",
+    )
+
+    predict_cmd = sub.add_parser(
+        "predict", help="Validate, lower, run sm120-engine and write prediction JSON"
+    )
+    predict_cmd.add_argument("plan", type=Path)
+    predict_cmd.add_argument("profile", type=Path)
+    predict_cmd.add_argument(
+        "output",
+        nargs="?",
+        default="-",
+        help="Output JSON path (created exclusively) or '-' for stdout",
+    )
+
+    occ_cmd = sub.add_parser(
+        "occupancy", help="Compute diagnostic per-template occupancy for a plan and profile"
+    )
+    occ_cmd.add_argument("plan", type=Path)
+    occ_cmd.add_argument("profile", type=Path)
+    occ_cmd.add_argument(
+        "output",
+        nargs="?",
+        default="-",
+        help="Output JSON path (created exclusively) or '-' for stdout",
+    )
+
     args = parser.parse_args()
 
     if args.command == "endpoints":
@@ -48,15 +94,7 @@ def main() -> None:
             parser.error(f"Failed to load endpoints ({type(error).__name__}) {error}")
         return
 
-    try:
-        report = check_bundle(args.bundle)
-        payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
-        if args.report == "-":
-            print(payload, end="")
-        else:
-            with Path(args.report).open("x", encoding="utf-8") as handle:
-                handle.write(payload)
-    except (
+    caught = (
         CaptureError,
         ValueError,
         KeyError,
@@ -65,8 +103,42 @@ def main() -> None:
         ArithmeticError,
         AssertionError,
         RuntimeError,
-    ) as error:
-        parser.error(f"Check failed ({type(error).__name__}) {error}")
+    )
+
+    if args.command == "check":
+        try:
+            report = check_bundle(args.bundle)
+            payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+            _write_text_or_stdout(payload, args.report)
+        except caught as error:
+            parser.error(f"Check failed ({type(error).__name__}) {error}")
+        return
+
+    if args.command == "lower":
+        try:
+            text = lower(args.plan, args.profile)
+            _write_text_or_stdout(text, args.output)
+        except caught as error:
+            parser.error(f"Lower failed ({type(error).__name__}) {error}")
+        return
+
+    if args.command == "predict":
+        try:
+            prediction = predict_plan(args.plan, args.profile)
+            payload = json.dumps(prediction, indent=2, allow_nan=False) + "\n"
+            _write_text_or_stdout(payload, args.output)
+        except caught as error:
+            parser.error(f"Predict failed ({type(error).__name__}) {error}")
+        return
+
+    if args.command == "occupancy":
+        try:
+            report = template_occupancy_report(args.plan, args.profile)
+            payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+            _write_text_or_stdout(payload, args.output)
+        except caught as error:
+            parser.error(f"Occupancy failed ({type(error).__name__}) {error}")
+        return
 
 
 if __name__ == "__main__":

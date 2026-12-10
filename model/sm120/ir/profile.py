@@ -1,0 +1,319 @@
+"""Strict board profile loader and validator for andante.sm120.profile.v1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+PROFILE_SCHEMA = "andante.sm120.profile.v1"
+MAX_INT32 = (1 << 31) - 1
+MAX_BARRIERS_PER_CTA = 1024
+
+_ENTRY_KEYS = frozenset({"value", "unit", "source", "evidence"})
+_VALID_SOURCES = frozenset({"device_attribute", "probe", "fit", "assumption"})
+_UNIT_ENTRY_KEYS = frozenset({"scope", "count", "interval", "latency"})
+_VALID_SCOPES = frozenset({"partition", "sm"})
+_VALID_ARBITRATION = frozenset({"oldest", "round_robin"})
+
+# (expected_unit, kind, min_value, max_value)
+_PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
+    "core_mhz": ("MHz", "int", 100, 5000),
+    "sms": ("count", "int", 1, MAX_INT32),
+    "partitions_per_sm": ("count", "int", 1, MAX_INT32),
+    "warp_size": ("threads", "int", 32, 32),
+    "max_threads_per_block": ("threads", "int", 1, MAX_INT32),
+    "max_blocks_per_sm": ("count", "int", 1, MAX_INT32),
+    "max_warps_per_sm": ("count", "int", 1, MAX_INT32),
+    "regs_per_sm": ("registers", "int", 1, MAX_INT32),
+    "max_regs_per_thread": ("registers", "int", 1, MAX_INT32),
+    "reg_alloc_unit": ("registers", "int", 1, MAX_INT32),
+    "smem_per_sm": ("bytes", "int", 0, MAX_INT32),
+    "smem_per_block_optin": ("bytes", "int", 0, MAX_INT32),
+    "smem_reserved_per_block": ("bytes", "int", 0, MAX_INT32),
+    "smem_alloc_unit": ("bytes", "int", 1, MAX_INT32),
+    "barriers_per_cta": ("count", "int", 0, MAX_BARRIERS_PER_CTA),
+    "grid_launch_cycles": ("cycles", "int", 0, MAX_INT32),
+    "cta_launch_cycles": ("cycles", "int", 0, MAX_INT32),
+    "cta_dispatch_per_cycle": ("count", "int", 1, MAX_INT32),
+    "issue_per_partition": ("count", "int", 1, MAX_INT32),
+    "barrier_release_cycles": ("cycles", "int", 0, MAX_INT32),
+    "arbitration": ("policy", "policy", None, None),
+    "units": ("table", "table", None, None),
+}
+
+_EXPECTED_PROFILE_KEYS = frozenset(_PROFILE_SPEC)
+
+
+class ProfileError(ValueError):
+    """Raised when a board profile violates the andante.sm120.profile.v1 contract."""
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ProfileError(f"Unsupported non-finite JSON constant {token!r}")
+
+
+def canonical_digest(value: Any) -> str:
+    """Return the canonical JSON SHA-256 hex digest of a JSON-compatible object."""
+    try:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ProfileError(f"Value is not valid finite JSON: {exc}") from exc
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _require_dict(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ProfileError(f"Expected JSON object for {label}, got {type(value).__name__}")
+    return value
+
+
+def _check_exact_keys(mapping: Mapping[str, Any], expected: frozenset[str], label: str) -> None:
+    keys = set(mapping)
+    missing = sorted(expected - keys)
+    extra = sorted(keys - expected)
+    if missing or extra:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"missing entries {missing}")
+        if extra:
+            parts.append(f"unknown entries {extra}")
+        raise ProfileError(f"Invalid keys in {label}: {', '.join(parts)}")
+
+
+def _require_int(value: Any, name: str, unit: str, min_val: int | None, max_val: int | None) -> int:
+    if type(value) is not int:
+        raise ProfileError(
+            f"Profile entry {name!r} (unit {unit!r}) requires an integer value, got {value!r}"
+        )
+    if min_val is not None and max_val is not None:
+        if min_val == max_val and value != min_val:
+            raise ProfileError(
+                f"Profile entry {name!r} (unit {unit!r}) value {value} must be {min_val}"
+            )
+        if not (min_val <= value <= max_val):
+            raise ProfileError(
+                f"Profile entry {name!r} (unit {unit!r}) value {value} must be in [{min_val}, {max_val}]"
+            )
+    if min_val is not None and value < min_val:
+        raise ProfileError(
+            f"Profile entry {name!r} (unit {unit!r}) value {value} must be >= {min_val}"
+        )
+    if max_val is not None and value > max_val:
+        raise ProfileError(
+            f"Profile entry {name!r} (unit {unit!r}) value {value} must be <= {max_val}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class UnitSpec:
+    """Validated service specification for one hardware execution unit."""
+
+    scope: str
+    count: int
+    interval: int
+    latency: int
+
+
+@dataclass(frozen=True)
+class BoardProfile:
+    """Validated board profile matching andante.sm120.profile.v1."""
+
+    core_mhz: int
+    sms: int
+    partitions_per_sm: int
+    warp_size: int
+    max_threads_per_block: int
+    max_blocks_per_sm: int
+    max_warps_per_sm: int
+    regs_per_sm: int
+    max_regs_per_thread: int
+    reg_alloc_unit: int
+    smem_per_sm: int
+    smem_per_block_optin: int
+    smem_reserved_per_block: int
+    smem_alloc_unit: int
+    barriers_per_cta: int
+    grid_launch_cycles: int
+    cta_launch_cycles: int
+    cta_dispatch_per_cycle: int
+    issue_per_partition: int
+    barrier_release_cycles: int
+    arbitration: str
+    units: dict[str, UnitSpec]
+    raw: dict[str, Any]
+    digest: str
+
+    @property
+    def regs_per_partition(self) -> int:
+        """Number of registers owned by each warp scheduling partition."""
+        return self.regs_per_sm // self.partitions_per_sm
+
+    def sorted_unit_names(self) -> tuple[str, ...]:
+        """Return hardware unit names in deterministic sorted order."""
+        return tuple(sorted(self.units))
+
+    def unit_indices(self) -> dict[str, int]:
+        """Map unit names to lowered integer unit indices (sorted by unit name)."""
+        return {name: idx for idx, name in enumerate(self.sorted_unit_names())}
+
+
+def _validate_units_table(raw_units: Any) -> dict[str, UnitSpec]:
+    units_obj = _require_dict(raw_units, "profile['units'].value")
+    parsed: dict[str, UnitSpec] = {}
+    for uname, uspec in units_obj.items():
+        if not isinstance(uname, str) or not uname:
+            raise ProfileError(f"Invalid unit name {uname!r} in profile units table")
+        spec_d = _require_dict(uspec, f"units[{uname!r}]")
+        _check_exact_keys(spec_d, _UNIT_ENTRY_KEYS, f"units[{uname!r}]")
+
+        scope = spec_d["scope"]
+        if not isinstance(scope, str) or scope not in _VALID_SCOPES:
+            raise ProfileError(
+                f"Unit {uname!r} has invalid scope {scope!r}; expected one of {sorted(_VALID_SCOPES)}"
+            )
+        count = spec_d["count"]
+        if type(count) is not int or not (1 <= count <= MAX_INT32):
+            raise ProfileError(
+                f"Unit {uname!r} count must be an integer in [1, {MAX_INT32}], got {count!r}"
+            )
+        interval = spec_d["interval"]
+        if type(interval) is not int or not (1 <= interval <= MAX_INT32):
+            raise ProfileError(
+                f"Unit {uname!r} interval must be an integer in [1, {MAX_INT32}], got {interval!r}"
+            )
+        latency = spec_d["latency"]
+        if type(latency) is not int or not (interval <= latency <= MAX_INT32):
+            raise ProfileError(
+                f"Unit {uname!r} latency ({latency!r}) must be an integer in "
+                f"[{interval}, {MAX_INT32}]"
+            )
+        parsed[uname] = UnitSpec(scope=scope, count=count, interval=interval, latency=latency)
+    return parsed
+
+
+def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
+    """Validate a decoded profile mapping against andante.sm120.profile.v1."""
+    if not isinstance(data, Mapping):
+        raise ProfileError(f"Expected JSON object for profile, got {type(data).__name__}")
+    profile_obj = dict(data)
+    if "schema" not in profile_obj:
+        raise ProfileError(f"Missing 'schema' in profile; expected {PROFILE_SCHEMA!r}")
+    if profile_obj["schema"] != PROFILE_SCHEMA:
+        raise ProfileError(
+            f"Unsupported profile schema {profile_obj['schema']!r}, expected {PROFILE_SCHEMA!r}"
+        )
+    entries_obj = {k: v for k, v in profile_obj.items() if k != "schema"}
+
+    _check_exact_keys(entries_obj, _EXPECTED_PROFILE_KEYS, "profile")
+
+    values: dict[str, Any] = {}
+    for name, (expected_unit, kind, min_val, max_val) in _PROFILE_SPEC.items():
+        entry = _require_dict(entries_obj[name], f"profile[{name!r}]")
+        _check_exact_keys(entry, _ENTRY_KEYS, f"profile[{name!r}]")
+
+        unit = entry["unit"]
+        if unit != expected_unit:
+            raise ProfileError(
+                f"Profile entry {name!r} has unit {unit!r}, expected {expected_unit!r}"
+            )
+
+        source = entry["source"]
+        if not isinstance(source, str) or source not in _VALID_SOURCES:
+            raise ProfileError(
+                f"Profile entry {name!r} has invalid source {source!r}; "
+                f"expected one of {sorted(_VALID_SOURCES)}"
+            )
+
+        evidence = entry["evidence"]
+        if not isinstance(evidence, str):
+            raise ProfileError(
+                f"Profile entry {name!r} evidence must be a string, got {type(evidence).__name__}"
+            )
+        if source != "assumption" and not evidence.strip():
+            raise ProfileError(
+                f"Profile entry {name!r} with source {source!r} requires non-empty evidence"
+            )
+
+        val = entry["value"]
+        if kind == "int":
+            values[name] = _require_int(val, name, expected_unit, min_val, max_val)
+        elif kind == "policy":
+            if not isinstance(val, str) or val not in _VALID_ARBITRATION:
+                raise ProfileError(
+                    f"Profile entry {name!r} (unit {expected_unit!r}) value {val!r} must be one of "
+                    f"{sorted(_VALID_ARBITRATION)}"
+                )
+            values[name] = val
+        elif kind == "table":
+            values[name] = _validate_units_table(val)
+        else:
+            raise AssertionError(f"Unhandled spec kind {kind!r}")
+
+    if values["regs_per_sm"] % values["partitions_per_sm"] != 0:
+        raise ProfileError(
+            f"Profile entry 'regs_per_sm' ({values['regs_per_sm']}) must divide evenly by "
+            f"'partitions_per_sm' ({values['partitions_per_sm']})"
+        )
+
+    digest_hex = canonical_digest(profile_obj)
+    return BoardProfile(
+        core_mhz=values["core_mhz"],
+        sms=values["sms"],
+        partitions_per_sm=values["partitions_per_sm"],
+        warp_size=values["warp_size"],
+        max_threads_per_block=values["max_threads_per_block"],
+        max_blocks_per_sm=values["max_blocks_per_sm"],
+        max_warps_per_sm=values["max_warps_per_sm"],
+        regs_per_sm=values["regs_per_sm"],
+        max_regs_per_thread=values["max_regs_per_thread"],
+        reg_alloc_unit=values["reg_alloc_unit"],
+        smem_per_sm=values["smem_per_sm"],
+        smem_per_block_optin=values["smem_per_block_optin"],
+        smem_reserved_per_block=values["smem_reserved_per_block"],
+        smem_alloc_unit=values["smem_alloc_unit"],
+        barriers_per_cta=values["barriers_per_cta"],
+        grid_launch_cycles=values["grid_launch_cycles"],
+        cta_launch_cycles=values["cta_launch_cycles"],
+        cta_dispatch_per_cycle=values["cta_dispatch_per_cycle"],
+        issue_per_partition=values["issue_per_partition"],
+        barrier_release_cycles=values["barrier_release_cycles"],
+        arbitration=values["arbitration"],
+        units=values["units"],
+        raw=dict(profile_obj),
+        digest=digest_hex,
+    )
+
+
+def read_profile(path: str | Path) -> BoardProfile:
+    """Read and validate a board profile JSON file from disk."""
+    p = Path(path)
+    if not p.is_file():
+        raise ProfileError(f"Profile file does not exist: {p}")
+    try:
+        text = p.read_text(encoding="utf-8")
+        data = json.loads(text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+        raise ProfileError(f"Invalid profile JSON in {p}: {exc}") from exc
+    return validate_profile(data)
+
+
+def load_profile(profile_or_path: BoardProfile | str | Path | Mapping[str, Any]) -> BoardProfile:
+    """Return a validated BoardProfile from a path, mapping or BoardProfile."""
+    if isinstance(profile_or_path, BoardProfile):
+        return profile_or_path
+    if isinstance(profile_or_path, (str, Path)):
+        return read_profile(profile_or_path)
+    if isinstance(profile_or_path, Mapping):
+        return validate_profile(profile_or_path)
+    raise ProfileError(
+        f"Expected BoardProfile, path or mapping, got {type(profile_or_path).__name__}"
+    )
+
+
+def profile_digest(profile_or_path: BoardProfile | str | Path | Mapping[str, Any]) -> str:
+    """Return the canonical SHA-256 hex digest for a validated profile."""
+    return load_profile(profile_or_path).digest

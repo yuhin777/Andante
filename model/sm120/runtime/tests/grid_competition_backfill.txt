@@ -1,0 +1,20 @@
+andante.sm120.lowered.v1
+profile 2400 1 1 32 1024 2 4 65536 255 256 102400 98304 0 128 16 0 0 4 1 0 0
+units 2
+unit 0 1 1 10
+unit 1 4 1 4
+templates 3
+template 32 32 0 0 1 1
+role 1 0 1
+op 0 0 1 0 0 0
+template 128 32 0 0 1 1
+role 4 0 1
+op 0 1 1 0 0 0
+template 32 32 0 0 1 1
+role 1 0 1
+op 0 1 1 0 0 0
+grids 3
+grid 0 0 1 0
+grid 1 1 1 0
+grid 2 2 1 0
+end
