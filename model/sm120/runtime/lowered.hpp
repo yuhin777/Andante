@@ -51,6 +51,8 @@ struct Profile {
   int64_t issue_per_partition = 0;
   int64_t barrier_release_cycles = 0;
   Arbitration arbitration = Arbitration::Oldest;
+  int64_t barrier_cycles_per_warp = 0;
+  int64_t graph_launch_cycles = 0;
 };
 
 struct MemoryProfile {
@@ -141,6 +143,7 @@ struct GridSpec {
 struct LoweredPlan {
   Profile profile;
   MemoryProfile memory;
+  bool graph_launch = false;
   std::vector<UnitSpec> units;
   std::vector<BufferSpec> buffers;
   std::vector<TemplateSpec> templates;
@@ -157,7 +160,7 @@ bool compute_occupancy(const Profile& profile,
                        OccupancyInfo& out,
                        std::string& err);
 
-// Strictly parses and validates an andante.sm120.lowered.v2 stream or file.
+// Strictly parses and validates an andante.sm120.lowered.v3 stream or file.
 // On failure, returns false and sets a one-line diagnostic in err.
 bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err);
 bool parse_lowered_file(const std::string& path, LoweredPlan& out, std::string& err);

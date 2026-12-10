@@ -572,16 +572,16 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
   if (!cursor.next(tokens, err)) {
     return false;
   }
-  if (tokens.size() != 1 || tokens[0] != "andante.sm120.lowered.v2") {
+  if (tokens.size() != 1 || tokens[0] != "andante.sm120.lowered.v3") {
     err = "line " + std::to_string(cursor.line_no) + ": invalid header";
     return false;
   }
 
-  // 2. Profile (21 fields)
+  // 2. Profile (23 fields)
   if (!cursor.next(tokens, err)) {
     return false;
   }
-  if (!expect_tag_and_count(tokens, cursor.line_no, "profile", 21, err)) {
+  if (!expect_tag_and_count(tokens, cursor.line_no, "profile", 23, err)) {
     return false;
   }
   Profile& p = out.profile;
@@ -606,7 +606,9 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
       !parse_field_range(tokens, 18, cursor.line_no, "cta_dispatch_per_cycle", 1, kMaxI32, p.cta_dispatch_per_cycle, err) ||
       !parse_field_range(tokens, 19, cursor.line_no, "issue_per_partition", 1, kMaxI32, p.issue_per_partition, err) ||
       !parse_field_range(tokens, 20, cursor.line_no, "barrier_release_cycles", 0, kMaxI32, p.barrier_release_cycles, err) ||
-      !parse_field_range(tokens, 21, cursor.line_no, "arbitration", 0, 1, arb_val, err)) {
+      !parse_field_range(tokens, 21, cursor.line_no, "arbitration", 0, 1, arb_val, err) ||
+      !parse_field_range(tokens, 22, cursor.line_no, "barrier_cycles_per_warp", 0, kMaxI32, p.barrier_cycles_per_warp, err) ||
+      !parse_field_range(tokens, 23, cursor.line_no, "graph_launch_cycles", 0, kMaxI32, p.graph_launch_cycles, err)) {
     return false;
   }
   p.arbitration = (arb_val == 0) ? Arbitration::Oldest : Arbitration::RoundRobin;
@@ -663,6 +665,19 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
     err = "line " + std::to_string(cursor.line_no) + ": " + l2_err;
     return false;
   }
+
+  // 3b. Interval (1 field: graph_launch 0|1)
+  if (!cursor.next(tokens, err)) {
+    return false;
+  }
+  if (!expect_tag_and_count(tokens, cursor.line_no, "interval", 1, err)) {
+    return false;
+  }
+  int64_t graph_launch_val = 0;
+  if (!parse_field_range(tokens, 1, cursor.line_no, "graph_launch", 0, 1, graph_launch_val, err)) {
+    return false;
+  }
+  out.graph_launch = (graph_launch_val != 0);
 
   // 4. Units
   if (!cursor.next(tokens, err)) {

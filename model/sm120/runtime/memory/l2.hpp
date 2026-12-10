@@ -56,13 +56,20 @@ class L2Cache {
   uint32_t partition_of(uint64_t addr) const;
   uint32_t set_of(uint64_t addr) const;
 
+  static constexpr uint32_t kFullSectorMask = uint32_t{0xffffffff};
+
   // Accesses one 32-byte aligned sector at core cycle `cycle`.
-  Answer access(uint64_t cycle, uint64_t addr, bool write);
+  // `write_mask` is ignored when `write` is false.
+  Answer access(uint64_t cycle,
+                uint64_t addr,
+                bool write,
+                uint32_t write_mask = kFullSectorMask);
 
  private:
   struct Line {
     uint64_t fill[4]{};
     uint64_t pending_until[4]{};
+    uint32_t written_mask[4]{};
     uint8_t slot[4]{};
     uint8_t dirty = 0;
 

@@ -45,6 +45,8 @@ def _make_synthetic_profile() -> dict[str, object]:
         "cta_dispatch_per_cycle": _entry(4, "count"),
         "issue_per_partition": _entry(1, "count"),
         "barrier_release_cycles": _entry(0, "cycles"),
+        "barrier_cycles_per_warp": _entry(0, "cycles"),
+        "graph_launch_cycles": _entry(0, "cycles"),
         "arbitration": _entry("oldest", "policy"),
         "units": _entry(
             {
@@ -128,18 +130,35 @@ class TestFrontendTemplates(unittest.TestCase):
             store_unit="ldst",
         )
         self.assertEqual(plan["schema"], PLAN_SCHEMA)
+        self.assertEqual(plan["interval"], {"graph_launch": False})
         self.assertEqual(plan["labels"]["iterations"], 3)
         self.assertNotIn("core_mhz", plan["labels"])
         self.assertNotIn("latency", plan["labels"])
 
         validated = validate_plan(plan, profile=prof)
+        self.assertFalse(validated.interval.graph_launch)
         self.assertEqual(validated.buffers["src"].bytes, 24576)
         self.assertEqual(validated.buffers["dst"].bytes, 24576)
 
         lowered_text = lower(plan, prof)
         parsed = read_lowered(lowered_text)
         self.assertEqual(parsed.schema, LOWERED_SCHEMA)
+        self.assertEqual(parsed.interval.graph_launch, 0)
         self.assertEqual(format_lowered(parsed), lowered_text)
+
+        plan_gl = copy_plan(
+            total_bytes=24576,
+            ctas=4,
+            threads=128,
+            vector_bytes=16,
+            src_base=4096,
+            dst_base=4096 + 32768,
+            load_unit="ldst",
+            store_unit="ldst",
+            graph_launch=True,
+        )
+        self.assertEqual(plan_gl["interval"], {"graph_launch": True})
+        self.assertEqual(read_lowered(lower(plan_gl, prof)).interval.graph_launch, 1)
         # Buffers sorted: dst (idx 0) before src (idx 1)
         self.assertEqual(len(parsed.buffers), 2)
         self.assertEqual(parsed.buffers[0].base, 4096 + 32768)
@@ -220,6 +239,7 @@ class TestFrontendTemplates(unittest.TestCase):
             groups_per_op=4,
         )
         self.assertEqual(plan["schema"], PLAN_SCHEMA)
+        self.assertEqual(plan["interval"], {"graph_launch": False})
         self.assertEqual(plan["buffers"], {})
         self.assertEqual(plan["labels"]["schedule"], "mma_tile")
         self.assertNotIn("core_mhz", plan["labels"])
@@ -228,7 +248,33 @@ class TestFrontendTemplates(unittest.TestCase):
         lowered_text = lower(plan, prof)
         parsed = read_lowered(lowered_text)
         self.assertEqual(parsed.schema, LOWERED_SCHEMA)
+        self.assertEqual(parsed.interval.graph_launch, 0)
         self.assertEqual(format_lowered(parsed), lowered_text)
+
+        plan_gl = mma_tile_plan(
+            ctas=6,
+            warps=4,
+            k_steps=8,
+            mma_unit="tensor",
+            graph_launch=True,
+        )
+        self.assertEqual(plan_gl["interval"], {"graph_launch": True})
+        self.assertEqual(read_lowered(lower(plan_gl, prof)).interval.graph_launch, 1)
+
+        with self.assertRaises(PlanError):
+            mma_tile_plan(ctas=1, warps=1, k_steps=1, mma_unit="tensor", graph_launch=1)  # type: ignore[arg-type]
+        with self.assertRaises(PlanError):
+            copy_plan(
+                total_bytes=1024,
+                ctas=1,
+                threads=32,
+                vector_bytes=4,
+                src_base=256,
+                dst_base=4096,
+                load_unit="ldst",
+                store_unit="ldst",
+                graph_launch="yes",  # type: ignore[arg-type]
+            )
         self.assertEqual(len(parsed.buffers), 0)
 
         # Verify chain + independent + wait ops in lowered template

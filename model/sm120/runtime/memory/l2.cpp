@@ -219,8 +219,9 @@ uint32_t L2Cache::set_of(uint64_t addr) const {
   return static_cast<uint32_t>((addr >> (7u + part_bits_)) & (cfg_.sets - uint64_t{1}));
 }
 
-Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write) {
+Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write_mask) {
   assert((addr & uint64_t{31}) == uint64_t{0});
+  assert(!write || write_mask != 0u);
   const uint32_t p = partition_of(addr);
   const uint32_t s = static_cast<uint32_t>((addr >> 5) & uint64_t{3});
   PartitionState& part = parts_[p];
@@ -296,7 +297,10 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write) {
   // 6. Write.
   if (write) {
     line.dirty = static_cast<uint8_t>(line.dirty | (1u << s));
-    line.fill[s] = t;
+    line.written_mask[s] |= write_mask;
+    if (line.written_mask[s] == kFullSectorMask) {
+      line.fill[s] = t;
+    }
     return Answer{cycles(t + uint64_t{1}), outcome};
   }
 
@@ -312,6 +316,7 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write) {
     part.fill = f + uint64_t{1};
     line.fill[s] = f;
     line.pending_until[s] = f;
+    line.written_mask[s] = 0u;
     line.slot[s] = static_cast<uint8_t>(mshr_id);
     part.cursor = (mshr_id + 1u == cfg_.mshrs) ? 0u : (mshr_id + 1u);
     part.mshr[mshr_id] = Mshr{};

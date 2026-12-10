@@ -14,12 +14,13 @@ flowchart LR
 
 ## Execution plan
 
-`andante.sm120.plan.v2` is a JSON object with exactly these keys.
+`andante.sm120.plan.v3` is a JSON object with exactly these keys.
 
 | Key | Meaning |
 |---|---|
-| `schema` | `andante.sm120.plan.v2` |
+| `schema` | `andante.sm120.plan.v3` |
 | `labels` | Free-form descriptive object. Never lowered. |
+| `interval` | `{"graph_launch": bool}`. `true` when the measured interval starts at a CUDA graph launch, so the engine charges `graph_launch_cycles` once before any grid can become launchable. |
 | `buffers` | Object from buffer ID to global buffer, possibly empty. See [memory.md](memory.md#plan-additions). |
 | `templates` | Object from template ID to CTA template |
 | `grids` | List of grid launches in host submission order |
@@ -62,7 +63,7 @@ Tokens are warp-local. A token must be defined before it is referenced. A name t
 
 ## Board profile
 
-`andante.sm120.profile.v2` is a JSON object holding `"schema": "andante.sm120.profile.v2"` and one entry for each row below and each row of the [memory profile additions](memory.md#profile-additions): board facts, allocation rules and service parameters. Each entry is `{"value": v, "unit": u, "source": s, "evidence": e}`. `source` is `device_attribute`, `probe`, `fit` or `assumption`. `evidence` is a string. It must be non-empty for `device_attribute`, `probe` and `fit`, such as an attribute name or probe ID and run ID, and may be empty for `assumption`. Unknown and missing entries are rejected. Values are integers except `arbitration` and `units`. `warp_size` must be 32. Counts, limits and allocation units are at least 1. Cycle delays, shared-memory sizes and `barriers_per_cta` are at least 0. Measured profiles live in local run directories. The repository holds only the schema and synthetic test profiles whose entries all have `source` `assumption`.
+`andante.sm120.profile.v3` is a JSON object holding `"schema": "andante.sm120.profile.v3"` and one entry for each row below and each row of the [memory profile additions](memory.md#profile-additions): board facts, allocation rules and service parameters. Each entry is `{"value": v, "unit": u, "source": s, "evidence": e}`. `source` is `device_attribute`, `probe`, `fit` or `assumption`. `evidence` is a string. It must be non-empty for `device_attribute`, `probe` and `fit`, such as an attribute name or probe ID and run ID, and may be empty for `assumption`. Unknown and missing entries are rejected. Values are integers except `arbitration` and `units`. `warp_size` must be 32. Counts, limits and allocation units are at least 1. Cycle delays, shared-memory sizes and `barriers_per_cta` are at least 0. Measured profiles live in local run directories. The repository holds only the schema and synthetic test profiles whose entries all have `source` `assumption`.
 
 | Entry | Unit | Meaning |
 |---|---|---|
@@ -84,7 +85,9 @@ Tokens are warp-local. A token must be defined before it is referenced. A name t
 | `cta_launch_cycles` | `cycles` | Delay from CTA admission to its warps becoming eligible |
 | `cta_dispatch_per_cycle` | `count` | CTAs the device can admit per cycle across all SMs |
 | `issue_per_partition` | `count` | Instruction groups a partition can issue per cycle |
-| `barrier_release_cycles` | `cycles` | Extra delay of a barrier release. Warps released by a barrier whose last arrival was in cycle `t` become eligible at `t + 1 + barrier_release_cycles`. |
+| `barrier_release_cycles` | `cycles` | Fixed part of a barrier release delay |
+| `barrier_cycles_per_warp` | `cycles` | Part of a barrier release delay per participating warp. Warps released by a barrier of `warps` participants whose last arrival was in cycle `t` become eligible at `t + 1 + barrier_release_cycles + barrier_cycles_per_warp * warps`. |
+| `graph_launch_cycles` | `cycles` | Delay before the first grid of a plan whose interval starts at a graph launch can become launchable |
 | `arbitration` | `policy` | `oldest` or `round_robin` |
 | `units` | `table` | Object from unit name to `{"scope": "partition" or "sm", "count": int, "interval": int, "latency": int}` |
 
@@ -117,14 +120,14 @@ Time advances in integer core cycles. Within one cycle the engine performs these
 2. **Retirement.** A CTA retires when all its warps have finished their programs and every token they defined is visible, including the implicit tokens of memory ops. A warp that finishes in phase 6 of cycle `t` can therefore retire its CTA no earlier than cycle `t + 1`. A retired CTA stops counting as resident immediately, but its ledger resources return only at the end of this cycle. A grid completes when all its CTAs have retired.
 3. **Grid launch.** A grid becomes launchable when its stream predecessor and every `after` grid have completed, which can happen in phase 2 of the same cycle. In submission order, a launchable grid is assigned `dispatch_ready = launchable_cycle + grid_launch_cycles`.
 4. **CTA dispatch.** Among grids with `dispatch_ready <= now`, in submission order, CTAs are dispatched in index order. Each CTA goes to the first SM that can admit it in the order `last_sm + 1, last_sm + 2, ...` modulo `sms`. `last_sm` is the SM of the previous admission on the device and starts at `sms - 1`. The device admits at most `cta_dispatch_per_cycle` CTAs per cycle. If the next CTA of a grid cannot be admitted anywhere, later CTAs of that grid wait. A later grid may still fill an SM that the earlier grid's CTA cannot use. An admitted CTA's warps become eligible at `now + cta_launch_cycles`.
-5. **Barrier release.** A barrier generation closes at the arrival that brings its count to `warps`, in phase 6 visiting order. Later arrivals in the same cycle start the next generation. In phase 5 of the following cycle, the closed generation releases its warps, which become eligible at `now + barrier_release_cycles`.
+5. **Barrier release.** A barrier generation closes at the arrival that brings its count to `warps`, in phase 6 visiting order. Later arrivals in the same cycle start the next generation. In phase 5 of the following cycle, the closed generation releases its warps, which become eligible at `now + barrier_release_cycles + barrier_cycles_per_warp * warps`.
 6. **Issue.** For each SM in index order, and each partition in index order, eligible warps are considered in arbitration order. `oldest` orders warps by `(CTA admission sequence on the SM, warp index)`. `round_robin` remembers that key for the last warp granted on the partition, updated on every grant. It orders warps with a larger key first, then the rest, ascending, and starts in `oldest` order.
    - **Zero-cost steps.** Every eligible warp, even on a partition with no issue slots left, first advances through steps that cost nothing: a satisfied `wait`, loop entry and exit, and barrier arrival. A warp that arrives at a barrier stops until it is released.
    - **Grants.** A warp's next `issue` group is granted when its `after` tokens are visible, the partition has issue slots left this cycle and a unit instance is free. The lowest-index free instance is used. A warp receives at most one grant per cycle.
    - **After a grant.** The warp advances through zero-cost steps again. Thus `loop 1 { issue }` costs the same as `issue`, and a warp whose program ends after its last group finishes in that grant's cycle.
    - **Empty programs.** A warp with an empty program finishes in its eligibility cycle.
 
-Elapsed cycles equal the cycle in which the last grid completes. All grids are submitted at cycle 0. The engine jumps to the next cycle with a scheduled event. If no event remains after processing cycle `c` while a warp is unfinished, it fails with `deadlock at cycle <c>: <reasons>`.
+Elapsed cycles equal the cycle in which the last grid completes. All grids are submitted at cycle 0. When `interval.graph_launch` is true, no grid becomes launchable before cycle `graph_launch_cycles`. The engine jumps to the next cycle with a scheduled event. If no event remains after processing cycle `c` while a warp is unfinished, it fails with `deadlock at cycle <c>: <reasons>`.
 
 ### Stall accounting
 
@@ -157,9 +160,10 @@ The lowered file is ASCII text with one record per line, fields separated by sin
 Every integer is at most `2^31 - 1`, except in `buffer` and `mem` records, which may reach `2^47` in magnitude ([memory.md](memory.md#lowered-additions)). `barriers_per_cta` is at most 1,024. These bounds keep time arithmetic from overflowing.
 
 ```text
-andante.sm120.lowered.v2
-profile <core_mhz> <sms> <partitions> <warp_size> <max_threads_per_block> <max_blocks_per_sm> <max_warps_per_sm> <regs_per_sm> <max_regs_per_thread> <reg_alloc_unit> <smem_per_sm> <smem_per_block_optin> <smem_reserved_per_block> <smem_alloc_unit> <barriers_per_cta> <grid_launch_cycles> <cta_launch_cycles> <cta_dispatch_per_cycle> <issue_per_partition> <barrier_release_cycles> <arbitration:0=oldest,1=round_robin>
+andante.sm120.lowered.v3
+profile <core_mhz> <sms> <partitions> <warp_size> <max_threads_per_block> <max_blocks_per_sm> <max_warps_per_sm> <regs_per_sm> <max_regs_per_thread> <reg_alloc_unit> <smem_per_sm> <smem_per_block_optin> <smem_reserved_per_block> <smem_alloc_unit> <barriers_per_cta> <grid_launch_cycles> <cta_launch_cycles> <cta_dispatch_per_cycle> <issue_per_partition> <barrier_release_cycles> <arbitration:0=oldest,1=round_robin> <barrier_cycles_per_warp> <graph_launch_cycles>
 memory <15 integers, see memory.md>
+interval <graph_launch:0|1>
 units <U>
 unit <scope:0=partition,1=sm> <count> <interval> <latency>            (U lines, unit index = line order)
 buffers <B>

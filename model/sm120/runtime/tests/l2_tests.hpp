@@ -249,6 +249,42 @@ inline void run_l2_cache_tests(int& failures) {
     l2_check(mc.access(13, 384, false).outcome == Outcome::Miss, "mshr0 reuse", failures);
     l2_check(mc.access(13, 512, false).outcome == Outcome::Miss, "mshr1 reuse", failures);
     l2_check(mc.access(13, 640, false).outcome == Outcome::Retry, "mshr all busy retries", failures);
+
+    // Partial-sector write semantics (step 6 & step 8):
+    // 1. Partial write to unfilled sector leaves fill=0 -> subsequent read misses and clears written_mask.
+    L2Config pwcfg = tiny;
+    pwcfg.ways = 4;
+    L2Cache pw(pwcfg);
+    l2_check(pw.access(0, 0, true, uint32_t{0x0000ffff}).outcome == Outcome::Miss,
+             "partial write miss", failures);
+    l2_check(pw.dram_reads() == uint64_t{0}, "partial write does not fetch", failures);
+    const Answer r_after_partial = pw.access(2, 0, false);
+    l2_check(r_after_partial.outcome == Outcome::Miss && pw.dram_reads() == uint64_t{1},
+             "read after partial write misses and fetches", failures);
+    l2_check(pw.access(r_after_partial.ready, 0, false).outcome == Outcome::Hit,
+             "read after fetch hits", failures);
+
+    // 2. Two partial writes whose union covers all 32 bytes fill the sector -> subsequent read hits.
+    L2Cache pfull(pwcfg);
+    l2_check(pfull.access(0, 0, true, uint32_t{0x0000ffff}).outcome == Outcome::Miss,
+             "partial write lower half", failures);
+    l2_check(pfull.access(1, 0, true, uint32_t{0xffff0000}).outcome == Outcome::Miss,
+             "partial write upper half fills mask", failures);
+    l2_check(pfull.access(2, 0, false).outcome == Outcome::Hit && pfull.dram_reads() == uint64_t{0},
+             "read hits after union of partial writes covers 32B", failures);
+
+    // 3. Partial write-back counts each dirty sector once, whatever its byte mask.
+    L2Config wbcfg = tiny;
+    wbcfg.ways = 1;
+    L2Cache pwb(wbcfg);
+    l2_check(pwb.access(0, 0, true, uint32_t{0x0000000f}).outcome == Outcome::Miss,
+             "partial dirty sec 0", failures);
+    l2_check(pwb.access(1, 32, true, uint32_t{0x000000f0}).outcome == Outcome::Miss,
+             "partial dirty sec 1", failures);
+    l2_check(pwb.access(2, 128, false).outcome == Outcome::Miss,
+             "evict partial dirty line", failures);
+    l2_check(pwb.dram_writes() == uint64_t{2} && pwb.dram_reads() == uint64_t{1},
+             "writeback counts each dirty sector once regardless of mask", failures);
   }
 }
 

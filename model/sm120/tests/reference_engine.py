@@ -1,4 +1,4 @@
-"""Independent cycle-by-cycle reference engine for andante.sm120.lowered.v2."""
+"""Independent cycle-by-cycle reference engine for andante.sm120.lowered.v3."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any
 
-LOWERED_HEADER = "andante.sm120.lowered.v2"
+LOWERED_HEADER = "andante.sm120.lowered.v3"
 OUTPUT_SCHEMA = "andante.sm120.engine-output.v2"
 OCCUPANCY_SCHEMA = "andante.sm120.occupancy.v1"
 
@@ -65,6 +65,8 @@ class LoweredProfile:
     issue_per_partition: int
     barrier_release_cycles: int
     arbitration: int
+    barrier_cycles_per_warp: int
+    graph_launch_cycles: int
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,7 @@ class LoweredGrid:
 class LoweredPlan:
     profile: LoweredProfile
     memory: LoweredMemory
+    interval_graph_launch: bool
     units: tuple[LoweredUnit, ...]
     buffers: tuple[LoweredBuffer, ...]
     templates: tuple[LoweredTemplate, ...]
@@ -389,7 +392,7 @@ def _check_mem_affine_bounds(
 
 
 def parse_lowered(text: str) -> LoweredPlan:
-    """Parse and strictly validate an andante.sm120.lowered.v2 document."""
+    """Parse and strictly validate an andante.sm120.lowered.v3 document."""
     if not isinstance(text, str):
         raise EngineError("Lowered input must be a string")
     try:
@@ -420,7 +423,7 @@ def parse_lowered(text: str) -> LoweredPlan:
         raise EngineError(f"Invalid header at line {ln}: expected {LOWERED_HEADER!r}, got {header!r}")
 
     ln, prof_line = next_line()
-    pf = _parse_fixed_ints(prof_line, "profile", 21, ln)
+    pf = _parse_fixed_ints(prof_line, "profile", 23, ln)
     profile = LoweredProfile(
         core_mhz=pf[0],
         sms=pf[1],
@@ -443,6 +446,8 @@ def parse_lowered(text: str) -> LoweredPlan:
         issue_per_partition=pf[18],
         barrier_release_cycles=pf[19],
         arbitration=pf[20],
+        barrier_cycles_per_warp=pf[21],
+        graph_launch_cycles=pf[22],
     )
     if not (100 <= profile.core_mhz <= 5000):
         raise EngineError(f"core_mhz {profile.core_mhz} out of range [100, 5000]")
@@ -471,6 +476,8 @@ def parse_lowered(text: str) -> LoweredPlan:
         ("grid_launch_cycles", profile.grid_launch_cycles),
         ("cta_launch_cycles", profile.cta_launch_cycles),
         ("barrier_release_cycles", profile.barrier_release_cycles),
+        ("barrier_cycles_per_warp", profile.barrier_cycles_per_warp),
+        ("graph_launch_cycles", profile.graph_launch_cycles),
     ):
         if val < 0:
             raise EngineError(f"Profile field {name} must be >= 0, got {val}")
@@ -539,6 +546,12 @@ def parse_lowered(text: str) -> LoweredPlan:
         raise EngineError(
             f"xor7 requires 128 partitions and 256 sets, got {memory.l2_partitions} and {memory.l2_sets}"
         )
+
+    ln, interval_line = next_line()
+    (graph_launch_int,) = _parse_fixed_ints(interval_line, "interval", 1, ln)
+    if graph_launch_int not in (0, 1):
+        raise EngineError(f"interval graph_launch must be 0 or 1 at line {ln}, got {graph_launch_int}")
+    interval_graph_launch = graph_launch_int == 1
 
     ln, units_hdr = next_line()
     (num_units,) = _parse_fixed_ints(units_hdr, "units", 1, ln)
@@ -829,6 +842,7 @@ def parse_lowered(text: str) -> LoweredPlan:
     return LoweredPlan(
         profile=profile,
         memory=memory,
+        interval_graph_launch=interval_graph_launch,
         units=tuple(units),
         buffers=tuple(buffers),
         templates=tuple(templates),
@@ -897,6 +911,7 @@ class _L2Sector:
     fill: int = 0
     pending_until: int = 0
     dirty: bool = False
+    written_mask: int = 0
     mshr_idx: int = -1
 
 
@@ -966,7 +981,7 @@ class _L2Subsystem:
         den = self.core_mhz * 65536
         return (tail * self.mem.l2_mhz + den - 1) // den
 
-    def access(self, sector_addr: int, is_write: bool, c: int) -> tuple[bool, int]:
+    def access(self, sector_addr: int, is_write: bool, byte_mask: int, c: int) -> tuple[bool, int]:
         """Attempt one 32-byte sector access at core cycle c.
 
         Returns (True, ready_cycle) on acceptance or (False, retry_cycle) on rejection.
@@ -1059,7 +1074,9 @@ class _L2Subsystem:
         # 6. Write.
         if is_write:
             sec.dirty = True
-            sec.fill = t
+            sec.written_mask = (sec.written_mask | byte_mask) & 0xFFFFFFFF
+            if sec.written_mask == 0xFFFFFFFF:
+                sec.fill = t
             return True, self._cycles(t + 1)
 
         # 7. Read hit.
@@ -1074,6 +1091,7 @@ class _L2Subsystem:
             part.fill = f + 1
             sec.fill = f
             sec.pending_until = f
+            sec.written_mask = 0
             sec.mshr_idx = chosen_mshr
             part.cursor = (chosen_mshr + 1) % self.mem.l2_mshrs
             part.mshrs[chosen_mshr].readers = 0
@@ -1177,7 +1195,7 @@ class _SMState:
     sm_unit_free_at: list[list[int]] = field(default_factory=list)
     part_unit_free_at: list[list[list[int]]] = field(default_factory=list)
     part_last_issued: list[tuple[int, int] | None] = field(default_factory=list)
-    port_fifo: deque[tuple[int, bool, _MemOpRequest]] = field(default_factory=deque)
+    port_fifo: deque[tuple[int, bool, int, _MemOpRequest]] = field(default_factory=deque)
     port_used_sectors: int = 0
     port_retry_cycle: int = 0
 
@@ -1363,7 +1381,7 @@ def _describe_deadlock(
 
 
 def run(lowered_text: str) -> dict[str, Any]:
-    """Simulate a lowered v2 plan cycle-by-cycle from cycle 0 without event skipping."""
+    """Simulate a lowered v3 plan cycle-by-cycle from cycle 0 without event skipping."""
     plan = parse_lowered(lowered_text)
     prof = plan.profile
     mem_cfg = plan.memory
@@ -1467,14 +1485,16 @@ def run(lowered_text: str) -> dict[str, Any]:
                     remaining_ctas.append(cta)
             sm.resident_ctas = remaining_ctas
 
-        # 3. Grid launch: launchable when stream predecessor and all after grids completed.
-        for grid in grids:
-            if grid.launchable_cycle is None:
-                stream_ok = grid.stream_pred is None or grids[grid.stream_pred].completed
-                after_ok = all(grids[a].completed for a in grid.spec.after)
-                if stream_ok and after_ok:
-                    grid.launchable_cycle = now
-                    grid.dispatch_ready = now + prof.grid_launch_cycles
+        # 3. Grid launch: launchable when stream predecessor and all after grids completed,
+        # and after graph_launch_cycles when interval.graph_launch is true.
+        if not plan.interval_graph_launch or now >= prof.graph_launch_cycles:
+            for grid in grids:
+                if grid.launchable_cycle is None:
+                    stream_ok = grid.stream_pred is None or grids[grid.stream_pred].completed
+                    after_ok = all(grids[a].completed for a in grid.spec.after)
+                    if stream_ok and after_ok:
+                        grid.launchable_cycle = now
+                        grid.dispatch_ready = now + prof.grid_launch_cycles
 
         # 4. CTA dispatch: grids with dispatch_ready <= now in submission order.
         dispatched_this_cycle = 0
@@ -1554,7 +1574,11 @@ def run(lowered_text: str) -> dict[str, Any]:
             for cta in sm.resident_ctas:
                 for bar in cta.barriers.values():
                     if bar.closed_generations:
-                        elig = now + prof.barrier_release_cycles
+                        elig = (
+                            now
+                            + prof.barrier_release_cycles
+                            + prof.barrier_cycles_per_warp * bar.warps_required
+                        )
                         for gen_warps in bar.closed_generations:
                             if elig == now:
                                 for w in gen_warps:
@@ -1687,14 +1711,6 @@ def run(lowered_text: str) -> dict[str, Any]:
                             stalls["issue_slot"] += 1
                             continue
 
-                        if op.kind == OP_STORE:
-                            for sec_addr in sorted_sectors:
-                                if sector_masks[sec_addr] != 0xFFFFFFFF:
-                                    raise EngineError(
-                                        f"unsupported partial-sector store at template {warp.cta.template_idx} "
-                                        f"role {warp.role_idx} op {warp.pc - warp.role_first_op}"
-                                    )
-
                         unit = units[op.a]
                         free_list[chosen_inst] = now + unit.interval
                         slots_left -= 1
@@ -1719,7 +1735,7 @@ def run(lowered_text: str) -> dict[str, Any]:
                         )
                         is_write = op.kind == OP_STORE
                         for sec_addr in sorted_sectors:
-                            sm.port_fifo.append((sec_addr, is_write, mem_req))
+                            sm.port_fifo.append((sec_addr, is_write, sector_masks[sec_addr], mem_req))
                         sm.port_used_sectors += len(sorted_sectors)
 
                         warp.pc += 1
@@ -1732,8 +1748,8 @@ def run(lowered_text: str) -> dict[str, Any]:
                 continue
             submitted = 0
             while sm.port_fifo and submitted < mem_cfg.sm_sectors_per_cycle:
-                sec_addr, is_write, mem_req = sm.port_fifo[0]
-                accepted, result_cycle = l2.access(sec_addr, is_write, now)
+                sec_addr, is_write, byte_mask, mem_req = sm.port_fifo[0]
+                accepted, result_cycle = l2.access(sec_addr, is_write, byte_mask, now)
                 if not accepted:
                     retries_total += 1
                     sm.port_retry_cycle = result_cycle
@@ -1795,6 +1811,8 @@ def run(lowered_text: str) -> dict[str, Any]:
         # Deadlock check: if no future events and nothing ready for cycle now + 1, fail.
         has_future = False
         if token_heap or mem_return_heap:
+            has_future = True
+        elif plan.interval_graph_launch and now < prof.graph_launch_cycles:
             has_future = True
         elif retiring_ctas:
             has_future = True

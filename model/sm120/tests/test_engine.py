@@ -16,9 +16,12 @@ from ..predict import predict_plan as run_predict
 from .engine_fixtures import (
     all_valid_fixtures,
     deadlock_fixtures,
+    fixture_barrier_per_warp_scaling_triple,
     fixture_cross_stream_and_same_stream,
+    fixture_graph_launch_delay_pair,
     fixture_grid_skip_backfill,
     fixture_mem_dirty_eviction_writeback,
+    fixture_mem_dirty_partial_sector_writeback,
     fixture_mem_hit_after_miss,
     fixture_mem_xor7_vs_linear_pair,
     fixture_mixed_template_partition_placement,
@@ -214,17 +217,17 @@ def _generate_random_mem_op(
     wide_mem_mode: bool,
     loop_counts: list[int],
 ) -> dict:
-    """Construct a legal load or full-sector store within buffer affine bounds."""
+    """Construct a legal load or store (including partial-sector stores) within buffer affine bounds."""
     unit = rng.choice(unit_names)
     buf_id = rng.choice(buf_ids)
     buf_bytes = buf_sizes[buf_id]
 
-    valid_store_bytes = [b for b in (2, 4, 8, 16) if (role_min_active_threads * b) % 32 == 0]
-    can_store = bool(valid_store_bytes) and buf_bytes >= 32
-    is_store = can_store and rng.random() < (0.45 if role_min_active_threads < 32 else 0.35)
+    is_store = rng.random() < 0.42
+    full_store_bytes = [b for b in (2, 4, 8, 16) if (role_min_active_threads * b) % 32 == 0]
+    make_full_store = is_store and bool(full_store_bytes) and buf_bytes >= 32 and rng.random() < 0.45
 
-    if is_store:
-        nbytes = rng.choice(valid_store_bytes)
+    if make_full_store:
+        nbytes = rng.choice(full_store_bytes)
         lanes_per_sec = 32 // nbytes
         max_groups = 32 // lanes_per_sec
         lanes = lanes_per_sec * rng.randint(1, min(4, max_groups))
@@ -269,7 +272,7 @@ def _generate_random_mem_op(
         cta_coef = 0
         warp_coef = 0
         loop_coefs = [0 for _ in loop_counts]
-        if is_store:
+        if make_full_store:
             lanes = lanes_per_sec
         else:
             max_lanes_fit = max(1, min(lanes, buf_bytes // max(nbytes, abs(lane_coef) or nbytes)))
@@ -453,7 +456,7 @@ def _generate_random_legal_case(
     *,
     allow_deadlock: bool = False,
 ) -> tuple[dict, dict]:
-    """Generate one legal random (plan, profile) v2 pair with memory ops and small L2 geometry."""
+    """Generate one legal random (plan, profile) v3 pair with memory ops and small L2 geometry."""
     wide_mem_mode = (not allow_deadlock) and (rng.random() < 0.2)
     core_mhz, l2_mhz = rng.choice([
         (1000, 1000),
@@ -522,6 +525,8 @@ def _generate_random_legal_case(
         cta_dispatch_per_cycle=rng.randint(1, 4),
         issue_per_partition=4 if wide_mem_mode else rng.randint(1, 3),
         barrier_release_cycles=rng.randint(0, 2),
+        barrier_cycles_per_warp=rng.choice([0, 0, 1, 2, 3]),
+        graph_launch_cycles=rng.choice([0, 1, 3, 5]),
         arbitration=rng.choice(["oldest", "round_robin"]),
         units=units,
         l2_mhz=l2_mhz,
@@ -680,7 +685,13 @@ def _generate_random_legal_case(
             )
         )
 
-    plan = make_plan(labels={"fuzz_id": case_id}, buffers=buffers, templates=templates, grids=grids)
+    plan = make_plan(
+        labels={"fuzz_id": case_id},
+        interval={"graph_launch": rng.random() < 0.45},
+        buffers=buffers,
+        templates=templates,
+        grids=grids,
+    )
     return plan, profile
 
 
@@ -915,8 +926,11 @@ class TestLabelPermutationInvariance(unittest.TestCase):
             fixture_occupancy_tie_break(),
             fixture_cross_stream_and_same_stream(),
             fixture_mixed_template_partition_placement(),
+            fixture_barrier_per_warp_scaling_triple()[1],
+            fixture_graph_launch_delay_pair()[0],
             fixture_mem_hit_after_miss(),
             fixture_mem_dirty_eviction_writeback(),
+            fixture_mem_dirty_partial_sector_writeback(),
             *fixture_mem_xor7_vs_linear_pair(),
         ]
 
@@ -946,7 +960,7 @@ class TestLabelPermutationInvariance(unittest.TestCase):
 
 
 class TestErrorsAndDeadlock(unittest.TestCase):
-    """Verify exit code 2 and error messages on deadlock, partial-sector store and corrupted lowered files."""
+    """Verify exit code 2 and error messages on deadlock and corrupted lowered files."""
 
     def _corruptions(self) -> list[tuple[str, str]]:
         base_case = fixture_cross_stream_and_same_stream()
@@ -994,11 +1008,30 @@ class TestErrorsAndDeadlock(unittest.TestCase):
 
         return [
             ("empty_file", ""),
-            ("bad_header", "\n".join(["wrong.header.v2", *valid_lines[1:]]) + "\n"),
+            ("bad_header", "\n".join(["wrong.header.v3", *valid_lines[1:]]) + "\n"),
+            ("bad_header_v2", "\n".join(["andante.sm120.lowered.v2", *valid_lines[1:]]) + "\n"),
             ("missing_end", "\n".join(valid_lines[:-1]) + "\n"),
             ("trailing_garbage", valid_lowered + "extra 1 2 3\n"),
             ("unknown_tag", valid_lowered.replace("units ", "bogus ")),
             ("wrong_profile_fields", "\n".join([valid_lines[0], valid_lines[1] + " 99", *valid_lines[2:]]) + "\n"),
+            (
+                "short_profile_fields_v2",
+                "\n".join([valid_lines[0], " ".join(valid_lines[1].split(" ")[:-2]), *valid_lines[2:]]) + "\n",
+            ),
+            (
+                "negative_barrier_cycles_per_warp",
+                "\n".join([valid_lines[0], " ".join([*valid_lines[1].split(" ")[:-2], "-1", "0"]), *valid_lines[2:]]) + "\n",
+            ),
+            (
+                "negative_graph_launch_cycles",
+                "\n".join([valid_lines[0], " ".join([*valid_lines[1].split(" ")[:-1], "-1"]), *valid_lines[2:]]) + "\n",
+            ),
+            (
+                "missing_interval_record",
+                "\n".join([valid_lines[0], valid_lines[1], valid_lines[2], *valid_lines[4:]]) + "\n",
+            ),
+            ("bad_interval_value_2", valid_lowered.replace("interval 0\n", "interval 2\n", 1)),
+            ("bad_interval_value_neg", valid_lowered.replace("interval 0\n", "interval -1\n", 1)),
             ("bad_warp_size", valid_lowered.replace(" 32 ", " 64 ", 1)),
             (
                 "non_divisible_regs",
@@ -1142,162 +1175,30 @@ class TestErrorsAndDeadlock(unittest.TestCase):
                     self.assertEqual(proc.stdout, "")
                     self.assertIn(case.expected_error or "deadlock at cycle", proc.stderr)
 
-    def test_partial_sector_store_rejected_both(self) -> None:
+    def test_graph_launch_deadlock_cycle(self) -> None:
+        """With interval.graph_launch=true, deadlock cycle includes graph_launch_cycles delay."""
+        profile = make_profile(sms=1, partitions_per_sm=4, graph_launch_cycles=5)
         plan = make_plan(
-            buffers={"buf": make_buffer(0, 256)},
-            templates={
-                "T": make_template(
-                    roles=[make_role(1, [op_issue(), op_store(buffer="buf", bytes=4, lanes=1, address=make_address())])]
-                )
-            },
-            grids=[make_grid("g", "T")],
-        )
-        lowered = lower_fixture(plan, make_profile())
-        expected_msg = "unsupported partial-sector store at template 0 role 0 op 1"
-
-        with self.assertRaises(EngineError) as ctx:
-            ref_run(lowered)
-        self.assertIn(expected_msg, str(ctx.exception))
-
-        _require_cpp(self)
-        with TemporaryDirectory() as tmp:
-            proc = _run_cpp_cli("run", lowered, Path(tmp), "partial_store.lowered")
-            self.assertEqual(proc.returncode, 2)
-            self.assertEqual(proc.stdout, "")
-            self.assertIn(expected_msg, proc.stderr)
-
-    def test_partial_sector_store_stalls_before_grant(self) -> None:
-        """Partial-sector store check happens at grant, after dependency and memory_queue stalls."""
-        profile = make_profile(
-            sms=1,
-            partitions_per_sm=4,
-            sm_sectors_per_cycle=1,
-            sm_queue_sectors=32,
-            units={
-                "u_fast": {"scope": "partition", "count": 1, "interval": 1, "latency": 2},
-                "u_slow": {"scope": "partition", "count": 1, "interval": 1, "latency": 4},
-            },
-        )
-        # Variant 1: Role 0 partial store stalls on dependency (c=1) then memory_queue (c=2..7), fails at grant (c=8).
-        plan_single = make_plan(
-            buffers={"buf": make_buffer(0, 2048)},
+            interval={"graph_launch": True},
             templates={
                 "T": make_template(
                     threads=64,
-                    roles=[
-                        make_role(
-                            1,
-                            [
-                                op_issue(unit="u_fast", token="t0"),
-                                op_store(
-                                    unit="u_fast",
-                                    buffer="buf",
-                                    bytes=4,
-                                    lanes=8,
-                                    address=make_address(lane=32),
-                                    after=["t0"],
-                                ),
-                            ],
-                        ),
-                        make_role(
-                            1,
-                            [op_load(unit="u_fast", buffer="buf", bytes=4, lanes=32, address=make_address(lane=32))],
-                        ),
-                    ],
+                    roles=[make_role(1, [op_barrier(0, 2)]), make_role(1, [op_issue()])],
                 )
             },
             grids=[make_grid("g", "T")],
         )
-        # Variant 2: Role 2 (1-sector partial store after lat=4) fits in queue at c=4 BEFORE Role 0 (8-sector, c=8),
-        # proving Role 0 was NOT rejected during its dependency (c=1) or memory_queue (c=2..3) stalls.
-        plan_race = make_plan(
-            buffers={"buf": make_buffer(0, 2048)},
-            templates={
-                "T": make_template(
-                    threads=96,
-                    roles=[
-                        make_role(
-                            1,
-                            [
-                                op_issue(unit="u_fast", token="t0"),
-                                op_store(
-                                    unit="u_fast",
-                                    buffer="buf",
-                                    bytes=4,
-                                    lanes=8,
-                                    address=make_address(lane=32),
-                                    after=["t0"],
-                                ),
-                            ],
-                        ),
-                        make_role(
-                            1,
-                            [op_load(unit="u_fast", buffer="buf", bytes=4, lanes=32, address=make_address(lane=32))],
-                        ),
-                        make_role(
-                            1,
-                            [
-                                op_issue(unit="u_slow", token="t2"),
-                                op_store(
-                                    unit="u_slow",
-                                    buffer="buf",
-                                    bytes=4,
-                                    lanes=1,
-                                    address=make_address(),
-                                    after=["t2"],
-                                ),
-                            ],
-                        ),
-                    ],
-                )
-            },
-            grids=[make_grid("g", "T")],
-        )
-        for label, plan, expected_msg in (
-            ("role0_grant_after_stalls", plan_single, "unsupported partial-sector store at template 0 role 0 op 1"),
-            ("role2_wins_grant_race", plan_race, "unsupported partial-sector store at template 0 role 2 op 1"),
-        ):
-            with self.subTest(variant=label):
-                lowered = lower_fixture(plan, profile)
-                with self.assertRaises(EngineError) as ctx:
-                    ref_run(lowered)
-                self.assertIn(expected_msg, str(ctx.exception))
-
-                _require_cpp(self)
-                with TemporaryDirectory() as tmp:
-                    proc = _run_cpp_cli("run", lowered, Path(tmp), f"{label}.lowered")
-                    self.assertEqual(proc.returncode, 2)
-                    self.assertEqual(proc.stdout, "")
-                    self.assertIn(expected_msg, proc.stderr)
-
-    def test_partial_sector_store_deadlock_before_grant(self) -> None:
-        """A partial-sector store behind a deadlocked barrier fails with deadlock, not partial-store error."""
-        plan = make_plan(
-            buffers={"buf": make_buffer(0, 256)},
-            templates={
-                "T": make_template(
-                    threads=64,
-                    roles=[
-                        make_role(1, [op_barrier(0, 2), op_store(buffer="buf", bytes=4, lanes=1, address=make_address())]),
-                        make_role(1, [op_issue()]),
-                    ],
-                )
-            },
-            grids=[make_grid("g", "T")],
-        )
-        lowered = lower_fixture(plan, make_profile())
+        lowered = lower_fixture(plan, profile)
         with self.assertRaises(EngineError) as ctx:
             ref_run(lowered)
-        self.assertIn("deadlock at cycle 1:", str(ctx.exception))
-        self.assertNotIn("partial-sector store", str(ctx.exception))
+        self.assertIn("deadlock at cycle 6:", str(ctx.exception))
 
         _require_cpp(self)
         with TemporaryDirectory() as tmp:
-            proc = _run_cpp_cli("run", lowered, Path(tmp), "partial_store_deadlock.lowered")
+            proc = _run_cpp_cli("run", lowered, Path(tmp), "graph_launch_deadlock.lowered")
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(proc.stdout, "")
-            self.assertIn("deadlock at cycle 1:", proc.stderr)
-            self.assertNotIn("partial-sector store", proc.stderr)
+            self.assertIn("deadlock at cycle 6:", proc.stderr)
 
     def test_corrupted_lowered_files_rejected_reference(self) -> None:
         for label, bad_text in self._corruptions():

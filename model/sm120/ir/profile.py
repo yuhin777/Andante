@@ -1,4 +1,4 @@
-"""Strict board profile loader and validator for andante.sm120.profile.v2."""
+"""Strict board profile loader and validator for andante.sm120.profile.v3."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-PROFILE_SCHEMA = "andante.sm120.profile.v2"
+PROFILE_SCHEMA = "andante.sm120.profile.v3"
 MAX_INT32 = (1 << 31) - 1
 MAX_BARRIERS_PER_CTA = 1024
 
@@ -41,6 +41,8 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "cta_dispatch_per_cycle": ("count", "int", 1, MAX_INT32),
     "issue_per_partition": ("count", "int", 1, MAX_INT32),
     "barrier_release_cycles": ("cycles", "int", 0, MAX_INT32),
+    "barrier_cycles_per_warp": ("cycles", "int", 0, MAX_INT32),
+    "graph_launch_cycles": ("cycles", "int", 0, MAX_INT32),
     "arbitration": ("policy", "policy", None, None),
     "units": ("table", "table", None, None),
     "l2_mhz": ("MHz", "int", 100, 5000),
@@ -65,7 +67,7 @@ _EXPECTED_PROFILE_KEYS = frozenset(_PROFILE_SPEC)
 
 
 class ProfileError(ValueError):
-    """Raised when a board profile violates the andante.sm120.profile.v2 contract."""
+    """Raised when a board profile violates the andante.sm120.profile.v3 contract."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -137,7 +139,7 @@ class UnitSpec:
 
 @dataclass(frozen=True)
 class BoardProfile:
-    """Validated board profile matching andante.sm120.profile.v2."""
+    """Validated board profile matching andante.sm120.profile.v3."""
 
     core_mhz: int
     sms: int
@@ -159,6 +161,8 @@ class BoardProfile:
     cta_dispatch_per_cycle: int
     issue_per_partition: int
     barrier_release_cycles: int
+    barrier_cycles_per_warp: int
+    graph_launch_cycles: int
     arbitration: str
     units: dict[str, UnitSpec]
     l2_mhz: int
@@ -233,7 +237,7 @@ def _is_power_of_two(value: int) -> bool:
 
 
 def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
-    """Validate a decoded profile mapping against andante.sm120.profile.v2."""
+    """Validate a decoded profile mapping against andante.sm120.profile.v3."""
     if not isinstance(data, Mapping):
         raise ProfileError(f"Expected JSON object for profile, got {type(data).__name__}")
     profile_obj = dict(data)
@@ -340,6 +344,8 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         cta_dispatch_per_cycle=values["cta_dispatch_per_cycle"],
         issue_per_partition=values["issue_per_partition"],
         barrier_release_cycles=values["barrier_release_cycles"],
+        barrier_cycles_per_warp=values["barrier_cycles_per_warp"],
+        graph_launch_cycles=values["graph_launch_cycles"],
         arbitration=values["arbitration"],
         units=values["units"],
         l2_mhz=values["l2_mhz"],

@@ -3,7 +3,7 @@
 This package implements the untimed capture contract and the core + global memory execution model for the RTX 5090 native model:
 
 - **Untimed capture validation** ([capture.md](capture.md), [endpoints.json](endpoints.json)): checks trace-conditioned selections, page tables, producer boundaries and reconstructed address-stream sector totals without timing.
-- **Execution plan, board profile, lowering and timing prediction** ([engine.md](engine.md), [memory.md](memory.md)): validates `andante.sm120.plan.v2` execution plans and `andante.sm120.profile.v2` board profiles, computes CTA admission and per-partition occupancy, lowers plans to label-free integer records (`andante.sm120.lowered.v2`) and runs the C++ event engine (`andante.sm120.prediction.v2`).
+- **Execution plan, board profile, lowering and timing prediction** ([engine.md](engine.md), [memory.md](memory.md)): validates `andante.sm120.plan.v3` execution plans and `andante.sm120.profile.v3` board profiles, computes CTA admission and per-partition occupancy, lowers plans to label-free integer records (`andante.sm120.lowered.v3`) and runs the C++ event engine (`andante.sm120.prediction.v2`).
 - **Global memory path** ([memory.md](memory.md)): models virtual buffer placement, affine address bounds/alignment checks, per-instruction 32-byte sector coalescing, the SM request port, sectored L2 lookup/MSHR/drain service and DRAM channel transfers.
 
 Everything in the Python layer uses only Python 3.10+ and the standard library.
@@ -37,4 +37,4 @@ For `check`, `occupancy`, `lower` and `predict`, omit the output path or pass `-
 | [predict.py](predict.py) | Prediction runner invoking `runtime/build/sm120-engine` and emitting `andante.sm120.prediction.v2` |
 | [profiles/](profiles/) | Profile schema rules and provenance requirements |
 | [tests/](tests/) | Pure-Python capture tests, plan/profile/lowering/occupancy/memory validation tests, template tests and engine parity tests |
-| [runtime/](runtime/) | C++17 event engine (`sm120-engine`) consuming `andante.sm120.lowered.v2` |
+| [runtime/](runtime/) | C++17 event engine (`sm120-engine`) consuming `andante.sm120.lowered.v3` |

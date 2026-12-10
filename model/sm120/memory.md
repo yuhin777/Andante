@@ -2,7 +2,7 @@
 
 This extends the [execution plan and event engine](engine.md) with global loads and stores, address generation, per-instruction sector coalescing, an SM request port, a sectored L2 and DRAM channels. It is the **sole owner** of global memory time and traffic. No other component adds a bandwidth delay, hit fraction or gather multiplier. All times are integer core cycles unless a field says otherwise. Every quantity below is a model parameter from the [board profile](engine.md#board-profile). Until probes constrain them, the address hash, queue depths, transport latencies and replacement policy are assumptions.
 
-Loads bypass L1, as with `ld.global.cg`. Shared memory, `cp.async`, L1 caching, atomics and partial-sector stores are rejected until a focused probe and a behavior test exist for each. The L2 starts empty, and no final flush is added.
+Loads bypass L1, as with `ld.global.cg`. Shared memory, `cp.async`, L1 caching and atomics are rejected until a focused probe and a behavior test exist for each. Partial-sector stores follow the byte-mask rule in [L2 and DRAM](#l2-and-dram). The L2 starts empty, and no final flush is added.
 
 ```mermaid
 flowchart LR
@@ -59,7 +59,7 @@ While an SM request port holds sectors, the engine never jumps past `max(now + 1
 
 ## Coalescing
 
-When a `load` or `store` is granted in cycle `t`, the engine computes the byte span of every active lane. It merges the spans into distinct aligned 32-byte sectors with byte masks, in ascending address order. Each distinct sector is requested once per instruction, so an access sequence A, B, A over two sectors in one instruction produces two requests. A later instruction that touches A again requests it again. A store whose mask does not cover a whole sector fails with `unsupported partial-sector store at template <t> role <r> op <i>`. Here `t` and `r` are lowered indices, `i` is the op's index within the role's flattened op list (`pc - first_op`), and the check happens at grant.
+When a `load` or `store` is granted in cycle `t`, the engine computes the byte span of every active lane. It merges the spans into distinct aligned 32-byte sectors with byte masks, in ascending address order. Each distinct sector is requested once per instruction, so an access sequence A, B, A over two sectors in one instruction produces two requests. A later instruction that touches A again requests it again. A store request carries its byte mask, which may cover part of a sector.
 
 A memory op is granted only when, in addition to the `issue` conditions, the SM request port has room for all of its sectors (`sm_queue_sectors`). Otherwise the warp records the stall state `memory_queue`, ranked after `barrier` and before `unit_busy`. The sectors are appended to the port's FIFO in grant order: SM, then partition, then arbitration order. They reserve capacity until the port submits them.
 
@@ -98,7 +98,12 @@ set = (line ^ fold2) & 255
    - A read miss needs an MSHR whose `release <= t`. It tries the cursor first, then indices from 0 upward, without wrapping from the cursor. If none is free, reject with the smallest `release`.
    - A read merge whose MSHR already has `l2_merge_limit` readers is rejected with tick `f`.
 5. **Commit.** Set `lookup = t + 1`. A new line evicts its victim, or takes an empty way while the set has fewer than `l2_ways` lines. An evicted line with dirty sectors writes them back with `transfer(channel, t, popcount(dirty))` and counts them as DRAM write sectors. A clean eviction calls no transfer. The line becomes most recently used.
-6. **Write.** Mark the sector dirty, set its fill tick to `t` and answer `ready = cycles(t + 1)`.
+6. **Write** with byte mask `m`.
+   - Mark the sector dirty and OR `m` into its written mask. A new line starts with empty masks.
+   - If the written mask now covers all 32 bytes, set the sector's fill tick to `t`. Otherwise leave the fill tick unchanged, so a later read of a never-filled sector still misses and fetches it.
+   - A read miss (step 8) clears the sector's written mask when it binds the fill, so later partial writes accumulate against the fetched data.
+   - Write-back counts each dirty sector once, whatever its mask.
+   - Answer `ready = cycles(t + 1)`.
 7. **Read hit.** Answer `ready = cycles(t + 1)`.
 8. **Read miss.**
    - Count one DRAM read sector.

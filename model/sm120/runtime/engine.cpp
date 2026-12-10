@@ -80,6 +80,7 @@ struct CtaState {
 
 struct PendingBarrierRelease {
   CtaState* cta = nullptr;
+  int64_t participant_warps = 0;
   std::vector<int32_t> warp_indices;
 };
 
@@ -119,6 +120,7 @@ struct GridDispatchEvent {
 struct PortSector {
   uint64_t addr = 0;
   bool is_write = false;
+  uint32_t write_mask = 0;
   uint64_t mem_op_id = 0;
 };
 
@@ -309,6 +311,7 @@ WarpStepStatus advance_zero_cost(const TemplateSpec& tmpl,
         if (static_cast<int64_t>(bar.open_waiters.size()) == op.b) {
           PendingBarrierRelease rel;
           rel.cta = &cta;
+          rel.participant_warps = op.b;
           rel.warp_indices = std::move(bar.open_waiters);
           bar.open_waiters.clear();
           pending_barriers.push_back(std::move(rel));
@@ -573,6 +576,11 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   uint64_t next_mem_op_id = 0;
   std::vector<CoalescedSector> scratch_sectors;
 
+  const int64_t earliest_launch = plan.graph_launch ? profile.graph_launch_cycles : int64_t{0};
+  if (earliest_launch > 0) {
+    wakeup_cycles.push(earliest_launch);
+  }
+
   int64_t last_sm = profile.sms - 1;
   int64_t device_resident_ctas = 0;
   std::size_t completed_grids = 0;
@@ -655,7 +663,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     }
 
     // Phase 3: Grid launch.
-    if (!ready_to_launch.empty()) {
+    if (now >= earliest_launch && !ready_to_launch.empty()) {
       std::sort(ready_to_launch.begin(), ready_to_launch.end());
       for (int32_t g : ready_to_launch) {
         GridRuntime& gr = grids[static_cast<std::size_t>(g)];
@@ -782,11 +790,13 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
 
     // Phase 5: Barrier release.
     if (!pending_barrier_releases.empty()) {
-      const int64_t release_at = now + profile.barrier_release_cycles;
-      if (profile.barrier_release_cycles > 0) {
-        wakeup_cycles.push(release_at);
-      }
       for (const PendingBarrierRelease& rel : pending_barrier_releases) {
+        const int64_t delay =
+            profile.barrier_release_cycles + profile.barrier_cycles_per_warp * rel.participant_warps;
+        const int64_t release_at = now + delay;
+        if (delay > 0) {
+          wakeup_cycles.push(release_at);
+        }
         for (int32_t w_idx : rel.warp_indices) {
           rel.cta->warps[static_cast<std::size_t>(w_idx)].barrier_eligible_at = release_at;
         }
@@ -926,20 +936,6 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
           }
 
           // Grant.
-          if (op.kind == OpKind::Store) {
-            for (const CoalescedSector& sec : scratch_sectors) {
-              if (sec.mask != 0xffffffffu) {
-                const int64_t role_op_idx =
-                    static_cast<int64_t>(warp.pc) -
-                    tmpl.roles[static_cast<std::size_t>(warp.role_idx)].first_op;
-                err = "unsupported partial-sector store at template " +
-                      std::to_string(cta.template_idx) + " role " +
-                      std::to_string(warp.role_idx) + " op " + std::to_string(role_op_idx);
-                return false;
-              }
-            }
-          }
-
           --slots_left;
           busy_vec[static_cast<std::size_t>(free_inst)] = 1;
           unit_events.push(UnitFreeEvent{now + unit.interval,
@@ -997,7 +993,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
 
             const bool is_write = (op.kind == OpKind::Store);
             for (const CoalescedSector& sec : scratch_sectors) {
-              sm.port.fifo.push_back(PortSector{sec.addr, is_write, mop_id});
+              sm.port.fifo.push_back(PortSector{sec.addr, is_write, sec.mask, mop_id});
             }
             sm.port.queued_sectors += static_cast<int64_t>(scratch_sectors.size());
 
@@ -1025,7 +1021,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       int64_t submitted = 0;
       while (submitted < mem_prof.sm_sectors_per_cycle && !port.fifo.empty()) {
         const PortSector front = port.fifo.front();
-        const memory::Answer ans = l2.access(now_u, front.addr, front.is_write);
+        const memory::Answer ans =
+            l2.access(now_u, front.addr, front.is_write, front.write_mask);
         if (ans.outcome == memory::Outcome::Retry) {
           ++out.memory.retries;
           port.retry_at = ans.ready;
