@@ -74,9 +74,10 @@ float score(const std::vector<Vector>& query, const Vector& key, const float* we
 }
 
 void process(const std::string& action, const std::string& dir, unsigned context, unsigned rows,
-             unsigned cores, bool full, bool ties) {
+             unsigned cores, bool full, bool ties, unsigned batches = 4) {
     check(cores && cores <= 4 && rows && (rows == 1 || rows % cores == 0) && rows <= 128 &&
-          context >= 2047 + rows && context <= 131072, "invalid CSA dimensions");
+          context >= 2047 + rows && context <= 131072 && batches >= 1 && batches <= 4,
+          "invalid CSA dimensions");
     const bool create = action == "prepare";
     check(create || action == "native" || action == "idx", "unknown action");
     Bytes m(Size), out;
@@ -147,9 +148,9 @@ void process(const std::string& action, const std::string& dir, unsigned context
         for (unsigned i = 0; i < 512; ++i)
             equal(load<uint32_t>(&out.at(Ids + r*2048 + i*4)), ids[i], r, i, "selected ID");
         if (full) {
-            // Each of four batches gathers the stream once for QK and
-            // once for PV. Compare the accepted copy, including SMEM row.
-            for (unsigned pass = 0; pass < 8; ++pass) {
+            // Each batch gathers the stream once for QK and once for PV.
+            // Compare the accepted copy, including SMEM row.
+            for (unsigned pass = 0; pass < 2 * batches; ++pass) {
                 for (unsigned i = 0; i < 640; ++i) {
                     const bool local = i < 128;
                     const unsigned id = local ? qpos - 127 + i : ids[i - 128];
@@ -162,13 +163,20 @@ void process(const std::string& action, const std::string& dir, unsigned context
                     equal(word(copies[r%cores]), ((dst/128)<<10) | 8u, r, pass*640+i, "gather tile");
                 }
             }
-            auto expected = csa_attn::reference(m.data(), r, ids.data());
+            auto expected = csa_attn::reference(m.data(), r, ids.data(), batches);
+            auto untouched = csa_attn::read(m.data(), r);
             auto got = csa_attn::read(out.data(), r);
-            for (unsigned i = 0; i < 32768; ++i)
+            for (unsigned i = 0; i < 8192 * batches; ++i)
                 equal(got.output[i], expected.output[i], r, i, "BF16 output");
-            for (unsigned i = 0; i < 64; ++i)
+            // Prepare fills [CSA_OUTPUT, m.end()) with 0xa5; trailing entries must stay untouched.
+            for (unsigned i = 8192 * batches; i < 32768; ++i)
+                equal(got.output[i], untouched.output[i], r, i, "untouched BF16 output");
+            for (unsigned i = 0; i < 16 * batches; ++i)
                 equal(csa_attn::detail::bits(got.lse[i]), csa_attn::detail::bits(expected.lse[i]),
                       r, i, "LSE bits");
+            for (unsigned i = 16 * batches; i < 64; ++i)
+                equal(csa_attn::detail::bits(got.lse[i]), csa_attn::detail::bits(untouched.lse[i]),
+                      r, i, "untouched LSE bits");
             std::cout << "MAX_LSE_ERROR " << r << ' ' << expected.max_lse_error << '\n';
         }
     }
@@ -186,9 +194,12 @@ void process(const std::string& action, const std::string& dir, unsigned context
 
 int main(int argc, char** argv) {
     try {
-        check(argc == 8, "fixture prepare|native|idx DIR CONTEXT ROWS CORES FULL TIES");
+        check(argc == 8 || argc == 9,
+              "fixture prepare|native|idx DIR CONTEXT ROWS CORES FULL TIES [ATTN_BATCHES]");
+        const unsigned long batches = argc == 9 ? std::stoul(argv[8]) : 4;
+        check(batches >= 1 && batches <= 4, "invalid CSA attention batch count");
         process(argv[1], argv[2], std::stoul(argv[3]), std::stoul(argv[4]), std::stoul(argv[5]),
-                std::stoi(argv[6]), std::stoi(argv[7]));
+                std::stoi(argv[6]), std::stoi(argv[7]), static_cast<unsigned>(batches));
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

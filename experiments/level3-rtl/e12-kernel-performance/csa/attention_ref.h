@@ -131,8 +131,11 @@ inline void prepare(uint8_t* mem, unsigned row, unsigned qpos, unsigned live) {
     }
 }
 
-inline Result reference(const uint8_t* mem, unsigned row, const uint32_t* ids) {
+inline Result reference(const uint8_t* mem, unsigned row, const uint32_t* ids,
+                        unsigned batches = 4) {
     using namespace detail;
+    if (!batches || batches > 4)
+        throw std::invalid_argument("CSA attention supports 1 to 4 batches");
     const unsigned qpos = load<uint32_t>(mem + CSA_POSITION + 4*row);
     // Reconstruct token-major KV directly from DDR, independently of SMEM
     // panel packing, descriptor setup and the kernel's address cache.
@@ -148,7 +151,7 @@ inline Result reference(const uint8_t* mem, unsigned row, const uint32_t* ids) {
         std::memcpy(kv[i].data(), mem + base + 1024*(page*64 + id%64), 1024);
     }
     Result result;
-    for (unsigned h = 0; h < 64; ++h) {
+    for (unsigned h = 0; h < 16 * batches; ++h) {
         uint16_t q[512], prob[640];
         for (unsigned d = 0; d < 512; ++d) q[d] = load<uint16_t>(mem + q_offset(row, h, d));
         float logits[641], mass[641];

@@ -32,6 +32,8 @@ python3 "$src/timing.py" "$runs" --json > "$tmp/timing.json"
 
 Use `--suite calibration` with a fresh run directory to refresh the 28 cases needed for a hardware comparison and two edge checks. The suite includes all 20 two- and four-core production runs, the six one-core 128 Ki two- and three-query runs, and the native and IDX three-row edge controls. It checks the case set, 24 comparison rows and three holdouts. It omits the remaining index and short-input controls. Keep their older results separate when comparing revisions.
 
+Use `--suite trimmed` for the 28-case two- and one-core co-scaled CSA sweep: the four edge and tie controls, the two-core `p2_d4` and `p2_d4_idx` Idle-IDX controls, the two-core index-only sweep over `H in {4096, 16384, 32768}` at `Q in {1, 4}`, and the 4× co-scaled `H = 32768 --attn-batches 1` two-core (`Q in {1, 4}`) and one-core holdout (`Q in {2, 3}`) runs. It requires only the `c1*` and `c2*` simulators and checks the case set, nine comparison rows, three `Q = 3` holdouts and exact zero-cycle Idle-IDX delta between `p2_d4` and `p2_d4_idx`. Use `--suite trimmed-4c` for the 18-case four-core co-scaled anchors, index-only sweep (`Q in {1, 8}`) and `p4_d4` / `p4_d4_idx` Idle-IDX control.
+
 Each replay creates a fresh directory. The runner records source and image hashes, command arguments, configuration, diagnostics and validation status. Build and replay from the same clean revision. The matrix records the RTL file list and source hashes, packaged Vortex and binary hashes in `build.json`. A standalone pair has no matrix inventory and should retain its own build log and revision. It keeps per-hart score and gather traces and discards the two 66 MiB DDR images after success unless given `--keep-ddr`. Transfer completed runs, build logs, revisions, environment, timing summary and claim notes to the main checkout under `experiments/level3-rtl/e12-kernel-performance/results/<run-id>/`. Keep this generated directory out of Git.
 
 For a single A/B pair with one active hart on a real two-core cluster, use a fresh output root.
@@ -49,6 +51,7 @@ python3 "$src/timing.py" "$tmp/pair"
 - `native` defaults to four direct workers, block overlap, candidate compaction and `ENABLE_IDX=0`. Change one factor with `--workers 1|2|4`, `--staged`, `--serial`, `--rescan` or `--enable-idx`. The staged alternative uses a reader warp and two scratch tiles. It still runs the new global radix selector. There was no complete executable CSA kernel in the analytical reference.
 - `idx` runs one CTA per active hart. It alternates two lists, publishing the next job while the current consumer runs. `--serial` delays that submission until return. Single-query decode cannot hide a later scan.
 - `--index-only` omits the common consumer. `--ties` sets all weights to zero. The matrix checks non-power-of-two live counts, score workspace reuse and a third submission that must recover the first destination with opposite barrier parity.
+- `--attn-batches {1,2,3,4}` (default `4`) compiles [attention.S](attention.S) with `-DATTN_BATCHES` to execute `1..4` 16-head BF16 attention batches (`16..64` heads) while keeping the `65536`-byte per-row DDR buffer stride, full 64-head prepared DDR inputs, and `0xa5`-initialized trailing output/LSE checks in [fixture.cpp](fixture.cpp). [timing.py](timing.py) tracks `attn_batches` (defaulting older manifests without the field to `4`) so runs with different batch counts never mix in comparisons or holdouts.
 
 ## Data and oracle
 
@@ -69,7 +72,7 @@ The AXI agent uses 64 B single-beat transfers. It withholds AR on tick mod 5 equ
 
 ## Reading a run
 
-[sim.cpp](sim.cpp) samples the [passive probes](tb_csa.sv) before each rising edge. The DDR oracle validates all live native score words or IDX pre-selector ranks, lists, 5,120 KV gather addresses, SMEM destinations and lengths per full row, 32,768 BF16 words and 64 LSE words. The ID copy is common to both arms and visible in timing. `events.log` contains the following records.
+[sim.cpp](sim.cpp) samples the [passive probes](tb_csa.sv) before each rising edge. The DDR oracle validates all live native score words or IDX pre-selector ranks, lists, 5,120 KV gather addresses, SMEM destinations and lengths per full row, 32,768 BF16 words and 64 LSE words (or `1,280*N` gathers, `8,192*N` active BF16 words, `16*N` active LSE words and untouched `0xa5` trailing words under `--attn-batches N`). The ID copy is common to both arms and visible in timing. `events.log` contains the following records.
 
 | Prefix | Fields |
 | --- | --- |
