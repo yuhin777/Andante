@@ -120,6 +120,7 @@ struct GridDispatchEvent {
 struct PortSector {
   uint64_t addr = 0;
   bool is_write = false;
+  bool new_line = false;
   uint32_t write_mask = 0;
   uint64_t mem_op_id = 0;
 };
@@ -136,6 +137,7 @@ struct PendingMemOp {
 struct SmRequestPort {
   std::deque<PortSector> fifo;
   int64_t queued_sectors = 0;
+  int64_t next_q = 0;
   uint64_t retry_at = 0;
 };
 
@@ -508,6 +510,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   l2_cfg.dram_banks = static_cast<uint64_t>(mem_prof.dram_banks);
   l2_cfg.dram_row_bytes = static_cast<uint64_t>(mem_prof.dram_row_bytes);
   l2_cfg.dram_row_miss_q16 = static_cast<uint64_t>(mem_prof.dram_row_miss_q16);
+  l2_cfg.dram_row_window = static_cast<uint64_t>(mem_prof.dram_row_window);
   memory::L2Cache l2(l2_cfg);
 
   out = EngineOutput{};
@@ -997,8 +1000,13 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
             ++cta.total_pending_tokens;
 
             const bool is_write = (op.kind == OpKind::Store);
-            for (const CoalescedSector& sec : scratch_sectors) {
-              sm.port.fifo.push_back(PortSector{sec.addr, is_write, sec.mask, mop_id});
+            for (std::size_t s_idx = 0; s_idx < scratch_sectors.size(); ++s_idx) {
+              const CoalescedSector& sec = scratch_sectors[s_idx];
+              const bool is_new_line =
+                  (s_idx == 0) || ((sec.addr & ~uint64_t{127}) !=
+                                   (scratch_sectors[s_idx - 1].addr & ~uint64_t{127}));
+              sm.port.fifo.push_back(
+                  PortSector{sec.addr, is_write, is_new_line, sec.mask, mop_id});
             }
             sm.port.queued_sectors += static_cast<int64_t>(scratch_sectors.size());
 
@@ -1020,11 +1028,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     const uint64_t now_u = static_cast<uint64_t>(now);
     for (int64_t s = 0; s < profile.sms; ++s) {
       SmRequestPort& port = sms[static_cast<std::size_t>(s)].port;
-      if (port.fifo.empty() || now_u < port.retry_at) {
-        continue;
-      }
-      int64_t submitted = 0;
-      while (submitted < mem_prof.sm_sectors_per_cycle && !port.fifo.empty()) {
+      while (!port.fifo.empty() && now_u >= port.retry_at && port.next_q < cycle_end_q) {
         const PortSector front = port.fifo.front();
         const memory::Answer ans =
             l2.access(now_u, front.addr, front.is_write, front.write_mask);
@@ -1035,6 +1039,9 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         }
 
         any_port_accepted = true;
+        const int64_t line_extra = front.new_line ? mem_prof.sm_line_q16 : int64_t{0};
+        port.next_q = std::max<int64_t>(port.next_q, cycle_start_q) +
+                      mem_prof.sm_sector_q16 + line_extra;
         if (front.is_write) {
           ++out.memory.store_sectors;
         } else {
@@ -1069,7 +1076,6 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
 
         port.fifo.pop_front();
         --port.queued_sectors;
-        ++submitted;
       }
     }
 
@@ -1112,8 +1118,9 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     for (int64_t s = 0; s < profile.sms; ++s) {
       const SmRequestPort& port = sms[static_cast<std::size_t>(s)].port;
       if (!port.fifo.empty()) {
-        const int64_t port_wake =
+        int64_t port_wake =
             std::max<int64_t>(now + int64_t{1}, static_cast<int64_t>(port.retry_at));
+        port_wake = std::max<int64_t>(port_wake, port.next_q / kDispatchQ16Scale);
         if (port_wake < next_event) {
           next_event = port_wake;
         }

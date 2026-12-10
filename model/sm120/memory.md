@@ -41,7 +41,7 @@ A plan may hold `"buffers"`, an object from buffer ID to `{"base": int, "bytes":
 | `dram_mhz` | `MHz` | Reported DRAM data clock, at least 1, used only to document `dram_service_q16` |
 | `l2_partitions`, `l2_sets` | `count` | Powers of two |
 | `l2_ways` | `count` | 1 to 31 |
-| `l2_mshrs` | `count` | Outstanding read misses per partition, 1 to 255 |
+| `l2_mshrs` | `count` | Outstanding read misses per partition, 1 to 1,024 |
 | `l2_merge_limit` | `count` | Readers one MSHR may serve |
 | `l2_lookup_queue` | `count` | Lookups a partition may hold before rejecting |
 | `l2_hash` | `policy` | `linear` or `xor7` |
@@ -50,29 +50,31 @@ A plan may hold `"buffers"`, an object from buffer ID to `{"base": int, "bytes":
 | `return_cycles` | `cycles` | Core cycles from L2 response to the SM for loads and store acknowledgments |
 | `dram_latency_q16` | `q16_cycles` | Fixed DRAM access latency in units of 1/65,536 core cycle |
 | `dram_service_q16` | `q16_cycles` | Channel occupancy per 32-byte sector in units of 1/65,536 core cycle |
-| `sm_sectors_per_cycle` | `count` | Sectors the SM request port can submit per core cycle |
+| `sm_sector_q16` | `q16_cycles` | SM request port interval per submitted 32-byte sector in units of 1/65,536 core cycle, at least 1 |
+| `sm_line_q16` | `q16_cycles` | Extra SM request port interval for the first sector of each distinct 128-byte cache line in a memory op, in units of 1/65,536 core cycle |
 | `sm_queue_sectors` | `count` | Sector capacity of the SM request port, at least 32 so that any single instruction fits |
 | `l2_writeback_entries` | `count` | Dirty sectors a partition can hold in flight to DRAM after eviction, at least 4 so that any single line fits |
 | `dram_banks` | `count` | Banks per DRAM channel |
 | `dram_row_bytes` | `bytes` | DRAM row size, a power of two that is at least 128 |
 | `dram_row_miss_q16` | `q16_cycles` | Extra channel occupancy when a transfer opens a different row in its bank |
+| `dram_row_window` | `count` | Recently queued rows tracked per DRAM channel for FR-FCFS row-hit batching, 0 to 1,024. `0` disables batching (strict FIFO open-row per bank). |
 
-All memory entries are integers except `l2_hash`. Counts are at least 1, and latencies and q16 values are at least 0. `xor7` requires 128 partitions and 256 sets.
+All memory entries are integers except `l2_hash`. Counts are at least 1 except `dram_row_window` (0 to 1,024), and latencies and q16 values are at least 0 except `sm_sector_q16` (at least 1). `xor7` requires 128 partitions and 256 sets.
 
-While an SM request port holds sectors, the engine never jumps past `max(now + 1, retry_cycle)`, which that port contributes as an event. The engine jumps to the earliest event of any kind.
+While an SM request port holds sectors, the engine never jumps past `max(now + 1, retry_cycle, floor(next_q / 65536))`, which that port contributes as an event. The engine jumps to the earliest event of any kind.
 
 ## Coalescing
 
-When a `load` or `store` is granted in cycle `t`, the engine computes the byte span of every active lane. It merges the spans into distinct aligned 32-byte sectors with byte masks, in ascending address order. Each distinct sector is requested once per instruction, so an access sequence A, B, A over two sectors in one instruction produces two requests. A later instruction that touches A again requests it again. A store request carries its byte mask, which may cover part of a sector.
+When a `load` or `store` is granted in cycle `t`, the engine computes the byte span of every active lane. It merges the spans into distinct aligned 32-byte sectors with byte masks, in ascending address order. Each distinct sector is requested once per instruction, so an access sequence A, B, A over two sectors in one instruction produces two requests. A later instruction that touches A again requests it again. A store request carries its byte mask, which may cover part of a sector. A sector is marked `new_line` if it is the first sector of the instruction or its 128-byte line address `A & ~127` differs from the previous sector's.
 
 A memory op is granted only when, in addition to the `issue` conditions, the SM request port has room for all of its sectors (`sm_queue_sectors`). Otherwise the warp records the stall state `memory_queue`, ranked after `barrier` and before `unit_busy`. The sectors are appended to the port's FIFO in grant order: SM, then partition, then arbitration order. They reserve capacity until the port submits them.
 
 ## SM request port
 
-The port runs at the end of phase 6, in SM index order. In each cycle it tries to submit up to `sm_sectors_per_cycle` sectors from the head of its FIFO, each with access time `now`.
+The port runs at the end of phase 6, in SM index order. Each SM port keeps a submission time `next_q` in q16 core cycles, starting at 0, and a retry cycle starting at 0. In cycle `now`, while the FIFO is non-empty, `now >= retry_cycle` and `next_q < (now + 1) * 65536`, it tries to submit the sector at the head with access time `now`.
 
-- **Retry:** a rejected sector stays at the head, and the port submits nothing more before the returned retry cycle. Rejection consumes no capacity and advances no cursor.
-- **Acceptance:** an accepted sector frees its queue slot at the end of the cycle.
+- **Retry:** a rejected sector stays at the head, and the port submits nothing more before the returned retry cycle. Rejection consumes no capacity, does not change `next_q` and advances no cursor.
+- **Acceptance:** an accepted sector frees its queue slot at the end of the cycle and sets `next_q = max(next_q, now * 65536) + sm_sector_q16 + (sm_line_q16 if new_line else 0)`.
 - **Returns:** a load sector returns at `ready + return_cycles`, and a store sector is acknowledged at `ready + return_cycles`. The instruction's token becomes visible in phase 1 of the cycle when its last sector returns.
 
 ## L2 and DRAM
@@ -119,9 +121,12 @@ set = (line ^ fold2) & 255
 **Transfer.**
 
 1. `transfer(ch, k, n, A)` computes `arrival_q = ceil((k + 1) * core_mhz * 65536 / l2_mhz) + dram_latency_q16`.
-2. It finds the bank `(A / dram_row_bytes) mod dram_banks` and the row `A / (dram_row_bytes * dram_banks)`. Each bank of each channel remembers its open row, initially none. If the row differs from the open row, `extra = dram_row_miss_q16` and the bank opens the row. Otherwise `extra = 0`.
-3. It sets `tail[ch] = max(tail[ch], arrival_q) + extra + n * dram_service_q16`.
-4. It returns `ceil(tail[ch] * l2_mhz / (core_mhz * 65536))` in L2 ticks.
+2. It finds the bank `(A / dram_row_bytes) mod dram_banks` and the row `A / (dram_row_bytes * dram_banks)`. Each bank of each channel remembers its open row, initially none. Each channel also keeps a list of at most `dram_row_window` active `(bank, row, done_q)` entries, initially empty.
+3. Prune from channel `ch`'s active list every entry with `done_q <= arrival_q`.
+4. The transfer is a row hit (`extra = 0`) if `row` equals the bank's open row or `(bank, row)` is present in channel `ch`'s active list. Otherwise `extra = dram_row_miss_q16` and the bank's open row becomes `row`.
+5. It sets `tail[ch] = max(tail[ch], arrival_q) + extra + n * dram_service_q16`.
+6. When `dram_row_window > 0`: if `(bank, row)` is already in channel `ch`'s active list, remove it and append `(bank, row, tail[ch])` at the back. Otherwise, if the list has `dram_row_window` entries, remove the front entry, then append `(bank, row, tail[ch])` at the back.
+7. It returns `ceil(tail[ch] * l2_mhz / (core_mhz * 65536))` in L2 ticks.
 
 **Retry.** A rejection with tick `k` gives the earliest core cycle at which a new attempt can use that tick:
 
@@ -132,7 +137,7 @@ The port retries no earlier than that cycle.
 
 ## Lowered additions
 
-- **Profile record.** After the `profile` record, a `memory` record lists these integers in this order: `l2_mhz`, `l2_partitions`, `l2_sets`, `l2_ways`, `l2_mshrs`, `l2_merge_limit`, `l2_lookup_queue`, `l2_hash` (0 for linear, 1 for xor7), `dram_channels`, `rop_cycles`, `return_cycles`, `dram_latency_q16`, `dram_service_q16`, `sm_sectors_per_cycle`, `sm_queue_sectors`, `l2_writeback_entries`, `dram_banks`, `dram_row_bytes` and `dram_row_miss_q16`. `dram_mhz` is descriptive and not lowered.
+- **Profile record.** After the `profile` record, a `memory` record lists these 21 integers in this order: `l2_mhz`, `l2_partitions`, `l2_sets`, `l2_ways`, `l2_mshrs`, `l2_merge_limit`, `l2_lookup_queue`, `l2_hash` (0 for linear, 1 for xor7), `dram_channels`, `rop_cycles`, `return_cycles`, `dram_latency_q16`, `dram_service_q16`, `sm_sector_q16`, `sm_line_q16`, `sm_queue_sectors`, `l2_writeback_entries`, `dram_banks`, `dram_row_bytes`, `dram_row_miss_q16` and `dram_row_window`. `dram_mhz` is descriptive and not lowered.
 - **Buffers.** After the units, `buffers <B>` is followed by B `buffer <base> <bytes>` records, indexed in sorted buffer-ID order.
 - **Ops.** Kinds 4 (`load`) and 5 (`store`) use `a = unit`, `b = buffer`, `c = token slot or -1` and `d = 0`, with `after` as deps. Each is followed by one `mem <bytes> <lanes> <offset> <cta> <warp> <lane> <depth D> <c_1> ... <c_D>` record, where D equals the op's loop nesting depth.
 - **Integer bounds.** Integers in `buffer` and `mem` records may reach `2^47` in magnitude. All other bounds are unchanged.

@@ -50,7 +50,7 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "l2_partitions": ("count", "int", 1, MAX_INT32),
     "l2_sets": ("count", "int", 1, MAX_INT32),
     "l2_ways": ("count", "int", 1, 31),
-    "l2_mshrs": ("count", "int", 1, 255),
+    "l2_mshrs": ("count", "int", 1, 1024),
     "l2_merge_limit": ("count", "int", 1, MAX_INT32),
     "l2_lookup_queue": ("count", "int", 1, MAX_INT32),
     "l2_hash": ("policy", "l2_hash", None, None),
@@ -59,12 +59,14 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "return_cycles": ("cycles", "int", 0, MAX_INT32),
     "dram_latency_q16": ("q16_cycles", "int", 0, MAX_INT32),
     "dram_service_q16": ("q16_cycles", "int", 0, MAX_INT32),
-    "sm_sectors_per_cycle": ("count", "int", 1, MAX_INT32),
+    "sm_sector_q16": ("q16_cycles", "int", 1, MAX_INT32),
+    "sm_line_q16": ("q16_cycles", "int", 0, MAX_INT32),
     "sm_queue_sectors": ("count", "int", 32, MAX_INT32),
     "l2_writeback_entries": ("count", "int", 4, MAX_INT32),
     "dram_banks": ("count", "int", 1, MAX_INT32),
     "dram_row_bytes": ("bytes", "int", 128, MAX_INT32),
     "dram_row_miss_q16": ("q16_cycles", "int", 0, MAX_INT32),
+    "dram_row_window": ("count", "int", 0, 1024),
 }
 
 _EXPECTED_PROFILE_KEYS = frozenset(_PROFILE_SPEC)
@@ -183,12 +185,14 @@ class BoardProfile:
     return_cycles: int
     dram_latency_q16: int
     dram_service_q16: int
-    sm_sectors_per_cycle: int
+    sm_sector_q16: int
+    sm_line_q16: int
     sm_queue_sectors: int
     l2_writeback_entries: int
     dram_banks: int
     dram_row_bytes: int
     dram_row_miss_q16: int
+    dram_row_window: int
     raw: dict[str, Any]
     digest: str
 
@@ -374,12 +378,14 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         return_cycles=values["return_cycles"],
         dram_latency_q16=values["dram_latency_q16"],
         dram_service_q16=values["dram_service_q16"],
-        sm_sectors_per_cycle=values["sm_sectors_per_cycle"],
+        sm_sector_q16=values["sm_sector_q16"],
+        sm_line_q16=values["sm_line_q16"],
         sm_queue_sectors=values["sm_queue_sectors"],
         l2_writeback_entries=values["l2_writeback_entries"],
         dram_banks=values["dram_banks"],
         dram_row_bytes=values["dram_row_bytes"],
         dram_row_miss_q16=values["dram_row_miss_q16"],
+        dram_row_window=values["dram_row_window"],
         raw=dict(profile_obj),
         digest=digest_hex,
     )

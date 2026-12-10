@@ -69,12 +69,14 @@ def _make_synthetic_profile() -> dict[str, object]:
         "return_cycles": _entry(10, "cycles"),
         "dram_latency_q16": _entry(100 * 65536, "q16_cycles"),
         "dram_service_q16": _entry(2 * 65536, "q16_cycles"),
-        "sm_sectors_per_cycle": _entry(2, "count"),
+        "sm_sector_q16": _entry(32768, "q16_cycles"),
+        "sm_line_q16": _entry(16384, "q16_cycles"),
         "sm_queue_sectors": _entry(64, "count"),
         "l2_writeback_entries": _entry(4, "count"),
         "dram_banks": _entry(16, "count"),
         "dram_row_bytes": _entry(1024, "bytes"),
         "dram_row_miss_q16": _entry(5 * 65536, "q16_cycles"),
+        "dram_row_window": _entry(8, "count"),
     }
 
 

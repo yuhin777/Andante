@@ -26,7 +26,10 @@ from .engine_fixtures import (
     fixture_mem_dirty_partial_sector_writeback,
     fixture_mem_dram_bank_interleave_pair,
     fixture_mem_dram_row_hit_vs_miss_pair,
+    fixture_mem_dram_row_window_interleave_pair,
     fixture_mem_hit_after_miss,
+    fixture_mem_l2_mshrs_512,
+    fixture_mem_sm_line_q16_pair,
     fixture_mem_writeback_entries_retry,
     fixture_mem_xor7_vs_linear_pair,
     fixture_mixed_template_partition_placement,
@@ -539,7 +542,7 @@ def _generate_random_legal_case(
         l2_partitions=l2_partitions,
         l2_sets=l2_sets,
         l2_ways=rng.randint(1, 2),
-        l2_mshrs=rng.randint(1, 3),
+        l2_mshrs=rng.choice([256, 300, 512, 1024]) if rng.random() < 0.08 else rng.randint(1, 3),
         l2_merge_limit=rng.randint(1, 3),
         l2_lookup_queue=rng.randint(1, 3),
         l2_hash=l2_hash,
@@ -548,12 +551,18 @@ def _generate_random_legal_case(
         return_cycles=rng.randint(0, 2),
         dram_latency_q16=rng.randint(0, 6) * 65536 + rng.choice([0, 1, 32768]),
         dram_service_q16=rng.randint(0, 2) * 65536 + rng.choice([0, 16384]),
-        sm_sectors_per_cycle=1 if wide_mem_mode else rng.randint(1, 4),
+        sm_sector_q16=(
+            rng.choice([4096, 16384, 65536, 90000])
+            if wide_mem_mode
+            else rng.choice([8192, 16384, 32768, 45000, 65536, 90000, 140000])
+        ),
+        sm_line_q16=rng.choice([0, 0, 16384, 32768, 90000]),
         sm_queue_sectors=32 if wide_mem_mode else rng.choice([32, 36]),
         l2_writeback_entries=rng.choice([4, 5, 8, 16]),
         dram_banks=rng.choice([1, 2, 4]),
         dram_row_bytes=rng.choice([128, 256, 512, 1024]),
         dram_row_miss_q16=rng.choice([0, 4 * 65536, 10 * 65536 + 12345]),
+        dram_row_window=rng.choice([0, 0, 1, 2, 4, 8]),
     )
 
     num_bufs = rng.randint(1, 3)
@@ -722,12 +731,14 @@ class TestL2AddressMapping(unittest.TestCase):
             return_cycles=0,
             dram_latency_q16=0,
             dram_service_q16=0,
-            sm_sectors_per_cycle=4,
+            sm_sector_q16=16384,
+            sm_line_q16=0,
             sm_queue_sectors=32,
             l2_writeback_entries=16,
             dram_banks=1,
             dram_row_bytes=256,
             dram_row_miss_q16=0,
+            dram_row_window=0,
         )
 
     def test_linear_mapping_spot_checks(self) -> None:
@@ -948,6 +959,9 @@ class TestLabelPermutationInvariance(unittest.TestCase):
             fixture_mem_writeback_entries_retry(),
             *fixture_mem_dram_bank_interleave_pair(),
             *fixture_mem_xor7_vs_linear_pair(),
+            *fixture_mem_sm_line_q16_pair(),
+            *fixture_mem_dram_row_window_interleave_pair(),
+            fixture_mem_l2_mshrs_512(),
         ]
 
     def test_label_and_id_renaming_invariance_reference(self) -> None:
@@ -1135,23 +1149,31 @@ class TestErrorsAndDeadlock(unittest.TestCase):
             # v2/v3 memory-record and buffer/mem corruptions
             ("missing_memory_record", "\n".join([valid_lines[0], valid_lines[1], *valid_lines[3:]]) + "\n"),
             ("short_memory_record_15", "\n".join([valid_lines[0], valid_lines[1], " ".join(valid_lines[2].split(" ")[:16]), *valid_lines[3:]]) + "\n"),
+            ("short_memory_record_19", "\n".join([valid_lines[0], valid_lines[1], " ".join(valid_lines[2].split(" ")[:20]), *valid_lines[3:]]) + "\n"),
+            ("long_memory_record_22", "\n".join([valid_lines[0], valid_lines[1], valid_lines[2] + " 0", *valid_lines[3:]]) + "\n"),
             ("bad_l2_mhz_low", replace_mem_field(0, 99)),
             ("l2_partitions_not_pow2", replace_mem_field(1, 3)),
             ("l2_sets_not_pow2", replace_mem_field(2, 5)),
             ("l2_ways_gt_31", replace_mem_field(3, 32)),
-            ("l2_mshrs_gt_255", replace_mem_field(4, 256)),
+            ("l2_mshrs_0", replace_mem_field(4, 0)),
+            ("l2_mshrs_1025", replace_mem_field(4, 1025)),
             ("l2_merge_limit_0", replace_mem_field(5, 0)),
             ("l2_lookup_queue_0", replace_mem_field(6, 0)),
             ("xor7_wrong_geometry", replace_mem_field(7, 1)),
             ("dram_channels_0", replace_mem_field(8, 0)),
             ("negative_rop_cycles", replace_mem_field(9, -1)),
             ("negative_dram_latency_q16", replace_mem_field(11, -1)),
-            ("sm_queue_lt_32", replace_mem_field(14, 31)),
-            ("l2_writeback_entries_3", replace_mem_field(15, 3)),
-            ("dram_banks_0", replace_mem_field(16, 0)),
-            ("dram_row_bytes_64", replace_mem_field(17, 64)),
-            ("dram_row_bytes_384", replace_mem_field(17, 384)),
-            ("negative_dram_row_miss_q16", replace_mem_field(18, -1)),
+            ("sm_sector_q16_0", replace_mem_field(13, 0)),
+            ("sm_sector_q16_neg", replace_mem_field(13, -1)),
+            ("sm_line_q16_neg", replace_mem_field(14, -1)),
+            ("sm_queue_lt_32", replace_mem_field(15, 31)),
+            ("l2_writeback_entries_3", replace_mem_field(16, 3)),
+            ("dram_banks_0", replace_mem_field(17, 0)),
+            ("dram_row_bytes_64", replace_mem_field(18, 64)),
+            ("dram_row_bytes_384", replace_mem_field(18, 384)),
+            ("negative_dram_row_miss_q16", replace_mem_field(19, -1)),
+            ("dram_row_window_neg", replace_mem_field(20, -1)),
+            ("dram_row_window_1025", replace_mem_field(20, 1025)),
             ("buffer_unaligned_base", mem_sample.replace("buffer 0 256", "buffer 128 256")),
             ("buffer_zero_bytes", mem_sample.replace("buffer 0 256", "buffer 0 0")),
             ("buffer_exceeds_2_47", mem_sample.replace("buffer 0 256", f"buffer {1 << 47} 256")),
@@ -1313,24 +1335,8 @@ class TestScalingBoundedMemory(unittest.TestCase):
         )
 
     def test_max_int32_dram_banks_no_oom(self) -> None:
-        """Large dram_banks / dram_channels (up to 2^31-1) must not trigger eager OOM."""
+        """Large dram_banks / dram_channels (up to 2^31-1) with row window must not trigger eager OOM."""
         max_i32 = (1 << 31) - 1
-        profile = make_profile(
-            sms=1,
-            partitions_per_sm=1,
-            l2_partitions=1,
-            l2_sets=1,
-            l2_ways=1,
-            l2_mshrs=1,
-            rop_cycles=0,
-            return_cycles=0,
-            dram_channels=max_i32,
-            dram_banks=max_i32,
-            dram_row_bytes=256,
-            dram_latency_q16=4 * 65536,
-            dram_service_q16=0,
-            dram_row_miss_q16=2 * 65536,
-        )
         plan = make_plan(
             buffers={"buf": make_buffer(0, 256)},
             templates={
@@ -1340,15 +1346,33 @@ class TestScalingBoundedMemory(unittest.TestCase):
             },
             grids=[make_grid("g0", "T")],
         )
-        lowered = lower_fixture(plan, profile)
-        ref_out = ref_run(lowered)
-        self.assertEqual(ref_out["cycles"], 11)
-
         _require_cpp(self)
         with TemporaryDirectory() as tmp:
-            proc = _run_cpp_cli("run", lowered, Path(tmp), "max_banks.lowered")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(proc.stdout.rstrip("\n"), _compact_json(ref_out))
+            for row_win in (0, 1024):
+                with self.subTest(dram_row_window=row_win):
+                    profile = make_profile(
+                        sms=1,
+                        partitions_per_sm=1,
+                        l2_partitions=1,
+                        l2_sets=1,
+                        l2_ways=1,
+                        l2_mshrs=1,
+                        rop_cycles=0,
+                        return_cycles=0,
+                        dram_channels=max_i32,
+                        dram_banks=max_i32,
+                        dram_row_bytes=256,
+                        dram_latency_q16=4 * 65536,
+                        dram_service_q16=0,
+                        dram_row_miss_q16=2 * 65536,
+                        dram_row_window=row_win,
+                    )
+                    lowered = lower_fixture(plan, profile)
+                    ref_out = ref_run(lowered)
+                    self.assertEqual(ref_out["cycles"], 11)
+                    proc = _run_cpp_cli("run", lowered, Path(tmp), f"max_banks_w{row_win}.lowered")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout.rstrip("\n"), _compact_json(ref_out))
 
 
 if __name__ == "__main__":

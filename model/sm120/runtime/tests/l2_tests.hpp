@@ -175,7 +175,7 @@ inline void run_l2_cache_tests(int& failures) {
     { L2Config c; c.ways = 0; expect_invalid(c, "ways=0"); }
     { L2Config c; c.ways = 32; expect_invalid(c, "ways=32"); }
     { L2Config c; c.mshrs = 0; expect_invalid(c, "mshrs=0"); }
-    { L2Config c; c.mshrs = 256; expect_invalid(c, "mshrs=256"); }
+    { L2Config c; c.mshrs = 1025; expect_invalid(c, "mshrs=1025"); }
     { L2Config c; c.merge_limit = 0; expect_invalid(c, "merge_limit=0"); }
     { L2Config c; c.lookup_queue = 0; expect_invalid(c, "lookup_queue=0"); }
     { L2Config c; c.dram_channels = 0; expect_invalid(c, "dram_channels=0"); }
@@ -185,6 +185,7 @@ inline void run_l2_cache_tests(int& failures) {
     { L2Config c; c.dram_banks = uint64_t{2147483648}; expect_invalid(c, "dram_banks>2^31-1"); }
     { L2Config c; c.dram_row_bytes = 64; expect_invalid(c, "dram_row_bytes<128"); }
     { L2Config c; c.dram_row_bytes = 384; expect_invalid(c, "dram_row_bytes not pow2"); }
+    { L2Config c; c.dram_row_window = 1025; expect_invalid(c, "dram_row_window>1024"); }
     { L2Config c; c.core_mhz = 99; expect_invalid(c, "core_mhz=99"); }
     { L2Config c; c.l2_mhz = 5001; expect_invalid(c, "l2_mhz=5001"); }
     { L2Config c; c.hash = L2Hash::Xor7; c.partitions = 64; expect_invalid(c, "xor7 parts!=128"); }
@@ -327,6 +328,60 @@ inline void run_l2_cache_tests(int& failures) {
     const Answer a2 = rc.access(a1.ready, 128, false); // bank 0 row 0 HIT -> ready 88
     l2_check(a0.ready == uint64_t{36} && a1.ready == uint64_t{72} && a2.ready == uint64_t{88},
              "dram bank interleaving preserves bank 0 row 0 open", failures);
+
+    // 6. l2_mshrs = 512 (> 255) works with uint16_t Line::slot[4] without truncating >= 256.
+    L2Config m512 = tiny;
+    m512.ways = 16;
+    m512.sets = 64;
+    m512.mshrs = 512;
+    m512.merge_limit = 2;
+    m512.lookup_queue = 512;
+    m512.dram_latency_q16 = uint64_t{500} * uint64_t{65536};
+    L2Cache cm512(m512);
+    for (uint64_t idx = 0; idx < 300; ++idx) {
+      l2_check(cm512.access(0, idx * uint64_t{128}, false).outcome == Outcome::Miss,
+               "l2_mshrs=512 > 255 misses cleanly", failures);
+    }
+    l2_check(cm512.dram_reads() == uint64_t{300}, "l2_mshrs=512 dram_reads=300", failures);
+    l2_check(cm512.access(0, uint64_t{256} * uint64_t{128}, false).outcome == Outcome::Merge,
+             "mshr 256 second reader merges", failures);
+    l2_check(cm512.access(0, uint64_t{256} * uint64_t{128}, false).outcome == Outcome::Retry,
+             "mshr 256 third reader retries at merge_limit=2", failures);
+    l2_check(cm512.access(0, uint64_t{0}, false).outcome == Outcome::Merge,
+             "mshr 0 untouched when mshr 256 saturates (no uint8 truncation)", failures);
+
+    // 7. Huge dram_channels and dram_banks (2^31-1) use sparse storage cleanly without OOM.
+    L2Config sparse_cfg = tiny;
+    sparse_cfg.dram_channels = uint64_t{2147483647};
+    sparse_cfg.dram_banks = uint64_t{2147483647};
+    L2Cache sp(sparse_cfg);
+    l2_check(sp.access(0, 0, false).outcome == Outcome::Miss, "sparse 2^31-1 channel/bank works", failures);
+
+    // 8. DRAM FR-FCFS row_window batching and expiry after idle.
+    L2Config fw = tiny;
+    fw.ways = 4;
+    fw.dram_banks = 1;
+    fw.dram_row_bytes = 256;
+    fw.dram_latency_q16 = uint64_t{10} * uint64_t{65536};
+    fw.dram_service_q16 = uint64_t{20} * uint64_t{65536};
+    fw.dram_row_miss_q16 = uint64_t{30} * uint64_t{65536};
+    fw.dram_row_window = 0;
+    L2Cache f0(fw);
+    f0.access(0, 0, false);   // row 0 miss -> ready 64
+    f0.access(1, 256, false); // row 1 miss -> ready 114
+    l2_check(f0.access(2, 128, false).ready == uint64_t{164},
+             "dram_row_window=0 pays miss (+30)", failures);
+
+    fw.dram_row_window = 2;
+    L2Cache f2(fw);
+    f2.access(0, 0, false);   // row 0 miss -> ready 64, active=[(0,0,62)]
+    f2.access(1, 256, false); // row 1 miss -> ready 114, active=[(0,0,62),(0,1,112)]
+    const Answer fw_hit = f2.access(2, 128, false);
+    l2_check(fw_hit.ready == uint64_t{134},
+             "dram_row_window=2 hits active row 0 (ready=134)", failures);
+    // After idle past 132 (cycle 134 -> arrival_q=146 > 132), active list prunes and row 0 misses!
+    l2_check(f2.access(134, 64, false).ready == uint64_t{198},
+             "dram_row_window=2 expires active rows after idle", failures);
   }
 }
 

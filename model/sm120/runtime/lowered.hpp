@@ -69,12 +69,14 @@ struct MemoryProfile {
   int64_t return_cycles = 0;
   int64_t dram_latency_q16 = 0;
   int64_t dram_service_q16 = 0;
-  int64_t sm_sectors_per_cycle = 0;
+  int64_t sm_sector_q16 = 0;
+  int64_t sm_line_q16 = 0;
   int64_t sm_queue_sectors = 0;
   int64_t l2_writeback_entries = 0;
   int64_t dram_banks = 0;
   int64_t dram_row_bytes = 0;
   int64_t dram_row_miss_q16 = 0;
+  int64_t dram_row_window = 0;
 };
 
 struct UnitSpec {

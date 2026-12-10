@@ -12,6 +12,7 @@ namespace {
 
 constexpr uint64_t kQ16Scale = uint64_t{65536};
 constexpr uint64_t kNoOpenRow = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t kFlatChannelCap = uint64_t{65536};
 constexpr uint64_t kFlatBankCap = uint64_t{1048576};
 
 bool is_pow2_u64(uint64_t x) {
@@ -75,8 +76,8 @@ bool L2Cache::validate_config(const L2Config& cfg, std::string& err) {
     err = "l2_ways must be in [1, 31]";
     return false;
   }
-  if (cfg.mshrs < 1 || cfg.mshrs > 255) {
-    err = "l2_mshrs must be in [1, 255]";
+  if (cfg.mshrs < 1 || cfg.mshrs > uint64_t{1024}) {
+    err = "l2_mshrs must be in [1, 1024]";
     return false;
   }
   if (cfg.merge_limit < 1) {
@@ -103,6 +104,10 @@ bool L2Cache::validate_config(const L2Config& cfg, std::string& err) {
     err = "dram_row_bytes must be a power of two >= 128";
     return false;
   }
+  if (cfg.dram_row_window > uint64_t{1024}) {
+    err = "dram_row_window must be in [0, 1024]";
+    return false;
+  }
   if (cfg.hash == L2Hash::Xor7 && (cfg.partitions != 128 || cfg.sets != 256)) {
     err = "xor7 hash requires 128 l2_partitions and 256 l2_sets";
     return false;
@@ -120,7 +125,12 @@ L2Cache::L2Cache(const L2Config& cfg) : cfg_(cfg) {
                Set(static_cast<uint32_t>(cfg_.ways)));
   parts_.resize(static_cast<std::size_t>(cfg_.partitions),
                 PartitionState(static_cast<uint32_t>(cfg_.mshrs)));
-  channels_.assign(static_cast<std::size_t>(cfg_.dram_channels), uint64_t{0});
+  if (cfg_.dram_channels <= kFlatChannelCap) {
+    use_flat_channels_ = true;
+    flat_channels_.resize(static_cast<std::size_t>(cfg_.dram_channels));
+  } else {
+    use_flat_channels_ = false;
+  }
   if (cfg_.dram_channels <= kFlatBankCap &&
       cfg_.dram_banks <= kFlatBankCap / cfg_.dram_channels) {
     use_flat_banks_ = true;
@@ -192,6 +202,13 @@ uint32_t L2Cache::channel_of(uint32_t partition) const {
                                cfg_.partitions);
 }
 
+L2Cache::ChannelState& L2Cache::channel_state(uint32_t ch) {
+  if (use_flat_channels_) {
+    return flat_channels_[ch];
+  }
+  return sparse_channels_[ch];
+}
+
 uint64_t& L2Cache::open_row_ref(uint32_t ch, uint64_t bank) {
   if (use_flat_banks_) {
     const std::size_t idx = static_cast<std::size_t>(ch) * static_cast<std::size_t>(cfg_.dram_banks) +
@@ -212,15 +229,47 @@ uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, 
   const uint64_t block = addr / cfg_.dram_row_bytes;
   const uint64_t bank = block % cfg_.dram_banks;
   const uint64_t row = block / cfg_.dram_banks;
+
+  ChannelState& cs = channel_state(ch);
+  bool in_active = false;
+  std::size_t active_idx = 0;
+  if (cfg_.dram_row_window > uint64_t{0}) {
+    std::size_t write_idx = 0;
+    for (std::size_t i = 0; i < cs.active_rows.size(); ++i) {
+      if (cs.active_rows[i].done_q > arrival_q) {
+        cs.active_rows[write_idx] = cs.active_rows[i];
+        if (cs.active_rows[write_idx].bank == bank && cs.active_rows[write_idx].row == row) {
+          in_active = true;
+          active_idx = write_idx;
+        }
+        ++write_idx;
+      }
+    }
+    cs.active_rows.resize(write_idx);
+  }
+
   uint64_t& open = open_row_ref(ch, bank);
   uint64_t extra = uint64_t{0};
-  if (open != row) {
+  if (open == row || in_active) {
+    extra = uint64_t{0};
+  } else {
     extra = cfg_.dram_row_miss_q16;
     open = row;
   }
-  uint64_t& tail = channels_[ch];
-  tail = std::max<uint64_t>(tail, arrival_q) + extra + sectors * cfg_.dram_service_q16;
-  return mul_ceil_div(tail, cfg_.l2_mhz, cfg_.core_mhz * kQ16Scale);
+
+  cs.tail = std::max<uint64_t>(cs.tail, arrival_q) + extra + sectors * cfg_.dram_service_q16;
+
+  if (cfg_.dram_row_window > uint64_t{0}) {
+    if (in_active) {
+      cs.active_rows.erase(cs.active_rows.begin() +
+                           static_cast<std::ptrdiff_t>(active_idx));
+    } else if (cs.active_rows.size() == static_cast<std::size_t>(cfg_.dram_row_window)) {
+      cs.active_rows.erase(cs.active_rows.begin());
+    }
+    cs.active_rows.push_back(ActiveRow{bank, row, cs.tail});
+  }
+
+  return mul_ceil_div(cs.tail, cfg_.l2_mhz, cfg_.core_mhz * kQ16Scale);
 }
 
 Answer L2Cache::make_retry(uint64_t now, uint64_t tick) const {
@@ -389,7 +438,7 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
     line.fill[s] = f;
     line.pending_until[s] = f;
     line.written_mask[s] = 0u;
-    line.slot[s] = static_cast<uint8_t>(mshr_id);
+    line.slot[s] = static_cast<uint16_t>(mshr_id);
     part.cursor = (mshr_id + 1u == cfg_.mshrs) ? 0u : (mshr_id + 1u);
     part.mshr[mshr_id] = Mshr{};
   }

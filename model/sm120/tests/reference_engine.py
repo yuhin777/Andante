@@ -84,12 +84,14 @@ class LoweredMemory:
     return_cycles: int
     dram_latency_q16: int
     dram_service_q16: int
-    sm_sectors_per_cycle: int
+    sm_sector_q16: int
+    sm_line_q16: int
     sm_queue_sectors: int
     l2_writeback_entries: int
     dram_banks: int
     dram_row_bytes: int
     dram_row_miss_q16: int
+    dram_row_window: int
 
 
 @dataclass(frozen=True)
@@ -498,7 +500,7 @@ def parse_lowered(text: str) -> LoweredPlan:
         )
 
     ln, mem_line = next_line()
-    mf = _parse_fixed_ints(mem_line, "memory", 19, ln)
+    mf = _parse_fixed_ints(mem_line, "memory", 21, ln)
     memory = LoweredMemory(
         l2_mhz=mf[0],
         l2_partitions=mf[1],
@@ -513,12 +515,14 @@ def parse_lowered(text: str) -> LoweredPlan:
         return_cycles=mf[10],
         dram_latency_q16=mf[11],
         dram_service_q16=mf[12],
-        sm_sectors_per_cycle=mf[13],
-        sm_queue_sectors=mf[14],
-        l2_writeback_entries=mf[15],
-        dram_banks=mf[16],
-        dram_row_bytes=mf[17],
-        dram_row_miss_q16=mf[18],
+        sm_sector_q16=mf[13],
+        sm_line_q16=mf[14],
+        sm_queue_sectors=mf[15],
+        l2_writeback_entries=mf[16],
+        dram_banks=mf[17],
+        dram_row_bytes=mf[18],
+        dram_row_miss_q16=mf[19],
+        dram_row_window=mf[20],
     )
     if not (100 <= memory.l2_mhz <= 5000):
         raise EngineError(f"l2_mhz {memory.l2_mhz} out of range [100, 5000]")
@@ -528,13 +532,13 @@ def parse_lowered(text: str) -> LoweredPlan:
         raise EngineError(f"l2_sets must be a power of two, got {memory.l2_sets}")
     if not (1 <= memory.l2_ways <= 31):
         raise EngineError(f"l2_ways {memory.l2_ways} out of range [1, 31]")
-    if not (1 <= memory.l2_mshrs <= 255):
-        raise EngineError(f"l2_mshrs {memory.l2_mshrs} out of range [1, 255]")
+    if not (1 <= memory.l2_mshrs <= 1024):
+        raise EngineError(f"l2_mshrs {memory.l2_mshrs} out of range [1, 1024]")
     for name, val in (
         ("l2_merge_limit", memory.l2_merge_limit),
         ("l2_lookup_queue", memory.l2_lookup_queue),
         ("dram_channels", memory.dram_channels),
-        ("sm_sectors_per_cycle", memory.sm_sectors_per_cycle),
+        ("sm_sector_q16", memory.sm_sector_q16),
         ("dram_banks", memory.dram_banks),
     ):
         if val < 1:
@@ -544,10 +548,15 @@ def parse_lowered(text: str) -> LoweredPlan:
         ("return_cycles", memory.return_cycles),
         ("dram_latency_q16", memory.dram_latency_q16),
         ("dram_service_q16", memory.dram_service_q16),
+        ("sm_line_q16", memory.sm_line_q16),
         ("dram_row_miss_q16", memory.dram_row_miss_q16),
     ):
         if val < 0:
             raise EngineError(f"Memory field {name} must be >= 0, got {val}")
+    if not (0 <= memory.dram_row_window <= 1024):
+        raise EngineError(
+            f"dram_row_window {memory.dram_row_window} out of range [0, 1024]"
+        )
     if memory.sm_queue_sectors < 32:
         raise EngineError(f"sm_queue_sectors must be >= 32, got {memory.sm_queue_sectors}")
     if memory.l2_writeback_entries < 4:
@@ -972,6 +981,7 @@ class _L2Subsystem:
         ]
         self.channel_tail: dict[int, int] = {}
         self.open_rows: dict[tuple[int, int], int] = {}
+        self.channel_active_rows: dict[int, list[tuple[int, int, int]]] = {}
         self.l2_hits = 0
         self.l2_merges = 0
         self.l2_misses = 0
@@ -997,13 +1007,33 @@ class _L2Subsystem:
         bank = (addr // self.mem.dram_row_bytes) % self.mem.dram_banks
         row = addr // (self.mem.dram_row_bytes * self.mem.dram_banks)
         key = (ch, bank)
-        if self.open_rows.get(key) != row:
+        active = self.channel_active_rows.get(ch)
+        if active:
+            active = [entry for entry in active if entry[2] > arrival_q]
+        else:
+            active = []
+        row_hit = self.open_rows.get(key) == row or any(
+            eb == bank and er == row for eb, er, _ in active
+        )
+        if row_hit:
+            extra = 0
+        else:
             extra = self.mem.dram_row_miss_q16
             self.open_rows[key] = row
-        else:
-            extra = 0
         tail = max(self.channel_tail.get(ch, 0), arrival_q) + extra + n * self.mem.dram_service_q16
         self.channel_tail[ch] = tail
+        if self.mem.dram_row_window > 0:
+            for idx, (eb, er, _) in enumerate(active):
+                if eb == bank and er == row:
+                    active.pop(idx)
+                    break
+            else:
+                if len(active) == self.mem.dram_row_window:
+                    active.pop(0)
+            active.append((bank, row, tail))
+            self.channel_active_rows[ch] = active
+        elif ch in self.channel_active_rows:
+            del self.channel_active_rows[ch]
         den = self.core_mhz * 65536
         return (tail * self.mem.l2_mhz + den - 1) // den
 
@@ -1232,8 +1262,9 @@ class _SMState:
     sm_unit_free_at: list[list[int]] = field(default_factory=list)
     part_unit_free_at: list[list[list[int]]] = field(default_factory=list)
     part_last_issued: list[tuple[int, int] | None] = field(default_factory=list)
-    port_fifo: deque[tuple[int, bool, int, _MemOpRequest]] = field(default_factory=deque)
+    port_fifo: deque[tuple[int, bool, int, bool, _MemOpRequest]] = field(default_factory=deque)
     port_used_sectors: int = 0
+    port_next_q: int = 0
     port_retry_cycle: int = 0
 
 
@@ -1770,8 +1801,14 @@ def run(lowered_text: str) -> dict[str, Any]:
                             remaining_sectors=len(sorted_sectors),
                         )
                         is_write = op.kind == OP_STORE
+                        prev_line: int | None = None
                         for sec_addr in sorted_sectors:
-                            sm.port_fifo.append((sec_addr, is_write, sector_masks[sec_addr], mem_req))
+                            line_addr = sec_addr & ~127
+                            new_line = prev_line is None or line_addr != prev_line
+                            prev_line = line_addr
+                            sm.port_fifo.append(
+                                (sec_addr, is_write, sector_masks[sec_addr], new_line, mem_req)
+                            )
                         sm.port_used_sectors += len(sorted_sectors)
 
                         warp.pc += 1
@@ -1780,11 +1817,12 @@ def run(lowered_text: str) -> dict[str, Any]:
         # End of Phase 6: SM request ports run in SM index order.
         port_freed_slots = [0] * prof.sms
         for sm in sms:
-            if not sm.port_fifo or now < sm.port_retry_cycle:
-                continue
-            submitted = 0
-            while sm.port_fifo and submitted < mem_cfg.sm_sectors_per_cycle:
-                sec_addr, is_write, byte_mask, mem_req = sm.port_fifo[0]
+            while (
+                sm.port_fifo
+                and now >= sm.port_retry_cycle
+                and sm.port_next_q < (now + 1) * 65536
+            ):
+                sec_addr, is_write, byte_mask, new_line, mem_req = sm.port_fifo[0]
                 accepted, result_cycle = l2.access(sec_addr, is_write, byte_mask, now)
                 if not accepted:
                     retries_total += 1
@@ -1792,7 +1830,11 @@ def run(lowered_text: str) -> dict[str, Any]:
                     break
                 sm.port_fifo.popleft()
                 port_freed_slots[sm.index] += 1
-                submitted += 1
+                sm.port_next_q = (
+                    max(sm.port_next_q, now * 65536)
+                    + mem_cfg.sm_sector_q16
+                    + (mem_cfg.sm_line_q16 if new_line else 0)
+                )
                 if is_write:
                     store_sectors_total += 1
                 else:

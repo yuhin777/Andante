@@ -162,7 +162,7 @@ Every integer is at most `2^31 - 1`, except in `buffer` and `mem` records, which
 ```text
 andante.sm120.lowered.v3
 profile <core_mhz> <sms> <partitions> <warp_size> <max_threads_per_block> <max_blocks_per_sm> <max_warps_per_sm> <regs_per_sm> <max_regs_per_thread> <reg_alloc_unit> <smem_per_sm> <smem_per_block_optin> <smem_reserved_per_block> <smem_alloc_unit> <barriers_per_cta> <grid_launch_cycles> <cta_launch_cycles> <cta_dispatch_q16> <issue_per_partition> <barrier_release_cycles> <arbitration:0=oldest,1=round_robin> <barrier_cycles_per_warp> <graph_launch_cycles>
-memory <19 integers, see memory.md>
+memory <21 integers, see memory.md>
 interval <graph_launch:0|1>
 units <U>
 unit <scope:0=partition,1=sm> <count> <interval> <latency>            (U lines, unit index = line order)
