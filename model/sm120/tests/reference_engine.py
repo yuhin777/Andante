@@ -970,10 +970,8 @@ class _L2Subsystem:
             )
             for _ in range(mem.l2_partitions)
         ]
-        self.channel_tail: list[int] = [0] * mem.dram_channels
-        self.open_rows: list[list[int | None]] = [
-            [None] * mem.dram_banks for _ in range(mem.dram_channels)
-        ]
+        self.channel_tail: dict[int, int] = {}
+        self.open_rows: dict[tuple[int, int], int] = {}
         self.l2_hits = 0
         self.l2_merges = 0
         self.l2_misses = 0
@@ -998,12 +996,13 @@ class _L2Subsystem:
         )
         bank = (addr // self.mem.dram_row_bytes) % self.mem.dram_banks
         row = addr // (self.mem.dram_row_bytes * self.mem.dram_banks)
-        if self.open_rows[ch][bank] != row:
+        key = (ch, bank)
+        if self.open_rows.get(key) != row:
             extra = self.mem.dram_row_miss_q16
-            self.open_rows[ch][bank] = row
+            self.open_rows[key] = row
         else:
             extra = 0
-        tail = max(self.channel_tail[ch], arrival_q) + extra + n * self.mem.dram_service_q16
+        tail = max(self.channel_tail.get(ch, 0), arrival_q) + extra + n * self.mem.dram_service_q16
         self.channel_tail[ch] = tail
         den = self.core_mhz * 65536
         return (tail * self.mem.l2_mhz + den - 1) // den

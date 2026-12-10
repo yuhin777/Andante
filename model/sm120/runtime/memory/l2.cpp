@@ -87,16 +87,16 @@ bool L2Cache::validate_config(const L2Config& cfg, std::string& err) {
     err = "l2_lookup_queue must be >= 1";
     return false;
   }
-  if (cfg.dram_channels < 1) {
-    err = "dram_channels must be >= 1";
+  if (cfg.dram_channels < 1 || cfg.dram_channels > uint64_t{2147483647}) {
+    err = "dram_channels must be in [1, 2^31 - 1]";
     return false;
   }
   if (cfg.writeback_entries < 4) {
     err = "l2_writeback_entries must be >= 4";
     return false;
   }
-  if (cfg.dram_banks < 1) {
-    err = "dram_banks must be >= 1";
+  if (cfg.dram_banks < 1 || cfg.dram_banks > uint64_t{2147483647}) {
+    err = "dram_banks must be in [1, 2^31 - 1]";
     return false;
   }
   if (!is_pow2_u64(cfg.dram_row_bytes) || cfg.dram_row_bytes < uint64_t{128}) {

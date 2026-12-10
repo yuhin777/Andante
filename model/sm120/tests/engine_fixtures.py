@@ -447,7 +447,7 @@ def fixture_wave_break_small_pair() -> list[FixtureCase]:
 def fixture_wave_break_170sm_pair() -> list[FixtureCase]:
     """Real 170-SM wave break: occupancy=1, single-warp CTAs, 168 vs 172 CTAs.
 
-    Hand derivation (sms=170, max_blocks_per_sm=1, cta_dispatch_per_cycle=256, program=[issue u0 n=4]):
+    Hand derivation (sms=170, max_blocks_per_sm=1, cta_dispatch_q16=256, program=[issue u0 n=4]):
     - 168 CTAs: all 168 admit at cycle 0 (SM 0..167), issue 0..3, retire at cycle 4 -> cycles=4.
     - 172 CTAs: 170 admit at cycle 0 (SM 0..169), issue 0..3, retire at cycle 4;
       remaining 2 admit at cycle 5 (SM 0..1), issue 5..8, retire at cycle 9 -> cycles=9.
@@ -1068,10 +1068,10 @@ def fixture_cross_stream_and_same_stream() -> FixtureCase:
     return FixtureCase("cross_stream_and_same_stream", plan, profile, expected)
 
 
-def fixture_cta_dispatch_per_cycle() -> FixtureCase:
-    """Device cta_dispatch_per_cycle throttles admission across 4 SMs.
+def fixture_cta_dispatch_q16() -> FixtureCase:
+    """Device cta_dispatch_q16=32768 (2 CTAs/cycle) throttles admission across 4 SMs.
 
-    Hand derivation (sms=4, max_blocks_per_sm=2, cta_dispatch_per_cycle=2, program=[issue u0 n=3], ctas=5):
+    Hand derivation (sms=4, max_blocks_per_sm=2, cta_dispatch_q16=32768, program=[issue u0 n=3], ctas=5):
     - Cycle 0: CTAs 0, 1 admit SM 0, SM 1; issue g1.
     - Cycle 1: CTAs 2, 3 admit SM 2, SM 3 (resident=4); 0,1 issue g2; 2,3 issue g1.
     - Cycle 2: CTA 4 admits SM 0 (resident=5 = peak!); 0,1 finish; 2,3 issue g2; 4 issues g1.
@@ -1081,7 +1081,7 @@ def fixture_cta_dispatch_per_cycle() -> FixtureCase:
     """
     profile = make_profile(sms=4, max_blocks_per_sm=2, cta_dispatch_q16=32768)
     plan = make_plan(
-        labels={"case": "cta_dispatch_per_cycle"},
+        labels={"case": "cta_dispatch_q16"},
         templates={"T": make_template(roles=[make_role(1, [op_issue("u0", n=3)])])},
         grids=[make_grid("g0", "T", ctas=5)],
     )
@@ -1092,7 +1092,7 @@ def fixture_cta_dispatch_per_cycle() -> FixtureCase:
         ctas_per_sm=[2, 1, 1, 1],
         peak_resident_ctas=5,
     )
-    return FixtureCase("cta_dispatch_per_cycle", plan, profile, expected)
+    return FixtureCase("cta_dispatch_q16", plan, profile, expected)
 
 
 def fixture_grid_and_cta_launch_cycles() -> FixtureCase:
@@ -1198,7 +1198,7 @@ def fixture_deadlock_barrier_mismatch() -> FixtureCase:
 def fixture_deadlock_throttled_dispatch_1grid() -> FixtureCase:
     """Throttled dispatch deadlock (1 grid, 2 CTAs): un-admittable CTA 1 must report deadlock at cycle 0.
 
-    Profile: sms=1, max_blocks_per_sm=1, cta_dispatch_per_cycle=1, launch delays 0.
+    Profile: sms=1, max_blocks_per_sm=1, cta_dispatch_q16=65536, launch delays 0.
     Template: 64 threads, Role 0 [barrier(0, 2)], Role 1 [].
     Cycle 0: CTA 0 admits on SM 0 (blocks_used=1), Role 0 blocks at barrier 0, Role 1 finishes.
     CTA 1 cannot admit because SM 0 is full; no future events remain -> deadlock at cycle 0.
@@ -1264,7 +1264,7 @@ def fixture_per_partition_regs_pair() -> list[FixtureCase]:
     """Distinguish per-partition register allocation from an SM-wide register pool.
 
     Profile: sms=1, partitions_per_sm=4, regs_per_sm=65536 (16384/partition), reg_alloc_unit=256,
-    max_regs_per_thread=256, max_blocks_per_sm=32, max_warps_per_sm=48, cta_dispatch_per_cycle=32.
+    max_regs_per_thread=256, max_blocks_per_sm=32, max_warps_per_sm=48, cta_dispatch_q16=2048.
     - Case A (threads=96, regs_per_thread=96): 3 warps, reg_per_warp=3072.
       - SM-wide pool: floor(65536 / 9216) = 7 CTAs (7 CTAs would finish in 1 wave).
       - Per-partition: floor(4 * floor(16384 / 3072) / 3) = 20 // 3 = 6 CTAs!
@@ -2581,7 +2581,7 @@ def fixture_mem_dram_row_hit_vs_miss_pair() -> list[FixtureCase]:
 
 
 def fixture_mem_dram_bank_interleave_pair() -> list[FixtureCase]:
-    """Bank interleaving (bank 0, bank 1, bank 0) preserves open row 0 on bank 0 (46 vs 56 cycles)."""
+    """Bank interleaving (bank 0, bank 1, bank 0) preserves open row 0 on bank 0 (48 vs 58 cycles)."""
     profile = make_profile(
         sms=1,
         partitions_per_sm=1,
@@ -2658,7 +2658,7 @@ def all_valid_fixtures() -> list[FixtureCase]:
         fixture_loop_stale_completion(),
         *fixture_arbitration_pair(),
         fixture_cross_stream_and_same_stream(),
-        fixture_cta_dispatch_per_cycle(),
+        fixture_cta_dispatch_q16(),
         fixture_dispatch_q16_86000(),
         *fixture_dispatch_q16_32768_and_idle_gap(),
         fixture_grid_and_cta_launch_cycles(),

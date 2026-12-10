@@ -1312,6 +1312,44 @@ class TestScalingBoundedMemory(unittest.TestCase):
             f"Peak RSS grew excessively from 1k ({rss_1k}) to 100k ({rss_100k}) CTAs",
         )
 
+    def test_max_int32_dram_banks_no_oom(self) -> None:
+        """Large dram_banks / dram_channels (up to 2^31-1) must not trigger eager OOM."""
+        max_i32 = (1 << 31) - 1
+        profile = make_profile(
+            sms=1,
+            partitions_per_sm=1,
+            l2_partitions=1,
+            l2_sets=1,
+            l2_ways=1,
+            l2_mshrs=1,
+            rop_cycles=0,
+            return_cycles=0,
+            dram_channels=max_i32,
+            dram_banks=max_i32,
+            dram_row_bytes=256,
+            dram_latency_q16=4 * 65536,
+            dram_service_q16=0,
+            dram_row_miss_q16=2 * 65536,
+        )
+        plan = make_plan(
+            buffers={"buf": make_buffer(0, 256)},
+            templates={
+                "T": make_template(
+                    roles=[make_role(1, [op_load(bytes=4, lanes=1, address=make_address(), token="t0"), op_wait(["t0"])])]
+                )
+            },
+            grids=[make_grid("g0", "T")],
+        )
+        lowered = lower_fixture(plan, profile)
+        ref_out = ref_run(lowered)
+        self.assertEqual(ref_out["cycles"], 11)
+
+        _require_cpp(self)
+        with TemporaryDirectory() as tmp:
+            proc = _run_cpp_cli("run", lowered, Path(tmp), "max_banks.lowered")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.rstrip("\n"), _compact_json(ref_out))
+
 
 if __name__ == "__main__":
     unittest.main()
