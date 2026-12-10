@@ -22,6 +22,7 @@ rtl/openbpu4/baseline/openbpu4_divider.sv
 rtl/openbpu4/baseline/openbpu4_simt_fpu.sv
 rtl/openbpu4/baseline/openbpu4_lsu_decode.sv
 rtl/openbpu4/baseline/openbpu4_lsu_port.sv
+rtl/openbpu4/baseline/openbpu4_wb_arbiter.sv
 rtl/openbpu4/baseline/openbpu4_simt_core.sv
 rtl/openbpu4/baseline/openbpu4_amo.sv
 rtl/openbpu4/baseline/openbpu4_cmd_router.sv

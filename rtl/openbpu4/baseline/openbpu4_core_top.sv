@@ -108,7 +108,16 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic async_idle;
   logic memory_idle;
   logic dxa_store, idx_store;
-  assign perf_release_o = cta_close_ack;
+  assign perf_release_o = cta_close_ack && !abort_i;
+
+  // The launch aperture is static before the first instruction fetch.
+  // Keep two local consumers per hart instead of distributing bytes_q
+  // directly to every LSU lane and descriptor comparator in the cluster.
+  (* keep = "true" *) logic [63:0] simt_bytes_q, async_bytes_q;
+  always_ff @(posedge clk) begin
+    simt_bytes_q <= ddr_bytes_i;
+    async_bytes_q <= ddr_bytes_i;
+  end
   core_perf_t events;
   logic lsu_gmem_req_valid;
   logic lsu_gmem_req_ready;
@@ -125,10 +134,13 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .wdata_i(iram_preload_wdata_i), .fetch_i(fetch), .instr_o(instr)
   );
 
-  openbpu4_simt_core #(.HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX)) u_simt_core (
+  openbpu4_simt_core #(
+    .HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX), .SHARE_PES(DOT_P == 2)
+  ) u_simt_core (
     .clk,
     .rst_n,
-    .ddr_bytes_i,
+    .cancel_i(abort_i),
+    .ddr_bytes_i(simt_bytes_q),
     .req_valid,
     .req_ready,
     .req,
@@ -189,7 +201,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .idx_err_valid_o, .idx_fault_info_o, .idx_perf_o, .idx_totals_o,
     .clk,
     .rst_n,
-    .ddr_bytes_i,
+    .ddr_bytes_i(async_bytes_q),
     .req_valid,
     .req_ready,
     .req,
@@ -363,7 +375,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   assign lsu_gmem_rsp_ready = grant_i ? atomic_rsp_ready : simt_lsu_gmem_rsp_ready;
 
   openbpu4_counters u_counters (
-    .clk, .clear_i(counter_reset_i), .enable_i(rst_n), .cta_active_i(cta_active),
+    .clk, .clear_i(counter_reset_i), .enable_i(rst_n && !abort_i), .cta_active_i(cta_active),
     .events_i(events),
     .store_i(global_store_o), .totals_o(perf_counters_o), .snapshot_o(per_cta_snapshot_o)
   );

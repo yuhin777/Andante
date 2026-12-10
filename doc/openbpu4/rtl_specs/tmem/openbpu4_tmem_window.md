@@ -81,6 +81,8 @@ Because each `8`-lane warp maps to all `8` rows of a single row group `rg`, ever
 
 `openbpu4_cmd_router` performs all static legality checks (`SIMTMASK == 0xff`, operand uniformity, reserved-zero bits, `col <= 496` for `LD16`/`ST16` or `col <= 511` for `READ`) and `READ` validity (`valid_map_i[rg][col] == 1`, checked after any active-window stall clears) before asserting `win_cmd_valid`. Rejected instructions return `UINT32_MAX` directly from the router with zero state mutation and never enter `openbpu4_tmem_window`.
 
+Before presentation, SIMT combines these masks with its [live FP destinations](../simt/openbpu4_simt_fpu.md#signal-and-ownership-contract). LD16 and ST16 wait for older writers of f0..f15 through accepted writeback. An older FP reader has already captured its sources. After admission, a released column can be used while other columns are still busy. A stalled window or FP return keeps its own payload and reservation. Both arbitrate for the same single F port.
+
 Upon `win_cmd.fire`, the window updates per-warp scoreboards and executes as follows:
 
 1. **`win_freg_busy[7:0][15:0]`:**

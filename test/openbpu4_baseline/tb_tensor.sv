@@ -253,8 +253,12 @@ module tb_tensor
       @(negedge clk);
     end
     if (!win_active_o.busy || valid_map_o[3] != '0) $fatal(1, "ST16 ACK bypass");
-    @(negedge clk);
-    if (!win_drained_o || valid_map_o[3] != (512'hffff << 3)) $fatal(1, "ST16 release");
+    // Disjoint updates in one row on the same edge. Both cross a segment.
+    assert (mma_cmd_ready);
+    send_mma(0, 2, 3, 28, 0, 0);
+    if (!win_drained_o || valid_map_o[3] != ((512'hffff << 3) | (512'hffff_ffff << 28)))
+      $fatal(1, "concurrent ST16 release and MMA admission");
+    while (mma_any_live) @(negedge clk);
 
     async_ireg_wr_ready = 1'b0;
     send_win(2, 3, 18, 31);

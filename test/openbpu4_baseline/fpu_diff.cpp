@@ -2,7 +2,10 @@
 // Random and directed warps share the same issue, mask and flag checks.
 #include "Vopenbpu4_simt_fpu.h"
 #include "verilated.h"
+#include <algorithm>
 #include <array>
+#include <iterator>
+#include <vector>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -292,6 +295,129 @@ Lane vector_for(Op op, bool d, unsigned n) {
     return v;
 }
 
+// Drive the adapter faster than the two-cycle SIMT scheduler. Associate each
+// response by architectural identity, independently of the DUT's tag allocator.
+void concurrent(Dut &t) {
+    struct Pending {
+        unsigned wid, rd, mask, serial;
+        bool fp;
+        Response want;
+    };
+    std::vector<Pending> pending;
+    unsigned issued = 0, retired = 0, canceled = 0, overtakes = 0, simultaneous = 0;
+    bool full = false, blocked = false, blocked_reset = false;
+    constexpr unsigned count = 16000;
+    for (unsigned cycle = 0; cycle < 500000; ++cycle) {
+        auto check = [&](bool ok, const char *why) {
+            if (ok) return;
+            std::fprintf(stderr, "Concurrent FP failure at cycle %u, issued=%u retired=%u: %s\n",
+                         cycle, issued, retired, why);
+            std::exit(2);
+        };
+        // Fill the pool, stall the shared return for longer than a divider,
+        // then reset a full machine. Repeat shorter holds during random traffic.
+        const bool reset = cycle == 52 || cycle == 1021 || cycle == 8191;
+        t.rst_n = !reset;
+        t.accept_i = !reset && cycle > 52 && cycle % 97 >= 14 && rng() % 4 != 0;
+        t.start_i = 0;
+        t.wid_i = rng() % 8;
+        t.eval();
+        uint32_t x = 0, f = 0;
+        bool warp = false;
+        for (const auto &p : pending) {
+            if (p.wid != t.wid_i) continue;
+            warp = true;
+            if (p.fp || p.rd) (p.fp ? f : x) |= 1u << p.rd;
+        }
+        check(t.x_busy_o == x && t.f_busy_o == f && t.warp_busy_o == warp, "scoreboard");
+        check(t.busy_o == !pending.empty() && pending.size() <= 8, "occupancy");
+        if (pending.size() == 8) {
+            check(!t.ready_o, "same-edge reuse of a full pool");
+            full = true;
+        }
+        if (reset) {
+            blocked_reset |= t.done_o && pending.size() == 8;
+            canceled += pending.size();
+            pending.clear();
+            tick(t);
+            continue;
+        }
+        Pending next{};
+        if (issued < count && t.ready_o && (issued < 8 || rng() % 5)) {
+            // Eight independent FADDs fill both lane configurations before
+            // the reset, with a blocked response at the head of the queue.
+            Op op = issued < 8 ? ops[0] : ops[rng() % std::size(ops)];
+            unsigned d = rng() & 1, rm = rng() % 5;
+            unsigned rs2 = op.kind == F2F ? 1 - d : op.rs2;
+            unsigned f3 = op.kind <= F2F ? (rng() & 1 ? rm : 7) : op.f3;
+            next.wid = t.wid_i;
+            next.fp = !(op.kind == F2I || op.kind == LE || op.kind == LT || op.kind == EQ);
+            next.rd = rng() % 32;
+            // Do not make two outstanding responses indistinguishable, even for x0.
+            for (unsigned probe = 0; probe < 8; ++probe) {
+                bool clash = false;
+                for (const auto &p : pending)
+                    clash |= p.wid == next.wid && p.fp == next.fp && p.rd == next.rd;
+                if (!clash) break;
+                next.rd = (next.rd + 1) % 32;
+            }
+            next.mask = 1 + rng() % 255;
+            next.serial = issued++;
+            t.start_i = 1;
+            t.instr_i = (op.fn >= 0x40 ? (3u << 27) | op.fn : (op.fn << 27) | 0x53u) |
+                        (d << 25) | (rs2 << 20) | (1u << 15) | (f3 << 12) | (next.rd << 7);
+            t.frm_i = rm;
+            t.mask_i = next.mask;
+            for (int i = 0; i < 8; ++i) {
+                Lane v = vector_for(op, d, rng() % 1024);
+                for (int j = 0; j < 2; ++j) {
+                    t.a_i[2*i+j] = uint32_t(v.a >> (32*j));
+                    t.b_i[2*i+j] = uint32_t(v.b >> (32*j));
+                    t.c_i[2*i+j] = uint32_t(v.c >> (32*j));
+                }
+                if (next.mask & (1u << i)) {
+                    next.want.data[i] = reference(op, d, rm, v);
+                    next.want.flags |= softfloat_exceptionFlags;
+                }
+            }
+            t.eval();
+            check(t.legal_o && t.ready_o && t.dst_int_o == !next.fp, "issue contract");
+        }
+        if (t.done_o) {
+            auto it = std::find_if(pending.begin(), pending.end(), [&](const Pending &p) {
+                return p.wid == t.wb_wid_o && p.rd == t.wb_rd_o && p.fp == t.wb_fp_o;
+            });
+            check(it != pending.end(), "orphan or duplicate result");
+            check(t.wb_mask_o == it->mask && t.flags_o == it->want.flags, "mask or flags");
+            for (int i = 0; i < 8; ++i) {
+                U got = U(t.result_o[2*i]) | (U(t.result_o[2*i+1]) << 32);
+                if (it->mask & (1u << i)) check(got == it->want.data[i], "lane result");
+            }
+            if (t.accept_i) {
+                overtakes += it->serial != pending.front().serial;
+                simultaneous += t.start_i;
+                pending.erase(it);
+                ++retired;
+            } else {
+                blocked = true;
+            }
+        }
+        if (t.start_i) pending.push_back(next);
+        tick(t);
+        if (issued == count && pending.empty()) {
+            check(!t.busy_o && !t.done_o && retired + canceled == count, "drain");
+            check(full && blocked, "full pool and stalled writeback");
+            check(blocked_reset, "reset with a blocked response and eight live tags");
+            check(overtakes && simultaneous, "overtake and simultaneous issue/writeback");
+            std::printf("PASS concurrent FP issued=%u retired=%u canceled=%u out_of_order=%u "
+                        "simultaneous_issue_write=%u\n", issued, retired, canceled, overtakes, simultaneous);
+            return;
+        }
+    }
+    std::fprintf(stderr, "Concurrent FP timeout\n");
+    std::exit(2);
+}
+
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     softfloat_detectTininess = softfloat_tininess_afterRounding;
@@ -303,6 +429,7 @@ int main(int argc, char **argv) {
     }
     Dut t;
     t.clk = 0;
+    t.wid_i = 0;
     t.rst_n = 0;
     t.start_i = 0;
     t.accept_i = 0;
@@ -391,6 +518,7 @@ int main(int argc, char **argv) {
             bad_lanes += data_errors;
             bad_flags += flag_errors;
         }
+    concurrent(t);
     t.final();
     std::printf("%s seed=5eedf00d warps=%u failed=%u active_lanes=%u wrong_data=%u wrong_warp_flags=%u "
                 "extra_replays=%u\n",

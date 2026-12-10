@@ -39,6 +39,8 @@ module openbpu4_l1d_cache
   logic [5:0] set_idx;
   logic [3:0] hits;
   logic [1:0] hit_way;
+  logic [7:0][63:0] lane_data;
+  logic [7:0][7:0] lane_bytes, lane_words;
   logic [511:0] store_data;
   logic [63:0] store_mask;
   logic replay, service, load, store, can_service, port_busy, wb_match;
@@ -85,21 +87,25 @@ module openbpu4_l1d_cache
   endfunction
 
   function automatic lsu_gmem_rsp_t unpack_line(
-      input logic [511:0] line, input logic [7:0] mask,
+      input logic [7:0][63:0] line, input logic [7:0] mask,
       input logic [7:0][5:0] off, input logic [7:0][1:0] size);
     lsu_gmem_rsp_t rsp;
-    logic [63:0] word;
+    logic [63:0] dword;
+    logic [31:0] word;
+    logic [15:0] half;
     rsp = '0;
     rsp.lane_mask = mask;
     for (int i = 0; i < 8; i++) begin
-      word = line[64*off[i][5:3] +: 64] >> {off[i][2:0], 3'b000};
+      // Each stage halves the selection width. Natural alignment lets the
+      // upper bits of each result bypass the narrower selectors.
+      dword = line[off[i][5:3]];
+      word = off[i][2] ? dword[63:32] : dword[31:0];
+      half = off[i][1] ? word[31:16] : word[15:0];
       if (mask[i]) begin
-        case (size[i])
-          2'd0: rsp.rdata[i] = {56'b0, word[7:0]};
-          2'd1: rsp.rdata[i] = {48'b0, word[15:0]};
-          2'd2: rsp.rdata[i] = {32'b0, word[31:0]};
-          default: rsp.rdata[i] = word;
-        endcase
+        rsp.rdata[i][7:0] = off[i][0] ? half[15:8] : half[7:0];
+        if (size[i] >= 2'd1) rsp.rdata[i][15:8] = half[15:8];
+        if (size[i] >= 2'd2) rsp.rdata[i][31:16] = word[31:16];
+        if (size[i] == 2'd3) rsp.rdata[i][63:32] = dword[63:32];
       end
     end
     return rsp;
@@ -123,18 +129,9 @@ module openbpu4_l1d_cache
     end
     set_idx = target[5:0];
 
-    store_data = '0;
-    store_mask = '0;
     for (int i = 0; i < 8; i++) begin
       offsets[i] = req.addr[i][5:0];
       group_mask[i] = req.lane_mask[i] && req.addr[i][63:6] == target;
-      // Natural alignment confines each lane to its addressed doubleword.
-      for (int b = 0; b < 8; b++) begin
-        if (group_mask[i] && b < (1 << req.size[i])) begin
-          store_mask[offsets[i] + 6'(b)] = 1'b1;
-          store_data[8*(offsets[i] + 6'(b)) +: 8] = req.wdata[i][8*b +: 8];
-        end
-      end
     end
     wb_match = 1'b0;
     for (int k = 0; k < 4; k++) begin
@@ -142,6 +139,51 @@ module openbpu4_l1d_cache
     end
     merge = count_q > 1 && wb_q[tail].line_addr == target;
     refill_match = refill_q && miss_line_q == target;
+  end
+
+  // Replicate the low, naturally aligned element within one doubleword.
+  // Only its local byte enables and one doubleword select depend on address.
+  always_comb begin
+    for (int i = 0; i < 8; i++) begin
+      lane_words[i] = {8{group_mask[i]}} & (8'b1 << offsets[i][5:3]);
+      case (req.size[i])
+        2'd0: begin
+          lane_data[i] = {8{req.wdata[i][7:0]}};
+          lane_bytes[i] = 8'h01 << offsets[i][2:0];
+        end
+        2'd1: begin
+          lane_data[i] = {4{req.wdata[i][15:0]}};
+          lane_bytes[i] = 8'h03 << {offsets[i][2:1], 1'b0};
+        end
+        2'd2: begin
+          lane_data[i] = {2{req.wdata[i][31:0]}};
+          lane_bytes[i] = offsets[i][2] ? 8'hf0 : 8'h0f;
+        end
+        default: begin
+          lane_data[i] = req.wdata[i];
+          lane_bytes[i] = 8'hff;
+        end
+      endcase
+    end
+  end
+
+  // Resolve conflicts per destination byte. Only the highest requesting
+  // lane drives the OR tree, even for partially overlapping store widths.
+  always_comb begin
+    for (int b = 0; b < 64; b++) begin
+      logic [7:0] writers, selected;
+      for (int i = 0; i < 8; i++) begin
+        writers[i] = lane_words[i][b/8] && lane_bytes[i][b%8];
+      end
+      store_mask[b] = |writers;
+      selected = '0;
+      for (int i = 0; i < 8; i++) begin
+        if (writers[i] && !(|(writers >> (i+1)))) begin
+          selected |= lane_data[i][8*(b%8) +: 8];
+        end
+      end
+      store_data[8*b +: 8] = selected;
+    end
   end
 
   always_comb begin

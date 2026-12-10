@@ -1,6 +1,6 @@
 # Andante on OpenBPU4
 
-**Revision 1 targets the [OpenBPU4 baseline RTL](../../rtl/openbpu4/baseline/) at `34f28a7` (PR #39).** The [integration contract](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) specifies the changes to this implementation. Timing and resource estimates are predictions. No Andante RTL or board result is assumed.
+The [baseline](../../rtl/openbpu4/baseline/) and [Indexer](../../rtl/openbpu4/andante/) share the same native execution paths. The [integration contract](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) describes the difference between the two builds. Operator timing and resource estimates are predictions.
 
 One resident CTA per core submits a bounded, asynchronous scan. While it consumes the previous list on K16, the scan streams index Keys through the **existing** K64 port, reduces scores and publishes a sorted list into private SMEM. Only the next independent list can overlap. A decode query still waits for its own selection. No cross-core broadcast, global selector, persistent context across CTA teardown or second dot array is required.
 
@@ -34,6 +34,7 @@ flowchart TB
     subgraph Core["One OpenBPU4 core"]
         F["Four read tags<br/>106 × 512 operand SRAM"] --> I["Indexer sequencer"]
         CPU["SIMT, router and L1D"] -->|"submit"| I
+        CPU <-->|"FP issue and writeback"| FP["SIMT FPU · 8 shared tags<br/>native scoring and attention"]
         DXA["DXA"] --> S["SMEM panels"]
         S --> M["MMA engine"]
         CPU -->|"native commands"| M
@@ -41,7 +42,7 @@ flowchart TB
         M -->|"MXFP4"| X
         M -->|"BF16 or FP16"| K16["P K16 dots"]
         X --> K64["P K64 dots"]
-        K64 -->|"IDX return"| R["Max or weighted sum"]
+        K64 -->|"IDX return"| R["Dedicated max or weighted sum<br/>FP32 · 7 stages · II 1"]
         K64 -->|"native return"| D["Assembler and D FIFO"]
         K16 --> D
         R --> W["Retained selection"]
@@ -50,6 +51,8 @@ flowchart TB
         D --> T["TMEM results"]
     end
 ```
+
+The [native warp FPU](analysis.md#scalar-service) is common to both builds. Native scoring reads TMEM windows and runs maxima or weighted reduction on that FPU, then uses integer instructions for Top-K. In the enabled schedule IDX supplies the next list while SIMT performs softmax and BF16 output processing for the current list. The dedicated reducer has no path through the SIMT tag table or register write ports. Native K64 beats retain strict priority over IDX.
 
 The diagram follows forward data flow. The panels, descriptor and ID slots occupy the same SMEM. The native engine also reads TMEM for old C, scales and optional A. Run `N` copies with the same clock, [physical map and lifecycle](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol). A transfer samples pre-edge `valid && ready` on a rising edge. Hold a stalled offer and all fields stable. A level check uses registered state. Unless explicitly inherited from the baseline, an object freed on `e` is available at `e+1`. Synchronous active-low core reset clears control, live CTA counters, valid masks and ownership. Saved counters and fault metadata survive local cancellation. Bulk data can remain stale behind invalid state. Pack structs high to low, array element zero in low bits and bytes little-endian.
 

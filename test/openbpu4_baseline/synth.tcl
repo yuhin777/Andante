@@ -16,11 +16,7 @@ if {$top eq "openbpu4_xrt"} {
     lappend args -generic ENABLE_IDX=$enabled
     if {$action eq "synth"} {
         read_xdc integration/openbpu4/baseline/u250/synth.xdc
-        set timing [file join $out clock.xdc]
-        set fh [open $timing w]
-        puts $fh {create_clock -period 20.000 -name ap_clk [get_ports ap_clk]}
-        close $fh
-        read_xdc $timing
+        read_xdc integration/openbpu4/baseline/u250/ooc_50mhz.xdc
     }
 } else {
     lappend args -generic DOT_P=2

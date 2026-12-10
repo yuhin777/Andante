@@ -54,12 +54,14 @@ toolchain with Zicsr. Run from the repository root.
 test/openbpu4_baseline/run.sh all
 ENABLE_IDX=1 test/openbpu4_baseline/run.sh all
 test/openbpu4_baseline/run.sh fp-diff
+for idx in 0 1; do ENABLE_IDX=$idx test/openbpu4_baseline/run.sh pe-count; done
 ```
 
 | Target | Coverage |
 | --- | --- |
 | `lint` | Elaborate and lint the core, four-core cluster and two-core XRT top with Verilator assertions enabled. |
-| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics, scalar FP and both dot widths. Includes blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
+| `pe-count` | Check per-core arithmetic instances in Verilator XML for both production tops. Each FMA PE has a single-precision and a double-precision unit. Run separately from `all`. This checks hierarchy only. |
+| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics, both SIMT FP configurations and both dot widths. Compare parallel lane and byte selection, first-fault decoding and signed integer partial products against independent references. Includes [SIMT dependency, saturation, writeback and restart tests](../../../test/openbpu4_baseline/tb_simt_fp.sv), blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
 | `fp-diff` | Linux x86-64 differential tests for the SIMT adapter and both concurrent seven-stage CSA leaf streams against Berkeley SoftFloat. Run separately from `all`. |
 | `single` | Run the one-core profile through the cluster pins. |
 | `sim` | Run the four-core profile. |
@@ -82,7 +84,11 @@ Run `test/openbpu4_baseline/synth.sh vivado` to elaborate both XRT settings
 and synthesize the complete two-lane Indexer out of context. The
 `vivado-full` target also maps both U250 top configurations and writes
 hierarchical utilization and estimated timing reports under `OB4_BUILD`.
-These reports precede platform linking and routing.
+These reports precede platform linking and routing. The standalone XRT
+synthesis reads [the OOC constraints](u250/ooc_50mhz.xdc) for a 20 ns
+`ap_clk`. Input and output delays are zero at the kernel boundary. The
+input set uses `[all_inputs -no_clock]`. Vitis supplies its own platform
+constraints during linking.
 
 For a separate synthesis check, run [`test/openbpu4_baseline/synth.sh`](../../../test/openbpu4_baseline/synth.sh)
 with the `openroad/orfs:latest` Docker image. It elaborates both cluster
@@ -92,7 +98,9 @@ lowering. It maps `openbpu4_iram`, `openbpu4_tc_commit_tracker`,
 `openbpu4_simt_core`, `openbpu4_cmd_router`, `openbpu4_tmem_fabric` and
 `openbpu4_smem_fabric` for UltraScale+ (`xcup`), runs `check -assert` and
 prints cell and RAM (`RAMB*`/`RAM*`) usage summaries. Pass `fpu` to keep the
-elaboration and hierarchy checks and map only `openbpu4_simt_fpu`. Use the Vitis build
+elaboration and hierarchy checks and map only `openbpu4_simt_fpu`.
+The isolated SIMT and FPU targets use their full-width defaults. Use
+`vivado-full` for the shared-PE U250 hierarchy. Use the Vitis build
 (with `u250/synth.xdc` applying `RAM_STYLE BLOCK` on `blackwell_banked_sram`
 for Vivado BRAM inference) for whole-device results.
 
@@ -135,10 +143,15 @@ library macros, tree nodes and index widths for Verilator. The build regenerates
 [files.f](../../../rtl/openbpu4/baseline/files.f) so the Vortex packages are visible.
 
 Run `test/openbpu4_baseline/run.sh fp-diff` for directed and seeded random
-comparisons of FP32 and FP64 results and active-lane flags. It builds Vortex's
+comparisons of FP32 and FP64 results and active-lane flags for both PE
+configurations. The mixed
+stream also checks multiple in-flight results by destination with randomized
+backpressure and cancellation. The differential test builds Vortex's
 pinned SoftFloat revision with `SPECIALIZE_TYPE=RISCV` in a private directory.
 It uses the Vortex submodule if initialized and otherwise clones SoftFloat.
 Set `SOFTFLOAT_SOURCE` to use another local Git checkout containing that commit.
+Use the [microbenchmark driver](../../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/)
+for matched program timing and the isolated capacity sweep.
 
 ## Execution model
 
@@ -147,11 +160,20 @@ Set `SOFTFLOAT_SOURCE` to use another local Git checkout containing that commit.
   predication. The first active lane supplies branch and CSR operands.
   Explicit mask writes can restore a zero mask. Each allocated warp must set
   up its own registers, including the stack pointer, before reading them.
-- Each core has one eight-lane `VX_fpu_std`. The adapter holds one warp request
-  through acceptance, checks single-precision NaN boxes except on raw moves
-  and holds the result and active-lane flags through writeback stalls. The
-  warp's `fcsr` accrues flags on acceptance by the writeback unit. Other warps
-  can issue non-FP instructions while the FPU is busy.
+- The [SIMT FPU](../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md)
+  shares eight tagged records across the warps on one eight-lane
+  `VX_fpu_std`. Independent FMAs can issue every two clocks. The U250
+  profile uses four PEs for FMA, CVT and NCP and one shared DIV/SQRT
+  PE. Division occupies the input for eight enabled clocks. The simulation
+  profile uses eight PEs in each class. Both profiles register the response
+  and backpressure in Vortex's two-entry output buffer.
+  The input slot snapshots all operands and rounding. A held return
+  retains its mask and register hazard until writeback, which accrues
+  exceptions in the original warp. Dependent FP, integer, command and
+  memory instructions wait for their operands. Ordered FP CSRs and
+  `END_WARP` drain the issuing warp's outstanding FP results.
+- Integer multiplies register four partial products per lane. The next
+  fetch shares an edge with X writeback, delayed only for an AMO pulse.
 - Loads retain the owner and remaining lane set per aperture. Use naturally
   aligned scalar accesses. A misalignment raises the LSU fault.
 - Commands retire in order within a warp. A waiter remembers the response

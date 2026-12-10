@@ -1,16 +1,20 @@
 // Check the writeback payload on every stalled cycle and on the accepting edge.
-module tb_fpu;
+module tb_fpu #(parameter bit SHARE_PES = 1'b0);
   typedef logic [63:0] word_t;
   logic clk = 1'b0;
   always #5 clk = !clk;
   logic rst_n, start_i, accept_i;
   logic [31:0] instr_i;
-  logic [2:0] frm_i;
+  logic [2:0] frm_i, wid_i, wb_wid_o;
+  logic [4:0] wb_rd_o;
+  logic [7:0] wb_mask_o;
+  logic ready_o, warp_busy_o, wb_fp_o;
+  logic [31:0] x_busy_o, f_busy_o;
   logic [7:0] mask_i;
   logic [7:0][63:0] a_i, b_i, c_i, result_o, expected;
   logic legal_o, src_int_o, dst_int_o, uses_b_o, uses_c_o, busy_o, done_o;
   logic [4:0] flags_o;
-  openbpu4_simt_fpu dut (.*);
+  openbpu4_simt_fpu #(.SHARE_PES(SHARE_PES)) dut (.*);
 
   function automatic logic [31:0] op(input logic [4:0] fn, input logic dbl,
                                      input logic [4:0] rs2, input logic [2:0] rm = 0);
@@ -33,7 +37,8 @@ module tb_fpu;
                        input logic [2:0] frm = 0);
     logic [7:0] active;
     active = mask_i;
-    assert (!busy_o && !done_o && |active);
+    assert (ready_o && !busy_o && !done_o && |active);
+    wid_i = 3'd5;
     instr_i = insn;
     frm_i = frm;
     start_i = 1'b1;
@@ -41,6 +46,7 @@ module tb_fpu;
     assert (legal_o) else $fatal(1, "illegal instruction %h", insn);
     @(negedge clk);
     // A different warp can change every input immediately after issue.
+    wid_i = 3'd1;
     start_i = 1'b0;
     mask_i = '0;
     instr_i = '0;
@@ -55,6 +61,7 @@ module tb_fpu;
     for (int stall = 3; stall >= 0; stall--) begin
       accept_i = stall == 0;
       @(posedge clk);
+      assert (wb_wid_o == 5 && wb_mask_o == active && wb_rd_o == 4 && !warp_busy_o);
       assert (busy_o && done_o && flags_o === flags)
         else $fatal(1, "insn %h stall %0d busy=%b done=%b flags=%h expected=%h",
                     insn, stall, busy_o, done_o, flags_o, flags);
@@ -132,6 +139,7 @@ module tb_fpu;
 
   initial begin
     rst_n = 1'b0;
+    wid_i = '0;
     start_i = 1'b0;
     accept_i = 1'b0;
     mask_i = '0;

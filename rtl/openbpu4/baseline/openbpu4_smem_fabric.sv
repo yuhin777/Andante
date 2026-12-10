@@ -90,68 +90,88 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; #(
     endcase
   endfunction
 
-  // Probe both banks of a doubleword before granting either. Lower lanes
-  // establish the row and byte ownership seen by the remaining lanes.
+  // Decode the lane footprints once. Natural alignment puts the low word of
+  // every doubleword in the even bank. Zero unused bytes before the crossbar.
+  logic [7:0][8:0] lane_row;
+  logic [7:0][4:0] lane_bank;
+  logic [7:0][3:0] lane_mask;
+  logic [7:0][1:0][31:0] lane_data;
+  logic [7:0] pair, row_blocked;
+  logic [7:0][7:0] row_conflict, byte_conflict;
+  logic [7:0] selected;
+
   always_comb begin
-    read_enable = {32{full_read}};
-    read_addr = {32{read_row}};
-    write_enable = {32{full_write}};
-    write_addr = {32{write_row}};
-    write_data = idx_store_o ? idx_smem_wr.data : dxa_smem_wr_data;
-    write_byte_mask = {128{full_write}};
-    granted = '0;
     for (int i = 0; i < 8; i++) begin
-      logic [4:0] bank, upper;
+      logic [31:0] shifted;
+      lane_row[i] = work.addr[i][15:7];
+      lane_bank[i] = work.addr[i][6:2];
+      pair[i] = work.size[i] == 2'd3;
+      lane_mask[i] = byte_mask(work.size[i], work.addr[i][1:0]);
+      shifted = work.wdata[i][31:0] << {work.addr[i][1:0], 3'd0};
+      for (int k = 0; k < 4; k++)
+        lane_data[i][0][8*k+:8] = shifted[8*k+:8] & {8{lane_mask[i][k]}};
+      lane_data[i][1] = pair[i] ? work.wdata[i][63:32] : lane_data[i][0];
+      row_blocked[i] = work.is_write ?
+          ((tc_fire && tc_smem_rd_req.line == lane_row[i]) ||
+           (idx_read_fire && idx_smem_rd_req == lane_row[i])) :
+          ((dxa_fire && dxa_smem_wr_row == lane_row[i]) ||
+           (idx_store_o && idx_smem_wr.row == lane_row[i]));
+    end
+  end
+
+  // A lower lane owns a different row only if selected. An older store to
+  // the same byte takes precedence even when its other bank forced replay.
+  always_comb begin
+    row_conflict = '0;
+    byte_conflict = '0;
+    for (int i = 0; i < 8; i++) begin
+      for (int j = 0; j < i; j++) begin
+        logic common_bank, same_row;
+        common_bank = lane_bank[i][4:1] == lane_bank[j][4:1] &&
+                      (pair[i] || pair[j] || lane_bank[i][0] == lane_bank[j][0]);
+        same_row = lane_row[i] == lane_row[j];
+        row_conflict[i][j] = common_bank && !same_row;
+        byte_conflict[i][j] = common_bank && same_row && |(lane_mask[i] & lane_mask[j]);
+      end
+    end
+  end
+
+  // Only the eight selection bits are ordered. A full-line request on the
+  // same port suppresses the whole group, independent of lane arbitration.
+  always_comb begin
+    selected = '0;
+    for (int i = 0; i < 8; i++)
+      selected[i] = active[i] && !row_blocked[i] &&
+                    !(work.is_write && |(active & byte_conflict[i])) &&
+                    !(|(selected & row_conflict[i]));
+    granted = selected & {8{work.is_write ? !full_write : (rsp_space && !full_read)}};
+  end
+
+  // Every selected lane at a bank has the same row. Store payloads are
+  // one-hot per byte, so a masked OR also handles disjoint subword stores.
+  always_comb begin
+    for (int b = 0; b < 32; b++) begin
+      logic [7:0] hit;
       logic [8:0] row;
       logic [3:0] mask;
       logic [31:0] data;
-      logic pair, allow_lane;
-      bank = work.addr[i][6:2];
-      upper = bank | 5'd1;
-      row = work.addr[i][15:7];
-      mask = byte_mask(work.size[i], work.addr[i][1:0]);
-      data = work.wdata[i][31:0] << {work.addr[i][1:0], 3'd0};
-      pair = work.size[i] == 2'd3;
-      if (work.is_write) begin
-        allow_lane = !full_write && !(full_read && read_row == row) &&
-                     (!write_enable[bank] || (write_addr[bank] == row &&
-                      (write_byte_mask[bank] & mask) == '0)) && (!pair || !write_enable[upper]);
-        // A deferred doubleword still precedes a later overlapping store.
-        for (int j = 0; j < i; j++) begin
-          if (active[j] && !granted[j] && work.addr[j][15:3] == work.addr[i][15:3] &&
-              (pair || work.size[j] == 2'd3 ||
-               (work.addr[j][2] == work.addr[i][2] &&
-                (byte_mask(work.size[j], work.addr[j][1:0]) & mask) != '0)))
-            allow_lane = 1'b0;
-        end
-        if (active[i] && allow_lane) begin
-          granted[i] = 1'b1;
-          write_enable[bank] = 1'b1;
-          write_addr[bank] = row;
-          write_byte_mask[bank] = write_byte_mask[bank] | mask;
-          for (int b = 0; b < 4; b++)
-            if (mask[b]) write_data[bank][8*b+:8] = data[8*b+:8];
-          if (pair) begin
-            write_enable[upper] = 1'b1;
-            write_addr[upper] = row;
-            write_byte_mask[upper] = 4'hf;
-            write_data[upper] = work.wdata[i][63:32];
-          end
-        end
-      end else begin
-        allow_lane = rsp_space && !full_read && !(full_write && write_row == row) &&
-                     (!read_enable[bank] || read_addr[bank] == row) &&
-                     (!pair || !read_enable[upper] || read_addr[upper] == row);
-        if (active[i] && allow_lane) begin
-          granted[i] = 1'b1;
-          read_enable[bank] = 1'b1;
-          read_addr[bank] = row;
-          if (pair) begin
-            read_enable[upper] = 1'b1;
-            read_addr[upper] = row;
-          end
-        end
+      row = '0;
+      mask = '0;
+      data = '0;
+      for (int i = 0; i < 8; i++) begin
+        hit[i] = selected[i] && lane_bank[i][4:1] == b[4:1] &&
+                 (pair[i] || lane_bank[i][0] == b[0]);
+        row |= lane_row[i] & {9{hit[i]}};
+        mask |= lane_mask[i] & {4{hit[i]}};
+        data |= lane_data[i][b[0]] & {32{hit[i]}};
       end
+      read_enable[b] = full_read || (!work.is_write && rsp_space && (|hit));
+      read_addr[b] = full_read ? read_row : row;
+      write_enable[b] = rst_n && (full_write || (work.is_write && (|hit)));
+      write_addr[b] = full_write ? write_row : row;
+      write_byte_mask[b] = full_write ? 4'hf : (work.is_write ? mask : 4'd0);
+      write_data[b] = full_write ?
+          (idx_store_o ? idx_smem_wr.data[32*b+:32] : dxa_smem_wr_data[32*b+:32]) : data;
     end
   end
 
