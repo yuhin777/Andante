@@ -1,4 +1,4 @@
-"""Strict execution plan validator and admission/occupancy arithmetic for andante.sm120.plan.v1."""
+"""Strict execution plan validator and admission/occupancy arithmetic for andante.sm120.plan.v2."""
 
 from __future__ import annotations
 
@@ -9,10 +9,14 @@ from typing import Any, Mapping, Union
 
 from .profile import BoardProfile, canonical_digest, load_profile
 
-PLAN_SCHEMA = "andante.sm120.plan.v1"
+PLAN_SCHEMA = "andante.sm120.plan.v2"
 MAX_INT32 = (1 << 31) - 1
+MAX_ADDR = 1 << 47
+BUFFER_ALIGN = 256
+VALID_ACCESS_BYTES = frozenset({1, 2, 4, 8, 16})
 
-_PLAN_KEYS = frozenset({"schema", "labels", "templates", "grids"})
+_PLAN_KEYS = frozenset({"schema", "labels", "buffers", "templates", "grids"})
+_BUFFER_KEYS = frozenset({"base", "bytes"})
 _TEMPLATE_KEYS = frozenset({"threads", "regs_per_thread", "static_smem", "dynamic_smem", "roles"})
 _ROLE_KEYS = frozenset({"warps", "program"})
 _GRID_KEYS = frozenset({"id", "stream", "after", "template", "ctas"})
@@ -21,12 +25,14 @@ _ISSUE_KEYS = frozenset({"op", "unit", "n", "after", "token"})
 _WAIT_KEYS = frozenset({"op", "tokens"})
 _BARRIER_KEYS = frozenset({"op", "id", "warps"})
 _LOOP_KEYS = frozenset({"op", "count", "body"})
+_MEM_OP_KEYS = frozenset({"op", "unit", "buffer", "bytes", "lanes", "address", "after", "token"})
+_ADDRESS_KEYS = frozenset({"offset", "cta", "warp", "lane", "loop"})
 
-MEMORY_OPS = frozenset({"load", "store", "cp_async", "atomic", "shuffle"})
+UNSUPPORTED_OPS = frozenset({"cp_async", "atomic", "shuffle", "shared_load", "shared_store"})
 
 
 class PlanError(ValueError):
-    """Raised when an execution plan violates the andante.sm120.plan.v1 contract."""
+    """Raised when an execution plan violates the andante.sm120.plan.v2 contract."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -75,6 +81,26 @@ def _check_exact_keys(mapping: Mapping[str, Any], expected: frozenset[str], labe
 
 
 @dataclass(frozen=True)
+class BufferSpec:
+    """Global memory buffer placement and size."""
+
+    id: str
+    base: int
+    bytes: int
+
+
+@dataclass(frozen=True)
+class AddressSpec:
+    """Affine per-thread global memory address specification."""
+
+    offset: int
+    cta: int
+    warp: int
+    lane: int
+    loop: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class IssueOp:
     """Issue instruction groups to a hardware unit."""
 
@@ -107,7 +133,33 @@ class LoopOp:
     body: tuple[PlanOp, ...]
 
 
-PlanOp = Union[IssueOp, WaitOp, BarrierOp, LoopOp]
+@dataclass(frozen=True)
+class LoadOp:
+    """Warp-wide global load instruction."""
+
+    unit: str
+    buffer: str
+    bytes: int
+    lanes: int
+    address: AddressSpec
+    after: tuple[str, ...]
+    token: str | None
+
+
+@dataclass(frozen=True)
+class StoreOp:
+    """Warp-wide global store instruction."""
+
+    unit: str
+    buffer: str
+    bytes: int
+    lanes: int
+    address: AddressSpec
+    after: tuple[str, ...]
+    token: str | None
+
+
+PlanOp = Union[IssueOp, WaitOp, BarrierOp, LoopOp, LoadOp, StoreOp]
 
 
 @dataclass(frozen=True)
@@ -143,9 +195,10 @@ class GridSpec:
 
 @dataclass(frozen=True)
 class ExecutionPlan:
-    """Validated execution plan matching andante.sm120.plan.v1."""
+    """Validated execution plan matching andante.sm120.plan.v2."""
 
     labels: dict[str, Any]
+    buffers: dict[str, BufferSpec]
     templates: dict[str, TemplateSpec]
     grids: tuple[GridSpec, ...]
     raw: dict[str, Any]
@@ -176,12 +229,84 @@ def _parse_token_ref_list(
     return tuple(parsed)
 
 
+def _parse_token_def(
+    raw_tok: Any,
+    *,
+    scopes: list[set[str]],
+    location: str,
+) -> str | None:
+    if raw_tok is None:
+        return None
+    token = _require_nonempty_str(raw_tok, f"{location}.token")
+    if token in scopes[-1]:
+        raise PlanError(f"Duplicate token {token!r} at {location}")
+    if any(token in outer for outer in scopes[:-1]):
+        raise PlanError(f"Duplicate token {token!r} shadows outer scope at {location}")
+    scopes[-1].add(token)
+    return token
+
+
+def _parse_address(
+    raw_addr: Any,
+    *,
+    access_bytes: int,
+    enclosing_depth: int,
+    location: str,
+) -> AddressSpec:
+    addr_obj = _require_dict(raw_addr, f"{location}.address")
+    _check_exact_keys(addr_obj, _ADDRESS_KEYS, f"{location}.address")
+
+    parsed_scalars: dict[str, int] = {}
+    for field_name in ("offset", "cta", "warp", "lane"):
+        val = _require_int(
+            addr_obj[field_name],
+            f"{location}.address.{field_name}",
+            minimum=-MAX_ADDR,
+            maximum=MAX_ADDR,
+        )
+        if val % access_bytes != 0:
+            raise PlanError(
+                f"Unaligned address.{field_name} ({val}) for bytes={access_bytes} at {location}"
+            )
+        parsed_scalars[field_name] = val
+
+    raw_loop = _require_list(addr_obj["loop"], f"{location}.address.loop")
+    if len(raw_loop) != enclosing_depth:
+        raise PlanError(
+            f"address.loop length {len(raw_loop)} does not match enclosing loop depth "
+            f"{enclosing_depth} at {location}"
+        )
+    loop_coefs: list[int] = []
+    for k, raw_coef in enumerate(raw_loop):
+        coef = _require_int(
+            raw_coef,
+            f"{location}.address.loop[{k}]",
+            minimum=-MAX_ADDR,
+            maximum=MAX_ADDR,
+        )
+        if coef % access_bytes != 0:
+            raise PlanError(
+                f"Unaligned address.loop[{k}] ({coef}) for bytes={access_bytes} at {location}"
+            )
+        loop_coefs.append(coef)
+
+    return AddressSpec(
+        offset=parsed_scalars["offset"],
+        cta=parsed_scalars["cta"],
+        warp=parsed_scalars["warp"],
+        lane=parsed_scalars["lane"],
+        loop=tuple(loop_coefs),
+    )
+
+
 def _parse_program(
     raw_ops: Any,
     *,
     tid: str,
     role_idx: int,
+    buffers: Mapping[str, BufferSpec],
     scopes: list[set[str]],
+    loop_depth: int,
     barrier_warps: dict[int, int],
     prefix: str = "",
 ) -> tuple[PlanOp, ...]:
@@ -195,7 +320,7 @@ def _parse_program(
             raise PlanError(f"Missing 'op' key at {location}")
         op_name = _require_nonempty_str(op_obj["op"], f"{location}.op")
 
-        if op_name in MEMORY_OPS:
+        if op_name in UNSUPPORTED_OPS:
             raise PlanError(f"unsupported operation {op_name} at {location}")
 
         if op_name == "issue":
@@ -209,20 +334,47 @@ def _parse_program(
                 location=location,
                 field_name="after",
             )
-            raw_tok = op_obj["token"]
-            token: str | None
-            if raw_tok is None:
-                token = None
-            else:
-                token = _require_nonempty_str(raw_tok, f"{location}.token")
-                if token in scopes[-1]:
-                    raise PlanError(f"Duplicate token {token!r} at {location}")
-                if any(token in outer for outer in scopes[:-1]):
-                    raise PlanError(
-                        f"Duplicate token {token!r} shadows outer scope at {location}"
-                    )
-                scopes[-1].add(token)
+            token = _parse_token_def(op_obj["token"], scopes=scopes, location=location)
             parsed.append(IssueOp(unit=unit, n=n, after=after, token=token))
+        elif op_name in ("load", "store"):
+            _check_exact_keys(op_obj, _MEM_OP_KEYS, location)
+            unit = _require_nonempty_str(op_obj["unit"], f"{location}.unit")
+            buf_id = _require_nonempty_str(op_obj["buffer"], f"{location}.buffer")
+            if buf_id not in buffers:
+                raise PlanError(f"Unknown buffer {buf_id!r} at {location}")
+            acc_bytes = op_obj["bytes"]
+            if type(acc_bytes) is not int or acc_bytes not in VALID_ACCESS_BYTES:
+                raise PlanError(
+                    f"Invalid access width bytes={acc_bytes!r} at {location}; "
+                    f"expected one of {sorted(VALID_ACCESS_BYTES)}"
+                )
+            lanes = _require_int(op_obj["lanes"], f"{location}.lanes", minimum=1, maximum=32)
+            address = _parse_address(
+                op_obj["address"],
+                access_bytes=acc_bytes,
+                enclosing_depth=loop_depth,
+                location=location,
+            )
+            after = _parse_token_ref_list(
+                op_obj["after"],
+                scopes=scopes,
+                allow_empty=True,
+                location=location,
+                field_name="after",
+            )
+            token = _parse_token_def(op_obj["token"], scopes=scopes, location=location)
+            op_cls = LoadOp if op_name == "load" else StoreOp
+            parsed.append(
+                op_cls(
+                    unit=unit,
+                    buffer=buf_id,
+                    bytes=acc_bytes,
+                    lanes=lanes,
+                    address=address,
+                    after=after,
+                    token=token,
+                )
+            )
         elif op_name == "wait":
             _check_exact_keys(op_obj, _WAIT_KEYS, location)
             tokens = _parse_token_ref_list(
@@ -253,7 +405,9 @@ def _parse_program(
                     op_obj["body"],
                     tid=tid,
                     role_idx=role_idx,
+                    buffers=buffers,
                     scopes=scopes,
+                    loop_depth=loop_depth + 1,
                     barrier_warps=barrier_warps,
                     prefix=op_path,
                 )
@@ -264,6 +418,85 @@ def _parse_program(
             raise PlanError(f"unsupported operation {op_name} at {location}")
 
     return tuple(parsed)
+
+
+def _affine_extrema(
+    addr: AddressSpec,
+    *,
+    base: int,
+    max_ctas: int,
+    role_first_warp: int,
+    role_warps: int,
+    lanes: int,
+    loop_counts: tuple[int, ...],
+) -> tuple[int, int]:
+    lo = base + addr.offset
+    hi = base + addr.offset
+    terms = [
+        (addr.cta, 0, max_ctas - 1),
+        (addr.warp, role_first_warp, role_first_warp + role_warps - 1),
+        (addr.lane, 0, lanes - 1),
+    ]
+    for coef, count in zip(addr.loop, loop_counts):
+        terms.append((coef, 0, count - 1))
+    for coef, v_min, v_max in terms:
+        if coef >= 0:
+            lo += coef * v_min
+            hi += coef * v_max
+        else:
+            lo += coef * v_max
+            hi += coef * v_min
+    return lo, hi
+
+
+def _check_mem_bounds_in_ops(
+    ops: tuple[PlanOp, ...],
+    *,
+    tid: str,
+    role_idx: int,
+    role_first_warp: int,
+    role_warps: int,
+    max_ctas: int,
+    buffers: Mapping[str, BufferSpec],
+    loop_counts: tuple[int, ...],
+    prefix: str = "",
+) -> None:
+    for idx, op in enumerate(ops):
+        op_path = f"{prefix}.body[{idx}]" if prefix else str(idx)
+        location = f"template {tid} role {role_idx} op {op_path}"
+        if isinstance(op, (LoadOp, StoreOp)):
+            buf = buffers[op.buffer]
+            lo, hi = _affine_extrema(
+                op.address,
+                base=buf.base,
+                max_ctas=max_ctas,
+                role_first_warp=role_first_warp,
+                role_warps=role_warps,
+                lanes=op.lanes,
+                loop_counts=loop_counts,
+            )
+            if lo < buf.base:
+                raise PlanError(
+                    f"Address lower bound {lo} is below buffer {op.buffer!r} base {buf.base} "
+                    f"at {location}"
+                )
+            if hi + op.bytes > buf.base + buf.bytes:
+                raise PlanError(
+                    f"Address upper bound {hi + op.bytes} (max start {hi} + bytes {op.bytes}) "
+                    f"exceeds buffer {op.buffer!r} end {buf.base + buf.bytes} at {location}"
+                )
+        elif isinstance(op, LoopOp):
+            _check_mem_bounds_in_ops(
+                op.body,
+                tid=tid,
+                role_idx=role_idx,
+                role_first_warp=role_first_warp,
+                role_warps=role_warps,
+                max_ctas=max_ctas,
+                buffers=buffers,
+                loop_counts=loop_counts + (op.count,),
+                prefix=op_path,
+            )
 
 
 def _ceil_div(num: int, den: int) -> int:
@@ -404,7 +637,7 @@ def _validate_ops_against_profile(
     for idx, op in enumerate(ops):
         op_path = f"{prefix}.body[{idx}]" if prefix else str(idx)
         location = f"template {tid} role {role_idx} op {op_path}"
-        if isinstance(op, IssueOp):
+        if isinstance(op, (IssueOp, LoadOp, StoreOp)):
             if op.unit not in prof.units:
                 raise PlanError(f"Unknown unit {op.unit!r} at {location}")
         elif isinstance(op, BarrierOp):
@@ -452,24 +685,62 @@ def validate_plan_for_profile(
             )
 
 
+def _validate_buffers(raw_buffers: Any) -> dict[str, BufferSpec]:
+    buf_map = _require_dict(raw_buffers, "plan.buffers")
+    buffers: dict[str, BufferSpec] = {}
+    for bid, raw_buf in buf_map.items():
+        bid_s = _require_nonempty_str(bid, "buffer ID")
+        buf_obj = _require_dict(raw_buf, f"buffers[{bid_s!r}]")
+        _check_exact_keys(buf_obj, _BUFFER_KEYS, f"buffers[{bid_s!r}]")
+        base = _require_int(
+            buf_obj["base"], f"buffers[{bid_s!r}].base", minimum=0, maximum=MAX_ADDR
+        )
+        if base % BUFFER_ALIGN != 0:
+            raise PlanError(
+                f"Buffer {bid_s!r} base ({base}) must be aligned to {BUFFER_ALIGN} bytes"
+            )
+        nbytes = _require_int(
+            buf_obj["bytes"], f"buffers[{bid_s!r}].bytes", minimum=1, maximum=MAX_ADDR
+        )
+        if base + nbytes > MAX_ADDR:
+            raise PlanError(
+                f"Buffer {bid_s!r} range end ({base + nbytes}) exceeds 2^47 ({MAX_ADDR})"
+            )
+        buffers[bid_s] = BufferSpec(id=bid_s, base=base, bytes=nbytes)
+
+    sorted_bufs = sorted(buffers.values(), key=lambda b: (b.base, b.id))
+    for idx in range(len(sorted_bufs) - 1):
+        prev = sorted_bufs[idx]
+        curr = sorted_bufs[idx + 1]
+        if prev.base + prev.bytes > curr.base:
+            raise PlanError(
+                f"Buffers {prev.id!r} [{prev.base}, {prev.base + prev.bytes}) and "
+                f"{curr.id!r} [{curr.base}, {curr.base + curr.bytes}) overlap"
+            )
+    return buffers
+
+
 def validate_plan(
     data: Mapping[str, Any],
     profile: BoardProfile | Mapping[str, Any] | None = None,
 ) -> ExecutionPlan:
-    """Validate a decoded plan mapping against andante.sm120.plan.v1 (and optionally a profile)."""
+    """Validate a decoded plan mapping against andante.sm120.plan.v2 (and optionally a profile)."""
     if not isinstance(data, Mapping):
         raise PlanError(f"Expected JSON object for plan, got {type(data).__name__}")
     plan_obj = dict(data)
-    _check_exact_keys(plan_obj, _PLAN_KEYS, "plan")
-
+    if "schema" not in plan_obj:
+        raise PlanError(f"Missing 'schema' in plan; expected {PLAN_SCHEMA!r}")
     if plan_obj["schema"] != PLAN_SCHEMA:
         raise PlanError(f"Unsupported plan schema {plan_obj['schema']!r}, expected {PLAN_SCHEMA!r}")
+    _check_exact_keys(plan_obj, _PLAN_KEYS, "plan")
 
     labels = _require_dict(plan_obj["labels"], "plan.labels")
     try:
-        plan_digest = canonical_digest(plan_obj)
+        plan_digest_hex = canonical_digest(plan_obj)
     except ValueError as exc:
         raise PlanError(f"Plan contains non-finite JSON values: {exc}") from exc
+
+    buffers = _validate_buffers(plan_obj["buffers"])
 
     raw_templates = _require_dict(plan_obj["templates"], "plan.templates")
     if not raw_templates:
@@ -507,7 +778,9 @@ def validate_plan(
                 role_obj["program"],
                 tid=tid_s,
                 role_idx=role_idx,
+                buffers=buffers,
                 scopes=[set()],
+                loop_depth=0,
                 barrier_warps=barrier_warps,
             )
             roles.append(RoleSpec(warps=warps, program=program))
@@ -539,6 +812,7 @@ def validate_plan(
 
     grids: list[GridSpec] = []
     used_templates: set[str] = set()
+    max_ctas_by_template: dict[str, int] = {}
     for g_idx, grid_obj in enumerate(parsed_grid_dicts):
         gid = grid_obj["id"]
         grid_label = f"grids[{g_idx}] ({gid!r})"
@@ -548,6 +822,8 @@ def validate_plan(
         if tmpl_id not in templates:
             raise PlanError(f"Grid {gid!r} references unknown template {tmpl_id!r}")
         used_templates.add(tmpl_id)
+        if tmpl_id not in max_ctas_by_template or ctas > max_ctas_by_template[tmpl_id]:
+            max_ctas_by_template[tmpl_id] = ctas
 
         raw_after = _require_list(grid_obj["after"], f"{grid_label}.after")
         seen_after: set[str] = set()
@@ -581,12 +857,29 @@ def validate_plan(
     if unused_templates:
         raise PlanError(f"Unused template(s) not referenced by any grid: {unused_templates}")
 
+    for tid, tmpl in templates.items():
+        max_ctas = max_ctas_by_template[tid]
+        first_warp = 0
+        for role_idx, role in enumerate(tmpl.roles):
+            _check_mem_bounds_in_ops(
+                role.program,
+                tid=tid,
+                role_idx=role_idx,
+                role_first_warp=first_warp,
+                role_warps=role.warps,
+                max_ctas=max_ctas,
+                buffers=buffers,
+                loop_counts=(),
+            )
+            first_warp += role.warps
+
     plan = ExecutionPlan(
         labels=dict(labels),
+        buffers=buffers,
         templates=templates,
         grids=tuple(grids),
         raw=plan_obj,
-        digest=plan_digest,
+        digest=plan_digest_hex,
     )
     if profile is not None:
         validate_plan_for_profile(plan, profile)

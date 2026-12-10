@@ -1,4 +1,4 @@
-"""Strict board profile loader and validator for andante.sm120.profile.v1."""
+"""Strict board profile loader and validator for andante.sm120.profile.v2."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-PROFILE_SCHEMA = "andante.sm120.profile.v1"
+PROFILE_SCHEMA = "andante.sm120.profile.v2"
 MAX_INT32 = (1 << 31) - 1
 MAX_BARRIERS_PER_CTA = 1024
 
@@ -17,6 +17,7 @@ _VALID_SOURCES = frozenset({"device_attribute", "probe", "fit", "assumption"})
 _UNIT_ENTRY_KEYS = frozenset({"scope", "count", "interval", "latency"})
 _VALID_SCOPES = frozenset({"partition", "sm"})
 _VALID_ARBITRATION = frozenset({"oldest", "round_robin"})
+_VALID_L2_HASH = frozenset({"linear", "xor7"})
 
 # (expected_unit, kind, min_value, max_value)
 _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
@@ -42,13 +43,29 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "barrier_release_cycles": ("cycles", "int", 0, MAX_INT32),
     "arbitration": ("policy", "policy", None, None),
     "units": ("table", "table", None, None),
+    "l2_mhz": ("MHz", "int", 100, 5000),
+    "dram_mhz": ("MHz", "int", 1, MAX_INT32),
+    "l2_partitions": ("count", "int", 1, MAX_INT32),
+    "l2_sets": ("count", "int", 1, MAX_INT32),
+    "l2_ways": ("count", "int", 1, 31),
+    "l2_mshrs": ("count", "int", 1, 255),
+    "l2_merge_limit": ("count", "int", 1, MAX_INT32),
+    "l2_lookup_queue": ("count", "int", 1, MAX_INT32),
+    "l2_hash": ("policy", "l2_hash", None, None),
+    "dram_channels": ("count", "int", 1, MAX_INT32),
+    "rop_cycles": ("cycles", "int", 0, MAX_INT32),
+    "return_cycles": ("cycles", "int", 0, MAX_INT32),
+    "dram_latency_q16": ("q16_cycles", "int", 0, MAX_INT32),
+    "dram_service_q16": ("q16_cycles", "int", 0, MAX_INT32),
+    "sm_sectors_per_cycle": ("count", "int", 1, MAX_INT32),
+    "sm_queue_sectors": ("count", "int", 32, MAX_INT32),
 }
 
 _EXPECTED_PROFILE_KEYS = frozenset(_PROFILE_SPEC)
 
 
 class ProfileError(ValueError):
-    """Raised when a board profile violates the andante.sm120.profile.v1 contract."""
+    """Raised when a board profile violates the andante.sm120.profile.v2 contract."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -120,7 +137,7 @@ class UnitSpec:
 
 @dataclass(frozen=True)
 class BoardProfile:
-    """Validated board profile matching andante.sm120.profile.v1."""
+    """Validated board profile matching andante.sm120.profile.v2."""
 
     core_mhz: int
     sms: int
@@ -144,6 +161,22 @@ class BoardProfile:
     barrier_release_cycles: int
     arbitration: str
     units: dict[str, UnitSpec]
+    l2_mhz: int
+    dram_mhz: int
+    l2_partitions: int
+    l2_sets: int
+    l2_ways: int
+    l2_mshrs: int
+    l2_merge_limit: int
+    l2_lookup_queue: int
+    l2_hash: str
+    dram_channels: int
+    rop_cycles: int
+    return_cycles: int
+    dram_latency_q16: int
+    dram_service_q16: int
+    sm_sectors_per_cycle: int
+    sm_queue_sectors: int
     raw: dict[str, Any]
     digest: str
 
@@ -195,8 +228,12 @@ def _validate_units_table(raw_units: Any) -> dict[str, UnitSpec]:
     return parsed
 
 
+def _is_power_of_two(value: int) -> bool:
+    return value >= 1 and (value & (value - 1)) == 0
+
+
 def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
-    """Validate a decoded profile mapping against andante.sm120.profile.v1."""
+    """Validate a decoded profile mapping against andante.sm120.profile.v2."""
     if not isinstance(data, Mapping):
         raise ProfileError(f"Expected JSON object for profile, got {type(data).__name__}")
     profile_obj = dict(data)
@@ -248,6 +285,13 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
                     f"{sorted(_VALID_ARBITRATION)}"
                 )
             values[name] = val
+        elif kind == "l2_hash":
+            if not isinstance(val, str) or val not in _VALID_L2_HASH:
+                raise ProfileError(
+                    f"Profile entry {name!r} (unit {expected_unit!r}) value {val!r} must be one of "
+                    f"{sorted(_VALID_L2_HASH)}"
+                )
+            values[name] = val
         elif kind == "table":
             values[name] = _validate_units_table(val)
         else:
@@ -257,6 +301,21 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         raise ProfileError(
             f"Profile entry 'regs_per_sm' ({values['regs_per_sm']}) must divide evenly by "
             f"'partitions_per_sm' ({values['partitions_per_sm']})"
+        )
+    if not _is_power_of_two(values["l2_partitions"]):
+        raise ProfileError(
+            f"Profile entry 'l2_partitions' ({values['l2_partitions']}) must be a power of two"
+        )
+    if not _is_power_of_two(values["l2_sets"]):
+        raise ProfileError(
+            f"Profile entry 'l2_sets' ({values['l2_sets']}) must be a power of two"
+        )
+    if values["l2_hash"] == "xor7" and (
+        values["l2_partitions"] != 128 or values["l2_sets"] != 256
+    ):
+        raise ProfileError(
+            f"Profile entry 'l2_hash' 'xor7' requires l2_partitions=128 and l2_sets=256, "
+            f"got l2_partitions={values['l2_partitions']}, l2_sets={values['l2_sets']}"
         )
 
     digest_hex = canonical_digest(profile_obj)
@@ -283,6 +342,22 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         barrier_release_cycles=values["barrier_release_cycles"],
         arbitration=values["arbitration"],
         units=values["units"],
+        l2_mhz=values["l2_mhz"],
+        dram_mhz=values["dram_mhz"],
+        l2_partitions=values["l2_partitions"],
+        l2_sets=values["l2_sets"],
+        l2_ways=values["l2_ways"],
+        l2_mshrs=values["l2_mshrs"],
+        l2_merge_limit=values["l2_merge_limit"],
+        l2_lookup_queue=values["l2_lookup_queue"],
+        l2_hash=values["l2_hash"],
+        dram_channels=values["dram_channels"],
+        rop_cycles=values["rop_cycles"],
+        return_cycles=values["return_cycles"],
+        dram_latency_q16=values["dram_latency_q16"],
+        dram_service_q16=values["dram_service_q16"],
+        sm_sectors_per_cycle=values["sm_sectors_per_cycle"],
+        sm_queue_sectors=values["sm_queue_sectors"],
         raw=dict(profile_obj),
         digest=digest_hex,
     )

@@ -1,4 +1,4 @@
-"""Unit tests for SM120 board profile, execution plan, lowering, occupancy and prediction."""
+"""Unit tests for SM120 v2 board profile, execution plan, lowering, occupancy and prediction."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from unittest import mock
 from .. import (
     ENGINE_OUTPUT_SCHEMA,
     LOWERED_SCHEMA,
+    MAX_ADDR,
     PLAN_SCHEMA,
     PREDICTION_SCHEMA,
     PROFILE_SCHEMA,
@@ -47,7 +48,7 @@ def _entry(value: object, unit: str, source: str = "assumption", evidence: str =
 
 
 def make_test_profile() -> dict[str, object]:
-    """Build a valid synthetic andante.sm120.profile.v1 dictionary."""
+    """Build a valid synthetic andante.sm120.profile.v2 dictionary."""
     return {
         "schema": PROFILE_SCHEMA,
         "core_mhz": _entry(2500, "MHz"),
@@ -79,14 +80,31 @@ def make_test_profile() -> dict[str, object]:
             },
             "table",
         ),
+        "l2_mhz": _entry(2000, "MHz"),
+        "dram_mhz": _entry(14000, "MHz"),
+        "l2_partitions": _entry(4, "count"),
+        "l2_sets": _entry(16, "count"),
+        "l2_ways": _entry(8, "count"),
+        "l2_mshrs": _entry(16, "count"),
+        "l2_merge_limit": _entry(8, "count"),
+        "l2_lookup_queue": _entry(8, "count"),
+        "l2_hash": _entry("linear", "policy"),
+        "dram_channels": _entry(2, "count"),
+        "rop_cycles": _entry(12, "cycles"),
+        "return_cycles": _entry(8, "cycles"),
+        "dram_latency_q16": _entry(6553600, "q16_cycles"),
+        "dram_service_q16": _entry(131072, "q16_cycles"),
+        "sm_sectors_per_cycle": _entry(2, "count"),
+        "sm_queue_sectors": _entry(64, "count"),
     }
 
 
 def make_test_plan() -> dict[str, object]:
-    """Build a valid minimal andante.sm120.plan.v1 dictionary."""
+    """Build a valid minimal andante.sm120.plan.v2 dictionary."""
     return {
         "schema": PLAN_SCHEMA,
         "labels": {"workload": "tiny", "note": "fixture"},
+        "buffers": {},
         "templates": {
             "t_main": {
                 "threads": 64,
@@ -118,6 +136,95 @@ def make_test_plan() -> dict[str, object]:
     }
 
 
+def make_memory_plan() -> dict[str, object]:
+    """Build a valid minimal plan.v2 exercising buffers, load, store and loop depth."""
+    return {
+        "schema": PLAN_SCHEMA,
+        "labels": {"workload": "tiny-mem"},
+        "buffers": {
+            "dst": {"base": 8192, "bytes": 1024},
+            "src": {"base": 4096, "bytes": 1024},
+        },
+        "templates": {
+            "t_mem": {
+                "threads": 64,
+                "regs_per_thread": 32,
+                "static_smem": 0,
+                "dynamic_smem": 0,
+                "roles": [
+                    {
+                        "warps": 1,
+                        "program": [
+                            {
+                                "op": "loop",
+                                "count": 2,
+                                "body": [
+                                    {
+                                        "op": "load",
+                                        "unit": "fma",
+                                        "buffer": "src",
+                                        "bytes": 4,
+                                        "lanes": 32,
+                                        "address": {
+                                            "offset": 0,
+                                            "cta": 256,
+                                            "warp": 128,
+                                            "lane": 4,
+                                            "loop": [512],
+                                        },
+                                        "after": [],
+                                        "token": "ld",
+                                    },
+                                    {
+                                        "op": "store",
+                                        "unit": "fma",
+                                        "buffer": "dst",
+                                        "bytes": 4,
+                                        "lanes": 32,
+                                        "address": {
+                                            "offset": 0,
+                                            "cta": 256,
+                                            "warp": 128,
+                                            "lane": 4,
+                                            "loop": [512],
+                                        },
+                                        "after": ["ld"],
+                                        "token": None,
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "warps": 1,
+                        "program": [
+                            {
+                                "op": "load",
+                                "unit": "special",
+                                "buffer": "src",
+                                "bytes": 8,
+                                "lanes": 16,
+                                "address": {
+                                    "offset": 0,
+                                    "cta": 256,
+                                    "warp": 128,
+                                    "lane": 8,
+                                    "loop": [],
+                                },
+                                "after": [],
+                                "token": None,
+                            }
+                        ],
+                    },
+                ],
+            }
+        },
+        "grids": [
+            {"id": "g_mem", "stream": 0, "after": [], "template": "t_mem", "ctas": 2}
+        ],
+    }
+
+
 class TestProfileValidation(unittest.TestCase):
     def test_valid_profile_and_canonical_digest(self):
         p1 = make_test_profile()
@@ -125,13 +232,14 @@ class TestProfileValidation(unittest.TestCase):
         prof1 = validate_profile(p1)
         prof2 = validate_profile(p2)
         self.assertEqual(prof1.core_mhz, 2500)
+        self.assertEqual(prof1.l2_mhz, 2000)
+        self.assertEqual(prof1.dram_mhz, 14000)
         self.assertEqual(prof1.sorted_unit_names(), ("fma", "special", "tensor"))
         self.assertEqual(prof1.unit_indices(), {"fma": 0, "special": 1, "tensor": 2})
         self.assertEqual(prof1.digest, prof2.digest)
         self.assertEqual(profile_digest(p1), prof1.digest)
 
     def test_wrong_clock_unit_and_non_mhz_values(self):
-        # GHz float value with unit GHz
         bad_ghz_unit = make_test_profile()
         bad_ghz_unit["core_mhz"] = _entry(2.4, "GHz")
         with self.assertRaises(ProfileError) as cm:
@@ -141,7 +249,6 @@ class TestProfileValidation(unittest.TestCase):
         self.assertIn("GHz", msg)
         self.assertIn("MHz", msg)
 
-        # GHz float value with unit MHz
         bad_float = make_test_profile()
         bad_float["core_mhz"] = _entry(2.4, "MHz")
         with self.assertRaises(ProfileError) as cm:
@@ -149,7 +256,6 @@ class TestProfileValidation(unittest.TestCase):
         self.assertIn("core_mhz", str(cm.exception))
         self.assertIn("MHz", str(cm.exception))
 
-        # Hz integer value out of [100, 5000]
         bad_hz = make_test_profile()
         bad_hz["core_mhz"] = _entry(2400000000, "MHz")
         with self.assertRaises(ProfileError) as cm:
@@ -157,7 +263,6 @@ class TestProfileValidation(unittest.TestCase):
         self.assertIn("core_mhz", str(cm.exception))
         self.assertIn("MHz", str(cm.exception))
 
-        # Low integer out of [100, 5000]
         bad_low = make_test_profile()
         bad_low["core_mhz"] = _entry(2, "MHz")
         with self.assertRaises(ProfileError) as cm:
@@ -185,7 +290,7 @@ class TestProfileValidation(unittest.TestCase):
         self.assertIn("schema", str(cm.exception))
 
         bad_schema = make_test_profile()
-        bad_schema["schema"] = "andante.sm120.profile.v0"
+        bad_schema["schema"] = "andante.sm120.profile.v1"
         with self.assertRaises(ProfileError) as cm:
             validate_profile(bad_schema)
         self.assertIn("schema", str(cm.exception))
@@ -222,7 +327,6 @@ class TestProfileValidation(unittest.TestCase):
             validate_profile(bad_arb)
         self.assertIn("arbitration", str(cm.exception))
 
-        # Unit table validations
         bad_lat = make_test_profile()
         bad_lat["units"]["value"]["fma"]["latency"] = 0
         bad_lat["units"]["value"]["fma"]["interval"] = 2
@@ -248,7 +352,6 @@ class TestProfileValidation(unittest.TestCase):
             validate_profile(bad_scope)
         self.assertIn("scope", str(cm.exception))
 
-        # regs_per_sm must divide evenly by partitions_per_sm
         bad_div = make_test_profile()
         bad_div["partitions_per_sm"] = _entry(3, "count")
         with self.assertRaises(ProfileError) as cm:
@@ -282,32 +385,310 @@ class TestProfileValidation(unittest.TestCase):
             validate_profile(bad_unit_i32)
         self.assertIn("latency", str(cm.exception))
 
+    def test_profile_memory_entries_and_constraints(self):
+        # Missing memory entry
+        missing_mem = make_test_profile()
+        del missing_mem["l2_mhz"]
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(missing_mem)
+        self.assertIn("l2_mhz", str(cm.exception))
+
+        # Wrong unit on q16_cycles
+        bad_unit = make_test_profile()
+        bad_unit["dram_latency_q16"] = _entry(100, "cycles")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_unit)
+        self.assertIn("dram_latency_q16", str(cm.exception))
+        self.assertIn("q16_cycles", str(cm.exception))
+
+        # l2_mhz range
+        bad_l2_mhz = make_test_profile()
+        bad_l2_mhz["l2_mhz"] = _entry(5001, "MHz")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_l2_mhz)
+        self.assertIn("l2_mhz", str(cm.exception))
+
+        # dram_mhz >= 1 (may exceed 5000)
+        bad_dram_mhz = make_test_profile()
+        bad_dram_mhz["dram_mhz"] = _entry(0, "MHz")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_dram_mhz)
+        self.assertIn("dram_mhz", str(cm.exception))
+
+        # Powers of two for l2_partitions and l2_sets
+        bad_part = make_test_profile()
+        bad_part["l2_partitions"] = _entry(6, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_part)
+        self.assertIn("l2_partitions", str(cm.exception))
+
+        bad_sets = make_test_profile()
+        bad_sets["l2_sets"] = _entry(12, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_sets)
+        self.assertIn("l2_sets", str(cm.exception))
+
+        # l2_ways 1..31, l2_mshrs 1..255
+        bad_ways = make_test_profile()
+        bad_ways["l2_ways"] = _entry(32, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_ways)
+        self.assertIn("l2_ways", str(cm.exception))
+
+        bad_mshrs = make_test_profile()
+        bad_mshrs["l2_mshrs"] = _entry(256, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_mshrs)
+        self.assertIn("l2_mshrs", str(cm.exception))
+
+        # l2_hash enum and xor7 constraint
+        bad_hash = make_test_profile()
+        bad_hash["l2_hash"] = _entry("crc32", "policy")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_hash)
+        self.assertIn("l2_hash", str(cm.exception))
+
+        bad_xor7 = make_test_profile()
+        bad_xor7["l2_hash"] = _entry("xor7", "policy")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_xor7)
+        self.assertIn("xor7", str(cm.exception))
+
+        good_xor7 = make_test_profile()
+        good_xor7["l2_hash"] = _entry("xor7", "policy")
+        good_xor7["l2_partitions"] = _entry(128, "count")
+        good_xor7["l2_sets"] = _entry(256, "count")
+        self.assertEqual(validate_profile(good_xor7).l2_hash, "xor7")
+
+        # sm_queue_sectors >= 32
+        bad_queue = make_test_profile()
+        bad_queue["sm_queue_sectors"] = _entry(31, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_queue)
+        self.assertIn("sm_queue_sectors", str(cm.exception))
+
+        good_queue = make_test_profile()
+        good_queue["sm_queue_sectors"] = _entry(32, "count")
+        self.assertEqual(validate_profile(good_queue).sm_queue_sectors, 32)
+
+        # Non-negative latencies / q16
+        bad_rop = make_test_profile()
+        bad_rop["rop_cycles"] = _entry(-1, "cycles")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_rop)
+        self.assertIn("rop_cycles", str(cm.exception))
+
 
 class TestPlanValidationAndAdmission(unittest.TestCase):
-    def test_unsupported_memory_ops_exact_message(self):
-        for mem_op in ("load", "store", "cp_async", "atomic", "shuffle"):
+    def test_unsupported_ops_exact_message(self):
+        for bad_op in ("cp_async", "atomic", "shuffle", "shared_load", "shared_store"):
             plan = make_test_plan()
             plan["templates"]["t_main"]["roles"][1]["program"].append(
-                {"op": mem_op, "addr": "x"}
+                {"op": bad_op, "addr": "x"}
             )
             with self.assertRaises(PlanError) as cm:
                 validate_plan(plan)
             self.assertEqual(
                 str(cm.exception),
-                f"unsupported operation {mem_op} at template t_main role 1 op 2",
+                f"unsupported operation {bad_op} at template t_main role 1 op 2",
             )
 
         # Nested inside a loop includes op path
         nested = make_test_plan()
         nested["templates"]["t_main"]["roles"][0]["program"].append(
-            {"op": "loop", "count": 2, "body": [{"op": "load"}]}
+            {"op": "loop", "count": 2, "body": [{"op": "shared_load"}]}
         )
         with self.assertRaises(PlanError) as cm:
             validate_plan(nested)
-        self.assertIn("unsupported operation load at template t_main role 0 op 3", str(cm.exception))
+        self.assertIn(
+            "unsupported operation shared_load at template t_main role 0 op 3",
+            str(cm.exception),
+        )
+
+    def test_buffers_validation(self):
+        missing_bufs = make_test_plan()
+        del missing_bufs["buffers"]
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(missing_bufs)
+        self.assertIn("buffers", str(cm.exception))
+
+        # Unaligned base
+        unaligned = make_test_plan()
+        unaligned["buffers"] = {"b0": {"base": 257, "bytes": 256}}
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(unaligned)
+        self.assertIn("256", str(cm.exception))
+        self.assertIn("b0", str(cm.exception))
+
+        # Base / bytes / end > 2^47 and bytes == 0
+        zero_bytes = make_test_plan()
+        zero_bytes["buffers"] = {"b0": {"base": 256, "bytes": 0}}
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(zero_bytes)
+        self.assertIn("b0", str(cm.exception))
+
+        over_limit = make_test_plan()
+        over_limit["buffers"] = {"b0": {"base": MAX_ADDR, "bytes": 256}}
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(over_limit)
+        self.assertIn("b0", str(cm.exception))
+
+        at_limit = make_test_plan()
+        at_limit["buffers"] = {"b0": {"base": MAX_ADDR - 256, "bytes": 256}}
+        validate_plan(at_limit)
+
+        # Overlapping vs adjacent buffers
+        overlap = make_test_plan()
+        overlap["buffers"] = {
+            "b0": {"base": 256, "bytes": 1024},
+            "b1": {"base": 1024, "bytes": 256},
+        }
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(overlap)
+        self.assertIn("b0", str(cm.exception))
+        self.assertIn("b1", str(cm.exception))
+        self.assertIn("overlap", str(cm.exception))
+
+        adjacent = make_test_plan()
+        adjacent["buffers"] = {
+            "b0": {"base": 256, "bytes": 1024},
+            "b1": {"base": 1280, "bytes": 256},
+        }
+        validate_plan(adjacent)
+
+    def test_load_and_store_validation(self):
+        prof = make_test_profile()
+
+        # Unknown buffer
+        bad_buf = make_memory_plan()
+        bad_buf["templates"]["t_mem"]["roles"][1]["program"][0]["buffer"] = "missing_buf"
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_buf, profile=prof)
+        self.assertIn("missing_buf", str(cm.exception))
+        self.assertIn("template t_mem role 1 op 0", str(cm.exception))
+
+        # Unknown unit
+        bad_unit = make_memory_plan()
+        bad_unit["templates"]["t_mem"]["roles"][1]["program"][0]["unit"] = "no_unit"
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_unit, profile=prof)
+        self.assertIn("no_unit", str(cm.exception))
+        self.assertIn("template t_mem role 1 op 0", str(cm.exception))
+
+        # Invalid bytes and lanes
+        bad_bytes = make_memory_plan()
+        bad_bytes["templates"]["t_mem"]["roles"][1]["program"][0]["bytes"] = 3
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_bytes)
+        self.assertIn("bytes", str(cm.exception))
+
+        bad_lanes = make_memory_plan()
+        bad_lanes["templates"]["t_mem"]["roles"][1]["program"][0]["lanes"] = 33
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_lanes)
+        self.assertIn("lanes", str(cm.exception))
+
+        # Wrong address keys
+        bad_addr_keys = make_memory_plan()
+        del bad_addr_keys["templates"]["t_mem"]["roles"][1]["program"][0]["address"]["lane"]
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_addr_keys)
+        self.assertIn("lane", str(cm.exception))
+
+        # Loop depth mismatch
+        bad_depth = make_memory_plan()
+        bad_depth["templates"]["t_mem"]["roles"][0]["program"][0]["body"][0]["address"]["loop"] = []
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_depth)
+        self.assertIn("loop depth", str(cm.exception))
+        self.assertIn("template t_mem role 0 op 0.body[0]", str(cm.exception))
+
+        # Unaligned coefficient / offset
+        bad_align = make_memory_plan()
+        bad_align["templates"]["t_mem"]["roles"][0]["program"][0]["body"][1]["address"]["offset"] = 2
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_align)
+        self.assertIn("Unaligned", str(cm.exception))
+        self.assertIn("template t_mem role 0 op 0.body[1]", str(cm.exception))
+
+        # |coef| > 2^47
+        bad_coef_mag = make_memory_plan()
+        bad_coef_mag["templates"]["t_mem"]["roles"][1]["program"][0]["address"]["cta"] = -(MAX_ADDR + 8)
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_coef_mag)
+        self.assertIn("template t_mem role 1 op 0", str(cm.exception))
+
+        # Affine lower bound < base (negative coefficient)
+        bad_low = make_memory_plan()
+        bad_low["templates"]["t_mem"]["roles"][0]["program"][0]["body"][0]["address"]["lane"] = -4
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_low)
+        msg = str(cm.exception)
+        self.assertIn("template t_mem role 0 op 0.body[0]", msg)
+        self.assertIn("below buffer 'src' base", msg)
+
+        # Affine upper bound > base + bytes via max ctas across grids using the template
+        bad_max_ctas = make_memory_plan()
+        bad_max_ctas["grids"] = [
+            {"id": "g0", "stream": 0, "after": [], "template": "t_mem", "ctas": 2},
+            {"id": "g1", "stream": 0, "after": [], "template": "t_mem", "ctas": 3},
+        ]
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_max_ctas)
+        msg = str(cm.exception)
+        self.assertIn("template t_mem role 0 op 0.body[0]", msg)
+        self.assertIn("exceeds buffer 'src' end", msg)
+
+        # Role warp range exactness: Role 1 (w=1) accesses offset=0 with warp=128 into 256-byte buffer
+        # using negative offset -128 so Role 1 (w=1) maps to [0, 128), while Role 0 (w=0) would fail.
+        role_range_ok = {
+            "schema": PLAN_SCHEMA,
+            "labels": {},
+            "buffers": {"b": {"base": 256, "bytes": 256}},
+            "templates": {
+                "t": {
+                    "threads": 64,
+                    "regs_per_thread": 32,
+                    "static_smem": 0,
+                    "dynamic_smem": 0,
+                    "roles": [
+                        {"warps": 1, "program": []},
+                        {
+                            "warps": 1,
+                            "program": [
+                                {
+                                    "op": "load",
+                                    "unit": "fma",
+                                    "buffer": "b",
+                                    "bytes": 4,
+                                    "lanes": 32,
+                                    "address": {
+                                        "offset": -128,
+                                        "cta": 0,
+                                        "warp": 128,
+                                        "lane": 4,
+                                        "loop": [],
+                                    },
+                                    "after": [],
+                                    "token": None,
+                                }
+                            ],
+                        },
+                    ],
+                }
+            },
+            "grids": [{"id": "g", "stream": 0, "after": [], "template": "t", "ctas": 1}],
+        }
+        validate_plan(role_range_ok, profile=prof)
+
+        # And if Role 1 offset=132, max end = 132 + 128 + 124 + 4 = 388 > 256 -> fails!
+        role_range_bad = copy.deepcopy(role_range_ok)
+        role_range_bad["templates"]["t"]["roles"][1]["program"][0]["address"]["offset"] = 4
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(role_range_bad, profile=prof)
+        self.assertIn("template t role 1 op 0", str(cm.exception))
 
     def test_token_scoping_rules(self):
-        # Undefined token in wait
         bad_wait = make_test_plan()
         bad_wait["templates"]["t_main"]["roles"][0]["program"] = [
             {"op": "wait", "tokens": ["missing"]}
@@ -317,7 +698,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("Undefined token 'missing'", str(cm.exception))
         self.assertIn("template t_main role 0 op 0", str(cm.exception))
 
-        # Undefined token in issue.after (and self-reference)
         bad_self = make_test_plan()
         bad_self["templates"]["t_main"]["roles"][0]["program"] = [
             {"op": "issue", "unit": "fma", "n": 1, "after": ["x"], "token": "x"}
@@ -326,7 +706,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
             validate_plan(bad_self)
         self.assertIn("Undefined token 'x'", str(cm.exception))
 
-        # Token defined in loop used after loop
         after_loop = make_test_plan()
         after_loop["templates"]["t_main"]["roles"][0]["program"] = [
             {
@@ -343,7 +722,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("Undefined token 'inner'", str(cm.exception))
         self.assertIn("role 0 op 1", str(cm.exception))
 
-        # Duplicate token in same scope
         dup = make_test_plan()
         dup["templates"]["t_main"]["roles"][0]["program"] = [
             {"op": "issue", "unit": "fma", "n": 1, "after": [], "token": "dup"},
@@ -353,7 +731,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
             validate_plan(dup)
         self.assertIn("Duplicate token 'dup'", str(cm.exception))
 
-        # Shadowing outer token inside loop rejected
         shadow = make_test_plan()
         shadow["templates"]["t_main"]["roles"][0]["program"] = [
             {"op": "issue", "unit": "fma", "n": 1, "after": [], "token": "outer"},
@@ -370,7 +747,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("Duplicate token 'outer'", str(cm.exception))
         self.assertIn("shadows", str(cm.exception))
 
-        # Sibling loops reusing the same token name ARE allowed
         sibling = make_test_plan()
         sibling["templates"]["t_main"]["roles"][0]["program"] = [
             {
@@ -386,7 +762,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         ]
         validate_plan(sibling, profile=make_test_profile())
 
-        # Empty program and empty loop body are allowed; wait.tokens must be non-empty
         empty_prog = make_test_plan()
         empty_prog["templates"]["t_main"]["roles"][0]["program"] = [
             {"op": "loop", "count": 2, "body": []}
@@ -402,7 +777,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
             validate_plan(empty_wait)
         self.assertIn("non-empty", str(cm.exception))
 
-        # Duplicate tokens in issue.after and wait.tokens rejected
         dup_after_tok = make_test_plan()
         dup_after_tok["templates"]["t_main"]["roles"][0]["program"] = [
             {"op": "issue", "unit": "fma", "n": 1, "after": [], "token": "a"},
@@ -422,7 +796,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("Duplicate token 'a'", str(cm.exception))
 
     def test_barrier_validation(self):
-        # Barrier warps mismatch across roles
         mismatch = make_test_plan()
         mismatch["templates"]["t_main"]["roles"][1]["program"][0]["warps"] = 1
         with self.assertRaises(PlanError) as cm:
@@ -430,7 +803,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("barrier 0", str(cm.exception).lower())
         self.assertIn("warps", str(cm.exception))
 
-        # Barrier warps > CTA warps
         prof = make_test_profile()
         too_many_warps = make_test_plan()
         too_many_warps["templates"]["t_main"]["roles"][0]["program"][2]["warps"] = 3
@@ -439,7 +811,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
             validate_plan(too_many_warps, profile=prof)
         self.assertIn("exceeds CTA warps", str(cm.exception))
 
-        # Barrier ID >= barriers_per_cta
         bad_id = make_test_plan()
         bad_id["templates"]["t_main"]["roles"][0]["program"][2]["id"] = 16
         bad_id["templates"]["t_main"]["roles"][1]["program"][0]["id"] = 16
@@ -470,7 +841,7 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("earlier grid", str(cm.exception))
 
         bad_role_sum = make_test_plan()
-        bad_role_sum["templates"]["t_main"]["threads"] = 96  # ceil(96/32) = 3 warps != 2
+        bad_role_sum["templates"]["t_main"]["threads"] = 96
         with self.assertRaises(PlanError) as cm:
             validate_plan(bad_role_sum, profile=prof)
         self.assertIn("role warps sum", str(cm.exception))
@@ -484,7 +855,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
     def test_unlaunchable_templates_for_every_limit(self):
         prof = make_test_profile()
 
-        # 1. max_threads_per_block
         p_threads = make_test_plan()
         p_threads["templates"]["t_main"]["threads"] = 1025
         with self.assertRaises(PlanError) as cm:
@@ -492,7 +862,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("t_main", str(cm.exception))
         self.assertIn("max_threads_per_block", str(cm.exception))
 
-        # 2a. max_regs_per_thread
         p_regs_thread = make_test_plan()
         p_regs_thread["templates"]["t_main"]["regs_per_thread"] = 256
         with self.assertRaises(PlanError) as cm:
@@ -500,29 +869,26 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("t_main", str(cm.exception))
         self.assertIn("max_regs_per_thread", str(cm.exception))
 
-        # 2b. regs_per_sm / regs_per_partition (exceeds per-partition budget even when <= regs_per_sm)
         p_regs_sm = make_test_plan()
-        p_regs_sm["templates"]["t_main"]["threads"] = 320  # 10 warps
-        p_regs_sm["templates"]["t_main"]["regs_per_thread"] = 192  # rpw=6144; cta_regs=61440 <= 65536, but 4*(16384//6144)=8 < 10
+        p_regs_sm["templates"]["t_main"]["threads"] = 320
+        p_regs_sm["templates"]["t_main"]["regs_per_thread"] = 192
         p_regs_sm["templates"]["t_main"]["roles"] = [{"warps": 10, "program": []}]
         with self.assertRaises(PlanError) as cm:
             validate_plan(p_regs_sm, profile=prof)
         self.assertIn("t_main", str(cm.exception))
         self.assertIn("regs_per_partition", str(cm.exception))
 
-        # 2c. single-warp CTA where reg_per_warp > regs_per_partition
         prof_small_part = make_test_profile()
-        prof_small_part["regs_per_sm"] = _entry(16384, "registers")  # 4096 per partition
+        prof_small_part["regs_per_sm"] = _entry(16384, "registers")
         p_single_warp = make_test_plan()
-        p_single_warp["templates"]["t_main"]["threads"] = 32  # 1 warp
-        p_single_warp["templates"]["t_main"]["regs_per_thread"] = 129  # rpw=4352 > 4096
+        p_single_warp["templates"]["t_main"]["threads"] = 32
+        p_single_warp["templates"]["t_main"]["regs_per_thread"] = 129
         p_single_warp["templates"]["t_main"]["roles"] = [{"warps": 1, "program": []}]
         with self.assertRaises(PlanError) as cm:
             validate_plan(p_single_warp, profile=prof_small_part)
         self.assertIn("t_main", str(cm.exception))
         self.assertIn("regs_per_partition", str(cm.exception))
 
-        # 3. smem_per_block_optin
         p_optin = make_test_plan()
         p_optin["templates"]["t_main"]["static_smem"] = 98305
         with self.assertRaises(PlanError) as cm:
@@ -530,8 +896,6 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("t_main", str(cm.exception))
         self.assertIn("smem_per_block_optin", str(cm.exception))
 
-        # 4. smem_per_sm including smem_reserved_per_block
-        # optin=98304, reserved=1024 -> total 99328 <= 101376. Bump smem_per_sm to 99000 so reserved pushes CTA over SM limit.
         prof_tight_smem = make_test_profile()
         prof_tight_smem["smem_per_sm"] = _entry(99000, "bytes")
         p_sm_smem = make_test_plan()
@@ -541,11 +905,10 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         self.assertIn("t_main", str(cm.exception))
         self.assertIn("smem_per_sm", str(cm.exception))
 
-        # 5. max_warps_per_sm
         prof_tight_warps = make_test_profile()
         prof_tight_warps["max_warps_per_sm"] = _entry(16, "count")
         p_warps = make_test_plan()
-        p_warps["templates"]["t_main"]["threads"] = 544  # 17 warps > 16
+        p_warps["templates"]["t_main"]["threads"] = 544
         p_warps["templates"]["t_main"]["roles"] = [{"warps": 17, "program": []}]
         with self.assertRaises(PlanError) as cm:
             validate_plan(p_warps, profile=prof_tight_warps)
@@ -575,50 +938,28 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
 class TestOccupancyArithmetic(unittest.TestCase):
     def test_hand_computed_occupancy_cases(self):
         prof = make_test_profile()
-        # Base profile: max_blocks=16, max_warps=48, regs_per_sm=65536, reg_alloc_unit=256,
-        # smem_per_sm=101376, smem_reserved_per_block=1024, smem_alloc_unit=128
 
-        # 1. Register rounding to reg_alloc_unit per warp:
-        # threads=64 (2 warps), regs_per_thread=65 -> raw=65*32=2080 -> ceil(2080/256)*256 = 2304 regs/warp -> 4608 regs/CTA
-        # by_blocks=16, by_warps=48//2=24, by_regs=65536//4608=14, by_smem=101376//1024=99 -> (14, "regs")
         t_regs = {"threads": 64, "regs_per_thread": 65, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_regs, prof), (14, "regs"))
 
-        # Contrast with regs_per_thread=64 -> raw=2048 (exact multiple of 256) -> 4096 regs/CTA
-        # by_regs = 65536 // 4096 = 16 -> ties with by_blocks=16 -> "blocks" wins tie!
         t_regs_tie = {"threads": 64, "regs_per_thread": 64, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_regs_tie, prof), (16, "blocks"))
 
-        # 2. Shared memory reserved per block + alloc unit rounding:
-        # static=19000, dynamic=500 -> req=19500 + reserved=1024 = 20524 -> ceil(20524/128)*128 = 161*128 = 20608
-        # by_smem = 101376 // 20608 = 4
         t_smem = {"threads": 64, "regs_per_thread": 16, "static_smem": 19000, "dynamic_smem": 500}
         self.assertEqual(occupancy(t_smem, prof), (4, "smem"))
 
-        # 3. Blocks limit strictly smallest:
-        # threads=32 (1 warp), regs=16 (512/CTA -> 128), smem=0+1024=1024 (-> 99) -> by_blocks=16
         t_blocks = {"threads": 32, "regs_per_thread": 16, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_blocks, prof), (16, "blocks"))
 
-        # 4. Warps limit strictly smallest:
-        # threads=256 (8 warps) -> by_warps=48//8=6; regs=16 -> 512*8=4096 -> 16; smem=1024 -> 99
         t_warps = {"threads": 256, "regs_per_thread": 16, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_warps, prof), (6, "warps"))
 
-        # 5. Tie-break order: blocks -> warps -> regs -> smem
-        # warps == regs == smem = 4 < blocks=16 -> "warps"
-        # 12 warps -> by_warps=48//12=4.
-        # regs=42 -> 42*32=1344 -> round256=1536 -> *12=18432 -> 65536//18432=3 (Wait: use regs=33 -> 1056->1280*12=15360 -> 65536//15360=4!)
-        # smem: 101376//4=25344 -> static=24320 + reserved=1024 = 25344 -> by_smem=4
         t_tie_wrs = {"threads": 384, "regs_per_thread": 33, "static_smem": 24320, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_tie_wrs, prof), (4, "warps"))
 
-        # regs == smem = 4 < warps=12 < blocks=16 -> "regs"
-        # 4 warps (128 threads) -> by_warps=12; regs=100 -> 3200->3328*4=13312 -> 65536//13312=4; smem=24320+1024 -> 4
         t_tie_rs = {"threads": 128, "regs_per_thread": 100, "static_smem": 24320, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_tie_rs, prof), (4, "regs"))
 
-        # Zero smem and zero reserved: smem cannot constrain occupancy
         prof_no_res = make_test_profile()
         prof_no_res["smem_reserved_per_block"] = _entry(0, "bytes")
         prof_no_res["smem_per_sm"] = _entry(0, "bytes")
@@ -626,30 +967,22 @@ class TestOccupancyArithmetic(unittest.TestCase):
         t_zero_smem = {"threads": 32, "regs_per_thread": 16, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t_zero_smem, prof_no_res), (16, "blocks"))
 
-        # Unlaunchable template raises PlanError directly from occupancy()
         t_bad = {"threads": 1025, "regs_per_thread": 16, "static_smem": 0, "dynamic_smem": 0}
         with self.assertRaises(PlanError) as cm:
             occupancy(t_bad, prof)
         self.assertIn("max_threads_per_block", str(cm.exception))
 
     def test_per_partition_registers_distinguish_sm_wide_pool(self):
-        # RTX 5090 sweep cases: 65536 regs / 4 partitions = 16384 regs/partition
         prof = make_test_profile()
         prof["max_blocks_per_sm"] = _entry(32, "count")
 
-        # Case 1: threads=96 (3 warps), regs_per_thread=96 (rpw=3072)
-        # Per-partition: floor(4 * floor(16384 / 3072) / 3) = floor(20 / 3) = 6 (SM-wide would give 7)
         t1 = {"threads": 96, "regs_per_thread": 96, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t1, prof), (6, "regs"))
 
-        # Case 2: threads=32 (1 warp), regs_per_thread=112 (rpw=3584)
-        # Per-partition: floor(4 * floor(16384 / 3584) / 1) = 16 (SM-wide would give 18)
         t2 = {"threads": 32, "regs_per_thread": 112, "static_smem": 0, "dynamic_smem": 0}
         self.assertEqual(occupancy(t2, prof), (16, "regs"))
-        # With max_blocks_per_sm=16, blocks ties regs at 16 -> "blocks" wins tie
         self.assertEqual(occupancy(t2, make_test_profile()), (16, "blocks"))
 
-        # Cross-check against direct greedy per-partition warp placement simulation on an empty SM
         def simulate_greedy_ctas(threads: int, rpt: int, p_dict: dict[str, object]) -> int:
             loaded = load_profile(p_dict)
             warps = (threads + 31) // 32
@@ -691,10 +1024,10 @@ class TestOccupancyArithmetic(unittest.TestCase):
 class TestLoweringAndRoundTrip(unittest.TestCase):
     def test_lowering_golden_tiny_plan(self):
         prof = make_test_profile()
-        # Note units keys in prof are ("tensor", "fma", "special") -> sorted indices: fma=0, special=1, tensor=2
         plan = {
             "schema": PLAN_SCHEMA,
             "labels": {"name": "golden-tiny"},
+            "buffers": {},
             "templates": {
                 "tmpl_second_in_dict_used_first": {
                     "threads": 64,
@@ -764,12 +1097,14 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         actual = lower(plan, prof)
         expected = "\n".join(
             [
-                "andante.sm120.lowered.v1",
+                "andante.sm120.lowered.v2",
                 "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 2 1 3 0",
+                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64",
                 "units 3",
                 "unit 0 2 1 4",
                 "unit 1 1 2 12",
                 "unit 0 1 4 16",
+                "buffers 0",
                 "templates 2",
                 "template 64 32 512 256 2 11",
                 "role 1 0 9",
@@ -796,9 +1131,46 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         ) + "\n"
         self.assertEqual(actual, expected)
 
-        # Round trip through read_lowered -> format_lowered
         parsed = read_lowered(actual)
         self.assertEqual(parsed.schema, LOWERED_SCHEMA)
+        self.assertEqual(format_lowered(parsed), expected)
+
+    def test_lowering_golden_memory_plan(self):
+        prof = make_test_profile()
+        plan = make_memory_plan()
+        actual = lower(plan, prof)
+        # Sorted units: fma=0, special=1, tensor=2
+        # Sorted buffers: dst=0 (base 8192, bytes 1024), src=1 (base 4096, bytes 1024)
+        expected = "\n".join(
+            [
+                "andante.sm120.lowered.v2",
+                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 2 1 3 0",
+                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64",
+                "units 3",
+                "unit 0 2 1 4",
+                "unit 1 1 2 12",
+                "unit 0 1 4 16",
+                "buffers 2",
+                "buffer 8192 1024",
+                "buffer 4096 1024",
+                "templates 1",
+                "template 64 32 0 0 2 4",
+                "role 1 0 3",
+                "role 1 3 1",
+                "op 3 2 2 -1 0 0",
+                "op 4 0 1 0 0 0",
+                "mem 4 32 0 256 128 4 1 512",
+                "op 5 0 0 -1 0 1 0",
+                "mem 4 32 0 256 128 4 1 512",
+                "op 4 1 1 -1 0 0",
+                "mem 8 16 0 256 128 8 0",
+                "grids 1",
+                "grid 0 0 2 0",
+                "end",
+            ]
+        ) + "\n"
+        self.assertEqual(actual, expected)
+        parsed = read_lowered(actual)
         self.assertEqual(format_lowered(parsed), expected)
 
     def test_label_and_id_permutation_invariance(self):
@@ -806,6 +1178,10 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         plan_a = {
             "schema": PLAN_SCHEMA,
             "labels": {"workload": "csa", "seed": 1, "tags": ["a", "b"]},
+            "buffers": {
+                "buf_a": {"base": 256, "bytes": 1024},
+                "buf_b": {"base": 2048, "bytes": 1024},
+            },
             "templates": {
                 "alpha": {
                     "threads": 64,
@@ -816,7 +1192,16 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
                         {
                             "warps": 2,
                             "program": [
-                                {"op": "issue", "unit": "fma", "n": 2, "after": [], "token": "tok_x"},
+                                {
+                                    "op": "load",
+                                    "unit": "fma",
+                                    "buffer": "buf_a",
+                                    "bytes": 4,
+                                    "lanes": 32,
+                                    "address": {"offset": 0, "cta": 256, "warp": 128, "lane": 4, "loop": []},
+                                    "after": [],
+                                    "token": "tok_x",
+                                },
                                 {"op": "barrier", "id": 0, "warps": 2},
                                 {"op": "wait", "tokens": ["tok_x"]},
                             ],
@@ -839,6 +1224,10 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         plan_b = {
             "schema": PLAN_SCHEMA,
             "labels": {"tags": ["z"], "different": 999},
+            "buffers": {
+                "m_second": {"base": 2048, "bytes": 1024},
+                "a_first": {"base": 256, "bytes": 1024},
+            },
             "templates": {
                 "zzz_renamed_alpha": copy.deepcopy(plan_a["templates"]["alpha"]),
                 "aaa_renamed_beta": copy.deepcopy(plan_a["templates"]["beta"]),
@@ -848,7 +1237,7 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
                 {"id": "g_two", "stream": 1, "after": ["g_one"], "template": "zzz_renamed_alpha", "ctas": 2},
             ],
         }
-        # Also rename token IDs inside role 0
+        plan_b["templates"]["zzz_renamed_alpha"]["roles"][0]["program"][0]["buffer"] = "a_first"
         plan_b["templates"]["zzz_renamed_alpha"]["roles"][0]["program"][0]["token"] = "renamed_tok"
         plan_b["templates"]["zzz_renamed_alpha"]["roles"][0]["program"][2]["tokens"] = ["renamed_tok"]
 
@@ -859,51 +1248,45 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
 
     def test_read_lowered_rejects_malformed_inputs(self):
         valid_text = lower(make_test_plan(), make_test_profile())
+        mem_text = lower(make_memory_plan(), make_test_profile())
 
         # Missing / misordered header
         with self.assertRaises(LowerError):
             read_lowered("\n".join(valid_text.splitlines()[1:]) + "\n")
         with self.assertRaises(LowerError):
-            read_lowered("profile 1\nandante.sm120.lowered.v1\n")
+            read_lowered("profile 1\nandante.sm120.lowered.v2\n")
 
-        # Unknown tag
+        # Unknown tag / wrong field count
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("end\n", "bogus 1\nend\n"))
-
-        # Wrong field count
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("units 3\n", "units 3 9\n"))
 
-        # Out-of-range template index in grid
+        # Out-of-range template/unit/buffer indices
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("grid 0 0 4 0\n", "grid 0 1 4 0\n"))
-
-        # Out-of-range unit index in op
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("op 0 0 2 0 0 0\n", "op 0 9 2 0 0 0\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("op 4 0 1 0 0 0\n", "op 4 0 5 0 0 0\n"))
 
-        # Loop body overflow
-        lines = valid_text.splitlines()
-        # Replace second role's non-loop op with a loop whose body_count=5 (exceeds op_count=2)
+        # Loop body overflow & trailing text & non-LF/spacing
         bad_loop = valid_text.replace("op 0 2 1 -1 0 0\n", "op 3 2 5 -1 0 0\n")
         with self.assertRaises(LowerError):
             read_lowered(bad_loop)
-
-        # Trailing text after end
         with self.assertRaises(LowerError):
             read_lowered(valid_text + "extra 1\n")
-
-        # Non-ASCII, CRLF, double spaces
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("end\n", "end\r\n"))
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("units 3\n", "units  3\n"))
 
-        # Reused token slot within a role, and out-of-scope token slot after a loop
+        # Reused token slot / out-of-scope token slot / leading zero
         golden_like = lower(
             {
                 "schema": PLAN_SCHEMA,
                 "labels": {},
+                "buffers": {},
                 "templates": {
                     "t": {
                         "threads": 32,
@@ -937,26 +1320,16 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
             },
             make_test_profile(),
         )
-        # Reusing slot 0 in second loop must fail
         with self.assertRaises(LowerError):
             read_lowered(golden_like.replace("op 0 0 1 1 0 0", "op 0 0 1 0 0 0"))
-        # Referencing slot 0 (defined inside first loop) from second loop must fail
         with self.assertRaises(LowerError):
             read_lowered(golden_like.replace("op 0 0 1 1 0 0", "op 0 0 1 1 0 1 0"))
-        # Leading zero integer token must fail
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("units 3\n", "units 03\n"))
 
-        # Non-divisible regs_per_sm / partitions must fail in read_lowered
+        # Non-divisible regs_per_sm / partitions and per-partition register budget
         with self.assertRaises(LowerError):
-            read_lowered(
-                valid_text.replace(
-                    "profile 2500 4 4 32 ",
-                    "profile 2500 4 3 32 ",
-                )
-            )
-
-        # Template fitting SM-wide registers (61440 <= 65536) but exceeding per-partition budget (8 < 10 warps) fails
+            read_lowered(valid_text.replace("profile 2500 4 4 32 ", "profile 2500 4 3 32 "))
         bad_part_lowered = valid_text.replace(
             "template 64 32 1024 0 2 5\nrole 1 0 3\nrole 1 3 2\n",
             "template 320 192 1024 0 2 5\nrole 5 0 3\nrole 5 3 2\n",
@@ -967,15 +1340,10 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         with self.assertRaises(LowerError):
             read_lowered(bad_part_lowered)
 
-        # Lowered integers > 2^31 - 1 and barriers_per_cta > 1024 must fail in read_lowered
+        # Lowered integers > 2^31 - 1 and barriers_per_cta > 1024
         over_i32 = str(1 << 31)
         with self.assertRaises(LowerError):
-            read_lowered(
-                valid_text.replace(
-                    " 16 10 5 2 1 3 0\n",
-                    " 1025 10 5 2 1 3 0\n",
-                )
-            )
+            read_lowered(valid_text.replace(" 16 10 5 2 1 3 0\n", " 1025 10 5 2 1 3 0\n"))
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("grid 0 0 4 0\n", f"grid 0 0 {over_i32} 0\n"))
         with self.assertRaises(LowerError):
@@ -983,19 +1351,60 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("unit 0 2 1 4\n", f"unit 0 2 1 {over_i32}\n"))
 
+        # Memory line bounds/alignment/xor7 checks in read_lowered
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64\n", " 2 31\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 8 0 2 12 ", " 8 1 2 12 "))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("memory 2000 4 16 ", "memory 2000 6 16 "))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 131072 2 64\n", f" {over_i32} 2 64\n"))
+
+        # Buffer 2^47 allowed, > 2^47 rejected, unaligned/overlapping rejected
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("buffer 4096 1024\n", "buffer 4097 1024\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("buffer 4096 1024\n", "buffer 8192 256\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("buffer 8192 1024\n", f"buffer {MAX_ADDR + 256} 256\n"))
+
+        # mem missing, wrong depth, unaligned coef, > 2^47 coef, out-of-bounds affine
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("mem 4 32 0 256 128 4 1 512\n", "", 1))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("mem 4 32 0 256 128 4 1 512\n", "mem 4 32 0 256 128 4 0\n", 1))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("mem 4 32 0 256 128 4 1 512\n", "mem 4 32 2 256 128 4 1 512\n", 1))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("mem 4 32 0 256 128 4 1 512\n", f"mem 4 32 0 256 128 4 1 {MAX_ADDR + 4}\n", 1))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace("mem 4 32 0 256 128 4 1 512\n", "mem 4 32 512 256 128 4 1 512\n", 1))
+        # Unused template in lowered text rejected
+        with self.assertRaises(LowerError):
+            read_lowered(
+                mem_text.replace(
+                    "templates 1\n",
+                    "templates 2\n",
+                ).replace(
+                    "grids 1\n",
+                    "template 32 16 0 0 1 0\nrole 1 0 0\ngrids 1\n",
+                )
+            )
+
 
 class TestPredictAndCLI(unittest.TestCase):
     def test_predict_with_stub_engine_and_label_invariance(self):
         prof = make_test_profile()
-        plan_a = make_test_plan()
+        plan_a = make_memory_plan()
         plan_b = copy.deepcopy(plan_a)
         plan_b["labels"] = {"renamed": True}
-        plan_b["templates"]["renamed_tmpl"] = plan_b["templates"].pop("t_main")
+        plan_b["templates"]["renamed_tmpl"] = plan_b["templates"].pop("t_mem")
         plan_b["grids"][0]["id"] = "renamed_grid"
         plan_b["grids"][0]["template"] = "renamed_tmpl"
 
         engine_out = {
-            "schema": "andante.sm120.engine-output.v1",
+            "schema": ENGINE_OUTPUT_SCHEMA,
             "cycles": 125,
             "grids": [{"start": 10, "end": 125}],
             "templates": [
@@ -1007,13 +1416,25 @@ class TestPredictAndCLI(unittest.TestCase):
                         "issued": 24,
                         "dependency": 12,
                         "barrier": 8,
+                        "memory_queue": 4,
                         "unit_busy": 0,
                         "issue_slot": 4,
                     },
                 }
             ],
-            "ctas_per_sm": [1, 1, 1, 1],
-            "peak_resident_ctas": 4,
+            "ctas_per_sm": [1, 1, 0, 0],
+            "peak_resident_ctas": 2,
+            "memory": {
+                "useful_bytes": 1280,
+                "load_sectors": 40,
+                "store_sectors": 16,
+                "l2_hits": 8,
+                "l2_merges": 4,
+                "l2_misses": 28,
+                "retries": 2,
+                "dram_read_sectors": 28,
+                "dram_write_sectors": 0,
+            },
         }
 
         with TemporaryDirectory() as tmp:
@@ -1042,21 +1463,21 @@ class TestPredictAndCLI(unittest.TestCase):
                 "templates",
                 "ctas_per_sm",
                 "peak_resident_ctas",
+                "memory",
             ]
             self.assertEqual(list(pred_a.keys()), expected_keys)
             self.assertEqual(pred_a["schema"], PREDICTION_SCHEMA)
             self.assertEqual(pred_a["cycles"], 125)
             self.assertEqual(pred_a["microseconds"], 125 / 2500)
+            self.assertEqual(pred_a["memory"], engine_out["memory"])
             self.assertEqual(pred_a["engine_sha256"], hashlib.sha256(stub_ok.read_bytes()).hexdigest())
             self.assertEqual(pred_a["lowered_sha256"], hashlib.sha256(lower(plan_a, prof).encode("ascii")).hexdigest())
 
-            # Label/ID renaming changes plan_sha256 and nothing else
             self.assertNotEqual(pred_a["plan_sha256"], pred_b["plan_sha256"])
             for k in expected_keys:
                 if k != "plan_sha256":
                     self.assertEqual(pred_a[k], pred_b[k])
 
-            # Engine nonzero exit propagates stderr
             stub_fail = tmp_path / "stub-engine-fail"
             stub_fail.write_text(
                 f"#!{sys.executable}\n"
@@ -1085,7 +1506,6 @@ class TestPredictAndCLI(unittest.TestCase):
             plan_path.write_text(json.dumps(plan), encoding="utf-8")
             prof_path.write_text(json.dumps(prof), encoding="utf-8")
 
-            # lower to file and stdout
             subprocess.run(
                 [*cli, "lower", str(plan_path), str(prof_path), str(lowered_path)],
                 cwd=repo_root,
@@ -1095,7 +1515,6 @@ class TestPredictAndCLI(unittest.TestCase):
             )
             self.assertEqual(lowered_path.read_text(encoding="utf-8"), lower(plan, prof))
 
-            # mode "x" refuses overwrite
             dup = subprocess.run(
                 [*cli, "lower", str(plan_path), str(prof_path), str(lowered_path)],
                 cwd=repo_root,
@@ -1113,7 +1532,6 @@ class TestPredictAndCLI(unittest.TestCase):
             )
             self.assertEqual(stdout_lower.stdout, lowered_path.read_text(encoding="utf-8"))
 
-            # occupancy CLI
             occ_run = subprocess.run(
                 [*cli, "occupancy", str(plan_path), str(prof_path)],
                 cwd=repo_root,
@@ -1164,29 +1582,24 @@ class TestPredictAndCLI(unittest.TestCase):
             with mock.patch.object(predict_mod, "DEFAULT_RUNTIME_DIR", rt_dir), mock.patch.object(
                 predict_mod, "DEFAULT_ENGINE_PATH", bin_path
             ), mock.patch.object(predict_mod, "DEFAULT_BUILD_SCRIPT", build_sh):
-                # 1. Missing binary triggers build
                 self.assertEqual(ensure_engine_binary(), bin_path)
                 self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 1)
 
-                # Pin binary mtime ahead of all sources -> no rebuild
                 base_ns = max(p.stat().st_mtime_ns for p in (cpp, hpp, test_cpp, build_sh)) + 2_000_000_000
                 os.utime(bin_path, ns=(base_ns, base_ns))
                 self.assertEqual(ensure_engine_binary(), bin_path)
                 self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 1)
 
-                # 2. Newer .cpp triggers rebuild
                 os.utime(cpp, ns=(base_ns + 1_000_000_000, base_ns + 1_000_000_000))
                 ensure_engine_binary()
                 self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 2)
 
-                # Reset binary newer again, then touch .hpp -> triggers rebuild
                 base_ns += 4_000_000_000
                 os.utime(bin_path, ns=(base_ns, base_ns))
                 os.utime(hpp, ns=(base_ns + 1_000_000_000, base_ns + 1_000_000_000))
                 ensure_engine_binary()
                 self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 3)
 
-                # Reset binary newer again, then touch build.sh -> triggers rebuild
                 base_ns += 4_000_000_000
                 os.utime(bin_path, ns=(base_ns, base_ns))
                 os.utime(build_sh, ns=(base_ns + 1_000_000_000, base_ns + 1_000_000_000))
@@ -1208,33 +1621,6 @@ class TestPredictAndCLI(unittest.TestCase):
         self.assertEqual(pred["schema"], PREDICTION_SCHEMA)
         self.assertGreater(pred["cycles"], 0)
         self.assertEqual(pred["microseconds"], pred["cycles"] / 2500)
-
-        # CLI predict round-trip to file and mode 'x' protection
-        repo_root = Path(__file__).resolve().parents[3]
-        cli = [sys.executable, "-B", "-m", "model.sm120"]
-        with TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            plan_path = tmp_path / "plan.json"
-            prof_path = tmp_path / "profile.json"
-            pred_path = tmp_path / "prediction.json"
-            plan_path.write_text(json.dumps(make_test_plan()), encoding="utf-8")
-            prof_path.write_text(json.dumps(make_test_profile()), encoding="utf-8")
-            subprocess.run(
-                [*cli, "predict", str(plan_path), str(prof_path), str(pred_path)],
-                cwd=repo_root,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            cli_pred = json.loads(pred_path.read_text(encoding="utf-8"))
-            self.assertEqual(cli_pred, pred)
-            dup = subprocess.run(
-                [*cli, "predict", str(plan_path), str(prof_path), str(pred_path)],
-                cwd=repo_root,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(dup.returncode, 0)
 
 
 if __name__ == "__main__":

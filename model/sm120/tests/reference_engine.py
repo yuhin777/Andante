@@ -1,7 +1,8 @@
-"""Independent cycle-by-cycle reference engine for andante.sm120.lowered.v1."""
+"""Independent cycle-by-cycle reference engine for andante.sm120.lowered.v2."""
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import heapq
 import json
@@ -9,14 +10,16 @@ import re
 import sys
 from typing import Any
 
-LOWERED_HEADER = "andante.sm120.lowered.v1"
-OUTPUT_SCHEMA = "andante.sm120.engine-output.v1"
+LOWERED_HEADER = "andante.sm120.lowered.v2"
+OUTPUT_SCHEMA = "andante.sm120.engine-output.v2"
 OCCUPANCY_SCHEMA = "andante.sm120.occupancy.v1"
 
 OP_ISSUE = 0
 OP_WAIT = 1
 OP_BARRIER = 2
 OP_LOOP = 3
+OP_LOAD = 4
+OP_STORE = 5
 
 SCOPE_PARTITION = 0
 SCOPE_SM = 1
@@ -24,10 +27,15 @@ SCOPE_SM = 1
 ARB_OLDEST = 0
 ARB_ROUND_ROBIN = 1
 
+HASH_LINEAR = 0
+HASH_XOR7 = 1
+
 _INT_RE = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
+_MAX_ADDR = 1 << 47
 _MAX_BARRIERS_PER_CTA = 1024
+_VALID_MEM_BYTES = frozenset({1, 2, 4, 8, 16})
 
 
 class EngineError(ValueError):
@@ -60,11 +68,48 @@ class LoweredProfile:
 
 
 @dataclass(frozen=True)
+class LoweredMemory:
+    l2_mhz: int
+    l2_partitions: int
+    l2_sets: int
+    l2_ways: int
+    l2_mshrs: int
+    l2_merge_limit: int
+    l2_lookup_queue: int
+    l2_hash: int
+    dram_channels: int
+    rop_cycles: int
+    return_cycles: int
+    dram_latency_q16: int
+    dram_service_q16: int
+    sm_sectors_per_cycle: int
+    sm_queue_sectors: int
+
+
+@dataclass(frozen=True)
 class LoweredUnit:
     scope: int
     count: int
     interval: int
     latency: int
+
+
+@dataclass(frozen=True)
+class LoweredBuffer:
+    base: int
+    bytes: int
+
+
+@dataclass(frozen=True)
+class LoweredMemSpec:
+    bytes: int
+    lanes: int
+    offset: int
+    cta: int
+    warp: int
+    lane: int
+    depth: int
+    loop_coeffs: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -75,6 +120,7 @@ class LoweredOp:
     c: int
     d: int
     deps: tuple[int, ...]
+    mem: LoweredMemSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +128,16 @@ class LoweredRole:
     warps: int
     first_op: int
     op_count: int
+
+
+@dataclass(frozen=True)
+class _MemCheckRecord:
+    op_idx: int
+    buffer_idx: int
+    mem: LoweredMemSpec
+    role_first_warp: int
+    role_warps: int
+    loop_counts: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -112,18 +168,20 @@ class LoweredGrid:
 @dataclass(frozen=True)
 class LoweredPlan:
     profile: LoweredProfile
+    memory: LoweredMemory
     units: tuple[LoweredUnit, ...]
+    buffers: tuple[LoweredBuffer, ...]
     templates: tuple[LoweredTemplate, ...]
     grids: tuple[LoweredGrid, ...]
 
 
-def _parse_int(token: str, context: str) -> int:
+def _parse_int(token: str, context: str, *, min_val: int = _INT32_MIN, max_val: int = _INT32_MAX) -> int:
     if not _INT_RE.match(token):
         raise EngineError(f"Expected canonical integer in {context}, got {token!r}")
     val = int(token)
-    if val < _INT32_MIN or val > _INT32_MAX:
+    if val < min_val or val > max_val:
         raise EngineError(
-            f"Integer {val} in {context} out of 32-bit signed range [{_INT32_MIN}, {_INT32_MAX}]"
+            f"Integer {val} in {context} out of range [{min_val}, {max_val}]"
         )
     return val
 
@@ -139,17 +197,35 @@ def _split_record(line: str, expected_tag: str, line_no: int) -> list[str]:
     return parts
 
 
-def _parse_fixed_ints(line: str, expected_tag: str, count: int, line_no: int) -> list[int]:
+def _parse_fixed_ints(
+    line: str,
+    expected_tag: str,
+    count: int,
+    line_no: int,
+    *,
+    min_val: int = _INT32_MIN,
+    max_val: int = _INT32_MAX,
+) -> list[int]:
     parts = _split_record(line, expected_tag, line_no)
     if len(parts) != 1 + count:
         raise EngineError(
             f"Record {expected_tag!r} at line {line_no} expects {count} integer fields, "
             f"got {len(parts) - 1}"
         )
-    return [_parse_int(tok, f"{expected_tag} line {line_no}") for tok in parts[1:]]
+    return [_parse_int(tok, f"{expected_tag} line {line_no}", min_val=min_val, max_val=max_val) for tok in parts[1:]]
 
 
-def _compute_occupancy(profile: LoweredProfile, threads: int, regs_per_thread: int, static_smem: int, dynamic_smem: int) -> tuple[int, int, int, int, int, str]:
+def _is_power_of_two(val: int) -> bool:
+    return val >= 1 and (val & (val - 1)) == 0
+
+
+def _compute_occupancy(
+    profile: LoweredProfile,
+    threads: int,
+    regs_per_thread: int,
+    static_smem: int,
+    dynamic_smem: int,
+) -> tuple[int, int, int, int, int, str]:
     if not (1 <= threads <= profile.max_threads_per_block):
         raise EngineError(
             f"Template threads {threads} out of range [1, {profile.max_threads_per_block}]"
@@ -212,16 +288,36 @@ def _validate_role_ops(
     visible_tokens: set[int],
     used_token_slots: set[int],
     loop_tokens: dict[int, tuple[int, ...]],
+    role_first_warp: int,
+    role_warps: int,
+    loop_counts: tuple[int, ...],
+    mem_checks: list[_MemCheckRecord],
 ) -> set[int]:
-    """Walk ops[start:end], validate loop bounds and token scope, and return slots defined inside."""
+    """Walk ops[start:end], validate loop bounds, token scope, and memory depth."""
     defined_here: set[int] = set()
     idx = start
     while idx < end:
         op = ops[idx]
-        if op.kind == OP_ISSUE:
+        if op.kind in (OP_ISSUE, OP_LOAD, OP_STORE):
             for dep in op.deps:
                 if dep not in visible_tokens and dep not in defined_here:
                     raise EngineError(f"Op {idx} references undefined or out-of-scope token {dep}")
+            if op.kind in (OP_LOAD, OP_STORE):
+                assert op.mem is not None
+                if op.mem.depth != len(loop_counts):
+                    raise EngineError(
+                        f"Memory op {idx} has loop depth {op.mem.depth}, expected {len(loop_counts)}"
+                    )
+                mem_checks.append(
+                    _MemCheckRecord(
+                        op_idx=idx,
+                        buffer_idx=op.b,
+                        mem=op.mem,
+                        role_first_warp=role_first_warp,
+                        role_warps=role_warps,
+                        loop_counts=loop_counts,
+                    )
+                )
             if op.c >= 0:
                 if op.c in used_token_slots:
                     raise EngineError(f"Token slot {op.c} defined multiple times in role")
@@ -250,6 +346,10 @@ def _validate_role_ops(
                 inner_visible,
                 used_token_slots,
                 loop_tokens,
+                role_first_warp,
+                role_warps,
+                loop_counts + (op.a,),
+                mem_checks,
             )
             loop_tokens[idx] = tuple(sorted(body_defined))
             idx = body_end
@@ -258,8 +358,38 @@ def _validate_role_ops(
     return defined_here
 
 
+def _check_mem_affine_bounds(
+    check: _MemCheckRecord,
+    buf: LoweredBuffer,
+    max_ctas: int,
+    t_idx: int,
+) -> None:
+    mem = check.mem
+    lo = buf.base + mem.offset
+    hi = buf.base + mem.offset
+    terms = [
+        (mem.cta, 0, max_ctas - 1),
+        (mem.warp, check.role_first_warp, check.role_first_warp + check.role_warps - 1),
+        (mem.lane, 0, mem.lanes - 1),
+    ]
+    for coef, count in zip(mem.loop_coeffs, check.loop_counts):
+        terms.append((coef, 0, count - 1))
+    for coef, v_min, v_max in terms:
+        if coef >= 0:
+            lo += coef * v_min
+            hi += coef * v_max
+        else:
+            lo += coef * v_max
+            hi += coef * v_min
+    if lo < buf.base or hi + mem.bytes > buf.base + buf.bytes:
+        raise EngineError(
+            f"Memory op {check.op_idx} in template {t_idx} accesses [{lo}, {hi + mem.bytes}) "
+            f"outside buffer {check.buffer_idx} [{buf.base}, {buf.base + buf.bytes})"
+        )
+
+
 def parse_lowered(text: str) -> LoweredPlan:
-    """Parse and strictly validate an andante.sm120.lowered.v1 document."""
+    """Parse and strictly validate an andante.sm120.lowered.v2 document."""
     if not isinstance(text, str):
         raise EngineError("Lowered input must be a string")
     try:
@@ -356,6 +486,60 @@ def parse_lowered(text: str) -> LoweredPlan:
             f"partitions_per_sm ({profile.partitions_per_sm})"
         )
 
+    ln, mem_line = next_line()
+    mf = _parse_fixed_ints(mem_line, "memory", 15, ln)
+    memory = LoweredMemory(
+        l2_mhz=mf[0],
+        l2_partitions=mf[1],
+        l2_sets=mf[2],
+        l2_ways=mf[3],
+        l2_mshrs=mf[4],
+        l2_merge_limit=mf[5],
+        l2_lookup_queue=mf[6],
+        l2_hash=mf[7],
+        dram_channels=mf[8],
+        rop_cycles=mf[9],
+        return_cycles=mf[10],
+        dram_latency_q16=mf[11],
+        dram_service_q16=mf[12],
+        sm_sectors_per_cycle=mf[13],
+        sm_queue_sectors=mf[14],
+    )
+    if not (100 <= memory.l2_mhz <= 5000):
+        raise EngineError(f"l2_mhz {memory.l2_mhz} out of range [100, 5000]")
+    if not _is_power_of_two(memory.l2_partitions):
+        raise EngineError(f"l2_partitions must be a power of two, got {memory.l2_partitions}")
+    if not _is_power_of_two(memory.l2_sets):
+        raise EngineError(f"l2_sets must be a power of two, got {memory.l2_sets}")
+    if not (1 <= memory.l2_ways <= 31):
+        raise EngineError(f"l2_ways {memory.l2_ways} out of range [1, 31]")
+    if not (1 <= memory.l2_mshrs <= 255):
+        raise EngineError(f"l2_mshrs {memory.l2_mshrs} out of range [1, 255]")
+    for name, val in (
+        ("l2_merge_limit", memory.l2_merge_limit),
+        ("l2_lookup_queue", memory.l2_lookup_queue),
+        ("dram_channels", memory.dram_channels),
+        ("sm_sectors_per_cycle", memory.sm_sectors_per_cycle),
+    ):
+        if val < 1:
+            raise EngineError(f"Memory field {name} must be >= 1, got {val}")
+    for name, val in (
+        ("rop_cycles", memory.rop_cycles),
+        ("return_cycles", memory.return_cycles),
+        ("dram_latency_q16", memory.dram_latency_q16),
+        ("dram_service_q16", memory.dram_service_q16),
+    ):
+        if val < 0:
+            raise EngineError(f"Memory field {name} must be >= 0, got {val}")
+    if memory.sm_queue_sectors < 32:
+        raise EngineError(f"sm_queue_sectors must be >= 32, got {memory.sm_queue_sectors}")
+    if memory.l2_hash not in (HASH_LINEAR, HASH_XOR7):
+        raise EngineError(f"Invalid l2_hash policy {memory.l2_hash}")
+    if memory.l2_hash == HASH_XOR7 and (memory.l2_partitions != 128 or memory.l2_sets != 256):
+        raise EngineError(
+            f"xor7 requires 128 partitions and 256 sets, got {memory.l2_partitions} and {memory.l2_sets}"
+        )
+
     ln, units_hdr = next_line()
     (num_units,) = _parse_fixed_ints(units_hdr, "units", 1, ln)
     if num_units < 0:
@@ -372,11 +556,37 @@ def parse_lowered(text: str) -> LoweredPlan:
             )
         units.append(LoweredUnit(scope=scope, count=count, interval=interval, latency=latency))
 
+    ln, bufs_hdr = next_line()
+    (num_buffers,) = _parse_fixed_ints(bufs_hdr, "buffers", 1, ln)
+    if num_buffers < 0:
+        raise EngineError(f"Buffer count must be >= 0, got {num_buffers}")
+    buffers: list[LoweredBuffer] = []
+    for _ in range(num_buffers):
+        ln, bline = next_line()
+        base, nbytes = _parse_fixed_ints(bline, "buffer", 2, ln, min_val=0, max_val=_MAX_ADDR)
+        if base % 256 != 0:
+            raise EngineError(f"Buffer base {base} at line {ln} must be 256-byte aligned")
+        if nbytes < 1:
+            raise EngineError(f"Buffer bytes {nbytes} at line {ln} must be >= 1")
+        if base + nbytes > _MAX_ADDR:
+            raise EngineError(f"Buffer end {base + nbytes} at line {ln} exceeds 2^47")
+        buffers.append(LoweredBuffer(base=base, bytes=nbytes))
+
+    # Buffers must not overlap.
+    intervals = sorted((b.base, b.base + b.bytes) for b in buffers)
+    for idx in range(1, len(intervals)):
+        if intervals[idx][0] < intervals[idx - 1][1]:
+            raise EngineError(
+                f"Overlapping buffers: [{intervals[idx - 1][0]}, {intervals[idx - 1][1]}) "
+                f"and [{intervals[idx][0]}, {intervals[idx][1]})"
+            )
+
     ln, tmpls_hdr = next_line()
     (num_templates,) = _parse_fixed_ints(tmpls_hdr, "templates", 1, ln)
     if num_templates < 1:
         raise EngineError(f"Template count must be >= 1, got {num_templates}")
     templates: list[LoweredTemplate] = []
+    all_mem_checks: list[list[_MemCheckRecord]] = []
     for t_idx in range(num_templates):
         ln, tline = next_line()
         threads, regs_pt, s_smem, d_smem, num_roles, num_ops = _parse_fixed_ints(
@@ -443,6 +653,7 @@ def parse_lowered(text: str) -> LoweredPlan:
             if any(dep < 0 for dep in deps):
                 raise EngineError(f"Negative dependency token in op at line {ln}")
 
+            mem_spec: LoweredMemSpec | None = None
             if kind == OP_ISSUE:
                 if not (0 <= a < num_units):
                     raise EngineError(f"Issue op {o_idx} unit index {a} out of range [0, {num_units})")
@@ -467,13 +678,74 @@ def parse_lowered(text: str) -> LoweredPlan:
             elif kind == OP_LOOP:
                 if a < 1 or b < 0 or c != -1 or d != 0 or k != 0:
                     raise EngineError(f"Invalid loop fields at line {ln}")
+            elif kind in (OP_LOAD, OP_STORE):
+                if not (0 <= a < num_units):
+                    raise EngineError(f"Memory op {o_idx} unit index {a} out of range [0, {num_units})")
+                if not (0 <= b < num_buffers):
+                    raise EngineError(f"Memory op {o_idx} buffer index {b} out of range [0, {num_buffers})")
+                if c < -1 or d != 0:
+                    raise EngineError(f"Invalid memory op fields at line {ln}")
+                mln, mline = next_line()
+                mparts = _split_record(mline, "mem", mln)
+                if len(mparts) < 8:
+                    raise EngineError(f"mem record at line {mln} has too few fields: {mline!r}")
+                m_bytes = _parse_int(mparts[1], f"mem bytes line {mln}")
+                m_lanes = _parse_int(mparts[2], f"mem lanes line {mln}")
+                m_offset = _parse_int(
+                    mparts[3], f"mem offset line {mln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                m_cta = _parse_int(
+                    mparts[4], f"mem cta line {mln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                m_warp = _parse_int(
+                    mparts[5], f"mem warp line {mln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                m_lane = _parse_int(
+                    mparts[6], f"mem lane line {mln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                m_depth = _parse_int(mparts[7], f"mem depth line {mln}")
+                if m_bytes not in _VALID_MEM_BYTES:
+                    raise EngineError(f"Invalid mem bytes {m_bytes} at line {mln}")
+                if not (1 <= m_lanes <= 32):
+                    raise EngineError(f"Invalid mem lanes {m_lanes} at line {mln}")
+                if m_depth < 0 or len(mparts) != 8 + m_depth:
+                    raise EngineError(
+                        f"mem at line {mln} declares depth={m_depth}, got {len(mparts) - 8} coefficients"
+                    )
+                loop_coeffs = tuple(
+                    _parse_int(tok, f"mem loop coeff line {mln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR)
+                    for tok in mparts[8:]
+                )
+                for coeff_name, coeff in (
+                    ("offset", m_offset),
+                    ("cta", m_cta),
+                    ("warp", m_warp),
+                    ("lane", m_lane),
+                    *((f"loop[{i}]", c_val) for i, c_val in enumerate(loop_coeffs)),
+                ):
+                    if coeff % m_bytes != 0:
+                        raise EngineError(
+                            f"mem {coeff_name}={coeff} at line {mln} is not aligned to bytes={m_bytes}"
+                        )
+                mem_spec = LoweredMemSpec(
+                    bytes=m_bytes,
+                    lanes=m_lanes,
+                    offset=m_offset,
+                    cta=m_cta,
+                    warp=m_warp,
+                    lane=m_lane,
+                    depth=m_depth,
+                    loop_coeffs=loop_coeffs,
+                )
             else:
                 raise EngineError(f"Unsupported op kind {kind} at line {ln}")
 
-            ops.append(LoweredOp(kind=kind, a=a, b=b, c=c, d=d, deps=deps))
+            ops.append(LoweredOp(kind=kind, a=a, b=b, c=c, d=d, deps=deps, mem=mem_spec))
 
         ops_tuple = tuple(ops)
         loop_tokens: dict[int, tuple[int, ...]] = {}
+        tmpl_mem_checks: list[_MemCheckRecord] = []
+        role_first_warp = 0
         for role in roles:
             used_slots: set[int] = set()
             _validate_role_ops(
@@ -483,7 +755,13 @@ def parse_lowered(text: str) -> LoweredPlan:
                 set(),
                 used_slots,
                 loop_tokens,
+                role_first_warp,
+                role.warps,
+                (),
+                tmpl_mem_checks,
             )
+            role_first_warp += role.warps
+        all_mem_checks.append(tmpl_mem_checks)
 
         templates.append(
             LoweredTemplate(
@@ -508,6 +786,7 @@ def parse_lowered(text: str) -> LoweredPlan:
     if num_grids < 1:
         raise EngineError(f"Grid count must be >= 1, got {num_grids}")
     grids: list[LoweredGrid] = []
+    max_ctas_by_tmpl: dict[int, int] = {}
     for g_idx in range(num_grids):
         ln, gline = next_line()
         parts = _split_record(gline, "grid", ln)
@@ -530,6 +809,16 @@ def parse_lowered(text: str) -> LoweredPlan:
                     f"Grid {g_idx} after dependency {dep_g} must be in [0, {g_idx})"
                 )
         grids.append(LoweredGrid(stream=stream, template=tmpl_idx, ctas=ctas, after=after))
+        prev_max = max_ctas_by_tmpl.get(tmpl_idx, 0)
+        if ctas > prev_max:
+            max_ctas_by_tmpl[tmpl_idx] = ctas
+
+    for t_idx, tmpl_checks in enumerate(all_mem_checks):
+        if t_idx not in max_ctas_by_tmpl:
+            raise EngineError(f"Unused template {t_idx} is not referenced by any grid")
+        max_ctas = max_ctas_by_tmpl[t_idx]
+        for check in tmpl_checks:
+            _check_mem_affine_bounds(check, buffers[check.buffer_idx], max_ctas, t_idx)
 
     ln, end_line = next_line()
     if end_line != "end":
@@ -539,7 +828,9 @@ def parse_lowered(text: str) -> LoweredPlan:
 
     return LoweredPlan(
         profile=profile,
+        memory=memory,
         units=tuple(units),
+        buffers=tuple(buffers),
         templates=tuple(templates),
         grids=tuple(grids),
     )
@@ -557,11 +848,256 @@ def occupancy(lowered_text: str) -> dict[str, Any]:
     }
 
 
+def l2_map_address(mem_cfg: LoweredMemory, sector_addr: int) -> tuple[int, int]:
+    """Map a 32-byte aligned address to (l2_partition, l2_set) per memory.md."""
+    if mem_cfg.l2_hash == HASH_LINEAR:
+        log2_parts = mem_cfg.l2_partitions.bit_length() - 1
+        part = (sector_addr >> 7) & (mem_cfg.l2_partitions - 1)
+        set_idx = (sector_addr >> (7 + log2_parts)) & (mem_cfg.l2_sets - 1)
+        return part, set_idx
+
+    # xor7 (128 partitions, 256 sets) with 64-bit address/line shifts and immediate u32 truncation of a and b.
+    u64 = sector_addr & 0xFFFFFFFFFFFFFFFF
+    a = (u64 >> 8) & 0xFFFFFFFF
+    seed = (((a & 15) << 3) | ((u64 >> 7) & 1) | ((a >> 7) & 6)) & 0xFFFFFFFF
+    fold = (
+        (a >> 6)
+        ^ (a >> 7)
+        ^ (a >> 8)
+        ^ (a >> 9)
+        ^ (a >> 10)
+        ^ (a >> 11)
+        ^ (a >> 12)
+    ) & 0xFFFFFFFF
+    part = (seed ^ fold ^ a ^ (a >> 3) ^ ((a << 3) & 0xFFFFFFFF)) & 127
+
+    line = (((u64 >> 12) & 15) | ((u64 >> 14) & 0xFFFFFFFFFFFFFFF0)) & 0xFFFFFFFFFFFFFFFF
+    b = (line >> 8) & 0xFFFFFFFF
+    fold2 = (
+        b
+        ^ (b >> 2)
+        ^ (b >> 3)
+        ^ (b >> 4)
+        ^ (b >> 7)
+        ^ (b >> 10)
+        ^ (b >> 12)
+        ^ (b >> 13)
+        ^ (b >> 15)
+        ^ (b >> 17)
+        ^ (b >> 18)
+        ^ (b >> 19)
+        ^ ((b << 4) & 0xFFFFFFFF)
+    ) & 0xFFFFFFFF
+    set_idx = ((line & 0xFFFFFFFF) ^ fold2) & 255
+    return part, set_idx
+
+
+@dataclass
+class _L2Sector:
+    fill: int = 0
+    pending_until: int = 0
+    dirty: bool = False
+    mshr_idx: int = -1
+
+
+@dataclass
+class _L2Line:
+    tag: int
+    sectors: list[_L2Sector] = field(default_factory=lambda: [_L2Sector() for _ in range(4)])
+
+    def unlocked_tick(self) -> int:
+        return max(max(s.fill, s.pending_until) for s in self.sectors)
+
+
+@dataclass
+class _L2MSHR:
+    readers: int = 0
+    release: int = 0
+
+
+@dataclass
+class _L2Partition:
+    sets: list[list[_L2Line]]
+    mshrs: list[_L2MSHR]
+    lookup: int = 0
+    fill: int = 0
+    cursor: int = 0
+    drain_calendar: set[int] = field(default_factory=set)
+
+
+class _L2Subsystem:
+    """Sectored L2 partitions and DRAM channel timing model."""
+
+    def __init__(self, prof: LoweredProfile, mem: LoweredMemory) -> None:
+        self.core_mhz = prof.core_mhz
+        self.mem = mem
+        self.partitions: list[_L2Partition] = [
+            _L2Partition(
+                sets=[[] for _ in range(mem.l2_sets)],
+                mshrs=[_L2MSHR() for _ in range(mem.l2_mshrs)],
+            )
+            for _ in range(mem.l2_partitions)
+        ]
+        self.channel_tail: list[int] = [0] * mem.dram_channels
+        self.l2_hits = 0
+        self.l2_merges = 0
+        self.l2_misses = 0
+        self.dram_read_sectors = 0
+        self.dram_write_sectors = 0
+
+    def _ticks(self, core_cycles: int) -> int:
+        return (core_cycles * self.mem.l2_mhz + self.core_mhz - 1) // self.core_mhz
+
+    def _cycles(self, l2_ticks: int) -> int:
+        return (l2_ticks * self.core_mhz + self.mem.l2_mhz - 1) // self.mem.l2_mhz
+
+    def _retry_cycle(self, c: int, k: int) -> int:
+        first = ((k - 2) * self.core_mhz) // self.mem.l2_mhz + 1 if k >= 2 else 0
+        earliest = first - self.mem.rop_cycles if first > self.mem.rop_cycles else 0
+        return max(c + 1, earliest)
+
+    def _transfer(self, ch: int, k: int, n: int) -> int:
+        arrival_q = (
+            ((k + 1) * self.core_mhz * 65536 + self.mem.l2_mhz - 1) // self.mem.l2_mhz
+            + self.mem.dram_latency_q16
+        )
+        tail = max(self.channel_tail[ch], arrival_q) + n * self.mem.dram_service_q16
+        self.channel_tail[ch] = tail
+        den = self.core_mhz * 65536
+        return (tail * self.mem.l2_mhz + den - 1) // den
+
+    def access(self, sector_addr: int, is_write: bool, c: int) -> tuple[bool, int]:
+        """Attempt one 32-byte sector access at core cycle c.
+
+        Returns (True, ready_cycle) on acceptance or (False, retry_cycle) on rejection.
+        """
+        part_idx, set_idx = l2_map_address(self.mem, sector_addr)
+        part = self.partitions[part_idx]
+        ch = (part_idx * self.mem.dram_channels) // self.mem.l2_partitions
+        sec_idx = (sector_addr >> 5) & 3
+        tag = sector_addr & ~127
+
+        # 1. Lookup slot.
+        arrival = self._ticks(c + self.mem.rop_cycles) + 1
+        t = max(arrival, part.lookup)
+        if t >= arrival + self.mem.l2_lookup_queue:
+            return False, self._retry_cycle(c, t - (self.mem.l2_lookup_queue - 1))
+
+        # 2. Find or replace line.
+        ways = part.sets[set_idx]
+        found_pos = -1
+        for idx, line in enumerate(ways):
+            if line.tag == tag:
+                found_pos = idx
+                break
+
+        victim_pos = -1
+        if found_pos < 0 and len(ways) == self.mem.l2_ways:
+            min_unlocked: int | None = None
+            for idx in range(len(ways) - 1, -1, -1):
+                unlocked = ways[idx].unlocked_tick()
+                if min_unlocked is None or unlocked < min_unlocked:
+                    min_unlocked = unlocked
+                if unlocked <= t:
+                    victim_pos = idx
+                    break
+            if victim_pos < 0:
+                assert min_unlocked is not None
+                return False, self._retry_cycle(c, min_unlocked)
+
+        # 3. Classify.
+        f = 0 if found_pos < 0 else ways[found_pos].sectors[sec_idx].fill
+        if f == 0:
+            outcome = "miss"
+        elif f > t:
+            outcome = "merge"
+        else:
+            outcome = "hit"
+
+        # 4. Read MSHR checks.
+        chosen_mshr = -1
+        if not is_write:
+            if outcome == "miss":
+                if part.mshrs[part.cursor].release <= t:
+                    chosen_mshr = part.cursor
+                else:
+                    for m_idx, mshr in enumerate(part.mshrs):
+                        if mshr.release <= t:
+                            chosen_mshr = m_idx
+                            break
+                if chosen_mshr < 0:
+                    min_release = min(m.release for m in part.mshrs)
+                    return False, self._retry_cycle(c, min_release)
+            elif outcome == "merge":
+                bound_idx = ways[found_pos].sectors[sec_idx].mshr_idx
+                if part.mshrs[bound_idx].readers >= self.mem.l2_merge_limit:
+                    return False, self._retry_cycle(c, f)
+
+        # 5. Commit (no rejection possible past this point).
+        part.lookup = t + 1
+        if found_pos < 0:
+            if victim_pos >= 0:
+                victim = ways.pop(victim_pos)
+                dirty_cnt = sum(1 for sec in victim.sectors if sec.dirty)
+                if dirty_cnt > 0:
+                    self._transfer(ch, t, dirty_cnt)
+                    self.dram_write_sectors += dirty_cnt
+            target_line = _L2Line(tag=tag)
+            ways.insert(0, target_line)
+        else:
+            target_line = ways.pop(found_pos)
+            ways.insert(0, target_line)
+
+        sec = target_line.sectors[sec_idx]
+        if outcome == "miss":
+            self.l2_misses += 1
+        elif outcome == "merge":
+            self.l2_merges += 1
+        else:
+            self.l2_hits += 1
+
+        # 6. Write.
+        if is_write:
+            sec.dirty = True
+            sec.fill = t
+            return True, self._cycles(t + 1)
+
+        # 7. Read hit.
+        if outcome == "hit":
+            return True, self._cycles(t + 1)
+
+        # 8. Read miss.
+        if outcome == "miss":
+            self.dram_read_sectors += 1
+            tx = self._transfer(ch, t, 1)
+            f = max(part.fill, tx)
+            part.fill = f + 1
+            sec.fill = f
+            sec.pending_until = f
+            sec.mshr_idx = chosen_mshr
+            part.cursor = (chosen_mshr + 1) % self.mem.l2_mshrs
+            part.mshrs[chosen_mshr].readers = 0
+            part.mshrs[chosen_mshr].release = 0
+
+        # 9. Every read miss or merge.
+        mshr = part.mshrs[sec.mshr_idx]
+        mshr.readers += 1
+        d = max(f, mshr.release) + 1
+        while d in part.drain_calendar:
+            d += 1
+        part.drain_calendar.add(d)
+        if len(part.drain_calendar) > 1024:
+            part.drain_calendar = {tick for tick in part.drain_calendar if tick > part.lookup}
+        mshr.release = d
+        return True, self._cycles(d + 1)
+
+
 @dataclass
 class _LoopFrame:
     body_start: int
     body_end: int
     remaining_iters: int
+    total_iters: int
     body_tokens: tuple[int, ...]
 
 
@@ -574,10 +1110,21 @@ class _BarrierState:
 
 
 @dataclass
+class _MemOpRequest:
+    cta: _CTAState
+    warp: _WarpState
+    token_slot: int
+    token_gen: int
+    remaining_sectors: int
+
+
+@dataclass
 class _WarpState:
     cta: _CTAState
     warp_id: int
     partition: int
+    role_idx: int
+    role_first_op: int
     pc: int
     role_end: int
     issue_rem: int = 0
@@ -592,6 +1139,7 @@ class _WarpState:
 @dataclass
 class _CTAState:
     grid_idx: int
+    cta_in_grid: int
     template_idx: int
     sm_idx: int
     seq: int
@@ -599,6 +1147,7 @@ class _CTAState:
     eligible_cycle: int
     warps: list[_WarpState] = field(default_factory=list)
     barriers: dict[int, _BarrierState] = field(default_factory=dict)
+    pending_mem_ops: int = 0
     retired: bool = False
 
 
@@ -628,6 +1177,9 @@ class _SMState:
     sm_unit_free_at: list[list[int]] = field(default_factory=list)
     part_unit_free_at: list[list[list[int]]] = field(default_factory=list)
     part_last_issued: list[tuple[int, int] | None] = field(default_factory=list)
+    port_fifo: deque[tuple[int, bool, _MemOpRequest]] = field(default_factory=deque)
+    port_used_sectors: int = 0
+    port_retry_cycle: int = 0
 
 
 def _reset_loop_tokens(warp: _WarpState, slots: tuple[int, ...]) -> None:
@@ -671,6 +1223,7 @@ def _advance_zero_cost(warp: _WarpState, tmpl: LoweredTemplate) -> None:
                         body_start=warp.pc + 1,
                         body_end=warp.pc + 1 + op.b,
                         remaining_iters=op.a,
+                        total_iters=op.a,
                         body_tokens=body_tokens,
                     )
                 )
@@ -690,8 +1243,45 @@ def _advance_zero_cost(warp: _WarpState, tmpl: LoweredTemplate) -> None:
         elif op.kind == OP_ISSUE:
             warp.issue_rem = op.b
             return
+        elif op.kind in (OP_LOAD, OP_STORE):
+            return
         else:
             raise EngineError(f"Unknown op kind {op.kind}")
+
+
+def _coalesce_mem_op(
+    warp: _WarpState,
+    op: LoweredOp,
+    tmpl: LoweredTemplate,
+    prof: LoweredProfile,
+    buffers: tuple[LoweredBuffer, ...],
+) -> tuple[int, list[int], dict[int, int]]:
+    """Compute (useful_bytes, sorted_sector_addrs, sector_masks) for one load/store."""
+    assert op.mem is not None
+    mem = op.mem
+    buf = buffers[op.b]
+    active_lanes = min(mem.lanes, tmpl.threads - prof.warp_size * warp.warp_id)
+    base_addr = (
+        buf.base
+        + mem.offset
+        + mem.cta * warp.cta.cta_in_grid
+        + mem.warp * warp.warp_id
+    )
+    for frame, coeff in zip(warp.loop_stack, mem.loop_coeffs):
+        iter_idx = frame.total_iters - frame.remaining_iters
+        base_addr += coeff * iter_idx
+
+    sector_masks: dict[int, int] = {}
+    lane_mask_bits = (1 << mem.bytes) - 1
+    for lane in range(active_lanes):
+        addr = base_addr + mem.lane * lane
+        sec_addr = addr & ~31
+        byte_off = addr & 31
+        sector_masks[sec_addr] = sector_masks.get(sec_addr, 0) | (lane_mask_bits << byte_off)
+
+    sorted_sectors = sorted(sector_masks.keys())
+    useful_bytes = active_lanes * mem.bytes
+    return useful_bytes, sorted_sectors, sector_masks
 
 
 def _unit_free_list(
@@ -752,7 +1342,7 @@ def _describe_deadlock(
                     )
                 else:
                     op = tmpl.ops[warp.pc]
-                    if op.kind in (OP_WAIT, OP_ISSUE):
+                    if op.kind in (OP_WAIT, OP_ISSUE, OP_LOAD, OP_STORE):
                         missing = [
                             d for d in op.deps if not warp.token_visible.get(d, False)
                         ]
@@ -773,20 +1363,18 @@ def _describe_deadlock(
 
 
 def run(lowered_text: str) -> dict[str, Any]:
-    """Simulate a lowered plan cycle-by-cycle from cycle 0 without event skipping."""
+    """Simulate a lowered v2 plan cycle-by-cycle from cycle 0 without event skipping."""
     plan = parse_lowered(lowered_text)
     prof = plan.profile
+    mem_cfg = plan.memory
     units = plan.units
+    buffers = plan.buffers
     templates = plan.templates
 
-    # Initialize per-SM state.
     regs_per_partition = prof.regs_per_sm // prof.partitions_per_sm
     sms: list[_SMState] = []
     for sm_idx in range(prof.sms):
-        sm_units = [
-            ([0] * u.count if u.scope == SCOPE_SM else [])
-            for u in units
-        ]
+        sm_units = [([0] * u.count if u.scope == SCOPE_SM else []) for u in units]
         part_units = [
             [([0] * u.count if u.scope == SCOPE_PARTITION else []) for u in units]
             for _ in range(prof.partitions_per_sm)
@@ -801,7 +1389,6 @@ def run(lowered_text: str) -> dict[str, Any]:
             )
         )
 
-    # Initialize per-grid state and same-stream predecessor links.
     last_on_stream: dict[int, int] = {}
     grids: list[_GridState] = []
     for g_idx, g_spec in enumerate(plan.grids):
@@ -815,35 +1402,58 @@ def run(lowered_text: str) -> dict[str, Any]:
             "issued": 0,
             "dependency": 0,
             "barrier": 0,
+            "memory_queue": 0,
             "unit_busy": 0,
             "issue_slot": 0,
         }
         for _ in templates
     ]
 
-    # Heap of scheduled token completions: (ready_cycle, cta_seq_order, warp_id, slot, gen, warp_ref)
+    l2 = _L2Subsystem(prof, mem_cfg)
+    useful_bytes_total = 0
+    load_sectors_total = 0
+    store_sectors_total = 0
+    retries_total = 0
+
+    # Heap of scheduled issue token completions: (ready_cycle, seq, warp, slot, gen)
     token_heap: list[tuple[int, int, _WarpState, int, int]] = []
+    # Heap of scheduled memory sector returns: (return_cycle, seq, mem_op)
+    mem_return_heap: list[tuple[int, int, _MemOpRequest]] = []
     event_seq = 0
     last_sm = prof.sms - 1
     peak_resident_ctas = 0
     now = 0
 
     while True:
-        # 1. Completions: tokens whose visibility time is now become visible;
-        # unit instances with free_at <= now are free when checked.
+        # 1. Completions: issue tokens and memory sector returns scheduled for now.
         while token_heap and token_heap[0][0] == now:
             _, _, warp, slot, gen = heapq.heappop(token_heap)
             if warp.token_gen.get(slot) == gen:
                 warp.token_visible[slot] = True
                 warp.token_pending[slot] = False
 
-        # 2. Retirement: CTA retires if all warps finished and every defined token is visible.
+        while mem_return_heap and mem_return_heap[0][0] == now:
+            _, _, mem_op = heapq.heappop(mem_return_heap)
+            mem_op.remaining_sectors -= 1
+            if mem_op.remaining_sectors == 0:
+                mem_op.cta.pending_mem_ops -= 1
+                if (
+                    mem_op.token_slot >= 0
+                    and mem_op.warp.token_gen.get(mem_op.token_slot) == mem_op.token_gen
+                ):
+                    mem_op.warp.token_visible[mem_op.token_slot] = True
+                    mem_op.warp.token_pending[mem_op.token_slot] = False
+
+        # 2. Retirement: CTA retires when all warps finished, every defined token is visible,
+        # and every load and store has completed.
         retiring_ctas: list[_CTAState] = []
         for sm in sms:
             remaining_ctas: list[_CTAState] = []
             for cta in sm.resident_ctas:
-                all_done = all(w.finished for w in cta.warps) and not any(
-                    pending for w in cta.warps for pending in w.token_pending.values()
+                all_done = (
+                    all(w.finished for w in cta.warps)
+                    and not any(pending for w in cta.warps for pending in w.token_pending.values())
+                    and cta.pending_mem_ops == 0
                 )
                 if all_done:
                     cta.retired = True
@@ -903,6 +1513,7 @@ def run(lowered_text: str) -> dict[str, Any]:
 
                 cta = _CTAState(
                     grid_idx=g_idx,
+                    cta_in_grid=grid.dispatched_ctas,
                     template_idx=grid.spec.template,
                     sm_idx=admitted_sm.index,
                     seq=seq,
@@ -910,7 +1521,7 @@ def run(lowered_text: str) -> dict[str, Any]:
                     eligible_cycle=now + prof.cta_launch_cycles,
                 )
                 warp_id = 0
-                for role in tmpl.roles:
+                for role_idx, role in enumerate(tmpl.roles):
                     role_end = role.first_op + role.op_count
                     for _ in range(role.warps):
                         part = warp_parts[warp_id]
@@ -919,6 +1530,8 @@ def run(lowered_text: str) -> dict[str, Any]:
                                 cta=cta,
                                 warp_id=warp_id,
                                 partition=part,
+                                role_idx=role_idx,
+                                role_first_op=role.first_op,
                                 pc=role.first_op,
                                 role_end=role_end,
                             )
@@ -1006,50 +1619,142 @@ def run(lowered_text: str) -> dict[str, Any]:
                         stalls["dependency"] += 1
                         continue
 
-                    # op.kind == OP_ISSUE and warp.issue_rem > 0
-                    if warp.issue_rem == op.b and not all(
-                        warp.token_visible.get(dep, False) for dep in op.deps
-                    ):
-                        stalls["dependency"] += 1
-                        continue
+                    if op.kind == OP_ISSUE:
+                        if warp.issue_rem == op.b and not all(
+                            warp.token_visible.get(dep, False) for dep in op.deps
+                        ):
+                            stalls["dependency"] += 1
+                            continue
 
-                    free_list = _unit_free_list(sm, part_idx, op.a, units)
-                    chosen_inst = -1
-                    for inst_idx, free_at in enumerate(free_list):
-                        if free_at <= now:
-                            chosen_inst = inst_idx
-                            break
-                    if chosen_inst < 0:
-                        stalls["unit_busy"] += 1
-                        continue
+                        free_list = _unit_free_list(sm, part_idx, op.a, units)
+                        chosen_inst = -1
+                        for inst_idx, free_at in enumerate(free_list):
+                            if free_at <= now:
+                                chosen_inst = inst_idx
+                                break
+                        if chosen_inst < 0:
+                            stalls["unit_busy"] += 1
+                            continue
 
-                    if slots_left <= 0:
-                        stalls["issue_slot"] += 1
-                        continue
+                        if slots_left <= 0:
+                            stalls["issue_slot"] += 1
+                            continue
 
-                    # Grant one instruction group.
-                    unit = units[op.a]
-                    free_list[chosen_inst] = now + unit.interval
-                    slots_left -= 1
-                    sm.part_last_issued[part_idx] = (warp.cta.seq, warp.warp_id)
-                    stalls["issued"] += 1
+                        unit = units[op.a]
+                        free_list[chosen_inst] = now + unit.interval
+                        slots_left -= 1
+                        sm.part_last_issued[part_idx] = (warp.cta.seq, warp.warp_id)
+                        stalls["issued"] += 1
 
-                    warp.issue_rem -= 1
-                    if warp.issue_rem == 0:
+                        warp.issue_rem -= 1
+                        if warp.issue_rem == 0:
+                            if op.c >= 0:
+                                gen = warp.token_gen.get(op.c, 0) + 1
+                                warp.token_gen[op.c] = gen
+                                warp.token_visible[op.c] = False
+                                warp.token_pending[op.c] = True
+                                event_seq += 1
+                                heapq.heappush(
+                                    token_heap,
+                                    (now + unit.latency, event_seq, warp, op.c, gen),
+                                )
+                            warp.pc += 1
+                            _advance_zero_cost(warp, tmpl)
+                    else:
+                        # op.kind in (OP_LOAD, OP_STORE)
+                        if not all(warp.token_visible.get(dep, False) for dep in op.deps):
+                            stalls["dependency"] += 1
+                            continue
+
+                        useful_bytes, sorted_sectors, sector_masks = _coalesce_mem_op(
+                            warp, op, tmpl, prof, buffers
+                        )
+                        if sm.port_used_sectors + len(sorted_sectors) > mem_cfg.sm_queue_sectors:
+                            stalls["memory_queue"] += 1
+                            continue
+
+                        free_list = _unit_free_list(sm, part_idx, op.a, units)
+                        chosen_inst = -1
+                        for inst_idx, free_at in enumerate(free_list):
+                            if free_at <= now:
+                                chosen_inst = inst_idx
+                                break
+                        if chosen_inst < 0:
+                            stalls["unit_busy"] += 1
+                            continue
+
+                        if slots_left <= 0:
+                            stalls["issue_slot"] += 1
+                            continue
+
+                        if op.kind == OP_STORE:
+                            for sec_addr in sorted_sectors:
+                                if sector_masks[sec_addr] != 0xFFFFFFFF:
+                                    raise EngineError(
+                                        f"unsupported partial-sector store at template {warp.cta.template_idx} "
+                                        f"role {warp.role_idx} op {warp.pc - warp.role_first_op}"
+                                    )
+
+                        unit = units[op.a]
+                        free_list[chosen_inst] = now + unit.interval
+                        slots_left -= 1
+                        sm.part_last_issued[part_idx] = (warp.cta.seq, warp.warp_id)
+                        stalls["issued"] += 1
+
+                        useful_bytes_total += useful_bytes
+                        token_gen = 0
                         if op.c >= 0:
-                            gen = warp.token_gen.get(op.c, 0) + 1
-                            warp.token_gen[op.c] = gen
+                            token_gen = warp.token_gen.get(op.c, 0) + 1
+                            warp.token_gen[op.c] = token_gen
                             warp.token_visible[op.c] = False
                             warp.token_pending[op.c] = True
-                            event_seq += 1
-                            heapq.heappush(
-                                token_heap,
-                                (now + unit.latency, event_seq, warp, op.c, gen),
-                            )
+
+                        warp.cta.pending_mem_ops += 1
+                        mem_req = _MemOpRequest(
+                            cta=warp.cta,
+                            warp=warp,
+                            token_slot=op.c,
+                            token_gen=token_gen,
+                            remaining_sectors=len(sorted_sectors),
+                        )
+                        is_write = op.kind == OP_STORE
+                        for sec_addr in sorted_sectors:
+                            sm.port_fifo.append((sec_addr, is_write, mem_req))
+                        sm.port_used_sectors += len(sorted_sectors)
+
                         warp.pc += 1
                         _advance_zero_cost(warp, tmpl)
 
-        # End of cycle: return resources of CTAs retired in Phase 2.
+        # End of Phase 6: SM request ports run in SM index order.
+        port_freed_slots = [0] * prof.sms
+        for sm in sms:
+            if not sm.port_fifo or now < sm.port_retry_cycle:
+                continue
+            submitted = 0
+            while sm.port_fifo and submitted < mem_cfg.sm_sectors_per_cycle:
+                sec_addr, is_write, mem_req = sm.port_fifo[0]
+                accepted, result_cycle = l2.access(sec_addr, is_write, now)
+                if not accepted:
+                    retries_total += 1
+                    sm.port_retry_cycle = result_cycle
+                    break
+                sm.port_fifo.popleft()
+                port_freed_slots[sm.index] += 1
+                submitted += 1
+                if is_write:
+                    store_sectors_total += 1
+                else:
+                    load_sectors_total += 1
+                event_seq += 1
+                heapq.heappush(
+                    mem_return_heap,
+                    (result_cycle + mem_cfg.return_cycles, event_seq, mem_req),
+                )
+
+        # End of cycle: free accepted port queue slots and return resources of retiring CTAs.
+        for sm in sms:
+            sm.port_used_sectors -= port_freed_slots[sm.index]
+
         for cta in retiring_ctas:
             sm = sms[cta.sm_idx]
             tmpl = templates[cta.template_idx]
@@ -1074,13 +1779,26 @@ def run(lowered_text: str) -> dict[str, Any]:
                 ],
                 "ctas_per_sm": [sm.ctas_admitted for sm in sms],
                 "peak_resident_ctas": peak_resident_ctas,
+                "memory": {
+                    "useful_bytes": useful_bytes_total,
+                    "load_sectors": load_sectors_total,
+                    "store_sectors": store_sectors_total,
+                    "l2_hits": l2.l2_hits,
+                    "l2_merges": l2.l2_merges,
+                    "l2_misses": l2.l2_misses,
+                    "retries": retries_total,
+                    "dram_read_sectors": l2.dram_read_sectors,
+                    "dram_write_sectors": l2.dram_write_sectors,
+                },
             }
 
         # Deadlock check: if no future events and nothing ready for cycle now + 1, fail.
         has_future = False
-        if token_heap:
+        if token_heap or mem_return_heap:
             has_future = True
         elif retiring_ctas:
+            has_future = True
+        elif any(sm.port_fifo for sm in sms):
             has_future = True
         elif any(
             g.launchable_cycle is not None and g.dispatch_ready is not None and g.dispatch_ready > now
@@ -1107,8 +1825,10 @@ def run(lowered_text: str) -> dict[str, Any]:
                     if cta.eligible_cycle > now:
                         has_future = True
                         break
-                    if all(w.finished for w in cta.warps) and not any(
-                        pending for w in cta.warps for pending in w.token_pending.values()
+                    if (
+                        all(w.finished for w in cta.warps)
+                        and not any(pending for w in cta.warps for pending in w.token_pending.values())
+                        and cta.pending_mem_ops == 0
                     ):
                         has_future = True
                         break
@@ -1129,6 +1849,15 @@ def run(lowered_text: str) -> dict[str, Any]:
                             ):
                                 has_future = True
                                 break
+                        elif op.kind in (OP_LOAD, OP_STORE):
+                            deps_ok = all(w.token_visible.get(dep, False) for dep in op.deps)
+                            if deps_ok and any(
+                                f <= now for f in _unit_free_list(sm, w.partition, op.a, units)
+                            ):
+                                _, sorted_sectors, _ = _coalesce_mem_op(w, op, tmpl, prof, buffers)
+                                if sm.port_used_sectors + len(sorted_sectors) <= mem_cfg.sm_queue_sectors:
+                                    has_future = True
+                                    break
                     if has_future:
                         break
                 if has_future:

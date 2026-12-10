@@ -1,9 +1,10 @@
-# SM120 native capture and Stage 1 engine
+# SM120 native capture and timing engine
 
-This package implements Stage 0 and Stage 1 of the RTX 5090 native model:
+This package implements the untimed capture contract and the core + global memory execution model for the RTX 5090 native model:
 
 - **Untimed capture validation** ([capture.md](capture.md), [endpoints.json](endpoints.json)): checks trace-conditioned selections, page tables, producer boundaries and reconstructed address-stream sector totals without timing.
-- **Stage 1 plan/profile validation, lowering and timing prediction** ([engine.md](engine.md)): validates `andante.sm120.plan.v1` execution plans and `andante.sm120.profile.v1` board profiles, computes CTA admission and occupancy, lowers plans to label-free integer records (`andante.sm120.lowered.v1`) and runs the C++ event engine (`andante.sm120.prediction.v1`).
+- **Execution plan, board profile, lowering and timing prediction** ([engine.md](engine.md), [memory.md](memory.md)): validates `andante.sm120.plan.v2` execution plans and `andante.sm120.profile.v2` board profiles, computes CTA admission and per-partition occupancy, lowers plans to label-free integer records (`andante.sm120.lowered.v2`) and runs the C++ event engine (`andante.sm120.prediction.v2`).
+- **Global memory path** ([memory.md](memory.md)): models virtual buffer placement, affine address bounds/alignment checks, per-instruction 32-byte sector coalescing, the SM request port, sectored L2 lookup/MSHR/drain service and DRAM channel transfers.
 
 Everything in the Python layer uses only Python 3.10+ and the standard library.
 
@@ -21,7 +22,7 @@ For `check`, `occupancy`, `lower` and `predict`, omit the output path or pass `-
 ## Scope
 
 - **Capture bundles** record trace-conditioned selections, page tables, valid counts and stage boundaries from one native execution without timestamps, SM placement, cache outcomes or profiler counters. Native exporters live under [`experiments/level2-sm120/e04-validation/native/`](../../experiments/level2-sm120/e04-validation/native/).
-- **Execution plans and board profiles** strip labels, template IDs and grid IDs before timing. Template indices follow first reference in `grids`, grid indices follow list order, unit indices follow sorted profile unit names, and per-role dependency tokens are lowered to flat integer slots. Memory operations (`load`, `store`, `cp_async`, `atomic`, `shuffle`) are rejected with their template ID, role index and op path until the memory path is added.
+- **Execution plans and board profiles** strip labels, buffer IDs, template IDs and grid IDs before timing. Buffer indices follow sorted buffer ID, template indices follow first reference in `grids`, grid indices follow list order, unit indices follow sorted profile unit names, and per-role dependency tokens are lowered to flat integer slots. `load` and `store` model global memory; `cp_async`, `atomic`, `shuffle`, `shared_load` and `shared_store` remain rejected with their template ID, role index and op path.
 
 ## Package layout
 
@@ -29,10 +30,11 @@ For `check`, `occupancy`, `lower` and `predict`, omit the output path or pass `-
 | --- | --- |
 | [capture.md](capture.md) | Authoritative untimed capture schema, workload invariants and report fields |
 | [endpoints.json](endpoints.json) | Stage sequences, array producers/consumers and endpoint status per workload |
-| [engine.md](engine.md) | Authoritative Stage 1 plan, profile, lowered IR, occupancy and engine semantics contract |
+| [engine.md](engine.md) | Authoritative plan, profile, lowered IR, occupancy and engine semantics contract |
+| [memory.md](memory.md) | Authoritative global memory, coalescing, L2 and DRAM model contract |
 | [ir/](ir/) | Capture bundle reader/writer (`bundle.py`), profile validator (`profile.py`), plan validator and occupancy (`plan.py`), deterministic lowering and lowered reader (`lower.py`) |
-| [frontend/](frontend/) | Independent CSA and MSA contract checks and address/sector reconstruction |
-| [predict.py](predict.py) | Prediction runner invoking `runtime/build/sm120-engine` and emitting `andante.sm120.prediction.v1` |
+| [frontend/](frontend/) | Independent CSA/MSA contract checks (`csa.py`, `msa.py`) and reusable schedule builders (`templates.py`) |
+| [predict.py](predict.py) | Prediction runner invoking `runtime/build/sm120-engine` and emitting `andante.sm120.prediction.v2` |
 | [profiles/](profiles/) | Profile schema rules and provenance requirements |
-| [tests/](tests/) | Pure-Python capture tests, plan/profile/lowering/occupancy validation tests and Stage 1 engine tests |
-| [runtime/](runtime/) | C++17 event engine (`sm120-engine`) consuming `andante.sm120.lowered.v1` |
+| [tests/](tests/) | Pure-Python capture tests, plan/profile/lowering/occupancy/memory validation tests, template tests and engine parity tests |
+| [runtime/](runtime/) | C++17 event engine (`sm120-engine`) consuming `andante.sm120.lowered.v2` |
