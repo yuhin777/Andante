@@ -2,7 +2,7 @@
 
 Keep stimulus configurations and timing analysis here. Drive the existing RTL test infrastructure with known memory service and consumer backpressure.
 
-Record command acceptance, final index visibility, barrier release, and slot reuse by group. Report first-group latency, steady-state interval, queue occupancy, and stalls under each service condition; see the [OpenBPU4 trimmed RTL simulation plan](../e12-kernel-performance/openbpu4-rtl-sim-plan.md) for cluster context.
+Record command acceptance, final index visibility, barrier release, and slot reuse by group. Report first-group latency, steady-state interval, queue occupancy, and stalls under each service condition; see [E12 RTL kernel performance](../e12-kernel-performance/README.md) for cluster context.
 
 > [!NOTE]
 > All cycle targets and crossover expressions below are **analytical/structural contracts**; no measured values from local `results/` directories appear here.
