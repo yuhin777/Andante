@@ -130,7 +130,9 @@ def summarize(path):
             require(data["k64"] == t * 2 * live_keys * 8 * ((rows + 7) // 8) // p
                     and not data["idx_dots"], "native K64 count")
             require(len(e["mma_block"]) == t * blocks, "lost MMA block")
-            require(len(e["producer"]) == len(e["producer_done"]) == len(e["selected"]) == t,
+            require(len(e["reduce_block"]) == t * blocks, "lost reduce block")
+            require(len(e["reduce_done"]) == (t if blocks > 0 else 0), "reducer boundary count")
+            require(len(e["producer"]) == len(e["topk"]) == len(e["selected"]) == len(e["producer_done"]) == t,
                     "producer boundary count")
         else:
             require(data["idx_dots"] == t * 2 * live_keys * ((rows + p - 1) // p)
@@ -140,11 +142,19 @@ def summarize(path):
         for i, jid in enumerate(job_ids):
             item = dict(job_id=jid, blocks=blocks, rows=rows, export=e["export"][i])
             if native:
+                require(
+                    e["producer"][i] < e["topk"][i] < e["selected"][i]
+                    < e["producer_done"][i] < e["export"][i],
+                    "out-of-order native producer markers",
+                )
                 item.update(
                     start=e["native"][i],
-                    producer_span=e["producer_done"][i] - e["producer"][i],
+                    producer_span=e["topk"][i] - e["producer"][i],
+                    topk_span=e["selected"][i] - e["topk"][i],
                     topk_export_span=e["selected"][i] - e["producer"][i],
                 )
+                if blocks > 0:
+                    item["reduce_span"] = e["reduce_done"][i] - e["reduce_block"][i * blocks]
             else:
                 scan = scans[h][i]
                 check_scan(scan, blocks, rows, p)
@@ -226,7 +236,7 @@ def summarize(path):
         first=min(harts[h]["first_dot"] for h in range(active)) if blocks > 0 else 0,
     )
     if full:
-        total["last"] = max(h["last_store"] for h in harts.values())
+        total["last"] = max(harts[h]["last_store"] for h in range(active))
         if blocks > 0:
             total["sparse"] = total["last"] + 1 - total["first"]
             require(0 < total["sparse"] <= total["launch"], "bad sparse interval")

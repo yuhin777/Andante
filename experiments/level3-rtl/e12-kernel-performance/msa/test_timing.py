@@ -65,9 +65,13 @@ def write_synthetic_msa_run(root, name, *, mode="native", cores=2, blocks=128, r
                 events_lines.append(f"E {cursor + 5} {h} 0 msa_producer " + " 0" * 11)
                 for blk in range(blocks):
                     events_lines.append(f"E {cursor + 10 + blk} {h} 0 msa_mma_block " + " 0" * 11)
-                events_lines.append(f"E {cursor + 15 + blocks} {h} 0 msa_selected " + " 0" * 11)
-                events_lines.append(f"E {cursor + 20 + blocks} {h} 0 msa_producer_done " + " 0" * 11)
-                export_t = cursor + 25 + blocks
+                    events_lines.append(f"E {cursor + 11 + blk} {h} 1 msa_reduce_block " + " 0" * 11)
+                if blocks > 0:
+                    events_lines.append(f"E {cursor + 12 + blocks} {h} 1 msa_reduce_done " + " 0" * 11)
+                events_lines.append(f"E {cursor + 15 + blocks} {h} 0 msa_topk " + " 0" * 11)
+                events_lines.append(f"E {cursor + 20 + blocks} {h} 0 msa_selected " + " 0" * 11)
+                events_lines.append(f"E {cursor + 25 + blocks} {h} 0 msa_producer_done " + " 0" * 11)
+                export_t = cursor + 30 + blocks
                 events_lines.append(f"E {export_t} {h} 0 msa_export " + " 0" * 11)
                 events_lines.append(f"E {export_t + 3} {h} 0 msa_export_done " + " 0" * 11)
             else:
@@ -205,12 +209,28 @@ class MsaTimingTests(unittest.TestCase):
             nat_full = timing.summarize(write_synthetic_msa_run(
                 root, "nat_full", mode="native", cores=2, blocks=128, rows=8, jobs=4))
             self.assertEqual(nat_full["harts"][0]["k64"], 2 * 2 * (128 * 128) * 8 // 2)
+            self.assertEqual(nat_full["harts"][0]["rows"][0]["producer_span"], 10 + 128)
+            self.assertEqual(nat_full["harts"][0]["rows"][0]["topk_span"], 5)
+            self.assertEqual(nat_full["harts"][0]["rows"][0]["reduce_span"], 128 + 1)
 
-            # b=0 index-only edge control, and J=1 idle hart check on 4 cores.
+            # b=0 index-only edge control, and J=1 idle hart check on 2/4 cores.
             zero_idx = timing.summarize(write_synthetic_msa_run(
                 root, "zero_idx", mode="idx", cores=4, blocks=0, rows=1, jobs=1, index_only=True))
             self.assertEqual(len(zero_idx["harts"]), 1)
             self.assertEqual(zero_idx["harts"][0]["idx_dots"], 0)
+
+            zero_nat = timing.summarize(write_synthetic_msa_run(
+                root, "zero_nat", mode="native", cores=2, blocks=0, rows=1, jobs=1, index_only=True))
+            self.assertEqual(len(zero_nat["harts"]), 1)
+            self.assertEqual(zero_nat["harts"][0]["k64"], 0)
+
+            dec_nat = timing.summarize(write_synthetic_msa_run(
+                root, "dec_nat", mode="native", cores=2, blocks=128, rows=1, jobs=1))
+            dec_idx = timing.summarize(write_synthetic_msa_run(
+                root, "dec_idx", mode="idx", cores=2, blocks=128, rows=1, jobs=1))
+            self.assertEqual(len(dec_nat["harts"]), 1)
+            self.assertEqual(dec_nat["harts"][0]["k64"], 2 * (128 * 128) * 8 // 2)
+            self.assertEqual(len(timing.compare([dec_nat, dec_idx])), 2)
 
             # Reject bad K16 count.
             bad_k16 = write_synthetic_msa_run(
@@ -271,10 +291,15 @@ class MsaTimingTests(unittest.TestCase):
         trimmed = dict(matrix.selected("trimmed"))
         trimmed_4c = dict(matrix.selected("trimmed-4c"))
         all_cases = dict(matrix.selected("all"))
-        self.assertEqual(len(trimmed), 23)
+        self.assertEqual(len(trimmed), 31)
         self.assertEqual(len(trimmed_4c), 8)
-        self.assertEqual(len(all_cases), 31)
+        self.assertEqual(len(all_cases), 39)
         self.assertEqual(trimmed["p2r1b64j4_idx_io"], "idx 64 --cores 2 --rows 1 --jobs 4 --index-only")
+        self.assertEqual(trimmed["p2r8b32j4_native_io"], "native 32 --cores 2 --rows 8 --jobs 4 --index-only")
+        self.assertEqual(trimmed["p2r8b128j4_idx_io"], "idx 128 --cores 2 --rows 8 --jobs 4 --index-only")
+        self.assertEqual(trimmed["p2r1b128j1_shared_native"], "native 128 --cores 2 --rows 1 --jobs 1")
+        self.assertEqual(trimmed["p2r1b128j2_distinct_idx"],
+                         "idx 128 --cores 2 --rows 1 --jobs 2 --distinct-kv")
         self.assertEqual(trimmed["p2r8b64j4_native_idle_idx_io"],
                          "native 64 --cores 2 --rows 8 --jobs 4 --index-only --enable-idx")
         self.assertEqual(trimmed["p2r8b128j4_distinct_idx"],
@@ -289,7 +314,7 @@ class MsaTimingTests(unittest.TestCase):
         plan_4c = subprocess.check_output(
             [sys.executable, str(msa_dir / "matrix.py"), "/tmp/b", "/tmp/r",
              "--suite", "trimmed-4c", "--plan"], text=True).splitlines()
-        self.assertEqual(len(plan_2c), 23)
+        self.assertEqual(len(plan_2c), 31)
         self.assertEqual(len(plan_4c), 8)
 
         runs = []
@@ -299,8 +324,12 @@ class MsaTimingTests(unittest.TestCase):
                 entry.update(launch=1234, first=10)
             runs.append(entry)
         comparisons = [
-            dict(cores=c, blocks=128, rows=8, jobs=j, distinct_kv=dkv, k_sel=4, metric=m)
-            for c, j, dkv in ((1, 2, False), (1, 3, False), (2, 4, False), (2, 4, True))
+            dict(cores=c, blocks=128, rows=r, jobs=j, distinct_kv=dkv, k_sel=4, metric=m)
+            for c, r, j, dkv in (
+                (1, 8, 2, False), (1, 8, 3, False),
+                (2, 1, 1, False), (2, 1, 2, True),
+                (2, 8, 4, False), (2, 8, 4, True),
+            )
             for m in ("launch", "sparse")
         ]
         holdout = [dict(arm=a, blocks=128, rows=8, k_sel=4) for a in ("native", "serial", "idx")]

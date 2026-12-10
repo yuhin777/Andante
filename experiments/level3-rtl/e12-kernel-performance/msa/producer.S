@@ -1,11 +1,19 @@
-// Warp 0 native MiniMax MSA (mode=0) producer for R in 1..32, b in 0..128.
-// a0 = DDR descriptor pointer (job j), a1 = BLOCKS (b), a2 = lane (0..7), a3 = ROWS (R).
-// Preserves ra; clobbers temporaries and s0..s11. Writes ascending Top-15 + forced block b
-// to SMEM 0x0800e000 + 64*v (16 words per row).
+// Dual-warp native MiniMax MSA (mode=0) producer + reducer for R in 1..32, b in 0..128.
+// Compiled with -DROWS=<R> (W_GROUPS = (ROWS + 7) / 8 in 1..4).
+//
+// Warp 0 (msa_producer): a0 = DDR descriptor pointer (job j), a1 = BLOCKS (b),
+// a2 = lane (0..7), a3 = ROWS (R). Preserves ra; clobbers temporaries and s0..s11.
+// Warp 1 (msa_reducer): a1 = BLOCKS (b), a2 = lane (0..7), a3 = ROWS (R).
+// Runs concurrent LD16 + 8-way fmax.s reduction across blocks 0..b-1, writes
+// canonical unsigned ranks into SMEM [0x7000, 0xb000), fences SMEM, arrives on
+// barrier 8, and exits via END_WARP. Warp 0 then runs post-loop exact Top-15
+// selection, Batcher sort, and export to SMEM 0x0800e000 + 64*v.
     .section .text.msa_producer,"ax",@progbits
     .option norvc
-    .globl msa_producer, msa_mma_block, msa_selected
+    .globl msa_producer, msa_mma_block, msa_topk, msa_selected
+    .globl msa_reducer, msa_reduce_block, msa_reduce_done
     .type msa_producer, @function
+    .type msa_reducer, @function
 
     .equ KEY_BUF0, 0x2000
     .equ KEY_BUF1, 0x4800
@@ -14,9 +22,11 @@
     .equ KEY_SCALE0, 272
     .equ KEY_SCALE1, 304
     .equ RANK_SMEM, 0x7000
-    .equ ID_SMEM, 0x7800
+    .equ SEL_SMEM, 0xB000
     .equ EXP_SMEM, 0x0800e000
     .equ BIND, (1 << 23)
+    .equ W_GROUPS, ((ROWS + 7) / 8)
+    .equ WG_STRIDE, (32 * W_GROUPS)
 
     .macro checked f3, f7, lhs, rhs
     .insn r 0x5b, \f3, \f7, t6, \lhs, \rhs
@@ -96,7 +106,7 @@
     checked 7, 0, t2, zero
     .endm
 
-    // Issue 8 M8N32K64 MMAs (4 Key tiles x 2 K64 halves) for warpgroup wg in 0..3.
+    // Issue 8 M8N32K64 MMAs (4 Key tiles x 2 K64 halves) for warpgroup wg in 1..3.
     // Reads qval at 512*wg, qscale at 256+2*wg, kval at s4, kscale at s5.
     // Writes D at d_rg = 2*p + (wg&1), d_col = 128*(wg>>1) + 32*tile.
     .macro mma_warpgroup wg
@@ -134,7 +144,7 @@
 
     add a0, a0, t4
     add a1, a1, t4
-    li t5, ((12 << 40) + 2048)     // sb_col +12 (276->288 or 308->320), b_offset +2048 (tile 1 -> 2)
+    li t5, ((12 << 40) + 2048)     // sb_col +12 (tile 1 -> 2)
     add a3, a3, t5
     add a4, a4, t5
     checked 0, 0, a0, a3           // tile 2, z=0
@@ -149,6 +159,29 @@
     checked 0, 0, a1, a4           // tile 3, z=1
     .endm
 
+    // Branchless Top-15 scan update for step offset (off) and block index (id_reg).
+    .macro scan_step off, id_reg
+    lwu t0, (\off)(a2)
+    sltu t1, a0, t0                // strict >: smaller blk wins ties
+    neg t1, t1
+    xor t2, a0, t0
+    and t2, t2, t1
+    xor a0, a0, t2
+    xor t2, a1, \id_reg
+    and t2, t2, t1
+    xor a1, a1, t2
+    .endm
+
+    // Branchless unsigned compare-and-swap (rx <= ry). Clobbers t0, t1.
+    .macro cmp_swap rx, ry
+    sltu t0, \ry, \rx
+    neg t0, t0
+    xor t1, \rx, \ry
+    and t1, t1, t0
+    xor \rx, \rx, t1
+    xor \ry, \ry, t1
+    .endm
+
 msa_producer:
     mv s7, ra
     mv s1, a1                      // b (0..128)
@@ -158,13 +191,42 @@ msa_producer:
     mv s8, a3                      // ROWS (1..32)
     addi t0, a3, 7
     srli s6, t0, 3                 // W_GROUPS = (ROWS + 7) >> 3
-    beqz s1, .Lexport
+    beqz s1, msa_topk
 
     init_bar 0, 1
     init_bar 1, 1
     init_bar 2, 1
     init_bar 4, 1
     init_bar 5, 1
+    init_bar 6, 1
+    init_bar 7, 1
+    init_bar 8, 1                  // LAST: releases Warp 1 PHASE_TEST(8, 0)
+
+    // Configure DXA descriptors 0 (qval), 1 (kval), 2 (kscale) and start qval + blk 0 keys
+    // before loading Q scales from DDR so DXA transfers overlap LSU + ST16 staging.
+    ld t0, 16(a0)                  // qval DDR base
+    slli t1, s6, 19                // total_bursts = 8 * W_GROUPS
+    slli t2, s6, 8                 // tile_lines = 4 * W_GROUPS, shifted by 6
+    or t1, t1, t2                  // desc slot = 0
+    checked 4, 0, t0, t1
+    slli t2, s6, 9                 // 512 * W_GROUPS bytes
+    li t0, 2
+    expect t0, t2
+    li t3, (BIND | (2 << 19))      // bar 2, desc 0, SMEM 0x0000
+    checked 5, 0, t3, zero
+
+    ld t0, 40(a0)                  // kval DDR base
+    slli t1, s1, 23                // total_bursts = 128 * b
+    li t2, ((64 << 6) | 1)         // tile_lines = 64, slot 1
+    or t1, t1, t2
+    checked 4, 0, t0, t1
+    ld t0, 48(a0)                  // kscale DDR base
+    slli t1, s1, 19                // total_bursts = 8 * b
+    ori t1, t1, ((4 << 6) | 2)     // tile_lines = 4, slot 2
+    checked 4, 0, t0, t1
+
+    li t0, 0
+    fetch_keys
 
     // Load Q scales from DDR (LSU, 64B-128B) into TMEM rg=0, cols 256..263.
     li t0, 0x7f7f
@@ -200,30 +262,6 @@ msa_producer:
     li t0, Q_SCALE_COL
     checked 7, 0, t0, zero
 
-    // Start DXA of qval (slot 0 -> SMEM 0x0000, bar 2) and blk 0 keys (bar 0 -> SMEM 0x2000).
-    ld t0, 16(a0)                  // qval DDR base
-    slli t1, s6, 19                // total_bursts = 8 * W_GROUPS
-    slli t2, s6, 8                 // tile_lines = 4 * W_GROUPS, shifted by 6
-    or t1, t1, t2                  // desc slot = 0
-    checked 4, 0, t0, t1
-    slli t2, s6, 9                 // 512 * W_GROUPS bytes
-    li t0, 2
-    expect t0, t2
-    li t3, (BIND | (2 << 19))      // bar 2, desc 0, SMEM 0x0000
-    checked 5, 0, t3, zero
-
-    ld t0, 40(a0)                  // kval DDR base
-    slli t1, s1, 23                // total_bursts = 128 * b
-    li t2, ((64 << 6) | 1)         // tile_lines = 64, slot 1
-    or t1, t1, t2
-    checked 4, 0, t0, t1
-    ld t0, 48(a0)                  // kscale DDR base
-    slli t1, s1, 19                // total_bursts = 8 * b
-    ori t1, t1, ((4 << 6) | 2)     // tile_lines = 4, slot 2
-    checked 4, 0, t0, t1
-
-    li t0, 0
-    fetch_keys
     li t0, 2
     wait_phase t0, zero            // qval ready in SMEM 0x0000
     li s0, 0
@@ -232,8 +270,14 @@ msa_mma_block:
     andi s3, s0, 1                 // p = blk & 1
     srli t2, s0, 1
     andi t2, t2, 1                 // par = (blk >> 1) & 1
-    wait_phase s3, t2
+    wait_phase s3, t2              // Key panel p ready in SMEM
 
+    li t0, 2
+    bltu s0, t0, .Lbank_free
+    addi t1, s3, 6
+    xori t2, t2, 1                 // ((blk - 2) >> 1) & 1
+    wait_phase t1, t2              // TMEM D bank p and kscale(p) freed by Warp 1
+.Lbank_free:
     neg t0, s3
     li t1, (KEY_BUF1 - KEY_BUF0)
     and s4, t0, t1
@@ -243,235 +287,373 @@ msa_mma_block:
     addi s5, s5, KEY_SCALE0        // s5 = 272 + 32*p
     stage_kscales
 
-    // Issue all MMAs for block s0 into d_rg = 2*p + (wg&1), commit on bar 4+p.
-    mma_warpgroup 0
+    // Issue wg=0 tile 0 first to occupy the MMA queue while prefetching blk+1.
+    slli t0, s3, 34                // d_rg = 2*p, d_col = 0
+    li t1, (Q_SCALE_COL << 40)
+    or a0, t0, t1
+    slli a3, s5, 40
+    li t1, ((2 << 18) | (2 << 16))
+    or a3, a3, t1
+    or a3, a3, s4
+    li t2, ((1 << 40) + 256)
+    li t3, ((8 << 40) + (1 << 21) + 1024)
+    add a1, a0, t2
+    add a4, a3, t3
+    checked 0, 0, a0, a3           // wg 0, tile 0, z=0
+    checked 0, 0, a1, a4           // wg 0, tile 0, z=1
+
+    addi t0, s0, 1
+    bgeu t0, s1, .Lwg0_rest
+    beqz s0, .Lfetch_next
+    xori t1, s3, 1
+    addi t1, t1, 4                 // bar 4 + (p^1)
+    addi t2, s0, -1
+    srli t2, t2, 1
+    andi t2, t2, 1
+    wait_phase t1, t2              // blk-1 MMAs finished; KEY_BUF(p^1) is safe to overwrite
+    addi t0, s0, 1
+.Lfetch_next:
+    fetch_keys
+.Lwg0_rest:
+    li t4, (32 << 24)
+    li t5, ((4 << 40) + 2048)
+    add a0, a0, t4
+    add a1, a1, t4
+    add a3, a3, t5
+    add a4, a4, t5
+    checked 0, 0, a0, a3           // wg 0, tile 1, z=0
+    checked 0, 0, a1, a4           // wg 0, tile 1, z=1
+
+    add a0, a0, t4
+    add a1, a1, t4
+    li t5, ((12 << 40) + 2048)
+    add a3, a3, t5
+    add a4, a4, t5
+    checked 0, 0, a0, a3           // wg 0, tile 2, z=0
+    checked 0, 0, a1, a4           // wg 0, tile 2, z=1
+
+    add a0, a0, t4
+    add a1, a1, t4
+    li t5, ((4 << 40) + 2048)
+    add a3, a3, t5
+    add a4, a4, t5
+    checked 0, 0, a0, a3           // wg 0, tile 3, z=0
+    checked 0, 0, a1, a4           // wg 0, tile 3, z=1
+
     li t3, 1
-    beq s6, t3, .Lmmad_done
+    beq s6, t3, .Lmma_commit
     mma_warpgroup 1
     li t3, 2
-    beq s6, t3, .Lmmad_done
+    beq s6, t3, .Lmma_commit
     mma_warpgroup 2
     li t3, 3
-    beq s6, t3, .Lmmad_done
+    beq s6, t3, .Lmma_commit
     mma_warpgroup 3
-.Lmmad_done:
+.Lmma_commit:
     addi t1, s3, 4
-    checked 1, 0, t1, zero
-
-    bnez s0, .Loverlap_prev
-    li t0, 1
-    bgeu t0, s1, .Lloop_advance
-    fetch_keys
-    j .Lloop_advance
-
-.Loverlap_prev:
-    addi t0, s0, -1
-    xori t1, s3, 1
-    addi t1, t1, 4
-    srli t2, t0, 1
-    andi t2, t2, 1
-    wait_phase t1, t2              // block s0-1 MMA finished; KEY_BUF(1-p) and D(s0-1) free!
-    addi t0, s0, 1
-    bgeu t0, s1, .Lreduce_only
-    fetch_keys
-.Lreduce_only:
-    addi a4, s0, -1
-    xori t0, s3, 1
-    slli a5, t0, 1
-    jal s9, .Lreduce_and_topk
-.Lloop_advance:
+    checked 1, 0, t1, zero         // MMA_COMMIT(4 + p)
     addi s0, s0, 1
     bne s0, s1, msa_mma_block
 
-    // Drain final block (s1 - 1) and maintain Top-15.
-    addi a4, s1, -1
-    andi t0, a4, 1
-    addi t1, t0, 4
-    srli t2, a4, 1
-    andi t2, t2, 1
-    wait_phase t1, t2
-    slli a5, t0, 1
-    jal s9, .Lreduce_and_topk
-    checked 2, 0, zero, zero
+    checked 2, 0, zero, zero       // WAIT_MMA: drain final commits
+    li t0, 8
+    wait_phase t0, zero            // join Warp 1 after all b block ranks are fenced in SMEM
 
-.Lexport:
-    // Export min(15, b) ascending historical IDs + forced block b + 0xffffffff fill.
-    li t3, 15
-    bltu s1, t3, 1f
-    mv s0, t3
-    j 2f
-1:  mv s0, s1                      // s0 = len = min(15, b)
-2:  andi t0, s2, 31                // 4 * lane
+msa_topk:
+    li t0, 15
+    bleu s1, t0, .Lsmall_b
+
+    // Exact 15-pass Top-15 selection per warpgroup from SMEM ranks [0x7000, 0xb000).
+    slli gp, s6, 5                 // 32 * w
+    andi t0, s2, 31                // 4 * lane
+    li t1, (0x08000000 + SEL_SMEM)
+    add tp, t1, t0                 // SEL_SMEM + 4*lane
+    li t1, RANK_SMEM
+    add sp, s2, t1                 // RANK_SMEM + 4*lane + 32*wg
+    li s11, 0                      // wg = 0..s6-1
+.Ltopk_wg:
+    andi s3, s1, -4                // floor(b / 4) * 4 (>= 16)
+    li s0, 0                       // pass k = 0..14
+    mv a4, tp
+.Ltopk_pass:
+    li a0, 0                       // best_rank = 0 (strictly < every finite rank)
+    li a1, 0                       // best_id = 0
+    mv a2, sp                      // rank_ptr
+    li a3, 0                       // blk = 0
+.Lscan4:
+    scan_step (0 * WG_STRIDE), a3
+    addi t3, a3, 1
+    scan_step (1 * WG_STRIDE), t3
+    addi t3, a3, 2
+    scan_step (2 * WG_STRIDE), t3
+    addi t3, a3, 3
+    scan_step (3 * WG_STRIDE), t3
+    addi a2, a2, (4 * WG_STRIDE)
+    addi a3, a3, 4
+    bltu a3, s3, .Lscan4
+
+    beq a3, s1, .Lscan_done
+.Lscan1:
+    scan_step 0, a3
+    add a2, a2, gp
+    addi a3, a3, 1
+    bltu a3, s1, .Lscan1
+.Lscan_done:
+    sw a1, 0(a4)                   // sel[k] = best_id
+    addi a4, a4, 32
+    mul t0, a1, gp
+    add t0, sp, t0
+    sw zero, 0(t0)                 // clear rank[best_id] so it is not picked again
+    addi s0, s0, 1
+    li t0, 15
+    bltu s0, t0, .Ltopk_pass
+
+    // Load sel[0..14] into 15 registers, sort ascending via 59-comparator Batcher network,
+    // and export sel[0..14] + forced_block (b) to EXP_SMEM + 512*wg + 64*lane.
+    lwu a0,  (32 * 0)(tp)
+    lwu a1,  (32 * 1)(tp)
+    lwu a2,  (32 * 2)(tp)
+    lwu a3,  (32 * 3)(tp)
+    lwu a4,  (32 * 4)(tp)
+    lwu a5,  (32 * 5)(tp)
+    lwu a6,  (32 * 6)(tp)
+    lwu a7,  (32 * 7)(tp)
+    lwu s0,  (32 * 8)(tp)
+    lwu s3,  (32 * 9)(tp)
+    lwu s4,  (32 * 10)(tp)
+    lwu s5,  (32 * 11)(tp)
+    lwu s8,  (32 * 12)(tp)
+    lwu s9,  (32 * 13)(tp)
+    lwu s10, (32 * 14)(tp)
+
+    cmp_swap a0, a1
+    cmp_swap a2, a3
+    cmp_swap a4, a5
+    cmp_swap a6, a7
+    cmp_swap s0, s3
+    cmp_swap s4, s5
+    cmp_swap s8, s9
+    cmp_swap a0, a2
+    cmp_swap a1, a3
+    cmp_swap a4, a6
+    cmp_swap a5, a7
+    cmp_swap s0, s4
+    cmp_swap s3, s5
+    cmp_swap s8, s10
+    cmp_swap a1, a2
+    cmp_swap a5, a6
+    cmp_swap s3, s4
+    cmp_swap s9, s10
+    cmp_swap a0, a4
+    cmp_swap a1, a5
+    cmp_swap a2, a6
+    cmp_swap a3, a7
+    cmp_swap s0, s8
+    cmp_swap s3, s9
+    cmp_swap s4, s10
+    cmp_swap a2, a4
+    cmp_swap a3, a5
+    cmp_swap s4, s8
+    cmp_swap s5, s9
+    cmp_swap a1, a2
+    cmp_swap a3, a4
+    cmp_swap a5, a6
+    cmp_swap s3, s4
+    cmp_swap s5, s8
+    cmp_swap s9, s10
+    cmp_swap a0, s0
+    cmp_swap a1, s3
+    cmp_swap a2, s4
+    cmp_swap a3, s5
+    cmp_swap a4, s8
+    cmp_swap a5, s9
+    cmp_swap a6, s10
+    cmp_swap a4, s0
+    cmp_swap a5, s3
+    cmp_swap a6, s4
+    cmp_swap a7, s5
+    cmp_swap a2, a4
+    cmp_swap a3, a5
+    cmp_swap a6, s0
+    cmp_swap a7, s3
+    cmp_swap s4, s8
+    cmp_swap s5, s9
+    cmp_swap a1, a2
+    cmp_swap a3, a4
+    cmp_swap a5, a6
+    cmp_swap a7, s0
+    cmp_swap s3, s4
+    cmp_swap s5, s8
+    cmp_swap s9, s10
+
+    andi t0, s2, 31                // 4 * lane
+    slli t0, t0, 4                 // 64 * lane
+    slli t1, s11, 9                // 512 * wg
+    add t0, t0, t1
+    li t1, EXP_SMEM
+    add t2, t1, t0
+    sw a0,   0(t2)
+    sw a1,   4(t2)
+    sw a2,   8(t2)
+    sw a3,  12(t2)
+    sw a4,  16(t2)
+    sw a5,  20(t2)
+    sw a6,  24(t2)
+    sw a7,  28(t2)
+    sw s0,  32(t2)
+    sw s3,  36(t2)
+    sw s4,  40(t2)
+    sw s5,  44(t2)
+    sw s8,  48(t2)
+    sw s9,  52(t2)
+    sw s10, 56(t2)
+    sw s1,  60(t2)
+
+    addi sp, sp, 32
+    addi s11, s11, 1
+    bltu s11, s6, .Ltopk_wg
+    j .Ltopk_fence
+
+.Lsmall_b:
+    andi t0, s2, 31                // 4 * lane
     slli t0, t0, 4                 // 64 * lane
     li t1, EXP_SMEM
     add t6, t1, t0                 // exp_base + 64*lane
-    li t2, ID_SMEM
-    add t2, s2, t2                 // 0x08007800 + 4*lane
     li t4, -1
     li a6, 0                       // wg = 0
-.Lexp_wg:
+.Lsmall_wg:
     mv a0, t6
-    mv a1, t2
     li t5, 0                       // k = 0..15
-.Lexp_word:
-    bltu t5, s0, .Lexp_hist
-    beq t5, s0, .Lexp_forced
+.Lsmall_word:
+    bltu t5, s1, .Lsmall_hist
+    beq t5, s1, .Lsmall_forced
     sw t4, 0(a0)
-    j .Lexp_next_w
-.Lexp_hist:
-    lwu a3, 0(a1)
-    sw a3, 0(a0)
-    addi a1, a1, 32
-    j .Lexp_next_w
-.Lexp_forced:
+    j .Lsmall_next_w
+.Lsmall_hist:
+    sw t5, 0(a0)
+    j .Lsmall_next_w
+.Lsmall_forced:
     sw s1, 0(a0)
-.Lexp_next_w:
+.Lsmall_next_w:
     addi a0, a0, 4
     addi t5, t5, 1
     li t0, 16
-    bne t5, t0, .Lexp_word
+    bne t5, t0, .Lsmall_word
     addi t6, t6, 512
-    addi t2, t2, 512
     addi a6, a6, 1
-    bltu a6, s6, .Lexp_wg
+    bltu a6, s6, .Lsmall_wg
 
+.Ltopk_fence:
     checked 6, 1, zero, zero       // FENCE.ASYNC.SMEM
 msa_selected:
     mv ra, s7
     ret
 
-// Reduce D(d_rg_base = a5, d_rg + (wg&1), cols 128*(wg>>1)..+127) via LD16 + fmax.s
-// and update SMEM Top-15 [0x7000, 0x8000) for blk_id = a4. Preserves s0..s9, s1.
-.Lreduce_and_topk:
-    li a6, 0                       // wg = 0..s6-1
-.Lwg_topk:
-    slli t0, a6, 9                 // 512 * wg
-    add s10, s2, t0
-    li t1, RANK_SMEM
-    add s10, s10, t1               // rank_ptr
-    li t1, ID_SMEM
-    add t1, t1, t0
-    add s11, s2, t1                // id_ptr
+// Warp 1 reducer: consumes TMEM D bank p for blk = 0..b-1, signals bar 6+p immediately
+// after the final LD16 of blk, reduces 8-way maxima -> canonical unsigned rank (> 0),
+// stores to SMEM 0x7000 + 32*(w*blk + wg) + 4*lane, fences SMEM, arrives on bar 8, exits.
+msa_reducer:
+    li t0, 8
+.Lred_start_wait:
+    .insn r 0x5b, 3, 1, t1, t0, zero
+    bnez t1, .Lred_start_wait
 
-    andi t0, a6, 1
-    add t0, a5, t0                 // d_rg
+    mv s1, a1                      // b (1..128)
+    slli s2, a2, 2
+    li t0, (0x08000000 + RANK_SMEM)
+    add s2, s2, t0                 // running rank_ptr = 0x08007000 + 4*lane
+    addi t0, a3, 7
+    srli s6, t0, 3                 // W_GROUPS = (ROWS + 7) >> 3
+    lui s7, 0x80000                // 0xffff_ffff_8000_0000 for key_from_raw
+    li s0, 0                       // blk = 0..b-1
+
+msa_reduce_block:
+    andi s3, s0, 1                 // p = blk & 1
+    srli t2, s0, 1
+    andi t2, t2, 1                 // par = (blk >> 1) & 1
+    addi t0, s3, 4
+    wait_phase t0, t2              // TMEM D bank p ready
+
+    li a6, 0                       // wg = 0..s6-1
+.Lred_wg:
+    slli t0, s3, 1
+    andi t1, a6, 1
+    add t0, t0, t1                 // d_rg = 2*p + (wg & 1)
     slli t0, t0, 16
     srli t1, a6, 1
     slli t1, t1, 7                 // d_col_base = 128 * (wg >> 1)
-    or a0, t0, t1                  // LD16 start (rg<<16 | d_col_base)
+    or a0, t0, t1
 
-    li t0, 0xff800000
-    fmv.w.x f20, t0
-    li a1, 8
-.Lwin_max:
-    checked 6, 0, a0, zero         // LD16 into f0..f15
-    fmax.s f0,  f0,  f8
-    fmax.s f1,  f1,  f9
-    fmax.s f2,  f2,  f10
-    fmax.s f3,  f3,  f11
-    fmax.s f4,  f4,  f12
-    fmax.s f5,  f5,  f13
-    fmax.s f6,  f6,  f14
-    fmax.s f7,  f7,  f15
-    fmax.s f0,  f0,  f4
-    fmax.s f1,  f1,  f5
-    fmax.s f2,  f2,  f6
-    fmax.s f3,  f3,  f7
-    fmax.s f0,  f0,  f2
-    fmax.s f1,  f1,  f3
-    fmax.s f0,  f0,  f1
-    fmax.s f20, f20, f0
+    checked 6, 0, a0, zero         // LD16 window 0 into f0..f15
+    fmax.s f16, f0, f8
+    fmax.s f17, f1, f9
+    fmax.s f18, f2, f10
+    fmax.s f19, f3, f11
+    fmax.s f20, f4, f12
+    fmax.s f21, f5, f13
+    fmax.s f22, f6, f14
+    fmax.s f23, f7, f15
+
+    li a1, 7                       // windows 1..7
+.Lred_win:
     addi a0, a0, 16
+    checked 6, 0, a0, zero         // LD16 into f0..f15 (bnez t6 stalls until LD_DONE)
+    li t0, 1
+    bne a1, t0, .Lred_fold
+    addi t1, a6, 1
+    bne t1, s6, .Lred_fold
+    addi t0, s3, 6
+    expect t0, zero                // ARRIVE_EXPECT_TX(6+p, 0) right after last LD16 of blk
+.Lred_fold:
+    fmax.s f16, f16, f0
+    fmax.s f17, f17, f1
+    fmax.s f18, f18, f2
+    fmax.s f19, f19, f3
+    fmax.s f20, f20, f4
+    fmax.s f21, f21, f5
+    fmax.s f22, f22, f6
+    fmax.s f23, f23, f7
+    fmax.s f16, f16, f8
+    fmax.s f17, f17, f9
+    fmax.s f18, f18, f10
+    fmax.s f19, f19, f11
+    fmax.s f20, f20, f12
+    fmax.s f21, f21, f13
+    fmax.s f22, f22, f14
+    fmax.s f23, f23, f15
     addi a1, a1, -1
-    bnez a1, .Lwin_max
+    bnez a1, .Lred_win
 
-    // Canonicalize -0.0 -> +0.0 and convert to unsigned 32-bit monotonic rank in t0.
-    fmv.x.w t0, f20
-    slli t2, t0, 32
-    srli t2, t2, 32
-    li t1, 1
-    slli t1, t1, 31                // 0x0000000080000000
-    xor t3, t2, t1
-    seqz t3, t3
-    addi t3, t3, -1                // 0 if -0.0f, -1 otherwise
-    and t0, t0, t3                 // sign-extended canon
-    srai t4, t0, 63                // 0 if >=0, -1 if <0
-    or t5, t1, t4
-    xor t0, t0, t5                 // unsigned 32-bit rank
-
-    li t1, 15
-    bgeu a4, t1, .Ltopk_full
-    slli t1, a4, 5
-    add t2, s10, t1
-    sw t0, 0(t2)
-    add t2, s11, t1
-    sw a4, 0(t2)
-    j .Ltopk_next_wg
-
-.Ltopk_full:
-    // Scan k=0..14 with take_worst = (rank[k] <= worst_rank) -> largest tied ID dropped.
-    lwu t3, 0(s10)                 // worst_rank
-    li a7, 0                       // worst_idx
-    .irp k,1,2,3,4,5,6,7,8,9,10,11,12,13,14
-    lwu t1, (32*\k)(s10)
-    sltu t2, t3, t1                // 1 iff worst_rank < rank[k]
-    xori t2, t2, 1                 // 1 iff rank[k] <= worst_rank
-    neg t4, t2
-    and t5, t1, t4
-    not t6, t4
-    and t3, t3, t6
-    or t3, t3, t5
-    li t5, \k
-    and t5, t5, t4
-    and a7, a7, t6
-    or a7, a7, t5
-    .endr
-
-    // Strict >: accept iff worst_rank < new_rank (smaller block ID wins ties).
-    sltu t5, t3, t0                // accept (0 or 1)
-    li t1, 15
-    neg t2, t5                     // -1 if accept, 0 if reject
-    and a7, a7, t2
-    not t6, t2
-    and t1, t1, t6
-    or a7, a7, t1                  // eff_worst = accept ? worst_idx : 15
-
-    lwu t4, 0(s10)
-    lwu a1, 0(s11)
-    .irp k,0,1,2,3,4,5,6,7,8,9,10,11,12,13
-    lwu t5, (32*(\k+1))(s10)
-    lwu a2, (32*(\k+1))(s11)
-    li t1, \k
-    sltu t1, t1, a7                // 1 if keep (k < eff_worst)
-    addi t1, t1, -1                // -1 if shift (k >= eff_worst), 0 if keep
-    and t3, t5, t1
-    not t6, t1
-    and a3, t4, t6
-    or t3, t3, a3
-    sw t3, (32*\k)(s10)
-    and t3, a2, t1
-    and a3, a1, t6
-    or t3, t3, a3
-    sw t3, (32*\k)(s11)
-    mv t4, t5
-    mv a1, a2
-    .endr
-    // t2 is -1 if accept, 0 if reject.
-    not t6, t2
-    and t3, t0, t2
-    and a3, t4, t6
-    or t3, t3, a3
-    sw t3, (32*14)(s10)
-    and t3, a4, t2
-    and a3, a1, t6
-    or t3, t3, a3
-    sw t3, (32*14)(s11)
-
-.Ltopk_next_wg:
+    fmax.s f16, f16, f20
+    fmax.s f17, f17, f21
+    fmax.s f18, f18, f22
+    fmax.s f19, f19, f23
     addi a6, a6, 1
-    bltu a6, s6, .Lwg_topk
-    jr s9
+    mv t5, s2
+    addi s2, s2, 32
+    fmax.s f16, f16, f18
+    fmax.s f17, f17, f19
+    fmax.s f16, f16, f17
+
+    // Canonicalize -0.0 -> +0.0 and convert to monotonic unsigned rank (> 0).
+    fmv.x.w t0, f16
+    sraiw t1, t0, 31
+    or t2, t1, s7
+    xor t0, t0, t2
+    subw t0, t0, t1
+    sw t0, 0(t5)
+    bltu a6, s6, .Lred_wg
+
+    addi s0, s0, 1
+    bne s0, s1, msa_reduce_block
+
+    checked 6, 1, zero, zero       // FENCE.ASYNC.SMEM before signaling bar 8
+    li t0, 8
+    expect t0, zero                // ARRIVE_EXPECT_TX(8, 0)
+msa_reduce_done:
+    .word 0x00e0007b               // END_WARP
 
 .Lreject:
     .word 0
     .size msa_producer, .-msa_producer
+    .size msa_reducer, .-msa_reducer

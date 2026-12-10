@@ -90,7 +90,14 @@ msa_published:
     add a0, a0, s1
 #else
 .Lnative_job:
+#if BLOCKS > 0
+    li t0, 2
+    .word 0x00c2807b
+    csrr s10, 0x00e
+    bnez s10, .Lmsa_helper
+#else
     .word 0x00c0007b
+#endif
 .globl msa_native
 msa_native:
     save_job s11
@@ -187,6 +194,14 @@ msa_submit:
     .insn r 0x5b, 0, 3, t6, t3, t4
     bnez t6, .Lreject
     ret
+#else
+#if BLOCKS > 0
+.Lmsa_helper:
+    li a1, BLOCKS
+    lane a2
+    li a3, ROWS
+    j msa_reducer
+#endif
 #endif
 .Lreject:
     .word 0
