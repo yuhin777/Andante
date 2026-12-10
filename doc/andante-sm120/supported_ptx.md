@@ -1,4 +1,6 @@
-# Supported PTX and simulator interface for RTX 5090
+# Supported PTX and simulator interface for the V4 CSA profile
+
+The controls on this page belong to the autonomous CSA target. The [programmable interface](programming-model.md) defines the separate warp operations for software-tiled indexing.
 
 The [SM120 architecture](rtx5090.md) assigns the current scan to an autonomous indexer and the preceding tile's attention to a persistent CTA. The proposed FlashGPU-Sim interface adds two controls, `idx.submit` and `idx.wave.sync`. Both are simulator operations outside NVIDIA PTX. The indexer generates its own DMA, K64, reduction, Top-512 and publication events. Peer progress and final reports are optional. Software issues no instructions per Key group.
 

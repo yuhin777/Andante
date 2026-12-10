@@ -1,4 +1,6 @@
-# Andante design analysis for RTX 5090
+# RTX 5090 design analysis for the V4 CSA profile
+
+The analysis below models the autonomous CSA design and its finite waves. The [software-tiled evaluation](evaluation.md) defines the service terms and experiments for the programmable unit.
 
 The 2.407 GHz examples below illustrate bandwidth requirements at a design operating point. The [common RTX 5090 evaluation](../../model/hybrid/workloads/csa/) converts measured event durations at 2.895 GHz and uses the same profile for both arms. Recompute rate examples before comparing operating points.
 
