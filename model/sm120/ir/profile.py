@@ -38,7 +38,7 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "barriers_per_cta": ("count", "int", 0, MAX_BARRIERS_PER_CTA),
     "grid_launch_cycles": ("cycles", "int", 0, MAX_INT32),
     "cta_launch_cycles": ("cycles", "int", 0, MAX_INT32),
-    "cta_dispatch_per_cycle": ("count", "int", 1, MAX_INT32),
+    "cta_dispatch_q16": ("q16_cycles", "int", 1, MAX_INT32),
     "issue_per_partition": ("count", "int", 1, MAX_INT32),
     "barrier_release_cycles": ("cycles", "int", 0, MAX_INT32),
     "barrier_cycles_per_warp": ("cycles", "int", 0, MAX_INT32),
@@ -61,6 +61,10 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "dram_service_q16": ("q16_cycles", "int", 0, MAX_INT32),
     "sm_sectors_per_cycle": ("count", "int", 1, MAX_INT32),
     "sm_queue_sectors": ("count", "int", 32, MAX_INT32),
+    "l2_writeback_entries": ("count", "int", 4, MAX_INT32),
+    "dram_banks": ("count", "int", 1, MAX_INT32),
+    "dram_row_bytes": ("bytes", "int", 128, MAX_INT32),
+    "dram_row_miss_q16": ("q16_cycles", "int", 0, MAX_INT32),
 }
 
 _EXPECTED_PROFILE_KEYS = frozenset(_PROFILE_SPEC)
@@ -158,7 +162,7 @@ class BoardProfile:
     barriers_per_cta: int
     grid_launch_cycles: int
     cta_launch_cycles: int
-    cta_dispatch_per_cycle: int
+    cta_dispatch_q16: int
     issue_per_partition: int
     barrier_release_cycles: int
     barrier_cycles_per_warp: int
@@ -181,6 +185,10 @@ class BoardProfile:
     dram_service_q16: int
     sm_sectors_per_cycle: int
     sm_queue_sectors: int
+    l2_writeback_entries: int
+    dram_banks: int
+    dram_row_bytes: int
+    dram_row_miss_q16: int
     raw: dict[str, Any]
     digest: str
 
@@ -321,6 +329,10 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
             f"Profile entry 'l2_hash' 'xor7' requires l2_partitions=128 and l2_sets=256, "
             f"got l2_partitions={values['l2_partitions']}, l2_sets={values['l2_sets']}"
         )
+    if not _is_power_of_two(values["dram_row_bytes"]):
+        raise ProfileError(
+            f"Profile entry 'dram_row_bytes' ({values['dram_row_bytes']}) must be a power of two"
+        )
 
     digest_hex = canonical_digest(profile_obj)
     return BoardProfile(
@@ -341,7 +353,7 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         barriers_per_cta=values["barriers_per_cta"],
         grid_launch_cycles=values["grid_launch_cycles"],
         cta_launch_cycles=values["cta_launch_cycles"],
-        cta_dispatch_per_cycle=values["cta_dispatch_per_cycle"],
+        cta_dispatch_q16=values["cta_dispatch_q16"],
         issue_per_partition=values["issue_per_partition"],
         barrier_release_cycles=values["barrier_release_cycles"],
         barrier_cycles_per_warp=values["barrier_cycles_per_warp"],
@@ -364,6 +376,10 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         dram_service_q16=values["dram_service_q16"],
         sm_sectors_per_cycle=values["sm_sectors_per_cycle"],
         sm_queue_sectors=values["sm_queue_sectors"],
+        l2_writeback_entries=values["l2_writeback_entries"],
+        dram_banks=values["dram_banks"],
+        dram_row_bytes=values["dram_row_bytes"],
+        dram_row_miss_q16=values["dram_row_miss_q16"],
         raw=dict(profile_obj),
         digest=digest_hex,
     )

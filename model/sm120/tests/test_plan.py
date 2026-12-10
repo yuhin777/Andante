@@ -68,7 +68,7 @@ def make_test_profile() -> dict[str, object]:
         "barriers_per_cta": _entry(16, "count"),
         "grid_launch_cycles": _entry(10, "cycles"),
         "cta_launch_cycles": _entry(5, "cycles"),
-        "cta_dispatch_per_cycle": _entry(2, "count"),
+        "cta_dispatch_q16": _entry(32768, "q16_cycles"),
         "issue_per_partition": _entry(1, "count"),
         "barrier_release_cycles": _entry(3, "cycles"),
         "barrier_cycles_per_warp": _entry(2, "cycles"),
@@ -98,6 +98,10 @@ def make_test_profile() -> dict[str, object]:
         "dram_service_q16": _entry(131072, "q16_cycles"),
         "sm_sectors_per_cycle": _entry(2, "count"),
         "sm_queue_sectors": _entry(64, "count"),
+        "l2_writeback_entries": _entry(4, "count"),
+        "dram_banks": _entry(16, "count"),
+        "dram_row_bytes": _entry(1024, "bytes"),
+        "dram_row_miss_q16": _entry(327680, "q16_cycles"),
     }
 
 
@@ -507,6 +511,60 @@ class TestProfileValidation(unittest.TestCase):
         with self.assertRaises(ProfileError) as cm:
             validate_profile(bad_rop)
         self.assertIn("rop_cycles", str(cm.exception))
+
+        # cta_dispatch_q16 (q16_cycles >= 1) and old cta_dispatch_per_cycle rejected
+        bad_disp_unit = make_test_profile()
+        bad_disp_unit["cta_dispatch_q16"] = _entry(32768, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_disp_unit)
+        self.assertIn("cta_dispatch_q16", str(cm.exception))
+        self.assertIn("q16_cycles", str(cm.exception))
+
+        bad_disp_zero = make_test_profile()
+        bad_disp_zero["cta_dispatch_q16"] = _entry(0, "q16_cycles")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_disp_zero)
+        self.assertIn("cta_dispatch_q16", str(cm.exception))
+
+        old_disp = make_test_profile()
+        del old_disp["cta_dispatch_q16"]
+        old_disp["cta_dispatch_per_cycle"] = _entry(2, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(old_disp)
+        self.assertIn("cta_dispatch_q16", str(cm.exception))
+
+        # New L2 writeback & DRAM bank/row entries
+        for entry_name, bad_val, bad_unit in (
+            ("l2_writeback_entries", 3, "bytes"),
+            ("dram_banks", 0, "bytes"),
+            ("dram_row_bytes", 64, "count"),
+            ("dram_row_bytes", 384, "count"),
+            ("dram_row_miss_q16", -1, "cycles"),
+        ):
+            bad_p = make_test_profile()
+            bad_p[entry_name] = _entry(bad_val, bad_p[entry_name]["unit"])
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(bad_p)
+            self.assertIn(entry_name, str(cm.exception))
+
+            bad_u = make_test_profile()
+            bad_u[entry_name] = _entry(bad_u[entry_name]["value"], bad_unit)
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(bad_u)
+            self.assertIn(entry_name, str(cm.exception))
+
+            missing_p = make_test_profile()
+            del missing_p[entry_name]
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(missing_p)
+            self.assertIn(entry_name, str(cm.exception))
+
+        min_row = make_test_profile()
+        min_row["dram_row_bytes"] = _entry(128, "bytes")
+        min_row["dram_row_miss_q16"] = _entry(0, "q16_cycles")
+        parsed_min = validate_profile(min_row)
+        self.assertEqual(parsed_min.dram_row_bytes, 128)
+        self.assertEqual(parsed_min.dram_row_miss_q16, 0)
 
 
 class TestPlanValidationAndAdmission(unittest.TestCase):
@@ -1160,8 +1218,8 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         expected = "\n".join(
             [
                 "andante.sm120.lowered.v3",
-                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 2 1 3 0 2 20",
-                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64",
+                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 32768 1 3 0 2 20",
+                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64 4 16 1024 327680",
                 "interval 0",
                 "units 3",
                 "unit 0 2 1 4",
@@ -1207,8 +1265,8 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         expected = "\n".join(
             [
                 "andante.sm120.lowered.v3",
-                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 2 1 3 0 2 20",
-                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64",
+                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 32768 1 3 0 2 20",
+                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64 4 16 1024 327680",
                 "interval 0",
                 "units 3",
                 "unit 0 2 1 4",
@@ -1418,13 +1476,15 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         # Lowered integers > 2^31 - 1, barriers_per_cta > 1024, v3 profile & interval checks
         over_i32 = str(1 << 31)
         with self.assertRaises(LowerError):
-            read_lowered(valid_text.replace(" 16 10 5 2 1 3 0 2 20\n", " 1025 10 5 2 1 3 0 2 20\n"))
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 1025 10 5 32768 1 3 0 2 20\n"))
         with self.assertRaises(LowerError):
-            read_lowered(valid_text.replace(" 16 10 5 2 1 3 0 2 20\n", " 16 10 5 2 1 3 0 -1 20\n"))
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 16 10 5 0 1 3 0 2 20\n"))
         with self.assertRaises(LowerError):
-            read_lowered(valid_text.replace(" 16 10 5 2 1 3 0 2 20\n", f" 16 10 5 2 1 3 0 2 {over_i32}\n"))
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 16 10 5 32768 1 3 0 -1 20\n"))
         with self.assertRaises(LowerError):
-            read_lowered(valid_text.replace(" 16 10 5 2 1 3 0 2 20\n", " 16 10 5 2 1 3 0\n"))
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", f" 16 10 5 32768 1 3 0 2 {over_i32}\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 16 10 5 32768 1 3 0\n"))
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("interval 0\n", ""))
         with self.assertRaises(LowerError):
@@ -1440,15 +1500,29 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("unit 0 2 1 4\n", f"unit 0 2 1 {over_i32}\n"))
 
-        # Memory line bounds/alignment/xor7 checks in read_lowered
+        # Memory line bounds/alignment/xor7/writeback/DRAM row-bank checks in read_lowered
         with self.assertRaises(LowerError):
-            read_lowered(mem_text.replace(" 2 64\n", " 2 31\n"))
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 31 4 16 1024 327680\n"))
         with self.assertRaises(LowerError):
             read_lowered(mem_text.replace(" 8 0 2 12 ", " 8 1 2 12 "))
         with self.assertRaises(LowerError):
             read_lowered(mem_text.replace("memory 2000 4 16 ", "memory 2000 6 16 "))
         with self.assertRaises(LowerError):
-            read_lowered(mem_text.replace(" 131072 2 64\n", f" {over_i32} 2 64\n"))
+            read_lowered(mem_text.replace(" 131072 2 64 4 16 1024 327680\n", f" {over_i32} 2 64 4 16 1024 327680\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 64\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 64 3 16 1024 327680\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 64 4 0 1024 327680\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 64 4 16 64 327680\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 64 4 16 384 327680\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", " 2 64 4 16 1024 -1\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 2 64 4 16 1024 327680\n", f" 2 64 4 16 1024 {over_i32}\n"))
 
         # Buffer 2^47 allowed, > 2^47 rejected, unaligned/overlapping rejected
         with self.assertRaises(LowerError):

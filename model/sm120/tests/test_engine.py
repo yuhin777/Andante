@@ -18,11 +18,16 @@ from .engine_fixtures import (
     deadlock_fixtures,
     fixture_barrier_per_warp_scaling_triple,
     fixture_cross_stream_and_same_stream,
+    fixture_dispatch_q16_32768_and_idle_gap,
+    fixture_dispatch_q16_86000,
     fixture_graph_launch_delay_pair,
     fixture_grid_skip_backfill,
     fixture_mem_dirty_eviction_writeback,
     fixture_mem_dirty_partial_sector_writeback,
+    fixture_mem_dram_bank_interleave_pair,
+    fixture_mem_dram_row_hit_vs_miss_pair,
     fixture_mem_hit_after_miss,
+    fixture_mem_writeback_entries_retry,
     fixture_mem_xor7_vs_linear_pair,
     fixture_mixed_template_partition_placement,
     fixture_occupancy_tie_break,
@@ -522,7 +527,7 @@ def _generate_random_legal_case(
         barriers_per_cta=barriers_per_cta,
         grid_launch_cycles=rng.randint(0, 2),
         cta_launch_cycles=rng.randint(0, 2),
-        cta_dispatch_per_cycle=rng.randint(1, 4),
+        cta_dispatch_q16=rng.choice([16384, 32768, 65536, 86000, 131072]),
         issue_per_partition=4 if wide_mem_mode else rng.randint(1, 3),
         barrier_release_cycles=rng.randint(0, 2),
         barrier_cycles_per_warp=rng.choice([0, 0, 1, 2, 3]),
@@ -545,6 +550,10 @@ def _generate_random_legal_case(
         dram_service_q16=rng.randint(0, 2) * 65536 + rng.choice([0, 16384]),
         sm_sectors_per_cycle=1 if wide_mem_mode else rng.randint(1, 4),
         sm_queue_sectors=32 if wide_mem_mode else rng.choice([32, 36]),
+        l2_writeback_entries=rng.choice([4, 5, 8, 16]),
+        dram_banks=rng.choice([1, 2, 4]),
+        dram_row_bytes=rng.choice([128, 256, 512, 1024]),
+        dram_row_miss_q16=rng.choice([0, 4 * 65536, 10 * 65536 + 12345]),
     )
 
     num_bufs = rng.randint(1, 3)
@@ -715,6 +724,10 @@ class TestL2AddressMapping(unittest.TestCase):
             dram_service_q16=0,
             sm_sectors_per_cycle=4,
             sm_queue_sectors=32,
+            l2_writeback_entries=16,
+            dram_banks=1,
+            dram_row_bytes=256,
+            dram_row_miss_q16=0,
         )
 
     def test_linear_mapping_spot_checks(self) -> None:
@@ -928,9 +941,12 @@ class TestLabelPermutationInvariance(unittest.TestCase):
             fixture_mixed_template_partition_placement(),
             fixture_barrier_per_warp_scaling_triple()[1],
             fixture_graph_launch_delay_pair()[0],
+            fixture_dispatch_q16_86000(),
             fixture_mem_hit_after_miss(),
             fixture_mem_dirty_eviction_writeback(),
             fixture_mem_dirty_partial_sector_writeback(),
+            fixture_mem_writeback_entries_retry(),
+            *fixture_mem_dram_bank_interleave_pair(),
             *fixture_mem_xor7_vs_linear_pair(),
         ]
 
@@ -1006,6 +1022,16 @@ class TestErrorsAndDeadlock(unittest.TestCase):
             buffers={"buf": make_buffer(0, 256)},
         )
 
+        def replace_mem_field(idx: int, value: int) -> str:
+            mem_toks = valid_lines[2].split(" ")
+            mem_toks[1 + idx] = str(value)
+            return "\n".join([valid_lines[0], valid_lines[1], " ".join(mem_toks), *valid_lines[3:]]) + "\n"
+
+        def replace_prof_field(idx: int, value: int) -> str:
+            prof_toks = valid_lines[1].split(" ")
+            prof_toks[1 + idx] = str(value)
+            return "\n".join([valid_lines[0], " ".join(prof_toks), *valid_lines[2:]]) + "\n"
+
         return [
             ("empty_file", ""),
             ("bad_header", "\n".join(["wrong.header.v3", *valid_lines[1:]]) + "\n"),
@@ -1018,21 +1044,16 @@ class TestErrorsAndDeadlock(unittest.TestCase):
                 "short_profile_fields_v2",
                 "\n".join([valid_lines[0], " ".join(valid_lines[1].split(" ")[:-2]), *valid_lines[2:]]) + "\n",
             ),
-            (
-                "negative_barrier_cycles_per_warp",
-                "\n".join([valid_lines[0], " ".join([*valid_lines[1].split(" ")[:-2], "-1", "0"]), *valid_lines[2:]]) + "\n",
-            ),
-            (
-                "negative_graph_launch_cycles",
-                "\n".join([valid_lines[0], " ".join([*valid_lines[1].split(" ")[:-1], "-1"]), *valid_lines[2:]]) + "\n",
-            ),
+            ("cta_dispatch_q16_0", replace_prof_field(17, 0)),
+            ("negative_barrier_cycles_per_warp", replace_prof_field(21, -1)),
+            ("negative_graph_launch_cycles", replace_prof_field(22, -1)),
             (
                 "missing_interval_record",
                 "\n".join([valid_lines[0], valid_lines[1], valid_lines[2], *valid_lines[4:]]) + "\n",
             ),
             ("bad_interval_value_2", valid_lowered.replace("interval 0\n", "interval 2\n", 1)),
             ("bad_interval_value_neg", valid_lowered.replace("interval 0\n", "interval -1\n", 1)),
-            ("bad_warp_size", valid_lowered.replace(" 32 ", " 64 ", 1)),
+            ("bad_warp_size", replace_prof_field(3, 64)),
             (
                 "non_divisible_regs",
                 lower_simple([], profile=make_profile(partitions_per_sm=2, regs_per_sm=2048)).replace(" 2048 ", " 2049 ", 1),
@@ -1111,22 +1132,35 @@ class TestErrorsAndDeadlock(unittest.TestCase):
                 "barriers_per_cta_gt_1024",
                 lower_simple([], profile=make_profile(barriers_per_cta=1024)).replace(" 1024 ", " 1025 ", 1),
             ),
-            # v2 memory-record and buffer/mem corruptions
+            # v2/v3 memory-record and buffer/mem corruptions
             ("missing_memory_record", "\n".join([valid_lines[0], valid_lines[1], *valid_lines[3:]]) + "\n"),
-            ("bad_l2_mhz_low", valid_lowered.replace("memory 1000 ", "memory 99 ", 1)),
-            ("l2_partitions_not_pow2", valid_lowered.replace("memory 1000 4 4 ", "memory 1000 3 4 ", 1)),
-            ("l2_sets_not_pow2", valid_lowered.replace("memory 1000 4 4 ", "memory 1000 4 5 ", 1)),
-            ("l2_ways_gt_31", valid_lowered.replace("memory 1000 4 4 2 ", "memory 1000 4 4 32 ", 1)),
-            ("l2_mshrs_gt_255", valid_lowered.replace("memory 1000 4 4 2 4 ", "memory 1000 4 4 2 256 ", 1)),
-            ("xor7_wrong_geometry", valid_lowered.replace("memory 1000 4 4 2 4 4 4 0 ", "memory 1000 4 4 2 4 4 4 1 ", 1)),
-            ("sm_queue_lt_32", valid_lowered.replace(" 4 32\n", " 4 31\n", 1)),
+            ("short_memory_record_15", "\n".join([valid_lines[0], valid_lines[1], " ".join(valid_lines[2].split(" ")[:16]), *valid_lines[3:]]) + "\n"),
+            ("bad_l2_mhz_low", replace_mem_field(0, 99)),
+            ("l2_partitions_not_pow2", replace_mem_field(1, 3)),
+            ("l2_sets_not_pow2", replace_mem_field(2, 5)),
+            ("l2_ways_gt_31", replace_mem_field(3, 32)),
+            ("l2_mshrs_gt_255", replace_mem_field(4, 256)),
+            ("l2_merge_limit_0", replace_mem_field(5, 0)),
+            ("l2_lookup_queue_0", replace_mem_field(6, 0)),
+            ("xor7_wrong_geometry", replace_mem_field(7, 1)),
+            ("dram_channels_0", replace_mem_field(8, 0)),
+            ("negative_rop_cycles", replace_mem_field(9, -1)),
+            ("negative_dram_latency_q16", replace_mem_field(11, -1)),
+            ("sm_queue_lt_32", replace_mem_field(14, 31)),
+            ("l2_writeback_entries_3", replace_mem_field(15, 3)),
+            ("dram_banks_0", replace_mem_field(16, 0)),
+            ("dram_row_bytes_64", replace_mem_field(17, 64)),
+            ("dram_row_bytes_384", replace_mem_field(17, 384)),
+            ("negative_dram_row_miss_q16", replace_mem_field(18, -1)),
             ("buffer_unaligned_base", mem_sample.replace("buffer 0 256", "buffer 128 256")),
             ("buffer_zero_bytes", mem_sample.replace("buffer 0 256", "buffer 0 0")),
             ("buffer_exceeds_2_47", mem_sample.replace("buffer 0 256", f"buffer {1 << 47} 256")),
             ("overlapping_buffers", two_bufs_sample.replace("buffer 512 256", "buffer 256 256")),
             ("load_missing_mem_record", mem_sample.replace("mem 4 1 0 0 0 0 0\n", "")),
             ("mem_bad_bytes", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 3 1 0 0 0 0 0")),
+            ("mem_bytes_32", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 32 1 0 0 0 0 0")),
             ("mem_bad_lanes_33", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 33 0 0 0 0 0")),
+            ("mem_negative_lanes", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 -1 0 0 0 0 0")),
             ("mem_unaligned_offset", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 1 2 0 0 0 0")),
             ("mem_unaligned_lane_coeff", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 1 0 0 0 2 0")),
             ("mem_depth_mismatch_top", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 1 0 0 0 0 1 0")),
@@ -1134,7 +1168,6 @@ class TestErrorsAndDeadlock(unittest.TestCase):
             ("mem_out_of_bounds_high", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 1 256 0 0 0 0")),
             ("mem_out_of_bounds_negative", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 1 -4 0 0 0 0")),
             ("mem_coeff_gt_2_47", mem_sample.replace("mem 4 1 0 0 0 0 0", f"mem 4 1 {(1 << 47) + 4} 0 0 0 0")),
-            # Follow-up reader & leading-zero corruptions
             (
                 "unused_template",
                 lower_fixture(
@@ -1150,17 +1183,7 @@ class TestErrorsAndDeadlock(unittest.TestCase):
             ),
             ("leading_zero_int", valid_lowered.replace("units 1\n", "units 01\n", 1)),
             ("leading_zero_mem_offset", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 1 -00 0 0 0 0")),
-            ("dram_channels_0", valid_lowered.replace(" 4 4 2 4 4 4 0 1 ", " 4 4 2 4 4 4 0 0 ", 1)),
-            ("l2_merge_limit_0", valid_lowered.replace(" 4 4 2 4 4 4 0 1 ", " 4 4 2 4 0 4 0 1 ", 1)),
-            ("l2_lookup_queue_0", valid_lowered.replace(" 4 4 2 4 4 4 0 1 ", " 4 4 2 4 4 0 0 1 ", 1)),
-            (
-                "negative_dram_latency_q16",
-                valid_lowered.replace(f" {10 * 65536} {2 * 65536} ", f" -1 {2 * 65536} ", 1),
-            ),
-            ("negative_rop_cycles", valid_lowered.replace(" 1 1 1 655360 ", " -1 1 655360 ", 1)),
             ("mem_nonzero_d", mem_sample.replace("op 4 0 0 -1 0 0", "op 4 0 0 -1 1 0")),
-            ("mem_bytes_32", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 32 1 0 0 0 0 0")),
-            ("mem_negative_lanes", mem_sample.replace("mem 4 1 0 0 0 0 0", "mem 4 -1 0 0 0 0 0")),
         ]
 
     def test_cpp_deadlock_exit_2(self) -> None:
@@ -1236,7 +1259,7 @@ class TestScalingBoundedMemory(unittest.TestCase):
             max_blocks_per_sm=1,
             max_warps_per_sm=8,
             regs_per_sm=16384,
-            cta_dispatch_per_cycle=256,
+            cta_dispatch_q16=256,
         )
 
         def measure_child(ctas: int, tmp_dir: Path) -> tuple[dict, int, float]:

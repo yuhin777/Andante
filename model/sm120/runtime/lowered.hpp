@@ -47,7 +47,7 @@ struct Profile {
   int64_t barriers_per_cta = 0;
   int64_t grid_launch_cycles = 0;
   int64_t cta_launch_cycles = 0;
-  int64_t cta_dispatch_per_cycle = 0;
+  int64_t cta_dispatch_q16 = 0;
   int64_t issue_per_partition = 0;
   int64_t barrier_release_cycles = 0;
   Arbitration arbitration = Arbitration::Oldest;
@@ -71,6 +71,10 @@ struct MemoryProfile {
   int64_t dram_service_q16 = 0;
   int64_t sm_sectors_per_cycle = 0;
   int64_t sm_queue_sectors = 0;
+  int64_t l2_writeback_entries = 0;
+  int64_t dram_banks = 0;
+  int64_t dram_row_bytes = 0;
+  int64_t dram_row_miss_q16 = 0;
 };
 
 struct UnitSpec {

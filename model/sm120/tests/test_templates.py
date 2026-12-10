@@ -42,7 +42,7 @@ def _make_synthetic_profile() -> dict[str, object]:
         "barriers_per_cta": _entry(16, "count"),
         "grid_launch_cycles": _entry(0, "cycles"),
         "cta_launch_cycles": _entry(0, "cycles"),
-        "cta_dispatch_per_cycle": _entry(4, "count"),
+        "cta_dispatch_q16": _entry(16384, "q16_cycles"),
         "issue_per_partition": _entry(1, "count"),
         "barrier_release_cycles": _entry(0, "cycles"),
         "barrier_cycles_per_warp": _entry(0, "cycles"),
@@ -71,6 +71,10 @@ def _make_synthetic_profile() -> dict[str, object]:
         "dram_service_q16": _entry(2 * 65536, "q16_cycles"),
         "sm_sectors_per_cycle": _entry(2, "count"),
         "sm_queue_sectors": _entry(64, "count"),
+        "l2_writeback_entries": _entry(4, "count"),
+        "dram_banks": _entry(16, "count"),
+        "dram_row_bytes": _entry(1024, "bytes"),
+        "dram_row_miss_q16": _entry(5 * 65536, "q16_cycles"),
     }
 
 

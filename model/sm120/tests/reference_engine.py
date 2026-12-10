@@ -61,7 +61,7 @@ class LoweredProfile:
     barriers_per_cta: int
     grid_launch_cycles: int
     cta_launch_cycles: int
-    cta_dispatch_per_cycle: int
+    cta_dispatch_q16: int
     issue_per_partition: int
     barrier_release_cycles: int
     arbitration: int
@@ -86,6 +86,10 @@ class LoweredMemory:
     dram_service_q16: int
     sm_sectors_per_cycle: int
     sm_queue_sectors: int
+    l2_writeback_entries: int
+    dram_banks: int
+    dram_row_bytes: int
+    dram_row_miss_q16: int
 
 
 @dataclass(frozen=True)
@@ -442,7 +446,7 @@ def parse_lowered(text: str) -> LoweredPlan:
         barriers_per_cta=pf[14],
         grid_launch_cycles=pf[15],
         cta_launch_cycles=pf[16],
-        cta_dispatch_per_cycle=pf[17],
+        cta_dispatch_q16=pf[17],
         issue_per_partition=pf[18],
         barrier_release_cycles=pf[19],
         arbitration=pf[20],
@@ -463,7 +467,7 @@ def parse_lowered(text: str) -> LoweredPlan:
         ("max_regs_per_thread", profile.max_regs_per_thread),
         ("reg_alloc_unit", profile.reg_alloc_unit),
         ("smem_alloc_unit", profile.smem_alloc_unit),
-        ("cta_dispatch_per_cycle", profile.cta_dispatch_per_cycle),
+        ("cta_dispatch_q16", profile.cta_dispatch_q16),
         ("issue_per_partition", profile.issue_per_partition),
     ):
         if val < 1:
@@ -494,7 +498,7 @@ def parse_lowered(text: str) -> LoweredPlan:
         )
 
     ln, mem_line = next_line()
-    mf = _parse_fixed_ints(mem_line, "memory", 15, ln)
+    mf = _parse_fixed_ints(mem_line, "memory", 19, ln)
     memory = LoweredMemory(
         l2_mhz=mf[0],
         l2_partitions=mf[1],
@@ -511,6 +515,10 @@ def parse_lowered(text: str) -> LoweredPlan:
         dram_service_q16=mf[12],
         sm_sectors_per_cycle=mf[13],
         sm_queue_sectors=mf[14],
+        l2_writeback_entries=mf[15],
+        dram_banks=mf[16],
+        dram_row_bytes=mf[17],
+        dram_row_miss_q16=mf[18],
     )
     if not (100 <= memory.l2_mhz <= 5000):
         raise EngineError(f"l2_mhz {memory.l2_mhz} out of range [100, 5000]")
@@ -527,6 +535,7 @@ def parse_lowered(text: str) -> LoweredPlan:
         ("l2_lookup_queue", memory.l2_lookup_queue),
         ("dram_channels", memory.dram_channels),
         ("sm_sectors_per_cycle", memory.sm_sectors_per_cycle),
+        ("dram_banks", memory.dram_banks),
     ):
         if val < 1:
             raise EngineError(f"Memory field {name} must be >= 1, got {val}")
@@ -535,11 +544,18 @@ def parse_lowered(text: str) -> LoweredPlan:
         ("return_cycles", memory.return_cycles),
         ("dram_latency_q16", memory.dram_latency_q16),
         ("dram_service_q16", memory.dram_service_q16),
+        ("dram_row_miss_q16", memory.dram_row_miss_q16),
     ):
         if val < 0:
             raise EngineError(f"Memory field {name} must be >= 0, got {val}")
     if memory.sm_queue_sectors < 32:
         raise EngineError(f"sm_queue_sectors must be >= 32, got {memory.sm_queue_sectors}")
+    if memory.l2_writeback_entries < 4:
+        raise EngineError(f"l2_writeback_entries must be >= 4, got {memory.l2_writeback_entries}")
+    if memory.dram_row_bytes < 128 or not _is_power_of_two(memory.dram_row_bytes):
+        raise EngineError(
+            f"dram_row_bytes must be a power of two >= 128, got {memory.dram_row_bytes}"
+        )
     if memory.l2_hash not in (HASH_LINEAR, HASH_XOR7):
         raise EngineError(f"Invalid l2_hash policy {memory.l2_hash}")
     if memory.l2_hash == HASH_XOR7 and (memory.l2_partitions != 128 or memory.l2_sets != 256):
@@ -938,6 +954,7 @@ class _L2Partition:
     fill: int = 0
     cursor: int = 0
     drain_calendar: set[int] = field(default_factory=set)
+    writeback_completions: list[int] = field(default_factory=list)
 
 
 class _L2Subsystem:
@@ -954,6 +971,9 @@ class _L2Subsystem:
             for _ in range(mem.l2_partitions)
         ]
         self.channel_tail: list[int] = [0] * mem.dram_channels
+        self.open_rows: list[list[int | None]] = [
+            [None] * mem.dram_banks for _ in range(mem.dram_channels)
+        ]
         self.l2_hits = 0
         self.l2_merges = 0
         self.l2_misses = 0
@@ -971,12 +991,19 @@ class _L2Subsystem:
         earliest = first - self.mem.rop_cycles if first > self.mem.rop_cycles else 0
         return max(c + 1, earliest)
 
-    def _transfer(self, ch: int, k: int, n: int) -> int:
+    def _transfer(self, ch: int, k: int, n: int, addr: int) -> int:
         arrival_q = (
             ((k + 1) * self.core_mhz * 65536 + self.mem.l2_mhz - 1) // self.mem.l2_mhz
             + self.mem.dram_latency_q16
         )
-        tail = max(self.channel_tail[ch], arrival_q) + n * self.mem.dram_service_q16
+        bank = (addr // self.mem.dram_row_bytes) % self.mem.dram_banks
+        row = addr // (self.mem.dram_row_bytes * self.mem.dram_banks)
+        if self.open_rows[ch][bank] != row:
+            extra = self.mem.dram_row_miss_q16
+            self.open_rows[ch][bank] = row
+        else:
+            extra = 0
+        tail = max(self.channel_tail[ch], arrival_q) + extra + n * self.mem.dram_service_q16
         self.channel_tail[ch] = tail
         den = self.core_mhz * 65536
         return (tail * self.mem.l2_mhz + den - 1) // den
@@ -1019,6 +1046,13 @@ class _L2Subsystem:
             if victim_pos < 0:
                 assert min_unlocked is not None
                 return False, self._retry_cycle(c, min_unlocked)
+            victim_dirty = sum(1 for sec in ways[victim_pos].sectors if sec.dirty)
+            if victim_dirty > 0:
+                in_flight = sorted(tick for tick in part.writeback_completions if tick > t)
+                busy = len(in_flight)
+                if busy + victim_dirty > self.mem.l2_writeback_entries:
+                    kth = busy + victim_dirty - self.mem.l2_writeback_entries
+                    return False, self._retry_cycle(c, in_flight[kth - 1])
 
         # 3. Classify.
         f = 0 if found_pos < 0 else ways[found_pos].sectors[sec_idx].fill
@@ -1055,8 +1089,12 @@ class _L2Subsystem:
                 victim = ways.pop(victim_pos)
                 dirty_cnt = sum(1 for sec in victim.sectors if sec.dirty)
                 if dirty_cnt > 0:
-                    self._transfer(ch, t, dirty_cnt)
+                    wb_tick = self._transfer(ch, t, dirty_cnt, victim.tag)
                     self.dram_write_sectors += dirty_cnt
+                    part.writeback_completions = [
+                        tick for tick in part.writeback_completions if tick > t
+                    ]
+                    part.writeback_completions.extend([wb_tick] * dirty_cnt)
             target_line = _L2Line(tag=tag)
             ways.insert(0, target_line)
         else:
@@ -1086,7 +1124,7 @@ class _L2Subsystem:
         # 8. Read miss.
         if outcome == "miss":
             self.dram_read_sectors += 1
-            tx = self._transfer(ch, t, 1)
+            tx = self._transfer(ch, t, 1, sector_addr)
             f = max(part.fill, tx)
             part.fill = f + 1
             sec.fill = f
@@ -1439,6 +1477,7 @@ def run(lowered_text: str) -> dict[str, Any]:
     mem_return_heap: list[tuple[int, int, _MemOpRequest]] = []
     event_seq = 0
     last_sm = prof.sms - 1
+    next_q = 0
     peak_resident_ctas = 0
     now = 0
 
@@ -1496,18 +1535,16 @@ def run(lowered_text: str) -> dict[str, Any]:
                         grid.launchable_cycle = now
                         grid.dispatch_ready = now + prof.grid_launch_cycles
 
-        # 4. CTA dispatch: grids with dispatch_ready <= now in submission order.
-        dispatched_this_cycle = 0
+        # 4. CTA dispatch: grids with dispatch_ready <= now in submission order, gated by next_q.
+        window_end_q = (now + 1) * 65536
+        now_q = now * 65536
         for g_idx, grid in enumerate(grids):
-            if dispatched_this_cycle >= prof.cta_dispatch_per_cycle:
+            if next_q >= window_end_q:
                 break
             if grid.dispatch_ready is None or grid.dispatch_ready > now:
                 continue
             tmpl = templates[grid.spec.template]
-            while (
-                grid.dispatched_ctas < grid.spec.ctas
-                and dispatched_this_cycle < prof.cta_dispatch_per_cycle
-            ):
+            while grid.dispatched_ctas < grid.spec.ctas and next_q < window_end_q:
                 admitted_sm: _SMState | None = None
                 placement: tuple[list[int], list[int]] | None = None
                 for offset in range(1, prof.sms + 1):
@@ -1563,7 +1600,7 @@ def run(lowered_text: str) -> dict[str, Any]:
                     grid.start = now
                 grid.dispatched_ctas += 1
                 last_sm = admitted_sm.index
-                dispatched_this_cycle += 1
+                next_q = max(next_q, now_q) + prof.cta_dispatch_q16
 
         resident_now = sum(len(sm.resident_ctas) for sm in sms)
         if resident_now > peak_resident_ctas:

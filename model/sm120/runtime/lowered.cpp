@@ -603,7 +603,7 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
       !parse_field_range(tokens, 15, cursor.line_no, "barriers_per_cta", 0, kMaxBarriersPerCta, p.barriers_per_cta, err) ||
       !parse_field_range(tokens, 16, cursor.line_no, "grid_launch_cycles", 0, kMaxI32, p.grid_launch_cycles, err) ||
       !parse_field_range(tokens, 17, cursor.line_no, "cta_launch_cycles", 0, kMaxI32, p.cta_launch_cycles, err) ||
-      !parse_field_range(tokens, 18, cursor.line_no, "cta_dispatch_per_cycle", 1, kMaxI32, p.cta_dispatch_per_cycle, err) ||
+      !parse_field_range(tokens, 18, cursor.line_no, "cta_dispatch_q16", 1, kMaxI32, p.cta_dispatch_q16, err) ||
       !parse_field_range(tokens, 19, cursor.line_no, "issue_per_partition", 1, kMaxI32, p.issue_per_partition, err) ||
       !parse_field_range(tokens, 20, cursor.line_no, "barrier_release_cycles", 0, kMaxI32, p.barrier_release_cycles, err) ||
       !parse_field_range(tokens, 21, cursor.line_no, "arbitration", 0, 1, arb_val, err) ||
@@ -619,11 +619,11 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
     return false;
   }
 
-  // 3. Memory (15 fields)
+  // 3. Memory (19 fields)
   if (!cursor.next(tokens, err)) {
     return false;
   }
-  if (!expect_tag_and_count(tokens, cursor.line_no, "memory", 15, err)) {
+  if (!expect_tag_and_count(tokens, cursor.line_no, "memory", 19, err)) {
     return false;
   }
   MemoryProfile& m = out.memory;
@@ -642,7 +642,11 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
       !parse_field_range(tokens, 12, cursor.line_no, "dram_latency_q16", 0, kMaxI32, m.dram_latency_q16, err) ||
       !parse_field_range(tokens, 13, cursor.line_no, "dram_service_q16", 0, kMaxI32, m.dram_service_q16, err) ||
       !parse_field_range(tokens, 14, cursor.line_no, "sm_sectors_per_cycle", 1, kMaxI32, m.sm_sectors_per_cycle, err) ||
-      !parse_field_range(tokens, 15, cursor.line_no, "sm_queue_sectors", 32, kMaxI32, m.sm_queue_sectors, err)) {
+      !parse_field_range(tokens, 15, cursor.line_no, "sm_queue_sectors", 32, kMaxI32, m.sm_queue_sectors, err) ||
+      !parse_field_range(tokens, 16, cursor.line_no, "l2_writeback_entries", 4, kMaxI32, m.l2_writeback_entries, err) ||
+      !parse_field_range(tokens, 17, cursor.line_no, "dram_banks", 1, kMaxI32, m.dram_banks, err) ||
+      !parse_field_range(tokens, 18, cursor.line_no, "dram_row_bytes", 128, kMaxI32, m.dram_row_bytes, err) ||
+      !parse_field_range(tokens, 19, cursor.line_no, "dram_row_miss_q16", 0, kMaxI32, m.dram_row_miss_q16, err)) {
     return false;
   }
   m.l2_hash = (l2_hash_val == 0) ? memory::L2Hash::Linear : memory::L2Hash::Xor7;
@@ -660,6 +664,10 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
   l2_cfg.rop_cycles = static_cast<uint64_t>(m.rop_cycles);
   l2_cfg.dram_latency_q16 = static_cast<uint64_t>(m.dram_latency_q16);
   l2_cfg.dram_service_q16 = static_cast<uint64_t>(m.dram_service_q16);
+  l2_cfg.writeback_entries = static_cast<uint64_t>(m.l2_writeback_entries);
+  l2_cfg.dram_banks = static_cast<uint64_t>(m.dram_banks);
+  l2_cfg.dram_row_bytes = static_cast<uint64_t>(m.dram_row_bytes);
+  l2_cfg.dram_row_miss_q16 = static_cast<uint64_t>(m.dram_row_miss_q16);
   std::string l2_err;
   if (!memory::L2Cache::validate_config(l2_cfg, l2_err)) {
     err = "line " + std::to_string(cursor.line_no) + ": " + l2_err;

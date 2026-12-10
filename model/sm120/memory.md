@@ -52,6 +52,10 @@ A plan may hold `"buffers"`, an object from buffer ID to `{"base": int, "bytes":
 | `dram_service_q16` | `q16_cycles` | Channel occupancy per 32-byte sector in units of 1/65,536 core cycle |
 | `sm_sectors_per_cycle` | `count` | Sectors the SM request port can submit per core cycle |
 | `sm_queue_sectors` | `count` | Sector capacity of the SM request port, at least 32 so that any single instruction fits |
+| `l2_writeback_entries` | `count` | Dirty sectors a partition can hold in flight to DRAM after eviction, at least 4 so that any single line fits |
+| `dram_banks` | `count` | Banks per DRAM channel |
+| `dram_row_bytes` | `bytes` | DRAM row size, a power of two that is at least 128 |
+| `dram_row_miss_q16` | `q16_cycles` | Extra channel occupancy when a transfer opens a different row in its bank |
 
 All memory entries are integers except `l2_hash`. Counts are at least 1, and latencies and q16 values are at least 0. `xor7` requires 128 partitions and 256 sets.
 
@@ -92,12 +96,12 @@ set = (line ^ fold2) & 255
 **Access** of sector address `A`, 32-byte aligned, at core cycle `c`, with sector index `s = (A >> 5) & 3`. Every rejection check happens before any state change.
 
 1. **Lookup slot.** Let `arrival = ticks(c + rop_cycles) + 1` and `t = max(arrival, lookup)`. If `t >= arrival + l2_lookup_queue`, reject with tick `t - (l2_lookup_queue - 1)`.
-2. **Find or replace the line.** Find the line whose tag `A & ~127` is present in the set, which is kept in most-recently-used order. If it is absent and the set is full, scan from least recently used toward most. Take the first line whose `unlocked` tick is at most `t`, where `unlocked` is the maximum over its sectors of `fill` and `pending_until`. If none qualifies, reject with the smallest `unlocked`.
+2. **Find or replace the line.** Find the line whose tag `A & ~127` is present in the set, which is kept in most-recently-used order. If it is absent and the set is full, scan from least recently used toward most. Take the first line whose `unlocked` tick is at most `t`, where `unlocked` is the maximum over its sectors of `fill` and `pending_until`. If none qualifies, reject with the smallest `unlocked`. If the chosen victim has `d > 0` dirty sectors, let `busy` be the partition's write-back entries whose completion tick is after `t`. When `busy + d > l2_writeback_entries`, reject with the `(busy + d - l2_writeback_entries)`-th smallest completion tick among them.
 3. **Classify.** Let `f` be the sector's fill tick, or 0 for a new line. The outcome is a miss when `f = 0`, a merge when `f > t` and a hit otherwise.
 4. **Read MSHR checks.**
    - A read miss needs an MSHR whose `release <= t`. It tries the cursor first, then indices from 0 upward, without wrapping from the cursor. If none is free, reject with the smallest `release`.
    - A read merge whose MSHR already has `l2_merge_limit` readers is rejected with tick `f`.
-5. **Commit.** Set `lookup = t + 1`. A new line evicts its victim, or takes an empty way while the set has fewer than `l2_ways` lines. An evicted line with dirty sectors writes them back with `transfer(channel, t, popcount(dirty))` and counts them as DRAM write sectors. A clean eviction calls no transfer. The line becomes most recently used.
+5. **Commit.** Set `lookup = t + 1`. A new line evicts its victim, or takes an empty way while the set has fewer than `l2_ways` lines. An evicted line with dirty sectors writes them back with `transfer(channel, t, popcount(dirty), victim line address)`, counts them as DRAM write sectors and adds that many write-back entries whose completion tick is the transfer's result. A clean eviction calls no transfer. The line becomes most recently used.
 6. **Write** with byte mask `m`.
    - Mark the sector dirty and OR `m` into its written mask. A new line starts with empty masks.
    - If the written mask now covers all 32 bytes, set the sector's fill tick to `t`. Otherwise leave the fill tick unchanged, so a later read of a never-filled sector still misses and fetches it.
@@ -107,16 +111,17 @@ set = (line ^ fold2) & 255
 7. **Read hit.** Answer `ready = cycles(t + 1)`.
 8. **Read miss.**
    - Count one DRAM read sector.
-   - Set `f = max(fill, transfer(channel, t, 1))` and `fill = f + 1`.
+   - Set `f = max(fill, transfer(channel, t, 1, A))` and `fill = f + 1`.
    - Store `f` as the sector's fill and `pending_until` ticks, bind the sector to the chosen MSHR, and advance the cursor past it modulo `l2_mshrs`.
    - Reset that MSHR to zero readers and `release = 0`.
 9. **Every read miss or merge.** Increment the bound MSHR's readers. Set its `release` to the first free drain-calendar tick at or after `max(f, release) + 1`, reserve that tick and answer `ready = cycles(release + 1)`.
 
 **Transfer.**
 
-1. `transfer(ch, k, n)` computes `arrival_q = ceil((k + 1) * core_mhz * 65536 / l2_mhz) + dram_latency_q16`.
-2. It sets `tail[ch] = max(tail[ch], arrival_q) + n * dram_service_q16`.
-3. It returns `ceil(tail[ch] * l2_mhz / (core_mhz * 65536))` in L2 ticks.
+1. `transfer(ch, k, n, A)` computes `arrival_q = ceil((k + 1) * core_mhz * 65536 / l2_mhz) + dram_latency_q16`.
+2. It finds the bank `(A / dram_row_bytes) mod dram_banks` and the row `A / (dram_row_bytes * dram_banks)`. Each bank of each channel remembers its open row, initially none. If the row differs from the open row, `extra = dram_row_miss_q16` and the bank opens the row. Otherwise `extra = 0`.
+3. It sets `tail[ch] = max(tail[ch], arrival_q) + extra + n * dram_service_q16`.
+4. It returns `ceil(tail[ch] * l2_mhz / (core_mhz * 65536))` in L2 ticks.
 
 **Retry.** A rejection with tick `k` gives the earliest core cycle at which a new attempt can use that tick:
 
@@ -127,7 +132,7 @@ The port retries no earlier than that cycle.
 
 ## Lowered additions
 
-- **Profile record.** After the `profile` record, a `memory` record lists these integers in this order: `l2_mhz`, `l2_partitions`, `l2_sets`, `l2_ways`, `l2_mshrs`, `l2_merge_limit`, `l2_lookup_queue`, `l2_hash` (0 for linear, 1 for xor7), `dram_channels`, `rop_cycles`, `return_cycles`, `dram_latency_q16`, `dram_service_q16`, `sm_sectors_per_cycle` and `sm_queue_sectors`. `dram_mhz` is descriptive and not lowered.
+- **Profile record.** After the `profile` record, a `memory` record lists these integers in this order: `l2_mhz`, `l2_partitions`, `l2_sets`, `l2_ways`, `l2_mshrs`, `l2_merge_limit`, `l2_lookup_queue`, `l2_hash` (0 for linear, 1 for xor7), `dram_channels`, `rop_cycles`, `return_cycles`, `dram_latency_q16`, `dram_service_q16`, `sm_sectors_per_cycle`, `sm_queue_sectors`, `l2_writeback_entries`, `dram_banks`, `dram_row_bytes` and `dram_row_miss_q16`. `dram_mhz` is descriptive and not lowered.
 - **Buffers.** After the units, `buffers <B>` is followed by B `buffer <base> <bytes>` records, indexed in sorted buffer-ID order.
 - **Ops.** Kinds 4 (`load`) and 5 (`store`) use `a = unit`, `b = buffer`, `c = token slot or -1` and `d = 0`, with `after` as deps. Each is followed by one `mem <bytes> <lanes> <offset> <cta> <warp> <lane> <depth D> <c_1> ... <c_D>` record, where D equals the op's loop nesting depth.
 - **Integer bounds.** Integers in `buffer` and `mem` records may reach `2^47` in magnitude. All other bounds are unchanged.

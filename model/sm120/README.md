@@ -4,7 +4,7 @@ This package implements the untimed capture contract and the core + global memor
 
 - **Untimed capture validation** ([capture.md](capture.md), [endpoints.json](endpoints.json)): checks trace-conditioned selections, page tables, producer boundaries and reconstructed address-stream sector totals without timing.
 - **Execution plan, board profile, lowering and timing prediction** ([engine.md](engine.md), [memory.md](memory.md)): validates `andante.sm120.plan.v3` execution plans and `andante.sm120.profile.v3` board profiles, computes CTA admission and per-partition occupancy, lowers plans to label-free integer records (`andante.sm120.lowered.v3`) and runs the C++ event engine (`andante.sm120.prediction.v2`).
-- **Global memory path** ([memory.md](memory.md)): models virtual buffer placement, affine address bounds/alignment checks, per-instruction 32-byte sector coalescing, the SM request port, sectored L2 lookup/MSHR/drain service and DRAM channel transfers.
+- **Global memory path** ([memory.md](memory.md)): models virtual buffer placement, affine address bounds/alignment checks, per-instruction 32-byte sector coalescing, partial-sector store masks, the SM request port, sectored L2 lookup/MSHR/write-back/drain service and bank/row-aware DRAM channel transfers.
 
 Everything in the Python layer uses only Python 3.10+ and the standard library.
 

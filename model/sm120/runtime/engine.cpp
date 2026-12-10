@@ -504,6 +504,10 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   l2_cfg.rop_cycles = static_cast<uint64_t>(mem_prof.rop_cycles);
   l2_cfg.dram_latency_q16 = static_cast<uint64_t>(mem_prof.dram_latency_q16);
   l2_cfg.dram_service_q16 = static_cast<uint64_t>(mem_prof.dram_service_q16);
+  l2_cfg.writeback_entries = static_cast<uint64_t>(mem_prof.l2_writeback_entries);
+  l2_cfg.dram_banks = static_cast<uint64_t>(mem_prof.dram_banks);
+  l2_cfg.dram_row_bytes = static_cast<uint64_t>(mem_prof.dram_row_bytes);
+  l2_cfg.dram_row_miss_q16 = static_cast<uint64_t>(mem_prof.dram_row_miss_q16);
   memory::L2Cache l2(l2_cfg);
 
   out = EngineOutput{};
@@ -582,6 +586,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   }
 
   int64_t last_sm = profile.sms - 1;
+  int64_t next_dispatch_q = 0;
+  constexpr int64_t kDispatchQ16Scale = int64_t{65536};
   int64_t device_resident_ctas = 0;
   std::size_t completed_grids = 0;
   int64_t now = 0;
@@ -687,7 +693,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       std::sort(active_dispatch_grids.begin(), active_dispatch_grids.end());
     }
 
-    int64_t dispatched_this_cycle = 0;
+    const int64_t cycle_start_q = now * kDispatchQ16Scale;
+    const int64_t cycle_end_q = (now + int64_t{1}) * kDispatchQ16Scale;
     std::vector<int32_t> remaining_dispatch_grids;
     remaining_dispatch_grids.reserve(active_dispatch_grids.size());
     std::vector<int64_t> candidate_part_regs;
@@ -700,8 +707,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       GridRuntime& gr = grids[static_cast<std::size_t>(g)];
       const TemplateSpec& tmpl = plan.templates[static_cast<std::size_t>(gspec.template_idx)];
 
-      while (dispatched_this_cycle < profile.cta_dispatch_per_cycle &&
-             gr.ctas_dispatched < gspec.ctas) {
+      while (next_dispatch_q < cycle_end_q && gr.ctas_dispatched < gspec.ctas) {
         int64_t chosen_sm = -1;
         for (int64_t offset = 1; offset <= profile.sms; ++offset) {
           const int64_t sm_idx = (last_sm + offset) % profile.sms;
@@ -743,7 +749,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         }
 
         last_sm = chosen_sm;
-        ++dispatched_this_cycle;
+        next_dispatch_q = std::max<int64_t>(next_dispatch_q, cycle_start_q) + profile.cta_dispatch_q16;
         ++out.ctas_per_sm[static_cast<std::size_t>(chosen_sm)];
         ++device_resident_ctas;
         if (gr.start_cycle < 0) {
@@ -761,9 +767,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       out.peak_resident_ctas = device_resident_ctas;
     }
 
-    bool dispatch_throttled = false;
-    if (dispatched_this_cycle == profile.cta_dispatch_per_cycle &&
-        !active_dispatch_grids.empty()) {
+    int64_t dispatch_wake_cycle = kInfCycle;
+    if (next_dispatch_q >= cycle_end_q && !active_dispatch_grids.empty()) {
       std::vector<uint8_t> checked_tmpl(num_templates, 0);
       for (int32_t g : active_dispatch_grids) {
         const int32_t tidx = plan.grids[static_cast<std::size_t>(g)].template_idx;
@@ -778,11 +783,11 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
                               tmpl,
                               candidate_part_regs,
                               candidate_warp_parts)) {
-            dispatch_throttled = true;
+            dispatch_wake_cycle = next_dispatch_q / kDispatchQ16Scale;
             break;
           }
         }
-        if (dispatch_throttled) {
+        if (dispatch_wake_cycle != kInfCycle) {
           break;
         }
       }
@@ -1084,11 +1089,14 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     }
 
     // Determine next event cycle.
-    const bool force_next_cycle = any_grant_this_cycle || any_cta_retired || dispatch_throttled ||
+    const bool force_next_cycle = any_grant_this_cycle || any_cta_retired ||
                                   any_cta_ready_to_retire || !pending_barrier_releases.empty() ||
                                   any_port_accepted;
 
-    int64_t next_event = force_next_cycle ? (now + 1) : kInfCycle;
+    int64_t next_event = force_next_cycle ? (now + int64_t{1}) : kInfCycle;
+    if (dispatch_wake_cycle < next_event) {
+      next_event = dispatch_wake_cycle;
+    }
     if (!token_events.empty() && token_events.top().cycle < next_event) {
       next_event = token_events.top().cycle;
     }

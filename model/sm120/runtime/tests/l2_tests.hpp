@@ -179,6 +179,10 @@ inline void run_l2_cache_tests(int& failures) {
     { L2Config c; c.merge_limit = 0; expect_invalid(c, "merge_limit=0"); }
     { L2Config c; c.lookup_queue = 0; expect_invalid(c, "lookup_queue=0"); }
     { L2Config c; c.dram_channels = 0; expect_invalid(c, "dram_channels=0"); }
+    { L2Config c; c.writeback_entries = 3; expect_invalid(c, "writeback_entries<4"); }
+    { L2Config c; c.dram_banks = 0; expect_invalid(c, "dram_banks=0"); }
+    { L2Config c; c.dram_row_bytes = 64; expect_invalid(c, "dram_row_bytes<128"); }
+    { L2Config c; c.dram_row_bytes = 384; expect_invalid(c, "dram_row_bytes not pow2"); }
     { L2Config c; c.core_mhz = 99; expect_invalid(c, "core_mhz=99"); }
     { L2Config c; c.l2_mhz = 5001; expect_invalid(c, "l2_mhz=5001"); }
     { L2Config c; c.hash = L2Hash::Xor7; c.partitions = 64; expect_invalid(c, "xor7 parts!=128"); }
@@ -285,6 +289,42 @@ inline void run_l2_cache_tests(int& failures) {
              "evict partial dirty line", failures);
     l2_check(pwb.dram_writes() == uint64_t{2} && pwb.dram_reads() == uint64_t{1},
              "writeback counts each dirty sector once regardless of mask", failures);
+
+    // 4. Write-back buffer rejection and retry tick:
+    //    writeback_entries=4, ways=1, dram_lat=20:
+    //    Write 4 sectors of line 0 at c=0 (t=1..4, lookup=5), evict line 0 at c=2 (t=max(3,5)=5,
+    //    4 wb entries at tick 5+1+20=26), then read line 256 at c=7 (t=8) -> retries at tick 26 -> cycle 25!
+    L2Config wbuf_cfg = tiny;
+    wbuf_cfg.ways = 1;
+    wbuf_cfg.writeback_entries = 4;
+    L2Cache wbuf(wbuf_cfg);
+    for (uint64_t sec_off = 0; sec_off < 128; sec_off += 32) {
+      wbuf.access(0, sec_off, true);
+    }
+    for (uint64_t sec_off = 128; sec_off < 256; sec_off += 32) {
+      l2_check(wbuf.access(2, sec_off, true).outcome != Outcome::Retry, "fill line 128", failures);
+    }
+    const Answer wb_rej = wbuf.access(7, 256, false);
+    l2_check(wb_rej.outcome == Outcome::Retry && wb_rej.ready == uint64_t{25},
+             "writeback buffer retry tick 26 -> core cycle 25", failures);
+    l2_check(wbuf.access(wb_rej.ready, 256, false).outcome == Outcome::Miss &&
+                 wbuf.dram_writes() == uint64_t{8},
+             "writeback buffer retry succeeds at cycle 23", failures);
+
+    // 5. DRAM row miss vs row hit and bank interleaving:
+    L2Config rcfg = tiny;
+    rcfg.ways = 4;
+    rcfg.dram_banks = 2;
+    rcfg.dram_row_bytes = 256;
+    rcfg.dram_latency_q16 = uint64_t{10} * uint64_t{65536};
+    rcfg.dram_service_q16 = uint64_t{2} * uint64_t{65536};
+    rcfg.dram_row_miss_q16 = uint64_t{20} * uint64_t{65536};
+    L2Cache rc(rcfg);
+    const Answer a0 = rc.access(0, 0, false);       // bank 0 row 0 miss -> ready 36
+    const Answer a1 = rc.access(a0.ready, 256, false); // bank 1 row 0 miss -> ready 72
+    const Answer a2 = rc.access(a1.ready, 128, false); // bank 0 row 0 HIT -> ready 88
+    l2_check(a0.ready == uint64_t{36} && a1.ready == uint64_t{72} && a2.ready == uint64_t{88},
+             "dram bank interleaving preserves bank 0 row 0 open", failures);
   }
 }
 
