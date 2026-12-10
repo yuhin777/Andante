@@ -87,7 +87,7 @@ hierarchical utilization and estimated timing reports under `OB4_BUILD`.
 These reports precede platform linking and routing. The standalone XRT
 synthesis reads [the OOC constraints](u250/ooc_50mhz.xdc) for a 20 ns
 `ap_clk`. Input and output delays are zero at the kernel boundary. The
-input set uses `[all_inputs -no_clock]`. Vitis supplies its own platform
+input set excludes the clock port. Vitis supplies its own platform
 constraints during linking.
 
 For a separate synthesis check, run [`test/openbpu4_baseline/synth.sh`](../../../test/openbpu4_baseline/synth.sh)
