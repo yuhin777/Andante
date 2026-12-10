@@ -48,6 +48,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Use compact main KV allocation starting at the sliding-window page",
     )
     parser.add_argument("--seed", type=int, default=713, help="Fixture PRNG seed")
+    parser.add_argument(
+        "--no-out",
+        action="store_true",
+        help="Omit optional out tensor from the exported bundle after full validation and replay checks",
+    )
     parser.add_argument("--output", type=Path, required=True, help="New output bundle directory")
     return parser.parse_args(argv)
 
@@ -167,8 +172,9 @@ def main(argv: list[str] | None = None) -> None:
             "local": (case.local, "physical_slot"),
             "extra": (case.extra, "physical_slot"),
             "lens": (case.lens, "count"),
-            "out": (case.out, "value"),
         }
+        if not args.no_out:
+            captured["out"] = (case.out, "value")
         stages, arrays, kernels = _export.build_stages_and_arrays(executed_stages, captured)
 
         backend = {
@@ -176,6 +182,8 @@ def main(argv: list[str] | None = None) -> None:
             "revision": env["flashinfer_revision"],
             "kernels": kernels,
         }
+        if args.no_out:
+            backend["out_export"] = "omitted (--no-out)"
         source = _export.git_source_info(wspec["driver"])
         device = _export.collect_device_info()
         case_meta = {

@@ -32,6 +32,67 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _export_union_metadata(q2k_t, cq, *, queries: int, q_heads: int, kv_heads: int, top_k: int):
+    """Call FlashInfer's SM120 union builder and slice active rows per source layout."""
+    from flashinfer.msa_ops.sparse_prefill import (
+        _build_union_metadata_device,
+        _union_tile_config,
+    )
+    import torch
+
+    group_size = q_heads // kv_heads
+    m_block, _ = _union_tile_config(group_size)
+    tokens_per_tile = m_block // group_size
+    tiles_active = math.ceil(queries / tokens_per_tile)
+    batch_size = cq.numel() - 1
+    expected_total_tiles = tiles_active + batch_size
+
+    # sparse_prefill.py:461-533 allocates work_items = total_tiles * kv_heads with
+    # total_tiles = ceil(total_q / tokens_per_tile) + batch_size, and BuildUnionMetaSm12x
+    # (cute_dsl/sparse_prefill_sm12x.py:832,852-853) writes row work_idx = gt * H + h.
+    ub, um, uc, _wm, work_items = _build_union_metadata_device(
+        q2k_t, cq, tokens_per_tile, top_k
+    )
+    torch.cuda.synchronize()
+
+    if work_items != expected_total_tiles * kv_heads:
+        raise AssertionError(
+            f"Unexpected union work_items={work_items}, expected {expected_total_tiles * kv_heads}"
+        )
+    if ub.dtype != torch.int32 or um.dtype != torch.int32 or uc.dtype != torch.int32:
+        raise TypeError(
+            f"Expected int32 union tensors, got {(ub.dtype, um.dtype, uc.dtype)}"
+        )
+    if ub.shape != um.shape or ub.ndim != 2 or ub.shape[0] != work_items or uc.shape != (work_items,):
+        raise AssertionError(
+            f"Unexpected union shapes: blocks={tuple(ub.shape)}, masks={tuple(um.shape)}, count={tuple(uc.shape)}"
+        )
+
+    active_rows = tiles_active * kv_heads
+    trailing_counts = uc[active_rows:]
+    if bool((trailing_counts != 0).any().item()):
+        raise ValueError(
+            f"Trailing {batch_size} padding tile(s) have nonzero union_count "
+            f"(max={int(trailing_counts.max().item())})"
+        )
+
+    # Do not normalize slots >= union_count; BuildUnionMetaSm12x leaves them uninitialized
+    # and model/sm120/capture.md specifies that slots beyond union_count[w] are ignored.
+    union_arrays = {
+        "union_blocks": (ub[:active_rows], "kv_block"),
+        "union_masks": (um[:active_rows], "query_mask"),
+        "union_count": (uc[:active_rows], "count"),
+    }
+    note = (
+        "exported from flashinfer.msa_ops.sparse_prefill._build_union_metadata_device "
+        "(sparse_prefill.py:461-533) and BuildUnionMetaSm12x "
+        "(cute_dsl/sparse_prefill_sm12x.py:832,852-902): native rows follow "
+        f"work_idx = gt * kv_heads + h (kv_heads={kv_heads}, slots={ub.shape[1]}, "
+        f"dropped_padding_tiles={expected_total_tiles - tiles_active})"
+    )
+    return union_arrays, note
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.output.exists():
@@ -123,10 +184,32 @@ def main(argv: list[str] | None = None) -> None:
             g_out.fill_(float("nan"))
             graph.replay()
             torch.cuda.synchronize()
+
             _export.assert_bitwise_equal(g_scores, ref_scores, "scores")
-            _export.assert_bitwise_equal(g_ids, ref_ids, "ids")
-            _export.assert_bitwise_equal(g_q2k, ref_q2k, "q2k")
-            _export.assert_bitwise_equal(g_out, ref_out, "out")
+            _export.assert_bitwise_equal(
+                g_q2k, g_ids.permute(1, 0, 2).contiguous(), "q2k_transpose_of_ids"
+            )
+            # TopKSelectRadixSm12x uses shared-memory atomics across threads at tied
+            # cutoff scores (topk_select_radix_sm12x.py:326-339), so exact winner IDs at
+            # cutoff ties can differ between eager and graph replay while preserving the
+            # exact selected score multiset and passing measure.validate().
+            q_idx = torch.arange(nq, device="cuda")[:, None, None].expand_as(g_ids)
+            h_idx = torch.arange(hkv, device="cuda")[None, :, None].expand_as(g_ids)
+            g_sel_scores = g_scores[h_idx, g_ids.long(), q_idx].sort(dim=-1).values
+            ref_sel_scores = ref_scores[h_idx, ref_ids.long(), q_idx].sort(dim=-1).values
+            _export.assert_bitwise_equal(g_sel_scores, ref_sel_scores, "selected_score_multiset")
+
+            validate(g_scores, g_ids, g_out, qr, kr, q, k, v, n)
+            ids_diff = int((g_ids != ref_ids).sum().item())
+            if ids_diff == 0:
+                _export.assert_bitwise_equal(g_q2k, ref_q2k, "q2k")
+                _export.assert_bitwise_equal(g_out, ref_out, "out")
+                replay_note = "bitwise identical to eager"
+            else:
+                replay_note = (
+                    f"validated graph replay (scores and selected score multiset bitwise identical "
+                    f"to eager; {ids_diff} tied-cutoff slot difference(s) under TopKSelectRadixSm12x)"
+                )
             scores, ids, q2k, out = g_scores, g_ids, g_q2k, g_out
         else:
             for _ in range(4):
@@ -139,6 +222,7 @@ def main(argv: list[str] | None = None) -> None:
             graph.replay()
             torch.cuda.synchronize()
             _export.assert_bitwise_equal(g_out, ref_out, "out")
+            replay_note = "bitwise identical to eager"
             scores, ids, q2k, out = ref_scores, ref_ids, ref_q2k, g_out
 
         assert visible.dtype == torch.int32 and visible.shape == (nq,)
@@ -147,11 +231,16 @@ def main(argv: list[str] | None = None) -> None:
         assert q2k.dtype == torch.int32 and q2k.shape == (hkv, nq, top_k)
         assert out.dtype == torch.bfloat16 and out.shape == (nq, hq, h)
 
+        union_arrays, union_note = _export_union_metadata(
+            q2k, cq, queries=nq, q_heads=hq, kv_heads=hkv, top_k=top_k
+        )
+
         captured = {
             "visible": (visible, "count"),
             "ids": (ids, "kv_block"),
             "q2k": (q2k, "kv_block"),
             "scores": (scores, "score"),
+            **union_arrays,
             "out": (out, "value"),
         }
         stages, arrays, kernels = _export.build_stages_and_arrays(executed_stages, captured)
@@ -159,7 +248,8 @@ def main(argv: list[str] | None = None) -> None:
             "name": "flashinfer",
             "revision": _export.flashinfer_revision(),
             "kernels": kernels,
-            "union_export": "not exported: native builder output order not yet inspected on the pinned backend",
+            "union_export": union_note,
+            "replay_check": replay_note,
         }
         source = _export.git_source_info(wspec["driver"])
         device = _export.collect_device_info()
