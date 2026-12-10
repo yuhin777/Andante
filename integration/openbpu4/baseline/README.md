@@ -46,7 +46,7 @@ one issue per clock. Their registered results are readable on edge eight.
 
 ## Build and run
 
-Use a case-sensitive checkout on ICT server 32. Install Git, GNU patch,
+Use a case-sensitive filesystem. Install Git, GNU patch,
 Verilator 5, a C++17 compiler, Python 3.11 or later, GNU Make and a bare-metal RV64IMAFD
 toolchain with Zicsr. Run from the repository root.
 

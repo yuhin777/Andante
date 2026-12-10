@@ -141,7 +141,7 @@ From edge 12, one slice issues per edge. Slice s ≥ 8 issues on s+4, enqueues o
 
 ## 3. RTL acceptance
 
-Run the following tests on the RTX 5080 RTL host. Record the TMEM read return latency, `L_ack`, per-client bank grants, cycles without dot issue and elapsed command cycles from acceptance through barrier delivery. Classify issue gaps by missing operand, cross-command dependency or no D credit.
+For each test, record the TMEM read return latency, `L_ack`, per-client bank grants, cycles without dot issue and elapsed command cycles from acceptance through barrier delivery. Classify issue gaps by missing operand, cross-command dependency or no D credit.
 
 1. **Exercise the row-group transition.** Use BF16 TMEM A, accumulate, resident B, ready consumers and no external traffic. Trace C returns, both A-half returns, slot readiness and A prefetch grants in the group unused by C. Check whether slices 15 and 16 (zero-based) issue on consecutive edges as A changes slots. Report consecutive issue beats, bubbles and their causes across the full command.
 2. **Check layout and arithmetic.** Cover both precisions and A sources, overwrite and accumulate, unequal K32 scales, D and TMEM A bases congruent to 0 and 4 modulo 8, and last legal and first overflowing bases. Compare every FP32 cell with independent arithmetic references. Check that cells outside D are unchanged and that TMEM A generates zero SMEM A reads. Check that a misaligned D or TMEM A base, and D overlapping TMEM A or a scale region, return `UINT32_MAX`, access no operand and settle their events.

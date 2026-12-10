@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run on the RTX 5080 verification host.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 build=${BUILD_DIR:-build/regression/openbpu4_adapter}

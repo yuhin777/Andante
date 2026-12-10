@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Execute on the RTX 5080 verification host. Build products stay under build/.
+# Build products default to build/regression/.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"

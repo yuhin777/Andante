@@ -1,7 +1,7 @@
 # OpenBPU4 SIMT floating-point microbenchmarks
 
-Run the same fixture against both source trees on a case-sensitive Linux host
-with Verilator, glibc, Python 3 and the [baseline FPU build
+Run the same fixture against both source trees. Use a case-sensitive Linux
+filesystem, Verilator, glibc, Python 3 and the [baseline FPU build
 prerequisites](../../../../integration/openbpu4/baseline/README.md).
 Use separate output directories outside the source trees. Point `VORTEX_SOURCE`
 at a Git repository containing the revision pinned by `prepare-fpu.sh`.

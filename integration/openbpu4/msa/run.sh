@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the RTX 5080 after the integrated host regression has built Vkernel_tb.
+# Run after the integrated core regression builds Vkernel_tb.
 set -euo pipefail
 if [[ $# != 2 ]]; then
     echo "usage: $0 PATH_TO_Vkernel_tb OUTPUT_DIRECTORY" >&2

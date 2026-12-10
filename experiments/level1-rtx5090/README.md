@@ -1,4 +1,4 @@
-# Level 1 motivation experiments on the RTX 5090
+# Level 1 · CSA scoring, selection and overlap
 
 The three experiments below characterize a single cached-prefill layer with DeepSeek-V4-Flash CSA dimensions and seeded inputs. Cross batches of 1 and 32 with final contexts of 128K and 512K tokens. Each request adds 1,024 queries and selects up to 512 compressed keys per query. Validate the full-batch reference before comparing variants.
 

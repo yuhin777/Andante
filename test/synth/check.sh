@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run representative synthesis checks inside the 5080 ORFS image.
+# Run representative synthesis checks inside the ORFS image.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"

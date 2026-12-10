@@ -4,7 +4,7 @@ This replay runs the two [Vortex sparse-attention cases](../../vortex/msa/README
 
 The 54 packed panels occupy global physical addresses starting at `0x10000000`. Compiled with `-O2` ([run.sh](run.sh)), [kernel.cpp](kernel.cpp) programs 1D DXA descriptor slot 0 (`ob4_dxa_program_1d` for 3,072-byte panels), initializes E8M0 scales at column `496` via `ob4_tmem_st(496, &scales)`, scores three 128-token blocks with twelve MXFP4 MMAs overlapping upper score panel transfers (`ob4_dxa_issue_1d` with inline barrier binding and hardware `ob4_phase_wait`), reduces block scores via 1-cycle `ob4_shfl_bfly` (`SHFL.BFLY`), writes selected IDs, fetches the selected K/V panels via 1D DXA, computes BF16 QK (`ob4_mma_bf16`), normalizes logits and repacks BF16 weights (`ob4_tmem_ld_word` + `ob4_store_line`), runs BF16 PV (`ob4_mma_bf16` / `ob4_mma_accum_bf16`), and combines partials into 16 BF16 outputs written by lanes `0..15` using masked `sh` stores (coalesced into 64-bit `SimpleBus` stores). No weights, selected indices, or expected outputs reside in the instruction or data image.
 
-## Run on the RTX 5080
+## Run the replay
 
 Build the integrated core using the [OpenBPU4 instructions](../README.md), then run from the repository root (`CROSS_COMPILE` defaults to `riscv64-unknown-elf-`):
 
@@ -39,9 +39,9 @@ OpenBPU4 uses hardware `OP_PHASE_WAIT` (zero `OP_TEST` polls), parking the waiti
 | LSU coalescing & build | `VX_mem_unit` intra-warp coalescing; Vortex RV32F LLVM | `SIMD_EXU.scala` 64-bit `SimpleBus` intra-dword coalescing; RV64 `-O2` build |
 | SMEM & memory port | Unified 64 KiB banked LMEM shared by LSU, DXA, and TC (`lmem_dma_arb`) | Private 64 KiB scratchpad inside `openbpu4_tc` (softmax weights staged via `ob4_store_line`); `tensorDma` shares `io.dmem.mem` with L1D cache via `SimpleBusCrossbarNto1` |
 
-The shared backend implements the same BF16 and block-scaled MXFP4 array and returns the same FP32 tile layout for these workloads. Functional coverage applies to this reduced attention geometry. All OpenBPU4 numbers below are RTX 5080 Verilator RTL simulation cycles (`Vkernel_tb`); **ASIC synthesis, clock frequency, and area have not been measured**.
+The shared backend implements the same BF16 and block-scaled MXFP4 array and returns the same FP32 tile layout for these workloads. Functional coverage applies to this reduced attention geometry. OpenBPU4 cycle counts come from Verilator RTL simulation (`Vkernel_tb`). **ASIC synthesis, clock frequency and area remain unmeasured.**
 
-## RTX 5080 replay results
+## Replay results
 
 Both cases matched the independent golden reference and Vortex outputs bit-for-bit across all scores, selected IDs, and 32 BF16 outputs:
 

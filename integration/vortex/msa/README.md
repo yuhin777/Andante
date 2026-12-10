@@ -25,7 +25,7 @@ On the host, the test generates its quantized fixtures, packs or transposes ever
 
 The kernel initializes scale TMEM and first stages the lower K64 score panel. It stages each upper panel asynchronously into a second SMEM buffer while issuing the lower-half MMA. A one-warp implementation waits for each MMA before consuming or overwriting its result. It selects after scoring all candidates, then performs QK, block softmax, PV and the final combine. Cross-query overlap and a warp-specialized schedule require additional work in flight. These choices describe the acceptance kernel's schedule.
 
-Run on the RTX 5080 from a prepared, pinned Vortex worktree.
+Prepare the pinned Vortex tree and run the replay from the repository root.
 
 ```bash
 integration/vortex/prepare.sh
@@ -34,7 +34,7 @@ integration/vortex/msa/run.sh
 
 The harness uses one RV32F core, four hardware warps, 32 lanes, single issue, 64 KiB SMEM and the production TMEM response path. Simulation-only trace and metric defines observe the model. The complete log is in the Vortex build directory under tests/regression/vortex_blackwell_msa/msa.log. Recheck an archived log with `python3 integration/vortex/msa/check_trace.py path/to/msa.log`. Timing endpoints use the first accepted scoring descriptor or first accepted dot beat and the LSU handshake enabling the last output byte. The CSR stage markers are sampled on the warp at software boundaries.
 
-### RTX 5080 production-configuration replay
+### Replay with the production configuration
 
 | Observation | Input 0 | Input 1 |
 | --- | ---: | ---: |

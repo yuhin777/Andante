@@ -4,7 +4,7 @@
 
 Use this path for the [executable native and IDX schedules](supported_instructions.md#44-executable-csa-schedule). The cost model from PR #45 remains available below to explain the change in assumptions. Its retained-batch Top-512 estimate does not price the new global radix search.
 
-Run the [E12 replay matrix](../../experiments/level3-rtl/e12-kernel-performance/csa/) on ICT 32, with the RTX 5080 host as the fallback when ICT 32 is unreachable. Use `--suite calibration` to regenerate the production pairs, two edge controls and the single-core holdouts. Run `--suite all` for the additional scheduling and input controls. Point the model at a fresh directory containing only the completed cases from one build.
+Run the [E12 replay matrix](../../experiments/level3-rtl/e12-kernel-performance/csa/) with `--suite calibration` to regenerate the production pairs, two edge controls and the single-core holdouts. Run `--suite all` for the additional scheduling and input controls. Point the model at a fresh directory containing only the completed cases from one build.
 
 Both arms on a two-core cluster use four native FMA PEs, one shared DIV/SQRT PE, four conversion PEs and four miscellaneous PEs per core. The one- and four-core builds use full width. Refit the gap and drain after changes to the request, writeback or memory paths. Even common attention can contend differently with the two producers. Keep earlier traces separate and compare matched instruction, input and output hashes before attributing a cycle change to hardware.
 

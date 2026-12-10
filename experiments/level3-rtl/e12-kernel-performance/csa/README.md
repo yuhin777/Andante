@@ -4,9 +4,9 @@ Run the same prepared DeepSeek CSA inputs on the [production RTL](../../../../rt
 
 ## Reproduce the RTL measurements
 
-Use ICT 32 by default and the RTX 5080 host if ICT 32 is unreachable. Use Python 3.10 or later, Verilator, GNU Make, a C++17 compiler and the RV64 bare-metal GCC and binutils tools. Point `VORTEX_SOURCE` at a Git repository containing the pinned v3.0 commit used by [prepare-fpu.sh](../../../../integration/openbpu4/baseline/prepare-fpu.sh). The simulated system uses the unmodified production cluster with assertions enabled. No host call implements a device operation.
+Use Python 3.10 or later, Verilator, GNU Make, a C++17 compiler and the RV64 bare-metal GCC and binutils tools. Point `VORTEX_SOURCE` at a Git repository containing the pinned v3.0 commit used by [prepare-fpu.sh](../../../../integration/openbpu4/baseline/prepare-fpu.sh). The simulated system uses the unmodified production cluster with assertions enabled. No host call implements a device operation.
 
-From the repository root, choose a fresh directory for intermediate files on the server.
+Run from the repository root with a fresh temporary directory.
 
 ```sh
 set -eu

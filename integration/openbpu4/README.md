@@ -103,7 +103,7 @@ In `SIMD_EXU.scala` (when `OpenBPU4=true`), `new_SIMD_EXU` coalesces naturally a
 - **Stores (`isStore`)**: merges non-overlapping lane byte masks (`accMask`) and shifted payloads (`accData`) across active coalesced lanes and emits one 64-bit `SimpleBus` write (`size = 3`, `addr = baseDwordAddr`, `wmask = accMask`, `wdata = accData`) whenever multiple lanes coalesce.
 - **Loads (`!isStore`)**: issues one 64-bit `ld` (`LSUOpType.ld`) at `baseDwordAddr` and extracts/sign-or-zero-extends each coalesced lane's subword or word (`lb`/`lh`/`lw`/`ld`/`lbu`/`lhu`/`lwu`) in parallel.
 
-## Run on the RTX 5080
+## Build and test the integrated core
 
 Use a case-sensitive Linux filesystem, Git, JDK 17, Mill 0.9.3, Verilator 5, Icarus Verilog (`iverilog`/`vvp`), Python 3, and a C++ / bare-metal RV64 toolchain. The build pins [OpenBPU3-SM](https://gitee.com/OpenBPU/OpenBPU3-SM/tree/ac278aba83030a5e9eae072d4fb351a00e04ce37) and its difftest submodule under `build/openbpu4/integrated/`. Set `OPENBPU3_URL` to use a local Git mirror or `MILL` for a specific Mill executable. Use a fresh `OPENBPU4_BUILD` directory when changing the host patch revision. From the repository root, run:
 
@@ -116,6 +116,6 @@ vvp /tmp/ob4-close.vvp
 test/openbpu4_adapter/run.sh
 ```
 
-The full-core regression runs 13 assembly scenarios (`integrated`, `attention-arithmetic`, `fma-zero`, `cross-k`, `queue`, `d-base`, `window`, `mx`, `dma`, `dxa`, `tmem-a`, `shuffle`, and `barrier`), including `MAT4X4` illegal-instruction trap verification and 64-bit LSU coalescing. Additional full-core programs exercise independent warp exit during a phase wait, final CTA drain, translated memory, mixed RAM/device lanes, scalar infinity signs, and invalid arguments to the public DXA, BF16 and MXFP4 wrappers. The standalone adapter suite (`test/openbpu4_adapter/run.sh`) runs `--lint-only --assert -Wall` and `tb_openbpu4_tc` under `-DOPENBPU4_TC_TEST_STALLS`. All reported checks are RTX 5080 RTL simulation and lint checks; ASIC synthesis, frequency, and area have not been measured.
+The full-core regression runs 13 assembly scenarios (`integrated`, `attention-arithmetic`, `fma-zero`, `cross-k`, `queue`, `d-base`, `window`, `mx`, `dma`, `dxa`, `tmem-a`, `shuffle`, and `barrier`), including `MAT4X4` illegal-instruction trap verification and 64-bit LSU coalescing. Additional full-core programs exercise independent warp exit during a phase wait, final CTA drain, translated memory, mixed RAM/device lanes, scalar infinity signs, and invalid arguments to the public DXA, BF16 and MXFP4 wrappers. The standalone adapter suite (`test/openbpu4_adapter/run.sh`) runs `--lint-only --assert -Wall` and `tb_openbpu4_tc` under `-DOPENBPU4_TC_TEST_STALLS`. These checks cover RTL simulation and lint. ASIC synthesis, frequency and area remain unmeasured.
 
 See the [execution coverage table](parity.md) for the Vortex Blackwell parity summary, the [full-core regression guide](../../test/openbpu4/README.md) for scenario details, and the [two-case sparse-attention replay](msa/README.md) for end-to-end M3 verification against Vortex.

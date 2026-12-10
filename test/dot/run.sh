@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On the RTL verification host, run from any directory.
+# Run from any directory.
 set -euo pipefail
 project=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d)

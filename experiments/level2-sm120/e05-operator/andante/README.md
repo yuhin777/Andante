@@ -4,7 +4,7 @@ Use the [persistent consumer](../../../../tools/flashgpu-sim/andante-sm120/atten
 
 ## Inputs and build
 
-Run in Bash on a little-endian Linux host with CUDA 13.2, a C++17 compiler with OpenMP, Python with assertions, PyTorch, Triton, NumPy and the Python NVML bindings. Use the [shared baseline](../../../level1-rtx5090/shared-baseline/) environment and its pinned FlashInfer package and headers at `4f3c43cf9029a5028fb0b8e039e91f75b44d6fee`. Use a clean, absolute output directory external to the source tree. Set the inputs before starting.
+Use Bash on little-endian Linux with CUDA 13.2, a C++17 compiler with OpenMP, Python with assertions, PyTorch, Triton, NumPy and the Python NVML bindings. Use the [shared baseline](../../../level1-rtx5090/shared-baseline/) environment and its pinned FlashInfer package and headers at `4f3c43cf9029a5028fb0b8e039e91f75b44d6fee`. Use a clean, absolute output directory external to the source tree. Set the inputs before starting.
 
 - `FI` identifies the read-only FlashInfer source tree.
 - `E3` is the independent RTX 5090 microarchitecture calibration CSV.

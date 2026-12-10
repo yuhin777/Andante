@@ -4,7 +4,7 @@ The production kernel initializes two shared barriers, each with one pending arr
 
 ## Check both event orders
 
-Build the [one-thread probe](barrier-tx-balance.cu) once with the native toolkit. Start each invocation in a fresh process. Use the native runtime on the RTX 5090, then the release immediately before the [transaction-count patch](../../../../../tools/flashgpu-sim/rtx5090/patches/artifact-mbarrier-tx-balance.patch), then the patched release. Use the full preset from the [release build instructions](release-forward.md) in each simulator directory. Record the binary hash, loaded library and process exit for each invocation.
+Build the [one-thread probe](barrier-tx-balance.cu) once with the native toolkit. Start each invocation in a fresh process. Use the native CUDA runtime, then the release immediately before the [transaction-count patch](../../../../../tools/flashgpu-sim/rtx5090/patches/artifact-mbarrier-tx-balance.patch), then the patched release. Use the full preset from the [release build instructions](release-forward.md) in each simulator directory. Record the binary hash, loaded library and process exit for each invocation.
 
 ```bash
 nvcc -std=c++17 -O2 --cudart shared \

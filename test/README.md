@@ -2,7 +2,7 @@
 
 ## Running the suites
 
-Run these commands from the repository root on the RTX 5080 verification host. The v1 acceptance configuration shares the wide/K32 arithmetic pipeline. The dot suite also exercises the experimental independent configuration.
+Run these commands from the repository root. The v1 acceptance configuration shares the wide/K32 arithmetic pipeline. The dot suite also exercises the experimental independent configuration.
 
 | Command | What it checks |
 | --- | --- |
@@ -127,7 +127,7 @@ For complete grid traversal, set `FA4_BATCH=all FA4_HEAD=all`. For a failing rep
 
 ## Vortex Blackwell standalone acceptance suite (`test/vortex_blackwell/`)
 
-Run `test/run.sh vortex_blackwell` (or `test/vortex_blackwell/run.sh`) on the RTX 5080 verification host. Vectors are generated deterministically by [reference.py](vortex_blackwell/reference.py), which implements bit-exact integer-significand FP32 semantics for BF16 K16 and MXFP4 K64 + E8M0 scales.
+Run `test/run.sh vortex_blackwell` (or `test/vortex_blackwell/run.sh`). Vectors are generated deterministically by [reference.py](vortex_blackwell/reference.py), which implements bit-exact integer-significand FP32 semantics for BF16 K16 and MXFP4 K64 + E8M0 scales.
 
 | Bench | What it verifies |
 | --- | --- |

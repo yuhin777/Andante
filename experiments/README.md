@@ -4,11 +4,11 @@ The [workload framework](level2-sm120/hybrid/) supports portable prediction and 
 
 The current [RTX 5090 study](level2-sm120/hybrid/csa/) assigns the native K64 FP4 throughput budget exclusively to Indexer QK while a scan is active. Independent K16 and K32 service can require extra hardware. Area and power remain design budgets. Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
 
-![Four evaluation levels. RTX 5090 experiments motivate scoring, selection and overlap. RTX 5080 measurements calibrate an SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
+![Four evaluation levels. GPU profiles isolate scoring, selection and overlap. Microbenchmarks calibrate the SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
 
 ## Level 1. Establish the motivations for scoring, selection and overlap
 
-The [RTX 5090 experiment plan](level1-rtx5090/README.md) defines three paired comparisons on the same CSA cached-prefill fixture.
+The [CSA experiments](level1-rtx5090/README.md) use the same cached-prefill fixture for all three paired comparisons.
 
 | Architecture change | Measurement |
 | --- | --- |
@@ -16,24 +16,22 @@ The [RTX 5090 experiment plan](level1-rtx5090/README.md) defines three paired co
 | E2 · Streaming exact Top-K | Preserve scoring work and bypass selection. Measure repeated scoring, selector acceptance rate and the delay to readable winner IDs. |
 | E3 · Asynchronous query-group pipeline | Compare whole-batch, serial-group and overlapped-group execution with attention consuming its own group's IDs. |
 
-The RTX 5080 characterization suite supplies the hardware controls for Level 2. E1 profiles the full batch, E2 measures contention, and E3 collects independent microarchitecture calibration inputs. E4 fits on E3 and tests held-out E1 and E2 cases on the same device.
+A separate suite supplies the RTX 5080 model controls. E1 profiles the full batch, E2 measures contention and E3 collects microarchitecture timings.
 
 ## Level 2. Evaluate Andante on a calibrated SM120 model
 
-For the RTX 5090 paper workload, follow the [common model](../model/hybrid/workloads/csa/)
+For the paper workload, follow the [common model](../model/hybrid/workloads/csa/)
 and [E4–E8 procedure](level2-sm120/hybrid/csa/). The model uses the RTX 5090
-profile and board measurements for both software and the proposed design.
-It records retirement and final-store boundaries separately. The original
-RTX 5080 characterization and corresponding controls below remain a
-separate study. Do not transfer timing rates between boards.
+profile for both designs and records retirement and final-store boundaries
+separately. Keep its timing measurements separate from the RTX 5080 calibration.
 
 Use the same SM120 baseline throughout E4–E8. E4 compares the baseline with physical hardware. E5–E8 predict the effect of reallocating the modeled native K64 FP4 resources to the indexer, then enabling hardware selection and overlap. Document the SM120 resource mapping and its area assumptions. Keep warp scheduling, memory service, and other shared resources fixed except for the resource explicitly varied in a comparison. [FlashGPU-Sim](https://github.com/FlashGPU-Sim/FlashGPU-Sim) · [Upstream validation study](https://arxiv.org/abs/2609.15311)
 
 ### E4. Calibrate and test timing
 
-Adapt the `SM120_RTX5090` preset to the RTX 5080 resource counts and calibrate timing with RTX 5080 E3 microbenchmarks. Reserve RTX 5080 E1 shapes and E2 contention cases for validation. For covered paths, compare hardware and simulator runs with the same inputs, launch configuration, and timing boundaries. Report predicted versus measured cycles, mean absolute percentage error on held-out cases, and whether the model reproduces the observed slowdown under contention.
+For the RTX 5080 model, adjust the resource counts in `SM120_RTX5090` and fit timing to E3 microbenchmarks. Reserve E1 shapes and E2 contention cases for validation. For covered paths, compare hardware and simulator runs with the same inputs, launch configuration, and timing boundaries. Report predicted versus measured cycles, mean absolute percentage error on held-out cases, and whether the model reproduces the observed slowdown under contention.
 
-Pin the simulator revision, kernel, and compiler output. Start with an input that takes the sparse path. Identify the PTX operations actually executed, including operand forms, precision, and synchronization variants. Record substitutions, skipped operations, and generic timing fallbacks. Check the selected IDs, resulting KV addresses, and final attention output against the reference on inputs that produce different winners. If the model covers only a fragment, compare that fragment against the same interval on the RTX 5080 and report its boundary.
+Pin the simulator revision, kernel, and compiler output. Start with an input that takes the sparse path. Identify the PTX operations actually executed, including operand forms, precision, and synchronization variants. Record substitutions, skipped operations, and generic timing fallbacks. Check the selected IDs, resulting KV addresses, and final attention output against the reference on inputs that produce different winners. If the model covers only a fragment, compare the same interval in hardware and report its boundary.
 
 ### E5. Compare complete operator performance
 
@@ -84,7 +82,7 @@ Vary uncertain parameters such as sustained indexer input bandwidth and TopK ser
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
-Integrate the target operations into Vortex and compare two synthesizable configurations. In the baseline, Vortex supplies SIMT execution, warp scheduling, and the register file. Allegro supplies the Blackwell-style asynchronous Tensor Core subsystem. Use two Allegro-Lite cores as the cluster baseline, each with 32 native K64 FP4 units. Andante v1 pairs those 64 units into 32 shared D128 scoring lanes, adds two shared merge engines, and retains BF16 attention on each core. The kernel issues existing DXA copies. Compare complete cluster area, including Key and selection storage, operand delivery, loader, selector and control. Expose the operations and synchronization needed by the representative kernel through RISC-V instructions or intrinsics. Run RTL development checks on the RTX 5080 host. [Cluster architecture](../doc/andante-vortex/proposal.md) · [E13 width and area comparisons](level3-rtl/e13-ppa/README.md) · [Vortex](https://github.com/vortexgpgpu/vortex) · [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
+Integrate the target operations into Vortex and compare two synthesizable configurations. In the baseline, Vortex supplies SIMT execution, warp scheduling, and the register file. Allegro supplies the Blackwell-style asynchronous Tensor Core subsystem. Use two Allegro-Lite cores as the cluster baseline, each with 32 native K64 FP4 units. Andante v1 pairs those 64 units into 32 shared D128 scoring lanes, adds two shared merge engines, and retains BF16 attention on each core. The kernel issues existing DXA copies. Compare complete cluster area, including Key and selection storage, operand delivery, loader, selector and control. Expose the operations and synchronization needed by the representative kernel through RISC-V instructions or intrinsics. [Cluster architecture](../doc/andante-vortex/proposal.md) · [E13 width and area comparisons](level3-rtl/e13-ppa/README.md) · [Vortex](https://github.com/vortexgpgpu/vortex) · [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
 
 Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
@@ -119,13 +117,13 @@ Each experiment ID in the inventory links to its experiment directory. Keep work
 
 | Directory | Contents |
 | --- | --- |
-| [level1-rtx5090/](level1-rtx5090/) | RTX 5090 E1–E3 motivation experiments on scoring, selection and overlap |
+| [level1-rtx5090/](level1-rtx5090/) | E1–E3 motivation experiments on scoring, selection and overlap |
 | [level1-rtx5080/](level1-rtx5080/) | E1–E3 GPU measurements, held-out cases, and calibration inputs |
 | [level2-sm120/](level2-sm120/) | E4–E8 calibration, replay drivers, experiment-specific configurations, sweeps, and analysis |
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
 | [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
 
-The [Level 2 model](../model/README.md) and [Level 3 RTL](../rtl/) live alongside this directory at the repository root. Experiments reference those implementations by revision. Shared [test suites](../test/README.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. Run RTL development verification on the RTX 5080 host. For a completed experiment, place a [run record](run-record.md) under its `results/<run-id>.md` and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
+The [Level 2 model](../model/README.md) and [Level 3 RTL](../rtl/) live alongside this directory at the repository root. Experiments reference those implementations by revision. Shared [test suites](../test/README.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. For a completed experiment, place a [run record](run-record.md) in its `results/<run-id>/` directory and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
 
 ## Experiment inventory
 
@@ -133,11 +131,11 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 | ID | Experiment | Platform | Priority |
 | --- | --- | --- | --- |
-| [RTX 5090 E1–E3](level1-rtx5090/README.md) | Scoring, exact selection and asynchronous delivery | RTX 5090 | P0 |
-| [RTX 5080 E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | RTX 5080 | P0 |
-| [RTX 5080 E2](level1-rtx5080/e02-contention/README.md) | Resource contention | RTX 5080 | P0 |
-| [RTX 5080 E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | RTX 5080 | P0 |
-| [E4](level2-sm120/e04-validation/README.md) | SM120 model validation against RTX 5080 measurements | FlashGPU-Sim and RTX 5080 | P0 |
+| [CSA E1–E3](level1-rtx5090/README.md) | Scoring, exact selection and asynchronous delivery | SM120 | P0 |
+| [Control E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | SM120 | P0 |
+| [Control E2](level1-rtx5080/e02-contention/README.md) | Resource contention | SM120 | P0 |
+| [Control E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | SM120 | P0 |
+| [E4](level2-sm120/e04-validation/README.md) | SM120 model validation against RTX 5080 and RTX 5090 measurements | FlashGPU-Sim | P0 |
 | [E5](level2-sm120/e05-operator/README.md) | Full-operator speedup on the calibrated SM120 baseline | FlashGPU-Sim | P0 |
 | [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | FlashGPU-Sim | P0 |
 | [E7](level2-sm120/e07-design-space/README.md) | SM120 design-space exploration | FlashGPU-Sim | P0 |
@@ -152,7 +150,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 
 ## Development order
 
-1. Profile the full-batch software baseline on the RTX 5080 and identify the candidate bottleneck.
+1. Profile the full-batch software baseline and identify the candidate bottleneck.
 2. Validate the SM120 model against the RTX 5080 and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
 3. Compare full operators and ablations on the calibrated SM120 model. Use the design-space and sensitivity results to select representative configurations and workloads for RTL.
 4. Implement both designs, verify their outputs and subsystem timing, and run the paired kernel and ablation tests in Verilator.

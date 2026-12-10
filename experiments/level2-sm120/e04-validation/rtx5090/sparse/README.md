@@ -26,26 +26,26 @@ If host link details change a rebuilt executable hash, use a copy of the registe
 
 ## Prepare seed 713
 
-Point `CAP` at the full archived capture. For regeneration on RTX 5080, use the pinned FlashInfer Python package above and the E1 Python environment recorded in the capture (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, NumPy and pynvml). The E1 fixture modules here reproduce Andante revision `aef7b257104152779fae76744c79b978e355568f`. The capture driver and its verifier come from `4230d2ca61f1d476fab88b23cf770926b6cbdb37`. Save fixture files, including the native timing outputs, under the main checkout's E4 results directory.
+Point `CAP` at the full archived capture. The E1 reference requires an RTX 5080 for regeneration. Use the pinned FlashInfer package and recorded environment (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, NumPy and pynvml). The E1 fixture modules here reproduce Andante revision `aef7b257104152779fae76744c79b978e355568f`. The capture driver and its verifier come from `4230d2ca61f1d476fab88b23cf770926b6cbdb37`. Save fixture files, including the native timing outputs, under the main checkout's E4 results directory.
 
 ```bash
 # Run only when generating a new capture. CAP must not exist yet.
 python3 "$SHARED/capture.py" --e1 "$E1" --seed 713 --output "$CAP"
 ```
 
-Verify the complete capture before transfer. The registered manifest includes host metadata and the Triton image hashes. Regenerated manifests can differ across installations. Use the registered capture for an exact comparison.
+Verify the full capture, including the Triton image hashes. Manifests can vary across installations, so use the registered capture for exact comparisons.
 
 ```bash
 python3 "$SHARED/verify_capture.py" "$CAP"
 (cd "$CAP" && echo 'c4b96c16049ada76a318a64b6db9db04960d77cb3839c5b55dcccd6751ca73fc  manifest.json' | sha256sum -c -)
 ```
 
-Copy the verified capture and launchers to the appropriate hosts. For independent seeds the [holdout generator](../rtx5090-holdout/) uses these same E1 modules and the untimed reference launcher on RTX 5090. The [release protocol](../rtx5090-joint/release-forward.md) specifies the measured interval, numerical checks and timing gates.
+For independent seeds, the [holdout generator](../rtx5090-holdout/) uses the same E1 modules and the untimed reference launcher. The [release protocol](../rtx5090-joint/release-forward.md) specifies the measured interval, numerical checks and timing gates.
 
 
 ## Replay a freshly built launcher
 
-Set `BUILD` to the [publication runtime build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime), `APPS` to the launcher build above, and `RUN` to a fresh absolute E4 results directory. Supply the verified full seed-713 fixture on the simulator host. Record all identities and run the first-query numerical check in a fresh simulator process.
+Set `BUILD` to the [publication runtime build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime), `APPS` to the launcher build above, and `RUN` to a fresh absolute E4 results directory. Use the full verified seed-713 fixture. Record all identities and run the first-query numerical check in a fresh simulator process.
 
 ```bash
 SIM="$BUILD/simulator"

@@ -1,6 +1,6 @@
 # Functional evidence for the B32 comparison
 
-Run the standard-library checker from the repository root on a Linux host with Python 3.10 or later. Pass the **experiments directory** containing the archived run trees. The command stops on missing inputs or failed checks. A successful report contains one record for each final context in Ki tokens. The validation uses no latency value for fitting.
+On Linux, run the standard-library checker from the repository root with Python 3.10 or later. Pass the **experiments directory** containing the archived run trees. The command stops on missing inputs or failed checks. A successful report contains one record for each final context in Ki tokens. The validation uses no latency value for fitting.
 
 ```bash
 python3 -B -m unittest discover -s experiments/level2-sm120/hybrid/csa -p test_functional.py
