@@ -1,6 +1,8 @@
 # Workload contracts and legal overlap
 
-For cached prefill, take the final 1,024 queries of one request with a resident prefix. At final context `L`, row `r` (zero based) sees `n = L − 1024 + r + 1` tokens including itself. Sweep `L` over 128 Ki, 256 Ki, 512 Ki and 1 Mi tokens. The table counts scoring work per query per original historical token in a long row. It uses 128 MACs per head and center and omits boundary, forced and padded elements. These work counts explain different pressures on the same hardware. Performance depends on the complete operator. [Evaluation](evaluation.md)
+The primary workload is large-batch, steady-state cached prefill at final contexts `L` of 128 Ki, 256 Ki and 512 Ki tokens. Include 1 Mi as a long-context control. Maintain `b` independent active requests. Each contributes `C = 1,024` new queries over its own resident prefix of `L − C` tokens. Its zero-based row `r` sees `n = L − C + r + 1` tokens including itself. Replace a completed request with a fresh request of the same shape. Keep index and main KV pages distinct across active requests and preserve each model's sharing within a request. Use the same input sequence, residency policy and concurrency limit in every execution arm. [Steady-state comparison](evaluation.md#large-batch-steady-state-prefill)
+
+The single-request suffix still measures latency and pipeline fill and drain. For example, grouping four Qwen rows per unsharded key scan gives 256 producer tiles per request and `256b` across the active batch. Extra requests supply independent tiles, while key reuse within each tile comes from that request's four rows. The table counts long-row D128 scan MACs per original historical token, omitting forced, padded and boundary entries.
 
 | Workload | Index input, heads × centers per ranked item | Ranked unit and budget | Scan MACs per original token | Consumer and useful overlap |
 | --- | --- | --- | ---: | --- |

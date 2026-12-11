@@ -1,6 +1,20 @@
 # Bounding and measuring the speedup
 
-Use elapsed time from the common input release through the last required output. Let `B` be the fastest validated native SM120 schedule on the same workload and `X` a legal augmented schedule. The target is `B/X`. Three distinct effects enter this ratio. Hardware can shorten indexing, free native resources for other work and hide the remaining index time behind independently ready attention. Only the last effect has the familiar two-stage overlap limit.
+Compare the fastest validated native SM120 schedule (`B`), serialized offload (`S`) and overlapping offload (`X`). The primary metric is completed query tokens per second in large-batch cached prefill. For finite batches also report elapsed time from common input release through the last required output. Hardware can shorten indexing, free native resources for other work and hide the remaining index time behind independently ready attention. Only the last effect has the two-stage overlap limit.
+
+## Large-batch steady-state prefill
+
+Use the same final context, 1,024-row suffix per request, precision, board operating point and memory budget within each comparison. Keep `b` independent requests active and replenish from a ready queue as requests finish. Replay the same request sequence and page-placement policy across arms. Each replacement has a fresh logical history at the same context. Allow native fusion, scheduling across requests and all model-legal prefetch. Record L2 and DRAM traffic as the working set grows. [Per-model inputs and output boundaries](workloads.md)
+
+Sweep the same concurrency series, for example `b = 1, 2, 4, 8, …`, and publish the rate and its uncertainty at each feasible point. At each primary context choose a common batch on the measured throughput plateaus of all compared workloads and arms. Use one batch across contexts if their plateaus intersect, otherwise label the batch at each length. Declare the plateau criterion before the sweep. One test is that rates at `2b` and `4b` both lie within 5% of the rate at `b`, with paired uncertainty small enough to resolve that tolerance. Check higher sampled batches for a later rise or fall. If the resident KV and workspace budget precludes a common verified plateau at a given length, report its matched-batch curves and identify capacity-limited or unsaturated cases.
+
+Warm the pipeline and maintain admission through the end of the timed window. Let `F_m(t)` count original query rows for arm `m` whose required outputs completed before `t`. Count each row once across heads, shards and layers. For CSA2 count after layer 7, and for M4 count at the target attention output with the intervening work and legal two-layer lookahead active. In an interior window `[t₀,t₁)` the rate and speedups are
+
+$$
+R_m=\frac{F_m(t_1)-F_m(t_0)}{t_1-t_0},\qquad G_{\rm total}=\frac{R_X}{R_B},\qquad G_{\rm overlap}=\frac{R_X}{R_S}.
+$$
+
+Sample multiple windows spanning complete scheduling cycles. Check that arrivals and completions balance, in-flight work has no sustained drift, and the rate is stable when the window grows. Include recurring dispatch, stalls, publication and any barriers between groups. Record one-time startup and final drain separately. The archived one-request timings and estimates describe finite latency. A large-batch speedup requires measurements or a validated model at the matched operating point.
 
 ## The finite pipeline
 
@@ -11,6 +25,8 @@ S=N(I+A),\qquad X_{\rm ideal}=I+A+(N-1)\max(I,A).
 $$
 
 The first tile pays both stages. Each additional output is one bottleneck interval later. Thus `S/Xideal ≤ 2N/(N+1)`, attaining the bound for `I=A` when `N>1`. At `N=1` this ratio is one. For four tiles with `I=4` and `A=6`, serialization takes 40 time units and overlap takes 28. Speedup relative to the stock `B` can exceed two when the producer itself becomes faster, or approach one if native software already overlaps the work.
+
+In steady state the ideal speedup from overlap alone approaches `(I+A)/max(I,A)`. Evaluate the two service times per tile at the chosen batch. Measure concurrent service as well as isolated service to expose contention for shared bandwidth.
 
 For variable service and a cyclic output ring of `q` slots, job `j` reserves its slot at activation. Let `r_j` be its index input release, `h_j` the last reader's release of that slot, `f_j` the first instant the producer can activate another job, `p_j` the publication of usable IDs, `a_j` the release of main Q/KV and `c_j` the attention completion. With one producer, one in-order consumer and earliest starts, the edges are
 
@@ -46,8 +62,8 @@ At graph construction select among the original native graph, serialized offload
 | Arm | Execution and interpretation |
 | --- | --- |
 | **B** | Fastest correct stock graph found at the matched precision. Tune fusion, row tiling, native Top-K, streams, prefetch and all model-legal lookahead. Keep the intact best native path even if its job order differs from S. |
-| **S** | Dedicated full producer, followed by native gather/attention. Hold the next producer until current attention completes. Match tiling, precision, consumer and service policy to X for the schedule ablation. |
-| **X** | Same hardware with ready-tile lookahead, finite queues and shared memory service. Report `S/X` for net overlap and `B/X` for complete acceleration. Use a separately serialized native arm with S's job order for producer attribution. |
+| **S** | Alternate full producer and native consumer phases across the entire request pool. Process ready tiles in parallel within each phase, in groups that fit X's result buffers. Match X's row grouping, tile order, precision, consumer and service policy, and preserve unrelated concurrency and model dependencies. |
+| **X** | Allow producer and consumer to overlap across ready tiles and requests with finite queues and shared memory service. Use the steady-state rate ratios above. For equal finite work report elapsed-time ratios `S/X` and `B/X`. Use a separately serialized native arm with S's job order for producer attribution. |
 | Controls | Native bypass on the augmented design, compute-only/selector-only ablations, the previous warp-fed reducer, whole rows versus candidate shards, and frozen IDs with the same native consumer. The fixed V4 simulator is a comparison on its supported shapes. A zero-cost index or infinite-bandwidth model is an ideal limit. |
 
 On stock SM120 run the native indexer alone, attention alone and both concurrently on independent ready tiles. Hold geometry and inputs fixed and include a same-format tensor control alongside the workload's actual mixed formats. Record joint wall time, tensor issue, resident CTAs, registers, shared memory and cache/DRAM service. This determines how much native concurrency already exists and which service the extra engine frees. Compare the measured joint schedule when selecting B. For a deployment comparison across acceptable precisions, disclose the accuracy criterion, validate the resulting outputs and use the fastest qualifying stock path as an additional denominator.
