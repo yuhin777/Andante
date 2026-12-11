@@ -21,7 +21,7 @@ The [SM120 architecture](../andante-sm120/rtx5090.md), [analysis](../andante-sm1
 | Keep intermediate scores near the producer | A row belongs to one core. A 16-Key group feeds signed maxima or a weighted head reduction in registers. One local selector retains only winners and one incoming batch plus its alternate. |
 | Bound lookahead by actual consumer storage | Two 2 KiB SMEM destinations, a single producer and software release after the last read replace SM-wide slots, peer feedback and global waves. A slow consumer throttles the next submission. |
 
-The B32/Q1024 study uses SM120 instruction shapes, cache sectors, CTA resources and FP8 consumption specific to that target. Neither its issue rate nor its measured timing enters this design. OpenBPU4 has eight lanes per warp, at most eight warps, 64 KiB each of private SMEM and TMEM, one native MMA issuer, a 64 B L2 line and a single physical DDR port. A whole M3 block already needs 64 KiB of BF16 KV. Stream it in panels. Retain the [workload](../workloads.md) distinction between a 128-token block and one compressed vector throughout.
+The B32/Q1024 study uses SM120 instruction shapes, cache sectors, CTA resources and FP8 consumption specific to that target. Neither its issue rate nor its measured timing enters this design. OpenBPU4 has eight lanes per warp, at most eight warps, 64 KiB each of private SMEM and TMEM, one native MMA issuer, a 64 B L2 line and a single physical DDR port. A whole M3 block already needs 64 KiB of BF16 KV. Stream it in panels. Retain the [workload](../andante-vortex/proposal.md#1-workload-mapping) distinction between a 128-token block and one compressed vector throughout.
 
 ## 2. Core and cluster
 

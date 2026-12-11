@@ -1,6 +1,4 @@
-# RTX 5090 design analysis for the V4 CSA profile
-
-The analysis below models the fixed V4 CSA design and its finite waves. The [multi-workload evaluation](evaluation.md) derives separate bounds for the independently issued SM120 indexer and specifies its native comparisons.
+# Andante design analysis for RTX 5090
 
 The 2.407 GHz examples below illustrate bandwidth requirements at a design operating point. The [common RTX 5090 evaluation](../../model/hybrid/workloads/csa/) converts measured event durations at 2.895 GHz and uses the same profile for both arms. Recompute rate examples before comparing operating points.
 
