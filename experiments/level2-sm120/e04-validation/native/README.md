@@ -9,6 +9,7 @@ These exporters write untimed, numerically validated capture bundles conforming 
 | [capture_csa.py](capture_csa.py) | Exports CSA `Batch` bundles from [shared-baseline/batch.py](../../../level1-rtx5090/shared-baseline/batch.py) after `Batch.validate()` and poisoned CUDA-graph replay |
 | [capture_msa.py](capture_msa.py) | Exports MSA bundles from [control-minimax-msa/measure.py](../../../level1-rtx5090/control-minimax-msa/measure.py) after `measure.validate()` and poisoned CUDA-graph replay |
 | [eval_stage2_csa.py](eval_stage2_csa.py) | Compiles archived captures or CSA `capture.v1` bundles into `plan.v4`, runs sealed `sm120-engine` predictions, builds fixed-useful-bytes locality controls, and scores predictions against external reference timings |
+| [bench_stage2_csa.py](bench_stage2_csa.py) | Generates deterministic Stage 2 CSA consumer sweep and locality-control captures, builds and verifies the registered attention launchers, collects alternating-block nsys timings with L2 sweeps and clock logs, and exports sealed capture metadata |
 | [_export.py](_export.py) | Shared tensor serialization (raw little-endian C-order bytes, raw 2-byte `bfloat16`), endpoint resolution from `endpoints.json`, git/device metadata, and bundle writer dispatch |
 | [occupancy/](occupancy/README.md) | Probes RTX 5090 CUDA device attributes and occupancy sweeps (`probe.cu`, `build.sh`) and fits `model/sm120/engine.md` admission rules (`compare.py`) |
 | [probes/](probes/README.md) | Probes RTX 5090 clock regime, compute units, launch/barrier service, and L2/DRAM memory path (`probe_*.cu`, `roster.json`, `summarize.py`) |
@@ -72,4 +73,11 @@ After capturing a bundle on the RTX 5090, run the independent reader check (anyw
 ```bash
 python3 -B -m model.sm120 check "$RUN_DIR/csa-b1-h4k-compact" "$RUN_DIR/csa-b1-h4k-compact-report.json"
 python3 -B -m model.sm120 check "$RUN_DIR/msa-h3k" "$RUN_DIR/msa-h3k-report.json"
+```
+
+Run the native Stage 2 CSA consumer sweep and fixed-useful-bytes locality controls on the RTX 5090 (requires `nvcc` and `nsys`):
+
+```bash
+python3 -B experiments/level2-sm120/e04-validation/native/bench_stage2_csa.py \
+    --suite all --out-dir "$RUN_DIR/stage2-csa"
 ```
