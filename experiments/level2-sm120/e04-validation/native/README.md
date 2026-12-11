@@ -10,6 +10,8 @@ These exporters write untimed, numerically validated capture bundles conforming 
 | [capture_msa.py](capture_msa.py) | Exports MSA bundles from [control-minimax-msa/measure.py](../../../level1-rtx5090/control-minimax-msa/measure.py) after `measure.validate()` and poisoned CUDA-graph replay |
 | [_export.py](_export.py) | Shared tensor serialization (raw little-endian C-order bytes, raw 2-byte `bfloat16`), endpoint resolution from `endpoints.json`, git/device metadata, and bundle writer dispatch |
 | [occupancy/](occupancy/README.md) | Probes RTX 5090 CUDA device attributes and occupancy sweeps (`probe.cu`, `build.sh`) and fits `model/sm120/engine.md` admission rules (`compare.py`) |
+| [probes/](probes/README.md) | Probes RTX 5090 clock regime, compute units, launch/barrier service, and L2/DRAM memory path (`probe_*.cu`, `roster.json`, `summarize.py`) |
+| [calibration/](calibration/README.md) | Mirrors probe kernels into `model/sm120` plans, fits board parameters from calibration splits, enforces the freeze gate, and runs one-time blind held-out evaluation |
 
 ## Required environment
 
