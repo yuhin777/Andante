@@ -2,7 +2,7 @@
 
 The proposed SM120 extension adds an autonomous producer to each SM of an RTX 5090-class GPU. The producer accepts a tile descriptor for up to four ready query rows sharing an immutable index-key stream. A candidate is a token, pooled group, compressed entry or block. For every eligible candidate of each row, the producer computes its D128 head dots, reduces them to a stored score and submits the score and logical ID to that row's selector. Rows can share a fetched key while retaining their own query, weights, causal frontier, cutoff and result.
 
-The indexer may scan one ready tile while native warps gather selected KV and execute attention for another. For the same row, the gather waits for its exact consumer-ready list and main KV. The hardware interface ends at result publication. [Submission and publication](programming-model.md#submission-and-lifetime) · [Target workloads](workloads.md)
+The indexer may scan one ready tile while native warps gather selected KV and execute attention for another. For the same row, the gather waits for its exact consumer-ready list and main KV. The hardware interface ends at result publication. [Submission and publication](programming-model.md#submission-and-lifetime) · [Shared target workloads](../workloads.md)
 
 ## Physical resources and ownership
 
@@ -34,7 +34,7 @@ A D128 MXFP4 key contains 64 B of packed values and four scale bytes. A 32-head,
 
 ## Arithmetic and exact selection
 
-The profile binds packed format, scale layout, accumulation boundaries, head and center order, intermediate rounding, stored-score type and tie order. Preserve the specified precision until each rounding point when several beats implement one numerical group. MXFP4 uses E2M1 values with UE8M0 scales per 32 features. M4 NVFP4 uses E2M1 values with E4M3 scales per 16 features and its specified global scale. FP8 profiles carry their own scale metadata. The engine accepts only implemented profiles. [Per-model numerical contracts](workloads.md)
+The profile binds packed format, scale layout, accumulation boundaries, head and center order, intermediate rounding, stored-score type and tie order. Preserve the specified precision until each rounding point when several beats implement one numerical group. MXFP4 uses E2M1 values with UE8M0 scales per 32 features. M4 NVFP4 uses E2M1 values with E4M3 scales per 16 features and its specified global scale. FP8 profiles carry their own scale metadata. The engine accepts only implemented profiles. [Per-model numerical contracts](../workloads.md)
 
 The epilogue implements weighted ReLU sums, an unweighted ReLU sum and a maximum across heads and centers. Retain the required BF16 or FP32 chains for a weighted profile. Signed weights may make a final score negative. For M4 take the maximum of the valid dots first, apply the positive score scale and round at the end. The maximum ranges over valid centers and lanes only, including when every valid score is negative. A finite FP16 or BF16 logit widens exactly into the selector's FP32 score field. Rank by the declared signed score, normalizing equal signed zeros when required, then the pinned logical-ID tiebreak. The profile fixes admitted finite inputs and exceptional-score policy before offload.
 

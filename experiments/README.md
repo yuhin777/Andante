@@ -123,7 +123,7 @@ Each experiment ID in the inventory links to its experiment directory. Keep work
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
 | [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
 
-The [Level 2 model](../model/README.md) and [Level 3 RTL](../rtl/) live alongside this directory at the repository root. Experiments reference those implementations by revision. Shared [test suites](../test/README.md) and [workload descriptions](../doc/andante-sm120/workloads.md) provide verification and workload definitions. For a completed experiment, place a [run record](run-record.md) in its `results/<run-id>/` directory and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
+The [Level 2 model](../model/README.md) and [Level 3 RTL](../rtl/) live alongside this directory at the repository root. Experiments reference those implementations by revision. Shared [test suites](../test/README.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. For a completed experiment, place a [run record](run-record.md) in its `results/<run-id>/` directory and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
 
 ## Experiment inventory
 
