@@ -234,6 +234,9 @@ uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, 
   bool in_active = false;
   std::size_t active_idx = 0;
   if (cfg_.dram_row_window > uint64_t{0}) {
+    if (cs.active_rows.capacity() < static_cast<std::size_t>(cfg_.dram_row_window)) {
+      cs.active_rows.reserve(static_cast<std::size_t>(cfg_.dram_row_window));
+    }
     std::size_t write_idx = 0;
     for (std::size_t i = 0; i < cs.active_rows.size(); ++i) {
       if (cs.active_rows[i].done_q > arrival_q) {
@@ -351,17 +354,17 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
     }
     if (set.lines[way].dirty != 0) {
       const uint64_t d = static_cast<uint64_t>(popcount8(set.lines[way].dirty));
-      std::vector<uint64_t> busy_ticks;
+      scratch_busy_ticks_.clear();
       for (uint64_t comp : part.wb_completions) {
         if (comp > t) {
-          busy_ticks.push_back(comp);
+          scratch_busy_ticks_.push_back(comp);
         }
       }
-      const uint64_t busy = static_cast<uint64_t>(busy_ticks.size());
+      const uint64_t busy = static_cast<uint64_t>(scratch_busy_ticks_.size());
       if (busy + d > cfg_.writeback_entries) {
         const uint64_t need = busy + d - cfg_.writeback_entries;
-        std::sort(busy_ticks.begin(), busy_ticks.end());
-        return make_retry(cycle, busy_ticks[static_cast<std::size_t>(need - uint64_t{1})]);
+        std::sort(scratch_busy_ticks_.begin(), scratch_busy_ticks_.end());
+        return make_retry(cycle, scratch_busy_ticks_[static_cast<std::size_t>(need - uint64_t{1})]);
       }
     }
   }

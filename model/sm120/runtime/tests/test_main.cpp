@@ -2,6 +2,8 @@
 #include "../lowered.hpp"
 #include "../memory/l2.hpp"
 #include "l2_tests.hpp"
+#include "sha256_tests.hpp"
+#include "v4_tests.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -1937,6 +1939,8 @@ int main(int argc, char** argv) {
     }
   }
   andante::sm120::tests::run_l2_cache_tests(g_failures);
+  andante::sm120::tests::run_sha256_tests(g_failures);
+  andante::sm120::tests::run_v4_tests(g_failures);
   test_reader_rejections();
   test_reader_rejections_affine_and_core();
   test_engine_core_behaviors();

@@ -36,6 +36,12 @@ def _write_text_or_stdout(payload: str, target: str) -> None:
             handle.write(payload)
 
 
+def _nonempty_path_arg(value: str) -> Path:
+    if value == "":
+        raise argparse.ArgumentTypeError("--arrays-dir must not be empty")
+    return Path(value)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -60,6 +66,12 @@ def main() -> None:
         default="-",
         help="Output lowered text path (created exclusively) or '-' for stdout",
     )
+    lower_cmd.add_argument(
+        "--arrays-dir",
+        type=_nonempty_path_arg,
+        default=None,
+        help="Directory resolving array relative paths (defaults to plan parent directory)",
+    )
 
     predict_cmd = sub.add_parser(
         "predict", help="Validate, lower, run sm120-engine and write prediction JSON"
@@ -72,6 +84,12 @@ def main() -> None:
         default="-",
         help="Output JSON path (created exclusively) or '-' for stdout",
     )
+    predict_cmd.add_argument(
+        "--arrays-dir",
+        type=_nonempty_path_arg,
+        default=None,
+        help="Directory resolving array relative paths (defaults to plan parent directory)",
+    )
 
     occ_cmd = sub.add_parser(
         "occupancy", help="Compute diagnostic per-template occupancy for a plan and profile"
@@ -83,6 +101,12 @@ def main() -> None:
         nargs="?",
         default="-",
         help="Output JSON path (created exclusively) or '-' for stdout",
+    )
+    occ_cmd.add_argument(
+        "--arrays-dir",
+        type=_nonempty_path_arg,
+        default=None,
+        help="Directory resolving array relative paths (defaults to plan parent directory)",
     )
 
     args = parser.parse_args()
@@ -116,7 +140,8 @@ def main() -> None:
 
     if args.command == "lower":
         try:
-            text = lower(args.plan, args.profile)
+            arrays_dir = args.arrays_dir if args.arrays_dir is not None else args.plan.parent
+            text = lower(args.plan, args.profile, arrays_dir=arrays_dir)
             _write_text_or_stdout(text, args.output)
         except caught as error:
             parser.error(f"Lower failed ({type(error).__name__}) {error}")
@@ -124,7 +149,8 @@ def main() -> None:
 
     if args.command == "predict":
         try:
-            prediction = predict_plan(args.plan, args.profile)
+            arrays_dir = args.arrays_dir if args.arrays_dir is not None else args.plan.parent
+            prediction = predict_plan(args.plan, args.profile, arrays_dir=arrays_dir)
             payload = json.dumps(prediction, indent=2, allow_nan=False) + "\n"
             _write_text_or_stdout(payload, args.output)
         except caught as error:
@@ -133,7 +159,10 @@ def main() -> None:
 
     if args.command == "occupancy":
         try:
-            report = template_occupancy_report(args.plan, args.profile)
+            arrays_dir = args.arrays_dir if args.arrays_dir is not None else args.plan.parent
+            report = template_occupancy_report(
+                args.plan, args.profile, arrays_dir=arrays_dir
+            )
             payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
             _write_text_or_stdout(payload, args.output)
         except caught as error:

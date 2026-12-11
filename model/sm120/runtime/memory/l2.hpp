@@ -147,6 +147,7 @@ class L2Cache {
   bool use_flat_banks_ = true;
   std::vector<uint64_t> flat_open_rows_;
   std::unordered_map<uint64_t, uint64_t> sparse_open_rows_;
+  std::vector<uint64_t> scratch_busy_ticks_;
   uint64_t dram_reads_ = 0;
   uint64_t dram_writes_ = 0;
 };

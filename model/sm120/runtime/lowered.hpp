@@ -20,6 +20,11 @@ enum class UnitScope : int {
   Sm = 1,
 };
 
+enum class ArrayDtype : int {
+  Int32 = 0,
+  Int64 = 1,
+};
+
 enum class OpKind : int {
   Issue = 0,
   Wait = 1,
@@ -27,6 +32,11 @@ enum class OpKind : int {
   Loop = 3,
   Load = 4,
   Store = 5,
+  CpAsync = 6,
+  PanelAcquire = 7,
+  PanelCommit = 8,
+  PanelWait = 9,
+  PanelRelease = 10,
 };
 
 struct Profile {
@@ -86,18 +96,58 @@ struct UnitSpec {
   int64_t latency = 0;
 };
 
+struct ArraySpec {
+  ArrayDtype dtype = ArrayDtype::Int32;
+  int64_t numel = 0;
+  std::string sha256;
+  std::string relpath;
+  int64_t min_val = 0;
+  int64_t max_val = 0;
+  std::vector<int32_t> i32;
+  std::vector<int64_t> i64;
+};
+
 struct BufferSpec {
   int64_t base = 0;
   int64_t bytes = 0;
 };
 
+struct IndexSpec {
+  int64_t array = 0;
+  int64_t offset = 0;
+  int64_t cta = 0;
+  int64_t cta_div = 1;
+  int64_t warp = 0;
+  int64_t lane = 0;
+  std::vector<int64_t> loop_coeffs;
+};
+
+struct GatherSpec {
+  int64_t div_val = 1;
+  int64_t mul_q = 0;
+  int64_t mul_r = 0;
+  IndexSpec index;
+};
+
+struct SlotSpec {
+  int64_t base = 0;
+  int64_t warp = 0;
+  int64_t loop = -1;
+  int64_t offset = 0;
+  int64_t mod = 1;
+};
+
 struct MemAccessSpec {
   int64_t bytes = 0;
+  bool lanes_is_idx = false;
   int64_t lanes = 0;
+  IndexSpec lanes_idx;
   int64_t offset = 0;
   int64_t cta = 0;
   int64_t warp = 0;
   int64_t lane = 0;
+  bool has_gather = false;
+  GatherSpec gather;
   std::vector<int64_t> loop_coeffs;
 };
 
@@ -110,8 +160,12 @@ struct OpSpec {
   std::vector<int32_t> deps;
   // Precomputed for Loop ops: distinct token slots defined inside this loop body.
   std::vector<int32_t> body_slots;
-  // Populated for Load/Store ops.
+  // Populated for dynamic Loop ops (kind == Loop && d == 1).
+  IndexSpec idx;
+  // Populated for Load/Store/CpAsync ops.
   MemAccessSpec mem;
+  // Populated for CpAsync and Panel* ops.
+  SlotSpec slot;
 };
 
 struct RoleSpec {
@@ -134,6 +188,7 @@ struct TemplateSpec {
   int64_t regs_per_thread = 0;
   int64_t static_smem = 0;
   int64_t dynamic_smem = 0;
+  int64_t panel_slots = 0;
   std::vector<RoleSpec> roles;
   std::vector<OpSpec> ops;
   OccupancyInfo occupancy;
@@ -147,10 +202,12 @@ struct GridSpec {
 };
 
 struct LoweredPlan {
+  int version = 3;
   Profile profile;
   MemoryProfile memory;
   bool graph_launch = false;
   std::vector<UnitSpec> units;
+  std::vector<ArraySpec> arrays;
   std::vector<BufferSpec> buffers;
   std::vector<TemplateSpec> templates;
   std::vector<GridSpec> grids;
@@ -166,9 +223,21 @@ bool compute_occupancy(const Profile& profile,
                        OccupancyInfo& out,
                        std::string& err);
 
-// Strictly parses and validates an andante.sm120.lowered.v3 stream or file.
+// Returns default arrays directory (parent directory of path, or "." if none).
+std::string default_arrays_dir(const std::string& lowered_path);
+
+// Strictly parses and validates an andante.sm120.lowered.v3 or v4 stream or file.
 // On failure, returns false and sets a one-line diagnostic in err.
+bool parse_lowered_stream(std::istream& in,
+                          const std::string& arrays_dir,
+                          LoweredPlan& out,
+                          std::string& err);
 bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err);
+
+bool parse_lowered_file(const std::string& path,
+                        const std::string& arrays_dir,
+                        LoweredPlan& out,
+                        std::string& err);
 bool parse_lowered_file(const std::string& path, LoweredPlan& out, std::string& err);
 
 }  // namespace andante::sm120
