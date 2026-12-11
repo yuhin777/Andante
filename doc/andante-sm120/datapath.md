@@ -40,7 +40,7 @@ Reserve capacity for multiple panels in flight independently of the two working 
 
 ## Arithmetic and exact selection
 
-The descriptor selects the scale layout, head order, dot and reduction rounding, stored logit and ID tiebreak. The four workload profiles use E2M1 index values with one UE8M0 scale per 32 features. Match each profile's casts, products, accumulation and final score. [Workload arithmetic](../workloads.md)
+The descriptor selects the scale layout, head order, dot and reduction rounding, stored logit and ID tiebreak. The cached-prefill workloads use E2M1 index values with one UE8M0 scale per 32 features. Match each profile's casts, products, accumulation and final score. [Workload arithmetic](../workloads.md)
 
 For each candidate, apply ReLU to each head's dot product and combine the results with the signed head weights. Follow the specified BF16 or FP32 reduction chains and round to the profile's stored score before ranking. Compare signed stored scores and then logical IDs. The implementation admits only verified arithmetic profiles.
 
