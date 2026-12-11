@@ -1,4 +1,4 @@
-"""Strict board profile loader and validator for andante.sm120.profile.v3."""
+"""Strict board profile loader and validator for andante.sm120.profile.v3 and v4."""
 
 from __future__ import annotations
 
@@ -8,19 +8,26 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-PROFILE_SCHEMA = "andante.sm120.profile.v3"
+PROFILE_SCHEMA_V3 = "andante.sm120.profile.v3"
+PROFILE_SCHEMA_V4 = "andante.sm120.profile.v4"
+PROFILE_SCHEMA = PROFILE_SCHEMA_V3
+PROFILE_SCHEMAS = frozenset({PROFILE_SCHEMA_V3, PROFILE_SCHEMA_V4})
+
 MAX_INT32 = (1 << 31) - 1
 MAX_BARRIERS_PER_CTA = 1024
+MAX_L1_SETS = 1024
+MAX_L1_WAYS = 32
 
 _ENTRY_KEYS = frozenset({"value", "unit", "source", "evidence"})
 _VALID_SOURCES = frozenset({"device_attribute", "probe", "fit", "assumption"})
-_UNIT_ENTRY_KEYS = frozenset({"scope", "count", "interval", "latency"})
+_UNIT_REQUIRED_KEYS = frozenset({"scope", "count", "interval", "latency"})
+_UNIT_ALLOWED_KEYS_V4 = _UNIT_REQUIRED_KEYS | frozenset({"resource"})
 _VALID_SCOPES = frozenset({"partition", "sm"})
 _VALID_ARBITRATION = frozenset({"oldest", "round_robin"})
 _VALID_L2_HASH = frozenset({"linear", "xor7"})
 
 # (expected_unit, kind, min_value, max_value)
-_PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
+_PROFILE_SPEC_V3: dict[str, tuple[str, str, int | None, int | None]] = {
     "core_mhz": ("MHz", "int", 100, 5000),
     "sms": ("count", "int", 1, MAX_INT32),
     "partitions_per_sm": ("count", "int", 1, MAX_INT32),
@@ -69,11 +76,24 @@ _PROFILE_SPEC: dict[str, tuple[str, str, int | None, int | None]] = {
     "dram_row_window": ("count", "int", 0, 1024),
 }
 
-_EXPECTED_PROFILE_KEYS = frozenset(_PROFILE_SPEC)
+_PROFILE_SPEC_V4_EXTRA: dict[str, tuple[str, str, int | None, int | None]] = {
+    "l1_smem_total_bytes": ("bytes", "int", 0, MAX_INT32),
+    "l1_sets": ("count", "int", 1, MAX_L1_SETS),
+    "l1_ways": ("count", "int", 1, MAX_L1_WAYS),
+    "l1_hit_cycles": ("cycles", "int", 1, MAX_INT32),
+}
+
+_PROFILE_SPEC_V4: dict[str, tuple[str, str, int | None, int | None]] = {
+    **_PROFILE_SPEC_V3,
+    **_PROFILE_SPEC_V4_EXTRA,
+}
+
+_EXPECTED_PROFILE_KEYS_V3 = frozenset(_PROFILE_SPEC_V3)
+_EXPECTED_PROFILE_KEYS_V4 = frozenset(_PROFILE_SPEC_V4)
 
 
 class ProfileError(ValueError):
-    """Raised when a board profile violates the andante.sm120.profile.v3 contract."""
+    """Raised when a board profile violates the andante.sm120.profile.v3 or v4 contract."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -141,11 +161,12 @@ class UnitSpec:
     count: int
     interval: int
     latency: int
+    resource: str | None = None
 
 
 @dataclass(frozen=True)
 class BoardProfile:
-    """Validated board profile matching andante.sm120.profile.v3."""
+    """Validated board profile matching andante.sm120.profile.v3 or v4."""
 
     core_mhz: int
     sms: int
@@ -195,6 +216,11 @@ class BoardProfile:
     dram_row_window: int
     raw: dict[str, Any]
     digest: str
+    schema: str = PROFILE_SCHEMA_V3
+    l1_smem_total_bytes: int = 0
+    l1_sets: int = 1
+    l1_ways: int = 1
+    l1_hit_cycles: int = 1
 
     @property
     def regs_per_partition(self) -> int:
@@ -209,15 +235,41 @@ class BoardProfile:
         """Map unit names to lowered integer unit indices (sorted by unit name)."""
         return {name: idx for idx, name in enumerate(self.sorted_unit_names())}
 
+    def effective_resource(self, unit_name: str) -> str:
+        """Return the effective shared-resource pool name for `unit_name`."""
+        spec = self.units[unit_name]
+        return spec.resource if spec.resource is not None else unit_name
 
-def _validate_units_table(raw_units: Any) -> dict[str, UnitSpec]:
+    def sorted_resource_names(self) -> tuple[str, ...]:
+        """Return effective resource pool names in deterministic sorted order."""
+        return tuple(sorted({self.effective_resource(name) for name in self.units}))
+
+    def resource_indices(self) -> dict[str, int]:
+        """Map effective resource pool names to lowered integer resource indices."""
+        return {name: idx for idx, name in enumerate(self.sorted_resource_names())}
+
+
+def _validate_units_table(raw_units: Any, *, is_v4: bool) -> dict[str, UnitSpec]:
     units_obj = _require_dict(raw_units, "profile['units'].value")
     parsed: dict[str, UnitSpec] = {}
+    resource_specs: dict[str, tuple[str, str, int]] = {}
     for uname, uspec in units_obj.items():
         if not isinstance(uname, str) or not uname:
             raise ProfileError(f"Invalid unit name {uname!r} in profile units table")
         spec_d = _require_dict(uspec, f"units[{uname!r}]")
-        _check_exact_keys(spec_d, _UNIT_ENTRY_KEYS, f"units[{uname!r}]")
+        if is_v4:
+            keys = set(spec_d)
+            missing = sorted(_UNIT_REQUIRED_KEYS - keys)
+            extra = sorted(keys - _UNIT_ALLOWED_KEYS_V4)
+            if missing or extra:
+                parts: list[str] = []
+                if missing:
+                    parts.append(f"missing entries {missing}")
+                if extra:
+                    parts.append(f"unknown entries {extra}")
+                raise ProfileError(f"Invalid keys in units[{uname!r}]: {', '.join(parts)}")
+        else:
+            _check_exact_keys(spec_d, _UNIT_REQUIRED_KEYS, f"units[{uname!r}]")
 
         scope = spec_d["scope"]
         if not isinstance(scope, str) or scope not in _VALID_SCOPES:
@@ -240,7 +292,34 @@ def _validate_units_table(raw_units: Any) -> dict[str, UnitSpec]:
                 f"Unit {uname!r} latency ({latency!r}) must be an integer in "
                 f"[{interval}, {MAX_INT32}]"
             )
-        parsed[uname] = UnitSpec(scope=scope, count=count, interval=interval, latency=latency)
+
+        if is_v4 and "resource" in spec_d:
+            resource = spec_d["resource"]
+            if not isinstance(resource, str) or not resource:
+                raise ProfileError(
+                    f"Unit {uname!r} resource must be a non-empty string, got {resource!r}"
+                )
+        else:
+            resource = uname
+
+        if resource in resource_specs:
+            first_unit, first_scope, first_count = resource_specs[resource]
+            if scope != first_scope or count != first_count:
+                raise ProfileError(
+                    f"Unit {uname!r} shares resource {resource!r} with unit {first_unit!r} "
+                    f"but declares (scope={scope!r}, count={count}) != "
+                    f"(scope={first_scope!r}, count={first_count})"
+                )
+        else:
+            resource_specs[resource] = (uname, scope, count)
+
+        parsed[uname] = UnitSpec(
+            scope=scope,
+            count=count,
+            interval=interval,
+            latency=latency,
+            resource=resource,
+        )
     return parsed
 
 
@@ -249,22 +328,28 @@ def _is_power_of_two(value: int) -> bool:
 
 
 def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
-    """Validate a decoded profile mapping against andante.sm120.profile.v3."""
+    """Validate a decoded profile mapping against andante.sm120.profile.v3 or v4."""
     if not isinstance(data, Mapping):
         raise ProfileError(f"Expected JSON object for profile, got {type(data).__name__}")
     profile_obj = dict(data)
     if "schema" not in profile_obj:
-        raise ProfileError(f"Missing 'schema' in profile; expected {PROFILE_SCHEMA!r}")
-    if profile_obj["schema"] != PROFILE_SCHEMA:
         raise ProfileError(
-            f"Unsupported profile schema {profile_obj['schema']!r}, expected {PROFILE_SCHEMA!r}"
+            f"Missing 'schema' in profile; expected one of {sorted(PROFILE_SCHEMAS)}"
         )
-    entries_obj = {k: v for k, v in profile_obj.items() if k != "schema"}
+    schema = profile_obj["schema"]
+    if schema not in PROFILE_SCHEMAS:
+        raise ProfileError(
+            f"Unsupported profile schema {schema!r}, expected one of {sorted(PROFILE_SCHEMAS)}"
+        )
+    is_v4 = schema == PROFILE_SCHEMA_V4
+    spec_table = _PROFILE_SPEC_V4 if is_v4 else _PROFILE_SPEC_V3
+    expected_keys = _EXPECTED_PROFILE_KEYS_V4 if is_v4 else _EXPECTED_PROFILE_KEYS_V3
 
-    _check_exact_keys(entries_obj, _EXPECTED_PROFILE_KEYS, "profile")
+    entries_obj = {k: v for k, v in profile_obj.items() if k != "schema"}
+    _check_exact_keys(entries_obj, expected_keys, "profile")
 
     values: dict[str, Any] = {}
-    for name, (expected_unit, kind, min_val, max_val) in _PROFILE_SPEC.items():
+    for name, (expected_unit, kind, min_val, max_val) in spec_table.items():
         entry = _require_dict(entries_obj[name], f"profile[{name!r}]")
         _check_exact_keys(entry, _ENTRY_KEYS, f"profile[{name!r}]")
 
@@ -309,7 +394,7 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
                 )
             values[name] = val
         elif kind == "table":
-            values[name] = _validate_units_table(val)
+            values[name] = _validate_units_table(val, is_v4=is_v4)
         else:
             raise AssertionError(f"Unhandled spec kind {kind!r}")
 
@@ -336,6 +421,10 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
     if not _is_power_of_two(values["dram_row_bytes"]):
         raise ProfileError(
             f"Profile entry 'dram_row_bytes' ({values['dram_row_bytes']}) must be a power of two"
+        )
+    if is_v4 and not _is_power_of_two(values["l1_sets"]):
+        raise ProfileError(
+            f"Profile entry 'l1_sets' ({values['l1_sets']}) must be a power of two"
         )
 
     digest_hex = canonical_digest(profile_obj)
@@ -388,6 +477,11 @@ def validate_profile(data: Mapping[str, Any]) -> BoardProfile:
         dram_row_window=values["dram_row_window"],
         raw=dict(profile_obj),
         digest=digest_hex,
+        schema=schema,
+        l1_smem_total_bytes=values["l1_smem_total_bytes"] if is_v4 else 0,
+        l1_sets=values["l1_sets"] if is_v4 else 1,
+        l1_ways=values["l1_ways"] if is_v4 else 1,
+        l1_hit_cycles=values["l1_hit_cycles"] if is_v4 else 1,
     )
 
 

@@ -9,12 +9,22 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Mapping
 
-from .ir.lower import LoweredPlan, format_lowered, lower_to_plan, ordered_template_ids
+from .ir.lower import (
+    LOWERED_SCHEMA_V5,
+    LoweredPlan,
+    format_lowered,
+    lower_to_plan,
+    ordered_template_ids,
+)
 from .ir.plan import ExecutionPlan, load_plan, occupancy
 from .ir.profile import BoardProfile, load_profile
 
-ENGINE_OUTPUT_SCHEMA = "andante.sm120.engine-output.v2"
-PREDICTION_SCHEMA = "andante.sm120.prediction.v2"
+ENGINE_OUTPUT_SCHEMA_V2 = "andante.sm120.engine-output.v2"
+ENGINE_OUTPUT_SCHEMA_V3 = "andante.sm120.engine-output.v3"
+ENGINE_OUTPUT_SCHEMA = ENGINE_OUTPUT_SCHEMA_V2
+PREDICTION_SCHEMA_V2 = "andante.sm120.prediction.v2"
+PREDICTION_SCHEMA_V3 = "andante.sm120.prediction.v3"
+PREDICTION_SCHEMA = PREDICTION_SCHEMA_V2
 
 _ENGINE_OUTPUT_KEYS = frozenset(
     {"schema", "cycles", "grids", "templates", "ctas_per_sm", "peak_resident_ctas", "memory"}
@@ -31,7 +41,7 @@ _STALL_ORDER = (
     "issue_slot",
 )
 _STALL_KEYS = frozenset(_STALL_ORDER)
-_MEMORY_ORDER = (
+_MEMORY_ORDER_V2 = (
     "useful_bytes",
     "load_sectors",
     "store_sectors",
@@ -42,7 +52,9 @@ _MEMORY_ORDER = (
     "dram_read_sectors",
     "dram_write_sectors",
 )
-_MEMORY_KEYS = frozenset(_MEMORY_ORDER)
+_MEMORY_ORDER_V3 = ("l1_hits", "l1_merges", "l1_misses", *_MEMORY_ORDER_V2)
+_MEMORY_KEYS_V2 = frozenset(_MEMORY_ORDER_V2)
+_MEMORY_KEYS_V3 = frozenset(_MEMORY_ORDER_V3)
 _LIMIT_NAMES = frozenset({"blocks", "warps", "regs", "smem"})
 
 DEFAULT_RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
@@ -141,9 +153,13 @@ def _validate_engine_output(
         raise EngineError(f"Engine output must be a JSON object, got {type(data).__name__}")
     if set(data) != _ENGINE_OUTPUT_KEYS:
         raise EngineError(f"Unexpected keys in engine output: {sorted(data)}")
-    if data["schema"] != ENGINE_OUTPUT_SCHEMA:
+    is_v5 = lowered.schema == LOWERED_SCHEMA_V5
+    expected_out_schema = (
+        ENGINE_OUTPUT_SCHEMA_V3 if is_v5 else ENGINE_OUTPUT_SCHEMA_V2
+    )
+    if data["schema"] != expected_out_schema:
         raise EngineError(
-            f"Unsupported engine output schema {data['schema']!r}, expected {ENGINE_OUTPUT_SCHEMA!r}"
+            f"Unsupported engine output schema {data['schema']!r}, expected {expected_out_schema!r}"
         )
 
     cycles = _require_nonneg_int(data["cycles"], "engine.cycles")
@@ -199,12 +215,14 @@ def _validate_engine_output(
         data["peak_resident_ctas"], "engine.peak_resident_ctas"
     )
 
+    memory_order = _MEMORY_ORDER_V3 if is_v5 else _MEMORY_ORDER_V2
+    memory_keys = _MEMORY_KEYS_V3 if is_v5 else _MEMORY_KEYS_V2
     memory = data["memory"]
-    if not isinstance(memory, dict) or set(memory) != _MEMORY_KEYS:
+    if not isinstance(memory, dict) or set(memory) != memory_keys:
         raise EngineError("Invalid engine output 'memory' keys")
     norm_memory = {
         key: _require_nonneg_int(memory[key], f"engine.memory.{key}")
-        for key in _MEMORY_ORDER
+        for key in memory_order
     }
 
     return {
@@ -239,7 +257,7 @@ def predict_plan(
     engine_path: str | Path | None = None,
     arrays_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Validate, lower, run the SM120 C++ engine and return andante.sm120.prediction.v2."""
+    """Validate, lower, run the SM120 C++ engine and return prediction.v2 or prediction.v3."""
     prof = load_profile(profile)
     exec_plan = load_plan(plan, profile=prof, arrays_dir=arrays_dir)
     lowered = lower_to_plan(exec_plan, prof, arrays_dir=arrays_dir)
@@ -278,8 +296,13 @@ def predict_plan(
     cycles = engine_out["cycles"]
     microseconds = cycles / prof.core_mhz
 
+    pred_schema = (
+        PREDICTION_SCHEMA_V3
+        if lowered.schema == LOWERED_SCHEMA_V5
+        else PREDICTION_SCHEMA_V2
+    )
     return {
-        "schema": PREDICTION_SCHEMA,
+        "schema": pred_schema,
         "plan_sha256": exec_plan.digest,
         "profile_sha256": prof.digest,
         "lowered_sha256": lowered_sha256,

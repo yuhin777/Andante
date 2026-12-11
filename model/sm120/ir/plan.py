@@ -1,4 +1,4 @@
-"""Strict execution plan validator and admission/occupancy arithmetic for andante.sm120.plan.v3 and v4."""
+"""Strict execution plan validator and admission/occupancy arithmetic for andante.sm120.plan.v3, v4 and v5."""
 
 from __future__ import annotations
 
@@ -13,12 +13,13 @@ import stat
 import sys
 from typing import Any, Mapping, Union
 
-from .profile import BoardProfile, canonical_digest, load_profile
+from .profile import PROFILE_SCHEMA_V4, BoardProfile, canonical_digest, load_profile
 
 PLAN_SCHEMA_V3 = "andante.sm120.plan.v3"
 PLAN_SCHEMA_V4 = "andante.sm120.plan.v4"
+PLAN_SCHEMA_V5 = "andante.sm120.plan.v5"
 PLAN_SCHEMA = PLAN_SCHEMA_V3
-PLAN_SCHEMAS = frozenset({PLAN_SCHEMA_V3, PLAN_SCHEMA_V4})
+PLAN_SCHEMAS = frozenset({PLAN_SCHEMA_V3, PLAN_SCHEMA_V4, PLAN_SCHEMA_V5})
 
 MAX_INT32 = (1 << 31) - 1
 MAX_ADDR = 1 << 47
@@ -26,8 +27,10 @@ BUFFER_ALIGN = 256
 MAX_PANEL_SLOTS = 1024
 MAX_SLOT_MOD = 1024
 VALID_ACCESS_BYTES = frozenset({1, 2, 4, 8, 16})
+VALID_ATOMIC_BYTES = frozenset({4, 8})
 VALID_CP_ASYNC_BULK_BYTES = frozenset(range(32, 1025, 32))
 VALID_ARRAY_DTYPES = frozenset({"int32", "int64"})
+VALID_LOAD_CACHES = frozenset({"cg", "ca"})
 
 _PLAN_KEYS_V3 = frozenset({"schema", "labels", "interval", "buffers", "templates", "grids"})
 _PLAN_KEYS_V4 = frozenset(
@@ -46,25 +49,33 @@ _ROLE_KEYS = frozenset({"warps", "program"})
 _GRID_KEYS = frozenset({"id", "stream", "after", "template", "ctas"})
 
 _ISSUE_KEYS = frozenset({"op", "unit", "n", "after", "token"})
+_SHUFFLE_KEYS = frozenset({"op", "unit", "n", "after", "token"})
 _WAIT_KEYS = frozenset({"op", "tokens"})
 _BARRIER_KEYS = frozenset({"op", "id", "warps"})
 _LOOP_KEYS = frozenset({"op", "count", "body"})
 _MEM_OP_KEYS = frozenset(
     {"op", "unit", "buffer", "bytes", "lanes", "address", "after", "token"}
 )
+_LOAD_KEYS_V5 = _MEM_OP_KEYS | frozenset({"cache"})
 _CP_ASYNC_KEYS = frozenset(
     {"op", "unit", "buffer", "bytes", "lanes", "address", "slot", "after", "token"}
+)
+_SMEM_OP_KEYS = frozenset(
+    {"op", "unit", "bytes", "lanes", "n", "address", "after", "token"}
 )
 _PANEL_SLOT_OP_KEYS = frozenset({"op", "slot"})
 _PANEL_COMMIT_KEYS = frozenset({"op", "slot", "producers", "readers"})
 _ADDRESS_KEYS_V3 = frozenset({"offset", "cta", "warp", "lane", "loop"})
 _ADDRESS_KEYS_V4 = frozenset({"offset", "cta", "warp", "lane", "loop", "gather"})
+_SMEM_ADDRESS_KEYS = frozenset({"offset", "warp", "lane", "loop"})
 _GATHER_KEYS = frozenset({"div", "mul_q", "mul_r", "index"})
 _INDEX_KEYS = frozenset({"array", "offset", "cta", "cta_div", "warp", "lane", "loop"})
 _SLOT_KEYS = frozenset({"base", "warp", "loop", "offset", "mod"})
 
-UNSUPPORTED_OPS_ALWAYS = frozenset({"atomic", "shuffle", "shared_load", "shared_store"})
-UNSUPPORTED_OPS_V3 = UNSUPPORTED_OPS_ALWAYS | frozenset(
+UNSUPPORTED_OPS_V5: frozenset[str] = frozenset()
+UNSUPPORTED_OPS_V4 = frozenset({"atomic", "shuffle", "shared_load", "shared_store"})
+UNSUPPORTED_OPS_ALWAYS = UNSUPPORTED_OPS_V4
+UNSUPPORTED_OPS_V3 = UNSUPPORTED_OPS_V4 | frozenset(
     {"cp_async", "panel_acquire", "panel_commit", "panel_wait", "panel_release"}
 )
 UNSUPPORTED_OPS = UNSUPPORTED_OPS_V3
@@ -93,7 +104,7 @@ _ARRAY_DTYPES: dict[str, _ArrayDTypeInfo] = {
 
 
 class PlanError(ValueError):
-    """Raised when an execution plan violates the andante.sm120.plan.v3 or v4 contract."""
+    """Raised when an execution plan violates the andante.sm120.plan.v3, v4 or v5 contract."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -331,6 +342,16 @@ class AddressSpec:
 
 
 @dataclass(frozen=True)
+class SharedAddressSpec:
+    """Affine per-thread shared memory address specification."""
+
+    offset: int
+    warp: int
+    lane: int
+    loop: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class IssueOp:
     """Issue instruction groups to a hardware unit."""
 
@@ -374,6 +395,7 @@ class LoadOp:
     address: AddressSpec
     after: tuple[str, ...]
     token: str | None
+    cache: str = "cg"
 
 
 @dataclass(frozen=True)
@@ -433,6 +455,55 @@ class PanelReleaseOp:
     slot: SlotSpec
 
 
+@dataclass(frozen=True)
+class ShuffleOp:
+    """Warp shuffle instruction groups dispatched to a hardware unit (v5)."""
+
+    unit: str
+    n: int
+    after: tuple[str, ...]
+    token: str | None
+
+
+@dataclass(frozen=True)
+class SharedLoadOp:
+    """Shared-memory load instruction with 32-bank conflict serialization (v5)."""
+
+    unit: str
+    bytes: int
+    lanes: Union[int, IndexSpec]
+    n: int
+    address: SharedAddressSpec
+    after: tuple[str, ...]
+    token: str | None
+
+
+@dataclass(frozen=True)
+class SharedStoreOp:
+    """Shared-memory store instruction with 32-bank conflict serialization (v5)."""
+
+    unit: str
+    bytes: int
+    lanes: Union[int, IndexSpec]
+    n: int
+    address: SharedAddressSpec
+    after: tuple[str, ...]
+    token: str | None
+
+
+@dataclass(frozen=True)
+class AtomicOp:
+    """Shared-memory atomic instruction with 32-bank conflict serialization (v5)."""
+
+    unit: str
+    bytes: int
+    lanes: Union[int, IndexSpec]
+    n: int
+    address: SharedAddressSpec
+    after: tuple[str, ...]
+    token: str | None
+
+
 PlanOp = Union[
     IssueOp,
     WaitOp,
@@ -445,6 +516,10 @@ PlanOp = Union[
     PanelCommitOp,
     PanelWaitOp,
     PanelReleaseOp,
+    ShuffleOp,
+    SharedLoadOp,
+    SharedStoreOp,
+    AtomicOp,
 ]
 
 
@@ -489,7 +564,7 @@ class IntervalSpec:
 
 @dataclass(frozen=True)
 class ExecutionPlan:
-    """Validated execution plan matching andante.sm120.plan.v3 or v4."""
+    """Validated execution plan matching andante.sm120.plan.v3, v4 or v5."""
 
     labels: dict[str, Any]
     interval: IntervalSpec
@@ -733,21 +808,20 @@ def _parse_gather(
     return GatherSpec(div=div_val, mul_q=mul_q, mul_r=mul_r, index=index)
 
 
-def _parse_address(
+def _parse_affine_address_fields(
     raw_addr: Any,
     *,
+    scalar_fields: tuple[str, ...],
+    expected_keys: frozenset[str],
     align_bytes: int,
     enclosing_depth: int,
-    is_v4: bool,
-    arrays: Mapping[str, ArraySpec],
     location: str,
-) -> AddressSpec:
+) -> tuple[dict[str, Any], dict[str, int], tuple[int, ...]]:
     addr_obj = _require_dict(raw_addr, f"{location}.address")
-    expected_keys = _ADDRESS_KEYS_V4 if is_v4 else _ADDRESS_KEYS_V3
     _check_exact_keys(addr_obj, expected_keys, f"{location}.address")
 
     parsed_scalars: dict[str, int] = {}
-    for field_name in ("offset", "cta", "warp", "lane"):
+    for field_name in scalar_fields:
         val = _require_int(
             addr_obj[field_name],
             f"{location}.address.{field_name}",
@@ -780,6 +854,28 @@ def _parse_address(
             )
         loop_coefs.append(coef)
 
+    return addr_obj, parsed_scalars, tuple(loop_coefs)
+
+
+def _parse_address(
+    raw_addr: Any,
+    *,
+    align_bytes: int,
+    enclosing_depth: int,
+    is_v4: bool,
+    arrays: Mapping[str, ArraySpec],
+    location: str,
+) -> AddressSpec:
+    expected_keys = _ADDRESS_KEYS_V4 if is_v4 else _ADDRESS_KEYS_V3
+    addr_obj, parsed_scalars, loop_coefs = _parse_affine_address_fields(
+        raw_addr,
+        scalar_fields=("offset", "cta", "warp", "lane"),
+        expected_keys=expected_keys,
+        align_bytes=align_bytes,
+        enclosing_depth=enclosing_depth,
+        location=location,
+    )
+
     gather: GatherSpec | None = None
     if is_v4:
         gather = _parse_gather(
@@ -795,8 +891,31 @@ def _parse_address(
         cta=parsed_scalars["cta"],
         warp=parsed_scalars["warp"],
         lane=parsed_scalars["lane"],
-        loop=tuple(loop_coefs),
+        loop=loop_coefs,
         gather=gather,
+    )
+
+
+def _parse_shared_address(
+    raw_addr: Any,
+    *,
+    align_bytes: int,
+    enclosing_depth: int,
+    location: str,
+) -> SharedAddressSpec:
+    _, parsed_scalars, loop_coefs = _parse_affine_address_fields(
+        raw_addr,
+        scalar_fields=("offset", "warp", "lane"),
+        expected_keys=_SMEM_ADDRESS_KEYS,
+        align_bytes=align_bytes,
+        enclosing_depth=enclosing_depth,
+        location=location,
+    )
+    return SharedAddressSpec(
+        offset=parsed_scalars["offset"],
+        warp=parsed_scalars["warp"],
+        lane=parsed_scalars["lane"],
+        loop=loop_coefs,
     )
 
 
@@ -839,7 +958,7 @@ def _parse_program(
     role_first_warp: int,
     role_warps: int,
     panel_slots: int,
-    is_v4: bool,
+    plan_version: int,
     arrays: Mapping[str, ArraySpec],
     buffers: Mapping[str, BufferSpec],
     scopes: list[set[str]],
@@ -848,7 +967,14 @@ def _parse_program(
     prefix: str = "",
 ) -> tuple[PlanOp, ...]:
     ops_list = _require_list(raw_ops, f"template {tid} role {role_idx} program")
-    unsupported = UNSUPPORTED_OPS_ALWAYS if is_v4 else UNSUPPORTED_OPS_V3
+    is_v4_or_v5 = plan_version >= 4
+    is_v5 = plan_version == 5
+    if plan_version == 3:
+        unsupported = UNSUPPORTED_OPS_V3
+    elif plan_version == 4:
+        unsupported = UNSUPPORTED_OPS_V4
+    else:
+        unsupported = UNSUPPORTED_OPS_V5
     parsed: list[PlanOp] = []
     for idx, raw_op in enumerate(ops_list):
         op_path = f"{prefix}.body[{idx}]" if prefix else str(idx)
@@ -861,8 +987,9 @@ def _parse_program(
         if op_name in unsupported:
             raise PlanError(f"unsupported operation {op_name} at {location}")
 
-        if op_name == "issue":
-            _check_exact_keys(op_obj, _ISSUE_KEYS, location)
+        if op_name in ("issue", "shuffle"):
+            expected_keys = _SHUFFLE_KEYS if op_name == "shuffle" else _ISSUE_KEYS
+            _check_exact_keys(op_obj, expected_keys, location)
             unit = _require_nonempty_str(op_obj["unit"], f"{location}.unit")
             n = _require_int(op_obj["n"], f"{location}.n", minimum=1)
             after = _parse_token_ref_list(
@@ -873,9 +1000,15 @@ def _parse_program(
                 field_name="after",
             )
             token = _parse_token_def(op_obj["token"], scopes=scopes, location=location)
-            parsed.append(IssueOp(unit=unit, n=n, after=after, token=token))
+            op_cls = ShuffleOp if op_name == "shuffle" else IssueOp
+            parsed.append(op_cls(unit=unit, n=n, after=after, token=token))
         elif op_name in ("load", "store", "cp_async"):
-            expected_keys = _CP_ASYNC_KEYS if op_name == "cp_async" else _MEM_OP_KEYS
+            if op_name == "cp_async":
+                expected_keys = _CP_ASYNC_KEYS
+            elif op_name == "load" and is_v5:
+                expected_keys = _LOAD_KEYS_V5
+            else:
+                expected_keys = _MEM_OP_KEYS
             _check_exact_keys(op_obj, expected_keys, location)
             if op_name == "cp_async" and panel_slots < 1:
                 raise PlanError(
@@ -907,9 +1040,19 @@ def _parse_program(
                     f"expected one of {sorted(VALID_ACCESS_BYTES)}"
                 )
 
+            cache = "cg"
+            if op_name == "load" and is_v5:
+                raw_cache = op_obj["cache"]
+                if type(raw_cache) is not str or raw_cache not in VALID_LOAD_CACHES:
+                    raise PlanError(
+                        f"Invalid load cache {raw_cache!r} at {location}; "
+                        f"expected one of {sorted(VALID_LOAD_CACHES)}"
+                    )
+                cache = raw_cache
+
             lanes = _parse_lanes(
                 op_obj["lanes"],
-                is_v4=is_v4,
+                is_v4=is_v4_or_v5,
                 max_static_lanes=max_static_lanes,
                 arrays=arrays,
                 enclosing_depth=loop_depth,
@@ -919,7 +1062,7 @@ def _parse_program(
                 op_obj["address"],
                 align_bytes=align_bytes,
                 enclosing_depth=loop_depth,
-                is_v4=is_v4,
+                is_v4=is_v4_or_v5,
                 arrays=arrays,
                 location=location,
             )
@@ -951,6 +1094,7 @@ def _parse_program(
                         address=address,
                         after=after,
                         token=token,
+                        cache=cache,
                     )
                 )
             elif op_name == "store":
@@ -975,6 +1119,75 @@ def _parse_program(
                         lanes=lanes,
                         address=address,
                         slot=slot,
+                        after=after,
+                        token=token,
+                    )
+                )
+        elif op_name in ("shared_load", "shared_store", "atomic"):
+            _check_exact_keys(op_obj, _SMEM_OP_KEYS, location)
+            unit = _require_nonempty_str(op_obj["unit"], f"{location}.unit")
+            acc_bytes = op_obj["bytes"]
+            allowed_bytes = VALID_ATOMIC_BYTES if op_name == "atomic" else VALID_ACCESS_BYTES
+            if type(acc_bytes) is not int or acc_bytes not in allowed_bytes:
+                raise PlanError(
+                    f"Invalid {op_name} width bytes={acc_bytes!r} at {location}; "
+                    f"expected one of {sorted(allowed_bytes)}"
+                )
+            lanes = _parse_lanes(
+                op_obj["lanes"],
+                is_v4=True,
+                max_static_lanes=32,
+                arrays=arrays,
+                enclosing_depth=loop_depth,
+                location=location,
+            )
+            n = _require_int(op_obj["n"], f"{location}.n", minimum=1)
+            address_smem = _parse_shared_address(
+                op_obj["address"],
+                align_bytes=acc_bytes,
+                enclosing_depth=loop_depth,
+                location=location,
+            )
+            after = _parse_token_ref_list(
+                op_obj["after"],
+                scopes=scopes,
+                allow_empty=True,
+                location=location,
+                field_name="after",
+            )
+            token = _parse_token_def(op_obj["token"], scopes=scopes, location=location)
+            if op_name == "shared_load":
+                parsed.append(
+                    SharedLoadOp(
+                        unit=unit,
+                        bytes=acc_bytes,
+                        lanes=lanes,
+                        n=n,
+                        address=address_smem,
+                        after=after,
+                        token=token,
+                    )
+                )
+            elif op_name == "shared_store":
+                parsed.append(
+                    SharedStoreOp(
+                        unit=unit,
+                        bytes=acc_bytes,
+                        lanes=lanes,
+                        n=n,
+                        address=address_smem,
+                        after=after,
+                        token=token,
+                    )
+                )
+            else:
+                parsed.append(
+                    AtomicOp(
+                        unit=unit,
+                        bytes=acc_bytes,
+                        lanes=lanes,
+                        n=n,
+                        address=address_smem,
                         after=after,
                         token=token,
                     )
@@ -1004,7 +1217,7 @@ def _parse_program(
             _check_exact_keys(op_obj, _LOOP_KEYS, location)
             raw_count = op_obj["count"]
             count: Union[int, IndexSpec]
-            if is_v4:
+            if is_v4_or_v5:
                 if type(raw_count) is int:
                     count = _require_int(raw_count, f"{location}.count", minimum=0)
                 elif isinstance(raw_count, dict):
@@ -1032,7 +1245,7 @@ def _parse_program(
                     role_first_warp=role_first_warp,
                     role_warps=role_warps,
                     panel_slots=panel_slots,
-                    is_v4=is_v4,
+                    plan_version=plan_version,
                     arrays=arrays,
                     buffers=buffers,
                     scopes=scopes,
@@ -1169,6 +1382,29 @@ def _gather_max_offset(div_val: int, mul_q: int, mul_r: int, max_val: int | None
     return ans
 
 
+def _shared_min_addr(
+    *,
+    offset: int,
+    warp: int,
+    lane: int,
+    loop: tuple[int, ...],
+    role_first_warp: int,
+    role_warps: int,
+    lanes: int,
+    loop_counts: tuple[int, ...],
+) -> int:
+    lo = offset
+    terms = [
+        (warp, role_first_warp, role_first_warp + role_warps - 1),
+        (lane, 0, lanes - 1),
+    ]
+    for coef, count in zip(loop, loop_counts):
+        terms.append((coef, 0, count - 1))
+    for coef, v_min, v_max in terms:
+        lo += coef * v_min if coef >= 0 else coef * v_max
+    return lo
+
+
 def _affine_extrema(
     addr: AddressSpec,
     *,
@@ -1293,6 +1529,53 @@ def _check_mem_bounds_in_ops(
                 raise PlanError(
                     f"Address upper bound {hi + op.bytes} (max start {hi} + bytes {op.bytes}) "
                     f"exceeds buffer {op.buffer!r} end {buf.base + buf.bytes} at {location}"
+                )
+        elif isinstance(op, (SharedLoadOp, SharedStoreOp, AtomicOp)):
+            if not static_reachable:
+                continue
+            if isinstance(op.lanes, IndexSpec):
+                lanes_arr = arrays[op.lanes.array]
+                _check_index_bounds(
+                    offset=op.lanes.offset,
+                    cta=op.lanes.cta,
+                    cta_div=op.lanes.cta_div,
+                    warp=op.lanes.warp,
+                    lane=op.lanes.lane,
+                    loop=op.lanes.loop,
+                    numel=lanes_arr.numel,
+                    max_ctas=max_ctas,
+                    role_first_warp=role_first_warp,
+                    role_warps=role_warps,
+                    max_lanes=0,
+                    loop_counts=loop_counts,
+                    array_label=repr(op.lanes.array),
+                    location=f"{location}.lanes",
+                    err_cls=PlanError,
+                )
+                max_lanes = (
+                    0
+                    if lanes_arr.max_val is None
+                    else min(32, max(0, lanes_arr.max_val))
+                )
+            else:
+                max_lanes = op.lanes
+
+            if max_lanes == 0:
+                continue
+
+            lo = _shared_min_addr(
+                offset=op.address.offset,
+                warp=op.address.warp,
+                lane=op.address.lane,
+                loop=op.address.loop,
+                role_first_warp=role_first_warp,
+                role_warps=role_warps,
+                lanes=max_lanes,
+                loop_counts=loop_counts,
+            )
+            if lo < 0:
+                raise PlanError(
+                    f"Shared memory address lower bound {lo} is negative at {location}"
                 )
         elif isinstance(op, LoopOp):
             if isinstance(op.count, IndexSpec):
@@ -1505,13 +1788,36 @@ def _validate_ops_against_profile(
     for idx, op in enumerate(ops):
         op_path = f"{prefix}.body[{idx}]" if prefix else str(idx)
         location = f"template {tid} role {role_idx} op {op_path}"
-        if isinstance(op, (IssueOp, LoadOp, StoreOp, CpAsyncOp)):
+        if isinstance(
+            op,
+            (
+                IssueOp,
+                LoadOp,
+                StoreOp,
+                CpAsyncOp,
+                ShuffleOp,
+                SharedLoadOp,
+                SharedStoreOp,
+                AtomicOp,
+            ),
+        ):
             if op.unit not in prof.units:
                 raise PlanError(f"Unknown unit {op.unit!r} at {location}")
             if isinstance(op, CpAsyncOp) and panel_slots < 1:
                 raise PlanError(
                     f"cp_async requires template {tid!r} panel_slots >= 1 at {location}"
                 )
+            if isinstance(op, LoadOp) and op.cache == "ca":
+                if prof.schema != PROFILE_SCHEMA_V4:
+                    raise PlanError(
+                        f"load with cache='ca' requires {PROFILE_SCHEMA_V4!r} profile, "
+                        f"got {prof.schema!r} at {location}"
+                    )
+                if prof.l1_smem_total_bytes <= 0:
+                    raise PlanError(
+                        f"load with cache='ca' requires l1_smem_total_bytes > 0 "
+                        f"(got {prof.l1_smem_total_bytes}) at {location}"
+                    )
         elif isinstance(op, BarrierOp):
             if op.id >= prof.barriers_per_cta:
                 raise PlanError(
@@ -1698,7 +2004,7 @@ def validate_plan(
     profile: BoardProfile | Mapping[str, Any] | None = None,
     arrays_dir: str | Path | None = None,
 ) -> ExecutionPlan:
-    """Validate a decoded plan mapping against andante.sm120.plan.v3 or v4 (and optionally a profile)."""
+    """Validate a decoded plan mapping against andante.sm120.plan.v3, v4 or v5 (and optionally a profile)."""
     if not isinstance(data, Mapping):
         raise PlanError(f"Expected JSON object for plan, got {type(data).__name__}")
     plan_obj = dict(data)
@@ -1709,8 +2015,14 @@ def validate_plan(
         raise PlanError(
             f"Unsupported plan schema {schema!r}, expected one of {sorted(PLAN_SCHEMAS)}"
         )
-    is_v4 = schema == PLAN_SCHEMA_V4
-    _check_exact_keys(plan_obj, _PLAN_KEYS_V4 if is_v4 else _PLAN_KEYS_V3, "plan")
+    if schema == PLAN_SCHEMA_V3:
+        plan_version = 3
+    elif schema == PLAN_SCHEMA_V4:
+        plan_version = 4
+    else:
+        plan_version = 5
+    is_v4_or_v5 = plan_version >= 4
+    _check_exact_keys(plan_obj, _PLAN_KEYS_V4 if is_v4_or_v5 else _PLAN_KEYS_V3, "plan")
 
     labels = _require_dict(plan_obj["labels"], "plan.labels")
     try:
@@ -1720,14 +2032,14 @@ def validate_plan(
 
     interval = _validate_interval(plan_obj["interval"])
     resolved_arrays_dir = _normalize_arrays_dir(arrays_dir, err_cls=PlanError)
-    arrays = _validate_arrays(plan_obj["arrays"], resolved_arrays_dir) if is_v4 else {}
+    arrays = _validate_arrays(plan_obj["arrays"], resolved_arrays_dir) if is_v4_or_v5 else {}
     buffers = _validate_buffers(plan_obj["buffers"])
 
     raw_templates = _require_dict(plan_obj["templates"], "plan.templates")
     if not raw_templates:
         raise PlanError("Plan must define at least one template")
 
-    expected_tmpl_keys = _TEMPLATE_KEYS_V4 if is_v4 else _TEMPLATE_KEYS_V3
+    expected_tmpl_keys = _TEMPLATE_KEYS_V4 if is_v4_or_v5 else _TEMPLATE_KEYS_V3
     templates: dict[str, TemplateSpec] = {}
     for tid, raw_tmpl in raw_templates.items():
         tid_s = _require_nonempty_str(tid, "template ID")
@@ -1751,7 +2063,7 @@ def validate_plan(
                 minimum=0,
                 maximum=MAX_PANEL_SLOTS,
             )
-            if is_v4
+            if is_v4_or_v5
             else 0
         )
 
@@ -1774,7 +2086,7 @@ def validate_plan(
                 role_first_warp=first_warp,
                 role_warps=warps,
                 panel_slots=panel_slots,
-                is_v4=is_v4,
+                plan_version=plan_version,
                 arrays=arrays,
                 buffers=buffers,
                 scopes=[set()],
@@ -1784,7 +2096,7 @@ def validate_plan(
             roles.append(RoleSpec(warps=warps, program=program))
             first_warp += warps
 
-        if is_v4:
+        if is_v4_or_v5:
             for role_idx, role in enumerate(roles):
                 _check_template_panel_commit_warps(
                     role.program, tid=tid_s, role_idx=role_idx, cta_warps=first_warp

@@ -40,7 +40,19 @@ from .. import (
     validate_profile,
 )
 from .. import predict as predict_mod
-from ..predict import DEFAULT_BUILD_SCRIPT, DEFAULT_ENGINE_PATH
+from ..ir import (
+    LOWERED_SCHEMA_V4,
+    LOWERED_SCHEMA_V5,
+    PLAN_SCHEMA_V4,
+    PLAN_SCHEMA_V5,
+    PROFILE_SCHEMA_V4,
+)
+from ..predict import (
+    DEFAULT_BUILD_SCRIPT,
+    DEFAULT_ENGINE_PATH,
+    ENGINE_OUTPUT_SCHEMA_V3,
+    PREDICTION_SCHEMA_V3,
+)
 
 
 def _entry(value: object, unit: str, source: str = "assumption", evidence: str = "") -> dict[str, object]:
@@ -1821,6 +1833,355 @@ class TestPredictAndCLI(unittest.TestCase):
         self.assertEqual(pred["schema"], PREDICTION_SCHEMA)
         self.assertGreater(pred["cycles"], 0)
         self.assertEqual(pred["microseconds"], pred["cycles"] / 2500)
+
+
+class TestV4ProfileAndV5PlanValidation(unittest.TestCase):
+    def _make_v4_profile(self) -> dict[str, object]:
+        prof = copy.deepcopy(make_test_profile())
+        prof["schema"] = PROFILE_SCHEMA_V4
+        prof["l1_smem_total_bytes"] = _entry(131072, "bytes")
+        prof["l1_sets"] = _entry(64, "count")
+        prof["l1_ways"] = _entry(4, "count")
+        prof["l1_hit_cycles"] = _entry(28, "cycles")
+        units = prof["units"]["value"]
+        units["ldst"] = {
+            "scope": "partition",
+            "count": 1,
+            "interval": 1,
+            "latency": 4,
+            "resource": "lsu",
+        }
+        units["smem"] = {
+            "scope": "partition",
+            "count": 1,
+            "interval": 2,
+            "latency": 8,
+            "resource": "lsu",
+        }
+        return prof
+
+    def _make_v4_plan(self) -> dict[str, object]:
+        plan = copy.deepcopy(make_memory_plan())
+        plan["schema"] = PLAN_SCHEMA_V4
+        plan["arrays"] = {}
+        plan["templates"]["t_mem"]["panel_slots"] = 0
+        for role in plan["templates"]["t_mem"]["roles"]:
+            for op in role["program"]:
+                if op["op"] == "loop":
+                    for sub in op["body"]:
+                        sub["address"]["gather"] = None
+                elif op["op"] in ("load", "store"):
+                    op["address"]["gather"] = None
+        return plan
+
+    def _make_v5_plan(self, *, cache: str = "cg") -> dict[str, object]:
+        return {
+            "schema": PLAN_SCHEMA_V5,
+            "labels": {"workload": "v5-check"},
+            "interval": {"graph_launch": False},
+            "arrays": {},
+            "buffers": {"src": {"base": 4096, "bytes": 4096}},
+            "templates": {
+                "t_v5": {
+                    "threads": 64,
+                    "regs_per_thread": 32,
+                    "static_smem": 256,
+                    "dynamic_smem": 0,
+                    "panel_slots": 0,
+                    "roles": [
+                        {
+                            "warps": 1,
+                            "program": [
+                                {
+                                    "op": "load",
+                                    "unit": "fma",
+                                    "buffer": "src",
+                                    "bytes": 4,
+                                    "cache": cache,
+                                    "lanes": 32,
+                                    "address": {
+                                        "offset": 0,
+                                        "cta": 256,
+                                        "warp": 128,
+                                        "lane": 4,
+                                        "loop": [],
+                                        "gather": None,
+                                    },
+                                    "after": [],
+                                    "token": "gld",
+                                },
+                                {
+                                    "op": "shuffle",
+                                    "unit": "fma",
+                                    "n": 2,
+                                    "after": ["gld"],
+                                    "token": "shf",
+                                },
+                                {
+                                    "op": "shared_load",
+                                    "unit": "fma",
+                                    "bytes": 4,
+                                    "lanes": 32,
+                                    "n": 1,
+                                    "address": {
+                                        "offset": 0,
+                                        "warp": 128,
+                                        "lane": 4,
+                                        "loop": [],
+                                    },
+                                    "after": ["shf"],
+                                    "token": "sld",
+                                },
+                                {
+                                    "op": "atomic",
+                                    "unit": "special",
+                                    "bytes": 8,
+                                    "lanes": 4,
+                                    "n": 1,
+                                    "address": {
+                                        "offset": 64,
+                                        "warp": 0,
+                                        "lane": 8,
+                                        "loop": [],
+                                    },
+                                    "after": ["sld"],
+                                    "token": None,
+                                },
+                            ],
+                        },
+                        {"warps": 1, "program": []},
+                    ],
+                }
+            },
+            "grids": [{"id": "g0", "stream": 0, "after": [], "template": "t_v5", "ctas": 2}],
+        }
+
+    def test_profile_v4_shared_resource_and_l1_validation(self):
+        prof_v4 = self._make_v4_profile()
+        parsed = validate_profile(prof_v4)
+        self.assertEqual(parsed.schema, PROFILE_SCHEMA_V4)
+        self.assertEqual(parsed.resource_indices(), {"fma": 0, "lsu": 1, "special": 2, "tensor": 3})
+
+        bad_scope = copy.deepcopy(prof_v4)
+        bad_scope["units"]["value"]["smem"]["scope"] = "sm"
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_scope)
+        self.assertIn("lsu", str(cm.exception))
+        self.assertIn("scope", str(cm.exception))
+
+        bad_count = copy.deepcopy(prof_v4)
+        bad_count["units"]["value"]["smem"]["count"] = 2
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_count)
+        self.assertIn("lsu", str(cm.exception))
+        self.assertIn("count", str(cm.exception))
+
+        bad_v3_res = copy.deepcopy(make_test_profile())
+        bad_v3_res["units"]["value"]["fma"]["resource"] = "alu"
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_v3_res)
+        self.assertIn("resource", str(cm.exception))
+
+        bad_v4_sets = copy.deepcopy(prof_v4)
+        bad_v4_sets["l1_sets"] = _entry(63, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_v4_sets)
+        self.assertIn("l1_sets", str(cm.exception))
+
+    def test_six_plan_profile_lowering_combinations_and_contiguous_resource_ids(self):
+        prof_v3 = make_test_profile()
+        prof_v4 = self._make_v4_profile()
+        plan_v3 = make_memory_plan()
+        plan_v4 = self._make_v4_plan()
+        plan_v5_cg = self._make_v5_plan(cache="cg")
+        plan_v5_ca = self._make_v5_plan(cache="ca")
+
+        combos = (
+            (plan_v3, prof_v3, LOWERED_SCHEMA),
+            (plan_v4, prof_v3, LOWERED_SCHEMA_V4),
+            (plan_v5_cg, prof_v3, LOWERED_SCHEMA_V5),
+            (plan_v3, prof_v4, LOWERED_SCHEMA_V5),
+            (plan_v4, prof_v4, LOWERED_SCHEMA_V5),
+            (plan_v5_ca, prof_v4, LOWERED_SCHEMA_V5),
+        )
+        for plan, prof, expected_schema in combos:
+            text = lower(plan, prof)
+            self.assertTrue(text.startswith(expected_schema + "\n"), expected_schema)
+            parsed = read_lowered(text)
+            self.assertEqual(parsed.schema, expected_schema)
+            self.assertEqual(format_lowered(parsed), text)
+
+        l_53 = lower(plan_v5_cg, prof_v3)
+        self.assertIn("\nl1 0 1 1 1\n", l_53)
+
+        l_34 = lower(plan_v3, prof_v4)
+        self.assertIn("\nl1 131072 64 4 28\n", l_34)
+        self.assertIn("\narrays 0\n", l_34)
+        self.assertIn("\nunit 0 1 1 4 1\nunit 0 1 2 8 1\n", l_34)
+
+        l_54 = lower(plan_v5_ca, prof_v4)
+        self.assertIn("\nop 4 0 0 0 1 0\n", l_54)
+
+        # Reject non-contiguous resource_id gap (e.g. resource_id 2 skipped when max_rid=4)
+        gap_text = l_34.replace("\nunit 1 1 2 12 2\n", "\nunit 1 1 2 12 4\n")
+        with self.assertRaises(LowerError) as cm:
+            read_lowered(gap_text)
+        self.assertIn("contiguous", str(cm.exception))
+
+    def test_v5_validation_rejections_and_unsupported_op_messages(self):
+        prof_v3 = make_test_profile()
+        prof_v4 = self._make_v4_profile()
+        plan_v5_ca = self._make_v5_plan(cache="ca")
+
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(plan_v5_ca, profile=prof_v3)
+        self.assertIn(PROFILE_SCHEMA_V4, str(cm.exception))
+
+        prof_zero_l1 = copy.deepcopy(prof_v4)
+        prof_zero_l1["l1_smem_total_bytes"] = _entry(0, "bytes")
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(plan_v5_ca, profile=prof_zero_l1)
+        self.assertIn("l1_smem_total_bytes", str(cm.exception))
+
+        # cache key rejected on v5 store, v5 cp_async, and v4 load
+        bad_store = self._make_v5_plan(cache="cg")
+        bad_store["templates"]["t_v5"]["roles"][0]["program"].append(
+            {
+                "op": "store",
+                "unit": "fma",
+                "buffer": "src",
+                "bytes": 4,
+                "cache": "cg",
+                "lanes": 1,
+                "address": {"offset": 0, "cta": 0, "warp": 0, "lane": 0, "loop": [], "gather": None},
+                "after": [],
+                "token": None,
+            }
+        )
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_store)
+        self.assertIn("cache", str(cm.exception))
+
+        bad_cp = self._make_v5_plan(cache="cg")
+        bad_cp["templates"]["t_v5"]["panel_slots"] = 1
+        bad_cp["templates"]["t_v5"]["roles"][0]["program"].append(
+            {
+                "op": "cp_async",
+                "unit": "fma",
+                "buffer": "src",
+                "bytes": 4,
+                "cache": "cg",
+                "lanes": 1,
+                "address": {"offset": 0, "cta": 0, "warp": 0, "lane": 0, "loop": [], "gather": None},
+                "slot": {"base": 0, "warp": 0, "loop": -1, "offset": 0, "mod": 1},
+                "after": [],
+                "token": None,
+            }
+        )
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_cp)
+        self.assertIn("cache", str(cm.exception))
+
+        bad_v4_load = self._make_v4_plan()
+        bad_v4_load["templates"]["t_mem"]["roles"][1]["program"][0]["cache"] = "cg"
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_v4_load)
+        self.assertIn("cache", str(cm.exception))
+
+        # atomic bytes=16, unaligned smem, negative reachable smem address
+        bad_atomic = self._make_v5_plan(cache="cg")
+        bad_atomic["templates"]["t_v5"]["roles"][0]["program"][3]["bytes"] = 16
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_atomic)
+        self.assertIn("bytes=16", str(cm.exception))
+
+        bad_smem_align = self._make_v5_plan(cache="cg")
+        bad_smem_align["templates"]["t_v5"]["roles"][0]["program"][2]["address"]["offset"] = 2
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_smem_align)
+        self.assertIn("Unaligned", str(cm.exception))
+
+        bad_smem_neg = self._make_v5_plan(cache="cg")
+        bad_smem_neg["templates"]["t_v5"]["roles"][0]["program"][2]["address"]["offset"] = -4
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(bad_smem_neg)
+        self.assertIn("negative", str(cm.exception))
+
+        # Exact unsupported operation errors in v3 and v4
+        for bad_op in ("cp_async", "panel_acquire", "panel_commit", "panel_wait", "panel_release", "shuffle", "shared_load", "shared_store", "atomic"):
+            v3_bad = make_test_plan()
+            v3_bad["templates"]["t_main"]["roles"][1]["program"].append({"op": bad_op})
+            with self.assertRaises(PlanError) as cm:
+                validate_plan(v3_bad)
+            self.assertEqual(
+                str(cm.exception),
+                f"unsupported operation {bad_op} at template t_main role 1 op 2",
+            )
+
+        for bad_op in ("shuffle", "shared_load", "shared_store", "atomic"):
+            v4_bad = self._make_v4_plan()
+            v4_bad["templates"]["t_mem"]["roles"][1]["program"].append({"op": bad_op})
+            with self.assertRaises(PlanError) as cm:
+                validate_plan(v4_bad)
+            self.assertEqual(
+                str(cm.exception),
+                f"unsupported operation {bad_op} at template t_mem role 1 op 1",
+            )
+
+    def test_prediction_v3_schema_dispatch(self):
+        prof_v4 = self._make_v4_profile()
+        plan_v5 = self._make_v5_plan(cache="ca")
+        out_v3 = {
+            "schema": ENGINE_OUTPUT_SCHEMA_V3,
+            "cycles": 40,
+            "grids": [{"start": 0, "end": 40}],
+            "templates": [
+                {
+                    "occupancy": 16,
+                    "limit": "blocks",
+                    "stalls": {
+                        "launch": 0,
+                        "issued": 10,
+                        "dependency": 0,
+                        "barrier": 0,
+                        "memory_queue": 0,
+                        "unit_busy": 0,
+                        "issue_slot": 0,
+                    },
+                }
+            ],
+            "ctas_per_sm": [2, 0, 0, 0],
+            "peak_resident_ctas": 2,
+            "memory": {
+                "l1_hits": 2,
+                "l1_merges": 1,
+                "l1_misses": 1,
+                "useful_bytes": 128,
+                "load_sectors": 1,
+                "store_sectors": 0,
+                "l2_hits": 0,
+                "l2_merges": 0,
+                "l2_misses": 1,
+                "retries": 0,
+                "dram_read_sectors": 1,
+                "dram_write_sectors": 0,
+            },
+        }
+        with TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "stub-v3"
+            stub.write_text(
+                f"#!{sys.executable}\nimport json\nprint(json.dumps({out_v3!r}))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            pred = predict_plan(plan_v5, prof_v4, engine_path=stub)
+            self.assertEqual(pred["schema"], PREDICTION_SCHEMA_V3)
+            self.assertEqual(
+                list(pred["memory"])[:3],
+                ["l1_hits", "l1_merges", "l1_misses"],
+            )
+            with self.assertRaises(EngineError):
+                predict_plan(make_test_plan(), make_test_profile(), engine_path=stub)
 
 
 if __name__ == "__main__":

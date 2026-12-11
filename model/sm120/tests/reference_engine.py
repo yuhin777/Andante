@@ -1,4 +1,4 @@
-"""Independent cycle-by-cycle reference engine for andante.sm120.lowered.v3 and v4."""
+"""Independent cycle-by-cycle reference engine for andante.sm120.lowered.v3, v4 and v5."""
 
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ from typing import Any
 
 LOWERED_HEADER_V3 = "andante.sm120.lowered.v3"
 LOWERED_HEADER_V4 = "andante.sm120.lowered.v4"
+LOWERED_HEADER_V5 = "andante.sm120.lowered.v5"
 LOWERED_HEADER = LOWERED_HEADER_V3
 OUTPUT_SCHEMA = "andante.sm120.engine-output.v2"
+OUTPUT_SCHEMA_V3 = "andante.sm120.engine-output.v3"
 OCCUPANCY_SCHEMA = "andante.sm120.occupancy.v1"
 
 OP_ISSUE = 0
@@ -32,6 +34,10 @@ OP_PANEL_ACQUIRE = 7
 OP_PANEL_COMMIT = 8
 OP_PANEL_WAIT = 9
 OP_PANEL_RELEASE = 10
+OP_SHUFFLE = 11
+OP_SHARED_LOAD = 12
+OP_SHARED_STORE = 13
+OP_ATOMIC = 14
 
 DTYPE_INT32 = 0
 DTYPE_INT64 = 1
@@ -52,8 +58,13 @@ _INT32_MAX = (1 << 31) - 1
 _MAX_ADDR = 1 << 47
 _MAX_BARRIERS_PER_CTA = 1024
 _MAX_PANEL_SLOTS = 1024
+_MAX_L1_SETS = 1024
+_MAX_L1_WAYS = 32
 _VALID_MEM_BYTES = frozenset({1, 2, 4, 8, 16})
+_VALID_ATOMIC_BYTES = frozenset({4, 8})
 _VALID_BULK_BYTES = frozenset(range(32, 1025, 32))
+_GROUP_ISSUE_OPS = frozenset({OP_ISSUE, OP_SHUFFLE, OP_SHARED_LOAD, OP_SHARED_STORE, OP_ATOMIC})
+_SMEM_OPS = frozenset({OP_SHARED_LOAD, OP_SHARED_STORE, OP_ATOMIC})
 
 
 class EngineError(ValueError):
@@ -113,11 +124,20 @@ class LoweredMemory:
 
 
 @dataclass(frozen=True)
+class LoweredL1D:
+    smem_total_bytes: int
+    sets: int
+    ways: int
+    hit_cycles: int
+
+
+@dataclass(frozen=True)
 class LoweredUnit:
     scope: int
     count: int
     interval: int
     latency: int
+    resource_id: int
 
 
 @dataclass(frozen=True)
@@ -185,6 +205,18 @@ class LoweredMemSpec:
 
 
 @dataclass(frozen=True)
+class LoweredSmemSpec:
+    bytes: int
+    lanes_is_idx: bool
+    lanes_val: int
+    offset: int
+    warp: int
+    lane: int
+    depth: int
+    loop_coeffs: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class LoweredOp:
     kind: int
     a: int
@@ -193,6 +225,7 @@ class LoweredOp:
     d: int
     deps: tuple[int, ...]
     mem: LoweredMemSpec | None = None
+    smem: LoweredSmemSpec | None = None
     lanes_idx: LoweredIndexSpec | None = None
     gather: LoweredGatherSpec | None = None
     slot: LoweredSlotSpec | None = None
@@ -231,6 +264,17 @@ class _MemCheckRecord:
 
 
 @dataclass(frozen=True)
+class _SmemCheckRecord:
+    op_idx: int
+    smem: LoweredSmemSpec
+    lanes_idx: LoweredIndexSpec | None
+    max_lanes: int
+    role_first_warp: int
+    role_warps: int
+    loop_max_counts: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class LoweredTemplate:
     threads: int
     regs_per_thread: int
@@ -261,8 +305,10 @@ class LoweredPlan:
     version: int
     profile: LoweredProfile
     memory: LoweredMemory
+    l1: LoweredL1D
     interval_graph_launch: bool
     units: tuple[LoweredUnit, ...]
+    resources: tuple[tuple[int, int], ...]
     arrays: tuple[LoweredArray, ...]
     buffers: tuple[LoweredBuffer, ...]
     templates: tuple[LoweredTemplate, ...]
@@ -544,6 +590,7 @@ def _validate_role_ops(
     static_reachable: bool,
     loop_checks: list[_LoopCheckRecord],
     mem_checks: list[_MemCheckRecord],
+    smem_checks: list[_SmemCheckRecord],
 ) -> set[int]:
     """Walk ops[start:end], validate loop depths, token scope, SlotSpec and collect reachable bounds checks."""
     defined_here: set[int] = set()
@@ -551,7 +598,7 @@ def _validate_role_ops(
     idx = start
     while idx < end:
         op = ops[idx]
-        if op.kind in (OP_ISSUE, OP_LOAD, OP_STORE, OP_CP_ASYNC):
+        if op.kind in (OP_ISSUE, OP_LOAD, OP_STORE, OP_CP_ASYNC, OP_SHUFFLE, OP_SHARED_LOAD, OP_SHARED_STORE, OP_ATOMIC):
             for dep in op.deps:
                 if dep not in visible_tokens and dep not in defined_here:
                     raise EngineError(f"Op {idx} references undefined or out-of-scope token {dep}")
@@ -592,6 +639,36 @@ def _validate_role_ops(
                             lanes_idx=op.lanes_idx,
                             gather=op.gather,
                             is_bulk=is_bulk,
+                            max_lanes=max_lanes,
+                            role_first_warp=role_first_warp,
+                            role_warps=role_warps,
+                            loop_max_counts=loop_max_counts,
+                        )
+                    )
+            elif op.kind in _SMEM_OPS:
+                assert op.smem is not None
+                if op.smem.depth != depth:
+                    raise EngineError(
+                        f"Shared memory op {idx} has loop depth {op.smem.depth}, expected {depth}"
+                    )
+                if op.lanes_idx is not None:
+                    if op.lanes_idx.depth != depth:
+                        raise EngineError(
+                            f"Dynamic lanes IndexSpec at smem op {idx} has depth {op.lanes_idx.depth}, expected {depth}"
+                        )
+                if static_reachable:
+                    if op.lanes_idx is None:
+                        max_lanes = op.smem.lanes_val
+                    else:
+                        l_arr = arrays[op.lanes_idx.array]
+                        max_lanes = (
+                            0 if l_arr.max_val is None else min(32, max(0, l_arr.max_val))
+                        )
+                    smem_checks.append(
+                        _SmemCheckRecord(
+                            op_idx=idx,
+                            smem=op.smem,
+                            lanes_idx=op.lanes_idx,
                             max_lanes=max_lanes,
                             role_first_warp=role_first_warp,
                             role_warps=role_warps,
@@ -661,6 +738,7 @@ def _validate_role_ops(
                 child_reachable,
                 loop_checks,
                 mem_checks,
+                smem_checks,
             )
             loop_tokens[idx] = tuple(sorted(body_defined))
             idx = body_end
@@ -773,8 +851,46 @@ def _check_mem_affine_bounds(
         )
 
 
+def _check_smem_bounds(
+    check: _SmemCheckRecord,
+    arrays: tuple[LoweredArray, ...],
+    max_ctas: int,
+    t_idx: int,
+) -> None:
+    if check.lanes_idx is not None:
+        _check_idx_bounds(
+            check.lanes_idx,
+            arrays[check.lanes_idx.array],
+            max_ctas,
+            check.role_first_warp,
+            check.role_warps,
+            0,
+            check.loop_max_counts,
+            f"template {t_idx} smem op {check.op_idx} lanes",
+        )
+    if check.max_lanes == 0:
+        return
+    smem = check.smem
+    lo = smem.offset
+    terms = [
+        (smem.warp, check.role_first_warp, check.role_first_warp + check.role_warps - 1),
+        (smem.lane, 0, check.max_lanes - 1),
+    ]
+    for coef, count in zip(smem.loop_coeffs, check.loop_max_counts):
+        terms.append((coef, 0, count - 1))
+    for coef, v_min, v_max in terms:
+        if coef >= 0:
+            lo += coef * v_min
+        else:
+            lo += coef * v_max
+    if lo < 0:
+        raise EngineError(
+            f"Shared memory op {check.op_idx} in template {t_idx} reaches negative address {lo}"
+        )
+
+
 def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPlan:
-    """Parse and strictly validate an andante.sm120.lowered.v3 or v4 document."""
+    """Parse and strictly validate an andante.sm120.lowered.v3, v4 or v5 document."""
     if not isinstance(text, str):
         raise EngineError("Lowered input must be a string")
     try:
@@ -805,9 +921,12 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
         version = 3
     elif header == LOWERED_HEADER_V4:
         version = 4
+    elif header == LOWERED_HEADER_V5:
+        version = 5
     else:
         raise EngineError(
-            f"Invalid header at line {ln}: expected {LOWERED_HEADER_V3!r} or {LOWERED_HEADER_V4!r}, got {header!r}"
+            f"Invalid header at line {ln}: expected {LOWERED_HEADER_V3!r}, {LOWERED_HEADER_V4!r} "
+            f"or {LOWERED_HEADER_V5!r}, got {header!r}"
         )
 
     ln, prof_line = next_line()
@@ -954,6 +1073,30 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
             f"xor7 requires 128 partitions and 256 sets, got {memory.l2_partitions} and {memory.l2_sets}"
         )
 
+    if version >= 5:
+        ln, l1_line = next_line()
+        l1_smem_total, l1_sets, l1_ways, l1_hit_cycles = _parse_fixed_ints(l1_line, "l1", 4, ln)
+        if l1_smem_total < 0:
+            raise EngineError(f"l1_smem_total_bytes must be >= 0 at line {ln}, got {l1_smem_total}")
+        if not _is_power_of_two(l1_sets) or l1_sets > _MAX_L1_SETS:
+            raise EngineError(
+                f"l1_sets must be a power of two in [1, {_MAX_L1_SETS}] at line {ln}, got {l1_sets}"
+            )
+        if not (1 <= l1_ways <= _MAX_L1_WAYS):
+            raise EngineError(
+                f"l1_ways must be in [1, {_MAX_L1_WAYS}] at line {ln}, got {l1_ways}"
+            )
+        if l1_hit_cycles < 1:
+            raise EngineError(f"l1_hit_cycles must be >= 1 at line {ln}, got {l1_hit_cycles}")
+        l1 = LoweredL1D(
+            smem_total_bytes=l1_smem_total,
+            sets=l1_sets,
+            ways=l1_ways,
+            hit_cycles=l1_hit_cycles,
+        )
+    else:
+        l1 = LoweredL1D(smem_total_bytes=0, sets=1, ways=1, hit_cycles=1)
+
     ln, interval_line = next_line()
     (graph_launch_int,) = _parse_fixed_ints(interval_line, "interval", 1, ln)
     if graph_launch_int not in (0, 1):
@@ -965,19 +1108,53 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
     if num_units < 0:
         raise EngineError(f"Unit count must be >= 0, got {num_units}")
     units: list[LoweredUnit] = []
-    for _ in range(num_units):
+    resource_specs: dict[int, tuple[int, int]] = {}
+    for u_idx in range(num_units):
         ln, uline = next_line()
-        scope, count, interval, latency = _parse_fixed_ints(uline, "unit", 4, ln)
+        if version >= 5:
+            scope, count, interval, latency, resource_id = _parse_fixed_ints(uline, "unit", 5, ln)
+            if not (0 <= resource_id < num_units):
+                raise EngineError(
+                    f"Unit resource_id {resource_id} out of range [0, {num_units}) at line {ln}"
+                )
+        else:
+            scope, count, interval, latency = _parse_fixed_ints(uline, "unit", 4, ln)
+            resource_id = u_idx
         if scope not in (SCOPE_PARTITION, SCOPE_SM):
             raise EngineError(f"Invalid unit scope {scope} at line {ln}")
         if count < 1 or interval < 1 or latency < interval:
             raise EngineError(
                 f"Invalid unit parameters at line {ln}: count={count}, interval={interval}, latency={latency}"
             )
-        units.append(LoweredUnit(scope=scope, count=count, interval=interval, latency=latency))
+        prev_res = resource_specs.get(resource_id)
+        if prev_res is None:
+            resource_specs[resource_id] = (scope, count)
+        elif prev_res != (scope, count):
+            raise EngineError(
+                f"Unit at line {ln} shares resource_id {resource_id} with mismatched "
+                f"(scope={scope}, count={count}) vs {prev_res}"
+            )
+        units.append(
+            LoweredUnit(
+                scope=scope,
+                count=count,
+                interval=interval,
+                latency=latency,
+                resource_id=resource_id,
+            )
+        )
+    if num_units > 0:
+        max_rid = max(resource_specs.keys())
+        if len(resource_specs) != max_rid + 1:
+            raise EngineError(
+                f"Unit resource_ids must form a contiguous range 0..{len(resource_specs) - 1}"
+            )
+        resources_tuple = tuple(resource_specs[rid] for rid in range(len(resource_specs)))
+    else:
+        resources_tuple = ()
 
     arrays: list[LoweredArray] = []
-    if version == 4:
+    if version >= 4:
         ln, arrs_hdr = next_line()
         (num_arrays,) = _parse_fixed_ints(arrs_hdr, "arrays", 1, ln)
         if num_arrays < 0:
@@ -1040,6 +1217,7 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
     templates: list[LoweredTemplate] = []
     all_loop_checks: list[list[_LoopCheckRecord]] = []
     all_mem_checks: list[list[_MemCheckRecord]] = []
+    all_smem_checks: list[list[_SmemCheckRecord]] = []
     for t_idx in range(num_templates):
         ln, tline = next_line()
         if version == 3:
@@ -1118,18 +1296,21 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
 
             if version == 3 and kind > OP_STORE:
                 raise EngineError(f"v4 op kind {kind} rejected under lowered.v3 at line {ln}")
+            if version == 4 and kind > OP_PANEL_RELEASE:
+                raise EngineError(f"v5 op kind {kind} rejected under lowered.v4 at line {ln}")
 
             mem_spec: LoweredMemSpec | None = None
+            smem_spec: LoweredSmemSpec | None = None
             lanes_idx: LoweredIndexSpec | None = None
             gather_spec: LoweredGatherSpec | None = None
             slot_spec: LoweredSlotSpec | None = None
             loop_idx: LoweredIndexSpec | None = None
 
-            if kind == OP_ISSUE:
+            if kind in (OP_ISSUE, OP_SHUFFLE):
                 if not (0 <= a < num_units):
-                    raise EngineError(f"Issue op {o_idx} unit index {a} out of range [0, {num_units})")
+                    raise EngineError(f"Op {o_idx} unit index {a} out of range [0, {num_units})")
                 if b < 1 or c < -1 or d != 0:
-                    raise EngineError(f"Invalid issue fields (a={a}, b={b}, c={c}, d={d}) at line {ln}")
+                    raise EngineError(f"Invalid issue/shuffle fields (a={a}, b={b}, c={c}, d={d}) at line {ln}")
             elif kind == OP_WAIT:
                 if a != 0 or b != 0 or c != -1 or d != 0 or k < 1:
                     raise EngineError(f"Invalid wait fields at line {ln}")
@@ -1173,8 +1354,17 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
                     raise EngineError(f"Memory op {o_idx} unit index {a} out of range [0, {num_units})")
                 if not (0 <= b < num_buffers):
                     raise EngineError(f"Memory op {o_idx} buffer index {b} out of range [0, {num_buffers})")
-                if c < -1 or d != 0:
-                    raise EngineError(f"Invalid memory op fields at line {ln}")
+                if c < -1:
+                    raise EngineError(f"Invalid memory op token slot {c} at line {ln}")
+                if kind == OP_LOAD and version >= 5:
+                    if d not in (0, 1):
+                        raise EngineError(f"Invalid load cache flag d={d} at line {ln}")
+                    if d == 1 and l1.smem_total_bytes == 0:
+                        raise EngineError(
+                            f"load(cache='ca', d=1) at op {o_idx} line {ln} requires l1_smem_total_bytes > 0"
+                        )
+                elif d != 0:
+                    raise EngineError(f"Invalid memory op d={d} at line {ln}")
                 if kind == OP_CP_ASYNC and panel_slots < 1:
                     raise EngineError(f"cp_async op {o_idx} requires panel_slots >= 1 at line {ln}")
 
@@ -1332,6 +1522,79 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
                     slot_spec = LoweredSlotSpec(
                         base=s_base, warp=s_warp, loop=s_loop, offset=s_offset, mod=s_mod
                     )
+            elif kind in _SMEM_OPS:
+                if not (0 <= a < num_units):
+                    raise EngineError(f"Shared memory op {o_idx} unit index {a} out of range [0, {num_units})")
+                if b < 1 or c < -1 or d != 0:
+                    raise EngineError(f"Invalid shared memory op fields (a={a}, b={b}, c={c}, d={d}) at line {ln}")
+                sln, smem_line = next_line()
+                sparts = _split_record(smem_line, "smem", sln)
+                if len(sparts) < 8:
+                    raise EngineError(f"smem record at line {sln} has too few fields: {smem_line!r}")
+                s_bytes = _parse_int(sparts[1], f"smem bytes line {sln}")
+                s_lanes_is_idx_int = _parse_int(sparts[2], f"smem lanes_is_idx line {sln}")
+                s_lanes_val = _parse_int(sparts[3], f"smem lanes_val line {sln}")
+                s_offset = _parse_int(
+                    sparts[4], f"smem offset line {sln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                s_warp = _parse_int(
+                    sparts[5], f"smem warp line {sln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                s_lane = _parse_int(
+                    sparts[6], f"smem lane line {sln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR
+                )
+                s_depth = _parse_int(sparts[7], f"smem depth line {sln}")
+
+                valid_bytes = _VALID_ATOMIC_BYTES if kind == OP_ATOMIC else _VALID_MEM_BYTES
+                if s_bytes not in valid_bytes:
+                    raise EngineError(f"Invalid smem bytes {s_bytes} for op kind {kind} at line {sln}")
+                if s_lanes_is_idx_int not in (0, 1):
+                    raise EngineError(f"Invalid smem lanes_is_idx {s_lanes_is_idx_int} at line {sln}")
+                s_lanes_is_idx = s_lanes_is_idx_int == 1
+                if s_lanes_is_idx:
+                    if s_lanes_val != 0:
+                        raise EngineError(
+                            f"smem lanes_val must be 0 when lanes_is_idx=1 at line {sln}, got {s_lanes_val}"
+                        )
+                else:
+                    if not (1 <= s_lanes_val <= 32):
+                        raise EngineError(f"Invalid smem lanes_val {s_lanes_val} at line {sln}")
+                if s_depth < 0 or len(sparts) != 8 + s_depth:
+                    raise EngineError(
+                        f"smem at line {sln} declares depth={s_depth}, got {len(sparts) - 8} coefficients"
+                    )
+                s_loop_coeffs = tuple(
+                    _parse_int(tok, f"smem loop coeff line {sln}", min_val=-_MAX_ADDR, max_val=_MAX_ADDR)
+                    for tok in sparts[8:]
+                )
+                for coeff_name, coeff in (
+                    ("offset", s_offset),
+                    ("warp", s_warp),
+                    ("lane", s_lane),
+                    *((f"loop[{i}]", c_val) for i, c_val in enumerate(s_loop_coeffs)),
+                ):
+                    if coeff % s_bytes != 0:
+                        raise EngineError(
+                            f"smem {coeff_name}={coeff} at line {sln} is not aligned to bytes={s_bytes}"
+                        )
+                smem_spec = LoweredSmemSpec(
+                    bytes=s_bytes,
+                    lanes_is_idx=s_lanes_is_idx,
+                    lanes_val=s_lanes_val,
+                    offset=s_offset,
+                    warp=s_warp,
+                    lane=s_lane,
+                    depth=s_depth,
+                    loop_coeffs=s_loop_coeffs,
+                )
+                if s_lanes_is_idx:
+                    iln, iline = next_line()
+                    iparts = _split_record(iline, "idx", iln)
+                    lanes_idx = _parse_idx_fields(iparts, 1, num_arrays, f"smem lanes idx line {iln}")
+                    if lanes_idx.lane != 0:
+                        raise EngineError(f"Dynamic lanes IndexSpec must have lane=0 at line {iln}")
+                    if arrays_tuple[lanes_idx.array].dtype != DTYPE_INT32:
+                        raise EngineError(f"Dynamic lanes IndexSpec array must be int32 at line {iln}")
             elif kind in (OP_PANEL_ACQUIRE, OP_PANEL_COMMIT, OP_PANEL_WAIT, OP_PANEL_RELEASE):
                 if panel_slots < 1:
                     raise EngineError(f"Panel op {o_idx} requires panel_slots >= 1 at line {ln}")
@@ -1362,6 +1625,7 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
                     d=d,
                     deps=deps,
                     mem=mem_spec,
+                    smem=smem_spec,
                     lanes_idx=lanes_idx,
                     gather=gather_spec,
                     slot=slot_spec,
@@ -1373,6 +1637,7 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
         loop_tokens: dict[int, tuple[int, ...]] = {}
         tmpl_loop_checks: list[_LoopCheckRecord] = []
         tmpl_mem_checks: list[_MemCheckRecord] = []
+        tmpl_smem_checks: list[_SmemCheckRecord] = []
         role_first_warp = 0
         for role in roles:
             used_slots: set[int] = set()
@@ -1391,10 +1656,12 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
                 True,
                 tmpl_loop_checks,
                 tmpl_mem_checks,
+                tmpl_smem_checks,
             )
             role_first_warp += role.warps
         all_loop_checks.append(tmpl_loop_checks)
         all_mem_checks.append(tmpl_mem_checks)
+        all_smem_checks.append(tmpl_smem_checks)
 
         templates.append(
             LoweredTemplate(
@@ -1464,6 +1731,8 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
             )
         for mcheck in all_mem_checks[t_idx]:
             _check_mem_affine_bounds(mcheck, buffers[mcheck.buffer_idx], arrays_tuple, max_ctas, t_idx)
+        for scheck in all_smem_checks[t_idx]:
+            _check_smem_bounds(scheck, arrays_tuple, max_ctas, t_idx)
 
     ln, end_line = next_line()
     if end_line != "end":
@@ -1475,8 +1744,10 @@ def parse_lowered(text: str, arrays_dir: str | Path | None = None) -> LoweredPla
         version=version,
         profile=profile,
         memory=memory,
+        l1=l1,
         interval_graph_launch=interval_graph_launch,
         units=tuple(units),
+        resources=resources_tuple,
         arrays=arrays_tuple,
         buffers=tuple(buffers),
         templates=tuple(templates),
@@ -1898,6 +2169,220 @@ class _GridState:
 
 
 @dataclass
+class _L1Sector:
+    valid: bool = False
+    ready_at: int | None = 0
+    fill_id: int = 0
+
+
+@dataclass
+class _L1Line:
+    tag: int
+    sectors: list[_L1Sector] = field(default_factory=lambda: [_L1Sector() for _ in range(4)])
+
+    def has_pending_fill(self, now: int) -> bool:
+        return any(s.valid and (s.ready_at is None or s.ready_at > now) for s in self.sectors)
+
+
+class _SML1Cache:
+    """Per-SM sectored L1D cache (v5, load cache='ca') with dynamic SMEM way carving."""
+
+    def __init__(self, cfg: LoweredL1D) -> None:
+        self.cfg = cfg
+        self.set_mask = cfg.sets - 1
+        self.sets: list[list[_L1Line]] = [[] for _ in range(cfg.sets)]
+        self.waiters: dict[int, list[tuple[_MemOpRequest, int]]] = {}
+        self._next_fill_id = 1
+        self.hits = 0
+        self.merges = 0
+        self.misses = 0
+
+    def active_ways(self, smem_used: int) -> int:
+        if self.cfg.smem_total_bytes <= 0:
+            return 0
+        avail = self.cfg.smem_total_bytes - smem_used
+        if avail <= 0:
+            return 0
+        ways_by_smem = avail // (self.cfg.sets * 128)
+        return min(self.cfg.ways, ways_by_smem)
+
+    def shrink_to_active_ways(self, smem_used: int) -> None:
+        aw = self.active_ways(smem_used)
+        for ways in self.sets:
+            if len(ways) > aw:
+                del ways[aw:]
+
+    def count_misses(self, smem_used: int, sectors: list[int]) -> int:
+        aw = self.active_ways(smem_used)
+        if aw == 0:
+            return len(sectors)
+        miss_cnt = 0
+        for sec_addr in sectors:
+            s_idx = (sec_addr >> 7) & self.set_mask
+            tag = sec_addr & ~127
+            sec_num = (sec_addr >> 5) & 3
+            ways = self.sets[s_idx]
+            hit = False
+            for idx in range(min(len(ways), aw)):
+                if ways[idx].tag == tag:
+                    hit = ways[idx].sectors[sec_num].valid
+                    break
+            if not hit:
+                miss_cnt += 1
+        return miss_cnt
+
+    def process_ca_load(
+        self,
+        smem_used: int,
+        sectors: list[int],
+        sector_masks: dict[int, int],
+        now: int,
+        mem_req: _MemOpRequest,
+        port_fifo: deque[tuple[int, bool, int, bool, _MemOpRequest, int]],
+        mem_return_heap: list[tuple[int, int, _MemOpRequest]],
+        event_seq: int,
+    ) -> tuple[int, int]:
+        aw = self.active_ways(smem_used)
+        if aw == 0:
+            self.misses += len(sectors)
+            prev_line: int | None = None
+            for sec_addr in sectors:
+                line_addr = sec_addr & ~127
+                new_line = prev_line is None or line_addr != prev_line
+                prev_line = line_addr
+                port_fifo.append((sec_addr, False, sector_masks[sec_addr], new_line, mem_req, 0))
+            return len(sectors), event_seq
+
+        miss_sectors: list[int] = []
+        hit_floor = now + self.cfg.hit_cycles
+        for sec_addr in sectors:
+            s_idx = (sec_addr >> 7) & self.set_mask
+            tag = sec_addr & ~127
+            sec_num = (sec_addr >> 5) & 3
+            ways = self.sets[s_idx]
+            found_pos = -1
+            for idx in range(min(len(ways), aw)):
+                if ways[idx].tag == tag:
+                    found_pos = idx
+                    break
+            if found_pos >= 0 and ways[found_pos].sectors[sec_num].valid:
+                line = ways.pop(found_pos)
+                ways.insert(0, line)
+                sec = line.sectors[sec_num]
+                if sec.ready_at is not None and sec.ready_at <= now:
+                    self.hits += 1
+                    event_seq += 1
+                    heapq.heappush(mem_return_heap, (hit_floor, event_seq, mem_req))
+                else:
+                    self.merges += 1
+                    if sec.ready_at is not None:
+                        event_seq += 1
+                        heapq.heappush(
+                            mem_return_heap,
+                            (max(hit_floor, sec.ready_at), event_seq, mem_req),
+                        )
+                    else:
+                        self.waiters.setdefault(sec.fill_id, []).append((mem_req, hit_floor))
+            else:
+                miss_sectors.append(sec_addr)
+
+        prev_line = None
+        for sec_addr in miss_sectors:
+            self.misses += 1
+            s_idx = (sec_addr >> 7) & self.set_mask
+            tag = sec_addr & ~127
+            sec_num = (sec_addr >> 5) & 3
+            ways = self.sets[s_idx]
+
+            found_pos = -1
+            for idx in range(min(len(ways), aw)):
+                if ways[idx].tag == tag:
+                    found_pos = idx
+                    break
+            target_line: _L1Line | None = None
+            if found_pos >= 0:
+                target_line = ways.pop(found_pos)
+                ways.insert(0, target_line)
+            elif len(ways) < aw:
+                target_line = _L1Line(tag=tag)
+                ways.insert(0, target_line)
+            else:
+                victim_pos = -1
+                for idx in range(len(ways) - 1, -1, -1):
+                    if not ways[idx].has_pending_fill(now):
+                        victim_pos = idx
+                        break
+                if victim_pos >= 0:
+                    ways.pop(victim_pos)
+                    target_line = _L1Line(tag=tag)
+                    ways.insert(0, target_line)
+
+            fill_id = 0
+            if target_line is not None:
+                fill_id = self._next_fill_id
+                self._next_fill_id += 1
+                sec = target_line.sectors[sec_num]
+                sec.valid = True
+                sec.ready_at = None
+                sec.fill_id = fill_id
+
+            line_addr = tag
+            new_line = prev_line is None or line_addr != prev_line
+            prev_line = line_addr
+            port_fifo.append((sec_addr, False, sector_masks[sec_addr], new_line, mem_req, fill_id))
+
+        return len(miss_sectors), event_seq
+
+    def resolve_fill(
+        self,
+        sec_addr: int,
+        fill_id: int,
+        ret_cycle: int,
+        smem_used: int,
+        mem_return_heap: list[tuple[int, int, _MemOpRequest]],
+        event_seq: int,
+    ) -> int:
+        if fill_id == 0:
+            return event_seq
+        aw = self.active_ways(smem_used)
+        if aw > 0:
+            s_idx = (sec_addr >> 7) & self.set_mask
+            tag = sec_addr & ~127
+            sec_num = (sec_addr >> 5) & 3
+            ways = self.sets[s_idx]
+            for idx in range(min(len(ways), aw)):
+                if ways[idx].tag == tag:
+                    sec = ways[idx].sectors[sec_num]
+                    if sec.valid and sec.fill_id == fill_id:
+                        sec.ready_at = ret_cycle
+                    break
+        waiter_list = self.waiters.pop(fill_id, ())
+        for wait_req, hit_floor in waiter_list:
+            event_seq += 1
+            heapq.heappush(mem_return_heap, (max(hit_floor, ret_cycle), event_seq, wait_req))
+        return event_seq
+
+    def write_invalidate(self, smem_used: int, sectors: list[int]) -> None:
+        if self.cfg.smem_total_bytes <= 0:
+            return
+        aw = self.active_ways(smem_used)
+        if aw == 0:
+            return
+        for sec_addr in sectors:
+            s_idx = (sec_addr >> 7) & self.set_mask
+            tag = sec_addr & ~127
+            sec_num = (sec_addr >> 5) & 3
+            ways = self.sets[s_idx]
+            for idx in range(min(len(ways), aw)):
+                if ways[idx].tag == tag:
+                    sec = ways[idx].sectors[sec_num]
+                    sec.valid = False
+                    sec.ready_at = 0
+                    sec.fill_id = 0
+                    break
+
+
+@dataclass
 class _SMState:
     index: int
     blocks_used: int = 0
@@ -1910,10 +2395,11 @@ class _SMState:
     sm_unit_free_at: list[list[int]] = field(default_factory=list)
     part_unit_free_at: list[list[list[int]]] = field(default_factory=list)
     part_last_issued: list[tuple[int, int] | None] = field(default_factory=list)
-    port_fifo: deque[tuple[int, bool, int, bool, _MemOpRequest]] = field(default_factory=deque)
+    port_fifo: deque[tuple[int, bool, int, bool, _MemOpRequest, int]] = field(default_factory=deque)
     port_used_sectors: int = 0
     port_next_q: int = 0
     port_retry_cycle: int = 0
+    l1: _SML1Cache | None = None
 
 
 def _reset_loop_tokens(warp: _WarpState, slots: tuple[int, ...]) -> None:
@@ -2094,7 +2580,7 @@ def _advance_zero_cost(
                     (now + 1, event_seq, _PANEL_EVENT_FREE, warp.cta, s, pslot.gen),
                 )
             warp.pc += 1
-        elif op.kind == OP_ISSUE:
+        elif op.kind in _GROUP_ISSUE_OPS:
             warp.issue_rem = op.b
             return event_seq
         elif op.kind in (OP_LOAD, OP_STORE, OP_CP_ASYNC):
@@ -2102,6 +2588,61 @@ def _advance_zero_cost(
         else:
             raise EngineError(f"Unknown op kind {op.kind}")
     return event_seq
+
+
+def _smem_conflict_rounds(
+    warp: _WarpState,
+    op: LoweredOp,
+    tmpl: LoweredTemplate,
+    prof: LoweredProfile,
+    arrays: tuple[LoweredArray, ...],
+) -> int:
+    """Compute 32-bank conflict serialization rounds for shared_load, shared_store or atomic."""
+    assert op.smem is not None
+    smem = op.smem
+    if smem.lanes_is_idx:
+        assert op.lanes_idx is not None
+        lanes_val = _eval_index(op.lanes_idx, warp.cta, warp, 0, arrays)
+        if not (0 <= lanes_val <= 32):
+            raise EngineError(f"Dynamic smem lanes={lanes_val} out of range [0, 32]")
+    else:
+        lanes_val = smem.lanes_val
+
+    active_lanes = min(lanes_val, max(0, tmpl.threads - prof.warp_size * warp.warp_id))
+    if active_lanes == 0:
+        return 0
+
+    base_addr = smem.offset + smem.warp * warp.warp_id
+    for frame, coeff in zip(warp.loop_stack, smem.loop_coeffs):
+        iter_idx = frame.total_iters - frame.remaining_iters
+        base_addr += coeff * iter_idx
+
+    words_per_lane = max(1, smem.bytes // 4)
+    num_phases = words_per_lane
+    lanes_per_phase = 32 // num_phases
+    dedup = op.kind == OP_SHARED_LOAD
+
+    total_rounds = 0
+    for ph in range(num_phases):
+        lo = ph * lanes_per_phase
+        hi = min(active_lanes, (ph + 1) * lanes_per_phase)
+        if lo >= hi:
+            continue
+        bank_counts = [0] * 32
+        seen_words: set[int] = set()
+        for lane in range(lo, hi):
+            addr = base_addr + smem.lane * lane
+            if addr < 0:
+                raise EngineError(f"Runtime negative shared memory address {addr} at op {warp.pc}")
+            for j in range(words_per_lane):
+                word_addr = (addr + 4 * j) >> 2
+                if dedup:
+                    if word_addr in seen_words:
+                        continue
+                    seen_words.add(word_addr)
+                bank_counts[word_addr & 31] += 1
+        total_rounds += max(bank_counts)
+    return total_rounds
 
 
 def _coalesce_mem_op(
@@ -2178,9 +2719,11 @@ def _unit_free_list(
     unit_idx: int,
     units: tuple[LoweredUnit, ...],
 ) -> list[int]:
-    if units[unit_idx].scope == SCOPE_PARTITION:
-        return sm.part_unit_free_at[partition][unit_idx]
-    return sm.sm_unit_free_at[unit_idx]
+    unit = units[unit_idx]
+    rid = unit.resource_id
+    if unit.scope == SCOPE_PARTITION:
+        return sm.part_unit_free_at[partition][rid]
+    return sm.sm_unit_free_at[rid]
 
 
 def _try_admit(
@@ -2230,7 +2773,17 @@ def _describe_deadlock(
                     )
                 else:
                     op = tmpl.ops[warp.pc]
-                    if op.kind in (OP_WAIT, OP_ISSUE, OP_LOAD, OP_STORE, OP_CP_ASYNC):
+                    if op.kind in (
+                        OP_WAIT,
+                        OP_ISSUE,
+                        OP_LOAD,
+                        OP_STORE,
+                        OP_CP_ASYNC,
+                        OP_SHUFFLE,
+                        OP_SHARED_LOAD,
+                        OP_SHARED_STORE,
+                        OP_ATOMIC,
+                    ):
                         missing = [
                             d for d in op.deps if not warp.token_visible.get(d, False)
                         ]
@@ -2265,11 +2818,13 @@ def _describe_deadlock(
 
 
 def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, Any]:
-    """Simulate a lowered v3 or v4 plan cycle-by-cycle from cycle 0 without event skipping."""
+    """Simulate a lowered v3, v4 or v5 plan cycle-by-cycle from cycle 0 without event skipping."""
     plan = parse_lowered(lowered_text, arrays_dir=arrays_dir)
     prof = plan.profile
     mem_cfg = plan.memory
+    l1_cfg = plan.l1
     units = plan.units
+    resources = plan.resources
     arrays = plan.arrays
     buffers = plan.buffers
     templates = plan.templates
@@ -2277,11 +2832,12 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
     regs_per_partition = prof.regs_per_sm // prof.partitions_per_sm
     sms: list[_SMState] = []
     for sm_idx in range(prof.sms):
-        sm_units = [([0] * u.count if u.scope == SCOPE_SM else []) for u in units]
+        sm_units = [([0] * cnt if scope == SCOPE_SM else []) for scope, cnt in resources]
         part_units = [
-            [([0] * u.count if u.scope == SCOPE_PARTITION else []) for u in units]
+            [([0] * cnt if scope == SCOPE_PARTITION else []) for scope, cnt in resources]
             for _ in range(prof.partitions_per_sm)
         ]
+        sm_l1 = _SML1Cache(l1_cfg) if l1_cfg.smem_total_bytes > 0 else None
         sms.append(
             _SMState(
                 index=sm_idx,
@@ -2289,6 +2845,7 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                 sm_unit_free_at=sm_units,
                 part_unit_free_at=part_units,
                 part_last_issued=[None] * prof.partitions_per_sm,
+                l1=sm_l1,
             )
         )
 
@@ -2443,6 +3000,8 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                 admitted_sm.warps_used += tmpl.warps
                 admitted_sm.smem_used += tmpl.cta_smem
                 admitted_sm.part_regs_free = next_part_regs
+                if admitted_sm.l1 is not None:
+                    admitted_sm.l1.shrink_to_active_ways(admitted_sm.smem_used)
 
                 seq = admitted_sm.admission_seq
                 admitted_sm.admission_seq += 1
@@ -2571,12 +3130,21 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                         stalls["dependency"] += 1
                         continue
 
-                    if op.kind == OP_ISSUE:
+                    if op.kind in _GROUP_ISSUE_OPS:
                         if warp.issue_rem == op.b and not all(
                             warp.token_visible.get(dep, False) for dep in op.deps
                         ):
                             stalls["dependency"] += 1
                             continue
+
+                        unit = units[op.a]
+                        if op.kind in _SMEM_OPS:
+                            rounds = _smem_conflict_rounds(warp, op, tmpl, prof, arrays)
+                            eff_interval = max(unit.interval, rounds)
+                            eff_latency = unit.latency + (eff_interval - unit.interval)
+                        else:
+                            eff_interval = unit.interval
+                            eff_latency = unit.latency
 
                         free_list = _unit_free_list(sm, part_idx, op.a, units)
                         chosen_inst = -1
@@ -2592,8 +3160,7 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                             stalls["issue_slot"] += 1
                             continue
 
-                        unit = units[op.a]
-                        free_list[chosen_inst] = now + unit.interval
+                        free_list[chosen_inst] = now + eff_interval
                         slots_left -= 1
                         sm.part_last_issued[part_idx] = (warp.cta.seq, warp.warp_id)
                         stalls["issued"] += 1
@@ -2608,7 +3175,7 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                                 event_seq += 1
                                 heapq.heappush(
                                     token_heap,
-                                    (now + unit.latency, event_seq, warp, op.c, gen),
+                                    (now + eff_latency, event_seq, warp, op.c, gen),
                                 )
                             warp.pc += 1
                             event_seq = _advance_zero_cost(
@@ -2640,7 +3207,14 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                         useful_bytes, sorted_sectors, sector_masks = _coalesce_mem_op(
                             warp, op, tmpl, prof, buffers, arrays
                         )
-                        if sm.port_used_sectors + len(sorted_sectors) > mem_cfg.sm_queue_sectors:
+                        is_ca_load = op.kind == OP_LOAD and op.d == 1 and sm.l1 is not None
+                        if is_ca_load and sorted_sectors:
+                            assert sm.l1 is not None
+                            needed_port_slots = sm.l1.count_misses(sm.smem_used, sorted_sectors)
+                        else:
+                            needed_port_slots = len(sorted_sectors)
+
+                        if sm.port_used_sectors + needed_port_slots > mem_cfg.sm_queue_sectors:
                             stalls["memory_queue"] += 1
                             continue
 
@@ -2710,14 +3284,29 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                                 mem_return_heap,
                                 (now + unit.latency, event_seq, mem_req),
                             )
+                        elif is_ca_load:
+                            assert sm.l1 is not None
+                            pushed, event_seq = sm.l1.process_ca_load(
+                                sm.smem_used,
+                                sorted_sectors,
+                                sector_masks,
+                                now,
+                                mem_req,
+                                sm.port_fifo,
+                                mem_return_heap,
+                                event_seq,
+                            )
+                            sm.port_used_sectors += pushed
                         else:
+                            if op.kind == OP_STORE and sm.l1 is not None:
+                                sm.l1.write_invalidate(sm.smem_used, sorted_sectors)
                             prev_line: int | None = None
                             for sec_addr in sorted_sectors:
                                 line_addr = sec_addr & ~127
                                 new_line = prev_line is None or line_addr != prev_line
                                 prev_line = line_addr
                                 sm.port_fifo.append(
-                                    (sec_addr, is_write, sector_masks[sec_addr], new_line, mem_req)
+                                    (sec_addr, is_write, sector_masks[sec_addr], new_line, mem_req, 0)
                                 )
                             sm.port_used_sectors += len(sorted_sectors)
 
@@ -2734,7 +3323,7 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                 and now >= sm.port_retry_cycle
                 and sm.port_next_q < (now + 1) * 65536
             ):
-                sec_addr, is_write, byte_mask, new_line, mem_req = sm.port_fifo[0]
+                sec_addr, is_write, byte_mask, new_line, mem_req, l1_fill_id = sm.port_fifo[0]
                 accepted, result_cycle = l2.access(sec_addr, is_write, byte_mask, now)
                 if not accepted:
                     retries_total += 1
@@ -2751,11 +3340,22 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                     store_sectors_total += 1
                 else:
                     load_sectors_total += 1
+                ret_cycle = result_cycle + mem_cfg.return_cycles
                 event_seq += 1
                 heapq.heappush(
                     mem_return_heap,
-                    (result_cycle + mem_cfg.return_cycles, event_seq, mem_req),
+                    (ret_cycle, event_seq, mem_req),
                 )
+                if l1_fill_id != 0:
+                    assert sm.l1 is not None
+                    event_seq = sm.l1.resolve_fill(
+                        sec_addr,
+                        l1_fill_id,
+                        ret_cycle,
+                        sm.smem_used,
+                        mem_return_heap,
+                        event_seq,
+                    )
 
         # End of cycle: free accepted port queue slots and return resources of retiring CTAs.
         for sm in sms:
@@ -2771,8 +3371,40 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                 sm.part_regs_free[warp.partition] += tmpl.reg_per_warp
 
         if all(grid.completed for grid in grids):
+            if plan.version >= 5:
+                l1_hits_total = sum(sm.l1.hits for sm in sms if sm.l1 is not None)
+                l1_merges_total = sum(sm.l1.merges for sm in sms if sm.l1 is not None)
+                l1_misses_total = sum(sm.l1.misses for sm in sms if sm.l1 is not None)
+                mem_out: dict[str, int] = {
+                    "l1_hits": l1_hits_total,
+                    "l1_merges": l1_merges_total,
+                    "l1_misses": l1_misses_total,
+                    "useful_bytes": useful_bytes_total,
+                    "load_sectors": load_sectors_total,
+                    "store_sectors": store_sectors_total,
+                    "l2_hits": l2.l2_hits,
+                    "l2_merges": l2.l2_merges,
+                    "l2_misses": l2.l2_misses,
+                    "retries": retries_total,
+                    "dram_read_sectors": l2.dram_read_sectors,
+                    "dram_write_sectors": l2.dram_write_sectors,
+                }
+                schema_out = OUTPUT_SCHEMA_V3
+            else:
+                mem_out = {
+                    "useful_bytes": useful_bytes_total,
+                    "load_sectors": load_sectors_total,
+                    "store_sectors": store_sectors_total,
+                    "l2_hits": l2.l2_hits,
+                    "l2_merges": l2.l2_merges,
+                    "l2_misses": l2.l2_misses,
+                    "retries": retries_total,
+                    "dram_read_sectors": l2.dram_read_sectors,
+                    "dram_write_sectors": l2.dram_write_sectors,
+                }
+                schema_out = OUTPUT_SCHEMA
             return {
-                "schema": OUTPUT_SCHEMA,
+                "schema": schema_out,
                 "cycles": now,
                 "grids": [{"start": g.start, "end": g.end} for g in grids],
                 "templates": [
@@ -2785,17 +3417,7 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                 ],
                 "ctas_per_sm": [sm.ctas_admitted for sm in sms],
                 "peak_resident_ctas": peak_resident_ctas,
-                "memory": {
-                    "useful_bytes": useful_bytes_total,
-                    "load_sectors": load_sectors_total,
-                    "store_sectors": store_sectors_total,
-                    "l2_hits": l2.l2_hits,
-                    "l2_merges": l2.l2_merges,
-                    "l2_misses": l2.l2_misses,
-                    "retries": retries_total,
-                    "dram_read_sectors": l2.dram_read_sectors,
-                    "dram_write_sectors": l2.dram_write_sectors,
-                },
+                "memory": mem_out,
             }
 
         # Deadlock check: if no future events and nothing ready for cycle now + 1, fail.
@@ -2850,7 +3472,7 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                         if w.finished or w.waiting_barrier is not None:
                             continue
                         op = tmpl.ops[w.pc]
-                        if op.kind == OP_ISSUE:
+                        if op.kind in _GROUP_ISSUE_OPS:
                             deps_ok = (w.issue_rem < op.b) or all(
                                 w.token_visible.get(dep, False) for dep in op.deps
                             )
@@ -2867,7 +3489,11 @@ def run(lowered_text: str, arrays_dir: str | Path | None = None) -> dict[str, An
                                 _, sorted_sectors, _ = _coalesce_mem_op(
                                     w, op, tmpl, prof, buffers, arrays
                                 )
-                                if sm.port_used_sectors + len(sorted_sectors) <= mem_cfg.sm_queue_sectors:
+                                if op.kind == OP_LOAD and op.d == 1 and sm.l1 is not None and sorted_sectors:
+                                    needed = sm.l1.count_misses(sm.smem_used, sorted_sectors)
+                                else:
+                                    needed = len(sorted_sectors)
+                                if sm.port_used_sectors + needed <= mem_cfg.sm_queue_sectors:
                                     has_future = True
                                     break
                     if has_future:
