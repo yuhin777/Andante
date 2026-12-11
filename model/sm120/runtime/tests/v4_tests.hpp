@@ -1749,6 +1749,95 @@ inline void run_v4_tests(int& failures) {
       check_true(!parse_lowered_stream(iss_fail, plan_fail, parse_err),
                  "3-arg parse_lowered_stream rejects v4 with non-empty arrays");
     }
+
+    // 5g: Mixed frozen partition (!Uniform) PanelEvent::CopyComplete wakeup + mixed-to-uniform compaction.
+    {
+      const std::string mixed_panel_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 32768 4 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 2 655360 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 2\nunit 0 4 1 1\nunit 0 1 30 30\n"
+          "arrays 0\nbuffers 1\nbuffer 0 256\n"
+          "templates 2\n"
+          "template 64 32 0 0 0 2 3\nrole 1 0 2\nrole 1 2 1\n"
+          "op 0 1 1 0 0 0\nop 1 0 0 -1 0 1 0\nop 0 1 1 -1 0 0\n"
+          "template 64 32 0 0 1 2 6\nrole 1 0 3\nrole 1 3 3\n"
+          "op 7 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 6 0 0 -1 0 0\nmem 64 0 1 0 0 0 0 0 0\nslot 0 0 -1 0 1\n"
+          "op 8 1 1 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 9 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 10 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "grids 2\ngrid 0 0 1 0\ngrid 1 1 1 0\nend\n";
+      const LoweredPlan mplan = must_parse_dir(mixed_panel_txt, dir_str, "mixed frozen panel wakeup");
+      EngineOutput mout;
+      check_true(run_engine(mplan, mout, err), err);
+      verify_v4_oracle(mplan, mout, "mixed_frozen_panel_wakeup");
+    }
+
+    // 5h: 3-partition counterexample & same-cycle commit->frozen-cp_async ordering (p > p_cur).
+    {
+      // Case 1: W0 on p0 locks SM unit 0; W1 on p1 stalls UnitBusy on cp_async (role 1 op 2);
+      // W2 on p2 commits slot 0 -> fails with "role 1 op 2: cp_async panel slot 0 not owned for writing".
+      const std::string counter_3p_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 4 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 4 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 0 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 2\nunit 1 1 10 10\nunit 0 1 5 5\n"
+          "arrays 0\nbuffers 1\nbuffer 0 256\n"
+          "templates 1\ntemplate 96 32 0 0 1 3 6\nrole 1 0 1\nrole 1 1 2\nrole 1 3 3\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 7 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 6 0 0 -1 0 0\nmem 64 0 1 0 0 0 0 0 0\nslot 0 0 -1 0 1\n"
+          "op 0 1 1 0 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 8 1 1 -1 0 0\nslot 0 0 -1 0 1\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan cp_plan = must_parse_dir(counter_3p_txt, dir_str, "3-partition cp_async counterexample");
+      EngineOutput cp_out;
+      std::string cp_err;
+      check_true(!run_engine(cp_plan, cp_out, cp_err), "3-partition cp_async ownership violation fails");
+      check_true(cp_err.find("role 1 op 2: cp_async panel slot 0 not owned for writing") != std::string::npos,
+                 "3-partition exact cp_async error: " + cp_err);
+      std::string o_err;
+      check_true(!detail::run_v4_cycle_stepped_oracle(cp_plan, cp_out, o_err),
+                 "oracle 3-partition cp_async fails");
+      check_true(o_err.find("oracle cp_async panel ownership violation") != std::string::npos,
+                 "oracle 3-partition cp_async error: " + o_err);
+
+      // Case 2: p_commit < p_cp_async in the same cycle while p1 > p0 is frozen on UnitBusy cp_async
+      // and p2 hits an error later in that same cycle -> waking p1 > p0 ensures role 1 op 5 fails FIRST.
+      const std::string same_cyc_3p_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 4 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 4 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 0 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 3\nunit 1 1 10 10\nunit 0 1 5 5\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 1\nbuffer 0 256\n"
+          "templates 1\ntemplate 96 32 0 0 2 3 11\nrole 1 0 4\nrole 1 4 2\nrole 1 6 5\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 0 1 1 0 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 8 1 1 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 7 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 6 0 0 -1 0 0\nmem 64 0 1 0 0 0 0 0 0\nslot 0 0 -1 0 1\n"
+          "op 0 2 1 -1 0 0\n"
+          "op 0 1 1 0 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 8 1 1 -1 0 0\nslot 1 0 -1 0 1\n"
+          "op 8 1 1 -1 0 0\nslot 1 0 -1 0 1\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan sc_plan = must_parse_dir(same_cyc_3p_txt, dir_str, "3-partition same-cycle commit->wake");
+      EngineOutput sc_out;
+      std::string sc_err;
+      check_true(!run_engine(sc_plan, sc_out, sc_err), "same-cycle commit->wake cp_async fails");
+      check_true(sc_err.find("role 1 op 5: cp_async panel slot 0 not owned for writing") != std::string::npos,
+                 "same-cycle p1 > p0 woken before p2 error: " + sc_err);
+      std::string sc_o_err;
+      check_true(!detail::run_v4_cycle_stepped_oracle(sc_plan, sc_out, sc_o_err),
+                 "oracle same-cycle commit->wake fails");
+      check_true(sc_o_err.find("oracle cp_async panel ownership violation") != std::string::npos,
+                 "oracle same-cycle cp_async error: " + sc_o_err);
+    }
   }
 }
 

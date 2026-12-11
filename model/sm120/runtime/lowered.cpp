@@ -20,6 +20,7 @@ namespace {
 
 constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
 constexpr int64_t kMax2Pow47 = (int64_t{1} << 47);
+constexpr int64_t kSafeI64AbsLimit = (int64_t{1} << 60);
 constexpr int64_t kMaxBarriersPerCta = 1024;
 constexpr int64_t kMaxPanelSlots = 1024;
 constexpr int64_t kMaxSlotMod = 1024;
@@ -525,6 +526,17 @@ bool parse_index_fields(const std::vector<std::string>& tokens,
   }
   out.loop_coeffs.clear();
   out.loop_coeffs.reserve(static_cast<std::size_t>(depth));
+  const uint64_t udiv = static_cast<uint64_t>(out.cta_div);
+  out.cta_div_is_pow2 = (udiv & (udiv - uint64_t{1})) == uint64_t{0};
+  out.cta_div_shift = 0;
+  if (out.cta_div_is_pow2) {
+    uint64_t tmp = udiv;
+    while ((tmp & uint64_t{1}) == uint64_t{0}) {
+      tmp >>= 1;
+      ++out.cta_div_shift;
+    }
+  }
+  out.safe_i64 = false;
   for (int64_t k = 0; k < depth; ++k) {
     int64_t coeff = 0;
     if (!parse_field_range(tokens,
@@ -843,7 +855,7 @@ bool compute_reachable_loop_counts(const LoweredPlan& plan,
 }
 
 bool check_index_spec_bounds(const LoweredPlan& plan,
-                             const IndexSpec& spec,
+                             IndexSpec& spec,
                              std::size_t tmpl_idx,
                              std::size_t role_idx,
                              std::size_t op_idx,
@@ -859,6 +871,8 @@ bool check_index_spec_bounds(const LoweredPlan& plan,
 
   Int128 idx_min = Int128::from_i64(spec.offset);
   Int128 idx_max = idx_min;
+  auto abs_i64 = [](int64_t x) -> int64_t { return (x < 0) ? -x : x; };
+  Int128 abs_sum = Int128::from_i64(abs_i64(spec.offset));
 
   auto add_term = [&](int64_t coeff, int64_t lo_val, int64_t hi_val) {
     const Int128 t_lo = Int128::mul_i64(coeff, lo_val);
@@ -870,6 +884,8 @@ bool check_index_spec_bounds(const LoweredPlan& plan,
       idx_min = Int128::add(idx_min, t_hi);
       idx_max = Int128::add(idx_max, t_lo);
     }
+    const int64_t max_mag = std::max<int64_t>(abs_i64(lo_val), abs_i64(hi_val));
+    abs_sum = Int128::add(abs_sum, Int128::mul_i64(abs_i64(coeff), max_mag));
   };
 
   add_term(spec.cta, 0, max_c_div);
@@ -886,10 +902,11 @@ bool check_index_spec_bounds(const LoweredPlan& plan,
           std::to_string(spec.array) + " bounds [0, " + std::to_string(arr.numel) + ")";
     return false;
   }
+  spec.safe_i64 = !Int128::gt(abs_sum, Int128::from_i64(kSafeI64AbsLimit));
   return true;
 }
 
-bool check_affine_bounds(const LoweredPlan& plan,
+bool check_affine_bounds(LoweredPlan& plan,
                          const MemBoundsCheck& chk,
                          int64_t max_ctas,
                          std::string& err) {
@@ -898,8 +915,8 @@ bool check_affine_bounds(const LoweredPlan& plan,
     return true;
   }
 
-  const OpSpec& op = plan.templates[chk.tmpl_idx].ops[chk.op_idx];
-  const MemAccessSpec& m = op.mem;
+  OpSpec& op = plan.templates[chk.tmpl_idx].ops[chk.op_idx];
+  MemAccessSpec& m = op.mem;
   const int64_t max_allowed =
       (op.kind == OpKind::CpAsync && m.bytes > 16) ? int64_t{1} : int64_t{32};
   int64_t max_lanes = m.lanes;
@@ -954,6 +971,8 @@ bool check_affine_bounds(const LoweredPlan& plan,
 
   Int128 a_min = Int128::add(Int128::from_i64(buf.base), Int128::from_i64(m.offset));
   Int128 a_max = a_min;
+  auto abs_i64 = [](int64_t x) -> int64_t { return (x < 0) ? -x : x; };
+  Int128 abs_sum = Int128::add(Int128::from_i64(buf.base), Int128::from_i64(abs_i64(m.offset)));
 
   auto add_term = [&](int64_t coeff, int64_t lo_val, int64_t hi_val) {
     const Int128 t_lo = Int128::mul_i64(coeff, lo_val);
@@ -965,6 +984,8 @@ bool check_affine_bounds(const LoweredPlan& plan,
       a_min = Int128::add(a_min, t_hi);
       a_max = Int128::add(a_max, t_lo);
     }
+    const int64_t max_mag = std::max<int64_t>(abs_i64(lo_val), abs_i64(hi_val));
+    abs_sum = Int128::add(abs_sum, Int128::mul_i64(abs_i64(coeff), max_mag));
   };
 
   add_term(m.cta, 0, max_c);
@@ -974,6 +995,8 @@ bool check_affine_bounds(const LoweredPlan& plan,
     add_term(m.loop_coeffs[k], 0, loop_counts[k] - 1);
   }
   a_max = Int128::add(a_max, g_max);
+  abs_sum = Int128::add(abs_sum, g_max);
+  abs_sum = Int128::add(abs_sum, Int128::from_i64(m.bytes));
 
   const Int128 buf_start = Int128::from_i64(buf.base);
   const Int128 buf_end = Int128::from_i64(buf.base + buf.bytes);
@@ -985,6 +1008,7 @@ bool check_affine_bounds(const LoweredPlan& plan,
           std::to_string(op.b) + " bounds";
     return false;
   }
+  m.safe_i64 = !Int128::gt(abs_sum, Int128::from_i64(kSafeI64AbsLimit));
   return true;
 }
 
@@ -1807,6 +1831,18 @@ bool parse_lowered_stream(std::istream& in,
               !parse_field_range(tokens, 3, cursor.line_no, "mul_r", 0, kMax2Pow47, op.mem.gather.mul_r, err)) {
             return false;
           }
+          {
+            const uint64_t gdiv = static_cast<uint64_t>(op.mem.gather.div_val);
+            op.mem.gather.div_is_pow2 = (gdiv & (gdiv - uint64_t{1})) == uint64_t{0};
+            op.mem.gather.div_shift = 0;
+            if (op.mem.gather.div_is_pow2) {
+              uint64_t tmp = gdiv;
+              while ((tmp & uint64_t{1}) == uint64_t{0}) {
+                tmp >>= 1;
+                ++op.mem.gather.div_shift;
+              }
+            }
+          }
           if (op.mem.gather.mul_q % align != 0 || op.mem.gather.mul_r % align != 0) {
             err = "line " + std::to_string(cursor.line_no) +
                   ": gather mul_q and mul_r must be multiples of alignment (" +
@@ -1965,8 +2001,11 @@ bool parse_lowered_stream(std::istream& in,
     if (!compute_reachable_loop_counts(out, chk.loop_stack, loop_counts)) {
       continue;
     }
+    OpSpec& target_op = out.templates[chk.tmpl_idx].ops[chk.op_idx];
+    IndexSpec& target_idx =
+        (target_op.kind == OpKind::Loop) ? target_op.idx : target_op.mem.lanes_idx;
     if (!check_index_spec_bounds(out,
-                                 chk.idx,
+                                 target_idx,
                                  chk.tmpl_idx,
                                  chk.role_idx,
                                  chk.op_idx,

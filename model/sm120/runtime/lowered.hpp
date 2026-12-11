@@ -120,12 +120,17 @@ struct IndexSpec {
   int64_t warp = 0;
   int64_t lane = 0;
   std::vector<int64_t> loop_coeffs;
+  bool cta_div_is_pow2 = true;
+  uint32_t cta_div_shift = 0;
+  bool safe_i64 = false;
 };
 
 struct GatherSpec {
   int64_t div_val = 1;
   int64_t mul_q = 0;
   int64_t mul_r = 0;
+  bool div_is_pow2 = false;
+  uint32_t div_shift = 0;
   IndexSpec index;
 };
 
@@ -149,6 +154,7 @@ struct MemAccessSpec {
   bool has_gather = false;
   GatherSpec gather;
   std::vector<int64_t> loop_coeffs;
+  bool safe_i64 = false;
 };
 
 struct OpSpec {
