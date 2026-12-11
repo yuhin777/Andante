@@ -1,8 +1,8 @@
 # Global memory path
 
-This extends the [execution plan and event engine](engine.md) with global loads and stores, address generation, per-instruction sector coalescing, an SM request port, a sectored L2 and DRAM channels. It is the **sole owner** of global memory time and traffic. No other component adds a bandwidth delay, hit fraction or gather multiplier. All times are integer core cycles unless a field says otherwise. Every quantity below is a model parameter from the [board profile](engine.md#board-profile). Until probes constrain them, the address hash, queue depths, transport latencies and replacement policy are assumptions.
+This extends the [execution plan and event engine](engine.md) with global loads, stores and asynchronous copies (`cp_async`), affine and gathered address generation, per-instruction sector coalescing, an SM request port, a sectored L2 and DRAM channels. It is the **sole owner** of global memory time and traffic. No other component adds a bandwidth delay, hit fraction or gather multiplier. All times are integer core cycles unless a field says otherwise. Every quantity below is a model parameter from the [board profile](engine.md#board-profile). Until probes constrain them, the address hash, queue depths, transport latencies and replacement policy are assumptions.
 
-Loads bypass L1, as with `ld.global.cg`. Shared memory, `cp.async`, L1 caching and atomics are rejected until a focused probe and a behavior test exist for each. Partial-sector stores follow the byte-mask rule in [L2 and DRAM](#l2-and-dram). The L2 starts empty, and no final flush is added.
+Loads and `cp_async` bypass L1, as with `ld.global.cg` and TMA bulk copies. Shared memory, L1 caching and atomics remain rejected until a focused probe and a behavior test exist for each. Partial-sector stores follow the byte-mask rule in [L2 and DRAM](#l2-and-dram). The L2 starts empty, and no final flush is added.
 
 ```mermaid
 flowchart LR
@@ -20,18 +20,25 @@ A plan may hold `"buffers"`, an object from buffer ID to `{"base": int, "bytes":
 
 | `op` | Keys | Meaning |
 |---|---|---|
-| `load` | `unit`, `buffer`, `bytes`, `lanes`, `address`, `after`, `token` | One warp-wide global load. It issues one group on `unit` like an `issue` op with `n = 1`. Its sectors then enter the SM request port. Its token, or an implicit token if `token` is null, becomes visible when the last sector has returned. CTA retirement waits for every load. |
-| `store` | same keys | One warp-wide global store. Its token, or an implicit token if `token` is null, becomes visible when the last sector has been acknowledged. CTA retirement waits for every store. |
+| `load` | `unit`, `buffer`, `bytes`, `lanes`, `address`, `after`, `token` | One warp-wide global load. It issues one group on `unit` like an `issue` op with `n = 1`. Its sectors then enter the SM request port. Its token, or an implicit token if `token` is null, becomes visible when the last sector has returned (or at `now + unit.latency` when `active_lanes == 0`). CTA retirement waits for every load. |
+| `store` | same keys | One warp-wide global store. Its token, or an implicit token if `token` is null, becomes visible when the last sector has been acknowledged (or at `now + unit.latency` when `active_lanes == 0`). CTA retirement waits for every store. |
+| `cp_async` | `unit`, `buffer`, `bytes`, `lanes`, `address`, `slot`, `after`, `token` | (`v4` only) One asynchronous global-to-panel read bound to CTA panel `(slot, warp.slot_write_gen[slot])`. Fails loudly if `after` is satisfied while the slot is not at the warp's write generation, `now < slot.free_at`, or commit is already scheduled. Issues one group on `unit`. If `token` is non-null, command acceptance releases `token` at `now + unit.latency`. Its sectors enter the SM request port as read requests (`load_sectors`); when the last sector returns (or at `now + unit.latency` when `active_lanes == 0`), it decrements `cta.pending_async_ops` and, if the slot is still at the recorded generation, updates `slot.pending_copies` and `slot.data_ready`. CTA retirement waits until `cta.pending_async_ops == 0`. |
 
-- `bytes` is the per-lane access width: 1, 2, 4, 8 or 16.
-- `lanes` is 1 to 32. Lanes `0 .. lanes - 1` are active, intersected with the threads present in the warp, so the last warp of a CTA whose `threads` is not a multiple of 32 has fewer active lanes.
-- `address` is `{"offset": int, "cta": int, "warp": int, "lane": int, "loop": [int, ...]}`. `loop` lists one coefficient per enclosing loop, outermost first. Lane `l` of warp `w` of CTA `c` accesses `[a, a + bytes)` with `a = base + offset + cta * c + warp * w + lane * l + sum(loop[k] * i_k)`, where `i_k` is the zero-based iteration of the k-th enclosing loop and `w` is the warp index within the CTA. Coefficients may be negative and may reach `2^47` in magnitude.
-- The validator requires every coefficient and the offset to be multiples of `bytes`, so accesses are naturally aligned. It also requires every access to stay inside the buffer, checked through the affine minimum and maximum over these ranges:
+- Per-lane mode (`load`, `store` and `cp_async`): `bytes` is 1, 2, 4, 8 or 16, alignment is `bytes`, and `lanes` is an integer in `1..32` or (in `v4`) an `IndexSpec` (`dtype == "int32"`, `lane == 0`) whose runtime value must be in `0..32`.
+- Bulk mode (`cp_async` only, `v4`): `bytes` is a multiple of 32 in `32..1024`, alignment is 32, and `lanes` is static `1` or an `IndexSpec` (`dtype == "int32"`, `lane == 0`) whose runtime value must be `0` or `1`. Because a 32-byte aligned span of at most 1,024 bytes covers at most 32 sectors, every legal op fits within `sm_queue_sectors >= 32`.
+- Active lanes are `0 .. min(lanes_val, threads_in_warp) - 1`, so the last warp of a CTA whose `threads` is not a multiple of 32 has fewer active lanes, and dynamic `lanes_val == 0` issues `1` group on `unit` with `0` sectors and `0` useful bytes.
+- `address` has keys `offset`, `cta`, `warp`, `lane`, `loop` (and in `v4` required `"gather": null | {"div": int, "mul_q": int, "mul_r": int, "index": IndexSpec}`). `loop` lists one coefficient per enclosing loop, outermost first. Lane `l` of warp `w` of CTA `c` accesses `[a, a + bytes)` with:
+  - `a = base + offset + cta * c + warp * w + lane * l + sum(loop[k] * i_k) + g`, where `g = 0` when `gather` is absent/null, and `g = floor(val / div) * mul_q + (val % div) * mul_r` when `gather` is present (`val = int64(array[idx])`, `div in [1, 2^47]`, `mul_q in [0, 2^47]`, `mul_r in [0, 2^47]`).
+  - Affine coefficients and `offset` may be negative and may reach `2^47` in magnitude.
+- The validator requires `offset`, every affine coefficient, and (if `gather` is present) `mul_q` and `mul_r` to be multiples of the op's alignment (`bytes` in per-lane mode, `32` in bulk mode).
+- For every statically reachable op (no enclosing loop has static `max_count == 0`, and `max_lanes > 0`), the validator checks that every access stays inside `[0, buffer.bytes)` through the affine minimum and maximum over:
   - `c` in `[0, max ctas of any grid using the template - 1]`;
   - `w` over the warp indices of the op's role;
-  - `l` in `[0, lanes - 1]`;
-  - `i_k` in `[0, count_k - 1]`.
-- Lowered readers repeat these checks: buffers aligned, non-overlapping and in range; `bytes`, `lanes` and `depth` legal; coefficient alignment; and affine bounds. Buffer IDs are stripped, so readers cannot check ID order.
+  - `l` in `[0, max_lanes - 1]` (where `max_lanes` is `lanes` if static, or `min(max_allowed, max(0, lanes_array.max_val))` if dynamic);
+  - `i_k` in `[0, max_count_k - 1]`;
+  - and when `gather` is present and `gather_array.max_val >= 0`, adds `g_max = max(f(V), f((V // div) * div - 1) if V >= div else 0)` where `V = gather_array.max_val` and `f(v) = (v // div) * mul_q + (v % div) * mul_r`.
+- At runtime, every executed gather lane checks `0 <= idx < array.numel`, `val >= 0`, and `base <= a` with `a + bytes <= base + buffer.bytes`; any violation exits with error.
+- Lowered readers repeat all static checks visible in the lowered form: buffers aligned, non-overlapping and in range; `bytes`, `lanes`, `gather` and `depth` legal; alignment; `IndexSpec` bounds; and buffer bounds. Buffer and array IDs are stripped, so readers cannot check ID order.
 
 ## Profile additions
 
@@ -65,9 +72,9 @@ While an SM request port holds sectors, the engine never jumps past `max(now + 1
 
 ## Coalescing
 
-When a `load` or `store` is granted in cycle `t`, the engine computes the byte span of every active lane. It merges the spans into distinct aligned 32-byte sectors with byte masks, in ascending address order. Each distinct sector is requested once per instruction, so an access sequence A, B, A over two sectors in one instruction produces two requests. A later instruction that touches A again requests it again. A store request carries its byte mask, which may cover part of a sector. A sector is marked `new_line` if it is the first sector of the instruction or its 128-byte line address `A & ~127` differs from the previous sector's.
+When a `load`, `store` or `cp_async` is granted in cycle `t`, the engine computes the byte span `[a, a + bytes)` of every active lane (if `active_lanes == 0`, zero sectors are produced). It merges the spans into distinct aligned 32-byte sectors with byte masks (full `0xFFFFFFFF` masks for bulk 32-byte aligned `cp_async` spans), in ascending address order. Each distinct sector is requested once per instruction, so an access sequence A, B, A over two sectors in one instruction produces two requests. A later instruction that touches A again requests it again. A store request carries its byte mask, which may cover part of a sector. A sector is marked `new_line` if it is the first sector of the instruction or its 128-byte line address `A & ~127` differs from the previous sector's.
 
-A memory op is granted only when, in addition to the `issue` conditions, the SM request port has room for all of its sectors (`sm_queue_sectors`). Otherwise the warp records the stall state `memory_queue`, ranked after `barrier` and before `unit_busy`. The sectors are appended to the port's FIFO in grant order: SM, then partition, then arbitration order. They reserve capacity until the port submits them.
+A memory op is granted only when, in addition to the `issue` conditions (and `cp_async` panel ownership), the SM request port has room for all of its sectors (`sm_queue_sectors`). Otherwise the warp records the stall state `memory_queue`, ranked after `barrier` and before `unit_busy`. The sectors are appended to the port's FIFO in grant order: SM, then partition, then arbitration order. They reserve capacity until the port submits them.
 
 ## SM request port
 
@@ -139,14 +146,17 @@ The port retries no earlier than that cycle.
 
 - **Profile record.** After the `profile` record, a `memory` record lists these 21 integers in this order: `l2_mhz`, `l2_partitions`, `l2_sets`, `l2_ways`, `l2_mshrs`, `l2_merge_limit`, `l2_lookup_queue`, `l2_hash` (0 for linear, 1 for xor7), `dram_channels`, `rop_cycles`, `return_cycles`, `dram_latency_q16`, `dram_service_q16`, `sm_sector_q16`, `sm_line_q16`, `sm_queue_sectors`, `l2_writeback_entries`, `dram_banks`, `dram_row_bytes`, `dram_row_miss_q16` and `dram_row_window`. `dram_mhz` is descriptive and not lowered.
 - **Buffers.** After the units, `buffers <B>` is followed by B `buffer <base> <bytes>` records, indexed in sorted buffer-ID order.
-- **Ops.** Kinds 4 (`load`) and 5 (`store`) use `a = unit`, `b = buffer`, `c = token slot or -1` and `d = 0`, with `after` as deps. Each is followed by one `mem <bytes> <lanes> <offset> <cta> <warp> <lane> <depth D> <c_1> ... <c_D>` record, where D equals the op's loop nesting depth.
-- **Integer bounds.** Integers in `buffer` and `mem` records may reach `2^47` in magnitude. All other bounds are unchanged.
+- **Ops.** Kinds 4 (`load`), 5 (`store`) and (in `v4`) 6 (`cp_async`) use `a = unit`, `b = buffer`, `c = token slot or -1` and `d = 0`, with `after` as deps.
+  - In `v3`, each `load` or `store` is followed by `mem <bytes> <lanes> <offset> <cta> <warp> <lane> <depth D> <c_1> ... <c_D>`.
+  - In `v4`, each `load`, `store` or `cp_async` is followed by `mem <bytes> <lanes_is_idx:0|1> <lanes_val> <offset> <cta> <warp> <lane> <has_gather:0|1> <depth D> <c_1> ... <c_D>` (`lanes_val == 0` when `lanes_is_idx == 1`), followed by `idx ...` when `lanes_is_idx == 1`, followed by `gather <div_val> <mul_q> <mul_r> <array> <offset> <cta> <cta_div> <warp> <lane> <depth D> <c_1> ... <c_D>` when `has_gather == 1`, followed by `slot <base> <warp> <loop> <offset> <mod>` when `kind == 6`.
+- **Integer bounds.** Integers in `buffer`, `mem`, `idx` and `gather` records may reach `2^47` in magnitude. All other bounds are unchanged.
 
 ## Output additions
 
 - Engine output gains a `memory` object after `peak_resident_ctas`, with keys in this order: `useful_bytes`, `load_sectors`, `store_sectors`, `l2_hits`, `l2_merges`, `l2_misses`, `retries`, `dram_read_sectors` and `dram_write_sectors`.
-  - `useful_bytes` sums active-lane bytes.
-  - Sector and outcome counts cover accepted requests, loads and stores alike, so `load_sectors + store_sectors = l2_hits + l2_merges + l2_misses`.
+  - `useful_bytes` sums active-lane bytes across `load`, `store` and `cp_async`.
+  - `cp_async` accepted sectors count under `load_sectors`.
+  - Sector and outcome counts cover accepted requests, loads, `cp_async` and stores alike, so `load_sectors + store_sectors = l2_hits + l2_merges + l2_misses`.
   - `retries` counts rejected attempts.
 - Stall objects gain `memory_queue` after `barrier`.
 - The prediction copies `memory`.

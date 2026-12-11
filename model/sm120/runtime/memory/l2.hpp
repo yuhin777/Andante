@@ -1,7 +1,9 @@
 #ifndef ANDANTE_SM120_RUNTIME_MEMORY_L2_HPP
 #define ANDANTE_SM120_RUNTIME_MEMORY_L2_HPP
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -82,20 +84,6 @@ class L2Cache {
     uint64_t unlocked() const;
   };
 
-  struct Set {
-    std::vector<uint64_t> tags;
-    std::vector<Line> lines;
-    uint32_t count = 0;
-
-    explicit Set(uint32_t ways = 0);
-    void promote(uint32_t pos, uint64_t tag_with_way);
-  };
-
-  struct Mshr {
-    uint64_t release = 0;
-    uint64_t readers = 0;
-  };
-
   struct Calendar {
     struct Word {
       uint64_t epoch = 0;
@@ -111,26 +99,29 @@ class L2Cache {
     uint64_t lookup = 0;
     uint64_t fill = 0;
     Calendar drain;
-    std::vector<Mshr> mshr;
+    std::vector<uint64_t> mshr_release;
+    std::vector<uint64_t> mshr_chunk_min;
+    std::vector<uint64_t> mshr_readers;
     std::vector<uint64_t> wb_completions;
+    uint64_t mshr_all_busy_until = 0;
     uint32_t cursor = 0;
 
     explicit PartitionState(uint32_t num_mshrs = 0);
   };
 
-  struct ActiveRow {
-    uint64_t bank = 0;
-    uint64_t row = 0;
-    uint64_t done_q = 0;
-  };
-
   struct ChannelState {
     uint64_t tail = 0;
-    std::vector<ActiveRow> active_rows;
+    std::vector<uint64_t> ar_banks;
+    std::vector<uint64_t> ar_rows;
+    std::vector<uint64_t> ar_keys;
+    std::vector<uint64_t> ar_done_q;
+    std::size_t ar_head = 0;
+    std::size_t ar_tail = 0;
   };
 
   uint64_t ticks(uint64_t cycles) const;
   uint64_t cycles(uint64_t tick) const;
+  uint64_t cycles_cached(uint64_t tick);
   uint32_t channel_of(uint32_t partition) const;
   ChannelState& channel_state(uint32_t ch);
   uint64_t& open_row_ref(uint32_t ch, uint64_t bank);
@@ -139,7 +130,19 @@ class L2Cache {
 
   L2Config cfg_;
   uint32_t part_bits_ = 0;
-  std::vector<Set> sets_;
+  uint32_t row_bytes_shift_ = 0;
+  bool dram_banks_is_pow2_ = false;
+  uint32_t dram_banks_shift_ = 0;
+  uint64_t dram_banks_mask_ = 0;
+  std::vector<uint32_t> set_counts_;
+  std::vector<uint64_t> set_tags_;
+  std::vector<Line> set_lines_;
+  uint64_t last_arrival_cycle_ = std::numeric_limits<uint64_t>::max();
+  uint64_t last_arrival_tick_ = 0;
+  uint64_t last_cycles_in_ = std::numeric_limits<uint64_t>::max();
+  uint64_t last_cycles_out_ = 0;
+  uint64_t last_xfer_tick_ = std::numeric_limits<uint64_t>::max();
+  uint64_t last_xfer_arrival_q_ = 0;
   std::vector<PartitionState> parts_;
   bool use_flat_channels_ = true;
   std::vector<ChannelState> flat_channels_;
@@ -147,6 +150,7 @@ class L2Cache {
   bool use_flat_banks_ = true;
   std::vector<uint64_t> flat_open_rows_;
   std::unordered_map<uint64_t, uint64_t> sparse_open_rows_;
+  std::vector<uint64_t> scratch_busy_ticks_;
   uint64_t dram_reads_ = 0;
   uint64_t dram_writes_ = 0;
 };

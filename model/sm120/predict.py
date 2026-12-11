@@ -1,4 +1,4 @@
-"""Stage 1 prediction runner and diagnostic occupancy helper for SM120."""
+"""SM120 prediction runner and diagnostic occupancy helper."""
 
 from __future__ import annotations
 
@@ -220,10 +220,11 @@ def _validate_engine_output(
 def template_occupancy_report(
     plan: ExecutionPlan | str | Path | Mapping[str, Any],
     profile: BoardProfile | str | Path | Mapping[str, Any],
+    arrays_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute diagnostic per-template occupancy in lowered template order."""
     prof = load_profile(profile)
-    exec_plan = load_plan(plan, profile=prof)
+    exec_plan = load_plan(plan, profile=prof, arrays_dir=arrays_dir)
     entries = []
     for tid in ordered_template_ids(exec_plan):
         ctas, limit = occupancy(exec_plan.templates[tid], prof)
@@ -236,13 +237,18 @@ def predict_plan(
     profile: BoardProfile | str | Path | Mapping[str, Any],
     *,
     engine_path: str | Path | None = None,
+    arrays_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Validate, lower, run the SM120 C++ engine and return andante.sm120.prediction.v2."""
     prof = load_profile(profile)
-    exec_plan = load_plan(plan, profile=prof)
-    lowered = lower_to_plan(exec_plan, prof)
+    exec_plan = load_plan(plan, profile=prof, arrays_dir=arrays_dir)
+    lowered = lower_to_plan(exec_plan, prof, arrays_dir=arrays_dir)
     lowered_text = format_lowered(lowered)
     lowered_bytes = lowered_text.encode("ascii")
+
+    eff_arrays_dir = Path(arrays_dir) if arrays_dir is not None else exec_plan.arrays_dir
+    if lowered.arrays and eff_arrays_dir is None:
+        raise EngineError("arrays_dir is required when arrays are declared")
 
     engine_bin = ensure_engine_binary(engine_path)
     engine_sha256 = _sha256_file(engine_bin)
@@ -252,8 +258,13 @@ def predict_plan(
         lowered_path.write_bytes(lowered_bytes)
         lowered_sha256 = _sha256_file(lowered_path)
 
+        cmd = [str(engine_bin), "run", str(lowered_path)]
+        if lowered.arrays:
+            assert eff_arrays_dir is not None
+            cmd.extend(["--arrays-dir", str(eff_arrays_dir)])
+
         proc = subprocess.run(
-            [str(engine_bin), "run", str(lowered_path)],
+            cmd,
             capture_output=True,
             text=True,
         )

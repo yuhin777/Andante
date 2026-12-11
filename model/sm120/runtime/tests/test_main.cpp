@@ -2,6 +2,8 @@
 #include "../lowered.hpp"
 #include "../memory/l2.hpp"
 #include "l2_tests.hpp"
+#include "sha256_tests.hpp"
+#include "v4_tests.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -1926,6 +1928,127 @@ void test_engine_v3_mechanisms() {
   }
 }
 
+void test_engine_fast_path_edge_cases() {
+  // 1. Mixed-to-uniform partition transition after a prior freeze:
+  //    - Grid 1 (tmpl 1) launches at c=0, freezes as uniform tmpl 1 during Launch (c=0..1),
+  //      packing frozen_packed=Launch(2); wakes at c=2 and issues u1 (int=20, lat=20).
+  //    - Grid 0 (tmpl 0) completes at c=2 so Grid 2 (tmpl 0) launches at c=2 -> wait: Grid 0 retires at c=2
+  //      so Grid 2 launches at c=2/3 making partition mixed (-2). Grid 2 finishes at c=9 with zero grants
+  //      while tmpl 1 stays DepTok(1)+UnitBusy(1), flipping uniform_template_idx from -2 back to 1
+  //      and freezing until c=22 (must recompute frozen_packed instead of reusing Launch(2)!).
+  {
+    const std::string mixed_to_uniform_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 2 32768 4 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 3\nunit 0 4 1 1\nunit 0 1 20 20\nunit 0 1 4 4\n"
+        "buffers 0\n"
+        "templates 2\n"
+        "template 32 32 0 0 1 2\nrole 1 0 2\nop 0 2 1 0 0 0\nop 1 0 0 -1 0 1 0\n"
+        "template 64 32 0 0 2 3\nrole 1 0 2\nrole 1 2 1\nop 0 1 1 0 0 0\nop 1 0 0 -1 0 1 0\nop 0 1 1 -1 0 0\n"
+        "grids 3\n"
+        "grid 0 0 1 0\n"
+        "grid 1 1 1 0\n"
+        "grid 2 0 1 1 0\n"
+        "end\n";
+    LoweredPlan p = must_parse(mixed_to_uniform_text, "mixed_to_uniform_freeze");
+    EngineOutput out;
+    std::string err;
+    check_true(run_engine(p, out, err), err);
+    verify_matches_oracle(p, out, "mixed_to_uniform_freeze");
+  }
+
+  // 2. Sleeping warp wakeups (TokenEvent and Barrier release) inside a mixed (!Uniform) frozen partition:
+  //    t0 keeps warp 1 non-sleeping in UnitBusy on u1 (lat=25) so partition stays -2 and frozen
+  //    while t1 receives TokenEvent at c=5 and Barrier release at c=8.
+  {
+    const std::string mixed_wake_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 32768 4 2 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 3\nunit 0 4 1 1\nunit 0 1 25 25\nunit 0 1 5 5\n"
+        "buffers 0\n"
+        "templates 2\n"
+        "template 64 32 0 0 2 3\nrole 1 0 2\nrole 1 2 1\nop 0 1 1 0 0 0\nop 1 0 0 -1 0 1 0\nop 0 1 1 -1 0 0\n"
+        "template 96 32 0 0 2 5\nrole 1 0 3\nrole 2 3 2\nop 0 2 1 0 0 0\nop 1 0 0 -1 0 1 0\nop 2 0 3 -1 0 0\nop 2 0 3 -1 0 0\nop 0 0 1 -1 0 0\n"
+        "grids 2\n"
+        "grid 0 0 1 0\n"
+        "grid 1 1 1 0\n"
+        "end\n";
+    LoweredPlan p = must_parse(mixed_wake_text, "mixed_frozen_token_and_barrier_wake");
+    EngineOutput out;
+    std::string err;
+    check_true(run_engine(p, out, err), err);
+    verify_matches_oracle(p, out, "mixed_frozen_token_and_barrier_wake");
+  }
+
+  // 3. Deadlock cycle parity when unit.interval > 1 (deadlocks at max unit free_at = 5, not 0/1).
+  {
+    const std::string dl_unit_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 5 5\n"
+        "buffers 0\n"
+        "templates 1\ntemplate 64 32 0 0 2 2\nrole 1 0 2\nrole 1 2 0\nop 0 0 1 -1 0 0\nop 2 0 2 -1 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan p = must_parse(dl_unit_text, "deadlock unit interval > 1");
+    EngineOutput out;
+    std::string err;
+    check_true(!run_engine(p, out, err), "deadlock unit interval > 1 fails");
+    check_true(err.rfind("deadlock at cycle 5: ", 0) == 0,
+               "deadlock unit interval > 1 reports cycle 5: " + err);
+    std::string oerr;
+    check_true(!run_cycle_stepped_oracle(p, out, oerr), "oracle deadlock unit interval > 1 fails");
+    check_true(oerr.rfind("deadlock at cycle 5: ", 0) == 0,
+               "oracle deadlock unit interval > 1 reports cycle 5: " + oerr);
+  }
+
+  // 4. > 64 / > 255 warps on one partition (sleep_mask disabled, frozen_counts[5] without uint8 truncation)
+  //    AND > 64 token slots (vector token visibility & loop reset fallback).
+  {
+    const std::string warps288_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 16 320 131072 255 32 102400 98304 0 128 16 0 4 4096 300 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 300 1 10\n"
+        "buffers 0\n"
+        "templates 1\ntemplate 1024 1 0 0 1 2\nrole 32 0 2\nop 0 0 1 0 0 0\nop 1 0 0 -1 0 1 0\n"
+        "grids 1\ngrid 0 0 9 0\nend\n";
+    LoweredPlan p288 = must_parse(warps288_text, "288 warps on one partition (> 255)");
+    EngineOutput o288;
+    std::string err;
+    check_true(run_engine(p288, o288, err), err);
+    check_eq<int64_t>(o288.cycles, 15, "288 warps cycles=15");
+    check_eq<int64_t>(o288.templates[0].stalls.launch, 1152, "288 warps launch=288*4");
+    check_eq<int64_t>(o288.templates[0].stalls.issued, 288, "288 warps issued=288");
+    check_eq<int64_t>(o288.templates[0].stalls.dependency, 2592, "288 warps dependency=288*9");
+    verify_matches_oracle(p288, o288, "warps_288_single_partition");
+
+    std::ostringstream tok70;
+    tok70 << "andante.sm120.lowered.v3\n"
+          << "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 4 0 0 0 0\n"
+          << "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+          << "interval 0\nunits 1\nunit 0 1 1 3\nbuffers 0\n"
+          << "templates 1\ntemplate 32 32 0 0 1 73\nrole 1 0 73\n"
+          << "op 3 2 72 -1 0 0\n";
+    for (int s = 0; s < 70; ++s) {
+      tok70 << "op 0 0 1 " << s << " 0 0\n";
+    }
+    tok70 << "op 1 0 0 -1 0 4 0 64 68 69\n"
+          << "op 0 0 1 -1 0 1 69\n"
+          << "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan p70 = must_parse(tok70.str(), "70 token slots in loop (> 64)");
+    EngineOutput o70;
+    check_true(run_engine(p70, o70, err), err);
+    verify_matches_oracle(p70, o70, "tokens_70_loop_reset");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1937,11 +2060,14 @@ int main(int argc, char** argv) {
     }
   }
   andante::sm120::tests::run_l2_cache_tests(g_failures);
+  andante::sm120::tests::run_sha256_tests(g_failures);
+  andante::sm120::tests::run_v4_tests(g_failures);
   test_reader_rejections();
   test_reader_rejections_affine_and_core();
   test_engine_core_behaviors();
   test_engine_memory_behaviors();
   test_engine_v3_mechanisms();
+  test_engine_fast_path_edge_cases();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return 1;
