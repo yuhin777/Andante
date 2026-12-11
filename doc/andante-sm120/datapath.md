@@ -1,51 +1,55 @@
-# SM120 asynchronous indexer hardware specification
+# SM120 streaming indexer architecture
 
-The extension gives each SM an asynchronous path from packed FP4 index queries and keys to exact ranked IDs. A ready descriptor covers up to four rows sharing an immutable key stream. For each eligible candidate, each row computes its own D128 head dots, reduces them to a score and retains its own winners. A native warp consumes a previous tile once the final IDs and the required main Q/KV are ready. [Software interface](programming-model.md) · [Shared workloads](../workloads.md)
+The SM exposes asynchronous memory, FP4 dot and exact Top-K operations. Software binds their inputs and outputs once per scan. A configurable read-side epilogue can reduce a dot fragment before it enters Top-K or return the reduced values to software. The full indexing route takes prepared Q/K to ranked logical IDs. Native attention consumes those IDs and its own main Q/KV. [Software interface and route binding](programming-model.md) · [Numerical and output profiles](../workloads.md)
+
+```mermaid
+flowchart TB
+    M["Async Mem"] --> B["Resident Q, scales and weights / reusable K panels"]
+    B --> D["Independent FP4 K64 Dot"]
+    D -->|head fragments| E["SM read-side epilogue"]
+    E -->|final scores| F["Threshold filter and compactor"]
+    D -->|final scores on bypass| F
+    S["SIMT or memory score source"] --> F
+    E -->|reduced values| O["Software destination"]
+    F --> Q["Per-row pending candidates"] --> T["Stateful Top-K"]
+    T -. committed cutoff .-> F
+    T --> W["Result writer"] --> R["Rank publication"]
+    R --> A["Format or merge IDs, gather KV, run attention"]
+```
 
 ## Physical resources and ownership
 
-The indexer's dense FP4 peak is fixed at **1.00× the stock SM's native FP4 K64 peak at the same clock**. Index Q/K multiplication uses block-scaled FP4. Scale handling, dot accumulation, head reduction and the stored score each follow the wider arithmetic of the selected workload profile. The SM120 implementation uses a private issue and operand path to the existing FP4 K64 arithmetic during eligible intervals. The same K64 arithmetic is budgeted once across its owners. In native mode, the stock frontend retains the full native K64 service.
-
-| Resource | Indexer operation | Native service during overlap |
-| --- | --- | --- |
-| Command and operands | A sequencer, one active and one pending descriptor, a private fetch queue, tagged reads, operand buffers and a local accumulator let a scan run after its submitter leaves. | Warps retain their normal issue, register-file ports, CTA shared memory and resident CTA capacity. |
-| K64 execution | A dedicated ingress supplies packed operands, scales and private accumulation state to the FP4 datapath. Its results return to the indexer. | Every native tensor operation admitted concurrently must retain its stock issue interval and result-ready latency at the same clock with operands ready. Protect the native input, issue, pipeline stages, accumulator and writeback required by that operation. |
-| Scoring and selection | A profile-specific reduction, per-row cutoff/FIFO, winner SRAM, heap updater and result writer run on the index path. | Native warps can format full lists, merge shards, gather or dequantize selected KV, and execute attention. |
-| Translation and memory | A separate SM injection queue and reserved return/output credits bound index traffic. | Both paths use the shared translation machinery, fabric, L2 and memory controllers. |
-
-Admission requires a hardware-supported combination of tensor operations and a scheduling interval that guarantees K64 availability, including other resident work. A native K64 operation targeting the same execution slots and a full-rate K64 scan cannot both receive the stock peak. In a graph with unprotected K64 demand, use native execution or a serialized phase. Any implementation promising simultaneous full-rate native K64 and indexing must provision and account for separate arithmetic. Likewise, any shared stage that would reduce native BF16 K16 or FP8 K32 service needs its own port or copy for that combination to qualify. The published SM120 instruction shapes and individual peak rates do not establish the physical independence of these stages. [RTX Blackwell GPU architecture, Appendix A](https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf#page=47) · [CUTLASS SM120 block-scaled operations](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/blackwell_functionality.html)
-
-## Dot array and local storage
-
-The RTX 5090 sizing point uses `P = 2,048` dense FP4 MACs per SM clock, where one MAC is one multiply-accumulate. Map the native logical `m16n8k64` packet to 16 row/head operands and eight candidate keys. Its 8,192 MACs correspond to one full packet per four SM clocks in aggregate at peak. D128 takes two K64 contributions at the prescribed accumulation boundaries. This mapping defines work and operand demand. Per-partition issue timing and the physical input wiring require an implementation-specific schedule.
-
-One full packet reads 512 B of packed Q values and 256 B of packed K values before scales, or an average **128 B and 64 B per SM clock** at peak if each vector is delivered once per packet. Bank or latch each side to serve the packet's issue burst and supply the scale metadata separately. Keep queries resident across panels and keys resident across head and row passes. Mask inactive row/head and candidate lanes.
-
-| Initial per-SM allocation | Capacity and admission |
+| Stage | Responsibility and state |
 | --- | --- |
-| Query store | 16 KiB of packed Q plus 4 KiB for scales and weights. Four rows of 64 D128 heads occupy 16 KiB of FP4 values. Check both allocations independently. |
-| Key panels | Two 2 KiB working panels. A panel holds eight D128 keys plus their scales. Complete all uses before overwriting it. |
-| Exact winners | Twelve pages of 512 eight-byte `(score, logical ID)` tuples, **48 KiB** total. Reserve `ceil(k/512)` pages per row with positive ordinary budget `k`. Four row contexts allow four Top-512 rows or three Top-2048 rows, subject to the input-store limits. |
-| Other state | Command and address metadata, four causal frontiers, 16 pending scores per row, scale/accumulator state, read and return credits, status and export credits. |
+| Async Mem | The SM's indexer sequencer issues translated reads from the released descriptor, page table and prepared operands. Its DMA loads queries, weights, scales and key panels, tracks outstanding returns, and marks a buffer ready when its required data has arrived. A software producer prepares inputs and publishes readiness. |
+| Async Dot | An independent issue, operand, FP4 K64 arithmetic, accumulation and result path executes index dots. Its dense peak per SM equals the stock Tensor Core's dense FP4 K64 peak at the same clock. Native tensor issue, including native K64, retains its own execution capacity and operand-ready latency. Index throughput counts only work done on the independent path. |
+| Read-side epilogue | A configurable SM-level stage consumes dot output in its registered fragment order and emits a final stored score per eligible row and candidate. The indexing profile uses rectification and a signed weighted head reduction. A scalar-score route bypasses this stage. Read-side reductions such as max, absolute max or sum of squares may be exposed as additional capabilities. Exponentials remain on the native path. |
+| Stateful Top-K | A wide input filter compares final scores with row cutoffs and compacts survivors into bounded queues. A shared updater rechecks each survivor and maintains exact row or shard state. A writer exports live results and their counts. |
+| Native software | Warps can provide scores, consume materialized reductions, format or merge lists, gather selected main KV and execute sparse attention. Index DMA and native loads share translation, the interconnect, L2 and device memory. |
 
-These three payload SRAM allocations total **72 KiB/SM**. The total excludes the FIFOs, outstanding-return storage, tags, ECC, banking overhead, routing and result buffers in device memory. It also excludes any duplicated K64 pipeline stages. The storage is a first implementation point. A 32 KiB winner store admits two Top-2048 rows and a 64 KiB one admits four. Each additional Top-2048 row consumes 16 KiB and can reuse the current key only if its query and causal frontier are ready for the same stream.
+### Buffer ownership and flow control
 
-## Key delivery
+The input store is randomly addressable. A query and its weights stay resident across panels. Async Mem fetches the union of eligible keys for ready rows sharing one immutable request, layer and cache epoch. Each row has its own causal frontier. A returned key and its scales may feed several rows and heads. Refill can overlap dot on another panel. A panel is reusable after every outstanding return to that version has retired and its last consumer has captured the operands. A stalled read keeps the panel live. Outstanding responses carry the descriptor generation and destination.
 
-A D128 MXFP4 key contains `b = 68` bytes, comprising 64 B of packed values and four scale bytes. Let `H` be the index-head count and `R` the number of ready rows sharing that key. For full tiles, sustaining `P` useful MACs/clock needs `P b / (128 H R)` fresh useful bytes per SM clock at the key panels. At causal or partial group boundaries use the union of the rows' eligible keys and count the actual sector transfers separately.
+Intermediate results use typed streaming channels. The dot exit carries a wide fragment with its row, candidate and head coordinates. The epilogue consumes the complete prescribed head reduction before emitting a stored score and logical ID. Its selected exit feeds Top-K or a software destination, such as a requesting warp's registers or explicitly managed scratchpad. The filter can receive a wide score burst from a bypass source even when the updater accepts fewer candidates per cycle. Finite credits cover work already issued, including non-stallable dot returns. A blocked producer retains its pending payload and mask until transfer. Only accepted lanes advance, exactly once. A graph binding orders these transfers without a software barrier at every fragment. A cut visible to software uses the completion and scope of its selected endpoint.
 
-The first design point targets **8 useful key bytes/SM/clock** after cache and transfer losses, including group scales. At P = 2,048 its peak-compute-to-refill ratio is 256 MACs per useful byte. This port targets the completed attention-row interval. For instance, feeding a full-rate 32-head MXFP4 scan at `R=3` would require `11.33` B/clock. Native attention, selection and per-row reuse determine how much of that peak the workload actually needs. The panel rate includes cache hits. The DRAM requirement depends on misses, sector utilization and the traffic from both paths.
+## Exact Top-K and the Route A backend
 
-Reserve capacity for multiple panels in flight independently of the two working panels. For a target of `B` useful bytes per clock and a loaded return latency of `L` SM clocks, at least `B × L` useful bytes must be in flight across the requester and fabric to sustain that rate. Track transaction and byte credits as well as return destinations, including scale streams. A lower-latency hit and a DRAM miss can require different credit depths. The two working panels alone do not specify the number of outstanding reads.
+Each row or shard has one logical update owner. Compare the profile's stored score and deterministic global logical-ID tiebreak as a single rank. Masked candidates never enter selection. Fill up to the positive budget `k`, build a valid min-heap and publish its committed root as the cutoff. A short row exports all eligible tuples and a zero-budget or empty row exports zero. Enable threshold rejection only after a full heap exists. A cutoff belongs to one attempt, row, shard, budget and ordering. A filter holding an older cutoff for that same heap can admit extra tuples as the committed cutoff advances. Recheck survivors against the current root and invalidate the old cutoff before reassigning the state.
 
-## Arithmetic and exact selection
+Route A holds the upper heap levels near the updater and packs siblings at deeper levels into words in separate single-port banks by level. It pipelines replacement across levels and interleaves ready rows. A same-address younger comparison must see both siblings after all older updates, and its write must preserve the untouched sibling. Implementations can forward the pending word or merge changed lanes with the read response when the schedule makes every intervening write identifiable. A node with one child uses only that child. Account for it when allocating every supported heap shape. Grant each bank at most one operation per edge, including initialization, updates and export. Drain all in-flight changes for a row before exporting its live winners. The formatter supplies consumer order when heap order differs. [Result ownership and visibility](programming-model.md#submission-and-lifetime)
 
-The descriptor selects the scale layout, head order, dot and reduction rounding, stored logit and ID tiebreak. The cached-prefill workloads use E2M1 index values with one UE8M0 scale per 32 features. Match each profile's casts, products, accumulation and final score. [Workload arithmetic](../workloads.md)
+## Service and sizing
 
-For each candidate, apply ReLU to each head's dot product and combine the results with the signed head weights. Follow the specified BF16 or FP32 reduction chains and round to the profile's stored score before ranking. Compare signed stored scores and then logical IDs. The implementation admits only verified arithmetic profiles.
+Let `P` be useful MACs per SM clock, `D` the key dimension, `H` the number of index heads, `b` the packed bytes per key including scales, and `R` the mean number of eligible rows served per delivered key. At full dot service the panel needs `P × b / (D × H × R)` useful bytes per SM clock. Count a delivered key once before reuse. Measure L2 and DRAM traffic separately. At panel bandwidth `B` and loaded return latency `L`, `B × L` useful bytes in flight is a lower bound for hiding that latency. Reserve return and output credits before issue. Give native demand KV priority under memory pressure while reserving progress for accepted scans on which a consumer depends.
 
-Each row keeps a min-heap whose root is its worst retained tuple. Before fill, insert every eligible tuple. At capacity, compare against a cached cutoff, discard definite losers and recheck shortlisted tuples against the committed root. One writer per row owns its updates. The initial shared port grants one 64-bit winner-SRAM read or write per SM clock, including initialization, update and tuple readback. A rejection at the cutoff costs no heap grant. A replacement at depth `d = floor(log2 k)` can take `3d + 1` grants, up to 34 at `k=2048`. Continually improving ranks can replace the root on every candidate. On FIFO backpressure, retain each pending score exactly once and stall scoring and refill. Drain pending updates before export. The port count is a sizing choice with input-dependent service.
+Size filter input, compaction, cutoff rechecks and committed replacements separately. Every surviving candidate consumes admission and recheck service, including stale survivors. A stream of improving ranks can make every candidate commit. A finite FIFO absorbs a burst only until it fills. Use completed original query rows per second at steady state to evaluate the layer, through the dependent sparse attention output. Report effective K64 work, exposed stalls, panel bytes and physical memory traffic over the same interval. [Workload comparison boundary](../workloads.md#cached-prefill)
 
-## Shared service and forward progress
+| Implementation parameters to determine | Evidence for choosing them |
+| --- | --- |
+| Query and panel storage, live rows, winning tuples and allocation granularity | Legal row budgets and heap shapes, measured same-request key reuse and occupancy with attention active |
+| Panel width, issue shape, DMA bandwidth, outstanding credits and arbitration | Operand delivery, useful bytes and physical traffic under concurrent native demand |
+| Fragment width, filter and compactor width, channel and FIFO depths | Score bursts, cutoff ties, stale survivors and exposed dot stalls |
+| Heap register levels, bank count, word width, forwarding, initiation interval and clock | Exact replay under hazards and continuous replacements, followed by timing and area with actual single-port SRAM macros |
 
-Cap outstanding index traffic and reserve return and result-store space before issuing a read. Native demand KV has priority under memory pressure. Bound speculative lookahead and reserve progress for an accepted job on which a consumer depends. The memory policy must account for translation misses, eviction and outstanding bursts across SMs. The compute-isolation requirement applies to tensor service with operands ready. Shared memory service, dispatch and power/frequency effects still enter completed-row throughput. [Scheduling and publication](programming-model.md#submission-and-lifetime)
+The fixed [RTX 5090 CSA simulation profile](rtx5090.md) supplies a concrete workload mapping, timing model and persistent-wave controls. Its geometry and cycle counts belong to that profile.
