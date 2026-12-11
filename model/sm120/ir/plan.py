@@ -1,4 +1,4 @@
-"""Strict execution plan validator and admission/occupancy arithmetic for andante.sm120.plan.v2."""
+"""Strict execution plan validator and admission/occupancy arithmetic for andante.sm120.plan.v3."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ from typing import Any, Mapping, Union
 
 from .profile import BoardProfile, canonical_digest, load_profile
 
-PLAN_SCHEMA = "andante.sm120.plan.v2"
+PLAN_SCHEMA = "andante.sm120.plan.v3"
 MAX_INT32 = (1 << 31) - 1
 MAX_ADDR = 1 << 47
 BUFFER_ALIGN = 256
 VALID_ACCESS_BYTES = frozenset({1, 2, 4, 8, 16})
 
-_PLAN_KEYS = frozenset({"schema", "labels", "buffers", "templates", "grids"})
+_PLAN_KEYS = frozenset({"schema", "labels", "interval", "buffers", "templates", "grids"})
+_INTERVAL_KEYS = frozenset({"graph_launch"})
 _BUFFER_KEYS = frozenset({"base", "bytes"})
 _TEMPLATE_KEYS = frozenset({"threads", "regs_per_thread", "static_smem", "dynamic_smem", "roles"})
 _ROLE_KEYS = frozenset({"warps", "program"})
@@ -32,7 +33,7 @@ UNSUPPORTED_OPS = frozenset({"cp_async", "atomic", "shuffle", "shared_load", "sh
 
 
 class PlanError(ValueError):
-    """Raised when an execution plan violates the andante.sm120.plan.v2 contract."""
+    """Raised when an execution plan violates the andante.sm120.plan.v3 contract."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -194,10 +195,18 @@ class GridSpec:
 
 
 @dataclass(frozen=True)
+class IntervalSpec:
+    """Measurement interval boundary configuration."""
+
+    graph_launch: bool
+
+
+@dataclass(frozen=True)
 class ExecutionPlan:
-    """Validated execution plan matching andante.sm120.plan.v2."""
+    """Validated execution plan matching andante.sm120.plan.v3."""
 
     labels: dict[str, Any]
+    interval: IntervalSpec
     buffers: dict[str, BufferSpec]
     templates: dict[str, TemplateSpec]
     grids: tuple[GridSpec, ...]
@@ -685,6 +694,17 @@ def validate_plan_for_profile(
             )
 
 
+def _validate_interval(raw_interval: Any) -> IntervalSpec:
+    iv_obj = _require_dict(raw_interval, "plan.interval")
+    _check_exact_keys(iv_obj, _INTERVAL_KEYS, "plan.interval")
+    graph_launch = iv_obj["graph_launch"]
+    if type(graph_launch) is not bool:
+        raise PlanError(
+            f"Expected boolean for plan.interval.graph_launch, got {graph_launch!r}"
+        )
+    return IntervalSpec(graph_launch=graph_launch)
+
+
 def _validate_buffers(raw_buffers: Any) -> dict[str, BufferSpec]:
     buf_map = _require_dict(raw_buffers, "plan.buffers")
     buffers: dict[str, BufferSpec] = {}
@@ -724,7 +744,7 @@ def validate_plan(
     data: Mapping[str, Any],
     profile: BoardProfile | Mapping[str, Any] | None = None,
 ) -> ExecutionPlan:
-    """Validate a decoded plan mapping against andante.sm120.plan.v2 (and optionally a profile)."""
+    """Validate a decoded plan mapping against andante.sm120.plan.v3 (and optionally a profile)."""
     if not isinstance(data, Mapping):
         raise PlanError(f"Expected JSON object for plan, got {type(data).__name__}")
     plan_obj = dict(data)
@@ -740,6 +760,7 @@ def validate_plan(
     except ValueError as exc:
         raise PlanError(f"Plan contains non-finite JSON values: {exc}") from exc
 
+    interval = _validate_interval(plan_obj["interval"])
     buffers = _validate_buffers(plan_obj["buffers"])
 
     raw_templates = _require_dict(plan_obj["templates"], "plan.templates")
@@ -875,6 +896,7 @@ def validate_plan(
 
     plan = ExecutionPlan(
         labels=dict(labels),
+        interval=interval,
         buffers=buffers,
         templates=templates,
         grids=tuple(grids),

@@ -80,6 +80,7 @@ struct CtaState {
 
 struct PendingBarrierRelease {
   CtaState* cta = nullptr;
+  int64_t participant_warps = 0;
   std::vector<int32_t> warp_indices;
 };
 
@@ -119,6 +120,8 @@ struct GridDispatchEvent {
 struct PortSector {
   uint64_t addr = 0;
   bool is_write = false;
+  bool new_line = false;
+  uint32_t write_mask = 0;
   uint64_t mem_op_id = 0;
 };
 
@@ -134,6 +137,7 @@ struct PendingMemOp {
 struct SmRequestPort {
   std::deque<PortSector> fifo;
   int64_t queued_sectors = 0;
+  int64_t next_q = 0;
   uint64_t retry_at = 0;
 };
 
@@ -309,6 +313,7 @@ WarpStepStatus advance_zero_cost(const TemplateSpec& tmpl,
         if (static_cast<int64_t>(bar.open_waiters.size()) == op.b) {
           PendingBarrierRelease rel;
           rel.cta = &cta;
+          rel.participant_warps = op.b;
           rel.warp_indices = std::move(bar.open_waiters);
           bar.open_waiters.clear();
           pending_barriers.push_back(std::move(rel));
@@ -501,6 +506,11 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   l2_cfg.rop_cycles = static_cast<uint64_t>(mem_prof.rop_cycles);
   l2_cfg.dram_latency_q16 = static_cast<uint64_t>(mem_prof.dram_latency_q16);
   l2_cfg.dram_service_q16 = static_cast<uint64_t>(mem_prof.dram_service_q16);
+  l2_cfg.writeback_entries = static_cast<uint64_t>(mem_prof.l2_writeback_entries);
+  l2_cfg.dram_banks = static_cast<uint64_t>(mem_prof.dram_banks);
+  l2_cfg.dram_row_bytes = static_cast<uint64_t>(mem_prof.dram_row_bytes);
+  l2_cfg.dram_row_miss_q16 = static_cast<uint64_t>(mem_prof.dram_row_miss_q16);
+  l2_cfg.dram_row_window = static_cast<uint64_t>(mem_prof.dram_row_window);
   memory::L2Cache l2(l2_cfg);
 
   out = EngineOutput{};
@@ -573,7 +583,14 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   uint64_t next_mem_op_id = 0;
   std::vector<CoalescedSector> scratch_sectors;
 
+  const int64_t earliest_launch = plan.graph_launch ? profile.graph_launch_cycles : int64_t{0};
+  if (earliest_launch > 0) {
+    wakeup_cycles.push(earliest_launch);
+  }
+
   int64_t last_sm = profile.sms - 1;
+  int64_t next_dispatch_q = 0;
+  constexpr int64_t kDispatchQ16Scale = int64_t{65536};
   int64_t device_resident_ctas = 0;
   std::size_t completed_grids = 0;
   int64_t now = 0;
@@ -655,7 +672,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     }
 
     // Phase 3: Grid launch.
-    if (!ready_to_launch.empty()) {
+    if (now >= earliest_launch && !ready_to_launch.empty()) {
       std::sort(ready_to_launch.begin(), ready_to_launch.end());
       for (int32_t g : ready_to_launch) {
         GridRuntime& gr = grids[static_cast<std::size_t>(g)];
@@ -679,7 +696,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       std::sort(active_dispatch_grids.begin(), active_dispatch_grids.end());
     }
 
-    int64_t dispatched_this_cycle = 0;
+    const int64_t cycle_start_q = now * kDispatchQ16Scale;
+    const int64_t cycle_end_q = (now + int64_t{1}) * kDispatchQ16Scale;
     std::vector<int32_t> remaining_dispatch_grids;
     remaining_dispatch_grids.reserve(active_dispatch_grids.size());
     std::vector<int64_t> candidate_part_regs;
@@ -692,8 +710,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       GridRuntime& gr = grids[static_cast<std::size_t>(g)];
       const TemplateSpec& tmpl = plan.templates[static_cast<std::size_t>(gspec.template_idx)];
 
-      while (dispatched_this_cycle < profile.cta_dispatch_per_cycle &&
-             gr.ctas_dispatched < gspec.ctas) {
+      while (next_dispatch_q < cycle_end_q && gr.ctas_dispatched < gspec.ctas) {
         int64_t chosen_sm = -1;
         for (int64_t offset = 1; offset <= profile.sms; ++offset) {
           const int64_t sm_idx = (last_sm + offset) % profile.sms;
@@ -735,7 +752,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         }
 
         last_sm = chosen_sm;
-        ++dispatched_this_cycle;
+        next_dispatch_q = std::max<int64_t>(next_dispatch_q, cycle_start_q) + profile.cta_dispatch_q16;
         ++out.ctas_per_sm[static_cast<std::size_t>(chosen_sm)];
         ++device_resident_ctas;
         if (gr.start_cycle < 0) {
@@ -753,9 +770,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       out.peak_resident_ctas = device_resident_ctas;
     }
 
-    bool dispatch_throttled = false;
-    if (dispatched_this_cycle == profile.cta_dispatch_per_cycle &&
-        !active_dispatch_grids.empty()) {
+    int64_t dispatch_wake_cycle = kInfCycle;
+    if (next_dispatch_q >= cycle_end_q && !active_dispatch_grids.empty()) {
       std::vector<uint8_t> checked_tmpl(num_templates, 0);
       for (int32_t g : active_dispatch_grids) {
         const int32_t tidx = plan.grids[static_cast<std::size_t>(g)].template_idx;
@@ -770,11 +786,11 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
                               tmpl,
                               candidate_part_regs,
                               candidate_warp_parts)) {
-            dispatch_throttled = true;
+            dispatch_wake_cycle = next_dispatch_q / kDispatchQ16Scale;
             break;
           }
         }
-        if (dispatch_throttled) {
+        if (dispatch_wake_cycle != kInfCycle) {
           break;
         }
       }
@@ -782,11 +798,13 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
 
     // Phase 5: Barrier release.
     if (!pending_barrier_releases.empty()) {
-      const int64_t release_at = now + profile.barrier_release_cycles;
-      if (profile.barrier_release_cycles > 0) {
-        wakeup_cycles.push(release_at);
-      }
       for (const PendingBarrierRelease& rel : pending_barrier_releases) {
+        const int64_t delay =
+            profile.barrier_release_cycles + profile.barrier_cycles_per_warp * rel.participant_warps;
+        const int64_t release_at = now + delay;
+        if (delay > 0) {
+          wakeup_cycles.push(release_at);
+        }
         for (int32_t w_idx : rel.warp_indices) {
           rel.cta->warps[static_cast<std::size_t>(w_idx)].barrier_eligible_at = release_at;
         }
@@ -926,20 +944,6 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
           }
 
           // Grant.
-          if (op.kind == OpKind::Store) {
-            for (const CoalescedSector& sec : scratch_sectors) {
-              if (sec.mask != 0xffffffffu) {
-                const int64_t role_op_idx =
-                    static_cast<int64_t>(warp.pc) -
-                    tmpl.roles[static_cast<std::size_t>(warp.role_idx)].first_op;
-                err = "unsupported partial-sector store at template " +
-                      std::to_string(cta.template_idx) + " role " +
-                      std::to_string(warp.role_idx) + " op " + std::to_string(role_op_idx);
-                return false;
-              }
-            }
-          }
-
           --slots_left;
           busy_vec[static_cast<std::size_t>(free_inst)] = 1;
           unit_events.push(UnitFreeEvent{now + unit.interval,
@@ -996,8 +1000,13 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
             ++cta.total_pending_tokens;
 
             const bool is_write = (op.kind == OpKind::Store);
-            for (const CoalescedSector& sec : scratch_sectors) {
-              sm.port.fifo.push_back(PortSector{sec.addr, is_write, mop_id});
+            for (std::size_t s_idx = 0; s_idx < scratch_sectors.size(); ++s_idx) {
+              const CoalescedSector& sec = scratch_sectors[s_idx];
+              const bool is_new_line =
+                  (s_idx == 0) || ((sec.addr & ~uint64_t{127}) !=
+                                   (scratch_sectors[s_idx - 1].addr & ~uint64_t{127}));
+              sm.port.fifo.push_back(
+                  PortSector{sec.addr, is_write, is_new_line, sec.mask, mop_id});
             }
             sm.port.queued_sectors += static_cast<int64_t>(scratch_sectors.size());
 
@@ -1019,13 +1028,10 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     const uint64_t now_u = static_cast<uint64_t>(now);
     for (int64_t s = 0; s < profile.sms; ++s) {
       SmRequestPort& port = sms[static_cast<std::size_t>(s)].port;
-      if (port.fifo.empty() || now_u < port.retry_at) {
-        continue;
-      }
-      int64_t submitted = 0;
-      while (submitted < mem_prof.sm_sectors_per_cycle && !port.fifo.empty()) {
+      while (!port.fifo.empty() && now_u >= port.retry_at && port.next_q < cycle_end_q) {
         const PortSector front = port.fifo.front();
-        const memory::Answer ans = l2.access(now_u, front.addr, front.is_write);
+        const memory::Answer ans =
+            l2.access(now_u, front.addr, front.is_write, front.write_mask);
         if (ans.outcome == memory::Outcome::Retry) {
           ++out.memory.retries;
           port.retry_at = ans.ready;
@@ -1033,6 +1039,9 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         }
 
         any_port_accepted = true;
+        const int64_t line_extra = front.new_line ? mem_prof.sm_line_q16 : int64_t{0};
+        port.next_q = std::max<int64_t>(port.next_q, cycle_start_q) +
+                      mem_prof.sm_sector_q16 + line_extra;
         if (front.is_write) {
           ++out.memory.store_sectors;
         } else {
@@ -1067,7 +1076,6 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
 
         port.fifo.pop_front();
         --port.queued_sectors;
-        ++submitted;
       }
     }
 
@@ -1087,11 +1095,14 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     }
 
     // Determine next event cycle.
-    const bool force_next_cycle = any_grant_this_cycle || any_cta_retired || dispatch_throttled ||
+    const bool force_next_cycle = any_grant_this_cycle || any_cta_retired ||
                                   any_cta_ready_to_retire || !pending_barrier_releases.empty() ||
                                   any_port_accepted;
 
-    int64_t next_event = force_next_cycle ? (now + 1) : kInfCycle;
+    int64_t next_event = force_next_cycle ? (now + int64_t{1}) : kInfCycle;
+    if (dispatch_wake_cycle < next_event) {
+      next_event = dispatch_wake_cycle;
+    }
     if (!token_events.empty() && token_events.top().cycle < next_event) {
       next_event = token_events.top().cycle;
     }
@@ -1107,8 +1118,9 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     for (int64_t s = 0; s < profile.sms; ++s) {
       const SmRequestPort& port = sms[static_cast<std::size_t>(s)].port;
       if (!port.fifo.empty()) {
-        const int64_t port_wake =
+        int64_t port_wake =
             std::max<int64_t>(now + int64_t{1}, static_cast<int64_t>(port.retry_at));
+        port_wake = std::max<int64_t>(port_wake, port.next_q / kDispatchQ16Scale);
         if (port_wake < next_event) {
           next_event = port_wake;
         }

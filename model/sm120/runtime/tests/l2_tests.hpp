@@ -175,10 +175,17 @@ inline void run_l2_cache_tests(int& failures) {
     { L2Config c; c.ways = 0; expect_invalid(c, "ways=0"); }
     { L2Config c; c.ways = 32; expect_invalid(c, "ways=32"); }
     { L2Config c; c.mshrs = 0; expect_invalid(c, "mshrs=0"); }
-    { L2Config c; c.mshrs = 256; expect_invalid(c, "mshrs=256"); }
+    { L2Config c; c.mshrs = 1025; expect_invalid(c, "mshrs=1025"); }
     { L2Config c; c.merge_limit = 0; expect_invalid(c, "merge_limit=0"); }
     { L2Config c; c.lookup_queue = 0; expect_invalid(c, "lookup_queue=0"); }
     { L2Config c; c.dram_channels = 0; expect_invalid(c, "dram_channels=0"); }
+    { L2Config c; c.dram_channels = uint64_t{2147483648}; expect_invalid(c, "dram_channels>2^31-1"); }
+    { L2Config c; c.writeback_entries = 3; expect_invalid(c, "writeback_entries<4"); }
+    { L2Config c; c.dram_banks = 0; expect_invalid(c, "dram_banks=0"); }
+    { L2Config c; c.dram_banks = uint64_t{2147483648}; expect_invalid(c, "dram_banks>2^31-1"); }
+    { L2Config c; c.dram_row_bytes = 64; expect_invalid(c, "dram_row_bytes<128"); }
+    { L2Config c; c.dram_row_bytes = 384; expect_invalid(c, "dram_row_bytes not pow2"); }
+    { L2Config c; c.dram_row_window = 1025; expect_invalid(c, "dram_row_window>1024"); }
     { L2Config c; c.core_mhz = 99; expect_invalid(c, "core_mhz=99"); }
     { L2Config c; c.l2_mhz = 5001; expect_invalid(c, "l2_mhz=5001"); }
     { L2Config c; c.hash = L2Hash::Xor7; c.partitions = 64; expect_invalid(c, "xor7 parts!=128"); }
@@ -249,6 +256,132 @@ inline void run_l2_cache_tests(int& failures) {
     l2_check(mc.access(13, 384, false).outcome == Outcome::Miss, "mshr0 reuse", failures);
     l2_check(mc.access(13, 512, false).outcome == Outcome::Miss, "mshr1 reuse", failures);
     l2_check(mc.access(13, 640, false).outcome == Outcome::Retry, "mshr all busy retries", failures);
+
+    // Partial-sector write semantics (step 6 & step 8):
+    // 1. Partial write to unfilled sector leaves fill=0 -> subsequent read misses and clears written_mask.
+    L2Config pwcfg = tiny;
+    pwcfg.ways = 4;
+    L2Cache pw(pwcfg);
+    l2_check(pw.access(0, 0, true, uint32_t{0x0000ffff}).outcome == Outcome::Miss,
+             "partial write miss", failures);
+    l2_check(pw.dram_reads() == uint64_t{0}, "partial write does not fetch", failures);
+    const Answer r_after_partial = pw.access(2, 0, false);
+    l2_check(r_after_partial.outcome == Outcome::Miss && pw.dram_reads() == uint64_t{1},
+             "read after partial write misses and fetches", failures);
+    l2_check(pw.access(r_after_partial.ready, 0, false).outcome == Outcome::Hit,
+             "read after fetch hits", failures);
+
+    // 2. Two partial writes whose union covers all 32 bytes fill the sector -> subsequent read hits.
+    L2Cache pfull(pwcfg);
+    l2_check(pfull.access(0, 0, true, uint32_t{0x0000ffff}).outcome == Outcome::Miss,
+             "partial write lower half", failures);
+    l2_check(pfull.access(1, 0, true, uint32_t{0xffff0000}).outcome == Outcome::Miss,
+             "partial write upper half fills mask", failures);
+    l2_check(pfull.access(2, 0, false).outcome == Outcome::Hit && pfull.dram_reads() == uint64_t{0},
+             "read hits after union of partial writes covers 32B", failures);
+
+    // 3. Partial write-back counts each dirty sector once, whatever its byte mask.
+    L2Config wbcfg = tiny;
+    wbcfg.ways = 1;
+    L2Cache pwb(wbcfg);
+    l2_check(pwb.access(0, 0, true, uint32_t{0x0000000f}).outcome == Outcome::Miss,
+             "partial dirty sec 0", failures);
+    l2_check(pwb.access(1, 32, true, uint32_t{0x000000f0}).outcome == Outcome::Miss,
+             "partial dirty sec 1", failures);
+    l2_check(pwb.access(2, 128, false).outcome == Outcome::Miss,
+             "evict partial dirty line", failures);
+    l2_check(pwb.dram_writes() == uint64_t{2} && pwb.dram_reads() == uint64_t{1},
+             "writeback counts each dirty sector once regardless of mask", failures);
+
+    // 4. Write-back buffer rejection and retry tick:
+    //    writeback_entries=4, ways=1, dram_lat=20:
+    //    Write 4 sectors of line 0 at c=0 (t=1..4, lookup=5), evict line 0 at c=2 (t=max(3,5)=5,
+    //    4 wb entries at tick 5+1+20=26), then read line 256 at c=7 (t=8) -> retries at tick 26 -> cycle 25!
+    L2Config wbuf_cfg = tiny;
+    wbuf_cfg.ways = 1;
+    wbuf_cfg.writeback_entries = 4;
+    L2Cache wbuf(wbuf_cfg);
+    for (uint64_t sec_off = 0; sec_off < 128; sec_off += 32) {
+      wbuf.access(0, sec_off, true);
+    }
+    for (uint64_t sec_off = 128; sec_off < 256; sec_off += 32) {
+      l2_check(wbuf.access(2, sec_off, true).outcome != Outcome::Retry, "fill line 128", failures);
+    }
+    const Answer wb_rej = wbuf.access(7, 256, false);
+    l2_check(wb_rej.outcome == Outcome::Retry && wb_rej.ready == uint64_t{25},
+             "writeback buffer retry tick 26 -> core cycle 25", failures);
+    l2_check(wbuf.access(wb_rej.ready, 256, false).outcome == Outcome::Miss &&
+                 wbuf.dram_writes() == uint64_t{8},
+             "writeback buffer retry succeeds at cycle 25", failures);
+
+    // 5. DRAM row miss vs row hit and bank interleaving:
+    L2Config rcfg = tiny;
+    rcfg.ways = 4;
+    rcfg.dram_banks = 2;
+    rcfg.dram_row_bytes = 256;
+    rcfg.dram_latency_q16 = uint64_t{10} * uint64_t{65536};
+    rcfg.dram_service_q16 = uint64_t{2} * uint64_t{65536};
+    rcfg.dram_row_miss_q16 = uint64_t{20} * uint64_t{65536};
+    L2Cache rc(rcfg);
+    const Answer a0 = rc.access(0, 0, false);       // bank 0 row 0 miss -> ready 36
+    const Answer a1 = rc.access(a0.ready, 256, false); // bank 1 row 0 miss -> ready 72
+    const Answer a2 = rc.access(a1.ready, 128, false); // bank 0 row 0 HIT -> ready 88
+    l2_check(a0.ready == uint64_t{36} && a1.ready == uint64_t{72} && a2.ready == uint64_t{88},
+             "dram bank interleaving preserves bank 0 row 0 open", failures);
+
+    // 6. l2_mshrs = 512 (> 255) works with uint16_t Line::slot[4] without truncating >= 256.
+    L2Config m512 = tiny;
+    m512.ways = 16;
+    m512.sets = 64;
+    m512.mshrs = 512;
+    m512.merge_limit = 2;
+    m512.lookup_queue = 512;
+    m512.dram_latency_q16 = uint64_t{500} * uint64_t{65536};
+    L2Cache cm512(m512);
+    for (uint64_t idx = 0; idx < 300; ++idx) {
+      l2_check(cm512.access(0, idx * uint64_t{128}, false).outcome == Outcome::Miss,
+               "l2_mshrs=512 > 255 misses cleanly", failures);
+    }
+    l2_check(cm512.dram_reads() == uint64_t{300}, "l2_mshrs=512 dram_reads=300", failures);
+    l2_check(cm512.access(0, uint64_t{256} * uint64_t{128}, false).outcome == Outcome::Merge,
+             "mshr 256 second reader merges", failures);
+    l2_check(cm512.access(0, uint64_t{256} * uint64_t{128}, false).outcome == Outcome::Retry,
+             "mshr 256 third reader retries at merge_limit=2", failures);
+    l2_check(cm512.access(0, uint64_t{0}, false).outcome == Outcome::Merge,
+             "mshr 0 untouched when mshr 256 saturates (no uint8 truncation)", failures);
+
+    // 7. Huge dram_channels and dram_banks (2^31-1) use sparse storage cleanly without OOM.
+    L2Config sparse_cfg = tiny;
+    sparse_cfg.dram_channels = uint64_t{2147483647};
+    sparse_cfg.dram_banks = uint64_t{2147483647};
+    L2Cache sp(sparse_cfg);
+    l2_check(sp.access(0, 0, false).outcome == Outcome::Miss, "sparse 2^31-1 channel/bank works", failures);
+
+    // 8. DRAM FR-FCFS row_window batching and expiry after idle.
+    L2Config fw = tiny;
+    fw.ways = 4;
+    fw.dram_banks = 1;
+    fw.dram_row_bytes = 256;
+    fw.dram_latency_q16 = uint64_t{10} * uint64_t{65536};
+    fw.dram_service_q16 = uint64_t{20} * uint64_t{65536};
+    fw.dram_row_miss_q16 = uint64_t{30} * uint64_t{65536};
+    fw.dram_row_window = 0;
+    L2Cache f0(fw);
+    f0.access(0, 0, false);   // row 0 miss -> ready 64
+    f0.access(1, 256, false); // row 1 miss -> ready 114
+    l2_check(f0.access(2, 128, false).ready == uint64_t{164},
+             "dram_row_window=0 pays miss (+30)", failures);
+
+    fw.dram_row_window = 2;
+    L2Cache f2(fw);
+    f2.access(0, 0, false);   // row 0 miss -> ready 64, active=[(0,0,62)]
+    f2.access(1, 256, false); // row 1 miss -> ready 114, active=[(0,0,62),(0,1,112)]
+    const Answer fw_hit = f2.access(2, 128, false);
+    l2_check(fw_hit.ready == uint64_t{134},
+             "dram_row_window=2 hits active row 0 (ready=134)", failures);
+    // After idle past 132 (cycle 134 -> arrival_q=146 > 132), active list prunes and row 0 misses!
+    l2_check(f2.access(134, 64, false).ready == uint64_t{198},
+             "dram_row_window=2 expires active rows after idle", failures);
   }
 }
 

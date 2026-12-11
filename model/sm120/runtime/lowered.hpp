@@ -47,10 +47,12 @@ struct Profile {
   int64_t barriers_per_cta = 0;
   int64_t grid_launch_cycles = 0;
   int64_t cta_launch_cycles = 0;
-  int64_t cta_dispatch_per_cycle = 0;
+  int64_t cta_dispatch_q16 = 0;
   int64_t issue_per_partition = 0;
   int64_t barrier_release_cycles = 0;
   Arbitration arbitration = Arbitration::Oldest;
+  int64_t barrier_cycles_per_warp = 0;
+  int64_t graph_launch_cycles = 0;
 };
 
 struct MemoryProfile {
@@ -67,8 +69,14 @@ struct MemoryProfile {
   int64_t return_cycles = 0;
   int64_t dram_latency_q16 = 0;
   int64_t dram_service_q16 = 0;
-  int64_t sm_sectors_per_cycle = 0;
+  int64_t sm_sector_q16 = 0;
+  int64_t sm_line_q16 = 0;
   int64_t sm_queue_sectors = 0;
+  int64_t l2_writeback_entries = 0;
+  int64_t dram_banks = 0;
+  int64_t dram_row_bytes = 0;
+  int64_t dram_row_miss_q16 = 0;
+  int64_t dram_row_window = 0;
 };
 
 struct UnitSpec {
@@ -141,6 +149,7 @@ struct GridSpec {
 struct LoweredPlan {
   Profile profile;
   MemoryProfile memory;
+  bool graph_launch = false;
   std::vector<UnitSpec> units;
   std::vector<BufferSpec> buffers;
   std::vector<TemplateSpec> templates;
@@ -157,7 +166,7 @@ bool compute_occupancy(const Profile& profile,
                        OccupancyInfo& out,
                        std::string& err);
 
-// Strictly parses and validates an andante.sm120.lowered.v2 stream or file.
+// Strictly parses and validates an andante.sm120.lowered.v3 stream or file.
 // On failure, returns false and sets a one-line diagnostic in err.
 bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err);
 bool parse_lowered_file(const std::string& path, LoweredPlan& out, std::string& err);

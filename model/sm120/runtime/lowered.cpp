@@ -572,16 +572,16 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
   if (!cursor.next(tokens, err)) {
     return false;
   }
-  if (tokens.size() != 1 || tokens[0] != "andante.sm120.lowered.v2") {
+  if (tokens.size() != 1 || tokens[0] != "andante.sm120.lowered.v3") {
     err = "line " + std::to_string(cursor.line_no) + ": invalid header";
     return false;
   }
 
-  // 2. Profile (21 fields)
+  // 2. Profile (23 fields)
   if (!cursor.next(tokens, err)) {
     return false;
   }
-  if (!expect_tag_and_count(tokens, cursor.line_no, "profile", 21, err)) {
+  if (!expect_tag_and_count(tokens, cursor.line_no, "profile", 23, err)) {
     return false;
   }
   Profile& p = out.profile;
@@ -603,10 +603,12 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
       !parse_field_range(tokens, 15, cursor.line_no, "barriers_per_cta", 0, kMaxBarriersPerCta, p.barriers_per_cta, err) ||
       !parse_field_range(tokens, 16, cursor.line_no, "grid_launch_cycles", 0, kMaxI32, p.grid_launch_cycles, err) ||
       !parse_field_range(tokens, 17, cursor.line_no, "cta_launch_cycles", 0, kMaxI32, p.cta_launch_cycles, err) ||
-      !parse_field_range(tokens, 18, cursor.line_no, "cta_dispatch_per_cycle", 1, kMaxI32, p.cta_dispatch_per_cycle, err) ||
+      !parse_field_range(tokens, 18, cursor.line_no, "cta_dispatch_q16", 1, kMaxI32, p.cta_dispatch_q16, err) ||
       !parse_field_range(tokens, 19, cursor.line_no, "issue_per_partition", 1, kMaxI32, p.issue_per_partition, err) ||
       !parse_field_range(tokens, 20, cursor.line_no, "barrier_release_cycles", 0, kMaxI32, p.barrier_release_cycles, err) ||
-      !parse_field_range(tokens, 21, cursor.line_no, "arbitration", 0, 1, arb_val, err)) {
+      !parse_field_range(tokens, 21, cursor.line_no, "arbitration", 0, 1, arb_val, err) ||
+      !parse_field_range(tokens, 22, cursor.line_no, "barrier_cycles_per_warp", 0, kMaxI32, p.barrier_cycles_per_warp, err) ||
+      !parse_field_range(tokens, 23, cursor.line_no, "graph_launch_cycles", 0, kMaxI32, p.graph_launch_cycles, err)) {
     return false;
   }
   p.arbitration = (arb_val == 0) ? Arbitration::Oldest : Arbitration::RoundRobin;
@@ -617,11 +619,11 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
     return false;
   }
 
-  // 3. Memory (15 fields)
+  // 3. Memory (21 fields)
   if (!cursor.next(tokens, err)) {
     return false;
   }
-  if (!expect_tag_and_count(tokens, cursor.line_no, "memory", 15, err)) {
+  if (!expect_tag_and_count(tokens, cursor.line_no, "memory", 21, err)) {
     return false;
   }
   MemoryProfile& m = out.memory;
@@ -630,7 +632,7 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
       !parse_field_range(tokens, 2, cursor.line_no, "l2_partitions", 1, kMaxI32, m.l2_partitions, err) ||
       !parse_field_range(tokens, 3, cursor.line_no, "l2_sets", 1, kMaxI32, m.l2_sets, err) ||
       !parse_field_range(tokens, 4, cursor.line_no, "l2_ways", 1, 31, m.l2_ways, err) ||
-      !parse_field_range(tokens, 5, cursor.line_no, "l2_mshrs", 1, 255, m.l2_mshrs, err) ||
+      !parse_field_range(tokens, 5, cursor.line_no, "l2_mshrs", 1, 1024, m.l2_mshrs, err) ||
       !parse_field_range(tokens, 6, cursor.line_no, "l2_merge_limit", 1, kMaxI32, m.l2_merge_limit, err) ||
       !parse_field_range(tokens, 7, cursor.line_no, "l2_lookup_queue", 1, kMaxI32, m.l2_lookup_queue, err) ||
       !parse_field_range(tokens, 8, cursor.line_no, "l2_hash", 0, 1, l2_hash_val, err) ||
@@ -639,8 +641,14 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
       !parse_field_range(tokens, 11, cursor.line_no, "return_cycles", 0, kMaxI32, m.return_cycles, err) ||
       !parse_field_range(tokens, 12, cursor.line_no, "dram_latency_q16", 0, kMaxI32, m.dram_latency_q16, err) ||
       !parse_field_range(tokens, 13, cursor.line_no, "dram_service_q16", 0, kMaxI32, m.dram_service_q16, err) ||
-      !parse_field_range(tokens, 14, cursor.line_no, "sm_sectors_per_cycle", 1, kMaxI32, m.sm_sectors_per_cycle, err) ||
-      !parse_field_range(tokens, 15, cursor.line_no, "sm_queue_sectors", 32, kMaxI32, m.sm_queue_sectors, err)) {
+      !parse_field_range(tokens, 14, cursor.line_no, "sm_sector_q16", 1, kMaxI32, m.sm_sector_q16, err) ||
+      !parse_field_range(tokens, 15, cursor.line_no, "sm_line_q16", 0, kMaxI32, m.sm_line_q16, err) ||
+      !parse_field_range(tokens, 16, cursor.line_no, "sm_queue_sectors", 32, kMaxI32, m.sm_queue_sectors, err) ||
+      !parse_field_range(tokens, 17, cursor.line_no, "l2_writeback_entries", 4, kMaxI32, m.l2_writeback_entries, err) ||
+      !parse_field_range(tokens, 18, cursor.line_no, "dram_banks", 1, kMaxI32, m.dram_banks, err) ||
+      !parse_field_range(tokens, 19, cursor.line_no, "dram_row_bytes", 128, kMaxI32, m.dram_row_bytes, err) ||
+      !parse_field_range(tokens, 20, cursor.line_no, "dram_row_miss_q16", 0, kMaxI32, m.dram_row_miss_q16, err) ||
+      !parse_field_range(tokens, 21, cursor.line_no, "dram_row_window", 0, 1024, m.dram_row_window, err)) {
     return false;
   }
   m.l2_hash = (l2_hash_val == 0) ? memory::L2Hash::Linear : memory::L2Hash::Xor7;
@@ -658,11 +666,29 @@ bool parse_lowered_stream(std::istream& in, LoweredPlan& out, std::string& err) 
   l2_cfg.rop_cycles = static_cast<uint64_t>(m.rop_cycles);
   l2_cfg.dram_latency_q16 = static_cast<uint64_t>(m.dram_latency_q16);
   l2_cfg.dram_service_q16 = static_cast<uint64_t>(m.dram_service_q16);
+  l2_cfg.writeback_entries = static_cast<uint64_t>(m.l2_writeback_entries);
+  l2_cfg.dram_banks = static_cast<uint64_t>(m.dram_banks);
+  l2_cfg.dram_row_bytes = static_cast<uint64_t>(m.dram_row_bytes);
+  l2_cfg.dram_row_miss_q16 = static_cast<uint64_t>(m.dram_row_miss_q16);
+  l2_cfg.dram_row_window = static_cast<uint64_t>(m.dram_row_window);
   std::string l2_err;
   if (!memory::L2Cache::validate_config(l2_cfg, l2_err)) {
     err = "line " + std::to_string(cursor.line_no) + ": " + l2_err;
     return false;
   }
+
+  // 3b. Interval (1 field: graph_launch 0|1)
+  if (!cursor.next(tokens, err)) {
+    return false;
+  }
+  if (!expect_tag_and_count(tokens, cursor.line_no, "interval", 1, err)) {
+    return false;
+  }
+  int64_t graph_launch_val = 0;
+  if (!parse_field_range(tokens, 1, cursor.line_no, "graph_launch", 0, 1, graph_launch_val, err)) {
+    return false;
+  }
+  out.graph_launch = (graph_launch_val != 0);
 
   // 4. Units
   if (!cursor.next(tokens, err)) {

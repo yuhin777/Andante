@@ -76,7 +76,7 @@ LoweredPlan must_parse(const std::string& text, const std::string& label) {
   return plan;
 }
 
-// Independent naive cycle-stepped small-step reference for v2 (no event jumping).
+// Independent naive cycle-stepped small-step reference for v3 (no event jumping).
 bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
   const Profile& p = plan.profile;
   const MemoryProfile& mp = plan.memory;
@@ -94,6 +94,11 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
   l2_cfg.rop_cycles = static_cast<uint64_t>(mp.rop_cycles);
   l2_cfg.dram_latency_q16 = static_cast<uint64_t>(mp.dram_latency_q16);
   l2_cfg.dram_service_q16 = static_cast<uint64_t>(mp.dram_service_q16);
+  l2_cfg.writeback_entries = static_cast<uint64_t>(mp.l2_writeback_entries);
+  l2_cfg.dram_banks = static_cast<uint64_t>(mp.dram_banks);
+  l2_cfg.dram_row_bytes = static_cast<uint64_t>(mp.dram_row_bytes);
+  l2_cfg.dram_row_miss_q16 = static_cast<uint64_t>(mp.dram_row_miss_q16);
+  l2_cfg.dram_row_window = static_cast<uint64_t>(mp.dram_row_window);
   memory::L2Cache l2(l2_cfg);
 
   out = EngineOutput{};
@@ -133,6 +138,10 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
     std::vector<OracleToken> inflight;
     std::vector<OracleLoop> stack;
   };
+  struct OracleBarrierClosed {
+    int64_t warps = 0;
+    std::vector<int32_t> waiters;
+  };
   struct OracleCta {
     int32_t grid_idx = 0;
     int32_t tmpl_idx = 0;
@@ -141,7 +150,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
     int64_t eligible_at = 0;
     std::vector<OracleWarp> warps;
     std::vector<std::vector<int32_t>> bar_open;
-    std::vector<std::vector<int32_t>> bar_closed;
+    std::vector<OracleBarrierClosed> bar_closed;
   };
   struct OracleGrid {
     std::vector<int32_t> preds;
@@ -156,6 +165,8 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
   struct OraclePortSector {
     uint64_t addr = 0;
     bool is_write = false;
+    bool new_line = false;
+    uint32_t write_mask = 0;
     uint64_t mop_id = 0;
   };
   struct OracleMemOp {
@@ -184,6 +195,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
     std::vector<std::vector<int64_t>> sm_unit_free;
     std::vector<std::vector<std::vector<int64_t>>> part_unit_free;
     std::deque<OraclePortSector> port_fifo;
+    int64_t port_next_q = 0;
     uint64_t port_retry_at = 0;
   };
 
@@ -323,8 +335,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
         auto& open = cta.bar_open[static_cast<std::size_t>(op.a)];
         open.push_back(w.warp_idx);
         if (static_cast<int64_t>(open.size()) == op.b) {
-          auto& closed = cta.bar_closed[static_cast<std::size_t>(op.a)];
-          closed.insert(closed.end(), open.begin(), open.end());
+          cta.bar_closed.push_back(OracleBarrierClosed{op.b, std::move(open)});
           open.clear();
         }
         return 2;
@@ -337,6 +348,8 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
   std::unordered_map<uint64_t, OracleMemOp> pending_mops;
   uint64_t next_mop_id = 0;
   int64_t last_sm = p.sms - 1;
+  int64_t next_dispatch_q = 0;
+  constexpr int64_t kQ16 = int64_t{65536};
   int64_t resident = 0;
 
   for (int64_t now = 0; now <= 200000; ++now) {
@@ -410,24 +423,28 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
     }
 
     // Phase 3: Grid launch.
-    for (std::size_t g = 0; g < grids.size(); ++g) {
-      if (!grids[g].launchable) {
-        bool ok = true;
-        for (int32_t pr : grids[g].preds) {
-          if (!grids[static_cast<std::size_t>(pr)].completed) {
-            ok = false;
-            break;
+    const int64_t earliest_launch = plan.graph_launch ? p.graph_launch_cycles : int64_t{0};
+    if (now >= earliest_launch) {
+      for (std::size_t g = 0; g < grids.size(); ++g) {
+        if (!grids[g].launchable) {
+          bool ok = true;
+          for (int32_t pr : grids[g].preds) {
+            if (!grids[static_cast<std::size_t>(pr)].completed) {
+              ok = false;
+              break;
+            }
           }
-        }
-        if (ok) {
-          grids[g].launchable = true;
-          grids[g].dispatch_ready = now + p.grid_launch_cycles;
+          if (ok) {
+            grids[g].launchable = true;
+            grids[g].dispatch_ready = now + p.grid_launch_cycles;
+          }
         }
       }
     }
 
     // Phase 4: CTA dispatch.
-    int64_t dispatched = 0;
+    const int64_t cycle_start_q = now * kQ16;
+    const int64_t cycle_end_q = (now + int64_t{1}) * kQ16;
     for (std::size_t g = 0; g < grids.size(); ++g) {
       OracleGrid& gr = grids[g];
       if (!gr.launchable || gr.dispatch_ready > now) {
@@ -435,7 +452,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
       }
       const GridSpec& gs = plan.grids[g];
       const TemplateSpec& tmpl = plan.templates[static_cast<std::size_t>(gs.template_idx)];
-      while (dispatched < p.cta_dispatch_per_cycle && gr.dispatched < gs.ctas) {
+      while (next_dispatch_q < cycle_end_q && gr.dispatched < gs.ctas) {
         int64_t chosen = -1;
         std::vector<int64_t> best_regs;
         std::vector<int32_t> best_parts;
@@ -487,7 +504,6 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
         cta.seq = sm.next_seq++;
         cta.eligible_at = now + p.cta_launch_cycles;
         cta.bar_open.resize(static_cast<std::size_t>(p.barriers_per_cta));
-        cta.bar_closed.resize(static_cast<std::size_t>(p.barriers_per_cta));
         int32_t widx = 0;
         for (std::size_t r_idx = 0; r_idx < tmpl.roles.size(); ++r_idx) {
           const RoleSpec& r = tmpl.roles[r_idx];
@@ -506,7 +522,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
         }
         sm.ctas.push_back(std::move(cta));
         last_sm = chosen;
-        ++dispatched;
+        next_dispatch_q = std::max<int64_t>(next_dispatch_q, cycle_start_q) + p.cta_dispatch_q16;
         ++out.ctas_per_sm[static_cast<std::size_t>(chosen)];
         ++resident;
         if (gr.start < 0) {
@@ -514,7 +530,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
         }
         ++gr.dispatched;
       }
-      if (dispatched == p.cta_dispatch_per_cycle) {
+      if (next_dispatch_q >= cycle_end_q) {
         break;
       }
     }
@@ -525,13 +541,14 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
     // Phase 5: Barrier release.
     for (OracleSm& sm : sms) {
       for (OracleCta& cta : sm.ctas) {
-        for (std::size_t b = 0; b < cta.bar_closed.size(); ++b) {
-          for (int32_t widx : cta.bar_closed[b]) {
-            cta.warps[static_cast<std::size_t>(widx)].barrier_eligible_at =
-                now + p.barrier_release_cycles;
+        for (const OracleBarrierClosed& cl : cta.bar_closed) {
+          const int64_t rel_at =
+              now + p.barrier_release_cycles + p.barrier_cycles_per_warp * cl.warps;
+          for (int32_t widx : cl.waiters) {
+            cta.warps[static_cast<std::size_t>(widx)].barrier_eligible_at = rel_at;
           }
-          cta.bar_closed[b].clear();
         }
+        cta.bar_closed.clear();
       }
     }
 
@@ -633,18 +650,6 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
             ++st.issue_slot;
             continue;
           }
-          if (op.kind == OpKind::Store) {
-            for (const auto& sc : secs) {
-              if (sc.second != 0xffffffffu) {
-                err = "unsupported partial-sector store at template " +
-                      std::to_string(cta.tmpl_idx) + " role " + std::to_string(w.role_idx) +
-                      " op " +
-                      std::to_string(static_cast<int64_t>(w.pc) -
-                                     tmpl.roles[static_cast<std::size_t>(w.role_idx)].first_op);
-                return false;
-              }
-            }
-          }
           --slots;
           free_vec[static_cast<std::size_t>(inst)] = now + unit.interval;
           sm.has_last[static_cast<std::size_t>(part)] = true;
@@ -677,8 +682,12 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
             mop.max_ret = 0;
             pending_mops.emplace(mid, mop);
             ++w.pending_count;
-            for (const auto& sc : secs) {
-              sm.port_fifo.push_back(OraclePortSector{sc.first, op.kind == OpKind::Store, mid});
+            for (std::size_t s_idx = 0; s_idx < secs.size(); ++s_idx) {
+              const auto& sc = secs[s_idx];
+              const bool nl = (s_idx == 0) || ((sc.first & ~uint64_t{127}) !=
+                                               (secs[s_idx - 1].first & ~uint64_t{127}));
+              sm.port_fifo.push_back(
+                  OraclePortSector{sc.first, op.kind == OpKind::Store, nl, sc.second, mid});
             }
             ++w.pc;
             w.group_idx = 0;
@@ -692,18 +701,17 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
     const uint64_t now_u = static_cast<uint64_t>(now);
     for (std::size_t s = 0; s < sms.size(); ++s) {
       OracleSm& sm = sms[s];
-      if (sm.port_fifo.empty() || now_u < sm.port_retry_at) {
-        continue;
-      }
-      int64_t sub = 0;
-      while (sub < mp.sm_sectors_per_cycle && !sm.port_fifo.empty()) {
+      while (!sm.port_fifo.empty() && now_u >= sm.port_retry_at && sm.port_next_q < cycle_end_q) {
         OraclePortSector front = sm.port_fifo.front();
-        memory::Answer ans = l2.access(now_u, front.addr, front.is_write);
+        memory::Answer ans =
+            l2.access(now_u, front.addr, front.is_write, front.write_mask);
         if (ans.outcome == memory::Outcome::Retry) {
           ++out.memory.retries;
           sm.port_retry_at = ans.ready;
           break;
         }
+        sm.port_next_q = std::max<int64_t>(sm.port_next_q, cycle_start_q) + mp.sm_sector_q16 +
+                         (front.new_line ? mp.sm_line_q16 : int64_t{0});
         if (front.is_write) {
           ++out.memory.store_sectors;
         } else {
@@ -732,7 +740,6 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
           }
         }
         sm.port_fifo.pop_front();
-        ++sub;
       }
     }
 
@@ -754,7 +761,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
       }
     }
 
-    bool has_future = any_retired;
+    bool has_future = any_retired || (now < earliest_launch);
     for (const OracleSm& sm : sms) {
       if (!sm.port_fifo.empty()) {
         has_future = true;
@@ -846,7 +853,7 @@ bool run_cycle_stepped_oracle(const LoweredPlan& plan, EngineOutput& out, std::s
             has_future = true;
           }
           for (const auto& cl : cta.bar_closed) {
-            if (!cl.empty()) {
+            if (!cl.waiters.empty()) {
               has_future = true;
             }
           }
@@ -902,147 +909,221 @@ void verify_matches_oracle(const LoweredPlan& plan, const EngineOutput& actual, 
 }
 
 void test_reader_rejections() {
-  const std::string valid_hdr = "andante.sm120.lowered.v2\n";
+  const std::string valid_hdr = "andante.sm120.lowered.v3\n";
   const std::string valid_prof =
-      "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n";
-  const std::string valid_mem = "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 4 32\n";
+      "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n";
+  const std::string valid_mem = "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n";
+  const std::string valid_interval = "interval 0\n";
   const std::string valid_units = "units 1\nunit 0 1 1 1\n";
   const std::string valid_bufs = "buffers 0\n";
   const std::string valid_tmpl = "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 0 0 0\n";
   const std::string valid_grids = "grids 1\ngrid 0 0 1 0\n";
   const std::string valid_end = "end\n";
-  const std::string prefix = valid_hdr + valid_prof + valid_mem + valid_units + valid_bufs;
+  const std::string prefix =
+      valid_hdr + valid_prof + valid_mem + valid_interval + valid_units + valid_bufs;
 
-  must_parse(prefix + valid_tmpl + valid_grids + valid_end, "baseline valid v2");
+  must_parse(prefix + valid_tmpl + valid_grids + valid_end, "baseline valid v3");
 
   // 1. Header & whitespace
   check_rejects("", "empty file");
-  check_rejects("andante.sm120.lowered.v1\n" + valid_prof + valid_units + valid_tmpl +
-                    valid_grids + valid_end,
-                "v1 header rejected by v2 reader");
-  check_rejects(" andante.sm120.lowered.v2\n" + valid_prof + valid_mem + valid_units +
-                    valid_bufs + valid_tmpl + valid_grids + valid_end,
+  check_rejects("andante.sm120.lowered.v2\n" +
+                    std::string("profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n") +
+                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "v2 header rejected by v3 reader");
+  check_rejects(" andante.sm120.lowered.v3\n" + valid_prof + valid_mem + valid_interval +
+                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "leading space");
   check_rejects(prefix + valid_tmpl + valid_grids + valid_end + "\n", "trailing empty line");
   check_rejects(valid_hdr +
-                    "profile 2400  1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 2400  1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "double space");
-  check_rejects("andante.sm120.lowered.v2\r\n" + valid_prof + valid_mem + valid_units +
-                    valid_bufs + valid_tmpl + valid_grids + valid_end,
+  check_rejects("andante.sm120.lowered.v3\r\n" + valid_prof + valid_mem + valid_interval +
+                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "CRLF");
   check_rejects(prefix + valid_tmpl + valid_grids + valid_end + "extra 1\n", "trailing after end");
   check_rejects(prefix + valid_tmpl + valid_grids, "missing end");
 
   // 2. Missing / misordered records / field counts / int parsing
-  check_rejects(valid_hdr + valid_prof + valid_units + valid_bufs + valid_tmpl + valid_grids +
-                    valid_end,
+  check_rejects(valid_hdr + valid_prof + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "missing memory record");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units + valid_tmpl + valid_grids +
-                    valid_end,
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
+                "missing interval record");
+  check_rejects(valid_hdr + valid_prof + valid_mem + "interval 2\n" + valid_units + valid_bufs +
+                    valid_tmpl + valid_grids + valid_end,
+                "interval out of range (2)");
+  check_rejects(valid_hdr +
+                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
+                "profile wrong field count (21 instead of 23)");
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units + valid_tmpl +
+                    valid_grids + valid_end,
                 "missing buffers record");
   check_rejects(valid_hdr +
-                    "profile 2400x 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 2400x 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "trailing garbage");
   check_rejects(valid_hdr +
-                    "profile +2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile +2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "plus prefix");
   check_rejects(valid_hdr +
-                    "profile 9223372036854775808 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 9223372036854775808 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "int64 overflow");
   check_rejects(valid_hdr +
-                    "profile 2400 01 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 2400 01 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "leading zero positive int (01)");
   check_rejects(valid_hdr +
-                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 00 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 00 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "leading zero zero (00)");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units + valid_bufs +
+  check_rejects(prefix +
                     "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 -0 0 0\n" +
                     valid_grids + valid_end,
                 "negative zero (-0)");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units + valid_bufs +
+  check_rejects(prefix +
                     "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 -00 0 0\n" +
                     valid_grids + valid_end,
                 "negative double zero (-00)");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units + valid_bufs +
+  check_rejects(prefix +
                     "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 -01 0 0\n" +
                     valid_grids + valid_end,
                 "negative leading zero (-01)");
 
   // 3. Profile & memory record bounds
   check_rejects(valid_hdr +
-                    "profile 99 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 99 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "core_mhz < 100");
   check_rejects(valid_hdr +
-                    "profile 2400 1 4 32 1024 8 32 65535 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "profile 2400 1 4 32 1024 8 32 65535 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
                 "regs_per_sm not divisible by partitions");
+  check_rejects(valid_hdr +
+                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 -1 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
+                "negative barrier_cycles_per_warp");
+  check_rejects(valid_hdr +
+                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 2147483648\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
+                "graph_launch_cycles > 2^31-1");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 99 128 256 24 192 96 64 1 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 99 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "l2_mhz < 100");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 3 256 24 192 96 64 0 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 2400 3 256 24 192 96 64 0 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "l2_partitions not pow2");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 4 6 24 192 96 64 0 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 2400 4 6 24 192 96 64 0 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "l2_sets not pow2");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 128 256 32 192 96 64 1 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 2400 128 256 32 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "l2_ways > 31");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 128 256 24 256 96 64 1 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
-                "l2_mshrs > 255");
+                    "memory 2400 128 256 24 1025 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "l2_mshrs > 1024");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 64 256 24 192 96 64 1 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 2400 64 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "xor7 requires 128 partitions");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 128 128 24 192 96 64 1 16 0 0 0 0 4 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 2400 128 128 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "xor7 requires 256 sets");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 0 32\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
-                "sm_sectors_per_cycle == 0");
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 0 0 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "sm_sector_q16 < 1");
   check_rejects(valid_hdr + valid_prof +
-                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 4 31\n" +
-                    valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 -1 32 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "sm_line_q16 < 0");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 31 64 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
                 "sm_queue_sectors < 32");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 4 32 64 16 2048 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "memory wrong field count (19 instead of 21)");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 3 16 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "l2_writeback_entries < 4");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 0 2048 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "dram_banks < 1");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 64 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "dram_row_bytes < 128");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 384 0 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "dram_row_bytes not power of two");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 -1 0\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "dram_row_miss_q16 < 0");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 -1\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "dram_row_window < 0");
+  check_rejects(valid_hdr + valid_prof +
+                    "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 1025\n" +
+                    valid_interval + valid_units + valid_bufs + valid_tmpl + valid_grids + valid_end,
+                "dram_row_window > 1024");
+  check_rejects(valid_hdr +
+                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 0 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + valid_bufs + valid_tmpl +
+                    valid_grids + valid_end,
+                "cta_dispatch_q16 < 1");
 
   // 4. Buffer checks (alignment, size >= 1, 2^47, overlap, unsorted ID order OK)
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units +
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
                     "buffers 1\nbuffer 128 256\n" + valid_tmpl + valid_grids + valid_end,
                 "buffer base not 256-byte aligned");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units +
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
                     "buffers 1\nbuffer 0 0\n" + valid_tmpl + valid_grids + valid_end,
                 "buffer bytes == 0");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units +
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
                     "buffers 1\nbuffer 140737488355072 512\n" + valid_tmpl + valid_grids + valid_end,
                 "buffer base + bytes > 2^47");
-  check_rejects(valid_hdr + valid_prof + valid_mem + valid_units +
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
                     "buffers 2\nbuffer 0 512\nbuffer 256 256\n" + valid_tmpl + valid_grids +
                     valid_end,
                 "overlapping buffers");
-  must_parse(valid_hdr + valid_prof + valid_mem + valid_units +
+  must_parse(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
                  "buffers 2\nbuffer 1024 256\nbuffer 0 256\n" + valid_tmpl + valid_grids + valid_end,
              "non-overlapping buffers ordered by buffer ID (not base)");
-  must_parse(valid_hdr + valid_prof + valid_mem + valid_units +
+  must_parse(valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
                  "buffers 1\nbuffer 140737488355072 256\n" + valid_tmpl + valid_grids + valid_end,
              "buffer reaching exact 2^47");
 
   // 5. Load/store/mem checks & affine bounds & unused template
-  const std::string buf_hdr = valid_hdr + valid_prof + valid_mem + valid_units + "buffers 1\nbuffer 0 1024\n";
+  const std::string buf_hdr = valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
+                              "buffers 1\nbuffer 0 1024\n";
   check_rejects(buf_hdr +
                     "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 4 0 0 0 0 0\n" +
                     valid_grids + valid_end,
@@ -1090,13 +1171,14 @@ void test_reader_rejections() {
 }
 
 void test_reader_rejections_affine_and_core() {
-  const std::string valid_hdr = "andante.sm120.lowered.v2\n";
+  const std::string valid_hdr = "andante.sm120.lowered.v3\n";
   const std::string valid_prof =
-      "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n";
-  const std::string valid_mem = "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 4 32\n";
+      "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n";
+  const std::string valid_mem = "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n";
+  const std::string valid_interval = "interval 0\n";
   const std::string valid_units = "units 1\nunit 0 1 1 1\n";
-  const std::string buf_hdr =
-      valid_hdr + valid_prof + valid_mem + valid_units + "buffers 1\nbuffer 0 1024\n";
+  const std::string buf_hdr = valid_hdr + valid_prof + valid_mem + valid_interval + valid_units +
+                              "buffers 1\nbuffer 0 1024\n";
   const std::string valid_grids = "grids 1\ngrid 0 0 1 0\n";
   const std::string valid_end = "end\n";
 
@@ -1122,8 +1204,9 @@ void test_reader_rejections_affine_and_core() {
                     valid_grids + valid_end,
                 "unused template rejected");
 
-  // Core v1/v2 rejections (contiguity, duplicate deps/after, scoping, 2^31-1, barrier<=1024, no bad_alloc)
-  const std::string pfx = valid_hdr + valid_prof + valid_mem + valid_units + "buffers 0\n";
+  // Core v1/v2/v3 rejections (contiguity, duplicate deps/after, scoping, 2^31-1, barrier<=1024, no bad_alloc)
+  const std::string pfx =
+      valid_hdr + valid_prof + valid_mem + valid_interval + valid_units + "buffers 0\n";
   check_rejects(pfx + "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 2 0 2 -1 0 0\n" +
                     valid_grids + valid_end,
                 "barrier warps > CTA warps");
@@ -1140,17 +1223,17 @@ void test_reader_rejections_affine_and_core() {
                     valid_grids + valid_end,
                 "slot defined in loop referenced after loop");
   check_rejects(valid_hdr +
-                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 1025 0 0 1 1 0 0\n" +
-                    valid_mem + valid_units + "buffers 0\n" +
+                    "profile 2400 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 1025 0 0 65536 1 0 0 0 0\n" +
+                    valid_mem + valid_interval + valid_units + "buffers 0\n" +
                     "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 0 0 0\n" +
                     valid_grids + valid_end,
                 "barriers_per_cta > 1024");
-  check_rejects(valid_hdr + valid_prof + valid_mem + "units 2147483647\nend\n",
+  check_rejects(valid_hdr + valid_prof + valid_mem + valid_interval + "units 2147483647\nend\n",
                 "huge units count without bad_alloc");
 }
 
 void test_engine_core_behaviors() {
-  // Verify all updated v2 core fixtures parse, execute with expected results, and match oracle.
+  // Verify all updated v3 core fixtures parse, execute with expected results, and match oracle.
   {
     LoweredPlan plan;
     std::string err;
@@ -1227,9 +1310,10 @@ void test_engine_core_behaviors() {
     check_true(err.rfind("deadlock at cycle 0: ", 0) == 0, "deadlock at cycle 0: " + err);
 
     const std::string throttled_full =
-        "andante.sm120.lowered.v2\n"
-        "profile 2400 1 1 32 1024 1 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 4 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 2400 1 1 32 1024 1 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 2400 128 256 24 192 96 64 1 16 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 0\nbuffers 0\n"
         "templates 1\ntemplate 64 32 0 0 2 1\nrole 1 0 1\nrole 1 1 0\nop 2 0 2 -1 0 0\n"
         "grids 1\ngrid 0 0 2 0\nend\n";
@@ -1283,9 +1367,10 @@ void test_engine_memory_behaviors() {
   //    (a) Lookup queue = 2, 3 sectors in 1 load: 3rd rejected at cycle 0 with retry_at=1, accepted at 1 -> ready=5.
   {
     const std::string lq_text =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 4 4 2 0 1 0 0 0 0 4 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 2 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
         "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\n"
         "op 4 0 0 0 0 0\nmem 4 3 0 0 0 32 0\n"
@@ -1304,9 +1389,10 @@ void test_engine_memory_behaviors() {
   //        Engine jumps straight from cycle 0 to cycle 12! Cycle 12: sec 1 accepted (f=24, release=25, ready=26).
   {
     const std::string mshr_text =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 1 4 8 0 1 0 0 655360 0 4 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 1 4 8 0 1 0 0 655360 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
         "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\n"
         "op 4 0 0 0 0 0\nmem 4 2 0 0 0 32 0\n"
@@ -1327,9 +1413,10 @@ void test_engine_memory_behaviors() {
   //    visibility while pending_tokens gates CTA retirement until cycle 44!
   {
     const std::string stale_text =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 4 4 8 0 1 0 0 1310720 1310720 4 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 1310720 1310720 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
         "templates 1\ntemplate 32 32 0 0 1 4\nrole 1 0 4\n"
         "op 3 2 3 -1 0 0\n"
@@ -1347,12 +1434,13 @@ void test_engine_memory_behaviors() {
   }
 
   // 5. Partial final warp masks (threads=40 load -> 5 sectors, 160 useful bytes;
-  //    threads=40 store -> full 32B sectors OK; threads=39 store -> partial-sector store exit 2).
+  //    threads=40 store -> full 32B sectors OK; threads=39 store -> partial-sector store succeeds).
   {
     const std::string pwarp_load =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 8 4 16 0 1 0 0 0 0 8 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 8 4 16 0 1 0 0 0 0 8192 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
         "templates 1\ntemplate 40 32 0 0 1 1\nrole 2 0 1\n"
         "op 4 0 0 0 0 0\nmem 4 32 0 0 128 4 0\n"
@@ -1366,9 +1454,10 @@ void test_engine_memory_behaviors() {
     verify_matches_oracle(pl, po, "partial_warp_load");
 
     const std::string pwarp_store_ok =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 8 4 16 0 1 0 0 0 0 8 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 8 4 16 0 1 0 0 0 0 8192 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
         "templates 1\ntemplate 40 32 0 0 1 1\nrole 2 0 1\n"
         "op 5 0 0 -1 0 0\nmem 4 32 0 0 128 4 0\n"
@@ -1380,19 +1469,22 @@ void test_engine_memory_behaviors() {
     check_eq<int64_t>(psoo.memory.store_sectors, 5, "full-sector store 5 sectors");
     verify_matches_oracle(pso, psoo, "partial_warp_full_store");
 
-    const std::string pwarp_store_bad =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 8 4 16 0 1 0 0 0 0 8 32\n"
+    // Partial-sector store is now legal: threads=39 (w1 has 7 lanes * 4B = 28B on sector 128).
+    const std::string pwarp_partial_store =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 8 4 16 0 1 0 0 0 0 8192 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
         "templates 1\ntemplate 39 32 0 0 1 1\nrole 2 0 1\n"
         "op 5 0 0 -1 0 0\nmem 4 32 0 0 128 4 0\n"
         "grids 1\ngrid 0 0 1 0\nend\n";
-    LoweredPlan psb = must_parse(pwarp_store_bad, "partial-sector store rejection");
+    LoweredPlan psb = must_parse(pwarp_partial_store, "partial-sector store legal");
     EngineOutput psbo;
-    check_true(!run_engine(psb, psbo, err), "partial-sector store fails");
-    check_eq(err, std::string("unsupported partial-sector store at template 0 role 0 op 0"),
-             "partial-sector store exact error message");
+    check_true(run_engine(psb, psbo, err), "partial-sector store succeeds: " + err);
+    check_eq<int64_t>(psbo.memory.useful_bytes, 156, "partial-sector store useful_bytes (32+7)*4");
+    check_eq<int64_t>(psbo.memory.store_sectors, 5, "partial-sector store 5 sectors");
+    verify_matches_oracle(psb, psbo, "partial_warp_partial_store");
   }
 
   // 6. Store write-back on eviction + implicit load & store tokens gating retirement.
@@ -1411,9 +1503,10 @@ void test_engine_memory_behaviors() {
     // Implicit token (token=-1) for both load and store gates CTA retirement until return.
     for (int kind : {4, 5}) {
       const std::string implicit_text =
-          "andante.sm120.lowered.v2\n"
-          "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-          "memory 1000 1 1 4 4 4 8 0 1 0 50 0 0 4 32\n"
+          "andante.sm120.lowered.v3\n"
+          "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+          "memory 1000 1 1 4 4 4 8 0 1 0 50 0 0 16384 0 32 64 16 2048 0 0\n"
+          "interval 0\n"
           "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
           "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\n"
           "op " + std::to_string(kind) + " 0 0 -1 0 0\nmem 16 2 0 0 0 16 0\n"
@@ -1440,12 +1533,13 @@ void test_engine_memory_behaviors() {
     verify_matches_oracle(plan, out, "memory_port_queue_stall");
 
     // Port becomes empty on last accepted sector while W1 was stalled in memory_queue at cycle 0:
-    // sm_queue_sectors=32, sm_sectors_per_cycle=32 -> W0 queues 32, W1 stalls memory_queue at 0,
+    // sm_queue_sectors=32, sm_sector_q16=2048, sm_line_q16=0 -> W0 queues 32, W1 stalls memory_queue at 0,
     // port drains all 32 at end of cycle 0 (port becomes EMPTY!), W1 must still wake up at cycle 1!
     const std::string empty_wake_text =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 32 4 64 0 1 0 100 0 0 32 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 32 4 64 0 1 0 100 0 0 2048 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 2048\n"
         "templates 1\ntemplate 64 32 0 0 2 2\nrole 1 0 1\nrole 1 1 1\n"
         "op 4 0 0 0 0 0\nmem 16 32 0 0 0 32 0\n"
@@ -1457,15 +1551,16 @@ void test_engine_memory_behaviors() {
     check_eq<int64_t>(ewo.templates[0].stalls.memory_queue, 1, "memory_queue wakes at cycle 1");
     verify_matches_oracle(ewp, ewo, "memory_queue_port_drains_empty");
 
-    // memory_queue skipping across port retry_at > now + 1 (MSHR=1, sm_spc=1, dram_lat=50):
+    // memory_queue skipping across port retry_at > now + 1 (MSHR=1, sm_sector_q16=65536, sm_line_q16=0, dram_lat=50):
     // W0 issues 32 sectors at cycle 0 (port has 32); W1 stalls memory_queue at cycle 0.
     // Cycle 0 port accepts sec 0 (f=52, mshr release=53). Cycle 1 port retries sec 1 (retry_at=52)!
     // Across cycles 2..51, W1 stays in memory_queue (50 skipped cycles!), retries at 52, W1 grants at 53?
     // Wait: W1 wants 2 sectors (31 + 2 = 33 > 32), so after sec 1 accepted at 52 (queued=30), W1 grants at 53!
     const std::string mq_retry_text =
-        "andante.sm120.lowered.v2\n"
-        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 1 1 0 0\n"
-        "memory 1000 1 1 4 1 4 64 0 1 0 0 3276800 0 1 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 1 4 64 0 1 0 0 3276800 0 65536 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
         "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 2048\n"
         "templates 1\ntemplate 64 32 0 0 2 2\nrole 1 0 1\nrole 1 1 1\n"
         "op 4 0 0 0 0 0\nmem 16 32 0 0 0 32 0\n"
@@ -1480,9 +1575,10 @@ void test_engine_memory_behaviors() {
   // 8. Complex multi-SM, non-equal clocks (2400 vs 2000), xor7 hash, 2^47 base buffer, load+store+loop.
   {
     const std::string complex_mem =
-        "andante.sm120.lowered.v2\n"
-        "profile 2400 2 2 32 1024 2 16 65536 255 256 102400 98304 0 128 16 2 1 2 1 1 1\n"
-        "memory 2000 128 256 24 192 96 64 1 16 12 8 1638400 131072 4 32\n"
+        "andante.sm120.lowered.v3\n"
+        "profile 2400 2 2 32 1024 2 16 65536 255 256 102400 98304 0 128 16 2 1 32768 1 1 1 2 5\n"
+        "memory 2000 128 256 24 192 96 64 1 16 12 8 1638400 131072 16384 0 32 64 16 2048 0 0\n"
+        "interval 1\n"
         "units 1\nunit 0 1 2 4\n"
         "buffers 1\nbuffer 140737488351232 4096\n"
         "templates 1\ntemplate 64 32 0 0 1 6\nrole 2 0 6\n"
@@ -1493,11 +1589,340 @@ void test_engine_memory_behaviors() {
         "op 2 0 2 -1 0 0\n"
         "op 4 0 0 -1 0 0\nmem 4 32 0 256 128 4 0\n"
         "grids 1\ngrid 0 0 3 0\nend\n";
-    LoweredPlan cp = must_parse(complex_mem, "complex v2 memory xor7 2^47");
+    LoweredPlan cp = must_parse(complex_mem, "complex v3 memory xor7 2^47");
     EngineOutput co;
     std::string err;
     check_true(run_engine(cp, co, err), err);
-    verify_matches_oracle(cp, co, "complex_v2_memory_xor7");
+    verify_matches_oracle(cp, co, "complex_v3_memory_xor7");
+  }
+}
+
+void test_engine_v3_mechanisms() {
+  // 1. Barrier per-warp scaling: barrier_release_cycles=2, barrier_cycles_per_warp=3, partitions=32.
+  //    All w warps arrive at cycle 0; release in cycle 1 phase 5 at 1 + 2 + 3*w = 3 + 3*w;
+  //    finish at 3 + 3*w; retire at 4 + 3*w. Total barrier stalls = w * (3 + 3*w).
+  for (int64_t w : {int64_t{1}, int64_t{2}, int64_t{32}}) {
+    const std::string text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 32 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 2 0 3 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 0\nbuffers 0\n"
+        "templates 1\ntemplate " + std::to_string(w * 32) + " 32 0 0 1 1\nrole " +
+        std::to_string(w) + " 0 1\nop 2 0 " + std::to_string(w) + " -1 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan plan = must_parse(text, "barrier per-warp w=" + std::to_string(w));
+    EngineOutput out;
+    std::string err;
+    check_true(run_engine(plan, out, err), err);
+    check_eq<int64_t>(out.cycles, 4 + 3 * w, "barrier per-warp cycles w=" + std::to_string(w));
+    check_eq<int64_t>(out.templates[0].stalls.barrier,
+                      w * (3 + 3 * w),
+                      "barrier per-warp stall w=" + std::to_string(w));
+    verify_matches_oracle(plan, out, "barrier_per_warp_w" + std::to_string(w));
+  }
+  {
+    LoweredPlan plan;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("barrier_per_warp.txt"), plan, err), err);
+    EngineOutput out;
+    check_true(run_engine(plan, out, err), err);
+    check_eq<int64_t>(out.cycles, 100, "barrier_per_warp.txt w=32 cycles=100");
+    check_eq<int64_t>(out.templates[0].stalls.barrier, 3168, "barrier_per_warp.txt w=32 stall=3168");
+  }
+
+  // 2. Graph launch delay: interval 0 vs interval 1 with graph_launch_cycles=20, grid_launch=3,
+  //    cta_launch=2, issue L=4.
+  {
+    LoweredPlan g1;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("graph_launch.txt"), g1, err), err);
+    EngineOutput o1;
+    check_true(run_engine(g1, o1, err), err);
+    check_eq<int64_t>(o1.grids[0].start, 23, "graph_launch=1 start = 20 + 3 = 23");
+    check_eq<int64_t>(o1.grids[0].end, 29, "graph_launch=1 end = 23 + 2 + 4 = 29");
+    check_eq<int64_t>(o1.cycles, 29, "graph_launch=1 cycles=29");
+    verify_matches_oracle(g1, o1, "graph_launch_1");
+
+    const std::string g0_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 3 2 65536 1 0 0 0 20\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 4\nbuffers 0\n"
+        "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan g0 = must_parse(g0_text, "graph_launch=0");
+    EngineOutput o0;
+    check_true(run_engine(g0, o0, err), err);
+    check_eq<int64_t>(o0.grids[0].start, 3, "graph_launch=0 start = 3");
+    check_eq<int64_t>(o0.cycles, 9, "graph_launch=0 cycles = 9");
+    verify_matches_oracle(g0, o0, "graph_launch_0");
+  }
+
+  // 3. Partial-sector store to unfilled sector -> read miss; two partial stores whose union is 32B -> read hit;
+  //    write-back counting of partial dirty sectors.
+  {
+    // (a) Partial store (16B) to unfilled sector -> read miss (dram_lat=10 -> ready=16).
+    const std::string ps_miss =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 655360 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 2\nrole 1 0 2\n"
+        "op 5 0 0 0 0 0\nmem 4 4 0 0 0 4 0\n"
+        "op 4 0 0 1 0 1 0\nmem 4 1 0 0 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan p1 = must_parse(ps_miss, "partial store then read miss");
+    EngineOutput o1;
+    std::string err;
+    check_true(run_engine(p1, o1, err), err);
+    check_eq<int64_t>(o1.cycles, 16, "partial store then read miss cycles=16");
+    check_eq<int64_t>(o1.memory.store_sectors, 1, "partial store store_sectors=1");
+    check_eq<int64_t>(o1.memory.load_sectors, 1, "partial store load_sectors=1");
+    check_eq<int64_t>(o1.memory.l2_misses, 2, "partial store + read miss = 2 misses");
+    check_eq<int64_t>(o1.memory.dram_read_sectors, 1, "partial store -> read fetches 1 dram sector");
+    verify_matches_oracle(p1, o1, "partial_store_then_read_miss");
+
+    // (b) Two partial stores whose union covers all 32 bytes -> subsequent read hits!
+    LoweredPlan p2;
+    check_true(parse_lowered_file(fixture_path("partial_store_union_hit.txt"), p2, err), err);
+    EngineOutput o2;
+    check_true(run_engine(p2, o2, err), err);
+    check_eq<int64_t>(o2.cycles, 6, "partial store union full then hit cycles=6");
+    check_eq<int64_t>(o2.memory.store_sectors, 2, "union partial store_sectors=2");
+    check_eq<int64_t>(o2.memory.load_sectors, 1, "union partial load_sectors=1");
+    check_eq<int64_t>(o2.memory.l2_misses, 2, "union partial l2_misses=2");
+    check_eq<int64_t>(o2.memory.l2_hits, 1, "union partial l2_hits=1");
+    check_eq<int64_t>(o2.memory.dram_read_sectors, 0, "union partial dram_read_sectors=0");
+    verify_matches_oracle(p2, o2, "partial_store_union_hit");
+
+    // (c) Partial dirty write-back: 2 partial stores to sectors 0 and 32 of line 0, evicted by load at 128.
+    const std::string pwb_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 1 4 4 8 0 1 0 0 655360 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 3\nrole 1 0 3\n"
+        "op 5 0 0 0 0 0\nmem 4 1 0 0 0 0 0\n"
+        "op 5 0 0 1 0 1 0\nmem 4 1 32 0 0 0 0\n"
+        "op 4 0 0 2 0 1 1\nmem 4 1 128 0 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan p3 = must_parse(pwb_text, "partial dirty writeback");
+    EngineOutput o3;
+    check_true(run_engine(p3, o3, err), err);
+    check_eq<int64_t>(o3.memory.useful_bytes, 12, "partial writeback useful_bytes=12");
+    check_eq<int64_t>(o3.memory.store_sectors, 2, "partial writeback store_sectors=2");
+    check_eq<int64_t>(o3.memory.load_sectors, 1, "partial writeback load_sectors=1");
+    check_eq<int64_t>(o3.memory.dram_write_sectors, 2, "partial writeback dram_write_sectors=2");
+    check_eq<int64_t>(o3.memory.dram_read_sectors, 1, "partial writeback dram_read_sectors=1");
+    verify_matches_oracle(p3, o3, "partial_dirty_writeback");
+  }
+
+  // 4. Fractional CTA dispatch (cta_dispatch_q16):
+  //    (a) 86000 (~1.31 cycles/CTA): 5 CTAs admit at 0, 1, 2, 3, 5 -> last retires at 5 + 10 = 15.
+  //    (b) 32768 (2 CTAs/cycle): 5 CTAs admit at 0, 0, 1, 1, 2 -> last retires at 2 + 10 = 12.
+  //    (c) 196608 (3 cycles/CTA): 2 CTAs admit at 0, 3 (skips 1..2), last retires at 13.
+  {
+    LoweredPlan pf;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("dispatch_fractional.txt"), pf, err), err);
+    EngineOutput of;
+    check_true(run_engine(pf, of, err), err);
+    check_eq<int64_t>(of.cycles, 15, "dispatch_fractional q16=86000 cycles=15");
+    verify_matches_oracle(pf, of, "dispatch_fractional");
+
+    LoweredPlan p2;
+    check_true(parse_lowered_file(fixture_path("dispatch_2_per_cycle.txt"), p2, err), err);
+    EngineOutput o2;
+    check_true(run_engine(p2, o2, err), err);
+    check_eq<int64_t>(o2.cycles, 12, "dispatch_2_per_cycle q16=32768 cycles=12");
+    verify_matches_oracle(p2, o2, "dispatch_2_per_cycle");
+
+    const std::string skip_q_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 8 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 196608 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 16384 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 10\nbuffers 0\n"
+        "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\nop 0 0 1 0 0 0\n"
+        "grids 1\ngrid 0 0 2 0\nend\n";
+    LoweredPlan ps = must_parse(skip_q_text, "dispatch q16=196608 skips cycles 1..2");
+    EngineOutput os;
+    check_true(run_engine(ps, os, err), err);
+    check_eq<int64_t>(os.cycles, 13, "dispatch q16=196608 cycles=13");
+    verify_matches_oracle(ps, os, "dispatch_skip_q16");
+  }
+
+  // 5. Write-back buffer rejection and retry tick:
+  //    l2_writeback_entries=4, ways=1, dram_lat=20:
+  //    op0 stores 4 sectors of line 0 (t=1..4, ready=5) -> op1 stores 4 sectors of line 128 at c=5
+  //    (t=6..9, evicts line 0 with wb_done=6+1+20=27, ready=10) -> op2 loads 256 at c=10 (t=11)
+  //    -> busy(4)+d(4)>4 -> retries at tick 27 (cycle 26) -> cycles=50.
+  {
+    LoweredPlan plan;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("writeback_buffer_retry.txt"), plan, err), err);
+    EngineOutput out;
+    check_true(run_engine(plan, out, err), err);
+    check_eq<int64_t>(out.cycles, 50, "writeback_buffer_retry cycles=50");
+    check_eq<int64_t>(out.memory.retries, 1, "writeback_buffer_retry retries=1");
+    check_eq<int64_t>(out.memory.dram_write_sectors, 8, "writeback_buffer_retry dram_write_sectors=8");
+    check_eq<int64_t>(out.memory.dram_read_sectors, 1, "writeback_buffer_retry dram_read_sectors=1");
+    verify_matches_oracle(plan, out, "writeback_buffer_retry");
+  }
+
+  // 6. DRAM row hit vs row miss timing & bank interleaving:
+  //    (a) Row miss (0 -> 256 on 1 bank, 256B row, miss=+20) = 72 vs row hit (0 -> 128) = 52.
+  //    (b) Bank interleaving (0 -> 256 -> 128): 2 banks = 88 vs 1 bank = 108.
+  {
+    LoweredPlan prm;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("dram_row_miss_vs_hit.txt"), prm, err), err);
+    EngineOutput orm;
+    check_true(run_engine(prm, orm, err), err);
+    check_eq<int64_t>(orm.cycles, 72, "dram row miss cycles=72");
+    verify_matches_oracle(prm, orm, "dram_row_miss");
+
+    const std::string row_hit_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 655360 131072 16384 0 32 4 1 256 1310720 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 2\nrole 1 0 2\n"
+        "op 4 0 0 0 0 0\nmem 4 1 0 0 0 0 0\n"
+        "op 4 0 0 1 0 1 0\nmem 4 1 128 0 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan prh = must_parse(row_hit_text, "dram row hit");
+    EngineOutput orh;
+    check_true(run_engine(prh, orh, err), err);
+    check_eq<int64_t>(orh.cycles, 52, "dram row hit cycles=52");
+    verify_matches_oracle(prh, orh, "dram_row_hit");
+
+    LoweredPlan pbi;
+    check_true(parse_lowered_file(fixture_path("dram_bank_interleave.txt"), pbi, err), err);
+    EngineOutput obi;
+    check_true(run_engine(pbi, obi, err), err);
+    check_eq<int64_t>(obi.cycles, 88, "dram 2-bank interleave cycles=88");
+    verify_matches_oracle(pbi, obi, "dram_bank_interleave_2");
+
+    const std::string bank1_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 655360 131072 16384 0 32 4 1 256 1310720 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 3\nrole 1 0 3\n"
+        "op 4 0 0 0 0 0\nmem 4 1 0 0 0 0 0\n"
+        "op 4 0 0 1 0 1 0\nmem 4 1 256 0 0 0 0\n"
+        "op 4 0 0 2 0 1 1\nmem 4 1 128 0 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan pb1 = must_parse(bank1_text, "dram 1-bank row conflict");
+    EngineOutput ob1;
+    check_true(run_engine(pb1, ob1, err), err);
+    check_eq<int64_t>(ob1.cycles, 108, "dram 1-bank row conflict cycles=108");
+    verify_matches_oracle(pb1, ob1, "dram_bank_conflict_1");
+  }
+
+  // 7. Fractional SM port (sm_sector_q16 + sm_line_q16) + port event skipping:
+  //    sm_sector_q16=32768 (0.5/sec), sm_line_q16=131072 (2.0/line):
+  //    - 1-line 4-sector (0,32,64,96): sec0 at c=0 (next_q=163840 -> skips 1, wakes at 2);
+  //      sec1 at c=2 (next_q=196608 -> wakes at 3); sec2,3 at c=3 (ready=8) -> cycles=8.
+  //    - 4-line 4-sector (0,128,256,384): sec0 at c=0 (next_q=163840 -> wake 2);
+  //      sec1 at c=2 (next_q=327680 -> wake 5); sec2 at c=5 (next_q=491520 -> wake 7);
+  //      sec3 at c=7 (t=8, f=9, rel=10, ready=11) -> cycles=11.
+  {
+    LoweredPlan p1l;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("sm_port_line_penalty.txt"), p1l, err), err);
+    EngineOutput o1l;
+    check_true(run_engine(p1l, o1l, err), err);
+    check_eq<int64_t>(o1l.cycles, 8, "1-line 4-sector with line penalty cycles=8");
+    verify_matches_oracle(p1l, o1l, "sm_port_1line");
+
+    const std::string p4l_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 0 0 32768 131072 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\n"
+        "op 4 0 0 0 0 0\nmem 16 4 0 0 0 128 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan p4l = must_parse(p4l_text, "4-line 4-sector line penalty");
+    EngineOutput o4l;
+    check_true(run_engine(p4l, o4l, err), err);
+    check_eq<int64_t>(o4l.cycles, 11, "4-line 4-sector with line penalty cycles=11");
+    verify_matches_oracle(p4l, o4l, "sm_port_4line");
+  }
+
+  // 8. DRAM FR-FCFS row_window batching (window=2 -> 134 vs window=0 -> 164; plus window expiry).
+  {
+    LoweredPlan prw2;
+    std::string err;
+    check_true(parse_lowered_file(fixture_path("dram_row_window.txt"), prw2, err), err);
+    EngineOutput orw2;
+    check_true(run_engine(prw2, orw2, err), err);
+    check_eq<int64_t>(orw2.cycles, 134, "dram_row_window=2 interleaved hits cycles=134");
+    verify_matches_oracle(prw2, orw2, "dram_row_window_2");
+
+    const std::string rw0_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 655360 1310720 65536 0 32 4 1 256 1966080 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 3\nrole 1 0 3\n"
+        "op 4 0 0 0 0 0\nmem 4 1 0 0 0 0 0\n"
+        "op 4 0 0 1 0 0\nmem 4 1 256 0 0 0 0\n"
+        "op 4 0 0 2 0 0\nmem 4 1 128 0 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan prw0 = must_parse(rw0_text, "dram_row_window=0");
+    EngineOutput orw0;
+    check_true(run_engine(prw0, orw0, err), err);
+    check_eq<int64_t>(orw0.cycles, 164, "dram_row_window=0 misses cycles=164");
+    verify_matches_oracle(prw0, orw0, "dram_row_window_0");
+
+    // Window expiry after idle: op3 depends on op2 (ready=134, arrival_q=146 > 132), open row is R1 -> misses (+30)!
+    const std::string rw_exp_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 1 4 4 4 8 0 1 0 0 655360 1310720 65536 0 32 4 1 256 1966080 2\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 1024\n"
+        "templates 1\ntemplate 32 32 0 0 1 4\nrole 1 0 4\n"
+        "op 4 0 0 0 0 0\nmem 4 1 0 0 0 0 0\n"
+        "op 4 0 0 1 0 0\nmem 4 1 256 0 0 0 0\n"
+        "op 4 0 0 2 0 0\nmem 4 1 128 0 0 0 0\n"
+        "op 4 0 0 3 0 1 2\nmem 4 1 64 0 0 0 0\n"
+        "grids 1\ngrid 0 0 1 0\nend\n";
+    LoweredPlan pexp = must_parse(rw_exp_text, "dram_row_window expiry after idle");
+    EngineOutput oexp;
+    check_true(run_engine(pexp, oexp, err), err);
+    check_eq<int64_t>(oexp.cycles, 198, "dram_row_window expiry after idle cycles=198");
+    verify_matches_oracle(pexp, oexp, "dram_row_window_expiry");
+  }
+
+  // 9. l2_mshrs = 512 (> 255) in full engine.
+  {
+    const std::string m512_text =
+        "andante.sm120.lowered.v3\n"
+        "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+        "memory 1000 1 64 16 512 4 512 0 1 0 0 0 0 65536 0 32 64 16 2048 0 0\n"
+        "interval 0\n"
+        "units 1\nunit 0 1 1 1\nbuffers 1\nbuffer 0 65536\n"
+        "templates 1\ntemplate 32 32 0 0 1 1\nrole 1 0 1\n"
+        "op 4 0 0 0 0 0\nmem 4 32 0 0 0 128 0\n"
+        "grids 1\ngrid 0 0 10 0\nend\n";
+    LoweredPlan pm512 = must_parse(m512_text, "engine l2_mshrs=512");
+    EngineOutput om512;
+    std::string err;
+    check_true(run_engine(pm512, om512, err), err);
+    check_eq<int64_t>(om512.memory.load_sectors, 320, "l2_mshrs=512 load_sectors=320");
+    verify_matches_oracle(pm512, om512, "engine_mshrs_512");
   }
 }
 
@@ -1516,6 +1941,7 @@ int main(int argc, char** argv) {
   test_reader_rejections_affine_and_core();
   test_engine_core_behaviors();
   test_engine_memory_behaviors();
+  test_engine_v3_mechanisms();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return 1;

@@ -1,4 +1,4 @@
-"""Deterministic lowering to and strict parsing of andante.sm120.lowered.v2.
+"""Deterministic lowering to and strict parsing of andante.sm120.lowered.v3.
 
 Indexing rules (order-preserving and plan-label-independent):
 - Units: sorted by unit name in the board profile (profile keys are hardware
@@ -40,7 +40,7 @@ from .plan import (
 )
 from .profile import BoardProfile, load_profile
 
-LOWERED_SCHEMA = "andante.sm120.lowered.v2"
+LOWERED_SCHEMA = "andante.sm120.lowered.v3"
 MAX_INT32 = (1 << 31) - 1
 MAX_BARRIERS_PER_CTA = 1024
 
@@ -48,7 +48,7 @@ _STRICT_INT_RE = re.compile(r"(?:0|-?[1-9][0-9]*)")
 
 
 class LowerError(ValueError):
-    """Raised when reading or lowering an andante.sm120.lowered.v2 artifact fails."""
+    """Raised when reading or lowering an andante.sm120.lowered.v3 artifact fails."""
 
 
 @dataclass(frozen=True)
@@ -72,10 +72,12 @@ class LoweredProfile:
     barriers_per_cta: int
     grid_launch_cycles: int
     cta_launch_cycles: int
-    cta_dispatch_per_cycle: int
+    cta_dispatch_q16: int
     issue_per_partition: int
     barrier_release_cycles: int
     arbitration: int
+    barrier_cycles_per_warp: int
+    graph_launch_cycles: int
 
     @property
     def partitions(self) -> int:
@@ -103,8 +105,14 @@ class LoweredMemory:
     return_cycles: int
     dram_latency_q16: int
     dram_service_q16: int
-    sm_sectors_per_cycle: int
+    sm_sector_q16: int
+    sm_line_q16: int
     sm_queue_sectors: int
+    l2_writeback_entries: int
+    dram_banks: int
+    dram_row_bytes: int
+    dram_row_miss_q16: int
+    dram_row_window: int
 
 
 @dataclass(frozen=True)
@@ -183,12 +191,20 @@ class LoweredGrid:
 
 
 @dataclass(frozen=True)
+class LoweredInterval:
+    """Lowered measurement interval flags."""
+
+    graph_launch: int  # 0 or 1
+
+
+@dataclass(frozen=True)
 class LoweredPlan:
-    """In-memory representation of an andante.sm120.lowered.v2 file."""
+    """In-memory representation of an andante.sm120.lowered.v3 file."""
 
     schema: str
     profile: LoweredProfile
     memory: LoweredMemory
+    interval: LoweredInterval
     units: tuple[LoweredUnit, ...]
     buffers: tuple[LoweredBuffer, ...]
     templates: tuple[LoweredTemplate, ...]
@@ -333,10 +349,12 @@ def lower_to_plan(
         barriers_per_cta=prof.barriers_per_cta,
         grid_launch_cycles=prof.grid_launch_cycles,
         cta_launch_cycles=prof.cta_launch_cycles,
-        cta_dispatch_per_cycle=prof.cta_dispatch_per_cycle,
+        cta_dispatch_q16=prof.cta_dispatch_q16,
         issue_per_partition=prof.issue_per_partition,
         barrier_release_cycles=prof.barrier_release_cycles,
         arbitration=0 if prof.arbitration == "oldest" else 1,
+        barrier_cycles_per_warp=prof.barrier_cycles_per_warp,
+        graph_launch_cycles=prof.graph_launch_cycles,
     )
 
     lowered_memory = LoweredMemory(
@@ -353,8 +371,14 @@ def lower_to_plan(
         return_cycles=prof.return_cycles,
         dram_latency_q16=prof.dram_latency_q16,
         dram_service_q16=prof.dram_service_q16,
-        sm_sectors_per_cycle=prof.sm_sectors_per_cycle,
+        sm_sector_q16=prof.sm_sector_q16,
+        sm_line_q16=prof.sm_line_q16,
         sm_queue_sectors=prof.sm_queue_sectors,
+        l2_writeback_entries=prof.l2_writeback_entries,
+        dram_banks=prof.dram_banks,
+        dram_row_bytes=prof.dram_row_bytes,
+        dram_row_miss_q16=prof.dram_row_miss_q16,
+        dram_row_window=prof.dram_row_window,
     )
 
     sorted_units = prof.sorted_unit_names()
@@ -426,6 +450,7 @@ def lower_to_plan(
         schema=LOWERED_SCHEMA,
         profile=lowered_profile,
         memory=lowered_memory,
+        interval=LoweredInterval(graph_launch=1 if exec_plan.interval.graph_launch else 0),
         units=lowered_units,
         buffers=lowered_buffers,
         templates=tuple(lowered_templates),
@@ -434,7 +459,7 @@ def lower_to_plan(
 
 
 def format_lowered(lowered: LoweredPlan) -> str:
-    """Serialize a LoweredPlan to the canonical andante.sm120.lowered.v2 ASCII format."""
+    """Serialize a LoweredPlan to the canonical andante.sm120.lowered.v3 ASCII format."""
     p = lowered.profile
     m = lowered.memory
     lines: list[str] = [
@@ -460,10 +485,12 @@ def format_lowered(lowered: LoweredPlan) -> str:
                 p.barriers_per_cta,
                 p.grid_launch_cycles,
                 p.cta_launch_cycles,
-                p.cta_dispatch_per_cycle,
+                p.cta_dispatch_q16,
                 p.issue_per_partition,
                 p.barrier_release_cycles,
                 p.arbitration,
+                p.barrier_cycles_per_warp,
+                p.graph_launch_cycles,
             )
         ),
         " ".join(
@@ -483,10 +510,17 @@ def format_lowered(lowered: LoweredPlan) -> str:
                 m.return_cycles,
                 m.dram_latency_q16,
                 m.dram_service_q16,
-                m.sm_sectors_per_cycle,
+                m.sm_sector_q16,
+                m.sm_line_q16,
                 m.sm_queue_sectors,
+                m.l2_writeback_entries,
+                m.dram_banks,
+                m.dram_row_bytes,
+                m.dram_row_miss_q16,
+                m.dram_row_window,
             )
         ),
+        f"interval {lowered.interval.graph_launch}",
         f"units {len(lowered.units)}",
     ]
     for unit in lowered.units:
@@ -546,7 +580,7 @@ def lower(
     plan: ExecutionPlan | str | Any,
     profile: BoardProfile | str | Any,
 ) -> str:
-    """Validate and lower a plan and profile into canonical andante.sm120.lowered.v2 text."""
+    """Validate and lower a plan and profile into canonical andante.sm120.lowered.v3 text."""
     return format_lowered(lower_to_plan(plan, profile))
 
 
@@ -741,7 +775,7 @@ def _check_lowered_mem_bounds(
 
 
 def read_lowered(text: str) -> LoweredPlan:
-    """Strictly parse and validate andante.sm120.lowered.v2 ASCII text."""
+    """Strictly parse and validate andante.sm120.lowered.v3 ASCII text."""
     if not isinstance(text, str):
         raise LowerError(f"Expected lowered plan text as str, got {type(text).__name__}")
     if not text.isascii():
@@ -791,9 +825,9 @@ def read_lowered(text: str) -> LoweredPlan:
 
     # 2. Profile
     prof_line_no, prof_parts = next_line("profile")
-    if len(prof_parts) != 22:
+    if len(prof_parts) != 24:
         raise LowerError(
-            f"Line {prof_line_no}: 'profile' requires 21 integer fields, got {len(prof_parts) - 1}"
+            f"Line {prof_line_no}: 'profile' requires 23 integer fields, got {len(prof_parts) - 1}"
         )
     p_ints = [_parse_int_token(tok, f"profile[{i}]", prof_line_no) for i, tok in enumerate(prof_parts[1:])]
     (
@@ -814,10 +848,12 @@ def read_lowered(text: str) -> LoweredPlan:
         barriers_per_cta,
         grid_launch_cycles,
         cta_launch_cycles,
-        cta_dispatch_per_cycle,
+        cta_dispatch_q16,
         issue_per_partition,
         barrier_release_cycles,
         arbitration,
+        barrier_cycles_per_warp,
+        graph_launch_cycles,
     ) = p_ints
 
     if not (100 <= core_mhz <= 5000):
@@ -834,7 +870,7 @@ def read_lowered(text: str) -> LoweredPlan:
         ("max_regs_per_thread", max_regs_per_thread),
         ("reg_alloc_unit", reg_alloc_unit),
         ("smem_alloc_unit", smem_alloc_unit),
-        ("cta_dispatch_per_cycle", cta_dispatch_per_cycle),
+        ("cta_dispatch_q16", cta_dispatch_q16),
         ("issue_per_partition", issue_per_partition),
     ):
         if val < 1:
@@ -847,6 +883,8 @@ def read_lowered(text: str) -> LoweredPlan:
         ("grid_launch_cycles", grid_launch_cycles),
         ("cta_launch_cycles", cta_launch_cycles),
         ("barrier_release_cycles", barrier_release_cycles),
+        ("barrier_cycles_per_warp", barrier_cycles_per_warp),
+        ("graph_launch_cycles", graph_launch_cycles),
     ):
         if val < 0:
             raise LowerError(f"Line {prof_line_no}: {field_name} ({val}) must be >= 0")
@@ -880,17 +918,19 @@ def read_lowered(text: str) -> LoweredPlan:
         barriers_per_cta=barriers_per_cta,
         grid_launch_cycles=grid_launch_cycles,
         cta_launch_cycles=cta_launch_cycles,
-        cta_dispatch_per_cycle=cta_dispatch_per_cycle,
+        cta_dispatch_q16=cta_dispatch_q16,
         issue_per_partition=issue_per_partition,
         barrier_release_cycles=barrier_release_cycles,
         arbitration=arbitration,
+        barrier_cycles_per_warp=barrier_cycles_per_warp,
+        graph_launch_cycles=graph_launch_cycles,
     )
 
     # 3. Memory
     mem_line_no, mem_parts = next_line("memory")
-    if len(mem_parts) != 16:
+    if len(mem_parts) != 22:
         raise LowerError(
-            f"Line {mem_line_no}: 'memory' requires 15 integer fields, got {len(mem_parts) - 1}"
+            f"Line {mem_line_no}: 'memory' requires 21 integer fields, got {len(mem_parts) - 1}"
         )
     m_ints = [_parse_int_token(tok, f"memory[{i}]", mem_line_no) for i, tok in enumerate(mem_parts[1:])]
     (
@@ -907,8 +947,14 @@ def read_lowered(text: str) -> LoweredPlan:
         return_cycles,
         dram_latency_q16,
         dram_service_q16,
-        sm_sectors_per_cycle,
+        sm_sector_q16,
+        sm_line_q16,
         sm_queue_sectors,
+        l2_writeback_entries,
+        dram_banks,
+        dram_row_bytes,
+        dram_row_miss_q16,
+        dram_row_window,
     ) = m_ints
 
     if not (100 <= l2_mhz <= 5000):
@@ -919,18 +965,31 @@ def read_lowered(text: str) -> LoweredPlan:
         raise LowerError(f"Line {mem_line_no}: l2_sets ({l2_sets}) must be a power of two")
     if not (1 <= l2_ways <= 31):
         raise LowerError(f"Line {mem_line_no}: l2_ways ({l2_ways}) must be in [1, 31]")
-    if not (1 <= l2_mshrs <= 255):
-        raise LowerError(f"Line {mem_line_no}: l2_mshrs ({l2_mshrs}) must be in [1, 255]")
+    if not (1 <= l2_mshrs <= 1024):
+        raise LowerError(f"Line {mem_line_no}: l2_mshrs ({l2_mshrs}) must be in [1, 1024]")
     for field_name, val in (
         ("l2_merge_limit", l2_merge_limit),
         ("l2_lookup_queue", l2_lookup_queue),
         ("dram_channels", dram_channels),
-        ("sm_sectors_per_cycle", sm_sectors_per_cycle),
+        ("sm_sector_q16", sm_sector_q16),
+        ("dram_banks", dram_banks),
     ):
         if val < 1:
             raise LowerError(f"Line {mem_line_no}: {field_name} ({val}) must be >= 1")
+    if l2_writeback_entries < 4:
+        raise LowerError(
+            f"Line {mem_line_no}: l2_writeback_entries ({l2_writeback_entries}) must be >= 4"
+        )
     if sm_queue_sectors < 32:
         raise LowerError(f"Line {mem_line_no}: sm_queue_sectors ({sm_queue_sectors}) must be >= 32")
+    if dram_row_bytes < 128 or not _is_power_of_two(dram_row_bytes):
+        raise LowerError(
+            f"Line {mem_line_no}: dram_row_bytes ({dram_row_bytes}) must be a power of two >= 128"
+        )
+    if not (0 <= dram_row_window <= 1024):
+        raise LowerError(
+            f"Line {mem_line_no}: dram_row_window ({dram_row_window}) must be in [0, 1024]"
+        )
     if l2_hash not in (0, 1):
         raise LowerError(f"Line {mem_line_no}: l2_hash ({l2_hash}) must be 0 or 1")
     if l2_hash == 1 and (l2_partitions != 128 or l2_sets != 256):
@@ -942,6 +1001,8 @@ def read_lowered(text: str) -> LoweredPlan:
         ("return_cycles", return_cycles),
         ("dram_latency_q16", dram_latency_q16),
         ("dram_service_q16", dram_service_q16),
+        ("sm_line_q16", sm_line_q16),
+        ("dram_row_miss_q16", dram_row_miss_q16),
     ):
         if val < 0:
             raise LowerError(f"Line {mem_line_no}: {field_name} ({val}) must be >= 0")
@@ -960,9 +1021,28 @@ def read_lowered(text: str) -> LoweredPlan:
         return_cycles=return_cycles,
         dram_latency_q16=dram_latency_q16,
         dram_service_q16=dram_service_q16,
-        sm_sectors_per_cycle=sm_sectors_per_cycle,
+        sm_sector_q16=sm_sector_q16,
+        sm_line_q16=sm_line_q16,
         sm_queue_sectors=sm_queue_sectors,
+        l2_writeback_entries=l2_writeback_entries,
+        dram_banks=dram_banks,
+        dram_row_bytes=dram_row_bytes,
+        dram_row_miss_q16=dram_row_miss_q16,
+        dram_row_window=dram_row_window,
     )
+
+    # 3b. Interval
+    iv_line_no, iv_parts = next_line("interval")
+    if len(iv_parts) != 2:
+        raise LowerError(
+            f"Line {iv_line_no}: 'interval' requires 1 integer field, got {len(iv_parts) - 1}"
+        )
+    graph_launch = _parse_int_token(iv_parts[1], "interval.graph_launch", iv_line_no)
+    if graph_launch not in (0, 1):
+        raise LowerError(
+            f"Line {iv_line_no}: interval graph_launch ({graph_launch}) must be 0 or 1"
+        )
+    lowered_interval = LoweredInterval(graph_launch=graph_launch)
 
     # 4. Units
     u_hdr_line, u_hdr_parts = next_line("units")
@@ -1401,6 +1481,7 @@ def read_lowered(text: str) -> LoweredPlan:
         schema=LOWERED_SCHEMA,
         profile=lowered_profile,
         memory=lowered_memory,
+        interval=lowered_interval,
         units=tuple(units_list),
         buffers=buffers_tuple,
         templates=tuple(templates_list),
