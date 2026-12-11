@@ -19,7 +19,7 @@ Record command acceptance, final index visibility, barrier release, and slot reu
 
 | Sweep | Scope | Legal parameters & structural targets |
 | --- | --- | --- |
-| **Group II & selector** | `idx_ctrl`, `issue`, `reduce`, `select` | MSA `R in {1, 8, 32}` (`b >= 16`) and CSA `J in {0, 1024..8192}` with `2×256` Rank SRAM and forced `csa_rsv_ready_o = 0` stalls (structural targets: `T_M = 16 + 32*ceil(R/P)`, `T_C = 648/1160`, merge `<= 7,058` edges). |
+| **Group II & selector** | `idx_ctrl`, `issue`, `reduce`, `select` | CSA `J in {0, 1024..8192}` with `2×256` Rank SRAM and forced `csa_rsv_ready_o = 0` stalls (structural targets: `T_C = 648/1160`, merge `<= 7,058` edges). |
 | **Dual-fire & arbitration** | `tc_dot_array`, `smem_fabric`, `cmd_router` | Concurrent native `K16` (`wide_beat`), bursty native `K64` (`fp4_beat`), and disjoint vs. same-row `TC > DXA > IDX > LSU` SMEM accesses (`simul_k16_idx_k64_cnt > 0`, `stall_native_prio_cnt`, `stall_smem_grant_cnt`, `e_ack` alignment). |
 | **AXI backpressure** | `l2_cache`, `idx_fetch` | Deterministic read spacing `d in {4, 8, 16}` clocks/64 B beat + controlled `m_axi_arready` / `m_axi_rvalid` stalls with concurrent `DXA + IDX` (`overlapped IDX` vs. `serial IDX`, sweeping across `D(17, d) = 17d + 16`). |
 

@@ -17,13 +17,13 @@ def run(sim, fixture, out):
     cross = os.environ.get("CROSS_COMPILE", "riscv64-unknown-elf-")
     subprocess.run([cross + "gcc", "-march=rv64imafd_zicsr", "-mabi=lp64d", "-mcmodel=medany",
                     "-mno-relax", "-msmall-data-limit=0", "-O2", "-nostdlib", "-I", KIT / "include",
-                    "-T", KIT / "msa/msa.ld", HERE / "start.S", fixture, "-o", "wrapper.elf"],
+                    "-T", HERE / "wrapper.ld", HERE / "start.S", fixture, "-o", "wrapper.elf"],
                    cwd=out, check=True)
     subprocess.run([cross + "objcopy", "-O", "binary", "-j", ".text", "-j", ".pass",
                     "wrapper.elf", "wrapper.bin"], cwd=out, check=True)
     subprocess.run([cross + "objcopy", "-O", "binary", "-j", ".data",
                     "wrapper.elf", "wrapper.data"], cwd=out, check=True)
-    # msa.ld places constants and initialized globals at 0x1003c000.
+    # wrapper.ld places constants and initialized globals at 0x1003c000.
     data = (out / "wrapper.data").read_bytes()
     if len(data) > 0x4000:
         raise ValueError("wrapper constants exceed testbench DRAM")

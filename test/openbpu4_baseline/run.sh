@@ -122,22 +122,7 @@ profile() {
     bash "$tb/smoke/build.sh" "$images/smoke"
     "$sim" smoke "$images/smoke" "$dir/smoke.bin"
     python3 "$tb/smoke/check.py" "$images/smoke" "$dir/smoke.bin" --cores "$n"
-    for mode in shared distinct; do
-        bash "$kit/msa/build.sh" "$images/$mode" "$mode"
-        "$sim" msa "$images/$mode" "$dir/$mode.bin" +expect-ld16=42 +expect-st16=1
-        python3 "$kit/msa/check.py" "$images/$mode" "$dir/$mode.bin" --cores "$n"
-        if [[ $idx == 1 ]]; then
-            bash "$kit/msa/build.sh" "$images/$mode-idx" "$mode" idx
-            cmp "$images/$mode/ddr.bin" "$images/$mode-idx/ddr.bin"
-            cmp "$images/$mode/oracle.bin" "$images/$mode-idx/oracle.bin"
-            "$sim" idx "$images/$mode-idx" "$dir/$mode-idx.bin" +expect-ld16=18 +expect-st16=0
-            python3 "$kit/msa/check.py" "$images/$mode-idx" "$dir/$mode-idx.bin" --cores "$n"
-            cmp "$dir/$mode.bin" "$dir/$mode-idx.bin"
-        fi
-    done
-    cmp "$images/shared/code.bin" "$images/distinct/code.bin"
     if [[ $idx == 1 ]]; then
-        cmp "$images/shared-idx/code.bin" "$images/distinct-idx/code.bin"
         bash "$idx_tb/run_jobs.sh" "$sim" "$images/jobs" "$n"
     fi
 }
@@ -147,19 +132,14 @@ u250() {
     bench "$tb/tb_u250.sv" u250 "$feature"
 }
 
-# Replay the same validated images via AXI-Lite through the packaged top.
+# Replay the same validated image via AXI-Lite through the packaged top.
 # The preload-only bench above deliberately prohibits DDR writes.
 xrt() {
-    local name
-    local names=(shared distinct)
-    if [[ $idx == 1 ]]; then names+=(shared-idx distinct-idx); fi
     prepare
     verilator --cc --build "${common[@]}" --top-module openbpu4_xrt --Mdir "$out/xrt" \
         "$feature" "${sources[@]}" --exe "$repo/$tb/xrt.cpp" -CFLAGS "-DTEST_IDX=$idx"
-    "$out/xrt/Vopenbpu4_xrt" "$out/images2" "$out/xrt"
-    for name in "${names[@]}"; do
-        cmp "$out/core2/$name.bin" "$out/xrt/$name.bin"
-    done
+    "$out/xrt/Vopenbpu4_xrt" "$out/images2/smoke" "$out/xrt/smoke.bin"
+    cmp "$out/core2/smoke.bin" "$out/xrt/smoke.bin"
 }
 
 case "${1:-all}" in

@@ -13,8 +13,7 @@ with both values of `ENABLE_IDX`. Each core has the same [eight-tag SIMT
 FPU](../../../doc/openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md) with four
 FMA, one DIV/SQRT, four CVT and four NCP processing elements. Use
 `FP_SHARED=1` in the isolated comparison for this profile. Check the
-native images with IDX disabled and idle, then compare the enabled
-diagnostic images against the same oracle. Use the same code and initial
+native images with IDX disabled and idle. Use the same code and initial
 DDR image across RTL revisions for each path. Check the full DDR dumps
 from the cluster and XRT pin replays, including unwritten bytes. Run the
 [isolated FP comparison](../e12-kernel-performance/simt-fpu/) separately
@@ -78,11 +77,11 @@ flowchart TB
     L2 <-->|"512-bit AXI4 Master (16 R/W IDs, 3.20 GB/s @ 50 MHz)"| DDR["DDR[0]"]
 ```
 
-| Core physical address range (exclusive end) | Target resource and translation | M3 layout and behavior |
+| Core physical address range (exclusive end) | Target resource and translation | Layout and behavior |
 | --- | --- | --- |
-| `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)` | `64 KiB` private 32-bank SMEM | Uncached; shared by LSU, DXA, and TC (`TC > DXA > LSU`); holds on-chip M3 softmax BF16 `P` weights. |
+| `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)` | `64 KiB` private 32-bank SMEM | Uncached; shared by LSU, DXA, and TC (`TC > DXA > LSU`); reserves `[0x0800_e000, 0x0800_f000)` for IDX output slots and `[0x0800_ff80, 0x0801_0000)` for the IDX descriptor when enabled. |
 | `[0x0000_0000_8000_0000, 0x0000_0000_8000_8000)` | `32 KiB` preloaded on-chip I-RAM | `0x8000_0000` reset vector, `0x8000_4000` completion loop; out-of-range fetches fault; zero AXI4 instruction refills. |
-| `[0x0000_0001_0000_0000, 0x0000_0001_0000_0000 + ddr_bytes)` | Shared global DDR (`axi_addr = data_buffer + (paddr - 0x1_0000_0000)`) | M3 shared `74,496 B` input pool at `0x1_0000_0000` (`768 B` Q + `49,152 B` case-0/case-1 MXFP4 Keys + `12,288 B` BF16 Keys + `12,288 B` BF16 Values); shared constants at `0x1_0002_0000`; `1 MiB` per-core private workspace at `0x1_0080_0000 + mhartid * 0x0010_0000` (results at `+0x0000`, stacks at `+0x10000`). |
+| `[0x0000_0001_0000_0000, 0x0000_0001_0000_0000 + ddr_bytes)` | Shared global DDR (`axi_addr = data_buffer + (paddr - 0x1_0000_0000)`) | `64 B`-aligned `16 MiB .. 4 GiB` launch aperture backed by Cluster L2 (`WT-WNA`) and `DDR[0]`. |
 
 5. **Range checks, fault capture and drain.** Check full physical byte spans before translation. An invalid `DXA_DESC` or `DXA_ISSUE_1D` returns `UINT32_MAX` with no allocation, AXI traffic or host fault from that command. Out-of-range fetches and LSU accesses, unexpected MMIO, illegal instructions, AXI4 response errors and execution timeout latch `first_err`, `err_core_id` and `err_addr` under [cluster run control](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper). Use `FENCE.GMEM` before DXA reads CPU-produced lines and before kernel completion.
    - On success require the expected CTA releases, idle cores and engines, and complete memory drain. On failure cancel core-local work, including parked waiters, and drain all accepted AXI4 traffic before reporting `done`. Discard failed output. A timeout cannot waive a pending response.
@@ -100,13 +99,5 @@ flowchart TB
    - Banked SMEM arbitration strictly honoring `TC > DXA > LSU` under concurrent pressure.
    - `MMA_COMMIT` + `ARRIVE_EXPECT_TX` + consumer-only `PHASE_WAIT` parking and wake without polling (`0` `PHASE_TEST` polls).
    - `cta_clear` resetting all `2,048` `(rg, col)` TMEM valid bits (`4` row groups × `512` columns), barrier slots, and DXA descriptors so the fresh 1-warp CTA observes phase `0` and completely unwritten TMEM.
-3. **Stage 2 M3 two-case acceptance.** Execute `2` sequential CTAs per core (`expected_ctas_per_core = 2`, `4` CTA releases cluster-wide) under two configurations: (a) **shared inputs**, with both cores reading the shared `74,496 B` pool at `0x1_0000_0000` to verify Cluster L2 Key/KV sharing, and (b) **distinct per-core inputs**, with each core operating on independent input cases using matching local barrier/CTA IDs to verify functional and memory isolation. After completion, synchronize `data_buffer` back to the host and check each core's two 96-byte records at `0x1_0080_0000 + mhartid * 0x0010_0000 + 96 * case_id` against the reference oracle values and 96-byte record layout in [fixture.cpp](../../../integration/openbpu4/msa/fixture.cpp) and [check.py](../../../integration/openbpu4/msa/check.py): `10` stage IDs (`0..9`) at byte `0`, `3` FP32 scores at byte `40`, `2` selected block IDs at byte `52`, error word (`0`) at byte `60`, and `16` BF16 outputs at byte `64`. Require `first_err == 0`, all `4` CTA releases, idle engines, drained L1D/L2, and all AXI write responses acknowledged before host `done`.
-
-| Category | Required per-case M3 counter verification |
-| --- | --- |
-| `Panel delivery` | `49` DXA commands (`41,728 B`), `652` 64-byte bursts, `326` 128-byte SMEM line writes, plus Cluster L2 hits and misses. |
-| `Tensor work` | `24` MXFP4 (`M8N32K64`) + `24` BF16 (`8 × M8N32K16` QK + `16 × M8N16K16` PV) = `48` MMA commands, `320` `8 × 4` writeback slices, `5,120` accepted U250 dot-pair beats (`P=2`), and `2,560` acknowledged 128-bit TMEM D words. |
-| `Synchronization and overlap` | Hardware `PHASE_WAIT` with `0` `PHASE_TEST` polls, `MMA_COMMIT` batch arrivals, `ARRIVE_EXPECT_TX` byte totals (`41,728 B`), `2` `FENCE.ASYNC.SMEM`, `1` `FENCE.GMEM`, and verified `DXA+MMA` and `MMA+Window` concurrent overlap cycles. |
-| `Elapsed cycles` | First accepted `MMA` edge to last accepted final-output store edge, plus reset-release-to-DDR-drain wall time at the actual programmed clock (host PCIe/XRT transfers reported separately). |
-
+3. **Stage 2 CSA and XRT pin validation.** Run the `2-core` [E12 CSA kernel replays](../e12-kernel-performance/README.md#paired-operator-replays) across `native`, `serial IDX`, and `overlapped IDX` alongside XRT wrapper pin tests (`test/openbpu4_baseline/run.sh fpga`), requiring exact output/LSE matches, `first_err == 0`, idle engines, drained L1D/L2, and all AXI write responses acknowledged before host `done`.
 4. **Filing results.** Record source and image hashes, build commands, bitstream identity, per-SLR resource utilization, timing constraints, routed setup and hold slack, requested vs. actual programmed clock, synthesizable counters, and DDR readback checks using the [run record](../../run-record.md) format under the main checkout's local `experiments/level3-rtl/e14-fpga/results/<run-id>/` directory.

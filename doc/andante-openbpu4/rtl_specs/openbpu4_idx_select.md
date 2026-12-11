@@ -2,7 +2,7 @@
 
 ## Description
 
-The selector maintains the retained IDs in ascending logical order and streams the result to [control](openbpu4_idx_ctrl.md#smem-export-ctrl). MSA keeps up to 15 historical blocks per row, favoring smaller IDs on score ties. E14 keeps one historical block and records three diagnostic maxima. CSA keeps up to 512 compressed Keys, favoring larger IDs on ties. Both Sim and FPGA use the same 512 × 64-bit Winner SRAM `W` and two regions of one 512 × 32-bit Rank SRAM. See [selection semantics](../proposal.md#6-bounded-selection-and-publication), the [result ABI](../supported_instructions.md#2-descriptor-and-result-abi) and the [sizing model](../analysis.md#2-local-throughput-and-capacity).
+The selector maintains up to 512 retained CSA Key IDs in ascending logical order, favoring larger IDs on ties, and streams the result to [control](openbpu4_idx_ctrl.md#smem-export-ctrl). Both Sim and FPGA use the same 512 × 64-bit Winner SRAM `W` and two regions of one 512 × 32-bit Rank SRAM. See [selection semantics](../proposal.md#6-bounded-selection-and-publication), the [result ABI](../supported_instructions.md#2-descriptor-and-result-abi) and the [sizing model](../analysis.md#2-local-throughput-and-capacity).
 
 <a id="select-ports"></a>
 
@@ -12,49 +12,40 @@ The selector maintains the retained IDs in ascending logical order and streams t
 | `rst_n` | Input | `1` bit | Core clock / reset | Active-low synchronous core reset, including same-edge cluster abort. Clears FSMs, lengths, region metadata, histogram bins, and perf counters without clearing bulk SRAM arrays. |
 | `cta_active_i` | Input | 1 bit | [Top](openbpu4_idx_top.md#storage-and-counters) | Gate local CTA counting only. |
 | `cta_clear` | Input | 1 bit | Router | Synchronous close pulse after drain. Clear selector control and CTA counters. |
-| `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on final job admission; initializes `msa_len_q`, `w_len_q`, `diag_max_q`, region state, `fill_reg_q`, `merge_ptr_q`, and `hist_bin_q`. |
-| `job_cfg` | Input | [`idx_job_cfg_t`](#winner-rank-sram) (`351` bits) | `openbpu4_idx_ctrl` | Latched on `job_init_valid` and held stable across the active job (`mode`, `rows`, `last_chunk`, `forced_block`, `total_groups`, `live_keys_j`, and plane lines). |
+| `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on final job admission; initializes `w_len_q`, region state, `fill_reg_q`, `merge_ptr_q`, and `hist_bin_q`. |
+| `job_cfg` | Input | [`idx_job_cfg_t`](#winner-rank-sram) (`326` bits) | `openbpu4_idx_ctrl` | Latched on `job_init_valid` (`total_groups`, `live_keys_j`, and plane lines). |
 | `csa_rsv_valid_i` | Input | `1` bit | `openbpu4_idx_ctrl` | Pre-group CSA rank reservation offer (`csa_rsv.fire = csa_rsv_valid_i && csa_rsv_ready_o`). |
 | `csa_rsv_ready_o` | Output | 1 bit | Controller | [Pre-edge capacity](#csa-radix-merge) for the full group. Low on reset or close. |
 | `csa_rsv_payload_i` | Input | [`idx_csa_rsv_t`](#winner-rank-sram) (`37` bits) | `openbpu4_idx_ctrl` | Derived from registered group state, `{base_id:32, count:5}` (`1 <= count <= 16`) held stable while `csa_rsv_valid_i && !csa_rsv_ready_o`. |
 | `exp_row_start_i` | Input | `1` bit | `openbpu4_idx_ctrl` | Pulse in `ST_EXPORT_BUILD` on cycle `0` of the `34`-edge stream for `exp_row_idx_i`. |
-| `exp_row_idx_i` | Input | `4` bits | `openbpu4_idx_ctrl` | Target `128 B` SMEM row index `0..15` (`0..ceil(rows/2)-1` MSA, `0..15` CSA, `0` E14), valid on `exp_row_start_i`. |
+| `exp_row_idx_i` | Input | `4` bits | `openbpu4_idx_ctrl` | Target `128 B` SMEM row index `0..15`, valid on `exp_row_start_i`. |
 | `exp_word_valid_o` | Output | `1` bit | `openbpu4_idx_ctrl` | `32` registered `1`-cycle pulses per row (`a + 2` for words `0..31`); zero backpressure (`idx_ctrl` holds an empty `128 B` row buffer). |
 | `exp_word_idx_o` | Output | `5` bits | `openbpu4_idx_ctrl` | Word offset `0..31` within the `128 B` SMEM row, valid alongside `exp_word_valid_o`. |
-| `exp_word_data_o` | Output | `32` bits | `openbpu4_idx_ctrl` | Exported `32`-bit ID, `forced_block`, `32'hffff_ffff` padding, canonicalized E14 `diag_max_q[0..2]`, or zero pad, valid with `exp_word_valid_o`. |
+| `exp_word_data_o` | Output | `32` bits | `openbpu4_idx_ctrl` | Exported `32`-bit ID or `32'hffff_ffff` padding, valid with `exp_word_valid_o`. |
 | `exp_row_done_o` | Output | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse asserted concurrently with the `32`nd `exp_word_valid_o` (`exp_word_idx_o == 5'd31`). |
-| `select_drained_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Registered-state level asserted when MSA update, CSA regions/merge, and export streamer are all idle (`0` pending merges or writes). |
-| `msa_blk_ready_valid_i` | Input | 1 bit | [Reducer](openbpu4_idx_reduce.md#msa-reduction) | One edge after the final maximum write in group 7 of each block. |
-| `msa_blk_ready_i` | Input | [`idx_msa_blk_t`](#winner-rank-sram) (`19` bits) | `openbpu4_idx_reduce` | Sampled on `msa_blk_ready_valid_i` (`{block:12, bank:1, rows:6}`). |
-| `msa_max_rd_addr_o` | Output | `6` bits | `openbpu4_idx_reduce` | Combinational read address `{bank:1, row:5}` addressing `openbpu4_idx_reduce`'s frozen max bank `0..1`, row `0..31`. |
-| `msa_max_rd_data_i` | Input | `32` bits | `openbpu4_idx_reduce` | Raw FP32 block maximum from `msa_max_bank[bank][row]` matching `msa_max_rd_addr_o`. |
-| `msa_bank_rel_o` | Output | `2` bits | `openbpu4_idx_reduce` | `1`-cycle release pulse (`msa_bank_rel_o[bank]`) freeing `msa_max_bank[bank]` on the final row completion edge, including E14 block `2` diagnostic capture. |
+| `select_drained_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Registered-state level asserted when CSA regions/merge and export streamer are all idle (`0` pending merges or writes). |
 | `csa_rank_wr_valid_i` | Input | 1 bit | [Reducer](openbpu4_idx_reduce.md#csa-reduction) | One non-stalling pulse per live Key on consecutive edges starting at `t_last + 103`. |
 | `csa_rank_wr_last_grp_i` | Input | `1` bit | `openbpu4_idx_reduce` | Sampled on `csa_rank_wr_valid_i` for the final live Key of the final group (`last_grp`), transitioning `FILLING -> QUEUED` even if `< 256`. |
 | `csa_rank_wr_data_i` | Input | `32` bits | `openbpu4_idx_reduce` | `32`-bit unsigned ascending rank converted by `openbpu4_idx_reduce`, valid with `csa_rank_wr_valid_i`. |
-| `sel_close_o` | Output | `1` bit | `openbpu4_idx_top` | Same-edge pulse on MSA/E14 block handoff or CSA region close (`REG_FILLING -> REG_QUEUED`). |
-| `sel_merge_o` | Output | `1` bit | `openbpu4_idx_top` | Same-edge pulse on MSA/E14 bank release or CSA region release (`REG_MERGING -> REG_FREE`). |
+| `sel_close_o` | Output | `1` bit | `openbpu4_idx_top` | Same-edge pulse on CSA region close (`REG_FILLING -> REG_QUEUED`). |
+| `sel_merge_o` | Output | `1` bit | `openbpu4_idx_top` | Same-edge pulse on CSA region release (`REG_MERGING -> REG_FREE`). |
 | `sel_winners_o` | Output | 10 bits | [Top](openbpu4_idx_top.md#storage-and-counters) | Unsigned winner-count increment on row 0 start. Zero on every other edge. |
-| `idx_select_perf_o` | Output | [idx_select_perf_t](#winner-rank-sram) (320 bits) | Top | Five registered 64-bit CTA counters sampled before successful CTA teardown. |
+| `idx_select_perf_o` | Output | [idx_select_perf_t](#winner-rank-sram) (256 bits) | Top | Four registered 64-bit CTA counters sampled before successful CTA teardown. |
 
 ```mermaid
 flowchart LR
-    MRED["msa_blk_ready_valid_i / msa_max_rd_data_i"] --> MFSM["MSA update FSM (mode 0 / 2, cap 15 or 1)"]
-    MFSM -->|"msa_bank_rel_o[1:0]"| MREL["Release msa_max_bank"]
     CRSV["csa_rsv_valid_i / csa_rank_wr_valid_i"] --> RCTL["CSA 2x256 Rank SRAM (512x32b, 1R1W)"]
-    RCTL -->|"REG_QUEUED -> REG_MERGING"| CFSM["8-pass radix + Pass 9 compaction FSM"]
-    MFSM -->|"Exclusive phase 1R1W"| WSRAM["512x64b Winner SRAM W ({rank:32, id:32})"]
-    CFSM -->|"Exclusive phase 1R1W (a+2 write)"| WSRAM
-    WSRAM -->|"32 word slots + 2 drain"| EXP["Export word streamer (MSA / CSA / E14 / J=0)"]
-    MFSM -->|"diag_max_q[0..2]"| EXP
+    RCTL -->|"REG_QUEUED -> REG_MERGING"| CFSM["Direct append / 8-pass radix + Pass 9 compaction FSM"]
+    CFSM -->|"Exclusive phase 1R1W (a+2 write)"| WSRAM["512x64b Winner SRAM W ({rank:32, id:32})"]
+    WSRAM -->|"32 word slots + 2 drain"| EXP["Export word streamer (CSA / J=0)"]
     EXP -->|"exp_word_valid_o / exp_row_done_o"| CTRL["openbpu4_idx_ctrl"]
-    MFSM & RCTL & CFSM -->|"close / release"| PERF["CTA counters and event pulses"]
+    RCTL & CFSM -->|"close / release"| PERF["CTA counters and event pulses"]
     PERF -->|"idx_select_perf_o, sel_close_o, sel_merge_o, sel_winners_o"| TOP["openbpu4_idx_top"]
 ```
 
 ## Functionality
 
-Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `MAX_MSA_ROWS = 32`, `MSA_CAP = 15`, `E14_CAP = 1`, `WIN_DEPTH = 512`, `RANK_DEPTH = 512`, and `RANK_REG_DEPTH = 256`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
+Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `WIN_DEPTH = 512`, `RANK_DEPTH = 512`, and `RANK_REG_DEPTH = 256`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
 <a id="winner-rank-sram"></a>
 
@@ -64,46 +55,36 @@ Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `MA
 
 All fields pack high-to-low (`MSB..LSB`):
 
-1. **`idx_job_cfg_t` (`351` bits):**
+1. **`idx_job_cfg_t` (`326` bits):**
 
    | Field | Bits | Position | Definition |
    | --- | ---: | ---: | --- |
-   | `mode` | `2` | `[350:349]` | `2'd0 = MSA`, `2'd1 = CSA`, `2'd2 = E14 diagnostic MSA`, `2'd3` reserved. |
-   | `rows` | `6` | `[348:343]` | Live query rows (`1..32` in MSA; `1` in CSA and E14). |
-   | `last_chunk` | `5` | `[342:338]` | Last active `DOT_P`-row chunk index `ceil(U / DOT_P) - 1` (`0..31`). |
-   | `forced_block` | `12` | `[337:326]` | `floor(q0 / 128)` (`0..4,095`; `12'd0` in CSA, `12'd2` in E14). |
-   | `total_groups` | `16` | `[325:310]` | `ceil(J / 16)` (`0..32,760`; `16'd0` iff `J == 0` empty-history bypass). |
-   | `live_keys_j` | `20` | `[309:290]` | Live Key count `J` (`0..524,160`; `20'd0` iff `J == 0` empty-history bypass). |
+   | `total_groups` | `16` | `[325:310]` | `ceil(J / 16)` (`0..8,192`; `16'd0` iff `J == 0` empty-history bypass). |
+   | `live_keys_j` | `20` | `[309:290]` | Live Key count `J` (`0..131,072`; `20'd0` iff `J == 0` empty-history bypass). |
    | `qval_line` | `58` | `[289:232]` | `64 B`-aligned physical line address `qval[63:6]`. |
-   | `qscale_line` | `58` | `[231:174]` | `64 B`-aligned physical line address `qscale[63:6]` (zero if unused). |
-   | `weight_line` | `58` | `[173:116]` | `64 B`-aligned physical line address `weight[63:6]` (zero if unused). |
+   | `qscale_line` | `58` | `[231:174]` | `64 B`-aligned physical line address `qscale[63:6]` (zero if `J == 0`). |
+   | `weight_line` | `58` | `[173:116]` | `64 B`-aligned physical line address `weight[63:6]` (zero if `J == 0`). |
    | `kval_line` | `58` | `[115:58]` | `64 B`-aligned physical line address `kval[63:6]`. |
-   | `kscale_line` | `58` | `[57:0]` | `64 B`-aligned physical line address `kscale[63:6]` (zero if unused). |
+   | `kscale_line` | `58` | `[57:0]` | `64 B`-aligned physical line address `kscale[63:6]` (zero if `J == 0`). |
 
-2. **`idx_csa_rsv_t` (`37` bits), `idx_msa_blk_t` (`19` bits), and `idx_select_perf_t` (`320` bits):**
+2. **`idx_csa_rsv_t` (`37` bits) and `idx_select_perf_t` (`256` bits):**
 
    | Type | Packed fields (high to low) | Bit counts | Total bits |
    | --- | --- | --- | ---: |
    | `idx_csa_rsv_t` | `base_id` (`[36:5]`), `count` (`[4:0]`, `1..16`) | `32`, `5` | `37` |
-   | `idx_msa_blk_t` | `block` (`[18:7]`), `bank` (`[6]`), `rows` (`[5:0]`, `1..32`) | `12`, `1`, `6` | `19` |
-   | `idx_select_perf_t` | `csa_regions_done` (`[319:256]`), `msa_blocks_done` (`[255:192]`), `winner_count` (`[191:128]`), `select_busy_cycles` (`[127:64]`), `rsv_backpressure_cycles` (`[63:0]`) | `5 × 64` | `320` |
+   | `idx_select_perf_t` | `csa_regions_done` (`[255:192]`), `winner_count` (`[191:128]`), `select_busy_cycles` (`[127:64]`), `rsv_backpressure_cycles` (`[63:0]`) | `4 × 64` | `256` |
 
-   Let `run = rst_n && !cta_clear`. Drive events combinationally on each `run` edge, including between CTAs. [Top](openbpu4_idx_top.md#storage-and-counters) can count CSA merges from `sel_merge_o` and the job mode. Assert both pulses if distinct regions close and release together. Neither pulses for empty history. Only `run && cta_active_i` increments local CTA counters.
-
-   | Mode | `sel_close_o` | `sel_merge_o` and counter increment |
-   | --- | --- | --- |
-   | MSA/E14 | Accept `msa_blk_ready_valid_i` | `\|msa_bank_rel_o` on final row completion, including E14 block `2`. Increment `msa_blocks_done`. |
-   | CSA | Commit the rank that queues a full or final partial region | Free the region after direct append or compaction drains. Increment `csa_regions_done`. |
+   Let `run = rst_n && !cta_clear`. Drive events combinationally on each `run` edge, including between CTAs. Assert both `sel_close_o` (when committing the rank that queues a full or final partial region) and `sel_merge_o` (when freeing a region after direct append or compaction drains, while incrementing `csa_regions_done`) if distinct regions close and release together. Neither pulses for empty history. Only `run && cta_active_i` increments local CTA counters.
 
    Count `!select_drained_o` and `csa_rsv_valid_i && !csa_rsv_ready_o` independently in `select_busy_cycles` and `rsv_backpressure_cycles`.
 
-   Drive `sel_winners_o` on `run && exp_row_start_i && exp_row_idx_i == 4'd0` and zero otherwise. Add its zero-extended value to `winner_count` on CTA counting edges. Exclude forced IDs, diagnostic words and padding. MSA counts `rows * min(15, forced_block)` historical winners, at most 480. This equals the sum of the row lengths because every complete block visits every live row. An implementation can accumulate one per successful length increase in a nine-bit job counter, avoiding a 32-input adder at export. E14 uses `msa_len_q[0]` and CSA uses `w_len_q`, up to 512. Empty history contributes zero.
+   Drive `sel_winners_o = run && exp_row_start_i && (exp_row_idx_i == 4'd0) ? w_len_q : 10'd0`, adding its zero-extended value to `winner_count` on CTA counting edges (`<= 512` winners; `0` on empty history).
 
 #### Synchronous 1R1W memory architecture and predicted U250 packing
 
 | Logical SRAM | Geometry & payload | Entry format & partition | U250 primitive mapping |
 | --- | --- | --- | --- |
-| Winner SRAM `W` | `512 × 64` bits (`4,096 B`), `1R1W` | `{rank:32 ([63:32]), id:32 ([31:0])}` stored strictly in ascending logical ID order (`W[16*r .. 16*r + 15]` for MSA row `r`; `W[0 .. w_len_q - 1]` for CSA and E14). | `1 RAMB36E2` SDP (`512 × 72` max, ECC off). |
+| Winner SRAM `W` | `512 × 64` bits (`4,096 B`), `1R1W` | `{rank:32 ([63:32]), id:32 ([31:0])}` stored strictly in ascending logical ID order (`W[0 .. w_len_q - 1]`). | `1 RAMB36E2` SDP (`512 × 72` max, ECC off). |
 | Rank SRAM | `512 × 32` bits (`2,048 B`), `1R1W` | `32`-bit unsigned rank per word. `region 0` = words `0..255` (`addr[8] == 0`); `region 1` = words `256..511` (`addr[8] == 1`). | `1 RAMB18E2` SDP (`512 × 36` max, ECC off), packable with Operand SRAM's `1 RAMB18E2` slice into `1` `RAMB36` site. |
 
 - **Per-region Rank SRAM metadata (`reg = 0, 1`):**
@@ -114,47 +95,13 @@ All fields pack high-to-low (`MSB..LSB`):
   - Freeze `wr_cnt_q` at close and use it as the final merge count. It equals `rsv_cnt_q` then. No duplicate length or last-group flag is needed.
 - **Single-writer exclusive phase rule and `2`-cycle read-to-write pipeline (`a -> a + 1 -> a + 2`):**
   - Both `W` and Rank SRAM provide **one read port (`rd_en, rd_addr, sram_rd_q`)** and **one write port (`wr_en, wr_addr, wr_data`)** sampled on the rising edge of `clk` with strict **`rd_en && wr_en |-> (rd_addr != wr_addr)`** exclusion on every edge.
-  - Only **one** functional phase owns `W` at a time: (1) MSA row update (`mode in {0, 2}`), (2) CSA direct append or radix merge (`mode == 1`), or (3) export streaming (`exp_row_start_i`, permitted only after `select_drained_o == 1`).
+  - Only **one** functional phase owns `W` at a time: (1) CSA direct append or radix merge, or (2) export streaming (`exp_row_start_i`, permitted only after `select_drained_o == 1`).
   - Only `csa_rank_wr_valid_i` writes Rank SRAM (targeting `fill_reg_q`), and only the CSA merge FSM reads Rank SRAM (targeting `merge_ptr_q` while `reg_state_q[merge_ptr_q] == REG_MERGING`). Because `fill_reg_q` can never reserve or write a `REG_MERGING` region, `r_rd_addr[8] != r_wr_addr[8]` holds unconditionally whenever both ports are active.
   - **Read pipeline.** At `a` sample the address and tag the read with its source, logical index and valid bit. At `a + 1` use the delayed source to select the SRAM output, capture the entry and advance the index and valid. At `a + 2` use that captured item for comparison, histogram update, compaction or export. A Rank SRAM entry uses its delayed region offset to synthesize the logical ID. Keep advancing valid bits through the two drain edges. Never infer the returning item from a cursor that can stop, wrap or change source on that edge.
 
-<a id="msa-update"></a>
-
-### MSA (`mode == 0`) & E14 (`mode == 2`) block update (`<= 36` edges/row)
-
-On handoff `h`, one edge after the last block maximum commits, latch `{block_q, bank_q, rows_q} = msa_blk_ready_i` and start processing row 0 at `h + 1`. Advance directly to the next row after each update. The max-bank read is combinational and the update has no external stalls. Even at `DOT_P = 4` the two handoffs are separated by at least `8 * (16 + 32 * ceil(R/4)) > 36R` edges for every `R` from 1 to 32. At 32 rows this gives 2,176 edges for at most 1,152 processing edges. At capacity 15 the last release occurs by `h + 36R`. A single active block register suffices. Assert idle on each handoff.
-
-1. **Capacity and raw score canonicalization:**
-   - `cap = (job_cfg_q.mode == 2'd2) ? 4'd1 : 4'd15` (`1` for E14, `15` for MSA).
-   - While processing row `r` (`0 .. rows_q - 1`), `msa_max_rd_addr_o = {bank_q, r[4:0]}` addresses `openbpu4_idx_reduce`'s frozen max bank.
-   - Canonicalize negative zero to positive zero and convert the finite FP32 value to an ascending `32`-bit unsigned rank:
-     ```systemverilog
-     canon_fp32 = (msa_max_rd_data_i == 32'h8000_0000) ? 32'h0000_0000 : msa_max_rd_data_i;
-     new_rank   = canon_fp32[31] ? ~canon_fp32 : (canon_fp32 ^ 32'h8000_0000);
-     ```
-2. **E14 block `2` bypass and diagnostic capture (`mode == 2`):**
-   - If `mode == 2` and `block_q == 12'd2`: drive `msa_max_rd_addr_o = {bank_q, 5'd0}`, latch `diag_max_q[2] <= canon_fp32`, pulse `msa_bank_rel_o[bank_q] = 1'b1`, and return to `MSA_IDLE` without reading or writing `W`.
-   - For `mode == 2` and `block_q in {12'd0, 12'd1}`: latch `diag_max_q[block_q[0]] <= canon_fp32` AND run the normal row-`0` update against `W[0]` with `cap = 1` (also keeping `w_len_q` synchronized to `msa_len_q[0]`).
-3. **Normal row `r` update (`r = 0 .. rows_q - 1`, `len = msa_len_q[r]`, `base = {r[4:0], 4'd0}`):**
-   - **Case `len < cap` (`1` write edge):**
-     - Assert `w_wr_en = 1'b1`, `w_wr_addr = base + {5'd0, len}`, `w_wr_data = {new_rank, 20'd0, block_q}` (with `w_rd_en = 1'b0`).
-     - Update `msa_len_q[r] <= len + 4'd1` (and `w_len_q <= 10'd1` when `mode == 2`).
-   - **Case `len == cap` (`Pass 1` + optional `Pass 2`):**
-     - **Pass 1 (`cap` reads + `2` drain = `17` edges for `cap = 15`, `3` edges for `cap = 1`):**
-       - Read indices 0 through `cap - 1` on consecutive edges. On the first read also capture `new_rank_q` from the frozen row. Use a five-bit scan counter so the drain and append positions fit even for capacity 15. Use nine-bit unsigned W addresses and extend the row offset before arithmetic.
-       - At each evaluation let `k` be the delayed read index. Select the incoming entry as the effective worst when `k == 0` or `cap_q[63:32] <= worst_rank_q`. Otherwise keep the previous worst. Save both the selected rank and index. With IDs in increasing order, the last minimum is the largest retained ID at that rank.
-       - On the final evaluation use this **effective** pair, including the current item even for capacity 1. If `new_rank_q <= worst_rank_eff` reject the new, larger ID and finish the row. Otherwise keep `worst_idx_eff` for Pass 2.
-     - **Pass 2** takes one control edge, `cap` reads, two drain edges and one append. This is 19 edges for capacity 15 or 5 for capacity 1.
-       - On control edge 0 clear pipeline valid flags and preserve the settled worst index.
-       - On edges 1 through `cap` read indices 0 through `cap - 1`. Two edges after each valid read of `k`, write its entry to `base + k - 1` only if `k > worst_idx_q`. Earlier entries stay in place. During overlapping reads and writes the current read index is `k + 2`, so the write is three words behind it.
-       - On edges `cap + 1` and `cap + 2` finish processing valid returns without reading. With capacity 1 there is only one return and no shift write.
-       - **Edge `cap + 3` (`1` append):** `w_rd_en = 1'b0`; assert `w_wr_en = 1'b1`, `w_wr_addr = base + cap - 1`, `w_wr_data = {new_rank_q, 20'd0, block_q}`.
-       - Total worst-case row cost: `17 + 19 =` **`36` edges/row** (`<= 8` edges/row in E14 mode).
-4. **Bank release.** On the last row's final write, rejection or diagnostic bypass, pulse `msa_bank_rel_o[bank_q]` and `sel_merge_o` and return to `MSA_IDLE`. The [reducer](openbpu4_idx_reduce.md#msa-reduction) can reacquire that bank on the next edge. A new block may have started in the other bank on `h`.
-
 <a id="csa-radix-merge"></a>
 
-### CSA (`mode == 1`) `2 × 256` Rank SRAM intake and `8`-pass radix merge
+### `2 × 256` Rank SRAM intake and `8`-pass radix merge
 
 1. **Region reservation and sequential rank intake:**
    - The controller supplies `base_id = 16 * group` and `count = live` in 1..16. Hold the offer until it fires on exactly the group start edge. Drive `csa_rsv_ready_o = run && (reg_state_q[fill_reg_q] inside {REG_FREE, REG_FILLING}) && (({1'b0, rsv_cnt_q[fill_reg_q]} + {5'd0, csa_rsv_payload_i.count}) <= 10'd256)`. Readiness is independent of valid. The controller drives the count from the candidate even while waiting. A region released on this edge still appears busy.
@@ -203,48 +150,38 @@ On handoff `h`, one edge after the last block maximum commits, latch `{block_q, 
 
 For `J > 0`, the [controller](openbpu4_idx_ctrl.md#job-fsm) waits for drain before `ST_FINISH -> ST_EXPORT_BUILD`. For `J == 0`, admission takes `ST_PROBE_WAIT -> ST_EXPORT_BUILD` directly. On the edge after empty-job admission, the controller pulses the first `exp_row_start_i` in `ST_EXPORT_BUILD` with the initialized zero lengths.
 
-Each `exp_row_start_i` marks edge 0 of a 34-edge row stream. Use the incoming `exp_row_idx_i` immediately for word 0 and latch it for the rest of the row. The maximum row index is `ceil(rows/2) - 1` for MSA, 15 for CSA and 0 for E14. Issue a word slot every edge, including synthesized constants. Keep the export FSM busy through consumption of word 31 at edge 33.
+Each `exp_row_start_i` marks edge 0 of a 34-edge row stream. Use the incoming `exp_row_idx_i` immediately for word 0 and latch it for the rest of the row (`0..15`, covering all `16` rows / `512` words). Issue a word slot every edge, including synthesized constants. Keep the export FSM busy through consumption of word 31 at edge 33.
 
 - **Pipeline timing (`32` word slots + `2` drain edges = `34` edges)**
   - On edges 0..31 issue the W read for word `j` if it selects a stored ID. Register the index and source selection every edge. For all other words register the synthesized value and suppress the read.
   - On edges 1..32 capture the selected W output or delayed constant in `exp_word_data_q` alongside the corresponding delayed index, valid and `j == 31` indication.
   - Cycles `2..33` (`a + 2`): drive registered `exp_word_valid_o`, `exp_word_idx_o`, `exp_word_data_o`, and `exp_row_done_o` (`1` on `j = 31`). `w_wr_en == 1'b0` throughout export.
-- **Word mapping per `128 B` SMEM row `r` (`j = 0..31`):**
+- **Word mapping per `128 B` SMEM row `r` (`j = 0..31`, `exp_addr = {r[3:0], j[4:0]}`):**
 
-  | Mode | Word range `j` | Selection condition | `W` read | Exported `32`-bit `exp_word_data_o` |
-  | --- | --- | --- | --- | --- |
-  | MSA (`mode == 0`) | `0..15` (`h = 0`), `16..31` (`h = 1`) | Half-row `u = 2*r + h`, `k = j[3:0]`: `u >= job_cfg_q.rows` | No | `32'hffff_ffff` (trailing odd half-row) |
-  | MSA (`mode == 0`) | `0..15` (`h = 0`), `16..31` (`h = 1`) | `u < job_cfg_q.rows` and `k < msa_len_q[u]` | `W[{u[4:0], k[3:0]}]` | `W[16*u + k].id` (ascending historical block IDs) |
-  | MSA (`mode == 0`) | `0..15` (`h = 0`), `16..31` (`h = 1`) | `u < job_cfg_q.rows` and `k == msa_len_q[u]` | No | `{20'd0, job_cfg_q.forced_block}` (`forced_block`) |
-  | MSA (`mode == 0`) | `0..15` (`h = 0`), `16..31` (`h = 1`) | `u < job_cfg_q.rows` and `k > msa_len_q[u]` | No | `32'hffff_ffff` (unused ID padding) |
-  | CSA (`mode == 1`) | `0..31` | `g = {r[3:0], j[4:0]}` (`0..511`): `g < w_len_q` | `W[g]` | `W[g].id` (ascending compressed IDs) |
-  | CSA (`mode == 1`) | `0..31` | `g >= w_len_q` | No | `32'hffff_ffff` (unused ID padding) |
-  | E14 (`mode == 2`, `r == 0`) | `0` | `w_len_q > 10'd0` / `w_len_q == 10'd0` | `W[0]` if `w_len_q > 0` | `(w_len_q > 0) ? W[0].id : 32'hffff_ffff` |
-  | E14 (`mode == 2`, `r == 0`) | `1` | Always | No | `32'd2` (forced local block `2`) |
-  | E14 (`mode == 2`, `r == 0`) | `2..15` | Always | No | `32'hffff_ffff` (first half-row padding) |
-  | E14 (`mode == 2`, `r == 0`) | `16..18` (`bytes 64..75`) | Always | No | `diag_max_q[0]`, `diag_max_q[1]`, `diag_max_q[2]` (canonicalized `-0 -> +0` FP32 bits) |
-  | E14 (`mode == 2`, `r == 0`) | `19..31` (`bytes 76..127`) | Always | No | `32'h0000_0000` (zero tail) |
+  | Word range `j` | Selection condition (`exp_stored`) | `W` read | Exported `32`-bit `exp_word_data_o` |
+  | --- | --- | --- | --- |
+  | `0..31` | `{1'b0, exp_addr} < w_len_q` | `W[exp_addr]` | `W[exp_addr].id` (ascending compressed IDs) |
+  | `0..31` | `{1'b0, exp_addr} >= w_len_q` | No | `32'hffff_ffff` (`exp_const` unused ID padding) |
 
-- **`J = 0` empty-history bypass (`job_cfg_q.total_groups == 16'd0`):**
-  - `job_init_valid` initializes `msa_len_q[0..31] <= 4'd0` and `w_len_q <= 10'd0`.
-  - For `J = 0` in MSA mode, `q0 < 128` so `forced_block = job_cfg_q.forced_block == 12'd0`; each live half-row exports `[32'd0, 32'hffff_ffff, ..., 32'hffff_ffff]` and an odd trailing half-row exports `[32'hffff_ffff, ...]`.
-  - For `J = 0` in CSA mode, `w_len_q == 10'd0`; all `16` rows (`512` words) export `32'hffff_ffff`.
-  - Because `k < msa_len_q[u]` (`msa_len_q[u] == 0`) and `g < w_len_q` (`w_len_q == 0`) are always false, **zero `W` SRAM reads and zero Rank SRAM reads** occur (`w_rd_en == 1'b0`, `r_rd_en == 1'b0`).
+- **`J = 0` empty-history bypass (`job_cfg.total_groups == 16'd0`):**
+  - `job_init_valid` initializes `w_len_q <= 10'd0`.
+  - All `16` rows (`512` words) export `32'hffff_ffff`.
+  - Because `{1'b0, exp_addr} < w_len_q` (`w_len_q == 0`) is always false, **zero `W` SRAM reads and zero Rank SRAM reads** occur (`w_rd_en == 1'b0`, `r_rd_en == 1'b0`).
 
 ### Reset, drain, and SVA rules
 
-- **Reset and close.** Assert `run = 0` on `!rst_n` or `cta_clear`. Suppress SRAM enables, reservation ready, bank releases, export valid and done, event pulses and winner deltas on that edge. Reset all FSMs to idle, both regions to free and the two pointers, counts, lengths, histogram bins, pipeline valids, diagnostics and CTA counters to zero. Bulk memories need no reset. Cluster abort asserts core reset on its detection edge.
-- **Job initialization.** On `job_init_valid` require the selector drained, sample the mode and required configuration fields, and initialize the same job state while preserving CTA counters. No reservation, rank, block handoff or export start accompanies initialization.
-- **Drain.** Assert `select_drained_o` exactly when the MSA, merge and export FSMs are idle, both regions are free and all read and export pipeline valid bits are clear. Derive it from registered state. The controller checks reducer drain separately to cover a pending block handoff. Between export rows the selector can be drained while the controller still owns a store or ACK.
+- **Reset and close.** Assert `run = 0` on `!rst_n` or `cta_clear`. Suppress SRAM enables, reservation ready, export valid and done, event pulses and winner deltas on that edge. Reset merge and export FSMs to idle, both regions to free and the two pointers, counts, `w_len_q`, histogram bins, pipeline valids and CTA counters to zero. Bulk memories need no reset. Cluster abort asserts core reset on its detection edge.
+- **Job initialization.** On `job_init_valid` require the selector drained and initialize job state while preserving CTA counters. No reservation, rank or export start accompanies initialization.
+- **Drain.** Assert `select_drained_o` when `merge_state_q == MERGE_IDLE`, both Rank SRAM regions are `REG_FREE`, and all export and read-pipeline valid bits (`exp_active_q`, `rd_valid_q`, `cap_valid_q`) are clear. Between export rows the selector can be drained while the controller still owns a store or ACK.
 - **SVA properties.** Check normal operation on `rst_n && !cta_clear` edges. Cancel pending progress obligations on reset or teardown, and check suppression on that edge.
-  1. `w_rd_en && w_wr_en |-> (w_rd_addr != w_wr_addr)` (never read and write the same `W` word on one edge across MSA Pass 2, CSA Pass 9, and Export).
+  1. `w_rd_en && w_wr_en |-> (w_rd_addr != w_wr_addr)` (never read and write the same `W` word on one edge across CSA Pass 9 and Export).
   2. `r_rd_en && r_wr_en |-> (r_rd_addr[8] != r_wr_addr[8])`. Simultaneous Rank reads and writes use opposite regions.
-  3. `w_len_q <= 10'd512` and, for every `r in 0..31`, `msa_len_q[r] <= 4'd15` (`<= 4'd1` when `job_cfg_q.mode == 2'd2`).
+  3. `w_len_q <= 10'd512`.
   4. `hist_bin_q == '0` at the start of every radix pass (`pass = 0..7`) and whenever `merge_state_q == MERGE_IDLE`.
-  5. Every CSA radix merge scan/compaction executes in `<= 7,058` scan/compaction edges (`<= 7,168` total region-merge cycles), and every MSA row update executes in `<= 36` edges (`36 * rows <= 8 * (16 + 32 * ceil(rows / DOT_P))` for `DOT_P in {2, 4}`).
-  6. `J == 0` export (`job_cfg_q.total_groups == 16'd0`) performs zero `W` or Rank SRAM reads/writes (`!w_rd_en && !w_wr_en && !r_rd_en && !r_wr_en`).
-  7. Assert the close and merge pulses exactly on the events above. Require one row-zero start per exported job. Check `sel_winners_o` there and zero on all other edges. Check that CTA counters increment only under `run && cta_active_i`.
-  8. `cta_clear |-> select_drained_o`. On reset or teardown assert no SRAM enables, bank releases, export pulses or selector timestamp pulses, and check that the CTA counters clear.
+  5. Every CSA radix merge scan/compaction executes in `<= 7,058` scan/compaction edges (`<= 7,168` total region-merge cycles).
+  6. `J == 0` export (`empty_job_q`) performs zero `W` or Rank SRAM reads/writes (`!w_rd_en && !w_wr_en && !r_rd_en && !r_wr_en`).
+  7. Assert the close and merge pulses (`sel_close_o`, `sel_merge_o`) on region close/release, require `exp_row_start_i |-> select_drained_o` with one row-zero start per exported job, check `sel_winners_o` there and zero on all other edges, and check that CTA counters increment only under `run && cta_active_i`.
+  8. `cta_clear |-> select_drained_o`. On `!run`, assert no SRAM enables, export pulses or selector event pulses, and check that the CTA counters clear.
 
 ## Submodules
 

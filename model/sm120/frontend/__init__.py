@@ -12,13 +12,11 @@ from .csa_schedule import (
     build_csa_consumer_plan,
     compile_csa_consumer_bundle,
 )
-from .msa import check_msa
 
 REPORT_SCHEMA = "andante.sm120.capture-report.v1"
 
 _CHECKERS = {
     "csa": check_csa,
-    "msa": check_msa,
 }
 
 
@@ -62,6 +60,5 @@ __all__ = [
     "build_csa_consumer_plan",
     "check_bundle",
     "check_csa",
-    "check_msa",
     "compile_csa_consumer_bundle",
 ]

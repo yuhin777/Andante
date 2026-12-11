@@ -1,6 +1,6 @@
 """SM120 native capture contract, plan/profile validation, lowering and prediction."""
 
-from .frontend import REPORT_SCHEMA, check_bundle, check_csa, check_msa
+from .frontend import REPORT_SCHEMA, check_bundle, check_csa
 from .frontend.templates import copy_plan, mma_tile_plan
 from .ir import (
     BUFFER_ALIGN,
@@ -128,7 +128,6 @@ __all__ = [
     "canonical_digest",
     "check_bundle",
     "check_csa",
-    "check_msa",
     "check_template_admission",
     "copy_plan",
     "ensure_engine_binary",

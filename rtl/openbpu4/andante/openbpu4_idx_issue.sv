@@ -4,8 +4,6 @@ module openbpu4_idx_issue
   import openbpu4_pkg::*;
 #(parameter int unsigned DOT_P = 4) (
   input logic clk, rst_n, abort_i, cta_active_i, cta_clear,
-  input logic job_init_valid,
-  input idx_job_cfg_t job_cfg,
   input logic grp_exec_start,
   input idx_grp_req_t grp_exec_cfg,
   output idx_num_fault_t issue_num_fault_o,
@@ -50,10 +48,9 @@ module openbpu4_idx_issue
     logic bank, high, pair_sel;
     logic [3:0] line_offset;
   } rd_dst_t;
+  localparam logic [4:0] LAST_CHUNK = (DOT_P == 4) ? 5'd15 : 5'd31;
   state_t state_q;
-  logic [1:0] mode_q;
-  logic [6:0] u_q;
-  logic [4:0] last_chunk_q, chunk_q, beat_q, active_live_q;
+  logic [4:0] chunk_q, beat_q, active_live_q;
   logic [3:0] init_step_q;
   logic [15:0] active_group_q;
   logic key_slot_q;
@@ -75,7 +72,7 @@ module openbpu4_idx_issue
   wire high = beat_q[4];
   wire [3:0] t = beat_q[3:0];
   wire key_live = {1'b0, t} < active_live_q;
-  wire needs_bank = mode_q == 2'd1 && beat_q == 5'd16;
+  wire needs_bank = beat_q == 5'd16;
   wire credit_ok = !needs_bank || hi_bank_free_i[chunk_q[0]];
   // ST_ISSUE itself guarantees operand readiness. The last startup read
   // lands on step 9. A prefetch advances only with its consuming sequence,
@@ -92,7 +89,7 @@ module openbpu4_idx_issue
   // Steps 1..6 fetch scales, weights and two Q pairs. Reuse the same
   // decode for the alternate chunk on odd beats 1,3,...,11.
   wire [6:0] slot_base = key_slot_q ? 7'd89 : 7'd72;
-  wire has_next_chunk = chunk_q < last_chunk_q;
+  wire has_next_chunk = chunk_q < LAST_CHUNK;
   wire [5:0] rd_base = startup ? 6'd0 : vector_base(chunk_q + 5'd1);
   wire [3:0] step = startup ? init_step_q : beat_q[4:1] + 4'd1;
   wire [5:0] v_pair = rd_base + (step >= 4'd5 ? 6'd2 : 6'd0);
@@ -109,15 +106,15 @@ module openbpu4_idx_issue
       rd_dst.bank = !startup && !chunk_q[0];
       rd_dst.line_offset = rd_base[3:0];
       case (step)
-        4'd0: if (mode_q != 2'd2) begin
+        4'd0: begin
           rd_dst.kind = RD_KS;
           op_sram_rd_addr_o = slot_base + 7'd16;
         end
-        4'd1: if (mode_q != 2'd2) begin
+        4'd1: begin
           rd_dst.kind = RD_QS;
           op_sram_rd_addr_o = 7'd64 + {5'd0, rd_base[5:4]};
         end
-        4'd2: if (mode_q == 2'd1) begin
+        4'd2: begin
           rd_dst.kind = RD_W;
           op_sram_rd_addr_o = 7'd68 + {5'd0, rd_base[5:4]};
         end
@@ -149,7 +146,7 @@ module openbpu4_idx_issue
     beat.b = key_live ? b_latch_q[beat_q[1]][t[0]] : 256'd0;
     beat.sb = key_live ? k_scale_latch_q[t][high] : 16'h7f7f;
     for (int p = 0; p < DOT_P; p++) begin
-      lane_beat_live[p] = key_live && {1'b0, vector_base(chunk_q) + 6'(p)} < u_q;
+      lane_beat_live[p] = key_live;
       beat.a[p] = lane_beat_live[p] ? q_latch_q[chunk_q[0]][p].val[high] : 256'd0;
       beat.sa[p] = lane_beat_live[p] ? q_latch_q[chunk_q[0]][p].sa[high] : 16'h7f7f;
       beat.c[p] = (lane_beat_live[p] && high) ? low_part_q[t][p] : 32'd0;
@@ -159,8 +156,7 @@ module openbpu4_idx_issue
   // The current chunk can have advanced while five old returns are due.
   always_comb begin
     for (int p = 0; p < DOT_P; p++)
-      rsp_mask[p] = {1'b0, rsp.tag.t} < active_live_q &&
-                    {1'b0, vector_base(rsp.tag.chunk) + 6'(p)} < u_q;
+      rsp_mask[p] = {1'b0, rsp.tag.t} < active_live_q;
   end
 
   function automatic logic bad_scale(input logic [15:0] scale);
@@ -173,14 +169,14 @@ module openbpu4_idx_issue
   always_comb begin
     best_fault = 9'h1ff;
     for (int p = DOT_P-1; p >= 0; p--) begin
-      if (lane_beat_live[p] && mode_q != 2'd2) begin
+      if (lane_beat_live[p]) begin
         if (bad_scale(beat.sa[p]))
           best_fault = {vector_base(chunk_q) + 6'(p), 3'd0};
-        else if (mode_q == 2'd1 && (&q_latch_q[chunk_q[0]][p].weight[30:23]))
+        else if (&q_latch_q[chunk_q[0]][p].weight[30:23])
           best_fault = {vector_base(chunk_q) + 6'(p), 3'd2};
       end
     end
-    if (key_live && mode_q != 2'd2 && bad_scale(beat.sb) && {2'd0, t, 3'd1} < best_fault)
+    if (key_live && bad_scale(beat.sb) && {2'd0, t, 3'd1} < best_fault)
       best_fault = {2'd0, t, 3'd1};
     issue_num_fault_o = '0;
     if (would_fire && best_fault != 9'h1ff)
@@ -203,9 +199,6 @@ module openbpu4_idx_issue
       init_step_q <= '0;
       chunk_q <= '0;
       beat_q <= '0;
-      mode_q <= '0;
-      u_q <= '0;
-      last_chunk_q <= '0;
       active_group_q <= '0;
       active_live_q <= '0;
       key_slot_q <= '0;
@@ -214,12 +207,6 @@ module openbpu4_idx_issue
       outstanding_rsp_cnt_q <= '0;
       idx_issue_perf_o <= '0;
     end else begin
-      if (job_init_valid) begin
-        mode_q <= job_cfg.mode;
-        u_q <= job_cfg.mode == 2'd1 ? 7'd64 :
-               job_cfg.mode == 2'd2 ? 7'd1 : {1'b0, job_cfg.rows};
-        last_chunk_q <= job_cfg.last_chunk;
-      end
       if (grp_exec_start) begin
         {active_group_q, key_slot_q, active_live_q} <= grp_exec_cfg;
         state_q <= ST_STARTUP;
@@ -268,10 +255,6 @@ module openbpu4_idx_issue
   always_ff @(posedge clk) begin
     if (!cancel) begin
       if (idx_fp4_rsp_valid && !rsp.tag.high) low_part_q[rsp.tag.t] <= rsp.data;
-      if (startup && mode_q == 2'd2 && init_step_q == 4'd0)
-        k_scale_latch_q <= {16{32'h7f7f_7f7f}};
-      if (startup && mode_q == 2'd2 && init_step_q == 4'd1)
-        q_latch_q[0][0].sa <= 32'h807e_807e;
       if (sram_rd_pipe_valid_q) begin
         if (sram_rd_pipe_dst_q.kind == RD_KS) k_scale_latch_q <= op_sram_rd_data_i;
         if (sram_rd_pipe_dst_q.kind == RD_K) b_latch_q[dst_bank] <= op_sram_rd_data_i;
