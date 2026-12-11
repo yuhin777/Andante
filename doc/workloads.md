@@ -6,14 +6,14 @@ The five cached-prefill workloads below share the same evaluation rules across A
 
 Each request appends `C = 1,024` causal queries to its own resident prefix of `L − C` tokens. The target final contexts `L` are 128 Ki, 256 Ki and 512 Ki tokens. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. At each `L`, the large-batch steady-state scenario uses one active-request count at which all compared models, architectures and execution paths have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.
 
-A row completes when all its attention heads and any required log-sum-exp output are ready. Measure steady-state throughput in completed original query rows per second.
+For all five workloads, measure one sparse-attention layer that computes fresh indices. Include index scoring, Top-K selection, KV gathers and that layer's attention. Count each original query row once, when all its attention heads and any required log-sum-exp output are ready. At each context length and matched request count, speedup is the offloaded path's steady-state throughput in completed rows per second divided by the native path's throughput.
 
 | Workload | Index Q/K and D128 heads | Selected unit and budget | Attention reads |
 | --- | --- | --- | --- |
 | GLM-5.3-Flash pooled DSA | MXFP4, 32 heads | Up to 512 four-token groups | Expanded groups and the visible tail |
 | ERNIE-5.5-Flash-Preview DSA | MXFP4, 64 heads | Up to 2,048 remote tokens | Selected tokens and a separate 128-token local window |
 | Kimi K3.1 Pro DSA | MXFP4, 32 heads | Up to 2,048 visible tokens | One list shared by 96 attention heads |
-| Mistral Large 4 DSA | MXFP4 (assumed), 32 heads | Up to 2,048 visible tokens per fresh selection | Sparse MLA at the selected positions. 44 layers produce IDs and 28 reuse them |
+| Mistral Large 4 DSA | MXFP4 (assumed), 32 heads | Up to 2,048 visible tokens | Selected FP8 latent KV for sparse MLA |
 | DeepSeek-V4-Flash CSA | MXFP4, 64 heads | Up to 512 entries at 4:1 compression | One vector per selected entry and a separately paged 128-token local window |
 
 ## Four-token groups
@@ -30,7 +30,7 @@ GLM ranks the `floor(n/4)` complete groups and appends the `n mod 4` remaining t
 
 **Mistral Large 4.** The published vLLM path scores FP8 index Q/K. For this study the stock GPU and Andante use identical MXFP4 index Q/K. Pack after the model's normalization, learned per-head SSMax query scaling and any interleaved RoPE prescribed by the layer. Each of the 32 D128 query heads scores one shared index key per visible token in `[0,n)`. Combine rectified dots with the model's signed head weights and scaling. Both paths use the SM120 ragged MXFP4 scoring and selection contract. Larger token ID wins a cutoff tie. Return the `min(n,2048)` valid IDs in ascending position and pad remaining slots with `−1`. [Model scorer](https://github.com/huggingface/transformers/blob/v5.25.0/src/transformers/models/mistral_large4/modeling_mistral_large4.py#L188-L279) · [Published FP8 path](https://github.com/vllm-project/vllm/blob/4b924cae38be8bc3c8e88b07a27ebd3e81de8471/vllm/models/mistral/nvidia/indexer.py#L147-L284) · [MXFP4 comparison contract](https://github.com/flashinfer-ai/flashinfer/blob/785218e74a1e70f9a32014d720b5fbac735ee46f/flashinfer/experimental/sm120_dsa_indexer/README.md#L9-L23)
 
-Of the 72 attention layers, 44 select IDs and 28 reuse the nearest preceding producer's IDs for the same query. Each layer gathers from its configured latent KV source using those token positions. For example, layer 39 computes fresh IDs and reads layer 35's latent KV (zero-based layers). Both paths run the full attention schedule with the same main-attention arithmetic and the published FP8 latent KV layout. Include all 44 selections, all 72 attention operations and any cost of retaining or moving IDs. Count each original query row once when its final-layer attention output is ready. Report isolated producer-layer timing separately. [Checkpoint configuration](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/blob/9bc535781e2938f0cc827614ba863070ccf44591/config.json) · [Layer schedule and KV sharing](https://vllm.ai/blog/2026-10-29-mistral-large-4#model-architecture)
+Use the same checkpoint layer with indexer type `full` on both paths. Its sparse MLA consumes the IDs it just selected and gathers from its configured FP8 latent KV cache using the same main-attention arithmetic. [Checkpoint configuration](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/blob/9bc535781e2938f0cc827614ba863070ccf44591/config.json) · [Sparse MLA and KV layout](https://vllm.ai/blog/2026-10-29-mistral-large-4#model-architecture)
 
 ## Compressed KV
 

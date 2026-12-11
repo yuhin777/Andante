@@ -37,8 +37,6 @@ The runtime derives per-row eligibility and the consumer's ID mapping from the [
 3. Collect rows with `IDS_READY` and the required main Q/KV into batches suitable for the native attention kernel. A consumer can run on any SM. The RTX 5090 V4 CSA consumer gathers FP8 main KV using separate page tables for compressed entries and the local window. Yield on unavailable dependencies. A launch graph or resident scheduler must keep execution capacity available for producers and formatters so a grid of waiting consumers cannot block the dependency it needs.
 4. For decode, submit successive tokens of one request only after sampling and the required layer state have completed. Other independent requests can supply ready tiles.
 
-A Mistral layer that reuses IDs acquires the producing layer's `IDS_READY` generation for the same request, cache epoch and rows. It waits for its own main Q and configured KV source, then gathers using that list. Keep the published IDs or an owned copy until the last dependent gather has read them. If readers launch only after all producer tiles finish, write to persistent output or publish a copy before recycling the tile's ring slot. This lets the producer finish even when it has more tiles than ring slots.
-
 ERNIE can attend to its known local window while remote winners are pending. The two token sets are disjoint. A consumer can combine their partial softmax states. For local maxima `m₁,m₂`, denominator sums `l₁,l₂` and unnormalized weighted value sums `u₁,u₂`, use `m = max(m₁,m₂)`, rescale each nonempty `lᵢ,uᵢ` by `exp(mᵢ−m)`, sum and normalize once. An empty set has zero mass. Count any sink once and preserve the profile's output and LSE. The selected remote gather still waits for `IDS_READY`.
 
 ## When to shard a row
