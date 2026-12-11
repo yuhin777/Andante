@@ -1,4 +1,4 @@
-"""Unit tests for SM120 v2 board profile, execution plan, lowering, occupancy and prediction."""
+"""Unit tests for SM120 v3 board profile, execution plan, lowering, occupancy and prediction."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def _entry(value: object, unit: str, source: str = "assumption", evidence: str =
 
 
 def make_test_profile() -> dict[str, object]:
-    """Build a valid synthetic andante.sm120.profile.v2 dictionary."""
+    """Build a valid synthetic andante.sm120.profile.v3 dictionary."""
     return {
         "schema": PROFILE_SCHEMA,
         "core_mhz": _entry(2500, "MHz"),
@@ -68,9 +68,11 @@ def make_test_profile() -> dict[str, object]:
         "barriers_per_cta": _entry(16, "count"),
         "grid_launch_cycles": _entry(10, "cycles"),
         "cta_launch_cycles": _entry(5, "cycles"),
-        "cta_dispatch_per_cycle": _entry(2, "count"),
+        "cta_dispatch_q16": _entry(32768, "q16_cycles"),
         "issue_per_partition": _entry(1, "count"),
         "barrier_release_cycles": _entry(3, "cycles"),
+        "barrier_cycles_per_warp": _entry(2, "cycles"),
+        "graph_launch_cycles": _entry(20, "cycles"),
         "arbitration": _entry("oldest", "policy"),
         "units": _entry(
             {
@@ -94,16 +96,23 @@ def make_test_profile() -> dict[str, object]:
         "return_cycles": _entry(8, "cycles"),
         "dram_latency_q16": _entry(6553600, "q16_cycles"),
         "dram_service_q16": _entry(131072, "q16_cycles"),
-        "sm_sectors_per_cycle": _entry(2, "count"),
+        "sm_sector_q16": _entry(32768, "q16_cycles"),
+        "sm_line_q16": _entry(16384, "q16_cycles"),
         "sm_queue_sectors": _entry(64, "count"),
+        "l2_writeback_entries": _entry(4, "count"),
+        "dram_banks": _entry(16, "count"),
+        "dram_row_bytes": _entry(1024, "bytes"),
+        "dram_row_miss_q16": _entry(327680, "q16_cycles"),
+        "dram_row_window": _entry(8, "count"),
     }
 
 
 def make_test_plan() -> dict[str, object]:
-    """Build a valid minimal andante.sm120.plan.v2 dictionary."""
+    """Build a valid minimal andante.sm120.plan.v3 dictionary."""
     return {
         "schema": PLAN_SCHEMA,
         "labels": {"workload": "tiny", "note": "fixture"},
+        "interval": {"graph_launch": False},
         "buffers": {},
         "templates": {
             "t_main": {
@@ -137,10 +146,11 @@ def make_test_plan() -> dict[str, object]:
 
 
 def make_memory_plan() -> dict[str, object]:
-    """Build a valid minimal plan.v2 exercising buffers, load, store and loop depth."""
+    """Build a valid minimal plan.v3 exercising buffers, load, store and loop depth."""
     return {
         "schema": PLAN_SCHEMA,
         "labels": {"workload": "tiny-mem"},
+        "interval": {"graph_launch": False},
         "buffers": {
             "dst": {"base": 8192, "bytes": 1024},
             "src": {"base": 4096, "bytes": 1024},
@@ -290,10 +300,36 @@ class TestProfileValidation(unittest.TestCase):
         self.assertIn("schema", str(cm.exception))
 
         bad_schema = make_test_profile()
-        bad_schema["schema"] = "andante.sm120.profile.v1"
+        bad_schema["schema"] = "andante.sm120.profile.v2"
         with self.assertRaises(ProfileError) as cm:
             validate_profile(bad_schema)
         self.assertIn("schema", str(cm.exception))
+
+        for entry_name in ("barrier_cycles_per_warp", "graph_launch_cycles"):
+            missing_v3 = make_test_profile()
+            del missing_v3[entry_name]
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(missing_v3)
+            self.assertIn(entry_name, str(cm.exception))
+
+            bad_unit_v3 = make_test_profile()
+            bad_unit_v3[entry_name] = _entry(1, "count")
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(bad_unit_v3)
+            self.assertIn(entry_name, str(cm.exception))
+            self.assertIn("cycles", str(cm.exception))
+
+            neg_v3 = make_test_profile()
+            neg_v3[entry_name] = _entry(-1, "cycles")
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(neg_v3)
+            self.assertIn(entry_name, str(cm.exception))
+
+            over_v3 = make_test_profile()
+            over_v3[entry_name] = _entry(1 << 31, "cycles")
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(over_v3)
+            self.assertIn(entry_name, str(cm.exception))
 
     def test_evidence_rule(self):
         for src in ("probe", "device_attribute", "fit"):
@@ -428,15 +464,19 @@ class TestProfileValidation(unittest.TestCase):
             validate_profile(bad_sets)
         self.assertIn("l2_sets", str(cm.exception))
 
-        # l2_ways 1..31, l2_mshrs 1..255
+        # l2_ways 1..31, l2_mshrs 1..1024
         bad_ways = make_test_profile()
         bad_ways["l2_ways"] = _entry(32, "count")
         with self.assertRaises(ProfileError) as cm:
             validate_profile(bad_ways)
         self.assertIn("l2_ways", str(cm.exception))
 
+        ok_mshrs = make_test_profile()
+        ok_mshrs["l2_mshrs"] = _entry(1024, "count")
+        self.assertEqual(validate_profile(ok_mshrs).l2_mshrs, 1024)
+
         bad_mshrs = make_test_profile()
-        bad_mshrs["l2_mshrs"] = _entry(256, "count")
+        bad_mshrs["l2_mshrs"] = _entry(1025, "count")
         with self.assertRaises(ProfileError) as cm:
             validate_profile(bad_mshrs)
         self.assertIn("l2_mshrs", str(cm.exception))
@@ -478,6 +518,80 @@ class TestProfileValidation(unittest.TestCase):
             validate_profile(bad_rop)
         self.assertIn("rop_cycles", str(cm.exception))
 
+        # cta_dispatch_q16 (q16_cycles >= 1) and old cta_dispatch_per_cycle rejected
+        bad_disp_unit = make_test_profile()
+        bad_disp_unit["cta_dispatch_q16"] = _entry(32768, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_disp_unit)
+        self.assertIn("cta_dispatch_q16", str(cm.exception))
+        self.assertIn("q16_cycles", str(cm.exception))
+
+        bad_disp_zero = make_test_profile()
+        bad_disp_zero["cta_dispatch_q16"] = _entry(0, "q16_cycles")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(bad_disp_zero)
+        self.assertIn("cta_dispatch_q16", str(cm.exception))
+
+        old_disp = make_test_profile()
+        del old_disp["cta_dispatch_q16"]
+        old_disp["cta_dispatch_per_cycle"] = _entry(2, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(old_disp)
+        self.assertIn("cta_dispatch_q16", str(cm.exception))
+
+        # New L2 writeback, SM port q16, and DRAM bank/row/window entries
+        old_sm = make_test_profile()
+        del old_sm["sm_sector_q16"]
+        del old_sm["sm_line_q16"]
+        old_sm["sm_sectors_per_cycle"] = _entry(2, "count")
+        with self.assertRaises(ProfileError) as cm:
+            validate_profile(old_sm)
+        self.assertIn("sm_sector_q16", str(cm.exception))
+
+        for entry_name, bad_val, bad_unit in (
+            ("sm_sector_q16", 0, "count"),
+            ("sm_line_q16", -1, "count"),
+            ("l2_writeback_entries", 3, "bytes"),
+            ("dram_banks", 0, "bytes"),
+            ("dram_row_bytes", 64, "count"),
+            ("dram_row_bytes", 384, "count"),
+            ("dram_row_miss_q16", -1, "cycles"),
+            ("dram_row_window", -1, "cycles"),
+            ("dram_row_window", 1025, "cycles"),
+        ):
+            bad_p = make_test_profile()
+            bad_p[entry_name] = _entry(bad_val, bad_p[entry_name]["unit"])
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(bad_p)
+            self.assertIn(entry_name, str(cm.exception))
+
+            bad_u = make_test_profile()
+            bad_u[entry_name] = _entry(bad_u[entry_name]["value"], bad_unit)
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(bad_u)
+            self.assertIn(entry_name, str(cm.exception))
+
+            missing_p = make_test_profile()
+            del missing_p[entry_name]
+            with self.assertRaises(ProfileError) as cm:
+                validate_profile(missing_p)
+            self.assertIn(entry_name, str(cm.exception))
+
+        min_row = make_test_profile()
+        min_row["sm_line_q16"] = _entry(0, "q16_cycles")
+        min_row["dram_row_bytes"] = _entry(128, "bytes")
+        min_row["dram_row_miss_q16"] = _entry(0, "q16_cycles")
+        min_row["dram_row_window"] = _entry(0, "count")
+        parsed_min = validate_profile(min_row)
+        self.assertEqual(parsed_min.sm_line_q16, 0)
+        self.assertEqual(parsed_min.dram_row_bytes, 128)
+        self.assertEqual(parsed_min.dram_row_miss_q16, 0)
+        self.assertEqual(parsed_min.dram_row_window, 0)
+
+        max_win = make_test_profile()
+        max_win["dram_row_window"] = _entry(1024, "count")
+        self.assertEqual(validate_profile(max_win).dram_row_window, 1024)
+
 
 class TestPlanValidationAndAdmission(unittest.TestCase):
     def test_unsupported_ops_exact_message(self):
@@ -504,6 +618,36 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
             "unsupported operation shared_load at template t_main role 0 op 3",
             str(cm.exception),
         )
+
+    def test_interval_and_schema_validation(self):
+        old_schema = make_test_plan()
+        old_schema["schema"] = "andante.sm120.plan.v2"
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(old_schema)
+        self.assertIn("schema", str(cm.exception))
+
+        missing_iv = make_test_plan()
+        del missing_iv["interval"]
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(missing_iv)
+        self.assertIn("interval", str(cm.exception))
+
+        extra_iv = make_test_plan()
+        extra_iv["interval"] = {"graph_launch": False, "extra": True}
+        with self.assertRaises(PlanError) as cm:
+            validate_plan(extra_iv)
+        self.assertIn("interval", str(cm.exception))
+
+        for bad_val in (0, 1, "false", None):
+            bad_iv = make_test_plan()
+            bad_iv["interval"] = {"graph_launch": bad_val}
+            with self.assertRaises(PlanError) as cm:
+                validate_plan(bad_iv)
+            self.assertIn("graph_launch", str(cm.exception))
+
+        ok_true = make_test_plan()
+        ok_true["interval"] = {"graph_launch": True}
+        self.assertTrue(validate_plan(ok_true, profile=make_test_profile()).interval.graph_launch)
 
     def test_buffers_validation(self):
         missing_bufs = make_test_plan()
@@ -644,6 +788,7 @@ class TestPlanValidationAndAdmission(unittest.TestCase):
         role_range_ok = {
             "schema": PLAN_SCHEMA,
             "labels": {},
+            "interval": {"graph_launch": False},
             "buffers": {"b": {"base": 256, "bytes": 256}},
             "templates": {
                 "t": {
@@ -1027,6 +1172,7 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         plan = {
             "schema": PLAN_SCHEMA,
             "labels": {"name": "golden-tiny"},
+            "interval": {"graph_launch": False},
             "buffers": {},
             "templates": {
                 "tmpl_second_in_dict_used_first": {
@@ -1097,9 +1243,10 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         actual = lower(plan, prof)
         expected = "\n".join(
             [
-                "andante.sm120.lowered.v2",
-                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 2 1 3 0",
-                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64",
+                "andante.sm120.lowered.v3",
+                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 32768 1 3 0 2 20",
+                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 32768 16384 64 4 16 1024 327680 8",
+                "interval 0",
                 "units 3",
                 "unit 0 2 1 4",
                 "unit 1 1 2 12",
@@ -1143,9 +1290,10 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         # Sorted buffers: dst=0 (base 8192, bytes 1024), src=1 (base 4096, bytes 1024)
         expected = "\n".join(
             [
-                "andante.sm120.lowered.v2",
-                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 2 1 3 0",
-                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 2 64",
+                "andante.sm120.lowered.v3",
+                "profile 2500 4 4 32 1024 16 48 65536 255 256 101376 98304 1024 128 16 10 5 32768 1 3 0 2 20",
+                "memory 2000 4 16 8 16 8 8 0 2 12 8 6553600 131072 32768 16384 64 4 16 1024 327680 8",
+                "interval 0",
                 "units 3",
                 "unit 0 2 1 4",
                 "unit 1 1 2 12",
@@ -1173,11 +1321,18 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         parsed = read_lowered(actual)
         self.assertEqual(format_lowered(parsed), expected)
 
+        plan_gl = copy.deepcopy(plan)
+        plan_gl["interval"] = {"graph_launch": True}
+        lowered_gl = lower(plan_gl, prof)
+        self.assertIn("\ninterval 1\n", lowered_gl)
+        self.assertEqual(read_lowered(lowered_gl).interval.graph_launch, 1)
+
     def test_label_and_id_permutation_invariance(self):
         prof = make_test_profile()
         plan_a = {
             "schema": PLAN_SCHEMA,
             "labels": {"workload": "csa", "seed": 1, "tags": ["a", "b"]},
+            "interval": {"graph_launch": True},
             "buffers": {
                 "buf_a": {"base": 256, "bytes": 1024},
                 "buf_b": {"base": 2048, "bytes": 1024},
@@ -1224,6 +1379,7 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         plan_b = {
             "schema": PLAN_SCHEMA,
             "labels": {"tags": ["z"], "different": 999},
+            "interval": {"graph_launch": True},
             "buffers": {
                 "m_second": {"base": 2048, "bytes": 1024},
                 "a_first": {"base": 256, "bytes": 1024},
@@ -1250,11 +1406,13 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         valid_text = lower(make_test_plan(), make_test_profile())
         mem_text = lower(make_memory_plan(), make_test_profile())
 
-        # Missing / misordered header
+        # Missing / misordered header / old v2 header
         with self.assertRaises(LowerError):
             read_lowered("\n".join(valid_text.splitlines()[1:]) + "\n")
         with self.assertRaises(LowerError):
-            read_lowered("profile 1\nandante.sm120.lowered.v2\n")
+            read_lowered("profile 1\nandante.sm120.lowered.v3\n")
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace("andante.sm120.lowered.v3\n", "andante.sm120.lowered.v2\n"))
 
         # Unknown tag / wrong field count
         with self.assertRaises(LowerError):
@@ -1286,6 +1444,7 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
             {
                 "schema": PLAN_SCHEMA,
                 "labels": {},
+                "interval": {"graph_launch": False},
                 "buffers": {},
                 "templates": {
                     "t": {
@@ -1340,10 +1499,26 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         with self.assertRaises(LowerError):
             read_lowered(bad_part_lowered)
 
-        # Lowered integers > 2^31 - 1 and barriers_per_cta > 1024
+        # Lowered integers > 2^31 - 1, barriers_per_cta > 1024, v3 profile & interval checks
         over_i32 = str(1 << 31)
         with self.assertRaises(LowerError):
-            read_lowered(valid_text.replace(" 16 10 5 2 1 3 0\n", " 1025 10 5 2 1 3 0\n"))
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 1025 10 5 32768 1 3 0 2 20\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 16 10 5 0 1 3 0 2 20\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 16 10 5 32768 1 3 0 -1 20\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", f" 16 10 5 32768 1 3 0 2 {over_i32}\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace(" 16 10 5 32768 1 3 0 2 20\n", " 16 10 5 32768 1 3 0\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace("interval 0\n", ""))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace("interval 0\n", "interval 2\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace("interval 0\n", "interval -1\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(valid_text.replace("interval 0\n", "interval 0 1\n"))
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("grid 0 0 4 0\n", f"grid 0 0 {over_i32} 0\n"))
         with self.assertRaises(LowerError):
@@ -1351,15 +1526,40 @@ class TestLoweringAndRoundTrip(unittest.TestCase):
         with self.assertRaises(LowerError):
             read_lowered(valid_text.replace("unit 0 2 1 4\n", f"unit 0 2 1 {over_i32}\n"))
 
-        # Memory line bounds/alignment/xor7 checks in read_lowered
+        # Memory line bounds/alignment/xor7/writeback/SM-q16/DRAM row-bank/window checks in read_lowered
+        self.assertEqual(read_lowered(mem_text.replace(" 16 8 8 0 ", " 1024 8 8 0 ")).memory.l2_mshrs, 1024)
         with self.assertRaises(LowerError):
-            read_lowered(mem_text.replace(" 2 64\n", " 2 31\n"))
+            read_lowered(mem_text.replace(" 16 8 8 0 ", " 1025 8 8 0 "))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 0 16384 64 4 16 1024 327680 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 -1 64 4 16 1024 327680 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 31 4 16 1024 327680 8\n"))
         with self.assertRaises(LowerError):
             read_lowered(mem_text.replace(" 8 0 2 12 ", " 8 1 2 12 "))
         with self.assertRaises(LowerError):
             read_lowered(mem_text.replace("memory 2000 4 16 ", "memory 2000 6 16 "))
         with self.assertRaises(LowerError):
-            read_lowered(mem_text.replace(" 131072 2 64\n", f" {over_i32} 2 64\n"))
+            read_lowered(mem_text.replace(" 131072 32768 16384 64 ", f" {over_i32} 32768 16384 64 "))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 2 64 4 16 1024 327680\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 3 16 1024 327680 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 4 0 1024 327680 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 4 16 64 327680 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 4 16 384 327680 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 4 16 1024 -1 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", f" 32768 16384 64 4 16 1024 {over_i32} 8\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 4 16 1024 327680 -1\n"))
+        with self.assertRaises(LowerError):
+            read_lowered(mem_text.replace(" 32768 16384 64 4 16 1024 327680 8\n", " 32768 16384 64 4 16 1024 327680 1025\n"))
 
         # Buffer 2^47 allowed, > 2^47 rejected, unaligned/overlapping rejected
         with self.assertRaises(LowerError):

@@ -1,4 +1,4 @@
-"""Reusable Stage 1 schedule builders emitting validated andante.sm120.plan.v2 dicts."""
+"""Reusable Stage 1 schedule builders emitting validated andante.sm120.plan.v3 dicts."""
 
 from __future__ import annotations
 
@@ -32,6 +32,12 @@ def _require_nonempty_str(value: Any, name: str) -> str:
     return value
 
 
+def _require_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise PlanError(f"Expected boolean for {name}, got {value!r}")
+    return value
+
+
 def copy_plan(
     *,
     total_bytes: int,
@@ -43,6 +49,7 @@ def copy_plan(
     load_unit: str,
     store_unit: str,
     iterations: int | None = None,
+    graph_launch: bool = False,
     regs_per_thread: int = 32,
     static_smem: int = 0,
     dynamic_smem: int = 0,
@@ -50,11 +57,11 @@ def copy_plan(
     template_id: str = "copy",
     grid_id: str = "copy_grid",
 ) -> dict[str, Any]:
-    """Build a grid-stride global memory copy plan (andante.sm120.plan.v2).
+    """Build a grid-stride global memory copy plan (andante.sm120.plan.v3).
 
     Each thread loads `vector_bytes` from `src` and stores `vector_bytes` to `dst`
     (waiting on the load token) per loop iteration. Requires full 32-lane warps and
-    exact divisibility of `total_bytes` so all stores are full-sector and coalesced.
+    exact divisibility of `total_bytes` so all accesses are full-sector and coalesced.
     """
     n_bytes = _require_pos_int(total_bytes, "total_bytes", maximum=MAX_ADDR)
     n_ctas = _require_pos_int(ctas, "ctas")
@@ -91,6 +98,7 @@ def copy_plan(
     s_smem = _require_nonneg_int(static_smem, "static_smem")
     d_smem = _require_nonneg_int(dynamic_smem, "dynamic_smem")
     g_stream = _require_nonneg_int(stream, "stream")
+    is_graph_launch = _require_bool(graph_launch, "graph_launch")
 
     per_iter_bytes = n_ctas * n_threads * vector_bytes
     if per_iter_bytes > MAX_ADDR:
@@ -137,6 +145,7 @@ def copy_plan(
             "iterations": iters,
             "useful_bytes": 2 * n_bytes,
         },
+        "interval": {"graph_launch": is_graph_launch},
         "buffers": {
             "src": {"base": s_base, "bytes": n_bytes},
             "dst": {"base": d_base, "bytes": n_bytes},
@@ -203,6 +212,7 @@ def mma_tile_plan(
     chain_ops: int = 1,
     independent_ops: int = 0,
     groups_per_op: int = 1,
+    graph_launch: bool = False,
     regs_per_thread: int = 64,
     static_smem: int = 0,
     dynamic_smem: int = 0,
@@ -210,7 +220,7 @@ def mma_tile_plan(
     template_id: str = "mma_tile",
     grid_id: str = "mma_grid",
 ) -> dict[str, Any]:
-    """Build a known-tile compute-only MMA schedule (andante.sm120.plan.v2).
+    """Build a known-tile compute-only MMA schedule (andante.sm120.plan.v3).
 
     Each of `k_steps` loop iterations issues `chain_ops` dependent MMA `issue` ops
     forming an explicit accumulator token chain ending with a `wait` on the final
@@ -231,6 +241,7 @@ def mma_tile_plan(
     s_smem = _require_nonneg_int(static_smem, "static_smem")
     d_smem = _require_nonneg_int(dynamic_smem, "dynamic_smem")
     g_stream = _require_nonneg_int(stream, "stream")
+    is_graph_launch = _require_bool(graph_launch, "graph_launch")
     tmpl_id = _require_nonempty_str(template_id, "template_id")
     g_id = _require_nonempty_str(grid_id, "grid_id")
 
@@ -271,6 +282,7 @@ def mma_tile_plan(
             "groups_per_op": n_groups,
             "issue_groups_per_warp": steps * (n_chain + n_indep) * n_groups,
         },
+        "interval": {"graph_launch": is_graph_launch},
         "buffers": {},
         "templates": {
             tmpl_id: {

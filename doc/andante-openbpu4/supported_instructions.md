@@ -33,24 +33,24 @@ One 128 B little-endian structure occupies `[0xff80,0x10000)` in SMEM offsets re
 | Byte | Type | Field | Rule |
 | ---: | --- | --- | --- |
 | 0 | u16 | `version` | 1 |
-| 2 | u8 | `mode` | 0 MSA, 1 CSA, 2 E14 diagnostic MSA |
-| 3 | u8 | `rows` | MSA 1..32, otherwise 1 |
-| 4 | u32 | `q0` | First original position, `q0+rows ≤ 524288`. MSA first and last positions must have the same `floor(q/128)`. E14 requires 383. |
-| 8 | u32 | `C` | CSA compressed capacity in entries, 0..131072. Zero for both MSA modes. |
+| 2 | u8 | `mode` | 1 (CSA) |
+| 3 | u8 | `rows` | 1 |
+| 4 | u32 | `q0` | First original position, `q0+1 ≤ 524288`. |
+| 8 | u32 | `C` | CSA compressed capacity in entries, 0..131072. |
 | 12 | u32 | `cookie` | Software trace ID echoed on a numeric fault. No uniqueness or lifetime function. |
 | 16, 24, 32 | u64 each | `qval, qscale, weight` | Physical DDR bases of query planes |
 | 40, 48 | u64 each | `kval, kscale` | Physical DDR bases of index Key planes |
 | 56..127 | bytes | reserved | All zero |
 
-Define `U = rows` for MSA, `64` for CSA and `1` for E14. Define `J = 128 floor(q0/128)` for MSA, `min(C,floor((q0+1)/4))` for CSA and `384` for E14. Let `up(n,a) = a ceil(n/a)`. If `J=0` require all five bases zero and bypass setup. Otherwise require the following spans. Unused bases are zero.
+Define `U = 64` and `J = min(C, floor((q0+1)/4))`. Let `up(n,a) = a ceil(n/a)`. If `J=0` require all five bases zero and bypass setup. Otherwise require the following spans.
 
-| Plane | MSA | CSA | E14 |
-| --- | ---: | ---: | ---: |
-| `qval` | `64 up(U,8)` B | 4,096 B | 512 B |
-| `qscale` | `4 up(U,16)` B | 256 B | unused |
-| `weight` | unused | 256 B | unused |
-| `kval` | `64 up(J,32)` B | `64 up(J,32)` B | 24,576 B |
-| `kscale` | `4 up(J,16)` B | `4 up(J,16)` B | unused |
+| Plane | CSA span |
+| --- | ---: |
+| `qval` | 4,096 B |
+| `qscale` | 256 B |
+| `weight` | 256 B |
+| `kval` | `64 up(J,32)` B |
+| `kscale` | `4 up(J,16)` B |
 
 Use core physical addresses, independent of the host buffer location. For the launch aperture `ddr_bytes` (64 B multiple, 16 MiB through 4 GiB), L2 translates `paddr` to `data_buffer + (paddr − 0x1_0000_0000)`. For every used base `a` require `a mod 64 = 0`, `a ≥ 0x1_0000_0000` and `a + span ≤ 0x1_0000_0000 + ddr_bytes`. Zero-extend **before** additions, shifts and rounding, check the mathematical values including `q0+rows`, and compare end-exclusive addresses in 65 bits. Equality at the aperture end is legal. Allocation includes any unrequested padding. Validate only the visible padded prefix of the resident Keys. Software supplies a consistent immutable backing store, resolves page mappings for attention separately, and avoids overlap with writable outputs. Input planes may alias if all interpretations are valid.
 
@@ -67,7 +67,7 @@ scale(vector,d) = 4 vector + floor(d/32)
 weight(v) = 4 v
 ```
 
-Values are signed E2M1, scales are UE8M0 bytes (255 invalid) and weights are signed IEEE binary32. Use [two ordered native K64 steps and the specified CSA fused reduction](proposal.md#3-score-and-selection-semantics). `v` is a row within the job or a CSA index head. `u` is a logical token or compressed ID. Index Keys are contiguous in this prepared representation even when **attention** KV is paged. Charge index repacking/cache maintenance for any other producer layout. Size the launch aperture for the actual cache. At 128 Ki, four full MSA streams need `4 × 131072 × (68 + 512) = 304087040` B for index Keys and BF16 K/V alone. One CSA stream with all original vectors and all compressed vectors retained needs `131072 × 1024 + 32768 × (1024+68) = 170000384` B before maps, queries or outputs. E14 fits in the 16 MiB minimum. Both long-context cases require a larger aperture. Setup reads full Q planes in table order and increasing 64 B line order. For each nonempty job, group `i` reads `K(16i,0) + 64a` then `K(16i,1) + 64a` for `a=0..7` within each half, followed by scale offset `64i`. E14 omits the scale line. A final short CSA group still fetches all 16 vectors and one scale line. A 32-Key allocation with only 16 live entries needs only the first eight lines of each half. Mask before checking operands, reducing or ranking. E14 supplies `qs = [126,128,126,128]` and `ks = [127,127,127,127]` internally and uses row 0 of its replicated Q.
+Values are signed E2M1, scales are UE8M0 bytes (255 invalid) and weights are signed IEEE binary32. Use [two ordered native K64 steps and the specified CSA fused reduction](proposal.md#3-score-and-selection-semantics). `v` is a CSA index head (`0..63`). `u` is a logical compressed ID. Index Keys are contiguous in this prepared representation even when **attention** KV is paged. Charge index repacking/cache maintenance for any other producer layout. Size the launch aperture for the actual cache. One CSA stream with all original vectors and all compressed vectors retained needs `131072 × 1024 + 32768 × (1024+68) = 170000384` B before maps, queries or outputs. Both long-context cases require a larger aperture than the 16 MiB minimum. Setup reads all 72 lines (`64` `qval`, `4` `qscale`, `4` `weight`) in table order and increasing 64 B line order. For each nonempty job, group `i` reads `K(16i,0) + 64a` then `K(16i,1) + 64a` for `a=0..7` within each half, followed by scale offset `64i`. A final short CSA group still fetches all 16 vectors and one scale line. A 32-Key allocation with only 16 live entries needs only the first eight lines of each half. Mask before checking operands, reducing or ranking.
 
 As a check, token 17's high half starts at byte `1024 + 17 × 32 = 1568`, in line 24's upper 32 B. Group 1 maps that line to local Key word 8 within slot 1 and takes scale bytes 4..7 of its scale word.
 
@@ -77,11 +77,9 @@ The destination is at SMEM offset `0xe000 + 0x800 dest`. LSU adds `0x0800_0000`,
 
 | Mode | Written extent | Meaning |
 | --- | --- | --- |
-| MSA | `128 ceil(rows/2)` B | Row `r` starts at byte `64r`. Keep up to 15 historical blocks by signed maximum, smaller ID on ties, then append block `floor(q0/128)`. Pad each list to 16 words and any extra half-row entirely. |
 | CSA | 2,048 B | Keep `min(J,512)` compressed IDs, larger ID on score ties. Pad to 512 words. The local window is separate. |
-| E14 | 128 B | First half-row has the higher-scoring block among 0 and 1 (0 wins ties), then ID 2 and padding. At bytes 64, 68, 72 return the three FP32 maximum bit patterns in block order. Bytes 76..127 are zero. |
 
-With `J=0` MSA publishes only block zero per live row and CSA publishes all padding. Both still write the full stated extent and arrive once. Bytes beyond the written extent are stale. No output is written to DDR by the Indexer. The kernel owns attention, conversion, any inversion into CSR and final stores.
+With `J=0` CSA publishes all padding, still writes the full 2,048 B extent and arrives once. Bytes beyond the written extent are stale. No output is written to DDR by the Indexer. The kernel owns attention, conversion, any inversion into CSR and final stores.
 
 ### Faults after admission
 
@@ -153,13 +151,13 @@ With helper warps, initialize a generation flag in disjoint SMEM and fence befor
 
 ## 4. Common native path
 
-Both comparison arms run the same consumer. The [SIMT core](../../rtl/openbpu4/baseline/openbpu4_simt_core.sv) takes one branch decision from the first active lane. Use uniform loop bounds and control flow. Select lane-dependent values with arithmetic masks or explicitly change `SIMTMASK` for side effects, then restore `0xff` before a warp command. In particular, suppress masked tail stores, keep lane-specific maxima and rank replacement branchless, and broadcast a selected ID before using it in a uniform DXA request. Audit the generated instructions, including compiler-generated branches, register-window clobbers, stack depth and spills. Materialize constants in registers or load them from mapped data. I-RAM has no LSU port. Reserve separate lane-private DDR stacks for full workloads and include their traffic. The reduced [E14 image](verification.md#e14) uses its own SMEM stacks.
+Both comparison arms run the same consumer. The [SIMT core](../../rtl/openbpu4/baseline/openbpu4_simt_core.sv) takes one branch decision from the first active lane. Use uniform loop bounds and control flow. Select lane-dependent values with arithmetic masks or explicitly change `SIMTMASK` for side effects, then restore `0xff` before a warp command. In particular, suppress masked tail stores, keep lane-specific maxima and rank replacement branchless, and broadcast a selected ID before using it in a uniform DXA request. Audit the generated instructions, including compiler-generated branches, register-window clobbers, stack depth and spills. Materialize constants in registers or load them from mapped data. I-RAM has no LSU port. Reserve separate lane-private DDR stacks for full workloads and include their traffic.
 
 Warp 0 owns the attention DXA, MMA and window instructions. The [executable native CSA producer](#44-executable-csa-schedule) distributes its result windows across warps. The [FP schedule](analysis.md#scalar-service) uses one warp with independent register chains. Up to eight FP operations can be outstanding, including pending GPR destinations, across the whole core. Consume a given result only after its writeback. The scoreboard includes FP sources and destinations and reserves the low FPRs against conflicting `LD16` and `ST16`. Preserve these interlocks in both builds. On U250 each divide uses eight input batches. Allow for the shared request slot when interleaving conversion or FMA work with normalization. Flags accumulate for the issuing warp and masked-off lanes do not contribute. FP control/status accesses and `END_WARP` wait for older FP work in that warp.
 
 Use 128 B aligned panels, `elem_log2=0`, byte coordinates aligned to 64 B, `L=bytes/128` in 1..512, `T=extent/64 ≥ 2L` and `off/64 + 2L ≤ T`. Bind one or several disjoint copies to a fresh panel phase. Issue `ARRIVE_EXPECT_TX(s,total_bytes)` once before the batch, then the bound copies. Join on the old phase before reading. Keep a batch below `2^24` bytes and check each status. A rejected copy after an expectation is a kernel failure. Do not park on the unfulfilled phase. For these byte copies encode `DXA_DESC(base, desc | L<<6 | T<<16)` and `DXA_ISSUE_1D(dst | desc<<16 | slot<<19 | 1<<23, off)` with 64-bit unsigned arithmetic. Use `desc=0..7`, a 64 B aligned physical base, a 32-bit burst count `T`, and require the whole described extent inside DDR and `dst+128L ≤ 65536` inside SMEM. The [DXA](../../rtl/openbpu4/baseline/openbpu4_dxa_engine.sv) snapshots a valid descriptor on issue. Its eight-slot FIFO feeds four active jobs, with four 128 B line buffers and eight 64 B tags. It debits one whole transfer after the last acknowledged SMEM write. Never overwrite a live panel or rely on write order between jobs.
 
-Use the [eight-lane MMA encoding](../openbpu4/supported_instructions.md) and [baseline command helper](../../integration/openbpu4/baseline/msa/kernel.cpp). The older [32-lane header](../../integration/openbpu4/include/openbpu4.h) supplies window and word-conversion helpers for E14, but its MMA wrappers use incompatible encodings. For SMEM A, let `cell(rg,col) = (rg<<9) | col` and form the following fields in unsigned 64-bit registers. D starts on a four-column boundary and fits in 512 columns. A and B each start on a 128 B boundary and fit in SMEM.
+Use the [eight-lane MMA encoding](../openbpu4/supported_instructions.md). For SMEM A, let `cell(rg,col) = (rg<<9) | col` and form the following fields in unsigned 64-bit registers. D starts on a four-column boundary and fits in 512 columns. A and B each start on a 128 B boundary and fit in SMEM.
 
 ```text
 rs1 = A | (cell(d_rg,d_col) << 24) | (cell(sa_rg,sa_col) << 40)
@@ -178,26 +176,8 @@ For the maximum pass retain eight partial maxima in `f16..f23` while processing 
 
 This is a possible allocation for the modeled loops. Validate compiler allocation, constant materialization, scratch traffic and spills before comparing timings. Reusing a register after its last read respects the captured request even when backend acceptance is delayed.
 
-### 4.1 M3 MSA attention
-
-Process one query and one KV stream at a time, in ascending selected-block order. Map 16 attention heads to two eight-row groups `h=0,1`, lane `r` owning head `8h+r`. Use D=128, eight 16-feature chunks `k` and four 32-token panels `a`. Within a panel let `z=0,1` choose 16 tokens and `n=0..3` choose 32 output features.
-
-| Storage | Byte address or TMEM columns | Use |
-| --- | --- | --- |
-| SMEM Q | `256(8h+k)` | 4 KiB, loaded once per query and stream |
-| SMEM probability | `0x1000 + 256(8h+2a+z)` | 4 KiB, rebuilt per block |
-| SMEM panel `p` | `0x2000 + 8192p`, `p=0,1` | Alternate free panels. QK B adds `1024k`, PV B adds `1024(4z+n)`. |
-| SMEM running numerator | `0x6000 + 4(16d+8h+r)` | 8 KiB for `d=0..127`, dimension-major to avoid lane conflicts |
-| SMEM scalar scratch | `[0x8000,0x9000)` | Per-head maxima, denominators and temporary scale factors |
-| TMEM `rg=h` | `[0,128)` then `[128,256)` | QK D at `32a`, PV D at `128+32n` |
-
-For logical block `b`, K and V use separate contiguous DDR planes, each with panel base `plane + 32768b + 8192a`. The offsets within each match SMEM. The K panel stores 32 columns (tokens) for each `k`. The V panel stores 32 columns (features) for each `(z,n)`. Each copy is 64 DXA lines. Fetch all four K panels, issuing `2 × 8` M8N32K16 per panel. Copy the next panel into the alternate slot while computing. Wait before reusing either. Apply `1/sqrt(128)` in FP32 and exclude future logits before maxima and exponentials. Allocate the full forced block and zero-fill unpublished K and V. Do not count masked entries in the denominator.
-
-Use two passes of 16 aligned windows apiece per block across both groups, first for the maximum `m` and second for `x_t = stable_exp(logit_t−m)` and `s = sum x_t`. Sum **unrounded FP32** in token order per head. Store `BF16(x_t)` for PV, zero for masked entries. Use round-to-nearest-even on BF16 conversion. Store adjacent pairs per lane, then `FENCE.ASYNC.SMEM` before the first PV. Load four V panels and issue `2 × 2 × 4` M8N32K16 each. Accumulate QK in increasing `k` and PV in increasing `2a+z`. Read 16 output windows and form `y = BF16(PV/s)` per dimension. Use the [stable exponential](../../integration/vortex/msa/stable_exp.h) and binary32 RN for scalar work. Preserve its explicit fused steps, undershoot cutoff and gradual underflow in the power-of-two rescaling. Implement lane-dependent exceptional cases by selection. The E14 normal-range shortcut does not cover general logits. Preserve these rounding points in both arms.
-
-Combine blocks in ID order. Initialize the running peak, denominator and numerator from the first block with `M=m, Z=s, Y[d]=s × y[d]`. For each later block use `m' = max(M,m)`, `a = stable_exp(M−m')` and `b = s × stable_exp(m−m')`. Update `Y[d] = a × Y[d] + b × y[d]`, `Z = a × Z + b` and `M = m'`. Round each written multiply, add and divide separately, with no extra contraction. Store `BF16(Y[d]/Z)`. This implements blockwise normalization. The E14 two-block check uses the explicit two-mass formula in the [fixture plan](verification.md#e14) to avoid reassociating its first numerator.
-
-### 4.2 CSA attention
+<a id="42-csa-attention"></a>
+### 4.1 CSA attention
 
 Use separate paged local and compressed BF16 KV pools, width 512, the same vector for K and V. For logical `x` use `physical = 64 × map[floor(x/64)] + (x mod 64)` and `address = base + 1024 × physical` with that pool's map and base. Software validates table bounds, allocation and request isolation. Gather the local original positions `[max(0,q−127),q]` first and then the live global list. Preserve domain and order even if two logical numbers match. Use 16-entry panels. Pad the **combined** stream to a multiple of 16 with zero vectors and masked logits. Never translate padding. A full query has 640 vectors. For a partial final panel, expect only `1024 × live` bytes and issue only those copies. Zero-fill the other slots locally before use.
 
@@ -213,7 +193,7 @@ Process 16 heads at a time, four batches. Use `h=0,1` for the two groups in a ba
 | TMEM QK | `rg=2h+floor(j/32)`, `col=16(j mod 32)`. Up to 640 logits/head. |
 | TMEM PV | After final logit reads, reuse `rg=h`, `col=32n`, `n=0..15`. |
 
-For QK pack `B+32t+2i` from raw byte `1024t+2(16k+i)`, `i=0..15`. For each `k` issue two M8N16K16, one per `h`. Materialize all logits before overwriting Q. Compute one stable softmax over the live concatenation **and** one FP32 sink logit per head. Use FP32 scale `1/sqrt(512)`, unrounded FP32 exponentials and sums in sequence order with sink last, including the sink in the maximum. Two logit passes suffice by storing unnormalized FP32 exponentials back to their TMEM cells with `ST16` on pass two. Read those cells once more to write BF16 normalized probabilities. Use the same stable exponential and BF16 rounding rules as MSA. The sink has no V. Require finite inputs and a positive normalizer. For the revision 1 matched software control, use this binary32 implementation of base-two LSE `(m + ln(s))/ln(2)` in both arms. Extract the exponent `e` and significand `u` of `s = 2^e u` with `1 ≤ u < 2`. At least one maximum contributes exactly one. Use RN for each arithmetic operation and constant, with only the explicit FMA fused. Report LSE error against an independent dense calculation.
+For QK pack `B+32t+2i` from raw byte `1024t+2(16k+i)`, `i=0..15`. For each `k` issue two M8N16K16, one per `h`. Materialize all logits before overwriting Q. Compute one stable softmax over the live concatenation **and** one FP32 sink logit per head. Use FP32 scale `1/sqrt(512)`, unrounded FP32 exponentials and sums in sequence order with sink last, including the sink in the maximum. Two logit passes suffice by storing unnormalized FP32 exponentials back to their TMEM cells with `ST16` on pass two. Read those cells once more to write BF16 normalized probabilities. Use the [stable exponential](../../experiments/level3-rtl/e12-kernel-performance/csa/stable_exp.h) and round-to-nearest-even on BF16 conversion. The sink has no V. Require finite inputs and a positive normalizer. For the revision 1 matched software control, use this binary32 implementation of base-two LSE `(m + ln(s))/ln(2)` in both arms. Extract the exponent `e` and significand `u` of `s = 2^e u` with `1 ≤ u < 2`. At least one maximum contributes exactly one. Use RN for each arithmetic operation and constant, with only the explicit FMA fused. Report LSE error against an independent dense calculation.
 
 ```text
 x = (u - 1) / (u + 1)
@@ -231,21 +211,21 @@ For PV repeat the same gathers in the same order. Fence all normalized probabili
 
 ### Output stores for both consumers
 
-Use separate 64 B aligned output arrays per query and stream or head batch. In a 16-head batch of width `D`, store the BF16 pair for dimensions `2u,2u+1` of head `8h+r` in one u32 at byte `64u + 32h + 4r`. The lower dimension is in bits 15..0. Each eight-lane store touches one 32 B half-line. Emit a run of consecutive `u` for group `h=0` before revisiting those lines for `h=1`. One aligned 16-column output window already supplies eight such pairs. For CSA store eight FP32 LSE values per group at offset `32h + 4r` in a separate line, with the first group before BF16 output and the second after. The [write tracker](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) blocks a same-line successor through B. Respect stalls even if the L1D accepts a younger instruction. Consumers needing a different order must pay for the conversion. The E14 record has its own fixed layout.
+Use separate 64 B aligned output arrays per query and head batch. In a 16-head batch of width `D`, store the BF16 pair for dimensions `2u,2u+1` of head `8h+r` in one u32 at byte `64u + 32h + 4r`. The lower dimension is in bits 15..0. Each eight-lane store touches one 32 B half-line. Emit a run of consecutive `u` for group `h=0` before revisiting those lines for `h=1`. One aligned 16-column output window already supplies eight such pairs. Store eight FP32 LSE values per group at offset `32h + 4r` in a separate line, with the first group before BF16 output and the second after. The [write tracker](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) blocks a same-line successor through B. Respect stalls even if the L1D accepts a younger instruction. Consumers needing a different order must pay for the conversion.
 
-### 4.3 Matched native scoring control
+<a id="43-matched-native-scoring-control"></a>
+### 4.2 Matched native scoring control
 
-This is the analytical reference schedule. For the running CSA software and its ablations, use [section 4.4](#44-executable-csa-schedule).
+This is the analytical reference schedule. For the running CSA software and its ablations, use [section 4.3](#44-executable-csa-schedule).
 
 For `J=0` synthesize the same empty-history result and skip all index-plane reads. The attention query and local KV are still required. For other jobs use MXFP4 `M8N32K64` on the same Q and Key bytes. Store the eight Q vectors of group `h` in the two A panels at `512h + 256z`. Spread 32 consecutive Keys into the two already packed B panels at `2048a+1024z` relative to a Key buffer. Use `accum=0` for `z=0` and `1` for `z=1`. Tail lanes are safe-zero filled or replicated and ignored. Use unit scale bytes (127) for padding. Send the same real scale bytes to TMEM with aligned `ST16`. Lane `r` writes A scales for vector `8h+r` in columns `128+z` of the group's row group. Lane `r` writes B scales for block-local token `8i+r` (`i=0..15`) in `rg=0`, column `160+16z+i`, low 16 bits per cell. Each 32-Key B tile starts at `sb_col=160+16z+4a`. All D cells are in columns 0..127, disjoint from scale windows.
 
-For MSA set `R=rows` and take `h=0..ceil(R/8)−1` with `rg=h` and four B tiles per block. Stage one 8,704 B block (separate 8,192 B value and 512 B scale transfers) once for **all** row groups. Use two disjoint SMEM buffers starting at `0x2000` and `0x4800`. When the Q scale plane is only 64 B, read it through LSU and initialize the remaining scale cells locally. Use one A-scale window per row group, two shared B-scale windows per block, then `8 ceil(R/8)` commands and as many final `LD16` windows per block. Fold each 16-column window into eight independent partial maxima per lane. Initialize from the first window by comparing columns `i` and `i+8`. Fold the remaining seven windows into those streams, reduce 8 → 4 → 2 → 1, canonicalize zero and keep a lane-local sorted-by-ID list with worst-rank replacement. Reserve `[0x8000,0x9000)` for 32 × 16 rank/ID pairs. Put adjacent rows at adjacent pair addresses for each list position. Score one decode row with the same M8 shape and only one live lane.
-
-For CSA process 128 Keys per block with eight Q groups. Hold 64 Q vectors in the first 4 KiB. Use `rg=h mod 4` and two successive waves of four groups. Reload A scales on reuse and read each wave before overwriting D. Use two B-scale windows per block. Stage 128 × 64 FP32 scores in 32 KiB by reusing `[0x6000,0xe000)`, with **one** Key buffer at `0x2000`. Store `d[head,token]` in token-major order with eight adjacent lanes. Keep weights and A metadata in `[0x1000,0x2000)`. Use `[0x4400,0x5400)` for 512 rank/ID pairs and `[0x5400,0x5c00)` for 256 new ranks. For each token pair use lanes `0..3` and `4..7` respectively. Within each quartet lane `l` accumulates pairs `(8g+2l,8g+2l+1)` for `g=0..7` in the [specified fused order](proposal.md#3-score-and-selection-semantics). Apply `SHFL.BFLY` with `mask=4, c=3` and successive XOR distances 1 and 2, adding each result in binary32. Keep lanes 0 and 4. Interleave four independent token pairs per batch. The four accumulated sums, eight ReLU vectors, two shared weight vectors, four products and four fused terms occupy at most 22 FPRs after the window stores. Use the same reduction order and rounding on both sides. Pad a short last block locally, score full native panels and discard masked lanes. Copy only allocated full 128 B spans, using LSU for a final scale line if necessary.
+Process 128 Keys per block with eight Q groups. Hold 64 Q vectors in the first 4 KiB. Use `rg=h mod 4` and two successive waves of four groups. Reload A scales on reuse and read each wave before overwriting D. Use two B-scale windows per block. Stage 128 × 64 FP32 scores in 32 KiB by reusing `[0x6000,0xe000)`, with **one** Key buffer at `0x2000`. Store `d[head,token]` in token-major order with eight adjacent lanes. Keep weights and A metadata in `[0x1000,0x2000)`. Use `[0x4400,0x5400)` for 512 rank/ID pairs and `[0x5400,0x5c00)` for 256 new ranks. For each token pair use lanes `0..3` and `4..7` respectively. Within each quartet lane `l` accumulates pairs `(8g+2l,8g+2l+1)` for `g=0..7` in the [specified fused order](proposal.md#3-score-and-selection-semantics). Apply `SHFL.BFLY` with `mask=4, c=3` and successive XOR distances 1 and 2, adding each result in binary32. Keep lanes 0 and 4. Interleave four independent token pairs per batch. The four accumulated sums, eight ReLU vectors, two shared weight vectors, four products and four fused terms occupy at most 22 FPRs after the window stores. Use the same reduction order and rounding on both sides. Pad a short last block locally, score full native panels and discard masked lanes. Copy only allocated full 128 B spans, using LSU for a final scale line if necessary.
 
 For native Top-512, merge each consecutive batch of up to 256 live ranks with the retained prefix. Append directly while the combined count fits. Otherwise process eight consecutive ranks per vector in each of eight descending nibble passes. Count only the chosen prefix. Reserve `[0x5c00,0x5e00)` for 16 bins × eight lane-private u32 counters in bin-major order. Lane `r` updates word `8 × bin + r`, avoiding write collisions. Reduce across lanes with XOR shuffles and select the cutoff nibble uniformly. On the final pass count cutoff equals and discard the earliest surplus equals so larger tied IDs survive. Compute lane prefixes for both equals and survivors with `SHFL.UP` at 1, 2 and 4, zeroing the contribution below each distance. Carry totals across vectors, suppress tail lanes and compact survivors in increasing ID order. Read a whole vector before overwriting its retained entries. These controls establish a reproducible comparison schedule. The native sweep must also test better reuse, interleaving and selection.
 
-### 4.4 Executable CSA schedule
+<a id="44-executable-csa-schedule"></a>
+### 4.3 Executable CSA schedule
 
 The [E12 kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/) uses the same physical index planes, score order and tie rule as IDX. Section 4.3 records the earlier cost model for comparison. The executable native path uses 64-Key blocks and a global cutoff. Both native variants and IDX share one linked [BF16 consumer](../../experiments/level3-rtl/e12-kernel-performance/csa/attention.S) at the same PC. Each row sees only its causal prefix. The fixture reserves whole native panels, including neutral padding up to the next 64 entries. When the resident sequence extends past the current query, native may compute unused finite dots in the last panel. The scorer exports only the live prefix to selection. The reference checks every live score. This full-row kernel supports 512 through 32,768 visible compressed entries.
 
@@ -308,4 +288,4 @@ Read score tiles of up to 8,192 entries through DXA into the first 32 KiB of SME
 
 IDX uses barriers 14/15 and alternating result slots. After the current publication, the pipelined control submits the next descriptor before consuming the current list. The serialized control delays that submission until the consumer returns. The owner may reuse the final descriptor word for the current row number only after the snapshot response. Every later submit overwrites all 128 bytes including reserved zeros. The consumer never touches the alternate list or the snapshot region. During native execution the same row word survives the selector and consumer.
 
-Both arms copy the selected IDs to a diagnostic DDR region and execute section 4.2. QK preloads eight doublewords per lane into the register file while both MMAs use the current packed B tile. The next tile's stores wait for the commit phase. PV reads packed pairs and staggers the two lane quartets by eight tokens before the halfword transpose. The kernel fences each completed packed tile before its first consumer. No stack, spills to an implicit memory region, new arithmetic or modified RTL service is assumed.
+Both arms copy the selected IDs to a diagnostic DDR region and execute [section 4.1](#42-csa-attention). QK preloads eight doublewords per lane into the register file while both MMAs use the current packed B tile. The next tile's stores wait for the commit phase. PV reads packed pairs and staggers the two lane quartets by eight tokens before the halfword transpose. The kernel fences each completed packed tile before its first consumer. No stack, spills to an implicit memory region, new arithmetic or modified RTL service is assumed.

@@ -20,7 +20,7 @@ See the [architecture](../proposal.md), [instruction contract](../supported_inst
 | `ddr_bytes_i` | Input | `64` bits | [Cluster top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#memory-map) | Static DDR aperture size (`16 MiB .. 4 GiB`, `64 B`-aligned); checked in `65`-bit non-wrapping span arithmetic during descriptor validation. |
 | `idx_probe_req` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | `1`-cycle pulse from Visit 1 RR when `!probe_valid_q && !idx_busy_i`; initiates row-`511` SMEM descriptor snapshot read. |
 | `idx_probe_done` | Output | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | Held level asserted once the `1,024`-bit descriptor snapshot is captured and widened validation completes, until `idx_start_valid` or `idx_probe_abort`. |
-| `idx_probe_ok` | Output | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | Held level valid with `idx_probe_done`; `1` iff version, mode, rows, `q0`, `C`, reserved zero bytes, `J=0` zero-base rule, and `65`-bit DDR spans pass. |
+| `idx_probe_ok` | Output | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | Held level valid with `idx_probe_done`; `1` iff version (`1`), mode (`1`), rows (`1`), `q0` (`+1 <= 524,288`), `C` (`<= 131,072`), reserved zero bytes (`0`), `J=0` zero-base rule, and `65`-bit DDR spans pass. |
 | `idx_start_valid` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | `1`-cycle pulse on Visit 2 final decision edge when `idx_probe_ok && idx_claimable_i[slot] && (bar_parity_i[slot] == parity)`; promotes probe snapshot to active job. |
 | `idx_start` | Input | [idx_start_t](#idx-types) (`9` bits) | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | Sampled on `idx_start_valid == 1'b1` (`{wid:3, slot:4, dest:1, parity:1}`). |
 | `idx_probe_abort` | Input | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#admission-order) | `1`-cycle pulse on Visit 2 rejection; discards the `1,024`-bit probe snapshot with zero scan, L2, SMEM write, or barrier mutation. |
@@ -52,24 +52,24 @@ flowchart TB
     CTRL -->|"idx_err_valid_o (code 8), idx_fault_info_o (57b)"| CLU["openbpu4_core_top / openbpu4_cluster_top"]
 
     subgraph IDX["openbpu4_idx_top (DOT_P, enabled branch)"]
-        CTRL["openbpu4_idx_ctrl (1,024b probe, 351b job_cfg, 57b fault)"]
+        CTRL["openbpu4_idx_ctrl (1,024b probe, 326b job_cfg, 57b fault)"]
         FETCH["openbpu4_idx_fetch (4 tags, 106 x 512b Operand SRAM)"]
         ISSUE["openbpu4_idx_issue (Q/B latches, 16*DOT_P partials, masks)"]
-        REDUCE["openbpu4_idx_reduce (MSA max banks, P/2 FMA + 1 add)"]
+        REDUCE["openbpu4_idx_reduce (2x16 hi banks, P/2 FMA + 1 add)"]
         SELECT["openbpu4_idx_select (512 x 64b W, 512 x 32b Rank, 16-bin radix)"]
 
-        CTRL -->|"job_cfg (351b), grp_fetch_req (22b)"| FETCH
-        CTRL -->|"job_cfg (351b), grp_exec_cfg (22b)"| ISSUE
-        CTRL -->|"job_cfg (351b), grp_exec_cfg (22b)"| REDUCE
-        CTRL -->|"job_cfg (351b), csa_rsv (37b), exp_row_start"| SELECT
+        CTRL -->|"job_cfg (326b), grp_fetch_req (22b)"| FETCH
+        CTRL -->|"grp_exec_cfg (22b)"| ISSUE
+        CTRL -->|"job_cfg (326b), grp_exec_cfg (22b)"| REDUCE
+        CTRL -->|"job_cfg (326b), csa_rsv (37b), exp_row_start"| SELECT
         FETCH -->|"setup/slot ready, slot busy"| CTRL
         FETCH <-->|"op_sram_rd (7b -> 512b at a+1)"| ISSUE
         ISSUE -->|"dot_rsp (17+33*DOT_P), hi_bank_alloc"| REDUCE
         REDUCE -->|"hi_bank_free (2b)"| ISSUE
         REDUCE -->|"slot_release (2b)"| FETCH
         ISSUE -->|"issue_num_fault (26b)"| CTRL
-        REDUCE -->|"reduce_num_fault (26b), msa_bank_free (2b)"| CTRL
-        REDUCE -->|"msa_blk_ready (19b), csa_rank_wr (32b)"| SELECT
+        REDUCE -->|"reduce_num_fault (26b)"| CTRL
+        REDUCE -->|"csa_rank_wr (32b)"| SELECT
         SELECT -->|"exp_word (32b), select_drained_o"| CTRL
     CTRL & FETCH & ISSUE & SELECT -->|"CTA counters, stall and timestamp events"| PERF["Indexer performance counters"]
     end
@@ -105,19 +105,18 @@ All shared and internal packed structs order fields strictly **high to low (`MSB
 | `dot_fp4_beat_t` | `tag` (`17`), `a` (`DOT_P × 256`), `b` (`256`), `sa` (`DOT_P × 16`), `sb` (`16`), `c` (`DOT_P × 32`) | `17, 256*DOT_P, 256, 16*DOT_P, 16, 32*DOT_P` | `289 + 304*DOT_P` (`897` @ `P=2`, `1,505` @ `P=4`) | `openbpu4_idx_issue` -> `openbpu4_tensor` -> `openbpu4_tc_dot_array` |
 | `idx_fp4_rsp_t` | `tag` (`idx_dot_tag_t`), `data` (`DOT_P × 32`) | `17, 32*DOT_P` | `17 + 32*DOT_P` (`81` @ `P=2`, `145` @ `P=4`) | `openbpu4_tc_dot_array` -> `openbpu4_tensor` -> `openbpu4_idx_issue` |
 | `idx_fault_info_t` | `cookie`, `group`, `lane`, `field` (`0=Qs, 1=Ks, 2=wt, 3=dot, 4=red`) | `32, 16, 6, 3` | `57` | `openbpu4_idx_ctrl` -> `core_top` -> `cluster_top` -> `u250_wrapper` |
-| `idx_job_cfg_t` | `mode` (`0=MSA,1=CSA,2=E14`), `rows` (`1..32`), `last_chunk` (`ceil(U/DOT_P)-1`), `forced_block` (MSA `floor(q0/128)`, CSA 0, E14 2), `total_groups` (`ceil(J/16)`), `live_keys_j` (`J`), `qval_line`, `qscale_line`, `weight_line`, `kval_line`, `kscale_line` | `2, 6, 5, 12, 16, 20, 58, 58, 58, 58, 58` | `351` | `openbpu4_idx_ctrl` -> `fetch`, `issue`, `reduce`, `select` |
-| `idx_grp_req_t` | `group` (`0..32,759`), `slot` (`0..1`), `live` (`1..16`) | `16, 1, 5` | `22` | `openbpu4_idx_ctrl` -> `fetch`, `issue`, `reduce` |
+| `idx_job_cfg_t` | `total_groups` (`ceil(J/16)`), `live_keys_j` (`J`), `qval_line`, `qscale_line`, `weight_line`, `kval_line`, `kscale_line` | `16, 20, 58, 58, 58, 58, 58` | `326` | `openbpu4_idx_ctrl` -> `fetch`, `reduce`, `select` |
+| `idx_grp_req_t` | `group` (`0..8,191`), `slot` (`0..1`), `live` (`1..16`) | `16, 1, 5` | `22` | `openbpu4_idx_ctrl` -> `fetch`, `issue`, `reduce` |
 | `idx_dot_chk_rsp_t` | `tag` (`idx_dot_tag_t`), `mask` (`DOT_P` live lanes), `data` (`DOT_P × 32`) | `17, DOT_P, 32*DOT_P` | `17 + 33*DOT_P` (`83` @ `P=2`, `149` @ `P=4`) | `openbpu4_idx_issue` -> `openbpu4_idx_reduce` |
 | `idx_num_fault_t` | `valid`, `group`, `lane` (`0..63`), `field` (`0..4`) | `1, 16, 6, 3` | `26` | `openbpu4_idx_issue` / `openbpu4_idx_reduce` -> `openbpu4_idx_ctrl` |
-| `idx_msa_blk_t` | `block` (`0..4,095`), `bank` (`0..1`), `rows` (`1..32`) | `12, 1, 6` | `19` | `openbpu4_idx_reduce` -> `openbpu4_idx_select` |
 | `idx_csa_rsv_t` | `base_id` (`0..131,071`), `count` (`1..16`) | `32, 5` | `37` | `openbpu4_idx_ctrl` -> `openbpu4_idx_select` |
 
-- **Internal `idx_job_cfg_t` derivations:** `openbpu4_idx_ctrl` populates `forced_block = (mode == 2'd1) ? 12'd0 : ((mode == 2'd2) ? 12'd2 : q0[18:7])` (since `q0 + rows <= 524,288` gives `floor(q0 / 128) = q0[18:7]`) and `last_chunk = 5'((U - 7'd1) >> $clog2(DOT_P))` (leaving `dest:1` and `cookie:32` inside `openbpu4_idx_ctrl`), while downstream control bounds derive cleanly from `idx_job_cfg_t`: `j_empty = (total_groups == 16'd0)`, `qval_lines = (mode == 2'd1) ? 7'd64 : (8 * ceil(rows/8))`, `qscale_lines = (mode == 2'd2) ? 3'd0 : ((mode == 2'd1) ? 3'd4 : ceil(rows/16))`, and `weight_lines = (mode == 2'd1) ? 3'd4 : 3'd0`.
+- **Internal `idx_job_cfg_t` derivations:** `openbpu4_idx_ctrl` retains `dest:1` and `cookie:32` locally, while downstream control derives CSA emptiness (`j_empty = (total_groups == 16'd0)`) directly from `idx_job_cfg_t` with fixed CSA Setup line counts (`64` `qval`, `4` `qscale`, `4` `weight` = `72` lines when `live_keys_j > 0`).
 - **Internal `openbpu4_idx_*` interconnect contract:**
-  - `ctrl` sequences Setup (bypassed when `total_groups == 16'd0`), issues `grp_fetch_req` (`idx_grp_req_t`, `22` bits) per `16`-Key group to `fetch` (and for CSA reserves `{base_id, count}` via `csa_rsv` `idx_csa_rsv_t`, `37` bits, into `select`), starts group execution on `issue` and `reduce` via `grp_exec_start`/`grp_exec_cfg` (`22` bits), and streams result words (`exp_word_valid/idx/data` `32` bits/cycle from `select` on `exp_row_start`/`exp_row_idx`) to SMEM in `128 B` rows, firing `idx_arrive_valid` on the final row's ACK edge `e_ack`.
+  - `ctrl` sequences Setup (bypassed when `total_groups == 16'd0`), issues `grp_fetch_req` (`idx_grp_req_t`, `22` bits) per `16`-Key group to `fetch` (and reserves `{base_id, count}` via `csa_rsv` `idx_csa_rsv_t`, `37` bits, into `select`), starts group execution on `issue` and `reduce` via `grp_exec_start`/`grp_exec_cfg` (`22` bits), and streams result words (`exp_word_valid/idx/data` `32` bits/cycle from `select` on `exp_row_start`/`exp_row_idx`) to SMEM in `128 B` rows, firing `idx_arrive_valid` on the final row's ACK edge `e_ack`.
   - `fetch` drives `setup_ready_o`, `slot_ready_o[1:0]`, and `slot_busy_o[1:0]`, and services `issue`'s `1`-read/cycle Operand SRAM port (`op_sram_rd_en/addr[6:0]` at `a`, `512`-bit `op_sram_rd_data_o` at `a + 1`, usable at `a + 2`).
   - `issue` checks bank availability before offering CSA beat 16, then transfers the bank and weights to `reduce` on the committed fire. It tests live scale and weight candidates on [`would_fire`](openbpu4_idx_issue.md#live-fault-checks) and forwards due `l + 5` responses with tag-derived masks to `reduce`. Both detection paths remain independent of abort.
-  - `reduce` checks live `dot` (`field = 3`) and `reduction` (`field = 4`) outputs on capture (`reduce_num_fault_o`, resolved alongside `issue_num_fault_o` in `ctrl` by lowest `(group, lane, field)`), pulses `grp_exec_done_o` to `ctrl` and `slot_release_o[1:0]` to `fetch` on group completion (freeing the Key slot at `e + 1`), drives `msa_bank_free[1:0]` (`2` bits) to `ctrl` and hands off `msa_blk_ready` (`idx_msa_blk_t`, 19 bits) to `select` at `e + 1` for a block-ending group only, and streams ordered `32`-bit unsigned CSA ranks (`csa_rank_wr_valid/last_grp/data`) into `select`'s reserved Rank SRAM region. The MSA bank remains frozen until `select` pulses `msa_bank_rel_o` on its final row update. Reuse starts one edge after that pulse.
+  - `reduce` checks live `dot` (`field = 3`) and `reduction` (`field = 4`) outputs on capture (`reduce_num_fault_o`, resolved alongside `issue_num_fault_o` in `ctrl` by lowest `(group, lane, field)`), pulses `grp_exec_done_o` to `ctrl` and `slot_release_o[1:0]` to `fetch` on group completion (freeing the Key slot at `e + 1`), and streams ordered `32`-bit unsigned CSA ranks (`csa_rank_wr_valid/last_grp/data`) into `select`'s reserved Rank SRAM region.
 
 <a id="enable-idx-delta"></a>
 
@@ -343,16 +342,14 @@ All IDX deltas use the same native FP configuration as the disabled build at tha
 | High ping-pong banks + weight snapshots (`2×16×DOT_P×4 B + 2×DOT_P×4 B`) | `openbpu4_idx_reduce` | `136 * DOT_P` | `2,176` | `4,352` |
 | Odd & fused term registers (`2 × 16 × (DOT_P/2) × 4 B`) | `openbpu4_idx_reduce` | `64 * DOT_P` | `1,024` | `2,048` |
 | B operand & scale latches (`2 × 64 B` B pair + `64 B` Key scale) | `openbpu4_idx_issue` | `192` | `1,536` | `1,536` |
-| MSA block maxima (`2 × 32 × 4 B`) | `openbpu4_idx_reduce` | `256` | `2,048` | `2,048` |
-| CSA lane sums (`16 × 4 × 4 B`) | `openbpu4_idx_reduce` | `256` | `2,048` | `2,048` |
+| CSA lane-sum accumulator array (`16 × 4 × 4 B`) | `openbpu4_idx_reduce` | `256` | `2,048` | `2,048` |
 | Probe/job descriptor snapshot (`1,024b`) | `openbpu4_idx_ctrl` | `128` | `1,024` | `1,024` |
 | Output SMEM export row buffer (`1,024b`) | `openbpu4_idx_ctrl` | `128` | `1,024` | `1,024` |
 | L2 reply payload capture (`512b`) | `openbpu4_l2_cache` (per-core `idx_data_q[c]`) | `64` | `512` | `512` |
 | Radix histogram counters (`16 × 10b`) | `openbpu4_idx_select` | `20` | `160` | `160` |
-| **Unshared total (`408*DOT_P + 1,044 B`)** | `openbpu4_idx_*` + `idx_data_q[c]` | **`408*DOT_P + 1,044`** | **`14,880`** (`1,860 B`) | **`21,408`** (`2,676 B`) |
-| **Shared `64 × 32b` array (`408*DOT_P + 788 B`)** | Shares MSA maxima & CSA lane sums | **`408*DOT_P + 788`** | **`12,832`** (`1,604 B`) | **`19,360`** (`2,420 B`) |
+| **Total named FF payload (`408*DOT_P + 788 B`)** | `openbpu4_idx_*` + `idx_data_q[c]` | **`408*DOT_P + 788`** | **`12,832`** (`1,604 B`) | **`19,360`** (`2,420 B`) |
 
-- Sharing one `64 × 32`-bit FF array between mutually exclusive MSA maxima (`256 B`) and CSA lane sums (`256 B`) saves **`2,048` FFs/core** (**`4,096` FFs** across 2 FPGA cores) with zero cycle-timing change; control FSMs, tags, FP pipelines (`P/2` II-1 multiply/FMA + `1` adder, planning estimate `P` DSP multipliers/core), and counters add logic outside named payload FFs.
+- Control FSMs, tags, FP pipelines (`P/2` II-1 multiply/FMA + `1` adder, planning estimate `P` DSP multipliers/core), and counters add logic outside named payload FFs (`64 × 32`-bit CSA accumulator array = `256 B`).
 
 #### Synthesizable E12/E14 counters and timestamps (`idx_perf_o` & Cluster L2)
 
@@ -362,7 +359,7 @@ All IDX deltas use the same native FP configuration as the disabled build at tha
 | --- | --- | --- |
 | `[2182:1799]` | `idx_submit_accept_cnt`, `idx_submit_reject_cnt`, `idx_rd_req_cnt`, `idx_rd_rsp_cnt`, `idx_rd_req_bytes`, `idx_rd_bytes` | Use the controller's accept count. Add the count of `idx_step1_reject_i` pulses to its Visit 2 reject count. Count request and reply fires separately and take byte totals from fetch in the same order. |
 | `[1798:1479]` | `idx_k64_beat_cnt`, `idx_k64_useful_lane_cnt`, `native_k16_beat_cnt`, `native_k64_beat_cnt`, `simul_k16_idx_k64_cnt` | Use the issuer's fire and useful-lane counts. Count `native_k16_fire_i`, `native_k64_fire_i` and `native_k16_fire_i && idx_fp4_beat.fire` independently. |
-| `[1478:1095]` | `idx_groups_cnt`, `idx_csa_regions_cnt`, `idx_winners_cnt`, `idx_smem_wr_cnt`, `idx_smem_wr_ack_cnt`, `idx_arrive_cnt` | Use the controller's group, write, ACK and arrival counts and the selector's `csa_regions_done` and `winner_count`. Count retained winners once at first row start, excluding forced IDs, diagnostics and padding. |
+| `[1478:1095]` | `idx_groups_cnt`, `idx_csa_regions_cnt`, `idx_winners_cnt`, `idx_smem_wr_cnt`, `idx_smem_wr_ack_cnt`, `idx_arrive_cnt` | Use the controller's group, write, ACK and arrival counts and the selector's `csa_regions_done` and `winner_count`. Count retained winners once at first row start, excluding padding. |
 | `[1094:647]` | `stall_no_tag_cnt`, `stall_l2_wait_cnt`, `stall_missing_op_cnt`, `stall_native_prio_cnt`, `stall_reduce_select_cnt`, `stall_smem_grant_cnt`, `stall_no_slot_cnt` | Increment only the first matching stall reason in this order. |
 | `[646:7]` | `ts_idx_admit`, `ts_first_key_rsp`, `ts_last_key_rsp`, `ts_first_dot_issue`, `ts_last_dot_issue`, `ts_last_sel_close`, `ts_last_sel_merge`, `ts_last_smem_grant`, `ts_last_smem_ack`, `ts_barrier_wake` | Sample `idx_start_valid`, `key_rsp_o`, `idx_fp4_beat.fire`, `sel_close_o`, `sel_merge_o`, `idx_smem_wr.fire`, `idx_smem_wr_ack_valid` and `idx_waiter_wake_i`. Keep first and last values separately where specified. |
 | `[6:0]` | `stall_reason_mask` | Same-edge reasons in counter order with the highest priority at bit 6. All applicable bits may be set. |
@@ -382,7 +379,7 @@ The [native counters](../../../rtl/openbpu4/baseline/openbpu4_counters.sv) remai
 
 Use the same ownership rules for IDX.
 
-1. **Run.** In `idx_top` accumulate each of the 24 deltas independently modulo `2^64` on every `rst_n` edge, including before and between CTAs. Use each committed event once. Use `idx_step1_reject_i || idx_probe_abort` for rejection, `64` bytes per request or response fire, `useful_lanes_inc_o[2:0]` for useful lanes, `sel_merge_o && job_cfg.mode==1` for CSA regions and `sel_winners_o[9:0]` for winners. Zero-extend increments. Raw stall masks and event pulses remain available outside CTAs. Clear `idx_totals_o` only on platform reset or launch. Never add a snapshot to it.
+1. **Run.** In `idx_top` accumulate each of the 24 deltas independently modulo `2^64` on every `rst_n` edge, including before and between CTAs. Use each committed event once. Use `idx_step1_reject_i || idx_probe_abort` for rejection, `64` bytes per request or response fire, `useful_lanes_inc_o[2:0]` for useful lanes, `sel_merge_o` for CSA regions and `sel_winners_o[9:0]` for winners. Zero-extend increments. Raw stall masks and event pulses remain available outside CTAs. Clear `idx_totals_o` only on platform reset or launch. Never add a snapshot to it.
 2. **CTA.** Count only while pre-edge `cta_active_i` is high, from the edge after successful `START_WARP` through release, including drain. Take local submodule counts directly for matching fields and maintain the remaining live fields at top. On release all IDX events must already be zero. In cluster, when `core_rst_n && perf_release[c]`, capture `idx_perf_o[c][2182:7]` once into `idx_snapshot_o[c]` as the local sources clear. Route `perf_release` from `cta_close_ack` in core (same pulse as `cta_clear`), independent of the already accumulated native release count. A fault discards unfinished live state, leaving earlier run increments and the prior snapshot intact.
 3. **Timestamps.** Use a 64-bit launch clock, first execution edge 1, advancing across CTA boundaries. Clear the ten live fields on CTA clear. Only an in-CTA admission sets `ts_idx_admit`, clearing the other nine. Record events for that job through its arrival, with zero for absent events such as a wake without a parked waiter. Keep the latest job until the next admission or release. Before an in-CTA admission all fields stay zero, even if an operation started between CTAs. Trace every job in simulation for overlap analysis.
 4. **Plumbing.** Pass `idx_perf_o` and `idx_totals_o` through async and core. Expose packed per-core totals (1,536 bits/core) and snapshots (2,176 bits/core) from cluster to wrapper, plus `l2_idx_perf_o` (13 × 64 = 832 shared bits from L2, first CSR field most significant) and the winning fault tuple. The launch reset clears saved snapshots and totals outside core reset. Disabled outputs are zero. These banks add 3,712 saved or cumulative bits per core plus the live sources, shared counters and control. Exclude them from the payload estimates above.
@@ -410,11 +407,11 @@ Check the following at rising edges in addition to the existing native assertion
 
 | Submodule | Instances | Connections and parent control |
 | --- | ---: | --- |
-| [openbpu4_idx_ctrl](openbpu4_idx_ctrl.md) | `1` | Owns `1,024`-bit probe snapshot, ABI/65-bit span validation, `351`-bit `idx_job_cfg_t`, group sequencer, empty bypass, SMEM row `511` read & `0xe000` export FSM, `idx_arrive_valid` on `e_ack`, and `57`-bit `idx_fault_info_o` latch. |
+| [openbpu4_idx_ctrl](openbpu4_idx_ctrl.md) | `1` | Owns `1,024`-bit probe snapshot, ABI/65-bit span validation, `326`-bit `idx_job_cfg_t`, group sequencer, empty bypass, SMEM row `511` read & `0xe000` export FSM, `idx_arrive_valid` on `e_ack`, and `57`-bit `idx_fault_info_o` latch. |
 | [openbpu4_idx_fetch](openbpu4_idx_fetch.md) | `1` | Owns `4`-tag `idx_rd_req`/`idx_rd_rsp` L2 client, Q/Key plane cursor, `106 × 512`-bit `1R1W` Operand SRAM (`6,784 B`), and per-slot presence/release tracking. |
-| [openbpu4_idx_issue](openbpu4_idx_issue.md) | `1` | Owns Operand SRAM read scheduler, Q/B/scale latches, `16 × DOT_P` low-half partials, live `Q scale`/`K scale`/`weight` finite checks (`field = 0,1,2`), `idx_fp4_beat` offer, and `l + 5` `idx_fp4_rsp` dispatch (`idx_dot_chk_rsp_t`). |
-| [openbpu4_idx_reduce](openbpu4_idx_reduce.md) | `1` | Owns `2 × 32` MSA max banks, `2 × 16 × DOT_P` CSA high banks & weight snapshots, `DOT_P/2` II-1 multiply/FMA + `1` FP32 adder (`7`-cycle RNE pipe), live `dot`/`reduction` finite checks (`field = 3,4`), and CSA rank stream. |
-| [openbpu4_idx_select](openbpu4_idx_select.md) | `1` | Owns `512 × 64`-bit `1R1W` Winner SRAM `W` (`4,096 B`), `512 × 32`-bit `1R1W` Rank SRAM (`2,048 B`), MSA replacement/forced-block append, 16-bin radix CSA merge, and E14 diagnostic formatting. |
+| [openbpu4_idx_issue](openbpu4_idx_issue.md) | `1` | Owns Operand SRAM reader, Q/B/scale latches, `16 × DOT_P` low-half partials, live `Q scale`/`K scale`/`weight` finite checks (`field = 0,1,2`), `idx_fp4_beat` offer, and `l + 5` `idx_fp4_rsp` dispatch (`idx_dot_chk_rsp_t`). |
+| [openbpu4_idx_reduce](openbpu4_idx_reduce.md) | `1` | Owns `2 × 16 × DOT_P` CSA high banks & weight snapshots, `64 × 32`-bit accumulator array, `DOT_P/2` II-1 multiply/FMA + `1` FP32 adder (`7`-cycle RNE pipe), live `dot`/`reduction` finite checks (`field = 3,4`), and CSA rank stream. |
+| [openbpu4_idx_select](openbpu4_idx_select.md) | `1` | Owns `512 × 64`-bit `1R1W` Winner SRAM `W` (`4,096 B`), `512 × 32`-bit `1R1W` Rank SRAM (`2,048 B`), direct append, 16-bin radix CSA merge, and export stream. |
 
 <a id="module-index"></a>
 
@@ -430,8 +427,8 @@ Use the six IDX specifications together with the following native contracts. The
 | `openbpu4_idx_ctrl` | [openbpu4_idx_ctrl](openbpu4_idx_ctrl.md) | Probe snapshot, descriptor validator, group/empty control, SMEM export sequencer, barrier arrival, and numeric fault latch. |
 | `openbpu4_idx_fetch` | [openbpu4_idx_fetch](openbpu4_idx_fetch.md) | Ordered DDR plane fetcher, `4`-tag L2 client, and `106 × 512`-bit `1R1W` Operand SRAM (`6,784 B`). |
 | `openbpu4_idx_issue` | [openbpu4_idx_issue](openbpu4_idx_issue.md) | Operand SRAM reader, Q/B/scale latches, low partial buffer, scale/weight fault checks, and `K64` beat issuer. |
-| `openbpu4_idx_reduce` | [openbpu4_idx_reduce](openbpu4_idx_reduce.md) | MSA row-max banks, CSA high ping-pong banks, `DOT_P/2` II-1 multiply/FMA + `1` FP32 adder, and dot/reduction fault checks. |
-| `openbpu4_idx_select` | [openbpu4_idx_select](openbpu4_idx_select.md) | `512 × 64`-bit Winner SRAM `W`, `512 × 32`-bit Rank SRAM, MSA worst-replacement, 16-bin radix CSA merge, and result export stream. |
+| `openbpu4_idx_reduce` | [openbpu4_idx_reduce](openbpu4_idx_reduce.md) | CSA high ping-pong banks, `64 × 32b` accumulator array, `DOT_P/2` II-1 multiply/FMA + `1` FP32 adder, and dot/reduction fault checks. |
+| `openbpu4_idx_select` | [openbpu4_idx_select](openbpu4_idx_select.md) | `512 × 64`-bit Winner SRAM `W`, `512 × 32`-bit Rank SRAM, direct append, 16-bin radix CSA merge, and result export stream. |
 
 #### Native module references
 

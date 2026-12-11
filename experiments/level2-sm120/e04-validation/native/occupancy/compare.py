@@ -454,7 +454,7 @@ def build_profile_fragment(
     """Emit measured Board profile fragment with device_attribute and fit provenance."""
     fit_evidence = f"{run_id} (cudaOccupancyMaxActiveBlocksPerMultiprocessor sweep, carveout=100)"
     return {
-        "schema": "andante.sm120.profile.v1",
+        "schema": "andante.sm120.profile.v3",
         "sms": {
             "value": facts["multiProcessorCount"],
             "unit": "count",
@@ -537,7 +537,7 @@ def build_complete_profile_skeleton(
     fragment: dict[str, Any],
     facts: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build complete andante.sm120.profile.v1 skeleton with assumption placeholders."""
+    """Build complete andante.sm120.profile.v3 skeleton with assumption placeholders."""
     clock_khz = facts.get("clockRate")
     core_mhz = (clock_khz // 1000) if (clock_khz and clock_khz >= 100_000) else 2500
 
@@ -545,7 +545,7 @@ def build_complete_profile_skeleton(
         return {"value": value, "unit": unit, "source": "assumption", "evidence": ""}
 
     return {
-        "schema": "andante.sm120.profile.v1",
+        "schema": "andante.sm120.profile.v3",
         "core_mhz": assumption(core_mhz, "MHz"),
         "sms": fragment["sms"],
         "partitions_per_sm": fragment["partitions_per_sm"],
@@ -563,14 +563,38 @@ def build_complete_profile_skeleton(
         "barriers_per_cta": assumption(16, "count"),
         "grid_launch_cycles": assumption(0, "cycles"),
         "cta_launch_cycles": assumption(0, "cycles"),
-        "cta_dispatch_per_cycle": assumption(1, "count"),
+        "cta_dispatch_q16": assumption(65536, "q16_cycles"),
         "issue_per_partition": assumption(1, "count"),
         "barrier_release_cycles": assumption(0, "cycles"),
+        "barrier_cycles_per_warp": assumption(0, "cycles"),
+        "graph_launch_cycles": assumption(0, "cycles"),
         "arbitration": assumption("oldest", "policy"),
         "units": assumption(
             {"fma": {"scope": "partition", "count": 1, "interval": 1, "latency": 4}},
             "table",
         ),
+        "l2_mhz": assumption(2500, "MHz"),
+        "dram_mhz": assumption(14000, "MHz"),
+        "l2_partitions": assumption(128, "count"),
+        "l2_sets": assumption(256, "count"),
+        "l2_ways": assumption(24, "count"),
+        "l2_mshrs": assumption(32, "count"),
+        "l2_merge_limit": assumption(32, "count"),
+        "l2_lookup_queue": assumption(8, "count"),
+        "l2_hash": assumption("xor7", "policy"),
+        "dram_channels": assumption(16, "count"),
+        "rop_cycles": assumption(10, "cycles"),
+        "return_cycles": assumption(10, "cycles"),
+        "dram_latency_q16": assumption(200 * 65536, "q16_cycles"),
+        "dram_service_q16": assumption(2 * 65536, "q16_cycles"),
+        "sm_sector_q16": assumption(65536 // 4, "q16_cycles"),
+        "sm_line_q16": assumption(0, "q16_cycles"),
+        "sm_queue_sectors": assumption(32, "count"),
+        "l2_writeback_entries": assumption(32, "count"),
+        "dram_banks": assumption(16, "count"),
+        "dram_row_bytes": assumption(2048, "bytes"),
+        "dram_row_miss_q16": assumption(0, "q16_cycles"),
+        "dram_row_window": assumption(0, "count"),
     }
 
 
@@ -580,7 +604,7 @@ def build_cross_check_plan(
     warp_size: int,
     run_id: str,
 ) -> dict[str, Any]:
-    """Batch all sweep rows into one valid andante.sm120.plan.v1 execution plan."""
+    """Batch all sweep rows into one valid andante.sm120.plan.v3 execution plan."""
     templates: dict[str, Any] = {}
     grids: list[dict[str, Any]] = []
     for idx, row in enumerate(sweep_rows):
@@ -611,8 +635,10 @@ def build_cross_check_plan(
             }
         )
     return {
-        "schema": "andante.sm120.plan.v1",
+        "schema": "andante.sm120.plan.v3",
         "labels": {"run_id": run_id, "purpose": "RTX 5090 occupancy sweep cross-check"},
+        "interval": {"graph_launch": False},
+        "buffers": {},
         "templates": templates,
         "grids": grids,
     }

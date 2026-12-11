@@ -1,6 +1,6 @@
 #pragma once
 #include "attention.h"
-#include "../../../../integration/vortex/msa/stable_exp.h"
+#include "stable_exp.h"
 
 #include <algorithm>
 #include <array>

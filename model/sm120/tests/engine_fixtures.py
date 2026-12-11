@@ -43,9 +43,11 @@ def make_profile(
     barriers_per_cta: int = 4,
     grid_launch_cycles: int = 0,
     cta_launch_cycles: int = 0,
-    cta_dispatch_per_cycle: int = 8,
+    cta_dispatch_q16: int = 8192,
     issue_per_partition: int = 1,
     barrier_release_cycles: int = 0,
+    barrier_cycles_per_warp: int = 0,
+    graph_launch_cycles: int = 0,
     arbitration: str = "oldest",
     units: dict[str, dict[str, Any]] | None = None,
     l2_mhz: int = 1000,
@@ -62,10 +64,16 @@ def make_profile(
     return_cycles: int = 1,
     dram_latency_q16: int = 10 * 65536,
     dram_service_q16: int = 2 * 65536,
-    sm_sectors_per_cycle: int = 4,
+    sm_sector_q16: int = 16384,
+    sm_line_q16: int = 0,
     sm_queue_sectors: int = 32,
+    l2_writeback_entries: int = 16,
+    dram_banks: int = 1,
+    dram_row_bytes: int = 256,
+    dram_row_miss_q16: int = 0,
+    dram_row_window: int = 0,
 ) -> dict[str, Any]:
-    """Build a synthetic andante.sm120.profile.v2 profile with source='assumption'."""
+    """Build a synthetic andante.sm120.profile.v3 profile with source='assumption'."""
     if units is None:
         units = {"u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 1}}
     return {
@@ -87,9 +95,11 @@ def make_profile(
         "barriers_per_cta": _entry(barriers_per_cta, "count"),
         "grid_launch_cycles": _entry(grid_launch_cycles, "cycles"),
         "cta_launch_cycles": _entry(cta_launch_cycles, "cycles"),
-        "cta_dispatch_per_cycle": _entry(cta_dispatch_per_cycle, "count"),
+        "cta_dispatch_q16": _entry(cta_dispatch_q16, "q16_cycles"),
         "issue_per_partition": _entry(issue_per_partition, "count"),
         "barrier_release_cycles": _entry(barrier_release_cycles, "cycles"),
+        "barrier_cycles_per_warp": _entry(barrier_cycles_per_warp, "cycles"),
+        "graph_launch_cycles": _entry(graph_launch_cycles, "cycles"),
         "arbitration": _entry(arbitration, "policy"),
         "units": _entry(units, "table"),
         "l2_mhz": _entry(l2_mhz, "MHz"),
@@ -106,8 +116,14 @@ def make_profile(
         "return_cycles": _entry(return_cycles, "cycles"),
         "dram_latency_q16": _entry(dram_latency_q16, "q16_cycles"),
         "dram_service_q16": _entry(dram_service_q16, "q16_cycles"),
-        "sm_sectors_per_cycle": _entry(sm_sectors_per_cycle, "count"),
+        "sm_sector_q16": _entry(sm_sector_q16, "q16_cycles"),
+        "sm_line_q16": _entry(sm_line_q16, "q16_cycles"),
         "sm_queue_sectors": _entry(sm_queue_sectors, "count"),
+        "l2_writeback_entries": _entry(l2_writeback_entries, "count"),
+        "dram_banks": _entry(dram_banks, "count"),
+        "dram_row_bytes": _entry(dram_row_bytes, "bytes"),
+        "dram_row_miss_q16": _entry(dram_row_miss_q16, "q16_cycles"),
+        "dram_row_window": _entry(dram_row_window, "count"),
     }
 
 
@@ -239,12 +255,14 @@ def make_plan(
     *,
     templates: dict[str, dict[str, Any]],
     grids: list[dict[str, Any]],
+    interval: dict[str, bool] | None = None,
     buffers: dict[str, dict[str, int]] | None = None,
     labels: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
-        "schema": "andante.sm120.plan.v2",
+        "schema": "andante.sm120.plan.v3",
         "labels": {} if labels is None else labels,
+        "interval": {"graph_launch": False} if interval is None else interval,
         "buffers": {} if buffers is None else buffers,
         "templates": templates,
         "grids": grids,
@@ -404,7 +422,7 @@ def fixture_wave_break_small_pair() -> list[FixtureCase]:
     """
     cases: list[FixtureCase] = []
     for ctas in (2, 6):
-        profile = make_profile(sms=4, max_blocks_per_sm=1, cta_dispatch_per_cycle=8)
+        profile = make_profile(sms=4, max_blocks_per_sm=1, cta_dispatch_q16=8192)
         plan = make_plan(
             labels={"case": f"wave_break_4sm_{ctas}"},
             templates={"T": make_template(threads=32, roles=[make_role(1, [op_issue("u0", n=4)])])},
@@ -433,14 +451,14 @@ def fixture_wave_break_small_pair() -> list[FixtureCase]:
 def fixture_wave_break_170sm_pair() -> list[FixtureCase]:
     """Real 170-SM wave break: occupancy=1, single-warp CTAs, 168 vs 172 CTAs.
 
-    Hand derivation (sms=170, max_blocks_per_sm=1, cta_dispatch_per_cycle=256, program=[issue u0 n=4]):
+    Hand derivation (sms=170, max_blocks_per_sm=1, cta_dispatch_q16=256, program=[issue u0 n=4]):
     - 168 CTAs: all 168 admit at cycle 0 (SM 0..167), issue 0..3, retire at cycle 4 -> cycles=4.
     - 172 CTAs: 170 admit at cycle 0 (SM 0..169), issue 0..3, retire at cycle 4;
       remaining 2 admit at cycle 5 (SM 0..1), issue 5..8, retire at cycle 9 -> cycles=9.
     """
     cases: list[FixtureCase] = []
     for ctas in (168, 172):
-        profile = make_profile(sms=170, max_blocks_per_sm=1, cta_dispatch_per_cycle=256)
+        profile = make_profile(sms=170, max_blocks_per_sm=1, cta_dispatch_q16=256)
         plan = make_plan(
             labels={"case": f"wave_break_170sm_{ctas}"},
             templates={"T": make_template(threads=32, roles=[make_role(1, [op_issue("u0", n=4)])])},
@@ -1054,10 +1072,10 @@ def fixture_cross_stream_and_same_stream() -> FixtureCase:
     return FixtureCase("cross_stream_and_same_stream", plan, profile, expected)
 
 
-def fixture_cta_dispatch_per_cycle() -> FixtureCase:
-    """Device cta_dispatch_per_cycle throttles admission across 4 SMs.
+def fixture_cta_dispatch_q16() -> FixtureCase:
+    """Device cta_dispatch_q16=32768 (2 CTAs/cycle) throttles admission across 4 SMs.
 
-    Hand derivation (sms=4, max_blocks_per_sm=2, cta_dispatch_per_cycle=2, program=[issue u0 n=3], ctas=5):
+    Hand derivation (sms=4, max_blocks_per_sm=2, cta_dispatch_q16=32768, program=[issue u0 n=3], ctas=5):
     - Cycle 0: CTAs 0, 1 admit SM 0, SM 1; issue g1.
     - Cycle 1: CTAs 2, 3 admit SM 2, SM 3 (resident=4); 0,1 issue g2; 2,3 issue g1.
     - Cycle 2: CTA 4 admits SM 0 (resident=5 = peak!); 0,1 finish; 2,3 issue g2; 4 issues g1.
@@ -1065,9 +1083,9 @@ def fixture_cta_dispatch_per_cycle() -> FixtureCase:
     - Cycle 4: CTAs 2, 3 retire (resident=1); 4 finishes.
     - Cycle 5: CTA 4 retires -> cycles=5.
     """
-    profile = make_profile(sms=4, max_blocks_per_sm=2, cta_dispatch_per_cycle=2)
+    profile = make_profile(sms=4, max_blocks_per_sm=2, cta_dispatch_q16=32768)
     plan = make_plan(
-        labels={"case": "cta_dispatch_per_cycle"},
+        labels={"case": "cta_dispatch_q16"},
         templates={"T": make_template(roles=[make_role(1, [op_issue("u0", n=3)])])},
         grids=[make_grid("g0", "T", ctas=5)],
     )
@@ -1078,7 +1096,7 @@ def fixture_cta_dispatch_per_cycle() -> FixtureCase:
         ctas_per_sm=[2, 1, 1, 1],
         peak_resident_ctas=5,
     )
-    return FixtureCase("cta_dispatch_per_cycle", plan, profile, expected)
+    return FixtureCase("cta_dispatch_q16", plan, profile, expected)
 
 
 def fixture_grid_and_cta_launch_cycles() -> FixtureCase:
@@ -1184,7 +1202,7 @@ def fixture_deadlock_barrier_mismatch() -> FixtureCase:
 def fixture_deadlock_throttled_dispatch_1grid() -> FixtureCase:
     """Throttled dispatch deadlock (1 grid, 2 CTAs): un-admittable CTA 1 must report deadlock at cycle 0.
 
-    Profile: sms=1, max_blocks_per_sm=1, cta_dispatch_per_cycle=1, launch delays 0.
+    Profile: sms=1, max_blocks_per_sm=1, cta_dispatch_q16=65536, launch delays 0.
     Template: 64 threads, Role 0 [barrier(0, 2)], Role 1 [].
     Cycle 0: CTA 0 admits on SM 0 (blocks_used=1), Role 0 blocks at barrier 0, Role 1 finishes.
     CTA 1 cannot admit because SM 0 is full; no future events remain -> deadlock at cycle 0.
@@ -1192,7 +1210,7 @@ def fixture_deadlock_throttled_dispatch_1grid() -> FixtureCase:
     profile = make_profile(
         sms=1,
         max_blocks_per_sm=1,
-        cta_dispatch_per_cycle=1,
+        cta_dispatch_q16=65536,
         grid_launch_cycles=0,
         cta_launch_cycles=0,
     )
@@ -1220,7 +1238,7 @@ def fixture_deadlock_throttled_dispatch_2grids() -> FixtureCase:
     profile = make_profile(
         sms=1,
         max_blocks_per_sm=1,
-        cta_dispatch_per_cycle=1,
+        cta_dispatch_q16=65536,
         grid_launch_cycles=0,
         cta_launch_cycles=0,
     )
@@ -1250,7 +1268,7 @@ def fixture_per_partition_regs_pair() -> list[FixtureCase]:
     """Distinguish per-partition register allocation from an SM-wide register pool.
 
     Profile: sms=1, partitions_per_sm=4, regs_per_sm=65536 (16384/partition), reg_alloc_unit=256,
-    max_regs_per_thread=256, max_blocks_per_sm=32, max_warps_per_sm=48, cta_dispatch_per_cycle=32.
+    max_regs_per_thread=256, max_blocks_per_sm=32, max_warps_per_sm=48, cta_dispatch_q16=2048.
     - Case A (threads=96, regs_per_thread=96): 3 warps, reg_per_warp=3072.
       - SM-wide pool: floor(65536 / 9216) = 7 CTAs (7 CTAs would finish in 1 wave).
       - Per-partition: floor(4 * floor(16384 / 3072) / 3) = 20 // 3 = 6 CTAs!
@@ -1270,7 +1288,7 @@ def fixture_per_partition_regs_pair() -> list[FixtureCase]:
         regs_per_sm=65536,
         max_regs_per_thread=256,
         reg_alloc_unit=256,
-        cta_dispatch_per_cycle=32,
+        cta_dispatch_q16=2048,
         issue_per_partition=8,
         units={"u0": {"scope": "partition", "count": 8, "interval": 1, "latency": 1}},
     )
@@ -1470,7 +1488,7 @@ def fixture_mem_coalesce_and_repeat() -> FixtureCase:
         return_cycles=1,
         dram_latency_q16=10 * 65536,
         dram_service_q16=2 * 65536,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_coalesce_and_repeat"},
@@ -1517,7 +1535,7 @@ def fixture_mem_partial_final_warp_lanes() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=4 * 65536,
         dram_service_q16=1 * 65536,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_partial_final_warp_lanes"},
@@ -1566,7 +1584,7 @@ def fixture_mem_lookup_queue_retry() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=0,
         dram_service_q16=0,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_lookup_queue_retry"},
@@ -1604,7 +1622,7 @@ def fixture_mem_mshr_exhaustion_retry() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=8 * 65536,
         dram_service_q16=0,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_mshr_exhaustion_retry"},
@@ -1642,7 +1660,7 @@ def fixture_mem_merge_limit_retry() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=8 * 65536,
         dram_service_q16=0,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_merge_limit_retry"},
@@ -1681,7 +1699,7 @@ def fixture_mem_dirty_eviction_writeback() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=4 * 65536,
         dram_service_q16=2 * 65536,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_dirty_eviction_writeback"},
@@ -1736,7 +1754,7 @@ def fixture_mem_port_capacity_stall() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=0,
         dram_service_q16=0,
-        sm_sectors_per_cycle=1,
+        sm_sector_q16=65536,
         sm_queue_sectors=32,
     )
     plan = make_plan(
@@ -1764,8 +1782,8 @@ def fixture_mem_port_capacity_stall() -> FixtureCase:
     return FixtureCase("mem_port_capacity_stall", plan, profile, expected)
 
 
-def fixture_mem_sm_sectors_per_cycle() -> FixtureCase:
-    """sm_sectors_per_cycle=1 throttles 4-sector load submission across cycles 0..3."""
+def fixture_mem_sm_sector_q16() -> FixtureCase:
+    """sm_sector_q16=65536 throttles 4-sector load submission across cycles 0..3."""
     profile = make_profile(
         sms=1,
         partitions_per_sm=1,
@@ -1779,11 +1797,11 @@ def fixture_mem_sm_sectors_per_cycle() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=2 * 65536,
         dram_service_q16=0,
-        sm_sectors_per_cycle=1,
+        sm_sector_q16=65536,
         sm_queue_sectors=32,
     )
     plan = make_plan(
-        labels={"case": "mem_sm_sectors_per_cycle"},
+        labels={"case": "mem_sm_sector_q16"},
         buffers={"buf": make_buffer(0, 256)},
         templates={
             "T": make_template(
@@ -1800,7 +1818,7 @@ def fixture_mem_sm_sectors_per_cycle() -> FixtureCase:
         peak_resident_ctas=1,
         memory=_memory(useful_bytes=16, load_sectors=4, l2_misses=4, dram_read_sectors=4),
     )
-    return FixtureCase("mem_sm_sectors_per_cycle", plan, profile, expected)
+    return FixtureCase("mem_sm_sector_q16", plan, profile, expected)
 
 
 def fixture_mem_two_sms_same_cycle_order() -> FixtureCase:
@@ -1808,7 +1826,7 @@ def fixture_mem_two_sms_same_cycle_order() -> FixtureCase:
     profile = make_profile(
         sms=2,
         partitions_per_sm=1,
-        cta_dispatch_per_cycle=2,
+        cta_dispatch_q16=32768,
         l2_partitions=1,
         l2_sets=4,
         l2_ways=4,
@@ -1819,7 +1837,7 @@ def fixture_mem_two_sms_same_cycle_order() -> FixtureCase:
         return_cycles=0,
         dram_latency_q16=5 * 65536,
         dram_service_q16=0,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan = make_plan(
         labels={"case": "mem_two_sms_same_cycle_order"},
@@ -2021,7 +2039,7 @@ def fixture_mem_contiguous_vs_permuted_pair() -> list[FixtureCase]:
         return_cycles=0,
         dram_latency_q16=10 * 65536,
         dram_service_q16=2 * 65536,
-        sm_sectors_per_cycle=4,
+        sm_sector_q16=16384,
     )
     plan_contig = make_plan(
         labels={"case": "mem_contiguous"},
@@ -2067,6 +2085,999 @@ def fixture_mem_contiguous_vs_permuted_pair() -> list[FixtureCase]:
     ]
 
 
+def fixture_barrier_per_warp_scaling_triple() -> list[FixtureCase]:
+    """Barrier release scales linearly with participating warps (w=1, 2, 32).
+
+    Hand derivation (sms=1, partitions_per_sm=4, barrier_release_cycles=1, barrier_cycles_per_warp=2,
+    u0: count=8 interval=1 latency=1, issue_per_partition=8):
+    - Program: [barrier(0, w), issue("u0")] across w warps.
+    - All w warps arrive at cycle t=0 (barrier += w).
+    - Phase 5 of cycle 1 sets eligible = 1 + 1 + 2*w = 2 + 2*w.
+    - Waiting barrier cycles: (1 + 2*w) * w + w = (2 + 2*w) * w?
+      Check: cycle 0 (w), cycles 1 .. 1 + 2*w (count = 1 + 2*w cycles, each w warps) -> total barrier = (2 + 2*w) * w!
+      - w=1: elig=4, barrier=(2+2)*1 = 4, issued=1 at cycle 4, retires cycle 5 -> cycles=5.
+      - w=2: elig=6, barrier=(2+4)*2 = 12, issued=2 at cycle 6, retires cycle 7 -> cycles=7.
+      - w=32: elig=66, barrier=(2+64)*32 = 2112, issued=32 at cycle 66, retires cycle 67 -> cycles=67.
+    """
+    cases: list[FixtureCase] = []
+    for warps in (1, 2, 32):
+        profile = make_profile(
+            sms=1,
+            partitions_per_sm=4,
+            max_threads_per_block=1024,
+            max_warps_per_sm=32,
+            regs_per_sm=32768,
+            issue_per_partition=8,
+            barrier_release_cycles=1,
+            barrier_cycles_per_warp=2,
+            units={"u0": {"scope": "partition", "count": 8, "interval": 1, "latency": 1}},
+        )
+        plan = make_plan(
+            labels={"case": f"barrier_per_warp_w{warps}"},
+            templates={
+                "T": make_template(
+                    threads=warps * 32,
+                    roles=[make_role(warps, [op_barrier(0, warps), op_issue("u0")])],
+                )
+            },
+            grids=[make_grid("g0", "T")],
+        )
+        expected = _output(
+            cycles=3 + 2 * warps,
+            grids=[{"start": 0, "end": 3 + 2 * warps}],
+            templates=[
+                {
+                    "occupancy": 4 if warps <= 8 else (32 // warps),
+                    "limit": "blocks" if warps < 8 else "warps",
+                    "stalls": _stalls(issued=warps, barrier=(2 + 2 * warps) * warps),
+                }
+            ],
+            ctas_per_sm=[1],
+            peak_resident_ctas=1,
+        )
+        cases.append(FixtureCase(f"barrier_per_warp_w{warps}", plan, profile, expected))
+    return cases
+
+
+def fixture_graph_launch_delay_pair() -> list[FixtureCase]:
+    """Graph launch delay (graph_launch_cycles=5) charged once before any grid can launch across two streams.
+
+    Hand derivation (sms=2, max_blocks_per_sm=2, graph_launch_cycles=5, grid_launch_cycles=2, cta_launch_cycles=1):
+    Grids: g0 (stream 0, [issue n=2]), g1 (stream 1, [issue n=2]), g2 (stream 0, after=[g1], [issue n=2]).
+    - When interval={"graph_launch": True}:
+      - g0, g1 launchable@5, ready@7 -> start=7, eligible@8, issue 8..9, end=10.
+      - g2 launchable@10, ready@12 -> start=12, eligible@13, issue 13..14, end=15.
+    - When interval={"graph_launch": False}:
+      - g0, g1 launchable@0, ready@2 -> start=2, end=5; g2 launchable@5, ready@7 -> start=7, end=10.
+    """
+    profile = make_profile(
+        sms=2,
+        max_blocks_per_sm=2,
+        graph_launch_cycles=5,
+        grid_launch_cycles=2,
+        cta_launch_cycles=1,
+    )
+    templates = {"T": make_template(roles=[make_role(1, [op_issue("u0", n=2)])])}
+    grids = [
+        make_grid("g0", "T", stream=0),
+        make_grid("g1", "T", stream=1),
+        make_grid("g2", "T", stream=0, after=["g1"]),
+    ]
+    plan_on = make_plan(labels={"case": "graph_launch_on"}, interval={"graph_launch": True}, templates=templates, grids=grids)
+    exp_on = _output(
+        cycles=15,
+        grids=[{"start": 7, "end": 10}, {"start": 7, "end": 10}, {"start": 12, "end": 15}],
+        templates=[{"occupancy": 2, "limit": "blocks", "stalls": _stalls(launch=3, issued=6)}],
+        ctas_per_sm=[2, 1],
+        peak_resident_ctas=2,
+    )
+    plan_off = make_plan(labels={"case": "graph_launch_off"}, interval={"graph_launch": False}, templates=templates, grids=grids)
+    exp_off = _output(
+        cycles=10,
+        grids=[{"start": 2, "end": 5}, {"start": 2, "end": 5}, {"start": 7, "end": 10}],
+        templates=[{"occupancy": 2, "limit": "blocks", "stalls": _stalls(launch=3, issued=6)}],
+        ctas_per_sm=[2, 1],
+        peak_resident_ctas=2,
+    )
+    return [
+        FixtureCase("graph_launch_delay_true", plan_on, profile, exp_on),
+        FixtureCase("graph_launch_delay_false", plan_off, profile, exp_off),
+    ]
+
+
+def fixture_mem_partial_store_unfilled_then_read_miss() -> FixtureCase:
+    """Partial store to unfilled sector leaves fill=0 so subsequent read still misses and clears mask."""
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=2,
+        l2_merge_limit=2,
+        l2_lookup_queue=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=10 * 65536,
+        dram_service_q16=0,
+    )
+    plan = make_plan(
+        labels={"case": "mem_partial_store_unfilled_then_read_miss"},
+        buffers={"buf": make_buffer(0, 256)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_store(bytes=8, lanes=1, address=make_address(offset=0), token="s0"),
+                            op_load(bytes=8, lanes=1, address=make_address(offset=8), after=["s0"], token="t1"),
+                            op_wait(["t1"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=17,
+        grids=[{"start": 0, "end": 17}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=2, dependency=14)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=16, load_sectors=1, store_sectors=1, l2_misses=2, dram_read_sectors=1),
+    )
+    return FixtureCase("mem_partial_store_unfilled_then_read_miss", plan, profile, expected)
+
+
+def fixture_mem_two_partial_stores_union_full_then_read_hit() -> FixtureCase:
+    """Two partial stores covering [0..16) and [16..32) fill the sector so a subsequent read hits."""
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=2,
+        l2_merge_limit=2,
+        l2_lookup_queue=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=10 * 65536,
+        dram_service_q16=0,
+    )
+    plan = make_plan(
+        labels={"case": "mem_two_partial_stores_union_full_then_read_hit"},
+        buffers={"buf": make_buffer(0, 256)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_store(bytes=16, lanes=1, address=make_address(offset=0), token="s0"),
+                            op_store(bytes=16, lanes=1, address=make_address(offset=16), after=["s0"], token="s1"),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=8), after=["s1"], token="t2"),
+                            op_wait(["t2"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=7,
+        grids=[{"start": 0, "end": 7}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=3, dependency=3)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=36, load_sectors=1, store_sectors=2, l2_hits=1, l2_misses=2),
+    )
+    return FixtureCase("mem_two_partial_stores_union_full_then_read_hit", plan, profile, expected)
+
+
+def fixture_mem_dirty_partial_sector_writeback() -> FixtureCase:
+    """Multiple partial stores to 2 sectors in 1 line evict as 2 DRAM write-back sectors."""
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=2,
+        l2_merge_limit=2,
+        l2_lookup_queue=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=4 * 65536,
+        dram_service_q16=2 * 65536,
+    )
+    plan = make_plan(
+        labels={"case": "mem_dirty_partial_sector_writeback"},
+        buffers={"buf": make_buffer(0, 512)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_store(bytes=4, lanes=1, address=make_address(offset=0), token="s0"),
+                            op_store(bytes=4, lanes=1, address=make_address(offset=8), after=["s0"], token="s1"),
+                            op_store(bytes=4, lanes=1, address=make_address(offset=32), after=["s1"], token="s2"),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=128), after=["s2"], token="t3"),
+                            op_wait(["t3"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=21,
+        grids=[{"start": 0, "end": 21}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=16)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(
+            useful_bytes=16,
+            load_sectors=1,
+            store_sectors=3,
+            l2_misses=4,
+            dram_read_sectors=1,
+            dram_write_sectors=2,
+        ),
+    )
+    return FixtureCase("mem_dirty_partial_sector_writeback", plan, profile, expected)
+
+
+def fixture_mem_partial_store_from_partial_final_warp() -> FixtureCase:
+    """Partial final warp (threads=35) writes a partial sector (24B) while warp 0 writes full (32B)."""
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=2,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=2,
+        l2_merge_limit=2,
+        l2_lookup_queue=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=4 * 65536,
+        dram_service_q16=0,
+    )
+    plan = make_plan(
+        labels={"case": "mem_partial_store_from_partial_final_warp"},
+        buffers={"buf": make_buffer(0, 512)},
+        templates={
+            "T": make_template(
+                threads=35,
+                roles=[
+                    make_role(
+                        2,
+                        [
+                            op_store(bytes=8, lanes=4, address=make_address(offset=0, warp=32, lane=8), token="s0"),
+                            op_load(bytes=8, lanes=1, address=make_address(offset=24, warp=32), after=["s0"], token="t1"),
+                            op_wait(["t1"]),
+                        ],
+                    )
+                ],
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=12,
+        grids=[{"start": 0, "end": 12}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=11)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(
+            useful_bytes=72,
+            load_sectors=2,
+            store_sectors=2,
+            l2_hits=1,
+            l2_misses=3,
+            dram_read_sectors=1,
+        ),
+    )
+    return FixtureCase("mem_partial_store_from_partial_final_warp", plan, profile, expected)
+
+
+def fixture_dispatch_q16_86000() -> FixtureCase:
+    """Fractional cta_dispatch_q16=86000 (~1.312 cycles/CTA) admits CTAs at cycles 0, 1, 2, 3, 5 (skips 4).
+
+    Hand derivation (sms=8, max_blocks_per_sm=1, cta_dispatch_q16=86000, [issue u0 n=2], ctas=5):
+    - Cycle 0 (<65536): CTA 0 admits (SM 0, retires@2), next_q=86000.
+    - Cycle 1 (<131072): CTA 1 admits (SM 1, retires@3), next_q=172000.
+    - Cycle 2 (<196608): CTA 0 retires; CTA 2 admits (SM 2, retires@4), next_q=258000 (resident=2).
+    - Cycle 3 (<262144): CTA 1 retires; CTA 3 admits (SM 3, retires@5), next_q=344000 (resident=2).
+    - Cycle 4 (<327680): 344000 >= 327680 -> skipped! CTA 2 retires (resident=1).
+    - Cycle 5 (<393216): CTA 3 retires; CTA 4 admits (SM 4, issues 5..6, retires@7), next_q=430000.
+    - Cycle 7: CTA 4 retires -> cycles=7, peak_resident_ctas=2.
+    """
+    profile = make_profile(sms=8, max_blocks_per_sm=1, cta_dispatch_q16=86000)
+    plan = make_plan(
+        labels={"case": "dispatch_q16_86000"},
+        templates={"T": make_template(roles=[make_role(1, [op_issue("u0", n=2)])])},
+        grids=[make_grid("g0", "T", ctas=5)],
+    )
+    expected = _output(
+        cycles=7,
+        grids=[{"start": 0, "end": 7}],
+        templates=[{"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=10)}],
+        ctas_per_sm=[1, 1, 1, 1, 1, 0, 0, 0],
+        peak_resident_ctas=2,
+    )
+    return FixtureCase("dispatch_q16_86000", plan, profile, expected)
+
+
+def fixture_dispatch_q16_32768_and_idle_gap() -> list[FixtureCase]:
+    """cta_dispatch_q16=32768 admits 2 CTAs/cycle and resets next_q to max(next_q, now*65536) after idle gaps.
+
+    Case 1 (dispatch_q16_32768): 5 CTAs on 6 SMs -> cycles 0, 0, 1, 1, 2 -> retires at 4, peak=4.
+    Case 2 (dispatch_q16_no_burst_after_idle):
+    - g0 (1 CTA, n=3) admits at 0 (next_q=32768), retires at 3.
+    - g1 (stream=0, 3 CTAs, n=2) becomes launchable at 3: next_q updates max(32768, 3*65536)+32768,
+      admitting 2 CTAs at cycle 3 and 1 at cycle 4 (NOT all 3 at cycle 3!), retiring at 6 -> cycles=6.
+    """
+    profile = make_profile(sms=6, max_blocks_per_sm=1, cta_dispatch_q16=32768)
+    plan_5 = make_plan(
+        labels={"case": "dispatch_q16_32768"},
+        templates={"T": make_template(roles=[make_role(1, [op_issue("u0", n=2)])])},
+        grids=[make_grid("g0", "T", ctas=5)],
+    )
+    exp_5 = _output(
+        cycles=4,
+        grids=[{"start": 0, "end": 4}],
+        templates=[{"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=10)}],
+        ctas_per_sm=[1, 1, 1, 1, 1, 0],
+        peak_resident_ctas=4,
+    )
+    plan_gap = make_plan(
+        labels={"case": "dispatch_q16_no_burst_after_idle"},
+        templates={
+            "T0": make_template(roles=[make_role(1, [op_issue("u0", n=3)])]),
+            "T1": make_template(roles=[make_role(1, [op_issue("u0", n=2)])]),
+        },
+        grids=[make_grid("g0", "T0", stream=0, ctas=1), make_grid("g1", "T1", stream=0, ctas=3)],
+    )
+    exp_gap = _output(
+        cycles=6,
+        grids=[{"start": 0, "end": 3}, {"start": 3, "end": 6}],
+        templates=[
+            {"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=3)},
+            {"occupancy": 1, "limit": "blocks", "stalls": _stalls(issued=6)},
+        ],
+        ctas_per_sm=[1, 1, 1, 1, 0, 0],
+        peak_resident_ctas=3,
+    )
+    return [
+        FixtureCase("dispatch_q16_32768", plan_5, profile, exp_5),
+        FixtureCase("dispatch_q16_no_burst_after_idle", plan_gap, profile, exp_gap),
+    ]
+
+
+def fixture_mem_writeback_entries_retry() -> FixtureCase:
+    """L2 writeback entry limit=4 rejects dirty eviction using kth-smallest completion tick.
+
+    Hand derivation (1 partition, 1 set, 1 way, l2_writeback_entries=4, dram_latency_q16=10*65536, rop=0, ret=0):
+    - Op 0: store 64B (2 sectors) -> tag=0 (2 dirty sectors), ready@3.
+    - Op 1 (c=3): store 64B (2 sectors) -> tag=128 (2 dirty sectors), evicts tag=0 at t=4 (wb1=5+10=15 -> [15,15]), ready@6.
+    - Op 2 (c=6): store 96B (3 sectors) -> tag=256 (3 dirty sectors), evicts tag=128 at t=7 (wb2=8+10=18 -> [15,15,18,18]), ready@10.
+    - Op 3 (c=10): load 4B -> tag=384, needs evict tag=256 (d=3):
+      t=11, busy=4, 4+3=7 > 4 -> rejects with (7-4)=3rd smallest of [15,15,18,18] = 18! retry_cycle = 17!
+    - Retry at c=17: t=18, busy=0 -> evicts tag=256 (wb3=29), read miss 384 (f=29, d=30, ready=31).
+    - Cycle 32: CTA retires -> cycles=32.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=4,
+        l2_merge_limit=4,
+        l2_lookup_queue=8,
+        l2_writeback_entries=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=10 * 65536,
+        dram_service_q16=0,
+        dram_banks=1,
+        dram_row_bytes=256,
+        dram_row_miss_q16=0,
+    )
+    plan = make_plan(
+        labels={"case": "mem_writeback_entries_retry"},
+        buffers={"buf": make_buffer(0, 1024)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_store(bytes=16, lanes=4, address=make_address(offset=0, lane=16), token="s0"),
+                            op_store(bytes=16, lanes=4, address=make_address(offset=128, lane=16), after=["s0"], token="s1"),
+                            op_store(bytes=16, lanes=6, address=make_address(offset=256, lane=16), after=["s1"], token="s2"),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=384), after=["s2"], token="t3"),
+                            op_wait(["t3"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=32,
+        grids=[{"start": 0, "end": 32}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=27)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(
+            useful_bytes=228,
+            load_sectors=1,
+            store_sectors=7,
+            l2_misses=8,
+            retries=1,
+            dram_read_sectors=1,
+            dram_write_sectors=7,
+        ),
+    )
+    return FixtureCase("mem_writeback_entries_retry", plan, profile, expected)
+
+
+def fixture_mem_dram_row_hit_vs_miss_pair() -> list[FixtureCase]:
+    """Same-row second miss (offset=128) saves dram_row_miss_q16=10 compared to different-row miss (offset=256)."""
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=2,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=4 * 65536,
+        dram_service_q16=1 * 65536,
+        dram_banks=1,
+        dram_row_bytes=256,
+        dram_row_miss_q16=10 * 65536,
+    )
+    cases: list[FixtureCase] = []
+    for name, second_off, exp_cycles, exp_dep in (
+        ("mem_dram_row_hit", 128, 29, 26),
+        ("mem_dram_row_miss", 256, 39, 36),
+    ):
+        plan = make_plan(
+            labels={"case": name},
+            buffers={"buf": make_buffer(0, 1024)},
+            templates={
+                "T": make_template(
+                    roles=[
+                        make_role(
+                            1,
+                            [
+                                op_load(bytes=4, lanes=1, address=make_address(offset=0), token="t0"),
+                                op_load(bytes=4, lanes=1, address=make_address(offset=second_off), after=["t0"], token="t1"),
+                                op_wait(["t1"]),
+                            ],
+                        )
+                    ]
+                )
+            },
+            grids=[make_grid("g0", "T")],
+        )
+        expected = _output(
+            cycles=exp_cycles,
+            grids=[{"start": 0, "end": exp_cycles}],
+            templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=2, dependency=exp_dep)}],
+            ctas_per_sm=[1],
+            peak_resident_ctas=1,
+            memory=_memory(useful_bytes=8, load_sectors=2, l2_misses=2, dram_read_sectors=2),
+        )
+        cases.append(FixtureCase(name, plan, profile, expected))
+    return cases
+
+
+def fixture_mem_dram_bank_interleave_pair() -> list[FixtureCase]:
+    """Bank interleaving (bank 0, bank 1, bank 0) preserves open row 0 on bank 0 (48 vs 58 cycles)."""
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1,
+        l2_ways=1,
+        l2_mshrs=2,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=4 * 65536,
+        dram_service_q16=1 * 65536,
+        dram_banks=2,
+        dram_row_bytes=256,
+        dram_row_miss_q16=10 * 65536,
+    )
+    cases: list[FixtureCase] = []
+    for name, mid_off, exp_cycles, exp_dep in (
+        ("mem_dram_bank_interleave_hit", 256, 48, 44),
+        ("mem_dram_bank_conflict_miss", 512, 58, 54),
+    ):
+        plan = make_plan(
+            labels={"case": name},
+            buffers={"buf": make_buffer(0, 2048)},
+            templates={
+                "T": make_template(
+                    roles=[
+                        make_role(
+                            1,
+                            [
+                                op_load(bytes=4, lanes=1, address=make_address(offset=0), token="t0"),
+                                op_load(bytes=4, lanes=1, address=make_address(offset=mid_off), after=["t0"], token="t1"),
+                                op_load(bytes=4, lanes=1, address=make_address(offset=128), after=["t1"], token="t2"),
+                                op_wait(["t2"]),
+                            ],
+                        )
+                    ]
+                )
+            },
+            grids=[make_grid("g0", "T")],
+        )
+        expected = _output(
+            cycles=exp_cycles,
+            grids=[{"start": 0, "end": exp_cycles}],
+            templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=3, dependency=exp_dep)}],
+            ctas_per_sm=[1],
+            peak_resident_ctas=1,
+            memory=_memory(useful_bytes=12, load_sectors=3, l2_misses=3, dram_read_sectors=3),
+        )
+        cases.append(FixtureCase(name, plan, profile, expected))
+    return cases
+
+
+def fixture_mem_sm_line_q16_pair() -> list[FixtureCase]:
+    """Fractional sm_sector_q16=20000 + sm_line_q16=90000: 4 sectors in 1 line (10 cycles) vs 4 lines (12 cycles).
+
+    Derivation (core=l2=1000 MHz, rop=return=0, dram_latency=2, dram_service=0):
+    - 1 line [0,32,64,96]: only sector 0 has new_line=True.
+      c=0: S0 accepted, next_q = 20000 + 90000 = 110000 (>=65536). t=1, transfer=4, f=4, rel=5, ret=6.
+      c=1 (limit 131072): S1 accepted (next_q=130000 < 131072), then S2 accepted (next_q=150000 >= 131072).
+      c=2 (limit 196608): S3 accepted (next_q=170000). t=4, transfer=6, f=max(7,6)=7, rel=8, ready=9 -> ret=9.
+      Wait stalls c=1..8 (8 cycles), finishes c=9, retires c=10.
+    - 4 lines [0,128,256,384]: every sector has new_line=True (+110000 each).
+      c=0: S0 accepted, next_q=110000, ret=6.
+      c=1: S1 accepted, next_q=220000 >= 196608 (skips c=2).
+      c=3: S2 accepted (220000 < 262144), next_q=330000 >= 327680 (skips c=4). t=4, arrival_q=7, f=7, rel=8, ret=9.
+      c=5: S3 accepted (330000 < 393216), next_q=440000. t=6, arrival_q=9, f=9, rel=10, ready=11 -> ret=11.
+      Wait stalls c=1..10 (10 cycles), finishes c=11, retires c=12.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=8,
+        l2_ways=4,
+        l2_mshrs=4,
+        l2_merge_limit=4,
+        l2_lookup_queue=8,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=2 * 65536,
+        dram_service_q16=0,
+        sm_sector_q16=20000,
+        sm_line_q16=90000,
+    )
+    cases: list[FixtureCase] = []
+    for name, lane_stride, exp_cycles, exp_dep in (
+        ("mem_sm_line_1line", 32, 10, 8),
+        ("mem_sm_line_4lines", 128, 12, 10),
+    ):
+        plan = make_plan(
+            labels={"case": name},
+            buffers={"buf": make_buffer(0, 1024)},
+            templates={
+                "T": make_template(
+                    roles=[
+                        make_role(
+                            1,
+                            [
+                                op_load(bytes=4, lanes=4, address=make_address(lane=lane_stride), token="t0"),
+                                op_wait(["t0"]),
+                            ],
+                        )
+                    ]
+                )
+            },
+            grids=[make_grid("g0", "T")],
+        )
+        expected = _output(
+            cycles=exp_cycles,
+            grids=[{"start": 0, "end": exp_cycles}],
+            templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=1, dependency=exp_dep)}],
+            ctas_per_sm=[1],
+            peak_resident_ctas=1,
+            memory=_memory(useful_bytes=16, load_sectors=4, l2_misses=4, dram_read_sectors=4),
+        )
+        cases.append(FixtureCase(name, plan, profile, expected))
+    return cases
+
+
+def fixture_mem_sm_port_multi_cycle_and_retry() -> FixtureCase:
+    """Multi-cycle sm_sector_q16=200000 (>65536) throttles between accepts; retries leave next_q unchanged.
+
+    Derivation (l2_mshrs=1, dram_latency=2, sm_sector_q16=200000, sectors [0,128,256]):
+    - c=0: 0 accepted -> next_q=200000 (~3.05 cycles). t=1, f=4, rel=5, ret=6.
+    - c=1,2: 200000 >= (now+1)*65536 -> throttled (no retry).
+    - c=3: tries 128 -> rejected (release=5 > arrival=4) -> retry_cycle=4, retries=1, next_q stays 200000.
+    - c=4: 128 accepted -> next_q = max(200000, 4*65536) + 200000 = 462144 (~7.05 cycles). t=5, f=8, rel=9, ret=10.
+    - c=5,6: 462144 >= (now+1)*65536 -> throttled.
+    - c=7: tries 256 -> rejected (release=9 > arrival=8) -> retry_cycle=8, retries=2, next_q stays 462144.
+    - c=8: 256 accepted -> t=9, f=12, rel=13, ready=14 -> ret=14.
+    - Wait stalls c=1..13 (13 cycles), finishes c=14, retires c=15.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=8,
+        l2_ways=4,
+        l2_mshrs=1,
+        l2_merge_limit=4,
+        l2_lookup_queue=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=2 * 65536,
+        dram_service_q16=0,
+        sm_sector_q16=200000,
+        sm_line_q16=0,
+    )
+    plan = make_plan(
+        labels={"case": "mem_sm_port_multi_cycle_and_retry"},
+        buffers={"buf": make_buffer(0, 1024)},
+        templates={
+            "T": make_template(
+                roles=[make_role(1, [op_load(bytes=4, lanes=3, address=make_address(lane=128), token="t0"), op_wait(["t0"])])]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=15,
+        grids=[{"start": 0, "end": 15}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=1, dependency=13)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=12, load_sectors=3, l2_misses=3, retries=2, dram_read_sectors=3),
+    )
+    return FixtureCase("mem_sm_port_multi_cycle_and_retry", plan, profile, expected)
+
+
+def fixture_mem_dram_row_window_interleave_pair() -> list[FixtureCase]:
+    """dram_row_window=0 vs 4 on interleaved 2-CTA rows (0,1,2) plus scattered distinct rows (3,4).
+
+    Derivation (dram_banks=1, dram_row_bytes=256, dram_latency=4, dram_service=2, dram_row_miss=10):
+    - g0 (T_interleave, 2 CTAs x 3 warps, cta_dispatch_q16=32768 -> both admitted c=0):
+      c=0 submits [0(R0), 256(R1), 512(R2), 128(R0), 384(R1), 640(R2)]:
+      First 3 miss -> tail=18, 30, 42 (returns 20, 32, 44). CTA0 dep = 19+31+43 = 93.
+      - window=0: CTA1 misses all 3 -> tail=54, 66, 78 (returns 56, 68, 80). CTA1 dep = 55+67+79 = 201 (total dep=294), g0.end=81.
+      - window=4: active=[(0,0,18),(0,1,30),(0,2,42)] -> CTA1 hits all 3! tail=44, 46, 48 (returns 46, 48, 50). CTA1 dep = 45+47+49 = 141 (total dep=234), g0.end=51.
+    - g1 (T_scatter, 1 CTA admitted c=1): c=1 submits [768(R3), 1024(R4)] (both miss in both modes):
+      - window=0: tail=90, 102 -> ret=104 (dep=102), g1.end=105.
+      - window=4: active holds (0,0),(0,1),(0,2) at c=1, so R3 & R4 miss -> tail=60, 72 -> ret=74 (dep=72), g1.end=75.
+    """
+    profile_base = dict(
+        sms=1,
+        partitions_per_sm=1,
+        max_blocks_per_sm=4,
+        max_warps_per_sm=8,
+        regs_per_sm=2048,
+        cta_dispatch_q16=32768,
+        issue_per_partition=8,
+        units={"u0": {"scope": "partition", "count": 8, "interval": 1, "latency": 1}},
+        l2_partitions=1,
+        l2_sets=16,
+        l2_ways=4,
+        l2_mshrs=16,
+        l2_merge_limit=4,
+        l2_lookup_queue=16,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=4 * 65536,
+        dram_service_q16=2 * 65536,
+        sm_sector_q16=8192,
+        dram_banks=1,
+        dram_row_bytes=256,
+        dram_row_miss_q16=10 * 65536,
+    )
+    cases: list[FixtureCase] = []
+    for name, win, exp_cycles, g0_end, g1_end, dep0, dep1 in (
+        ("mem_dram_row_window_0_thrash", 0, 105, 81, 105, 294, 102),
+        ("mem_dram_row_window_4_batch", 4, 75, 51, 75, 234, 72),
+    ):
+        profile = make_profile(**profile_base, dram_row_window=win)
+        plan = make_plan(
+            labels={"case": name},
+            buffers={"buf": make_buffer(0, 2048)},
+            templates={
+                "T_interleave": make_template(
+                    threads=96,
+                    roles=[make_role(3, [op_load(bytes=4, lanes=1, address=make_address(cta=128, warp=256), token="t0"), op_wait(["t0"])])],
+                ),
+                "T_scatter": make_template(
+                    threads=32,
+                    roles=[make_role(1, [op_load(bytes=4, lanes=2, address=make_address(offset=768, lane=256), token="t0"), op_wait(["t0"])])],
+                ),
+            },
+            grids=[
+                make_grid("g0", "T_interleave", stream=0, ctas=2),
+                make_grid("g1", "T_scatter", stream=1, ctas=1),
+            ],
+        )
+        expected = _output(
+            cycles=exp_cycles,
+            grids=[{"start": 0, "end": g0_end}, {"start": 1, "end": g1_end}],
+            templates=[
+                {"occupancy": 2, "limit": "warps", "stalls": _stalls(issued=6, dependency=dep0)},
+                {"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=1, dependency=dep1)},
+            ],
+            ctas_per_sm=[3],
+            peak_resident_ctas=3,
+            memory=_memory(useful_bytes=32, load_sectors=8, l2_misses=8, dram_read_sectors=8),
+        )
+        cases.append(FixtureCase(name, plan, profile, expected))
+    return cases
+
+
+def fixture_mem_dram_row_window_expiry() -> FixtureCase:
+    """Active-row entry expires at exact done_q <= arrival_q boundary after an idle gap.
+
+    Derivation (dram_row_window=4, dram_banks=1, row_bytes=256, lat=4, svc=2, row_miss=10):
+    - c=0: load(0, row 0) -> t=1, arrival_q=6, tail=18 -> active=[(0,0,18*65536)], ret=20.
+    - c=1: load(256, row 1) -> t=2, arrival_q=7, open_row becomes 1, tail=30 -> active=[(0,0,18*65536),(0,1,30*65536)], ret=32.
+    - c=2: issue(u1, latency=10) -> gap token visible at c=12.
+    - c=3..11: load(128, row 0, after=[gap]) stalls on dep (9 cycles).
+    - c=12: load(128) runs -> t=13, arrival_q=(13+1)+4 = 18*65536.
+      Prune done_q <= 18*65536 removes (0,0,18*65536) at exact equality -> MISS!
+      open_row becomes 0, tail = max(30,18)+10+2 = 42 -> ready=44, ret=44.
+    - c=13..43: wait(t0,t1,t2) stalls 31 cycles (dep total 40). Finishes c=44, retires c=45.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        units={
+            "u0": {"scope": "partition", "count": 1, "interval": 1, "latency": 1},
+            "u1": {"scope": "partition", "count": 1, "interval": 1, "latency": 10},
+        },
+        l2_partitions=1,
+        l2_sets=16,
+        l2_ways=4,
+        l2_mshrs=4,
+        l2_lookup_queue=4,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=4 * 65536,
+        dram_service_q16=2 * 65536,
+        sm_sector_q16=16384,
+        dram_banks=1,
+        dram_row_bytes=256,
+        dram_row_miss_q16=10 * 65536,
+        dram_row_window=4,
+    )
+    plan = make_plan(
+        labels={"case": "mem_dram_row_window_expiry"},
+        buffers={"buf": make_buffer(0, 1024)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_load(unit="u0", bytes=4, lanes=1, address=make_address(offset=0), token="t0"),
+                            op_load(unit="u0", bytes=4, lanes=1, address=make_address(offset=256), token="t1"),
+                            op_issue(unit="u1", token="gap"),
+                            op_load(unit="u0", bytes=4, lanes=1, address=make_address(offset=128), after=["gap"], token="t2"),
+                            op_wait(["t0", "t1", "t2"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=45,
+        grids=[{"start": 0, "end": 45}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=4, dependency=40)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=12, load_sectors=3, l2_misses=3, dram_read_sectors=3),
+    )
+    return FixtureCase("mem_dram_row_window_expiry", plan, profile, expected)
+
+
+def fixture_mem_l2_mshrs_512() -> FixtureCase:
+    """l2_mshrs=512 handles 320 concurrent read misses (>255) across 10 loop iterations with 0 retries.
+
+    Derivation (l2_mshrs=512, l2_sets=1024, dram_latency=500, sm_sector_q16=2048):
+    - Each loop iter i=0..9 issues 1 load (token=None) hitting 32 distinct sets (4096*i + 128*lane) -> 320 misses.
+    - All 32 sectors of iter i submit during cycle i (lookup 1..320 across c=0..9). Warp finishes in phase 6 of c=9 (dep=0).
+    - Iter 9 sector 31 has t=320, arrival_q=821, fill=821, f=821, rel=822, ready=823 -> last sector returns in phase 1 of c=823.
+    - Pending memory ops hit 0 in phase 1 of c=823, so CTA retires immediately in phase 2 of c=823; cycles=823.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=1024,
+        l2_ways=1,
+        l2_mshrs=512,
+        l2_merge_limit=4,
+        l2_lookup_queue=512,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=500 * 65536,
+        dram_service_q16=0,
+        sm_sector_q16=2048,
+        sm_queue_sectors=32,
+    )
+    plan = make_plan(
+        labels={"case": "mem_l2_mshrs_512"},
+        buffers={"buf": make_buffer(0, 65536)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_loop(
+                                10,
+                                [op_load(bytes=4, lanes=32, address=make_address(lane=128, loop=[4096]))],
+                            ),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=823,
+        grids=[{"start": 0, "end": 823}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=10, dependency=0)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=1280, load_sectors=320, l2_misses=320, retries=0, dram_read_sectors=320),
+    )
+    return FixtureCase("mem_l2_mshrs_512", plan, profile, expected)
+
+
+def fixture_mem_sm_line_per_instruction() -> FixtureCase:
+    """new_line resets per instruction even when consecutive ops touch the same 128-byte line.
+
+    Derivation (sm_sector_q16=20000, sm_line_q16=90000, dram_latency=2):
+    - op0 (offset=0, line 0): c=0 grants & submits (new_line=True) -> next_q=110000 (<131072).
+    - op1 (offset=32, line 0): c=1 grants & submits (new_line=True again) -> next_q=220000 (>=196608).
+    - op2 (offset=64, line 0): c=2 grants into FIFO, throttled by next_q=220000 until c=3.
+      (If prev_line leaked across ops, next_q would be 130000 < 196608 and op2 would submit at c=2 -> cycles=9.)
+    - c=3: op2 submits -> t=4, arrival_q=7, f=7, rel=8, ready=9 -> ret=9.
+    - c=0..2 issued=3, c=3..8 wait dep=6, finishes c=9, retires c=10.
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=8,
+        l2_ways=4,
+        l2_mshrs=4,
+        l2_merge_limit=4,
+        l2_lookup_queue=8,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=2 * 65536,
+        dram_service_q16=0,
+        sm_sector_q16=20000,
+        sm_line_q16=90000,
+    )
+    plan = make_plan(
+        labels={"case": "mem_sm_line_per_instruction"},
+        buffers={"buf": make_buffer(0, 256)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_load(bytes=4, lanes=1, address=make_address(offset=0)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=32)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=64), token="t2"),
+                            op_wait(["t2"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=10,
+        grids=[{"start": 0, "end": 10}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=3, dependency=6)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=12, load_sectors=3, l2_misses=3, dram_read_sectors=3),
+    )
+    return FixtureCase("mem_sm_line_per_instruction", plan, profile, expected)
+
+
+def fixture_mem_dram_row_window_mru_eviction() -> FixtureCase:
+    """dram_row_window=2 MRU refresh on row hit keeps R0 active when R2 evicts R1.
+
+    Derivation (dram_banks=1, dram_row_bytes=512, lat=10, svc=2, row_miss=10, window=2, l2_sets=16):
+    Six distinct L2 lines in rows R0=[0,128,256], R1=[512,640], R2=[1024] miss L2 on c=0..5 (0 retries):
+    - c=0 op0 (0, R0): t=1, arr_q=12 -> miss, open=0, tail=24, active=[(0,0,24)].
+    - c=1 op1 (512, R1): t=2, arr_q=13 -> miss, open=1, tail=36, active=[(0,0,24),(0,1,36)].
+    - c=2 op2 (128, R0): t=3, arr_q=14 -> hit in active, tail=38, MRU active=[(0,1,36),(0,0,38)].
+    - c=3 op3 (1024, R2): t=4, arr_q=15 -> miss, open=2, tail=50, pop (0,1), active=[(0,0,38),(0,2,50)].
+    - c=4 op4 (256, R0): t=5, arr_q=16 -> hit in active (MRU preserved R0), tail=52, active=[(0,2,50),(0,0,52)].
+    - c=5 op5 (640, R1): t=6, arr_q=17 -> miss (R1 was evicted), open=1, tail=64 -> f=64, rel=65, ready=66.
+    - c=0..5 issued=6, c=6..65 wait(t5) dep=60, finishes c=66, retires c=67. (Non-MRU FIFO yields cycles=77.)
+    """
+    profile = make_profile(
+        sms=1,
+        partitions_per_sm=1,
+        l2_partitions=1,
+        l2_sets=16,
+        l2_ways=1,
+        l2_mshrs=8,
+        l2_merge_limit=4,
+        l2_lookup_queue=8,
+        rop_cycles=0,
+        return_cycles=0,
+        dram_latency_q16=10 * 65536,
+        dram_service_q16=2 * 65536,
+        sm_sector_q16=16384,
+        dram_banks=1,
+        dram_row_bytes=512,
+        dram_row_miss_q16=10 * 65536,
+        dram_row_window=2,
+    )
+    plan = make_plan(
+        labels={"case": "mem_dram_row_window_mru_eviction"},
+        buffers={"buf": make_buffer(0, 2048)},
+        templates={
+            "T": make_template(
+                roles=[
+                    make_role(
+                        1,
+                        [
+                            op_load(bytes=4, lanes=1, address=make_address(offset=0)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=512)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=128)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=1024)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=256)),
+                            op_load(bytes=4, lanes=1, address=make_address(offset=640), token="t5"),
+                            op_wait(["t5"]),
+                        ],
+                    )
+                ]
+            )
+        },
+        grids=[make_grid("g0", "T")],
+    )
+    expected = _output(
+        cycles=67,
+        grids=[{"start": 0, "end": 67}],
+        templates=[{"occupancy": 4, "limit": "blocks", "stalls": _stalls(issued=6, dependency=60)}],
+        ctas_per_sm=[1],
+        peak_resident_ctas=1,
+        memory=_memory(useful_bytes=24, load_sectors=6, l2_misses=6, dram_read_sectors=6),
+    )
+    return FixtureCase("mem_dram_row_window_mru_eviction", plan, profile, expected)
+
+
 def all_valid_fixtures() -> list[FixtureCase]:
     """Return all deterministic fixtures expected to succeed."""
     cases: list[FixtureCase] = [
@@ -2085,11 +3096,15 @@ def all_valid_fixtures() -> list[FixtureCase]:
         fixture_barrier_subset_and_release(),
         fixture_barrier_multi_generation(),
         fixture_barrier_in_loop(),
+        *fixture_barrier_per_warp_scaling_triple(),
+        *fixture_graph_launch_delay_pair(),
         fixture_loop_per_iteration_tokens(),
         fixture_loop_stale_completion(),
         *fixture_arbitration_pair(),
         fixture_cross_stream_and_same_stream(),
-        fixture_cta_dispatch_per_cycle(),
+        fixture_cta_dispatch_q16(),
+        fixture_dispatch_q16_86000(),
+        *fixture_dispatch_q16_32768_and_idle_gap(),
         fixture_grid_and_cta_launch_cycles(),
         fixture_empty_program_role(),
         fixture_mem_cold_load_miss(),
@@ -2101,12 +3116,26 @@ def all_valid_fixtures() -> list[FixtureCase]:
         fixture_mem_merge_limit_retry(),
         fixture_mem_dirty_eviction_writeback(),
         fixture_mem_port_capacity_stall(),
-        fixture_mem_sm_sectors_per_cycle(),
+        fixture_mem_sm_sector_q16(),
         fixture_mem_two_sms_same_cycle_order(),
         fixture_mem_implicit_token_gates_retirement(),
         fixture_mem_loop_stale_completion(),
         *fixture_mem_xor7_vs_linear_pair(),
         *fixture_mem_contiguous_vs_permuted_pair(),
+        fixture_mem_partial_store_unfilled_then_read_miss(),
+        fixture_mem_two_partial_stores_union_full_then_read_hit(),
+        fixture_mem_dirty_partial_sector_writeback(),
+        fixture_mem_partial_store_from_partial_final_warp(),
+        fixture_mem_writeback_entries_retry(),
+        *fixture_mem_dram_row_hit_vs_miss_pair(),
+        *fixture_mem_dram_bank_interleave_pair(),
+        *fixture_mem_sm_line_q16_pair(),
+        fixture_mem_sm_line_per_instruction(),
+        fixture_mem_sm_port_multi_cycle_and_retry(),
+        *fixture_mem_dram_row_window_interleave_pair(),
+        fixture_mem_dram_row_window_expiry(),
+        fixture_mem_dram_row_window_mru_eviction(),
+        fixture_mem_l2_mshrs_512(),
     ]
     return cases
 

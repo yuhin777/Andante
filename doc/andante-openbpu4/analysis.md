@@ -1,6 +1,6 @@
 # Sizing the Indexer and predicting operator cycles
 
-**Decision.** Use all existing K64 lanes, one 64 B read plus one 64 B write per cycle in the operand store, two 16-Key slots, one scalar retained selector and one job in flight per core. MSA amortizes one Key scan over up to 32 rows. CSA uses the 64 heads of a single row to fill the lanes. The shared memory system limits short MSA jobs. At long CSA contexts the K64 issue rate limits even a perfectly supplied scanner.
+**Decision.** Use all existing K64 lanes, one 64 B read plus one 64 B write per cycle in the operand store, two 16-Key slots, one scalar retained selector and one job in flight per core. CSA uses the 64 heads of a single row to fill the lanes. At long CSA contexts the K64 issue rate limits even a perfectly supplied scanner.
 
 These are three different kinds of numbers.
 
@@ -18,7 +18,7 @@ The previous model summed long chains of dot, window, scratch-store and scalar c
 
 ## 1. Work and issue floors
 
-Let `N` be the core count, `P` the paired dot width, `H` the number of original tokens, `R` the MSA rows in a job, `J` the visible **index** tokens or compressed entries, and `L` the number of attended KV vectors. One beat yields `P` scalar K16 or K64 dots. Count a multiply and add as two operations. The native issuer can choose one format per cycle. With IDX enabled, K16 and IDX K64 have independent issue paths.
+Let `N` be the core count, `P` the paired dot width, `H` the number of original tokens, `J` the visible **index** tokens or compressed entries, and `L` the number of attended KV vectors. One beat yields `P` scalar K16 or K64 dots. Count a multiply and add as two operations. The native issuer can choose one format per cycle. With IDX enabled, K16 and IDX K64 have independent issue paths.
 
 | Profile | K16 / K64 dots per core-cycle | Cluster K16 / K64 operations per cycle | Cycles per M8N32, either format | Cycles per 8 × 4 slice |
 | --- | ---: | ---: | ---: | ---: |
@@ -28,27 +28,6 @@ Let `N` be the core count, `P` the paired dot width, `H` the number of original 
 At 50 MHz the FPGA arithmetic peaks are 6.4 and 25.6 GOP/s respectively. These count useful products only when all lanes and features are live. The [tensor wrapper](../../rtl/openbpu4/baseline/openbpu4_tensor.sv) connects the [shared issue mux and tagged return path](rtl_specs/openbpu4_idx_issue.md#shared-issue-and-independent-returns) when `ENABLE_IDX=1`. A native K64 offer takes that edge. A queued command still waiting for data or D credit leaves the opportunity available. Native K16 and IDX K64 can each accept a beat at the same edge, with separate destinations five edges later. The tables assume **no competing native K64** in the mixed interval. Add one lost issue opportunity per ready IDX candidate blocked by native K64 and recompute exposed stalls. Unbounded native traffic has no finite progress guarantee.
 
 The [five-edge pipeline](../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md#allegro-adaptation) does not require five idle edges per beat. For the following native timeline assume fixed fabric returns, all required bank grants, a covered commit already waiting on this last record and no older record blocking retirement. The [native final beat](../openbpu4/rtl_specs/tensor_core/openbpu4_tc_mma_engine.md#edge-timeline) at `e` pushes a D slice at `e+5`, grants it at `e+6`, returns FIFO credit at `e+7`, receives D ACKs at `e+9`, permits head retirement and a covered commit arrival at `e+10` and reuses that full-queue record at `e+11`. The [engine](../../rtl/openbpu4/baseline/openbpu4_tc_mma_engine.sv) matches the last ACK into `engine_done_mask` at `e+9`. The [tracker](../../rtl/openbpu4/baseline/openbpu4_tc_commit_tracker.sv) can clear the record bit that edge even if an older command delays queue reuse. A dependent C read granted at `e+10` returns from the [fixed TMEM path](../../rtl/openbpu4/baseline/openbpu4_tmem_fabric.sv) at `e+12` and feeds issue from the registered slot at `e+13`. M8N32 has seven intervening slices before reusing slice zero. Even M8N16 has three. At `P=4` this leaves at least 24 issue edges. M8N8 has only eight, so extrapolating uninterrupted service to that shape would be unsafe.
-
-### MiniMax M3 MSA
-
-Use [E12 prefill and decode](../../experiments/level3-rtl/e12-kernel-performance/README.md) with one sequence, four KV streams, 16 attention heads per stream, dimension 128, 128-token blocks and up to 16 selected blocks including the forced local block. For the last 128 positions at aligned `H`, `b = H/128−1` and `J=128b=H−128`. Decode has the same `J`. Allocate the entire forced block but mask the causal tail. For the studied lengths `L=2048` issued tokens per row.
-
-```text
-Index dots/job        = 2 R J                                      (two K64 halves)
-IDX beats/job         = 2 J ceil(R/P)                               (J divisible by 16)
-Native beats/job      = 2 J × 8 ceil(R/8) / P                      (M8 padding)
-Q lines/job           = 8 ceil(R/8) + ceil(R/16)
-Key lines/job         = 17 J/16                                   (64 B values + 4 B scales per token)
-Attention dots/row    = 2 × 16 × 2048 × (128/16) = 524,288 K16
-Attention KV B/row    = 2048 × 128 × 2 B × 2 planes = 1,048,576 B
-```
-
-| Final context | Historical blocks | Groups | Index bytes including Q, R=32 / R=1 | IDX issue edges for R=32, Sim / FPGA | R=1, either |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 32 Ki | 255 | 2,040 | 2,221,696 / 2,220,096 | 522,240 / 1,044,480 | 65,280 |
-| 128 Ki | 1,023 | 8,184 | 8,906,368 / 8,904,768 | 2,095,104 / 4,190,208 | 261,888 |
-
-For example `17 × 8184 + 34 = 139162` cache-line requests at 128 Ki and `R=32`. Attention issues `32 × 524288/P = 4194304 / 8388608` beats (Sim / FPGA), loading 32 MiB of selected KV per job without cross-query reuse. To hide the **useful** scan under just these beats requires `2RJ / (524288R/P) = 0.4995P` K64 lanes at 128 Ki, `0.1245P` at 32 Ki. This gives a compute-only lower target of two and one lanes at 128 Ki. It leaves no room for setup at exact balance and says little about decode. The one-row schedule uses one lane, so the 128 Ki issue time exceeds Sim attention issue and nearly equals FPGA attention issue. Feeding multiple Keys on A would need different packing and feedback scheduling. Even an ideal such issue rate cannot remove the cold Key fetch floor.
 
 ### DeepSeek V4 Flash CSA
 
@@ -80,28 +59,24 @@ Every accepted beat consumes `P` A halves, a shared B half, scales and feedback.
 | Maximum resident Q | CSA values, scales, weights `4096+256+256` | 72 rows × 64 B |
 | Key double buffer | `2 × (16 × 64 + 16 × 4)` | 34 rows × 64 B |
 | Joint operand SRAM | `(72+34) × 64` | 6,784 B, one logical 512-bit bank, 1R1W, 64 B/cycle each way |
-| W | `max(32 × 16,512) × 8` | 4,096 B, one 64-bit 1R1W bank, 8 B/cycle each way |
+| W | `512 × 8` | 4,096 B, one 64-bit 1R1W bank, 8 B/cycle each way |
 | Incoming ranks | `2 × 256 × 4` | 2,048 B, two regions of one 32-bit 1R1W bank, 4 B/cycle each way |
 
 These **three** logical banks suffice. The parallel primitive slices and separately costed registers are in [U250 planning](verification.md#2-u250-implementation-prediction). No read replication is assumed. The [staggered reads](proposal.md#5-dot-issue-and-reduction) require 16 B-pair reads per chunk plus `P` Q-value reads, one Q-scale read and at most one weight read. This is at most `(16+4+2)/32 = 0.6875` SRAM reads per issue edge on Sim, `20/32 = 0.625` on FPGA, with the Key scale read in setup. A full line reply can arrive on any of those edges. Hence two independent directions, with peak one word per direction and no requirement for two read addresses. The next Key slot hides refill only when refill time fits in the current group. A third slot cannot overcome a sustained bandwidth deficit.
 
 ### Reducer and selector
 
-- MSA has `P` simultaneous final dots on every high beat. Use `P` running max comparators. For 32 rows, eight groups per block cost `8 × (16+32 × 32/P) = 2176 / 4224` cycles. Arrival is at most 0.01471 / 0.00758 block maxima per cycle. One retained-list engine at `1/36 = 0.02778` updates/cycle covers both. Even an all-replacement stream fits. A 32-way Top-16 network would be idle most of the time.
 - Each CSA chunk produces `16P` head dots in 32 cycles. Pairing needs exactly `16P` multiply/FMA operations and `8P` additions per chunk before the tree. Thus `P/2` II-1 multiplier lanes and one adder cover `P=4,2`. One multiplier at `P=4` would stretch the 32-edge interval to at least 64. The separate adder is an ADD-only instance with one operand internally fixed to 1.0. The three Sim or two FPGA arithmetic instances expose 1,866 or 1,244 register bits per core before pruning, plus `7 × (6 + 7) = 91` bits for external validity and destination history. The [named payloads](verification.md#2-u250-implementation-prediction) count the shared accumulator once. These figures are source-level predictions. The [seven-stage FP32 leaves](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) write results at `s+7`. The first pair is readable at offset 24, the last accumulation by 63, and the tree starts at 63. This retains the rank stream at offsets 103 through 118 and allows successive groups to start 648 / 1,160 cycles apart with operands and sinks ready. Peak sustained demand is 0.02469 / 0.01379 scores/cycle. The stage model budgets 650 / 1,162 cycles per group. Buffer the short one-score/cycle write burst.
 - A scalar 16-bin radix merge has capacity `256/7168 = 0.03571` incoming scores/cycle. A 128-entry batch would allow only `8 × 648 = 5184` cycles on Sim. Nine scans of at most 640 entries plus overhead require `8(640+2+16)+640+2 = 5906`. A 256-entry batch is the smallest power of two that fits both rates at this port width. FPGA alone could use 128 entries because eight groups allow 9,280 cycles. Two 128-entry regions still need the same half-BRAM width as two 256-entry regions. Doubling the merge lanes cannot improve the long-run group rate here.
 
 ## 3. SMEM and TMEM feasibility
 
-SMEM has 32 word banks, 128 B read and 128 B write on distinct rows, one full-row client per direction. TMEM has 16 banks of 16 B with independent reads and writes. One aligned 8 × 4 transaction uses eight banks, 128 B. Check demand at each client and bank separately. IDX adds one 128 B descriptor read and at most 16 full-row stores per job, **zero** TMEM traffic. Its SMEM priority can delay LSU. Delay publication when a higher-priority grant wins. Numerical examples assume the required grants are available.
+SMEM has 32 word banks, 128 B read and 128 B write on distinct rows, one full-row client per direction. TMEM has 16 banks of 16 B with independent reads and writes. One aligned 8 × 4 transaction uses eight banks, 128 B. Check demand at each client and bank separately. IDX adds one 128 B descriptor read and 16 full-row stores per job, **zero** TMEM traffic. Its SMEM priority can delay LSU. Delay publication when a higher-priority grant wins. Numerical examples assume the required grants are available.
 
 | Native work | TC SMEM reads | SMEM delivery or repack | TMEM C / D bytes | Window traffic |
-| --- | ---: | --- | ---: | ---: |
-| MSA attention, one row and block | `128 × 1280 = 163840` B | 65,536 B DXA, 4,096 B probability stores | `896 × 128 / 1024 × 128` | `48 × 512` B reads |
+| --- | ---: | --- | ---: | --- |
 | CSA attention, one query | `160 × (64 × 768 + 32 × 1280) = 14417920` B | 5 MiB raw DXA plus 5 MiB each of LSU raw reads and packed writes, 80 KiB probabilities | `79616 × 128 / 81920 × 128` | `4 × (304+80) × 512` B |
 | Native scoring, 128 Keys per eight Q vectors | `8 × 1280 = 10240` B | Share one 8,704 B index block across all groups | `32 × 128 / 64 × 128` plus scale reads | Eight final windows plus amortized scale stores |
-
-M3 has 64 QK and 64 PV commands per block. Sixteen overwrites need no C. Per `32768/P` issue cycles this gives TC SMEM reads of 20 / 10 B per cycle, DXA writes of 8 / 4, C reads of 14 / 7 and D writes of 16 / 8. Add up to 8 KiB each of running numerator reads and writes per block, scalar scratch and ID loads in the software phase. The probability pair store has stride 32 B across eight lanes, revisiting a bank every four lanes. Allow two grants. Dimension-major numerator accesses hit distinct banks. These extra accesses belong to the softmax budget.
 
 CSA's 160 panel pairs each have 256 QK and 256 PV slices. Omit 8 QK C reads per pair and 256 PV C reads on the first panel of each of four batches. Per ideal issue time, TC SMEM demand is 22 / 11 B per cycle, raw DXA 8 / 4 and D writes 16 / 8. Repacking adds about 8 / 4 B per cycle **in each direction** averaged over ideal issue. A high local burst can still serialize. The schedule explicitly serializes LSU packing with the two commands using the same scratch tile. Stage the next raw panel in the alternate buffer. No concurrent scratch overwrite is assumed.
 
@@ -125,20 +100,17 @@ IDX rate per core ≤ 4/Li, DXA rate per core ≤ 8/Ld
 
 ### Concurrency check
 
-The following table prices Key traffic at the fastest unstalled group cadence (648 / 1,160 cycles for CSA), without Q startup. A full M3 or CSA consumer needs 8 / 4 B per ideal K16 issue edge from L2 for KV. The sum in the last column assumes both stages try to run at their respective unthrottled rates on every core. Compare that simultaneous demand to the cold 32 B/edge ceiling to locate infeasible cases.
+The following table prices Key traffic at the fastest unstalled group cadence (648 / 1,160 cycles for CSA), without Q startup. A full CSA consumer needs 8 / 4 B per ideal K16 issue edge from L2 for KV. The sum in the last column assumes both stages try to run at their respective unthrottled rates on every core. Compare that simultaneous demand to the cold 32 B/edge ceiling to locate infeasible cases.
 
 | Job | Key B/edge per core `1088/T`, Sim / FPGA | Concurrent cluster demand including attention, Sim / FPGA |
 | --- | ---: | ---: |
-| MSA 32 rows | 4.00 / 2.06 | 48.00 / 12.12 |
-| MSA 8 rows | 13.60 / 7.56 | 86.40 / 23.11 |
-| MSA one row | 22.67 / 22.67 | 122.67 / 53.33 |
 | CSA one row | 1.68 / 0.94 | 38.72 / 9.88 |
 
-For `H=128 Ki`, one simultaneous MSA 32-row job per core requires at least `2N(139162 + 524288) = 5307600 / 2653800` cold grants for scan and KV. This already exceeds the 4,194,304 Sim attention issue edges. A decode wave's four distinct index streams alone require `2 × 4 × 139137 = 1113096` shared cycles across the request, whether scheduled as one four-core wave or two two-core waves. An all-cold concurrent CSA prefill step at the final-row extent needs `2N(34888+81920) = 934464 / 467232` grants. These examples omit attention Q, translations and output. A same-sequence CSA schedule can benefit from shared Keys. A four-way L2 can also evict a line before another reader arrives. Measure lookup, coalescing, miss and DDR counters separately.
+An all-cold concurrent CSA prefill step at the final-row extent needs `2N(34888+81920) = 934464 / 467232` grants. This example omits attention Q, translations and output. A same-sequence CSA schedule can benefit from shared Keys. A four-way L2 can also evict a line before another reader arrives. Measure lookup, coalescing, miss and DDR counters separately.
 
 ### A constructive reference scenario
 
-Use `n` participating cores. In the studied prefill and MSA decode `n=N`. CSA decode uses `n=1`. Define line spacings `d0=max(4,2n)` for one main client per core and `dx=4n` when both clients run. Price all read lines as independent cold misses, ignoring sharing. Charge output traffic conservatively at the same spacing, with one 32 B store group per write transaction and no combining credit. Round robin provides no fixed service rate.
+Use `n` participating cores. In the studied prefill `n=N`. CSA decode uses `n=1`. Define line spacings `d0=max(4,2n)` for one main client per core and `dx=4n` when both clients run. Price all read lines as independent cold misses, ignoring sharing. Charge output traffic conservatively at the same spacing, with one 32 B store group per write transaction and no combining credit. Round robin provides no fixed service rate.
 
 An illustrative read-only interior trace has a lookup on each even edge `e`, AR at `e+1`, R at `e+8`, installation and enqueue at `e+9` and requester transfer at `e+10`. Rotate eligible clients at the indicated spacing. Returned MSHRs get priority on the odd edges. Five MSHRs cover the steady stream if the selected ways are available. A lookup at edge 0 releases its MSHR at 9 for reuse at 10. Even at spacing four a requester can reuse its four tags. For DXA, issue consecutive halves on successive turns. After the second reply grant the assembled 128 B line on the next edge and ACK one later. Four line slots suffice. At spacing four, first half at 0 and second at 4 allow grant at 15 and slot reuse at 16, before the fifth pair at 32. This trace depends on timely offers, disjoint lines, no extra fanout and prompt acceptance. Short read intervals and alternating clients are approximated with a fixed allowance.
 
@@ -152,19 +124,16 @@ All times below are cycles. Keep `P` fixed for the machine. `W≤P` is the numbe
 
 ### Asynchronous scan
 
-For `g=ceil(J/16)` groups define `Q` as setup lines, `L=D(17,d)` and `T` as `16+32 ceil(R/W)` for MSA or `138+32(64/W)` for CSA. This CSA budget includes two slack cycles beyond the earliest next start. The [executable estimates](model.md) use the budget throughout. Let the finish time of group `i`, numbered from one, be
+For `g=ceil(J/16)` groups define `Q=72` as setup lines, `L=D(17,d)` and `T=138+32(64/W)`. This CSA budget includes two slack cycles beyond the earliest next start. The [executable estimates](model.md) use the budget throughout. Let the finish time of group `i`, numbered from one, be
 
 ```text
 E(i) = D(Q,d) + L + T + (i−1) max(L,T)
-I_M  = E(g) + 36 R + 36 ceil(R/2)
 M(0) = 0
 M(k) = max(M(k−1), E(min(16k,g))) + 7168
 I_C  = M(ceil(g/16)) + 576
 ```
 
-The fixed reservation pessimistically prices even a direct append and a short merge. `M(k)` includes any wait for the previous merge. Earlier full merges cannot back up the rank banks at the specified rate. For empty history charge only export. Add a separate 96-edge serialized per-job control allowance for descriptor writes, fence, probe, validation, submission and phase bookkeeping. Assign 32 each to descriptor construction and stores, fence plus validation, and issue and join overhead. The last 32 include two edges between selection and export. For MSA, `E(g)` models the handoff at `e+1` after last retirement `e`. The selector releases by `E(g)+36R`. The controller observes drain one edge later and starts row 0 on the next edge. Charge these transitions once in control, outside `I_M`. The same allowance covers the finish transition after the last CSA merge. A late wake after the scan is charged as an additional stall if outside this allowance.
-
-At `128 Ki` on Sim, `R=32` gives `T=272`, `D(34,8)=288` and `D(17,8)=152`. Thus `I_M=288+152+8184 × 272+1152+576=2228216`. In mixed service `D(17,16)=288` exceeds 272. The same scan takes `560+8184 × 288+272+1728=2359552`. On FPGA `T=528`, the isolated load is 84 and mixed load 152. Both hide behind compute after startup.
+The fixed reservation pessimistically prices even a direct append and a short merge. `M(k)` includes any wait for the previous merge. Earlier full merges cannot back up the rank banks at the specified rate. For empty history charge only export. Add a separate 96-edge serialized per-job control allowance for descriptor writes, fence, probe, validation, submission and phase bookkeeping. Assign 32 each to descriptor construction and stores, fence plus validation, and issue and join overhead. The last 32 include two edges between selection and export, covering the finish transition after the last CSA merge. A late wake after the scan is charged as an additional stall if outside this allowance.
 
 <a id="scalar-service"></a>
 
@@ -208,18 +177,10 @@ Omitted `r` means one. An eight-vector divide batch costs 50 cycles on Sim and 1
 
 Use the [packed native control](supported_instructions.md#43-matched-native-scoring-control). An aligned [window](../../rtl/openbpu4/baseline/openbpu4_tmem_window.sv) uses four 128 B blocks. From acceptance at 0 with all grants and writes available, `LD16` reads at 1, 8, 15 and 22, receives each block two edges later and emits four registers per block through 28. It completes at 29. `ST16` pairs 16 requests and captures with four grants at 9, 18, 27 and 36, then completes with the final ACK at 39. Budget `LD=40` and `ST=56` including software overhead. Allow command admission during earlier beats within the four-record MMA queue and eight commit records. Budget 32 edges per native batch for startup, last ACK, commit and phase control. Hold each panel until completion.
 
-**MSA.** Let `w=ceil(R/8)`. Load the Q planes once, using LSU for a lone 64 B scale line. Stream each 128-Key block once across all groups. Move two A scale columns per group and 32 B scale columns per block, allowing eight integer and LSU cycles per vector. For each lane, keep eight partial signed maxima across its 128 tokens. Compare the first window's two halves, fold both halves of each of the next seven windows and reduce the eight partials in three rounds. This uses `8+7×16+7=127` maxima. Finite comparisons and canonical final zero preserve the winning score. The rank move is separate.
-
 ```text
 SA = N(2) + 2 × 8 = 24                   SB = 4 [N(8) + 8 × 8] = 336
 collapse = N(4) + N(2) + N(1) = 26
-maxima = N(8) + 7 N(8,2) + collapse = 298
-L_B = D(136,d) + 32
-U_B = 32 + 2 ST + SB + w [2048/P + 8 LD + maxima + N(1) + 32 × 12]
-B_M = 96 + D(Q,d) + w(ST + SA) + Train(J/128,L_B,U_B) + 36 ceil(R/2)
 ```
-
-The lane-local Top-15 budget allows two scans of 15 retained entries and two control or append steps, at 12 clocks per step for integer rank comparison, ID maintenance and SMEM. Append the forced block last. This is a software estimate, independent of the IDX selector. On Sim at 128 Ki with 32 rows, `L_B=1136`, `U_B=6560` and `B_M=704+1136+1023 × 6560+576=6713296`. FPGA gives `L_B=592`, `U_B=8608` and `B_M=8807720`.
 
 **CSA reference from PR #45.** Score eight Q groups in two waves using one 128-Key buffer, eight A windows and two B windows. Read 64 result windows into 1,024 vector stores at four cycles each. Pad compute to `b=ceil(J/128)` blocks. Process four independent token pairs together, with four lanes per token. Each of the eight head groups covers one even/odd pair per lane. Batch the eight ReLUs, then interleave the four MUL → MADD → ADD chains, preserving the accumulation order across groups. Allow 24 clocks per token pair and head group for loads, bank replay and control. Two XOR shuffles per pair cross the integer file, with a move each way and one ADD per round. Include one final rank move and 16 clocks per pair for integer shuffles, ranking and stores.
 
@@ -242,31 +203,17 @@ The last 128 Ki row on Sim costs `256 × 37488 = 9596928` clocks for block proce
 
 ### Common BF16 attention
 
-Both arms use the [same BF16 QK and PV](supported_instructions.md#4-common-native-path) and the same SIMT software. The [full exponential](../../integration/vortex/msa/stable_exp.h) runs on four independent token vectors, including the masked tail. Use two arithmetic steps for the exponent argument, two dependent conversions, two range-reduction FMAs and seven dependent Horner FMAs. Charge the cutoff comparison, two raw moves and 24 integer clocks per vector for predication and gradual underflow. Reload three constants per four-vector batch. Short batches for the running masses and sink have space to keep them resident.
+Both arms use the [same BF16 QK and PV](supported_instructions.md#4-common-native-path) and the same SIMT software. The [full exponential](../../experiments/level3-rtl/e12-kernel-performance/csa/stable_exp.h) runs on four independent token vectors, including the masked tail. Use two arithmetic steps for the exponent argument, two dependent conversions, two range-reduction FMAs and seven dependent Horner FMAs. Charge the cutoff comparison, two raw moves and 24 integer clocks per vector for predication and gradual underflow. Reload three constants per four-vector batch. Short batches for the running masses and sink have space to keep them resident.
 
 ```text
 EXP(k) = [N(3) if k=4 else 0] + N(k) + A(k,2) + C(k,2) + A(k,9) + 2 N(k) + 24k
 EXP(4) = 356
 Logits(L) = (L/8) [A(8) + N(8)] + collapse
           + (L/4) [A(4,2) + EXP(4) + A(1,4)] + (L/8) [N(8) + 8 × 16]
-Logits(128) = 17,850                 Logits(640) = 89,146
+Logits(640) = 89,146
 ```
 
-`Logits` covers one eight-head group. Pass one scales and updates eight independent maximum streams, then collapses them. Pass two rescales and subtracts the maximum, evaluates four exponentials and **sums them in token order** with one dependent ADD chain. The last term moves and packs probabilities and covers control and stores. MSA packs unnormalized weights immediately. CSA stores FP32 exponentials in TMEM, then pays this packing term only once, after its separate normalization pass.
-
-For MSA use 16 blocks per row, two eight-head groups and 128 dimensions. Per block, run two trains of four panels with 16 commands apiece, 32 logit windows and 16 output windows. Normalize partial outputs and round to BF16 in groups of eight dimensions. Allow 24 clocks per vector for packing, scratch reads and numerator stores. On later blocks the running peak precedes two independent differences and exponentials. Compute `b` and `a × Z` independently and add. Update each numerator with two distinct multiplies and an add. Finish with one division and BF16 conversion per vector.
-
-```text
-DIM8 = Dv(8) + 2 N(8) + 8 × 24 = 282 (Sim) or 332 (FPGA)
-MASS = N(1) + A(2) + EXP(2) + A(2) + A(1) + 16 = 348
-K_M = Train(4, D(128,d)+16, 4096/P+32)
-block = 2 K_M + 48 LD + 2 Logits(128) + 32 DIM8
-combine = 32 [A(8) + 15 × 3 A(8)] + 2 × 15 MASS
-finish = 32 [Dv(8) + N(8) + 8 × 16]
-A_M = R × [128 + D(64,d) + 16 block + combine + finish + D(128,d)]
-```
-
-Allow 128 setup edges, 4 KiB of Q and 128 output stores of 32 B per row. Sim isolated has `K_M=5280` and `A_M/R=977896`. FPGA gives `K_M=8864` and 1,119,016 per row. At mixed service the per-row estimates are 1,110,504 and 1,136,168.
+`Logits` covers one eight-head group. Pass one scales and updates eight independent maximum streams, then collapses them. Pass two rescales and subtracts the maximum, evaluates four exponentials and **sums them in token order** with one dependent ADD chain. The last term moves and packs probabilities and covers control and stores. CSA stores FP32 exponentials in TMEM, then pays this packing term only once, after its separate normalization pass.
 
 For CSA the sink contributes to the maximum and sum, with no V. The [base-two LSE](supported_instructions.md#42-csa-attention) begins with independent `u−1` and `u+1`. Charge the two divides, square, seven Horner FMAs, scaling, exponent restoration, maximum addition, conversion, bit moves and integer decomposition.
 
@@ -309,7 +256,7 @@ flowchart LR
     J2 --> D["Final attention A2"]
 ```
 
-For MSA Sim 128 Ki prefill the isolated native job costs `6713296+31292672` cycles. In mixed service the next scan takes 2,359,552 cycles and attention takes 35,536,128. The pair estimate is `2359552 + ceil(31292672 × (35536128−2359552)/35536128) = 31574432`. Four jobs give `X=4 × 96+2228216+3 × 31574432+31292672=128244568`. The matched native estimate is `4 × 38005968=152023872`. A one-job core has zero mixed intervals. FPGA MSA decode has one because a second independent KV stream resides on each core.
+A one-job core has zero mixed intervals.
 
 ### Predicted prepared-path time
 
@@ -319,14 +266,6 @@ All times below are **million core clocks on the critical path**, rounded to thr
 
 | Workload | Profile | H (Ki) | Jobs/core | First I | Sum of pairs | Last A | B | S | X | B/X | F/X |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| MSA P128 | Sim | 32 | 4 | 0.557 | 94.089 | 31.293 | 131.872 | 127.399 | 125.940 | 1.047 | 1.010 |
-| MSA P128 | Sim | 128 | 4 | 2.228 | 94.723 | 31.293 | 152.024 | 134.084 | 128.245 | 1.185 | 1.041 |
-| MSA P128 | FPGA | 32 | 8 | 1.079 | 250.774 | 35.809 | 304.042 | 295.102 | 287.662 | 1.057 | 1.025 |
-| MSA P128 | FPGA | 128 | 8 | 4.323 | 251.116 | 35.809 | 356.930 | 321.054 | 291.249 | 1.226 | 1.099 |
-| MSA D1 | Sim | 32 | 1 | 0.310 | 0 | 0.978 | 1.489 | 1.288 | 1.288 | 1.156 | 0.974 |
-| MSA D1 | Sim | 128 | 1 | 1.244 | 0 | 0.978 | 3.025 | 2.222 | 2.222 | 1.361 | 0.941 |
-| MSA D1 | FPGA | 32 | 2 | 0.172 | 1.124 | 1.119 | 3.521 | 2.581 | 2.414 | 1.458 | 1.143 |
-| MSA D1 | FPGA | 128 | 2 | 0.688 | 1.196 | 1.119 | 7.379 | 3.613 | 3.003 | 2.458 | 1.443 |
 | CSA P128 | Sim | 32 | 32 | 0.341 | 118.452 | 3.817 | 235.361 | 133.071 | 122.613 | 1.920 | 1.065 |
 | CSA P128 | Sim | 128 | 32 | 1.339 | 118.781 | 3.817 | 582.079 | 165.020 | 123.941 | 4.696 | 1.256 |
 | CSA P128 | FPGA | 32 | 64 | 0.601 | 282.689 | 4.484 | 527.938 | 325.564 | 287.780 | 1.835 | 1.114 |
@@ -338,7 +277,7 @@ All times below are **million core clocks on the critical path**, rounded to thr
 
 The totals include `96t` outside the three stage columns. For CSA D1 only one core has work. The other cores do not create fictitious parallelism. For CSA prefill each core visits its own sequence of causal lengths. At 128 Ki, taking the last position for every job would overprice earlier rows. All tables use the actual counts.
 
-**Interpretation.** Most MSA time goes to the common consumer. Overlap alone (`S/X`) predicts 1.046× / 1.102× for 128 Ki MSA prefill and 1.331× / 1.516× for CSA. The larger matched CSA ratios include replacing substantial software reduction and selection work. Several decode rows have `F/X<1`. A faster native kernel can beat these IDX predictions.
+**Interpretation.** Overlap alone (`S/X`) predicts 1.331× / 1.516× for 128 Ki CSA prefill. The larger matched CSA ratios include replacing substantial software reduction and selection work. Several decode rows have `F/X<1`. A faster native kernel can beat these IDX predictions.
 
 ### Separating FP service from software changes
 
@@ -348,33 +287,29 @@ For 128 Ki prefill hold the revised operation counts, selection, memory service 
 
 | Workload | Profile | Historical B / X times | `0cdb125` B / X times | Pipelined B / X times | B/X `0cdb125` | B/X pipelined |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| MSA | Sim | 337.163 / 300.415 | 302.215 / 269.960 | 152.024 / 128.245 | 1.119 | 1.185 |
-| MSA | FPGA | 720.244 / 629.307 | 650.349 / 568.338 | 356.930 / 291.249 | 1.144 | 1.226 |
 | CSA | Sim | 871.665 / 169.220 | 813.528 / 161.169 | 582.079 / 123.941 | 5.048 | 4.696 |
 | CSA | FPGA | 1,842.136 / 378.656 | 1,725.862 / 362.544 | 1,265.022 / 290.077 | 4.760 | 4.361 |
 
-The [original schedule at `0cdb125`](https://github.com/yuhin777/Andante/blob/0cdb1252df38a390150bbdbb1929594cf82acd96/doc/andante-openbpu4/analysis.md#6-fill-steady-state-and-drain) predicted MSA ratios of 1.126× / 1.149× and CSA ratios of 5.693× / 5.345× on Sim / FPGA. Comparing those numbers with the last column includes changes to the software schedule and Top-K estimates as well as FP service. Only the last **two** columns isolate the FP change under the revised schedule.
+The [original schedule at `0cdb125`](https://github.com/yuhin777/Andante/blob/0cdb1252df38a390150bbdbb1929594cf82acd96/doc/andante-openbpu4/analysis.md#6-fill-steady-state-and-drain) predicted CSA ratios of 5.693× / 5.345× on Sim / FPGA. Comparing those numbers with the last column includes changes to the software schedule and Top-K estimates as well as FP service. Only the last **two** columns isolate the FP change under the revised schedule.
 
-Shorter common attention makes the exposed native MSA scan a larger fraction of elapsed time. CSA benefits directly from pipelining its native 64-head reduction, while the dedicated IDX arithmetic has unchanged service. In both workloads a shorter consumer also leaves less time to hide the next scan.
+CSA benefits directly from pipelining its native 64-head reduction, while the dedicated IDX arithmetic has unchanged service. A shorter consumer also leaves less time to hide the next scan.
 
 <a id="sensitivity"></a>
 
 ## 7. Sensitivity and choice of scale
 
-Vary one input at a time at 128 Ki prefill. Values are predicted `X` in million clocks. A narrower producer leaves the physical native arrays untouched. `W=1` is an MSA-only diagnostic since the paired CSA arithmetic needs at least two heads per chunk.
+Vary one input at a time at 128 Ki prefill. Values are predicted `X` in million clocks. A narrower producer leaves the physical native arrays untouched. The paired CSA arithmetic needs at least two heads per chunk.
 
-| Variant | Sim MSA | FPGA MSA | Sim CSA | FPGA CSA |
-| --- | ---: | ---: | ---: | ---: |
-| Reference `W=P` | 128.245 | 291.249 | 123.941 | 290.077 |
-| `W=1` | 136.735 | 295.882 | — | — |
-| `W=2` | 131.043 | 291.249 | 125.334 | 290.077 |
-| One Key slot | 130.286 | 292.068 | 124.446 | 290.338 |
-| Twice the request spacing | 147.157 | 296.070 | 127.575 | 292.063 |
-| Fixed contention throughout a pair | 140.130 | 294.634 | 124.771 | 290.685 |
+| Variant | Sim CSA | FPGA CSA |
+| --- | ---: | ---: |
+| Reference `W=P` | 123.941 | 290.077 |
+| `W=2` | 125.334 | 290.077 |
+| One Key slot | 124.446 | 290.338 |
+| Twice the request spacing | 127.575 | 292.063 |
+| Fixed contention throughout a pair | 124.771 | 290.685 |
 
 - **Width.** Narrowing the Sim producer from four lanes to two removes one multiply/FMA pipeline, two max comparators and `2 × 408 = 816` B of named register payload. It saves no native dots or principal SRAM width. At 512 Ki CSA prefill this raises `X` from 174.491 to 308.694 million cycles. With full width the final-row `I_C(dx)` is 5.334 / 9.528 million against `A_C(dx)` of 3.858 / 4.505 million. The scan is exposed, especially on FPGA. Two lanes are the smallest paired design.
-- **Buffer depth and grouping.** Reducing MSA `R` from 32 to 16 to 8 changes `X` to 128.245, 128.388 and 130.640 on Sim and 291.249, 289.201 and 288.233 on FPGA. The small differences depend on refill and software assumptions. Keep the 32-row comparison for matched reuse and sweep both arms. CSA sets both SRAM maxima even if MSA is limited to 16 rows.
-- **Contention.** With no service recovery, 32 Ki Sim MSA prefill predicts `131.872/138.458 = 0.952×` against matched native, versus 1.047× with service recovery. In that case serialization is faster than sustained mixed service. Record client time series before choosing a policy.
+- **Contention.** With no service recovery, fixed contention throughout a pair yields `124.771` million cycles on Sim and `290.685` million on FPGA. Record client time series before choosing a policy.
 - **Area versus service.** A single Key slot loses refill overlap without saving a width slice. A second scan context would compete for the same K64 beats, result slots and miss capacity. One context and one radix engine meet the stated arrivals. Revisit them if measured stalls show that selection or job transitions dominate.
 
 ### Comparison boundary

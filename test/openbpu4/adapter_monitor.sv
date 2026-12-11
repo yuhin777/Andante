@@ -198,3 +198,32 @@ module openbpu4_lsu_monitor (
 endmodule
 
 bind SIMD_TLB openbpu4_lsu_monitor lsu_monitor (.vmEnable(vmEnable_0), .*);
+
+// Observe the LSU store admission into the data cache, before cache service.
+module openbpu4_lsu_store_monitor (
+  input logic clk, rst, valid, ready,
+  input logic [3:0] cmd,
+  input logic [31:0] address,
+  input logic [7:0] enables,
+  input logic [63:0] data
+);
+  logic [63:0] cycle_q;
+  bit enabled;
+  initial enabled = $test$plusargs("trace_lsu");
+  always_ff @(posedge clk) begin
+    if (rst) cycle_q <= '0;
+    else begin
+      cycle_q <= cycle_q + 64'd1;
+      if (enabled && valid && ready && (cmd == 4'd1))
+        $display("OB4_LSU_STORE cycle=%0d addr=%08x mask=%02x data=%016x",
+                 cycle_q, address, enables, data);
+    end
+  end
+endmodule
+
+bind L1D_Cache_simplebus openbpu4_lsu_store_monitor lsu_store_monitor (
+  .clk(clock), .rst(reset),
+  .valid(io_in_req_valid), .ready(io_in_req_ready),
+  .cmd(io_in_req_bits_cmd), .address(io_in_req_bits_addr),
+  .enables(io_in_req_bits_wmask), .data(io_in_req_bits_wdata)
+);

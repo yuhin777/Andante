@@ -21,9 +21,8 @@ def inventory(build, output):
     paths = [rtl, *(repo / line for line in rtl.read_text().splitlines() if line.strip()),
              repo / "integration/openbpu4/baseline/prepare-fpu.sh",
              repo / "integration/openbpu4/baseline/vortex-fpu.patch",
-             repo / "integration/vortex/msa/stable_exp.h",
              *(HERE / name for name in ("tb_csa.sv", "sim.cpp", "sim.sh", "fixture.cpp",
-                                        "attention.h", "attention_ref.h"))]
+                                        "attention.h", "attention_ref.h", "stable_exp.h"))]
     binaries = {p.parents[1].name: sha(p) for p in sorted(build.glob("c?i?/obj/Vtb_csa"))}
     fpu = {sha(build / cfg / "VortexFPU.sv") for cfg in binaries}
     if len(fpu) != 1:

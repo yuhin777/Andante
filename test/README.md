@@ -6,7 +6,7 @@ Run these commands from the repository root. The v1 acceptance configuration sha
 
 | Command | What it checks |
 | --- | --- |
-| [`test/openbpu4_baseline/run.sh all`](../integration/openbpu4/baseline/README.md) | OpenBPU4 single-core, four-core SIM and two-core U250 tests, including M3 replay and whole-buffer readback. |
+| [`test/openbpu4_baseline/run.sh all`](../integration/openbpu4/baseline/README.md) | OpenBPU4 single-core, four-core SIM and two-core U250 tests, including fault injection, smoke replay, and whole-buffer readback. |
 | `test/run.sh lint` | Verilator elaboration and lint of `blackwell_async_subsystem_top` (`rtl/allegro/files.f`) and waiver-free `--assert -Wall` lint of `vbw_subsystem_top` (`rtl/vortex_blackwell/files.f`, both `ENABLE_TEST_STALLS=0` and `ENABLE_TEST_STALLS=1`). |
 | `test/run.sh unit` | Self-checking Allegro SystemVerilog benches, both dot configurations, simulation-assertion cases, SMEM/TMA/mbarrier cocotb integration tests, and the standalone Vortex Blackwell acceptance suite. |
 | `test/run.sh vortex_blackwell` | Waiver-free `--assert -Wall` lint, independent `reference.py` golden vector generation, six standalone Vortex Blackwell benches (`tb_ack_boundary`, `tb_row_group_transition`, `tb_layout_arithmetic`, `tb_arbitration_stress`, `tb_cross_cmd_handoff`, `tb_delayed_completion`, with `tb_arbitration_stress` and `tb_cross_cmd_handoff` running in both `ENABLE_TEST_STALLS=1` and production `ENABLE_TEST_STALLS=0` configurations), and the `+CORRUPT_VEC` negative check. |

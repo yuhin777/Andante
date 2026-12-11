@@ -30,7 +30,6 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
   output logic grp_exec_start,
   output idx_grp_req_t grp_exec_cfg,
   input logic grp_exec_done_i,
-  input logic [1:0] msa_bank_ready_i,
   input idx_num_fault_t issue_num_fault_i, reduce_num_fault_i,
   input logic issue_drained_i, reduce_drained_i,
   output logic csa_rsv_valid,
@@ -48,6 +47,7 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
   output idx_ctrl_perf_t idx_ctrl_perf_o,
   output logic [3:0] ctrl_stall_mask_o
 );
+  localparam logic [3:0] EXP_LAST_ROW = 4'd15;
   typedef enum logic [3:0] {
     ST_IDLE, ST_PROBE_RD, ST_PROBE_CHK, ST_PROBE_WAIT, ST_SETUP, ST_FILL, ST_SCAN,
     ST_FINISH, ST_EXPORT_BUILD, ST_EXPORT_WR, ST_PUBLISH
@@ -57,15 +57,13 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
   logic probe_rd_sent_q, probe_acc_ok_q;
   logic [2:0] probe_chk_step_q;
   logic [19:0] probe_j_q;
-  logic [7:0] mode, rows;
   logic [31:0] q0, capacity;
   logic [32:0] q_avail;
-  logic [6:0] vectors;
   logic [19:0] live_keys;
-  logic hdr_ok, plane_ok, plane_used;
+  logic hdr_ok, plane_ok;
   logic [63:0] plane_base;
   logic [64:0] span, ddr_end;
-  logic [3:0] active_slot_q, row_idx_q, exp_last_row_q;
+  logic [3:0] active_slot_q, row_idx_q;
   logic dest_q, exp_started_q, wr_granted_q, exec_active_q;
   logic [15:0] exec_group_q, candidate;
   logic run, all_drained, rd_fire, wr_fire, fetch_fire;
@@ -97,29 +95,14 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
   end
 
   assign run = rst_n && !cta_clear && !abort_i && !idx_err_valid_o;
-  assign mode = desc_snap_q[23:16];
-  assign rows = desc_snap_q[31:24];
   assign q0 = desc_snap_q[63:32];
   assign capacity = desc_snap_q[95:64];
   assign q_avail = ({1'b0, q0} + 33'd1) >> 2;
 
   always_comb begin
-    hdr_ok = desc_snap_q[15:0] == 16'd1 && mode <= 8'd2 &&
-             (mode == 8'd0 ? (rows >= 8'd1 && rows <= 8'd32) : rows == 8'd1) &&
-             (mode == 8'd1 ? capacity <= 32'd131072 : capacity == 32'd0) &&
-             {1'b0, q0} + {25'd0, rows} <= 33'd524288 &&
-             (mode != 8'd0 || {2'd0, q0[6:0]} + {1'b0, rows} <= 9'd128) &&
-             (mode != 8'd2 || q0 == 32'd383) && desc_snap_q[1023:448] == '0;
-    vectors = mode == 8'd1 ? 7'd64 : {1'b0, rows[5:0]};
-    case (mode)
-      8'd1: live_keys = {1'b0, capacity} <= q_avail ? capacity[19:0] : q_avail[19:0];
-      8'd2: live_keys = 20'd384;
-      default: live_keys = {1'b0, q0[18:7], 7'd0};
-    endcase
-    job_cfg.mode = mode[1:0];
-    job_cfg.rows = rows[5:0];
-    job_cfg.last_chunk = 5'((vectors - 7'd1) >> $clog2(DOT_P));
-    job_cfg.forced_block = mode == 8'd1 ? 12'd0 : q0[18:7];
+    hdr_ok = desc_snap_q[31:0] == 32'h0101_0001 && capacity <= 32'd131072 &&
+             {1'b0, q0} + 33'd1 <= 33'd524288 && desc_snap_q[1023:448] == '0;
+    live_keys = {1'b0, capacity} <= q_avail ? capacity[19:0] : q_avail[19:0];
     job_cfg.total_groups = 16'(({1'b0, probe_j_q} + 21'd15) >> 4);
     job_cfg.live_keys_j = probe_j_q;
     job_cfg.qval_line = desc_snap_q[191:134];
@@ -131,20 +114,17 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
 
   // Select the plane before adding its padded extent. Equality at the end is legal.
   always_comb begin
-    plane_used = 1'b1;
     case (probe_chk_step_q)
       3'd1: begin
         plane_base = desc_snap_q[191:128];
-        span = (({58'd0, vectors} + 65'd7) & ~65'd7) << 6;
+        span = 65'd4096;
       end
       3'd2: begin
         plane_base = desc_snap_q[255:192];
-        plane_used = mode != 8'd2;
-        span = (({58'd0, vectors} + 65'd15) & ~65'd15) << 2;
+        span = 65'd256;
       end
       3'd3: begin
         plane_base = desc_snap_q[319:256];
-        plane_used = mode == 8'd1;
         span = 65'd256;
       end
       3'd4: begin
@@ -153,12 +133,11 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
       end
       default: begin
         plane_base = desc_snap_q[447:384];
-        plane_used = mode != 8'd2;
         span = (({45'd0, probe_j_q} + 65'd15) & ~65'd15) << 2;
       end
     endcase
     ddr_end = {1'b0, DdrBase} + {1'b0, ddr_bytes_i};
-    plane_ok = (!plane_used || probe_j_q == '0) ? plane_base == '0 :
+    plane_ok = (probe_j_q == '0) ? plane_base == '0 :
                (plane_base[5:0] == '0 && plane_base >= DdrBase &&
                 {1'b0, plane_base} + span <= ddr_end);
   end
@@ -195,9 +174,8 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
   assign slot_blocked = has_next && slot_busy_i[~candidate[0]];
   assign candidate_ready = has_candidate && issue_drained_i && slot_ready_i[candidate[0]];
   assign csa_rsv_payload = {{12'd0, candidate, 4'd0}, grp_exec_cfg.live};
-  assign csa_rsv_valid = run && candidate_ready && !slot_blocked && mode == 8'd1;
-  assign sink_ready = mode == 8'd1 ? csa_rsv_ready :
-                      (candidate[2:0] != '0 || msa_bank_ready_i[candidate[3]]);
+  assign csa_rsv_valid = run && candidate_ready && !slot_blocked;
+  assign sink_ready = csa_rsv_ready;
   assign grp_exec_start = run && candidate_ready && !slot_blocked && sink_ready;
   assign grp_fetch_req = group_request(state_q == ST_SETUP ? 16'd0 : candidate + 16'd1, probe_j_q);
   assign grp_fetch_req_valid = (run && state_q == ST_SETUP && setup_ready_i) ||
@@ -231,7 +209,6 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
       exec_active_q <= 1'b0;
       exec_group_q <= '0;
       row_idx_q <= '0;
-      exp_last_row_q <= '0;
       exp_started_q <= 1'b0;
       wr_granted_q <= 1'b0;
     end else begin
@@ -269,7 +246,6 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
             exp_started_q <= 1'b0;
             wr_granted_q <= 1'b0;
             exec_active_q <= 1'b0;
-            exp_last_row_q <= mode == 8'd1 ? 4'd15 : 4'((job_cfg.rows - 6'd1) >> 1);
             state_q <= probe_j_q == '0 ? ST_EXPORT_BUILD : ST_SETUP;
           end
         end
@@ -293,7 +269,7 @@ module openbpu4_idx_ctrl import openbpu4_pkg::*;
         ST_EXPORT_WR: begin
           if (wr_fire) begin
             wr_granted_q <= 1'b1;
-            if (row_idx_q == exp_last_row_q) state_q <= ST_PUBLISH;
+            if (row_idx_q == EXP_LAST_ROW) state_q <= ST_PUBLISH;
           end else if (wr_granted_q && idx_smem_wr_ack_valid) begin
             row_idx_q <= row_idx_q + 4'd1;
             wr_granted_q <= 1'b0;

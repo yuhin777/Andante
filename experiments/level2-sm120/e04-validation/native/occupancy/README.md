@@ -48,11 +48,11 @@ python3 -B -m model.sm120 occupancy \
 
 When `--out-dir` is passed, `compare.py` writes outputs exclusively (failing if a target file already exists unless `--overwrite` is given):
 
-- `profile-fragment.json`: partial `andante.sm120.profile.v1` JSON containing all `device_attribute` and `fit` board entries grounded by the run.
-- `profile-rtx5090-admission.json`: complete `andante.sm120.profile.v1` skeleton combining the `device_attribute` and `fit` entries with `assumption` placeholders (`evidence: ""`) for unmeasured timing/service parameters.
+- `profile-fragment.json`: partial `andante.sm120.profile.v3` JSON containing all `device_attribute` and `fit` board entries grounded by the run.
+- `profile-rtx5090-admission.json`: complete `andante.sm120.profile.v3` skeleton combining the `device_attribute` and `fit` entries with `assumption` placeholders (`evidence: ""`) for unmeasured timing, launch, and memory-path parameters.
 - `occupancy-compare.json`: exhaustive parameter-search results, primary per-partition `engine.md` agreement and mismatch report, SM-wide register pool alternative comparison, `boundary_checks` agree/mismatch counts, carveout comparison summary, and optional CLI cross-check summary.
 - `occupancy-templates.json`: deduplicated launchable CTA templates (`threads`, `regs_per_thread`, `static_smem`, `dynamic_smem`, `device_occupancy`).
-- `occupancy-cross-check-plan.json`: batched valid `andante.sm120.plan.v1` covering all sweep points (1-CTA grid per template) for `python3 -B -m model.sm120 occupancy`.
+- `occupancy-cross-check-plan.json`: batched valid `andante.sm120.plan.v3` (`interval.graph_launch = false`, `buffers = {}`) covering all sweep points (1-CTA grid per template) for `python3 -B -m model.sm120 occupancy`.
 - `model-occupancy-crosscheck.json` (when `--cross-check-repo` is supplied): per-point cross-check report from `python3 -B -m model.sm120 occupancy`.
 
 ## What is device fact vs fitted allocation rule vs assumption
@@ -72,6 +72,6 @@ When `--out-dir` is passed, `compare.py` writes outputs exclusively (failing if 
    - `reg_alloc_unit`: per-warp register allocation granularity.
    - `smem_alloc_unit`: per-CTA shared-memory allocation granularity.
    - `compare.py` also verifies that the sweep-fitted `smem_reserved_per_block` and `smem_per_sm` equivalence interval match the corresponding `device_attribute` entries.
-3. **Unmeasured / placeholder entries (`source: "assumption"`, `evidence: ""`)**: `core_mhz`, `max_regs_per_thread`, `barriers_per_cta`, `grid_launch_cycles`, `cta_launch_cycles`, `cta_dispatch_per_cycle`, `issue_per_partition`, `barrier_release_cycles`, `arbitration`, and `units` remain assumptions in `profile-rtx5090-admission.json` until calibrated by dedicated timing/microarchitecture probes.
+3. **Unmeasured / placeholder entries (`source: "assumption"`, `evidence: ""`)**: `core_mhz`, `max_regs_per_thread`, `barriers_per_cta`, `grid_launch_cycles`, `cta_launch_cycles`, `cta_dispatch_q16`, `issue_per_partition`, `barrier_release_cycles`, `barrier_cycles_per_warp`, `graph_launch_cycles`, `arbitration`, `units`, and the memory-path parameters (`l2_mhz`, `dram_mhz`, `l2_partitions`, `l2_sets`, `l2_ways`, `l2_mshrs`, `l2_merge_limit`, `l2_lookup_queue`, `l2_hash`, `dram_channels`, `rop_cycles`, `return_cycles`, `dram_latency_q16`, `dram_service_q16`, `sm_sector_q16`, `sm_line_q16`, `sm_queue_sectors`, `l2_writeback_entries`, `dram_banks`, `dram_row_bytes`, `dram_row_miss_q16`, `dram_row_window`) remain assumptions in `profile-rtx5090-admission.json` until calibrated by dedicated timing and memory probes.
 
 Recorded measurements and run summaries live locally under `experiments/level2-sm120/e04-validation/results/<run-id>/RUN.md` (not tracked in Git).

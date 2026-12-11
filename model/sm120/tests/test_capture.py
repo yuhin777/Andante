@@ -15,11 +15,6 @@ import unittest
 from .. import CaptureError, check_bundle, read_bundle, write_bundle
 from .fixtures import (
     build_csa_spec,
-    build_msa_17block_spec,
-    build_msa_identical_disjoint_pair,
-    build_msa_prod_spec,
-    build_msa_short_spec,
-    build_msa_spec_from_scores,
     mutate_i32_array,
     scale_valid_i32_array,
     write_spec,
@@ -163,164 +158,6 @@ class TestCSACapture(unittest.TestCase):
             self.assertEqual(report["totals"]["local_tokens"], 1 + 2 + 3 + 4)
 
 
-class TestMSACapture(unittest.TestCase):
-    def test_msa_17_visible_blocks(self):
-        spec_with_unions = build_msa_17block_spec(include_unions=True)
-        spec_no_unions = build_msa_17block_spec(include_unions=False)
-        with TemporaryDirectory() as tmp:
-            dir1 = Path(tmp) / "msa17_with"
-            dir2 = Path(tmp) / "msa17_without"
-            write_spec(dir1, spec_with_unions)
-            write_spec(dir2, spec_no_unions)
-
-            b1 = read_bundle(dir1)
-            ids1 = b1.array("ids")
-            # Every (q, h) row must have exactly 16 valid IDs (not 17!).
-            self.assertEqual(len(ids1), 16 * 4 * 16)
-            self.assertTrue(all(x >= 0 for x in ids1))
-
-            rep_with = check_bundle(b1)
-            rep_without = check_bundle(dir2)
-            self.assertEqual(rep_with["totals"], rep_without["totals"])
-            totals = rep_with["totals"]
-            self.assertEqual(totals["tile_tokens"], 8)
-            self.assertEqual(totals["tiles"], 2)
-            self.assertEqual(totals["valid_row_blocks"], 16 * 4 * 16)
-            # Tile 0: 16 blocks per KV head -> 16 * 4 = 64. Tile 1: 17 blocks per KV head -> 17 * 4 = 68.
-            self.assertEqual(totals["union_entries_per_tile"], [16 * 4, 17 * 4])
-            self.assertEqual(totals["union_entries_per_tile_head"], [[16, 16, 16, 16], [17, 17, 17, 17]])
-            _assert_no_timing_keys(self, rep_with)
-
-    def test_msa_union_uninitialized_tail_slots_ignored(self):
-        spec = build_msa_17block_spec(include_unions=True)
-        slots = spec["arrays"]["union_blocks"]["shape"][1]
-        uc = array.array("i")
-        uc.frombytes(spec["arrays"]["union_count"]["data"])
-        for w, cnt in enumerate(uc):
-            for s in range(cnt, slots):
-                mutate_i32_array(spec, "union_blocks", w * slots + s, 12345)
-                mutate_i32_array(spec, "union_masks", w * slots + s, 0x7FFF)
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "msa_uninit_tail"
-            write_spec(p, spec)
-            rep = check_bundle(p)
-            self.assertEqual(rep["totals"]["union_entries_per_tile"], [16 * 4, 17 * 4])
-            self.assertEqual(rep["totals"]["union_entries_per_tile_head"], [[16, 16, 16, 16], [17, 17, 17, 17]])
-
-    def test_msa_identical_vs_disjoint_pair(self):
-        ident_spec, disj_spec = build_msa_identical_disjoint_pair(include_unions=True)
-        with TemporaryDirectory() as tmp:
-            p_ident = Path(tmp) / "ident"
-            p_disj = Path(tmp) / "disj"
-            write_spec(p_ident, ident_spec)
-            write_spec(p_disj, disj_spec)
-
-            rep_ident = check_bundle(p_ident)
-            rep_disj = check_bundle(p_disj)
-            t_ident = rep_ident["totals"]
-            t_disj = rep_disj["totals"]
-
-            self.assertEqual(t_ident["valid_row_blocks"], t_disj["valid_row_blocks"])
-            self.assertEqual(t_ident["union_entries_per_tile"], [16 * 4, 16 * 4])
-            self.assertEqual(t_disj["union_entries_per_tile"], [31 * 4, 31 * 4])
-            block_bytes = 128 * 128 * 2
-            self.assertEqual(t_ident["k_bytes"], 2 * 4 * 16 * block_bytes)
-            self.assertEqual(t_disj["k_bytes"], 2 * 4 * 31 * block_bytes)
-            self.assertEqual(t_ident["k_bytes"], t_ident["v_bytes"])
-            self.assertEqual(t_disj["k_bytes"], t_disj["v_bytes"])
-            self.assertLess(t_ident["k_bytes"], t_disj["k_bytes"])
-
-    def test_msa_short_visible_and_padding(self):
-        spec = build_msa_short_spec(queries=16, history=10 * 128 + 37, force_begin=1)
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "msa_short"
-            write_spec(p, spec)
-            bundle = read_bundle(p)
-            vis = list(bundle.array("visible"))
-            ids = list(bundle.array("ids"))
-            self.assertTrue(all(v < 16 for v in vis))
-            # Check -1 padding exists in ids.
-            self.assertIn(-1, ids)
-            report = check_bundle(bundle)
-            # Partial final block (block 10 has 37 tokens instead of 128) is accounted for.
-            self.assertEqual(report["totals"]["valid_row_blocks"], sum(vis) * 4)
-
-        # Edge case: visible == 1 with force_begin=1, force_end=1 -> fb=1, fe=0.
-        tiny_scores = [[[1.5] * 4 for _ in range(1)] for _ in range(2)]
-        tiny_spec = build_msa_spec_from_scores(
-            queries=4,
-            history=100,
-            block_tokens=128,
-            top_k=16,
-            force_begin=1,
-            force_end=1,
-            q_heads=32,
-            kv_heads=2,
-            head_dim=8,
-            elem_bytes=2,
-            score_matrix=tiny_scores,
-            endpoint="consumer_only",
-            include_scores=False,
-        )
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "msa_vis1"
-            write_spec(p, tiny_spec)
-            rep = check_bundle(p)
-            self.assertEqual(rep["totals"]["valid_row_blocks"], 4 * 2 * 1)
-            # head_dim=8, elem_bytes=2 -> token_bytes=16 -> shares 32B sectors across heads.
-            # 100 tokens * 2 kv_heads * 16 bytes = 3200 bytes = 100 aligned 32B sectors.
-            self.assertEqual(rep["totals"]["sectors_32b"]["k"], 100)
-
-    def test_msa_32_query_tile_mask_sign_bit(self):
-        # group = 4 -> m_block = 128 -> tile_tokens = 32 -> bit 31 set in union_masks!
-        scores = [[[float(b) for _ in range(32)] for b in range(20)] for _ in range(2)]
-        spec = build_msa_spec_from_scores(
-            queries=32,
-            history=20 * 128,
-            q_heads=8,
-            kv_heads=2,
-            score_matrix=scores,
-        )
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "msa_tile32"
-            write_spec(p, spec)
-            rep = check_bundle(p)
-            self.assertEqual(rep["totals"]["tile_tokens"], 32)
-            self.assertEqual(rep["totals"]["tiles"], 1)
-
-    def test_msa_tie_at_cutoff_allowed(self):
-        # Block 0 and block 1 tie at score 2.0 while top_k=16, visible=17, force_end=1.
-        scores = [[[0.0] * 8 for _ in range(17)] for _ in range(4)]
-        for h in range(4):
-            for q in range(8):
-                scores[h][0][q] = 2.0
-                scores[h][1][q] = 2.0
-                for b in range(2, 16):
-                    scores[h][b][q] = 5.0 + b
-                scores[h][16][q] = 100.0
-        spec = build_msa_spec_from_scores(queries=8, history=17 * 128, score_matrix=scores)
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "msa_tie"
-            write_spec(p, spec)
-            rep = check_bundle(p)
-            self.assertEqual(rep["totals"]["tiles"], 1)
-
-    def test_msa_production_scale_runtime(self):
-        spec = build_msa_prod_spec()
-        with TemporaryDirectory() as tmp:
-            p = Path(tmp) / "msa_prod"
-            write_spec(p, spec)
-            t0 = time.monotonic()
-            rep = check_bundle(p)
-            elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 15.0, f"Production MSA check took too long: {elapsed:.2f}s")
-            self.assertEqual(rep["totals"]["queries"], 1024)
-            self.assertEqual(rep["totals"]["tiles"], 128)
-            # q_offset = 1024 -> visible = 9..16 across queries (128 queries per block).
-            expected_valid = 4 * 128 * sum(range(9, 17))
-            self.assertEqual(rep["totals"]["valid_row_blocks"], expected_valid)
-
-
 class TestMutationsAndInvariance(unittest.TestCase):
     def _check_fails(self, spec: dict, expected_regex: str) -> None:
         with TemporaryDirectory() as tmp:
@@ -347,50 +184,10 @@ class TestMutationsAndInvariance(unittest.TestCase):
         mutate_i32_array(m_local, "local", 0, arr_l[0] ^ 1)
         self._check_fails(m_local, r"Array 'local' slot mismatch at row 0 .*slot 0\): expected \d+, got \d+")
 
-        # Alter one q2k[h, q, k] and one union_blocks[w, s] in MSA.
-        base_msa = build_msa_17block_spec(include_unions=True)
-        m_q2k = copy.deepcopy(base_msa)
-        arr_q = array.array("i")
-        arr_q.frombytes(m_q2k["arrays"]["q2k"]["data"])
-        mutate_i32_array(m_q2k, "q2k", 0, arr_q[0] + 1)
-        self._check_fails(m_q2k, r"Array 'q2k' mismatch at head 0 query 0 slot 0: expected \d+, got \d+")
-
-        m_ub = copy.deepcopy(base_msa)
-        arr_u = array.array("i")
-        arr_u.frombytes(m_ub["arrays"]["union_blocks"]["data"])
-        mutate_i32_array(m_ub, "union_blocks", 0, arr_u[0] + 99)
-        self._check_fails(m_ub, r"Array 'union_blocks' mismatch at tile 0 head 0 \(row 0, slot 0\): expected \d+, got \d+")
-
-        # Alter one union_masks[w, s] and one union_count[w] in MSA.
-        m_um = copy.deepcopy(base_msa)
-        arr_m = array.array("i")
-        arr_m.frombytes(m_um["arrays"]["union_masks"]["data"])
-        mutate_i32_array(m_um, "union_masks", 0, arr_m[0] ^ 0x4)
-        self._check_fails(
-            m_um,
-            r"Array 'union_masks' mismatch at tile 0 head 0 \(row 0, slot 0\): expected 0x[0-9a-f]+, got 0x[0-9a-f]+",
-        )
-
-        m_uc = copy.deepcopy(base_msa)
-        arr_c = array.array("i")
-        arr_c.frombytes(m_uc["arrays"]["union_count"]["data"])
-        mutate_i32_array(m_uc, "union_count", 0, arr_c[0] + 1)
-        self._check_fails(m_uc, r"Array 'union_count' mismatch at tile 0 head 0 \(row 0\): expected \d+, got \d+")
-
         # Non-resident main page accessed by local.
         m_nonres = copy.deepcopy(base_csa)
         mutate_i32_array(m_nonres, "table_main", 3, -1)
         self._check_fails(m_nonres, r"Array 'table_main' non-resident page -1 at request 0 logical_page 3")
-
-        # MSA missing forced end block (replace forced block 16 with unselected block 0).
-        m_forced = build_msa_17block_spec(include_unions=False)
-        arr_f = array.array("i")
-        arr_f.frombytes(m_forced["arrays"]["ids"]["data"])
-        new_row = [0, *arr_f[:15]]
-        for idx, val in enumerate(new_row):
-            mutate_i32_array(m_forced, "ids", idx, val)
-            mutate_i32_array(m_forced, "q2k", idx, val)
-        self._check_fails(m_forced, r"Array 'ids' missing forced end block 16 at query 0 head 0")
 
     def test_mutation_b_swapped_id_unit(self):
         base_csa = build_csa_spec(
@@ -409,16 +206,6 @@ class TestMutationsAndInvariance(unittest.TestCase):
         m_csa_extra_unit = copy.deepcopy(base_csa)
         m_csa_extra_unit["arrays"]["extra"]["unit"] = "raw_token"
         self._check_fails(m_csa_extra_unit, r"Array 'extra' has unit 'raw_token', expected 'physical_slot'")
-
-        # MSA ids written in raw-token units (ids*128), and manifest unit changed on q2k.
-        base_msa = build_msa_17block_spec(include_unions=False)
-        m_msa_vals = copy.deepcopy(base_msa)
-        scale_valid_i32_array(m_msa_vals, "ids", 128)
-        self._check_fails(m_msa_vals, r"Array 'ids' out of range at query 0 head 0 slot \d+: expected in \[0, \d+\), got \d+")
-
-        m_msa_q2k_unit = copy.deepcopy(base_msa)
-        m_msa_q2k_unit["arrays"]["q2k"]["unit"] = "raw_token"
-        self._check_fails(m_msa_q2k_unit, r"Array 'q2k' has unit 'raw_token', expected 'kv_block'")
 
     def test_mutation_c_missing_producer_and_required_array(self):
         base_csa = build_csa_spec(
@@ -448,11 +235,6 @@ class TestMutationsAndInvariance(unittest.TestCase):
             if st["name"] == "count":
                 st["outputs"] = []
         self._check_fails(m_no_counts, r"Missing required array\(s\) for workload 'csa': \['counts'\]")
-
-        # Unavailable MSA complete endpoint rejected.
-        m_msa_complete = build_msa_17block_spec()
-        m_msa_complete["endpoint"] = "complete"
-        self._check_fails(m_msa_complete, r"Endpoint 'complete' for workload 'msa' has status 'unavailable'")
 
     def test_mutation_d_duplicate_physical_page(self):
         spec = build_csa_spec(
@@ -548,7 +330,7 @@ class TestMutationsAndInvariance(unittest.TestCase):
             with self.assertRaisesRegex(CaptureError, r"not a valid Python identifier"):
                 write_bundle(Path(tmp) / "x", **bad_name)
 
-        # Bad case/layout constraints (bool as int, non-divisible rows, incomplete union arrays).
+        # Bad case/layout constraints (bool as int, non-divisible rows).
         bad_bool = copy.deepcopy(spec)
         bad_bool["case"]["batch"] = True
         self._check_fails(bad_bool, r"positive int for case\.batch")
@@ -556,30 +338,6 @@ class TestMutationsAndInvariance(unittest.TestCase):
         bad_div = copy.deepcopy(spec)
         bad_div["case"]["first"] = 6
         self._check_fails(bad_div, r"first=6 must be divisible by layout\.ratio=4")
-
-        incomplete_union = build_msa_17block_spec(include_unions=True)
-        del incomplete_union["arrays"]["union_masks"]
-        for st in incomplete_union["stages"]:
-            if st["name"] == "attend":
-                st["outputs"] = [o for o in st["outputs"] if o != "union_masks"]
-        self._check_fails(
-            incomplete_union,
-            r"Incomplete MSA union arrays: present \['union_blocks', 'union_count'\], missing \['union_masks'\]",
-        )
-
-        # MSA scores violation (unselected non-forced candidate scores strictly above selected).
-        bad_scores = build_msa_17block_spec(include_scores=True, include_unions=False)
-        # In tile 0, query 0 dropped block 0 (score -1.0) and picked 1..15 (min score 1.0).
-        # Raise scores[h=0, b=0, q=0] to 5.0 -> strictly above 1.0!
-        f_arr = array.array("f")
-        f_arr.frombytes(bad_scores["arrays"]["scores"]["data"])
-        f_arr[0] = 5.0
-        bad_scores["arrays"]["scores"]["data"] = f_arr.tobytes()
-        self._check_fails(
-            bad_scores,
-            r"Array 'scores' selection mismatch at head 0 query 0: "
-            r"unselected block 0 score 5\.0 exceeds lowest selected non-forced block 1 score 1\.0",
-        )
 
     def test_descriptive_invariance_and_no_timing(self):
         spec_a = build_csa_spec(
@@ -623,9 +381,20 @@ class TestCLISmoke(unittest.TestCase):
 
         ep = subprocess.run([*cli, "endpoints"], cwd=repo_root, capture_output=True, text=True, check=True)
         self.assertIn("csa complete available", ep.stdout)
-        self.assertIn("msa complete unavailable", ep.stdout)
 
-        spec = build_msa_17block_spec(include_unions=True)
+        spec = build_csa_spec(
+            batch=2,
+            rows=8,
+            first=28,
+            page_tokens=4,
+            window=8,
+            top_k=6,
+            ratio=4,
+            slot_bytes=64,
+            scale_bytes=8,
+            endpoint="index_to_output",
+            seed=17,
+        )
         with TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bundle_dir = tmp_path / "bundle"
@@ -641,7 +410,8 @@ class TestCLISmoke(unittest.TestCase):
             )
             parsed = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(parsed["schema"], "andante.sm120.capture-report.v1")
-            self.assertEqual(parsed["totals"]["union_entries_per_tile"], [64, 68])
+            self.assertEqual(parsed["totals"]["rows"], 16)
+            self.assertEqual(parsed["totals"]["valid_compressed_ids"], 16 * 6)
             _assert_no_timing_keys(self, parsed)
 
             # Open mode "x" must refuse overwriting an existing report.
@@ -673,7 +443,7 @@ class TestCLISmoke(unittest.TestCase):
 
             # Mutated bundle fails nonzero with offending array/row in stderr and creates no report.
             bad_spec = copy.deepcopy(spec)
-            mutate_i32_array(bad_spec, "union_blocks", 0, 999)
+            mutate_i32_array(bad_spec, "extra", 0, 999999)
             bad_dir = tmp_path / "bad_bundle"
             bad_report = tmp_path / "bad_report.json"
             write_spec(bad_dir, bad_spec)
@@ -684,8 +454,8 @@ class TestCLISmoke(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(fail.returncode, 0)
-            self.assertIn("union_blocks", fail.stderr)
-            self.assertIn("tile 0 head 0 (row 0, slot 0)", fail.stderr)
+            self.assertIn("extra", fail.stderr)
+            self.assertIn("row 0", fail.stderr)
             self.assertFalse(bad_report.exists())
 
 

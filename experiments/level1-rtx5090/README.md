@@ -8,7 +8,7 @@ The three experiments below characterize a single cached-prefill layer with Deep
 | E2 · Exact Top-K selection | [e2-selection/measure.py](e2-selection/measure.py) |
 | E3 · Query-group pipeline | [e3-pipeline/run.sh](e3-pipeline/run.sh) |
 
-The [shared baseline](shared-baseline/) prepares the CSA fixture and validates outputs for all three experiments. The [MiniMax M3 control](control-minimax-msa/) provides the supplementary cross-model comparison.
+The [shared baseline](shared-baseline/) prepares the CSA fixture and validates outputs for all three experiments.
 
 ## E1. Scoring work grows with the visible history at a fixed attention budget
 
@@ -22,4 +22,4 @@ Replay stock and selection-bypass variants with identical thresholds, sampled an
 
 Compare the full batch with serial and two-stream schedules using groups of 128 and 512 queries. Each group consumes its own computed IDs. Hold preparation fixed and verify identical IDs, slots and attention outputs. Compare serial with overlapped groups to measure time recovered, then compare the overlapped schedule with the full batch to measure the net operator effect. Record group completion intervals as well as time to the final output.
 
-Use MiniMax M3 block selection as a second workload to test how the timing balance changes with a different selection unit. Record the scoring, selection, ID layout and sparse attention boundaries for that backend. Store measured samples, figures and run records locally under the corresponding experiment and run ID.
+Store measured samples, figures and run records locally under the corresponding experiment and run ID.

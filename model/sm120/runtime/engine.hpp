@@ -52,7 +52,7 @@ struct EngineOutput {
 };
 
 // Executes the deterministic event-driven simulation on a validated LoweredPlan.
-// On deadlock or unsupported partial-sector store, returns false and populates err.
+// On deadlock or runtime bounds/panel violation, returns false and populates err.
 bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err);
 
 // Formats EngineOutput as compact single-line JSON matching engine.md v2 key order.

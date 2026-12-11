@@ -27,8 +27,7 @@ module openbpu4_idx_fetch import openbpu4_pkg::*;
   typedef enum logic [2:0] {IDLE, QVAL, QSCALE, WEIGHT, KEYS} phase_t;
   typedef enum logic [1:0] {SETUP, SLOT0, SLOT1} owner_t;
   phase_t phase_q, phase_d;
-  logic [6:0] offset_q, offset_d, vectors, qval_lines, qscale_lines, setup_lines;
-  logic [6:0] qval_lines_q, qscale_lines_q, remaining_q;
+  logic [6:0] offset_q, offset_d, remaining_q;
   idx_job_cfg_t cfg_q;
   idx_grp_req_t group_q;
 
@@ -54,11 +53,6 @@ module openbpu4_idx_fetch import openbpu4_pkg::*;
 
   // Setup and the two slot fills are serialized by the controller. Each starts
   // only after the preceding cursor's last response, so one count suffices.
-  assign vectors = job_cfg.mode == 2'd1 ? 7'd64 : {1'b0, job_cfg.rows};
-  assign qval_lines = (vectors + 7'd7) & ~7'd7;
-  assign qscale_lines = job_cfg.mode == 2'd2 ? 7'd0 : ((vectors + 7'd15) >> 4);
-  assign setup_lines = qval_lines + qscale_lines + (job_cfg.mode == 2'd1 ? 7'd4 : 7'd0);
-
   // A transfer may refill the offer immediately, including across plane boundaries.
   always_comb begin
     phase_d = phase_q;
@@ -66,16 +60,16 @@ module openbpu4_idx_fetch import openbpu4_pkg::*;
     if (req_fire) begin
       offset_d = offset_q + 7'd1;
       case (phase_q)
-        QVAL: if (offset_q + 7'd1 == qval_lines_q) begin
-          phase_d = cfg_q.mode == 2'd2 ? IDLE : QSCALE;
+        QVAL: if (offset_q == 7'd63) begin
+          phase_d = QSCALE;
           offset_d = '0;
         end
-        QSCALE: if (offset_q + 7'd1 == qscale_lines_q) begin
-          phase_d = cfg_q.mode == 2'd1 ? WEIGHT : IDLE;
+        QSCALE: if (offset_q == 7'd3) begin
+          phase_d = WEIGHT;
           offset_d = '0;
         end
         WEIGHT: if (offset_q == 7'd3) phase_d = IDLE;
-        KEYS: if (offset_q == (cfg_q.mode == 2'd2 ? 7'd15 : 7'd16)) begin
+        KEYS: if (offset_q == 7'd16) begin
           phase_d = IDLE;
           offset_d = offset_q;
         end
@@ -134,17 +128,13 @@ module openbpu4_idx_fetch import openbpu4_pkg::*;
     if (!run || job_init_valid) begin
       phase_q <= run && job_cfg.live_keys_j != '0 ? QVAL : IDLE;
       offset_q <= '0;
-      remaining_q <= run && job_cfg.live_keys_j != '0 ? setup_lines : '0;
+      remaining_q <= run && job_cfg.live_keys_j != '0 ? 7'd72 : '0;
       setup_ready_o <= 1'b0;
       slot_busy_o <= '0;
       slot_ready_o <= '0;
       req_valid_q <= 1'b0;
       tag_busy_q <= '0;
-      if (run) begin
-        cfg_q <= job_cfg;
-        qval_lines_q <= qval_lines;
-        qscale_lines_q <= qscale_lines;
-      end
+      if (run) cfg_q <= job_cfg;
     end else begin
       phase_q <= phase_d;
       offset_q <= offset_d;
@@ -153,7 +143,7 @@ module openbpu4_idx_fetch import openbpu4_pkg::*;
       if (group_fire) begin
         phase_q <= KEYS;
         offset_q <= '0;
-        remaining_q <= cfg_q.mode == 2'd2 ? 7'd16 : 7'd17;
+        remaining_q <= 7'd17;
         group_q <= grp_fetch_req;
         slot_busy_o[grp_fetch_req.slot] <= 1'b1;
         slot_ready_o[grp_fetch_req.slot] <= 1'b0;
@@ -201,11 +191,10 @@ module openbpu4_idx_fetch import openbpu4_pkg::*;
   logic [6:0] unsent;
   always_comb begin
     case (phase_q)
-      QVAL: unsent = qval_lines_q + qscale_lines_q +
-                     (cfg_q.mode == 2'd1 ? 7'd4 : 7'd0) - offset_q;
-      QSCALE: unsent = qscale_lines_q + (cfg_q.mode == 2'd1 ? 7'd4 : 7'd0) - offset_q;
+      QVAL: unsent = 7'd72 - offset_q;
+      QSCALE: unsent = 7'd8 - offset_q;
       WEIGHT: unsent = 7'd4 - offset_q;
-      KEYS: unsent = (cfg_q.mode == 2'd2 ? 7'd16 : 7'd17) - offset_q;
+      KEYS: unsent = 7'd17 - offset_q;
       default: unsent = '0;
     endcase
   end

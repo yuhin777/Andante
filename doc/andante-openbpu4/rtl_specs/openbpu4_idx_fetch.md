@@ -2,7 +2,7 @@
 
 ## Description
 
-Each enabled core uses this four-tag read client and a 106 × 512-bit synchronous 1R1W Operand SRAM. Setup loads Q values, scales and optional weights. During execution one Key slot serves [issue](openbpu4_idx_issue.md#issue-ports) while the other refills. The address and tag rules are identical for Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). Both ports can move one 64 B word per edge. Sustained service depends on [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) and the [tag lifetime](../analysis.md#service).
+Each enabled core uses this four-tag read client and a 106 × 512-bit synchronous 1R1W Operand SRAM. Setup loads Q values, scales and head weights. During execution one Key slot serves [issue](openbpu4_idx_issue.md#issue-ports) while the other refills. The address and tag rules are identical for Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). Both ports can move one 64 B word per edge. Sustained service depends on [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) and the [tag lifetime](../analysis.md#service).
 
 <a id="fetch-ports"></a>
 
@@ -13,7 +13,7 @@ Each enabled core uses this four-tag read client and a 106 × 512-bit synchronou
 | `cta_active_i` | Input | 1 bit | [Top](openbpu4_idx_top.md#storage-and-counters) | Gate local CTA counting only. |
 | `cta_clear` | Input | 1 bit | Router | Synchronous close pulse after drain. Clear ownership, readiness and CTA counters, preserving SRAM payloads. |
 | `job_init_valid` | Input | `1` bit | `openbpu4_idx_ctrl` | `1`-cycle pulse on job admission; latches `job_cfg`, clears `setup_ready_o`/`slot_*`, and starts Setup cursor iff `job_cfg.live_keys_j > 0` (`0` L2 reads when `live_keys_j == 0`). |
-| `job_cfg` | Input | [idx_job_cfg_t](openbpu4_idx_ctrl.md#ctrl-types) (`351` bits) | `openbpu4_idx_ctrl` | Sampled on `job_init_valid`; supplies `mode`, `rows`, `last_chunk`, `forced_block`, `total_groups`, `live_keys_j`, and `5 × 58`-bit DDR line bases. |
+| `job_cfg` | Input | [idx_job_cfg_t](openbpu4_idx_ctrl.md#ctrl-types) (`326` bits) | `openbpu4_idx_ctrl` | Sampled on `job_init_valid`; supplies `total_groups`, `live_keys_j`, and `5 × 58`-bit DDR line bases. |
 | `grp_fetch_req` | Input payload and valid, output ready | [idx_grp_req_t](#fetch-types) (22 bits) | Controller | Sample on fire. Readiness requires a free target slot and completed setup on an enabled edge. |
 | `setup_ready_o` | Output | `1` bit | `openbpu4_idx_ctrl` | Registered level; asserts at `e_rsp_last + 1` once all Setup lines have transferred and returned. |
 | `slot_ready_o` | Output | `2` bits (`[1:0]`) | `openbpu4_idx_ctrl` | Registered levels per Key slot `0..1`; bit `s` asserts at `e_rsp_last + 1` once all lines of `slot s` have returned and clears on `slot_release_i[s]`. |
@@ -31,7 +31,7 @@ Each enabled core uses this four-tag read client and a 106 × 512-bit synchronou
 
 ```mermaid
 flowchart LR
-    INIT["job_init_valid + job_cfg (351b)"] --> SCUR["Setup Cursor (qval, qscale, weight)"]
+    INIT["job_init_valid + job_cfg (326b)"] --> SCUR["Setup Cursor (qval, qscale, weight)"]
     GREQ["grp_fetch_req (22b)"] --> GCUR["Key cursor (slot 0 or 1)"]
     SCUR & GCUR -->|"One active cursor"| ARB["Lowest free tag from pre-edge state"]
     ARB -->|"Pre-reserve tag and 7b dest_word"| REGO["Registered Offer (req_valid_q, line_addr, burst_tag 0..3)"]
@@ -55,15 +55,15 @@ All packed interface structures order fields high-to-low (`MSB..LSB`):
 
 | Type | Fields (high to low) | Bit counts | Total bits | Owner / peer |
 | --- | --- | --- | ---: | --- |
-| `idx_job_cfg_t` | `mode` (`0=MSA, 1=CSA, 2=E14`), `rows` (`1..32`), `last_chunk`, `forced_block`, `total_groups`, `live_keys_j`, `qval_line`, `qscale_line`, `weight_line`, `kval_line`, `kscale_line` | `2`, `6`, `5`, `12`, `16`, `20`, `58`, `58`, `58`, `58`, `58` | `351` | `openbpu4_idx_ctrl` -> `openbpu4_idx_fetch` |
-| `idx_grp_req_t` | `group` (0 through `total_groups - 1`, at most 32,759), `slot` (group parity), `live` (1 through 16) | 16, 1, 5 | 22 | Controller to fetch |
+| `idx_job_cfg_t` | `total_groups`, `live_keys_j`, `qval_line`, `qscale_line`, `weight_line`, `kval_line`, `kscale_line` | `16`, `20`, `58`, `58`, `58`, `58`, `58` | `326` | `openbpu4_idx_ctrl` -> `openbpu4_idx_fetch` |
+| `idx_grp_req_t` | `group` (0 through `total_groups - 1`, at most 8,191), `slot` (group parity), `live` (1 through 16) | 16, 1, 5 | 22 | Controller to fetch |
 | `idx_l2_rd_req_t` | `line_addr` (`paddr[63:6]`), `burst_tag` (`{1'b0, tag[1:0]}`, `0..3`) | `58`, `3` | `61` | `openbpu4_idx_fetch` -> `openbpu4_l2_cache` |
 | `idx_l2_rd_rsp_t` | `burst_tag` (`0..3`), `data` (`64 B` line), `err` (`AXI` error flag) | `3`, `512`, `1` | `516` | `openbpu4_l2_cache` -> `openbpu4_idx_fetch` |
 | `idx_fetch_perf_t` | `l2_rd_req_bytes`, `l2_rd_rsp_bytes`, `stall_tag_busy_cycles`, `stall_l2_req_cycles`, `stall_miss_wait_cycles` | `64`, `64`, `64`, `64`, `64` | `320` | `openbpu4_idx_fetch` -> `openbpu4_idx_top` |
 
 Let `run = rst_n && !cta_clear`. On each `run && cta_active_i` edge add 64 to the matching byte counter for each request or response fire, independently. Count raw stalls for a pending cursor with no staged offer and all four tags busy, a staged request without a grant, and at least one transferred tag awaiting reply with no reply transferring this edge, respectively. Use pre-edge owners. Exclude a staged offer from the transferred set. On every `run` edge, even between CTAs, expose the first stall condition as `no_tag` and the OR of the other two as `l2_wait`. [Top](openbpu4_idx_top.md#storage-and-counters) sees the transfers and `key_rsp_o` directly and qualifies stalls with demand. Reset and close suppress all events.
 
-- **Job configuration consistency (`idx_job_cfg_t`):** `openbpu4_idx_ctrl` pulses `job_init_valid` on every admission (`idx_start_valid`); `openbpu4_idx_fetch` registers `job_cfg` on `job_init_valid` and activates the Setup cursor **only** when `job_cfg.live_keys_j > 20'd0` (remaining idle and drained with zero L2 requests when `live_keys_j == 20'd0`). For a nonempty job derive the seven-bit vector count `U` from the mode and validated row count. MSA uses `U = rows`, CSA uses `U = 64` with `rows = 1`, and E14 uses `U = 1`. The table below gives the three cursor lengths.
+- **Job configuration consistency (`idx_job_cfg_t`):** `openbpu4_idx_ctrl` pulses `job_init_valid` on every admission (`idx_start_valid`); `openbpu4_idx_fetch` registers `job_cfg` on `job_init_valid` and activates the Setup cursor **only** when `job_cfg.live_keys_j > 20'd0` (remaining idle and drained with zero L2 requests when `live_keys_j == 20'd0`). For every nonempty CSA job (`U = 64` heads), the Setup cursor loads all `72` lines (`64` `qval` + `4` `qscale` + `4` `weight`) as listed below.
 
 <a id="plane-cursors"></a>
 
@@ -71,30 +71,30 @@ Let `run = rst_n && !cta_clear`. On each `run && cta_active_i` edge add 64 to th
 
 #### 1. Ordered Setup sequence (`job_init_valid` when `live_keys_j > 0`)
 
-On `job_init_valid`, `openbpu4_idx_fetch` clears `setup_ready_q <= 1'b0` (and `slot_*`), registers `job_cfg`, and activates the Setup cursor (`setup_req_active_q <= 1'b1`, phase `SETUP_QVAL`, offset `0`) with `setup_rsp_rem_q <= qval_lines + {4'd0, qscale_lines} + {4'd0, weight_lines}` (`8..72`) **only** when `job_cfg.live_keys_j > 20'd0`; when `job_cfg.live_keys_j == 20'd0`, `setup_req_active_q <= 1'b0` and `setup_rsp_rem_q <= 7'd0`, leaving `openbpu4_idx_fetch` idle and drained with zero L2 requests. When active, the Setup cursor steps monotonically through up to three consecutive phases in increasing `64 B` L2 line order:
+On `job_init_valid`, `openbpu4_idx_fetch` clears `setup_ready_q <= 1'b0` (and `slot_*`), registers `job_cfg`, and activates the Setup cursor (`phase_q <= QVAL`, `offset_q <= 7'd0`, `remaining_q <= 7'd72`) **only** when `job_cfg.live_keys_j > 20'd0`; when `job_cfg.live_keys_j == 20'd0`, `phase_q <= IDLE` and `remaining_q <= 7'd0`, leaving `openbpu4_idx_fetch` idle and drained with zero L2 requests. When active, the Setup cursor steps monotonically through three consecutive phases in increasing `64 B` L2 line order:
 
-| Order | Plane | Line count by mode (`MSA` / `CSA` / `E14`) | L2 `line_addr` (`k = 0 .. N-1`) | Operand SRAM destination word (`0..71`) | Physical layout formula ([planes](../supported_instructions.md#planes)) |
-| ---: | --- | --- | --- | --- | --- |
-| `1` | `qval` | `8 * ceil(U/8)` (`8..32` / `64` / `8`) | `qval_line + 58'(k)` | `k` (`0..63`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` (`Q(v,z) / 64`) |
-| `2` | `qscale` | `mode == 2 ? 0 : ceil(U/16)` (`1..2` / `4` / `0`) | `qscale_line + 58'(k)` | `64 + k` (`64..67`) | `64 + floor(v/16)` (`scale(v, 0..127) / 64`) |
-| `3` | `weight` | `mode == 1 ? 4 : 0` (`0` / `4` / `0`) | `weight_line + 58'(k)` | `68 + k` (`68..71`) | `68 + floor(v/16)` (`weight(v) / 64`, `CSA` only) |
+| Order | Plane | Line count | L2 `line_addr` (`k = 0 .. N-1`) | Operand SRAM destination word (`0..71`) | Physical layout formula ([planes](../supported_instructions.md#planes)) |
+| ---: | --- | ---: | --- | --- | --- |
+| `1` | `qval` | `64` | `qval_line + 58'(k)` | `k` (`0..63`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` (`Q(v,z) / 64`) |
+| `2` | `qscale` | `4` | `qscale_line + 58'(k)` | `64 + k` (`64..67`) | `64 + floor(v/16)` (`scale(v, 0..127) / 64`) |
+| `3` | `weight` | `4` | `weight_line + 58'(k)` | `68 + k` (`68..71`) | `68 + floor(v/16)` (`weight(v) / 64`) |
 
 - **Phase transitions on `idx_rd_req.fire`:**
-  - From `SETUP_QVAL`: when `k == qval_lines - 1` fires, advance to `SETUP_QSCALE` (`k <= 0`) if `mode != 2'd2` (`qscale_lines > 0`), else clear `setup_req_active_q <= 1'b0` (`E14` skips `qscale` and `weight`).
-  - From `SETUP_QSCALE`: when `k == qscale_lines - 1` fires, advance to `SETUP_WEIGHT` (`k <= 0`) if `mode == 2'd1` (`weight_lines > 0`), else clear `setup_req_active_q <= 1'b0` (`MSA` skips `weight`).
-  - From `SETUP_WEIGHT`: when `k == 3'd3` fires (`CSA` only), clear `setup_req_active_q <= 1'b0`.
+  - From `QVAL`: when `offset_q == 7'd63` fires, advance to `QSCALE` (`offset_d <= 7'd0`).
+  - From `QSCALE`: when `offset_q == 7'd3` fires, advance to `WEIGHT` (`offset_d <= 7'd0`).
+  - From `WEIGHT`: when `offset_q == 7'd3` fires, return to `IDLE`.
 
 #### 2. Per-group Key sequence (`grp_fetch_req.fire` for `{group:16, slot:1, live:5}`)
 
-Drive `grp_fetch_req.ready = run && !job_init_valid && setup_ready_o && !slot_busy_o[grp_fetch_req.slot]`. Allocate slot `s` on fire. Set its busy and fetching bits, clear its ready bit, save `group`, set `slot_req_idx_q[s]` to zero and initialize `slot_rsp_rem_q[s]` to 16 in E14 or 17 otherwise. A release on this edge cannot make the slot ready for allocation. The [controller](openbpu4_idx_ctrl.md#job-fsm) supplies the slot and group from registered state and only requests group 0 after setup or the successor of a starting group.
+Drive `grp_fetch_req.ready = run && !job_init_valid && setup_ready_o && !slot_busy_o[grp_fetch_req.slot]`. Allocate slot `s` on fire. Set its busy and fetching bits, clear its ready bit, save `group`, set `offset_q` (`line_idx`) to zero and initialize `slot_rsp_rem_q[s]` to `17`. A release on this edge cannot make the slot ready for allocation. The [controller](openbpu4_idx_ctrl.md#job-fsm) supplies the slot and group from registered state and only requests group 0 after setup or the successor of a starting group.
 
-The per-group cursor walks `line_idx = slot_req_idx_q[s]` in ascending order. Increment it only on a transfer from slot `s`. On transfer of the last line (index 16, or 15 in E14), clear `slot_fetching_q[s]` and leave the cursor at that index until reallocation. The slot remains busy until group retirement.
+The per-group cursor walks `line_idx` (`0..16`) in ascending order. Increment it only on a transfer from slot `s`. On transfer of line index `16`, transition `phase_d <= IDLE` and keep `offset_d = 7'd16` until reallocation. The slot remains busy until group retirement.
 
-| `line_idx` | Plane & half | Mode applicability | L2 `line_addr` (`58` bits) | Slot-local word | Absolute Operand SRAM word |
-| --- | --- | --- | --- | ---: | --- |
-| `0..7` | `kval`, `z = 0`, `a = line_idx[2:0]` (`0..7`) | Modes `0, 1, 2` | `kval_line + {38'd0, group[15:1], 1'b0, group[0], a[2:0]}` | `a` (`0..7`) | `72 + 17*slot + a` (`72..79` / `89..96`) |
-| `8..15` | `kval`, `z = 1`, `a = line_idx[2:0]` (`0..7`) | Modes `0, 1, 2` | `kval_line + {38'd0, group[15:1], 1'b1, group[0], a[2:0]}` | `8 + a` (`8..15`) | `72 + 17*slot + 8 + a` (`80..87` / `97..104`) |
-| `16` | `kscale` | Modes `0, 1` only (omitted in `E14`) | `kscale_line + {42'd0, group}` | `16` | `72 + 17*slot + 16` (`88` / `105`) |
+| `line_idx` | Plane & half | L2 `line_addr` (`58` bits) | Slot-local word | Absolute Operand SRAM word |
+| --- | --- | --- | ---: | --- |
+| `0..7` | `kval`, `z = 0`, `a = line_idx[2:0]` (`0..7`) | `kval_line + {38'd0, group[15:1], 1'b0, group[0], a[2:0]}` | `a` (`0..7`) | `72 + 17*slot + a` (`72..79` / `89..96`) |
+| `8..15` | `kval`, `z = 1`, `a = line_idx[2:0]` (`0..7`) | `kval_line + {38'd0, group[15:1], 1'b1, group[0], a[2:0]}` | `8 + a` (`8..15`) | `72 + 17*slot + 8 + a` (`80..87` / `97..104`) |
+| `16` | `kscale` | `kscale_line + {42'd0, group}` | `16` | `72 + 17*slot + 16` (`88` / `105`) |
 
 - **Derivation of the exact `58`-bit `kval` line offset:** From [planes](../supported_instructions.md#planes), `K(u, z) = 2048*floor(u/32) + 1024*z + 32*(u mod 32)` bytes. Substituting `u = 16*group` gives `floor(16*group/32) = group[15:1]` and `(16*group) mod 32 = 16*group[0]`:
   ```text
@@ -105,7 +105,7 @@ The per-group cursor walks `line_idx = slot_req_idx_q[s]` in ascending order. In
                            = {38'd0, group[15:1], z, group[0], a[2:0]}   (20b offset zero-extended to 58b)
   ```
 - **Token 17 verification check:** Token `u = 17` is local Key `t = 1` of Group `1` (`group = 16'd1`, `group[15:1] = 15'd0`, `group[0] = 1'b1`). For its high half (`z = 1'b1`), `a = floor(1/2) = 3'd0`, yielding `line_offset = {38'd0, 15'd0, 1'b1, 1'b1, 3'd0} = 58'd24` (byte `1536`; `t = 1` occupies the upper `32 B`, bytes `1568..1599`, of line `24`). In Group `1` assigned to `slot = 1`, this lands at slot-local Key word `8` (`8*z + a = 8`), i.e., absolute Operand SRAM word `72 + 17*1 + 8 = 97`, with its `kscale` bytes `[63:32]` (`4..7`) in `kscale_line + 1` at absolute SRAM word `105`.
-- **Short final groups (`live < 16`):** Even when `1 <= live <= 15`, `openbpu4_idx_fetch` issues all `17` lines (`16` lines in `E14` mode `2`) so aligned `64 B` transfers never split or require partial tracking; `openbpu4_idx_issue` masks inactive tail lanes using `live`.
+- **Short final groups (`live < 16`):** Even when `1 <= live <= 15`, `openbpu4_idx_fetch` issues all `17` lines so aligned `64 B` transfers never split or require partial tracking; `openbpu4_idx_issue` masks inactive tail lanes using `live`.
 
 #### 3. Strict cursor advance on `idx_rd_req.fire`
 
@@ -134,8 +134,8 @@ The cursor points at the next untransferred line. Advance it only on `idx_rd_req
    For example, four primary lookups spaced four edges apart at 0, 4, 8 and 12 with replies ten edges later allow tag 0 to be staged on 12 for a fifth lookup at 16. The [reference service trace](../analysis.md#service) assumes this spacing. It gives no guarantee under arbitrary AXI stalls. An AXI error is reported by L2 to the cluster. Cluster abort cancels local traffic on the detection edge, including an unrelated due reply. Failed data never reaches Operand SRAM.
 
 3. **Registered readiness and slot release (`e_rsp_last + 1` and `e + 1`):**
-   - **`setup_ready_o`:** Asserts (`setup_ready_q <= 1'b1`) only after all Setup lines have **both** transferred (`!setup_req_active_q`, or `setup_req_active_q` has completed all `idx_rd_req.fire` beats) and returned (`setup_rsp_rem_q == 7'd1` on an `OWNER_SETUP` `idx_rd_rsp.fire` at `e_rsp_last`), becoming visible high to `openbpu4_idx_ctrl` on **`e_rsp_last + 1`**.
-   - **`slot_ready_o[s]`:** Asserts (`slot_ready_q[s] <= 1'b1`) only after all `17` (or `16` in `E14`) lines of `slot s` have **both** transferred (`!slot_fetching_q[s]`) and returned (`slot_rsp_rem_q[s] == 5'd1` on an `OWNER_SLOT{s}` `idx_rd_rsp.fire` at `e_rsp_last`), becoming visible high on **`e_rsp_last + 1`**.
+   - **`setup_ready_o`:** Asserts (`setup_ready_q <= 1'b1`) only after all `72` Setup lines have **both** transferred and returned (`remaining_q == 7'd1` on a `SETUP` `idx_rd_rsp.fire` at `e_rsp_last`), becoming visible high to `openbpu4_idx_ctrl` on **`e_rsp_last + 1`**.
+   - **`slot_ready_o[s]`:** Asserts (`slot_ready_q[s] <= 1'b1`) only after all `17` lines of `slot s` have **both** transferred and returned (`remaining_q == 7'd1` on a `SLOT{s}` `idx_rd_rsp.fire` at `e_rsp_last`), becoming visible high on **`e_rsp_last + 1`**.
    - **`slot_release_i[s]`:** When `openbpu4_idx_reduce` pulses `slot_release_i[s]` on `grp_exec_done` at edge `e`, `openbpu4_idx_fetch` synchronously clears `slot_busy_q[s] <= 1'b0` and `slot_ready_q[s] <= 1'b0`, making `slot_busy_o[s] == 0` and opening `grp_fetch_req.ready` for `slot s` starting on **`e + 1`**.
 
 <a id="operand-sram"></a>
@@ -146,9 +146,9 @@ The cursor points at the next untransferred line. Advance it only on `idx_rd_req
 
 | SRAM words | Count | Region | Payload & owner | Word index formula | Intra-word `512`-bit packing (little-endian) |
 | --- | ---: | --- | --- | --- | --- |
-| `0..63` | `64` | `QVAL` (`SETUP`) | Up to `64` Q vectors (`32` MSA rows or `64` CSA heads, `z = 0, 1`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` | Even `v` (`v[0] == 0`) in `[255:0]`, odd `v` (`v[0] == 1`) in `[511:256]`; within each `256b` half, byte `b = 0..31` holds E2M1 pair `(2b, 2b+1)` (even feature in `[8*b +: 4]`, odd in `[8*b+4 +: 4]`). |
-| `64..67` | `4` | `QSCALE` (`SETUP`) | Up to `64 × 4` `UE8M0` Q scales (`MSA` / `CSA`) | `64 + floor(v/16)` | Vector `r = v mod 16` (`0..15`) occupies `[32*r +: 32]` (`[32*r + 8*g +: 8]` for 32-feature block `g = 0..3`). |
-| `68..71` | `4` | `WEIGHT` (`SETUP`) | `64` FP32 head weights (`CSA` mode `1` only) | `68 + floor(v/16)` | Head `r = v mod 16` (`0..15`) occupies `[32*r +: 32]` (IEEE binary32). |
+| `0..63` | `64` | `QVAL` (`SETUP`) | `64` CSA heads (`v = 0..63`, `z = 0, 1`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` | Even `v` (`v[0] == 0`) in `[255:0]`, odd `v` (`v[0] == 1`) in `[511:256]`; within each `256b` half, byte `b = 0..31` holds E2M1 pair `(2b, 2b+1)` (even feature in `[8*b +: 4]`, odd in `[8*b+4 +: 4]`). |
+| `64..67` | `4` | `QSCALE` (`SETUP`) | `64 × 4` `UE8M0` Q scales | `64 + floor(v/16)` | Vector `r = v mod 16` (`0..15`) occupies `[32*r +: 32]` (`[32*r + 8*g +: 8]` for 32-feature block `g = 0..3`). |
+| `68..71` | `4` | `WEIGHT` (`SETUP`) | `64` FP32 head weights | `68 + floor(v/16)` | Head `r = v mod 16` (`0..15`) occupies `[32*r +: 32]` (IEEE binary32). |
 | `72..88` | `17` | `SLOT0` (`SLOT0`) | Group Key slot `0` (`16` Keys `t = 0..15`, `z = 0, 1` + `16` scale words) | `kval`: `72 + 8*z + floor(t/2)` (`72..87`); `kscale`: `88` | `kval`: even `t` (`t[0] == 0`) in `[255:0]`, odd `t` (`t[0] == 1`) in `[511:256]`; `kscale` (`88`): Key `t` scales in `[32*t +: 32]`. |
 | `89..105` | `17` | `SLOT1` (`SLOT1`) | Group Key slot `1` (`16` Keys `t = 0..15`, `z = 0, 1` + `16` scale words) | `kval`: `89 + 8*z + floor(t/2)` (`89..104`); `kscale`: `105` | `kval`: even `t` (`t[0] == 0`) in `[255:0]`, odd `t` (`t[0] == 1`) in `[511:256]`; `kscale` (`105`): Key `t` scales in `[32*t +: 32]`. |
 
@@ -163,8 +163,8 @@ This [implementation prediction](../verification.md#2-u250-implementation-predic
 Because SDP BRAM forbids simultaneous read and write to the same word address, `openbpu4_idx_fetch` and `openbpu4_idx_issue` enforce **strict structural region disjointness** across three mutually exclusive word intervals: `Q = [0:71]`, `S0 = [72:88]`, and `S1 = [89:105]`.
 
 1. **Writer precondition (`l2_sram_wr_en` on rising edge `e_rsp`):**
-   - `l2_sram_wr_addr in [0:71]` only if `tag_owner_q[rsp_tag] == OWNER_SETUP`, which can hold only while `setup_rsp_rem_q >= 1` after `job_init_valid` cleared `setup_ready_o <= 1'b0`. Since `setup_ready_o` rises no earlier than `e_rsp_last + 1`, every write to `[0:71]` satisfies **`!setup_ready_o`** on `e_rsp`.
-   - `l2_sram_wr_addr in [72:88]` (`slot 0`) only if `tag_owner_q[rsp_tag] == OWNER_SLOT0`, which holds only while `slot_busy_o[0] == 1'b1` and `slot_rsp_rem_q[0] >= 1` prior to `e_rsp_last(0) + 1`, so every write to `[72:88]` satisfies **`slot_busy_o[0] && !slot_ready_o[0]`** on `e_rsp`.
+   - `l2_sram_wr_addr in [0:71]` only if `tag_owner_q[rsp_tag] == SETUP`, which can hold only while `remaining_q >= 1` after `job_init_valid` cleared `setup_ready_o <= 1'b0`. Since `setup_ready_o` rises no earlier than `e_rsp_last + 1`, every write to `[0:71]` satisfies **`!setup_ready_o`** on `e_rsp`.
+   - `l2_sram_wr_addr in [72:88]` (`slot 0`) only if `tag_owner_q[rsp_tag] == SLOT0`, which holds only while `slot_busy_o[0] == 1'b1` and `remaining_q >= 1` prior to `e_rsp_last(0) + 1`, so every write to `[72:88]` satisfies **`slot_busy_o[0] && !slot_ready_o[0]`** on `e_rsp`.
    - Symmetrically, every write to `[89:105]` (`slot 1`) satisfies **`slot_busy_o[1] && !slot_ready_o[1]`** on `e_rsp`.
 2. **Reader precondition (`op_sram_rd_en_i` on rising edge `a`):**
    - `openbpu4_idx_issue` reads `[0:71]` only when **`setup_ready_o == 1'b1`** (never while setup is in progress or between `job_init_valid` and `e_rsp_last + 1`).
@@ -176,9 +176,9 @@ Because SDP BRAM forbids simultaneous read and write to the same word address, `
 
 - **`fetch_drained_o` definition:** Purely registered level asserted when:
   ```text
-  fetch_drained_o = !setup_req_active_q && !req_valid_q && (tag_busy_q == 4'b0000) && (slot_busy_q == 2'b00)
+  fetch_drained_o = (phase_q == IDLE) && !req_valid_q && (tag_busy_q == 4'b0000) && (slot_busy_o == 2'b00)
   ```
-  (Which guarantees `slot_fetching_q == 2'b00`, `slot_ready_q == 2'b00`, `setup_rsp_rem_q == 7'd0`, and `slot_rsp_rem_q[1:0] == '{0, 0}` under normal operation.)
+  (Which guarantees `slot_ready_o == 2'b00` and `remaining_q == 7'd0` under normal operation.)
 - **Reset and close.** On `!rst_n`, including same-edge cluster abort, cancel the offer and any due reply, drop group ready, suppress both SRAM enables and clear cursor, counts, tag validity, slot ownership and readiness. Apply the same control reset on `cta_clear` after drain. Preserve bulk SRAM and ignore invalid payloads. A new job requires drain and initializes its cursors and readiness without clearing CTA counters.
 - **Abort recovery.** L2 discards local waiter and reply state while draining outstanding bus traffic. No cancelled request can return in a later launch. The cluster requires drain before restart, so the local tag does not need an epoch field. Local fetch drain by itself cannot certify cluster drain.
 - **Assertions.** Cancel normal progress and stability checks on reset or close. Check action suppression on the cancellation edge. On enabled edges require the following properties.
