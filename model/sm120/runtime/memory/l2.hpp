@@ -1,6 +1,7 @@
 #ifndef ANDANTE_SM120_RUNTIME_MEMORY_L2_HPP
 #define ANDANTE_SM120_RUNTIME_MEMORY_L2_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -74,14 +75,19 @@ class L2Cache {
                 uint32_t write_mask = kFullSectorMask);
 
  private:
-  struct Line {
+  struct LineFills {
     uint64_t fill[4]{};
+  };
+
+  struct LineSlots {
+    uint16_t slot[4]{};
+  };
+
+  struct LineCold {
     uint64_t pending_until[4]{};
     uint32_t written_mask[4]{};
-    uint16_t slot[4]{};
-    uint8_t dirty = 0;
 
-    uint64_t unlocked() const;
+    uint64_t unlocked(const LineFills& l) const;
   };
 
   struct Calendar {
@@ -89,19 +95,25 @@ class L2Cache {
       uint64_t epoch = 0;
       uint64_t bits = 0;
     };
-    std::vector<Word> words;
+    static constexpr std::size_t kInlineWords = 64;
+    Word inline_words[kInlineWords]{};
+    std::vector<Word> heap_words;
 
-    Calendar();
+    Calendar() = default;
     uint64_t reserve(uint64_t start, uint64_t now);
+  };
+
+  struct MshrEntry {
+    uint64_t release = 0;
+    uint64_t readers = 0;
   };
 
   struct PartitionState {
     uint64_t lookup = 0;
     uint64_t fill = 0;
     Calendar drain;
-    std::vector<uint64_t> mshr_release;
+    std::vector<MshrEntry> mshrs;
     std::vector<uint64_t> mshr_chunk_min;
-    std::vector<uint64_t> mshr_readers;
     std::vector<uint64_t> wb_completions;
     uint64_t mshr_all_busy_until = 0;
     uint32_t cursor = 0;
@@ -128,7 +140,14 @@ class L2Cache {
   uint64_t transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, uint64_t addr);
   Answer make_retry(uint64_t now, uint64_t tick) const;
 
+  static constexpr std::size_t kCycleCacheSize = 1024;
+
   L2Config cfg_;
+  uint64_t ticks_fast_limit_ = 0;
+  uint64_t cycles_fast_limit_ = 0;
+  uint64_t xfer_to_q16_limit_ = 0;
+  uint64_t xfer_from_q16_limit_ = 0;
+  uint64_t floor_fast_limit_ = 0;
   uint32_t part_bits_ = 0;
   uint32_t row_bytes_shift_ = 0;
   bool dram_banks_is_pow2_ = false;
@@ -136,11 +155,14 @@ class L2Cache {
   uint64_t dram_banks_mask_ = 0;
   std::vector<uint32_t> set_counts_;
   std::vector<uint64_t> set_tags_;
-  std::vector<Line> set_lines_;
+  std::vector<LineFills> set_fills_;
+  std::vector<LineSlots> set_slots_;
+  std::vector<uint8_t> set_dirty_;
+  std::vector<LineCold> set_lines_cold_;
   uint64_t last_arrival_cycle_ = std::numeric_limits<uint64_t>::max();
   uint64_t last_arrival_tick_ = 0;
-  uint64_t last_cycles_in_ = std::numeric_limits<uint64_t>::max();
-  uint64_t last_cycles_out_ = 0;
+  std::array<uint64_t, kCycleCacheSize> cycle_cache_in_{};
+  std::array<uint64_t, kCycleCacheSize> cycle_cache_out_{};
   uint64_t last_xfer_tick_ = std::numeric_limits<uint64_t>::max();
   uint64_t last_xfer_arrival_q_ = 0;
   std::vector<PartitionState> parts_;

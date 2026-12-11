@@ -31,13 +31,11 @@ inline uint32_t ctz64(uint64_t x) {
       kDeBruijn[(lsb * uint64_t{0x03f79d71b4cb0a89}) >> 58]);
 }
 
-uint32_t popcount8(uint8_t x) {
-  uint32_t n = 0;
-  while (x != 0) {
-    n += static_cast<uint32_t>(x & 1u);
-    x = static_cast<uint8_t>(x >> 1);
-  }
-  return n;
+inline uint32_t popcount8(uint8_t x) {
+  static constexpr uint8_t kPop4[16] = {
+      0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+  };
+  return static_cast<uint32_t>(kPop4[x & 15u] + kPop4[x >> 4]);
 }
 
 // Overflow-safe ceil(x * num / den) for den > 0.
@@ -54,6 +52,20 @@ uint64_t mul_floor_div(uint64_t x, uint64_t num, uint64_t den) {
   const uint64_t q = x / den;
   const uint64_t r = x % den;
   return q * num + (r * num) / den;
+}
+
+inline uint64_t mul_ceil_div_fast(uint64_t x, uint64_t num, uint64_t den, uint64_t limit) {
+  if (x <= limit) {
+    return (x * num + den - uint64_t{1}) / den;
+  }
+  return mul_ceil_div(x, num, den);
+}
+
+inline uint64_t mul_floor_div_fast(uint64_t x, uint64_t num, uint64_t den, uint64_t limit) {
+  if (x <= limit) {
+    return (x * num) / den;
+  }
+  return mul_floor_div(x, num, den);
 }
 
 }  // namespace
@@ -123,6 +135,14 @@ L2Cache::L2Cache(const L2Config& cfg) : cfg_(cfg) {
   if (!validate_config(cfg_, err)) {
     throw std::invalid_argument(err);
   }
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  ticks_fast_limit_ = (kMaxU64 - (cfg_.core_mhz - uint64_t{1})) / cfg_.l2_mhz;
+  cycles_fast_limit_ = (kMaxU64 - (cfg_.l2_mhz - uint64_t{1})) / cfg_.core_mhz;
+  xfer_to_q16_limit_ = (kMaxU64 - (cfg_.l2_mhz - uint64_t{1})) / (cfg_.core_mhz * kQ16Scale);
+  xfer_from_q16_limit_ = (kMaxU64 - (cfg_.core_mhz * kQ16Scale - uint64_t{1})) / cfg_.l2_mhz;
+  floor_fast_limit_ = kMaxU64 / cfg_.core_mhz;
+  cycle_cache_in_.fill(0);
+  cycle_cache_out_.fill(0);
   part_bits_ = ctz64(cfg_.partitions);
   row_bytes_shift_ = ctz64(cfg_.dram_row_bytes);
   dram_banks_is_pow2_ = is_pow2_u64(cfg_.dram_banks);
@@ -134,7 +154,10 @@ L2Cache::L2Cache(const L2Config& cfg) : cfg_(cfg) {
       static_cast<std::size_t>(cfg_.partitions) * static_cast<std::size_t>(cfg_.sets);
   set_counts_.assign(num_sets, uint32_t{0});
   set_tags_.assign(num_sets * static_cast<std::size_t>(cfg_.ways), uint64_t{0});
-  set_lines_.resize(num_sets * static_cast<std::size_t>(cfg_.ways));
+  set_fills_.resize(num_sets * static_cast<std::size_t>(cfg_.ways));
+  set_slots_.resize(num_sets * static_cast<std::size_t>(cfg_.ways));
+  set_dirty_.assign(num_sets * static_cast<std::size_t>(cfg_.ways), uint8_t{0});
+  set_lines_cold_.resize(num_sets * static_cast<std::size_t>(cfg_.ways));
   parts_.resize(static_cast<std::size_t>(cfg_.partitions),
                 PartitionState(static_cast<uint32_t>(cfg_.mshrs)));
   if (cfg_.dram_channels <= kFlatChannelCap) {
@@ -154,29 +177,32 @@ L2Cache::L2Cache(const L2Config& cfg) : cfg_(cfg) {
   }
 }
 
-uint64_t L2Cache::Line::unlocked() const {
+uint64_t L2Cache::LineCold::unlocked(const LineFills& l) const {
   uint64_t ready = 0;
   for (int i = 0; i < 4; ++i) {
-    ready = std::max<uint64_t>(ready, std::max<uint64_t>(fill[i], pending_until[i]));
+    ready = std::max<uint64_t>(ready, std::max<uint64_t>(l.fill[i], pending_until[i]));
   }
   return ready;
 }
 
-L2Cache::Calendar::Calendar() : words(64) {}
-
 uint64_t L2Cache::Calendar::reserve(uint64_t start, uint64_t now) {
   uint64_t bit_start = start;
+  const uint64_t now_word = now >> 6;
   for (uint64_t n = bit_start >> 6;; ++n) {
-    while (n - (now >> 6) >= words.size()) {
-      std::vector<Word> larger(words.size() * 2);
-      for (const Word& w : words) {
-        if (w.bits != uint64_t{0}) {
-          larger[w.epoch & (larger.size() - 1)] = w;
+    std::size_t cap = heap_words.empty() ? kInlineWords : heap_words.size();
+    while (n - now_word >= cap) {
+      std::vector<Word> larger(cap * std::size_t{2});
+      const Word* src_words = heap_words.empty() ? inline_words : heap_words.data();
+      for (std::size_t i = 0; i < cap; ++i) {
+        if (src_words[i].bits != uint64_t{0}) {
+          larger[src_words[i].epoch & (larger.size() - std::size_t{1})] = src_words[i];
         }
       }
-      words.swap(larger);
+      heap_words.swap(larger);
+      cap = heap_words.size();
     }
-    Word& w = words[n & (words.size() - 1)];
+    Word* w_arr = heap_words.empty() ? inline_words : heap_words.data();
+    Word& w = w_arr[n & (cap - std::size_t{1})];
     if (w.epoch != n) {
       w = Word{n, uint64_t{0}};
     }
@@ -191,25 +217,25 @@ uint64_t L2Cache::Calendar::reserve(uint64_t start, uint64_t now) {
 }
 
 L2Cache::PartitionState::PartitionState(uint32_t num_mshrs)
-    : mshr_release(num_mshrs, uint64_t{0}),
-      mshr_chunk_min((num_mshrs + 63u) >> 6, uint64_t{0}),
-      mshr_readers(num_mshrs, uint64_t{0}) {}
+    : mshrs(num_mshrs),
+      mshr_chunk_min((num_mshrs + 63u) >> 6, uint64_t{0}) {}
 
 uint64_t L2Cache::ticks(uint64_t core_cycles) const {
-  return mul_ceil_div(core_cycles, cfg_.l2_mhz, cfg_.core_mhz);
+  return mul_ceil_div_fast(core_cycles, cfg_.l2_mhz, cfg_.core_mhz, ticks_fast_limit_);
 }
 
 uint64_t L2Cache::cycles(uint64_t tick) const {
-  return mul_ceil_div(tick, cfg_.core_mhz, cfg_.l2_mhz);
+  return mul_ceil_div_fast(tick, cfg_.core_mhz, cfg_.l2_mhz, cycles_fast_limit_);
 }
 
 uint64_t L2Cache::cycles_cached(uint64_t tick) {
-  if (tick == last_cycles_in_) {
-    return last_cycles_out_;
+  const std::size_t slot = static_cast<std::size_t>(tick) & (kCycleCacheSize - std::size_t{1});
+  if (cycle_cache_in_[slot] == tick) {
+    return cycle_cache_out_[slot];
   }
   const uint64_t out = cycles(tick);
-  last_cycles_in_ = tick;
-  last_cycles_out_ = out;
+  cycle_cache_in_[slot] = tick;
+  cycle_cache_out_[slot] = out;
   return out;
 }
 
@@ -241,7 +267,8 @@ uint64_t& L2Cache::open_row_ref(uint32_t ch, uint64_t bank) {
 uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, uint64_t addr) {
   uint64_t arrival_q = last_xfer_arrival_q_;
   if (lookup_tick != last_xfer_tick_) {
-    arrival_q = mul_ceil_div(lookup_tick + uint64_t{1}, cfg_.core_mhz * kQ16Scale, cfg_.l2_mhz) +
+    arrival_q = mul_ceil_div_fast(
+                    lookup_tick + uint64_t{1}, cfg_.core_mhz * kQ16Scale, cfg_.l2_mhz, xfer_to_q16_limit_) +
                 cfg_.dram_latency_q16;
     last_xfer_tick_ = lookup_tick;
     last_xfer_arrival_q_ = arrival_q;
@@ -263,10 +290,12 @@ uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, 
   if (cap > std::size_t{0}) {
     const std::size_t buf_cap = cap * std::size_t{2};
     if (cs.ar_done_q.empty()) {
-      cs.ar_banks.resize(buf_cap);
-      cs.ar_rows.resize(buf_cap);
       cs.ar_keys.resize(buf_cap);
       cs.ar_done_q.resize(buf_cap);
+    }
+    if (!pack_key && cs.ar_banks.empty()) {
+      cs.ar_banks.resize(buf_cap);
+      cs.ar_rows.resize(buf_cap);
     }
     while (cs.ar_head < cs.ar_tail && cs.ar_done_q[cs.ar_head] <= arrival_q) {
       ++cs.ar_head;
@@ -276,16 +305,35 @@ uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, 
       cs.ar_tail = 0;
     }
     if (pack_key) {
-      for (std::size_t pos = cs.ar_head; pos < cs.ar_tail; ++pos) {
-        if (cs.ar_keys[pos] == key) {
+      std::size_t pos = cs.ar_head;
+      while (pos + std::size_t{4} <= cs.ar_tail) {
+        const bool m0 = (cs.ar_keys[pos] == key);
+        const bool m1 = (cs.ar_keys[pos + std::size_t{1}] == key);
+        const bool m2 = (cs.ar_keys[pos + std::size_t{2}] == key);
+        const bool m3 = (cs.ar_keys[pos + std::size_t{3}] == key);
+        if (m0 || m1 || m2 || m3) {
           in_active = true;
-          active_pos = pos;
+          active_pos = m0 ? pos
+                          : (m1 ? (pos + std::size_t{1})
+                                : (m2 ? (pos + std::size_t{2}) : (pos + std::size_t{3})));
           break;
+        }
+        pos += std::size_t{4};
+      }
+      if (!in_active) {
+        while (pos < cs.ar_tail) {
+          if (cs.ar_keys[pos] == key) {
+            in_active = true;
+            active_pos = pos;
+            break;
+          }
+          ++pos;
         }
       }
     } else {
       for (std::size_t pos = cs.ar_head; pos < cs.ar_tail; ++pos) {
-        if (cs.ar_rows[pos] == row && cs.ar_banks[pos] == bank) {
+        if (cs.ar_keys[pos] == kUnpackedActiveRowKey &&
+            cs.ar_rows[pos] == row && cs.ar_banks[pos] == bank) {
           in_active = true;
           active_pos = pos;
           break;
@@ -307,16 +355,24 @@ uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, 
 
   if (cap > std::size_t{0}) {
     const std::size_t buf_cap = cap * std::size_t{2};
+    const bool has_unpacked_buf = !cs.ar_banks.empty();
     if (in_active) {
       const std::size_t back = cs.ar_tail - std::size_t{1};
-      for (std::size_t i = active_pos; i < back; ++i) {
-        cs.ar_banks[i] = cs.ar_banks[i + std::size_t{1}];
-        cs.ar_rows[i] = cs.ar_rows[i + std::size_t{1}];
-        cs.ar_keys[i] = cs.ar_keys[i + std::size_t{1}];
-        cs.ar_done_q[i] = cs.ar_done_q[i + std::size_t{1}];
+      if (has_unpacked_buf) {
+        for (std::size_t i = active_pos; i < back; ++i) {
+          cs.ar_banks[i] = cs.ar_banks[i + std::size_t{1}];
+          cs.ar_rows[i] = cs.ar_rows[i + std::size_t{1}];
+          cs.ar_keys[i] = cs.ar_keys[i + std::size_t{1}];
+          cs.ar_done_q[i] = cs.ar_done_q[i + std::size_t{1}];
+        }
+        cs.ar_banks[back] = bank;
+        cs.ar_rows[back] = row;
+      } else {
+        for (std::size_t i = active_pos; i < back; ++i) {
+          cs.ar_keys[i] = cs.ar_keys[i + std::size_t{1}];
+          cs.ar_done_q[i] = cs.ar_done_q[i + std::size_t{1}];
+        }
       }
-      cs.ar_banks[back] = bank;
-      cs.ar_rows[back] = row;
       cs.ar_keys[back] = key;
       cs.ar_done_q[back] = cs.tail;
     } else {
@@ -325,30 +381,40 @@ uint64_t L2Cache::transfer(uint32_t ch, uint64_t lookup_tick, uint64_t sectors, 
       }
       if (cs.ar_tail == buf_cap) {
         const std::size_t n = cs.ar_tail - cs.ar_head;
-        for (std::size_t i = 0; i < n; ++i) {
-          cs.ar_banks[i] = cs.ar_banks[cs.ar_head + i];
-          cs.ar_rows[i] = cs.ar_rows[cs.ar_head + i];
-          cs.ar_keys[i] = cs.ar_keys[cs.ar_head + i];
-          cs.ar_done_q[i] = cs.ar_done_q[cs.ar_head + i];
+        if (has_unpacked_buf) {
+          for (std::size_t i = 0; i < n; ++i) {
+            cs.ar_banks[i] = cs.ar_banks[cs.ar_head + i];
+            cs.ar_rows[i] = cs.ar_rows[cs.ar_head + i];
+            cs.ar_keys[i] = cs.ar_keys[cs.ar_head + i];
+            cs.ar_done_q[i] = cs.ar_done_q[cs.ar_head + i];
+          }
+        } else {
+          for (std::size_t i = 0; i < n; ++i) {
+            cs.ar_keys[i] = cs.ar_keys[cs.ar_head + i];
+            cs.ar_done_q[i] = cs.ar_done_q[cs.ar_head + i];
+          }
         }
         cs.ar_head = 0;
         cs.ar_tail = n;
       }
-      cs.ar_banks[cs.ar_tail] = bank;
-      cs.ar_rows[cs.ar_tail] = row;
+      if (has_unpacked_buf) {
+        cs.ar_banks[cs.ar_tail] = bank;
+        cs.ar_rows[cs.ar_tail] = row;
+      }
       cs.ar_keys[cs.ar_tail] = key;
       cs.ar_done_q[cs.ar_tail] = cs.tail;
       ++cs.ar_tail;
     }
   }
 
-  return mul_ceil_div(cs.tail, cfg_.l2_mhz, cfg_.core_mhz * kQ16Scale);
+  return mul_ceil_div_fast(cs.tail, cfg_.l2_mhz, cfg_.core_mhz * kQ16Scale, xfer_from_q16_limit_);
 }
 
 Answer L2Cache::make_retry(uint64_t now, uint64_t tick) const {
   const uint64_t first =
       (tick >= uint64_t{2})
-          ? (mul_floor_div(tick - uint64_t{2}, cfg_.core_mhz, cfg_.l2_mhz) + uint64_t{1})
+          ? (mul_floor_div_fast(tick - uint64_t{2}, cfg_.core_mhz, cfg_.l2_mhz, floor_fast_limit_) +
+             uint64_t{1})
           : uint64_t{0};
   const uint64_t target = (first > cfg_.rop_cycles) ? (first - cfg_.rop_cycles) : uint64_t{0};
   return Answer{std::max<uint64_t>(now + uint64_t{1}, target), Outcome::Retry};
@@ -412,23 +478,39 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
   const std::size_t set_base = set_idx * ways_sz;
   uint32_t& set_count = set_counts_[set_idx];
   uint64_t* tags = set_tags_.data() + set_base;
-  Line* lines = set_lines_.data() + set_base;
+  LineFills* fills = set_fills_.data() + set_base;
+  LineSlots* slots = set_slots_.data() + set_base;
+  uint8_t* dirty_arr = set_dirty_.data() + set_base;
+  LineCold* cold_lines = set_lines_cold_.data() + set_base;
 
   const uint64_t tag = addr & ~uint64_t{127};
   uint32_t pos = 0;
-  if (set_count == 0 || (tags[0] ^ tag) >= uint64_t{128}) {
-    pos = (set_count > 0) ? 1u : 0u;
-    while (pos < set_count && (tags[pos] ^ tag) >= uint64_t{128}) {
-      ++pos;
+  if (set_count > 0 && (tags[0] ^ tag) >= uint64_t{128}) {
+    uint32_t i = 1;
+    while (i + 3u < set_count) {
+      const bool m0 = ((tags[i] ^ tag) < uint64_t{128});
+      const bool m1 = ((tags[i + 1u] ^ tag) < uint64_t{128});
+      const bool m2 = ((tags[i + 2u] ^ tag) < uint64_t{128});
+      const bool m3 = ((tags[i + 3u] ^ tag) < uint64_t{128});
+      if (m0 || m1 || m2 || m3) {
+        pos = m0 ? i : (m1 ? (i + 1u) : (m2 ? (i + 2u) : (i + 3u)));
+        goto found_pos;
+      }
+      i += 4u;
     }
+    while (i < set_count && (tags[i] ^ tag) >= uint64_t{128}) {
+      ++i;
+    }
+    pos = i;
   }
+found_pos:
   const bool fresh = (pos == set_count);
   uint32_t way = fresh ? pos : static_cast<uint32_t>(tags[pos] & uint64_t{31});
   if (fresh && pos == cfg_.ways) {
     uint64_t earliest = std::numeric_limits<uint64_t>::max();
     do {
       way = static_cast<uint32_t>(tags[--pos] & uint64_t{31});
-      const uint64_t available = lines[way].unlocked();
+      const uint64_t available = cold_lines[way].unlocked(fills[way]);
       earliest = std::min<uint64_t>(earliest, available);
       if (available <= t) {
         break;
@@ -437,8 +519,8 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
     if (earliest > t) {
       return make_retry(cycle, earliest);
     }
-    if (lines[way].dirty != 0) {
-      const uint64_t d = static_cast<uint64_t>(popcount8(lines[way].dirty));
+    if (dirty_arr[way] != 0) {
+      const uint64_t d = static_cast<uint64_t>(popcount8(dirty_arr[way]));
       scratch_busy_ticks_.clear();
       for (uint64_t comp : part.wb_completions) {
         if (comp > t) {
@@ -455,15 +537,16 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
   }
 
   // 3. Classify.
-  Line& line = lines[way];
-  uint64_t f = fresh ? uint64_t{0} : line.fill[s];
+  LineFills& line_fills = fills[way];
+  LineSlots& line_slots = slots[way];
+  uint64_t f = fresh ? uint64_t{0} : line_fills.fill[s];
   const Outcome outcome =
       (f == uint64_t{0}) ? Outcome::Miss : (f > t) ? Outcome::Merge : Outcome::Hit;
 
   // 4. Read MSHR checks.
   uint32_t mshr_id = part.cursor;
   if (!write && f == uint64_t{0}) {
-    if (part.mshr_release[mshr_id] > t) {
+    if (part.mshrs[mshr_id].release > t) {
       if (t < part.mshr_all_busy_until) {
         return make_retry(cycle, part.mshr_all_busy_until);
       }
@@ -483,7 +566,7 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
         const uint32_t end = std::min<uint32_t>(begin + 64u, num_mshrs);
         uint64_t real_cmin = std::numeric_limits<uint64_t>::max();
         for (uint32_t idx = begin; idx < end; ++idx) {
-          const uint64_t rel = part.mshr_release[idx];
+          const uint64_t rel = part.mshrs[idx].release;
           if (rel <= t) {
             mshr_id = idx;
             found_free = true;
@@ -506,38 +589,44 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
         return make_retry(cycle, earliest);
       }
     }
-  } else if (!write && f > t && part.mshr_readers[line.slot[s]] == cfg_.merge_limit) {
+  } else if (!write && f > t && part.mshrs[line_slots.slot[s]].readers == cfg_.merge_limit) {
     return make_retry(cycle, f);
   }
 
   // 5. Commit.
   part.lookup = t + uint64_t{1};
   if (fresh) {
-    std::size_t wb_write = 0;
-    for (std::size_t idx = 0; idx < part.wb_completions.size(); ++idx) {
-      if (part.wb_completions[idx] > t) {
-        part.wb_completions[wb_write++] = part.wb_completions[idx];
+    if (!part.wb_completions.empty()) {
+      std::size_t wb_write = 0;
+      for (std::size_t idx = 0; idx < part.wb_completions.size(); ++idx) {
+        if (part.wb_completions[idx] > t) {
+          part.wb_completions[wb_write++] = part.wb_completions[idx];
+        }
       }
+      part.wb_completions.resize(wb_write);
     }
-    part.wb_completions.resize(wb_write);
 
     if (set_count < cfg_.ways) {
       ++set_count;
-    }
-    if (line.dirty != 0) {
-      const uint32_t n = popcount8(line.dirty);
-      const uint64_t victim_addr = tags[pos] & ~uint64_t{127};
-      const uint64_t wb_done = transfer(channel_of(p), t, n, victim_addr);
-      dram_writes_ += n;
-      for (uint32_t k = 0; k < n; ++k) {
-        part.wb_completions.push_back(wb_done);
+    } else {
+      if (dirty_arr[way] != 0) {
+        const uint32_t n = popcount8(dirty_arr[way]);
+        const uint64_t victim_addr = tags[pos] & ~uint64_t{127};
+        const uint64_t wb_done = transfer(channel_of(p), t, n, victim_addr);
+        dram_writes_ += n;
+        for (uint32_t k = 0; k < n; ++k) {
+          part.wb_completions.push_back(wb_done);
+        }
       }
+      line_fills = LineFills{};
+      line_slots = LineSlots{};
+      dirty_arr[way] = 0;
+      cold_lines[way] = LineCold{};
     }
-    line = Line{};
   }
   if (pos > 0) {
-    for (uint32_t i = pos; i > 0; --i) {
-      tags[i] = tags[i - 1];
+    for (uint32_t k = pos; k > 0u; --k) {
+      tags[k] = tags[k - 1u];
     }
     tags[0] = tag | static_cast<uint64_t>(way);
   } else if (fresh) {
@@ -546,10 +635,10 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
 
   // 6. Write.
   if (write) {
-    line.dirty = static_cast<uint8_t>(line.dirty | (1u << s));
-    line.written_mask[s] |= write_mask;
-    if (line.written_mask[s] == kFullSectorMask) {
-      line.fill[s] = t;
+    dirty_arr[way] = static_cast<uint8_t>(dirty_arr[way] | (1u << s));
+    cold_lines[way].written_mask[s] |= write_mask;
+    if (cold_lines[way].written_mask[s] == kFullSectorMask) {
+      line_fills.fill[s] = t;
     }
     return Answer{cycles_cached(t + uint64_t{1}), outcome};
   }
@@ -564,26 +653,27 @@ Answer L2Cache::access(uint64_t cycle, uint64_t addr, bool write, uint32_t write
     ++dram_reads_;
     f = std::max<uint64_t>(part.fill, transfer(channel_of(p), t, uint64_t{1}, addr));
     part.fill = f + uint64_t{1};
-    line.fill[s] = f;
-    line.pending_until[s] = f;
-    line.written_mask[s] = 0u;
-    line.slot[s] = static_cast<uint16_t>(mshr_id);
+    line_fills.fill[s] = f;
+    cold_lines[way].pending_until[s] = f;
+    cold_lines[way].written_mask[s] = 0u;
+    line_slots.slot[s] = static_cast<uint16_t>(mshr_id);
     part.cursor = (mshr_id + 1u == cfg_.mshrs) ? 0u : (mshr_id + 1u);
-    part.mshr_release[mshr_id] = uint64_t{0};
-    part.mshr_readers[mshr_id] = uint64_t{0};
+    part.mshrs[mshr_id].release = uint64_t{0};
+    part.mshrs[mshr_id].readers = uint64_t{0};
     part.mshr_all_busy_until = uint64_t{0};
   }
 
   // 9. Every read miss or merge.
-  const uint16_t slot_idx = line.slot[s];
-  ++part.mshr_readers[slot_idx];
-  const uint64_t old_rel = part.mshr_release[slot_idx];
+  const uint16_t slot_idx = line_slots.slot[s];
+  MshrEntry& mshr = part.mshrs[slot_idx];
+  ++mshr.readers;
+  const uint64_t old_rel = mshr.release;
   if (part.mshr_all_busy_until == old_rel) {
     part.mshr_all_busy_until = uint64_t{0};
   }
   const uint64_t new_rel =
       part.drain.reserve(std::max<uint64_t>(f, old_rel) + uint64_t{1}, t);
-  part.mshr_release[slot_idx] = new_rel;
+  mshr.release = new_rel;
   const std::size_t chunk_idx = static_cast<std::size_t>(slot_idx >> 6);
   if (old_rel <= part.mshr_chunk_min[chunk_idx]) {
     part.mshr_chunk_min[chunk_idx] = uint64_t{0};

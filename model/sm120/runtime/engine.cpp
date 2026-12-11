@@ -140,10 +140,56 @@ struct HotOp {
   uint8_t is_mem_op = 0;
   uint8_t is_exec = 0;
   uint8_t max_sectors = 0;
+  uint8_t pure_issue = 0;
+  uint8_t is_terminal_pure = 0;
+  uint8_t lb_hit_ext = 1;
+  uint8_t lb_end_post = 1;
+  uint8_t zc_exec_sec = 0;
+  uint8_t zc_reach_end = 1;
+  uint8_t loop_zc_body_sec = 0;
+  uint8_t loop_zc_body_reach = 1;
+  uint8_t loop_zc_after_sec = 0;
+  uint8_t loop_zc_after_reach = 1;
+  uint8_t loop_body_ext[2]{1, 1};
+  uint8_t loop_body_post[2]{0, 1};
+  uint8_t loop_after_ext[2]{1, 1};
+  uint8_t loop_after_post[2]{0, 1};
   int32_t a = 0;
   int32_t b = 0;
   int32_t c = -1;
+  int32_t loop_end = 0;
+  int64_t lb_after_fin = 0;
+  int64_t loop_body_cyc[2]{0, 0};
+  int64_t loop_after_cyc[2]{0, 0};
   uint64_t deps_mask = 0;
+};
+
+struct PureLane {
+  int64_t* cptr;
+  const HotOp* hops;
+  uint64_t vis;
+  uint64_t need;
+  int64_t dep_since;
+  int64_t tok_at;
+  uint64_t tok_gen;
+  uint32_t part_idx;
+  int32_t pc;
+  int32_t rem;
+  int32_t interval;
+  int32_t lat;
+  int32_t c;
+  int32_t tok_slot;
+  int32_t loc_pend;
+  uint8_t waiting;
+  uint8_t wait_exec;
+  uint8_t is_mem;
+};
+
+struct SmDeferState {
+  uint64_t mask = 0;
+  int64_t since[64]{};
+  int64_t until[64]{};
+  int64_t min_until = kInfCycle;
 };
 
 struct LoopFrame {
@@ -157,6 +203,7 @@ struct LoopFrame {
 struct WarpState {
   int64_t barrier_eligible_at = kInfCycle;
   int64_t unit_blocked_until = 0;
+  int64_t cached_pure_tail_lb = -1;
   int32_t warp_idx = 0;
   int32_t role_idx = 0;
   int32_t partition = 0;
@@ -188,6 +235,7 @@ inline void invalidate_warp_step_caches(WarpState& w) {
   w.slot_cached = false;
   w.mem_cached = false;
   w.unit_blocked_until = 0;
+  w.cached_pure_tail_lb = -1;
 }
 
 struct BarrierState {
@@ -317,24 +365,31 @@ struct PortSector {
 
 struct PendingMemOp {
   CtaState* cta = nullptr;
+  uint64_t gen = 0;
   int32_t warp_idx = 0;
   int32_t slot = -1;
-  uint64_t gen = 0;
-  bool is_cp_async = false;
+  int32_t part_idx = 0;
   int32_t panel_slot = 0;
+  bool is_cp_async = false;
 };
 
 struct SmRequestPort {
   std::vector<PortSector> ring;
+  std::size_t mask = 0;
   std::size_t head = 0;
   std::size_t count = 0;
   int64_t next_q = 0;
   uint64_t retry_at = 0;
 
   void init(int64_t max_capacity) {
-    const std::size_t initial =
+    const std::size_t target =
         std::min<std::size_t>(static_cast<std::size_t>(max_capacity), std::size_t{1024});
-    ring.resize(initial);
+    std::size_t cap = 32;
+    while (cap < target) {
+      cap <<= 1;
+    }
+    ring.resize(cap);
+    mask = cap - std::size_t{1};
     head = 0;
     count = 0;
     next_q = 0;
@@ -347,28 +402,24 @@ struct SmRequestPort {
 
   const PortSector& front() const { return ring[head]; }
 
-  void push_back(const PortSector& sec, int64_t max_capacity) {
+  void push_back(const PortSector& sec, int64_t) {
     if (count == ring.size()) {
-      const std::size_t cap_limit = static_cast<std::size_t>(max_capacity);
-      const std::size_t new_cap =
-          std::min<std::size_t>(cap_limit, ring.empty() ? std::size_t{64} : ring.size() * 2);
+      const std::size_t old_sz = ring.size();
+      const std::size_t new_cap = (old_sz == 0) ? std::size_t{64} : (old_sz * 2);
       std::vector<PortSector> grown(new_cap);
       for (std::size_t i = 0; i < count; ++i) {
-        const std::size_t pos =
-            (head + i < ring.size()) ? (head + i) : (head + i - ring.size());
-        grown[i] = ring[pos];
+        grown[i] = ring[(head + i) & mask];
       }
       ring.swap(grown);
+      mask = new_cap - std::size_t{1};
       head = 0;
     }
-    const std::size_t tail =
-        (head + count < ring.size()) ? (head + count) : (head + count - ring.size());
-    ring[tail] = sec;
+    ring[(head + count) & mask] = sec;
     ++count;
   }
 
   void pop_front() {
-    head = (head + std::size_t{1} == ring.size()) ? std::size_t{0} : (head + std::size_t{1});
+    head = (head + std::size_t{1}) & mask;
     --count;
   }
 };
@@ -391,16 +442,24 @@ struct PartitionState {
   bool dirty = false;
   bool frozen = false;
   bool frozen_has_memq = false;
+  bool frozen_has_cp = false;
   bool in_memq_list = false;
   bool in_ub_mem_list = false;
+  bool pure_has_mem = false;
   int64_t frozen_since = 0;
   // -1: empty, >= 0: all warps share this template, -2: mixed templates.
   int32_t uniform_template_idx = -1;
+  uint32_t dep_panel_count = 0;
   // Bytes 0..4: Launch, Dependency, Barrier, MemoryQueue, UnitBusy
   uint64_t frozen_packed = 0;
   int64_t frozen_counts[5]{};
   int64_t frozen_unit_busy_max_sec = 0;
   int64_t frozen_memq_min_sec = kInfCycle;
+  int64_t pure_until = -1;
+  int64_t pure_port_ver = -1;
+  int64_t pure_outer_now = -1;
+  std::vector<TokenEvent> toks;
+  int64_t min_tok = kInfCycle;
 };
 
 struct SmState {
@@ -429,7 +488,6 @@ struct SmState {
   SmRequestPort port;
 
   std::vector<int64_t> part_wake_at;
-  std::vector<TokenEvent> tok_heap;
   std::vector<PanelEvent> panel_heap;
   std::vector<PendingBarrierRelease> pending_barrier_releases;
   int64_t next_cycle = kInfCycle;
@@ -437,7 +495,10 @@ struct SmState {
   int64_t err_cycle = kInfCycle;
   int64_t phase1_done_at = -1;
   int64_t earliest_phase1_cycle = kInfCycle;
+  int64_t next_heap_cycle = kInfCycle;
   int64_t min_part_wake = kInfCycle;
+  int64_t min_tok = kInfCycle;
+  int64_t port_state_ver = 0;
   int64_t cur_mop_max_ret = 0;
   uint64_t port_sched_gen = 0;
   int64_t last_active_cycle = 0;
@@ -446,22 +507,78 @@ struct SmState {
   uint64_t checked_tmpl_version = 0;
   bool cached_can_accept = false;
   bool any_retirable_flag = false;
+  SmDeferState defer;
   std::string pending_err;
 };
 
-inline void push_sm_token(SmState& sm, const TokenEvent& ev) {
-  sm.tok_heap.push_back(ev);
-  std::push_heap(sm.tok_heap.begin(), sm.tok_heap.end(), std::greater<TokenEvent>{});
-  if (ev.cycle < sm.earliest_phase1_cycle) {
-    sm.earliest_phase1_cycle = ev.cycle;
+inline void push_part_token_active(SmState& sm,
+                                   PartitionState& part,
+                                   const TokenEvent& ev) {
+  part.toks.push_back(ev);
+  if (part.pure_until > ev.cycle) {
+    part.pure_until = -1;
+  }
+  if (ev.cycle < part.min_tok) {
+    part.min_tok = ev.cycle;
+    if (ev.cycle < sm.min_tok) {
+      sm.min_tok = ev.cycle;
+    }
+    if (ev.cycle < sm.earliest_phase1_cycle) {
+      sm.earliest_phase1_cycle = ev.cycle;
+    }
+  }
+}
+
+inline void push_part_token(SmState& sm,
+                            PartitionState& part,
+                            int32_t p_i32,
+                            const TokenEvent& ev) {
+  part.toks.push_back(ev);
+  if (part.pure_until > ev.cycle) {
+    part.pure_until = -1;
+  }
+  const uint64_t pbit =
+      (p_i32 < 64) ? (uint64_t{1} << static_cast<uint32_t>(p_i32)) : uint64_t{0};
+  const bool is_def = (sm.defer.mask & pbit) != uint64_t{0};
+  if (is_def && ev.cycle < sm.defer.until[p_i32]) {
+    sm.defer.until[p_i32] = ev.cycle;
+    if (ev.cycle < sm.defer.min_until) {
+      sm.defer.min_until = ev.cycle;
+    }
+  }
+  if (ev.cycle < part.min_tok) {
+    part.min_tok = ev.cycle;
+    if (part.frozen && ev.cycle < sm.part_wake_at[static_cast<std::size_t>(p_i32)]) {
+      sm.part_wake_at[static_cast<std::size_t>(p_i32)] = ev.cycle;
+      if (ev.cycle < sm.min_part_wake) {
+        sm.min_part_wake = ev.cycle;
+      }
+    }
+    if (!is_def) {
+      if (ev.cycle < sm.min_tok) {
+        sm.min_tok = ev.cycle;
+      }
+      if (ev.cycle < sm.earliest_phase1_cycle) {
+        sm.earliest_phase1_cycle = ev.cycle;
+      }
+    }
+  }
+  if (ev.cycle == sm.phase1_done_at) {
+    sm.phase1_done_at = -1;
   }
 }
 
 inline void push_sm_panel(SmState& sm, const PanelEvent& ev) {
   sm.panel_heap.push_back(ev);
   std::push_heap(sm.panel_heap.begin(), sm.panel_heap.end(), std::greater<PanelEvent>{});
+  if (ev.cycle < sm.next_heap_cycle) {
+    sm.next_heap_cycle = ev.cycle;
+  }
   if (ev.cycle < sm.earliest_phase1_cycle) {
     sm.earliest_phase1_cycle = ev.cycle;
+  }
+  if (ev.cycle == sm.phase1_done_at) {
+    sm.phase1_done_at = -1;
   }
 }
 
@@ -557,6 +674,23 @@ bool eval_slot_spec(const SlotSpec& spec,
   return true;
 }
 
+inline void coalesce_emit(std::vector<CoalescedSector>& out,
+                          uint64_t sa,
+                          uint32_t mask,
+                          bool& already_strict_sorted,
+                          uint64_t& prev_sec_addr) {
+  const std::size_t sz = out.size();
+  if (sz > std::size_t{0} && out[sz - std::size_t{1}].addr == sa) {
+    out[sz - std::size_t{1}].mask |= mask;
+    return;
+  }
+  if (sz > std::size_t{0} && sa <= prev_sec_addr) {
+    already_strict_sorted = false;
+  }
+  prev_sec_addr = sa;
+  out.push_back(CoalescedSector{sa, mask, false});
+}
+
 bool coalesce_mem_op(const LoweredPlan& plan,
                      const BufferSpec& buf,
                      const TemplateSpec& tmpl,
@@ -591,9 +725,69 @@ bool coalesce_mem_op(const LoweredPlan& plan,
     return true;
   }
 
+  const IndexSpec& g_spec = op.mem.gather.index;
+  const ArraySpec* g_arr =
+      op.mem.has_gather ? &plan.arrays[static_cast<std::size_t>(g_spec.array)] : nullptr;
+  int64_t g_base_i64 = 0;
+  Int128 g_base_128{};
+  if (op.mem.has_gather) {
+    if (g_spec.safe_i64) {
+      const int64_t g_cta_q =
+          g_spec.cta_div_is_pow2
+              ? static_cast<int64_t>(static_cast<uint64_t>(cta.cta_idx) >> g_spec.cta_div_shift)
+              : (cta.cta_idx / g_spec.cta_div);
+      g_base_i64 = g_spec.offset + g_spec.cta * g_cta_q +
+                   g_spec.warp * static_cast<int64_t>(warp.warp_idx);
+      for (std::size_t k = 0; k < g_spec.loop_coeffs.size(); ++k) {
+        g_base_i64 += g_spec.loop_coeffs[k] * warp.loop_stack[k].iter;
+      }
+    } else {
+      g_base_128 = Int128::from_i64(g_spec.offset);
+      g_base_128 =
+          Int128::add(g_base_128, Int128::mul_i64(g_spec.cta, cta.cta_idx / g_spec.cta_div));
+      g_base_128 = Int128::add(
+          g_base_128, Int128::mul_i64(g_spec.warp, static_cast<int64_t>(warp.warp_idx)));
+      for (std::size_t k = 0; k < g_spec.loop_coeffs.size(); ++k) {
+        g_base_128 =
+            Int128::add(g_base_128, Int128::mul_i64(g_spec.loop_coeffs[k], warp.loop_stack[k].iter));
+      }
+    }
+  }
+  auto eval_gather_val = [&](int64_t lane_arg, int64_t& val_out) -> bool {
+    std::size_t u_idx = 0;
+    if (g_spec.safe_i64) {
+      const int64_t g_idx = g_base_i64 + g_spec.lane * lane_arg;
+      if (g_idx < 0 || g_idx >= g_arr->numel) {
+        err = "template " + std::to_string(cta.template_idx) + " role " +
+              std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) + ": gather array " +
+              std::to_string(g_spec.array) + " index out of bounds [0, " +
+              std::to_string(g_arr->numel) + ")";
+        return false;
+      }
+      u_idx = static_cast<std::size_t>(g_idx);
+    } else {
+      const Int128 idx128 = Int128::add(g_base_128, Int128::mul_i64(g_spec.lane, lane_arg));
+      if (Int128::lt(idx128, Int128::from_i64(0)) ||
+          !Int128::lt(idx128, Int128::from_i64(g_arr->numel))) {
+        err = "template " + std::to_string(cta.template_idx) + " role " +
+              std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) + ": gather array " +
+              std::to_string(g_spec.array) + " index out of bounds [0, " +
+              std::to_string(g_arr->numel) + ")";
+        return false;
+      }
+      u_idx = static_cast<std::size_t>(idx128.lo);
+    }
+    val_out = (g_arr->dtype == ArrayDtype::Int32) ? static_cast<int64_t>(g_arr->i32[u_idx])
+                                                  : g_arr->i64[u_idx];
+    return true;
+  };
+
   const uint64_t ubytes = static_cast<uint64_t>(op.mem.bytes);
   bool already_strict_sorted = true;
   uint64_t prev_sec_addr = 0;
+  if (out_sectors.capacity() < std::size_t{32}) {
+    out_sectors.reserve(std::size_t{32});
+  }
 
   if (op.mem.safe_i64) {
     int64_t base = buf.base + op.mem.offset + op.mem.cta * cta.cta_idx +
@@ -606,12 +800,153 @@ bool coalesce_mem_op(const LoweredPlan& plan,
         op.mem.gather.div_is_pow2
             ? (static_cast<uint64_t>(op.mem.gather.div_val) - uint64_t{1})
             : uint64_t{0};
+    bool lane_has_gather = op.mem.has_gather;
+    if (lane_has_gather && g_spec.safe_i64 && g_spec.lane == 0) {
+      if (g_base_i64 < 0 || g_base_i64 >= g_arr->numel) {
+        err = "template " + std::to_string(cta.template_idx) + " role " +
+              std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) + ": gather array " +
+              std::to_string(g_spec.array) + " index out of bounds [0, " +
+              std::to_string(g_arr->numel) + ")";
+        return false;
+      }
+      const std::size_t u_idx = static_cast<std::size_t>(g_base_i64);
+      const int64_t gval = (g_arr->dtype == ArrayDtype::Int32)
+                               ? static_cast<int64_t>(g_arr->i32[u_idx])
+                               : g_arr->i64[u_idx];
+      if (gval < 0) {
+        err = "template " + std::to_string(cta.template_idx) + " role " +
+              std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) +
+              ": negative gather value (" + std::to_string(gval) + ")";
+        return false;
+      }
+      int64_t q = 0;
+      int64_t r = 0;
+      if (op.mem.gather.div_is_pow2) {
+        const uint64_t ug = static_cast<uint64_t>(gval);
+        q = static_cast<int64_t>(ug >> op.mem.gather.div_shift);
+        r = static_cast<int64_t>(ug & div_mask);
+      } else {
+        q = gval / op.mem.gather.div_val;
+        r = gval % op.mem.gather.div_val;
+      }
+      base += q * op.mem.gather.mul_q + r * op.mem.gather.mul_r;
+      lane_has_gather = false;
+    }
 
-    for (int64_t l = 0; l < active_lanes; ++l) {
-      int64_t addr = base + op.mem.lane * l;
-      if (op.mem.has_gather) {
+    if (!lane_has_gather) {
+      const int64_t end_lane_addr = base + op.mem.lane * (active_lanes - int64_t{1});
+      const int64_t min_addr = (op.mem.lane >= 0) ? base : end_lane_addr;
+      const int64_t max_addr = (op.mem.lane >= 0) ? end_lane_addr : base;
+      if (min_addr < buf.base || max_addr + op.mem.bytes > buf_end) {
+        err = "template " + std::to_string(cta.template_idx) + " role " +
+              std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) +
+              ": runtime memory access out of buffer " + std::to_string(op.b) + " bounds";
+        return false;
+      }
+      const uint64_t u_start = static_cast<uint64_t>(base);
+      if (op.mem.lane == 0 || active_lanes == 1) {
+        const uint64_t uoff = u_start & uint64_t{31};
+        if (ubytes <= uint64_t{16} && uoff + ubytes <= uint64_t{32}) {
+          const uint32_t mask =
+              ((uint32_t{1} << static_cast<uint32_t>(ubytes)) - 1u) << static_cast<uint32_t>(uoff);
+          out_sectors.push_back(CoalescedSector{u_start & ~uint64_t{31}, mask, true});
+          return true;
+        }
+        if (uoff == uint64_t{0} && (ubytes & uint64_t{31}) == uint64_t{0}) {
+          const std::size_t nsec = static_cast<std::size_t>(ubytes >> 5);
+          out_sectors.resize(nsec);
+          uint64_t sa = u_start;
+          uint64_t prev_line = 0;
+          for (std::size_t k = 0; k < nsec; ++k) {
+            const uint64_t line_addr = sa & ~uint64_t{127};
+            const bool nl = (k == std::size_t{0}) || (line_addr != prev_line);
+            prev_line = line_addr;
+            out_sectors[k] = CoalescedSector{sa, 0xffffffffu, nl};
+            sa += uint64_t{32};
+          }
+          return true;
+        }
+        const uint64_t uend = u_start + ubytes - uint64_t{1};
+        const uint64_t sec_start = u_start >> 5;
+        const uint64_t sec_end = uend >> 5;
+        uint64_t prev_line = 0;
+        for (uint64_t s = sec_start; s <= sec_end; ++s) {
+          const uint32_t lo = (s == sec_start) ? static_cast<uint32_t>(uoff) : 0u;
+          const uint32_t hi = (s == sec_end) ? static_cast<uint32_t>(uend & uint64_t{31}) : 31u;
+          const uint32_t len = hi - lo + 1u;
+          const uint32_t mask = (len == 32u) ? 0xffffffffu : (((1u << len) - 1u) << lo);
+          const uint64_t sa = s << 5;
+          const uint64_t line_addr = sa & ~uint64_t{127};
+          const bool nl = (s == sec_start) || (line_addr != prev_line);
+          prev_line = line_addr;
+          out_sectors.push_back(CoalescedSector{sa, mask, nl});
+        }
+        return true;
+      }
+      if (ubytes <= uint64_t{16} && op.mem.lane > 0 &&
+          static_cast<uint64_t>(op.mem.lane) == ubytes &&
+          (u_start & (ubytes - uint64_t{1})) == uint64_t{0}) {
+        const uint64_t uend = u_start + static_cast<uint64_t>(active_lanes) * ubytes - uint64_t{1};
+        const uint64_t sec_start = u_start >> 5;
+        const uint64_t sec_end = uend >> 5;
+        const uint64_t uoff = u_start & uint64_t{31};
+        uint64_t prev_line = 0;
+        for (uint64_t s = sec_start; s <= sec_end; ++s) {
+          const uint32_t lo = (s == sec_start) ? static_cast<uint32_t>(uoff) : 0u;
+          const uint32_t hi = (s == sec_end) ? static_cast<uint32_t>(uend & uint64_t{31}) : 31u;
+          const uint32_t len = hi - lo + 1u;
+          const uint32_t mask = (len == 32u) ? 0xffffffffu : (((1u << len) - 1u) << lo);
+          const uint64_t sa = s << 5;
+          const uint64_t line_addr = sa & ~uint64_t{127};
+          const bool nl = (s == sec_start) || (line_addr != prev_line);
+          prev_line = line_addr;
+          out_sectors.push_back(CoalescedSector{sa, mask, nl});
+        }
+        return true;
+      }
+      for (int64_t l = 0; l < active_lanes; ++l) {
+        const uint64_t uaddr = static_cast<uint64_t>(base + op.mem.lane * l);
+        const uint64_t uoff = uaddr & uint64_t{31};
+        if (ubytes <= uint64_t{16} && uoff + ubytes <= uint64_t{32}) {
+          const uint32_t mask =
+              ((uint32_t{1} << static_cast<uint32_t>(ubytes)) - 1u) << static_cast<uint32_t>(uoff);
+          coalesce_emit(
+              out_sectors, uaddr & ~uint64_t{31}, mask, already_strict_sorted, prev_sec_addr);
+        } else {
+          const uint64_t uend = uaddr + ubytes - uint64_t{1};
+          const uint64_t sec_start = uaddr >> 5;
+          const uint64_t sec_end = uend >> 5;
+          for (uint64_t s = sec_start; s <= sec_end; ++s) {
+            const uint32_t lo = (s == sec_start) ? static_cast<uint32_t>(uoff) : 0u;
+            const uint32_t hi = (s == sec_end) ? static_cast<uint32_t>(uend & uint64_t{31}) : 31u;
+            const uint32_t len = hi - lo + 1u;
+            const uint32_t mask = (len == 32u) ? 0xffffffffu : (((1u << len) - 1u) << lo);
+            coalesce_emit(out_sectors, s << 5, mask, already_strict_sorted, prev_sec_addr);
+          }
+        }
+      }
+    } else {
+      const bool gather_fast_i64 = g_spec.safe_i64;
+      const int64_t g_numel = gather_fast_i64 ? g_arr->numel : int64_t{0};
+      const bool g_is_i32 = (gather_fast_i64 && g_arr->dtype == ArrayDtype::Int32);
+      const int32_t* const g_i32 = g_is_i32 ? g_arr->i32.data() : nullptr;
+      const int64_t* const g_i64 = (gather_fast_i64 && !g_is_i32) ? g_arr->i64.data() : nullptr;
+
+      for (int64_t l = 0; l < active_lanes; ++l) {
+        int64_t addr = base + op.mem.lane * l;
         int64_t gval = 0;
-        if (!eval_index_spec(plan, op.mem.gather.index, cta, warp, l, "gather", gval, err)) {
+        if (gather_fast_i64) {
+          const int64_t g_idx = g_base_i64 + g_spec.lane * l;
+          if (g_idx < 0 || g_idx >= g_numel) {
+            err = "template " + std::to_string(cta.template_idx) + " role " +
+                  std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) +
+                  ": gather array " + std::to_string(g_spec.array) + " index out of bounds [0, " +
+                  std::to_string(g_numel) + ")";
+            return false;
+          }
+          const std::size_t u_idx = static_cast<std::size_t>(g_idx);
+          gval = g_is_i32 ? static_cast<int64_t>(g_i32[u_idx]) : g_i64[u_idx];
+        } else if (!eval_gather_val(l, gval)) {
           return false;
         }
         if (gval < 0) {
@@ -631,30 +966,33 @@ bool coalesce_mem_op(const LoweredPlan& plan,
           r = gval % op.mem.gather.div_val;
         }
         addr += q * op.mem.gather.mul_q + r * op.mem.gather.mul_r;
-      }
 
-      if (addr < buf.base || addr + op.mem.bytes > buf_end) {
-        err = "template " + std::to_string(cta.template_idx) + " role " +
-              std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) +
-              ": runtime memory access out of buffer " + std::to_string(op.b) + " bounds";
-        return false;
-      }
-
-      const uint64_t uaddr = static_cast<uint64_t>(addr);
-      const uint64_t uend = uaddr + ubytes - uint64_t{1};
-      const uint64_t sec_start = uaddr >> 5;
-      const uint64_t sec_end = uend >> 5;
-      for (uint64_t s = sec_start; s <= sec_end; ++s) {
-        const uint32_t lo = (s == sec_start) ? static_cast<uint32_t>(uaddr & uint64_t{31}) : 0u;
-        const uint32_t hi = (s == sec_end) ? static_cast<uint32_t>(uend & uint64_t{31}) : 31u;
-        const uint32_t len = hi - lo + 1u;
-        const uint32_t mask = (len == 32u) ? 0xffffffffu : (((1u << len) - 1u) << lo);
-        const uint64_t sa = s << 5;
-        if (!out_sectors.empty() && sa <= prev_sec_addr) {
-          already_strict_sorted = false;
+        if (addr < buf.base || addr + op.mem.bytes > buf_end) {
+          err = "template " + std::to_string(cta.template_idx) + " role " +
+                std::to_string(warp.role_idx) + " op " + std::to_string(warp.pc) +
+                ": runtime memory access out of buffer " + std::to_string(op.b) + " bounds";
+          return false;
         }
-        prev_sec_addr = sa;
-        out_sectors.push_back(CoalescedSector{sa, mask, false});
+
+        const uint64_t uaddr = static_cast<uint64_t>(addr);
+        const uint64_t uoff = uaddr & uint64_t{31};
+        if (ubytes <= uint64_t{16} && uoff + ubytes <= uint64_t{32}) {
+          const uint32_t mask =
+              ((uint32_t{1} << static_cast<uint32_t>(ubytes)) - 1u) << static_cast<uint32_t>(uoff);
+          coalesce_emit(
+              out_sectors, uaddr & ~uint64_t{31}, mask, already_strict_sorted, prev_sec_addr);
+        } else {
+          const uint64_t uend = uaddr + ubytes - uint64_t{1};
+          const uint64_t sec_start = uaddr >> 5;
+          const uint64_t sec_end = uend >> 5;
+          for (uint64_t s = sec_start; s <= sec_end; ++s) {
+            const uint32_t lo = (s == sec_start) ? static_cast<uint32_t>(uoff) : 0u;
+            const uint32_t hi = (s == sec_end) ? static_cast<uint32_t>(uend & uint64_t{31}) : 31u;
+            const uint32_t len = hi - lo + 1u;
+            const uint32_t mask = (len == 32u) ? 0xffffffffu : (((1u << len) - 1u) << lo);
+            coalesce_emit(out_sectors, s << 5, mask, already_strict_sorted, prev_sec_addr);
+          }
+        }
       }
     }
   } else {
@@ -675,7 +1013,7 @@ bool coalesce_mem_op(const LoweredPlan& plan,
       Int128 addr128 = Int128::add(base128, Int128::mul_i64(op.mem.lane, l));
       if (op.mem.has_gather) {
         int64_t gval = 0;
-        if (!eval_index_spec(plan, op.mem.gather.index, cta, warp, l, "gather", gval, err)) {
+        if (!eval_gather_val(l, gval)) {
           return false;
         }
         if (gval < 0) {
@@ -707,21 +1045,28 @@ bool coalesce_mem_op(const LoweredPlan& plan,
         const uint32_t hi = (s == sec_end) ? static_cast<uint32_t>(uend & uint64_t{31}) : 31u;
         const uint32_t len = hi - lo + 1u;
         const uint32_t mask = (len == 32u) ? 0xffffffffu : (((1u << len) - 1u) << lo);
-        const uint64_t sa = s << 5;
-        if (!out_sectors.empty() && sa <= prev_sec_addr) {
-          already_strict_sorted = false;
-        }
-        prev_sec_addr = sa;
-        out_sectors.push_back(CoalescedSector{sa, mask, false});
+        coalesce_emit(out_sectors, s << 5, mask, already_strict_sorted, prev_sec_addr);
       }
     }
   }
-
-  if (!already_strict_sorted && out_sectors.size() > std::size_t{1}) {
-    std::sort(out_sectors.begin(), out_sectors.end(),
-              [](const CoalescedSector& a, const CoalescedSector& b) { return a.addr < b.addr; });
+  const std::size_t n_sec = out_sectors.size();
+  if (!already_strict_sorted && n_sec > std::size_t{1}) {
+    if (n_sec <= std::size_t{64}) {
+      for (std::size_t i = 1; i < n_sec; ++i) {
+        const CoalescedSector cur = out_sectors[i];
+        std::size_t j = i;
+        while (j > 0 && out_sectors[j - std::size_t{1}].addr > cur.addr) {
+          out_sectors[j] = out_sectors[j - std::size_t{1}];
+          --j;
+        }
+        out_sectors[j] = cur;
+      }
+    } else {
+      std::sort(out_sectors.begin(), out_sectors.end(),
+                [](const CoalescedSector& a, const CoalescedSector& b) { return a.addr < b.addr; });
+    }
     std::size_t write_idx = 0;
-    for (std::size_t read_idx = 0; read_idx < out_sectors.size(); ++read_idx) {
+    for (std::size_t read_idx = 0; read_idx < n_sec; ++read_idx) {
       if (write_idx > 0 && out_sectors[write_idx - 1].addr == out_sectors[read_idx].addr) {
         out_sectors[write_idx - 1].mask |= out_sectors[read_idx].mask;
       } else {
@@ -1185,6 +1530,8 @@ struct EngineContext {
   std::vector<PendingMemOp>& mem_op_pool;
   std::vector<uint32_t>& free_mem_op_ids;
   bool small_parts = true;
+  bool has_sm_scoped_units = false;
+  std::vector<PureLane> scratch_lanes;
 
   void set_part_dirty(int32_t sm_idx, int32_t part_idx) {
     const std::size_t su = static_cast<std::size_t>(sm_idx);
@@ -1288,10 +1635,14 @@ struct EngineContext {
         }
       }
     }
+    const bool was_ub_mem = (part.frozen_unit_busy_max_sec > 0 || part.frozen_has_memq);
     part.frozen = false;
     part.frozen_has_memq = false;
+    part.frozen_has_cp = false;
     part.frozen_unit_busy_max_sec = 0;
     part.frozen_memq_min_sec = kInfCycle;
+    part.pure_until =
+        (was_ub_mem && plan.profile.partitions > int64_t{1}) ? int64_t{0} : int64_t{-1};
     const int64_t old_pw = sm.part_wake_at[pu];
     sm.part_wake_at[pu] = kInfCycle;
     if (update_min_pw && old_pw == sm.min_part_wake) {
@@ -1313,9 +1664,11 @@ struct EngineContext {
     const std::size_t su = static_cast<std::size_t>(sm_idx);
     const std::size_t pu = static_cast<std::size_t>(part_idx);
     PartitionState& part = sms[su].partitions[pu];
+    part.pure_until = -1;
     if (part.hot.empty()) {
       part.frozen = false;
       part.frozen_has_memq = false;
+      part.frozen_has_cp = false;
       return;
     }
     thaw_partition_only(sm_idx, part_idx, target_cycle);
@@ -1337,6 +1690,13 @@ struct EngineContext {
     }
   }
 };
+
+void flush_sm_defer_mask_and_deliver(EngineContext& ctx,
+                                     SmState& sm,
+                                     int32_t s_i32,
+                                     uint64_t which_mask,
+                                     int64_t target_t,
+                                     bool post_phase2);
 
 void check_unit_busy_memq_wakes(EngineContext& ctx, SmState& sm, int32_t s_i32, int32_t p_i32,
                                 int64_t now) {
@@ -1394,7 +1754,7 @@ inline void put_warp_to_sleep(PartitionState& part,
 }
 
 StepOutcome step_warp_zero_cost(EngineContext& ctx,
-                                const PartitionState& part,
+                                PartitionState& part,
                                 WarpHot& wh,
                                 int32_t s_i32,
                                 int64_t now,
@@ -1420,12 +1780,24 @@ StepOutcome step_warp_zero_cost(EngineContext& ctx,
       while (m != uint64_t{0}) {
         const uint32_t p = ctz64(m);
         m &= (m - uint64_t{1});
-        if (static_cast<int32_t>(p) > warp.partition && sm.partitions[p].frozen) {
+        PartitionState& cp = sm.partitions[p];
+        cp.pure_until = -1;
+        if ((sm.defer.mask & (uint64_t{1} << p)) != uint64_t{0} && cp.pure_has_mem) {
+          if (static_cast<int32_t>(p) > warp.partition) {
+            flush_sm_defer_mask_and_deliver(ctx, sm, cta.sm_idx, uint64_t{1} << p, now, true);
+          } else if (sm.defer.until[p] > now + int64_t{1}) {
+            sm.defer.until[p] = now + int64_t{1};
+            if (now + int64_t{1} < sm.defer.min_until) {
+              sm.defer.min_until = now + int64_t{1};
+            }
+          }
+        } else if (static_cast<int32_t>(p) > warp.partition && cp.frozen) {
           ctx.wake_partition(cta.sm_idx, static_cast<int32_t>(p), now);
         }
       }
     } else {
       for (uint32_t p : cta.used_parts_large) {
+        sm.partitions[p].pure_until = -1;
         if (static_cast<int32_t>(p) > warp.partition && sm.partitions[p].frozen) {
           ctx.wake_partition(cta.sm_idx, static_cast<int32_t>(p), now);
         }
@@ -1449,6 +1821,9 @@ StepOutcome step_warp_zero_cost(EngineContext& ctx,
     return post_grant ? StepOutcome::AtExec : StepOutcome::Dependency;
   }
   if (status == WarpStepStatus::DepPanelBlocked) {
+    if (wh.fast_state != WarpFastState::DepPanel) {
+      ++part.dep_panel_count;
+    }
     wh.fast_state = WarpFastState::DepPanel;
     wh.last_skippable = SkippableState::Dependency;
     return post_grant ? StepOutcome::AtExec : StepOutcome::Dependency;
@@ -1488,7 +1863,7 @@ StepOutcome step_warp_zero_cost(EngineContext& ctx,
 }
 
 inline StepOutcome advance_post_grant(EngineContext& ctx,
-                                      const PartitionState& part,
+                                      PartitionState& part,
                                       WarpHot& wh,
                                       int32_t s_i32,
                                       int64_t now,
@@ -1664,12 +2039,14 @@ StepOutcome step_warp_slow_exec(EngineContext& ctx,
       const int32_t slot = hop.c;
       ++warp.pending_tokens;
       ++cta.total_pending_tokens;
-      push_sm_token(sm,
-                    TokenEvent{now + uref.latency,
-                               &cta,
-                               warp.warp_idx,
-                               slot,
-                               warp.slot_gen[static_cast<std::size_t>(slot)]});
+      push_part_token(sm,
+                      part,
+                      p_i32,
+                      TokenEvent{now + uref.latency,
+                                 &cta,
+                                 warp.warp_idx,
+                                 slot,
+                                 warp.slot_gen[static_cast<std::size_t>(slot)]});
     }
     PanelSlot& pslot = cta.panel_slots[static_cast<std::size_t>(cp_panel_slot)];
     ++pslot.pending_copies;
@@ -1693,11 +2070,12 @@ StepOutcome step_warp_slow_exec(EngineContext& ctx,
       }
       PendingMemOp& mop = ctx.mem_op_pool[static_cast<std::size_t>(mop_id)];
       mop.cta = &cta;
+      mop.gen = pslot.gen;
       mop.warp_idx = warp.warp_idx;
       mop.slot = -1;
-      mop.gen = pslot.gen;
-      mop.is_cp_async = true;
+      mop.part_idx = p_i32;
       mop.panel_slot = cp_panel_slot;
+      mop.is_cp_async = true;
 
       const std::size_t nsec = warp.cached_sectors.size();
       for (std::size_t si = 0; si < nsec; ++si) {
@@ -1706,6 +2084,7 @@ StepOutcome step_warp_slow_exec(EngineContext& ctx,
             PortSector{sec.addr, now, sec.mask, mop_id, false, sec.new_line, si + 1 == nsec},
             mem_prof.sm_queue_sectors);
       }
+      ++sm.port_state_ver;
       if (!sm.unit_busy_mem_frozen_parts.empty()) {
         check_unit_busy_memq_wakes(ctx, sm, s_i32, p_i32, now);
       }
@@ -1718,7 +2097,10 @@ StepOutcome step_warp_slow_exec(EngineContext& ctx,
         (hop.c >= 0) ? warp.slot_gen[static_cast<std::size_t>(hop.c)] : uint64_t{0};
 
     if (warp.cached_sectors.empty()) {
-      push_sm_token(sm, TokenEvent{now + uref.latency, &cta, warp.warp_idx, tok_slot, tok_gen});
+      push_part_token(sm,
+                      part,
+                      p_i32,
+                      TokenEvent{now + uref.latency, &cta, warp.warp_idx, tok_slot, tok_gen});
     } else {
       uint32_t mop_id = 0;
       if (!ctx.free_mem_op_ids.empty()) {
@@ -1730,11 +2112,12 @@ StepOutcome step_warp_slow_exec(EngineContext& ctx,
       }
       PendingMemOp& mop = ctx.mem_op_pool[static_cast<std::size_t>(mop_id)];
       mop.cta = &cta;
+      mop.gen = tok_gen;
       mop.warp_idx = warp.warp_idx;
       mop.slot = tok_slot;
-      mop.gen = tok_gen;
-      mop.is_cp_async = false;
+      mop.part_idx = p_i32;
       mop.panel_slot = 0;
+      mop.is_cp_async = false;
 
       const bool is_write = (hop.kind == OpKind::Store);
       const std::size_t nsec = warp.cached_sectors.size();
@@ -1744,6 +2127,7 @@ StepOutcome step_warp_slow_exec(EngineContext& ctx,
             PortSector{sec.addr, now, sec.mask, mop_id, is_write, sec.new_line, si + 1 == nsec},
             mem_prof.sm_queue_sectors);
       }
+      ++sm.port_state_ver;
       if (!sm.unit_busy_mem_frozen_parts.empty()) {
         check_unit_busy_memq_wakes(ctx, sm, s_i32, p_i32, now);
       }
@@ -1848,12 +2232,14 @@ StepOutcome step_warp_multi_issue(EngineContext& ctx,
       const int32_t slot = hop.c;
       ++warp.pending_tokens;
       ++cta.total_pending_tokens;
-      push_sm_token(ctx.sms[static_cast<std::size_t>(s_i32)],
-                    TokenEvent{now + uref.latency,
-                               &cta,
-                               warp.warp_idx,
-                               slot,
-                               warp.slot_gen[static_cast<std::size_t>(slot)]});
+      push_part_token(ctx.sms[static_cast<std::size_t>(s_i32)],
+                      part,
+                      warp.partition,
+                      TokenEvent{now + uref.latency,
+                                 &cta,
+                                 warp.warp_idx,
+                                 slot,
+                                 warp.slot_gen[static_cast<std::size_t>(slot)]});
     }
     ++warp.pc;
     warp.group_idx = 0;
@@ -1915,6 +2301,7 @@ void compact_finished_partition(EngineContext& ctx,
   }
   if (wr == std::size_t{0}) {
     part.uniform_template_idx = -1;
+    part.dep_panel_count = 0;
     part.use_sleep_mask = true;
     part.active_mask = uint64_t{0};
     ctx.clear_part_dirty(s_i32, p_i32);
@@ -1933,13 +2320,20 @@ inline void freeze_partition_fast(EngineContext& ctx,
                                   int64_t now,
                                   int64_t local_wake,
                                   bool has_memq,
+                                  bool has_cp,
                                   int64_t unit_busy_max_sec,
                                   int64_t memq_min_sec) {
   part.frozen = true;
   part.frozen_since = now;
   part.frozen_has_memq = has_memq;
+  part.frozen_has_cp = has_cp;
   part.frozen_unit_busy_max_sec = unit_busy_max_sec;
   part.frozen_memq_min_sec = memq_min_sec;
+  const bool is_mem_freeze = (has_memq || unit_busy_max_sec > 0 || has_cp);
+  part.pure_until = !is_mem_freeze
+                        ? local_wake
+                        : ((ctx.plan.profile.partitions > int64_t{1}) ? int64_t{0} : int64_t{-1});
+  part.pure_has_mem = is_mem_freeze;
   sm.part_wake_at[static_cast<std::size_t>(p_i32)] = local_wake;
   if (local_wake < sm.min_part_wake) {
     sm.min_part_wake = local_wake;
@@ -1983,7 +2377,67 @@ bool step_partition_fast_cold(EngineContext& ctx,
   constexpr uint64_t kFlagPushedMem = uint64_t{1} << 58;
   constexpr uint64_t kFlagAnyFinished = uint64_t{1} << 59;
   constexpr uint64_t kFlagHasMemq = uint64_t{1} << 60;
+  constexpr uint64_t kFlagHasCp = uint64_t{1} << 61;
+  constexpr uint64_t kFlagNonPure = uint64_t{1} << 62;
 
+  if (wh.is_mem_op == uint8_t{3}) {
+    const PanelSlot& pslot =
+        wh.cta->panel_slots[static_cast<std::size_t>(wh.warp->cached_slot)];
+    if (pslot.gen != wh.warp->slot_write_gen[static_cast<std::size_t>(wh.warp->cached_slot)] ||
+        now < pslot.free_at || pslot.commit_scheduled) {
+      wh.is_mem_op = uint8_t{1};
+      wh.group_rem = 0;
+    } else {
+      const int64_t nsec = static_cast<int64_t>(wh.group_rem);
+      if (sm.port.queued_sectors() + nsec > ctx.plan.memory.sm_queue_sectors) {
+        sc |= kFlagHasMemq | kFlagHasCp;
+        if (nsec < memq_min_sec) {
+          memq_min_sec = nsec;
+        }
+        sc += kIncMemq;
+        return true;
+      }
+      wh.is_mem_op = uint8_t{1};
+      wh.group_rem = 0;
+    }
+  } else if (wh.is_mem_op == uint8_t{2}) {
+    const int64_t nsec = static_cast<int64_t>(wh.group_rem);
+    if (sm.port.queued_sectors() + nsec > ctx.plan.memory.sm_queue_sectors) {
+      sc |= kFlagHasMemq;
+      if (nsec < memq_min_sec) {
+        memq_min_sec = nsec;
+      }
+      sc += kIncMemq;
+      return true;
+    }
+    wh.is_mem_op = uint8_t{1};
+    wh.group_rem = 0;
+  } else if (wh.is_mem_op == uint8_t{1} && hop.kind != OpKind::CpAsync &&
+             now < wh.warp->unit_blocked_until) {
+    const int64_t nsec = static_cast<int64_t>(wh.warp->cached_sectors.size());
+    sc |= kFlagNonPure;
+    if (nsec > 0 && sm.port.queued_sectors() + nsec > ctx.plan.memory.sm_queue_sectors) {
+      sc |= kFlagHasMemq;
+      if (nsec < memq_min_sec) {
+        memq_min_sec = nsec;
+      }
+      wh.last_skippable = SkippableState::MemoryQueue;
+      wh.is_mem_op = uint8_t{2};
+      wh.group_rem = static_cast<int32_t>(nsec);
+      sc += kIncMemq;
+    } else {
+      if (nsec > unit_busy_max_sec) {
+        unit_busy_max_sec = nsec;
+      }
+      wh.block_until = wh.warp->unit_blocked_until;
+      wh.last_skippable = SkippableState::UnitBusy;
+      if (wh.block_until < local_wake) {
+        local_wake = wh.block_until;
+      }
+      sc += kIncUb;
+    }
+    return true;
+  }
   if (wh.is_mem_op != 0) {
     const StepOutcome sout =
         step_warp_slow_exec(ctx, sm, part, wh, hop, s_i32, p_i32, idx, now, slots_left, err);
@@ -2011,6 +2465,9 @@ bool step_partition_fast_cold(EngineContext& ctx,
         }
       } else {
         sc &= ~kFlagGrantCanFreeze;
+        if (wh.at_exec == 0 || wh.is_mem_op != 0 || wh.cached_unit_ptr == nullptr) {
+          sc |= kFlagNonPure;
+        }
       }
     } else if (sout == StepOutcome::MemoryQueue) {
       sc |= kFlagHasMemq;
@@ -2018,6 +2475,13 @@ bool step_partition_fast_cold(EngineContext& ctx,
       if (msec < memq_min_sec) {
         memq_min_sec = msec;
       }
+      if (hop.kind == OpKind::CpAsync) {
+        wh.is_mem_op = uint8_t{3};
+        sc |= kFlagHasCp;
+      } else {
+        wh.is_mem_op = uint8_t{2};
+      }
+      wh.group_rem = static_cast<int32_t>(msec);
       sc += kIncMemq;
     } else if (sout == StepOutcome::UnitBusy) {
       const int64_t nsec = static_cast<int64_t>(wh.warp->cached_sectors.size());
@@ -2027,9 +2491,14 @@ bool step_partition_fast_cold(EngineContext& ctx,
       if (wh.block_until < local_wake) {
         local_wake = wh.block_until;
       }
+      if (hop.kind == OpKind::CpAsync) {
+        sc |= kFlagHasCp;
+      }
+      sc |= kFlagNonPure;
       sc += kIncUb;
     } else if (sout == StepOutcome::IssueSlot) {
       sc &= ~(kFlagCanFreeze | kFlagGrantCanFreeze);
+      sc |= kFlagNonPure;
       sc += kIncSlot;
     }
     return true;
@@ -2042,12 +2511,14 @@ bool step_partition_fast_cold(EngineContext& ctx,
     return false;
   }
   if (mout == StepOutcome::UnitBusy) {
+    sc |= kFlagNonPure;
     sc += kIncUb;
     if (earliest_multi < local_wake) {
       local_wake = earliest_multi;
     }
   } else if (mout == StepOutcome::IssueSlot) {
     sc &= ~(kFlagCanFreeze | kFlagGrantCanFreeze);
+    sc |= kFlagNonPure;
     sc += kIncSlot;
   } else {
     --slots_left;
@@ -2058,6 +2529,8 @@ bool step_partition_fast_cold(EngineContext& ctx,
     } else if (wh.fast_state >= WarpFastState::DepTok ||
                (wh.fast_state == WarpFastState::Barrier && wh.block_until == kInfCycle)) {
       put_warp_to_sleep(part, wh, idx, now);
+    } else {
+      sc |= kFlagNonPure;
     }
   }
   return true;
@@ -2096,6 +2569,9 @@ bool step_partition_fast(EngineContext& ctx,
   constexpr uint64_t kFlagPushedMem = uint64_t{1} << 58;
   constexpr uint64_t kFlagAnyFinished = uint64_t{1} << 59;
   constexpr uint64_t kFlagHasMemq = uint64_t{1} << 60;
+  constexpr uint64_t kFlagHasCp = uint64_t{1} << 61;
+  constexpr uint64_t kFlagNonPure = uint64_t{1} << 62;
+  part.pure_until = -1;
   uint64_t sc = kFlagCanFreeze | kFlagGrantCanFreeze;
   int64_t slots_left = profile.issue_per_partition;
   int64_t local_wake = kInfCycle;
@@ -2127,6 +2603,12 @@ bool step_partition_fast(EngineContext& ctx,
           if (wh.block_until < local_wake) {
             local_wake = wh.block_until;
           }
+          if (wh.block_until <= now + int64_t{2} &&
+              (wh.cached_unit_ptr == nullptr ||
+               (wh.group_rem == 1 &&
+                wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0))) {
+            sc |= kFlagNonPure;
+          }
           sc += kIncUb;
           continue;
         }
@@ -2138,6 +2620,9 @@ bool step_partition_fast(EngineContext& ctx,
         if (now < wh.block_until) {
           if (wh.block_until < local_wake) {
             local_wake = wh.block_until;
+          }
+          if (wh.block_until <= now + int64_t{2}) {
+            sc |= kFlagNonPure;
           }
           sc += (fs == WarpFastState::Launch) ? kIncLaunch : kIncBar;
           continue;
@@ -2159,6 +2644,9 @@ bool step_partition_fast(EngineContext& ctx,
         continue;
       }
       if (zc == StepOutcome::Dependency) {
+        if (part.min_tok <= now + int64_t{2} || !wh.warp->use_token_mask) {
+          sc |= kFlagNonPure;
+        }
         put_warp_to_sleep(part, wh, idx, now - int64_t{1});
         continue;
       }
@@ -2170,6 +2658,9 @@ bool step_partition_fast(EngineContext& ctx,
         sc += kIncBar;
         if (wh.block_until < local_wake) {
           local_wake = wh.block_until;
+        }
+        if (wh.block_until <= now + int64_t{2}) {
+          sc |= kFlagNonPure;
         }
         continue;
       }
@@ -2196,6 +2687,9 @@ bool step_partition_fast(EngineContext& ctx,
       if (dep_blocked) {
         wh.fast_state = WarpFastState::DepTok;
         wh.last_skippable = SkippableState::Dependency;
+        if (part.min_tok <= now + int64_t{2} || !cwarp.use_token_mask) {
+          sc |= kFlagNonPure;
+        }
         put_warp_to_sleep(part, wh, idx, now - int64_t{1});
         continue;
       }
@@ -2217,12 +2711,20 @@ bool step_partition_fast(EngineContext& ctx,
         if (ft < local_wake) {
           local_wake = ft;
         }
+        if (ft <= now + int64_t{2} && wh.group_rem == 1 &&
+            wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0) {
+          sc |= kFlagNonPure;
+        }
         continue;
       }
       if (slots_left == 0) {
         wh.last_skippable = SkippableState::None;
         sc += kIncSlot;
         sc &= ~(kFlagCanFreeze | kFlagGrantCanFreeze);
+        if (wh.group_rem == 1 &&
+            wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0) {
+          sc |= kFlagNonPure;
+        }
         continue;
       }
 
@@ -2245,8 +2747,16 @@ bool step_partition_fast(EngineContext& ctx,
           if (ft_after < local_wake) {
             local_wake = ft_after;
           }
+          if (ft_after <= now + int64_t{2} && wh.group_rem == 1 &&
+              wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0) {
+            sc |= kFlagNonPure;
+          }
         } else {
           sc &= ~kFlagGrantCanFreeze;
+          if (wh.group_rem == 1 &&
+              wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0) {
+            sc |= kFlagNonPure;
+          }
         }
         continue;
       }
@@ -2257,14 +2767,16 @@ bool step_partition_fast(EngineContext& ctx,
         const int32_t slot = wh.cached_c;
         ++warp.pending_tokens;
         ++cta.total_pending_tokens;
-        push_sm_token(sm,
-                      TokenEvent{now + static_cast<int64_t>(wh.cached_latency),
-                                 &cta,
-                                 warp.warp_idx,
-                                 slot,
-                                 warp.slot_gen[static_cast<std::size_t>(slot)]});
+        push_part_token_active(sm,
+                               part,
+                               TokenEvent{now + static_cast<int64_t>(wh.cached_latency),
+                                          &cta,
+                                          warp.warp_idx,
+                                          slot,
+                                          warp.slot_gen[static_cast<std::size_t>(slot)]});
       }
       const int32_t next_pc = ++warp.pc;
+      warp.cached_pure_tail_lb = -1;
       warp.group_idx = 0;
       if (next_pc < warp.boundary_pc) {
         const HotOp& nh = cta.hot_ops[static_cast<std::size_t>(next_pc)];
@@ -2312,6 +2824,9 @@ bool step_partition_fast(EngineContext& ctx,
               wh.cached_c = nh.c;
               wh.group_rem = nh.b;
               const int64_t nft = *ncptr;
+              if (nft <= now + int64_t{2} && nh.b == 1 && nh.is_terminal_pure != 0) {
+                sc |= kFlagNonPure;
+              }
               if (nft > now + int64_t{1}) {
                 wh.fast_state = WarpFastState::UnitBusyIssue;
                 wh.block_until = nft;
@@ -2322,9 +2837,12 @@ bool step_partition_fast(EngineContext& ctx,
                 }
                 continue;
               }
+            } else {
+              sc |= kFlagNonPure;
             }
           } else {
             wh.cached_unit_ptr = nullptr;
+            sc |= kFlagNonPure;
           }
           sc &= ~kFlagGrantCanFreeze;
           continue;
@@ -2352,8 +2870,18 @@ bool step_partition_fast(EngineContext& ctx,
         if (wh.block_until < local_wake) {
           local_wake = wh.block_until;
         }
+        if (wh.block_until <= now + int64_t{2} && wh.group_rem == 1 &&
+            wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0) {
+          sc |= kFlagNonPure;
+        }
       } else {
         sc &= ~kFlagGrantCanFreeze;
+        if (wh.at_exec == 0 || wh.is_mem_op != 0 || wh.cached_unit_ptr == nullptr ||
+            (wh.fast_state == WarpFastState::Barrier && wh.block_until <= now + int64_t{2}) ||
+            (wh.fast_state == WarpFastState::Eval && wh.group_rem == 1 &&
+             wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].is_terminal_pure != 0)) {
+          sc |= kFlagNonPure;
+        }
       }
       continue;
     }
@@ -2404,9 +2932,13 @@ bool step_partition_fast(EngineContext& ctx,
     sc &= ~kFlagGrantCanFreeze;
   }
 
+  if (part.min_tok < local_wake) {
+    local_wake = part.min_tok;
+  }
   if ((sc & (kFlagCanFreeze | kFlagGrantCanFreeze)) != uint64_t{0} &&
       local_wake > now + int64_t{1}) {
     const bool has_memq_now = ((sc & kFlagHasMemq) != uint64_t{0});
+    const bool has_cp_now = ((sc & kFlagHasCp) != uint64_t{0});
     const uint64_t base_ub = (sc >> 8) & uint64_t{0xff};
     const uint64_t gr_ub = (sc >> 48) & uint64_t{0xff};
     const uint64_t f_ub = ((sc & kFlagCanFreeze) != uint64_t{0}) ? base_ub : (base_ub + gr_ub);
@@ -2414,8 +2946,19 @@ bool step_partition_fast(EngineContext& ctx,
                          (((sc >> 16) & uint64_t{0xff}) << 16) |
                          (((sc >> 32) & uint64_t{0xff}) << 24) |
                          (f_ub << 32);
-    freeze_partition_fast(
-        ctx, sm, part, s_i32, p_i32, now, local_wake, has_memq_now, unit_busy_max_sec, memq_min_sec);
+    freeze_partition_fast(ctx,
+                          sm,
+                          part,
+                          s_i32,
+                          p_i32,
+                          now,
+                          local_wake,
+                          has_memq_now,
+                          has_cp_now,
+                          unit_busy_max_sec,
+                          memq_min_sec);
+  } else if ((sc & kFlagNonPure) != uint64_t{0} && (sc & kFlagAnyFinished) == uint64_t{0}) {
+    part.pure_until = 0;
   }
   return true;
 }
@@ -2443,6 +2986,8 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
   constexpr uint32_t kFlagAnyFinished = 1u << 3;
   constexpr uint32_t kFlagHasMemq = 1u << 4;
   constexpr uint32_t kFlagAnyGrant = 1u << 5;
+  constexpr uint32_t kFlagHasCp = 1u << 6;
+  part.pure_until = -1;
 
   int64_t slots_left = profile.issue_per_partition;
   uint32_t flags = kFlagCanFreeze | (UseMask ? kFlagGrantCanFreeze : 0u);
@@ -2670,12 +3215,13 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
         const int32_t slot = wh.cached_c;
         ++warp.pending_tokens;
         ++cta.total_pending_tokens;
-        push_sm_token(sm,
-                      TokenEvent{now + static_cast<int64_t>(wh.cached_latency),
-                                 &cta,
-                                 warp.warp_idx,
-                                 slot,
-                                 warp.slot_gen[static_cast<std::size_t>(slot)]});
+        push_part_token_active(sm,
+                               part,
+                               TokenEvent{now + static_cast<int64_t>(wh.cached_latency),
+                                          &cta,
+                                          warp.warp_idx,
+                                          slot,
+                                          warp.slot_gen[static_cast<std::size_t>(slot)]});
       }
       ++warp.pc;
       warp.group_idx = 0;
@@ -2716,6 +3262,43 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
     WarpState& warp = *wh.warp;
     const HotOp& hop = cta.hot_ops[static_cast<std::size_t>(warp.pc)];
 
+    if (wh.is_mem_op == uint8_t{3}) {
+      const PanelSlot& pslot =
+          cta.panel_slots[static_cast<std::size_t>(warp.cached_slot)];
+      if (pslot.gen != warp.slot_write_gen[static_cast<std::size_t>(warp.cached_slot)] ||
+          now < pslot.free_at || pslot.commit_scheduled) {
+        wh.is_mem_op = uint8_t{1};
+        wh.group_rem = 0;
+      } else {
+        const int64_t nsec = static_cast<int64_t>(wh.group_rem);
+        if (sm.port.queued_sectors() + nsec > plan.memory.sm_queue_sectors) {
+          flags |= kFlagHasMemq | kFlagHasCp;
+          if (nsec < memq_min_sec) memq_min_sec = nsec;
+          if constexpr (Uniform) {
+            ++l_memq;
+          } else {
+            ++ctx.out.templates[static_cast<std::size_t>(wh.template_idx)].stalls.memory_queue;
+          }
+          continue;
+        }
+        wh.is_mem_op = uint8_t{1};
+        wh.group_rem = 0;
+      }
+    } else if (wh.is_mem_op == uint8_t{2}) {
+      const int64_t nsec = static_cast<int64_t>(wh.group_rem);
+      if (sm.port.queued_sectors() + nsec > plan.memory.sm_queue_sectors) {
+        flags |= kFlagHasMemq;
+        if (nsec < memq_min_sec) memq_min_sec = nsec;
+        if constexpr (Uniform) {
+          ++l_memq;
+        } else {
+          ++ctx.out.templates[static_cast<std::size_t>(wh.template_idx)].stalls.memory_queue;
+        }
+        continue;
+      }
+      wh.is_mem_op = uint8_t{1};
+      wh.group_rem = 0;
+    }
     if (wh.is_mem_op != 0) {
       const StepOutcome sout =
           step_warp_slow_exec(ctx, sm, part, wh, hop, s_i32, p_i32, idx, now, slots_left, err);
@@ -2755,6 +3338,13 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
         flags |= kFlagHasMemq;
         const int64_t msec = static_cast<int64_t>(warp.cached_sectors.size());
         if (msec < memq_min_sec) memq_min_sec = msec;
+        if (hop.kind == OpKind::CpAsync) {
+          wh.is_mem_op = uint8_t{3};
+          flags |= kFlagHasCp;
+        } else {
+          wh.is_mem_op = uint8_t{2};
+        }
+        wh.group_rem = static_cast<int32_t>(msec);
         if constexpr (Uniform) {
           ++l_memq;
         } else {
@@ -2767,6 +3357,9 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
         }
         if (wh.block_until < local_wake) {
           local_wake = wh.block_until;
+        }
+        if (hop.kind == OpKind::CpAsync) {
+          flags |= kFlagHasCp;
         }
         if constexpr (Uniform) {
           ++l_ub;
@@ -2847,12 +3440,14 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
         const int32_t slot = hop.c;
         ++warp.pending_tokens;
         ++cta.total_pending_tokens;
-        push_sm_token(sm,
-                      TokenEvent{now + uref.latency,
-                                 &cta,
-                                 warp.warp_idx,
-                                 slot,
-                                 warp.slot_gen[static_cast<std::size_t>(slot)]});
+        push_part_token(sm,
+                        part,
+                        p_i32,
+                        TokenEvent{now + uref.latency,
+                                   &cta,
+                                   warp.warp_idx,
+                                   slot,
+                                   warp.slot_gen[static_cast<std::size_t>(slot)]});
       }
       ++warp.pc;
       warp.group_idx = 0;
@@ -2918,6 +3513,9 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
     flags &= ~kFlagGrantCanFreeze;
   }
 
+  if (part.min_tok < local_wake) {
+    local_wake = part.min_tok;
+  }
   const bool can_freeze_now =
       ((flags & kFlagCanFreeze) != 0u) || (UseMask && (flags & kFlagGrantCanFreeze) != 0u);
   if (can_freeze_now && local_wake > now + int64_t{1}) {
@@ -2979,6 +3577,7 @@ bool step_partition_impl(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
     part.frozen = true;
     part.frozen_since = now;
     part.frozen_has_memq = has_memq_now;
+    part.frozen_has_cp = ((flags & kFlagHasCp) != 0u);
     part.frozen_unit_busy_max_sec = unit_busy_max_sec;
     part.frozen_memq_min_sec = memq_min_sec;
     sm.part_wake_at[static_cast<std::size_t>(p_i32)] = local_wake;
@@ -3021,96 +3620,213 @@ bool step_partition_slow(EngineContext& ctx, int32_t s_i32, int32_t p_i32, int64
   return step_partition_impl<false, false>(ctx, s_i32, p_i32, now, err);
 }
 
-void run_sm_phase1(EngineContext& ctx, SmState& sm, int32_t s_i32, int64_t t) {
-  while (!sm.tok_heap.empty() && sm.tok_heap.front().cycle <= t) {
-    std::pop_heap(sm.tok_heap.begin(), sm.tok_heap.end(), std::greater<TokenEvent>{});
-    const TokenEvent ev = sm.tok_heap.back();
-    sm.tok_heap.pop_back();
-    WarpState& w = ev.cta->warps[static_cast<std::size_t>(ev.warp_idx)];
-    --w.pending_tokens;
-    --ev.cta->total_pending_tokens;
-    if (ev.slot >= 0 && w.slot_gen[static_cast<std::size_t>(ev.slot)] == ev.gen) {
-      if (w.use_token_mask) {
-        w.visible_mask |= (uint64_t{1} << static_cast<uint32_t>(ev.slot));
-      } else {
-        w.slot_visible[static_cast<std::size_t>(ev.slot)] = 1;
-      }
-      if (!w.finished) {
-        ctx.wake_partition(s_i32, w.partition, t);
-        PartitionState& wp = sm.partitions[static_cast<std::size_t>(w.partition)];
-        WarpHot& wh = wp.hot[w.part_slot];
-        if (wh.sleeping != 0) {
-          ctx.wake_sleeping_warp(wp, wh, w.part_slot, t);
-        }
-        if (wh.fast_state == WarpFastState::DepTok) {
-          wh.fast_state = WarpFastState::Eval;
-        }
-      }
-    }
-    if (cta_ready_to_retire(*ev.cta)) {
-      sm.retire_cycle = std::min<int64_t>(sm.retire_cycle, t);
-    }
-  }
+void flush_sm_defer_mask(EngineContext& ctx,
+                         SmState& sm,
+                         int32_t s_i32,
+                         uint64_t which_mask,
+                         int64_t target_t);
 
-  while (!sm.panel_heap.empty() && sm.panel_heap.front().cycle <= t) {
-    std::pop_heap(sm.panel_heap.begin(), sm.panel_heap.end(), std::greater<PanelEvent>{});
-    const PanelEvent ev = sm.panel_heap.back();
-    sm.panel_heap.pop_back();
-    PanelSlot& slot = ev.cta->panel_slots[static_cast<std::size_t>(ev.slot_idx)];
-    bool changed = false;
-    switch (ev.kind) {
-      case PanelEventKind::Commit:
-        --ev.cta->pending_panel_events;
-        if (slot.gen == ev.gen) {
-          slot.committed = true;
-          slot.data_ready = (slot.pending_copies == 0);
-          changed = true;
+inline void deliver_due_tokens_on_part(EngineContext& ctx,
+                                       SmState& sm,
+                                       int32_t s_i32,
+                                       std::size_t pu,
+                                       int64_t t,
+                                       bool post_phase2) {
+  PartitionState& p = sm.partitions[pu];
+  if (p.min_tok > t) {
+    return;
+  }
+  int64_t new_p_min = kInfCycle;
+  std::size_t wr = 0;
+  for (std::size_t ti = 0; ti < p.toks.size(); ++ti) {
+    const TokenEvent ev = p.toks[ti];
+    if (ev.cycle <= t) {
+      WarpState& w = ev.cta->warps[static_cast<std::size_t>(ev.warp_idx)];
+      --w.pending_tokens;
+      --ev.cta->total_pending_tokens;
+      if (ev.slot >= 0 && w.slot_gen[static_cast<std::size_t>(ev.slot)] == ev.gen) {
+        if (w.use_token_mask) {
+          w.visible_mask |= (uint64_t{1} << static_cast<uint32_t>(ev.slot));
+        } else {
+          w.slot_visible[static_cast<std::size_t>(ev.slot)] = 1;
         }
-        break;
-      case PanelEventKind::CopyComplete:
-        --ev.cta->pending_async_ops;
-        if (slot.gen == ev.gen) {
-          --slot.pending_copies;
-          slot.data_ready = (slot.committed && slot.pending_copies == 0);
-          changed = true;
-        }
-        break;
-      case PanelEventKind::Free:
-        --ev.cta->pending_panel_events;
-        if (slot.gen == ev.gen) {
-          slot.gen = ev.gen + uint64_t{1};
-          slot.free_at = t;
-          slot.committed = false;
-          slot.commit_scheduled = false;
-          slot.free_scheduled = false;
-          slot.data_ready = false;
-          slot.producers_arrived = 0;
-          slot.expected_producers = 0;
-          slot.readers_arrived = 0;
-          slot.expected_readers = 0;
-          slot.pending_copies = 0;
-          changed = true;
-        }
-        break;
-    }
-    if (changed) {
-      ctx.wake_cta_partitions(*ev.cta, t);
-      for (const WarpState& w : ev.cta->warps) {
         if (!w.finished) {
-          PartitionState& wp = sm.partitions[static_cast<std::size_t>(w.partition)];
-          WarpHot& wh = wp.hot[w.part_slot];
-          if (wh.fast_state == WarpFastState::DepPanel) {
-            if (wh.sleeping != 0) {
-              ctx.wake_sleeping_warp(wp, wh, w.part_slot, t);
+          WarpHot& wh = p.hot[w.part_slot];
+          bool skip_wake = false;
+          if (wh.fast_state == WarpFastState::DepTok && w.use_token_mask) {
+            const HotOp& dhop = ev.cta->hot_ops[static_cast<std::size_t>(w.pc)];
+            if (wh.at_exec != 0 && wh.deps_pending == uint8_t{1}) {
+              if ((dhop.deps_mask & ~w.visible_mask) != uint64_t{0}) {
+                if (wh.sleeping != 0) {
+                  skip_wake = true;
+                }
+              } else {
+                wh.deps_pending = 0;
+                wh.fast_state = WarpFastState::Eval;
+                if (wh.is_mem_op == 0) {
+                  cache_hot_unit_ptr_after_deps(p, dhop, wh);
+                }
+              }
+            } else if (wh.sleeping != 0 && wh.at_exec == 0 &&
+                       dhop.kind == OpKind::Wait && dhop.has_deps == uint8_t{1}) {
+              if ((dhop.deps_mask & ~w.visible_mask) != uint64_t{0}) {
+                skip_wake = true;
+              }
             }
-            wh.fast_state = WarpFastState::Eval;
+          }
+          if (!skip_wake) {
+            ctx.wake_partition(s_i32, w.partition, t);
+            if (wh.sleeping != 0) {
+              ctx.wake_sleeping_warp(p, wh, w.part_slot, t);
+            }
+            if (wh.fast_state == WarpFastState::DepTok) {
+              wh.fast_state = WarpFastState::Eval;
+            }
+            if (wh.at_exec == 0 || wh.is_mem_op != 0) {
+              p.pure_until = 0;
+            }
           }
         }
       }
+      if (cta_ready_to_retire(*ev.cta)) {
+        if (post_phase2) {
+          sm.any_retirable_flag = true;
+        } else {
+          sm.retire_cycle = std::min<int64_t>(sm.retire_cycle, t);
+        }
+      }
+    } else {
+      if (ev.cycle < new_p_min) {
+        new_p_min = ev.cycle;
+      }
+      p.toks[wr++] = ev;
     }
-    if (cta_ready_to_retire(*ev.cta)) {
-      sm.retire_cycle = std::min<int64_t>(sm.retire_cycle, t);
+  }
+  p.toks.resize(wr);
+  p.min_tok = new_p_min;
+}
+
+void run_sm_phase1(EngineContext& ctx,
+                   SmState& sm,
+                   int32_t s_i32,
+                   int64_t t,
+                   uint64_t skip_tok_mask = uint64_t{0}) {
+  if (t >= sm.next_heap_cycle) {
+    while (!sm.panel_heap.empty() && sm.panel_heap.front().cycle <= t) {
+      std::pop_heap(sm.panel_heap.begin(), sm.panel_heap.end(), std::greater<PanelEvent>{});
+      const PanelEvent ev = sm.panel_heap.back();
+      sm.panel_heap.pop_back();
+      PanelSlot& slot = ev.cta->panel_slots[static_cast<std::size_t>(ev.slot_idx)];
+      bool changed = false;
+      switch (ev.kind) {
+        case PanelEventKind::Commit:
+          --ev.cta->pending_panel_events;
+          if (slot.gen == ev.gen) {
+            slot.committed = true;
+            slot.data_ready = (slot.pending_copies == 0);
+            changed = true;
+          }
+          break;
+        case PanelEventKind::CopyComplete:
+          --ev.cta->pending_async_ops;
+          if (slot.gen == ev.gen) {
+            --slot.pending_copies;
+            slot.data_ready = (slot.committed && slot.pending_copies == 0);
+            changed = slot.data_ready;
+          }
+          break;
+        case PanelEventKind::Free:
+          --ev.cta->pending_panel_events;
+          if (slot.gen == ev.gen) {
+            slot.gen = ev.gen + uint64_t{1};
+            slot.free_at = t;
+            slot.committed = false;
+            slot.commit_scheduled = false;
+            slot.free_scheduled = false;
+            slot.data_ready = false;
+            slot.producers_arrived = 0;
+            slot.expected_producers = 0;
+            slot.readers_arrived = 0;
+            slot.expected_readers = 0;
+            slot.pending_copies = 0;
+            changed = true;
+          }
+          break;
+      }
+      if (changed) {
+        if (ctx.small_parts) {
+          uint64_t pm = ev.cta->used_part_mask;
+          while (pm != uint64_t{0}) {
+            const uint32_t p = ctz64(pm);
+            pm &= (pm - uint64_t{1});
+            PartitionState& wp = sm.partitions[p];
+            if ((sm.defer.mask & (uint64_t{1} << p)) != uint64_t{0}) {
+              if (wp.pure_has_mem) {
+                flush_sm_defer_mask(ctx, sm, s_i32, uint64_t{1} << p, t);
+              }
+            } else if (wp.dep_panel_count != 0u || wp.frozen_has_cp) {
+              ctx.wake_partition(s_i32, static_cast<int32_t>(p), t);
+            }
+          }
+        } else {
+          for (uint32_t p : ev.cta->used_parts_large) {
+            PartitionState& wp = sm.partitions[p];
+            if (wp.dep_panel_count != 0u || wp.frozen_has_cp) {
+              ctx.wake_partition(s_i32, static_cast<int32_t>(p), t);
+            }
+          }
+        }
+        for (const WarpState& w : ev.cta->warps) {
+          if (!w.finished) {
+            PartitionState& wp = sm.partitions[static_cast<std::size_t>(w.partition)];
+            if (wp.dep_panel_count == 0u) {
+              continue;
+            }
+            WarpHot& wh = wp.hot[w.part_slot];
+            if (wh.fast_state == WarpFastState::DepPanel) {
+              if (ctx.small_parts &&
+                  (sm.defer.mask & (uint64_t{1} << static_cast<uint32_t>(w.partition))) !=
+                      uint64_t{0}) {
+                flush_sm_defer_mask(
+                    ctx, sm, s_i32, uint64_t{1} << static_cast<uint32_t>(w.partition), t);
+              } else if (wp.frozen || !wp.dirty) {
+                ctx.wake_partition(s_i32, w.partition, t);
+              }
+              WarpHot& wh_after = wp.hot[w.part_slot];
+              if (wh_after.sleeping != 0) {
+                ctx.wake_sleeping_warp(wp, wh_after, w.part_slot, t);
+              }
+              wh_after.fast_state = WarpFastState::Eval;
+              --wp.dep_panel_count;
+            }
+          }
+        }
+      }
+      if (cta_ready_to_retire(*ev.cta)) {
+        sm.retire_cycle = std::min<int64_t>(sm.retire_cycle, t);
+      }
     }
+
+    sm.next_heap_cycle = sm.panel_heap.empty() ? kInfCycle : sm.panel_heap.front().cycle;
+    if (ctx.small_parts && skip_tok_mask != uint64_t{0}) {
+      skip_tok_mask = sm.defer.mask;
+    }
+  }
+
+  if (t >= sm.min_tok) {
+    int64_t new_sm_min = kInfCycle;
+    for (std::size_t pu = 0; pu < sm.partitions.size(); ++pu) {
+      PartitionState& p = sm.partitions[pu];
+      if (skip_tok_mask != uint64_t{0} && pu < std::size_t{64} &&
+          (skip_tok_mask & (uint64_t{1} << static_cast<uint32_t>(pu))) != uint64_t{0}) {
+        continue;
+      }
+      deliver_due_tokens_on_part(ctx, sm, s_i32, pu, t, false);
+      if (p.min_tok < new_sm_min) {
+        new_sm_min = p.min_tok;
+      }
+    }
+    sm.min_tok = new_sm_min;
   }
 
   if (sm.min_part_wake <= t) {
@@ -3133,10 +3849,14 @@ void run_sm_phase1(EngineContext& ctx, SmState& sm, int32_t s_i32, int64_t t) {
                 st.memory_queue += skipped * static_cast<int64_t>((fp >> 24) & uint64_t{0xff});
                 st.unit_busy += skipped * static_cast<int64_t>((fp >> 32) & uint64_t{0xff});
               }
+              const bool was_ub_mem = (part.frozen_unit_busy_max_sec > 0 || part.frozen_has_memq);
               part.frozen = false;
               part.frozen_has_memq = false;
+              part.frozen_has_cp = false;
               part.frozen_unit_busy_max_sec = 0;
               part.frozen_memq_min_sec = kInfCycle;
+              part.pure_until =
+                  (was_ub_mem && ctx.plan.profile.partitions > int64_t{1}) ? int64_t{0} : int64_t{-1};
               sm.part_wake_at[pu] = kInfCycle;
             } else {
               ctx.thaw_partition_core(sm, pu, t, false);
@@ -3145,6 +3865,8 @@ void run_sm_phase1(EngineContext& ctx, SmState& sm, int32_t s_i32, int64_t t) {
           } else {
             part.frozen = false;
             part.frozen_has_memq = false;
+            part.frozen_has_cp = false;
+            part.pure_until = -1;
             sm.part_wake_at[pu] = kInfCycle;
           }
         } else {
@@ -3156,14 +3878,8 @@ void run_sm_phase1(EngineContext& ctx, SmState& sm, int32_t s_i32, int64_t t) {
     }
     sm.min_part_wake = mpw;
   }
-  int64_t next_p1 = sm.min_part_wake;
-  if (!sm.tok_heap.empty()) {
-    next_p1 = std::min<int64_t>(next_p1, sm.tok_heap.front().cycle);
-  }
-  if (!sm.panel_heap.empty()) {
-    next_p1 = std::min<int64_t>(next_p1, sm.panel_heap.front().cycle);
-  }
-  sm.earliest_phase1_cycle = next_p1;
+  sm.earliest_phase1_cycle = std::min<int64_t>(
+      sm.min_part_wake, std::min<int64_t>(sm.next_heap_cycle, sm.min_tok));
   sm.phase1_done_at = t;
 }
 
@@ -3179,6 +3895,7 @@ void run_sm_phase5(EngineContext& ctx, SmState& sm, int32_t s_i32, int64_t t) {
     for (int32_t w_idx : rel.warp_indices) {
       WarpState& w = rel.cta->warps[static_cast<std::size_t>(w_idx)];
       PartitionState& wp = sm.partitions[static_cast<std::size_t>(w.partition)];
+      wp.pure_until = -1;
       WarpHot& wh = wp.hot[w.part_slot];
       const bool was_sleeping = (wh.sleeping != 0);
       if (delay == 0 || was_sleeping) {
@@ -3271,15 +3988,1886 @@ int64_t sm_next_local_cycle(SmState& sm, bool small_parts, int64_t t) {
       }
     }
   }
-  int64_t nxt = sm.min_part_wake;
-  if (!sm.tok_heap.empty()) {
-    nxt = std::min<int64_t>(nxt, sm.tok_heap.front().cycle);
-  }
-  if (!sm.panel_heap.empty()) {
-    nxt = std::min<int64_t>(nxt, sm.panel_heap.front().cycle);
-  }
+  int64_t nxt = std::min<int64_t>(
+      sm.min_part_wake, std::min<int64_t>(sm.next_heap_cycle, sm.min_tok));
   sm.earliest_phase1_cycle = nxt;
+  if (sm.defer.min_until < nxt) {
+    nxt = sm.defer.min_until;
+  }
   return nxt;
+}
+
+constexpr int64_t kMaxPureTailCycles = int64_t{1} << 60;
+
+inline int64_t sat_mul_pos(int64_t a, int64_t b) {
+  if (a <= 0 || b <= 0) {
+    return 0;
+  }
+  if (a > kMaxPureTailCycles / b) {
+    return kMaxPureTailCycles;
+  }
+  return a * b;
+}
+
+inline int64_t sat_add_cap(int64_t a, int64_t b) {
+  if (a >= kMaxPureTailCycles - b) {
+    return kMaxPureTailCycles;
+  }
+  return a + b;
+}
+
+inline int64_t compute_memq_wake_for_sec(const SmState& sm,
+                                         const MemoryProfile& mem_prof,
+                                         int64_t outer_now,
+                                         int64_t sec) {
+  const int64_t q_now = sm.port.queued_sectors();
+  const int64_t q_cap = mem_prof.sm_queue_sectors;
+  if (q_now + sec <= q_cap) {
+    return outer_now + int64_t{1};
+  }
+  const int64_t need = (q_now + sec) - q_cap;
+  if (need > int64_t{1000000}) {
+    return outer_now + int64_t{1};
+  }
+  const int64_t c_retry = static_cast<int64_t>(sm.port.retry_at);
+  const int64_t c1 = std::max<int64_t>(
+      outer_now, std::max<int64_t>(c_retry, sm.port.next_q / int64_t{65536}));
+  const int64_t base_q = std::max<int64_t>(sm.port.next_q, c1 * int64_t{65536});
+  if ((need - int64_t{1}) > (kInfCycle - base_q) / mem_prof.sm_sector_q16) {
+    return outer_now + int64_t{1};
+  }
+  const int64_t q_before = base_q + (need - int64_t{1}) * mem_prof.sm_sector_q16;
+  return (q_before / int64_t{65536}) + int64_t{1};
+}
+
+inline int64_t compute_memq_list_limit(const SmState& sm,
+                                       const MemoryProfile& mem_prof,
+                                       int64_t outer_now) {
+  int64_t min_sec = kInfCycle;
+  for (uint32_t qu : sm.memq_frozen_parts) {
+    const PartitionState& mp = sm.partitions[qu];
+    if (mp.frozen && mp.frozen_has_memq && mp.frozen_memq_min_sec < min_sec) {
+      min_sec = mp.frozen_memq_min_sec;
+    }
+  }
+  if (min_sec == kInfCycle) {
+    return kInfCycle;
+  }
+  return compute_memq_wake_for_sec(sm, mem_prof, outer_now, min_sec);
+}
+
+struct RangeLbResult {
+  bool hit_ext = true;
+  bool post_out = false;
+  int64_t cyc = 0;
+};
+
+RangeLbResult compute_range_lb(const std::vector<OpSpec>& ops,
+                               const std::vector<HotOp>& hops,
+                               const std::vector<UnitSpec>& units,
+                               int32_t start,
+                               int32_t end,
+                               bool post_in) {
+  int64_t cyc = 0;
+  bool post = post_in;
+  int32_t j = start;
+  while (j < end) {
+    const HotOp& h = hops[static_cast<std::size_t>(j)];
+    if (h.kind == OpKind::Wait) {
+      if (h.has_deps <= uint8_t{1}) {
+        ++j;
+        continue;
+      }
+      return RangeLbResult{true, post, cyc};
+    }
+    if (h.kind == OpKind::Loop) {
+      if (ops[static_cast<std::size_t>(j)].d == 1) {
+        return RangeLbResult{true, post, cyc};
+      }
+      if (h.b == 0 || h.a == 0) {
+        j += int32_t{1} + h.b;
+        continue;
+      }
+      const int idx = post ? 1 : 0;
+      const bool b_ext = (h.loop_body_ext[idx] != 0);
+      const int64_t b_cyc = h.loop_body_cyc[idx];
+      const bool b_post = (h.loop_body_post[idx] != 0);
+      if (b_ext) {
+        return RangeLbResult{true, b_post, sat_add_cap(cyc, b_cyc)};
+      }
+      cyc = sat_add_cap(cyc, b_cyc);
+      if (h.a > 1) {
+        const int idx2 = b_post ? 1 : 0;
+        if (h.loop_body_ext[idx2] != 0) {
+          return RangeLbResult{true, (h.loop_body_post[idx2] != 0),
+                               sat_add_cap(cyc, h.loop_body_cyc[idx2])};
+        }
+        cyc = sat_add_cap(cyc, sat_mul_pos(static_cast<int64_t>(h.a - 1), h.loop_body_cyc[idx2]));
+        post = (h.loop_body_post[idx2] != 0);
+      } else {
+        post = b_post;
+      }
+      j += int32_t{1} + h.b;
+      continue;
+    }
+    if (h.kind == OpKind::Issue) {
+      if (h.pure_issue == 0 || h.has_deps > uint8_t{1}) {
+        return RangeLbResult{true, false, post ? sat_add_cap(cyc, int64_t{1}) : cyc};
+      }
+      const int64_t first_delay = post ? int64_t{1} : int64_t{0};
+      const int64_t span =
+          sat_mul_pos(static_cast<int64_t>(h.b) - int64_t{1},
+                      units[static_cast<std::size_t>(h.a)].interval);
+      cyc = sat_add_cap(cyc, sat_add_cap(first_delay, span));
+      post = true;
+      ++j;
+      continue;
+    }
+    if (h.kind == OpKind::Load || h.kind == OpKind::Store || h.kind == OpKind::CpAsync) {
+      return RangeLbResult{true, false, post ? sat_add_cap(cyc, int64_t{1}) : cyc};
+    }
+    return RangeLbResult{true, post, cyc};
+  }
+  return RangeLbResult{false, post, cyc};
+}
+
+inline int64_t propagate_loop_stack_lb(WarpState& warp,
+                                       const HotOp* hops,
+                                       const HotOp& hop,
+                                       int64_t base_t,
+                                       int64_t cap) {
+  int64_t tail = warp.cached_pure_tail_lb;
+  if (tail < 0) {
+    if (base_t >= cap) {
+      return cap;
+    }
+    int64_t cur = hop.lb_after_fin;
+    if (hop.lb_hit_ext == 0 && cur < kMaxPureTailCycles) {
+      bool post = (hop.lb_end_post != 0);
+      for (std::size_t idx = warp.loop_stack.size(); idx > std::size_t{0}; --idx) {
+        const LoopFrame& frame = warp.loop_stack[idx - std::size_t{1}];
+        const HotOp& lh = hops[static_cast<std::size_t>(frame.loop_op_idx)];
+        if (frame.remaining > 0) {
+          const int p_idx = post ? 1 : 0;
+          cur = sat_add_cap(cur, lh.loop_body_cyc[p_idx]);
+          if (lh.loop_body_ext[p_idx] != 0 || cur >= kMaxPureTailCycles) {
+            break;
+          }
+          bool bpost = (lh.loop_body_post[p_idx] != 0);
+          if (frame.remaining > 1) {
+            const int p_idx2 = bpost ? 1 : 0;
+            if (lh.loop_body_ext[p_idx2] != 0) {
+              cur = sat_add_cap(cur, lh.loop_body_cyc[p_idx2]);
+              break;
+            }
+            cur = sat_add_cap(
+                cur, sat_mul_pos(frame.remaining - int64_t{1}, lh.loop_body_cyc[p_idx2]));
+            if (cur >= kMaxPureTailCycles) {
+              break;
+            }
+            bpost = (lh.loop_body_post[p_idx2] != 0);
+          }
+          post = bpost;
+        }
+        const int a_idx = post ? 1 : 0;
+        cur = sat_add_cap(cur, lh.loop_after_cyc[a_idx]);
+        if (lh.loop_after_ext[a_idx] != 0 || cur >= kMaxPureTailCycles) {
+          break;
+        }
+        post = (lh.loop_after_post[a_idx] != 0);
+      }
+    }
+    warp.cached_pure_tail_lb = cur;
+    tail = cur;
+  }
+  (void)cap;
+  return sat_add_cap(base_t, tail);
+}
+
+inline int64_t compute_warp_pure_horizon(WarpState& warp,
+                                         const HotOp* hops,
+                                         const HotOp& hop,
+                                         int64_t t,
+                                         int64_t unit_free,
+                                         int32_t group_rem,
+                                         int32_t interval,
+                                         int64_t cap) {
+  const int64_t first_t = std::max<int64_t>(t, unit_free);
+  const int64_t rem_span = sat_mul_pos(static_cast<int64_t>(group_rem) - int64_t{1},
+                                       static_cast<int64_t>(interval));
+  const int64_t bt = sat_add_cap(first_t, rem_span);
+  if (hop.lb_hit_ext != 0) {
+    return sat_add_cap(bt, hop.lb_after_fin);
+  }
+  return propagate_loop_stack_lb(warp, hops, hop, bt, cap);
+}
+
+int64_t recompute_part_pure_until(const EngineContext& ctx,
+                                  const SmState& sm,
+                                  PartitionState& p,
+                                  std::size_t pu,
+                                  int64_t outer_now,
+                                  int64_t t,
+                                  int64_t cap) {
+  const MemoryProfile& mem_prof = ctx.plan.memory;
+  p.pure_port_ver = sm.port_state_ver;
+  p.pure_outer_now = outer_now;
+  if (p.hot.empty()) {
+    p.pure_until = p.min_tok;
+    p.pure_has_mem = false;
+    return p.min_tok;
+  }
+  if (!p.use_sleep_mask || p.uniform_template_idx < 0) {
+    if (p.frozen) {
+      int64_t pw = sm.part_wake_at[pu];
+      bool has_mem = false;
+      if (p.frozen_unit_busy_max_sec > 0) {
+        p.pure_until = 0;
+        p.pure_has_mem = true;
+        return 0;
+      }
+      if (p.frozen_has_memq) {
+        has_mem = true;
+        if (p.frozen_memq_min_sec < kInfCycle) {
+          const int64_t mql =
+              compute_memq_wake_for_sec(sm, mem_prof, outer_now, p.frozen_memq_min_sec);
+          if (mql < pw) {
+            pw = mql;
+          }
+        }
+      }
+      if (p.min_tok < pw) {
+        pw = p.min_tok;
+      }
+      p.pure_until = pw;
+      p.pure_has_mem = has_mem;
+      return pw;
+    }
+    p.pure_until = 0;
+    p.pure_has_mem = false;
+    return 0;
+  }
+
+  if (p.frozen && (p.frozen_unit_busy_max_sec > 0 || p.frozen_has_memq || p.frozen_has_cp)) {
+    int64_t pw = sm.part_wake_at[pu];
+    if (p.frozen_unit_busy_max_sec > 0) {
+      p.pure_until = 0;
+      p.pure_has_mem = true;
+      return 0;
+    }
+    if (p.frozen_has_cp) {
+      for (const WarpHot& wh : p.hot) {
+        if (wh.sleeping == 0 && wh.is_mem_op == uint8_t{1}) {
+          p.pure_until = 0;
+          p.pure_has_mem = true;
+          return 0;
+        }
+        if (wh.sleeping == 0 && wh.is_mem_op == uint8_t{3}) {
+          const PanelSlot& ps =
+              wh.cta->panel_slots[static_cast<std::size_t>(wh.warp->cached_slot)];
+          if (ps.gen != wh.warp->slot_write_gen[static_cast<std::size_t>(wh.warp->cached_slot)] ||
+              t < ps.free_at || ps.commit_scheduled) {
+            p.pure_until = 0;
+            p.pure_has_mem = true;
+            return 0;
+          }
+        }
+      }
+    }
+    if (p.frozen_has_memq && p.frozen_memq_min_sec < kInfCycle) {
+      const int64_t mql =
+          compute_memq_wake_for_sec(sm, mem_prof, outer_now, p.frozen_memq_min_sec);
+      if (mql < pw) {
+        pw = mql;
+      }
+    }
+    if (p.min_tok < pw) {
+      pw = p.min_tok;
+    }
+    p.pure_until = pw;
+    p.pure_has_mem = true;
+    return pw;
+  }
+
+  int64_t p_safe = kInfCycle;
+  int64_t eff_cap = cap;
+  bool has_mem = false;
+  bool has_cp_memq = false;
+  int64_t ub_max_sec = 0;
+  uint64_t m = p.active_mask;
+  while (m != uint64_t{0}) {
+    const uint32_t bit = ctz64(m);
+    m &= (m - uint64_t{1});
+    const WarpHot& wh = p.hot[bit];
+    if (wh.fast_state == WarpFastState::Launch || wh.fast_state == WarpFastState::Barrier) {
+      if (t < wh.block_until) {
+        if (wh.block_until < p_safe) {
+          p_safe = wh.block_until;
+        }
+      } else {
+        p_safe = 0;
+        break;
+      }
+    } else if (wh.fast_state == WarpFastState::DepTok ||
+               wh.fast_state == WarpFastState::DepPanel || wh.at_exec == 0 ||
+               wh.deps_pending != 0) {
+      p_safe = 0;
+      break;
+    } else if (wh.is_mem_op >= uint8_t{2}) {
+      has_mem = true;
+      if (wh.is_mem_op == uint8_t{3}) {
+        has_cp_memq = true;
+        const PanelSlot& ps =
+            wh.cta->panel_slots[static_cast<std::size_t>(wh.warp->cached_slot)];
+        if (ps.gen != wh.warp->slot_write_gen[static_cast<std::size_t>(wh.warp->cached_slot)] ||
+            t < ps.free_at || ps.commit_scheduled) {
+          p_safe = 0;
+          break;
+        }
+      }
+      const int64_t mql =
+          compute_memq_wake_for_sec(sm, mem_prof, outer_now, static_cast<int64_t>(wh.group_rem));
+      if (mql <= t + int64_t{1}) {
+        p_safe = 0;
+        break;
+      }
+      if (mql < p_safe) {
+        p_safe = mql;
+      }
+    } else if (wh.is_mem_op != 0) {
+      has_mem = true;
+      p_safe = 0;
+      (void)ub_max_sec;
+      break;
+    } else {
+      const HotOp* hops = wh.cta->hot_ops;
+      const HotOp& hop = hops[static_cast<std::size_t>(wh.warp->pc)];
+      if (wh.cached_unit_ptr == nullptr || hop.pure_issue == 0) {
+        if (p.frozen && wh.fast_state == WarpFastState::UnitBusyIssue && t < wh.block_until) {
+          if (wh.block_until < p_safe) {
+            p_safe = wh.block_until;
+          }
+        } else {
+          p_safe = 0;
+          break;
+        }
+      } else {
+        const int64_t wt = compute_warp_pure_horizon(
+            *wh.warp, hops, hop, t, *wh.cached_unit_ptr, wh.group_rem, wh.cached_interval, eff_cap);
+        if (wt <= t + int64_t{1}) {
+          p_safe = 0;
+          break;
+        }
+        if (wt < p_safe) {
+          p_safe = wt;
+          if (p_safe < eff_cap) {
+            eff_cap = p_safe;
+          }
+        }
+      }
+    }
+    if (p_safe <= t + int64_t{1}) {
+      p_safe = 0;
+      break;
+    }
+  }
+
+  if (p_safe > t + int64_t{1} && p.min_tok < p_safe) {
+    for (const TokenEvent& ev : p.toks) {
+      if (ev.cycle >= p_safe) {
+        continue;
+      }
+      WarpState& ew = ev.cta->warps[static_cast<std::size_t>(ev.warp_idx)];
+      if (ew.finished) {
+        if (ev.cycle < p_safe) {
+          p_safe = ev.cycle;
+        }
+        continue;
+      }
+      const WarpHot& ewh = p.hot[ew.part_slot];
+      if (ewh.sleeping == 0) {
+        if (ewh.is_mem_op != 0 || ewh.at_exec == 0 || ewh.deps_pending != 0 ||
+            (ewh.fast_state != WarpFastState::Eval &&
+             ewh.fast_state != WarpFastState::UnitBusyIssue)) {
+          // Safe conservative clamp if an unwaited token hits a non-issue warp.
+          if (ev.cycle < p_safe) {
+            p_safe = ev.cycle;
+          }
+        } else if (ewh.cached_unit_ptr == nullptr ||
+                   ewh.cta->hot_ops[static_cast<std::size_t>(ew.pc)].pure_issue == 0) {
+          if (ev.cycle < p_safe) {
+            p_safe = ev.cycle;
+          }
+        }
+      } else if (ewh.fast_state == WarpFastState::DepTok && ewh.is_mem_op == 0 &&
+                 ew.use_token_mask) {
+        const HotOp* hops = ewh.cta->hot_ops;
+        const HotOp& dhop = hops[static_cast<std::size_t>(ew.pc)];
+        int64_t wt = ev.cycle;
+        if (ewh.at_exec == 0) {
+          if (dhop.kind == OpKind::Wait && dhop.has_deps <= uint8_t{1}) {
+            wt = propagate_loop_stack_lb(ew, hops, dhop, ev.cycle, eff_cap);
+          }
+        } else if (dhop.pure_issue != 0 && dhop.has_deps <= uint8_t{1}) {
+          const PartUnitRef& uref = p.unit_refs[static_cast<std::size_t>(dhop.a)];
+          wt = compute_warp_pure_horizon(
+              ew, hops, dhop, ev.cycle, *uref.single_free, dhop.b, uref.interval, eff_cap);
+        }
+        if (wt < p_safe) {
+          p_safe = wt;
+          if (p_safe < eff_cap) {
+            eff_cap = p_safe;
+          }
+        }
+      } else {
+        if (ev.cycle < p_safe) {
+          p_safe = ev.cycle;
+        }
+      }
+      if (p_safe <= t + int64_t{1}) {
+        p_safe = 0;
+        break;
+      }
+    }
+  }
+
+  p.pure_until = p_safe;
+  p.pure_has_mem = has_mem;
+  (void)has_cp_memq;
+  (void)ub_max_sec;
+  return p_safe;
+}
+
+inline void reset_pure_loop_slots(const OpSpec& lop,
+                                  const HotOp& lhop,
+                                  WarpState& warp,
+                                  PureLane& ln) {
+  ln.vis &= ~lhop.deps_mask;
+  if (warp.pending_tokens + static_cast<int64_t>(ln.loc_pend) > 0) {
+    for (int32_t slot : lop.body_slots) {
+      ++warp.slot_gen[static_cast<std::size_t>(slot)];
+    }
+  }
+}
+
+inline void pure_push_tok_gen(PartitionState& part,
+                              WarpHot& wh,
+                              int64_t vis_at,
+                              int32_t slot,
+                              uint64_t gen) {
+  WarpState& warp = *wh.warp;
+  CtaState& cta = *wh.cta;
+  ++warp.pending_tokens;
+  ++cta.total_pending_tokens;
+  part.toks.push_back(TokenEvent{vis_at, &cta, warp.warp_idx, slot, gen});
+  if (vis_at < part.min_tok) {
+    part.min_tok = vis_at;
+  }
+}
+
+inline void pure_emit_tok(PartitionState& part,
+                          WarpHot& wh,
+                          PureLane& ln,
+                          int64_t vis_at,
+                          int64_t safe_end) {
+  WarpState& warp = *wh.warp;
+  const uint64_t gen = warp.slot_gen[static_cast<std::size_t>(ln.c)];
+  if (vis_at < safe_end && ln.tok_at == kInfCycle) {
+    ln.tok_at = vis_at;
+    ln.tok_slot = ln.c;
+    ln.tok_gen = gen;
+    ++ln.loc_pend;
+  } else {
+    pure_push_tok_gen(part, wh, vis_at, ln.c, gen);
+  }
+}
+
+inline void pure_advance_after_pc(const TemplateSpec& tmpl,
+                                  const PartUnitRef* unit_refs,
+                                  WarpState& warp,
+                                  PureLane& ln,
+                                  int64_t cur_cyc,
+                                  bool from_grant) {
+  warp.cached_pure_tail_lb = -1;
+  const HotOp* hops = ln.hops;
+  int32_t npc = ln.pc;
+  while (true) {
+    while (!warp.loop_stack.empty() && npc == warp.boundary_pc) {
+      LoopFrame& top = warp.loop_stack.back();
+      if (top.remaining > 0) {
+        --top.remaining;
+        ++top.iter;
+        const std::size_t lidx = static_cast<std::size_t>(top.loop_op_idx);
+        reset_pure_loop_slots(tmpl.ops[lidx], hops[lidx], warp, ln);
+        npc = top.body_start;
+      } else {
+        warp.loop_stack.pop_back();
+        warp.boundary_pc =
+            warp.loop_stack.empty() ? warp.role_end : warp.loop_stack.back().body_end;
+      }
+    }
+    if (npc == warp.boundary_pc) {
+      ln.pc = npc;
+      ln.is_mem = 3;
+      ln.rem = 0;
+      return;
+    }
+    const HotOp& nh = hops[static_cast<std::size_t>(npc)];
+    if (nh.kind == OpKind::Loop) {
+      if (nh.b == 0 || nh.a == 0) {
+        npc += int32_t{1} + nh.b;
+        continue;
+      }
+      reset_pure_loop_slots(tmpl.ops[static_cast<std::size_t>(npc)], nh, warp, ln);
+      LoopFrame frame;
+      frame.loop_op_idx = npc;
+      frame.body_start = npc + int32_t{1};
+      frame.body_end = npc + int32_t{1} + nh.b;
+      frame.iter = 0;
+      frame.remaining = static_cast<int64_t>(nh.a) - int64_t{1};
+      warp.loop_stack.push_back(frame);
+      npc = frame.body_start;
+      warp.boundary_pc = frame.body_end;
+      continue;
+    }
+    if (nh.kind == OpKind::Wait) {
+      if ((nh.deps_mask & ~ln.vis) != uint64_t{0}) {
+        ln.pc = npc;
+        ln.waiting = 1;
+        ln.wait_exec = 0;
+        ln.need = nh.deps_mask;
+        ln.dep_since = from_grant ? cur_cyc : (cur_cyc - int64_t{1});
+        return;
+      }
+      ++npc;
+      continue;
+    }
+    if (nh.is_exec == 0) {
+      ln.pc = npc;
+      ln.is_mem = 3;
+      ln.rem = 0;
+      return;
+    }
+    ln.pc = npc;
+    if (nh.is_mem_op != 0 || nh.pure_issue == 0) {
+      ln.is_mem = (nh.is_mem_op != 0) ? uint8_t{1} : uint8_t{2};
+      ln.rem = 0;
+      if (nh.has_deps == uint8_t{1} && (nh.deps_mask & ~ln.vis) != uint64_t{0}) {
+        ln.waiting = 1;
+        ln.wait_exec = 1;
+        ln.need = nh.deps_mask;
+        ln.dep_since = from_grant ? cur_cyc : (cur_cyc - int64_t{1});
+      }
+      return;
+    }
+    if (nh.has_deps == uint8_t{1} && (nh.deps_mask & ~ln.vis) != uint64_t{0}) {
+      ln.waiting = 1;
+      ln.wait_exec = 1;
+      ln.need = nh.deps_mask;
+      ln.dep_since = from_grant ? cur_cyc : (cur_cyc - int64_t{1});
+      return;
+    }
+    const PartUnitRef& nref = unit_refs[static_cast<std::size_t>(nh.a)];
+    ln.cptr = nref.single_free;
+    ln.interval = nref.interval;
+    ln.lat = static_cast<int32_t>(nref.latency);
+    ln.c = nh.c;
+    ln.rem = nh.b;
+    return;
+  }
+}
+
+inline void pure_deliver_inline(const TemplateSpec& tmpl,
+                                const PartUnitRef* unit_refs,
+                                WarpHot* hot_arr,
+                                PureLane& ln,
+                                int64_t cur_t,
+                                int64_t& l_dep) {
+  WarpState& warp = *hot_arr[ln.part_idx].warp;
+  const uint64_t gen = ln.tok_gen;
+  const int32_t slot = ln.tok_slot;
+  --ln.loc_pend;
+  ln.tok_at = kInfCycle;
+  if (warp.slot_gen[static_cast<std::size_t>(slot)] == gen) {
+    ln.vis |= (uint64_t{1} << static_cast<uint32_t>(slot));
+    if (ln.waiting != 0 && (ln.need & ~ln.vis) == uint64_t{0}) {
+      l_dep += (cur_t - int64_t{1}) - ln.dep_since;
+      ln.waiting = 0;
+      if (ln.wait_exec != 0) {
+        if (ln.is_mem == 0) {
+          const HotOp& nh = ln.hops[static_cast<std::size_t>(ln.pc)];
+          const PartUnitRef& nref = unit_refs[static_cast<std::size_t>(nh.a)];
+          ln.cptr = nref.single_free;
+          ln.interval = nref.interval;
+          ln.lat = static_cast<int32_t>(nref.latency);
+          ln.c = nh.c;
+          ln.rem = nh.b;
+        }
+      } else {
+        ++ln.pc;
+        pure_advance_after_pc(tmpl, unit_refs, warp, ln, cur_t, false);
+      }
+    }
+  }
+}
+
+inline void pure_deliver_toks(const TemplateSpec& tmpl,
+                              const PartUnitRef* unit_refs,
+                              WarpHot* hot_arr,
+                              PureLane* lanes,
+                              const uint8_t* slot_to_lane,
+                              PartitionState& part,
+                              int64_t cur_t,
+                              int64_t& l_dep) {
+  int64_t new_min = kInfCycle;
+  uint64_t woke_mask = 0;
+  std::size_t wr = 0;
+  for (std::size_t i = 0; i < part.toks.size(); ++i) {
+    const TokenEvent tk = part.toks[i];
+    if (tk.cycle <= cur_t) {
+      WarpState& warp = tk.cta->warps[static_cast<std::size_t>(tk.warp_idx)];
+      --warp.pending_tokens;
+      --tk.cta->total_pending_tokens;
+      if (tk.slot >= 0 && warp.slot_gen[static_cast<std::size_t>(tk.slot)] == tk.gen) {
+        const uint32_t k = static_cast<uint32_t>(slot_to_lane[warp.part_slot]);
+        PureLane& ln = lanes[k];
+        ln.vis |= (uint64_t{1} << static_cast<uint32_t>(tk.slot));
+        if (ln.waiting != 0) {
+          woke_mask |= (uint64_t{1} << k);
+        }
+      }
+    } else {
+      if (tk.cycle < new_min) {
+        new_min = tk.cycle;
+      }
+      part.toks[wr++] = tk;
+    }
+  }
+  part.toks.resize(wr);
+  part.min_tok = new_min;
+
+  while (woke_mask != uint64_t{0}) {
+    const uint32_t wk = ctz64(woke_mask);
+    woke_mask &= (woke_mask - uint64_t{1});
+    PureLane& ln = lanes[wk];
+    if ((ln.need & ~ln.vis) == uint64_t{0}) {
+      l_dep += (cur_t - int64_t{1}) - ln.dep_since;
+      ln.waiting = 0;
+      if (ln.wait_exec != 0) {
+        if (ln.is_mem == 0) {
+          const HotOp& nh = ln.hops[static_cast<std::size_t>(ln.pc)];
+          const PartUnitRef& nref = unit_refs[static_cast<std::size_t>(nh.a)];
+          ln.cptr = nref.single_free;
+          ln.interval = nref.interval;
+          ln.lat = static_cast<int32_t>(nref.latency);
+          ln.c = nh.c;
+          ln.rem = nh.b;
+        }
+      } else {
+        ++ln.pc;
+        pure_advance_after_pc(tmpl, unit_refs, *hot_arr[ln.part_idx].warp, ln, cur_t, false);
+      }
+    }
+  }
+}
+
+inline int64_t calc_pure_gk(int64_t avail, int64_t iv, int32_t rem_i32) {
+  if (rem_i32 == 1 || avail <= iv) {
+    return int64_t{1};
+  }
+  if (iv == int64_t{1}) {
+    return std::min<int64_t>(avail, static_cast<int64_t>(rem_i32));
+  }
+  const int64_t rem = static_cast<int64_t>(rem_i32);
+  if (avail > (rem - int64_t{1}) * iv) {
+    return rem;
+  }
+  return (avail - int64_t{1}) / iv + int64_t{1};
+}
+
+void run_pure_part_1(PartitionState& part,
+                     const TemplateSpec& tmpl,
+                     const PartUnitRef* unit_refs,
+                     WarpHot* hot_arr,
+                     PureLane& l0,
+                     const uint8_t* slot_to_lane,
+                     int64_t t,
+                     int64_t safe_end,
+                     int64_t& l_issued,
+                     int64_t& l_dep,
+                     int64_t& l_ub,
+                     int32_t& last_grant_k,
+                     int64_t& last_grant_t) {
+  int64_t t_cur = t;
+  int64_t loc_issued = 0;
+  int64_t loc_dep = 0;
+  int64_t loc_ub = 0;
+  int64_t loc_last_t = -1;
+  while (t_cur < safe_end && l0.is_mem == 0) {
+    if (l0.tok_at <= t_cur) {
+      pure_deliver_inline(tmpl, unit_refs, hot_arr, l0, t_cur, loc_dep);
+      if (l0.is_mem != 0) {
+        break;
+      }
+    }
+    if (t_cur >= part.min_tok) {
+      pure_deliver_toks(tmpl, unit_refs, hot_arr, &l0, slot_to_lane, part, t_cur, loc_dep);
+      if (l0.is_mem != 0) {
+        break;
+      }
+    }
+    const int64_t next_tok = (l0.tok_at < part.min_tok) ? l0.tok_at : part.min_tok;
+    const int64_t seg_end = (safe_end < next_tok) ? safe_end : next_tok;
+    if (l0.waiting != 0) {
+      t_cur = seg_end;
+      continue;
+    }
+    const int64_t next_g = std::max<int64_t>(t_cur, *l0.cptr);
+    if (next_g >= seg_end) {
+      loc_ub += (seg_end - t_cur);
+      t_cur = seg_end;
+      continue;
+    }
+    const int64_t iv = static_cast<int64_t>(l0.interval);
+    const int64_t gk = calc_pure_gk(seg_end - next_g, iv, l0.rem);
+    const int64_t last_g = next_g + (gk - int64_t{1}) * iv;
+    *l0.cptr = next_g + gk * iv;
+    l0.rem -= static_cast<int32_t>(gk);
+    loc_issued += gk;
+    loc_last_t = last_g;
+    if (l0.rem > 0) {
+      loc_ub += (seg_end - t_cur) - gk;
+      t_cur = seg_end;
+      continue;
+    }
+    loc_ub += (last_g + int64_t{1} - t_cur) - gk;
+    t_cur = last_g + int64_t{1};
+    if (l0.c >= 0) {
+      pure_emit_tok(part, hot_arr[l0.part_idx], l0, last_g + static_cast<int64_t>(l0.lat), safe_end);
+    }
+    ++l0.pc;
+    pure_advance_after_pc(tmpl, unit_refs, *hot_arr[l0.part_idx].warp, l0, last_g, true);
+  }
+  if (l0.tok_at < kInfCycle) {
+    pure_push_tok_gen(part, hot_arr[l0.part_idx], l0.tok_at, l0.tok_slot, l0.tok_gen);
+    l0.tok_at = kInfCycle;
+    l0.loc_pend = 0;
+  }
+  l_issued += loc_issued;
+  l_dep += loc_dep;
+  l_ub += loc_ub;
+  if (loc_last_t >= 0) {
+    last_grant_k = 0;
+    last_grant_t = loc_last_t;
+  }
+}
+
+void run_pure_part_2(PartitionState& part,
+                     const TemplateSpec& tmpl,
+                     const PartUnitRef* unit_refs,
+                     WarpHot* hot_arr,
+                     PureLane* ls,
+                     const uint8_t* slot_to_lane,
+                     bool is_rr,
+                     int64_t t,
+                     int64_t safe_end,
+                     int64_t& l_issued,
+                     int64_t& l_dep,
+                     int64_t& l_ub,
+                     int64_t& l_slot,
+                     int32_t& last_grant_k,
+                     int64_t& last_grant_t) {
+  const std::size_t n_warps = part.hot.size();
+  const std::size_t start_pos =
+      (is_rr && part.rr_pos < n_warps) ? part.rr_pos : std::size_t{0};
+  PureLane* const loc_ls = ls;
+  uint32_t first =
+      (is_rr && start_pos > loc_ls[0].part_idx && start_pos <= loc_ls[1].part_idx) ? 1u : 0u;
+  int64_t t_cur = t;
+  int64_t loc_issued = 0;
+  int64_t loc_dep = 0;
+  int64_t loc_ub = 0;
+  int64_t loc_slot = 0;
+  int32_t loc_last_k = -1;
+  int64_t loc_last_t = -1;
+
+  while (t_cur < safe_end) {
+    if (loc_ls[0].tok_at <= t_cur) {
+      pure_deliver_inline(tmpl, unit_refs, hot_arr, loc_ls[0], t_cur, loc_dep);
+    }
+    if (loc_ls[1].tok_at <= t_cur) {
+      pure_deliver_inline(tmpl, unit_refs, hot_arr, loc_ls[1], t_cur, loc_dep);
+    }
+    if (t_cur >= part.min_tok) {
+      pure_deliver_toks(tmpl, unit_refs, hot_arr, loc_ls, slot_to_lane, part, t_cur, loc_dep);
+    }
+    const int64_t min_loc =
+        (loc_ls[0].tok_at < loc_ls[1].tok_at) ? loc_ls[0].tok_at : loc_ls[1].tok_at;
+    const int64_t next_tok = (min_loc < part.min_tok) ? min_loc : part.min_tok;
+    const int64_t seg_end = (safe_end < next_tok) ? safe_end : next_tok;
+
+    const bool w0_wait = (loc_ls[0].waiting != 0 || loc_ls[0].is_mem != 0);
+    const bool w1_wait = (loc_ls[1].waiting != 0 || loc_ls[1].is_mem != 0);
+    if (w0_wait && w1_wait) {
+      t_cur = seg_end;
+      continue;
+    }
+    if (w0_wait != w1_wait) {
+      const uint32_t u = w0_wait ? 1u : 0u;
+      PureLane& lu = loc_ls[u];
+      const int64_t next_g = std::max<int64_t>(t_cur, *lu.cptr);
+      if (next_g >= seg_end) {
+        loc_ub += (seg_end - t_cur);
+        t_cur = seg_end;
+        continue;
+      }
+      const int64_t iv = static_cast<int64_t>(lu.interval);
+      const int64_t gk = calc_pure_gk(seg_end - next_g, iv, lu.rem);
+      const int64_t last_g = next_g + (gk - int64_t{1}) * iv;
+      *lu.cptr = next_g + gk * iv;
+      lu.rem -= static_cast<int32_t>(gk);
+      loc_issued += gk;
+      loc_last_k = static_cast<int32_t>(u);
+      loc_last_t = last_g;
+      if (is_rr) {
+        first = u ^ 1u;
+      }
+      if (lu.rem > 0) {
+        loc_ub += (seg_end - t_cur) - gk;
+        t_cur = seg_end;
+        continue;
+      }
+      loc_ub += (last_g + int64_t{1} - t_cur) - gk;
+      t_cur = last_g + int64_t{1};
+      if (lu.c >= 0) {
+        pure_emit_tok(
+            part, hot_arr[lu.part_idx], lu, last_g + static_cast<int64_t>(lu.lat), safe_end);
+      }
+      ++lu.pc;
+      pure_advance_after_pc(tmpl, unit_refs, *hot_arr[lu.part_idx].warp, lu, last_g, true);
+      continue;
+    }
+
+    if (loc_ls[0].cptr == loc_ls[1].cptr) {
+      int64_t* const shared_cp = loc_ls[0].cptr;
+      int64_t f = *shared_cp;
+      int32_t rem0 = loc_ls[0].rem;
+      int32_t rem1 = loc_ls[1].rem;
+      int64_t iv0 = static_cast<int64_t>(loc_ls[0].interval);
+      int64_t iv1 = static_cast<int64_t>(loc_ls[1].interval);
+      while (t_cur < seg_end) {
+        if (f > t_cur) {
+          if (f >= seg_end) {
+            loc_ub += (seg_end - t_cur) * int64_t{2};
+            t_cur = seg_end;
+            break;
+          }
+          loc_ub += (f - t_cur) * int64_t{2};
+          t_cur = f;
+        }
+        const int64_t avail = seg_end - t_cur;
+        const int64_t r0 = static_cast<int64_t>(rem0) - int64_t{1};
+        const int64_t r1 = static_cast<int64_t>(rem1) - int64_t{1};
+        if (is_rr && iv0 == iv1 && r0 > 0 && r1 > 0 && avail >= int64_t{2} * iv0) {
+          const int64_t pairs =
+              std::min<int64_t>(avail / (int64_t{2} * iv0), std::min<int64_t>(r0, r1));
+          const int64_t span = pairs * int64_t{2} * iv0;
+          rem0 -= static_cast<int32_t>(pairs);
+          rem1 -= static_cast<int32_t>(pairs);
+          loc_issued += pairs * int64_t{2};
+          loc_ub += (span - pairs) * int64_t{2};
+          f = t_cur + span;
+          loc_last_k = static_cast<int32_t>(first ^ 1u);
+          loc_last_t = f - iv0;
+          t_cur = f;
+          continue;
+        }
+        if (!is_rr && r0 > 0 && avail >= iv0) {
+          const int64_t gk = std::min<int64_t>(avail / iv0, r0);
+          const int64_t span = gk * iv0;
+          rem0 -= static_cast<int32_t>(gk);
+          loc_issued += gk;
+          loc_ub += int64_t{2} * span - gk;
+          f = t_cur + span;
+          loc_last_k = 0;
+          loc_last_t = f - iv0;
+          t_cur = f;
+          continue;
+        }
+        const uint32_t w = first;
+        f = t_cur + ((w == 0u) ? iv0 : iv1);
+        ++loc_issued;
+        ++loc_ub;
+        loc_last_k = static_cast<int32_t>(w);
+        loc_last_t = t_cur;
+        if (is_rr) {
+          first = w ^ 1u;
+        }
+        ++t_cur;
+        int32_t& rw = (w == 0u) ? rem0 : rem1;
+        if (--rw == 0) {
+          PureLane& lw = loc_ls[w];
+          if (lw.c >= 0) {
+            pure_emit_tok(
+                part,
+                hot_arr[lw.part_idx],
+                lw,
+                (t_cur - int64_t{1}) + static_cast<int64_t>(lw.lat),
+                safe_end);
+          }
+          ++lw.pc;
+          pure_advance_after_pc(
+              tmpl, unit_refs, *hot_arr[lw.part_idx].warp, lw, t_cur - int64_t{1}, true);
+          if (lw.waiting == 0 && lw.is_mem == 0 && lw.cptr == shared_cp && lw.tok_at >= seg_end &&
+              part.min_tok >= seg_end) {
+            rw = lw.rem;
+            if (w == 0u) {
+              iv0 = static_cast<int64_t>(lw.interval);
+            } else {
+              iv1 = static_cast<int64_t>(lw.interval);
+            }
+            continue;
+          }
+          loc_ls[(w == 0u) ? 1u : 0u].rem = (w == 0u) ? rem1 : rem0;
+          *shared_cp = f;
+          goto loop_done_same;
+        }
+      }
+      *shared_cp = f;
+      loc_ls[0].rem = rem0;
+      loc_ls[1].rem = rem1;
+    loop_done_same:;
+    } else {
+      int64_t* cp0 = loc_ls[0].cptr;
+      int64_t* cp1 = loc_ls[1].cptr;
+      int64_t f0 = *cp0;
+      int64_t f1 = *cp1;
+      int32_t rem0 = loc_ls[0].rem;
+      int32_t rem1 = loc_ls[1].rem;
+      int64_t iv0 = static_cast<int64_t>(loc_ls[0].interval);
+      int64_t iv1 = static_cast<int64_t>(loc_ls[1].interval);
+      while (t_cur < seg_end) {
+        if (f0 > t_cur && f1 > t_cur) {
+          const int64_t fmin = (f0 < f1) ? f0 : f1;
+          if (fmin >= seg_end) {
+            loc_ub += (seg_end - t_cur) * int64_t{2};
+            t_cur = seg_end;
+            break;
+          }
+          loc_ub += (fmin - t_cur) * int64_t{2};
+          t_cur = fmin;
+        }
+        if ((f0 <= t_cur) != (f1 <= t_cur)) {
+          const uint32_t u = (f0 <= t_cur) ? 0u : 1u;
+          const int64_t fv = (u == 0u) ? f1 : f0;
+          const int64_t block_end = (fv < seg_end) ? fv : seg_end;
+          const int64_t iv = (u == 0u) ? iv0 : iv1;
+          int32_t& ru = (u == 0u) ? rem0 : rem1;
+          const int64_t gk = calc_pure_gk(block_end - t_cur, iv, ru);
+          const int64_t last_g = t_cur + (gk - int64_t{1}) * iv;
+          if (u == 0u) {
+            f0 = t_cur + gk * iv;
+          } else {
+            f1 = t_cur + gk * iv;
+          }
+          ru -= static_cast<int32_t>(gk);
+          loc_issued += gk;
+          loc_last_k = static_cast<int32_t>(u);
+          loc_last_t = last_g;
+          if (is_rr) {
+            first = u ^ 1u;
+          }
+          if (ru > 0) {
+            const int64_t dt = block_end - t_cur;
+            loc_ub += dt + (dt - gk);
+            t_cur = block_end;
+            continue;
+          }
+          const int64_t dt = (last_g + int64_t{1}) - t_cur;
+          loc_ub += dt + (dt - gk);
+          t_cur = last_g + int64_t{1};
+          PureLane& lu = loc_ls[u];
+          if (lu.c >= 0) {
+            pure_emit_tok(
+                part, hot_arr[lu.part_idx], lu, last_g + static_cast<int64_t>(lu.lat), safe_end);
+          }
+          ++lu.pc;
+          pure_advance_after_pc(tmpl, unit_refs, *hot_arr[lu.part_idx].warp, lu, last_g, true);
+          int64_t* const ocp = (u == 0u) ? cp1 : cp0;
+          if (lu.waiting == 0 && lu.is_mem == 0 && lu.cptr != ocp && lu.tok_at >= seg_end &&
+              part.min_tok >= seg_end) {
+            if (u == 0u) {
+              *cp0 = f0;
+              cp0 = lu.cptr;
+              f0 = *cp0;
+              iv0 = static_cast<int64_t>(lu.interval);
+              rem0 = lu.rem;
+            } else {
+              *cp1 = f1;
+              cp1 = lu.cptr;
+              f1 = *cp1;
+              iv1 = static_cast<int64_t>(lu.interval);
+              rem1 = lu.rem;
+            }
+            continue;
+          }
+          *cp0 = f0;
+          *cp1 = f1;
+          loc_ls[u ^ 1u].rem = (u == 0u) ? rem1 : rem0;
+          goto loop_done_diff;
+        }
+        const int64_t r0 = static_cast<int64_t>(rem0) - int64_t{1};
+        const int64_t r1 = static_cast<int64_t>(rem1) - int64_t{1};
+        const int64_t avail = seg_end - t_cur;
+        if (iv0 == 1 && iv1 == 1) {
+          if (is_rr && r0 > 0 && r1 > 0 && avail >= int64_t{2}) {
+            const int64_t pairs = std::min<int64_t>(avail >> 1, std::min<int64_t>(r0, r1));
+            const int64_t span = pairs * int64_t{2};
+            rem0 -= static_cast<int32_t>(pairs);
+            rem1 -= static_cast<int32_t>(pairs);
+            loc_issued += span;
+            loc_slot += span;
+            if (first == 0u) {
+              f0 = t_cur + span - int64_t{1};
+              f1 = t_cur + span;
+            } else {
+              f1 = t_cur + span - int64_t{1};
+              f0 = t_cur + span;
+            }
+            loc_last_k = static_cast<int32_t>(first ^ 1u);
+            loc_last_t = t_cur + span - int64_t{1};
+            t_cur += span;
+            continue;
+          }
+          if (!is_rr && r0 > 0) {
+            const int64_t gk = std::min<int64_t>(avail, r0);
+            rem0 -= static_cast<int32_t>(gk);
+            loc_issued += gk;
+            loc_slot += gk;
+            f0 = t_cur + gk;
+            loc_last_k = 0;
+            loc_last_t = t_cur + gk - int64_t{1};
+            t_cur += gk;
+            continue;
+          }
+        } else if (!is_rr && iv0 == 1 && r0 > 0) {
+          const int64_t gk = std::min<int64_t>(avail, r0);
+          rem0 -= static_cast<int32_t>(gk);
+          loc_issued += gk;
+          loc_slot += gk;
+          f0 = t_cur + gk;
+          loc_last_k = 0;
+          loc_last_t = t_cur + gk - int64_t{1};
+          t_cur += gk;
+          continue;
+        } else if (is_rr && (iv0 == 1 || iv1 == 1)) {
+          const uint32_t u = (iv0 == 1) ? 0u : 1u;
+          const uint32_t v = u ^ 1u;
+          const int64_t iv_v = (v == 0u) ? iv0 : iv1;
+          if (first == v && avail >= iv_v) {
+            const int64_t rv = (v == 0u) ? r0 : r1;
+            const int64_t ru = (u == 0u) ? r0 : r1;
+            const int64_t ivm1 = iv_v - int64_t{1};
+            if (rv >= int64_t{1} && ru >= ivm1) {
+              const int64_t u_cap = (ivm1 == int64_t{1}) ? ru : (ru / ivm1);
+              const int64_t p = std::min<int64_t>(avail / iv_v, std::min<int64_t>(rv, u_cap));
+              if (p > 0) {
+                const int64_t span = p * iv_v;
+                if (v == 0u) {
+                  rem0 -= static_cast<int32_t>(p);
+                  rem1 -= static_cast<int32_t>(p * ivm1);
+                } else {
+                  rem1 -= static_cast<int32_t>(p);
+                  rem0 -= static_cast<int32_t>(p * ivm1);
+                }
+                loc_issued += span;
+                loc_slot += p;
+                loc_ub += p * ivm1;
+                f0 = t_cur + span;
+                f1 = t_cur + span;
+                loc_last_k = static_cast<int32_t>(u);
+                loc_last_t = t_cur + span - int64_t{1};
+                first = v;
+                t_cur += span;
+                continue;
+              }
+            }
+          }
+        }
+        const uint32_t winner = first;
+        if (winner == 0u) {
+          f0 = t_cur + iv0;
+        } else {
+          f1 = t_cur + iv1;
+        }
+        ++loc_issued;
+        ++loc_slot;
+        loc_last_k = static_cast<int32_t>(winner);
+        loc_last_t = t_cur;
+        if (is_rr) {
+          first = winner ^ 1u;
+        }
+        ++t_cur;
+        int32_t& rw = (winner == 0u) ? rem0 : rem1;
+        if (--rw == 0) {
+          PureLane& lw = loc_ls[winner];
+          if (lw.c >= 0) {
+            pure_emit_tok(
+                part,
+                hot_arr[lw.part_idx],
+                lw,
+                (t_cur - int64_t{1}) + static_cast<int64_t>(lw.lat),
+                safe_end);
+          }
+          ++lw.pc;
+          pure_advance_after_pc(
+              tmpl, unit_refs, *hot_arr[lw.part_idx].warp, lw, t_cur - int64_t{1}, true);
+          int64_t* const ocp = (winner == 0u) ? cp1 : cp0;
+          if (lw.waiting == 0 && lw.is_mem == 0 && lw.cptr != ocp && lw.tok_at >= seg_end &&
+              part.min_tok >= seg_end) {
+            if (winner == 0u) {
+              *cp0 = f0;
+              cp0 = lw.cptr;
+              f0 = *cp0;
+              iv0 = static_cast<int64_t>(lw.interval);
+              rem0 = lw.rem;
+            } else {
+              *cp1 = f1;
+              cp1 = lw.cptr;
+              f1 = *cp1;
+              iv1 = static_cast<int64_t>(lw.interval);
+              rem1 = lw.rem;
+            }
+            continue;
+          }
+          *cp0 = f0;
+          *cp1 = f1;
+          loc_ls[winner ^ 1u].rem = (winner == 0u) ? rem1 : rem0;
+          goto loop_done_diff;
+        }
+      }
+      *cp0 = f0;
+      *cp1 = f1;
+      loc_ls[0].rem = rem0;
+      loc_ls[1].rem = rem1;
+    loop_done_diff:;
+    }
+  }
+  for (uint32_t k = 0; k < 2u; ++k) {
+    if (loc_ls[k].tok_at < kInfCycle) {
+      pure_push_tok_gen(
+          part, hot_arr[loc_ls[k].part_idx], loc_ls[k].tok_at, loc_ls[k].tok_slot, loc_ls[k].tok_gen);
+      loc_ls[k].tok_at = kInfCycle;
+      loc_ls[k].loc_pend = 0;
+    }
+  }
+  l_issued += loc_issued;
+  l_dep += loc_dep;
+  l_ub += loc_ub;
+  l_slot += loc_slot;
+  if (loc_last_k >= 0) {
+    last_grant_k = loc_last_k;
+    last_grant_t = loc_last_t;
+  }
+}
+
+void run_pure_part_n(PartitionState& part,
+                     const TemplateSpec& tmpl,
+                     const PartUnitRef* unit_refs,
+                     WarpHot* hot_arr,
+                     PureLane* ls,
+                     uint32_t n_issue,
+                     const uint8_t* slot_to_lane,
+                     bool is_rr,
+                     int64_t issue_cap,
+                     int64_t t,
+                     int64_t safe_end,
+                     int64_t& l_issued,
+                     int64_t& l_dep,
+                     int64_t& l_ub,
+                     int64_t& l_slot,
+                     int32_t& last_grant_k,
+                     int64_t& last_grant_t) {
+  const std::size_t n_warps = part.hot.size();
+  const std::size_t start_pos =
+      (is_rr && part.rr_pos < n_warps) ? part.rr_pos : std::size_t{0};
+  uint32_t rr_cur = 0;
+  if (is_rr) {
+    for (uint32_t wk = 0; wk < n_issue; ++wk) {
+      if (ls[wk].part_idx >= start_pos) {
+        rr_cur = wk;
+        break;
+      }
+    }
+  }
+  int64_t t_cur = t;
+  int64_t loc_issued = 0;
+  int64_t loc_dep = 0;
+  int64_t loc_ub = 0;
+  int64_t loc_slot = 0;
+  int32_t loc_last_k = -1;
+  int64_t loc_last_t = -1;
+  while (t_cur < safe_end) {
+    int64_t min_loc = kInfCycle;
+    for (uint32_t wk = 0; wk < n_issue; ++wk) {
+      if (ls[wk].tok_at <= t_cur) {
+        pure_deliver_inline(tmpl, unit_refs, hot_arr, ls[wk], t_cur, loc_dep);
+      }
+      if (ls[wk].tok_at < min_loc) {
+        min_loc = ls[wk].tok_at;
+      }
+    }
+    if (t_cur >= part.min_tok) {
+      pure_deliver_toks(tmpl, unit_refs, hot_arr, ls, slot_to_lane, part, t_cur, loc_dep);
+    }
+    const int64_t next_tok = (min_loc < part.min_tok) ? min_loc : part.min_tok;
+    const int64_t seg_end = (safe_end < next_tok) ? safe_end : next_tok;
+    int64_t min_busy_ft = kInfCycle;
+    int64_t n_act = 0;
+    int64_t n_ready = 0;
+    uint32_t single_ready_wk = 0u;
+    for (uint32_t wk = 0; wk < n_issue; ++wk) {
+      if (ls[wk].waiting != 0 || ls[wk].is_mem != 0) {
+        continue;
+      }
+      ++n_act;
+      const int64_t ft = *ls[wk].cptr;
+      if (ft <= t_cur) {
+        ++n_ready;
+        single_ready_wk = wk;
+      } else if (ft < min_busy_ft) {
+        min_busy_ft = ft;
+      }
+    }
+    if (n_act == 0) {
+      t_cur = seg_end;
+      continue;
+    }
+    if (n_ready == 0) {
+      const int64_t t_next = (min_busy_ft < seg_end) ? min_busy_ft : seg_end;
+      loc_ub += (t_next - t_cur) * n_act;
+      t_cur = t_next;
+      continue;
+    }
+    if (n_ready == 1) {
+      const int64_t block_end = (min_busy_ft < seg_end) ? min_busy_ft : seg_end;
+      PureLane& lu = ls[single_ready_wk];
+      const int64_t iv = static_cast<int64_t>(lu.interval);
+      const int64_t gk = calc_pure_gk(block_end - t_cur, iv, lu.rem);
+      const int64_t last_g = t_cur + (gk - int64_t{1}) * iv;
+      *lu.cptr = t_cur + gk * iv;
+      lu.rem -= static_cast<int32_t>(gk);
+      loc_issued += gk;
+      loc_last_k = static_cast<int32_t>(single_ready_wk);
+      loc_last_t = last_g;
+      if (is_rr) {
+        rr_cur = (single_ready_wk + 1u == n_issue) ? 0u : (single_ready_wk + 1u);
+      }
+      if (lu.rem > 0) {
+        const int64_t dt = block_end - t_cur;
+        loc_ub += (n_act - int64_t{1}) * dt + (dt - gk);
+        t_cur = block_end;
+        continue;
+      }
+      const int64_t dt = (last_g + int64_t{1}) - t_cur;
+      loc_ub += (n_act - int64_t{1}) * dt + (dt - gk);
+      t_cur = last_g + int64_t{1};
+      if (lu.c >= 0) {
+        pure_emit_tok(part, hot_arr[lu.part_idx], lu, last_g + static_cast<int64_t>(lu.lat), safe_end);
+      }
+      ++lu.pc;
+      pure_advance_after_pc(tmpl, unit_refs, *hot_arr[lu.part_idx].warp, lu, last_g, true);
+      continue;
+    }
+    if (issue_cap == int64_t{1}) {
+      const uint32_t start_k = is_rr ? rr_cur : 0u;
+      uint32_t win = 0u;
+      for (uint32_t off = 0; off < n_issue; ++off) {
+        uint32_t wk = start_k + off;
+        if (wk >= n_issue) {
+          wk -= n_issue;
+        }
+        PureLane& lw = ls[wk];
+        if (lw.waiting == 0 && lw.is_mem == 0 && *lw.cptr <= t_cur) {
+          win = wk;
+          break;
+        }
+      }
+      PureLane& lw = ls[win];
+      int64_t* const win_cptr = lw.cptr;
+      *win_cptr = t_cur + static_cast<int64_t>(lw.interval);
+      ++loc_issued;
+      int64_t same_ready = 0;
+      for (uint32_t wk = 0; wk < n_issue; ++wk) {
+        if (wk != win && ls[wk].waiting == 0 && ls[wk].is_mem == 0 && ls[wk].cptr == win_cptr) {
+          ++same_ready;
+        }
+      }
+      loc_slot += (n_ready - int64_t{1}) - same_ready;
+      loc_ub += (n_act - n_ready) + same_ready;
+      loc_last_k = static_cast<int32_t>(win);
+      loc_last_t = t_cur;
+      if (is_rr) {
+        rr_cur = (win + 1u == n_issue) ? 0u : (win + 1u);
+      }
+      if (--lw.rem == 0) {
+        if (lw.c >= 0) {
+          pure_emit_tok(part, hot_arr[lw.part_idx], lw, t_cur + static_cast<int64_t>(lw.lat), safe_end);
+        }
+        ++lw.pc;
+        pure_advance_after_pc(tmpl, unit_refs, *hot_arr[lw.part_idx].warp, lw, t_cur, true);
+      }
+      ++t_cur;
+      continue;
+    }
+    int64_t slots = issue_cap;
+    const uint32_t start_k = is_rr ? rr_cur : 0u;
+    for (uint32_t off = 0; off < n_issue; ++off) {
+      uint32_t wk = start_k + off;
+      if (wk >= n_issue) {
+        wk -= n_issue;
+      }
+      PureLane& lw = ls[wk];
+      if (lw.waiting != 0 || lw.is_mem != 0) {
+        continue;
+      }
+      if (*lw.cptr > t_cur) {
+        ++loc_ub;
+        continue;
+      }
+      if (slots == 0) {
+        ++loc_slot;
+        continue;
+      }
+      --slots;
+      *lw.cptr = t_cur + static_cast<int64_t>(lw.interval);
+      ++loc_issued;
+      loc_last_k = static_cast<int32_t>(wk);
+      loc_last_t = t_cur;
+      if (is_rr) {
+        rr_cur = (wk + 1u == n_issue) ? 0u : (wk + 1u);
+      }
+      if (--lw.rem == 0) {
+        if (lw.c >= 0) {
+          pure_emit_tok(part, hot_arr[lw.part_idx], lw, t_cur + static_cast<int64_t>(lw.lat), safe_end);
+        }
+        ++lw.pc;
+        pure_advance_after_pc(tmpl, unit_refs, *hot_arr[lw.part_idx].warp, lw, t_cur, true);
+      }
+    }
+    ++t_cur;
+  }
+  for (uint32_t wk = 0; wk < n_issue; ++wk) {
+    if (ls[wk].tok_at < kInfCycle) {
+      pure_push_tok_gen(
+          part, hot_arr[ls[wk].part_idx], ls[wk].tok_at, ls[wk].tok_slot, ls[wk].tok_gen);
+      ls[wk].tok_at = kInfCycle;
+      ls[wk].loc_pend = 0;
+    }
+  }
+  l_issued += loc_issued;
+  l_dep += loc_dep;
+  l_ub += loc_ub;
+  l_slot += loc_slot;
+  if (loc_last_k >= 0) {
+    last_grant_k = loc_last_k;
+    last_grant_t = loc_last_t;
+  }
+}
+
+inline void recompute_sm_tok_min(SmState& sm, uint64_t exclude_mask) {
+  int64_t new_sm_tok_min = kInfCycle;
+  for (std::size_t pu = 0; pu < sm.partitions.size(); ++pu) {
+    if (exclude_mask != uint64_t{0} && pu < std::size_t{64} &&
+        (exclude_mask & (uint64_t{1} << static_cast<uint32_t>(pu))) != uint64_t{0}) {
+      continue;
+    }
+    if (sm.partitions[pu].min_tok < new_sm_tok_min) {
+      new_sm_tok_min = sm.partitions[pu].min_tok;
+    }
+  }
+  sm.min_tok = new_sm_tok_min;
+  sm.earliest_phase1_cycle =
+      std::min<int64_t>(sm.min_part_wake, std::min<int64_t>(sm.next_heap_cycle, sm.min_tok));
+}
+
+void flush_pure_partition(EngineContext& ctx,
+                          SmState& sm,
+                          int32_t s_i32,
+                          std::size_t pu,
+                          int64_t t0,
+                          int64_t t1,
+                          bool mark_dirty) {
+  PartitionState& part = sm.partitions[pu];
+  if (part.hot.empty()) {
+    return;
+  }
+  if (part.frozen) {
+    if (sm.part_wake_at[pu] >= t1) {
+      return;
+    }
+    ctx.thaw_partition_core(sm, pu, t0, true);
+    ctx.set_part_dirty(s_i32, static_cast<int32_t>(pu));
+  } else if (mark_dirty) {
+    ctx.set_part_dirty(s_i32, static_cast<int32_t>(pu));
+  }
+
+  const Profile& profile = ctx.plan.profile;
+  const bool is_rr = (profile.arbitration == Arbitration::RoundRobin);
+  const int64_t issue_cap = profile.issue_per_partition;
+  const int64_t dt_all = t1 - t0;
+  const TemplateSpec& tmpl =
+      ctx.plan.templates[static_cast<std::size_t>(part.uniform_template_idx)];
+  StallTotals& st =
+      ctx.out.templates[static_cast<std::size_t>(part.uniform_template_idx)].stalls;
+  WarpHot* const hot_arr = part.hot.data();
+
+  const bool has_in_toks = (part.min_tok < t1);
+  if (has_in_toks) {
+    const uint64_t all_warps_mask =
+        (part.hot.size() >= std::size_t{64})
+            ? ~uint64_t{0}
+            : ((uint64_t{1} << static_cast<uint32_t>(part.hot.size())) - uint64_t{1});
+    if (part.active_mask != all_warps_mask) {
+      for (const TokenEvent& ev : part.toks) {
+        if (ev.cycle < t1) {
+          WarpState& ew = ev.cta->warps[static_cast<std::size_t>(ev.warp_idx)];
+          if (!ew.finished) {
+            WarpHot& ewh = hot_arr[ew.part_slot];
+            if (ewh.sleeping != 0 && ewh.fast_state == WarpFastState::DepTok &&
+                ewh.is_mem_op == 0 && ew.use_token_mask) {
+              ewh.sleeping = 0;
+              part.active_mask |= (uint64_t{1} << ew.part_slot);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  PureLane small_lanes[4];
+  PureLane* lanes_ptr = small_lanes;
+  uint8_t slot_to_lane[64];
+  uint32_t n_issue = 0;
+
+  int64_t pass_launch = 0;
+  int64_t pass_bar = 0;
+  int64_t pass_memq = 0;
+  int64_t pass_ub = 0;
+
+  uint64_t m = part.active_mask;
+  while (m != uint64_t{0}) {
+    const uint32_t bit = ctz64(m);
+    m &= (m - uint64_t{1});
+    WarpHot& wh = hot_arr[bit];
+    if (wh.fast_state == WarpFastState::Launch) {
+      ++pass_launch;
+    } else if (wh.fast_state == WarpFastState::Barrier) {
+      ++pass_bar;
+    } else if (wh.is_mem_op >= uint8_t{2}) {
+      ++pass_memq;
+    } else if (wh.is_mem_op != 0 ||
+               (wh.fast_state == WarpFastState::UnitBusyIssue &&
+                (wh.cached_unit_ptr == nullptr ||
+                 wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].pure_issue == 0))) {
+      ++pass_ub;
+    } else {
+      if (n_issue == 4u) {
+        if (ctx.scratch_lanes.size() < std::size_t{64}) {
+          ctx.scratch_lanes.resize(std::size_t{64});
+        }
+        for (uint32_t k = 0; k < 4u; ++k) {
+          ctx.scratch_lanes[k] = small_lanes[k];
+        }
+        lanes_ptr = ctx.scratch_lanes.data();
+      }
+      PureLane& ln = lanes_ptr[n_issue];
+      ln.part_idx = bit;
+      ln.pc = wh.warp->pc;
+      ln.hops = wh.cta->hot_ops;
+      ln.vis = wh.warp->visible_mask;
+      ln.tok_at = kInfCycle;
+      ln.tok_gen = 0;
+      ln.tok_slot = -1;
+      ln.loc_pend = 0;
+      ln.is_mem = 0;
+      if (wh.fast_state == WarpFastState::DepTok) {
+        const HotOp& dhop = ln.hops[static_cast<std::size_t>(ln.pc)];
+        ln.waiting = 1;
+        ln.wait_exec = wh.at_exec;
+        ln.is_mem = (wh.at_exec != 0 && dhop.pure_issue == 0) ? uint8_t{2} : uint8_t{0};
+        ln.need = dhop.deps_mask;
+        ln.dep_since = wh.block_until;
+      } else {
+        ln.waiting = 0;
+        ln.wait_exec = 1;
+        ln.need = uint64_t{0};
+        ln.dep_since = 0;
+        ln.rem = wh.group_rem;
+        ln.cptr = wh.cached_unit_ptr;
+        ln.interval = wh.cached_interval;
+        ln.lat = wh.cached_latency;
+        ln.c = wh.cached_c;
+      }
+      slot_to_lane[bit] = static_cast<uint8_t>(n_issue);
+      ++n_issue;
+    }
+  }
+
+  if (pass_launch != 0) {
+    st.launch += pass_launch * dt_all;
+  }
+  if (pass_bar != 0) {
+    st.barrier += pass_bar * dt_all;
+  }
+  if (pass_memq != 0) {
+    st.memory_queue += pass_memq * dt_all;
+  }
+  if (pass_ub != 0) {
+    st.unit_busy += pass_ub * dt_all;
+  }
+
+  if (n_issue == 0u) {
+    part.pure_until = -1;
+    if (t1 - int64_t{1} > sm.last_active_cycle) {
+      sm.last_active_cycle = t1 - int64_t{1};
+    }
+    return;
+  }
+
+  part.pure_until = -1;
+
+  int64_t l_issued = 0;
+  int64_t l_dep = 0;
+  int64_t l_ub = 0;
+  int64_t l_slot = 0;
+  int32_t last_grant_k = -1;
+  int64_t last_grant_t = -1;
+  const PartUnitRef* const unit_refs = part.unit_refs.data();
+
+  if (n_issue == 1u) {
+    run_pure_part_1(part, tmpl, unit_refs, hot_arr, lanes_ptr[0], slot_to_lane, t0, t1,
+                    l_issued, l_dep, l_ub, last_grant_k, last_grant_t);
+  } else if (n_issue == 2u && issue_cap == int64_t{1}) {
+    run_pure_part_2(part, tmpl, unit_refs, hot_arr, lanes_ptr, slot_to_lane, is_rr, t0,
+                    t1, l_issued, l_dep, l_ub, l_slot, last_grant_k, last_grant_t);
+  } else {
+    run_pure_part_n(part, tmpl, unit_refs, hot_arr, lanes_ptr, n_issue, slot_to_lane, is_rr,
+                    issue_cap, t0, t1, l_issued, l_dep, l_ub, l_slot, last_grant_k,
+                    last_grant_t);
+  }
+
+  if (l_issued != 0) {
+    st.issued += l_issued;
+  }
+  if (l_dep != 0) {
+    st.dependency += l_dep;
+  }
+  if (l_ub != 0) {
+    st.unit_busy += l_ub;
+  }
+  if (l_slot != 0) {
+    st.issue_slot += l_slot;
+  }
+  if (last_grant_t > sm.last_grant_cycle) {
+    sm.last_grant_cycle = last_grant_t;
+  }
+  if (is_rr && last_grant_k >= 0) {
+    part.rr_pos = static_cast<std::size_t>(lanes_ptr[last_grant_k].part_idx) + std::size_t{1};
+  }
+
+  bool any_mem_ready = false;
+  for (uint32_t wk = 0; wk < n_issue; ++wk) {
+    const PureLane& ln = lanes_ptr[wk];
+    WarpHot& wh = hot_arr[ln.part_idx];
+    wh.warp->pc = ln.pc;
+    wh.warp->visible_mask = ln.vis;
+    if (ln.is_mem != 0) {
+      wh.at_exec = (ln.is_mem <= uint8_t{2}) ? uint8_t{1} : uint8_t{0};
+      wh.cached_unit_ptr = nullptr;
+      wh.is_mem_op = (ln.is_mem == uint8_t{1}) ? uint8_t{1} : uint8_t{0};
+      wh.group_rem = 0;
+      if (ln.waiting != 0) {
+        wh.deps_pending = 1;
+        wh.fast_state = WarpFastState::DepTok;
+        wh.last_skippable = SkippableState::Dependency;
+        put_warp_to_sleep(part, wh, ln.part_idx, ln.dep_since);
+      } else {
+        wh.deps_pending = 0;
+        wh.fast_state = WarpFastState::Eval;
+        wh.last_skippable = SkippableState::None;
+        any_mem_ready = true;
+      }
+      continue;
+    }
+    if (ln.waiting != 0) {
+      wh.at_exec = ln.wait_exec;
+      wh.deps_pending = (ln.wait_exec != 0) ? uint8_t{1} : uint8_t{0};
+      wh.cached_unit_ptr = nullptr;
+      wh.is_mem_op = 0;
+      wh.fast_state = WarpFastState::DepTok;
+      wh.last_skippable = SkippableState::Dependency;
+      put_warp_to_sleep(part, wh, ln.part_idx, ln.dep_since);
+      continue;
+    }
+    wh.at_exec = 1;
+    wh.is_mem_op = 0;
+    wh.deps_pending = 0;
+    wh.group_rem = ln.rem;
+    wh.cached_unit_ptr = ln.cptr;
+    wh.cached_interval = ln.interval;
+    wh.cached_latency = ln.lat;
+    wh.cached_c = ln.c;
+    const int64_t ft_end = (ln.cptr != nullptr) ? *ln.cptr : int64_t{0};
+    if (ft_end > t1) {
+      wh.fast_state = WarpFastState::UnitBusyIssue;
+      wh.block_until = ft_end;
+      wh.last_skippable = SkippableState::UnitBusy;
+    } else {
+      wh.fast_state = WarpFastState::Eval;
+      wh.last_skippable = SkippableState::None;
+    }
+  }
+  if (any_mem_ready) {
+    part.pure_until = 0;
+  }
+  if (t1 - int64_t{1} > sm.last_active_cycle) {
+    sm.last_active_cycle = t1 - int64_t{1};
+  }
+}
+
+inline void refresh_sm_defer_min(SmDeferState& ds) {
+  int64_t md = kInfCycle;
+  uint64_t dm = ds.mask;
+  while (dm != uint64_t{0}) {
+    const uint32_t q = ctz64(dm);
+    dm &= (dm - uint64_t{1});
+    if (ds.until[q] < md) {
+      md = ds.until[q];
+    }
+  }
+  ds.min_until = md;
+}
+
+void flush_sm_defer_mask(EngineContext& ctx,
+                         SmState& sm,
+                         int32_t s_i32,
+                         uint64_t which_mask,
+                         int64_t target_t) {
+  SmDeferState& ds = sm.defer;
+  uint64_t fm = ds.mask & which_mask;
+  if (fm == uint64_t{0}) {
+    return;
+  }
+  ds.mask &= ~fm;
+  int64_t new_min_tok = sm.min_tok;
+  while (fm != uint64_t{0}) {
+    const uint32_t pu = ctz64(fm);
+    fm &= (fm - uint64_t{1});
+    if (target_t > ds.since[pu]) {
+      flush_pure_partition(ctx, sm, s_i32, pu, ds.since[pu], target_t, true);
+    } else {
+      ctx.set_part_dirty(s_i32, static_cast<int32_t>(pu));
+    }
+    const int64_t pmt = sm.partitions[pu].min_tok;
+    if (pmt < new_min_tok) {
+      new_min_tok = pmt;
+    }
+  }
+  sm.min_tok = new_min_tok;
+  sm.earliest_phase1_cycle =
+      std::min<int64_t>(sm.min_part_wake, std::min<int64_t>(sm.next_heap_cycle, sm.min_tok));
+  refresh_sm_defer_min(ds);
+  if (sm.phase1_done_at == target_t) {
+    sm.phase1_done_at = -1;
+  }
+  if (target_t < sm.next_cycle) {
+    sm.next_cycle = target_t;
+  }
+}
+
+void flush_sm_defer_mask_and_deliver(EngineContext& ctx,
+                                     SmState& sm,
+                                     int32_t s_i32,
+                                     uint64_t which_mask,
+                                     int64_t target_t,
+                                     bool post_phase2) {
+  const uint64_t fm = sm.defer.mask & which_mask;
+  if (fm == uint64_t{0}) {
+    return;
+  }
+  flush_sm_defer_mask(ctx, sm, s_i32, fm, target_t);
+  bool delivered_any = false;
+  uint64_t m = fm;
+  while (m != uint64_t{0}) {
+    const uint32_t pu = ctz64(m);
+    m &= (m - uint64_t{1});
+    if (sm.partitions[pu].min_tok <= target_t) {
+      deliver_due_tokens_on_part(ctx, sm, s_i32, pu, target_t, post_phase2);
+      delivered_any = true;
+    }
+  }
+  if (delivered_any) {
+    recompute_sm_tok_min(sm, sm.defer.mask);
+  }
+}
+
+inline void flush_sm_defer_due(EngineContext& ctx,
+                               SmState& sm,
+                               int32_t s_i32,
+                               int64_t target_t) {
+  const SmDeferState& ds = sm.defer;
+  if (ds.mask == uint64_t{0} || target_t < ds.min_until) {
+    return;
+  }
+  uint64_t due_m = uint64_t{0};
+  uint64_t dm = ds.mask;
+  while (dm != uint64_t{0}) {
+    const uint32_t q = ctz64(dm);
+    dm &= (dm - uint64_t{1});
+    if (ds.until[q] <= target_t) {
+      due_m |= (uint64_t{1} << q);
+    }
+  }
+  if (due_m != uint64_t{0}) {
+    flush_sm_defer_mask(ctx, sm, s_i32, due_m, target_t);
+  }
+}
+
+int64_t try_run_sm_pure_window(EngineContext& ctx,
+                               SmState& sm,
+                               int32_t s_i32,
+                               int64_t outer_now,
+                               int64_t burst_limit,
+                               int64_t t) {
+  const std::size_t num_parts = sm.partitions.size();
+  int64_t safe_end = std::min<int64_t>(burst_limit, sm.next_heap_cycle);
+  if (safe_end <= t + int64_t{1}) {
+    return -1;
+  }
+
+  uint64_t dirty_rec_mask = uint64_t{0};
+  for (std::size_t pu = 0; pu < num_parts; ++pu) {
+    PartitionState& p = sm.partitions[pu];
+    if (p.hot.empty()) {
+      if (p.min_tok < safe_end) {
+        safe_end = p.min_tok;
+        if (safe_end <= t + int64_t{1}) {
+          return -1;
+        }
+      }
+      continue;
+    }
+    const int64_t pu_until = p.pure_until;
+    if (pu_until < 0 ||
+        (p.pure_has_mem && (p.pure_port_ver != sm.port_state_ver || p.pure_outer_now != outer_now))) {
+      dirty_rec_mask |= (uint64_t{1} << static_cast<uint32_t>(pu));
+    } else if (pu_until < safe_end) {
+      safe_end = pu_until;
+      if (safe_end <= t + int64_t{1}) {
+        return -1;
+      }
+    }
+  }
+  while (dirty_rec_mask != uint64_t{0}) {
+    const uint32_t pu = ctz64(dirty_rec_mask);
+    dirty_rec_mask &= (dirty_rec_mask - uint64_t{1});
+    const int64_t pu_until =
+        recompute_part_pure_until(ctx, sm, sm.partitions[pu], pu, outer_now, t, safe_end);
+    if (pu_until < safe_end) {
+      safe_end = pu_until;
+      if (safe_end <= t + int64_t{1}) {
+        return -1;
+      }
+    }
+  }
+
+  if (safe_end <= t + int64_t{1} || safe_end >= kInfCycle) {
+    return -1;
+  }
+
+  // Pass 2: each partition runs independently across [t, safe_end).
+  for (std::size_t pu = 0; pu < num_parts; ++pu) {
+    flush_pure_partition(ctx, sm, s_i32, pu, t, safe_end, false);
+  }
+
+  recompute_sm_tok_min(sm, uint64_t{0});
+  return safe_end;
+}
+
+struct ZcUbResult {
+  bool reach_end = true;
+  uint8_t max_sec = 0;
+};
+
+ZcUbResult compute_range_zc_ub(const std::vector<OpSpec>& ops,
+                               const std::vector<HotOp>& hops,
+                               int32_t start,
+                               int32_t end) {
+  int32_t j = start;
+  uint8_t mx = 0;
+  while (j < end) {
+    const HotOp& h = hops[static_cast<std::size_t>(j)];
+    if (h.kind == OpKind::Issue || h.kind == OpKind::Barrier) {
+      return ZcUbResult{false, mx};
+    }
+    if (h.kind == OpKind::Load || h.kind == OpKind::Store || h.kind == OpKind::CpAsync) {
+      if (h.max_sectors > mx) {
+        mx = h.max_sectors;
+      }
+      return ZcUbResult{false, mx};
+    }
+    if (h.kind == OpKind::Loop) {
+      if (h.b == 0) {
+        ++j;
+        continue;
+      }
+      if (ops[static_cast<std::size_t>(j)].d == 0 && h.a == 0) {
+        j = h.loop_end;
+        continue;
+      }
+      if (h.loop_zc_body_sec > mx) {
+        mx = h.loop_zc_body_sec;
+      }
+      if (ops[static_cast<std::size_t>(j)].d == 0 && h.a >= 1 && h.loop_zc_body_reach == 0) {
+        return ZcUbResult{false, mx};
+      }
+      j = h.loop_end;
+      continue;
+    }
+    ++j;
+  }
+  return ZcUbResult{true, mx};
+}
+
+inline int64_t compute_warp_zc_exec_ub(const WarpState& warp, const HotOp* hops) {
+  uint8_t mx = 0;
+  if (warp.pc < warp.boundary_pc) {
+    const HotOp& h = hops[static_cast<std::size_t>(warp.pc)];
+    mx = h.zc_exec_sec;
+    if (h.zc_reach_end == 0) {
+      return static_cast<int64_t>(mx);
+    }
+  }
+  for (std::size_t idx = warp.loop_stack.size(); idx > std::size_t{0}; --idx) {
+    const LoopFrame& frame = warp.loop_stack[idx - std::size_t{1}];
+    const HotOp& lh = hops[static_cast<std::size_t>(frame.loop_op_idx)];
+    if (frame.remaining > 0) {
+      if (lh.loop_zc_body_sec > mx) {
+        mx = lh.loop_zc_body_sec;
+      }
+      if (lh.loop_zc_body_reach == 0) {
+        return static_cast<int64_t>(mx);
+      }
+    }
+    if (lh.loop_zc_after_sec > mx) {
+      mx = lh.loop_zc_after_sec;
+    }
+    if (lh.loop_zc_after_reach == 0) {
+      return static_cast<int64_t>(mx);
+    }
+  }
+  return static_cast<int64_t>(mx);
 }
 
 int64_t compute_op_max_sectors(const LoweredPlan& plan, const OpSpec& op) {
@@ -3313,32 +5901,80 @@ int64_t compute_op_max_sectors(const LoweredPlan& plan, const OpSpec& op) {
 }
 
 int64_t sm_upper_bound_cycle_sectors(const SmState& sm,
+                                     const MemoryProfile& mem_prof,
                                      int64_t issue_per_partition,
                                      const std::vector<int64_t>& max_tmpl_sectors,
                                      int64_t max_plan_op_sectors,
-                                     int64_t t) {
+                                     int64_t outer_now,
+                                     int64_t t,
+                                     uint64_t deferred_mask = uint64_t{0},
+                                     int64_t rem_q = kInfCycle) {
   if (max_plan_op_sectors == 0) {
     return 0;
   }
   const int64_t full_part_ub = (issue_per_partition + int64_t{1}) * max_plan_op_sectors;
-  if (!sm.pending_barrier_releases.empty() ||
-      (!sm.tok_heap.empty() && sm.tok_heap.front().cycle <= t) ||
+  if (!sm.pending_barrier_releases.empty() || sm.min_tok <= t ||
       (!sm.panel_heap.empty() && sm.panel_heap.front().cycle <= t)) {
     const int64_t np = static_cast<int64_t>(sm.partitions.size());
     return ((np - int64_t{1}) * issue_per_partition + (issue_per_partition + int64_t{1})) *
            max_plan_op_sectors;
   }
+  bool memq_bounds_computed = false;
+  int64_t memq_block_lo = kInfCycle;
+  int64_t memq_block_hi = -1;
+  auto ensure_memq_bounds = [&]() {
+    if (memq_bounds_computed) {
+      return;
+    }
+    memq_bounds_computed = true;
+    if (t <= outer_now) {
+      memq_block_lo = 1;
+      memq_block_hi = kInfCycle;
+      return;
+    }
+    const int64_t q_now = sm.port.queued_sectors();
+    const int64_t q_cap = mem_prof.sm_queue_sectors;
+    const int64_t c_retry = static_cast<int64_t>(sm.port.retry_at);
+    const int64_t c1 = std::max<int64_t>(
+        outer_now, std::max<int64_t>(c_retry, sm.port.next_q / int64_t{65536}));
+    const int64_t base_q = std::max<int64_t>(sm.port.next_q, c1 * int64_t{65536});
+    const int64_t max_valid_need = std::min<int64_t>(
+        int64_t{1000000}, (kInfCycle - base_q) / mem_prof.sm_sector_q16 + int64_t{1});
+    if (t <= kInfCycle / int64_t{65536}) {
+      const int64_t target_q = t * int64_t{65536};
+      const int64_t min_need =
+          (base_q >= target_q)
+              ? int64_t{1}
+              : ((target_q - base_q + mem_prof.sm_sector_q16 - int64_t{1}) /
+                     mem_prof.sm_sector_q16 +
+                 int64_t{1});
+      if (min_need <= max_valid_need) {
+        memq_block_lo = (q_cap - q_now) + min_need;
+        memq_block_hi = (q_cap - q_now) + max_valid_need;
+      }
+    }
+  };
   int64_t running_push_ub = 0;
   int64_t max_check_total = 0;
   for (std::size_t p = 0; p < sm.partitions.size(); ++p) {
+    if (deferred_mask != uint64_t{0} && p < std::size_t{64} &&
+        (deferred_mask & (uint64_t{1} << static_cast<uint32_t>(p))) != uint64_t{0}) {
+      continue;
+    }
     const PartitionState& part = sm.partitions[p];
     if (!part.dirty && sm.part_wake_at[p] > t) {
+      continue;
+    }
+    if (!part.pure_has_mem && part.pure_until > t) {
       continue;
     }
     if (!part.use_sleep_mask) {
       const int64_t check_total = running_push_ub + full_part_ub;
       if (check_total > max_check_total) {
         max_check_total = check_total;
+        if (max_check_total > rem_q) {
+          return max_check_total;
+        }
       }
       running_push_ub += issue_per_partition * max_plan_op_sectors;
       continue;
@@ -3361,14 +5997,38 @@ int64_t sm_upper_bound_cycle_sectors(const SmState& sm,
         if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 && wh.is_mem_op == 0) {
           continue;
         }
+        if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 &&
+            wh.is_mem_op >= uint8_t{2}) {
+          bool ok_memq = true;
+          if (wh.is_mem_op == uint8_t{3}) {
+            const PanelSlot& ps =
+                wh.cta->panel_slots[static_cast<std::size_t>(wh.warp->cached_slot)];
+            if (ps.gen != wh.warp->slot_write_gen[static_cast<std::size_t>(wh.warp->cached_slot)] ||
+                t < ps.free_at || ps.commit_scheduled) {
+              ok_memq = false;
+            }
+          }
+          if (ok_memq) {
+            ensure_memq_bounds();
+            const int64_t nsec = static_cast<int64_t>(wh.group_rem);
+            if (nsec >= memq_block_lo && nsec <= memq_block_hi) {
+              continue;
+            }
+          }
+        }
         int64_t wsec = 0;
-        if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 && wh.is_mem_op != 0) {
+        if (wh.fast_state == WarpFastState::UnitBusyIssue) {
+          wsec = 0;
+        } else if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 && wh.is_mem_op != 0) {
           if (wh.warp->mem_cached) {
             wsec = static_cast<int64_t>(wh.warp->cached_sectors.size());
           } else {
             wsec = static_cast<int64_t>(
                 wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].max_sectors);
           }
+        } else if (wh.fast_state == WarpFastState::Eval ||
+                   (wh.fast_state <= WarpFastState::Barrier && t >= wh.block_until)) {
+          wsec = compute_warp_zc_exec_ub(*wh.warp, wh.cta->hot_ops);
         } else {
           wsec = max_tmpl_sectors[static_cast<std::size_t>(wh.template_idx)];
         }
@@ -3383,6 +6043,9 @@ int64_t sm_upper_bound_cycle_sectors(const SmState& sm,
         const int64_t check_total = running_push_ub + max1 + max2;
         if (check_total > max_check_total) {
           max_check_total = check_total;
+          if (max_check_total > rem_q) {
+            return max_check_total;
+          }
         }
         running_push_ub += max1;
       }
@@ -3400,14 +6063,38 @@ int64_t sm_upper_bound_cycle_sectors(const SmState& sm,
         if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 && wh.is_mem_op == 0) {
           continue;
         }
+        if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 &&
+            wh.is_mem_op >= uint8_t{2}) {
+          bool ok_memq = true;
+          if (wh.is_mem_op == uint8_t{3}) {
+            const PanelSlot& ps =
+                wh.cta->panel_slots[static_cast<std::size_t>(wh.warp->cached_slot)];
+            if (ps.gen != wh.warp->slot_write_gen[static_cast<std::size_t>(wh.warp->cached_slot)] ||
+                t < ps.free_at || ps.commit_scheduled) {
+              ok_memq = false;
+            }
+          }
+          if (ok_memq) {
+            ensure_memq_bounds();
+            const int64_t nsec = static_cast<int64_t>(wh.group_rem);
+            if (nsec >= memq_block_lo && nsec <= memq_block_hi) {
+              continue;
+            }
+          }
+        }
         int64_t wsec = 0;
-        if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 && wh.is_mem_op != 0) {
+        if (wh.fast_state == WarpFastState::UnitBusyIssue) {
+          wsec = 0;
+        } else if (wh.fast_state == WarpFastState::Eval && wh.at_exec == 1 && wh.is_mem_op != 0) {
           if (wh.warp->mem_cached) {
             wsec = static_cast<int64_t>(wh.warp->cached_sectors.size());
           } else {
             wsec = static_cast<int64_t>(
                 wh.cta->hot_ops[static_cast<std::size_t>(wh.warp->pc)].max_sectors);
           }
+        } else if (wh.fast_state == WarpFastState::Eval ||
+                   (wh.fast_state <= WarpFastState::Barrier && t >= wh.block_until)) {
+          wsec = compute_warp_zc_exec_ub(*wh.warp, wh.cta->hot_ops);
         } else {
           wsec = max_tmpl_sectors[static_cast<std::size_t>(wh.template_idx)];
         }
@@ -3424,8 +6111,26 @@ int64_t sm_upper_bound_cycle_sectors(const SmState& sm,
         const int64_t check_total = running_push_ub + check_cnt * p_max;
         if (check_total > max_check_total) {
           max_check_total = check_total;
+          if (max_check_total > rem_q) {
+            return max_check_total;
+          }
         }
         running_push_ub += push_cnt * p_max;
+      }
+    }
+  }
+  if (!sm.unit_busy_mem_frozen_parts.empty()) {
+    int64_t max_ub_mem_sec = 0;
+    for (uint32_t qu : sm.unit_busy_mem_frozen_parts) {
+      const PartitionState& qp = sm.partitions[qu];
+      if (qp.frozen && qp.frozen_unit_busy_max_sec > max_ub_mem_sec) {
+        max_ub_mem_sec = qp.frozen_unit_busy_max_sec;
+      }
+    }
+    if (max_ub_mem_sec > 0 && running_push_ub > 0) {
+      const int64_t ub_mem_total = running_push_ub + max_ub_mem_sec;
+      if (ub_mem_total > max_check_total) {
+        max_check_total = ub_mem_total;
       }
     }
   }
@@ -3558,17 +6263,230 @@ bool run_sm_burst(EngineContext& ctx,
   constexpr int64_t kDispatchQ16Scale = int64_t{65536};
   const bool can_ever_burst =
       sm.retire_cycle == kInfCycle && sm.err_cycle == kInfCycle &&
-      sm.pending_blocks_return == 0 && !sm_accepts && sm.memq_frozen_parts.empty() &&
-      sm.unit_busy_mem_frozen_parts.empty();
+      sm.pending_blocks_return == 0 && !sm_accepts;
   int64_t burst_limit = sm.port.empty() ? kInfCycle : (now + min_l2_return_cycles);
+  if (can_ever_burst && !sm.memq_frozen_parts.empty()) {
+    const int64_t mql = compute_memq_list_limit(sm, mem_prof, now);
+    if (mql < burst_limit) {
+      burst_limit = mql;
+    }
+  }
+
+  if (can_ever_burst && ctx.small_parts && !ctx.has_sm_scoped_units &&
+      sm.pending_barrier_releases.empty() && sm.wake_next_cycle_parts.empty() &&
+      profile.partitions > int64_t{1}) {
+    SmDeferState& ds = sm.defer;
+
+    int64_t t = now;
+    while (true) {
+      if (t > now) {
+        if (ds.mask != uint64_t{0}) {
+          if (!sm.pending_barrier_releases.empty()) {
+            flush_sm_defer_mask(ctx, sm, s_i32, ds.mask, t);
+          } else if (t >= ds.min_until) {
+            flush_sm_defer_due(ctx, sm, s_i32, t);
+          }
+        }
+        if (t >= sm.earliest_phase1_cycle && sm.phase1_done_at != t) {
+          run_sm_phase1(ctx, sm, s_i32, t, ds.mask);
+          if (sm.retire_cycle <= t) {
+            flush_sm_defer_mask(ctx, sm, s_i32, ds.mask, t);
+            sm.next_cycle = t;
+            break;
+          }
+        }
+      }
+
+      sm.last_active_cycle = t;
+      const bool was_port_empty = sm.port.empty();
+      run_sm_phase5(ctx, sm, s_i32, t);
+
+      if (sm.pending_barrier_releases.empty() && sm.dirty_part_lo != uint64_t{0}) {
+        uint64_t cand = sm.dirty_part_lo;
+        bool deferred_any = false;
+        bool need_tok_rec = false;
+        while (cand != uint64_t{0}) {
+          const uint32_t pu = ctz64(cand);
+          cand &= (cand - uint64_t{1});
+          PartitionState& p = sm.partitions[pu];
+          if (p.frozen || p.hot.empty() || !p.use_sleep_mask || p.uniform_template_idx < 0) {
+            continue;
+          }
+          int64_t pu_until = p.pure_until;
+          if (pu_until == 0) {
+            continue;
+          }
+          if (pu_until < 0 ||
+              (p.pure_has_mem &&
+               (p.pure_port_ver != sm.port_state_ver || p.pure_outer_now != now))) {
+            pu_until = recompute_part_pure_until(ctx, sm, p, pu, now, t, kInfCycle);
+          }
+          if (pu_until > t + int64_t{1} && pu_until < kInfCycle) {
+            const uint64_t pbit = uint64_t{1} << pu;
+            ds.mask |= pbit;
+            ds.since[pu] = t;
+            ds.until[pu] = pu_until;
+            if (pu_until < ds.min_until) {
+              ds.min_until = pu_until;
+            }
+            ctx.clear_part_dirty(s_i32, static_cast<int32_t>(pu));
+            if (p.min_tok == sm.min_tok && sm.min_tok < kInfCycle) {
+              need_tok_rec = true;
+            }
+            deferred_any = true;
+          }
+        }
+        if (need_tok_rec) {
+          recompute_sm_tok_min(sm, ds.mask);
+        }
+        (void)deferred_any;
+      }
+
+      if (sm.dirty_part_lo != uint64_t{0} || !sm.wake_next_cycle_parts.empty()) {
+        if (!run_sm_phase6a(ctx, sm, s_i32, t, err)) {
+          if (t == now) {
+            return false;
+          }
+          flush_sm_defer_mask(ctx, sm, s_i32, ds.mask, t);
+          sm.pending_err = err;
+          sm.err_cycle = t;
+          sm.next_cycle = kInfCycle;
+          break;
+        }
+      }
+
+      if (!sm.port.empty() && was_port_empty) {
+        int64_t pw = std::max<int64_t>(t, static_cast<int64_t>(sm.port.retry_at));
+        pw = std::max<int64_t>(pw, sm.port.next_q / kDispatchQ16Scale);
+        schedule_port_wake(
+            su, sm, now, pw, sm_port_cycles, port_due_now_words, port_wheel, port_wake_heap);
+        if (t + min_l2_return_cycles < burst_limit) {
+          burst_limit = t + min_l2_return_cycles;
+        }
+      }
+
+      if (sm.any_retirable_flag) {
+        sm.any_retirable_flag = false;
+        flush_sm_defer_mask(ctx, sm, s_i32, ds.mask, t + int64_t{1});
+        sm.retire_cycle = std::min<int64_t>(sm.retire_cycle, t + int64_t{1});
+        sm.next_cycle = t + int64_t{1};
+        break;
+      }
+
+      if (!sm.memq_frozen_parts.empty()) {
+        const int64_t mql = compute_memq_list_limit(sm, mem_prof, now);
+        if (mql < burst_limit) {
+          burst_limit = mql;
+        }
+      }
+
+      const int64_t nxt = sm_next_local_cycle(sm, ctx.small_parts, t);
+      if (nxt == kInfCycle || nxt >= burst_limit) {
+        sm.next_cycle = nxt;
+        break;
+      }
+      if (!sm.port.empty() &&
+          (nxt > sm_port_cycles[su] ||
+           sm.port.queued_sectors() + worst_case_sm_sectors > mem_prof.sm_queue_sectors)) {
+        bool skip_ub = false;
+        if (nxt < sm.earliest_phase1_cycle && nxt < ds.min_until &&
+            sm.pending_barrier_releases.empty() && sm.unit_busy_mem_frozen_parts.empty()) {
+          int64_t n_live = 0;
+          const std::size_t np = sm.partitions.size();
+          for (std::size_t q = 0; q < np; ++q) {
+            if ((ds.mask & (uint64_t{1} << static_cast<uint32_t>(q))) != uint64_t{0}) {
+              continue;
+            }
+            const PartitionState& qp = sm.partitions[q];
+            if (qp.hot.empty() || (!qp.dirty && sm.part_wake_at[q] > nxt) ||
+                (!qp.pure_has_mem && qp.pure_until > nxt)) {
+              continue;
+            }
+            ++n_live;
+          }
+          const int64_t live_ub =
+              (n_live == 0)
+                  ? int64_t{0}
+                  : (((n_live - int64_t{1}) * profile.issue_per_partition +
+                      (profile.issue_per_partition + int64_t{1})) *
+                     max_plan_op_sectors);
+          if (sm.port.queued_sectors() + live_ub <= mem_prof.sm_queue_sectors) {
+            skip_ub = true;
+          }
+        }
+        if (!skip_ub) {
+          if (ds.mask != uint64_t{0}) {
+            if (!sm.pending_barrier_releases.empty()) {
+              flush_sm_defer_mask(ctx, sm, s_i32, ds.mask, nxt);
+            } else if (nxt >= ds.min_until) {
+              flush_sm_defer_due(ctx, sm, s_i32, nxt);
+            }
+          }
+          if (nxt >= sm.earliest_phase1_cycle && sm.phase1_done_at != nxt) {
+            run_sm_phase1(ctx, sm, s_i32, nxt, ds.mask);
+            if (sm.retire_cycle <= nxt) {
+              flush_sm_defer_mask(ctx, sm, s_i32, ds.mask, nxt);
+              sm.next_cycle = nxt;
+              break;
+            }
+          }
+          const int64_t ub_sec = sm_upper_bound_cycle_sectors(
+              sm, mem_prof, profile.issue_per_partition, max_tmpl_sectors,
+              max_plan_op_sectors, now, nxt, ds.mask,
+              mem_prof.sm_queue_sectors - sm.port.queued_sectors());
+          if (sm.port.queued_sectors() + ub_sec > mem_prof.sm_queue_sectors) {
+            sm.next_cycle = nxt;
+            break;
+          }
+        }
+      }
+      sm.next_cycle = nxt;
+      t = nxt;
+    }
+    return true;
+  }
+
+  if (sm.defer.mask != uint64_t{0}) {
+    flush_sm_defer_mask_and_deliver(ctx, sm, s_i32, sm.defer.mask, now, true);
+  }
 
   int64_t t = now;
   while (true) {
-    if (t > now && t >= sm.earliest_phase1_cycle) {
+    if (t > now && t >= sm.earliest_phase1_cycle && sm.phase1_done_at != t) {
       run_sm_phase1(ctx, sm, s_i32, t);
       if (sm.retire_cycle <= t) {
         sm.next_cycle = t;
         break;
+      }
+    }
+    if (can_ever_burst && ctx.small_parts && sm.pending_barrier_releases.empty() &&
+        t < burst_limit - int64_t{1} && t < sm.next_heap_cycle - int64_t{1}) {
+      const int64_t jumped_to = try_run_sm_pure_window(ctx, sm, s_i32, now, burst_limit, t);
+      if (jumped_to > t) {
+        if (jumped_to >= burst_limit) {
+          sm.next_cycle = sm_next_local_cycle(sm, ctx.small_parts, jumped_to - int64_t{1});
+          break;
+        }
+        if (!sm.port.empty() &&
+            (jumped_to > sm_port_cycles[su] ||
+             sm.port.queued_sectors() + worst_case_sm_sectors > mem_prof.sm_queue_sectors)) {
+          if (jumped_to >= sm.earliest_phase1_cycle && sm.phase1_done_at != jumped_to) {
+            run_sm_phase1(ctx, sm, s_i32, jumped_to);
+            if (sm.retire_cycle <= jumped_to) {
+              sm.next_cycle = jumped_to;
+              break;
+            }
+          }
+          const int64_t ub_sec = sm_upper_bound_cycle_sectors(
+              sm, mem_prof, profile.issue_per_partition, max_tmpl_sectors,
+              max_plan_op_sectors, now, jumped_to);
+          if (sm.port.queued_sectors() + ub_sec > mem_prof.sm_queue_sectors) {
+            sm.next_cycle = sm_next_local_cycle(sm, ctx.small_parts, jumped_to - int64_t{1});
+            break;
+          }
+        }
+        t = jumped_to;
+        continue;
       }
     }
     sm.last_active_cycle = t;
@@ -3601,16 +6519,30 @@ bool run_sm_burst(EngineContext& ctx,
       break;
     }
 
+    if (can_ever_burst && !sm.memq_frozen_parts.empty()) {
+      const int64_t mql = compute_memq_list_limit(sm, mem_prof, now);
+      if (mql < burst_limit) {
+        burst_limit = mql;
+      }
+    }
+
     const int64_t nxt = sm_next_local_cycle(sm, ctx.small_parts, t);
     sm.next_cycle = nxt;
-    if (!can_ever_burst || nxt == kInfCycle || nxt >= burst_limit ||
-        !sm.memq_frozen_parts.empty() || !sm.unit_busy_mem_frozen_parts.empty()) {
+    if (!can_ever_burst || nxt == kInfCycle || nxt >= burst_limit) {
       break;
     }
     if (!sm.port.empty() &&
-        sm.port.queued_sectors() + worst_case_sm_sectors > mem_prof.sm_queue_sectors) {
+        (nxt > sm_port_cycles[su] ||
+         sm.port.queued_sectors() + worst_case_sm_sectors > mem_prof.sm_queue_sectors)) {
+      if (nxt >= sm.earliest_phase1_cycle && sm.phase1_done_at != nxt) {
+        run_sm_phase1(ctx, sm, s_i32, nxt);
+        if (sm.retire_cycle <= nxt) {
+          sm.next_cycle = nxt;
+          break;
+        }
+      }
       const int64_t ub_sec = sm_upper_bound_cycle_sectors(
-          sm, profile.issue_per_partition, max_tmpl_sectors, max_plan_op_sectors, nxt);
+          sm, mem_prof, profile.issue_per_partition, max_tmpl_sectors, max_plan_op_sectors, now, nxt);
       if (sm.port.queued_sectors() + ub_sec > mem_prof.sm_queue_sectors) {
         break;
       }
@@ -3667,10 +6599,18 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     const std::vector<OpSpec>& ops = tmpl.ops;
     std::vector<HotOp>& hops = hot_ops_by_tmpl[t];
     hops.resize(ops.size());
+    std::vector<int32_t> op_boundary(ops.size(), 0);
+    std::vector<int32_t> loop_ends;
     for (const RoleSpec& role : tmpl.roles) {
       const bool use_mask = (role.token_slots <= 64);
       const std::size_t end_op = static_cast<std::size_t>(role.first_op + role.op_count);
+      loop_ends.clear();
       for (std::size_t i = static_cast<std::size_t>(role.first_op); i < end_op; ++i) {
+        while (!loop_ends.empty() && static_cast<int32_t>(i) >= loop_ends.back()) {
+          loop_ends.pop_back();
+        }
+        op_boundary[i] =
+            loop_ends.empty() ? static_cast<int32_t>(end_op) : loop_ends.back();
         const OpSpec& op = ops[i];
         HotOp& h = hops[i];
         h.kind = op.kind;
@@ -3684,6 +6624,10 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         h.c = static_cast<int32_t>(op.c);
         if (op.kind == OpKind::Loop) {
           h.has_deps = uint8_t{0};
+          if (op.b > 0) {
+            h.loop_end = static_cast<int32_t>(i) + int32_t{1} + static_cast<int32_t>(op.b);
+            loop_ends.push_back(h.loop_end);
+          }
           if (use_mask) {
             uint64_t bmask = 0;
             for (int32_t slot : op.body_slots) {
@@ -3705,6 +6649,11 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
           h.has_deps = uint8_t{2};
           h.deps_mask = uint64_t{0};
         }
+        h.pure_issue = (use_mask && op.kind == OpKind::Issue &&
+                        plan.units[static_cast<std::size_t>(op.a)].scope == UnitScope::Partition &&
+                        plan.units[static_cast<std::size_t>(op.a)].count == 1)
+                           ? uint8_t{1}
+                           : uint8_t{0};
         const int64_t sec_ub = compute_op_max_sectors(plan, op);
         h.max_sectors = static_cast<uint8_t>(sec_ub);
         if (sec_ub > max_tmpl_sectors[t]) {
@@ -3714,6 +6663,65 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
           max_plan_op_sectors = sec_ub;
         }
       }
+      for (std::size_t idx_rev = end_op; idx_rev > static_cast<std::size_t>(role.first_op);
+           --idx_rev) {
+        const std::size_t i = idx_rev - std::size_t{1};
+        HotOp& h = hops[i];
+        if (h.kind == OpKind::Loop && h.b > 0) {
+          const RangeLbResult b0 =
+              compute_range_lb(ops, hops, plan.units, static_cast<int32_t>(i) + int32_t{1}, h.loop_end, false);
+          const RangeLbResult b1 =
+              compute_range_lb(ops, hops, plan.units, static_cast<int32_t>(i) + int32_t{1}, h.loop_end, true);
+          h.loop_body_ext[0] = b0.hit_ext ? uint8_t{1} : uint8_t{0};
+          h.loop_body_post[0] = b0.post_out ? uint8_t{1} : uint8_t{0};
+          h.loop_body_cyc[0] = b0.cyc;
+          h.loop_body_ext[1] = b1.hit_ext ? uint8_t{1} : uint8_t{0};
+          h.loop_body_post[1] = b1.post_out ? uint8_t{1} : uint8_t{0};
+          h.loop_body_cyc[1] = b1.cyc;
+          const RangeLbResult a0 =
+              compute_range_lb(ops, hops, plan.units, h.loop_end, op_boundary[i], false);
+          const RangeLbResult a1 =
+              compute_range_lb(ops, hops, plan.units, h.loop_end, op_boundary[i], true);
+          h.loop_after_ext[0] = a0.hit_ext ? uint8_t{1} : uint8_t{0};
+          h.loop_after_post[0] = a0.post_out ? uint8_t{1} : uint8_t{0};
+          h.loop_after_cyc[0] = a0.cyc;
+          h.loop_after_ext[1] = a1.hit_ext ? uint8_t{1} : uint8_t{0};
+          h.loop_after_post[1] = a1.post_out ? uint8_t{1} : uint8_t{0};
+          h.loop_after_cyc[1] = a1.cyc;
+          const ZcUbResult zb =
+              compute_range_zc_ub(ops, hops, static_cast<int32_t>(i) + int32_t{1}, h.loop_end);
+          h.loop_zc_body_sec = zb.max_sec;
+          h.loop_zc_body_reach = zb.reach_end ? uint8_t{1} : uint8_t{0};
+          const ZcUbResult za = compute_range_zc_ub(ops, hops, h.loop_end, op_boundary[i]);
+          h.loop_zc_after_sec = za.max_sec;
+          h.loop_zc_after_reach = za.reach_end ? uint8_t{1} : uint8_t{0};
+        }
+        const ZcUbResult zcur =
+            compute_range_zc_ub(ops, hops, static_cast<int32_t>(i), op_boundary[i]);
+        h.zc_exec_sec = zcur.max_sec;
+        h.zc_reach_end = zcur.reach_end ? uint8_t{1} : uint8_t{0};
+        if (h.pure_issue != 0 && h.has_deps <= uint8_t{1}) {
+          const RangeLbResult af = compute_range_lb(
+              ops, hops, plan.units, static_cast<int32_t>(i) + int32_t{1}, op_boundary[i], true);
+          h.lb_hit_ext = af.hit_ext ? uint8_t{1} : uint8_t{0};
+          h.lb_end_post = af.post_out ? uint8_t{1} : uint8_t{0};
+          h.lb_after_fin = af.cyc;
+          h.is_terminal_pure = (af.hit_ext && af.cyc == 0) ? uint8_t{1} : uint8_t{0};
+        } else if (use_mask && h.kind == OpKind::Wait && h.has_deps <= uint8_t{1}) {
+          const RangeLbResult aw = compute_range_lb(
+              ops, hops, plan.units, static_cast<int32_t>(i) + int32_t{1}, op_boundary[i], false);
+          h.lb_hit_ext = aw.hit_ext ? uint8_t{1} : uint8_t{0};
+          h.lb_end_post = aw.post_out ? uint8_t{1} : uint8_t{0};
+          h.lb_after_fin = aw.cyc;
+        }
+      }
+    }
+  }
+  bool has_sm_scoped_units = false;
+  for (const UnitSpec& u : plan.units) {
+    if (u.scope == UnitScope::Sm) {
+      has_sm_scoped_units = true;
+      break;
     }
   }
   const int64_t min_l2_return_cycles = mem_prof.rop_cycles + mem_prof.return_cycles + int64_t{1};
@@ -3756,7 +6764,6 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     sm.part_regs_used.assign(static_cast<std::size_t>(profile.partitions), 0);
     sm.pending_part_regs_return.assign(static_cast<std::size_t>(profile.partitions), 0);
     sm.part_wake_at.assign(static_cast<std::size_t>(profile.partitions), kInfCycle);
-    sm.tok_heap.reserve(std::size_t{64});
     sm.panel_heap.reserve(std::size_t{32});
     sm.partitions.resize(static_cast<std::size_t>(profile.partitions));
     if (!small_parts) {
@@ -3781,6 +6788,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
     sm.unit_pool.assign(total_insts, 0);
     for (int64_t p = 0; p < profile.partitions; ++p) {
       PartitionState& part = sm.partitions[static_cast<std::size_t>(p)];
+      part.toks.reserve(std::size_t{16});
       part.unit_refs.resize(num_units);
       for (std::size_t u = 0; u < num_units; ++u) {
         const UnitSpec& unit = plan.units[u];
@@ -3845,6 +6853,8 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
       mem_op_pool,
       free_mem_op_ids,
       small_parts,
+      has_sm_scoped_units,
+      {},
   };
 
   const int64_t earliest_launch = plan.graph_launch ? profile.graph_launch_cycles : int64_t{0};
@@ -3884,9 +6894,18 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         m &= (m - uint64_t{1});
         const std::size_t su = (wi << 6) + static_cast<std::size_t>(bit);
         SmState& sm = sms[su];
+        if (sm.defer.mask != uint64_t{0}) {
+          const int32_t su_i32 = static_cast<int32_t>(su);
+          if (!sm.pending_barrier_releases.empty() ||
+              sm.retire_cycle <= now || sm.err_cycle <= now) {
+            flush_sm_defer_mask(ctx, sm, su_i32, sm.defer.mask, now);
+          } else if (now >= sm.defer.min_until) {
+            flush_sm_defer_due(ctx, sm, su_i32, now);
+          }
+        }
         if (sm.next_cycle == now && sm.phase1_done_at != now) {
           if (now >= sm.earliest_phase1_cycle) {
-            run_sm_phase1(ctx, sm, static_cast<int32_t>(su), now);
+            run_sm_phase1(ctx, sm, static_cast<int32_t>(su), now, sm.defer.mask);
           } else {
             sm.phase1_done_at = now;
           }
@@ -4016,6 +7035,9 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
         const int32_t chosen_sm_i32 = static_cast<int32_t>(chosen_sm);
         const std::size_t chosen_su = static_cast<std::size_t>(chosen_sm);
         SmState& sm = sms[chosen_su];
+        if (sm.defer.mask != uint64_t{0}) {
+          flush_sm_defer_mask_and_deliver(ctx, sm, chosen_sm_i32, sm.defer.mask, now, true);
+        }
         sm.blocks_used += 1;
         sm.warps_used += tmpl.occupancy.warps_per_cta;
         sm.smem_used += tmpl.occupancy.smem_per_cta;
@@ -4093,10 +7115,12 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
           while (pm != uint64_t{0}) {
             const uint32_t p = ctz64(pm);
             pm &= (pm - uint64_t{1});
+            sm.partitions[p].pure_until = -1;
             ctx.set_part_dirty(chosen_sm_i32, static_cast<int32_t>(p));
           }
         } else {
           for (uint32_t p : cta->used_parts_large) {
+            sm.partitions[p].pure_until = -1;
             ctx.set_part_dirty(chosen_sm_i32, static_cast<int32_t>(p));
           }
         }
@@ -4247,7 +7271,7 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
 
         while (!port.empty() && port.front().push_cycle <= now && now_u >= port.retry_at &&
                port.next_q < cycle_end_q) {
-          const PortSector front = port.front();
+          const PortSector& front = port.front();
           const memory::Answer ans =
               l2.access(now_u, front.addr, front.is_write, front.write_mask);
           if (ans.outcome == memory::Outcome::Retry) {
@@ -4296,8 +7320,11 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
                                        mop.panel_slot,
                                        mop.gen});
             } else {
-              push_sm_token(
-                  sm, TokenEvent{ev_cycle, mop.cta, mop.warp_idx, mop.slot, mop.gen});
+              const int32_t mpart_idx = mop.part_idx;
+              push_part_token(sm,
+                              sm.partitions[static_cast<std::size_t>(mpart_idx)],
+                              mpart_idx,
+                              TokenEvent{ev_cycle, mop.cta, mop.warp_idx, mop.slot, mop.gen});
             }
             if (ev_cycle < sm.next_cycle) {
               sm.next_cycle = ev_cycle;
@@ -4307,6 +7334,9 @@ bool run_engine(const LoweredPlan& plan, EngineOutput& out, std::string& err) {
           }
 
           port.pop_front();
+        }
+        if (sm_accepted) {
+          ++sm.port_state_ver;
         }
 
         if (port.empty()) {

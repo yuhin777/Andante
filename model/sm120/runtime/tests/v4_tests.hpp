@@ -1838,6 +1838,227 @@ inline void run_v4_tests(int& failures) {
       check_true(sc_o_err.find("oracle cp_async panel ownership violation") != std::string::npos,
                  "oracle same-cycle cp_async error: " + sc_o_err);
     }
+
+    // 5i: Empty-partition pending token retirement inside try_run_sm_pure_window (SM-scoped unit active).
+    {
+      const std::string empty_part_tok_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 2 32 128 2 4 1024 64 128 16384 16384 0 128 2 0 0 65536 1 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 5 5 0 65536 16384 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 2\nunit 1 1 1 2\nunit 0 1 1 2\n"
+          "arrays 0\nbuffers 1\nbuffer 0 4096\n"
+          "templates 1\ntemplate 64 1 0 0 0 2 3\nrole 1 0 1\nrole 1 1 2\n"
+          "op 5 0 0 -1 0 0\nmem 16 0 2 0 0 64 0 0 0\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 0 0 20 -1 0 0\n"
+          "grids 1\ngrid 0 0 3 0\nend\n";
+      const LoweredPlan ep_plan =
+          must_parse_dir(empty_part_tok_txt, dir_str, "empty partition min_tok pure window");
+      EngineOutput ep_out;
+      check_true(run_engine(ep_plan, ep_out, err), err);
+      verify_v4_oracle(ep_plan, ep_out, "empty_part_min_tok_pure_window");
+    }
+
+    // 5j (Finding #1): Frozen partition containing non-pure UnitBusyIssue warp (unit.count == 2)
+    // thawed inside flush_pure_partition when sm.part_wake_at[pu] < t1.
+    {
+      const std::string unit2_thaw_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 3 65536 0 131072 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 5\n"
+          "unit 0 2 15 15\nunit 0 1 2 2\nunit 0 1 1 1\nunit 1 1 1 1\nunit 0 1 5 5\n"
+          "arrays 0\nbuffers 1\nbuffer 0 4096\n"
+          "templates 1\ntemplate 96 32 0 0 0 3 8\nrole 1 0 3\nrole 1 3 2\nrole 1 5 3\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 0 4 2 -1 0 0\n"
+          "op 0 2 10 -1 0 0\n"
+          "op 4 2 0 0 0 0\nmem 4 0 2 0 0 0 32 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 0 1 2 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan u2_plan = must_parse_dir(unit2_thaw_txt, dir_str, "unit.count==2 frozen thaw");
+      EngineOutput u2_out;
+      check_true(run_engine(u2_plan, u2_out, err), err);
+      verify_v4_oracle(u2_plan, u2_out, "unit_count_2_frozen_thaw");
+    }
+
+    // 5k (Finding #2): Mid-Phase-6a flush_sm_defer_mask on p > warp.partition with ev.cycle == now TokenEvent.
+    // 6-warp placement: W0,W2,W4->p0; W1,W3,W5->p1. p1 defers at t=3 with W1 stalled MemoryQueue CpAsync(slot 1),
+    // W3 sleeping on ev.cycle=7 TokenEvent, W5 issuing pure Issue; at t=7 W0 commits slot 0 mid-Phase-6a,
+    // flushing p1 and delivering ev.cycle=7!
+    {
+      const std::string mid_defer_tok_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 2 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 1 65536 0 131072 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 4\n"
+          "unit 0 1 2 2\nunit 0 1 7 7\nunit 0 1 1 6\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 1\nbuffer 0 4096\n"
+          "templates 1\ntemplate 192 32 0 0 2 6 16\n"
+          "role 1 0 5\nrole 1 5 6\nrole 1 11 1\nrole 1 12 3\nrole 1 15 0\nrole 1 15 1\n"
+          // Role 0 (W0 -> p0): unit 1 (iv=7,lat=7) b=2 -> finishes at t=7 -> panel_commit(0) at t=7.
+          "op 0 1 2 -1 0 0\n"
+          "op 7 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 8 1 1 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 9 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 10 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          // Role 1 (W1 -> p1): unit 0 (iv=2,lat=2) b=1 at t=0 -> busy t=1 -> CpAsync(slot 1, 6 sectors) at t=2 (memq).
+          "op 0 0 1 -1 0 0\n"
+          "op 7 0 0 -1 0 0\nslot 1 0 -1 0 1\n"
+          "op 6 0 0 -1 0 0\nmem 192 0 1 256 0 0 0 0 0\nslot 1 0 -1 0 1\n"
+          "op 8 1 1 -1 0 0\nslot 1 0 -1 0 1\n"
+          "op 9 0 0 -1 0 0\nslot 1 0 -1 0 1\n"
+          "op 10 0 0 -1 0 0\nslot 1 0 -1 0 1\n"
+          // Role 2 (W2 -> p0): Load 32 sectors at t=1 (slot busy from W0 at t=0).
+          "op 4 3 0 -1 0 0\nmem 4 0 32 0 0 0 32 0 0\n"
+          // Role 3 (W3 -> p1): unit 2 (iv=1,lat=6) b=1 c=0 at t=1 -> ev.cycle=7 -> Wait(0) -> Issue(unit 0, b=3).
+          "op 0 2 1 0 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 0 0 3 -1 0 0\n"
+          // Role 4 (W4 -> p0): empty.
+          // Role 5 (W5 -> p1): pure chain b=10 on unit 3 (iv=1): grants at t=2 (keeps p1 unfrozen so p1 defers at t=3).
+          "op 0 3 10 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan md_plan = must_parse_dir(mid_defer_tok_txt, dir_str, "mid-phase6a defer due token");
+      EngineOutput md_out;
+      check_true(run_engine(md_plan, md_out, err), err);
+      verify_v4_oracle(md_plan, md_out, "mid_phase6a_defer_due_token");
+    }
+
+    // 5l (Finding #3): run_pure_part_2 inner loops with spilled part.toks (vis_at < lw.tok_at).
+    {
+      // Subcase A: shared_cp inner continuation (unit 1 shared after W0 transitions unit 0 -> unit 1).
+      const std::string rp2_shared_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 1 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 65536 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 2\nunit 0 1 1 8\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 0\n"
+          "templates 1\ntemplate 64 32 0 0 0 2 7\nrole 1 0 6\nrole 1 6 1\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 0 0 1 0 0 0\n"
+          "op 0 1 1 1 0 0\n"
+          "op 0 1 12 -1 0 0\n"
+          "op 1 0 0 -1 0 1 1\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 0 1 20 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan rp2_s_plan = must_parse_dir(rp2_shared_txt, dir_str, "run_pure_part_2 shared_cp spill");
+      EngineOutput rp2_s_out;
+      check_true(run_engine(rp2_s_plan, rp2_s_out, err), err);
+      verify_v4_oracle(rp2_s_plan, rp2_s_out, "run_pure_part_2_shared_cp_spill");
+
+      // Subcase B: diff_cp single-ready & dual-ready continuations (W0 switches unit 0 -> unit 1, W1 on unit 2).
+      const std::string rp2_diff_single_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 1 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 65536 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 3\nunit 0 1 1 8\nunit 0 1 1 1\nunit 0 1 4 4\n"
+          "arrays 0\nbuffers 0\n"
+          "templates 1\ntemplate 64 32 0 0 0 2 7\nrole 1 0 6\nrole 1 6 1\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 0 0 1 0 0 0\n"
+          "op 0 1 1 1 0 0\n"
+          "op 0 1 12 -1 0 0\n"
+          "op 1 0 0 -1 0 1 1\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 0 2 6 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan rp2_ds_plan = must_parse_dir(rp2_diff_single_txt, dir_str, "run_pure_part_2 diff_cp single spill");
+      EngineOutput rp2_ds_out;
+      check_true(run_engine(rp2_ds_plan, rp2_ds_out, err), err);
+      verify_v4_oracle(rp2_ds_plan, rp2_ds_out, "run_pure_part_2_diff_single_spill");
+
+      const std::string rp2_diff_dual_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 1 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 1 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 65536 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 3\nunit 0 1 1 8\nunit 0 1 1 1\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 0\n"
+          "templates 1\ntemplate 64 32 0 0 0 2 7\nrole 1 0 6\nrole 1 6 1\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 0 0 1 0 0 0\n"
+          "op 0 1 1 1 0 0\n"
+          "op 0 1 12 -1 0 0\n"
+          "op 1 0 0 -1 0 1 1\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 0 2 20 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan rp2_dd_plan = must_parse_dir(rp2_diff_dual_txt, dir_str, "run_pure_part_2 diff_cp dual spill");
+      EngineOutput rp2_dd_out;
+      check_true(run_engine(rp2_dd_plan, rp2_dd_out, err), err);
+      verify_v4_oracle(rp2_dd_plan, rp2_dd_out, "run_pure_part_2_diff_dual_spill");
+    }
+
+    // 5m (Finding #4): 64-warp partition use_sleep_mask waking from DepTok, plus partitions > 64.
+    {
+      const std::string w64_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 1 32 2048 1 64 65536 255 256 102400 98304 0 128 16 0 0 65536 64 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 65536 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 2\nunit 0 1 1 5\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 0\n"
+          "templates 1\ntemplate 2048 8 0 0 0 2 4\nrole 1 0 1\nrole 63 1 3\n"
+          "op 0 1 20 -1 0 0\n"
+          "op 0 0 1 0 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 0 1 3 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan w64_plan = must_parse_dir(w64_txt, dir_str, "64-warp partition DepTok wake");
+      EngineOutput w64_out;
+      check_true(run_engine(w64_plan, w64_out, err), err);
+      verify_v4_oracle(w64_plan, w64_out, "warp64_deptok_wake");
+
+      const std::string p68_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 68 32 2176 1 68 17408 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 1 65536 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 1\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 1\nbuffer 0 256\n"
+          "templates 1\ntemplate 2176 8 0 0 0 1 3\nrole 68 0 3\n"
+          "op 4 0 0 0 0 0\nmem 4 0 1 0 0 0 0 0 0\n"
+          "op 1 0 0 -1 0 1 0\n"
+          "op 0 0 2 -1 0 0\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan p68_plan = must_parse_dir(p68_txt, dir_str, "partitions=68 > 64");
+      EngineOutput p68_out;
+      check_true(run_engine(p68_plan, p68_out, err), err);
+      verify_v4_oracle(p68_plan, p68_out, "partitions_gt_64");
+    }
+
+    // 5n (Finding #5): UnitBusy CpAsync frozen partition waking on PanelEvent::Commit.
+    {
+      const std::string ub_cp_wake_txt =
+          "andante.sm120.lowered.v4\n"
+          "profile 1000 1 4 32 1024 8 32 65536 255 256 102400 98304 0 128 16 0 0 65536 1 0 0 0 0\n"
+          "memory 1000 1 4 4 8 4 16 0 1 0 0 65536 0 65536 0 32 4 1 256 0 0\n"
+          "interval 0\nunits 2\nunit 1 1 10 10\nunit 0 1 1 1\n"
+          "arrays 0\nbuffers 1\nbuffer 0 256\n"
+          "templates 1\ntemplate 96 32 0 0 2 3 8\nrole 1 0 4\nrole 1 4 2\nrole 1 6 2\n"
+          "op 0 0 1 -1 0 0\n"
+          "op 0 1 3 -1 0 0\n"
+          "op 8 1 1 -1 0 0\nslot 1 0 -1 0 1\n"
+          "op 8 1 1 -1 0 0\nslot 1 0 -1 0 1\n"
+          "op 7 0 0 -1 0 0\nslot 0 0 -1 0 1\n"
+          "op 6 0 0 -1 0 0\nmem 64 0 1 0 0 0 0 0 0\nslot 0 0 -1 0 1\n"
+          "op 0 1 1 -1 0 0\n"
+          "op 8 1 1 -1 0 0\nslot 0 0 -1 0 1\n"
+          "grids 1\ngrid 0 0 1 0\nend\n";
+      const LoweredPlan ub_plan = must_parse_dir(ub_cp_wake_txt, dir_str, "UnitBusy CpAsync frozen Commit wake");
+      EngineOutput ub_out;
+      std::string ub_err;
+      check_true(!run_engine(ub_plan, ub_out, ub_err), "UnitBusy CpAsync woken by Commit fails");
+      check_true(ub_err.find("role 1 op 5: cp_async panel slot 0 not owned for writing") != std::string::npos,
+                 "UnitBusy CpAsync woken at Commit cycle fails before role 0 double-commit: " + ub_err);
+      std::string ub_o_err;
+      check_true(!detail::run_v4_cycle_stepped_oracle(ub_plan, ub_out, ub_o_err),
+                 "oracle UnitBusy CpAsync fails");
+      check_true(ub_o_err.find("oracle cp_async panel ownership violation") != std::string::npos,
+                 "oracle UnitBusy CpAsync error: " + ub_o_err);
+    }
   }
 }
 
