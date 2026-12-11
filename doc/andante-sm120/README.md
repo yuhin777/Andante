@@ -1,30 +1,30 @@
-# Software-tiled indexing for RTX 5090
+# An asynchronous sparse-attention indexer inside SM120
 
-This proposal adds a warp-accessible reduction and selection unit to each SM. The kernel retains its native matrix multiply, its choice of query and key tiles, its quantization and its cache layout. Software gives the unit completed dot-product fragments and the row to which they belong, or supplies final FP32 scores. The unit returns exact local winners. The existing sparse attention kernel consumes the published logical IDs after any required merge and address mapping.
+Give each SM an independently issued path from packed index queries and keys to exact selected IDs. Native warps still run projections, selected-KV gathers, attention and the rest of the model. Once software submits a ready query tile, the indexer fetches its operands, computes scores, reduces heads and maintains winners without issuing another warp instruction per candidate. Its dot array, operand buffers, accumulators and selector are additions to the SM. A native warp can issue even the same low-precision MMA format while the indexer is busy.
+
+For one query, the last eligible key can displace the current Kth winner. Attention that reads the selected KV therefore depends on completion of that query's ranking. In cached prefill the next query tile's index Q and the causally visible part of its key cache can already be available. Submit that tile while native warps consume the preceding tile. Independent requests provide the same opportunity in decode. The first list, the last attention output and any period with no ready successor remain visible in elapsed time.
 
 ```mermaid
-flowchart LR
-    QK["Native query and key tiles"] --> MMA["Warp-issued Tensor Core MMA"]
-    MMA -->|"FP32 fragments via fold8"| Fold["Per-query weighted sum or maximum"]
-    MMA --> SW["Native scoring epilogue"]
-    SW -->|"FP32 scores via score16"| Select["Per-query exact Top-K"]
-    Fold --> Select
-    Select -->|"Scores and IDs via read16"| Merge["Warp readout and optional shard merge"]
-    Merge --> Publish["Publish complete list"]
-    Publish --> Attention["Map IDs, gather KV, run attention"]
+flowchart TD
+    Ready["Published index Q, keys and scales"] --> Issue["Submit ready row tile"]
+    Issue --> Scan["Private fetch, dot and reduction"]
+    Scan --> Rank["Exact Top-K and list publication"]
+    Rank --> Gather["Native selected-KV gather"]
+    Main["Main query and layer-local KV ready"] --> Gather
+    Gather --> Attn["Native attention output"]
+    Mem["Shared translation, L2, fabric and DRAM"] --> Scan
+    Mem --> Gather
 ```
 
-On one SM the same native `m16n8k64` can score a 32-head or 64-head query in four or eight eight-column fragments, respectively, with two K steps per fragment for D128. A kernel can also tile more queries or divide the history across CTAs. It identifies each logical query separately at reduction and selection. Two 32-head queries sharing keys produce two independently masked score streams and two independent lists. Native FP8 scoring and NVFP4 scoring use their own instructions, scales and epilogues. [Native FlashInfer query tiling](https://github.com/flashinfer-ai/flashinfer/blob/7ac8e6a88583dbb9ca027ba25e1787a8305cfd08/flashinfer/experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh#L939-L946)
+In an ideal two-stage pipeline, let `I` be the time to produce a usable ID list and `A` the time to gather and attend. For `N` equal, ready tiles with independent service, elapsed time is `I + A + (N − 1) max(I,A)`. With one tile there is no next-tile overlap. With many tiles the slower stage sets the output interval. Hardware can separately shorten `I` and relieve native resource pressure. The complete speedup uses the fastest legal native schedule, including its own fusion, overlap and prefetch. [Bounds and comparison arms](evaluation.md)
 
-| Design question | Contract |
+**What can be guaranteed.** An augmented SM that can execute every stock schedule at the same clock, capacity and service rates, with a cost-free native bypass, has an optimum at least as fast as the stock optimum. An enabled schedule can still lose time to shared bandwidth, cache eviction, dispatch, reduced reuse or a lower clock at the same board power. Software chooses between the original native graph and hardware schedules before allocating offload resources. Claims of improvement require elapsed time through the last output.
+
+| Design decision | Contract |
 | --- | --- |
-| Which work can a kernel submit, and when may attention consume it? | [Warp operations, exact merging and publication](programming-model.md) |
-| What state and bandwidth does one SM need? | [Fragment reduction, winner storage and service](datapath.md) |
-| Which precision, candidate unit and output does each model require? | [Six primary workloads and the V4 CSA reference](workloads.md) |
-| How can a speedup be attributed to hardware, tiling or overlap? | [Matched baselines and acceptance tests](evaluation.md) |
+| How much compute, local storage and memory service does the producer need? | [Datapath, selector and sizing example](datapath.md) |
+| Who owns a row, and when can another SM read or reuse it? | [Submission, scheduling and publication](programming-model.md) |
+| What must each model score, select and consume? | [Six primary workloads, the CSA reference and controls](workloads.md) |
+| How close can software get to the ceiling? | [Finite schedules, resource bounds and acceptance tests](evaluation.md) |
 
-### Relationship to the V4 CSA design
-
-The earlier `idx.submit` describes one autonomous 64-head CSA scan with a private key path, Top512 and a wave-wide handoff. The proposed `pidx.*` interface uses native warp issue for scoring, explicitly delimits each query's reduction, supports selection budgets through 2,048 and publishes each finished list through ordinary CUDA synchronization. The reducer and heap can progress alongside other warp work. Scoring and attention now compete for native MMA issue as well as device memory. Measure the cost of giving up the autonomous scoring path on V4 alongside any gains on the other workloads.
-
-The checked-in CSA model and simulator target retain the older interface. Its timing results and service guarantees apply to that profile. The programmable operations, storage budgets and evaluation plan are proposed work. The stock GPU path remains available to the dispatcher on every workload. [CSA machine specification](rtx5090.md) · [CSA simulator interface](supported_ptx.md) · [CSA timing analysis](analysis.md) · [Existing hybrid model](../../model/hybrid/workloads/csa/README.md)
+This is a proposed SM120 extension. The earlier warp-fed reducer provides a partial-offload comparison because its scorer consumes native MMA issue. The separate, fixed 64-head V4 CSA simulator profile uses its own issue, storage and wave protocol. Its service times apply to that profile. [Warp-fed proposal at its original revision](https://github.com/yuhin777/Andante/blob/c37d57839b579dbeea6855f30ffdd1fc169c074e/doc/andante-sm120/README.md) · [V4 CSA design](rtx5090.md) · [Simulator interface](supported_ptx.md) · [Model scope](../../model/hybrid/workloads/csa/README.md)
