@@ -46,7 +46,7 @@ writeback and exclude operand preparation and full-operator timing.
   with ReLU, odd products, fused even terms, four partial sums and a final tree.
 - `softmax` normalizes eight rows of eight logits, one row per lane. The
   spread is below ln(2)/2, so the range exponent is zero. The code subtracts
-  the maximum, interleaves the [degree-seven polynomial](../../../../integration/vortex/msa/stable_exp.h),
+  the maximum, interleaves the [degree-seven polynomial](../csa/stable_exp.h),
   sums the exponentials, divides once and scales each output.
 
 The checker replays each warp in order, uses libm `fmaf` for fused results,

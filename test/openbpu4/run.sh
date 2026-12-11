@@ -14,7 +14,7 @@ mkdir -p "$build"
 build=$(cd "$build" && pwd)
 python3 "$here/kernel.py" "$mode" "$build"
 cd "$here/../.."
-sources=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv" integration/openbpu4/msa/result_monitor.sv)
+sources=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv")
 "${VERILATOR:-verilator}" --binary --timing -Wno-fatal -Wno-PINMISSING \
   --top-module kernel_tb --Mdir "$build/obj" -j "${JOBS:-4}" \
   -y "$generated" "$rtl" "${sources[@]}" "$here/kernel_tb.sv"
@@ -23,7 +23,7 @@ run_kernel() {
   local args=("+image=$case_dir/kernel.hex")
   if [[ $scenario == dxa || $scenario == barrier ]]; then args+=(+trace_phases); fi
   if [[ $scenario == dma || $scenario == dxa || $scenario == tmem-a || $scenario == barrier ]]; then args+=(+trace_dma); fi
-  if [[ $scenario == integrated ]]; then args+=(+msa_trace +trace_lsu); fi
+  if [[ $scenario == integrated ]]; then args+=(+trace_lsu); fi
   if [[ -e "$case_dir/dram.hex" ]]; then args+=("+dram=$case_dir/dram.hex"); fi
   # Chisel prints to stderr and the SV monitors print to stdout. Redirect
   # separately so a buffered flush cannot split another monitor's trace line.

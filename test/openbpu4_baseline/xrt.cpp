@@ -1,9 +1,8 @@
-// Boot both E14 arms through the packaged kernel's AXI pins, without a reset
-// between images. The host checker consumes the entire drained DDR aperture.
+// Boot the smoke image through the packaged kernel's AXI pins. The host
+// checker compares the complete drained DDR dump against cluster simulation.
 #include "Vopenbpu4_xrt.h"
 #include "../../integration/openbpu4/baseline/u250/registers.h"
 #include <array>
-#include <bitset>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -32,7 +31,6 @@ void load(Bytes& bytes, const std::string& path) {
 class Host {
     Vopenbpu4_xrt d;
     Bytes code = Bytes(32768), ddr = Bytes(16 << 20);
-    std::array<std::bitset<192>, 2> written;
     unsigned tick = 0, preload = 0, reads = 0, writes = 0;
     bool aw = false, w = false;
     uint64_t address = 0, mask = 0;
@@ -75,12 +73,7 @@ class Host {
         }
         if (aw && w) {
             for (unsigned i = 0; i < 64; ++i) {
-                if (!(mask >> i & 1)) continue;
-                const auto c = (address - 0x800000) >> 20;
-                const auto pos = (address & 0xfffff) + i;
-                check(c < 2 && pos < 192 && !written[c][pos], "Stray or repeated output byte");
-                written[c].set(pos);
-                ddr[address + i] = line[i];
+                if (mask >> i & 1) ddr[address + i] = line[i];
             }
             aw = w = false;
             response = tick + 7;
@@ -148,61 +141,44 @@ class Host {
         check(read64(offset) == value, "Configuration readback mismatch");
     }
 
-    void counters(unsigned c, bool diag, uint64_t elapsed) {
-        const unsigned baseline[] = {1,49,652,326,48,2048,3072,2560,33,16,41728,33,0,2,1};
-        const unsigned diagnostic[] = {1,25,260,130,24,2048,0,1024,10,4,16640,10,0,3,1};
+    void counters(unsigned c) {
+        std::array<uint32_t, NativeWords> total{}, last{};
         for (unsigned i = 0; i < NativeWords; ++i) {
-            const auto total = read(native(c) + 4*i);
-            const auto last = read(native(c) + NativeLast + 4*i);
-            if (i < 15) {
-                const unsigned expected = diag ? diagnostic[i] : baseline[i];
-                check(last == expected && total == 2 * expected, "Native field " + std::to_string(i));
-            } else {
-                check(diag && i != 17 ? !total && !last : total > last && last,
-                      "Overlap or MMA-to-store interval");
-            }
+            total[i] = read(native(c) + 4*i);
+            last[i] = read(native(c) + NativeLast + 4*i);
         }
+        check(total[0] == 2 && last[0] == 1, "CTA count or snapshot mismatch");
+        check(total[1] == 1 && total[2] == 8 && total[3] == 4 && total[4] == 1 &&
+              total[5] == 32 && !total[6] && total[7] == 16 && total[8] == 4 &&
+              total[9] == 1 && total[10] == 512 && total[11] == 11 && !total[12] &&
+              total[13] == 1 && total[14] == 10 && !total[15] && !total[16] && total[17] > 0,
+              "Smoke native total counter mismatch");
+        check(!last[1] && !last[2] && !last[3] && !last[4] && !last[5] && !last[6] &&
+              !last[7] && last[8] == 1 && !last[9] && !last[10] && last[11] == 1 &&
+              !last[12] && !last[13] && last[14] == 1 && !last[15] && !last[16] && !last[17],
+              "Smoke native snapshot counter mismatch");
         if (!TEST_IDX) return;
-        const unsigned expected[] = {1,0,392,392,25088,25088,768,768,2048,0,0,24,0,1,1,1,1};
-        std::array<uint64_t, IdxSnapshotFields> s{};
-        for (unsigned i = 0; i < s.size(); ++i) {
-            s[i] = read64(idx(c) + IdxLast + 8*i);
-            if (i >= IdxCounters) {
-                check(diag ? s[i] <= elapsed : !s[i], "Invalid timestamp");
-                continue;
-            }
-            const auto total = read64(idx(c) + 8*i);
-            if (diag && i >= 17) {
-                check(s[i] <= total && total <= elapsed, "Invalid IDX stall count");
-            } else {
-                const unsigned count = diag ? expected[i] : (i == 8 ? 2048 : i == 9 ? 3072 : 0);
-                check(s[i] == count && total == 2 * count, "IDX field " + std::to_string(i));
-            }
-        }
-        if (diag)
-            check(s[24] && s[24] < s[25] && s[25] < s[26] && s[25] < s[27] &&
-                  s[26] < s[28] && s[27] < s[28] && s[28] < s[29] && s[29] < s[30] &&
-                  s[30] < s[31] && s[31] + 1 == s[32] && (!s[33] || s[33] == s[32]),
-                  "Invalid IDX timestamp sequence");
+        for (unsigned i = 0; i < IdxCounters; ++i)
+            check(read64(idx(c) + 8*i) == (i == 8 ? total[5] : 0),
+                  "Unexpected IDX total in smoke");
+        for (unsigned i = 0; i < IdxSnapshotFields; ++i)
+            check(!read64(idx(c) + IdxLast + 8*i), "Unexpected IDX snapshot in smoke");
     }
 
-    void cache(bool diag) {
+    void cache() {
         const unsigned hits = read(Hits), misses = read(Misses);
         const unsigned dxa = read(DxaHits), l1d = read(L1dHits);
-        check(misses == reads && dxa && hits >= dxa + l1d, "Legacy L2 counters");
-        if (!TEST_IDX) {
-            check(hits == dxa + l1d, "Unexpected IDX hit");
-            return;
-        }
+        check(misses == reads && !dxa && hits == l1d && misses >= 16, "Smoke L2 counters");
+        if (!TEST_IDX) return;
         std::array<uint64_t, L2Counters> p{};
         for (unsigned i = 0; i < p.size(); ++i) p[i] = read64(L2 + 8*i);
         // A single installation can also serve every coalesced client.
         // Each extra fill grant must serve at least one pending destination.
-        check(p[0] == l1d && p[1] == dxa && p[0]+p[1]+p[2] == hits &&
-              p[3]+p[4]+p[5] == misses && p[10] <= misses+p[6]+p[7]+p[8] && p[9] == misses &&
-              p[11] == 64 * reads && p[12] == 64 * writes, "L2 totals or bus traffic");
-        check(p[0]+p[3]+p[6] == 4 && p[1]+p[4]+p[7] == 4 * (diag ? 260 : 652) &&
-              p[2]+p[5]+p[8] == 4 * (diag ? 392 : 0), "L2 source requests");
+        check(p[0] == l1d && !p[1] && !p[2] && p[0] == hits &&
+              p[3] + p[4] == misses && !p[5] && p[10] <= misses + p[6] + p[7] + p[8] &&
+              p[9] == misses && p[11] == 64 * reads && p[12] == 64 * writes,
+              "L2 totals or bus traffic");
+        check(p[1] + p[4] + p[7] == 16 && p[2] + p[5] + p[8] == 0, "L2 source requests");
     }
 
 public:
@@ -218,14 +194,12 @@ public:
     }
     ~Host() { d.final(); }
 
-    void run(const std::string& images, const std::string& out, const std::string& name, bool diag) {
-        const auto dir = images + "/" + name;
+    void run(const std::string& dir, const std::string& out) {
         load(code, dir + "/code.bin");
         load(ddr, dir + "/ddr.bin");
         tick = preload = reads = writes = 0;
-        written = {};
         const unsigned capability = read(Engines) & HasIdx;
-        check(capability == (TEST_IDX ? HasIdx : 0) && (!diag || capability), "IDX capability");
+        check(capability == (TEST_IDX ? HasIdx : 0), "IDX capability");
         configure(CodeBuffer, Code);
         configure(DataBuffer, Data);
         configure(DdrBytes, ddr.size());
@@ -241,16 +215,19 @@ public:
         if (TEST_IDX) check(!read(FaultCookie) && !read(FaultDetail), "Stale IDX fault");
         const auto elapsed = read64(Elapsed);
         check(elapsed && elapsed < Limit, "Invalid elapsed cycles");
+        check(writes > 0, "No DDR writes observed");
         for (unsigned c = 0; c < 2; ++c) {
-            check(written[c].all(), "Missing output strobe");
-            counters(c, diag, elapsed);
+            counters(c);
+            uint64_t atomic_sum = 0;
+            std::memcpy(&atomic_sum, &ddr.at(((c + 1) << 16) + 0x5800), sizeof(atomic_sum));
+            check(atomic_sum == 0x100000123ULL, "Smoke DDR atomic output mismatch");
         }
-        cache(diag);
-        std::ofstream dump(out + "/" + name + ".bin", std::ios::binary);
+        cache();
+        std::ofstream dump(out, std::ios::binary);
         dump.write(reinterpret_cast<const char*>(ddr.data()), ddr.size());
         dump.close();
         check(dump.good(), "Failed to write DDR readback");
-        std::cout << "PASS XRT " << name << " cycles " << elapsed << " DDR reads "
+        std::cout << "PASS XRT smoke cycles " << elapsed << " DDR reads "
                   << reads << " writes " << writes << std::endl;
     }
 };
@@ -259,12 +236,9 @@ public:
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     try {
-        check(argc == 3, "usage: Vopenbpu4_xrt IMAGE_ROOT OUTPUT_DIR");
+        check(argc == 3, "usage: Vopenbpu4_xrt IMAGE_DIR OUTPUT_DUMP");
         std::unique_ptr<Host> host(new Host);
-        for (std::string mode : {"shared", "distinct"}) {
-            host->run(argv[1], argv[2], mode, false);
-            if (TEST_IDX) host->run(argv[1], argv[2], mode + "-idx", true);
-        }
+        host->run(argv[1], argv[2]);
     } catch (const std::exception& e) {
         std::cerr << "XRT: " << e.what() << '\n';
         return 1;

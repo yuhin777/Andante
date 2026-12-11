@@ -33,7 +33,7 @@ For `check`, `occupancy`, `lower` and `predict`, omit the output path or pass `-
 | [engine.md](engine.md) | Authoritative plan, profile, lowered IR, occupancy and engine semantics contract |
 | [memory.md](memory.md) | Authoritative global memory, coalescing, L2 and DRAM model contract |
 | [ir/](ir/) | Capture bundle reader/writer (`bundle.py`), profile validator (`profile.py`), plan validator and occupancy (`plan.py`), deterministic lowering and lowered reader (`lower.py`) |
-| [frontend/](frontend/) | Independent CSA/MSA contract checks (`csa.py`, `msa.py`), Stage 2 CSA consumer schedule compiler (`csa_schedule.py`) and reusable schedule builders (`templates.py`) |
+| [frontend/](frontend/) | Independent CSA contract checks (`csa.py`), Stage 2 CSA consumer schedule compiler (`csa_schedule.py`) and reusable schedule builders (`templates.py`) |
 | [predict.py](predict.py) | Prediction runner invoking `runtime/build/sm120-engine` and emitting `andante.sm120.prediction.v2` |
 | [profiles/](profiles/) | Profile schema rules and provenance requirements |
 | [tests/](tests/) | Pure-Python capture tests, plan/profile/lowering/occupancy/memory validation tests, template tests and engine parity tests |

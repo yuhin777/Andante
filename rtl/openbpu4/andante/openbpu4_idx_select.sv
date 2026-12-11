@@ -1,5 +1,5 @@
-// Stable selection in logical ID order. MSA removes the last minimum, while
-// CSA discards the earliest cutoff ties during its final compaction pass.
+// Stable selection in logical ID order. CSA discards the earliest cutoff ties
+// during its final compaction pass.
 module openbpu4_idx_select import openbpu4_pkg::*;
 #(parameter int unsigned DOT_P = 4) (
   input logic clk, rst_n, cta_active_i, cta_clear,
@@ -14,24 +14,15 @@ module openbpu4_idx_select import openbpu4_pkg::*;
   output logic [4:0] exp_word_idx_o,
   output logic [31:0] exp_word_data_o,
   output logic exp_row_done_o, select_drained_o,
-  input logic msa_blk_ready_valid_i,
-  input idx_msa_blk_t msa_blk_ready_i,
-  output logic [5:0] msa_max_rd_addr_o,
-  input logic [31:0] msa_max_rd_data_i,
-  output logic [1:0] msa_bank_rel_o,
   input logic csa_rank_wr_valid_i, csa_rank_wr_last_grp_i,
   input logic [31:0] csa_rank_wr_data_i,
   output logic sel_close_o, sel_merge_o,
   output logic [9:0] sel_winners_o,
   output idx_select_perf_t idx_select_perf_o
 );
-  typedef enum logic [2:0] {MSA_IDLE, MSA_SCAN, MSA_CONTROL, MSA_SHIFT, MSA_APPEND} msa_state_t;
   typedef enum logic [1:0] {REG_FREE, REG_FILLING, REG_QUEUED, REG_MERGING} region_t;
   typedef enum logic [2:0] {MERGE_IDLE, DIRECT, HISTOGRAM, BIN_WALK, COMPACT} merge_state_t;
   logic run, init;
-  logic [1:0] mode_q;
-  logic [5:0] rows_q;
-  logic [11:0] forced_q;
   logic [9:0] w_len_q;
 
   // A synthetic export constant occupies a pipeline slot just like a memory
@@ -44,15 +35,6 @@ module openbpu4_idx_select import openbpu4_pkg::*;
   logic [31:0] r_rd_q, rd_value_q;
   logic rd_valid_q, rd_w_q, rd_r_q, cap_valid_q;
   logic [9:0] rd_index, rd_index_q, cap_idx_q;
-
-  msa_state_t msa_state_q;
-  idx_msa_blk_t block_q;
-  logic [31:0][3:0] msa_len_q;
-  logic [2:0][31:0] diag_max_q;
-  logic [4:0] row_q, msa_idx_q;
-  logic [3:0] cap, row_len, worst_idx_q;
-  logic [31:0] canon, new_rank, new_rank_q, worst_rank_q, worst_rank;
-  logic take_worst, bypass, grow, last_msa_item, row_done, bank_done;
 
   region_t reg_state_q [2];
   logic [1:0][31:0] reg_base_id_q;
@@ -75,95 +57,22 @@ module openbpu4_idx_select import openbpu4_pkg::*;
   logic exp_active_q, exp_issue, exp_stored;
   logic [5:0] exp_pos_q;
   logic [3:0] exp_row_q, exp_row;
-  logic [4:0] exp_col, exp_half;
+  logic [4:0] exp_col;
   logic [8:0] exp_addr;
   logic [31:0] exp_const;
 
   assign run = rst_n && !cta_clear;
   assign init = !run || job_init_valid;
-  assign select_drained_o = msa_state_q == MSA_IDLE && merge_state_q == MERGE_IDLE &&
+  assign select_drained_o = merge_state_q == MERGE_IDLE &&
                             reg_state_q[0] == REG_FREE && reg_state_q[1] == REG_FREE &&
                             !exp_active_q && !rd_valid_q && !cap_valid_q;
-  assign sel_close_o = run && (msa_blk_ready_valid_i || close_region);
-  assign sel_merge_o = run && (bank_done || merge_done);
+  assign sel_close_o = run && close_region;
+  assign sel_merge_o = run && merge_done;
   assign sel_winners_o = run && exp_row_start_i && exp_row_idx_i == '0 ? w_len_q : 10'd0;
 
-  // For MSA the total of all row lengths is the number of historical winners.
   always_ff @(posedge clk) begin
-    if (init) begin
-      mode_q <= run ? job_cfg.mode : '0;
-      rows_q <= run ? job_cfg.rows : '0;
-      forced_q <= run ? job_cfg.forced_block : '0;
-      w_len_q <= '0;
-    end else if (grow) begin
-      w_len_q <= w_len_q + 10'd1;
-    end else if (merge_done) begin
-      w_len_q <= merge_state_q == DIRECT ? n[9:0] : 10'd512;
-    end
-  end
-
-  // The bank remains frozen until the last row has committed or rejected.
-  assign msa_max_rd_addr_o = {block_q.bank, row_q};
-  assign canon = msa_max_rd_data_i == 32'h8000_0000 ? 32'd0 : msa_max_rd_data_i;
-  assign new_rank = canon[31] ? ~canon : (canon ^ 32'h8000_0000);
-  assign cap = mode_q == 2'd2 ? 4'd1 : 4'd15;
-  assign row_len = msa_len_q[row_q];
-  assign bypass = mode_q == 2'd2 && block_q.block == 12'd2;
-  assign grow = msa_state_q == MSA_SCAN && !bypass && row_len < cap;
-  assign take_worst = cap_idx_q == '0 || cap_q[63:32] <= worst_rank_q;
-  assign worst_rank = take_worst ? cap_q[63:32] : worst_rank_q;
-  assign last_msa_item = cap_valid_q && cap_idx_q == {6'd0, cap} - 10'd1;
-  assign row_done = msa_state_q == MSA_APPEND ||
-                    (msa_state_q == MSA_SCAN &&
-                     (bypass || grow || (last_msa_item && new_rank_q <= worst_rank)));
-  assign bank_done = row_done && {1'b0, row_q} + 6'd1 == block_q.rows;
-  assign msa_bank_rel_o = run && bank_done ? (2'b01 << block_q.bank) : 2'b00;
-
-  always_ff @(posedge clk) begin
-    if (init) begin
-      msa_state_q <= MSA_IDLE;
-      msa_len_q <= '0;
-      diag_max_q <= '0;
-      row_q <= '0;
-      msa_idx_q <= '0;
-    end else begin
-      if (msa_blk_ready_valid_i) begin
-        block_q <= msa_blk_ready_i;
-        row_q <= '0;
-        msa_idx_q <= '0;
-        msa_state_q <= MSA_SCAN;
-      end
-      if (msa_state_q == MSA_SCAN && msa_idx_q == '0) begin
-        new_rank_q <= new_rank;
-        if (mode_q == 2'd2) diag_max_q[block_q.block[1:0]] <= canon;
-      end
-      if (grow) msa_len_q[row_q] <= row_len + 4'd1;
-      if (row_done) begin
-        row_q <= row_q + 5'd1;
-        msa_idx_q <= '0;
-        msa_state_q <= bank_done ? MSA_IDLE : MSA_SCAN;
-      end else begin
-        case (msa_state_q)
-          MSA_SCAN: begin
-            if (w_rd_en) msa_idx_q <= msa_idx_q + 5'd1;
-            if (cap_valid_q && take_worst) begin
-              worst_idx_q <= cap_idx_q[3:0];
-              worst_rank_q <= cap_q[63:32];
-            end
-            if (last_msa_item) msa_state_q <= MSA_CONTROL;
-          end
-          MSA_CONTROL: begin
-            msa_idx_q <= '0;
-            msa_state_q <= MSA_SHIFT;
-          end
-          MSA_SHIFT: begin
-            if (w_rd_en) msa_idx_q <= msa_idx_q + 5'd1;
-            if (last_msa_item) msa_state_q <= MSA_APPEND;
-          end
-          default: ;
-        endcase
-      end
-    end
+    if (init) w_len_q <= '0;
+    else if (merge_done) w_len_q <= merge_state_q == DIRECT ? n[9:0] : 10'd512;
   end
 
   // A closing fill region and a completing merge can advance independently.
@@ -297,28 +206,14 @@ module openbpu4_idx_select import openbpu4_pkg::*;
   assign exp_issue = run && (exp_row_start_i || (exp_active_q && exp_pos_q < 6'd32));
   assign exp_row = exp_row_start_i ? exp_row_idx_i : exp_row_q;
   assign exp_col = exp_row_start_i ? 5'd0 : exp_pos_q[4:0];
-  assign exp_half = {exp_row, exp_col[4]};
   assign exp_word_valid_o = run && exp_active_q && cap_valid_q;
   assign exp_word_idx_o = cap_idx_q[4:0];
   assign exp_word_data_o = cap_q[31:0];
   assign exp_row_done_o = exp_word_valid_o && exp_word_idx_o == 5'd31;
   always_comb begin
-    exp_stored = 1'b0;
     exp_addr = {exp_row, exp_col};
+    exp_stored = {1'b0, exp_addr} < w_len_q;
     exp_const = 32'hffff_ffff;
-    case (mode_q)
-      2'd0: if ({1'b0, exp_half} < rows_q) begin
-        exp_stored = exp_col[3:0] < msa_len_q[exp_half];
-        if (exp_col[3:0] == msa_len_q[exp_half]) exp_const = {20'd0, forced_q};
-      end
-      2'd1: exp_stored = {1'b0, exp_addr} < w_len_q;
-      default: begin
-        if (exp_col == '0) exp_stored = w_len_q != '0;
-        if (exp_col == 5'd1) exp_const = 32'd2;
-        if (exp_col >= 5'd16 && exp_col <= 5'd18) exp_const = diag_max_q[exp_col[1:0]];
-        if (exp_col >= 5'd19) exp_const = '0;
-      end
-    endcase
   end
   always_ff @(posedge clk) begin
     if (init) begin
@@ -332,8 +227,7 @@ module openbpu4_idx_select import openbpu4_pkg::*;
     else if (exp_row_done_o) exp_active_q <= 1'b0;
   end
 
-  // The three phases are exclusive. Delayed shifts and compaction writes
-  // trail the source cursor, preserving the unread suffix in place.
+  // Delayed compaction writes trail the source cursor, preserving the unread suffix in place.
   always_comb begin
     w_rd_en = 1'b0;
     r_rd_en = 1'b0;
@@ -343,25 +237,7 @@ module openbpu4_idx_select import openbpu4_pkg::*;
     w_wr_addr = '0;
     w_wr_data = '0;
     rd_index = '0;
-    if (run && msa_state_q != MSA_IDLE) begin
-      rd_index = {5'd0, msa_idx_q};
-      w_rd_addr = {row_q, msa_idx_q[3:0]};
-      w_rd_en = (msa_state_q == MSA_SHIFT || (msa_state_q == MSA_SCAN && !bypass && !grow)) &&
-                msa_idx_q < {1'b0, cap};
-      if (grow) begin
-        w_wr_en = 1'b1;
-        w_wr_addr = {row_q, row_len};
-        w_wr_data = {new_rank, 20'd0, block_q.block};
-      end else if (msa_state_q == MSA_SHIFT && cap_valid_q && cap_idx_q[3:0] > worst_idx_q) begin
-        w_wr_en = 1'b1;
-        w_wr_addr = {row_q, cap_idx_q[3:0]} - 9'd1;
-        w_wr_data = cap_q;
-      end else if (msa_state_q == MSA_APPEND) begin
-        w_wr_en = 1'b1;
-        w_wr_addr = {row_q, cap} - 9'd1;
-        w_wr_data = {new_rank_q, 20'd0, block_q.block};
-      end
-    end else if (run && merge_state_q != MERGE_IDLE) begin
+    if (run && merge_state_q != MERGE_IDLE) begin
       rd_index = merge_idx_q;
       w_rd_addr = merge_idx_q[8:0];
       w_rd_en = merge_read && merge_state_q != DIRECT && merge_idx_q < w_len_q;
@@ -402,7 +278,6 @@ module openbpu4_idx_select import openbpu4_pkg::*;
     if (!run) idx_select_perf_o <= '0;
     else if (cta_active_i) begin
       if (merge_done) idx_select_perf_o.csa_regions_done <= idx_select_perf_o.csa_regions_done + 64'd1;
-      if (bank_done) idx_select_perf_o.msa_blocks_done <= idx_select_perf_o.msa_blocks_done + 64'd1;
       idx_select_perf_o.winner_count <= idx_select_perf_o.winner_count + {54'd0, sel_winners_o};
       if (!select_drained_o)
         idx_select_perf_o.select_busy_cycles <= idx_select_perf_o.select_busy_cycles + 64'd1;
@@ -415,12 +290,10 @@ module openbpu4_idx_select import openbpu4_pkg::*;
   // Count actual service from the first scan edge, excluding queue wait
   // and the merge initialization edge. A final tail may wait behind a merge.
   logic [12:0] merge_edges_q;
-  logic [5:0] row_edges_q;
   logic empty_job_q, exported_q;
   always_ff @(posedge clk) begin
     if (init) begin
       merge_edges_q <= '0;
-      row_edges_q <= '0;
       empty_job_q <= run && job_cfg.total_groups == 0;
       exported_q <= 1'b0;
     end else begin
@@ -430,10 +303,6 @@ module openbpu4_idx_select import openbpu4_pkg::*;
         merge_edges_q <= merge_edges_q + 13'd1;
       end
       if (merge_state_q == HISTOGRAM && merge_idx_q == 0) assert (hist_bin_q == '0);
-      if (msa_state_q != MSA_IDLE) assert (row_edges_q < 6'd36);
-      if (msa_state_q == MSA_IDLE || row_done) row_edges_q <= '0;
-      else row_edges_q <= row_edges_q + 6'd1;
-      if (mode_q == 2'd2) assert (msa_len_q[0] <= 4'd1);
       if (empty_job_q) assert (!(w_rd_en || r_rd_en || w_wr_en || r_wr_en));
       if (exp_row_start_i) begin
         assert (exported_q == (exp_row_idx_i != 0));
@@ -446,7 +315,6 @@ module openbpu4_idx_select import openbpu4_pkg::*;
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |-> select_drained_o);
   assert property (@(posedge clk) disable iff (!run) (job_init_valid || exp_row_start_i)
                    |-> select_drained_o);
-  assert property (@(posedge clk) disable iff (!run) msa_blk_ready_valid_i |-> msa_state_q == MSA_IDLE);
   assert property (@(posedge clk) disable iff (!run) w_rd_en && w_wr_en |-> w_rd_addr != w_wr_addr);
   assert property (@(posedge clk) disable iff (!run) r_rd_en && r_wr_en |-> r_rd_addr[8] != r_wr_addr[8]);
   assert property (@(posedge clk) disable iff (!run) w_len_q <= 10'd512);

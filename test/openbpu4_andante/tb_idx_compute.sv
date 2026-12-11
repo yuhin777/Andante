@@ -8,11 +8,9 @@ module tb_idx_compute
   idx_grp_req_t grp_exec_cfg;
   idx_num_fault_t issue_fault, reduce_fault;
   idx_issue_perf_t perf;
-  idx_msa_blk_t block_out;
-  logic issue_idle, reduce_idle, done, handoff, rank_valid, rank_last;
-  logic [31:0] rank_data, max_data;
-  logic [5:0] max_addr;
-  logic [1:0] msa_free, msa_rel, bank_free, slot_rel;
+  logic issue_idle, reduce_idle, done, rank_valid, rank_last;
+  logic [31:0] rank_data;
+  logic [1:0] bank_free, slot_rel;
   logic bank_alloc, bank_par, rd_en, valid, ready, dot_valid, block_credit;
   logic [6:0] rd_addr;
   logic [511:0] ram [0:105], rd_data;
@@ -39,7 +37,7 @@ module tb_idx_compute
 
   openbpu4_idx_issue #(.DOT_P(DOT_P)) issue (
     .clk, .rst_n, .abort_i(abort_now), .cta_active_i(1'b1), .cta_clear,
-    .job_init_valid, .job_cfg, .grp_exec_start, .grp_exec_cfg,
+    .grp_exec_start, .grp_exec_cfg,
     .issue_num_fault_o(issue_fault), .issue_drained_o(issue_idle),
     .op_sram_rd_en_o(rd_en), .op_sram_rd_addr_o(rd_addr), .op_sram_rd_data_i(rd_data),
     .idx_fp4_beat_valid(valid), .idx_fp4_beat_ready(ready), .idx_fp4_beat(beat),
@@ -55,8 +53,6 @@ module tb_idx_compute
     .slot_release_o(slot_rel), .hi_bank_free_o(bank_free), .hi_bank_alloc_valid_i(bank_alloc),
     .hi_bank_alloc_par_i(bank_par), .hi_bank_weights_i(bank_weights),
     .dot_rsp_valid_i(dot_valid), .dot_rsp_i(dot),
-    .msa_bank_free_o(msa_free), .msa_blk_ready_valid_o(handoff), .msa_blk_ready_o(block_out),
-    .msa_max_rd_addr_i(max_addr), .msa_max_rd_data_o(max_data), .msa_bank_rel_i(msa_rel),
     .csa_rank_wr_valid_o(rank_valid), .csa_rank_wr_last_grp_o(rank_last),
     .csa_rank_wr_data_o(rank_data)
   );
@@ -85,16 +81,11 @@ module tb_idx_compute
     v = int'(tag.chunk)*DOT_P + p;
     k = int'(tag.t);
     // Poison all inactive positions, including the tail of a short group.
-    if (k >= int'(grp_exec_cfg.live) || (job_cfg.mode != 1 && v >= int'(job_cfg.rows)))
+    if (k >= int'(grp_exec_cfg.live))
       return 32'h7fc0_0000;
     if (!tag.high) begin
       if (scenario == BAD_SCALE && k == 12 && p == 1) return 32'h7f80_0000;
       return partial(v, k);
-    end
-    if (job_cfg.mode != 1) begin
-      if (v == 0 && grp_exec_cfg.group[2:0] == 7 && k == 15) return 32'h8000_0000;
-      if (v <= 1) return k == 1 ? 32'hbf80_0000 : 32'hc000_0000;
-      return 32'h3f80_0000 + 32'(16*v + k);
     end
     if (scenario == OVERFLOW && v == 1) return 32'h4000_0000;
     if (scenario == TREE_OVERFLOW && k == 1)
@@ -134,13 +125,10 @@ module tb_idx_compute
     #1;
   endtask
 
-  task automatic init_job(input int mode, rows, groups, input scenario_t which);
+  task automatic init_job(input int groups, input scenario_t which);
     scenario = which;
     job_cfg = '0;
-    job_cfg.mode = 2'(mode);
-    job_cfg.rows = 6'(rows);
     job_cfg.total_groups = 16'(groups);
-    job_cfg.last_chunk = 5'(((mode == 1 ? 64 : rows)-1)/DOT_P);
     for (int v = 0; v < 64; v++) begin
       for (int z = 0; z < 2; z++)
         ram[8*(v/8) + 4*z + (v%8)/2][256*(v%2)+:256] = {224'd0, 32'(2*v+z+1)};
@@ -176,40 +164,36 @@ module tb_idx_compute
     assert (beat.tag == {6'd0, grp_exec_cfg.slot, 5'(b/32), 5'(b)});
     if (k < int'(grp_exec_cfg.live)) begin
       assert (beat.b == {224'd0, 32'(100*int'(grp_exec_cfg.slot)+2*k+z+1)});
-      assert (beat.sb == (job_cfg.mode == 2 ? 16'h7f7f : 16'(32'h3000+4096*z+k)));
+      assert (beat.sb == 16'(32'h3000+4096*z+k));
     end
     for (int p = 0; p < DOT_P; p++) begin
       v = (b/32)*DOT_P+p;
-      if (k < int'(grp_exec_cfg.live) && (job_cfg.mode == 1 || v < int'(job_cfg.rows))) begin
+      if (k < int'(grp_exec_cfg.live)) begin
         live_lanes++;
         assert (beat.a[p] == {224'd0, 32'(2*v+z+1)});
-        assert (beat.sa[p] == (job_cfg.mode == 2 ? 16'h807e : 16'(32'h1000+4096*z+v)));
+        assert (beat.sa[p] == 16'(32'h1000+4096*z+v));
         assert (beat.c[p] == (z == 1 ? partial(v,k) : 32'd0));
       end
       if (bank_alloc) assert (bank_weights[p] == weight(v));
     end
-    assert (bank_alloc == (job_cfg.mode == 1 && b%32 == 16));
+    assert (bank_alloc == (b%32 == 16));
     assert (lanes == 3'(live_lanes));
   endtask
 
   task automatic run_group(input int g, live, input bit with_stalls);
     int b, total, finish, t_last, nstall, rk;
-    bit csa;
-    csa = job_cfg.mode == 1;
-    total = (int'(job_cfg.last_chunk)+1)*32;
+    total = (64/DOT_P)*32;
     b = 0;
     nstall = 0;
     start_group(g, live);
-    if (!csa && g != 0 && g%8 == 0) msa_rel = 2'b01 << !g[3];
     for (int rel = 0; rel < total+400; rel++) begin
       block_credit = with_stalls && rel == 28;
       ready = !(with_stalls && (rel == 11 || rel == 12 || rel == 28 ||
                                  rel == 29 || rel == 45 || rel == 46 || rel == 90));
       #1;
-      assert (!abort_now && !handoff);
+      assert (!abort_now);
       if (rel < 10) begin
         assert (!valid && stalls == 3'b100);
-        if (job_cfg.mode == 2 && rel < 3) assert (!rd_en);
       end else if (block_credit) begin
         assert (b == 16 && !valid && !rd_en && !bank_alloc && stalls == 3'b001);
         nstall++;
@@ -227,13 +211,12 @@ module tb_idx_compute
       end
       if (dot_valid) begin
         for (int p = 0; p < DOT_P; p++)
-          assert (returned_mask[p] == (int'(tags[4].t) < live &&
-                 (csa || int'(tags[4].chunk)*DOT_P+p < int'(job_cfg.rows))));
+          assert (returned_mask[p] == (int'(tags[4].t) < live));
       end
       t_last = 15+total+nstall;
-      finish = csa ? t_last+119 : t_last-1;
+      finish = t_last+119;
       rk = rel-t_last-103;
-      assert (rank_valid == (csa && rk >= 0 && rk < live));
+      assert (rank_valid == (rk >= 0 && rk < live));
       if (rank_valid) begin
         assert (rank_data == expected_rank(rk))
           else $fatal(1, "Key %0d rank %08x expected %08x", rk, rank_data, expected_rank(rk));
@@ -242,26 +225,9 @@ module tb_idx_compute
       assert (done == (rel == finish));
       assert (slot_rel == (done ? (2'b01 << g[0]) : 2'b00));
       tick();
-      if (rel == 0) msa_rel = 2'b00;
       if (rel == finish) break;
     end
-    assert (b == total && issue_idle);
-    if (csa) assert (reduce_idle);
-    if (!csa && g%8 == 7) begin
-      assert (handoff && block_out == {12'(g/8), g[3], job_cfg.rows} && !msa_free[g[3]]);
-      for (int row = 0; row < int'(job_cfg.rows); row++) begin
-        max_addr = {g[3], 5'(row)};
-        #1;
-        assert (max_data == (row == 0 ? 32'd0 :
-                            row == 1 ? 32'hbf80_0000 : 32'h3f80_0000 + 32'(16*row+15)));
-      end
-      // Keep the bank owned through handoff, then release during startup
-      // of the next group (or on an idle edge for the last block).
-      if (g+1 == int'(job_cfg.total_groups)) begin
-        tick();
-        msa_rel = 2'b01 << g[3];
-      end
-    end
+    assert (b == total && issue_idle && reduce_idle);
   endtask
 
   initial begin
@@ -272,11 +238,9 @@ module tb_idx_compute
     cta_clear = 0;
     job_init_valid = 0;
     grp_exec_start = 0;
-    msa_rel = 0;
-    max_addr = 0;
     tick();
     reset_n = 1;
-    init_job(1, 1, 2, NORMAL);
+    init_job(2, NORMAL);
     // Two groups contribute (16+5) * 128 useful lanes. Cross the low
     // word on the last active beat, then check the next CTA starts at zero.
     force issue.idx_issue_perf_o.useful_lanes = 64'h1_0000_0000 - 64'd2688;
@@ -287,15 +251,6 @@ module tb_idx_compute
     assert (perf.k64_fires == (DOT_P == 4 ? 64'd1024 : 64'd2048) && perf.useful_lanes == 64'h1_0000_0000);
     assert (perf.stall_hi_bank_credit_cycles == 1);
     assert (perf.stall_missing_operand_cycles == 20 && perf.stall_native_prio_cycles == 6);
-    for (int mode = 0; mode <= 2; mode += 2) begin
-      init_job(mode, mode == 0 ? DOT_P+1 : 1, mode == 0 ? 16 : 24, NORMAL);
-      for (int g = 0; g < int'(job_cfg.total_groups); g++) begin
-        run_group(g, 16, 0);
-      end
-      tick();
-      msa_rel = '0;
-      assert (reduce_idle);
-    end
     cta_clear = 1;
     tick();
     cta_clear = 0;
@@ -303,7 +258,7 @@ module tb_idx_compute
 
     // The pending offer becomes faulty only when native priority yields.
     // A second, independent fault on the due low return survives reset.
-    init_job(1, 1, 1, BAD_SCALE);
+    init_job(1, BAD_SCALE);
     start_group(0, 16);
     repeat (26) tick();
     ready = 0;
@@ -319,7 +274,7 @@ module tb_idx_compute
     assert (issue_idle && reduce_idle && !abort_now);
 
     // Finite input operands produce infinity on the first odd MUL.
-    init_job(1, 1, 1, OVERFLOW);
+    init_job(1, OVERFLOW);
     start_group(0, 16);
     repeat (54) begin
       assert (!abort_now);
@@ -330,7 +285,7 @@ module tb_idx_compute
     assert (issue_idle && reduce_idle && !abort_now);
     // The final tree add for Key 1 overflows exactly when Key 0 would
     // publish. Both partial sums are finite and no earlier fault is due.
-    init_job(1, 1, 1, TREE_OVERFLOW);
+    init_job(1, TREE_OVERFLOW);
     start_group(0, 16);
     repeat (118+32*(64/DOT_P)) begin
       assert (!abort_now && !rank_valid);

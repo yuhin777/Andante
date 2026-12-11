@@ -608,7 +608,7 @@ def check(build, mode):
     lsu_requests = []
     for line in (build / "kernel.log").open():
         match = re.search(
-            r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|TAG|CREDIT|PHASE|WAIT|WAKE|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|LSU_STORE|LSU_REQ|MSA_CMD|CTA_BEGIN|CTA_END|KERNEL_PASS)\b",
+            r"\bOB4_(WB|REQ|DONE|ACCEPT|RETIRE|FULL|ACK|CREAD|WIN|WDATA|RDATA|WDONE|WGRANT|WACK|TAG|CREDIT|PHASE|WAIT|WAKE|CPSTART|CPWRITE|CPDONE|CPHOLD|DOTISSUE|SMREAD|DRAM_READ|DRAM_BEAT|LSU_STORE|LSU_REQ|CTA_BEGIN|CTA_END|KERNEL_PASS)\b",
             line,
         )
         if not match:
@@ -632,8 +632,6 @@ def check(build, mode):
             lsu_requests.append((cycle, fields))
         elif kind == "LSU_STORE":
             lsu_stores.append((cycle, fields))
-        elif kind == "MSA_CMD":
-            pass
         elif kind == "FULL":
             held.append((cycle, int(fields["a"], 16), int(fields["b"], 16)))
         elif kind == "CTA_BEGIN":

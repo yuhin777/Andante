@@ -19,8 +19,9 @@ constexpr uint64_t DeviceBase = 0x240000000ULL;
 constexpr size_t DdrBytes = 16 * 1024 * 1024;
 constexpr size_t CodeBytes = 32768;
 constexpr unsigned PerfWords = 18;
+#if TEST_IDX
 constexpr unsigned P = TEST_CORES == 2 ? 2 : 4;
-enum class Image { Smoke, Native, Diagnostic };
+#endif
 
 // IDX CSR fields are MSB first within each hart. Each 64-bit field is
 // exported by Verilator as two adjacent little-endian words.
@@ -67,8 +68,6 @@ class Driver {
     bool inject_read = false, inject_write = false;
     unsigned hold_aw = 0, hold_w = 0, b_delay = 5;
     uint64_t last_ar = 0, last_b = 0, read_bytes = 0, write_bytes = 0;
-    bool check_records = false;
-    std::array<std::array<bool, 192>, TEST_CORES> written{};
 
     static size_t offset(uint64_t addr) {
         require(addr >= DeviceBase && addr < DeviceBase + DdrBytes && !(addr & 63),
@@ -130,15 +129,7 @@ class Driver {
         if (!aw.empty() && !w.empty()) {
             for (unsigned i = 0; i < 64; ++i) {
                 if (!((w.front().mask >> i) & 1)) continue;
-                const auto addr = aw.front().offset + i;
-                if (check_records) {
-                    const auto c = (addr - 0x800000) / 0x100000;
-                    const auto pos = addr % 0x100000;
-                    require(c < TEST_CORES && pos < 192 && !written[c][pos],
-                            "Duplicate or stray M3 output strobe at " + std::to_string(addr));
-                    written[c][pos] = true;
-                }
-                memory[addr] = w.front().bytes[i];
+                memory[aw.front().offset + i] = w.front().bytes[i];
             }
             b.push_back({aw.front().id, tick + b_delay, {}});
             aw.pop_front();
@@ -154,7 +145,6 @@ class Driver {
     void launch(const Bytes& code, unsigned ctas, uint64_t timeout) {
         d.core_run_en_i = 0;
         last_ar = last_b = read_bytes = write_bytes = 0;
-        written = {};
         d.expected_ctas_per_core_i = ctas;
         d.timeout_cycles_i = timeout;
         d.launch_clear_i = 1;
@@ -384,11 +374,7 @@ public:
                   << "DDR rewrite, deadline and restart\n";
     }
 
-    void run(const std::string& dir, const std::string& out, Image image) {
-        const bool msa = image != Image::Smoke;
-        const bool idx = image == Image::Diagnostic;
-        require(!idx || TEST_IDX, "Diagnostic image needs ENABLE_IDX=1");
-        check_records = msa;
+    void run(const std::string& dir, const std::string& out) {
         memory = read_file(dir + "/ddr.bin", DdrBytes);
         launch(read_file(dir + "/code.bin", CodeBytes), 2, 1000000);
         std::ofstream dump(out, std::ios::binary);
@@ -418,63 +404,30 @@ public:
             auto* s = &d.per_cta_snapshot_o[c * PerfWords];
             total_dxa_bursts += p[2];
             require(p[0] == 2 && s[0] == 1, "CTA count or snapshot mismatch");
-            if (msa) {
-                const unsigned native[] = {1,49,652,326,48,4096/P,6144/P,2560,33,16,41728,33,0,2,1};
-                const unsigned diag[] = {1,25,260,130,24,4096/P,0,1024,10,4,16640,10,0,3,1};
-                for (unsigned i = 0; i < 15; ++i) {
-                    const auto expected = idx ? diag[i] : native[i];
-                    require(s[i] == expected && p[i] == 2 * expected,
-                            "M3 total or snapshot field " + std::to_string(i));
-                }
-                for (unsigned i : {15u, 16u})
-                    require(idx ? !s[i] && !p[i] : s[i] && p[i] > s[i], "M3 overlap");
-                require(p[17] > s[17] && s[17], "M3 MMA-to-store interval");
-                for (bool byte : written[c]) require(byte, "Missing M3 output strobe");
-                auto run = [&](unsigned i) { return field(d.idx_totals_o, 24, c, i); };
-                auto last = [&](unsigned i) { return field(d.idx_snapshot_o, 34, c, i); };
-                const unsigned diag_idx[] = {1,0,392,392,25088,25088,768,768,4096/P,0,0,24,0,1,1,1,1};
-                for (unsigned i = 0; i < 17; ++i) {
-                    unsigned expected = idx ? diag_idx[i] : (TEST_IDX && i == 8 ? 4096/P :
-                                                            TEST_IDX && i == 9 ? 6144/P : 0);
-                    require(last(i) == expected && run(i) == 2 * expected,
-                            "M3 IDX total or snapshot field " + std::to_string(i) + " got " +
-                            std::to_string(run(i)) + "/" + std::to_string(last(i)));
-                }
-                if (idx) {
-                    require(last(24) && last(24) < last(25) && last(25) < last(26) &&
-                            last(25) < last(27) && last(27) < last(28) && last(26) < last(28) &&
-                            last(28) < last(29) && last(29) < last(30) && last(30) < last(31) &&
-                            last(31)+1 == last(32) && last(32) <= d.elapsed_cycles_o &&
-                            (!last(33) || last(33) == last(32)), "IDX timestamp ordering");
-                    std::cout << "IDX core " << c << " requests " << run(2) << " K64 " << run(6)
-                              << " last admit " << last(24) << " last ACK " << last(32) << "\n";
-                } else {
-                    for (unsigned i = 17; i < 34; ++i)
-                        require(!last(i) && (i >= 24 || !run(i)), "Inactive IDX counter");
-                }
-            } else {
-                require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
-                        p[8] == 4 && p[9] == 1 && p[10] == 512 && !p[12] &&
-                        !s[4] && s[8] == 1, "Smoke counter mismatch");
-                // Eight warps fence in CTA 1, then warp 0 fences between CTAs and in CTA 2.
-                require(p[14] == 10, "Smoke FENCE.GMEM launch total mismatch");
-                require(s[14] == 1, "Smoke FENCE.GMEM second CTA snapshot mismatch");
+            require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
+                    p[8] == 4 && p[9] == 1 && p[10] == 512 && !p[12] &&
+                    !s[4] && s[8] == 1, "Smoke counter mismatch");
+            // Eight warps fence in CTA 1, then warp 0 fences between CTAs and in CTA 2.
+            require(p[14] == 10, "Smoke FENCE.GMEM launch total mismatch");
+            require(s[14] == 1, "Smoke FENCE.GMEM second CTA snapshot mismatch");
+            if (TEST_IDX) {
+                for (unsigned i = 0; i < 24; ++i)
+                    require(field(d.idx_totals_o, 24, c, i) == (i == 8 ? p[5] : 0),
+                            "Unexpected IDX total in smoke");
+                for (unsigned i = 0; i < 34; ++i)
+                    require(!field(d.idx_snapshot_o, 34, c, i), "Unexpected IDX snapshot in smoke");
             }
         }
         auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
         require(d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o + l2(2),
                 "L2 hit counter breakdown mismatch");
-        require(l2(2) + l2(5) + l2(8) == (idx ? 784 * TEST_CORES : 0), "IDX L2 requests");
+        require(l2(2) + l2(5) + l2(8) == 0, "IDX L2 requests");
         if (TEST_IDX)
             require(l2(1) + l2(4) + l2(7) == total_dxa_bursts, "DXA L2 requests");
         require(d.l2_dxa_hit_cnt_o <= total_dxa_bursts && d.l2_miss_cnt_o > 0,
                 "L2 counter bound mismatch");
-        if (msa) {
-            require(d.l2_dxa_hit_cnt_o > 0, "Expected M3 L2 DXA reuse hits");
-        } else {
-            require(!d.l2_dxa_hit_cnt_o && d.l2_miss_cnt_o >= 8u * TEST_CORES,
-                    "Smoke L2 counter mismatch");
-        }
+        require(!d.l2_dxa_hit_cnt_o && d.l2_miss_cnt_o >= 8u * TEST_CORES,
+                "Smoke L2 counter mismatch");
     }
 };
 } // namespace
@@ -488,11 +441,10 @@ int main(int argc, char** argv) {
         else if (argc >= 3 && std::string(argv[1]) == "jobs") driver.jobs(argv[2]);
 #endif
         else {
-            require(argc >= 4, "Usage: cluster {smoke|msa|idx} DIR DUMP [+trace] or cluster faults");
+            require(argc >= 4, "Usage: cluster smoke DIR DUMP [+trace] or cluster faults");
             std::string mode(argv[1]);
-            require(mode == "smoke" || mode == "msa" || mode == "idx", "Unknown image " + mode);
-            driver.run(argv[2], argv[3], mode == "idx" ? Image::Diagnostic :
-                       mode == "msa" ? Image::Native : Image::Smoke);
+            require(mode == "smoke", "Unknown image " + mode);
+            driver.run(argv[2], argv[3]);
         }
         return 0;
     } catch (const std::exception& e) {
