@@ -7,6 +7,11 @@ from typing import Any
 
 from ..ir.bundle import Bundle, CaptureError, read_bundle
 from .csa import check_csa
+from .csa_schedule import (
+    CSAConsumerConfig,
+    build_csa_consumer_plan,
+    compile_csa_consumer_bundle,
+)
 from .msa import check_msa
 
 REPORT_SCHEMA = "andante.sm120.capture-report.v1"
@@ -51,4 +56,12 @@ def check_bundle(bundle_or_path: Bundle | str | Path) -> dict[str, Any]:
     }
 
 
-__all__ = ["REPORT_SCHEMA", "check_bundle", "check_csa", "check_msa"]
+__all__ = [
+    "CSAConsumerConfig",
+    "REPORT_SCHEMA",
+    "build_csa_consumer_plan",
+    "check_bundle",
+    "check_csa",
+    "check_msa",
+    "compile_csa_consumer_bundle",
+]
