@@ -76,6 +76,8 @@ _PROFILE_SPEC_V3: dict[str, tuple[str, str, int | None, int | None]] = {
     "dram_row_window": ("count", "int", 0, 1024),
 }
 
+_PROFILE_SPEC = _PROFILE_SPEC_V3
+
 _PROFILE_SPEC_V4_EXTRA: dict[str, tuple[str, str, int | None, int | None]] = {
     "l1_smem_total_bytes": ("bytes", "int", 0, MAX_INT32),
     "l1_sets": ("count", "int", 1, MAX_L1_SETS),

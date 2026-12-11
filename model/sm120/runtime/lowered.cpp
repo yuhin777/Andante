@@ -24,6 +24,8 @@ constexpr int64_t kSafeI64AbsLimit = (int64_t{1} << 60);
 constexpr int64_t kMaxBarriersPerCta = 1024;
 constexpr int64_t kMaxPanelSlots = 1024;
 constexpr int64_t kMaxSlotMod = 1024;
+constexpr int64_t kMaxL1Sets = 1024;
+constexpr int64_t kMaxL1Ways = 32;
 constexpr std::size_t kReserveCap = 1024;
 
 bool checked_add(int64_t a, int64_t b, int64_t& out) {
@@ -624,6 +626,15 @@ struct MemBoundsCheck {
   std::vector<EnclosingLoopInfo> loop_stack;
 };
 
+struct SmemBoundsCheck {
+  std::size_t tmpl_idx = 0;
+  std::size_t role_idx = 0;
+  std::size_t op_idx = 0;
+  int64_t w_min = 0;
+  int64_t w_max = 0;
+  std::vector<EnclosingLoopInfo> loop_stack;
+};
+
 bool check_slot_spec(const SlotSpec& slot,
                      int64_t panel_slots,
                      std::size_t tmpl_idx,
@@ -679,14 +690,16 @@ bool validate_and_remap_role_ops(std::vector<OpSpec>& ops,
                                    std::vector<int32_t>& out_body_dense_slots,
                                    std::vector<IndexBoundsCheck>& out_idx_checks,
                                    std::vector<MemBoundsCheck>& out_mem_checks,
+                                   std::vector<SmemBoundsCheck>& out_smem_checks,
                                    std::string& err) {
   std::unordered_set<int32_t> defined_here_raw;
   out_body_dense_slots.clear();
 
   for (std::size_t i = start; i < end;) {
     OpSpec& op = ops[i];
-    if (op.kind == OpKind::Issue || op.kind == OpKind::Load || op.kind == OpKind::Store ||
-        op.kind == OpKind::CpAsync) {
+    if (op.kind == OpKind::Issue || op.kind == OpKind::Shuffle || op.kind == OpKind::Load ||
+        op.kind == OpKind::Store || op.kind == OpKind::CpAsync || op.kind == OpKind::SharedLoad ||
+        op.kind == OpKind::SharedStore || op.kind == OpKind::Atomic) {
       for (std::size_t k = 0; k < op.deps.size(); ++k) {
         const int32_t raw_dep = op.deps[k];
         if (visible_raw.find(raw_dep) == visible_raw.end() &&
@@ -738,6 +751,27 @@ bool validate_and_remap_role_ops(std::vector<OpSpec>& ops,
         }
         out_mem_checks.push_back(
             MemBoundsCheck{tmpl_idx, role_idx, i, w_min, w_max, loop_stack});
+      } else if (op.kind == OpKind::SharedLoad || op.kind == OpKind::SharedStore ||
+                 op.kind == OpKind::Atomic) {
+        if (op.smem.loop_coeffs.size() != loop_stack.size()) {
+          err = "op " + std::to_string(i) + " (role offset " + std::to_string(i - role_first) +
+                "): smem depth (" + std::to_string(op.smem.loop_coeffs.size()) +
+                ") != loop nesting depth (" + std::to_string(loop_stack.size()) + ")";
+          return false;
+        }
+        if (op.smem.lanes_is_idx) {
+          if (op.smem.lanes_idx.loop_coeffs.size() != loop_stack.size()) {
+            err = "op " + std::to_string(i) + " (role offset " + std::to_string(i - role_first) +
+                  "): smem lanes idx depth (" +
+                  std::to_string(op.smem.lanes_idx.loop_coeffs.size()) +
+                  ") != loop nesting depth (" + std::to_string(loop_stack.size()) + ")";
+            return false;
+          }
+          out_idx_checks.push_back(
+              IndexBoundsCheck{tmpl_idx, role_idx, i, w_min, w_max, loop_stack, op.smem.lanes_idx});
+        }
+        out_smem_checks.push_back(
+            SmemBoundsCheck{tmpl_idx, role_idx, i, w_min, w_max, loop_stack});
       }
       if (op.c >= 0) {
         const int32_t raw_c = static_cast<int32_t>(op.c);
@@ -822,6 +856,7 @@ bool validate_and_remap_role_ops(std::vector<OpSpec>& ops,
                                                   inner_slots,
                                                   out_idx_checks,
                                                   out_mem_checks,
+                                                  out_smem_checks,
                                                   err);
       loop_stack.pop_back();
       if (!ok) {
@@ -1012,6 +1047,74 @@ bool check_affine_bounds(LoweredPlan& plan,
   return true;
 }
 
+bool check_smem_bounds(LoweredPlan& plan,
+                       const SmemBoundsCheck& chk,
+                       std::string& err) {
+  std::vector<int64_t> loop_counts;
+  if (!compute_reachable_loop_counts(plan, chk.loop_stack, loop_counts)) {
+    return true;
+  }
+
+  OpSpec& op = plan.templates[chk.tmpl_idx].ops[chk.op_idx];
+  SmemAccessSpec& s = op.smem;
+  int64_t max_lanes = s.lanes;
+  if (s.lanes_is_idx) {
+    const ArraySpec& la = plan.arrays[static_cast<std::size_t>(s.lanes_idx.array)];
+    const int64_t raw_max = (la.numel == 0) ? int64_t{0} : std::max<int64_t>(int64_t{0}, la.max_val);
+    max_lanes = std::min<int64_t>(int64_t{32}, raw_max);
+  }
+  if (max_lanes <= 0) {
+    return true;
+  }
+
+  const int64_t max_l = max_lanes - 1;
+  Int128 a_min = Int128::from_i64(s.offset);
+  Int128 base_min = a_min;
+  auto abs_i64 = [](int64_t x) -> int64_t { return (x < 0) ? -x : x; };
+  Int128 abs_sum = Int128::from_i64(abs_i64(s.offset));
+
+  auto add_term = [&](int64_t coeff, int64_t lo_val, int64_t hi_val, bool include_base) {
+    const Int128 t_lo = Int128::mul_i64(coeff, lo_val);
+    const Int128 t_hi = Int128::mul_i64(coeff, hi_val);
+    const Int128 min_contrib = (coeff >= 0) ? t_lo : t_hi;
+    a_min = Int128::add(a_min, min_contrib);
+    if (include_base) {
+      base_min = Int128::add(base_min, min_contrib);
+    }
+    const int64_t max_mag = std::max<int64_t>(abs_i64(lo_val), abs_i64(hi_val));
+    abs_sum = Int128::add(abs_sum, Int128::mul_i64(abs_i64(coeff), max_mag));
+  };
+
+  add_term(s.warp, chk.w_min, chk.w_max, true);
+  add_term(s.lane, 0, max_l, false);
+  for (std::size_t k = 0; k < s.loop_coeffs.size(); ++k) {
+    add_term(s.loop_coeffs[k], 0, loop_counts[k] - 1, true);
+  }
+  abs_sum = Int128::add(abs_sum, Int128::from_i64(s.bytes));
+
+  if (Int128::lt(a_min, Int128::from_i64(0))) {
+    err = "template " + std::to_string(chk.tmpl_idx) + " role " + std::to_string(chk.role_idx) +
+          " op " + std::to_string(chk.op_idx) + ": shared memory access reaches negative address";
+    return false;
+  }
+  s.static_addr_nonneg = true;
+  s.safe_i64 = !Int128::gt(abs_sum, Int128::from_i64(kSafeI64AbsLimit));
+  if (s.safe_i64 && !s.lanes_is_idx && (s.warp % int64_t{128} == 0)) {
+    bool all_loop_128 = true;
+    for (int64_t c : s.loop_coeffs) {
+      if (c % int64_t{128} != 0) {
+        all_loop_128 = false;
+        break;
+      }
+    }
+    if (all_loop_128) {
+      s.can_use_static_rounds = true;
+      s.static_base_sample = static_cast<int64_t>(base_min.lo);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 std::string default_arrays_dir(const std::string& lowered_path) {
@@ -1161,11 +1264,14 @@ bool parse_lowered_stream(std::istream& in,
     out.version = 3;
   } else if (tokens[0] == "andante.sm120.lowered.v4") {
     out.version = 4;
+  } else if (tokens[0] == "andante.sm120.lowered.v5") {
+    out.version = 5;
   } else {
     err = "line " + std::to_string(cursor.line_no) + ": invalid header";
     return false;
   }
-  const bool is_v4 = (out.version == 4);
+  const bool is_v4 = (out.version >= 4);
+  const bool is_v5 = (out.version >= 5);
 
   // 2. Profile (23 fields)
   if (!cursor.next(tokens, err)) {
@@ -1267,6 +1373,30 @@ bool parse_lowered_stream(std::istream& in,
     return false;
   }
 
+  // 3a. L1D record (v5 only)
+  if (is_v5) {
+    if (!cursor.next(tokens, err)) {
+      return false;
+    }
+    if (!expect_tag_and_count(tokens, cursor.line_no, "l1", 4, err)) {
+      return false;
+    }
+    if (!parse_field_range(tokens, 1, cursor.line_no, "l1_smem_total_bytes", 0, kMaxI32, out.l1.smem_total_bytes, err) ||
+        !parse_field_range(tokens, 2, cursor.line_no, "l1_sets", 1, kMaxL1Sets, out.l1.sets, err) ||
+        !parse_field_range(tokens, 3, cursor.line_no, "l1_ways", 1, kMaxL1Ways, out.l1.ways, err) ||
+        !parse_field_range(tokens, 4, cursor.line_no, "l1_hit_cycles", 1, kMaxI32, out.l1.hit_cycles, err)) {
+      return false;
+    }
+    if ((static_cast<uint64_t>(out.l1.sets) & (static_cast<uint64_t>(out.l1.sets) - uint64_t{1})) !=
+        uint64_t{0}) {
+      err = "line " + std::to_string(cursor.line_no) + ": l1_sets (" +
+            std::to_string(out.l1.sets) + ") must be a power of two";
+      return false;
+    }
+  } else {
+    out.l1 = L1DProfile{};
+  }
+
   // 3b. Interval (1 field: graph_launch 0|1)
   if (!cursor.next(tokens, err)) {
     return false;
@@ -1292,11 +1422,19 @@ bool parse_lowered_stream(std::istream& in,
     return false;
   }
   out.units.reserve(std::min<std::size_t>(static_cast<std::size_t>(num_units), kReserveCap));
+  std::vector<uint8_t> seen_res;
+  std::vector<ResourceSpec> res_specs;
+  if (num_units > 0) {
+    seen_res.assign(std::min<std::size_t>(static_cast<std::size_t>(num_units), kReserveCap), 0);
+    res_specs.resize(seen_res.size());
+  }
+  int64_t distinct_resources = 0;
+  int64_t max_rid = -1;
   for (int64_t u = 0; u < num_units; ++u) {
     if (!cursor.next(tokens, err)) {
       return false;
     }
-    if (!expect_tag_and_count(tokens, cursor.line_no, "unit", 4, err)) {
+    if (!expect_tag_and_count(tokens, cursor.line_no, "unit", is_v5 ? 5 : 4, err)) {
       return false;
     }
     int64_t scope_val = 0;
@@ -1307,8 +1445,40 @@ bool parse_lowered_stream(std::istream& in,
         !parse_field_range(tokens, 4, cursor.line_no, "latency", unit.interval, kMaxI32, unit.latency, err)) {
       return false;
     }
+    if (is_v5) {
+      if (!parse_field_range(tokens, 5, cursor.line_no, "resource_id", 0, num_units - 1, unit.resource_id, err)) {
+        return false;
+      }
+    } else {
+      unit.resource_id = u;
+    }
     unit.scope = (scope_val == 0) ? UnitScope::Partition : UnitScope::Sm;
+    const std::size_t rid = static_cast<std::size_t>(unit.resource_id);
+    if (rid >= seen_res.size()) {
+      seen_res.resize(rid + std::size_t{1}, 0);
+      res_specs.resize(rid + std::size_t{1});
+    }
+    if (seen_res[rid] == 0) {
+      seen_res[rid] = 1;
+      res_specs[rid] = ResourceSpec{unit.scope, unit.count};
+      ++distinct_resources;
+      if (unit.resource_id > max_rid) {
+        max_rid = unit.resource_id;
+      }
+    } else if (res_specs[rid].scope != unit.scope || res_specs[rid].count != unit.count) {
+      err = "line " + std::to_string(cursor.line_no) + ": unit shares resource_id " +
+            std::to_string(unit.resource_id) + " with mismatched scope or count";
+      return false;
+    }
     out.units.push_back(unit);
+  }
+  if (num_units > 0) {
+    if (distinct_resources != max_rid + 1) {
+      err = "unit resource_ids must form a contiguous range 0.." +
+            std::to_string(distinct_resources - 1);
+      return false;
+    }
+    out.resources.assign(res_specs.begin(), res_specs.begin() + distinct_resources);
   }
 
   // 4b. Arrays (v4 only)
@@ -1416,6 +1586,7 @@ bool parse_lowered_stream(std::istream& in,
   out.templates.reserve(std::min<std::size_t>(static_cast<std::size_t>(num_templates), kReserveCap));
   std::vector<IndexBoundsCheck> idx_checks;
   std::vector<MemBoundsCheck> mem_checks;
+  std::vector<SmemBoundsCheck> smem_checks;
 
   for (int64_t t = 0; t < num_templates; ++t) {
     if (!cursor.next(tokens, err)) {
@@ -1503,7 +1674,7 @@ bool parse_lowered_stream(std::istream& in,
 
     tmpl.ops.reserve(std::min<std::size_t>(static_cast<std::size_t>(num_ops), kReserveCap));
     std::vector<int64_t> barrier_warps(static_cast<std::size_t>(p.barriers_per_cta), -1);
-    const int64_t max_kind = is_v4 ? 10 : 5;
+    const int64_t max_kind = is_v5 ? 14 : (is_v4 ? 10 : 5);
 
     for (int64_t i = 0; i < num_ops; ++i) {
       if (!cursor.next(tokens, err)) {
@@ -1538,16 +1709,17 @@ bool parse_lowered_stream(std::istream& in,
 
       switch (op.kind) {
         case OpKind::Issue:
+        case OpKind::Shuffle:
           if (op.a < 0 || op.a >= num_units) {
             err = "line " + std::to_string(cursor.line_no) + ": unit index out of range";
             return false;
           }
           if (op.b < 1) {
-            err = "line " + std::to_string(cursor.line_no) + ": issue n must be >= 1";
+            err = "line " + std::to_string(cursor.line_no) + ": issue/shuffle n must be >= 1";
             return false;
           }
           if (op.d != 0) {
-            err = "line " + std::to_string(cursor.line_no) + ": issue field d must be 0";
+            err = "line " + std::to_string(cursor.line_no) + ": issue/shuffle field d must be 0";
             return false;
           }
           break;
@@ -1625,8 +1797,34 @@ bool parse_lowered_stream(std::istream& in,
             err = "line " + std::to_string(cursor.line_no) + ": buffer index out of range";
             return false;
           }
-          if (op.d != 0) {
+          if (op.kind == OpKind::Load && is_v5) {
+            if (op.d < 0 || op.d > 1) {
+              err = "line " + std::to_string(cursor.line_no) + ": load cache flag d must be 0 or 1";
+              return false;
+            }
+            if (op.d == 1 && out.l1.smem_total_bytes == 0) {
+              err = "line " + std::to_string(cursor.line_no) +
+                    ": load(cache='ca', d=1) requires l1_smem_total_bytes > 0";
+              return false;
+            }
+          } else if (op.d != 0) {
             err = "line " + std::to_string(cursor.line_no) + ": mem op field d must be 0";
+            return false;
+          }
+          break;
+        case OpKind::SharedLoad:
+        case OpKind::SharedStore:
+        case OpKind::Atomic:
+          if (op.a < 0 || op.a >= num_units) {
+            err = "line " + std::to_string(cursor.line_no) + ": unit index out of range";
+            return false;
+          }
+          if (op.b < 1) {
+            err = "line " + std::to_string(cursor.line_no) + ": smem op n must be >= 1";
+            return false;
+          }
+          if (op.d != 0) {
+            err = "line " + std::to_string(cursor.line_no) + ": smem op field d must be 0";
             return false;
           }
           break;
@@ -1864,6 +2062,102 @@ bool parse_lowered_stream(std::istream& in,
             return false;
           }
         }
+      } else if (op.kind == OpKind::SharedLoad || op.kind == OpKind::SharedStore ||
+                 op.kind == OpKind::Atomic) {
+        if (!cursor.next(tokens, err)) {
+          return false;
+        }
+        if (tokens.empty() || tokens[0] != "smem") {
+          const std::string got = tokens.empty() ? "<empty>" : tokens[0];
+          err = "line " + std::to_string(cursor.line_no) + ": expected tag 'smem', got '" + got +
+                "'";
+          return false;
+        }
+        if (tokens.size() < 8) {
+          err = "line " + std::to_string(cursor.line_no) + ": 'smem' expected at least 7 fields";
+          return false;
+        }
+        int64_t lanes_is_idx_val = 0;
+        int64_t depth = 0;
+        if (!parse_field_range(tokens, 1, cursor.line_no, "bytes", 1, 16, op.smem.bytes, err) ||
+            !parse_field_range(tokens, 2, cursor.line_no, "lanes_is_idx", 0, 1, lanes_is_idx_val, err)) {
+          return false;
+        }
+        const bool valid_bytes =
+            (op.kind == OpKind::Atomic)
+                ? (op.smem.bytes == 4 || op.smem.bytes == 8)
+                : (op.smem.bytes == 1 || op.smem.bytes == 2 || op.smem.bytes == 4 ||
+                   op.smem.bytes == 8 || op.smem.bytes == 16);
+        if (!valid_bytes) {
+          err = "line " + std::to_string(cursor.line_no) + ": invalid smem bytes (" +
+                std::to_string(op.smem.bytes) + ")";
+          return false;
+        }
+        op.smem.lanes_is_idx = (lanes_is_idx_val != 0);
+        if (op.smem.lanes_is_idx) {
+          if (!parse_field_range(tokens, 3, cursor.line_no, "lanes_val", 0, 0, op.smem.lanes, err)) {
+            return false;
+          }
+        } else {
+          if (!parse_field_range(tokens, 3, cursor.line_no, "lanes_val", 1, 32, op.smem.lanes, err)) {
+            return false;
+          }
+        }
+        if (!parse_field_range(tokens, 4, cursor.line_no, "offset", -kMax2Pow47, kMax2Pow47, op.smem.offset, err) ||
+            !parse_field_range(tokens, 5, cursor.line_no, "warp", -kMax2Pow47, kMax2Pow47, op.smem.warp, err) ||
+            !parse_field_range(tokens, 6, cursor.line_no, "lane", -kMax2Pow47, kMax2Pow47, op.smem.lane, err) ||
+            !parse_field_range(tokens, 7, cursor.line_no, "depth", 0, kMaxI32, depth, err)) {
+          return false;
+        }
+        if (static_cast<uint64_t>(depth) != tokens.size() - 8) {
+          err = "line " + std::to_string(cursor.line_no) + ": 'smem' expected " +
+                std::to_string(7 + static_cast<std::size_t>(depth)) + " fields, got " +
+                std::to_string(tokens.size() - 1);
+          return false;
+        }
+        if (op.smem.offset % op.smem.bytes != 0 || op.smem.warp % op.smem.bytes != 0 ||
+            op.smem.lane % op.smem.bytes != 0) {
+          err = "line " + std::to_string(cursor.line_no) +
+                ": smem offset and coefficients must be multiples of bytes (" +
+                std::to_string(op.smem.bytes) + ")";
+          return false;
+        }
+        op.smem.loop_coeffs.reserve(static_cast<std::size_t>(depth));
+        for (int64_t d = 0; d < depth; ++d) {
+          int64_t coeff = 0;
+          if (!parse_field_range(tokens,
+                                 std::size_t{8} + static_cast<std::size_t>(d),
+                                 cursor.line_no,
+                                 "loop_coeff",
+                                 -kMax2Pow47,
+                                 kMax2Pow47,
+                                 coeff,
+                                 err)) {
+            return false;
+          }
+          if (coeff % op.smem.bytes != 0) {
+            err = "line " + std::to_string(cursor.line_no) +
+                  ": smem loop coefficient must be a multiple of bytes (" +
+                  std::to_string(op.smem.bytes) + ")";
+            return false;
+          }
+          op.smem.loop_coeffs.push_back(coeff);
+        }
+        if (op.smem.lanes_is_idx) {
+          if (!parse_idx_record(cursor, tokens, num_arrays, op.smem.lanes_idx, err)) {
+            return false;
+          }
+          if (op.smem.lanes_idx.lane != 0) {
+            err = "line " + std::to_string(cursor.line_no) + ": smem lanes idx lane must be 0";
+            return false;
+          }
+          if (out.arrays[static_cast<std::size_t>(op.smem.lanes_idx.array)].dtype !=
+              ArrayDtype::Int32) {
+            err = "line " + std::to_string(cursor.line_no) +
+                  ": smem lanes idx array must be int32";
+            return false;
+          }
+        }
       } else if (op.kind == OpKind::PanelAcquire || op.kind == OpKind::PanelCommit ||
                  op.kind == OpKind::PanelWait || op.kind == OpKind::PanelRelease) {
         if (!parse_slot_record(cursor, tokens, op.slot, err)) {
@@ -1898,6 +2192,7 @@ bool parse_lowered_stream(std::istream& in,
                                        top_slots,
                                        idx_checks,
                                        mem_checks,
+                                       smem_checks,
                                        err)) {
         err = "template " + std::to_string(t) + " role " + std::to_string(r) + ": " + err;
         return false;
@@ -2003,7 +2298,12 @@ bool parse_lowered_stream(std::istream& in,
     }
     OpSpec& target_op = out.templates[chk.tmpl_idx].ops[chk.op_idx];
     IndexSpec& target_idx =
-        (target_op.kind == OpKind::Loop) ? target_op.idx : target_op.mem.lanes_idx;
+        (target_op.kind == OpKind::Loop)
+            ? target_op.idx
+            : ((target_op.kind == OpKind::SharedLoad || target_op.kind == OpKind::SharedStore ||
+                target_op.kind == OpKind::Atomic)
+                   ? target_op.smem.lanes_idx
+                   : target_op.mem.lanes_idx);
     if (!check_index_spec_bounds(out,
                                  target_idx,
                                  chk.tmpl_idx,
@@ -2020,6 +2320,11 @@ bool parse_lowered_stream(std::istream& in,
   }
   for (const MemBoundsCheck& chk : mem_checks) {
     if (!check_affine_bounds(out, chk, max_ctas_per_tmpl[chk.tmpl_idx], err)) {
+      return false;
+    }
+  }
+  for (const SmemBoundsCheck& chk : smem_checks) {
+    if (!check_smem_bounds(out, chk, err)) {
       return false;
     }
   }

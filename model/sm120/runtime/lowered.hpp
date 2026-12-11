@@ -37,6 +37,10 @@ enum class OpKind : int {
   PanelCommit = 8,
   PanelWait = 9,
   PanelRelease = 10,
+  Shuffle = 11,
+  SharedLoad = 12,
+  SharedStore = 13,
+  Atomic = 14,
 };
 
 struct Profile {
@@ -89,11 +93,24 @@ struct MemoryProfile {
   int64_t dram_row_window = 0;
 };
 
+struct L1DProfile {
+  int64_t smem_total_bytes = 0;
+  int64_t sets = 1;
+  int64_t ways = 1;
+  int64_t hit_cycles = 1;
+};
+
 struct UnitSpec {
   UnitScope scope = UnitScope::Partition;
   int64_t count = 0;
   int64_t interval = 0;
   int64_t latency = 0;
+  int64_t resource_id = 0;
+};
+
+struct ResourceSpec {
+  UnitScope scope = UnitScope::Partition;
+  int64_t count = 0;
 };
 
 struct ArraySpec {
@@ -157,6 +174,21 @@ struct MemAccessSpec {
   bool safe_i64 = false;
 };
 
+struct SmemAccessSpec {
+  int64_t bytes = 0;
+  bool lanes_is_idx = false;
+  int64_t lanes = 0;
+  IndexSpec lanes_idx;
+  int64_t offset = 0;
+  int64_t warp = 0;
+  int64_t lane = 0;
+  std::vector<int64_t> loop_coeffs;
+  bool safe_i64 = false;
+  bool static_addr_nonneg = false;
+  bool can_use_static_rounds = false;
+  int64_t static_base_sample = 0;
+};
+
 struct OpSpec {
   OpKind kind = OpKind::Issue;
   int64_t a = 0;
@@ -170,6 +202,8 @@ struct OpSpec {
   IndexSpec idx;
   // Populated for Load/Store/CpAsync ops.
   MemAccessSpec mem;
+  // Populated for SharedLoad/SharedStore/Atomic ops (v5).
+  SmemAccessSpec smem;
   // Populated for CpAsync and Panel* ops.
   SlotSpec slot;
 };
@@ -211,8 +245,10 @@ struct LoweredPlan {
   int version = 3;
   Profile profile;
   MemoryProfile memory;
+  L1DProfile l1;
   bool graph_launch = false;
   std::vector<UnitSpec> units;
+  std::vector<ResourceSpec> resources;
   std::vector<ArraySpec> arrays;
   std::vector<BufferSpec> buffers;
   std::vector<TemplateSpec> templates;
@@ -232,7 +268,7 @@ bool compute_occupancy(const Profile& profile,
 // Returns default arrays directory (parent directory of path, or "." if none).
 std::string default_arrays_dir(const std::string& lowered_path);
 
-// Strictly parses and validates an andante.sm120.lowered.v3 or v4 stream or file.
+// Strictly parses and validates an andante.sm120.lowered.v3, v4 or v5 stream or file.
 // On failure, returns false and sets a one-line diagnostic in err.
 bool parse_lowered_stream(std::istream& in,
                           const std::string& arrays_dir,
