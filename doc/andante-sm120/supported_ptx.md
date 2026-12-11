@@ -1,6 +1,6 @@
 # Supported PTX and simulator interface for RTX 5090
 
-The fixed CSA persistent-wave profile assigns the current scan to an autonomous indexer and the preceding tile's attention to a persistent CTA. Its FlashGPU-Sim controls, `idx.submit` and `idx.wave.sync`, are simulator operations outside NVIDIA PTX. The indexer generates its own DMA, K64, reduction, Top-512 and publication events. Peer progress and final reports are optional. Software issues no instructions per Key group. [CSA architecture](rtx5090.md) · [General streaming route interface](programming-model.md#route-binding)
+The fixed CSA persistent-wave profile assigns the current scan to an autonomous indexer and the preceding tile's attention to a persistent CTA. Its FlashGPU-Sim controls, `idx.submit` and `idx.wave.sync`, are simulator operations outside NVIDIA PTX. The indexer generates its own DMA, K64, reduction, Top-512 and publication events. Peer progress and final reports are optional. Software issues no instructions per Key group. [CSA architecture](rtx5090.md) · [Multi-workload tile submission interface](programming-model.md#tile-descriptor-and-operation-contract)
 
 ## 1. Execution model
 
