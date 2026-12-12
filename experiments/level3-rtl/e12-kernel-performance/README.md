@@ -2,7 +2,7 @@
 
 Keep Verilator workload configurations and paired timing reports here. Select verified workloads from [E10](../e10-verification/README.md), use the [E5](../../level2-sm120/e05-operator/README.md) event definitions, and compare production [openbpu4_cluster_top](../../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) across `ENABLE_IDX=0` (native baseline) and `ENABLE_IDX=1` (serial IDX and lookahead-overlapped IDX).
 
-Use [simt-fpu/](simt-fpu/) for matched scalar FP microbenchmarks, [openbpu4_cycles.py](openbpu4_cycles.py) for the analytical model under [analysis.md](../../../doc/andante-openbpu4/analysis.md), and [csa/](csa/) for the executable CSA replay harness and [model.md](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model).
+Use [simt-fpu/](simt-fpu/) for matched scalar FP microbenchmarks, [openbpu4_cycles.py](openbpu4_cycles.py) for the [revision 1 analytical model](../../../doc/andante-openbpu4/model.md#analytical-reference-from-pr-45), and [csa/](csa/) for the executable CSA replay harness and [model.md](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model).
 
 > [!NOTE]
 > All cycle targets and ratios below are **analytical/structural**, with no measured values from local `results/` directories.
@@ -17,7 +17,7 @@ Use [simt-fpu/](simt-fpu/) for matched scalar FP microbenchmarks, [openbpu4_cycl
 
 ## Paired operator replays
 
-At final context `32 Ki` and `128 Ki` original tokens, the full-scale reference cached prefill covers the last `128` consecutive queries `[H-128, H)` and single-query decode computes the final query `H-1` ([proposal.md](../../../doc/andante-openbpu4/proposal.md), [analysis.md](../../../doc/andante-openbpu4/analysis.md), [verification.md](../../../doc/andante-openbpu4/verification.md)). **DeepSeek V4 Flash CSA** runs `64` index heads, `64` BF16 attention heads, `D = 512`, and `Top-512` compressed entries + `128`-token local window.
+At final context `32 Ki` and `128 Ki` original tokens, the full-scale reference cached prefill covers the last `128` consecutive queries `[H-128, H)` and single-query decode computes the final query `H-1` ([revision 1](../../../doc/andante-openbpu4/revision-1.md)). The [five-profile target](../../../doc/andante-openbpu4/README.md) requires a separate replay. **DeepSeek V4 Flash CSA** runs `64` index heads, `64` BF16 attention heads, `D = 512`, and `Top-512` compressed entries + `128`-token local window.
 
 The trimmed Verilator simulation suite below combines `2`-wave-per-core execution (`Q = 2 * NUM_CORES`, plus `Q = 1` decode and `1-core Q = 3` holdouts) with ratio-preserving co-scaling above the hardware selector threshold (`J >= 1,024 > 512` for CSA).
 

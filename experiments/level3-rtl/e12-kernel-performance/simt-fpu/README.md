@@ -42,7 +42,7 @@ writeback and exclude operand preparation and full-operator timing.
   eight-cycle batch spacing from the 44-cycle consumer gap on U250.
 - `mixed` repeats FADD.S, FMUL.S, FMADD.S, FDIV.S and FCVT.W.S.
 - `csa64` computes eight Keys in parallel from rotating synthetic dots and
-  signed weights. It follows the [64-head reduction order](../../../../doc/andante-openbpu4/proposal.md#csa)
+  signed weights. It follows the [64-head reduction order](../../../../doc/openbpu4/sparse-attention.md#bit-and-list-contract)
   with ReLU, odd products, fused even terms, four partial sums and a final tree.
 - `softmax` normalizes eight rows of eight logits, one row per lane. The
   spread is below ln(2)/2, so the range exponent is zero. The code subtracts

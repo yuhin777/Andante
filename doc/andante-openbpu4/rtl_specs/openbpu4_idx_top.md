@@ -1,10 +1,32 @@
 # openbpu4_idx_top
 
-## Description
+## Revision 2
+
+This section and the revision 2 sections of its children specify the [five-profile target](../proposal.md). Preserve the current [native integration](#enable-idx-delta), including the enabled submit decode, the barrier lock, SMEM/L2 arbitration, five-edge dot return, reset, first fault, cancellation and cluster drain. No RTL build currently exposes the [revision 2 capability](../supported_instructions.md#capability-and-instruction).
+
+| Owner | New or retained contract |
+| --- | --- |
+| [Control](openbpu4_idx_ctrl.md#revision-2) | Snapshot one descriptor, validate two spans, lock one phase, sequence groups and identify the sole terminal ACK. |
+| [Fetch](openbpu4_idx_fetch.md#revision-2) | Two input cursors. Preserve four read tags and 106 words of private operand storage. |
+| [Issue](openbpu4_idx_issue.md#revision-2) | Derive last chunk from H and P. Use the same low feedback and high bank reservations. |
+| [Reduce](openbpu4_idx_reduce.md#revision-2) | End at the same chunk as issue. Keep the registered FP32 cadence and output up to 16 ordered ranks per group. |
+| [Select](openbpu4_idx_select.md#revision-2) | Eliminate both private selector SRAMs. Use five SMEM regions via the existing read and write channels, only one transaction outstanding across both. |
+
+Distribute the accepted immutable fields `{H64,k2048,V[19:0],G[15:0],Q_line[57:0],K_line[57:0]}` (154 bits). Register the two shape flags locally. A group retains `{group[15:0],slot,live[4:0]}`. Preserve the opaque 17-bit dot tag and the full 57-bit fault record. Carry `last_group` with the reservation, derived from the widened group count. No downstream consumer may infer the job shape from current SMEM or an advancing fetch cursor.
+
+The controller uses the row client during probe. The selector owns that client from successful start through publication. Keep the existing 9-bit read address and 9+1,024-bit write path. Route responses only to the outstanding owner, irrespective of current state transitions. Suppress publication on abort. A selector that has consumed all its source ranks can still own an outstanding write. Include its line buffers, pending grant, response, tail and both run states in drain. A release on e is first usable at e+1.
+
+**Instrumentation.** Keep the [host counter locations](#csr-map) and launch/CTA lifetimes. In a revision 2 image count all accepted IDX SMEM writes and ACKs including scratch, each sealed run retired in the former CSA region count, and `min(V,k)` winners once on publication. Widen the winner increment to 12 bits before adding to the 64-bit totals. Use closure and merge timestamps for the final run, and last ID grant and ACK for publication. Count one arrival at that ACK. Keep `ts_barrier_wake` zero unless a parked waiter actually wakes. Keep SMEM read counts local or trace-only. Compare `(36 or 72) + 17G` input lines only on nonempty jobs. Capture transaction kinds and stall reasons in verification traces. Keep trace-only signals out of the synthesis budget.
+
+## Revision 1 implementation
+
+The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+
+### Description
 
 The enabled async subsystem instantiates one `openbpu4_idx_top #(parameter int unsigned DOT_P = 4)` per core. It reads a local descriptor, streams Keys through four L2 tags, borrows unused native K64 issue slots, reduces scores and publishes a list on the final SMEM ACK. The [five children](../../../rtl/openbpu4/andante/) and [integration changes](#enable-idx-delta) use the same native core in both builds. The parent hierarchy defaults to `ENABLE_IDX=0` to preserve baseline builds.
 
-See the [architecture](../proposal.md), [instruction contract](../supported_instructions.md), [cycle model](../analysis.md), [verification plan](../verification.md) and [host register map](#csr-map). For channels with ready/valid flow control, append `_valid` and `_ready` to the payload name. The receiver drives ready. Fixed-latency responses, completion and notification pulses have no ready input.
+See the [architecture](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md), [instruction contract](../revision-1.md), [cycle model](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md), [verification plan](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/verification.md) and [host register map](#csr-map). For channels with ready/valid flow control, append `_valid` and `_ready` to the payload name. The receiver drives ready. Fixed-latency responses, completion and notification pulses have no ready input.
 
 <a id="top-ports"></a>
 
@@ -82,7 +104,7 @@ flowchart TB
     ISSUE <-->|"idx_fp4_beat (289+304*DOT_P) / idx_fp4_rsp (17+32*DOT_P)"| DOT["openbpu4_tc_dot_array (DOT_P, native K64 > IDX K64)"]
 ```
 
-## Functionality
+### Functionality
 
 Clocking, active-low synchronous reset, `fire = valid && ready` sampling before the rising edge, non-combinational dispatch eligibility, high-to-low struct packing, and `e -> e + 1` resource release follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
@@ -136,7 +158,7 @@ In the disabled generate branch omit the Indexer, tie its request valids, reply 
 
 #### Decode, ingress and retirement
 
-Replace `funct7_bit` with `funct7_lo[1:0]` in `custom2_req_t`, widening 147 to 148 bits in both builds. Update `command`, `cmd_req_q`, `req[7:0]`, router `req_q`, helper arguments and test constructors. For native commands explicitly prepend zero to the old one-bit field. Check `$bits` at both endpoints. The 42-bit reply is unchanged. The existing error ports are four bits. Define `ERR_IDX_DATA = 4'd8` in the shared package.
+Use the 148-bit `custom2_req_t` with `funct7_lo[1:0]` in both builds. For native commands the upper function bit is zero. Check `$bits` at both endpoints. The 42-bit reply is unchanged. The existing error ports are four bits. Define `ERR_IDX_DATA = 4'd8` in the shared package.
 
 In [SIMT](../../../rtl/openbpu4/baseline/openbpu4_simt_core.sv), extend `is_cmd` for opcode `7'h5b` from `funct7 <= 1` to also include `ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0`. Preserve the full seven-bit check in `legal`. Function 2 with `fn=0..3` stays on the [integer shuffle path](../../../rtl/openbpu4/baseline/openbpu4_int_lane.sv). All other encodings under that opcode, including disabled submit, produce `error_o=4, bad_addr_o=pc` with no router request or integer write. Recognizing submit only in `legal` would let `writes_x_1cyc` retire a shuffle result. Preserve both operand hazards, destination hazard, eight-lane uniformity checks, mask (including zero), and `cmd_hold_q` across pause until request fire. The extra low-FPR hazard applies only to native function 0 windows.
 
@@ -211,7 +233,7 @@ At `g+1` use `read_q` directly with the registered IDX read valid, or return the
 
 #### Tensor wrapper, dot ownership and independent completion
 
-[openbpu4_tensor](../../../rtl/openbpu4/baseline/openbpu4_tensor.sv) currently ties off five IDX connections at `dots`. Expose `idx_fp4_beat_valid`, `idx_fp4_beat_ready`, `idx_fp4_beat[289+304*DOT_P-1:0]`, `idx_fp4_rsp_valid` and `idx_fp4_rsp[17+32*DOT_P-1:0]` through `u_tensor` without staging. Reuse the [dot array](../../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv) mux, raw native `fp4_beat_valid`, `&f_ready` and `is_idx_q[4:0]`. The engine can bypass a due SMEM response into its current native offer. Keep that response and leaf readiness independent of abort. The leaves have always-ready sinks.
+[openbpu4_tensor](../../../rtl/openbpu4/baseline/openbpu4_tensor.sv) exposes the five IDX connections at `dots`. Route `idx_fp4_beat_valid`, `idx_fp4_beat_ready`, `idx_fp4_beat[289+304*DOT_P-1:0]`, `idx_fp4_rsp_valid` and `idx_fp4_rsp[17+32*DOT_P-1:0]` through `u_tensor` without staging. Reuse the [dot array](../../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv) mux, raw native `fp4_beat_valid`, `&f_ready` and `is_idx_q[4:0]`. The engine can bypass a due SMEM response into its current native offer. Keep that response and leaf readiness independent of abort. The leaves have always-ready sinks.
 
 | Pre-cancellation offers at `l` | Accepted on a clean edge | Returns at `l+5` |
 | --- | --- | --- |
@@ -239,7 +261,7 @@ The engine still charges a D credit at the first native beat of a slice and retu
 Route independent `idx_rd_req_valid/ready`, `idx_rd_req`, `idx_rd_rsp_valid/ready` and `idx_rd_rsp` through async and core. In cluster and [l2_cache](../../../rtl/openbpu4/baseline/openbpu4_l2_cache.sv) use packed `[NUM_CORES-1:0]` vectors and payload arrays, one per core. Alias the 61/516-bit DXA shapes in the package. Keep separate tag spaces, four outstanding IDX reads and eight possible DXA burst tags per core. The 16 shared read IDs and 16 write IDs remain four bits each.
 
 - Use `Stride = ENABLE_IDX ? 4 : 3`, `Ports = Stride * NUM_CORES` and `PortW = $clog2(Ports)`. Map `Stride*c + {0,1,2}` to DXA read, L1D read and L1D write. Generate offset 3 for IDX reads only when enabled. Change request construction, all ready decodes, `port_idx`, tag read replicas, eligibility vectors and wrap logic together. Advance the cursor only on accept, wrapping explicitly at `Ports-1`. A ready returned MSHR takes the one shared grant before any new lookup.
-- Replace `dest_t.dxa` with `src[1:0]` (0 L1D, 1 DXA, 2 IDX, 3 illegal). A `dest_t` is five bits including its three-bit tag. In the disabled generate path the IDX source is unreachable. Keep the legacy L1D and DXA tag and valid timing. Update every `req_t` constructor, `miss_q[m].primary` and `secondary[c]`. Keep `primary_q[m]` and `secondary_q[m][c]` as separate pending bits. Preserve `miss_q[m].core` only for the primary. One secondary **per core** shares capacity across all sources, even for the primary core.
+- Use `src[1:0]` (0 L1D, 1 DXA, 2 IDX, 3 illegal). A `dest_t` is five bits including its three-bit tag. In the disabled generate path the IDX source is unreachable. Keep the legacy L1D and DXA tag and valid timing. Update every `req_t` constructor, `miss_q[m].primary` and `secondary[c]`. Keep `primary_q[m]` and `secondary_q[m][c]` as separate pending bits. Preserve `miss_q[m].core` only for the primary. One secondary **per core** shares capacity across all sources, even for the primary core.
 - Compare the full 58-bit line against every `wr_live_q/wr_line_q` first. A B response releases a conflicting slot for the next edge. A resident hit needs source-specific reply space. Otherwise join a matching live miss only with `!returned_q[m] && !secondary_q[m][c]`. A join can coincide with its successful R handshake. A returned miss evicted while still live blocks a new miss for that line. Allocate only from pre-edge free IDs. A write waits for all same-line misses and writes. Preserve allocation-time victim selection, installation-time tree update and existing no-duplicate checks.
 - For each source use `space[c] = !valid_q[c] || rsp_ready[c]` in hit eligibility, `can_fill` and destination selection. An uninstalled return can always take an installation grant. Later grants require a deliverable destination. Take every ready destination, with primary priority only for the same `(core,src)`. Replace the single `reply_dest[c]` tag mux with independent DXA and IDX tag selects. A primary DXA tag 6 and secondary IDX tag 1 on core 0 must both return their own tags on the same fill. Two IDX tags on that core need two grants.
 - Use `idx_q`, `idx_sram_q`, `idx_tag_q` and `idx_data_q` like DXA. A hit granted at `g` uses `way_rdata[hit_way_q]` at `g+1`. Capture it on the first stalled edge before a later hit replaces it. For a fill granted at `g` latch `returned_data[fill_id]` directly for `g+1`. Return `err=0`. Preserve data/tag while stalled. A response transfer can free its register for a new enqueue on the **same** edge, with the new payload visible next edge. A fetch tag has no such bypass. Keep the MSHR and returned data through installation and all pending enqueues, even across eviction. Release the ID for the next edge after the final enqueue, independently of response consumption.
@@ -403,7 +425,7 @@ Check the following at rising edges in addition to the existing native assertion
 6. In the disabled build require `req_ready == (~pending_q & {8{!closing_q}})`, all IDX actions zero, `idx_drained_o` high, native and combined empty equal, and no extra L2 port. In both builds exclude a warp with a held response from reselection.
 7. A live invalid input selected by `would_fire` must raise its raw fault even on a simultaneous L2 error. A native K64 winner excludes that candidate even if cancelled. On abort assert no committed IDX beat, reservation, memory transfer, publication or release. Check earliest fault metadata and post-launch clearing independently.
 
-## Submodules
+### Submodules
 
 | Submodule | Instances | Connections and parent control |
 | --- | ---: | --- |

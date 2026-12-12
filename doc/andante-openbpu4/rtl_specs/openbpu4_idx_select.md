@@ -1,8 +1,39 @@
 # openbpu4_idx_select
 
-## Description
+## Revision 2
 
-The selector maintains up to 512 retained CSA Key IDs in ascending logical order, favoring larger IDs on ties, and streams the result to [control](openbpu4_idx_ctrl.md#smem-export-ctrl). Both Sim and FPGA use the same 512 × 64-bit Winner SRAM `W` and two regions of one 512 × 32-bit Rank SRAM. See [selection semantics](../proposal.md#6-bounded-selection-and-publication), the [result ABI](../supported_instructions.md#2-descriptor-and-result-abi) and the [sizing model](../analysis.md#2-local-throughput-and-capacity).
+Use the [five fixed SMEM regions](../supported_instructions.md#local-storage) and [service budget](../analysis.md#merge-service). Replace revision 1's W and rank SRAMs, 256-entry closure rule and export interface. Keep one scalar digit update or one compaction decision per active edge. The only private bulk storage here is five 128 B line registers. Keep valid counts, run metadata, pending transaction, 16 counters, threshold, skip and packing state separately.
+
+### Reservation and closure
+
+- Each physical run has states `free → filling → sealed → merging → free`. Alternate runs in order. Store a 19-bit first logical ID, a 12-bit length through 2,048, and the final flag. Use 20 bits for the exclusive next ID through 524,288. Retained count needs 12 bits. Candidate count, histogram, need, skip and inclusive source progress need **13 bits**, including 4,096 on an all-equal merge.
+- Reserve 1..16 contiguous positions on the same edge as group start. Guard capacity using the pre-edge run state, ingress occupancy and outstanding reservation. The first group in a run records its base. A reservation never crosses a 32-word line since all nonfinal groups have 16 live keys. Consume one reserved position per rank in order. An unfinished ingress register cannot be shared by two runs.
+- Flush each full line and any final partial line. Zero unused lanes and retain the valid length. Freeze the register until its write ACK, then reuse from the next edge. No new group starts while a flush is pending. Mark the run sealed on its final ACK, including an exactly full final run. Start its merge no earlier than the next edge. Continue reserving into a filling run while the other merges. If one is sealed and the other is merging, stall reservations until release. Earlier merges must make progress independently of future input.
+- Use one outstanding operation across all reads and writes. Choose a waiting ingress flush before a new merge transaction. Never withdraw a presented request on an ordinary stall. Hold its source register and tag from dispatch through grant g and the response at g+1. Capture that response exactly once. Four budgeted clocks per transaction cover dispatch, grant, response and transition. Count any additional delay. At scalar line boundaries suspend merge progress for ingress without losing a pending return, digit update, remaining tie count or packed output. A stalled operation cannot be preempted.
+
+### Threshold
+
+Let `w` be the old winner count, `b` the sealed length and `m=w+b`. Visit the w old ranks and b new ranks separately, in ascending logical order, masking unused lanes by each source's length. If `m≤k` keep all valid items, still completing final padding. Otherwise set `need=k` and start with zero bins and an empty prefix.
+
+1. Scan eight four-bit digits from most to least significant. Read one rank line, then issue one valid position per clock. Register the prefix match and digit before incrementing its bin. Handle a continuous stream into the same bin at II 1. Drain all pending increments before walking. Use the chosen higher digits only.
+2. Walk bins 15 through 0, one per edge. Subtract counts strictly smaller than the residual need until the first covering bin. Latch its digit, count and residual, freeze that choice and finish clearing all bins. The chosen prefix is visible on the next pass. At the final walk the prefix is the cutoff and `skip=count−need`.
+3. All scores strictly above the cutoff survive. Skip the first `skip` equal ranks, then retain every later equal. With k=2,048 and a prefix of 4,096 equal candidates, select IDs 2,048..4,095.
+
+### Stable writeback and terminal ACK
+
+Read the old rank and ID lines into their two source registers before any overwrite. For run entries generate IDs from base plus ordinal. Issue scalar comparisons in order, advance `skip` only for a discarded equal, and append the survivor to the two output lines. Keep the comparison and count stages separate. Freeze the next candidate at a flush if the pack register is unavailable. Each full pair writes ranks then IDs in the same destination order. Require both ACKs before reuse. A destination line never overtakes its captured source because compaction only removes entries. Test this even if the packed line becomes full in the middle of a later source line.
+
+Commit the new length `min(m,k)` only after the entire source walk and its writes. A nonfinal run has 2,048 entries and leaves exactly k winners. Its ranks and IDs remain private to the job. On a final run omit rank stores, fill unused ID positions through k with −1 and keep the last ID line in its output register. The empty job synthesizes the same padding without a run. Final ID rows are 0..15 or 0..63 relative to the destination. Do not write the rest of a small slot.
+
+**The last line may fill early.** If IDs 0..2,047 all outrank the second run, the last line fills before examining any incoming rank. Keep it frozen, continue consuming and checking the discarded suffix, require zero residual skip and exactly the expected number of survivors, then drain earlier requests. Never wait for the held line to retire in order to finish the source walk. Mark only this deferred write as terminal. Its ACK releases the last run and returns completion to [control](openbpu4_idx_ctrl.md#revision-2). A previous write to that same address cannot publish. On cancellation discard line valids, reservations, locks and counts without publishing. Clear or reinitialize bins before a new job.
+
+## Revision 1 implementation
+
+The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+
+### Description
+
+The selector maintains up to 512 retained CSA Key IDs in ascending logical order, favoring larger IDs on ties, and streams the result to [control](openbpu4_idx_ctrl.md#smem-export-ctrl). Both Sim and FPGA use the same 512 × 64-bit Winner SRAM `W` and two regions of one 512 × 32-bit Rank SRAM. See [selection semantics](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md#6-bounded-selection-and-publication), the [result ABI](../revision-1.md#2-descriptor-and-result-abi) and the [sizing model](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md#2-local-throughput-and-capacity).
 
 <a id="select-ports"></a>
 
@@ -43,7 +74,7 @@ flowchart LR
     PERF -->|"idx_select_perf_o, sel_close_o, sel_merge_o, sel_winners_o"| TOP["openbpu4_idx_top"]
 ```
 
-## Functionality
+### Functionality
 
 Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `WIN_DEPTH = 512`, `RANK_DEPTH = 512`, and `RANK_REG_DEPTH = 256`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
@@ -141,7 +172,7 @@ All fields pack high-to-low (`MSB..LSB`):
           - When `keep == 1'b1`: assert `w_wr_en = 1'b1`, `w_wr_addr = wr_idx_q[8:0]`, `w_wr_data = cap_q`, and increment `wr_idx_q <= wr_idx_q + 10'd1`.
         - A simultaneous W read and write requires `idx_rd >= 2` and `wr_idx_q <= idx_rd - 2`. When reading the Rank region and during both drain edges, W has no read. The delayed write cannot overwrite unread data.
         - On the last drain edge require exactly 512 retained entries including the current keep and zero remaining discards after this item. Set `w_len_q = 10'd512`. For 513 equal scores the first ID is discarded and the largest 512 IDs survive, including when the cutoff's low nibble is zero.
-     5. **Service bound.** With no bubbles between scans and walks, at most `8 × (768 + 2 + 16) + 768 + 2 = 7,058` data and walk edges follow the initialization edge. This fits the 7,168-edge [model budget](../analysis.md#5-stage-model) from merge start through release. The fastest full-region arrivals are `16 × 648 = 10,368` edges apart. A short final region can queue behind a full region. Queue wait is separate from its own merge time.
+     5. **Service bound.** With no bubbles between scans and walks, at most `8 × (768 + 2 + 16) + 768 + 2 = 7,058` data and walk edges follow the initialization edge. This fits the 7,168-edge [model budget](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md#5-stage-model) from merge start through release. The fastest full-region arrivals are `16 × 648 = 10,368` edges apart. A short final region can queue behind a full region. Queue wait is separate from its own merge time.
    - **Completion.** On the final data drain edge of append or compaction, commit any last write, pulse `sel_merge_o`, mark the merging region free, clear its two counts, toggle `merge_ptr_q` and return to idle. The next queued region can start and the released region can accept a reservation from the next edge. A concurrent close of the other region updates that region independently. No future rank or controller action is required to complete a queued merge.
 
 <a id="export-stream"></a>
@@ -183,6 +214,6 @@ Each `exp_row_start_i` marks edge 0 of a 34-edge row stream. Use the incoming `e
   7. Assert the close and merge pulses (`sel_close_o`, `sel_merge_o`) on region close/release, require `exp_row_start_i |-> select_drained_o` with one row-zero start per exported job, check `sel_winners_o` there and zero on all other edges, and check that CTA counters increment only under `run && cta_active_i`.
   8. `cta_clear |-> select_drained_o`. On `!run`, assert no SRAM enables, export pulses or selector event pulses, and check that the CTA counters clear.
 
-## Submodules
+### Submodules
 
 None. `openbpu4_idx_select` directly instantiates the `512 × 64b` `1R1W` Winner SRAM `W` and `512 × 32b` `1R1W` Rank SRAM primitives.

@@ -1,5 +1,9 @@
 # OpenBPU4 Blackwell-style baseline instruction interface
 
+[Native five-profile kernels](sparse-attention.md) · [Baseline datapath](proposal.md) · [Optional submission contract](../andante-openbpu4/supported_instructions.md)
+
+The native profile covers the five D128 MXFP4 scans using the existing 20 operations. The [two K64 steps](sparse-attention.md#direct-score-windows) use the same D address with `accum=0` then `1`. The layout and ordering requirements below apply at both H values and both selection budgets. `fmt=3` remains illegal. The [FP8 consumer](sparse-attention.md#mixed-precision) uses software where the native instruction set lacks the required arithmetic.
+
 ## 1. Eight-lane warp interface and CTA control
 
 Each core in the [OpenBPU4 cluster](proposal.md) executes a single active CTA of `1..8` warps (`wid = 0..W-1`), with `8` lanes (`0..7`) per warp and up to `64` threads per CTA per core. Both `OpenBPU4SimConfig` (`P = 4` K16 dot units per core, 4 cores per cluster) and `OpenBPU4FPGAConfig` (`P = 2` K16 dot units per core, 2 cores per cluster) expose the exact same ISA, descriptor encodings, and programmer-visible semantics; see the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) for hardware interfaces and cycle timing.
@@ -81,6 +85,8 @@ All 20 Blackwell-style baseline instructions use `CUSTOM-2` (`opcode = 0x5b`) R-
 | 2 | 1 | `SHFL.DOWN` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i + b` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 2 | `SHFL.BFLY` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i ^ b` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 3 | `SHFL.IDX` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = lo OR (b AND ~mask)` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
+
+The optional `funct7=3, funct3=0` command is outside this table. The core checks all seven function bits before constructing the [148-bit request](rtl_specs/top/openbpu4_cmd_router.md#router-types). With IDX disabled that encoding is illegal. `WAIT_MMA` and `WAIT_DXA` never wait for independent IDX work. The enabled [phase lock](rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation) prevents mutation of its slot through publication. Other slots keep the rules below.
 
 **Warp-command rules (`funct7 = 0, 1`):**
 Every instruction with `funct7 = 0` or `funct7 = 1` requires `SIMTMASK == 0xff` and uniform 64-bit `rs1` and `rs2` across all lanes `0..7` (instructions taking `x0` require `0` across all lanes). Return values are 32-bit unsigned integers zero-extended into RV64 `rd`. On any rejection (`SIMTMASK != 0xff` including `0x00`, non-uniform operands, nonzero reserved bits, illegal encodings, out-of-range offsets, disjointness failure, or invalid state), hardware writes `UINT32_MAX` (`0x0000_0000_ffff_ffff`) into `rd` across all 8 lanes with **zero architectural state mutation**.
@@ -177,7 +183,7 @@ Each core provides **16 core-local barrier slots (`0..15`)**. Every slot holds `
 
 **Phase accounting.** Let `C` count all pre-edge live commits for this slot, including those delivering now, and let `D` count just those deliveries. A new `MMA_COMMIT` or `ARRIVE_EXPECT_TX` needs `rem_arrivals > C`. This reserves one arrival for each admitted commit through delivery. A new commit contributes to `C` on the next edge and does not itself decrement `rem_arrivals` at admission.
 
-Combine updates once per slot per edge. Subtract `D` and one more for an accepted `ARRIVE_EXPECT_TX` from `rem_arrivals`. Add accepted expectation bytes and subtract the final bound DXA ACK's bytes from `tx_bytes`. Test the positive limit before the deduction. When a valid slot's resulting counts are both zero, flip parity, reload `rem_arrivals = init_arrivals` and wake matching waiters. Software must budget all transfers for a phase before its last arrival can complete it. Reservations protect the numeric bounds and do not themselves contribute to phase completion.
+For a native slot combine updates once per edge. Subtract `D` and one more for an accepted `ARRIVE_EXPECT_TX` from `rem_arrivals`. Add accepted expectation bytes and subtract the final bound DXA ACK's bytes from `tx_bytes`. Test the positive limit before the deduction. When a valid slot's resulting counts are both zero, flip parity, reload `rem_arrivals = init_arrivals` and wake matching waiters. Software must budget all transfers for a phase before its last arrival can complete it. Reservations protect the numeric bounds and do not themselves contribute to phase completion.
 
 | Instruction | `rs1` (`[63:0]`) | `rs2` (`[63:0]`) | Rules and state transitions |
 | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Native and IDX CSA on the OpenBPU4 cluster
 
-Run the same prepared DeepSeek CSA inputs on the [production RTL](../../../../rtl/openbpu4/baseline/) with and without the Indexer. Every measured row computes 64 MXFP4 index heads, chooses 512 compressed Keys, gathers a separate 128-token local window and computes all 64 BF16 attention heads of width 512. Index-only controls stop after exporting the ordered IDs. The [schedule and ownership rules](../../../../doc/andante-openbpu4/supported_instructions.md#44-executable-csa-schedule) describe the native producer and the [model](../../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) defines the timing boundaries.
+Run the same prepared DeepSeek CSA inputs on the [production RTL](../../../../rtl/openbpu4/baseline/) with and without the Indexer. Every measured row computes 64 MXFP4 index heads, chooses 512 compressed Keys, gathers a separate 128-token local window and computes all 64 BF16 attention heads of width 512. Index-only controls stop after exporting the ordered IDs. The [schedule and ownership rules](../../../../doc/andante-openbpu4/revision-1.md#44-executable-csa-schedule) describe the native producer and the [model](../../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) defines the timing boundaries.
 
 ## Reproduce the RTL measurements
 

@@ -1,6 +1,18 @@
 # openbpu4_idx_issue
 
-## Description
+## Revision 2
+
+Retain the [registered read schedule](#sram-read-schedule), ping-pong latches, native arbitration, low partials and high-bank credit. Fetch transposes Q into the same internal addresses. Register `last_chunk=(H/DOT_P)−1` on job initialization and distribute the **same** five-bit value to reduction. The four possibilities are 7, 15, 15 and 31 for (H,P)=(32,4),(32,2),(64,4),(64,2). Replace every fixed test for the last chunk, including the beat-30 key prefetch, odd-beat Q reads, retirement, assertions and counters. Widen the chunk before adding one for any comparison with 32.
+
+Use `v=c*DOT_P+p` and `t=beat mod 16`. Every new group begins at chunk zero. An admitted full group issues `32H/DOT_P` beats even on a partial final block. Mask `t≥live` on both halves, substitute zero values and neutral scales, and suppress its faults and rank. Count `2H*live` useful K64 lanes. The grant for each low beat reserves a distinct partial for t and p. The grant for high t=0 reserves the high bank and weights. Keep the five-stage return path advancing across native priority stalls. A following low write cannot overwrite a low partial before that key's high operand has been captured.
+
+For start S, startup edges 0..9 below begin at S+1. Issue at S+11 at the earliest. Assert that every high fire has the matching registered low result, and that no masked key or head beyond H can contribute. Preserve [live fault priority](#live-fault-checks), including on cancellation.
+
+## Revision 1 implementation
+
+The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+
+### Description
 
 The issue unit reads the [fetcher's operand SRAM](openbpu4_idx_fetch.md), stages the active `64` CSA Q heads and Key pairs, and drives the existing [K64 port](../../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv). One group contains up to `16` live Keys. After ten startup edges, each of `G = 64 / DOT_P` chunks (`16` for Sim `DOT_P = 4`, `32` for FPGA `DOT_P = 2`) launches `16` low halves followed by `16` high halves. The unit stores low results for feedback and forwards both halves with live Key masks to [the reducer](openbpu4_idx_reduce.md). A single implementation supports `DOT_P = 4` (Sim) and `2` (FPGA).
 
@@ -56,7 +68,7 @@ flowchart LR
     RSP -->|"dot_rsp_valid_o + dot_rsp_o (high=0,1)"| RED["openbpu4_idx_reduce"]
 ```
 
-## Functionality
+### Functionality
 
 Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `LAST_CHUNK = (DOT_P == 4) ? 5'd15 : 5'd31`, `KEY_GRP_SIZE = 16`, `BEATS_PER_CHUNK = 32`, and `DOT_LATENCY = 5`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
@@ -81,7 +93,7 @@ Only `idx_fp4_beat.fire` advances the beat, launches an issue-stage prefetch or 
 
 #### Shared issue and independent returns
 
-The [baseline tensor wrapper](../../../rtl/openbpu4/baseline/openbpu4_tensor.sv) ties off the IDX ports. With IDX enabled route them through tensor and the asynchronous subsystem without adding a request or response register. Preserve the native wide path and K64 priority mux. With IDX disabled retain the tie-offs.
+The [baseline tensor wrapper](../../../rtl/openbpu4/baseline/openbpu4_tensor.sv) exposes the IDX ports. With IDX enabled route them through tensor and the asynchronous subsystem without adding a request or response register. Preserve the native wide path and K64 priority mux. With IDX disabled retain the tie-offs.
 
 | Native offer | IDX candidate on a normal edge | Accepted transactions | Responses five edges later |
 | --- | --- | --- | --- |
@@ -170,7 +182,7 @@ Within each chunk `chunk_q = 0..LAST_CHUNK`, define `high = beat_q[4]`, `t = bea
 | `k_scale_latch_q` | `512` bits (`64 B`) | `64 B` / `64 B` | `16 × 32b` Key scales (`t = 0..15`) loaded once at startup step `0` and held for the group. |
 | `q_latch_q[0:1][0:DOT_P-1]` | `2 × DOT_P × 72 B` (`64 B` Q + `4 B` `sa` + `4 B` `weight` per lane) | `576 B` / `288 B` | Ping-pong chunk Q/scale/weight buffers indexed by `chunk_q[0]`; active bank holds current chunk through `beat_q == 31`, alternate bank prefetches `chunk_q + 1` on odd fires `1..11`. |
 | `low_part_q[0:15][0:DOT_P-1]` | `16 × DOT_P × 32` bits | `256 B` / `128 B` | FP32 low-half intermediates `u_t[p] = R_DOT64(Q[0:64], K[0:64], qs[0:2], ks[0:2], +0)` written at `e_lo(t) + 5` and read at `e_hi(t)`. |
-| **Total named storage** | `192 + 208 * DOT_P` bytes | **`1,024 B` / `608 B`** | Matches [U250 storage budget](../verification.md#2-u250-implementation-prediction) (`144P + 64P + 192` bytes). |
+| **Total named storage** | `192 + 208 * DOT_P` bytes | **`1,024 B` / `608 B`** | Matches [U250 storage budget](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/verification.md#2-u250-implementation-prediction) (`144P + 64P + 192` bytes). |
 
 #### Packed interface types and local views
 
@@ -254,7 +266,7 @@ Drive `useful_lanes_inc_o` with the three-bit popcount of `lane_beat_live` (`{DO
 
 ### Live `ERR_IDX_DATA` numeric fault detection
 
-Under the [drain and failure rules](../proposal.md#drain), check the active beat only on `would_fire`. A native priority stall or missing credit postpones the check. Never inspect a prefetched chunk, an idle slot or a returning L2 line for faults. Use the scalar `key_live = ({1'b0, t} < active_live_q)` and the active half selected by `high`.
+Under the [drain and failure rules](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md#drain), check the active beat only on `would_fire`. A native priority stall or missing credit postpones the check. Never inspect a prefetched chunk, an idle slot or a returning L2 line for faults. Use the scalar `key_live = ({1'b0, t} < active_live_q)` and the active half selected by `high`.
 
 | Field | Eligible input | Reported lane | Fault predicate |
 | --- | --- | --- | --- |
@@ -285,6 +297,6 @@ Drive `issue_num_fault_o = {1'b1, active_group_q, min_lane, min_field}` exactly 
   5. During normal execution check `outstanding_rsp_cnt_q <= 3'd5`, a matching response five edges after each fire, `e_hi(t) >= e_lo(t) + 16`, and no outstanding high response from the previous chunk on any low capture. Check this with a verification-only five-edge fire/tag history. No synthesized per-Key pending bitmap is needed. Both `grp_exec_start` and `cta_clear` require `issue_drained_o`.
   6. On each uncancelled startup or issue edge, assert `$onehot({idx_fp4_beat.fire, issue_stall_mask_o})`. Check that `useful_lanes_inc_o` is zero without fire and bounded by `DOT_P` on fire. Assert no local increment while `!cta_active_i`.
 
-## Submodules
+### Submodules
 
 None.

@@ -14,16 +14,17 @@ One dot array per OpenBPU4 core instantiates `DOT_P` paired floating-point pipel
 | `wide_beat` | Input | [dot_wide_beat_t](#dot-types) (`274 + 288*DOT_P` bits) | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | Transfer on `wide_beat.fire` (`l`). Supplies `DOT_P` `K16` (`BF16`/`FP16`) lanes and tag. |
 | `fp4_beat` | Input | [dot_fp4_beat_t](#dot-types) (`289 + 304*DOT_P` bits) | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | Transfer on `fp4_beat.fire` (`l`). Supplies `DOT_P` `K64` (`MXFP4`) lanes, scales, and tag. |
 | `d_slice` | Output | [d_slice_req_t](openbpu4_tc_mma_engine.md#slice-schedule) (`1,036` bits) | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) (D FIFO) | Combinational push (`d_fifo_in_valid = 1`) on `e + 5` once a slice's final beat `(j=3, u=u_max)` returns. |
-| `idx_fp4_beat` | Input | [dot_fp4_beat_t](#dot-types) (`289 + 304*DOT_P` bits) | Future Andante indexer | Optional `K64` port (tied `0` in baseline); claims `K64` concurrently with CTA `K16` execution. |
-| `idx_fp4_rsp` | Output | `{tag:17, data[DOT_P]:DOT_P*32}` (`17 + 32*DOT_P` bits) | Future Andante indexer | Delivers `DOT_P` FP32 `K64` outputs at `l + 5` for beats accepted from `idx_fp4_beat`. |
-| `empty_o` | Output | 1 bit | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | Level. Asserted when all `wide` and `fp4` pipeline stages and the `128 B` assembler are empty. |
+| `idx_fp4_beat` | Input | [dot_fp4_beat_t](#dot-types) (`289 + 304*DOT_P` bits) | Optional Andante indexer | Optional `K64` port (tied `0` in baseline); claims `K64` concurrently with CTA `K16` execution. |
+| `idx_fp4_rsp` | Output | `{tag:17, data[DOT_P]:DOT_P*32}` (`17 + 32*DOT_P` bits) | Optional Andante indexer | Delivers `DOT_P` FP32 `K64` outputs at `l + 5` for beats accepted from `idx_fp4_beat`. |
+| `native_empty_o` | Output | 1 bit | [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) | No live wide stage, native FP4 stage or partial native slice. An IDX-only return cannot delay native retirement. |
+| `empty_o` | Output | 1 bit | [CTA drain](../top/openbpu4_cmd_router.md#drain-control) | Level. Asserted when all `wide` and `fp4` pipeline stages and the `128 B` assembler are empty. |
 
 ```mermaid
 flowchart LR
     WBEAT["wide_beat (DOT_P x K16)"] --> WDEC["wide_decode (dtype = ~fmt[0])"]
     WDEC --> WPIPE["DOT_P x blackwell_f16tf32_dot (S0..S4, II=1)"]
     FBEAT["fp4_beat (DOT_P x K64)"] --> KMUX["K64 Input Mux"]
-    IDX["idx_fp4_beat (future indexer)"] --> KMUX
+    IDX["idx_fp4_beat (enabled build)"] --> KMUX
     KMUX --> FDEC["nibble_decode + factor_decode (2x scale replication)"]
     FDEC --> FPIPE["DOT_P x blackwell_fp4_dot (S0..S4, II=1)"]
     FPIPE -->|"is_idx == 1 at l+5"| IRSP["idx_fp4_rsp"]
@@ -94,7 +95,7 @@ Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../
      - `sb[2] = factor_decode(fp4_mux.sb[15:8], 1'b0)`, `sb[3] = factor_decode(fp4_mux.sb[15:8], 1'b0)`
      - `fp4_req[p].c = fp4_mux.c[p]`.
 3. **Aligned 5-stage metadata pipes:** Parallel 5-stage shift pipelines (`wide_tag_q[4:0]`, `fp4_tag_q[4:0]` + `fp4_is_idx_q[4:0]`) track `S0..S4` in lockstep with both leaf pipelines so a beat accepted on edge `l` presents `rsp_valid == 1` with its exact `dot_tag_t` on **`l + 5`**. Leaf `rsp_ready` stays `1'b1` for CTA beats because D-FIFO credits guarantee output capacity prior to issue.
-4. **`K64` input mux boundary:** Because `K16` and `K64` occupy physically separate pipelines, a clean 2:1 `K64` input mux ahead of `nibble_decode`/`factor_decode` permits a future SM120-style autonomous per-core Andante indexer (`idx_fp4_beat`) to claim all `DOT_P` `blackwell_fp4_dot` units at `II = 1` concurrently while the resident CTA executes `K16` attention on `blackwell_f16tf32_dot`. CTA `fp4_beat` holds strict priority (`fp4_beat_ready = &fp4_leaf_req_ready`, `idx_fp4_ready = !fp4_beat_valid && (&fp4_leaf_req_ready)`), and `l + 5` responses tagged `fp4_is_idx_q[4] == 1'b1` route exclusively to `idx_fp4_rsp` without touching `asm_buf_q` or `d_slice`. Baseline cores tie `idx_fp4_beat_valid = 1'b0`.
+4. **`K64` input mux boundary:** Because `K16` and `K64` occupy physically separate pipelines, a clean 2:1 `K64` input mux ahead of `nibble_decode`/`factor_decode` permits the optional autonomous per-core Andante indexer (`idx_fp4_beat`) to claim all `DOT_P` `blackwell_fp4_dot` units at `II = 1` concurrently while the resident CTA executes `K16` attention on `blackwell_f16tf32_dot`. CTA `fp4_beat` holds strict priority (`fp4_beat_ready = &fp4_leaf_req_ready`, `idx_fp4_ready = !fp4_beat_valid && (&fp4_leaf_req_ready)`), and `l + 5` responses tagged `fp4_is_idx_q[4] == 1'b1` route exclusively to `idx_fp4_rsp` without touching `asm_buf_q` or `d_slice`. Baseline cores tie `idx_fp4_beat_valid = 1'b0`.
 
 <a id="slice-assembler"></a>
 
@@ -107,8 +108,8 @@ The `128 B` slice assembler gathers `DOT_P` FP32 outputs returning on `l + 5` fr
 
 ### Reset, drain, and SVA rules
 
-- **Reset and `cta_clear`:** Synchronous `!rst_n` clears stage valid bits across `blackwell_f16tf32_dot`, `blackwell_fp4_dot`, and the 5-stage metadata pipes; `cta_clear` clears CTA metadata valid bits and assembler state (`asm_buf_q` payload registers need no reset).
-- **Drain (`empty_o`):** Asserted when all `S0..S4` valid bits of both `wide` and `fp4` pipelines and the `128 B` slice assembler active state are `0`.
+- **Reset and `cta_clear`:** Synchronous `!rst_n` clears stage valid bits across `blackwell_f16tf32_dot`, `blackwell_fp4_dot`, and the 5-stage metadata pipes; `cta_clear` clears assembly activity only after drain. Shift shared tags and source validity until the pipes empty (`asm_buf_q` payload registers need no reset).
+- **Drain (`empty_o`):** For CTA close require IDX drain as well. The array is empty when all `S0..S4` valid bits of both `wide` and `fp4` pipelines and the `128 B` slice assembler active state are `0`.
 - **SVA properties:** Assert `!(wide_beat_valid && fp4_beat_valid)`, `!(wide_rsp_valid && cta_fp4_rsp_valid)`, `(&wide_req_ready)` and `(&fp4_req_ready)` under credit-governed CTA operation, `d_slice.valid |-> d_slice.ready` on `e + 5`, and lockstep equivalence between `wide_tag_q[4]`/`fp4_tag_q[4]` and leaf `rsp_valid` bits across all `DOT_P` lanes.
 
 ## Submodules
