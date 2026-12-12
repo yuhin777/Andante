@@ -26,11 +26,11 @@ class Profile:
 
     @property
     def run(self) -> int:
-        return 512 if self.cim else 768
+        return 1280 if self.cim else 768
 
     @property
     def max_entries(self) -> int:
-        return _MAX_PREFIX // 4 if self.cim else _MAX_PREFIX
+        return _MAX_PREFIX // 4 if self.cim and self.k == 512 else _MAX_PREFIX
 
 
 PROFILES = {
@@ -48,11 +48,23 @@ PROFILES = {
 CIM_PROFILES = {
     "csa": Profile("csa", 64, 512, 8, 3, cim=True),
     "glm": Profile("glm", 32, 512, 8, 5, cim=True),
+    "ernie": Profile("ernie", 64, 2048, 8, 3, cim=True),
+    "kimi": Profile("kimi", 32, 2048, 8, 5, cim=True),
+    "mistral": Profile("mistral", 32, 2048, 8, 5, cim=True),
+}
+
+
+# Smaller storage control for the E7 traffic comparison only.
+CIM_FOUR_ROWS = {
+    p.name: Profile(p.name, p.heads, p.k, 4, 5 if p.heads == 64 else 9, cim=True)
+    for p in CIM_PROFILES.values()
 }
 
 
 def _check_profile(profile: Profile) -> None:
-    if not isinstance(profile, Profile) or profile not in (*PROFILES.values(), *CIM_PROFILES.values()):
+    if not isinstance(profile, Profile) or not any(
+        variants.get(profile.name) == profile for variants in (PROFILES, CIM_PROFILES, CIM_FOUR_ROWS)
+    ):
         raise ValueError(f"Unsupported prefill profile {profile!r}")
 
 

@@ -4,7 +4,7 @@ Use the [cached-prefill workload](https://github.com/yuhin777/Andante/blob/905e7
 [datapath](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-sm120/datapath.md) and
 [publication contract](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-sm120/programming-model.md)
 from `905e720`. This is an E05 development study on prepared inputs.
-For the current Top-512 design and request scheduler, see the
+For the current SRAM-CIM design and request scheduler, see the
 [E7 study](../../e07-design-space/README.md#request-throughput).
 A stock RTX 5090 can supply native measurements. P2 and P3 are simulated.
 The archival estimates here cannot qualify a complete operator or establish

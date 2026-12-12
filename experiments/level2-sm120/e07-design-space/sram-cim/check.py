@@ -7,39 +7,71 @@ import random
 from pathlib import Path
 
 
-PROFILES = {"GLM": 32, "DeepSeek": 64}
-RUN = 512
+# Independently specify H, k, grouping and excluded local window.
+PROFILES = {
+    "GLM": (32, 512, 4, 0), "DeepSeek": (64, 512, 4, 0),
+    "ERNIE": (64, 2048, 1, 128), "Kimi": (32, 2048, 1, 0), "Mistral": (32, 2048, 1, 0),
+}
+RUN = 1280
 ROWS = 8
 
 
-def check_schedule(heads):
-    k = 512
+def check_schedule(heads, k):
     d = 5 if heads == 32 else 3
     assert (ROWS * heads // 16 + d) * 1152 <= 40 * 1024
-    ranks = (ROWS * k + (ROWS + 1) * RUN) * 4
-    ids = ROWS * k * 17 // 8
-    assert 40 * 1024 + ranks + ids + 32 * 160 // 8 == 85120
+    ranks = (ROWS * 2048 + (ROWS + 1) * RUN) * 4
+    ids = ROWS * 2048 * 19 // 8
+    assert 40 * 1024 + ranks + ids + 104 * 160 // 8 == 193568
     # A stagger across all eight rows, including the wrap to the next run.
-    slots = sorted(((turn * RUN + RUN - r * 64) // 16 - 1) * ROWS + r
+    slots = sorted(((turn * RUN + RUN - r * (RUN // ROWS)) // 16 - 1) * ROWS + r
                    for turn in range(2) for r in range(ROWS))
     gap = min(b - a for a, b in zip(slots, slots[1:]))
-    assert gap == 31
+    assert gap == 79
     for b in range(1, RUN + 1):
         n = (k + b + 31) // 32
-        assert n <= 32
+        assert n <= 104
         active = 8 * (2 * n + 26) + 5 * n + 28
         finish = active + (active - 1) // (heads - 1)
         assert finish - finish // heads == active
         assert finish - 1 - (finish - 1) // heads == active - 1
         assert finish + 1 <= gap * heads
-    print(f"H={heads} full_merge={active} reuse={finish+1} gap={gap*heads} drain={9*active}")
+    print(f"H={heads} k={k} full_merge={active} reuse={finish+1} gap={gap*heads} drain={9*active}")
 
 
-def check_packer(b, keep):
+def check_ownership(heads, k, bounds):
+    """Stream a complete tile with staggered closes and one physical spare."""
+    cursors = [0] * ROWS
+    limits = [RUN - r * (RUN // ROWS) for r in range(ROWS)]
+    runs = list(range(ROWS))
+    spare, release = ROWS, 0
+    pending = None
+    for frame in range((max(bounds) - k + 15) // 16):
+        for r, v in enumerate(bounds):
+            edge = (frame * ROWS + r) * heads
+            if pending is not None and edge >= release:
+                assert spare is None
+                spare, pending = pending, None
+            more = v - k - frame * 16
+            if more <= 0:
+                continue
+            assert runs[r] != pending and runs[r] != spare
+            cursors[r] += min(16, more)
+            assert cursors[r] <= limits[r]
+            if more > 16 and cursors[r] == limits[r]:
+                assert spare is not None and pending is None
+                pending, runs[r], spare = runs[r], spare, None
+                assert len(set(runs + [pending])) == ROWS + 1
+                active = 21 * ((k + limits[r]) // 32) + 236
+                release = edge + active + (active - 1) // (heads - 1) + 1
+                cursors[r], limits[r] = 0, RUN
+    assert all((n > 0) == (v > k) for n, v in zip(cursors, bounds))
+
+
+def check_packer(k, b, keep):
     """Exercise the five-phase in-place calendar with a known survivor mask."""
-    n = 16 + (b + 31) // 32
-    memory = list(range(512 + b)) + [None] * (32 * n - 512 - b)
-    assert len(keep) == 512 and all(0 <= i < 512 + b for i in keep)
+    n = k // 32 + (b + 31) // 32
+    memory = list(range(k + b)) + [None] * (32 * n - k - b)
+    assert len(keep) == k and all(0 <= i < k + b for i in keep)
     pipeline = {}
     ring = []
     written = 0
@@ -57,13 +89,13 @@ def check_packer(b, keep):
         ring.extend(pipeline.pop(edge, []))
         assert len(ring) < 64
         if phase == 4 and len(ring) >= 32:
-            assert written // 32 <= j and written < 512
+            assert written // 32 <= j and written < k
             memory[written:written+32] = ring[:32]
             del ring[:32]
             written += 32
             assert edge <= 5 * n + 9
-    assert written == 512 and not pipeline and not ring
-    assert memory[:512] == sorted(keep)
+    assert written == k and not pipeline and not ring
+    assert memory[:k] == sorted(keep)
 
 
 def geometry(k, v):
@@ -98,8 +130,10 @@ def check_replay(path, args):
         if (name, n) not in expected:
             raise ValueError(f"unexpected or duplicate case {name} {n}")
         expected.remove((name, n))
-        assert (PROFILES[name], 512, n // 4) == tuple(int(record[s]) for s in ("H", "k", "V"))
-        merges, lines, packs = geometry(512, n // 4)
+        heads, k, pool, window = PROFILES[name]
+        v = (n - window) // pool
+        assert (heads, k, v) == tuple(int(record[s]) for s in ("H", "k", "V"))
+        merges, lines, packs = geometry(k, v)
         assert (merges, lines, packs) == tuple(int(record[s]) for s in ("merges", "N", "P"))
         reads, pairs = int(record["D"]), int(record["C"])
         # L0 = N, L1..7 are nonincreasing and each contains the cutoff.
@@ -124,13 +158,16 @@ def main():
     costs = (args.flat, args.mask_pair, args.ram_pair)
     if not __debug__ or any(not math.isfinite(v) or v < 0 for v in costs):
         parser.error("enable assertions and supply finite nonnegative costs")
-    for heads in PROFILES.values():
-        check_schedule(heads)
+    for heads, k in sorted({value[:2] for value in PROFILES.values()}):
+        check_schedule(heads, k)
+        check_ownership(heads, k, [524288] * ROWS)
+        check_ownership(heads, k, [0, k, k + 1, k + RUN, 5*k, 7*k, 9*k, 524287])
     rng = random.Random(512)
-    for b in range(1, RUN + 1):
-        check_packer(b, set(range(512)))
-        check_packer(b, set(range(b, b + 512)))
-        check_packer(b, set(rng.sample(range(512 + b), 512)))
+    for k in (512, 2048):
+        for b in range(1, RUN + 1):
+            check_packer(k, b, set(range(k)))
+            check_packer(k, b, set(range(b, b + k)))
+            check_packer(k, b, set(rng.sample(range(k + b), k)))
     if args.log:
         check_replay(args.log, args)
 

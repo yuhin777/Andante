@@ -1,4 +1,4 @@
-"""The fixed Top-512 point and the request-local scheduling contract."""
+"""The five-profile SRAM-CIM indexer and the request-local scheduling contract."""
 
 from dataclasses import replace
 import json
@@ -9,45 +9,84 @@ import unittest
 from ..frontend.dma import dma_reference
 from ..frontend.prefill import CIM_PROFILES, PROFILES, mapped_ids, select_ids, service, visible
 from ..predict import ensure_engine_binary
-from ..prefill import Delivery
+from ..prefill import Board, Delivery, Demand, Scenario, service_waves, tiles
 
 
 class TestCim(unittest.TestCase):
-    def test_two_consumers_and_id_limits(self):
-        self.assertEqual(set(CIM_PROFILES), {"glm", "csa"})
+    def test_all_profiles_and_id_limits(self):
+        expected = {"csa": 131072, "glm": 131072, "ernie": 524160,
+                    "kimi": 524288, "mistral": 524288}
+        self.assertEqual(set(CIM_PROFILES), set(expected))
         for name, profile in CIM_PROFILES.items():
             cap = 131072 if name == "csa" else None
-            self.assertEqual(visible(profile, 524288, cap), 131072)
-            ids = select_ids(profile, [0] * 131072, 7)
-            self.assertEqual(ids, tuple(range(131072 - 512, 131072)))
+            v = expected[name]
+            k = 512 if name in ("csa", "glm") else 2048
+            self.assertEqual((profile.k, profile.rows, profile.run), (k, 8, 1280))
+            self.assertEqual(visible(profile, 524288, cap), v)
+            ids = select_ids(profile, [0] * v, 7)
+            self.assertEqual(ids, tuple(range(v - k, v)))
             selected, local = mapped_ids(profile, 524288, ids, cap)
-            if name == "glm":
-                self.assertEqual(selected, tuple(range(524288 - 2048, 524288)))
-                self.assertFalse(local)
-            else:
-                self.assertEqual(selected, ids)
-                self.assertEqual(local, tuple(range(524288 - 128, 524288)))
+            self.assertEqual(selected, tuple(range(524288 - 2048, 524288)) if name == "glm" else ids)
+            self.assertEqual(local, tuple(range(524288 - 128, 524288))
+                             if name in ("csa", "ernie") else ())
             with self.assertRaises(ValueError):
-                service(profile, [131073])
+                service(profile, [profile.max_entries + 1])
             with self.assertRaises(ValueError):
-                dma_reference(profile, 8193, credits=160, latency=1)
+                dma_reference(profile, profile.max_entries // 16 + 1, credits=160, latency=1)
         with self.assertRaises(ValueError):
             service(replace(PROFILES["ernie"], cim=True), [1])
 
+    def test_budget_edges_and_consumer_mapping(self):
+        for name, profile in CIM_PROFILES.items():
+            k = profile.k
+            for v in (0, 1, k - 1, k, k + 1):
+                cap = v if name == "csa" else None
+                n = (4 * v + 3 if k == 512 else v + (128 if name == "ernie" else 0))
+                ids = select_ids(profile, range(v), 0)
+                self.assertEqual(ids, tuple(range(max(0, v - k), v)) + (-1,) * max(0, k - v))
+                selected, local = mapped_ids(profile, n, ids, cap)
+                if name == "glm":
+                    self.assertEqual(selected, tuple(range(4 * max(0, v - k), n)))
+                else:
+                    self.assertEqual(selected, ids[:min(v, k)])
+                self.assertEqual(len(local), min(n, 128) if name in ("csa", "ernie") else 0)
+        self.assertEqual(visible(CIM_PROFILES["csa"], 4000, 513), 513)
+        self.assertEqual(visible(CIM_PROFILES["ernie"], 127), 0)
+
     def test_stagger_and_drain(self):
         rng = random.Random(512)
-        p = CIM_PROFILES["glm"]
-        for row in range(8):
-            size = 1024 - row * 64
-            exact = service(p, [0] * row + [size])
-            self.assertEqual((exact.regular_merges, exact.final_merges), (0, 1))
-            self.assertEqual(exact.drain_cycles, 21 * (32 - 2 * row) + 236)
-            extra = service(p, [0] * row + [size + 1])
-            self.assertEqual((extra.regular_merges, extra.final_merges), (1, 1))
-            self.assertEqual(extra.drain_cycles, 908 + 21 * 17 + 236)
-            scores = [rng.randrange(-4, 4) for _ in range(size + 513)]
-            order = sorted(range(len(scores)), key=lambda i: (scores[i], i))
-            self.assertEqual(select_ids(p, scores, row), tuple(sorted(order[-512:])))
+        for p in (CIM_PROFILES["glm"], CIM_PROFILES["kimi"]):
+            for row in range(8):
+                size = p.k + 1280 - row * 160
+                exact = service(p, [0] * row + [size])
+                self.assertEqual((exact.regular_merges, exact.final_merges), (0, 1))
+                self.assertEqual(exact.drain_cycles, 21 * (size // 32) + 236)
+                extra = service(p, [0] * row + [size + 1])
+                self.assertEqual((extra.regular_merges, extra.final_merges), (1, 1))
+                full = 2420 if p.k == 2048 else 1412
+                self.assertEqual(extra.drain_cycles, full + 21 * (p.k // 32 + 1) + 236)
+                scores = [rng.randrange(-4, 4) for _ in range(size + 1281)]
+                order = sorted(range(len(scores)), key=lambda i: (scores[i], i))
+                self.assertEqual(select_ids(p, scores, row), tuple(sorted(order[-p.k:])))
+
+    def test_full_traffic_at_512ki(self):
+        board = Board(170, 2407, 1, 1, 160, 100, 500, 6000, 1600)
+        # Visits per eight rows, payload bytes, passes and CTA parts.
+        checks = {"glm": (16396, 528, 1, 1), "csa": (5120, 584, 2, 2),
+                  "kimi": (16384, 1152, 3, 3), "ernie": (17408, 1152, 4, 4),
+                  "mistral": (16384, 656, 1, 1)}
+        for name, p in CIM_PROFILES.items():
+            visits, payload, passes, parts = checks[name]
+            ends = tuple(g * 8 * p.heads for g in range(32769))
+            records, counts = tiles(p, 524288, [Demand(1, visits)] * 128, board,
+                                    Scenario("cold", cold=True), ends)
+            self.assertEqual(service_waves(p, 170, True), (1024 * parts + 169) // 170)
+            self.assertEqual(len(records), 128)
+            self.assertEqual(counts["kv_bytes"], visits * 128 * payload * passes)
+            # Each 16-key boundary is shared by at least two adjacent tiles.
+            last = 8192 if p.k == 512 else (32760 if name == "ernie" else 32768)
+            groups = (last * 128 - (8 * sum(range(16)) if p.k == 512 else 2 * sum(range(64))))
+            self.assertEqual(counts["key_bytes"], 1088 * groups)
 
     def test_refill_and_backpressure(self):
         for p in CIM_PROFILES.values():
@@ -112,6 +151,17 @@ class TestLocalSchedule(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.run_case("4 1 1 4 1 1 0 1 1 10 10 1 1 1 0 0", ["2 1 0 0"], bad)
 
+    def test_full_board_and_request_crossover(self):
+        # A request contains 128 tiles. At the same instant, 42 producers can
+        # already be running the next one. No reader may combine those requests.
+        records = ["10 1 0 0"] * 128
+        parallel = self.run_case("170 2 128 8 1 1 0 1 1 10 10 1 1 128 0 0", records)
+        serial = self.run_case("170 2 128 8 1 0 0 1 1 10 10 1 1 128 0 0", records)
+        self.assertEqual((parallel["peak_scans"], serial["peak_scans"]), (170, 128))
+        for result in (parallel, serial):
+            self.assertEqual((result["first_consume"], result["completed_rows"]), (11, 2048))
+            self.assertEqual(result["scan_cycles"], 2560)
+
     def test_native_grid_owns_last_wave(self):
         # Two grids of four CTAs on three SMs each occupy two full waves.
         # Reuse the three engines for a fourth request before any last reader.
@@ -122,6 +172,7 @@ class TestLocalSchedule(unittest.TestCase):
         # A lone request cannot hide any preparation behind itself.
         one = self.run_case("1 1 1 4 1 1 1 3 1 4 4 1 1 1 5 0", ["2 1 8 0"])
         self.assertEqual((one["cycles"], one["completed_rows"]), (36, 12))
+        self.assertEqual((one["scan_cycles"], one["peak_scans"]), (6, 1))
         for overlap in (0, 1):
             result = self.run_case(f"3 5 6 8 2 {overlap} 2 5 3 10 10 1 1 2 4 1",
                                    ["9 1 0 0", "1 2 1 2"] * 3)

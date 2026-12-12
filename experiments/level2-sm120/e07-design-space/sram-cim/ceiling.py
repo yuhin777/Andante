@@ -8,11 +8,12 @@ import argparse
 import csv
 from dataclasses import asdict, replace
 import json
+from functools import lru_cache
 from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
 
-from model.sm120.frontend.prefill import CIM_PROFILES, PROFILES, visible
+from model.sm120.frontend.prefill import CIM_FOUR_ROWS, CIM_PROFILES, PROFILES, visible
 from model.sm120.predict import ensure_engine_binary
 from model.sm120.prefill import (
     Board, Delivery, Demand, LENGTHS, ROWS, Scenario, frame_ends, simulate, tiles,
@@ -77,76 +78,108 @@ def point(board, mhz, bandwidth):
 
 
 def geometry(profile, length):
-    """Full traffic, including every GLM tail and every CSA head pass in tiles()."""
+    """All eligible dots and every consumer visit before any assumed reuse."""
     frontier = range(length - ROWS + 1, length + 1)
     total = sum(visible(profile, n, n // 4 if profile.name == "csa" else None)
                 for n in frontier)
-    visits = {"csa": 640, "glm": 2048}
-    # The cold scenario uses visits exclusively. One distinct entry is a lower bound.
-    per_tile = visits[profile.name] * profile.rows + (12 if profile.name == "glm" else 0)
-    return total * profile.heads / 16, [Demand(1, per_tile)] * (ROWS // profile.rows)
+    visits = {"csa": 640, "glm": 2048, "ernie": 2176, "kimi": 2048, "mistral": 2048}
+    r = profile.rows
+    # The cold path in tiles() uses visits, including all head passes. Each
+    # complete group of four GLM rows also has 0 + 1 + 2 + 3 tail tokens.
+    per_tile = r * visits[profile.name] + (6 * (r // 4) if profile.name == "glm" else 0)
+    return total * profile.heads // 16, [Demand(1, per_tile)] * (ROWS // r)
+
+
+# Fixed traffic targets, with a full-external control. The same consumer
+# improvement must also be available to the native reference.
+CASES = ("nominal", "unpaced", "cold", "pressure", "busy", "fast", "four_rows", "pair", "quad")
+
+
+@lru_cache(maxsize=24)
+def scan_ends(profile, latency, credits):
+    return frame_ends(profile, profile.max_entries // 16, latency, credits)
 
 
 def study(inputs):
     validate(inputs["records"])
     base = Board(**inputs["board"])
+    if base.sms != 170:
+        raise ValueError("Expected the 170-SM reference board")
     engine = ensure_engine_binary()
-    # Name, indexer MHz, link scale, native service scale, prep offer as a
-    # fraction of unscaled external service, and extra consumer service penalty.
-    cases = (("light", 2407, 1, 1, .25, 1), ("nominal", 2407, 1, 1, .50, 1),
-             ("busy", 2407, 1, 1, 1., 1), ("pressure", 2220, .90, 1.05, .50, 1),
-             ("consumer", 2407, 1, 1, .50, 1.20),
-             ("uncapped", 2407, 1, 1, .50, 1), ("half", 2407, 1, 1, .50, 1))
-    for name, profile in CIM_PROFILES.items():
-        for label, freq, bw, slow, share, grid in cases:
+    for name, target in CIM_PROFILES.items():
+        for label in CASES:
+            pressure = label == "pressure"
+            freq, bw, slow = (2220, .90, 1.05) if pressure else (2407, 1., 1.)
+            profile = CIM_FOUR_ROWS[name] if label == "four_rows" else target
             board = point(base, freq, bw)
-            scenario = Scenario(label, cold=True, consumer_scale=slow * grid)
-            ends = frame_ends(profile, 8192, board.dram_cycles, board.credits)
+            if profile.rows == 4:
+                board = replace(board, credits=320)
+            # Only index keys and repeated BF16 KV reads get traffic discounts.
+            key_share = {"pair": .50, "quad": .25}.get(label, .375)
+            if label == "cold" or profile.k == 512:
+                key_share = 1.
+            repeated = name in ("kimi", "ernie")
+            kv_share = .4 if repeated and label != "cold" else 1.
+            keep = .75 if repeated and label == "fast" else 1.
+            scenario = Scenario(label, cold=True, consumer_scale=slow * keep)
+            ends = scan_ends(profile, board.dram_cycles, board.credits)
             for length in LENGTHS:
                 work, demand = geometry(profile, length)
                 records, counts = tiles(profile, length, demand, board, scenario, ends)
-                # Keep the reference ceiling at one engine on every SM,
-                # including the half-width deployment control.
                 dot = work / (board.sms * freq)
-                cap = profile.heads * length // 262144
-                producers = {"uncapped": board.sms, "half": cap // 2}.get(label, cap)
-                actual_dot = work / (producers * freq)
-                for d in inputs["records"]:
-                    if (d["name"], d["length"]) != (name, length):
-                        continue
-                    rate = d["high"] if label == "pressure" else d["native_rows_s"]
-                    native = ROWS * 1e6 / rate
+                inputs_at_length = [d for d in inputs["records"]
+                                    if (d["name"], d["length"]) == (name, length)]
+                # One software limit per shape, shared across all input offsets.
+                # Let scans finish slightly ahead of the native service interval.
+                budget = median(d["prepare"] + d["convert"] + d["attention"]
+                                for d in inputs_at_length)
+                width = 8 * ceil(1.05 * work / (2407 * budget * 8))
+                producers = board.sms if label == "unpaced" else min(board.sms, width)
+                scan = counts["scan_offer_bytes"]
+                gather = counts["consumer_offer_bytes"]
+                scan_ext = scan - (1 - key_share) * counts["key_bytes"]
+                gather_ext = gather - (1 - kv_share) * counts["kv_bytes"]
+                link = board.l2_gbps * 1000
+                dram = board.dram_gbps * 1000
+                for d in inputs_at_length:
+                    rate = d["high"] if pressure else d["native_rows_s"]
+                    native = ROWS * 1e6 / rate - (1 - keep) * d["attention"]
                     setup = d["prepare"] + d["convert"]
-                    prep_bytes = setup * share * base.dram_gbps * 1000
+                    prep_bytes = setup * (1 if label == "busy" else .50) * base.dram_gbps * 1000
                     setup *= slow
-                    attn = d["attention"] * slow * grid
-                    # Full external traffic. No benefit for cache reuse or in-array matching.
-                    capacity = board.dram_gbps * 1000
-                    scan_time = counts["scan_offer_bytes"] / capacity
-                    gather_time = counts["consumer_offer_bytes"] / capacity
-                    memory = scan_time + gather_time + prep_bytes / capacity
-                    # Keep the ideal at unpenalized full-grid consumer service.
-                    ideal = max(dot, setup + d["attention"] * slow)
-                    prep_floor = max(setup, prep_bytes / capacity)
+                    attn = d["attention"] * slow * keep
+                    l2_time = (scan + gather + prep_bytes) / link
+                    dram_time = (scan_ext + gather_ext + prep_bytes) / dram
+                    memory = max(l2_time, dram_time)
+                    # An all-SM ideal independent of pacing, cache hits and tail waste.
+                    ideal = max(dot, setup + attn)
+                    prep_floor = max(setup, prep_bytes / dram)
 
                     def evaluate(overlap, prefetch):
-                        delivery = Delivery(1., 1., ready_rows=ROWS, fit_solo_waves=True,
-                                            request_local=True, producers=producers,
+                        # The serialized arm can fill every SM, even when software
+                        # paces scans to leave room for a concurrent native grid.
+                        active = producers if overlap else board.sms
+                        delivery = Delivery(scan_ext / scan, gather_ext / gather,
+                                            ready_rows=ROWS, fit_solo_waves=True,
+                                            request_local=True, producers=active,
                                             prepare_us=setup if prefetch else 0,
                                             prepare_bytes=prep_bytes if prefetch else 0)
                         run = simulate(engine, board, scenario, profile, records, d["attention"],
                                        batch=d["batch"], overlap=overlap, warm=4, epochs=32,
                                        delivery=delivery)
                         # The finite window can borrow work from adjacent requests.
-                        # Apply the steady capacity floors before the dispatch allowance.
                         raw = ROWS * 1e6 / run["rows_per_s"]
                         if not prefetch:
                             raw += prep_floor
-                            floor = prep_floor + max(actual_dot, attn, scan_time + gather_time)
+                            floor = prep_floor + max(work / (active * freq), attn,
+                                                     (scan + gather) / link,
+                                                     (scan_ext + gather_ext) / dram)
                         elif not overlap:
-                            floor = prep_floor + max(actual_dot, scan_time) + max(attn, gather_time)
+                            serial_dot = work / (min(active, len(records)) * freq)
+                            floor = (prep_floor + max(serial_dot, scan / link, scan_ext / dram)
+                                     + max(attn, gather / link, gather_ext / dram))
                         else:
-                            floor = max(actual_dot, setup + attn, memory)
+                            floor = max(work / (active * freq), setup + attn, memory)
                         return 32 + max(raw, floor), max(0., floor - raw), run
 
                     duration, correction, run = evaluate(True, True)
@@ -154,10 +187,17 @@ def study(inputs):
                     separate, _, _ = evaluate(True, False)
                     yield dict(profile=name, length=length, offset=d["offset"], batch=d["batch"],
                                scenario=label, native_us=native, prep_us=setup, consumer_us=attn,
-                               producers=producers, dot_us=dot, deployed_dot_us=actual_dot,
-                               memory_us=memory, ideal_us=ideal, estimated_us=duration,
-                               serial_us=serial, separate_setup_us=separate, correction_us=correction,
+                               rows=profile.rows, producers=producers, peak_scans=run["peak_scans"],
+                               mean_scans=run["scan_cycles"] / run["cycles"],
+                               key_share=key_share, kv_share=kv_share,
+                               key_bytes=counts["key_bytes"], kv_bytes=counts["kv_bytes"],
+                               scan_ext=scan_ext, gather_ext=gather_ext, prep_bytes=prep_bytes,
+                               dot_us=dot, paced_dot_us=work / (producers * freq),
+                               l2_us=l2_time, dram_us=dram_time, memory_us=memory,
+                               ideal_us=ideal, estimated_us=duration, serial_us=serial,
+                               separate_setup_us=separate, correction_us=correction,
                                ceiling=native / ideal, speedup=native / duration,
+                               link_ceiling=native / max(ideal, memory),
                                attainment=ideal / duration, slack90_us=ideal / .90 - duration,
                                vs_serial=serial / duration, scan_bubbles=counts["bubbles"],
                                slots=run["peak_slots"], overlap=run["concurrent_cycles"] / run["cycles"],
@@ -178,7 +218,7 @@ def main():
     else:
         data = json.loads(args.inputs.read_text())
         result = list(study(data))
-        if len(result) != len(CIM_PROFILES) * len(LENGTHS) * 3 * 7:
+        if len(result) != len(CIM_PROFILES) * len(LENGTHS) * 3 * len(CASES):
             raise ValueError("Incomplete CIM matrix")
         with args.out.open("x", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=result[0])

@@ -1,6 +1,6 @@
 # SM120 native capture and timing engine
 
-For the [current Top-512 architecture](../../doc/andante-sm120/README.md), use
+For the [five-profile SRAM-CIM architecture](../../doc/andante-sm120/README.md), use
 `CIM_PROFILES` and the [E7 request scheduler](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput).
 For the earlier conditional B1, P2 and P3 prefill study, see the
 [experiment and scheduling assumptions](../../experiments/level2-sm120/e05-operator/prefill/README.md).

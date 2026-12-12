@@ -105,7 +105,7 @@ def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
     main_io = r * heads * (2 * (qdim + 512) + 4 * (profile.name == "csa"))
     latency = board.dram_cycles if scenario.cold else board.l2_cycles
     records = []
-    groups = bubbles = merges = 0
+    groups = bubbles = merges = kv_bytes = 0
     for i, kv in enumerate(demand):
         if not 0 < kv.distinct <= kv.visits:
             raise ValueError("Invalid gather footprint")
@@ -125,11 +125,15 @@ def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
         # Amortize output and ready traffic over service for pressure accounting.
         producer = s.query_bytes + 1088 * s.groups + s.output_bytes + 32
         records_read = kv.visits * passes if scenario.cold else kv.distinct
+        kv_bytes += records_read * item
         consumer = main_io + records_read * item + s.output_bytes + 32
         records.append((body, publication, producer, consumer))
-    return records, dict(groups=groups, bubbles=bubbles, merges=merges,
-                         scan_offer_bytes=sum(t[2] for t in records),
-                         consumer_offer_bytes=sum(t[3] for t in records))
+    totals = dict(groups=groups, bubbles=bubbles, merges=merges,
+                  scan_offer_bytes=sum(t[2] for t in records),
+                  consumer_offer_bytes=sum(t[3] for t in records))
+    if profile.cim:
+        totals.update(key_bytes=groups * 1088, kv_bytes=kv_bytes)
+    return records, totals
 
 
 @dataclass(frozen=True)
@@ -157,9 +161,15 @@ class Delivery:
             raise ValueError("Invalid delivery scenario")
 
 
+def _parts(profile: Profile) -> int:
+    # The E7 row-major consumer groups Kimi's three 32-head CTAs by row.
+    if profile.cim and profile.name == "kimi":
+        return 3
+    return {"csa": 2, "ernie": 4}.get(profile.name, 1)
+
+
 def service_waves(profile: Profile, sms: int, fit_solo: bool) -> float:
-    parts = {"csa": 2, "ernie": 4}.get(profile.name, 1)
-    waves = ROWS * parts / sms
+    waves = ROWS * _parts(profile) / sms
     return ceil(waves) if fit_solo else waves
 
 
@@ -168,7 +178,7 @@ def simulate(engine: Path, board: Board, scenario: Scenario, profile: Profile,
              warm: int, epochs: int, delivery: Delivery | None = None) -> dict:
     """Equal-duration CTA equivalents. Successful release and ready main inputs only."""
     mhz = board.mhz if scenario.mhz is None else scenario.mhz
-    parts = {"csa": 2, "ernie": 4}.get(profile.name, 1)
+    parts = _parts(profile)
     # Use the measured per-row capacity, retaining a partial last wave as a
     # conservative penalty. All heads and mapping costs are bundled in rest_us.
     if len(records) * profile.rows != ROWS:

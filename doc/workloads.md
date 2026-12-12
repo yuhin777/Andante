@@ -2,7 +2,7 @@
 
 The five cached-prefill workloads below share the same evaluation rules across Andante architectures. For each workload, compare native and offloaded execution on the same inputs and MXFP4 index profile. The comparison uses signed FP32 head weights and the same ordered MXFP4 scorer in both paths. GLM, Kimi and Mistral also have published FP8 index paths for separate precision comparisons.
 
-[Andante-SM120](andante-sm120/README.md#workload-boundary) accelerates the two Top-512 profiles, GLM pooled DSA and DeepSeek CSA. ERNIE, Kimi and Mistral retain their full Top-2048 budgets on the native path.
+[Andante-SM120](andante-sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for all five workloads, with Top-512 for GLM and DeepSeek and Top-2048 for ERNIE, Kimi and Mistral.
 
 ## Cached prefill
 

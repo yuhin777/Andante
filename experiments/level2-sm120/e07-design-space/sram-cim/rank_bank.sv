@@ -3,13 +3,14 @@ module rank_bank (
     input  logic         clk,
     input  logic         read_row,
     input  logic         program_row,
-    input  logic [4:0]   addr,
+    input  logic [6:0]   addr,
     input  logic [31:0]  live,
     input  logic [127:0] digits,
     output logic [159:0] records
 );
-    logic [159:0] rows [0:31];
+    logic [159:0] rows [0:103];
     always_ff @(posedge clk) begin
+        if (program_row || read_row) assert (addr < 7'd104);
         assert (!(read_row && program_row));
         if (read_row) records <= rows[addr];
         if (program_row) begin

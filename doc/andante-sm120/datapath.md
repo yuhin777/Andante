@@ -4,12 +4,12 @@ The [Andante-SM120 indexer](README.md) scans one tile of eight adjacent queries 
 
 ## Hardware organization and storage
 
-A frame scores 16 keys for eight rows of H heads. It always takes F = 8H clocks after admission. Each row slot lasts H clocks, including masked lanes and padded rows. Both profiles use D128 and k = 512.
+A frame scores 16 keys for eight rows of H heads. It always takes F = 8H clocks after admission. Each row slot lasts H clocks, including masked lanes and padded rows. All profiles use D128. The budget k is 512 or 2,048 and does not affect frame timing.
 
 | Profile | H | F | Resident queries | Key slots d | Key B/clock |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| GLM | 32 | 256 | 18 KiB | 5 | 4.25 |
-| DeepSeek CSA | 64 | 512 | 36 KiB | 3 | 2.125 |
+| GLM, Kimi, Mistral | 32 | 256 | 18 KiB | 5 | 4.25 |
+| DeepSeek CSA, ERNIE | 64 | 512 | 36 KiB | 3 | 2.125 |
 
 Use a 40 KiB input SRAM with one 128 B port and 32 B write enables. Each logical array accepts one read or write per edge. A read issued at edge e returns at e+1. A write or release on e permits a dependent access or reuse on e+1. Concurrent register reads sample the old value unless a bypass is specified. All timings are design targets conditional on the stated service.
 
@@ -40,7 +40,7 @@ At full service the input port demand per frame is `9F/16 + 9 + 34`, or 187/256 
 
 Full rate requires every group to meet the mask deadline above, including any map lookup, translation, issue, return and write delay. For a mean issue-to-handoff latency of `L` cycles, at least `ceil(34L/F)` sector credits per SM are necessary at full rate. At F=256 and L=1,024 this gives 136 before bursts and map reads. Budget 160 shared sector credits per indexer. A credit returns after reply handoff and can be used on the following edge. The ring alone cannot hide a shortage of backend credits. The useful key rate `1,088/F` excludes map traffic, setup, output and competition with attention.
 
-For a reused slot, the last write must land by `B+dF−33`. The refill can start at `B−11`, leaving `dF−22` clocks for issue through last write. At 1,024 clocks of fixed response latency, even the first returning sector would miss this deadline with d=4 for GLM or d=2 for CSA. Check the specified depths with all 34 returns, finite credits, FIFO stalls and optional map reads. Late groups always take the bubble path.
+For a reused slot, the last write must land by `B+dF−33`. The refill can start at `B−11`, leaving `dF−22` clocks for issue through last write. At 1,024 clocks of fixed response latency, even the first returning sector would miss this deadline with d=4 for H32 or d=2 for H64. Check the specified depths with all 34 returns, finite credits, FIFO stalls and optional map reads. Late groups always take the bubble path.
 
 ## Tandem FP4 dot and ordered epilogue
 
@@ -91,7 +91,7 @@ The [selector](sram-cim.md) collects one 16-score slot and takes a priority rank
 | Keys | 2,176 | Two 1,088 B latches |
 | Queries | 554 | 128 B pair, two 128 B metadata blocks, 170 B high-half delay |
 | Epilogue | 552 | 32 B odd dots, 128 B even dots, 8 B even weights, 256 B lanes, 64 B s01, 64 B pacer |
-| Selector | 674 | 64 B ingress, 22 B histogram, 196 B source pairs, 392 B packed ring |
+| Selector | 700 | 64 B ingress, 24 B histogram, 204 B source pairs, 408 B packed ring |
 | DMA and command | 352 | Two 64 B map buffers, 128 B reply or export FIFO, 96 B descriptor |
 
-These 4,308 B are additional payloads. Account separately for receipt masks, match and temporary responses, line flags, tags, credits, control and all arithmetic, histogram and packing stages. Test the 544-bit query broadcast, key parity, adder feedback, full-width rank and ID writes, response capture during stalls and the [bank timing conditions](sram-cim-ppa.md). The area proxy for the earlier wave design does not price these structures.
+These 4,334 B are additional payloads. Account separately for receipt masks, match and temporary responses, line flags, tags, credits, control and all arithmetic, histogram and packing stages. Test the 544-bit query broadcast, key parity, adder feedback, full-width rank and ID writes, response capture during stalls and the [bank timing conditions](sram-cim-ppa.md). The area proxy for the earlier wave design does not price these structures.

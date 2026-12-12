@@ -1,28 +1,28 @@
-// Top-512 threshold for 512 old winners and 1..512 new ranks.
+// Exact threshold for 512 or 2048 old winners and 1..1280 new ranks.
 // Active edges advance only on step. A digit read always returns on the
 // next physical edge. Consume done on step, optionally starting a new merge.
 module radix_match #(
     parameter bit USE_CAM = 1'b1
 ) (
-    input  logic clk, rst, start, step,
-    input  logic [9:0] run_count,
+    input  logic clk, rst, start, step, large_k,
+    input  logic [10:0] run_count,
     output logic busy, done,
     output logic [31:0] threshold,
-    output logic [10:0] skip,
+    output logic [11:0] skip,
     output logic rd, cam_search, cam_write,
     output logic [2:0] plane,
-    output logic [4:0] line_index,
+    output logic [6:0] line_index,
     input  logic [127:0] digits
 );
-    logic [6:0] pos, span;
+    logic [7:0] pos, span;
     logic [4:0] tail;
     logic [3:0] digit;
-    logic [10:0] need;
+    logic [11:0] need;
     logic chosen;
-    logic [10:0] counts [0:15];
-    logic [31:0] alive;
+    logic [11:0] counts [0:15];
+    logic [103:0] alive;
     logic issue, walk, advance;
-    logic [4:0] j1, j2, j3, j4;
+    logic [6:0] j1, j2, j3, j4;
     logic [31:0] mask1, mask2, mask3, mask4, returned, match_result;
     logic valid1, valid2, valid3, valid4, valid5, held;
     logic classify, valid_hot, valid_q4, valid_q16;
@@ -35,10 +35,10 @@ module radix_match #(
 
     assign advance = busy && step && !rst;
     assign issue = advance && !pos[0] && (pos < span);
-    assign cam_search = issue && (plane != 0) && alive[pos[5:1]];
+    assign cam_search = issue && (plane != 0) && alive[pos[7:1]];
     assign cam_write = advance && valid5 && (plane != 7);
     // One port searches on even active edges and writes on odd ones.
-    wire [4:0] addr = cam_write ? j4 : pos[5:1];
+    wire [6:0] addr = cam_write ? j4 : pos[7:1];
     if (USE_CAM) begin : cam
         match_bank bank (
             .clk(clk), .search(cam_search), .program_row(cam_write), .addr(addr),
@@ -82,10 +82,10 @@ module radix_match #(
             valid_q16 <= 1'b0;
         end else if (advance) begin
             // +0 search. Pass zero reseeds all line flags, including the tail.
-            j1 <= pos[5:1];
+            j1 <= pos[7:1];
             valid1 <= issue && ((plane == 0) || cam_search);
             for (int i = 0; i < 32; i++)
-                mask1[i] <= (pos != span - 7'd2) || (tail == 0) || (i[4:0] < tail);
+                mask1[i] <= (pos != span - 8'd2) || (tail == 0) || (i[4:0] < tail);
             // +1 A miss kills the line even though its bank record is stale.
             if (valid1) alive[j1] <= |match_result;
             j2 <= j1;
@@ -113,7 +113,7 @@ module radix_match #(
     // Fold each line over 16 lanes. Consecutive beats can all hit one bin.
     // Shift the counters to keep a 16-way mux out of the need feedback path.
     for (genvar d = 0; d < 16; d++) begin : histogram
-        logic [10:0] lower;
+        logic [11:0] lower;
         if (d == 0) begin : zero_bin
             assign lower = '0;
         end else begin : prior_bin
@@ -135,7 +135,7 @@ module radix_match #(
             if (rst) counts[d] <= '0;
             else if (advance && walk) counts[d] <= lower;
             else if (advance && valid_q16)
-                counts[d] <= counts[d] + {6'b0,q16[d]};
+                counts[d] <= counts[d] + {7'b0,q16[d]};
         end
     end
 
@@ -150,15 +150,16 @@ module radix_match #(
         end else if (step) begin
             done <= 1'b0;
             if (!busy && start) begin
-                assert (run_count >= 1 && run_count <= 512);
-                // Two edges per line, including all 16 old winner lines.
-                span <= 7'd32 + {1'b0,run_count[9:5],1'b0} + {5'b0,|run_count[4:0],1'b0};
+                assert (run_count >= 1 && run_count <= 1280);
+                // Latch both budget-dependent quantities on this edge only.
+                span <= (large_k ? 8'd128 : 8'd32)
+                      + {1'b0,run_count[10:5],1'b0} + {6'b0,|run_count[4:0],1'b0};
                 tail <= run_count[4:0];
                 pos <= '0;
                 plane <= '0;
                 threshold <= '0;
                 skip <= '0;
-                need <= 11'd512;
+                need <= large_k ? 12'd2048 : 12'd512;
                 digit <= 4'd15;
                 chosen <= 1'b0;
                 busy <= 1'b1;
@@ -166,10 +167,10 @@ module radix_match #(
                 assert (!(walk && valid_q16));
                 assert (!(valid4 && valid5));
                 if (cam_write) assert (pos[0] && !cam_search);
-                if (rd) assert ({1'b0,line_index,1'b0} < span);
-                pos <= pos + 7'd1;
+                if (rd) assert ({line_index,1'b0} < span);
+                pos <= pos + 8'd1;
                 // Decode a step early. The registered walk bit drives the bins.
-                if (pos == span + 7'd9) walk <= 1'b1;
+                if (pos == span + 8'd9) walk <= 1'b1;
                 if (walk) begin
                     digit <= digit - 4'd1;
                     if (!chosen) begin

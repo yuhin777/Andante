@@ -126,10 +126,10 @@ inline void run(std::istream& in, std::ostream& out) {
   Queue work, publish;
   std::vector<Event> events;
   int live = 0, high = 0, active = 0, computing = 0;
-  int eligible = 0;
+  int eligible = 0, peak_scans = 0;
   int64_t done = 0, start_rows = 0, admissions = 0, reused = 0;
   double tc = 0, tw = 0, tap = 0, reads = 0, gathers = 0;
-  double concurrent = 0, pressure = 0, blocked = 0;
+  double concurrent = 0, pressure = 0, blocked = 0, scan_cycles = 0;
   double first_ready = -1, first_consume = -1, last_ready = -1;
   auto offer = [&](int sm) {
     if (!scanning[sm] && !queued[sm] &&
@@ -210,7 +210,8 @@ inline void run(std::istream& in, std::ostream& out) {
     if (warm && tap == 0 && done >= warm * population) {
       tap = tw;
       start_rows = done;
-      concurrent = pressure = blocked = 0;
+      concurrent = pressure = blocked = scan_cycles = 0;
+      peak_scans = 0;
     }
     if (done >= start_rows + epochs * population && (warm == 0 || tap > 0)) {
       if (!warm) require(!live && work.empty() && publish.empty() && requests.empty() &&
@@ -298,6 +299,11 @@ inline void run(std::istream& in, std::ostream& out) {
     const double dt = std::min(to_work, to_ack);
     require(dt >= 0 && std::isfinite(dt));
     if (active && (computing || preparing)) concurrent += dt;
+    if (local && dt > 0) {
+      // Only scans with a positive residency in the measured window count.
+      peak_scans = std::max(peak_scans, active);
+      scan_cycles += active * dt;
+    }
     if (overlap && !requests.empty())
       blocked += dt * (producers - active - static_cast<int>(publish.size() + idle.size()));
     pressure += dt - dt / scale;
@@ -310,8 +316,11 @@ inline void run(std::istream& in, std::ostream& out) {
       << "{\"cycles\":" << tw - tap << ",\"completed_rows\":" << done - start_rows
       << ",\"start_cycle\":" << tap << ",\"end_cycle\":" << tw
       << ",\"first_ready\":" << first_ready << ",\"last_ready\":" << last_ready
-      << ",\"first_consume\":" << first_consume << ",\"peak_slots\":" << high
-      << ",\"admissions\":" << admissions << ",\"reused\":" << reused
+      << ",\"first_consume\":" << first_consume << ",\"peak_slots\":" << high;
+  if (local) {
+    out << ",\"peak_scans\":" << peak_scans << ",\"scan_cycles\":" << scan_cycles;
+  }
+  out << ",\"admissions\":" << admissions << ",\"reused\":" << reused
       << ",\"concurrent_cycles\":" << concurrent << ",\"pressure_cycles\":" << pressure
       << ",\"slot_blocked_sm_cycles\":" << blocked << "}\n";
 }

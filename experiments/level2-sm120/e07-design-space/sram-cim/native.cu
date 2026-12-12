@@ -1,5 +1,6 @@
 // Check both orientations of the native SM120 oracle. The GPU does not emulate SRAM-CIM.
 // Fragment convention follows e04-validation/rtx5090/rtx5090-joint/mxf4-fragments.cu.
+#include "profiles.h"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
@@ -8,7 +9,7 @@
 #include <vector>
 
 namespace {
-constexpr int count = 128 * 1024;
+constexpr int count = max_visible;
 struct Vector {
     unsigned words[16], scales;
 };
@@ -121,10 +122,12 @@ int main(int argc, char** argv) {
     check(cudaMallocManaged(&scores, count * sizeof(float)));
     check(cudaMalloc(&base, count * 64 * sizeof(Dot)));
     check(cudaMalloc(&transposed, count * 64 * sizeof(Dot)));
-    for (int h = 0; h < 64; ++h) weights[h] = (int(rng() % 401) - 200) / 201.f;
     auto* file = std::fopen(argv[1], "wb");
     if (!file) return 2;
-    for (int heads : {32, 64}) {
+    // Distinct signed weights for each profile, including the two H32 token scans.
+    for (auto profile : profiles) {
+        const int heads = profile.heads;
+        for (int h = 0; h < heads; ++h) weights[h] = (int(rng() % 401) - 200) / 201.f;
         *errors = 0;
         dim3 grid(count / 16, heads / 16, 2);
         dots<false><<<grid,32>>>(vectors + count, vectors, heads, base);
@@ -134,7 +137,8 @@ int main(int argc, char** argv) {
         reduce<<<count/128,128>>>(base, transposed, heads, weights, scores, errors);
         check(cudaGetLastError());
         check(cudaDeviceSynchronize());
-        std::printf("H=%d dots=%d scores=%d mismatches=%u\n", heads, heads*count, count, *errors);
+        std::printf("%s H=%d dots=%d scores=%d mismatches=%u\n",
+                    profile.name, heads, heads*count, count, *errors);
         if (*errors || std::fwrite(scores, sizeof(float), count, file) != count) return 1;
     }
     return std::fclose(file) != 0;

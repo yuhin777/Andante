@@ -1,62 +1,67 @@
 # Andante-SM120
 
-**Equip 128 of 170 active SMs with one local asynchronous indexer each. Each tile holds eight queries and uses one SRAM-based associative selector for exact Top-512.** This is the implementation target for cached prefill. The indexer owns a tile from admission to publication. Native warps prepare a different request or consume previously published IDs while indexing continues. All arithmetic uses the matched [MXFP4 workload contract](../workloads.md#ranking-and-output-format).
+**Every SM has the same asynchronous indexer.** All 170 SMs in the reference configuration can score eight queries at a time, perform exact Top-512 or Top-2048 selection and publish the resulting IDs. The native SM pipelines can prepare or consume another request while the indexer is busy.
 
 ```mermaid
 flowchart LR
-    PREP["Native preparation and append"] --> Q["Packed queries and key history"]
-    Q --> DMA["Tagged DMA and 40 KiB input SRAM"]
-    subgraph IDX["One local engine per equipped SM"]
-        DMA --> DOT["16 D128 dots per clock"]
+    PREP["Native preparation and append"] --> Q["Queries and shared index keys"]
+    Q --> DMA
+    subgraph IDX["One identical engine on every SM"]
+        DMA["DMA and 40 KiB input SRAM"] --> DOT["16 D128 MXFP4 dots per clock"]
         DOT --> RED["Ordered FP32 reduction"]
         RED --> RANK["Eight rank planes"]
-        RANK -->|"Seed or refine"| CAM["Single SRAM-BCAM"]
+        RANK -->|"Live bits and digits"| CAM["Single SRAM-BCAM"]
         CAM -->|"32 prefix matches"| HIST["16-lane histogram"]
         HIST -->|"Chosen digit"| CAM
+        CAM -->|"Suppress empty lines"| RANK
         HIST -->|"Cutoff and tie skip"| PACK["Stable compaction"]
         RANK --> PACK
-        PACK <--> WIN["17-bit winner IDs"]
+        PACK <--> WIN["19-bit winner IDs"]
         PACK -->|"Retained ranks"| RANK
     end
-    WIN --> PUB["Device release after all tile stores"]
-    PUB -->|"Acquire all 128 tiles"| ATTN["Native gather and attention"]
+    WIN --> PUB["Store IDs and publish a tile generation"]
+    PUB -->|"Acquire all 128 tiles of one request"| ATTN["Native mapping, gather and attention"]
 ```
 
-The in-memory operation is **prefix equality**. Each search directly compares 32 stored live bits and digits against one chosen digit. Only the 32 matches leave the array. They determine which lanes participate in the next histogram and which rank lines can stay off. No scores leave the engine. The two dependent K64 operations and ordered FP32 reduction stay digital to preserve exact cutoff behavior. The SRAM-BCAM has a behavioral RTL interface. A physical cell, its timing and its energy remain to be characterized.
+The in-memory operation is **prefix equality** in a single SRAM-based binary content-addressable memory (BCAM). For 32 candidates at once, the selected memory row compares each stored live bit and radix digit against the chosen prefix extension. Only the 32 matches leave the bank. They gate subsequent rank-plane reads and histogram updates. Every nontrivial merge uses this operation on all five workloads. The ordered MXFP4 dot and FP32 reduction stay digital to preserve score bits. The bank interface is behavioral RTL. Silicon area, energy and search-to-write timing require a characterized macro.
 
 ## Workload boundary
 
-| Accelerated layer | Heads | Exclusive bound at visible length n | What a winner means |
-| --- | ---: | --- | --- |
-| GLM-5.3-Flash pooled DSA | 32 | floor(n/4) | Expand four original tokens, then add the unpooled tail |
-| DeepSeek-V4-Flash CSA | 64 | min(prepared, floor(n/4)) | Gather one compressed vector, attend jointly with the separate 128-token local window and return sink-inclusive LSE |
+The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows per request through 512 Ki original tokens. At visible length n the runtime computes the exclusive bound V separately for each row.
 
-Both profiles use one shared history per request and a 1,024-row causal suffix through 512 Ki original tokens. The largest valid ID is 131,071. The runtime chooses the layer and arithmetic before it submits. Model identity never enters the hardware.
+| Accelerated layer | Heads | k | V | Native consumer |
+| --- | ---: | ---: | --- | --- |
+| GLM-5.3-Flash pooled DSA | 32 | 512 | floor(n/4) | Expand each group to four tokens and append the tail |
+| DeepSeek-V4-Flash CSA | 64 | 512 | min(prepared, floor(n/4)) | Gather compressed entries plus the local window with one sink and FP32 LSE |
+| ERNIE-5.5-Flash-Preview DSA | 64 | 2,048 | max(0, n−128) | Gather remote tokens and append the excluded window |
+| Kimi K3.1 Pro DSA | 32 | 2,048 | n | Share one token list across 96 BF16 attention heads |
+| Mistral Large 4 DSA | 32 | 2,048 | n | Gather FP8 latent KV for a full-index layer |
 
-**ERNIE, Kimi and Mistral stay native.** Their matched profiles need 2,048 winners. At eight rows, 32-bit ranks and 19-bit IDs for those winners alone cost 102 KiB. Even halving the rows doubles the number of history scans for the same number of keys. That trade would also introduce a second merge geometry and a more demanding refill schedule. Never truncate the requested budget or count these fallbacks as offload gains. The [five-profile control](https://github.com/yuhin777/Andante/tree/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-sm120) remains available for comparisons.
+All five use the same submission, scoring, in-memory selection and publication path. Hardware sees two head counts, two budgets and a bound per row. Software owns all model-specific packing, mappings, local windows, sink handling and output semantics. Every row returns exactly min(k,V) distinct winners in ascending logical ID order, with larger IDs winning ties and −1 for padding.
 
 ## Hardware choices
 
 | Resource | Fixed choice | Reason |
 | --- | --- | --- |
-| Issue | One tile, one command snapshot, no command FIFO | A free output slot lets software overlap generations without a second scorer context |
-| Compute | 16 columns of two K64 stages, one head per clock | Keeps native K16/K32 available. Halving the columns doubles the useful dot interval |
-| Input | 40 KiB, five key slots for GLM and three for CSA, 160 sector credits | Accommodates 36 KiB of live CSA queries and three refills. The shorter GLM frame needs more lookahead |
-| Selection | 34 KiB ranks, 8.5 KiB IDs, one 640 B matching bank | One 512-entry run per row, one spare, no ID array for incoming runs |
-| Placement | 128 local engines, 170 SMs for native work | One 1,024-row request fits in 128 tiles. Software limits competing scans without any cross-SM forwarding |
-| Scheduling | Direct stores to the native ID array, one attention grid per complete request | Preserves the full consumer grid and avoids per-tile gather launches. No peer barrier, multicast or shared hardware queue |
+| Issue | One descriptor and one live tile per SM | Independent release and refill without command forwarding or a second scorer context |
+| Compute | 16 columns with two dependent K64 stages each | Sustain one query head per clock and retain native K16/K32 service |
+| Input | 40 KiB, 160 sector credits | Five key slots for H32 and three for H64 cover the two frame periods |
+| Selection | 109 KiB ranks, 38 KiB IDs, one 2,080 B matching bank | Reuse the same radix path for both budgets, one 1,280-entry run per row plus one spare |
+| Output | Direct stores into the native ID array | No on-chip second output tile or per-tile attention launch |
 
-The total is **85,120 B (83.125 KiB) of logical arrays per equipped SM**, before local registers, access circuitry, bank rounding and routing. The 128 active engines use 10.390625 MiB in total. Each live request uses its 2 MiB native ID array plus 1 KiB of completion words in device memory. This count excludes disabled sites and any extra replicas for product binning. The 32 K64 stages, query distribution, FP32 arithmetic, wide local compaction paths and small custom bank must all be costed. Logical capacity alone cannot establish a minimum physical area.
+The total is **193,568 B (189.03125 KiB) of logical arrays per SM**, or about 31.38 MiB for 170 SMs. Eight rows of 2,048 retained 32-bit ranks and 19-bit IDs alone require 102 KiB. A four-row tile reduces that storage but doubles the number of index-key traversals. E7 compares both at the same compute ceiling. The design also needs local registers, control, arithmetic, distribution, access circuitry, macro rounding and routing.
+
+The single-bank selector processes each 32-candidate line in two cycles through 16 lanes. The [merge bound](sram-cim.md#selector-service-bound) leaves 29 clocks before the earliest conflicting ingress at H32 and k=2,048. This is the smallest uniformly staggered run on 16-entry boundaries that meets that calendar. Wider comparisons, more memory ports and speculative selection are unnecessary under the specified service.
 
 ## Scheduling for throughput
 
-At 128, 256 and 512 Ki tokens, enable at most **16, 32 and 64** simultaneous GLM scans or **32, 64 and 128** CSA scans. Only the software launch width changes. For a full suffix, useful dot work per request is approximately `16LH` engine clocks. Dividing by `X = HL/262144` gives about 2²² clocks per request at all six points. A shorter scan therefore consumes less aggregate bandwidth instead of occupying every engine for a short burst. All six limits divide the 128 tiles of one request evenly. A smaller deployed array can miss the long CSA deadline. The [ceiling comparison](sram-cim-ppa.md#throughput-ceiling) keeps the ideal at all 170 SMs, even for the smaller design.
+Issue adjacent tiles of a ready request in order. A request supplies 128 tiles. With two prepared requests, 128 engines can start one and the remaining 42 can start the next. No SM waits at a scan barrier. Each requester retains its own permissions, data, masks, DMA replies and generation. Adjacent tiles can benefit from the normal L2 path without a multicast network or a shared on-chip queue.
 
-Run the next ready preparation or consumer grid on the native SMs while earlier requests scan independently. An equipped SM needs only its own issue path and local state. Software retains all output storage until the final reader retires. This choice targets throughput over independent requests. A single isolated request still pays all three stages in order.
+Run one full native preparation or attention grid at a time, overlapping other requests' scans. For short scans, software can limit outstanding work to protect native bandwidth. The limit can range up to 170 and applies to the number of live producers. It imposes no placement mask. [E7](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput) compares this policy with unrestricted issue, checks simultaneous scan residency and separately charges both memory links.
 
-- [Datapath and memory service](datapath.md) specify input ownership, deadlines, operation order and local state.
-- [In-memory selection](sram-cim.md) fixes the bank schedule, ties, packing and first legal spare reuse.
-- [Programming model](programming-model.md) specifies submission, visibility, fault drain and request scheduling.
-- [Evaluation and physical controls](sram-cim-ppa.md) define the ceiling, traffic sensitivities and matched area comparison. [E7](../../experiments/level2-sm120/e07-design-space/README.md#sram-in-memory-top-k) contains the RTL prototype and reproduction commands.
+- [Datapath](datapath.md) specifies input ownership, deadlines, arithmetic and local state.
+- [Selection](sram-cim.md) fixes the bank schedule, ties, packing and spare reuse.
+- [Programming model](programming-model.md) specifies submission, visibility, abort and request lifetime.
+- [Evaluation](sram-cim-ppa.md) defines the ideal interval, traffic assumptions and matched physical controls.
 
-The [earlier persistent-wave CSA simulator](rtx5090.md) has a separate instruction interface. The [E5 model](../../experiments/level2-sm120/e05-operator/prefill/) retains the PR #56 parameters for reproducibility. Select `CIM_PROFILES` and the request-local schedule for this design.
+The [persistent-wave CSA simulator](rtx5090.md) retains a separate instruction interface. The [archived E5 model](../../experiments/level2-sm120/e05-operator/prefill/) keeps the earlier geometry. Use `CIM_PROFILES` and the request-local schedule for this design.
