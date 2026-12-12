@@ -1,8 +1,29 @@
 # openbpu4_idx_ctrl
 
-## Description
+## Revision 2
 
-The controller owns one 128 B descriptor snapshot per core. It validates the descriptor, promotes it on admission, sequences double-buffered Key groups and [publishes](#smem-export-ctrl) the result on the final SMEM ACK. A rejected probe never takes the barrier lock. The first [numeric fault](#live-fault-latch) survives core reset. The same implementation serves Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). See the [submission ABI](../supported_instructions.md#submit) and [integration contract](openbpu4_idx_top.md#enable-idx-delta).
+Implement the [new descriptor](../supported_instructions.md#descriptor) and retain the two-visit router, lock, live fault selection and teardown protocol. Keep the descriptor at row 511. A static reject causes no read. A successful first visit starts one held read. On grant g the return at g+1 captures the low 256 bits and registers whether any high reserved bit was set. No 1,024-bit second copy or plane array is required.
+
+| Earliest edge | Registered step |
+| --- | --- |
+| g+2 | Validate version, flags, zeros and V. Derive `G=(V+15)>>4` and latch H64 and k2048. |
+| g+3 | Check the Q span with the reused 65-bit end adder. |
+| g+4 | Check the K span using `(G<<10)+(G<<6)` widened before shifting. Precompute the length outside the end adder. |
+| g+5 | Offer the accumulated decision for the second router visit. Hold until selected. Claim only on success with the current slot and parity checks. |
+
+Always check original full-width fields before narrowing. The null-input case still traverses the checks. Record `cookie` independently of releasing the probe. No speculative fetch or selector mutation occurs on rejection.
+
+On acceptance initialize the [selector](openbpu4_idx_select.md#revision-2) even for an empty prefix. Otherwise wait for setup, prime group zero and advance in order. For `g<G`, `live=min(16,V−16g)`. Require the current slot ready, any successor slot free, issue idle and a [rank reservation](openbpu4_idx_select.md#revision-2) available. Commit group start, reservation and any successor fetch together. Use registered capacity checks independent of the start pulse. No partial handshake can consume a reservation or advance only one cursor. Hold the active group through reducer completion, then release the key slot. A final group needs no successor.
+
+Replace `exp_row_start` and the independent W export loop with selector-owned transactions. Use a publication-ready test separate from teardown drain. Require the entire source walk complete, all counts checked, fetch, issue and reduction idle and no pending earlier SMEM work. Permit the final run record, held terminal line and phase lock to remain live. Waiting for full selector drain here would deadlock the terminal write. The latched terminal flag and its unique write ACK on e produce the sole `idx_arrive_valid` when uncancelled. Release lock, busy and selector together for e+1. Never derive finality from a row address alone. An intermediate merge can write the same row. On error retain the first live fault as below and cancel without an arrival.
+
+## Revision 1 implementation
+
+The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+
+### Description
+
+The controller owns one 128 B descriptor snapshot per core. It validates the descriptor, promotes it on admission, sequences double-buffered Key groups and [publishes](#smem-export-ctrl) the result on the final SMEM ACK. A rejected probe never takes the barrier lock. The first [numeric fault](#live-fault-latch) survives core reset. The same implementation serves Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). See the [submission ABI](../revision-1.md#submit) and [integration contract](openbpu4_idx_top.md#enable-idx-delta).
 
 <a id="ctrl-ports"></a>
 
@@ -77,7 +98,7 @@ flowchart LR
     PUB -->|"idx_smem_wr_ack_valid (e_ack = g + 1) -> idx_arrive_valid"| IDLE
 ```
 
-## Functionality
+### Functionality
 
 The controller takes only `DOT_P` (4 for Sim and 2 for FPGA). Use `openbpu4_pkg::DdrBase` and local constants `DESC_ROW = 9'd511` (`0xff80`), `EXPORT_BASE_ROW = 9'd448` (`0xe000`), and `EXP_LAST_ROW = 4'd15` (`16` export rows = `2,048 B`). Clocking, synchronous active-low reset, `fire = valid && ready` pre-edge handshakes, high-to-low struct packing, and `e -> e + 1` resource release follow [OpenBPU4 common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
@@ -196,7 +217,7 @@ Use pre-edge state throughout. The following normal transitions require `run`. E
 5. **Retire.** On `grp_exec_done_i` at `e` clear `exec_active_q`. Reduce releases the current Key slot to fetch on `e`. It is first reusable on `e + 1`. A successor that has finished fetching can start then, including when it must fetch yet another group into the just-released slot. The final retirement enters `ST_FINISH`.
 6. **Finish.** Wait for `fetch_drained_i && issue_drained_i && reduce_drained_i && select_drained_i`. This includes both Rank SRAM regions and any active merge. When all four levels are high, enter `ST_EXPORT_BUILD` and initialize row 0. The first row starts one edge later.
 
-For an unstalled start at `s`, `G = 64 / DOT_P` (`16` Sim, `32` FPGA), relative edge 0 is `s + 1`, consecutive fires from `s + 11` put the last high fire at `s + 10 + 32G`, and in the [reducer](openbpu4_idx_reduce.md#csa-reduction) `t_last` is six edges after the actual last high fire (`s + 16 + 32G`). Retirement is `t_last + 119` (`s + 135 + 32G`) even for short groups. With all successor conditions met at `e + 1`, the start-to-start interval is `136 + 32G` (`648` Sim / `1,160` FPGA). The [model](../analysis.md#5-stage-model) budgets two extra edges. Missing operands or capacity and interrupted issue extend the schedule.
+For an unstalled start at `s`, `G = 64 / DOT_P` (`16` Sim, `32` FPGA), relative edge 0 is `s + 1`, consecutive fires from `s + 11` put the last high fire at `s + 10 + 32G`, and in the [reducer](openbpu4_idx_reduce.md#csa-reduction) `t_last` is six edges after the actual last high fire (`s + 16 + 32G`). Retirement is `t_last + 119` (`s + 135 + 32G`) even for short groups. With all successor conditions met at `e + 1`, the start-to-start interval is `136 + 32G` (`648` Sim / `1,160` FPGA). The [model](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md#5-stage-model) budgets two extra edges. Missing operands or capacity and interrupted issue extend the schedule.
 
 <a id="smem-export-ctrl"></a>
 
@@ -234,7 +255,7 @@ For an unstalled start at `s`, `G = 64 / DOT_P` (`16` Sim, `32` FPGA), relative 
      ```
 2. **First-fault `57`-bit latch outside local core reset:**
    - On the first detection edge (`idx_err_valid_o == 1'b1`), latch `err_latched_q <= 1'b1` and `idx_fault_info_q <= {desc_snap_q[127:96], win_fault.group, win_fault.lane, win_fault.field}` (`57` bits: `{cookie:32, group:16, lane:6, field:3}`).
-   - Drive `idx_fault_info_o = idx_err_valid_o ? {desc_snap_q[127:96], win_fault.group, win_fault.lane, win_fault.field} : idx_fault_info_q`. Bypass on detection so the cluster can sample the new tuple before local reset. Use the CSA head (`0..63`) for fields 0, 2 and 3, and the zero-extended local Key index (`0..15`) for fields 1 and 4. The per-core latch records the first local numeric fault even when another fault wins. Only a winning IDX fault sets the cluster metadata and address `64'h0000_0000_0800_ff80` under [cluster priority](../proposal.md#drain).
+   - Drive `idx_fault_info_o = idx_err_valid_o ? {desc_snap_q[127:96], win_fault.group, win_fault.lane, win_fault.field} : idx_fault_info_q`. Bypass on detection so the cluster can sample the new tuple before local reset. Use the CSA head (`0..63`) for fields 0, 2 and 3, and the zero-extended local Key index (`0..15`) for fields 1 and 4. The per-core latch records the first local numeric fault even when another fault wins. Only a winning IDX fault sets the cluster metadata and address `64'h0000_0000_0800_ff80` under [cluster priority](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md#drain).
    - **Reset scoping:** `err_latched_q` and `idx_fault_info_q` reset **ONLY on `!platform_rst_n || launch_clear_i`**. They are **preserved** across core-local `rst_n` (including cluster abort) and across `cta_clear`.
    - **Same-edge action suppression:** Whenever `idx_err_valid_o || abort_i`, combinationally suppress `idx_smem_rd_req_valid`, `idx_smem_wr_valid`, `grp_fetch_req_valid`, `grp_exec_start`, `csa_rsv_valid`, `exp_row_start`, `idx_arrive_valid`, and `job_init_valid` (`0`) on that exact edge while core `rst_n` / abort clears active job state and Cluster L2 finishes in-flight AXI4 traffic.
 
@@ -256,6 +277,6 @@ For an unstalled start at `s`, `G = 64 / DOT_P` (`16` Sim, `32` FPGA), relative 
   10. Require `cta_clear |-> idx_drained_o`. Check that every non-final start fires exactly one successor fetch, every CSA start coincides with its sole reservation and every retirement releases the matching slot. Check setup and job initialization separately.
   11. Check fault metadata even under core reset. `launch_clear_i |=> (idx_fault_info_o == '0)`, `!err_latched_q && !idx_err_valid_o |-> (idx_fault_info_o == '0)` after platform initialization, and `idx_err_valid_o |=> err_latched_q && (idx_fault_info_q == $past(idx_fault_info_o))` unless platform reset or a new launch intervenes.
 
-## Submodules
+### Submodules
 
 None. `openbpu4_idx_ctrl` is a leaf controller coordinating [openbpu4_idx_fetch](openbpu4_idx_fetch.md), [openbpu4_idx_issue](openbpu4_idx_issue.md), [openbpu4_idx_reduce](openbpu4_idx_reduce.md), [openbpu4_idx_select](openbpu4_idx_select.md), [openbpu4_cmd_router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md), [openbpu4_barrier_unit](../../openbpu4/rtl_specs/barrier/openbpu4_barrier_unit.md), and [openbpu4_smem_fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md) directly.

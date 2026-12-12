@@ -16,6 +16,8 @@ SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
 
 ## Andante option
 
+This build implements the existing CSA-only command. The [revision 2 target](../../../doc/andante-openbpu4/README.md) changes both the descriptor and SMEM reservations. Use revision 1 software with this RTL.
+
 Both builds use the same [source list](../../../rtl/openbpu4/baseline/files.f).
 The baseline directory contains the shared packages, SIMT and memory paths,
 Tensor Core and cluster wrappers. The sibling [Andante directory](../../../rtl/openbpu4/andante/)
@@ -24,7 +26,7 @@ descriptor control, fetch, issue, reduction and selection. The default
 `ENABLE_IDX=0` reads the same sources and instantiates no Indexer. Set
 `ENABLE_IDX=1` at the selected top to instantiate one per core.
 
-The [revision 1 contract](https://github.com/yuhin777/Andante/pull/43)
+The [revision 1 contract](../../../doc/andante-openbpu4/revision-1.md)
 defines submission, descriptor layout and the cycle model. The revision 1
 RV64 command uses `.insn r 0x5b, 0, 3`. A disabled core reports an illegal
 instruction. On an enabled core, inspect the uniform status before waiting.

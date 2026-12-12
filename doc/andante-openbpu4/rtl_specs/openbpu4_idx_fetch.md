@@ -1,8 +1,26 @@
 # openbpu4_idx_fetch
 
-## Description
+## Revision 2
 
-Each enabled core uses this four-tag read client and a 106 × 512-bit synchronous 1R1W Operand SRAM. Setup loads Q values, scales and head weights. During execution one Key slot serves [issue](openbpu4_idx_issue.md#issue-ports) while the other refills. The address and tag rules are identical for Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). Both ports can move one 64 B word per edge. Sustained service depends on [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) and the [tag lifetime](../analysis.md#service).
+Use the [two half-plane arrays](../../openbpu4/sparse-attention.md#prepared-index-data). Keep the existing four-tag L2 handshake, registered read return, slot ownership and disjoint 106 × 512-bit 1R1W store. The external five-plane cursors below are specific to revision 1. For `G=0` create no request. Otherwise issue one ascending sequence of 64 B lines per array with setup before key groups.
+
+| Source line relative to base | Destination word |
+| --- | --- |
+| Q block `b < H/16`, `18b + 8z + a` for half z and pair a=0..7 | `16b + 8*(a//4) + 4*z + a%4` |
+| Q scale, weight at `18b+16, 18b+17` | `64+b, 68+b` |
+| K group g, `17g + j` for j=0..16 | `72 + 17*(g%2) + j` |
+
+Keep the issue-side word order grouped by **eight** heads. For head 8 in block zero, source low line 4 goes to word 8 and high line 12 goes to word 12. At H=32 leave words 32..63, 66..67 and 70..71 unread. The last key group at V=524,288 is 32,767. Widen g before calculating its 17-line offset or use a 58-bit line cursor. Never truncate to a 16-bit product.
+
+Reserve the exact word and owner for each offered tag, hold through request transfer, then permit only one matching reply write. Reuse a tag and read the word no sooner than the following edge. A stalled offer cannot advance the cursor. Count 36 or 72 setup writes, then 17 writes per group, including a short tail. A group slot cannot be overwritten until the last consumer releases it. Setup cannot overlap a live scan. Keep accepting returning lines during selector backpressure. Record no numeric faults until a live operand is consumed.
+
+## Revision 1 implementation
+
+The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+
+### Description
+
+Each enabled core uses this four-tag read client and a 106 × 512-bit synchronous 1R1W Operand SRAM. Setup loads Q values, scales and head weights. During execution one Key slot serves [issue](openbpu4_idx_issue.md#issue-ports) while the other refills. The address and tag rules are identical for Sim (`DOT_P = 4`) and FPGA (`DOT_P = 2`). Both ports can move one 64 B word per edge. Sustained service depends on [Cluster L2](openbpu4_idx_top.md#enable-idx-delta) and the [tag lifetime](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md#service).
 
 <a id="fetch-ports"></a>
 
@@ -43,7 +61,7 @@ flowchart LR
     SRAM -->|"op_sram_rd_data_o (edge a+1)"| ISSUE["openbpu4_idx_issue"]
 ```
 
-## Functionality
+### Functionality
 
 Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `NUM_TAGS = 4`, `SRAM_WORDS = 106`, `WORD_BITS = 512`. Clocking, active-low synchronous reset `rst_n`, high-to-low struct packing, and `fire = valid && ready` handshakes follow [common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
@@ -73,7 +91,7 @@ Let `run = rst_n && !cta_clear`. On each `run && cta_active_i` edge add 64 to th
 
 On `job_init_valid`, `openbpu4_idx_fetch` clears `setup_ready_q <= 1'b0` (and `slot_*`), registers `job_cfg`, and activates the Setup cursor (`phase_q <= QVAL`, `offset_q <= 7'd0`, `remaining_q <= 7'd72`) **only** when `job_cfg.live_keys_j > 20'd0`; when `job_cfg.live_keys_j == 20'd0`, `phase_q <= IDLE` and `remaining_q <= 7'd0`, leaving `openbpu4_idx_fetch` idle and drained with zero L2 requests. When active, the Setup cursor steps monotonically through three consecutive phases in increasing `64 B` L2 line order:
 
-| Order | Plane | Line count | L2 `line_addr` (`k = 0 .. N-1`) | Operand SRAM destination word (`0..71`) | Physical layout formula ([planes](../supported_instructions.md#planes)) |
+| Order | Plane | Line count | L2 `line_addr` (`k = 0 .. N-1`) | Operand SRAM destination word (`0..71`) | Physical layout formula ([planes](../revision-1.md#planes)) |
 | ---: | --- | ---: | --- | --- | --- |
 | `1` | `qval` | `64` | `qval_line + 58'(k)` | `k` (`0..63`) | `8*floor(v/8) + 4*z + floor((v mod 8)/2)` (`Q(v,z) / 64`) |
 | `2` | `qscale` | `4` | `qscale_line + 58'(k)` | `64 + k` (`64..67`) | `64 + floor(v/16)` (`scale(v, 0..127) / 64`) |
@@ -96,7 +114,7 @@ The per-group cursor walks `line_idx` (`0..16`) in ascending order. Increment it
 | `8..15` | `kval`, `z = 1`, `a = line_idx[2:0]` (`0..7`) | `kval_line + {38'd0, group[15:1], 1'b1, group[0], a[2:0]}` | `8 + a` (`8..15`) | `72 + 17*slot + 8 + a` (`80..87` / `97..104`) |
 | `16` | `kscale` | `kscale_line + {42'd0, group}` | `16` | `72 + 17*slot + 16` (`88` / `105`) |
 
-- **Derivation of the exact `58`-bit `kval` line offset:** From [planes](../supported_instructions.md#planes), `K(u, z) = 2048*floor(u/32) + 1024*z + 32*(u mod 32)` bytes. Substituting `u = 16*group` gives `floor(16*group/32) = group[15:1]` and `(16*group) mod 32 = 16*group[0]`:
+- **Derivation of the exact `58`-bit `kval` line offset:** From [planes](../revision-1.md#planes), `K(u, z) = 2048*floor(u/32) + 1024*z + 32*(u mod 32)` bytes. Substituting `u = 16*group` gives `floor(16*group/32) = group[15:1]` and `(16*group) mod 32 = 16*group[0]`:
   ```text
   byte_offset(group, z, a) = K(16*group, z) + 64*a
                            = 2048*group[15:1] + 1024*z + 512*group[0] + 64*a
@@ -131,7 +149,7 @@ The cursor points at the next untransferred line. Advance it only on `idx_rd_req
 
    On `idx_rd_rsp.fire` require `burst_tag[2] == 0`, a transferred tag and `err == 0`. Use the pre-edge mapping to write the whole word, decrement exactly its owner's remaining count and clear the busy bit. Pulse `key_rsp_o` only for Key owners. Apply a simultaneous allocation of another free tag in the same state update. A response on `e_rsp` frees its tag for staging at `e_rsp + 1` and another transfer at `e_rsp + 2` at the earliest. If all tags were busy on a request fire, a simultaneous reply cannot refill the request register on that edge.
 
-   For example, four primary lookups spaced four edges apart at 0, 4, 8 and 12 with replies ten edges later allow tag 0 to be staged on 12 for a fifth lookup at 16. The [reference service trace](../analysis.md#service) assumes this spacing. It gives no guarantee under arbitrary AXI stalls. An AXI error is reported by L2 to the cluster. Cluster abort cancels local traffic on the detection edge, including an unrelated due reply. Failed data never reaches Operand SRAM.
+   For example, four primary lookups spaced four edges apart at 0, 4, 8 and 12 with replies ten edges later allow tag 0 to be staged on 12 for a fifth lookup at 16. The [reference service trace](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md#service) assumes this spacing. It gives no guarantee under arbitrary AXI stalls. An AXI error is reported by L2 to the cluster. Cluster abort cancels local traffic on the detection edge, including an unrelated due reply. Failed data never reaches Operand SRAM.
 
 3. **Registered readiness and slot release (`e_rsp_last + 1` and `e + 1`):**
    - **`setup_ready_o`:** Asserts (`setup_ready_q <= 1'b1`) only after all `72` Setup lines have **both** transferred and returned (`remaining_q == 7'd1` on a `SETUP` `idx_rd_rsp.fire` at `e_rsp_last`), becoming visible high to `openbpu4_idx_ctrl` on **`e_rsp_last + 1`**.
@@ -156,7 +174,7 @@ The cursor points at the next untransferred line. Advance it only on `idx_rd_req
 
 #### 2. U250 Simple Dual-Port (SDP) Block RAM mapping
 
-This [implementation prediction](../verification.md#2-u250-implementation-prediction) uses ECC-off SDP slices at depth 512. Seven RAMB36E2 slices at 72 bits and one RAMB18E2 at 36 bits give 540 bits. Tie 28 spare bits low on write and ignore them on read. This is 7.5 RAMB36 equivalents for Operand SRAM. Including the [selector](openbpu4_idx_select.md#winner-rank-sram) adds one RAMB36E2 and one RAMB18E2. The total is 9 equivalents per core, occupying 9 physical sites if the two halves share a site, or 10 if placed separately. Inferring eight full RAMB36E2 slices for Operand SRAM instead gives 9.5 equivalents per core. Placement and timing remain unverified.
+This [implementation prediction](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/verification.md#2-u250-implementation-prediction) uses ECC-off SDP slices at depth 512. Seven RAMB36E2 slices at 72 bits and one RAMB18E2 at 36 bits give 540 bits. Tie 28 spare bits low on write and ignore them on read. This is 7.5 RAMB36 equivalents for Operand SRAM. Including the [selector](openbpu4_idx_select.md#winner-rank-sram) adds one RAMB36E2 and one RAMB18E2. The total is 9 equivalents per core, occupying 9 physical sites if the two halves share a site, or 10 if placed separately. Inferring eight full RAMB36E2 slices for Operand SRAM instead gives 9.5 equivalents per core. Placement and timing remain unverified.
 
 #### 3. Strict `read_addr != write_addr` disjointness proof
 
@@ -190,6 +208,6 @@ Because SDP BRAM forbids simultaneous read and write to the same word address, `
   6. **Region ownership:** `l2_sram_wr_en && (l2_sram_wr_addr <= 7'd71) |-> !setup_ready_o`; `l2_sram_wr_en && (l2_sram_wr_addr inside {[72:88]}) |-> (slot_busy_o[0] && !slot_ready_o[0])`; `l2_sram_wr_en && (l2_sram_wr_addr inside {[89:105]}) |-> (slot_busy_o[1] && !slot_ready_o[1])`; `op_sram_rd_en_i && (op_sram_rd_addr_i <= 7'd71) |-> setup_ready_o`; `op_sram_rd_en_i && (op_sram_rd_addr_i inside {[72:88]}) |-> slot_ready_o[0]`; `op_sram_rd_en_i && (op_sram_rd_addr_i inside {[89:105]}) |-> slot_ready_o[1]`.
   7. Check `job_init_valid |-> fetch_drained_o`, mutual exclusion of the three active cursors and the registered ready transition after the last reply. Require `grp_fetch_req.fire` to target a free slot with `live` in 1..16. Require `slot_release_i[s]` to target a busy, ready slot and observe both bits clear on the next edge. On `cta_clear` require fetch drain and no operand read.
 
-## Submodules
+### Submodules
 
 None. `openbpu4_idx_fetch` directly encapsulates its Setup and Key plane cursors, `4`-entry burst tag table, `106 × 512`-bit `1R1W` Operand SRAM (`7 RAMB36E2 + 1 RAMB18E2`), and performance counters.
