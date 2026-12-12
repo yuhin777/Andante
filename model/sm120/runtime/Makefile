@@ -34,7 +34,7 @@ all: $(ENGINE_BIN) $(TEST_BIN)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(ENGINE_BIN): $(COMMON_SRCS) main.cpp $(COMMON_HDRS) | $(BUILD_DIR)
+$(ENGINE_BIN): $(COMMON_SRCS) main.cpp prefill.hpp $(COMMON_HDRS) | $(BUILD_DIR)
 	$(CXX) $(ALL_CXXFLAGS) $(COMMON_SRCS) main.cpp -o $@
 
 $(TEST_BIN): $(COMMON_SRCS) tests/test_main.cpp $(COMMON_HDRS) $(TEST_HDRS) | $(BUILD_DIR)

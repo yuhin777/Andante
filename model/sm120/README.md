@@ -1,5 +1,10 @@
 # SM120 native capture and timing engine
 
+For the conditional B1, P2 and P3 prefill study, see the
+[experiment and scheduling assumptions](../../experiments/level2-sm120/e05-operator/prefill/README.md).
+The `prefill` command shares this executable and uses a separate tile protocol.
+The native plan and memory model below remain available for focused checks.
+
 This package implements the untimed capture contract and the core + global memory execution model for the RTX 5090 native model:
 
 - **Untimed capture validation** ([capture.md](capture.md), [endpoints.json](endpoints.json)): checks trace-conditioned selections, page tables, producer boundaries and reconstructed address-stream sector totals without timing.
