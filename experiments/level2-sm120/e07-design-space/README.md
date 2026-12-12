@@ -6,29 +6,45 @@ Keep design-space sweep definitions and result aggregation here. Reference the [
 
 Record each supported workload shape and resource setting alongside its timing, bottleneck, and any applicable precision or selection-quality result. Identify representative design points for RTL.
 
-## Q-stationary SRAM-CIM checks
+## SRAM in-memory Top-K
 
-The [SM120 design](../../../doc/andante-sm120/qcim.md) shares the PR #56 interface. These checks are independent of the CSA simulator. See [comparison units and assumptions](../../../doc/andante-sm120/qcim-comparison.md). Use Python 3.9+ with assertions enabled and C `fmaf` available from the host process.
+The [architecture](../../../doc/andante-sm120/sram-cim.md) keeps the SM120 scorer and performs prefix equality in a small SRAM-based BCAM. The [comparison plan](../../../doc/andante-sm120/sram-cim-ppa.md) defines the ordinary controls and what requires a physical macro. The experiment is standalone. Give each run a fresh output directory outside the source tree.
 
-```sh
-cd experiments/level2-sm120/e07-design-space/qcim
-python3 -B check_score.py
-python3 -B check_selector.py
-python3 -B compare.py
-python3 -B compare.py --latency 1024 --plane 1.5 --program 2 --replay 0.25 --cim-area 3 --rank-area 1.2
-```
+### Threshold checks
 
-- `check_score.py` tests packed E2M1 arithmetic on exactly representable fixtures, aliased maps, masking, sensitive FP32 cases, adder reservations and pacer timing.
-- `check_selector.py` checks physical mask addresses, prefix selection against numerical sorting, tie order, short runs, partial lines, slot reuse, traffic and service formulas. It does not simulate a stalled hardware pipeline.
-- `compare.py` checks input port reservations and prints the area threshold and each profile at 128, 256 and 512 Ki. The slash-separated columns give old/new refill windows in clocks and optimistic rate caps. Scan cycles are summed over tiles, not elapsed GPU time. K payload, removed Q reads and rank accesses are bytes per request. The last column is the remaining energy budget per active issue in units of one flat 128 B access. The selector ID traffic cancels in this calculation. The command-line costs are hypothetical.
-
-For the optional SM120 arithmetic oracle, run from the same directory on a compatible GPU with CUDA and a scratch directory.
+Use Python 3.9+ with assertions enabled for the schedule checks. For RTL use Verilator 5, a C++ compiler and Make. From the repository root run
 
 ```sh
+cd experiments/level2-sm120/e07-design-space/sram-cim
 scratch=$(mktemp -d)
-nvcc -gencode=arch=compute_120a,code=sm_120a -std=c++17 -O2 native.cu -o "$scratch/native"
-"$scratch/native" "$scratch/scores.bin"
-python3 -B check_native.py "$scratch/scores.bin"
+python3 -B check.py
+bash run.sh "$scratch/rtl"
 ```
 
-The CUDA probe checks low and final native K64 bits for both matrix orientations, then compares the ordered reduction paths. It writes little-endian FP32 scores for one synthetic query at H = 32 and one at H = 64. The replay applies the five final-row bounds, checks plane selection against full sorting, and exercises short, empty and capped prefixes. Profiles with the same head count share the same score stream. This tests a mapping of native arithmetic. It cannot validate a custom macro, real-model attention outputs, RTL timing or physical energy. Keep scratch data and logs out of Git.
+[run.sh](sram-cim/run.sh) lints and builds [radix_match.sv](sram-cim/radix_match.sv) with two values of `USE_CAM`. The [BCAM](sram-cim/match_bank.sv) registers 32 independent matches. The [SRAM](sram-cim/rank_bank.sv) registers 160 bits and the controller compares them after bank selection. The script requires identical test logs. Change `JOBS` to set build parallelism.
+
+The [testbench](sram-cim/verify.cpp) predicts each line access from the numerical cutoff, checks the threshold and tie count and compares software-compacted IDs with a full sort. It covers every run size from 1 through 768 for both budgets, poisoned padding lanes, signed zeros, stale records, long and random stalls, reset during service and same-edge completion and restart. The rank plane can change its response during a pause. The controller must capture any pending read once.
+
+### Native score replay
+
+From the same directory on an SM120a GPU with a supporting CUDA toolkit, run
+
+```sh
+bash run.sh "$scratch/native" --native
+python3 -B check.py "$scratch/native/cam.log"
+python3 -B check.py "$scratch/native/cam.log" --flat 6 --mask-pair 2.5 --ram-pair 3
+```
+
+The [native oracle](sram-cim/native.cu) compares two native operand orientations at the low and final K64 boundaries and checks the ordered FP32 scores. It writes one synthetic query per head count and a shared key history. To reuse this stream on a CPU, pass `--scores "$scratch/native/scores.bin"` in place of `--native` with a fresh output directory. The file contains two consecutive arrays of 524,288 little-endian binary32 scores for H=32 and H=64 on a little-endian host.
+
+Both builds replay the final suffix row at each of the three target lengths for all five profiles, with the shortened first run, then check empty, short, exact-budget and capped cases. Replays report N source lines, P packed mask groups, D plane reads and C search/write pairs summed over completed merges. [check.py](sram-cim/check.py) audits the case set, geometry and event bounds. Its four columns give the maximum search-plus-write energy in plane-read units against flat storage, packed planes, gated planes and matched ordinary SRAM. Arguments set hypothetical access costs. Only the threshold pipeline is RTL. The replay omits hardware score generation, compaction, publication and attention.
+
+### Logic mapping
+
+In an OpenROAD-flow-scripts environment with Yosys and ABC, run from the same source directory
+
+```sh
+bash map.sh "$scratch/map"
+```
+
+[map.sh](sram-cim/map.sh) defaults to the Nangate45 typical library under `/OpenROAD-flow-scripts`. Set `LIBERTY` to select another file. The script loads both bank interfaces as black boxes, checks that four banks of the selected type remain and maps the surrounding logic. Keep the netlists and logs local. Use characterized banks and post-route timing and power before making physical comparisons.
