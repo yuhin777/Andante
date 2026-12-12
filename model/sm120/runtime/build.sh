@@ -15,20 +15,25 @@ if ! printf '#include <cstdint>\n' | "${CXX_BIN}" "${CXXFLAGS[@]}" -x c++ -fsynt
   fi
 fi
 
+# Match Makefile input names so __FILE__ is independent of the checkout.
+if [[ "${CXX_BIN}" == */* && "${CXX_BIN}" != /* ]]; then
+  CXX_BIN="${PWD}/${CXX_BIN}"
+fi
+cd "${RUNTIME_DIR}"
 mkdir -p "${BUILD_DIR}"
 
 "${CXX_BIN}" "${CXXFLAGS[@]}" \
-  "${RUNTIME_DIR}/memory/l2.cpp" \
-  "${RUNTIME_DIR}/lowered.cpp" \
-  "${RUNTIME_DIR}/engine.cpp" \
-  "${RUNTIME_DIR}/main.cpp" \
+  memory/l2.cpp \
+  lowered.cpp \
+  engine.cpp \
+  main.cpp \
   -o "${BUILD_DIR}/sm120-engine"
 
 "${CXX_BIN}" "${CXXFLAGS[@]}" \
-  "${RUNTIME_DIR}/memory/l2.cpp" \
-  "${RUNTIME_DIR}/lowered.cpp" \
-  "${RUNTIME_DIR}/engine.cpp" \
-  "${RUNTIME_DIR}/tests/test_main.cpp" \
+  memory/l2.cpp \
+  lowered.cpp \
+  engine.cpp \
+  tests/test_main.cpp \
   -o "${BUILD_DIR}/sm120-engine-tests"
 
 echo "${BUILD_DIR}/sm120-engine"
