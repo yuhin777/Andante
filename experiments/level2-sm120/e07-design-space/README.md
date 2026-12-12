@@ -8,43 +8,60 @@ Record each supported workload shape and resource setting alongside its timing, 
 
 ## SRAM in-memory Top-K
 
-The [architecture](../../../doc/andante-sm120/sram-cim.md) keeps the SM120 scorer and performs prefix equality in a small SRAM-based BCAM. The [comparison plan](../../../doc/andante-sm120/sram-cim-ppa.md) defines the ordinary controls and what requires a physical macro. The experiment is standalone. Give each run a fresh output directory outside the source tree.
+[Andante-SM120](../../../doc/andante-sm120/README.md) uses one SRAM-based BCAM per equipped SM for prefix membership. Its two clients share the same Top-512 engine. The [bank comparison](../../../doc/andante-sm120/sram-cim-ppa.md) and the request scheduler answer different questions. Both bank types receive the same time budget in the model.
 
-### Threshold checks
+Use a fresh `RUN` directory outside the source tree. Run the following commands from the repository root with Python 3.10+ and assertions enabled.
 
-Use Python 3.9+ with assertions enabled for the schedule checks. For RTL use Verilator 5, a C++ compiler and Make. From the repository root run
+### Threshold checks and native score replay
 
-```sh
-cd experiments/level2-sm120/e07-design-space/sram-cim
-scratch=$(mktemp -d)
-python3 -B check.py
-bash run.sh "$scratch/rtl"
-```
-
-[run.sh](sram-cim/run.sh) lints and builds [radix_match.sv](sram-cim/radix_match.sv) with two values of `USE_CAM`. The [BCAM](sram-cim/match_bank.sv) registers 32 independent matches. The [SRAM](sram-cim/rank_bank.sv) registers 160 bits and the controller compares them after bank selection. The script requires identical test logs. Change `JOBS` to set build parallelism.
-
-The [testbench](sram-cim/verify.cpp) predicts each line access from the numerical cutoff, checks the threshold and tie count and compares software-compacted IDs with a full sort. It covers every run size from 1 through 768 for both budgets, poisoned padding lanes, signed zeros, stale records, long and random stalls, reset during service and same-edge completion and restart. The rank plane can change its response during a pause. The controller must capture any pending read once.
-
-### Native score replay
-
-From the same directory on an SM120a GPU with a supporting CUDA toolkit, run
+Use Verilator 5, Make and a C++17 compiler. The native replay also requires a CUDA toolkit and GPU supporting SM120a.
 
 ```sh
-bash run.sh "$scratch/native" --native
-python3 -B check.py "$scratch/native/cam.log"
-python3 -B check.py "$scratch/native/cam.log" --flat 6 --mask-pair 2.5 --ram-pair 3
+sel=experiments/level2-sm120/e07-design-space/sram-cim
+python3 -B "$sel/check.py"
+bash "$sel/run.sh" "$RUN/native" --native
+python3 -B "$sel/check.py" "$RUN/native/cam.log"
+python3 -B "$sel/check.py" "$RUN/native/sram.log" --flat 6 --mask-pair 2.5 --ram-pair 3
 ```
 
-The [native oracle](sram-cim/native.cu) compares two native operand orientations at the low and final K64 boundaries and checks the ordered FP32 scores. It writes one synthetic query per head count and a shared key history. To reuse this stream on a CPU, pass `--scores "$scratch/native/scores.bin"` in place of `--native` with a fresh output directory. The file contains two consecutive arrays of 524,288 little-endian binary32 scores for H=32 and H=64 on a little-endian host.
+[run.sh](sram-cim/run.sh) lints and builds [radix_match.sv](sram-cim/radix_match.sv) twice. The [BCAM](sram-cim/match_bank.sv) registers 32 independent matches. The [ordinary SRAM](sram-cim/rank_bank.sv) returns 160 bits for external comparison. The script requires identical logs. Omit `--native` to run only the generated rank cases, or use `--scores FILE` to replay an existing stream. Set `JOBS` to change build parallelism.
 
-Both builds replay the final suffix row at each of the three target lengths for all five profiles, with the shortened first run, then check empty, short, exact-budget and capped cases. Replays report N source lines, P packed mask groups, D plane reads and C search/write pairs summed over completed merges. [check.py](sram-cim/check.py) audits the case set, geometry and event bounds. Its four columns give the maximum search-plus-write energy in plane-read units against flat storage, packed planes, gated planes and matched ordinary SRAM. Arguments set hypothetical access costs. Only the threshold pipeline is RTL. The replay omits hardware score generation, compaction, publication and attention.
+The [native oracle](sram-cim/native.cu) compares two operand orientations at both K64 boundaries and checks ordered FP32 scores. The stream holds two arrays of 131,072 little-endian binary32 scores for one synthetic query each at H=32 and H=64. Replay the last suffix row at each of the three context lengths per profile. The [testbench](sram-cim/verify.cpp) predicts line accesses and checks cutoff, tie skip and software-compacted IDs against a full sort. Cases include every run size from 1 to 512, shortened first runs, poisoned padding, repeated ties, signed zero, stale records, stalls, reset and same-edge restart.
+
+[check.py](sram-cim/check.py) checks storage, first reuse and the five-phase packer calendar with known survivor masks. Given a replay log it also audits coverage and event bounds. N counts source lines, P packed mask groups, D digit reads and C search/write pairs. The four limits are break-even search-plus-write costs in plane-read units against flat ranks, packed planes, gated planes and ordinary SRAM. The CLI costs are hypothetical. Only the threshold stage and the behavioral bank interfaces have RTL here.
 
 ### Logic mapping
 
-In an OpenROAD-flow-scripts environment with Yosys and ABC, run from the same source directory
+Use an OpenROAD-flow-scripts environment with Yosys, ABC and OpenSTA.
 
 ```sh
-bash map.sh "$scratch/map"
+bash "$sel/map.sh" "$RUN/map"
 ```
 
-[map.sh](sram-cim/map.sh) defaults to the Nangate45 typical library under `/OpenROAD-flow-scripts`. Set `LIBERTY` to select another file. The script loads both bank interfaces as black boxes, checks that four banks of the selected type remain and maps the surrounding logic. Keep the netlists and logs local. Use characterized banks and post-route timing and power before making physical comparisons.
+[map.sh](sram-cim/map.sh) maps the logic around exactly one black-box bank, checks the retained instance and reports register-to-register setup under an ideal 1 ns clock. Defaults use the Nangate45 typical library and OpenSTA under `/OpenROAD-flow-scripts`. Override `LIBERTY`, `DRIVER` and `STA` together for another setup. Keep netlists and logs local. The screen excludes memory timing, physical wires and the rest of the engine.
+
+### Request throughput
+
+Set `E5` to the local, audited [operator confirmation](../e05-operator/prefill/native/protocol.md) directory containing `calibration.json`, `scored/by-input.csv` and its referenced raw runs. The [driver](sram-cim/ceiling.py) checks the join across five profiles, three lengths and three input offsets, including verified B=1 and matched steady cases. Stage only the resulting local service file with the source for remote model runs.
+
+```sh
+PYTHONPATH=. python3 -B "$sel/ceiling.py" --collect "$E5" --out "$RUN/services.json"
+make -C model/sm120/runtime -j2 test
+python3 -B -m unittest discover -s model/sm120/tests -t . -v
+PYTHONPATH=. python3 -B "$sel/ceiling.py" --inputs "$RUN/services.json" --out "$RUN/schedule.csv"
+```
+
+The native interval uses the frozen steady policy at the recorded batch. Use B=1 medians for preparation plus recurring conversion and for mapping plus attention. Retain all three offsets per accelerated point. The two-profile sweep uses four warm and 32 measured populations of requests. These are fixed-concurrency predictions on synthetic operator inputs. A common saturation point still needs verification.
+
+The [v3 schedule](../../../model/sm120/runtime/prefill.hpp) extends the v2 header after `consumer_spill pack` with `prepare_cycles prepare_bytes producers`. Pack size counts adjacent tiles from one request. With `request_local=True`, `ready_rows=1024` and `fit_solo_waves=True`, all 128 tiles must publish before their native grid starts. A pack may span producer waves. Preparation and a whole consumer grid serialize with each other. Both can overlap independent scans. Recycle each request only after its final consumer retires. Versions 1 and 2 retain the earlier schedules.
+
+| Scenario | Difference from nominal |
+| --- | --- |
+| nominal | 2,407 MHz, full calibrated links, preparation offers half the reference external bandwidth during its solo service, [profile-specific issue limits](../../../doc/andante-sm120/README.md#scheduling-for-throughput) |
+| light, busy | Preparation offers one quarter or all of the reference bandwidth |
+| pressure | 2,220 MHz, 90% link rates, 5% longer native stages and the high native throughput estimate |
+| consumer | 20% longer consumer service with the original reference ceiling |
+| uncapped | One producer on each of 170 SMs |
+| half | Half the nominal active producer count at each point |
+
+Charge the full index and gather offers externally. Add a scenario allowance of 32 µs per request after applying steady-state resource floors to finite-window intervals. See the [ceiling definition](../../../doc/andante-sm120/sram-cim-ppa.md#throughput-ceiling) for the all-SM reference. `correction_us` records the floor adjustment. `slots` counts peak outstanding tiles. `serial_us` uses the same issue cap as the corresponding overlap case. The uncapped serial control can use all 128 tiles of one request. `separate_setup_us` puts preparation outside the overlap window. Report the native, serial, separate and overlapped intervals together. None of the scenarios assumes faster arithmetic from in-memory matching.

@@ -1,51 +1,66 @@
-# How to evaluate SRAM in-memory Top-K
+# Throughput, area and timing checks
 
-The [proposal](sram-cim.md) isolates the value of doing equality inside a small SRAM-based BCAM. First check that every implementation produces the same ordered IDs. Then determine whether saved data movement and comparison logic pay for the match lines, extra writes and control at the required service rate. Run the [E7 checks](../../experiments/level2-sm120/e07-design-space/README.md#sram-in-memory-top-k) before comparing designs.
+Use the [E7 drivers](../../experiments/level2-sm120/e07-design-space/README.md#sram-in-memory-top-k) to test the [chosen design](README.md). The timing model predicts a complete synthetic layer. The RTL experiment checks threshold selection. Neither establishes physical SRAM-BCAM performance.
 
-## Controls and attribution
+## Throughput ceiling
 
-Keep the [original scorer, input ring and arbitration](datapath.md) fixed through all selector comparisons. All variants attempt the same fixed schedule. A skipped line saves activity and still occupies its slot.
-
-| Selector | Working storage and comparison | Current evidence boundary |
-| --- | --- | --- |
-| Flat | Eight passes over full 128 B rank lines as in [PR #56](datapath.md#exact-top-k-with-flat-sram) | Access and schedule formulas |
-| Planes | Read the current and preceding digits, maintain packed prefix masks as in the [earlier plane selector](https://github.com/yuhin777/Andante/blob/d303cc6bc33ed6e700ddd4fef814b956f210f2bd/doc/andante-sm120/qcim.md) | Access formula |
-| Gated planes | Add a 16-bit nonempty-bin bitmap for each of 88 lines, or 176 B. Read the next pair of digits only if the preceding chosen bin is present | Access formula with full mask traffic |
-| Ordinary SRAM | Four 24 × 160-bit banks. Select the returned row and compare 32 five-bit records externally | Threshold RTL and functional banks |
-| SRAM-CIM | Four banks return 32 lane matches directly | Threshold RTL and functional banks |
-
-The last two builds share the line flags, pass controller, validity rules, single-port schedule, histogram and stimulus. Only those two isolate the placement of equality. In the gated control, clear or invalidate the presence record of a skipped line so stale digits cannot resurrect it. Charge its lookup, update and gating. Also evaluate suppressing unused packed mask groups. Keep 24-bit internal IDs in every matched control and show the original 32-bit flat design separately. The earlier Q-stationary scorer is a separate system comparison with different input buffering.
-
-## Accounting per completed merge
-
-Let N be the number of source lines and P = ceil(N/4). Let Lp count lines with at least one valid candidate matching the first p selected digits. L0 = N. Each pass reads one current digit per surviving line. A write on pass p seeds one search on pass p+1, even if that search returns no hits.
+Use the same active request count, suffix, precision, layer inputs, outputs and LSE on both arms. Count an original row once. For one 1,024-row request let T be the native steady interval, P the native preparation plus recurring conversion service, A the native mapping and attention service, and f the assumed engine frequency. Each eligible candidate needs H D128 dots. At peak, 16 columns produce 16 dots per clock.
 
 ```text
-D = L0 + ... + L7                         current digit reads
-C = L0 + ... + L6                         searches and also writes
+W          = H × sum(V[r]) / 16                   useful engine clocks
+D          = W / (170 f)                          ideal with every SM equipped
+D_X        = W / (X f)                            X permitted producers
+I          = max(D, P + A)                        ideal interval
+speedup*   = T / I
+speedup    = T / E                                E is estimated complete service
+attainment = I / E
+```
+
+The ideal allows perfect overlap across requests, no contention, no exposed selection, submission or publication, and no wasted lanes. It keeps the native preparation and attention services mutually exclusive. It uses all 170 SMs even when the hardware has fewer indexers. The ceiling is conditional on those services and on exhaustive scoring. A different native kernel, concurrent preparation and attention, or an approximation requires new bounds.
+
+A 90% design target requires `E ≤ I/0.90`. If M is total external bytes per request divided by available external bandwidth, even perfect scheduling needs `max(D_X, P+A, M)` before exposed overhead. The model charges every index key and every KV visit externally. It charges both links during preparation and models submission and bookkeeping separately. A nonnegative margin to the target is necessary for predicted attainment. For exposed cost J in the same time units as I, the producer count must satisfy
+
+```text
+X ≥ ceil(W / (f × (I/0.90 − J)))
+```
+
+This test requires a positive denominator. It omits stalls and contention, so it can reject undersized designs but cannot prove sufficiency. Validate all assumptions under load before reporting a physical improvement.
+
+## Why these sizes
+
+- **Producers.** For a complete suffix with all groups prepared, `sum(V) = 256 × (L − 513)`. At the longest CSA context the work is 536,345,600 engine clocks per request. The [launch limits](README.md#scheduling-for-throughput) distribute it over 128 sites. Compare half that many producers and unrestricted issue at a common reference ceiling. Also check whether native attention retains its service when all the enabled producers are busy. A software limit reduces contention. Only omitting hardware reduces installed area.
+- **Rows and issue.** Four-row tiles would roughly double key traffic. Eight dot columns or one time-shared K64 stage per column would double D_X. Use those penalties independently in the necessary condition. Eight rows also let one complete request fit exactly 128 tiles.
+- **Selector.** A run must be a multiple of 128 entries to stagger eight rows on 16-rank writes. With the single-bank initiation interval of two, a 384-entry run requires `21×28+236 = 824` active edges. GLM supplies only `23×31 = 713`. At 512 entries the budget is 908 of 961 edges. A further cycle per source line in every pass exceeds that budget. The [five-phase compactor](sram-cim.md#stable-compaction) uses separate rank and ID ports together.
+- **Bank shape.** Price the actual 272-row rank planes including a possible 256+16 split and the narrow high ID slice. A small bank's periphery can outweigh the saved bit cells. A single matching bank avoids response arbitration but requires consecutive search/write turnaround. If turnaround fails, a diagnostic two-bank control can select bank j[1], use row {j[4:2],j[0]} and move writeback to +4. The simultaneous search of j and write of j−2 then use opposite banks. Odd active edges allow recovery. Recheck the complete calendar and wiring before making any change.
+
+## Isolating in-memory comparison
+
+Use the same rank planes, 17-bit IDs, validity rules, clock, accesses, tie skip, pauses and input sequence for both RTL builds. Ordinary SRAM returns 160 record bits to an external comparator. The SRAM-BCAM returns 32 matches. Neither gets an early-exit speedup. Only this matched pair isolates the location of equality.
+
+Let N count source lines per merge, G = ceil(N/4), and Lp count lines with any candidate matching the first p chosen digits. L0 = N. One write on pass p seeds one search on pass p+1 even if the search finds no hits.
+
+```text
+D = L0 + ... + L7       digit reads
+C = L0 + ... + L6       searches and also writes
 F = energy of one 128 B flat read
 M = energy of a packed mask read plus write
 U = energy of a 160-bit ordinary read plus write
 B = energy of a 32-lane search plus 160-bit write
 
 Flat              8 N F
-Planes            15 N + 6 P M
-Gated planes      2 D − N + 6 P M
+Planes            15 N + 6 G M
+Gated planes      2 D − N + 6 G M
 Ordinary SRAM     D + C U
 SRAM-CIM          D + C B
 ```
 
-All energies use one 16 B rank-plane read as the unit. The planes control reads one digit on pass zero and two on each later pass. Six mask generations each require P packed writes and P reads. Gated planes read N digits first and two digits per surviving line thereafter. Accumulate P per merge before summing across a row. Count aborts separately since the number of searches and writes can diverge.
+Use one 16 B plane read as the energy unit. The planes control reads one digit on pass zero and two on each later pass. Six generations of 32-bit masks each need G packed writes and G reads. The gated control also maintains one 16-bin presence bitmap per line. Skip the next pair of reads on a miss and invalidate stale state. Charge the bitmap and gating separately. Accumulate G before summing across merges. For an abort, count actual searches and writes independently.
 
-For a control with array cost T, the break-even pair cost is `B = (T − D + Δ)/C`. Δ is the control's remaining energy less the proposed design's remaining energy. Include the histogram, bitmap, external comparators, row steering, static response registers, clocks, interconnect and leakage. The [script](../../experiments/level2-sm120/e07-design-space/sram-cim/check.py) sets Δ to zero to expose the memory budget. Its default costs assume equal energy per byte for the conventional arrays. Under those assumptions a full all-tied run has D=8N and C=7N and permits 10/7 units per pair against planes. Neither a byte count nor this limit predicts joules.
+For a control of array cost Y, the break-even pair cost is `B = (Y − D + Δ)/C`. Δ is the control's remaining energy less that of the proposed design. Include the external comparators, histogram, gating, wires, clocks and leakage. The script sets Δ to zero to expose the array budget. Compaction also reads 128N rank bytes, writes 2,048 rank bytes and reads and writes 1,088 ID bytes each per merge. Count real bank widths, ingress, export and stalls. Byte counts cannot establish joules.
 
-Compaction reads 128N rank bytes, writes 4k rank bytes and reads and writes 3k ID bytes each, for 128N+10k bytes. The 32-bit ID baseline costs 128N+12k. Price accesses at the actual bank width, including ingress, export expansion and any different read energy when all planes are on. Account for all arrays, physical rounding, ports and local registers. Against ordinary SRAM, a net area saving requires the total extra area of the four BCAMs plus the difference in routing and buffering to stay below the saving in surrounding placed logic.
+## Physical acceptance
 
-## Implementation sequence and decision criteria
-
-1. **Complete the RTL boundary.** Add the admission and run controller, rank and ID SRAMs, stable packer, padding and publisher. Drive real port stalls. Check every rank, ID, mask and padding word against a full numerical sort. Assert read-before-overwrite, no double retirement, exact first legal reuse and one terminal release per generation. Exercise masked and eligible numeric faults, late sectors, reset, cancellation during each stage and stalled completion. Verify both k values and H values with staggered rows, unaligned tails and simultaneous read returns.
-2. **Characterize one bank first.** Lay out a five-bit record and a full 24-row × 32-lane bank alongside the ordinary control. Use one PDK and consistent PVT and extraction corners. Include row-select precharge, search drivers, write bitlines, isolation and static outputs. Run DRC, LVS, extracted SPICE, supply and mismatch sweeps. Check full match, a single far-end mismatch, all lanes missing, adjacent searches and writes, stalled outputs, retention and half-selected rows. Sweep input slew, load and hit patterns. Integrate supply current through precharge, evaluation and recovery. Deliver Liberty timing, LEF, functional models and event energies for search, write, idle and leakage.
-3. **Close timing at equal service.** Use the same process, constraints, utilization targets, clock uncertainty and placement seeds. Synthesize and route all controls with characterized macros. Inspect the bank output selector and empty-line reduction, digit classification, consecutive histogram updates, bin walk, packer and input fanout. Report post-route area with wires and macros, setup and hold WNS/TNS, achieved frequency and initiation interval. Recompute service if a read, write or turnaround needs extra time. A macro-free cell-area screen cannot establish these quantities.
-4. **Measure complete work.** Collect activity over the same active and stalled windows. Charge each macro once via Liberty internal power or calibrated event energies plus leakage. Hold external bandwidth and latency in physical units when clocks differ. Run all [five profiles](../workloads.md#cached-prefill) for the full 1,024-row suffix at 128, 256 and 512 Ki final contexts at a common saturated request count. Include recurring conversion, submission, interference, visibility, mapping, gathers and all required heads and LSE. Report energy per merge, selector energy per row, completed layer rows/s, rows/J and rows/s/mm². Separate one-time preparation.
-
-Advance beyond a bank prototype only if exact outputs, service and timing hold and the strongest ordinary control is worse at the agreed area and throughput budget. Report the break-even boundary if a full-system advantage remains unproven.
+1. Compare the [threshold pipeline](sram-cim.md#threshold-pipeline) with a full numerical sort for ties, partial lines, repeated bins, stale matches, reset, stalls and immediate restart. Integrate the packer, run allocator and DMA before asserting full RTL equivalence. Check old-pair capture, first legal reuse, stalled responses, exactly one terminal release, eligible faults and same-edge abort.
+2. Characterize both 32 × 160-bit memories in the same process and PVT corners. Include row gating, precharge, search drivers, write bitlines, isolation, static outputs and direction changes. Check all hits, single far-end mismatch, zero hits, retention, half-selected rows and stalled outputs in extracted simulation. Provide Liberty, LEF and event energy for each.
+3. The E7 logic screen uses an ideal 1 ns register clock and the Nangate45 typical library. It excludes both bank implementations, macro arcs and routing. It cannot validate the frequency used by the service model. Compare placed and routed full engines at equal constraints, report setup and hold, area including all replicas, activity and energy per completed row. Recompute service at the achieved initiation interval and frequency.
+4. Replay mixed requests with actual placement, issue cost, mapping, finite credits and joint memory service. Preserve selected scores, IDs, mapped lists, every output head and required LSE. Sweep to a common throughput plateau or state the capacity limit. Compare against the strongest verified native schedule and against serialized offload. Separate one-time history preparation. Keep measured numbers and reports in the local run archive.

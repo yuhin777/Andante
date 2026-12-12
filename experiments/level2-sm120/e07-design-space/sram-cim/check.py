@@ -3,45 +3,73 @@
 
 import argparse
 import math
+import random
 from pathlib import Path
 
 
-PROFILES = {
-    "GLM": (32, 512, lambda n: n // 4),
-    "ERNIE": (64, 2048, lambda n: max(0, n - 128)),
-    "Kimi": (32, 2048, lambda n: n),
-    "Mistral": (32, 2048, lambda n: n),
-    "DeepSeek": (64, 512, lambda n: n // 4),  # Fully prepared prefix.
-}
-RUN = 768
+PROFILES = {"GLM": 32, "DeepSeek": 64}
+RUN = 512
+ROWS = 8
 
 
-def check_schedule(k, heads):
-    rows = 8 if k == 512 else 4
-    assert rows * k // 32 <= 256
-    assert (rows * k + (rows + 1) * RUN) // 32 <= 384
-    # One regular close per row in each period. Include the wrap to the next.
-    slots = sorted(((turn * RUN + RUN - r * (RUN // rows)) // 16 - 1) * rows + r
-                   for turn in range(2) for r in range(rows))
-    assert min(b - a for a, b in zip(slots, slots[1:])) == 47
+def check_schedule(heads):
+    k = 512
+    d = 5 if heads == 32 else 3
+    assert (ROWS * heads // 16 + d) * 1152 <= 40 * 1024
+    ranks = (ROWS * k + (ROWS + 1) * RUN) * 4
+    ids = ROWS * k * 17 // 8
+    assert 40 * 1024 + ranks + ids + 32 * 160 // 8 == 85120
+    # A stagger across all eight rows, including the wrap to the next run.
+    slots = sorted(((turn * RUN + RUN - r * 64) // 16 - 1) * ROWS + r
+                   for turn in range(2) for r in range(ROWS))
+    gap = min(b - a for a, b in zip(slots, slots[1:]))
+    assert gap == 31
     for b in range(1, RUN + 1):
         n = (k + b + 31) // 32
-        locations = [((j >> 1) & 3, 2 * (j >> 3) + (j & 1)) for j in range(n)]
-        assert n <= 88 and len(set(locations)) == n
-        assert all(row < 24 for bank, row in locations)
-        assert all(locations[j][0] != locations[j - 4][0] for j in range(4, n))
-        active = 8 * (n + 24) + 6 * n + 28
+        assert n <= 32
+        active = 8 * (2 * n + 26) + 5 * n + 28
         finish = active + (active - 1) // (heads - 1)
         assert finish - finish // heads == active
         assert finish - 1 - (finish - 1) // heads == active - 1
-        assert finish + 1 <= 47 * heads
-    print(f"H={heads} k={k} full_merge={active} reuse={finish+1} drain={(rows+1)*active}")
+        assert finish + 1 <= gap * heads
+    print(f"H={heads} full_merge={active} reuse={finish+1} gap={gap*heads} drain={9*active}")
+
+
+def check_packer(b, keep):
+    """Exercise the five-phase in-place calendar with a known survivor mask."""
+    n = 16 + (b + 31) // 32
+    memory = list(range(512 + b)) + [None] * (32 * n - 512 - b)
+    assert len(keep) == 512 and all(0 <= i < 512 + b for i in keep)
+    pipeline = {}
+    ring = []
+    written = 0
+    for edge in range(5 * n + 20):
+        j, phase = divmod(edge, 5)
+        if j < n and phase == 0:
+            # Capture the response next step, after the last beat of j-1.
+            pending = memory[32*j:32*j+32]
+        if j < n and phase == 1:
+            source = pending
+        line, beat = divmod(edge - 2, 5)
+        if 0 <= line < n and beat < 4:
+            data = source[8*beat:8*beat+8]
+            pipeline[edge + 8] = [x for x in data if x in keep]
+        ring.extend(pipeline.pop(edge, []))
+        assert len(ring) < 64
+        if phase == 4 and len(ring) >= 32:
+            assert written // 32 <= j and written < 512
+            memory[written:written+32] = ring[:32]
+            del ring[:32]
+            written += 32
+            assert edge <= 5 * n + 9
+    assert written == 512 and not pipeline and not ring
+    assert memory[:512] == sorted(keep)
 
 
 def geometry(k, v):
     """Final tile row, including its short first run and possible final partial line."""
     remaining = max(0, v - k)
-    capacity = RUN // (8 if k == 512 else 4)
+    capacity = RUN // ROWS
     merges = lines = packs = 0
     while remaining:
         b = min(remaining, capacity)
@@ -70,9 +98,8 @@ def check_replay(path, args):
         if (name, n) not in expected:
             raise ValueError(f"unexpected or duplicate case {name} {n}")
         expected.remove((name, n))
-        heads, k, prefix = PROFILES[name]
-        assert (heads, k, prefix(n)) == tuple(int(record[s]) for s in ("H", "k", "V"))
-        merges, lines, packs = geometry(k, prefix(n))
+        assert (PROFILES[name], 512, n // 4) == tuple(int(record[s]) for s in ("H", "k", "V"))
+        merges, lines, packs = geometry(512, n // 4)
         assert (merges, lines, packs) == tuple(int(record[s]) for s in ("merges", "N", "P"))
         reads, pairs = int(record["D"]), int(record["C"])
         # L0 = N, L1..7 are nonincreasing and each contains the cutoff.
@@ -97,8 +124,13 @@ def main():
     costs = (args.flat, args.mask_pair, args.ram_pair)
     if not __debug__ or any(not math.isfinite(v) or v < 0 for v in costs):
         parser.error("enable assertions and supply finite nonnegative costs")
-    for heads, k in sorted({profile[:2] for profile in PROFILES.values()}):
-        check_schedule(k, heads)
+    for heads in PROFILES.values():
+        check_schedule(heads)
+    rng = random.Random(512)
+    for b in range(1, RUN + 1):
+        check_packer(b, set(range(512)))
+        check_packer(b, set(range(b, b + 512)))
+        check_packer(b, set(rng.sample(range(512 + b), 512)))
     if args.log:
         check_replay(args.log, args)
 

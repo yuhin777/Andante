@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace {
-constexpr int count = 512 * 1024;
+constexpr int count = 128 * 1024;
 struct Vector {
     unsigned words[16], scales;
 };

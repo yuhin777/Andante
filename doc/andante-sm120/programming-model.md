@@ -1,8 +1,8 @@
 # SM120 indexer submission and scheduling
 
-The runtime submits a whole-prefix scan for one tile of adjacent queries. The SM scores the union of their histories once per group of 16 keys, applies each row's causal mask and returns ascending logical IDs. A native attention CTA on any SM can consume the result. Pooling, compression, local windows and attention heads are software concerns.
+The runtime submits a whole-prefix scan on an equipped SM for one tile of adjacent queries. The SM scores the union of their histories once per group of 16 keys, applies each row's causal mask and returns ascending logical IDs. A native attention CTA on any SM can consume the result. Pooling, compression, local windows and attention heads are software concerns.
 
-The interface covers the [five cached-prefill profiles](../workloads.md#cached-prefill). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](supported_ptx.md).
+The interface covers [GLM pooled DSA and DeepSeek CSA](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](supported_ptx.md).
 
 ## Tile descriptor and operation contract
 
@@ -17,11 +17,11 @@ A submitting warp passes one 96 B descriptor by value. One elected lane observes
 | 32 | u64 | `ready_addr` | Dedicated 8 B aligned atomic completion word |
 | 40 | u64 | `generation` | Unique nonzero 62-bit generation for this output slot, upper bits zero |
 | 48 | u32 | `pool_blocks` | Number of physical key blocks starting at `K_base` |
-| 52 | u32 | `control` | Bit 0 selects k=2,048, bit 1 selects H=64, bits 5:2 give `valid_rows`. Other bits zero. |
-| 56 | u32[8] | `V` | Exclusive per-row bound, 0 through 524,288 inclusive. Unused entries zero. |
+| 52 | u32 | `control` | Bit 1 selects H=64, bits 5:2 give `valid_rows`. All other bits, including bit 0, must be zero. |
+| 56 | u32[8] | `V` | Exclusive per-row bound, 0 through 131,072 inclusive. Unused entries zero. |
 | 88 | u64 | `reserved` | Zero |
 
-With bits 0 and 1 clear the defaults are k=512 and H=32. Set `R = 4` for k=2,048 and `R = 8` for k=512. Require `1 ≤ valid_rows ≤ R`. For row `r` the eligible range is `[0,V[r])`. Scan `G = ceil(max_r V[r] / 16)` blocks. The known result count is `min(k,V[r])`. The operation exports only IDs. Split ranges, score export, decode-specific scheduling and alternative arithmetic profiles stay on the native path.
+Fix k=512 and R=8. With bit 1 clear H=32. Setting the former Top-2048 bit returns `UNSUPPORTED` on an idle SM. Require `1 ≤ valid_rows ≤ R`. For row `r` the eligible range is `[0,V[r])`. Scan `G = ceil(max_r V[r] / 16)` blocks. The known result count is `min(k,V[r])`. The operation exports only IDs. Split ranges, score export, decode-specific scheduling and alternative arithmetic profiles stay on the native path.
 
 ### Admission
 
@@ -30,7 +30,7 @@ The runtime first checks the arithmetic profile, buffer sizes, mappings, lifetim
 | Result | Effect |
 | --- | --- |
 | `BUSY` | The SM already owns a scan. Retry from a ready producer or assign the tile elsewhere. No ownership transfer or DMA. |
-| `UNSUPPORTED` | An idle SM rejects invalid control, generation, bounds, alignment or address span. No ownership transfer or DMA. Correct the request or dispatch a supported native path. |
+| `UNSUPPORTED` | An unequipped SM rejects the command. An idle equipped SM rejects invalid control, generation, bounds, alignment or address span. No ownership transfer or DMA. Correct the request or dispatch a supported native path. |
 | `ACCEPTED(generation)` | The idle SM acquires the published inputs, snapshots the descriptor, retains the launch and owns its private state through retirement. The submitting warp may exit. |
 
 Validate the control and reserved fields, row bounds, generation and required non-null pointers before acceptance. Check spans with widened arithmetic, including the last byte. For `G > 0` require `pool_blocks > 0` and, in contiguous mode, `G ≤ pool_blocks`. In mapped mode validate each fetched live block index before forming a pool address. A bad entry is an accepted-scan fault. Allocation extent and aliasing remain runtime responsibilities. With `G = 0`, input pointers may be null, all operand and map reads are skipped and the valid output rows are entirely padding.
@@ -51,7 +51,7 @@ scales = block + 1024 + 4 × i
 
 Every accessed block, including the last partial block, must be fully mapped and readable. In mapped mode allocate and initialize `16 × ceil(G/16)` entries for 64 B fetches. Ignore indices at or beyond G. Numeric masks suppress calculations on invalid lanes. Every byte requested by DMA remains subject to access checks.
 
-**Cache writer.** A software page of P canonical blocks at physical block q supplies entries `q .. q+P−1`. Expand pages into this map during allocation or append. Address translation in the indexer always uses 16-key units. A cache that stores all values before all scales across a larger page needs a layout adapter. In a 64-key page the first scale would be at byte 4,096, while the canonical first block expects byte 1,024. [Kimi writer](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/models/kimi_k3/nvidia/ops/dsa_indexer_mxfp4.py#L94-L105) · [ERNIE writer](https://github.com/baidu/vLLM-ERNIE/blob/ba322a5634f91d3e6f96ae711df72ddaf3c38b6e/src/vllm_ernie/models/ernie5_5/nvidia/attention.py#L839-L848)
+**Cache writer.** A software page of P canonical blocks at physical block q supplies entries `q .. q+P−1`. Expand pages into this map during allocation or append. Address translation in the indexer always uses 16-key units. A cache that stores all values before all scales across a larger page needs a layout adapter. In a 64-key page the first scale would be at byte 4,096, while the canonical first block expects byte 1,024.
 
 Build the canonical history once and pack new keys on append. Finish partial-block updates before publication or use copy-on-write while a reader owns the old version. A native fallback must read these bytes correctly or convert them to its own layout. Charge recurring packing, mapping, duplicate updates and conversions to the path that needs them. Report one-time history preparation separately.
 
@@ -61,7 +61,7 @@ For each valid row, write k signed 32-bit words at `output_base + 4 × k × r`. 
 
 Each output slot has one `TILE_READY` word. Initialize it to zero before first use. The low two bits encode 0 for uninitialized, 1 for success, 2 for error and 3 for cancellation. The upper 62 bits carry the generation. Assign a fresh generation on every reuse. Never wrap onto an observable prior generation. Retire the slot and initialize a fresh one before exhaustion.
 
-1. On success, drain the [selector](datapath.md#selector-service-bound) and all data transactions. Wait for device-scope visibility acknowledgements for every output store and resolve all data errors.
+1. On success, drain the [selector](sram-cim.md#selector-service-bound) and all data transactions. Wait for device-scope visibility acknowledgements for every output store and resolve all data errors.
 2. Publish `(generation << 2) | status` in **one aligned 64-bit device-scope atomic release** at `ready_addr`. Wait for a reserved store-queue entry before deciding status. At the handoff edge, fault and cancellation take priority over success. That handoff is irreversible. Hold the committed word stable through any downstream stall. Never issue a second terminal publication for a committed generation.
 3. Consumers use an atomic acquire of the same word. Ignore prior generations. On a matching success, read the row IDs and derive counts from the retained V and k. Other terminal states forbid reading any result. A launch failure also ends a wait.
 4. After terminal acknowledgement and local quiescence on edge `e` the SM can accept another scan on `e+1`. Slot reuse requires both writer retirement and release by the last reader or waiter. Keep the operands, maps, owner launch and translations live through writer retirement. Retain consumer metadata and main KV through the last consumer.
@@ -78,16 +78,19 @@ Pin the completion word through retirement. A failed or ambiguous terminal store
 
 ## From ready tiles to native attention
 
-Group up to R adjacent rows of the same immutable request and layer. For a 1,024-row suffix this gives 256 complete tiles at R=4 or 128 at R=8. Use two output slots per pipeline. Submit the next ready tile while consumers work on the preceding one. If both slots are owned, apply backpressure. Keep producer capacity available and dispatch ready consumers so polling cannot block submission. There is no device-wide wave barrier or same-SM consumer requirement.
+One request owns its contiguous 1,024 × 512 signed ID array (2 MiB) and 128 generation words (1 KiB) in device memory. This reuses the native attention input layout. Every eight-row tile writes directly to its assigned slice. Reserve a distinct set per live request. The producer keeps no second on-chip command or output context.
 
-Let n be the visible original-token count from the [workload definition](../workloads.md#cached-prefill). Software supplies the following prefixes and maps only valid IDs, panel by panel. Acquire main Q, KV and their mappings independently of the index completion.
+1. On the native path, prepare the hidden rows, new keys and KV appends. Pack the canonical operands and publish them at device scope. Issue only ready tiles. Another request's autonomous scans may run throughout preparation.
+2. Enumerate the equipped SMs from a launch capability mask. Assign one software producer to each participating site up to the [profile limit](README.md#scheduling-for-throughput). Place the producer locally, without forwarding commands from another SM. Release its permit only after writer retirement. Dispatch adjacent tiles of one request in increasing row order before rotating. Each has independent DMA, masks, fault state and publication. Ordinary caches may merge coincident traffic. No reader waits for another SM to reach the same block.
+3. After acquiring all matching successes for one request and its main inputs, enqueue the original 1,024-row consumer grid. A later ready request may pass an incomplete one. An error or cancellation disqualifies the entire request. Drain outstanding writers and wake waiters before releasing storage. Never mix generations to complete a request.
+4. Run one native preparation or one attention grid at a time. At grid boundaries give newly admitted preparation priority. Continue dispatching scans while either grid runs. Reserve producer progress, including submission warps or runtime capacity, so a pending launch, wait loop or native grid cannot block the only issuer.
+5. At the last consumer, release the request only after all its output heads and required LSE, all readers and all writer retirements have completed. The launch join can prove retirement separately from visibility. No batch-wide barrier or per-tile consumer acknowledgement is needed.
 
-| Profile | H | k | V[r] | Consumer |
-| --- | ---: | ---: | --- | --- |
-| GLM FP32 weights | 32 | 512 | `floor(n/4)` | Expand b to tokens 4b through 4b+3 and append the last `n mod 4` tokens. Allow up to 2,051 valid tokens. |
-| ERNIE all heads | 64 | 2,048 | `max(0,n−128)` | Append the disjoint local window of up to 128 tokens and include the sink once. Preserve native BF16 attention order. |
-| Kimi | 32 | 2,048 | `n` | Share one list across all 96 BF16 MLA heads. The current token competes normally. |
-| Mistral, matched MXFP4 | 32 | 2,048 | `n` | Use the same full index-producing layer and FP8 latent KV layout on both paths. |
-| DeepSeek CSA | 64 | 512 | `min(prepared_entries,floor(n/4))` | Map each ID to one compressed vector. Gather the 128-token local window separately and preserve [sink and LSE semantics](rtx5090.md#kv-panel-lifetime). |
+Let n be the visible original-token count from the [workload definition](../workloads.md#cached-prefill). Software supplies each V and maps only valid IDs.
 
-Skip padding before any lookup. Use the same consumer arithmetic and output convention on both paths. Count an original row only after all heads and required log-sum-exp values are ready. No intermediate device-side index expansion or sorting is required. Serialize native FP4 K64 fallback with any active indexer on the same SM.
+| Profile | H | V[r] | Consumer |
+| --- | ---: | --- | --- |
+| GLM FP32 weights | 32 | `floor(n/4)` | Expand b to tokens 4b through 4b+3 and append the last `n mod 4` tokens. Allow up to 2,051 valid tokens. |
+| DeepSeek CSA | 64 | `min(prepared_entries,floor(n/4))` | Map each ID to one compressed vector. Gather the 128-token local window separately and preserve [sink and LSE semantics](rtx5090.md#kv-panel-lifetime). |
+
+Skip padding before any lookup. Both paths use identical consumer arithmetic and output conventions. Serialize native FP4 K64 fallback with any active indexer on the same SM. ERNIE, Kimi and Mistral retain their full native budgets and semantics. A deployment can also select native execution for the two supported profiles when the measured service budget fails.

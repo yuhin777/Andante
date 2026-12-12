@@ -2,6 +2,8 @@
 
 The five cached-prefill workloads below share the same evaluation rules across Andante architectures. For each workload, compare native and offloaded execution on the same inputs and MXFP4 index profile. The comparison uses signed FP32 head weights and the same ordered MXFP4 scorer in both paths. GLM, Kimi and Mistral also have published FP8 index paths for separate precision comparisons.
 
+[Andante-SM120](andante-sm120/README.md#workload-boundary) accelerates the two Top-512 profiles, GLM pooled DSA and DeepSeek CSA. ERNIE, Kimi and Mistral retain their full Top-2048 budgets on the native path.
+
 ## Cached prefill
 
 Each request appends `C = 1,024` causal queries to its own resident prefix of `L − C` tokens. The target final contexts `L` are 128 Ki, 256 Ki and 512 Ki tokens. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. At each `L`, the large-batch steady-state scenario uses one active-request count at which all compared models, architectures and execution paths have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.

@@ -139,9 +139,19 @@ class Delivery:
     gather: float
     ready_rows: int = 128
     fit_solo_waves: bool = False
+    request_local: bool = False
+    prepare_us: float = 0
+    prepare_bytes: float = 0
+    producers: int | None = None
 
     def __post_init__(self) -> None:
-        if (not 0 <= self.scan <= 1 or not 0 <= self.gather <= 1
+        if (type(self.request_local) is not bool
+                or not all(isfinite(v) and v >= 0 for v in (self.prepare_us, self.prepare_bytes))
+                or (self.producers is not None and (not self.request_local
+                    or type(self.producers) is not int or self.producers <= 0))
+                or (self.prepare_us and not self.request_local)
+                or (self.prepare_bytes and not self.prepare_us)
+                or not 0 <= self.scan <= 1 or not 0 <= self.gather <= 1
                 or type(self.ready_rows) is not int or self.ready_rows < 1
                 or ROWS % self.ready_rows):
             raise ValueError("Invalid delivery scenario")
@@ -165,22 +175,26 @@ def simulate(engine: Path, board: Board, scenario: Scenario, profile: Profile,
         raise ValueError("A prefill request must contain exactly 1024 rows")
     waves = service_waves(profile, board.sms, bool(delivery and delivery.fit_solo_waves))
     service_cycles = rest_us * mhz * scenario.consumer_scale / waves
-    header = (2 if delivery else 1, board.sms, batch, len(records), profile.rows, parts, int(overlap), warm,
+    version = 1 if delivery is None else (3 if delivery.request_local else 2)
+    header = (version, board.sms, batch, len(records), profile.rows, parts, int(overlap), warm,
               epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
               delivery.scan if delivery else int(scenario.cold))
     if delivery:
         if delivery.ready_rows % profile.rows:
             raise ValueError("Consumer groups must contain whole tiles")
         header += (delivery.gather, delivery.ready_rows // profile.rows)
+        if delivery.request_local:
+            header += (delivery.prepare_us * mhz, delivery.prepare_bytes, delivery.producers or board.sms)
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(ensure_engine_binary(engine)), "prefill"], input=data,
                           text=True, capture_output=True, timeout=120)
     if proc.returncode:
         raise RuntimeError(proc.stderr.strip())
     result = json.loads(proc.stdout)
+    slot_limit = batch * len(records) if version == 3 else board.sms * (1 + overlap)
     if (result["completed_rows"] < batch * ROWS * epochs or result["cycles"] <= 0
             or (not overlap and result["concurrent_cycles"] != 0)
-            or result["peak_slots"] > board.sms * (1 + overlap)):
+            or result["peak_slots"] > slot_limit):
         raise RuntimeError("Invalid scheduling result")
     result["rows_per_s"] = result["completed_rows"] * mhz * 1e6 / result["cycles"]
     return result

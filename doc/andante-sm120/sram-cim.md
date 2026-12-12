@@ -1,86 +1,82 @@
-# Exact Top-K with SRAM in-memory matching
+# Exact Top-512 with SRAM in-memory matching
 
-Keep the [streaming indexer](datapath.md) through score pacing. Replace the flat threshold search with eight ordinary rank planes and a small SRAM-based binary content-addressable memory (BCAM). Each candidate keeps its previous digit and a live bit in the BCAM. The array compares those records against the chosen digit and returns one match bit per candidate. A line with no matches can turn off its remaining reads.
+The [streaming scorer](datapath.md#reduction-and-pacing) emits ranks in increasing logical ID order. The selector retains 512 winners per row and merges them with bounded runs. It determines the exact cutoff in eight radix-16 passes, using one SRAM-based binary content-addressable memory (BCAM) for prefix membership. An all-tied input has the same merge calendar as a random input.
 
-This puts **prefix equality** inside storage. The MXFP4 multiply, FP32 reduction, histogram and stable compaction remain digital logic outside the array. It preserves the 48 KiB input store, key prefetch window and native arithmetic order. The cost is an extra search and write path with a tight timing budget. The [E7 prototype](../../experiments/level2-sm120/e07-design-space/README.md#sram-in-memory-top-k) implements the threshold pipeline and two functional bank models. It runs independently of the SM120 simulator and the cluster RTL.
+## Storage and ownership
 
-```mermaid
-flowchart LR
-    DMA["Query tile and key ring"] --> SCORE["D128 MXFP4 and ordered FP32 scoring"]
-    SCORE --> PLANES["Eight 4-bit rank planes"]
-    PLANES -->|"Current digit"| HIST["16-bin histogram"]
-    PLANES -->|"Current digit"| CAM["SRAM-BCAM working set"]
-    HIST -->|"Chosen digit"| CAM
-    CAM -->|"32 lane matches"| HIST
-    CAM -->|"Enable nonempty line"| PLANES
-    HIST -->|"Threshold and tie skip"| PACK["Stable compaction"]
-    PLANES -->|"All digits"| PACK
-    ID["24-bit winner IDs"] <--> PACK
-    PACK -->|"Ascending 32-bit IDs"| OUT["Publish once"]
-```
-
-## Software contract
-
-Keep [submission and scheduling](programming-model.md), including the 96 B descriptor, optional 16-key map, per-row eligible bound V, generation, device release and acquire, and abort drain. One tile still owns the indexer until retirement. Software retains the immutable inputs and consumer metadata, overlaps adjacent tiles with two output slots, and handles the model-specific gather after successful publication.
-
-| [Matched MXFP4 profile](../workloads.md#cached-prefill) | Heads H | Budget k | Tile rows R | Eligible prefix at visible length n | Consumer |
-| --- | ---: | ---: | ---: | --- | --- |
-| GLM | 32 | 512 | 8 | floor(n/4) | Expand each group into four tokens and append the visible tail |
-| ERNIE | 64 | 2,048 | 4 | max(0,n−128) | Add the disjoint local window and include the sink once |
-| Kimi | 32 | 2,048 | 4 | n | Share the list across 96 MLA heads |
-| Mistral | 32 | 2,048 | 4 | n | Use the matched index-producing layer with FP8 latent KV |
-| DeepSeek CSA | 64 | 512 | 8 | min(prepared,floor(n/4)) | Gather compressed entries and the local window under one softmax, preserving sink and LSE |
-
-Preserve [the two K64 operations and ordered epilogue](datapath.md#tandem-fp4-dot-and-ordered-epilogue), including eligible numeric faults before ReLU and before ranking. Normalize both zeros to +0. For a finite binary32 score, complement negative bit patterns and flip the sign bit of nonnegative patterns. Higher unsigned ranks win. Publication still returns exactly k signed 32-bit words per valid row, with ascending winning IDs followed by −1 padding. Empty and short rows bypass threshold search. A local controller reset cannot revoke a data transaction or a committed publication.
-
-## Per-SM storage and ownership
-
-| Array | Organization | Capacity |
+| Array | Physical interface target | Logical capacity |
 | --- | --- | ---: |
-| Query, metadata and key ring | Original 128 B port, 34 / 26 / 10 key slots at RH = 128 / 256 / 512 | 48 KiB |
-| Ranks | Eight independently enabled 384 × 128-bit planes | 48 KiB |
-| Winner IDs | Three 256 × 256-bit byte slices | 24 KiB |
-| Match working set | Four single-port banks of 24 rows × 32 lanes × 5 bits | 1.875 KiB |
-| **Logical array capacity** | Before macro rounding and periphery | **121.875 KiB** |
+| Ranks | Eight individually enabled 272 × 128-bit planes | 34 KiB |
+| Winner IDs | Three slices of 128 rows, 256 + 256 + 32 bits per row | 8.5 KiB |
+| Working prefix | One single-port 32 × 160-bit SRAM-BCAM | 640 B |
 
-Each rank line holds 32 candidates. Plane p holds bits `31−4p : 28−4p` with lane i at `4i +: 4`. Reserve the first Rk/32 lines for the winners and the next (R+1) × 24 for runs. At most 376 rank lines and 256 ID lines are used. On ingress enable the appropriate 16-lane half in every plane and preserve the other half. Only winners need explicit IDs. The maximum legal ID is 524,287. Three byte slices simplify half-line writes, each holding one byte of 32 IDs. Zero-extend valid IDs on export and synthesize padding from the count.
+A rank line holds 32 candidates. Plane p stores bits `31−4p : 28−4p` with lane i at `4i +: 4`. Reserve 16 lines per winner row at `16r`, then nine 16-line runs at `128+16s`. Row r starts with run s=r and run 8 is the spare. Winner ID line addresses equal their rank addresses. Two byte slices and one bit slice store the 17 bits of each valid ID. Counts and exclusive bounds can represent 131,072. A run needs only a base ID and a count. Generate IDs with widened addition and mask the tail before narrowing.
 
-Keep the [staggered 768-entry runs and sole spare](datapath.md#layout-and-run-ownership). Seed the first min(k,V) ranks and IDs. Row r closes its first run after at most `768 − r × (768/R)` additional ranks. Swap a spare on a regular close. Retain final runs for the post-ingress drain. For a merge of k old winners and b new ranks, visit old winners then the sealed run in ascending logical ID order. The plane address generator translates the first k/32 relative line indices to that winner row and the rest to the sealed run. Use `N = k/32 + ceil(b/32)` for 1 ≤ b ≤ 768.
+Capture every 16-score slot in one ingress register. On the edge after position 15, write the appropriate half of each enabled plane if the slot has any valid positions. Never overwrite the sibling half. Seed the first min(512,V) winners directly, writing the corresponding ID half on the same edge into the separate ID slices. Empty and short rows bypass merging. Preserve valid counts through [padding and publication](programming-model.md#output-and-completion).
+
+The first run after the seed has capacity `512−64r`. All later runs hold 512 candidates. At the last write of a full run with more eligible candidates, **seal the run and swap in the spare**. The merge can begin on the following edge. A final run, even when exactly full, keeps its slot until the post-ingress drain. Finish any regular merge first, then process nonempty finals in row order. Never wait for an output store to release the spare.
+
+For b new candidates, visit the 16 old winner lines and then ceil(b/32) sealed lines. This is ascending ID order even after earlier compaction. The relative line count N ranges from 17 to 32. A six-bit count covers 32 while the bank address uses five bits. With every merge, the prior discarded candidates already have 512 better candidates in the observed prefix.
 
 ## In-array operation
 
-One bank operation selects one row. Each of its 32 lanes stores a five-bit record `{live, digit}`. Search compares each record against `{1, key}` and returns **32 independent matches**. The circuit target uses SRAM storage nodes and parallel mismatch pulldowns sharing a short precharged match line per lane. A mismatch discharges the line. The constant live-bit test needs only the invalid branch. Precharge and drive search lines selectively, isolate unselected rows and capture results statically before restoring the lines. Count the row gating, drivers, sense circuits, output latches and selection wires. [BCAM circuit background](https://www.pagiamtzis.com/cam/camintro/) and [BP-SCIM](https://ieeexplore.ieee.org/document/10040239) motivate the primitive. The proposed row segmentation needs its own characterization.
+Each addressed row holds 32 records of `{live, digit[3:0]}`. The selected row compares each record to `{1, chosen_digit}` in place. A short precharged match line per lane discharges on any mismatch. The live-bit test needs only the invalid branch. Isolate unselected rows and capture the 32 results statically before recovery. The array exposes no record readout on this path. The [functional bank](../../experiments/level2-sm120/e07-design-space/sram-cim/match_bank.sv) specifies the observable behavior. A synthesized register array with external equality gates cannot establish the physical benefit of this circuit.
 
-1. On pass 0 ignore all previous state. For each line use the valid-lane mask to count the most significant nibble. Seed the line flag and write the mask and digit to the working set. Invalidate unused lanes of a partial last line.
-2. On passes 1–7 search each still-active line with the preceding winning digit. A nonempty match enables the next plane read. Count only hit lanes and replace the row with the hits and current digit on passes 1–6. Pass 7 consumes the last matches without updating the array.
-3. On zero hits, clear the line flag even though no replacement is written. Suppress all later operations on that line while reserving its issue slots. Otherwise an old B digit eliminated by an A prefix could reappear when the next chosen digit is B. Pass 0 always reseeds every line in the next merge.
-4. Start with need = k. Walk the sixteen 12-bit counts in descending order. Subtract counts smaller than need until a bin covers it. Append that digit, preserve residual need and clear every bin during the walk. By induction each live lane agrees with every chosen higher digit. At the end skip the earliest `last_count − need` threshold ties. Keep later ties and all strictly greater ranks.
+1. Start with need = 512. Pass zero ignores prior contents and seeds every addressed line from its validity mask and top nibble.
+2. On passes 1–7 search active lines for the previous chosen digit. A match enables that candidate in the next histogram. Read the next plane only for nonempty matches. On passes 0–6 write the surviving mask and current digits back to the same row.
+3. Keep a 32-bit nonempty vector. A miss clears its line even when no replacement is written. Suppress subsequent searches and reads for this line. Otherwise a later equal digit could resurrect stale data. Retain the time slots for all suppressed operations.
+4. Count each digit in an 11-bit bin, including the all-tied count of 1,024. Shift bins from 15 down to 0, injecting zero at the low end. Subtract each smaller count from need. At the first covering bin, append its digit, freeze need and save the excess count. Complete all 16 shifts to clear every bin. Repeat with the next nibble.
 
-The [stable packer](datapath.md#radix-threshold-and-stable-compaction) reads all eight planes together and the old ID slices, or generates run IDs. Keep its read-before-overwrite rule, eight-lane beats and six-edge line period. The input order gives larger IDs priority on cutoff ties. Survivors remain in ascending ID order.
+By induction the participating lanes match the entire chosen prefix. The last excess is the number of earliest threshold ties to discard. Keep all strictly greater ranks and the remaining ties. For example, with 513 equal scores, skip ID 0 and return 1 through 512. Stable compaction gives larger IDs cutoff priority and leaves the result in ascending ID order.
 
-## Pipeline and service contract
+## Threshold pipeline
 
-The [threshold controller](../../experiments/level2-sm120/e07-design-space/sram-cim/radix_match.sv) accepts a merge at `start && !busy && step` outside synchronous reset. The first issue follows on the next active edge. Priority ingress deasserts step, freezing every issue, valid, walk and writeback stage. A pending external read still returns on the next **physical** edge. Save it once until consumed. A bank holds its static response until another search. Completion and payload remain valid until `done && step`. On a simultaneous new launch the consumer samples the old threshold and tie skip before the controller replaces them.
+The [controller](../../experiments/level2-sm120/e07-design-space/sram-cim/radix_match.sv) accepts `start && !busy && step` outside synchronous reset. The first issue is on the next active edge. The following offsets are relative to each pass. Use e = 2j for line j.
 
-| Active edge | Work for relative line j |
+| Active edge | Action |
 | --- | --- |
-| e | Issue a search or inject validity on pass 0 |
-| e+1 | Select the registered response, reduce the hits and update the line flag |
-| e+2 | Request the current plane only if any lane survives |
-| e+3 | Capture the returned digit line or the saved response |
-| e+4 | Classify live digits and update the working row unless this is the last pass |
-| e+5, +6, +7 | Count groups of 4, 16 and 32 lanes |
-| e+8 | Add increments to the histogram, including consecutive hits to the same bin |
+| e | Search the previous digit or inject pass-zero validity |
+| e+1 | Register hits and update the line flag |
+| e+2 | Request one current digit plane if nonempty |
+| e+3 | Capture 128 bits of digits, the lane mask and the bank address |
+| e+4, e+5 | Classify the low and high halves through the same 16 lanes |
+| e+5 | Write back the old captured line before the next capture takes effect |
+| e+5 through e+8 | Reduce groups of four and sixteen, then add the two increments on consecutive edges |
 
-Select bank `j[2:1]` and address `{j[6:3], j[0]}`. Simultaneous j and j−4 access opposite banks. With continuous hits on passes 1–6, each bank handles two consecutive searches, two idle slots, two consecutive writes and two idle slots per period. Two 48-row banks selected by j[2] are a smaller-periphery control if immediate direction changes meet timing.
+The single bank searches on even active edges and writes on odd ones. It must sustain back-to-back changes of direction. The final update lands at `2N+6`. Predecode the walk at `2N+9`, then walk at `2N+10 .. 2N+25`. A registered walk enable and a fixed top-bin connection keep the variable bin selector out of the subtract path. Each pass costs `2N+26` active edges.
 
-The final increment lands at N+7. Walk from N+8 through N+23. The next pass starts at N+24 even if every line survives. The [service bound](datapath.md#selector-service-bound) assumes launch and completion handoff fit in the original eight dispatch and retirement edges.
+A priority ingress write clears step. Stop all issues, bank writes, half selections, counters and compaction advances. A pending SRAM return still arrives on the next **physical** edge. Capture it once and consume it once on resume. A bank retains its registered matches until the next search. Hold done and its payload until `done && step`. A simultaneous new launch samples the old completion first. Local reset invalidates pipeline ownership. Pass zero reseeds the next merge. The outer [abort protocol](programming-model.md#faults-and-abort) still owns external transactions.
 
-| k | Maximum N | Threshold edges | Complete merge budget A | First spare reuse at H=32 | Post-ingress bound |
+## Stable compaction
+
+Use separate single-port rank and ID arrays together. For source line j, count from active edge 5j.
+
+| Phase | Source | Storage |
+| --- | --- | --- |
+| 0 | Issue beat 3 of the previous line, if any | Read all rank planes and the old ID slices together, or generate run IDs |
+| 1 | Latch the returning pair of lines | Save any return across a freeze |
+| 2, 3 | Issue beats 0 and 1 | No array access |
+| 4 | Issue beat 2 | Drain a full packed line into ranks and IDs together, if available |
+
+Each beat processes eight positions. Carry the remaining tie skip and packed length forward in beat order. Append survivors eight active edges after issue, in phases 0 through 3. Bank a 64-pair register ring by packed position modulo eight. At most 31 residual pairs plus 32 incoming pairs are present before phase 4. A full 32-pair write moves 1,568 bits locally. Stability ensures destination index ≤ source index. Both old fields are captured before any possible overwrite. Verify the beat feedback, rotation and write enables in physical implementation.
+
+After the last read period, still issue its beat 3 at 5N. The last possible append lands at `5N+8` and the last write at `5N+9`. Allow `5N+20` edges including drain, then budget eight edges per merge for dispatch and retirement. Retain exactly 512 pairs. Export only IDs, zero-extending valid lanes and synthesizing signed −1 for padding.
+
+## Selector service bound
+
+A regular close after c post-seed candidates occupies slot `(c/16−1)×8+r`. Successive closes in descending row order are separated by 31 slots, or 39 across wrap. Prefix truncation removes closes. DMA bubbles stretch the gaps. The first close is 32 slots after the last possible seed slot.
+
+```text
+A(N) = 8(2N+26) + 5N + 20 + 8 = 21N + 236
+finish = A + floor((A−1)/(H−1))
+first reuse = close + finish + 1
+```
+
+After close e, ingress can preempt once every H clocks. A retiring write on e+finish makes the spare reusable on the following edge.
+
+| H | Maximum active edges | Finish | First legal reuse | Earliest next regular close | Margin |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 40 | 512 | 780 | e+806 | 7,020 |
-| 2,048 | 88 | 896 | 1,452 | e+1,499 | 7,260 |
+| 32 | 908 | e+937 | e+938 | e+992 | 54 |
+| 64 | 908 | e+922 | e+923 | e+1,984 | 1,061 |
 
-These are design budgets. `A = 8(N+24) + 6N + 20 + 8`. After a regular close at e, the first legal reuse is bounded by `e + A + floor((A−1)/(H−1)) + 1`. In the tight case the next close can occur at e+1,504. One extra edge per pass moves reuse to e+1,508. If a macro requires more latency, recompute the bank mapping and service bound and throttle admission before losing the spare. After ingress allow (R+1)A before export.
-
-See [comparison and physical validation](sram-cim-ppa.md) for the ordinary controls and acceptance criteria.
+After the last ingress write allow at most nine merges, or 8,172 clocks before export. Reserve future ingress and spare availability before admitting a frame. If service slows beyond this bound, insert whole idle frames before a conflicting close. Never overwrite a sealed run or pause an already committed score slot. [E7 checks](../../experiments/level2-sm120/e07-design-space/README.md#sram-in-memory-top-k) separate threshold RTL from the compaction calendar and full-layer model.

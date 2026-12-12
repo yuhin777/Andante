@@ -1,4 +1,4 @@
-"""Prepared MXFP4 prefill and the fixed-run selector in Andante PR #56 (b3dd274).
+"""Prepared MXFP4 prefill for the SRAM-CIM indexer and the PR #56 control.
 
 Selection starts at the ordered scorer's FP32 outputs. Native K64 arithmetic,
 page placement and attention remain independent checks.
@@ -13,7 +13,6 @@ import struct
 from ._common import require_nonneg_int
 
 _MAX_PREFIX = 524288
-_RUN = 768
 
 
 @dataclass(frozen=True)
@@ -23,6 +22,15 @@ class Profile:
     k: int
     rows: int
     slots: int
+    cim: bool = False
+
+    @property
+    def run(self) -> int:
+        return 512 if self.cim else 768
+
+    @property
+    def max_entries(self) -> int:
+        return _MAX_PREFIX // 4 if self.cim else _MAX_PREFIX
 
 
 PROFILES = {
@@ -36,8 +44,15 @@ PROFILES = {
 }
 
 
+# Keep the five-profile geometry above for archived comparisons.
+CIM_PROFILES = {
+    "csa": Profile("csa", 64, 512, 8, 3, cim=True),
+    "glm": Profile("glm", 32, 512, 8, 5, cim=True),
+}
+
+
 def _check_profile(profile: Profile) -> None:
-    if not isinstance(profile, Profile) or PROFILES.get(profile.name) != profile:
+    if not isinstance(profile, Profile) or profile not in (*PROFILES.values(), *CIM_PROFILES.values()):
         raise ValueError(f"Unsupported prefill profile {profile!r}")
 
 
@@ -94,7 +109,7 @@ def mapped_ids(
 
 
 def _first_run(profile: Profile, row: int) -> int:
-    return _RUN - row * (_RUN // profile.rows)
+    return profile.run - row * (profile.run // profile.rows)
 
 
 def _rank(score: float) -> int:
@@ -139,7 +154,7 @@ def select_ids(profile: Profile, scores: Iterable[float], row: int = 0) -> tuple
     winners: list[tuple[int, int]] = []
     run: list[tuple[int, int]] = []
     for i, score in enumerate(scores):
-        if i >= _MAX_PREFIX:
+        if i >= profile.max_entries:
             raise ValueError("Too many eligible scores")
         pair = (_rank(score), i)
         if i < profile.k:
@@ -148,7 +163,7 @@ def select_ids(profile: Profile, scores: Iterable[float], row: int = 0) -> tuple
             if len(run) == capacity:
                 winners = _merge(winners + run, profile.k)
                 run = []
-                capacity = _RUN
+                capacity = profile.run
             run.append(pair)
     if run:
         winners = _merge(winners + run, profile.k)
@@ -166,8 +181,10 @@ class Service:
     output_bytes: int
 
 
-def _merge_edges(k: int, length: int) -> int:
-    lines = k // 32 + (length + 31) // 32
+def _merge_edges(profile: Profile, length: int) -> int:
+    lines = profile.k // 32 + (length + 31) // 32
+    if profile.cim:
+        return 8 * (2 * lines + 26) + 5 * lines + 28
     return 8 * (lines + 24) + 6 * lines + 20 + 8
 
 
@@ -185,6 +202,8 @@ def service(profile: Profile, bounds: Sequence[int]) -> Service:
     regular = finals = drain = live = 0
     for row, bound in enumerate(bounds):
         _check_prefix(bound)
+        if bound > profile.max_entries:
+            raise ValueError("Index bound exceeds the hardware ID space")
         live += int(bound > 0)
         extra = bound - profile.k
         if extra <= 0:
@@ -192,13 +211,13 @@ def service(profile: Profile, bounds: Sequence[int]) -> Service:
         first = _first_run(profile, row)
         # A full run is regular only if a later eligible candidate exists.
         if extra > first:
-            subsequent, last = divmod(extra - first - 1, _RUN)
+            subsequent, last = divmod(extra - first - 1, profile.run)
             regular += 1 + subsequent
             extra = last + 1
         finals += 1
-        drain += _merge_edges(profile.k, extra)
+        drain += _merge_edges(profile, extra)
     if regular:
-        drain += _merge_edges(profile.k, _RUN)
+        drain += _merge_edges(profile, profile.run)
     return Service(
         groups=(max(bounds) + 15) // 16,
         frame_cycles=profile.rows * profile.heads,

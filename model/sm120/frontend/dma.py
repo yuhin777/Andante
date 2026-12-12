@@ -1,4 +1,4 @@
-"""Isolated input DMA and tile publication references for PR #56 (b3dd274)."""
+"""Isolated input DMA and tile publication references for SM120."""
 
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def dma_reference(
     first g groups end at starts[g - 1] + F even when simulated in isolation.
     """
     _check_profile(profile)
-    if require_nonneg_int(groups, "groups") > 32768 or type(mapped) is not bool:
+    if require_nonneg_int(groups, "groups") > profile.max_entries // 16 or type(mapped) is not bool:
         raise ValueError("Invalid group count or mapping mode")
     require_pos_int(latency, "latency")
     require_pos_int(credits, "credits")

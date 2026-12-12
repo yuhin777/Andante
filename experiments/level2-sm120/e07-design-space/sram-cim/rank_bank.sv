@@ -8,10 +8,9 @@ module rank_bank (
     input  logic [127:0] digits,
     output logic [159:0] records
 );
-    logic [159:0] rows [0:23];
+    logic [159:0] rows [0:31];
     always_ff @(posedge clk) begin
         assert (!(read_row && program_row));
-        if (read_row || program_row) assert (addr < 5'd24);
         if (read_row) records <= rows[addr];
         if (program_row) begin
             for (int i = 0; i < 32; i++)
