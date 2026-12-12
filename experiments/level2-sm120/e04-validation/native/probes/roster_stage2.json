@@ -1,0 +1,3166 @@
+{
+  "schema": "andante.sm120.service-probe-roster.v1",
+  "description": "Stage 2b RTX 5090 (SM120) standalone microbenchmark roster covering SMEM (LDS/LDSM/STS/ATOMS), SHFL, pure SFU/ALU/CVT, pipe-sharing mixed pairs, L1D (.ca vs .cg), and TMA UBLKCP with frozen calibration and held_out controls.",
+  "counts": {
+    "total": 157,
+    "calibration": 109,
+    "held_out": 48
+  },
+  "entries": [
+    {
+      "config_id": "s2_clock_single_cta_compute",
+      "probe": "clock",
+      "subprobe": "single_cta_compute",
+      "role": "calibration",
+      "params": {
+        "blocks": 1,
+        "threads": 256,
+        "duration_s": 2
+      },
+      "target_parameters": [
+        "core_mhz"
+      ],
+      "metric": "sustained_sm_mhz",
+      "unit": "MHz"
+    },
+    {
+      "config_id": "s2_clock_full_sm_memory",
+      "probe": "clock",
+      "subprobe": "full_sm_memory",
+      "role": "calibration",
+      "params": {
+        "blocks": 170,
+        "threads": 256,
+        "duration_s": 2
+      },
+      "target_parameters": [
+        "core_mhz"
+      ],
+      "metric": "sustained_sm_mhz",
+      "unit": "MHz"
+    },
+    {
+      "config_id": "s2_lat_LDS_32",
+      "probe": "smem",
+      "subprobe": "smem_latency",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.lds"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_LDS_64",
+      "probe": "smem",
+      "subprobe": "smem_latency",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_64",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.lds"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_LDS_128",
+      "probe": "smem",
+      "subprobe": "smem_latency",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.lds"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_LDSM_x4",
+      "probe": "smem",
+      "subprobe": "smem_latency",
+      "role": "calibration",
+      "params": {
+        "op": "LDSM_x4",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.ldsm"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_STS_LDS_32",
+      "probe": "smem",
+      "subprobe": "smem_latency",
+      "role": "calibration",
+      "params": {
+        "op": "STS_LDS_32",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.sts",
+        "units.lds"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s1_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s1_w8",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s1_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s1_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s2_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s2_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s4_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s4_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s8_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s8_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s32_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s1_b340_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 340,
+        "ctas_per_sm": 2,
+        "warps_per_sm": 32,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s16_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s16_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s2_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "stride_words": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_32_s8_w8",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "stride_words": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s1_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_vec4": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s1_w8",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "stride_vec4": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s1_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_vec4": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s1_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "stride_vec4": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s2_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_vec4": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s2_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_vec4": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s8_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_vec4": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDS_128_s8_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDS_128",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_vec4": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s1_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s1_w8",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s1_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s1_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s1_b340_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "STS_32",
+        "blocks": 340,
+        "ctas_per_sm": 2,
+        "warps_per_sm": 32,
+        "stride_words": 1,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s2_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s2_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 2,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s8_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s8_w8",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "stride_words": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s8_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s32_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "stride_words": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_STS_32_s32_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "STS_32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "stride_words": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.sts",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDSM_x4_w4",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDSM_x4",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.ldsm",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDSM_x4_w8",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDSM_x4",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.ldsm",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDSM_x4_w16",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDSM_x4",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.ldsm",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDSM_x4_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LDSM_x4",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.ldsm",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDSM_x4_b340_w32",
+      "probe": "smem",
+      "subprobe": "smem_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LDSM_x4",
+        "blocks": 340,
+        "ctas_per_sm": 2,
+        "warps_per_sm": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.ldsm",
+        "smem_banks"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_s1_w4",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "lanes_per_word": 1,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_s1_w8",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "held_out",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "lanes_per_word": 1,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_s1_w16",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "lanes_per_word": 1,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_s1_w32",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "lanes_per_word": 1,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_c4_w4",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "lanes_per_word": 4,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_c4_w8",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "held_out",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "lanes_per_word": 4,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_c4_w16",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "lanes_per_word": 4,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_c32_w4",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "lanes_per_word": 32,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_c32_w16",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "calibration",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "lanes_per_word": 32,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_c32_w32",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "held_out",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "lanes_per_word": 32,
+        "shared_cta": false,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_ATOMS_MAX_shared_cta_c32_w16",
+      "probe": "smem",
+      "subprobe": "smem_atomic",
+      "role": "held_out",
+      "params": {
+        "op": "ATOMS_MAX_S32",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "lanes_per_word": 32,
+        "shared_cta": true,
+        "chains": 4,
+        "rounds": 256
+      },
+      "target_parameters": [
+        "units.atoms",
+        "atoms_serialize_cycles"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_SHFL_BFLY",
+      "probe": "units",
+      "subprobe": "shuffle_latency",
+      "role": "calibration",
+      "params": {
+        "op": "SHFL_BFLY",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.shfl"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_SHFL_BFLY_w4",
+      "probe": "units",
+      "subprobe": "shuffle_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "SHFL_BFLY",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_SHFL_BFLY_w8",
+      "probe": "units",
+      "subprobe": "shuffle_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "SHFL_BFLY",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_SHFL_BFLY_w16",
+      "probe": "units",
+      "subprobe": "shuffle_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "SHFL_BFLY",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_SHFL_BFLY_w32",
+      "probe": "units",
+      "subprobe": "shuffle_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "SHFL_BFLY",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_FFMA_SHFL_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "FFMA_SHFL",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_FFMA_SHFL_split_warps_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "FFMA_SHFL",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_FFMA_SHFL_interleave_1_1_w32",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "FFMA_SHFL",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.shfl",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_MUFU_EX2",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_EX2",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.mufu_ex2"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_MUFU_RCP",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_RCP",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.mufu_rcp"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_MUFU_LG2",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_LG2",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.mufu_lg2"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_HADD2",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "HADD2",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.hadd2"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_F2FP_BF16",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "F2FP_BF16",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_PRMT",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "PRMT",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.prmt"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_IADD3",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "IADD3",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.iadd3"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_LOP3",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "calibration",
+      "params": {
+        "op": "LOP3",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.lop3"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_F2FP_E4M3_UNPACK",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "held_out",
+      "params": {
+        "op": "F2FP_E4M3_UNPACK",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_lat_HADD2_HFMA2",
+      "probe": "units",
+      "subprobe": "alu_latency",
+      "role": "held_out",
+      "params": {
+        "op": "HADD2_HFMA2",
+        "blocks": 1,
+        "warps": 1,
+        "ops": 2048
+      },
+      "target_parameters": [
+        "units.hadd2"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_EX2_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_EX2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_ex2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_EX2_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_EX2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_ex2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_EX2_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_EX2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_ex2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_RCP_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_RCP",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_rcp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_RCP_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_RCP",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_rcp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_RCP_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_RCP",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_rcp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_LG2_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_LG2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_lg2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_LG2_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "MUFU_LG2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_lg2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_MUFU_LG2_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "MUFU_LG2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.mufu_lg2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_HADD2_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "HADD2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.hadd2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_HADD2_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "HADD2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.hadd2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_HADD2_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "HADD2",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.hadd2"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_BF16_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "F2FP_BF16",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_BF16_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "F2FP_BF16",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_BF16_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "F2FP_BF16",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_PRMT_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "PRMT",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.prmt"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_PRMT_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "PRMT",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.prmt"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_PRMT_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "PRMT",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.prmt"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_IADD3_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "IADD3",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.iadd3"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_IADD3_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "IADD3",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.iadd3"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_IADD3_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "IADD3",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.iadd3"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LOP3_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LOP3",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lop3"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LOP3_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "calibration",
+      "params": {
+        "op": "LOP3",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lop3"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LOP3_w32",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "LOP3",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lop3"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_E4M3_PACK_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "F2FP_E4M3_PACK",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_E4M3_PACK_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "F2FP_E4M3_PACK",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_E4M3_UNPACK_w4",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "F2FP_E4M3_UNPACK",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 4,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_F2FP_E4M3_UNPACK_w16",
+      "probe": "units",
+      "subprobe": "alu_throughput",
+      "role": "held_out",
+      "params": {
+        "op": "F2FP_E4M3_UNPACK",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "chains": 8,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_FFMA_IMAD_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "FFMA_IMAD",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.fma",
+        "units.imad"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_FFMA_IMAD_split_warps_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "FFMA_IMAD",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.fma",
+        "units.imad"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_FFMA_IMAD_split_warps_w32",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "FFMA_IMAD",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.fma",
+        "units.imad"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_LDS_HMMA_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "LDS_HMMA",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "units.tensor_bf16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_LDS_HMMA_split_warps_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "LDS_HMMA",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "units.tensor_bf16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_LDS_FFMA_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "LDS_FFMA",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_LDS_FFMA_split_warps_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "LDS_FFMA",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.lds",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_F2FP_FFMA_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "F2FP_FFMA",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_F2FP_FFMA_split_warps_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "F2FP_FFMA",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_F2FP_FFMA_split_warps_w32",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "F2FP_FFMA",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 32,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_F2FP_IMAD_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "F2FP_IMAD",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp",
+        "units.imad"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_F2FP_IMAD_split_warps_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "calibration",
+      "params": {
+        "pair": "F2FP_IMAD",
+        "mode": "split_warps",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.f2fp",
+        "units.imad"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_HADD2_FFMA_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "HADD2_FFMA",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.hadd2",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_PRMT_IMAD_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "PRMT_IMAD",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.prmt",
+        "units.imad"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_IADD3_FFMA_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "IADD3_FFMA",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.iadd3",
+        "units.fma"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_mix_LDSM_HMMA_interleave_1_1_w16",
+      "probe": "units",
+      "subprobe": "mixed_pairs_s2",
+      "role": "held_out",
+      "params": {
+        "pair": "LDSM_HMMA",
+        "mode": "interleave_1_1",
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "warps_per_sm": 16,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "units.ldsm",
+        "units.tensor_bf16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib4_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 4,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib16_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib64_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "held_out",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 64,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib128_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 128,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib256_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 256,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib4096_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 4096,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib16_smem96k",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "held_out",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "dynamic_smem": 98304,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib64_smem96k",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 64,
+        "dynamic_smem": 98304,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_ca_kib128_smem96k",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "held_out",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 128,
+        "dynamic_smem": 98304,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_cg_kib16_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "calibration",
+      "params": {
+        "cache": "cg",
+        "footprint_kib": 16,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_chase_cg_kib256_smem0",
+      "probe": "memory",
+      "subprobe": "l1d_chase",
+      "role": "held_out",
+      "params": {
+        "cache": "cg",
+        "footprint_kib": 256,
+        "dynamic_smem": 0,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 2048
+      },
+      "target_parameters": [
+        "l1_hit_cycles",
+        "l1_smem_total_bytes",
+        "l1_ways"
+      ],
+      "metric": "cycles_per_load",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s1_w4",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 1,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s1_w8",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "held_out",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 1,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s1_w16",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 1,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s1_w32",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 1,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s4_w4",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 4,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s4_w16",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 4,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s32_w4",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 32,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 4,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s32_w16",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "calibration",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 32,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s32_w32",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "held_out",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 32,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 32,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_cg_16k_s32_w16",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "held_out",
+      "params": {
+        "cache": "cg",
+        "footprint_kib": 16,
+        "stride_words": 32,
+        "dynamic_smem": 0,
+        "blocks": 170,
+        "warps_per_sm": 16,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tput_LDG_ca_16k_s1_smem96k_w8",
+      "probe": "memory",
+      "subprobe": "l1d_throughput",
+      "role": "held_out",
+      "params": {
+        "cache": "ca",
+        "footprint_kib": 16,
+        "stride_words": 1,
+        "dynamic_smem": 98304,
+        "blocks": 170,
+        "warps_per_sm": 8,
+        "chains": 4,
+        "rounds": 512
+      },
+      "target_parameters": [
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_ca_rope_reuse_p1_w8",
+      "probe": "memory",
+      "subprobe": "l1d_reuse",
+      "role": "calibration",
+      "params": {
+        "pass": 1,
+        "blocks": 170,
+        "warps_per_sm": 8,
+        "tokens_per_group": 8,
+        "rounds": 4
+      },
+      "target_parameters": [
+        "l1_smem_total_bytes",
+        "l1_hit_cycles",
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_ca_rope_reuse_p2_w8",
+      "probe": "memory",
+      "subprobe": "l1d_reuse",
+      "role": "calibration",
+      "params": {
+        "pass": 2,
+        "blocks": 170,
+        "warps_per_sm": 8,
+        "tokens_per_group": 8,
+        "rounds": 4
+      },
+      "target_parameters": [
+        "l1_smem_total_bytes",
+        "l1_hit_cycles",
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_ca_rope_reuse_p1_w16",
+      "probe": "memory",
+      "subprobe": "l1d_reuse",
+      "role": "held_out",
+      "params": {
+        "pass": 1,
+        "blocks": 170,
+        "warps_per_sm": 16,
+        "tokens_per_group": 8,
+        "rounds": 4
+      },
+      "target_parameters": [
+        "l1_smem_total_bytes",
+        "l1_hit_cycles",
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_ca_rope_reuse_p2_w16",
+      "probe": "memory",
+      "subprobe": "l1d_reuse",
+      "role": "held_out",
+      "params": {
+        "pass": 2,
+        "blocks": 170,
+        "warps_per_sm": 16,
+        "tokens_per_group": 8,
+        "rounds": 4
+      },
+      "target_parameters": [
+        "l1_smem_total_bytes",
+        "l1_hit_cycles",
+        "l1_sector_q16"
+      ],
+      "metric": "cycles_per_round",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tma_mbar_only_lat",
+      "probe": "memory",
+      "subprobe": "tma_latency",
+      "role": "calibration",
+      "params": {
+        "kind": "mbar_only",
+        "bytes": 0,
+        "backing": "l2",
+        "evict_first": false,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 256
+      },
+      "target_parameters": [
+        "cp_async",
+        "mbarrier"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_l2_lat",
+      "probe": "memory",
+      "subprobe": "tma_latency",
+      "role": "calibration",
+      "params": {
+        "kind": "ublkcp",
+        "bytes": 448,
+        "backing": "l2",
+        "evict_first": false,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 256
+      },
+      "target_parameters": [
+        "cp_async",
+        "mbarrier"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_dram_lat",
+      "probe": "memory",
+      "subprobe": "tma_latency",
+      "role": "calibration",
+      "params": {
+        "kind": "ublkcp",
+        "bytes": 448,
+        "backing": "dram",
+        "evict_first": false,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 64
+      },
+      "target_parameters": [
+        "cp_async",
+        "mbarrier"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_dram_evict_lat",
+      "probe": "memory",
+      "subprobe": "tma_latency",
+      "role": "held_out",
+      "params": {
+        "kind": "ublkcp",
+        "bytes": 448,
+        "backing": "dram",
+        "evict_first": true,
+        "blocks": 1,
+        "warps": 1,
+        "steps": 64
+      },
+      "target_parameters": [
+        "cp_async",
+        "mbarrier"
+      ],
+      "metric": "cycles_per_op",
+      "unit": "cycles"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_tput_b1_p4",
+      "probe": "memory",
+      "subprobe": "tma_throughput",
+      "role": "calibration",
+      "params": {
+        "bytes": 448,
+        "blocks": 1,
+        "ctas_per_sm": 1,
+        "producer_warps": 4,
+        "stages": 4,
+        "backing": "l2",
+        "evict_first": false,
+        "steps_per_warp": 128
+      },
+      "target_parameters": [
+        "cp_async",
+        "sm_sector_q16",
+        "dram_service_q16"
+      ],
+      "metric": "bandwidth_gbps",
+      "unit": "GB/s"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_tput_b170_p1",
+      "probe": "memory",
+      "subprobe": "tma_throughput",
+      "role": "calibration",
+      "params": {
+        "bytes": 448,
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "producer_warps": 1,
+        "stages": 4,
+        "backing": "l2",
+        "evict_first": false,
+        "steps_per_warp": 128
+      },
+      "target_parameters": [
+        "cp_async",
+        "sm_sector_q16",
+        "dram_service_q16"
+      ],
+      "metric": "bandwidth_gbps",
+      "unit": "GB/s"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_dram_tput_b170_p4",
+      "probe": "memory",
+      "subprobe": "tma_throughput",
+      "role": "calibration",
+      "params": {
+        "bytes": 448,
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "producer_warps": 4,
+        "stages": 4,
+        "backing": "dram",
+        "evict_first": false,
+        "steps_per_warp": 128
+      },
+      "target_parameters": [
+        "cp_async",
+        "sm_sector_q16",
+        "dram_service_q16"
+      ],
+      "metric": "bandwidth_gbps",
+      "unit": "GB/s"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_dram_evict_tput_b170_p4",
+      "probe": "memory",
+      "subprobe": "tma_throughput",
+      "role": "held_out",
+      "params": {
+        "bytes": 448,
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "producer_warps": 4,
+        "stages": 4,
+        "backing": "dram",
+        "evict_first": true,
+        "steps_per_warp": 128
+      },
+      "target_parameters": [
+        "cp_async",
+        "sm_sector_q16",
+        "dram_service_q16"
+      ],
+      "metric": "bandwidth_gbps",
+      "unit": "GB/s"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_448_tput_b340_p2",
+      "probe": "memory",
+      "subprobe": "tma_throughput",
+      "role": "held_out",
+      "params": {
+        "bytes": 448,
+        "blocks": 340,
+        "ctas_per_sm": 2,
+        "producer_warps": 2,
+        "stages": 4,
+        "backing": "l2",
+        "evict_first": false,
+        "steps_per_warp": 128
+      },
+      "target_parameters": [
+        "cp_async",
+        "sm_sector_q16",
+        "dram_service_q16"
+      ],
+      "metric": "bandwidth_gbps",
+      "unit": "GB/s"
+    },
+    {
+      "config_id": "s2_tma_ublkcp_1024_tput_b170_p2",
+      "probe": "memory",
+      "subprobe": "tma_throughput",
+      "role": "held_out",
+      "params": {
+        "bytes": 1024,
+        "blocks": 170,
+        "ctas_per_sm": 1,
+        "producer_warps": 2,
+        "stages": 4,
+        "backing": "dram",
+        "evict_first": false,
+        "steps_per_warp": 128
+      },
+      "target_parameters": [
+        "cp_async",
+        "sm_sector_q16",
+        "dram_service_q16"
+      ],
+      "metric": "bandwidth_gbps",
+      "unit": "GB/s"
+    }
+  ]
+}

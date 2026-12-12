@@ -341,11 +341,11 @@ def _cmd_predict_archived(args: argparse.Namespace) -> int:
         capacity_rows = args.capacity_rows
     else:
         manifest_shape = manifest.get("shape", {})
-        default_cap = (
-            int(manifest_shape["rows"])
-            if isinstance(manifest_shape, dict) and "rows" in manifest_shape
-            else available_rows
-        )
+        if not isinstance(manifest_shape, dict):
+            raise ValueError("Expected an archived shape object")
+        default_cap = int(manifest_shape.get("capacity_rows", manifest_shape.get("rows", available_rows)))
+        if "capacity_rows" in manifest_shape and default_cap < available_rows:
+            raise ValueError("Archived allocation cannot hold the populated rows")
         capacity_rows = max(default_cap, max_req_rows)
 
     _prepare_out_dir(args.out_dir, overwrite=args.overwrite)
@@ -986,7 +986,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch.add_argument("--archive-dir", type=Path, required=True, help="Archived capture directory containing manifest.json and .bin arrays.")
     p_arch.add_argument("--profile", type=Path, required=True, help="SM120 board profile JSON (andante.sm120.profile.v3).")
     p_arch.add_argument("--rows", type=str, default=None, help="Comma-separated prefix row counts (e.g. 1,84,86). Defaults to all archived rows.")
-    p_arch.add_argument("--capacity-rows", type=int, default=None, help="Buffer row capacity (defaults to manifest shape.rows or archived row count).")
+    p_arch.add_argument("--capacity-rows", type=int, default=None, help="Buffer row capacity (defaults to shape.capacity_rows, shape.rows or archived count).")
     p_arch.add_argument("--page-tokens", type=int, default=64, help="KV tokens per physical page (default: 64).")
     p_arch.add_argument("--graph-launch", action="store_true", help="Set interval.graph_launch=true.")
     p_arch.add_argument("--engine", type=Path, default=None, help="Optional path to sm120-engine binary.")
