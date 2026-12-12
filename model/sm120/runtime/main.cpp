@@ -1,12 +1,23 @@
 #include "engine.hpp"
 #include "lowered.hpp"
+#include "prefill.hpp"
 
 #include <iostream>
 #include <string>
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "prefill") {
+    try {
+      andante::sm120::prefill::run(std::cin, std::cout);
+      return 0;
+    } catch (const std::exception& e) {
+      std::cerr << e.what() << '\n';
+      return 2;
+    }
+  }
   if (argc < 3) {
-    std::cerr << "usage: sm120-engine <run|occupancy> <lowered.txt> [--arrays-dir <dir>]\n";
+    std::cerr << "usage: sm120-engine <run|occupancy> <lowered.txt> [--arrays-dir <dir>]\n"
+              << "       sm120-engine prefill < tile-record.txt\n";
     return 2;
   }
 
