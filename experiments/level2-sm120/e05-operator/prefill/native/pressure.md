@@ -11,7 +11,7 @@ offload speedup, or establish active-request saturation.
 ## Run
 
 Use the [native setup](README.md). Put the unmodified staged package in
-`$RUN/package4/`. Copy `pressure.py`, `pressure_panel.py`, `pressure_ncu.py`,
+`$RUN/package4/`. Copy `dispatch.py`, `pressure.py`, `pressure_panel.py`, `pressure_ncu.py`,
 `test_pressure.py` and `operator_input.py` beside that directory. Expose
 one GPU. Use a fresh output location for every invocation.
 
@@ -57,8 +57,11 @@ python -u -B pressure.py --mode measure --uuid "$EXPECTED_UUID" \
   128 local indices. Preparation, selection and mapping are outside the
   interval. The two branches are independent. The checksum never feeds MLA.
 * Compare `consumer_kernels` across row counts. These symbols come from a
-  separate CUDA profiler replay. Split results by dispatch if the symbols
-  differ. Even an unchanged name can hide a grid or implementation change.
+  separate CUDA profiler replay of the consumer. Preserve repeated names.
+  Require three pinned MLA launches per Kimi replay and one per Mistral
+  or ERNIE replay, with the expected backend and model-specific symbol.
+  The full grid must match the pilot's attention calls including multiplicity.
+  An unchanged symbol can still hide a grid or implementation change.
   The driver requires bitwise agreement with the corresponding validated
   output after poisoning and replay. The operator path also verifies full
   input and result digests after each grid.

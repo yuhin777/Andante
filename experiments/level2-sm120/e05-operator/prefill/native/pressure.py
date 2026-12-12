@@ -13,6 +13,7 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "package4"))
 import capture
+from dispatch import attention as verify_attention
 
 
 MODELS = ("mistral", "kimi", "ernie")
@@ -132,10 +133,7 @@ def symbols(torch, graph):
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
         graph.replay()
         torch.cuda.synchronize()
-    names = [e.name for e in trace.events() if e.device_type.name == "CUDA"]
-    if not any("mla" in item.lower() for item in names):
-        raise ValueError(f"Cannot verify attention dispatch {names}")
-    return names
+    return [e.name for e in trace.events() if e.device_type.name == "CUDA"]
 
 
 def exercise(torch, graphs, check, device, mode):
@@ -235,6 +233,8 @@ def run(torch, fixture, name, length, rows, args, device, hashes):
     else:
         case["timing"] = exercise(torch, graphs, check, device, args.mode)
         case["consumer_kernels"] = symbols(torch, graphs["consumer"])
+        verify_attention(name, case["backend"], case["consumer_kernels"],
+                         prepared=not args.operator_inputs)
         check()
     if args.operator_inputs and (digest(*fixture.inputs) != metadata["inputs_sha256"]
                                  or digest(*fixture.results) != metadata["results_sha256"]):
@@ -273,7 +273,7 @@ def main():
     if args.mode == "check" and args.seed_offset in (200000, 300000, 400000):
         cli.error("Confirmation offsets are reserved")
     hashes = capture.sources()
-    for path in (Path(__file__), HERE / "pressure_panel.py"):
+    for path in (Path(__file__), HERE / "pressure_panel.py", HERE / "dispatch.py"):
         hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
     if args.operator_inputs:
         path = HERE / "operator_input.py"

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from benchmark import PROTOCOL
-from evaluate import read, require
+from evaluate import locked_pilot, read, require
 from suite import LENGTHS, MODELS, OFFSETS, digest
 
 
@@ -51,4 +51,6 @@ if __name__ == "__main__":
     cli.add_argument("--root", type=Path, required=True)
     cli.add_argument("--pilot", type=Path, required=True)
     args = cli.parse_args()
-    print(json.dumps(estimate(args.root, read(args.pilot)), indent=2, allow_nan=False))
+    uuid = read(args.root / "pilot.json")["uuid"]
+    report, _ = locked_pilot(args.root, Path(__file__).resolve().parent, args.pilot, uuid, False)
+    print(json.dumps(estimate(args.root, report), indent=2, allow_nan=False))

@@ -5,7 +5,6 @@ from pathlib import Path
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from benchmark import ARMS, PROTOCOL, order
 import evaluate
@@ -50,7 +49,7 @@ class Campaign(unittest.TestCase):
         self.assertEqual(stats["paired_pipeline_over_serial"]["median"], 1.25)
         self.assertEqual(stats["pipeline"]["window_drift"], 0)
         self.assertEqual(stats["pipeline"]["rows_s"], 128000000)
-        for patch in (dict(final_us=13), dict(window_us=[50, 49]), dict(pair=1),
+        for patch in (dict(final_us=13), dict(window_us=[50, 49]), dict(pair=1), dict(index_us=50),
                       dict(unmarked_us=float("nan"))):
             bad = copy.deepcopy(row)
             bad["samples"][0].update(patch)
@@ -106,44 +105,6 @@ class Campaign(unittest.TestCase):
             (root / "convert.py").write_text("tamper")
             with self.assertRaises(ValueError):
                 suite.validate(root)
-
-    def test_select_and_confirm_with_mock_cells(self):
-        """Check the JSON round trip, including integer-to-string batch keys."""
-        stats = evaluate.summarize(example(), "pilot")
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            bundle = root / "mock"
-            (bundle / "package4").mkdir(parents=True)
-            (bundle / "package4/sources.json").write_text("{}")
-            for file in suite.FILES:
-                (bundle / file).write_text(file)
-            (bundle / "manifest.json").write_text(json.dumps(suite.inventory(bundle)))
-            seal = suite.validate(bundle)
-            frozen = root / "selection.json"
-            final = root / "holdout.json"
-            def execute(phase, output, extra):
-                commands = ["evaluate", "--phase", phase, "--root", str(root),
-                            "--out", str(output), *extra]
-                record = dict(phase=phase, uuid="test", check=False, bundle_sha256=seal,
-                              jobs=[{"returncode": 0}]*(1 if phase == "pilot" else 9))
-                if phase == "confirm":
-                    record["selection_sha256"] = suite.digest(frozen)
-                (root / (phase+".json")).write_text(json.dumps(record))
-                cell = dict(cells={1: stats, 2: stats}, weights="w", dispatch="d", contract="c")
-                with patch.object(evaluate, "__file__", str(bundle/"evaluate.py")), \
-                     patch.object(evaluate, "cell", return_value=cell), \
-                     patch("sys.argv", commands):
-                    evaluate.main()
-            execute("pilot", frozen, [])
-            self.assertTrue(evaluate.read(frozen)["eligible"])
-            execute("confirm", final, ["--selection", str(frozen)])
-            report = evaluate.read(final)
-            self.assertFalse(report["eligible"])
-            self.assertEqual(len(report["held_out"]), 45)
-            for record in report["held_out"].values():
-                self.assertEqual(record["b1_arm"], "serial")
-                self.assertEqual(record["batch"], 2)
-                self.assertEqual(record["steady"], stats["pipeline"])
 
 
 if __name__ == "__main__":

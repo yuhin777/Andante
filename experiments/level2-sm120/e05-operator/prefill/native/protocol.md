@@ -17,8 +17,14 @@ request appends 1,024 causal BF16 hidden rows at one synthetic layer.
 Keep projection parameters identical across requests and vary histories.
 Record seed, prepared operands, weights, ID lists, mappings, BF16 outputs,
 required LSE and their hashes. Store the first request's ID array and all
-request hashes. Use only matched inputs within a board. Verify the actual
-index and MLA kernel names with a separate profiler replay.
+request hashes. Use only matched inputs within a board. Capture CUDA
+launches on a separate serial replay of request zero. The [dispatch
+check](dispatch.py) retains repeated names, validates the workload's backend,
+and checks the full multiset of index and attention launches. Kimi uses
+three calls on 32 heads each. Each other workload uses one MLA call.
+The serial dispatch trace and the consumer-only trace in the pressure
+study apply to their own replays. Neither directly traces every timed
+pipeline execution or the joint NCU ranges.
 
 | Quantity | Start | End and units |
 | --- | --- | --- |
@@ -53,6 +59,34 @@ confirm B=1 as well as the chosen common B. Verify layer contract, weights
 and actual dispatch against development. Recompute sparse-path results for
 the frozen finite candidate. Do not select a faster holdout arm afterwards.
 
+## Lock the experiment before confirmation
+
+Each pilot and confirmation job inventories its raw files at completion.
+Both the confirmation launcher (including `--plan`) and the final evaluator
+rebuild the pilot from its original folder. They check the ordered job
+commands, device, pins, raw-file hashes, batch ladder, pool size, capacity
+stop and paired windows. They recompute the common B, the plateau flag,
+both policies and the B=1 evidence used for the finite choice. The complete
+regenerated JSON must match the saved selection byte for byte. Preserve
+the phase stamp, all raw files and the original selection without reformatting.
+The final evaluator also checks the selection digest recorded at launch.
+
+Keep a separate read-only copy of the pilot, manifest and selection before
+running confirmation. Compare both the original stamp and selection digest
+against that copy before reporting. File hashes detect mismatches against
+the archived evidence. They cannot authenticate a wholesale replacement of
+the evidence and its hash list.
+
+The evaluator checks actual `inputs_sha256` and `hidden_sha256` values
+for every resident request, including nonzero slots and the spare. It
+rejects reuse within a cell or across any two offsets, including two
+holdouts. Within one offset, equal hidden vectors across context lengths
+and across GLM and ERNIE are intentional. Weights stay fixed per workload
+across lengths and offsets. Both native arms reuse the same fixtures.
+Pressure diagnostics reuse the pilot's first request. An input digest
+cannot prove statistical independence of a generator. Report the scope
+as disjoint synthetic fixtures from the same generation procedure.
+
 ## Replacement, capacity and stability
 
 Ticket `i` owns slot `i % B` and uses prefix `i % (B+1)`. Completion of
@@ -67,7 +101,7 @@ population and a continuously busy GPU need additional evidence.
 
 | Stage | Offsets | Active requests | Pairs | Warm completion epochs | Nested windows in epochs |
 | --- | --- | --- | ---: | ---: | --- |
-| Functional | 0, 100000 | 1 and 2 in the integrated check | 2 | 1 | 1 and 2 |
+| Functional | 0, 100000, 110000, 120000 | 1 and 2 in the integrated check | 2 | 1 | 1 and 2 |
 | Pilot | 0 | 1, 2, 4, 8, 16, 32 up to capacity | 5 | 2 | 4 and 8 |
 | Confirmation | 200000, 300000, 400000 | 1 and the frozen common B | 21 | 2 | 8 and 32 |
 
@@ -114,15 +148,25 @@ python3 -B "$b/suite.py" run --output "$RUN/plan" --phase pilot --plan --uuid PL
 ```
 
 On the RTX 5080 run the following with a fresh output directory.
-`--quick` reduces only the counter roster to the full seven-arm locality
-control. Omit it for all 28 ranges. Check mode discards timing targets.
-The dry confirmation uses the development offset and 2B prefixes.
+The three development offsets exercise the confirmation gates for all
+five workloads at 128 Ki with 2B prefixes. The functional pilot uses all
+15 cells with B+1 prefixes. No timing targets or eligible policies are
+exported. CPU negative controls cover the full confirmation roster.
+Add `--quick` to the counter command to run only the seven locality arms.
 
 ```sh
-for phase in smoke pilot confirm pressure counters; do
-  python -u -B "$b/suite.py" run --output "$RUN/check" --phase "$phase" --check --max-b 2 --quick
-done
-python -B "$b/evaluate.py" --root "$RUN/check" --phase pilot --out "$RUN/check-report.json"
+set -euo pipefail
+o="$RUN/check"
+python -u -B "$b/suite.py" run --output "$o" --phase smoke --check
+python -u -B "$b/suite.py" run --output "$o" --phase pilot --check --max-b 2
+python -B "$b/evaluate.py" --root "$o" --phase pilot --out "$o/check-report.json"
+python -u -B "$b/suite.py" run --output "$o" --phase confirm --check --selection "$o/check-report.json"
+python -B "$b/evaluate.py" --root "$o" --phase confirm --selection "$o/check-report.json" \
+  --out "$o/check-confirm.json"
+python -u -B "$b/suite.py" run --output "$o" --phase pressure --check
+python -u -B "$b/suite.py" run --output "$o" --phase counters --check
+python -B "$b/audit_pressure.py" --root "$o" --bundle "$b" --pilot "$o/check-report.json" \
+  --out "$o/check-pressure.json"
 ```
 
 ## Designated RTX 5090 session
@@ -146,10 +190,14 @@ nvidia-smi -i "$EXPECTED_UUID" -q > "$o/board-start.txt"
 python -u -B "$b/suite.py" run --output "$o" --phase smoke --uuid "$EXPECTED_UUID"
 python -u -B "$b/suite.py" run --output "$o" --phase pilot --uuid "$EXPECTED_UUID"
 python -B "$b/evaluate.py" --root "$o" --phase pilot --out "$o/selection.json"
+(cd "$o" && sha256sum pilot.json selection.json > pilot.sha256)
+python -B "$b/remaining.py" --root "$o" --pilot "$o/selection.json" > "$o/remaining.json"
 python -u -B "$b/benchmark.py" --tier pilot --uuid "$EXPECTED_UUID" --counts 1 2 \
   --context 131072 --spare double --offset 0 --output "$o/pool-sensitivity"
 python -u -B "$b/suite.py" run --output "$o" --phase pressure --uuid "$EXPECTED_UUID"
 python -u -B "$b/suite.py" run --output "$o" --phase counters --uuid "$EXPECTED_UUID"
+python -B "$b/audit_pressure.py" --root "$o" --bundle "$b" --pilot "$o/selection.json" \
+  --out "$o/pressure-audit.json"
 ```
 
 Compare B=2 at 128 Ki with three versus four prefixes, preserving the
@@ -174,7 +222,6 @@ The same command accepts `check-report.json` instead of `selection.json`
 with `o` pointing to functional outputs. It then writes only a join audit.
 
 ```sh
-python3 -B "$native/remaining.py" --root "$o" --pilot "$o/selection.json"
 python3 -B "$e/recheck.py" --root "$o" --pilot "$o/selection.json" --bundle "$b" \
   --calibration "$CALIBRATION" --workers 4 --out "$RUN/recheck"
 ```
@@ -186,8 +233,10 @@ Verify the remaining time against the pilot-based budget. Keep the same
 board and bundle. On the designated machine use its original `o` and `b`.
 
 ```sh
+(cd "$o" && sha256sum -c pilot.sha256)
 python -u -B "$b/suite.py" run --output "$o" --phase confirm --uuid "$EXPECTED_UUID" \
   --selection "$o/selection.json"
+(cd "$o" && sha256sum -c pilot.sha256)
 python -B "$b/evaluate.py" --root "$o" --phase confirm --selection "$o/selection.json" \
   --out "$o/confirmation.json"
 nvidia-smi -i "$EXPECTED_UUID" -q > "$o/board-end.txt"

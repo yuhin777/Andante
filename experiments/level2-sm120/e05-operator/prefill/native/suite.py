@@ -11,13 +11,15 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
-FILES = ("benchmark.py", "operator_input.py", "convert.py", "pressure.py", "pressure_panel.py",
-         "pressure_ncu.py", "suite.py", "evaluate.py", "active.py", "layout.py")
+FILES = ("benchmark.py", "operator_input.py", "convert.py", "dispatch.py", "pressure.py", "pressure_panel.py",
+         "pressure_ncu.py", "suite.py", "evaluate.py", "audit_pressure.py", "remaining.py",
+         "active.py", "layout.py")
 LENGTHS = (131072, 262144, 524288)
 MODELS = ("csa", "glm", "ernie", "kimi", "mistral")
 SENSITIVE = tuple((m, n) for m in ("mistral", "kimi", "ernie") for n in LENGTHS
                   if m != "ernie" or n != 524288)
 OFFSETS = (200000, 300000, 400000)
+CHECK_OFFSETS = (100000, 110000, 120000)
 PHASES = ("smoke", "pilot", "pressure", "counters", "confirm")
 
 
@@ -74,9 +76,10 @@ def jobs(phase, check, uuid, selection=None, *, max_b=32, quick=False):
                                         "--workload", m, "--context", str(n), "--rows", "1024", *arms]
     elif phase == "confirm":
         if check:
-            yield "test-replacement", ["benchmark.py", "--tier", "check", "--spare", "double",
-                                       "--offset", "100000", "--counts", "1", "2",
-                                       "--context", "131072"]
+            for offset in CHECK_OFFSETS:
+                yield f"confirm/{offset}/131072", [
+                    "benchmark.py", "--tier", "check", "--spare", "double",
+                    "--offset", str(offset), "--counts", "1", "2", "--context", "131072"]
         else:
             if not selection or selection["eligible"] is not True or selection["uuid"] != uuid:
                 raise ValueError("Confirmation requires a valid pilot on the selected board")
@@ -107,9 +110,13 @@ def run(args):
     if root.is_relative_to(ROOT):
         raise ValueError("Store outputs outside the immutable bundle")
     manifest = validate(ROOT)
-    selection = json.loads(args.selection.read_bytes()) if args.selection else None
-    if selection and selection["bundle_sha256"] != manifest:
-        raise ValueError("Selection and runner digests differ")
+    selection = selection_hash = None
+    if args.phase == "confirm":
+        # Check raw evidence before even planning a confirmation or touching CUDA.
+        from evaluate import locked_pilot
+        selection, selection_hash = locked_pilot(root, ROOT, args.selection, args.uuid, args.check)
+    elif args.selection:
+        raise ValueError("Selection is only used for confirmation")
     calls = list(jobs(args.phase, args.check, args.uuid, selection, max_b=args.max_b, quick=args.quick))
     if args.plan:
         print(json.dumps(calls, indent=2))
@@ -119,7 +126,7 @@ def run(args):
     root.mkdir(parents=True, exist_ok=True)
     stamp = root / (args.phase + ".json")
     record = dict(phase=args.phase, check=args.check, uuid=args.uuid, bundle_sha256=manifest,
-                  selection_sha256=digest(args.selection) if selection else None, jobs=[])
+                  max_b=args.max_b, selection_sha256=selection_hash, jobs=[])
     with stamp.open("x") as f:
         json.dump(record, f)
     for name, command in calls:
@@ -134,6 +141,8 @@ def run(args):
         print("Running", name, flush=True)
         result = subprocess.run(cmd, cwd=ROOT, env={**os.environ, "PYTHONNOUSERSITE": "1"})
         job.update(returncode=result.returncode, wall_s=time.monotonic() - begin)
+        if result.returncode == 0 and args.phase in ("pilot", "confirm"):
+            job["files"] = inventory(dest)
         counters = dest / "counters.json"
         if counters.exists():
             job["status"] = json.loads(counters.read_bytes())["status"]

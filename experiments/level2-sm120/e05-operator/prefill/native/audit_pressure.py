@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from evaluate import band, norm, read, require, valid
+from dispatch import attention, dispatch
+from evaluate import band, campaign, encode, norm, read, require, valid
 import pressure
 from pressure_ncu import parse_range
 from suite import SENSITIVE, digest, validate
@@ -31,12 +32,6 @@ def addresses(raw, model, n):
     if sys.byteorder != "little":
         mapped.byteswap()
     return mapped.tobytes()
-
-
-def symbols(names):
-    values = sorted({k for k in names if "mla" in k.lower()})
-    require(values, "No native attention symbol")
-    return values
 
 
 def timings(record):
@@ -70,7 +65,7 @@ def counters(folder, record, expected):
         trace = read(file)
         require(trace["arms"] == [arm] and norm(trace["device"]["uuid"]) ==
                 norm(record["device"]["uuid"]), "Counter identity")
-        for k in ("source_hashes", "mode", "weights_sha256", "inputs_sha256", "ids_sha256",
+        for k in ("source_hashes", "mode", "backend", "weights_sha256", "inputs_sha256", "ids_sha256",
                   "support_sha256", "output_sha256", "key_sha256", "checksum_sha256", "ctas"):
             require(trace[k] == record[k], f"Counter mismatch {file} {k}")
         raw = parse_range((folder / (arm+".csv")).read_text())
@@ -85,12 +80,13 @@ def counters(folder, record, expected):
 
 def audit(root, bundle, pilot):
     seal = validate(bundle)
+    require(encode(pilot) == encode(campaign(root, bundle, "pilot")), "Modified pilot report")
     stamp = read(root / "pressure.json")
     require(stamp["bundle_sha256"] == pilot["bundle_sha256"] == seal and
             stamp["check"] == pilot["check"] and pilot["phase"] == "pilot" and
             [j["returncode"] for j in stamp["jobs"]] == [0], "Inconsistent phases")
     pins = read(bundle / "package4/sources.json")
-    for name in ("pressure.py", "pressure_panel.py", "operator_input.py"):
+    for name in ("pressure.py", "pressure_panel.py", "operator_input.py", "dispatch.py"):
         pins[name] = digest(bundle / name)
     report = dict(check=pilot["check"], uuid=pilot["uuid"], bundle_sha256=seal, cells={})
     if (root / "counters.json").exists():
@@ -106,7 +102,8 @@ def audit(root, bundle, pilot):
         raw = (p / "first.i32").read_bytes()
         require(sha256(raw).hexdigest() == ref["ids_sha256"], "Changed pilot IDs")
         support = addresses(raw, m, n)
-        dispatch = symbols(run["dispatch"]["kernels"])
+        require(dispatch(run) == pilot["records"][f"0/{n}"][m]["dispatch"], "Pilot dispatch changed")
+        expected_calls = attention(m, ref["validation"]["backend"], run["dispatch"]["kernels"])
         for q in (1024, 128):
             label = f"{m}-{n}-q{q}"
             path = root / "pressure" / label
@@ -122,10 +119,12 @@ def audit(root, bundle, pilot):
                     sha256(raw[-q*2048*4:]).hexdigest() == x["ids_sha256"], "Wrong rows")
             require(sha256(support[-q*(len(support)//1024):]).hexdigest() == x["support_sha256"]
                     == digest(path / "support.i32"), "KV addresses changed")
-            same = symbols(x["consumer_kernels"]) == dispatch
+            calls = attention(m, x["backend"], x["consumer_kernels"])
+            same = calls == expected_calls
             require(q < 1024 or same and x["output_sha256"] == ref["output_sha256"],
                     "Full consumer differs from pilot")
-            cell = dict(same_dispatch=same, support_sha256=x["support_sha256"],
+            cell = dict(same_dispatch=same, attention_calls=len(calls),
+                        support_sha256=x["support_sha256"],
                         scan_offer_B=x["scan_payload_bytes"], kv_repeated_B=x["kv_repeated_bytes"],
                         **timings(x))
             if q == 1024:

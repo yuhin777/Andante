@@ -15,6 +15,8 @@ from pathlib import Path
 import sys
 import time
 
+import dispatch as kernels
+
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "package4"))
 
@@ -44,7 +46,8 @@ def check_args(args):
         raise ValueError("Only confirmation can use the three reserved offsets")
     if args.tier != "check" and not args.uuid:
         raise ValueError("A physical target UUID is required")
-    if args.offset not in (0, 100000, *HOLDOUT):
+    if args.offset not in (0, 100000, *HOLDOUT) and not (
+            args.tier == "check" and args.offset in (110000, 120000)):
         raise ValueError("Use a declared seed range")
 
 
@@ -67,6 +70,8 @@ class Request:
 
         self.op = op = make_request(torch, name, length, seed)
         self.record = dict(op.record)
+        if name == "csa":
+            self.record["validation"]["backend"] = kernels.BACKENDS["csa"]
         if self.record["seed"] != seed or len(op.results[0]) != capture.ROWS:
             raise ValueError("Fixture identity or suffix mismatch")
         self.reference = digest(*op.results)
@@ -236,7 +241,7 @@ def dispatch(torch, r):
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
             r.serial.replay()
             torch.cuda.synchronize()
-        names = sorted({e.name for e in prof.events() if str(e.device_type).endswith("CUDA")})
+        names = [e.name for e in prof.events() if str(e.device_type).endswith("CUDA")]
     except (RuntimeError, AssertionError) as err:
         torch.cuda.synchronize()
         return dict(status="unavailable", reason=str(err))
@@ -299,6 +304,7 @@ def sweep(torch, args, name, length, directory, device, sources):
     if pool:
         record["conversion"] = conversion_control(torch, pool[0].op, args.tier)
         record["dispatch"] = dispatch(torch, pool[0])
+        kernels.dispatch(record)
     record.update(wall_s=time.monotonic() - start, resident_increment=resident, peak_increment=peak)
     save(directory / "run.json", record)
     if not runs:
@@ -319,7 +325,7 @@ def main():
     args = cli.parse_args()
     check_args(args)
     sources = capture.sources()
-    for name in ("benchmark.py", "operator_input.py", "convert.py"):
+    for name in ("benchmark.py", "operator_input.py", "convert.py", "dispatch.py"):
         sources[name] = sha(ROOT / name)
     import torch
     if torch.cuda.device_count() != 1:
