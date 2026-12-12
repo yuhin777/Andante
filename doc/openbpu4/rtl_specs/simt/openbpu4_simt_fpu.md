@@ -79,7 +79,7 @@ instruction can now fetch during the producer's last cycle and observe the
 write on its next execute edge. The no-stall dependency gap stays `L+4`.
 An independent instruction can issue at `e+2` if granted. An isolated
 dependency chain and an eight-chain stream therefore have very different
-costs in the [operator model](../../../andante-openbpu4/analysis.md#scalar-service).
+costs in the [native row kernel](../../sparse-attention.md#native-row-kernel).
 
 | Edge relative to issue of A | 0 | 1 | 2 | 3 | … | 12 | 13 | 14 | 15 | 16 | 17 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

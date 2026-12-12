@@ -1,12 +1,24 @@
 # openbpu4_idx_reduce
 
-## Description
+## Revision 2
+
+Use the existing [FP pipeline](#fp32-pipeline), [accumulator file](#shared-acc-array) and [ordered reduction](../../openbpu4/sparse-attention.md#bit-and-list-contract) at both head counts. Replace the fixed 64-head termination with the [issuer's latched last chunk](openbpu4_idx_issue.md#revision-2). The number of chunks in the timing tables below is H/P. For H=32 stop after four groups of eight heads. Waiting for eight such groups would hang, or read stale high banks from a previous job.
+
+On each returned chunk c use `lane(j)=(c*(P/2)+j) mod 4`. Initialize each lane from positive zero on its first visit **in every 16-key group**, carrying the sums across all of its head octets. Use the returned chunk number for its pair and add schedules. Release its high bank after the last even input. The final chunk alone triggers the three tree passes. Keep seven-edge capture and eight-edge operand reuse. No extra FPU, result bypass or dependency on the SIMT tag pool is required.
+
+Emit exactly `live` rank words at `t_last+103+t`, with an end marker only on the final live rank of the last group. Use the [reserved ingress](openbpu4_idx_select.md#revision-2) even if SMEM stalls. The reducer may not see backpressure after group start. Check finite live partials, final dots before ReLU, products, pairs, sums and tree results at capture. Preserve the raw fault and its metadata even when a concurrent higher-tier error cancels all writes. Completion at `t_last+119` is independent of the later ingress ACK.
+
+## Revision 1 implementation
+
+The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+
+### Description
 
 Each core reduces the [issue unit's](openbpu4_idx_issue.md) K64 responses across all `64` CSA heads, fusing weighted head pairs, summing them in the prescribed lane order and emitting a rank per live Key. The same implementation serves `DOT_P = 4` (Sim) and `2` (FPGA). The [arithmetic schedule](#csa-reduction) uses dedicated seven-stage FP32 pipelines. Neither the native warp FPU nor the K64 leaves perform the weighted reduction.
 
 The reducer stores the four per-Key running lane sums and three tree passes in a 64-word (`16 × 4`) FP32 FF accumulator file (`acc_arr_q[0:63]`). Keep the [nonfinite checks](#live-fault-checks) active for all due results, including the edge that triggers an abort.
 
-See [Andante-OpenBPU4 architecture](../proposal.md), [instruction and kernel ABI](../supported_instructions.md), and [common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
+See [Andante-OpenBPU4 architecture](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md), [instruction and kernel ABI](../revision-1.md), and [common protocol](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#common-protocol).
 
 <a id="reduce-ports"></a>
 
@@ -48,7 +60,7 @@ flowchart LR
     RANK -->|"csa_rank_wr_valid_o / data_o"| SEL["openbpu4_idx_select"]
 ```
 
-## Functionality
+### Functionality
 
 Pass `DOT_P` (4 for Sim and 2 for FPGA) from the parent. Use local constants `PAIR_LANES = DOT_P / 2` (`2` for Sim, `1` for FPGA), `LAST_CHUNK = (DOT_P == 4) ? 5'd15 : 5'd31` (`16` / `32` chunks), `SUM_END = (DOT_P == 4) ? 7'd55 : 7'd39`, and `FP_LAT = 7` (`II = 1`, input accepted at `s`, captured at `s + 7`, reusable at `s + 8`). All packed structs order fields high-to-low with index `0` in low bits.
 
@@ -68,7 +80,7 @@ On `job_init_valid`, latch `last_group_q[15:0] = (job_cfg.total_groups == 16'd0)
 
 ### CSA fused reduction, pipeline timing, and hazard proofs
 
-A group covers 64 heads in `G = 64 / DOT_P` chunks and 1 to 16 live Keys. Always schedule all 16 Key positions. On a high return write the addressed bank and Key, replacing each masked datum with positive zero. A padding Key has no numeric checks or rank write. Masking never shortens the schedule. The [score definition](../proposal.md#3-score-and-selection-semantics) fixes the order of binary32 operations.
+A group covers 64 heads in `G = 64 / DOT_P` chunks and 1 to 16 live Keys. Always schedule all 16 Key positions. On a high return write the addressed bank and Key, replacing each masked datum with positive zero. A padding Key has no numeric checks or rank write. Masking never shortens the schedule. The [score definition](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md#3-score-and-selection-semantics) fixes the order of binary32 operations.
 
 <a id="fp32-pipeline"></a>
 
@@ -90,7 +102,7 @@ For FP32 the leaf computes `MUL_LATENCY = LATENCY − (1 + 1 + 1 + 1 + 2)` and r
 
 Tie `enable=1`. Drive `reset = !rst_n || cta_clear` and assert `mask` only for an uncancelled launch. Advance a seven-stage valid and destination pipeline every edge, including bubbles. All pair lanes share a launch and destination Key. Carry MUL versus MADD and the Key for that pipeline, and the six-bit physical destination for ADD. The leaf has no response handshake. An input sampled at `s` advances through the seven registers on `s..s+6`. Sample `result` with its delayed tag and valid at `s+7`, then read the destination FF from `s+8`. New operands may launch at `s+1`. Never infer validity from retained payload or gate a due result with the current input mask.
 
-The seven source-level register widths are `101, 48+53, 123, 78, 70, 105, 37` bits, including operation metadata and flags. Each leaf also has seven mask bits, giving `615+7=622` bits before constant propagation or mapping into DSP registers. This excludes the external valid and destination pipelines. The ADD operand fixed at 1.0 permits multiplier simplification. See the [resource estimates](../verification.md#2-u250-implementation-prediction) for assumptions to check in synthesis.
+The seven source-level register widths are `101, 48+53, 123, 78, 70, 105, 37` bits, including operation metadata and flags. Each leaf also has seven mask bits, giving `615+7=622` bits before constant propagation or mapping into DSP registers. This excludes the external valid and destination pipelines. The ADD operand fixed at 1.0 permits multiplier simplification. See the [resource estimates](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/verification.md#2-u250-implementation-prediction) for assumptions to check in synthesis.
 
 #### Storage and ownership
 
@@ -129,7 +141,7 @@ At `t_last + 103 + k`, read the registered score and present one rank iff `k < a
 2. **Odd products.** Key `k` is readable at `t_c+8+k` and consumed at `t_c+16+k`. The last read at `t_c+31` precedes the earliest next write at `t_c+39`.
 3. **Fused terms.** Key `k` becomes readable at `t_c+24+k`, exactly when pair 0 needs it. Pair 1 reads at `t_c+40+k`. The next chunk writes this Key no earlier than `t_c+55+k`. At minimum spacing, offset 55 reads Key 15 of the old chunk and writes Key 0 of the new chunk. A whole-array write enable would corrupt the remaining data. With two dot lanes there is only pair 0.
 4. **Lane sums.** The next adder sequence begins no earlier than `t_c+56`. A given lane and Key is revisited after at least 64 edges for four lanes or 128 for two. Concurrent adder read and write within a pass differ by seven Keys. Across consecutive pair passes they target distinct lanes. Even with a variable gap, the next chunk accesses a different lane set. The last capture at offset 62 (46 for two lanes) is readable before or on the first tree input at 63.
-5. **Group timing.** With the group start at relative edge `−1`, the first fire is at 10, the last at `9+32G`, and `t_last = 15+32G`. Completion at `134+32G` permits the next start at `135+32G` if all [start conditions](openbpu4_idx_ctrl.md#job-fsm) hold. This is `136+32G` start-to-start, 648 or 1,160 cycles. The [planning budget](../analysis.md) adds two cycles. Never insert them in hardware.
+5. **Group timing.** With the group start at relative edge `−1`, the first fire is at 10, the last at `9+32G`, and `t_last = 15+32G`. Completion at `134+32G` permits the next start at `135+32G` if all [start conditions](openbpu4_idx_ctrl.md#job-fsm) hold. This is `136+32G` start-to-start, 648 or 1,160 cycles. The [planning budget](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/analysis.md) adds two cycles. Never insert them in hardware.
 
 <a id="shared-acc-array"></a>
 
@@ -143,7 +155,7 @@ Each tree pass finishes reading a Key before overwriting its dead input seven ed
 
 ### Live numeric error checks (`ERR_IDX_DATA`)
 
-Live scale (`0`, `1`) and weight (`2`) faults are checked on active-chunk consumption inside `openbpu4_idx_issue`. `openbpu4_idx_reduce` checks **live `dot` (`3'd3`) and `reduction` (`3'd4`) outputs on capture**, completely **independent of `abort_i`**, and outputs `reduce_num_fault_o` combinationally on the capture edge so `openbpu4_idx_ctrl` latches `{cookie:32, group:16, lane:6, field:3}` (`57` bits) outside local reset on the first detection edge and suppresses all publication/retirement on that edge (see [Andante-OpenBPU4 §7](../proposal.md#drain)):
+Live scale (`0`, `1`) and weight (`2`) faults are checked on active-chunk consumption inside `openbpu4_idx_issue`. `openbpu4_idx_reduce` checks **live `dot` (`3'd3`) and `reduction` (`3'd4`) outputs on capture**, completely **independent of `abort_i`**, and outputs `reduce_num_fault_o` combinationally on the capture edge so `openbpu4_idx_ctrl` latches `{cookie:32, group:16, lane:6, field:3}` (`57` bits) outside local reset on the first detection edge and suppresses all publication/retirement on that edge (see [drain and failure](https://github.com/yuhin777/Andante/blob/905e720f98ff46be1ee2c2df4f1990d2a56fd424/doc/andante-openbpu4/proposal.md#drain)):
 
 | `field` | Checked event (on capture edge) | Live guard | Trigger condition | Exported `lane[5:0]` |
 |---|---|---|---|---|
@@ -165,6 +177,6 @@ Live scale (`0`, `1`) and weight (`2`) faults are checked on active-chunk consum
   4. **CSA and cadence.** Require exactly `group_q.live` ordered rank writes from `t_last + 103` and completion and slot release at `t_last + 119`. Check start intervals of `136 + 32*G` only with uninterrupted issue from `rel 10`, `l + 5` returns and all successor start conditions met at `e + 1`.
   5. **Drain and faults.** Require `cta_clear |-> reduce_drained_o`. On every live nonfinite due event, assert the winning fault on that edge even on abort. On `!rst_n || cta_clear`, assert no completion, release, rank pulse or pipeline launch (`mf_launch`, `add_launch`). Internal leaf payload registers may retain or advance invalid data under reset. Assert that every arithmetic capture matches a launch seven edges earlier without an intervening reset, and that bubbles never publish stale payloads.
 
-## Submodules
+### Submodules
 
 Instantiate `DOT_P/2 + 1` [FP32 Vortex leaves](#fp32-pipeline). The accumulator file, schedule, validity tracking and fault logic are local to the reducer.

@@ -9,7 +9,7 @@ Per-core non-blocking `CUSTOM-2` (`opcode = 0x5b`, `funct7 = 0, 1`) command rout
 | `clk` | Input | `1` bit | Core clock / reset | Rising edge samples `req_q`, `rsp_hold_q`, round-robin cursors, park state, and `cta_clear_o`. |
 | `rst_n` | Input | `1` bit | Core clock / reset | Active-low synchronous reset; clears ingress/egress buffers, cursors, park bits, and drain FSM. |
 | `ddr_bytes_i` | Input | `64` bits | [Cluster top](openbpu4_cluster_top.md#memory-map) | Level (`>= 16 MiB`, up to `4 GiB`). Checked on `DXA_DESC` 65-bit DDR aperture validation. |
-| `req[8]` | Input | [custom2_req_t](#router-types) (`147` bits) | `openbpu4_simt_core` EXU | Transfer on `req[w].fire` (`ready = !req_q[w].valid && !cta_closing_q`). Per-warp `funct7 = 0, 1` command. |
+| `req[8]` | Input | [custom2_req_t](#router-types) (`148` bits) | `openbpu4_simt_core` EXU | Transfer on `req[w].fire`. One native command or an enabled submit. See [eligibility](#admission-order). |
 | `rsp[8]` | Output | [custom2_sync_rsp_t](#router-types) (`42` bits) | `openbpu4_simt_core` WBU | Transfer on `rsp[w].fire`. Stable decision (`{wid, rd, is_async_win, park_warp, status}`). `park_warp` records admission history. |
 | `warp_waiting_o` | Output | `8` bits (`[7:0]`) | `openbpu4_simt_core` scheduler | Registered condition wait (`bar_warp_waiting_i` OR `drain_wait_active`). SIMT also gates issue on pending retirement. |
 | `warp_woke_o` | Output | `8` bits (`[7:0]`) | `openbpu4_simt_core` scheduler | One-cycle pulse (`bar_warp_woke_i` OR `drain_woke`) captured by SIMT even under response backpressure. |
@@ -47,7 +47,7 @@ Per-core non-blocking `CUSTOM-2` (`opcode = 0x5b`, `funct7 = 0, 1`) command rout
 
 ```mermaid
 flowchart LR
-    REQ["req[0..7] (147b)"] --> REQQ["8x req_q[w]"]
+    REQ["req[0..7] (148b)"] --> REQQ["8x req_q[w]"]
     REQQ --> S1["Step 1: Static legality & bounds"]
     REQQ --> S2["Step 2: win_active / mma_blocks_win / cap"]
     REQQ --> S3["Step 3: valid_q / descriptor / arrival and byte budgets"]
@@ -71,12 +71,12 @@ The packed interface fields appear from high to low.
 
 | Type | Fields (high to low) | Bit counts | Total bits |
 | --- | --- | --- | ---: |
-| `custom2_req_t` | `funct7_bit` (`instr[25]`), `funct3`, `rd`, `simt_mask`, `rs1_uniform`, `rs2_uniform`, `rs1`, `rs2` | `1`, `3`, `5`, `8`, `1`, `1`, `64`, `64` | `147` |
+| `custom2_req_t` | `funct7_lo` (`instr[26:25]`), `funct3`, `rd`, `simt_mask`, `rs1_uniform`, `rs2_uniform`, `rs1`, `rs2` | `2`, `3`, `5`, `8`, `1`, `1`, `64`, `64` | `148` |
 | `custom2_sync_rsp_t` | `wid`, `rd`, `is_async_win`, `park_warp`, `status` | `3`, `5`, `1`, `1`, `32` | `42` |
 
 Each response describes the decision on the selected command edge. The wait and fence values below assume legal operands. Rejection always returns `(0, 0, UINT32_MAX)` without parking.
 
-| `funct7_bit` | `funct3` | Instruction | Target domain | Legal `rsp` (`is_async_win`, `park_warp`, `status`) |
+| `funct7_lo` | `funct3` | Instruction | Target domain | Legal `rsp` (`is_async_win`, `park_warp`, `status`) |
 | ---: | ---: | --- | --- | --- |
 | `0` | `0` | `MMA` | [TC MMA engine](../tensor_core/openbpu4_tc_mma_engine.md) | `(0, 0, 32'd0)` on admission; `(0, 0, UINT32_MAX)` on rejection |
 | `0` | `1` | `MMA_COMMIT` | [TC commit tracker](../tensor_core/openbpu4_tc_commit_tracker.md) | `(0, 0, 32'd0)` on snapshot; `(0, 0, UINT32_MAX)` on rejection |
@@ -99,7 +99,9 @@ Each response describes the decision on the selected command edge. The wait and 
 
 ### Non-blocking round-robin arbitration and strict 3-step check order
 
-Each warp has one input register `req_q[w]` and one response register `rsp_hold_q[w]`. The router drives `req[w].ready = !req_q[w].valid && !cta_closing_q` and captures the request on `req[w].fire`. On selection, consume the request once and present `rsp[w].valid` and the decision independently of WBU readiness. If the response stalls, capture the entire payload and hold it unchanged until `rsp[w].fire`. Block reselection of that warp while its response is held. A delayed handshake cannot repeat any command effect.
+The [shared package](../../../../rtl/openbpu4/baseline/openbpu4_pkg.sv) carries two function bits in both configurations. Decode the native table only when `funct7_lo[1]=0`. Otherwise the enabled, validated `{3,0}` submit would alias `BAR_INIT`. A selected static failure returns rejection immediately. A well-formed submit reserves a probe, releases arbitration during validation and competes a second time for the decision. Recheck the slot and parity then. See [submission](../../../andante-openbpu4/supported_instructions.md#submit). The following single-visit dispatch rules describe native commands.
+
+Each warp has one input register `req_q[w]` and one response register `rsp_hold_q[w]`. The router drives `req[w].ready = !req_q[w].valid && !cta_closing_q && !(ENABLE_IDX && (owns_probe[w] || rsp_hold_valid[w]))` and captures the request on `req[w].fire`. On selection, consume the request once and present `rsp[w].valid` and the decision independently of WBU readiness. If the response stalls, capture the entire payload and hold it unchanged until `rsp[w].fire`. Block reselection of that warp while its response is held. A delayed handshake cannot repeat any command effect.
 
 The [SIMT interlocks](../simt/openbpu4_simt_fpu.md#dependencies-and-progress) include FP-to-X producers of either command operand and of any nonzero status destination. A response can transfer while FP owns the integer write port. SIMT retains the status until the command wins a writeback grant.
 
@@ -166,6 +168,8 @@ For the evaluated instruction on warp `w`, checks execute strictly in order **St
 
 ### Drain controller (`WAIT_*`, `FENCE.*`, and `END_WARP -> cta_clear`)
 
+Reject a bound DXA to a locked slot before capacity arbitration. A lock also disables `bar_can_arrive_i` and blocks barrier mutations. Tests and waits still use the [ordinary parity rules](../barrier/openbpu4_barrier_unit.md#phase-wait).
+
 1. **Condition tracking at admission.** On selection of a legal drain command, sample the condition below. An already satisfied condition returns `park_warp = 0`. Otherwise return `park_warp = 1` and record the kind in `drain_wait_q[w]` on this edge, even if WBU stalls. Each legal drain command returns status zero. For `PHASE_WAIT`, the [barrier](../barrier/openbpu4_barrier_unit.md#phase-wait) owns the waiter and tests post-update parity on admission.
 
    | Command | Condition for completion |
@@ -185,7 +189,7 @@ For the evaluated instruction on warp `w`, checks execute strictly in order **St
    When `openbpu4_simt_core` asserts `cta_close_req_i` on the final warp's `END_WARP`:
    - `cta_closing_q <= 1'b1` blocks new `req[w]` admissions (`req[w].ready = 0`).
    - Wait until **all** core queues, buffers, and fabrics report drained:
-     `all_drained = (req_valid_vec == 8'h00) && (rsp_hold_valid_vec == 8'h00) && !mma_any_live_i && !commit_any_live_i && dxa_drained_i && win_drained_i && bar_drained_i && smem_drained_i && tmem_drained_i && (drain_wait_active == 8'h00)`.
+     `all_drained = (req_valid_vec == 8'h00) && (rsp_hold_valid_vec == 8'h00) && !mma_any_live_i && !commit_any_live_i && dxa_drained_i && win_drained_i && bar_drained_i && smem_drained_i && tmem_drained_i && (drain_wait_active == 8'h00) && (!ENABLE_IDX || (!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i))`.
    - On edge `e` with `cta_closing_q && all_drained`, the router clears `cta_closing_q` and registers `cta_clear_o` and `cta_close_ack_o` high for one cycle. The CTA remains active and the previous snapshot stays visible.
    - On edge `e + 1`, the core samples both pulses. The counters include the release event, publish the [per-CTA E14 snapshot](openbpu4_cluster_top.md#u250-wrapper) and clear the accumulator. SIMT releases the CTA and the async modules clear their CTA state. If a fault cancels the release on this edge, the release count and last snapshot stay unchanged.
 

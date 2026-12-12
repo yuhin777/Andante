@@ -1,4 +1,4 @@
-"""OpenBPU4 prepared-input predictions. See doc/andante-openbpu4/analysis.md."""
+"""Revision 1 CSA predictions. See doc/andante-openbpu4/model.md."""
 
 from functools import lru_cache
 
