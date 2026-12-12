@@ -9,11 +9,12 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | Repository content | Description |
 | --- | --- |
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for GPU profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
+| [Shared sparse-attention workloads](doc/workloads.md) | Cached-prefill shapes, numerical profiles, selection rules and attention outputs for Andante architectures. |
+| SM120 streaming indexer | [128 KiB MXFP4 datapath and fixed-run Top-K selection](doc/andante-sm120/datapath.md) and [tile submission, completion and attention scheduling](doc/andante-sm120/programming-model.md). |
 | [Andante-Vortex cluster indexer proposal](doc/andante-vortex/proposal.md) and [supported instructions](doc/andante-vortex/supported_instructions.md) | Two-core cluster organization, 32-lane D=128 MXFP4 indexer, two shared merge engines and logical-ID delivery, dual-core broadcast rendezvous, and Vortex instruction encodings. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
 | [OpenBPU4 baseline RTL and build](integration/openbpu4/baseline/README.md), [proposal](doc/openbpu4/proposal.md), [supported instructions](doc/openbpu4/supported_instructions.md), and [module specifications](doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) | Four-core simulation and two-core Alveo U250 baseline clusters, eight-lane RV64 warps, M8 BF16/FP16/MXFP4 MMA, banked SMEM, decoupled DXA/commit barriers and [historical 32-lane prototype](integration/openbpu4/README.md). |
 | [Andante-OpenBPU4 Indexer](rtl/openbpu4/andante/), [build option](integration/openbpu4/baseline/README.md#andante-option) and [Indexer tests](test/openbpu4_andante/) | Set `ENABLE_IDX=1` to add per-core MSA and CSA selection. The Indexer shares K64 with native MMA. |
-| [MiniMax M3 workload acceptance](integration/vortex/msa/README.md) | Production RTL replay from MXFP4 block scores through software selection and BF16 attention. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
 | [Architecture model](model/README.md) | Portable prediction, workload adapters and shared hardware models for Level 2. |
@@ -73,7 +74,8 @@ Andante/
 │   └── level4-serving/
 │       └── e15-prefill-sensitivity/      # Prefill sparse attention share and TTFT/TPOT sensitivity
 ├── doc/
-│   ├── workloads.md                      # Shared workload descriptions
+│   ├── workloads.md                      # Shared sparse-attention workload specifications
+│   ├── andante-sm120/                    # SM120 indexer hardware and software specifications
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
 │   ├── andante-vortex/                   # Vortex-based Andante cluster indexer proposal and instruction interface
 │   ├── openbpu4/                         # Baseline cluster architecture, U250 target, eight-lane warp ISA, and RTL module specifications (rtl_specs/)
