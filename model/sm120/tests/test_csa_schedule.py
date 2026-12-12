@@ -27,7 +27,7 @@ from ..ir.lower import lower
 from ..ir.plan import PlanError, load_plan
 from ..predict import PREDICTION_SCHEMA, predict_plan
 from .engine_fixtures import make_profile
-from .fixtures import build_csa_spec, build_msa_short_spec
+from .fixtures import build_csa_spec
 from .reference_engine import run as ref_run
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -800,10 +800,21 @@ class TestCSABundleRoundTripAndValidation(unittest.TestCase):
                 CSAConsumerConfig(page_tokens=3)
 
             # Non-CSA bundle rejected by compile_csa_consumer_bundle.
-            msa_dir = root / "msa_bundle"
-            write_bundle(msa_dir, **build_msa_short_spec())
+            non_csa_dir = root / "non_csa_bundle"
+            write_bundle(
+                non_csa_dir,
+                workload="synthetic_other",
+                endpoint="consumer_only",
+                backend={"name": "synthetic", "revision": "test"},
+                source={"revision": "test", "driver": "synthetic", "command": "synthetic"},
+                device={"name": "synthetic", "sms": 1},
+                case={"rows": 1},
+                layout={},
+                stages=[],
+                arrays={},
+            )
             with self.assertRaises(CaptureError):
-                compile_csa_consumer_bundle(msa_dir, root / "msa_out")
+                compile_csa_consumer_bundle(non_csa_dir, root / "non_csa_out")
 
             # Mismatched bundle page_tokens rejected.
             csa_small_page = root / "csa_small_page"

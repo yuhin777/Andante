@@ -16,6 +16,8 @@ SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
 
 ## Andante option
 
+This build implements the existing CSA-only command. The [revision 2 target](../../../doc/andante-openbpu4/README.md) changes both the descriptor and SMEM reservations. Use revision 1 software with this RTL.
+
 Both builds use the same [source list](../../../rtl/openbpu4/baseline/files.f).
 The baseline directory contains the shared packages, SIMT and memory paths,
 Tensor Core and cluster wrappers. The sibling [Andante directory](../../../rtl/openbpu4/andante/)
@@ -24,7 +26,7 @@ descriptor control, fetch, issue, reduction and selection. The default
 `ENABLE_IDX=0` reads the same sources and instantiates no Indexer. Set
 `ENABLE_IDX=1` at the selected top to instantiate one per core.
 
-The [revision 1 contract](https://github.com/yuhin777/Andante/pull/43)
+The [revision 1 contract](../../../doc/andante-openbpu4/revision-1.md)
 defines submission, descriptor layout and the cycle model. The revision 1
 RV64 command uses `.insn r 0x5b, 0, 3`. A disabled core reports an illegal
 instruction. On an enabled core, inspect the uniform status before waiting.
@@ -34,8 +36,8 @@ A rejection returns `0xffffffff` and produces no arrival.
 Publish the aligned descriptor at `0x0800ff80` and execute `FENCE.ASYNC.SMEM`
 before submission. Reserve the two 2 KiB result buffers at `0x0800e000`
 and `0x0800e800`. The software consumer must finish with a result before
-reusing its destination. The [diagnostic kernel](msa/kernel.cpp) shows the
-phase join, row readback and BF16 consumer.
+reusing its destination. The [E12 CSA kernel](../../../experiments/level3-rtl/e12-kernel-performance/csa/)
+exercises the phase join, result readback and BF16 consumer.
 
 The Indexer can issue alongside K16. A native K64 offer always wins.
 Finite native bursts let a stalled IDX beat resume, while an unbounded
@@ -68,17 +70,15 @@ for idx in 0 1; do ENABLE_IDX=$idx test/openbpu4_baseline/run.sh pe-count; done
 | `fpga` | Run the two-core profile, the AXI4-Lite/preload bench and a memory-backed replay through the XRT pins. |
 | `u250` | Test the XRT pin adapter, stalled and consecutive CSR reads, launch rejection, preload, timeout, completion status and restart. |
 
-Enabled profiles repeat the native images before exercising diagnostic M3,
-then run [directed RV64 jobs](../../../test/openbpu4_andante/jobs.S)
-for MSA, CSA, masked tails, numeric faults, overlap, teardown, atomics and
+Enabled profiles repeat the native `smoke` image, then run [directed RV64 jobs](../../../test/openbpu4_andante/jobs.S)
+for CSA, masked tails, numeric faults, overlap, teardown, atomics and
 relaunch. [Indexer unit tests and the FP32 differential driver](../../../test/openbpu4_andante/)
 share the baseline regression entry point. The enabled build appends `/idx`
 to the build directory. Use
 `IDX_LONG=1 ENABLE_IDX=1 test/openbpu4_baseline/run.sh single` to include the
 131,072-Key CSA case. Pass `+idx-trace` to the cluster executable to trace the
 job admissions, Key replies, dot issues, selector boundaries, writes and
-arrivals of each hart. The E14 driver checks the accepted LD16 and ST16
-commands at every CTA release as well as the exported counters.
+arrivals of each hart.
 
 Run `test/openbpu4_baseline/synth.sh vivado` to elaborate both XRT settings
 and synthesize the complete two-lane Indexer out of context. The
@@ -104,9 +104,8 @@ The isolated SIMT and FPU targets use their full-width defaults. Use
 (with `u250/synth.xdc` applying `RAM_STYLE BLOCK` on `blackwell_banked_sram`
 for Vivado BRAM inference) for whole-device results.
 
-Each profile runs fault injection and recovery, an [eight-warp CTA followed
-by a fresh one-warp CTA](../../../test/openbpu4_baseline/smoke/smoke.S) and
-both [M3 cases](msa/README.md) with shared and independent pools. The driver
+Each profile runs fault injection and recovery and an [eight-warp CTA followed
+by a fresh one-warp CTA](../../../test/openbpu4_baseline/smoke/smoke.S). The driver
 applies AXI backpressure, returns reads out of order, checks per-core counters
 and compares all 16 MiB of DDR against the oracle, including untouched bytes.
 The smoke kernel checks single- and double-precision results and exception

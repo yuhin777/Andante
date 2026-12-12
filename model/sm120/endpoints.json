@@ -22,26 +22,6 @@
                           "begins": "Mapped local and compressed slots and their valid counts.",
                           "ends": "Attention output. The public call does not return the LSE."}
       }
-    },
-    "msa": {
-      "driver": "experiments/level1-rtx5090/control-minimax-msa/measure.py",
-      "stages": [
-        {"name": "score", "native": "flashinfer.msa_ops.msa_proxy_score_fp4", "reads": [], "writes": ["scores"]},
-        {"name": "select", "native": "flashinfer.msa_ops.msa_topk_select", "reads": ["scores", "visible"], "writes": ["ids"]},
-        {"name": "layout", "native": "torch permute and contiguous copy", "reads": ["ids"], "writes": ["q2k"]},
-        {"name": "attend", "native": "flashinfer.msa_ops.msa_sparse_attention", "reads": ["q2k"], "writes": ["union_blocks", "union_masks", "union_count", "out"],
-         "note": "Builds the tile union and runs BF16 attention in one call. Union construction belongs to the consumer."}
-      ],
-      "endpoints": {
-        "complete": {"first": null, "status": "unavailable",
-                     "reason": "The archived driver starts from packed NVFP4 index operands. Input preparation is not yet implemented."},
-        "index_to_output": {"first": "score", "status": "available",
-                            "begins": "Packed NVFP4 index operands and resident BF16 Q, K and V.",
-                            "ends": "Attention output. The driver labels this graph complete."},
-        "consumer_only": {"first": "attend", "status": "available",
-                          "begins": "Transposed per-query block lists.",
-                          "ends": "Attention output, including union construction."}
-      }
     }
   }
 }

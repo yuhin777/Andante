@@ -318,6 +318,24 @@ def _write_json(path: Path, payload: Any, *, overwrite: bool = False) -> None:
             handle.write(text)
 
 
+def _archive_sources(args: argparse.Namespace) -> dict[str, str]:
+    """Preserve the exact driver, including uncommitted changes, with each local run."""
+    sources = {_RESOLVED_FILE.name: _RESOLVED_FILE.read_bytes(),
+               "attention_row_bench.cu": _HOST_ROW_CU.encode("utf-8")}
+    evaluator = _RESOLVED_FILE.with_name("eval_stage2_csa.py")
+    if args.suite != "sweep" and evaluator.is_file():
+        sources[evaluator.name] = evaluator.read_bytes()
+    if not args.generate_only:
+        for name in ("time_row.cu", "registered.sha256"):
+            sources[name] = (args.sparse_dir / name).read_bytes()
+    root = args.out_dir / "sources"
+    root.mkdir(exist_ok=True)
+    for name, data in sources.items():
+        with (root / name).open("wb" if args.overwrite else "xb") as f:
+            f.write(data)
+    return {name: _sha256_bytes(data) for name, data in sources.items()}
+
+
 def _prepare_out_dir(out_dir: Path, *, overwrite: bool) -> None:
     if out_dir.exists() and not overwrite:
         if any(out_dir.iterdir()):
@@ -739,7 +757,7 @@ def _export_capture_meta(
     table_main_shape: list[int],
     table_extra: array.array,
     table_extra_shape: list[int],
-    payload_meta: Mapping[str, Any] | None = None,
+    payload_meta: Mapping[str, Any],
     ref_out_meta: Mapping[str, Any] | None = None,
     ref_lse_sha256: str | None = None,
     extra_meta: Mapping[str, Any] | None = None,
@@ -764,25 +782,10 @@ def _export_capture_meta(
             meta_dir, name, raw, shape=shape, dtype="int32", write_file=True
         )
 
-    if payload_meta is not None:
-        for name in ("pool_main", "pool_extra", "query", "sink"):
-            if name in payload_meta:
-                entry = dict(payload_meta[name])
-                entry["omitted_in_capture_meta"] = True
-                tensors[name] = entry
-    else:
-        tensors["pool_main"] = {
-            "shape": [pool_main_pages, 1, page_tokens, TOKEN_STRIDE_BYTES],
-            "dtype": "uint8",
-            "bytes": pool_main_pages * PAGE_BYTES,
-            "omitted_in_capture_meta": True,
-        }
-        tensors["pool_extra"] = {
-            "shape": [pool_extra_pages, 1, page_tokens, TOKEN_STRIDE_BYTES],
-            "dtype": "uint8",
-            "bytes": pool_extra_pages * PAGE_BYTES,
-            "omitted_in_capture_meta": True,
-        }
+    for name in ("pool_main", "pool_extra", "query", "sink"):
+        entry = dict(payload_meta[name])
+        entry["omitted_in_capture_meta"] = True
+        tensors[name] = entry
 
     if ref_out_meta is not None:
         out_entry = dict(ref_out_meta)
@@ -795,7 +798,9 @@ def _export_capture_meta(
         "case": case_label,
         "seed": seed,
         "endian": "little",
-        "shape": manifest_shape,
+        # Both CUDA launchers allocate 1024 rows even for a shorter prefix.
+        # Keep the index generation geometry independent of this allocation.
+        "shape": {**manifest_shape, "capacity_rows": CAPACITY_QUERIES},
         "layout": {
             "page_tokens": page_tokens,
             "window": window,
@@ -968,7 +973,8 @@ def _build_launchers(
             cur_stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             cur_stamp = None
-        if cur_stamp == expected_stamp:
+        if cur_stamp == {**expected_stamp, "ref_sha256": _sha256_file(ref_bin),
+                         "timed_sha256": _sha256_file(timed_bin)}:
             ldd_out = subprocess.check_output(["ldd", str(timed_bin)], text=True)
             return {
                 "build_dir": str(build_dir),
@@ -1007,7 +1013,8 @@ def _build_launchers(
         check=True,
     )
 
-    _write_json(stamp_path, expected_stamp, overwrite=True)
+    _write_json(stamp_path, {**expected_stamp, "ref_sha256": _sha256_file(ref_bin),
+                             "timed_sha256": _sha256_file(timed_bin)}, overwrite=True)
     ldd_out = subprocess.check_output(["ldd", str(timed_bin)], text=True)
     return {
         "build_dir": str(build_dir),
@@ -1445,6 +1452,14 @@ def _run_sweep_suite(
     }
     meta_dir = out_dir / "capture_meta"
 
+    cap_dir = work_root / "sweep"
+    payload_meta = _generate_payload_tensors(
+        max_rows=max_rows,
+        pool_main_pages=args.pool_main_pages,
+        pool_extra_pages=args.pool_extra_pages,
+        seed=args.seed,
+        out_dir=None if args.generate_only else cap_dir,
+    )
     if args.generate_only:
         _export_capture_meta(
             meta_dir=meta_dir,
@@ -1467,21 +1482,13 @@ def _run_sweep_suite(
             table_main_shape=idx_data["table_main_shape"],
             table_extra=idx_data["table_extra"],
             table_extra_shape=idx_data["table_extra_shape"],
+            payload_meta=payload_meta,
             extra_meta={"requested_rows": rows_list},
             overwrite=args.overwrite,
         )
         return
 
     assert build_info is not None and nsys_bin is not None and env is not None
-    cap_dir = work_root / "sweep"
-    cap_dir.mkdir(parents=True, exist_ok=True)
-    payload_meta = _generate_payload_tensors(
-        max_rows=max_rows,
-        pool_main_pages=args.pool_main_pages,
-        pool_extra_pages=args.pool_extra_pages,
-        seed=args.seed,
-        out_dir=cap_dir,
-    )
     for name, arr in (
         ("local", idx_data["local"]),
         ("extra", idx_data["extra"]),
@@ -1670,6 +1677,18 @@ def _run_locality_suite(
                 }
             )
 
+    # Hash each distinct payload once. Offline mode does not persist large buffers.
+    shared_payload_meta_by_r = {}
+    for spec in cases_spec:
+        r = spec["rows"]
+        if r not in shared_payload_meta_by_r:
+            shared_payload_meta_by_r[r] = _generate_payload_tensors(
+                max_rows=r,
+                pool_main_pages=spec["pool_main_pages"],
+                pool_extra_pages=spec["pool_extra_pages"],
+                seed=args.seed + r * 31,
+                out_dir=None if args.generate_only else work_root / f"locality_payload_q{r}",
+            )
     if args.generate_only:
         for spec in cases_spec:
             r = spec["rows"]
@@ -1695,6 +1714,7 @@ def _run_locality_suite(
                 table_main_shape=[1, spec["pool_main_pages"]],
                 table_extra=spec["table_extra"],
                 table_extra_shape=[1, spec["pool_extra_pages"]],
+                payload_meta=shared_payload_meta_by_r[r],
                 extra_meta={
                     "locality_layout": layout,
                     "locality_seed": args.locality_seed,
@@ -1708,26 +1728,13 @@ def _run_locality_suite(
     ref_bin = Path(build_info["attention_ref"])
     timed_bin = Path(build_info["attention_timed"])
 
-    # Generate shared payloads once per row count since pool_main_pages/pool_extra_pages depend only on r.
-    shared_payload_dir_by_r: dict[int, Path] = {}
-    shared_payload_meta_by_r: dict[int, dict[str, Any]] = {}
     for spec in cases_spec:
         r = spec["rows"]
-        if r not in shared_payload_dir_by_r:
-            pdir = work_root / f"locality_payload_q{r}"
-            shared_payload_dir_by_r[r] = pdir
-            shared_payload_meta_by_r[r] = _generate_payload_tensors(
-                max_rows=r,
-                pool_main_pages=spec["pool_main_pages"],
-                pool_extra_pages=spec["pool_extra_pages"],
-                seed=args.seed + r * 31,
-                out_dir=pdir,
-            )
 
         cdir = work_root / f"locality_{spec['case']}"
         cdir.mkdir(parents=True, exist_ok=True)
         for fname in ("query.bin", "pool_main.bin", "pool_extra.bin", "sink.bin"):
-            src = shared_payload_dir_by_r[r] / fname
+            src = work_root / f"locality_payload_q{r}" / fname
             dst = cdir / fname
             if dst.exists():
                 dst.unlink()
@@ -1934,6 +1941,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = args.out_dir.resolve()
     _prepare_out_dir(out_dir, overwrite=args.overwrite)
+    source_hashes = _archive_sources(args)
 
     build_info: dict[str, Any] | None = None
     nsys_bin: Path | None = None
@@ -1962,6 +1970,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=out_dir,
             overwrite=args.overwrite,
         )
+        env_doc["source_sha256"] = source_hashes
         _write_json(out_dir / "env.json", env_doc, overwrite=args.overwrite)
     else:
         _write_json(
@@ -1970,6 +1979,7 @@ def main(argv: list[str] | None = None) -> int:
                 "schema": BENCH_ENV_SCHEMA,
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "generate_only": True,
+                "source_sha256": source_hashes,
                 "host": {"node": platform.node(), "platform": platform.platform(), "python": sys.version},
             },
             overwrite=args.overwrite,

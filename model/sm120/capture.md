@@ -16,14 +16,14 @@ This is trace-conditioned input as described in the [package scope](README.md#sc
 | Key | Type | Meaning |
 |---|---|---|
 | `schema` | string | `andante.sm120.capture.v1` |
-| `workload` | string | `csa` or `msa` |
+| `workload` | string | `csa` |
 | `endpoint` | string | `consumer_only`, `index_to_output` or `complete`, as defined in [`endpoints.json`](endpoints.json) |
 | `mode` | string | `trace_conditioned` |
 | `backend` | object | `name`, `revision` and optional `kernels` (stage name to list of kernel names) and notes. Descriptive only. |
 | `source` | object | `revision`, `driver` and `command`. Descriptive only. |
 | `device` | object | Free-form device facts (name, UUID, SM count, driver). Descriptive only. |
-| `case` | object | Workload case integers. See [CSA](#csa) and [MSA](#msa). |
-| `layout` | object | Workload layout constants. See [CSA](#csa) and [MSA](#msa). |
+| `case` | object | Workload case integers. See [CSA](#csa). |
+| `layout` | object | Workload layout constants. See [CSA](#csa). |
 | `stages` | list | Executed stages in order: `{"name": str, "outputs": [array names]}` |
 | `arrays` | object | Array name to array record |
 
@@ -91,47 +91,6 @@ Table entries are pool-wide page numbers, or `-1` for a page that is not residen
 
 The attention reads `local[r, :lens[r]]` from the main pool and `extra[r, :counts[r]]` from the compressed pool, without deduplication. For slot `s` on page `p = s // page_tokens`, offset `o = s % page_tokens`, the payload occupies `slot_bytes` bytes at `p * page_bytes + o * slot_bytes` and the footer occupies `scale_bytes` bytes at `p * page_bytes + page_tokens * slot_bytes + o * scale_bytes`, with `page_bytes = page_tokens * (slot_bytes + scale_bytes)`.
 
-## MSA
-
-Driver: [`control-minimax-msa/measure.py`](../../experiments/level1-rtx5090/control-minimax-msa/measure.py). One request with right-aligned causal queries. Query `q` sits at token position `q_offset + q`, where `q_offset = history - queries`.
-
-| `case` key | Meaning |
-|---|---|
-| `queries`, `history` | Query tokens and total KV tokens, including the queries |
-
-| `layout` key | Production value | Meaning |
-|---|---|---|
-| `block_tokens` | 128 | Tokens per selectable block |
-| `top_k` | 16 | Total selected blocks per query and KV head, including forced blocks |
-| `force_begin` | 0 | Leading blocks forced into every selection |
-| `force_end` | 1 | Trailing visible blocks forced into every selection |
-| `q_heads`, `kv_heads` | 64, 4 | Attention heads and KV heads. `group = q_heads // kv_heads`. |
-| `head_dim` | 128 | Elements per head |
-| `elem_bytes` | 2 | BF16 K and V |
-| `kv_layout` | `flat` | K and V are separate `[history, kv_heads, head_dim]` buffers |
-
-| Array | dtype, shape | `unit` | Required |
-|---|---|---|---|
-| `visible` | int32 `[queries]` | `count` | yes |
-| `ids` | int32 `[queries, kv_heads, top_k]` | `kv_block` | yes |
-| `q2k` | int32 `[kv_heads, queries, top_k]` | `kv_block` | yes |
-| `scores` | float32 `[kv_heads, ceil(history / block_tokens), queries]` | `score` | no |
-| `union_blocks` | int32 `[tiles * kv_heads, slots]` | `kv_block` | no |
-| `union_masks` | int32 `[tiles * kv_heads, slots]` | `query_mask` | no |
-| `union_count` | int32 `[tiles * kv_heads]` | `count` | no |
-| `out` | bfloat16 `[queries, q_heads, head_dim]` | `value` | no |
-
-For each query and KV head the reader checks:
-
-- `visible[q] = (q_offset + q) // block_tokens + 1`.
-- With `fb = min(force_begin, visible)` and `fe = min(force_end, visible - fb)`, the valid count is `min(top_k, visible)`. Valid IDs are strictly ascending within `[0, visible)`, include blocks `[0, fb)` and `[visible - fe, visible)`, and the remainder is `-1`. With 17 visible blocks, 16 IDs are valid.
-- If `scores` is present, no unselected candidate in `[fb, visible - fe)` scores above the lowest selected non-forced candidate.
-- `q2k[h, q, :] = ids[q, h, :]`.
-
-The attention traverses the union of a query tile's selections. `tile_tokens = m_block // group`, where `m_block` is the largest of 128, 64 and 32 that is divisible by `group` with `m_block // group <= 32`. Tile `t` covers queries `[t * tile_tokens, min(queries, (t + 1) * tile_tokens))`. For tile `t` and KV head `h`, union row `w = t * kv_heads + h` holds the ascending unique valid IDs. Bit `i` of its mask is set when query `t * tile_tokens + i` selected that block. If the union arrays are present, `union_count` and the first `union_count[w]` slots of each row must match exactly. The native builder may leave later slots uninitialized, so the reader ignores them. The MSA exporter takes the row order from the pinned builder source, not from a comparison with a locally computed union. The builder writes row `t * kv_heads + h` and appends one zero-count padding tile per request, which the exporter drops.
-
-Token `j` of head `h` occupies `head_dim * elem_bytes` bytes at `(j * kv_heads + h) * head_dim * elem_bytes` in each of K and V. A block contributes `min(block_tokens, history - block * block_tokens)` tokens.
-
 ## Reconstruction report
 
-`python3 -B -m model.sm120 check <bundle> [<report.json>]` writes a JSON report to a new file, or to stdout when the report is omitted or `-`. The report has the schema `andante.sm120.capture-report.v1`. It contains the manifest SHA-256, per-array digests, the endpoint and its stages, and per-workload totals. CSA totals: rows, valid compressed IDs, local tokens, distinct pages per pool and payload and footer bytes. MSA totals: valid per-row blocks, union entries per tile and the K and V bytes the union traversal issues. Distinct aligned 32-byte sectors are reported for each address stream. The report contains no timing.
+`python3 -B -m model.sm120 check <bundle> [<report.json>]` writes a JSON report to a new file, or to stdout when the report is omitted or `-`. The report has the schema `andante.sm120.capture-report.v1`. It contains the manifest SHA-256, per-array digests, the endpoint and its stages, and per-workload totals. CSA totals: rows, valid compressed IDs, local tokens, distinct pages per pool and payload and footer bytes. Distinct aligned 32-byte sectors are reported for each address stream. The report contains no timing.

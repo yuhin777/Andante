@@ -4,10 +4,9 @@ void jobs(const std::string& dir) {
     require(TEST_IDX, "IDX jobs require ENABLE_IDX=1");
     const Bytes code = read_file(dir + "/code.bin", CodeBytes);
     constexpr uint64_t base = 0x100000000ULL;
-    enum Trial { Normal, Reservation, Overlap, Atomic, Close, Reject, Truncation, Fused, Dense };
+    enum Trial { Normal, Reservation, Overlap, Atomic, Close, Reject, Fused, Dense };
     struct Job {
-        unsigned rows, keys;
-        bool csa;
+        unsigned keys;
         Trial trial;
         size_t desc, q, qs, w, k, ks;
     };
@@ -37,28 +36,25 @@ void jobs(const std::string& dir) {
         jobs.clear();
         accepted = 0;
     };
-    auto add = [&](bool csa, unsigned rows, unsigned q0, unsigned capacity,
-                   Trial trial = Normal) {
+    auto add = [&](unsigned q0, unsigned capacity, Trial trial = Normal) {
         // jobs.S consumes a 128-byte descriptor followed by three u64s.
         // Inputs are shared across harts. Each job has private physical planes.
         const size_t desc = jobs.size()*256, q = 0x200000 + jobs.size()*0x40000;
-        const unsigned keys = csa ? std::min(capacity, (q0+1)/4) : q0/128*128;
+        const unsigned keys = std::min(capacity, (q0+1)/4);
         const size_t ks = keys > 2048 ? DdrBytes - 4*keys : q + 0x24000;
-        const Job j{rows, keys, csa, trial, desc, q, q+4096, q+4352, q+8192, ks};
+        const Job j{keys, trial, desc, q, q+4096, q+4352, q+8192, ks};
         require(q + 0x40000 <= DdrBytes && j.k + 64*((keys+31)/32*32) <= ks,
                 "IDX test plane allocation");
         if (desc) put(desc - 256 + 144, 1);
-        put(desc, (uint64_t(q0) << 32) | (rows << 24) | (unsigned(csa) << 16) | 1);
+        put(desc, (uint64_t(q0) << 32) | 0x01010001ULL);
         put(desc+8, (uint64_t(0xc0010000u + jobs.size()) << 32) | capacity);
         if (keys) {
             put(desc+16, base+j.q);
             put(desc+24, base+j.qs);
-            put(desc+32, csa ? base+j.w : 0);
+            put(desc+32, base+j.w);
             put(desc+40, base+j.k);
             put(desc+48, base+j.ks);
-            const unsigned vectors = csa ? 64 : rows;
-            std::fill_n(&memory.at(j.qs), 256, 255);
-            std::fill_n(&memory.at(j.qs), 4*vectors, 127);
+            std::fill_n(&memory.at(j.qs), 256, 127);
             std::fill_n(&memory.at(j.ks), ((keys+15)/16)*64, 255);
             std::fill_n(&memory.at(j.ks), 4*keys, 127);
         }
@@ -100,36 +96,29 @@ void jobs(const std::string& dir) {
             }
             return values;
         };
-        const auto q = plane(true, j.csa ? 64 : j.rows);
+        const auto q = plane(true, 64);
         const auto k = plane(false, j.keys);
-        std::vector<int> scores(j.csa ? j.keys : j.keys/128);
+        std::vector<int> scores(j.keys);
         dense_ids.fill(UINT32_MAX);
-        for (unsigned v = 0; v < q.size(); ++v) {
+        for (unsigned v = 0; v < 64; ++v) {
             const int w = int(next()%7)-3;
-            if (j.csa) {
-                const float f = w;
-                std::memcpy(&memory.at(j.w+4*v), &f, 4);
-            } else {
-                std::fill(scores.begin(), scores.end(), -10000);
-            }
+            const float f = w;
+            std::memcpy(&memory.at(j.w+4*v), &f, 4);
             for (unsigned u = 0; u < j.keys; ++u) {
                 int dot = 0;
                 for (unsigned d = 0; d < 128; ++d) dot += q[v][d] * k[u][d];
-                if (j.csa) scores[u] += w * std::max(dot, 0);
-                else scores[u/128] = std::max(scores[u/128], dot);
+                scores[u] += w * std::max(dot, 0);
             }
-            if (j.csa && v != 63) continue;
-            std::vector<unsigned> ids(scores.size());
-            for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i;
-            std::sort(ids.begin(), ids.end(), [&](unsigned a, unsigned b) {
-                if (scores[a] != scores[b]) return scores[a] > scores[b];
-                return j.csa ? a > b : a < b;
-            });
-            ids.resize(j.csa ? 512 : 15);
-            std::sort(ids.begin(), ids.end());
-            if (!j.csa) ids.push_back(j.keys/128);
-            std::copy(ids.begin(), ids.end(), dense_ids.begin() + (j.csa ? 0 : 16*v));
         }
+        std::vector<unsigned> ids(scores.size());
+        for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i;
+        std::sort(ids.begin(), ids.end(), [&](unsigned a, unsigned b) {
+            if (scores[a] != scores[b]) return scores[a] > scores[b];
+            return a > b;
+        });
+        ids.resize(512);
+        std::sort(ids.begin(), ids.end());
+        std::copy(ids.begin(), ids.end(), dense_ids.begin());
     };
 
     auto run = [&](const std::string& name, uint64_t timeout = 500000) {
@@ -139,45 +128,36 @@ void jobs(const std::string& dir) {
         std::array<uint64_t, 17> expected{};
         for (unsigned i = 0; i < jobs.size(); ++i) {
             const Job& j = jobs[i];
-            const unsigned r = j.rows, k = j.keys, g = (k+15)/16;
-            const unsigned setup = j.csa ? 72 : 8*((r+7)/8) + (r+15)/16;
-            const unsigned writes = j.csa ? 16 : (r+1)/2;
-            const unsigned winners = j.csa ? std::min(k,512u) : std::min(k/128,15u);
+            const unsigned k = j.keys, g = (k+15)/16;
+            const unsigned winners = std::min(k, 512u);
             const bool reject = j.trial == Reject;
             std::array<uint32_t,512> ids;
             ids.fill(0x5a5a5a5a);
             if (reject) {
                 ++expected[1];
             } else {
-                const unsigned reads = k ? setup + 17*g : 0;
-                const unsigned vectors = j.csa ? 64 : r;
+                const unsigned reads = k ? 72 + 17*g : 0;
                 ++expected[0];
                 expected[1] += j.trial == Overlap ? 6 : 0;
                 expected[2] += reads;
                 expected[3] += reads;
                 expected[4] += reads*64;
                 expected[5] += reads*64;
-                expected[6] += 32*g*((vectors+P-1)/P);
-                expected[7] += 2*vectors*k;
+                expected[6] += 32*g*(64/P);
+                expected[7] += 128*k;
                 expected[8] += j.trial == Overlap ? 8*8*32/P : 0;
                 expected[11] += g;
-                expected[12] += j.csa ? (k+255)/256 : 0;
-                expected[13] += winners*r;
-                expected[14] += writes;
-                expected[15] += writes;
+                expected[12] += (k+255)/256;
+                expected[13] += winners;
+                expected[14] += 16;
+                expected[15] += 16;
                 ++expected[16];
-                std::fill_n(ids.begin(), writes*32, UINT32_MAX);
+                std::fill_n(ids.begin(), 512, UINT32_MAX);
                 if (j.trial == Dense) {
                     ids = dense_ids;
-                } else if (j.csa) {
+                } else {
                     for (unsigned u = 0; u < winners; ++u) ids[u] = k-winners+u;
                     if (j.trial == Fused) ids[0] = 0; // Drop ID 1 instead of ID 0.
-                } else {
-                    for (unsigned row = 0; row < r; ++row) {
-                        const bool negative = j.trial == Truncation && row == 1;
-                        for (unsigned u = 0; u < winners; ++u) ids[16*row+u] = u+negative;
-                        ids[16*row+winners] = k/128;
-                    }
                 }
             }
             if (j.trial == Close) continue;
@@ -224,7 +204,7 @@ void jobs(const std::string& dir) {
     // first successful Visit 2, then one edge later. Board-visible counters
     // must distinguish a cancelled claim from an admitted, aborted job.
     reset();
-    add(false, 1, 128, 0);
+    add(0, 0);
     const uint64_t phase = tick % 105; // request-channel periods 3, 5 and 7
     run("probe deadline reference");
     uint64_t admit = field(d.idx_snapshot_o, 34, 0, 24);
@@ -233,7 +213,7 @@ void jobs(const std::string& dir) {
     }
     for (unsigned extra : {0, 1}) {
         reset();
-        add(false, 1, 128, 0);
+        add(0, 0);
         tick += (phase + 105 - tick % 105) % 105; // previous launch fully drained
         launch(code, 1, admit + extra);
         require(d.first_err_o == 7, "Expected timeout at IDX admission");
@@ -249,51 +229,39 @@ void jobs(const std::string& dir) {
     std::cout << "PASS IDX cancellation at Visit 2 and the following edge" << std::endl;
 
     reset();
-    add(false, 3, 0, 0, Reservation);
-    add(true, 1, 2, 1);
-    add(false, 1, 127, 0);
-    add(false, 2, 127, 0, Reject);
-    auto bad = add(false, 1, 0, 0, Reject);
+    add(0, 0, Reservation);
+    add(2, 1);
+    auto bad = add(0, 0, Reject);
+    put(bad.desc, 0x01000001ULL); // Rejected mode 0 (MSA)
+    bad = add(0, 0, Reject);
+    put(bad.desc, (383ULL << 32) | 0x01020001ULL); // Rejected mode 2 (E14)
+    bad = add(0, 0, Reject);
+    put(bad.desc, 0x02010001ULL); // Rejected rows != 1
+    bad = add(0, 0, Reject);
     memory[bad.desc+127] = 1;
-    bad = add(false, 1, 0, 0, Reject);
-    put(bad.desc, 0xffffffff01000001ULL);
-    bad = add(true, 1, 2, 1, Reject);
+    bad = add(0, 0, Reject);
+    put(bad.desc, 0xffffffff01010001ULL);
+    bad = add(2, 1, Reject);
     put(bad.desc+16, base);
     for (uint64_t address : std::array<uint64_t,3>{base+DdrBytes, base+DdrBytes-63, UINT64_MAX-63}) {
-        bad = add(true, 1, 3, 1, Reject);
+        bad = add(3, 1, Reject);
         put(bad.desc+48, address);
     }
-    auto end = add(true, 1, 3, 1);
+    auto end = add(3, 1);
     put(end.desc+48, base+DdrBytes-64);
     std::fill_n(memory.end()-64, 64, 255);
     std::fill_n(memory.end()-64, 4, 127);
     run("empty histories, LR/SC, descriptor rejection and exact-end span");
 
     reset();
-    for (unsigned r : {1,2,3,4,7,8,16,31,32}) add(false, r, 128, 0, r == 8 ? Atomic : Normal);
-    add(false, 1, 15*128, 0);
-    add(false, 1, 16*128, 0, Overlap);
-    auto m = add(false, 3, 16*128, 0, Truncation);
-    // Blocks 0 and 15 differ only in the discarded bit of the low dot.
-    // Fourteen larger maxima leave one slot. Native truncation ties, so 0 wins.
-    fp4(m, true, 0, 0, 2);
-    fp4(m, true, 0, 32, 2);
-    memory[m.qs+1] = 103;
-    fp4(m, true, 1, 127, 2);
-    for (unsigned u = 0; u < m.keys; ++u) {
-        const unsigned b = u/128;
-        fp4(m, false, u, 0, b && b < 15 ? 4 : 2);
-        fp4(m, false, u, 32, b == 15 ? 5 : 4);
-        // All negative on row 1. The last Key improves each later block
-        // from -3 to -1. Row 2 stays all zero and prefers smaller IDs.
-        fp4(m, false, u, 127, b && u%128 == 127 ? 10 : 13);
-    }
-    run("MSA row tails, signed maxima, native truncation, K16 overlap and AMO");
+    add(4*16-1, 16, Atomic);
+    add(4*32-1, 32, Overlap);
+    run("CSA K16 overlap, static rejections, locked barrier and AMO");
 
     reset();
     for (unsigned v : {1,15,16,17,255,256,257,511,512,513,769})
-        add(true, 1, 4*v-1, v == 17 ? 32 : v);
-    auto f = add(true, 1, 2051, 513, Fused);
+        add(4*v-1, v == 17 ? 32 : v);
+    auto f = add(2051, 513, Fused);
     // ID 0 scores zero. ID 1 scores fma(3,1+2^-23,-(3+2^-21)) = -2^-23.
     // IDs 2..512 need head 63's final high-half nibble to overcome head 1.
     fp4(f, true, 0, 0, 2);
@@ -310,10 +278,7 @@ void jobs(const std::string& dir) {
     run("CSA visible prefixes, masked scales, region boundaries and fused cutoff");
 
     reset();
-    dense(add(false, 31, 17*128, 0, Dense));
-    run("dense MSA signed block maxima and Top15");
-    reset();
-    dense(add(true, 1, 4*769-1, 769, Dense));
+    dense(add(4*769-1, 769, Dense));
     run("dense CSA weighted Top512 across four regions");
 
     auto fault = [&](unsigned group, unsigned lane, unsigned kind) {
@@ -331,36 +296,33 @@ void jobs(const std::string& dir) {
                 !field(d.idx_snapshot_o,34,c,0), "Fault released CTA or published failed job");
     };
     reset();
-    add(false, 3, 0, 0);
-    m = add(false, 1, 128, 0);
+    add(0, 0);
+    auto m = add(4*16-1, 16);
     memory[m.ks+4] = 255;
     fault(0,1,1);
     reset();
-    f = add(true, 1, 3, 1);
+    f = add(3, 1);
     memory[f.qs] = memory[f.ks] = 255;
     weight(f, 0, 0x7fc00000);
     fault(0,0,0);
     reset();
-    f = add(true, 1, 3, 1);
+    f = add(3, 1);
     weight(f, 63, 0x7f800000);
     fault(0,63,2);
-    // Overflow on Key 15 of the last chunk of group 0. On a low beat
-    // only the dot at row 31 faults. On a high beat the updated maximum
-    // also faults and its lower lane number (Key 15) wins arbitration.
+    // Overflow on Key 15 of the last chunk of group 0, on low then high beats.
     for (unsigned d_index : {63,127}) {
         reset();
-        m = add(false, 32, 128, 0);
-        fp4(m, true, 31, d_index, 2);
+        m = add(4*32-1, 32);
+        fp4(m, true, 63, d_index, 2);
         fp4(m, false, 15, d_index, 2);
-        memory[m.qs+31*4+d_index/32] = memory[m.ks+15*4+d_index/32] = 254;
+        memory[m.qs+63*4+d_index/32] = memory[m.ks+15*4+d_index/32] = 254;
         memory[m.ks+16*4] = 255;
-        if (d_index == 63) fault(0,31,3);
-        else fault(0,15,4);
-        require(field(d.idx_totals_o,24,d.err_core_id_o,3) == 34 + 2*17,
+        fault(0,63,3);
+        require(field(d.idx_totals_o,24,d.err_core_id_o,3) == 72 + 2*17,
                 "Expected Q setup and two complete Key groups before the dot fault");
     }
     reset();
-    f = add(true, 1, 4*19-1, 19);
+    f = add(4*19-1, 19);
     fp4(f, true, 1, 0, 2);
     fp4(f, false, 18, 0, 4);
     weight(f, 1, 0x7f7fffff);
@@ -369,12 +331,12 @@ void jobs(const std::string& dir) {
 
     // Rewrite the exact planes which faulted, without a platform reset.
     reset();
-    add(true, 1, 4*19-1, 19);
-    add(false, 1, 128, 0, Close);
+    add(4*19-1, 19);
+    add(4*16-1, 16, Close);
     run("fault recovery and END_WARP drain");
     if (*Verilated::commandArgsPlusMatch("idx-long")) {
         reset();
-        add(true, 1, 524287, 131072);
+        add(524287, 131072);
         run("maximum CSA prefix", 20000000);
     }
 }

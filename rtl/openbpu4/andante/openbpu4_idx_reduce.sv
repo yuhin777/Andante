@@ -1,5 +1,4 @@
-// MSA and E14 freeze block maxima for the selector. CSA reuses the same
-// 64 FF words for four running sums per Key, then the three tree passes.
+// CSA uses 64 FF words for four running sums per Key, then the three tree passes.
 module openbpu4_idx_reduce
   import openbpu4_pkg::*;
 #(parameter int unsigned DOT_P = 4) (
@@ -16,17 +15,12 @@ module openbpu4_idx_reduce
   input logic [32*DOT_P-1:0] hi_bank_weights_i,
   input logic dot_rsp_valid_i,
   input logic [17+33*DOT_P-1:0] dot_rsp_i,
-  output logic [1:0] msa_bank_free_o,
-  output logic msa_blk_ready_valid_o,
-  output idx_msa_blk_t msa_blk_ready_o,
-  input logic [5:0] msa_max_rd_addr_i,
-  output logic [31:0] msa_max_rd_data_o,
-  input logic [1:0] msa_bank_rel_i,
   output logic csa_rank_wr_valid_o, csa_rank_wr_last_grp_o,
   output logic [31:0] csa_rank_wr_data_o
 );
   localparam int unsigned PAIR_LANES = DOT_P / 2;
   localparam int unsigned FP_LAT = 7;
+  localparam logic [4:0] LAST_CHUNK = (DOT_P == 4) ? 5'd15 : 5'd31;
   localparam logic [6:0] SUM_END = (DOT_P == 4) ? 7'd55 : 7'd39;
   typedef struct packed {
     idx_dot_tag_t tag;
@@ -45,41 +39,16 @@ module openbpu4_idx_reduce
   endfunction
 
   wire clear = !rst_n || cta_clear;
-  logic [1:0] mode_q;
-  logic [5:0] rows_q;
-  logic [4:0] last_chunk_q;
   logic [15:0] last_group_q;
   logic active_q, last_group_active_q;
   idx_grp_req_t group_q;
-  logic msa_bank_q, handoff_q;
   idx_dot_chk_rsp_t rsp;
   assign rsp = dot_rsp_i;
-  wire csa = mode_q == 2'd1;
   wire high_return = dot_rsp_valid_i && rsp.tag.high;
   wire chunk_end = high_return && rsp.tag.t == 4'd15;
-  wire msa_done = !csa && chunk_end && rsp.tag.chunk == last_chunk_q;
   wire [5:0] row_base = DOT_P == 4 ? {rsp.tag.chunk[3:0], 2'd0} : {rsp.tag.chunk, 1'b0};
 
-  // Maxima initialize from the first token, including for negative rows.
-  // Only the selector can release a frozen bank.
   logic [31:0] acc_arr_q [0:63];
-  logic [DOT_P-1:0][5:0] max_addr;
-  logic [DOT_P-1:0][31:0] next_max;
-  assign msa_max_rd_data_o = acc_arr_q[msa_max_rd_addr_i];
-  assign msa_blk_ready_valid_o = handoff_q && !clear;
-  always_comb begin
-    for (int p = 0; p < DOT_P; p++) begin
-      logic [31:0] d, old_max;
-      max_addr[p] = {msa_bank_q, row_base[4:0] + 5'(p)};
-      old_max = acc_arr_q[max_addr[p]];
-      d = canonical(rsp.data[p]);
-      if ((group_q.group[2:0] == 3'd0 && rsp.tag.t == 4'd0) ||
-          (!(nonfinite(d) && (|d[22:0])) && ordered(d) > ordered(old_max)))
-        next_max[p] = d;
-      else
-        next_max[p] = old_max;
-    end
-  end
 
   // A completed high bank starts the pair engine on the following edge.
   // Pair inputs run at offsets 0..31. The independent adder uses offsets
@@ -94,49 +63,27 @@ module openbpu4_idx_reduce
   wire sum_input = add_active_q && add_age_q <= SUM_END;
   wire tree_input = add_active_q && add_age_q >= 7'd63 && add_age_q <= 7'd110;
   wire csa_done = add_active_q && add_age_q == 7'd119;
-  assign grp_exec_done_o = !clear && (msa_done || csa_done);
+  assign grp_exec_done_o = !clear && csa_done;
   assign slot_release_o = grp_exec_done_o ? (2'b01 << group_q.slot) : 2'b00;
 
   always_ff @(posedge clk) begin
     if (clear) begin
       active_q <= 1'b0;
       group_q <= '0;
-      mode_q <= '0;
-      rows_q <= '0;
-      last_chunk_q <= '0;
       last_group_q <= '0;
       last_group_active_q <= 1'b0;
-      msa_bank_q <= 1'b0;
-      msa_bank_free_o <= 2'b11;
       hi_bank_free_o <= 2'b11;
-      handoff_q <= 1'b0;
-      msa_blk_ready_o <= '0;
     end else begin
-      handoff_q <= 1'b0;
       if (job_init_valid) begin
-        mode_q <= job_cfg.mode;
-        rows_q <= job_cfg.rows;
-        last_chunk_q <= job_cfg.last_chunk;
         last_group_q <= job_cfg.total_groups == 0 ? 16'd0 : job_cfg.total_groups - 16'd1;
-        msa_bank_q <= 1'b0;
-        msa_bank_free_o <= 2'b11;
         hi_bank_free_o <= 2'b11;
       end
       if (grp_exec_start) begin
         active_q <= 1'b1;
         group_q <= grp_exec_cfg;
         last_group_active_q <= grp_exec_cfg.group == last_group_q;
-        if (!csa && grp_exec_cfg.group[2:0] == 3'd0)
-          msa_bank_free_o[msa_bank_q] <= 1'b0;
       end
       if (grp_exec_done_o) active_q <= 1'b0;
-      if (msa_done && group_q.group[2:0] == 3'd7) begin
-        handoff_q <= 1'b1;
-        msa_blk_ready_o <= {group_q.group[14:3], msa_bank_q, rows_q};
-        msa_bank_q <= ~msa_bank_q;
-      end
-      for (int b = 0; b < 2; b++)
-        if (msa_bank_rel_i[b]) msa_bank_free_o[b] <= 1'b1;
       if (hi_bank_alloc_valid_i) hi_bank_free_o[hi_bank_alloc_par_i] <= 1'b0;
       if (mf_last) hi_bank_free_o[mf_chunk_q[0]] <= 1'b1;
     end
@@ -152,7 +99,7 @@ module openbpu4_idx_reduce
       add_chunk_q <= '0;
     end else begin
       // The next high-15 return may coincide with the last even read.
-      if (csa && chunk_end) begin
+      if (chunk_end) begin
         mf_active_q <= 1'b1;
         mf_step_q <= '0;
         mf_chunk_q <= rsp.tag.chunk;
@@ -168,7 +115,7 @@ module openbpu4_idx_reduce
         add_chunk_q <= mf_chunk_q;
       end else if (add_active_q) begin
         add_age_q <= add_age_q + 7'd1;
-        if ((add_age_q == SUM_END && add_chunk_q != last_chunk_q) || csa_done)
+        if ((add_age_q == SUM_END && add_chunk_q != LAST_CHUNK) || csa_done)
           add_active_q <= 1'b0;
       end
     end
@@ -278,7 +225,7 @@ module openbpu4_idx_reduce
   always_ff @(posedge clk) begin
     if (!clear) begin
       if (hi_bank_alloc_valid_i) weight_snap_q[hi_bank_alloc_par_i] <= hi_bank_weights_i;
-      if (high_return && csa)
+      if (high_return)
         for (int p = 0; p < DOT_P; p++)
           hi_bank_q[rsp.tag.chunk[0]][rsp.tag.t][p] <= rsp.mask[p] ? rsp.data[p] : 32'd0;
       if (mf_cap) begin
@@ -286,9 +233,6 @@ module openbpu4_idx_reduce
         else odd_reg_q[mf_wr_key] <= mf_result;
       end
       if (add_cap) acc_arr_q[add_wr_addr] <= add_result;
-      else if (high_return && !csa)
-        for (int p = 0; p < DOT_P; p++)
-          if (rsp.mask[p]) acc_arr_q[max_addr[p]] <= next_max[p];
     end
   end
 
@@ -299,27 +243,22 @@ module openbpu4_idx_reduce
   assign csa_rank_wr_last_grp_o = csa_rank_wr_valid_o && last_group_active_q &&
                                   {1'b0, rank_key} + 5'd1 == group_q.live;
   assign csa_rank_wr_data_o = ordered(canonical(acc_arr_q[rank_addr]));
-  assign reduce_drained_o = !active_q && !handoff_q && !mf_active_q && !add_active_q &&
-                            !(|mf_valid_q) && !(|add_valid_q) &&
-                            (&hi_bank_free_o) && (&msa_bank_free_o);
+  assign reduce_drained_o = !active_q && !mf_active_q && !add_active_q &&
+                            !(|mf_valid_q) && !(|add_valid_q) && (&hi_bank_free_o);
 
   // Resolve raw captures by (lane, field) before any write or abort gate.
-  // A maximum reports the local Key, while a dot reports the row/head.
+  // A dot fault reports the head; a reduction fault reports the local Key.
   logic [8:0] best_fault;
-  logic bad_max, bad_pair;
+  logic bad_pair;
   always_comb begin
     best_fault = 9'h1ff;
-    bad_max = 1'b0;
     bad_pair = 1'b0;
     for (int p = DOT_P-1; p >= 0; p--) begin
       if (dot_rsp_valid_i && rsp.mask[p] && nonfinite(rsp.data[p]))
         best_fault = {row_base + 6'(p), 3'd3};
-      if (!csa && high_return && rsp.mask[p] && nonfinite(next_max[p])) bad_max = 1'b1;
     end
     for (int j = 0; j < PAIR_LANES; j++)
       if (nonfinite(mf_result[j])) bad_pair = 1'b1;
-    if (bad_max && {1'b0, rsp.tag.t} < group_q.live && {2'd0, rsp.tag.t, 3'd4} < best_fault)
-      best_fault = {2'd0, rsp.tag.t, 3'd4};
     if (mf_cap && bad_pair && {1'b0, mf_wr_key} < group_q.live &&
         {2'd0, mf_wr_key, 3'd4} < best_fault)
       best_fault = {2'd0, mf_wr_key, 3'd4};
@@ -336,22 +275,19 @@ module openbpu4_idx_reduce
   always_ff @(posedge clk) begin
     if (clear) begin
       ranks_q <= '0;
-      assert (!(grp_exec_done_o || (|slot_release_o) || msa_blk_ready_valid_o ||
+      assert (!(grp_exec_done_o || (|slot_release_o) ||
                 csa_rank_wr_valid_o || mf_launch || add_launch));
     end else begin
       if (job_init_valid) assert (reduce_drained_o);
       if (grp_exec_start) begin
         assert (!active_q);
         ranks_q <= '0;
-        if (!csa && grp_exec_cfg.group[2:0] == 0)
-          assert (msa_bank_free_o[msa_bank_q] && msa_bank_q == grp_exec_cfg.group[3]);
       end
       if (dot_rsp_valid_i) assert (active_q && group_q.slot == rsp.tag.key_slot);
-      assert (!(|(msa_bank_rel_i & msa_bank_free_o)));
-      if (hi_bank_alloc_valid_i) assert (csa && hi_bank_free_o[hi_bank_alloc_par_i]);
-      if (high_return && csa) assert (!hi_bank_free_o[rsp.tag.chunk[0]]);
+      if (hi_bank_alloc_valid_i) assert (hi_bank_free_o[hi_bank_alloc_par_i]);
+      if (high_return) assert (!hi_bank_free_o[rsp.tag.chunk[0]]);
       if (mf_active_q) assert (!hi_bank_free_o[mf_chunk_q[0]]);
-      if (csa && chunk_end) assert (!mf_active_q || mf_last);
+      if (chunk_end) assert (!mf_active_q || mf_last);
       if (add_start) assert (!add_active_q || add_age_q == SUM_END);
       if (mf_cap && fused_cap && sum_input) assert (mf_wr_key != sum_key);
       if (mf_cap && !fused_cap && mf_active_q && mf_even) assert (mf_wr_key != mf_key);

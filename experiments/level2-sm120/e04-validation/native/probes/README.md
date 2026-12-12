@@ -60,6 +60,14 @@ python3 -B experiments/level2-sm120/e04-validation/native/probes/run_stage2_prob
 
 ## Outputs
 
+Keep each Stage 2b build's `sources/`, `env.json` and `sass_audit.txt` together.
+The source copies cover the Python driver, CUDA probe and shared header.
+The environment record includes the source and executable digests.
+`--skip-build` checks the binary against the same output directory's
+build record. Use `--skip-run` to summarize the original CSV and logs
+without compilation or GPU access. Use a working copy of the run when
+replacing generated summaries. Retain the original roster and audit.
+
 When run on a Stage 1 results directory containing `clock_probe.csv`, `clock_nvsmi.csv`, `clock_probe.log`, `units_probe.csv`, `launch_probe.csv`, and `memory_probe.csv`, `summarize.py` writes:
 
 - `summary.json`: structured summary (`coverage`, `clock_regime`, `entries` with `median`, `mad`, `min`, `max`, `n`, `aux_mhz_median`, and `auxiliary_metrics`).

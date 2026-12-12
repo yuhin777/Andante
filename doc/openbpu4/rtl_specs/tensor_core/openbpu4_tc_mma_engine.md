@@ -39,7 +39,7 @@ One Tensor Core MMA engine per OpenBPU4 core executes architectural `M8N{8,16,32
 | `wide_beat` | Output | [dot_wide_beat_t](openbpu4_tc_dot_array.md#dot-types) (`274 + 288*DOT_P` bits) | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | Transfer on `wide_beat.fire` when issuing a `BF16`/`FP16` sub-slice beat `(s, j, u)`. |
 | `fp4_beat` | Output | [dot_fp4_beat_t](openbpu4_tc_dot_array.md#dot-types) (`289 + 304*DOT_P` bits) | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | Transfer on `fp4_beat.fire` when issuing an `MXFP4` sub-slice beat `(s, j, u)`. |
 | `d_slice` | Input | [d_slice_req_t](#slice-schedule) (`1,036` bits) | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | Transfer on `d_slice.fire` (`e + 5`) into the `2-entry` D `blackwell_fifo`. |
-| `dot_empty_i` | Input | 1 bit | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | Level. Asserted when all 5 dot stages and assembler are empty. |
+| `dot_empty_i` | Input | 1 bit | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | Level from `native_empty_o`. All five native dot stages and assembler are empty. The router uses combined emptiness for CTA close. |
 | `mma_any_live` | Output | 1 bit | [openbpu4_cmd_router](../top/openbpu4_cmd_router.md#drain-control) | Level. Asserted when any record in `rec_valid_q[3:0]` is active (`rec_count_q != 0`). |
 
 ```mermaid

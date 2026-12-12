@@ -42,7 +42,7 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
   idx_job_cfg_t job_cfg;
   logic grp_fetch_req_valid, grp_fetch_req_ready, setup_ready;
   idx_grp_req_t grp_fetch_req, grp_exec_cfg;
-  logic [1:0] slot_busy, slot_ready, slot_release, msa_free, msa_release;
+  logic [1:0] slot_busy, slot_ready, slot_release;
   logic fetch_drained, issue_drained, reduce_drained, select_drained;
   idx_num_fault_t issue_fault, reduce_fault;
   logic csa_rsv_valid, csa_rsv_ready;
@@ -57,10 +57,8 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
   logic [1:0] hi_free;
   logic [32*DOT_P-1:0] weights;
   logic [17+33*DOT_P-1:0] dot_rsp;
-  logic blk_valid, rank_valid, rank_last;
-  idx_msa_blk_t blk;
-  logic [5:0] max_addr;
-  logic [31:0] max_data, rank_data;
+  logic rank_valid, rank_last;
+  logic [31:0] rank_data;
 
   idx_ctrl_perf_t ctrl_perf;
   idx_fetch_perf_t fetch_perf;
@@ -82,7 +80,7 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
     .grp_fetch_req_valid, .grp_fetch_req_ready, .grp_fetch_req,
     .setup_ready_i(setup_ready), .slot_ready_i(slot_ready), .slot_busy_i(slot_busy),
     .fetch_drained_i(fetch_drained), .grp_exec_start, .grp_exec_cfg,
-    .grp_exec_done_i(grp_exec_done), .msa_bank_ready_i(msa_free),
+    .grp_exec_done_i(grp_exec_done),
     .issue_num_fault_i(issue_fault), .reduce_num_fault_i(reduce_fault),
     .issue_drained_i(issue_drained), .reduce_drained_i(reduce_drained),
     .csa_rsv_valid, .csa_rsv_ready, .csa_rsv_payload, .select_drained_i(select_drained),
@@ -103,7 +101,7 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
   );
 
   openbpu4_idx_issue #(.DOT_P(DOT_P)) issue (
-    .clk, .rst_n, .abort_i, .cta_active_i, .cta_clear, .job_init_valid, .job_cfg,
+    .clk, .rst_n, .abort_i, .cta_active_i, .cta_clear,
     .grp_exec_start, .grp_exec_cfg, .issue_num_fault_o(issue_fault),
     .issue_drained_o(issue_drained), .op_sram_rd_en_o(operand_rd),
     .op_sram_rd_addr_o(operand_addr), .op_sram_rd_data_i(operand_data),
@@ -120,9 +118,7 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
     .reduce_drained_o(reduce_drained), .slot_release_o(slot_release),
     .hi_bank_free_o(hi_free), .hi_bank_alloc_valid_i(alloc_valid),
     .hi_bank_alloc_par_i(alloc_par), .hi_bank_weights_i(weights),
-    .dot_rsp_valid_i(dot_rsp_valid), .dot_rsp_i(dot_rsp), .msa_bank_free_o(msa_free),
-    .msa_blk_ready_valid_o(blk_valid), .msa_blk_ready_o(blk), .msa_max_rd_addr_i(max_addr),
-    .msa_max_rd_data_o(max_data), .msa_bank_rel_i(msa_release),
+    .dot_rsp_valid_i(dot_rsp_valid), .dot_rsp_i(dot_rsp),
     .csa_rank_wr_valid_o(rank_valid), .csa_rank_wr_last_grp_o(rank_last),
     .csa_rank_wr_data_o(rank_data)
   );
@@ -134,8 +130,6 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
     .exp_row_idx_i(exp_row_idx), .exp_word_valid_o(exp_word_valid),
     .exp_word_idx_o(exp_word_idx), .exp_word_data_o(exp_word_data),
     .exp_row_done_o(exp_row_done), .select_drained_o(select_drained),
-    .msa_blk_ready_valid_i(blk_valid), .msa_blk_ready_i(blk), .msa_max_rd_addr_o(max_addr),
-    .msa_max_rd_data_i(max_data), .msa_bank_rel_o(msa_release),
     .csa_rank_wr_valid_i(rank_valid), .csa_rank_wr_last_grp_i(rank_last),
     .csa_rank_wr_data_i(rank_data), .sel_close_o(sel_close), .sel_merge_o(sel_merge),
     .sel_winners_o(winners), .idx_select_perf_o(select_perf)
@@ -176,7 +170,7 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
     increments[14] = 64'(native_k64_fire_i);
     increments[13] = 64'(native_k16_fire_i && dot_fire);
     increments[12] = 64'(grp_exec_start);
-    increments[11] = 64'(sel_merge && job_cfg.mode == 2'd1);
+    increments[11] = 64'(sel_merge);
     increments[10] = 64'(winners);
     increments[9] = 64'(wr_fire);
     increments[8] = 64'(idx_smem_wr_ack_valid);
@@ -250,8 +244,8 @@ module openbpu4_idx_top import openbpu4_pkg::*; #(
   always_ff @(posedge clk) begin
     if ($test$plusargs("idx-trace") && platform_rst_n && !launch_clear_i) begin
       if (rst_n && idx_start_valid)
-        $display("%m cycle=%0d admit slot=%0d dest=%0d mode=%0d keys=%0d",
-                 cycle_q, idx_start.slot, idx_start.dest, job_cfg.mode, job_cfg.live_keys_j);
+        $display("%m cycle=%0d admit slot=%0d dest=%0d keys=%0d",
+                 cycle_q, idx_start.slot, idx_start.dest, job_cfg.live_keys_j);
       if (rst_n && (key_rsp || dot_fire || sel_close || sel_merge || wr_fire || idx_smem_wr_ack_valid))
         $display("%m cycle=%0d key=%b dot=%b k16=%b close=%b merge=%b grant=%b ack=%b arrive=%b wake=%b",
                  cycle_q, key_rsp, dot_fire, native_k16_fire_i, sel_close, sel_merge, wr_fire,

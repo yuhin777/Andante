@@ -36,10 +36,6 @@ _WORKLOAD_ARRAYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"table_main", "table_extra", "ids", "counts", "local", "extra", "lens"}),
         frozenset({"scores", "out"}),
     ),
-    "msa": (
-        frozenset({"visible", "ids", "q2k"}),
-        frozenset({"scores", "union_blocks", "union_masks", "union_count", "out"}),
-    ),
 }
 
 

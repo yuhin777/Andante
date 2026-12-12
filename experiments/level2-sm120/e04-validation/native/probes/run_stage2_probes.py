@@ -438,6 +438,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--skip-run", action="store_true", help="Only summarize existing CSV/logs")
     parser.add_argument("--overwrite", action="store_true", help="Allow overwriting existing outputs")
     args = parser.parse_args(argv)
+    if args.build_only and (args.skip_build or args.skip_run):
+        parser.error("--build-only requires a fresh build without --skip-build or --skip-run")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     build_dir = args.build_dir if args.build_dir is not None else (args.out_dir / "build")
@@ -454,7 +456,7 @@ def main(argv: list[str] | None = None) -> None:
     sass_summary: dict[str, Any] | None = None
     ptxas_log = ""
 
-    if not args.skip_build:
+    if not args.skip_build and not args.skip_run:
         nvcc_bin = _find_cuda_tool(args.cuda_home, "nvcc")
         cuobjdump_bin = _find_cuda_tool(args.cuda_home, "cuobjdump")
         cmd = [
@@ -480,7 +482,12 @@ def main(argv: list[str] | None = None) -> None:
                 ctx = ptx_lines[idx - 1] if idx > 0 else ""
                 raise RuntimeError(f"Unexpected ptxas spill/stack: {ctx} | {ln}")
 
-        sass_raw = subprocess.check_output([cuobjdump_bin, "--dump-sass", str(probe_bin)], text=True)
+        # cuobjdump runs nvdisasm as a separate process even with an absolute path.
+        tool_env = os.environ.copy()
+        tool_env["PATH"] = str(Path(cuobjdump_bin).parent) + os.pathsep + tool_env.get("PATH", "")
+        sass_raw = subprocess.check_output(
+            [cuobjdump_bin, "--dump-sass", str(probe_bin)], text=True, env=tool_env
+        )
         sass_summary, sass_doc = _audit_sass(sass_raw)
         if sass_summary["missing_expected_opcodes"]:
             raise RuntimeError(
@@ -503,6 +510,17 @@ def main(argv: list[str] | None = None) -> None:
         _write_text(sass_path, sass_doc + "\n", overwrite=args.overwrite)
 
         env_doc = _collect_env(args.cuda_home, nvcc_bin, ptxas_log)
+        # Keep the compiled inputs even when the originating worktree was dirty.
+        source_dir = args.out_dir / "sources"
+        source_dir.mkdir(exist_ok=True)
+        hashes = {}
+        for source in (Path(__file__), probe_src, args.probes_dir / "common.cuh"):
+            data = source.read_bytes()
+            with (source_dir / source.name).open("wb" if args.overwrite else "xb") as handle:
+                handle.write(data)
+            hashes[source.name] = hashlib.sha256(data).hexdigest()
+        env_doc["source_sha256"] = hashes
+        env_doc["probe_sha256"] = hashlib.sha256(probe_bin.read_bytes()).hexdigest()
         if not args.overwrite and env_path.exists():
             raise FileExistsError(f"Refusing to overwrite {env_path} without --overwrite")
         _write_text(env_path, json.dumps(env_doc, indent=2) + "\n", overwrite=args.overwrite)
@@ -510,6 +528,19 @@ def main(argv: list[str] | None = None) -> None:
     if args.build_only:
         print(f"Built and SASS-audited {probe_bin} cleanly (0 spills, all opcodes present)")
         return
+
+    if args.skip_build and not args.skip_run:
+        # An explicit binary reuse must refer to the previously audited build.
+        archived = json.loads(env_path.read_bytes())
+        if archived.get("probe_sha256") != hashlib.sha256(probe_bin.read_bytes()).hexdigest():
+            raise ValueError("Probe binary does not match the recorded build. Rebuild before measuring.")
+
+    if sass_summary is None and sass_path.is_file():
+        # Restore the original audit when summarizing an existing run offline.
+        with sass_path.open(encoding="utf-8") as source:
+            if source.readline().strip() != "# Stage 2b SM120 SASS Audit Summary":
+                raise ValueError("Unrecognized Stage 2b SASS report")
+            sass_summary = json.JSONDecoder().raw_decode(source.read())[0]
 
     if not args.skip_run:
         if not args.overwrite:

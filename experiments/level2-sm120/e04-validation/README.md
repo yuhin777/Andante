@@ -8,4 +8,4 @@ Record instruction coverage and substitutions, reference index/output checks, an
 
 Use the [RTX 5090 validation protocols](rtx5090/) for publication kernel replays, sparse-attention prefixes and instruction timing checks.
 
-Use the [native capture exporters](native/) to write untimed, validated SM120 CSA and MSA bundles for `model.sm120`.
+Use the [native capture exporters](native/) to write untimed, validated SM120 CSA bundles for `model.sm120`.

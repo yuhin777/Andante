@@ -206,10 +206,6 @@ package openbpu4_pkg;
     logic [2:0] field;
   } idx_fault_info_t;
   typedef struct packed {
-    logic [1:0] mode;
-    logic [5:0] rows;
-    logic [4:0] last_chunk;
-    logic [11:0] forced_block;
     logic [15:0] total_groups;
     logic [19:0] live_keys_j;
     logic [57:0] qval_line, qscale_line, weight_line, kval_line, kscale_line;
@@ -225,11 +221,6 @@ package openbpu4_pkg;
     logic [5:0] lane;
     logic [2:0] field;
   } idx_num_fault_t;
-  typedef struct packed {
-    logic [11:0] block;
-    logic bank;
-    logic [5:0] rows;
-  } idx_msa_blk_t;
   typedef struct packed {
     logic [31:0] base_id;
     logic [4:0] count;
@@ -249,7 +240,7 @@ package openbpu4_pkg;
     logic [63:0] stall_native_prio_cycles, stall_hi_bank_credit_cycles;
   } idx_issue_perf_t;
   typedef struct packed {
-    logic [63:0] csa_regions_done, msa_blocks_done, winner_count;
+    logic [63:0] csa_regions_done, winner_count;
     logic [63:0] select_busy_cycles, rsv_backpressure_cycles;
   } idx_select_perf_t;
 
