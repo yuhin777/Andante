@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 
@@ -132,18 +132,46 @@ def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
                          consumer_offer_bytes=sum(t[3] for t in records))
 
 
+@dataclass(frozen=True)
+class Delivery:
+    """Separate external traffic shares, consumer batch and service assumptions."""
+    scan: float
+    gather: float
+    ready_rows: int = 128
+    fit_solo_waves: bool = False
+
+    def __post_init__(self) -> None:
+        if (not 0 <= self.scan <= 1 or not 0 <= self.gather <= 1
+                or type(self.ready_rows) is not int or self.ready_rows < 1
+                or ROWS % self.ready_rows):
+            raise ValueError("Invalid delivery scenario")
+
+
+def service_waves(profile: Profile, sms: int, fit_solo: bool) -> float:
+    parts = {"csa": 2, "ernie": 4}.get(profile.name, 1)
+    waves = ROWS * parts / sms
+    return ceil(waves) if fit_solo else waves
+
+
 def simulate(engine: Path, board: Board, scenario: Scenario, profile: Profile,
              records: list[tuple], rest_us: float, *, batch: int, overlap: bool,
-             warm: int, epochs: int) -> dict:
+             warm: int, epochs: int, delivery: Delivery | None = None) -> dict:
     """Equal-duration CTA equivalents. Successful release and ready main inputs only."""
     mhz = board.mhz if scenario.mhz is None else scenario.mhz
     parts = {"csa": 2, "ernie": 4}.get(profile.name, 1)
     # Use the measured per-row capacity, retaining a partial last wave as a
     # conservative penalty. All heads and mapping costs are bundled in rest_us.
-    service_cycles = rest_us * mhz * scenario.consumer_scale * board.sms / (ROWS * parts)
-    header = (1, board.sms, batch, len(records), profile.rows, parts, int(overlap), warm,
+    if len(records) * profile.rows != ROWS:
+        raise ValueError("A prefill request must contain exactly 1024 rows")
+    waves = service_waves(profile, board.sms, bool(delivery and delivery.fit_solo_waves))
+    service_cycles = rest_us * mhz * scenario.consumer_scale / waves
+    header = (2 if delivery else 1, board.sms, batch, len(records), profile.rows, parts, int(overlap), warm,
               epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
-              int(scenario.cold))
+              delivery.scan if delivery else int(scenario.cold))
+    if delivery:
+        if delivery.ready_rows % profile.rows:
+            raise ValueError("Consumer groups must contain whole tiles")
+        header += (delivery.gather, delivery.ready_rows // profile.rows)
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(ensure_engine_binary(engine)), "prefill"], input=data,
                           text=True, capture_output=True, timeout=120)

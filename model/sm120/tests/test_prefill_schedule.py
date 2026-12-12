@@ -126,7 +126,7 @@ class TestPrefillSchedule(unittest.TestCase):
 
     def test_invalid_input(self):
         valid = "1 1 1 1 4 1 0 0 1 2 4 4 1 2 1 0 0".split()
-        for i, value in [(0, "2"), (1, "0"), (2, "65"), (3, "2"), (4, "3"),
+        for i, value in [(0, "3"), (1, "0"), (2, "65"), (3, "2"), (4, "3"),
                          (5, "0"), (6, "2"), (7, "-1"), (8, "2"), (9, "nan"),
                          (10, "0"), (11, "inf"), (12, "1.1"), (13, "0"),
                          (14, "0"), (15, "-1"), (16, ""), (17, "trailing")]:
@@ -134,3 +134,28 @@ class TestPrefillSchedule(unittest.TestCase):
                 p = self.invoke(" ".join(valid[:i] + [value] + valid[i + 1:]))
                 self.assertNotEqual(p.returncode, 0)
                 self.assertFalse(p.stdout)
+
+    def test_v2_external_offers_and_minimum_grid(self):
+        def run(spill, pack, batch=1):
+            header = f"2 2 {batch} 4 4 1 1 0 1 2 64 4 0 {spill} {pack}\n"
+            return self.invoke(header + "2 1 0 64\n4 1 0 64\n2 1 0 64\n4 1 0 64\n")
+        hot = json.loads(run(0, 1).stdout)
+        packed = json.loads(run(0, 2).stdout)
+        cold = json.loads(run(1, 1).stdout)
+        self.assertEqual(hot["first_consume"], 3)
+        self.assertEqual(packed["first_consume"], 5)
+        self.assertGreaterEqual(cold["cycles"], 3 + 4 * 64 / 4)
+        self.assertEqual(hot["pressure_cycles"], 0)
+        self.assertEqual(json.loads(run(.25, 2, 3).stdout)["completed_rows"], 48)
+        for spill, pack in [(1.1, 1), (0, 0), (1, 3), (-.01, 2)]:
+            self.assertNotEqual(run(spill, pack).returncode, 0)
+        # A hot external fraction cannot remove pressure on the internal fabric.
+        bottleneck = self.invoke("2 1 1 1 4 1 1 0 1 2 2 1 0 0 1\n4 1 0 320\n")
+        self.assertEqual(json.loads(bottleneck.stdout)["cycles"], 165)
+
+    def test_p2_preserves_consumer_group_at_tail(self):
+        # Three producers cannot form two groups of two. Two complete
+        # cohorts cost 2 * (2 + 1 + ceil(8/3)); there is no one-tile tail.
+        result = self.invoke("2 3 1 4 4 1 0 0 1 1 10 10 0 0 2\n" + "2 1 0 0\n"*4)
+        row = json.loads(result.stdout)
+        self.assertEqual((row["cycles"], row["peak_slots"], row["completed_rows"]), (12, 2, 16))

@@ -66,13 +66,22 @@ inline void run(std::istream& in, std::ostream& out) {
   double consumer, ingress_cap, external_cap, spill;
   require(bool(in >> version >> sms >> batch >> ntiles >> rows >> parts >> overlap
                   >> warm >> epochs >> consumer >> ingress_cap >> external_cap >> spill));
-  require(version == 1 && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
+  require((version == 1 || version == 2) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
           parts >= 1 && parts <= 8 && (overlap == 0 || overlap == 1) &&
           warm >= 0 && warm <= 16 && epochs >= 1 && epochs <= 64 &&
           (warm != 0 || epochs == 1) && consumer >= 1 && consumer <= 1e9 &&
           ingress_cap >= 1 && ingress_cap <= 1e6 && external_cap >= 1 &&
           external_cap <= 1e6 && spill >= 0 && spill <= 1);
+  // Version 1 is the original all-consumer-bytes-external stress test.
+  // Version 2 controls the independent DRAM fraction of consumer L2 offers.
+  double consumer_spill = 1;
+  int pack = 1;
+  if (version == 2) {
+    require(bool(in >> consumer_spill >> pack));
+    require(consumer_spill >= 0 && consumer_spill <= 1 && pack > 0 &&
+            pack <= sms && ntiles % pack == 0);
+  }
   std::vector<Tile> tiles(ntiles);
   for (auto& t : tiles) {
     require(bool(in >> t.body >> t.publication >> t.ingress_bytes >> t.consumer_bytes));
@@ -84,6 +93,9 @@ inline void run(std::istream& in, std::ostream& out) {
   require(in.eof());
 
   const int ctas = rows * parts;
+  // Both arms release whole consumer groups. P2 waits for its cohort, so
+  // leave spare producers idle when another complete group cannot fit.
+  const int cohort = sms / pack * pack;
   const int64_t population = int64_t{batch} * ntiles * rows;
   std::vector<Slot> slots(2 * sms);
   std::vector<int> cursor(batch), retired(batch);
@@ -94,6 +106,7 @@ inline void run(std::istream& in, std::ostream& out) {
   Queue work, publish;
   std::vector<Event> events;
   int live = 0, high = 0, active = 0, computing = 0;
+  int eligible = 0;
   int64_t done = 0, start_rows = 0, admissions = 0, reused = 0;
   double tc = 0, tw = 0, tap = 0, reads = 0, gathers = 0;
   double concurrent = 0, pressure = 0, blocked = 0;
@@ -166,7 +179,7 @@ inline void run(std::istream& in, std::ostream& out) {
     // P2 serializes scan and attention cohorts. P3 releases each tile
     // independently and allows a second generation while readers are busy.
     if (overlap || live == 0) {
-      while (!idle.empty() && !requests.empty()) {
+      while (!idle.empty() && !requests.empty() && (overlap || live < cohort)) {
         const int sm = idle.front(), r = requests.front();
         idle.pop_front();
         requests.pop_front();
@@ -187,7 +200,13 @@ inline void run(std::istream& in, std::ostream& out) {
       }
     }
     if (overlap || (active == 0 && publish.empty())) {
-      while (!ready.empty() && computing < sms) {
+      // A native grid can require a minimum number of ready rows. P2 has
+      // its own whole-cohort gate. Account for a partly issued first tile.
+      const int waiting = static_cast<int>(ready.size()) - eligible;
+      require(waiting >= 0);
+      require(overlap || waiting % pack == 0);
+      eligible += waiting / pack * pack;
+      while (eligible && computing < sms) {
         const int id = ready.front();
         auto& s = slots[id];
         require(s.published && s.issued < ctas);
@@ -196,7 +215,10 @@ inline void run(std::istream& in, std::ostream& out) {
         s.issued += count;
         gathers += tiles[s.tile].consumer_bytes * count / (ctas * consumer);
         work.push({tc + consumer, id, s.generation, count});
-        if (s.issued == ctas) ready.pop_front();
+        if (s.issued == ctas) {
+          ready.pop_front();
+          --eligible;
+        }
         if (first_consume < 0) first_consume = tw;
       }
     }
@@ -205,11 +227,8 @@ inline void run(std::istream& in, std::ostream& out) {
     require(live <= 2*sms && active <= sms && computing <= sms);
     // A stress case can exceed the observed solo rate even in isolation.
     // Charge that excess once and retain every byte of the requested payload.
-    const auto dilation = [&](double cap, double scan) {
-      return (scan + gathers) / cap;
-    };
-    const double scale = std::max({1.0, dilation(ingress_cap, reads),
-                                  dilation(external_cap, spill * reads)});
+    const double scale = std::max({1.0, (reads + gathers) / ingress_cap,
+        (spill * reads + consumer_spill * gathers) / external_cap});
     const double next_work = work.empty() ? INFINITY : work.top().due;
     const double next_ack = publish.empty() ? INFINITY : publish.top().due;
     const double to_work = (next_work - tc) * scale;

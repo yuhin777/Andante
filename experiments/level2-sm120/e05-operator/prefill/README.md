@@ -6,7 +6,9 @@ Use the [cached-prefill workload](../../../../doc/workloads.md),
 from `905e720`. This is an E05 development study on prepared inputs.
 A stock RTX 5090 can supply native measurements. P2 and P3 are simulated.
 The archival estimates here cannot qualify a complete operator or establish
-throughput on modified silicon.
+throughput on modified silicon. Use the [measurement protocol](native/protocol.md)
+for the separate synthetic hidden-to-latent operator, replacement windows,
+input-matched pressure diagnostics, native policy selection and confirmation.
 
 ## Reproduce a development run
 
@@ -154,3 +156,41 @@ both reuse cases and one-factor stress points for credits, consumer time,
 visibility and design clock. The clock scenario varies the proposed design's
 clock and retains native microseconds and probe GB/s. These scenario differences
 are conditional sensitivity tests. Keep all failing comparisons visible.
+
+## Separate internal demand from external bytes
+
+The original version 1 stream is retained for reproducing the coupled
+stress. Version 2 replaces the producer spill switch with a fraction and
+appends a consumer fraction and an integer number of tiles per ready group
+to the first line. Keep all logical head-pass visits in the L2 offer.
+For instantaneous rates `S` and `G` use one dilation
+`max(1, (S + G) / L2, (s S + g G) / DRAM)`. This assumes common progress
+under contention. It does not model independent priority or derive a cache
+hit rate. Externalize all producer non-key bytes in the sensitivity study
+and vary the key share separately.
+
+```sh
+python3 -B -E -S "$e/memory_budget.py" --calibration "$RUN/archive/calibration.json" \
+  --footprints "$RUN/footprints.json" --out "$RUN/budget" --workers 4
+```
+
+Run both policies with a 128-row readiness gate. P2 admits the largest
+whole-group cohort fitting the SM count. P3 can publish individual tiles
+and begins a consumer group only when enough tiles are available. This
+abstract gate allows mixed histories. Hardware support, rebasing and
+dispatch for that mixed grid remain assumptions. Compare fractional capacity
+and rounded wave counts at the same offered bytes. Each variant also tests
+its own highest external share consistent with the peak solo tile at full
+occupancy. An increase in misses during interference can exceed this
+assumption. A ceiling from a standalone read probe is a scenario limit.
+
+`thresholds.csv` gives the necessary aggregate break-even condition relative
+to the prepared serial estimate. `grid.csv` retains the schedule outcomes.
+Use [recheck.py](recheck.py) with the sealed operator pilot to rebuild the
+eight footprints and directly substitute its same-execution, B=1 marked
+index-to-output service. The optional stock-consumer scenario grants
+all its observed read and write traffic and reserves producer non-key
+bytes before solving for the remaining key share. It omits any extra
+mapping traffic. Negative shares rule out a strict gain under this budget.
+Above-one shares leave bandwidth headroom. Neither result demonstrates a
+complete-operator speedup or identifies the proposed DMA's service.

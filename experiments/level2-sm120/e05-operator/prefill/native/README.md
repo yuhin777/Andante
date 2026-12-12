@@ -1,5 +1,9 @@
 # Native SM120 prepared prefill
 
+Start with the [campaign protocol](protocol.md) for the synthetic complete
+operator and the matched native throughput and traffic measurements.
+This page describes the earlier prepared-input control and shared setup.
+
 This B1 test uses one resident history and 1,024 fresh causal rows at a final
 length of 131072, 262144 or 524288 tokens. It runs all five MXFP4 geometries
 in the workload contract at Andante revision `b3dd274`. Operands are seeded
