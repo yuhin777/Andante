@@ -4,6 +4,8 @@ The [E7 experiment](../../experiments/level2-sm120/e07-design-space/README.md#di
 
 ## Throughput ceiling
 
+The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E7](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
+
 One request appends 1,024 original rows. Let T be the native steady interval, P the native preparation plus recurring conversion service, A the native mapping and attention service, and f the assumed indexer clock in cycles per microsecond. Use the exact visible prefixes V of the matched profile. The compute ideal allows every SM to issue 16 D128 dots each clock. It keeps native preparation and attention mutually exclusive, allows perfect overlap of independent requests and omits selector, refill and dispatch costs.
 
 ```text
