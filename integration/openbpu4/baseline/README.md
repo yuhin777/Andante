@@ -16,7 +16,7 @@ SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
 
 ## Andante option
 
-This build implements the existing CSA-only command. The [revision 2 target](../../../doc/andante-openbpu4/README.md) changes both the descriptor and SMEM reservations. Use revision 1 software with this RTL.
+This build implements the existing CSA-only command. The proposed [SRAM-CIM indexer](../../../doc/andante-openbpu4/README.md) requires different hardware, a tile descriptor and DDR result stores. Use revision 1 software with this RTL.
 
 Both builds use the same [source list](../../../rtl/openbpu4/baseline/files.f).
 The baseline directory contains the shared packages, SIMT and memory paths,

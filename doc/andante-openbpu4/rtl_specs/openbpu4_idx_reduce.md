@@ -1,16 +1,8 @@
 # openbpu4_idx_reduce
 
-## Revision 2
-
-Use the existing [FP pipeline](#fp32-pipeline), [accumulator file](#shared-acc-array) and [ordered reduction](../../openbpu4/sparse-attention.md#bit-and-list-contract) at both head counts. Replace the fixed 64-head termination with the [issuer's latched last chunk](openbpu4_idx_issue.md#revision-2). The number of chunks in the timing tables below is H/P. For H=32 stop after four groups of eight heads. Waiting for eight such groups would hang, or read stale high banks from a previous job.
-
-On each returned chunk c use `lane(j)=(c*(P/2)+j) mod 4`. Initialize each lane from positive zero on its first visit **in every 16-key group**, carrying the sums across all of its head octets. Use the returned chunk number for its pair and add schedules. Release its high bank after the last even input. The final chunk alone triggers the three tree passes. Keep seven-edge capture and eight-edge operand reuse. No extra FPU, result bypass or dependency on the SIMT tag pool is required.
-
-Emit exactly `live` rank words at `t_last+103+t`, with an end marker only on the final live rank of the last group. Use the [reserved ingress](openbpu4_idx_select.md#revision-2) even if SMEM stalls. The reducer may not see backpressure after group start. Check finite live partials, final dots before ReLU, products, pairs, sums and tree results at capture. Preserve the raw fault and its metadata even when a concurrent higher-tier error cancels all writes. Completion at `t_last+119` is independent of the later ingress ACK.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 

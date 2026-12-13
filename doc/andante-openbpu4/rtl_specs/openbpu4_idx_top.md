@@ -1,26 +1,8 @@
 # openbpu4_idx_top
 
-## Revision 2
-
-This section and the revision 2 sections of its children specify the [five-profile target](../proposal.md). Preserve the current [native integration](#enable-idx-delta), including the enabled submit decode, the barrier lock, SMEM/L2 arbitration, five-edge dot return, reset, first fault, cancellation and cluster drain. No RTL build currently exposes the [revision 2 capability](../supported_instructions.md#capability-and-instruction).
-
-| Owner | New or retained contract |
-| --- | --- |
-| [Control](openbpu4_idx_ctrl.md#revision-2) | Snapshot one descriptor, validate two spans, lock one phase, sequence groups and identify the sole terminal ACK. |
-| [Fetch](openbpu4_idx_fetch.md#revision-2) | Two input cursors. Preserve four read tags and 106 words of private operand storage. |
-| [Issue](openbpu4_idx_issue.md#revision-2) | Derive last chunk from H and P. Use the same low feedback and high bank reservations. |
-| [Reduce](openbpu4_idx_reduce.md#revision-2) | End at the same chunk as issue. Keep the registered FP32 cadence and output up to 16 ordered ranks per group. |
-| [Select](openbpu4_idx_select.md#revision-2) | Eliminate both private selector SRAMs. Use five SMEM regions via the existing read and write channels, only one transaction outstanding across both. |
-
-Distribute the accepted immutable fields `{H64,k2048,V[19:0],G[15:0],Q_line[57:0],K_line[57:0]}` (154 bits). Register the two shape flags locally. A group retains `{group[15:0],slot,live[4:0]}`. Preserve the opaque 17-bit dot tag and the full 57-bit fault record. Carry `last_group` with the reservation, derived from the widened group count. No downstream consumer may infer the job shape from current SMEM or an advancing fetch cursor.
-
-The controller uses the row client during probe. The selector owns that client from successful start through publication. Keep the existing 9-bit read address and 9+1,024-bit write path. Route responses only to the outstanding owner, irrespective of current state transitions. Suppress publication on abort. A selector that has consumed all its source ranks can still own an outstanding write. Include its line buffers, pending grant, response, tail and both run states in drain. A release on e is first usable at e+1.
-
-**Instrumentation.** Keep the [host counter locations](#csr-map) and launch/CTA lifetimes. In a revision 2 image count all accepted IDX SMEM writes and ACKs including scratch, each sealed run retired in the former CSA region count, and `min(V,k)` winners once on publication. Widen the winner increment to 12 bits before adding to the 64-bit totals. Use closure and merge timestamps for the final run, and last ID grant and ACK for publication. Count one arrival at that ACK. Keep `ts_barrier_wake` zero unless a parked waiter actually wakes. Keep SMEM read counts local or trace-only. Compare `(36 or 72) + 17G` input lines only on nonempty jobs. Capture transaction kinds and stall reasons in verification traces. Keep trace-only signals out of the synthesis budget.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 

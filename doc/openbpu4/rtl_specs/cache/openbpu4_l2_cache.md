@@ -2,6 +2,8 @@
 
 ## Description
 
+The RTL below exposes a read-only client to the optional CSA indexer. The proposed [SRAM-CIM writer](../../../andante-openbpu4/supported_instructions.md#writer-retirement) would also need write admission, source tracking and B responses.
+
 Shared non-blocking Cluster L2 cache parameterized across both OpenBPU4 profiles (`L2_BYTES = 262144` / `1,024 sets × 4 ways` on 4-core `OpenBPU4SimConfig`; `L2_BYTES = 131072` / `512 sets × 4 ways` on 2-core `OpenBPU4FPGAConfig`) at `64 B/cycle` (`512`-bit datapath), `16` MSHRs (`NUM_MSHRS = 16`), `16` outstanding AXI4 write tracker slots (`NUM_WR_SLOTS = 16`), and one `512-bit` AXI4 master to `DDR[0]` supporting `16` read IDs (`ARID = 0..15`) and `16` write IDs (`AWID = 0..15`). Implements a simplified **`WT-WNA` (Write-Through, Write-Update-on-Hit, No-Write-Allocate)** policy with **`0` dirty bits**, zero RFO refills on partial-line `wstrb[63:0]` writes, zero eviction writebacks, multi-core MSHR secondary coalescing (`NUM_CORES` secondary waiter slots per MSHR), exact read-vs-write and WAW hazard interlocks, per-core `l2_core_wr_drained_o[NUM_CORES]` tracking, and synthesizable E14 hit/miss counters. See [OpenBPU4 microarchitecture](../../proposal.md#cluster-memory-hierarchy-and-u250-physical-planning) and [E14](../../../../experiments/level3-rtl/e14-fpga/README.md#kernel-wrapper-memory-map-and-cluster-l2).
 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
@@ -13,7 +15,7 @@ Shared non-blocking Cluster L2 cache parameterized across both OpenBPU4 profiles
 | `data_buffer_i` | Input | `64` bits | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Level (`64 B`-aligned DDR device base address for `axi_addr` translation). |
 | `dxa_rd_req[NUM_CORES]` | Input | [dxa_l2_rd_req_t](#l2-types) (`61` bits) | [DXA engine](../dxa/openbpu4_dxa_engine.md#dxa-types) (`0..NUM_CORES-1`) | Transfer on `dxa_rd_req[c].fire`. Up to `8` outstanding `64 B` bursts per core (`burst_tag = 0..7`). |
 | `dxa_rd_rsp[NUM_CORES]` | Output | [dxa_l2_rd_rsp_t](#l2-types) (`516` bits) | [DXA engine](../dxa/openbpu4_dxa_engine.md#dxa-types) (`0..NUM_CORES-1`) | Transfer on `dxa_rd_rsp[c].fire`. Out-of-order `64 B` return (`burst_tag`, `data`, `err`). |
-| `idx_rd_req`, `idx_rd_rsp` per core | Input, output | Same 61 and 516 bits as DXA | [Optional fetch client](../../../andante-openbpu4/rtl_specs/openbpu4_idx_fetch.md#revision-2) | Independent tags 0..3. No IDX grants when disabled. |
+| `idx_rd_req`, `idx_rd_rsp` per core | Input, output | Same 61 and 516 bits as DXA | [Revision 1 fetch client](../../../andante-openbpu4/rtl_specs/openbpu4_idx_fetch.md#fetch-ports) | Independent tags 0..3. No IDX grants when disabled. |
 | `l1d_rd_req[NUM_CORES]` | Input | [l1d_l2_rd_req_t](#l2-types) (`58` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_rd_req[c].fire`. `64 B` L1D read-miss refill request (`{line_addr:58}`). |
 | `l1d_rd_rsp[NUM_CORES]` | Output | [l1d_l2_rd_rsp_t](#l2-types) (`513` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_rd_rsp[c].fire`. `64 B` L1D refill response (`{data:512, err:1}`). |
 | `l1d_wr_req[NUM_CORES]` | Input | [l1d_l2_wr_req_t](#l2-types) (`634` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_wr_req[c].fire`. `64 B` masked write-through (`{line_addr:58, wdata:512, wstrb:64}`). |

@@ -1,25 +1,8 @@
 # openbpu4_idx_ctrl
 
-## Revision 2
-
-Implement the [new descriptor](../supported_instructions.md#descriptor) and retain the two-visit router, lock, live fault selection and teardown protocol. Keep the descriptor at row 511. A static reject causes no read. A successful first visit starts one held read. On grant g the return at g+1 captures the low 256 bits and registers whether any high reserved bit was set. No 1,024-bit second copy or plane array is required.
-
-| Earliest edge | Registered step |
-| --- | --- |
-| g+2 | Validate version, flags, zeros and V. Derive `G=(V+15)>>4` and latch H64 and k2048. |
-| g+3 | Check the Q span with the reused 65-bit end adder. |
-| g+4 | Check the K span using `(G<<10)+(G<<6)` widened before shifting. Precompute the length outside the end adder. |
-| g+5 | Offer the accumulated decision for the second router visit. Hold until selected. Claim only on success with the current slot and parity checks. |
-
-Always check original full-width fields before narrowing. The null-input case still traverses the checks. Record `cookie` independently of releasing the probe. No speculative fetch or selector mutation occurs on rejection.
-
-On acceptance initialize the [selector](openbpu4_idx_select.md#revision-2) even for an empty prefix. Otherwise wait for setup, prime group zero and advance in order. For `g<G`, `live=min(16,V−16g)`. Require the current slot ready, any successor slot free, issue idle and a [rank reservation](openbpu4_idx_select.md#revision-2) available. Commit group start, reservation and any successor fetch together. Use registered capacity checks independent of the start pulse. No partial handshake can consume a reservation or advance only one cursor. Hold the active group through reducer completion, then release the key slot. A final group needs no successor.
-
-Replace `exp_row_start` and the independent W export loop with selector-owned transactions. Use a publication-ready test separate from teardown drain. Require the entire source walk complete, all counts checked, fetch, issue and reduction idle and no pending earlier SMEM work. Permit the final run record, held terminal line and phase lock to remain live. Waiting for full selector drain here would deadlock the terminal write. The latched terminal flag and its unique write ACK on e produce the sole `idx_arrive_valid` when uncancelled. Release lock, busy and selector together for e+1. Never derive finality from a row address alone. An intermediate merge can write the same row. On error retain the first live fault as below and cancel without an arrival.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 

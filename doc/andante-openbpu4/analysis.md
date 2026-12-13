@@ -1,59 +1,75 @@
-# Revision 2 sizing and service conditions
+# Andante-OpenBPU4 storage and service
 
-These are structural counts and conditional bounds for the [proposed architecture](proposal.md). The [revision 1 replay and forecast](model.md) cover a different selector, workload and consumer.
+These are logical sizes and conditional bounds for the [SRAM-CIM target](proposal.md). The [revision 1 model](model.md) covers a different producer. The [SM120 study](../andante-sm120/sram-cim-ppa.md) uses a different memory system and launch scheduler.
+
+## Private storage
+
+| Per indexer | Organization | Bytes |
+| --- | --- | ---: |
+| Q SRAM-CIM | 16 columns × 4 slices × 32 addresses × 128 bits | 32,768 |
+| Scales and weights | 8 rows × 64 heads × 8 B | 4,096 |
+| Key ring | 4 slots × 17 lines × 64 B | 4,352 |
+| Candidate SRAM-CIM | 8 rows × 2,560 records × 51 bits | 130,560 |
+| Shared branch masks | 2 × 80 groups × 32 bits | 640 |
+| **Total** | **168.375 KiB per core** | **172,416** |
+
+The four-core cluster adds 673.5 KiB and the two-core cluster adds 336.75 KiB. Both budgets use the same physical capacity. The 127.5 KiB record array dominates. Reusing the 64 KiB native SMEM for it would require reducing the tile or spilling records. The only SMEM reservation for the indexer is the 128 B descriptor row during submission.
+
+Count the descriptor snapshot, four read tags, receipt masks, 64 B metadata latch, key latch, FP pipelines, counters, 64 B store assembler, L2 write ownership and routing separately. A full request also reserves `1024 × k × 4` bytes in DDR, 2 MiB or 8 MiB. Each concurrent request needs distinct storage through last use.
 
 ## Score production
 
-For a nonempty row let `G=ceil(V/16)` and `C=H/P`. Each chunk issues 16 low and 16 high beats. The indexer requests `72H + 1088G` bytes through L2, with no history hit credit. Issue uses `32GC` K64 beats, `2HV` useful K64 lanes and `128HV` useful products. All are zero for `V=0`. Padding is real work. A one-row scan of 524,288 keys needs 32,768 key groups, 35,651,584 key bytes and, for H=32, 8,388,608 or 16,777,216 issue clocks at P=4 or 2.
+For a nonempty native row, the [M8N16 schedule](../openbpu4/sparse-attention.md#direct-score-windows) issues H/4 commands per group of 16 keys. Each takes at least `128/P` dot issue edges. One native row thus costs at least `32H/P` issue edges per group excluding staging, dependency stalls, window reads, head reduction and selection. The indexer computes up to 16 D128 dots per enabled beat across **eight** rows. It keeps the [SM120 four key-load edges](../andante-sm120/datapath.md#key-delivery).
 
-From a group start S the [issue schedule](rtl_specs/openbpu4_idx_issue.md#revision-2) launches first at `S+11` and last at `S+10+32C` without stalls. Its final response arrives five edges later. The [reducer](rtl_specs/openbpu4_idx_reduce.md#revision-2) starts its last chunk at `S+16+32C`, emits rank t at `S+119+32C+t` if live and finishes at `S+135+32C`. The first possible subsequent start is `S+F`, `F=136+32C`.
+| H | Native issue per group per row, P=4 / P=2 | Indexer clocks per key | Indexer clocks F per group per tile | Key B/clock per indexer |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 256 / 512 | 20 | 320 | 3.400 |
+| 64 | 512 / 1,024 | 36 | 576 | 1.889 |
 
-| H | P | Chunks | Issue edges | F | Fresh key B/clock at that cadence |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 32 | 4 | 8 | 256 | 392 | 2.776 |
-| 32 | 2 | 16 | 512 | 648 | 1.679 |
-| 64 | 4 | 16 | 512 | 648 | 1.679 |
-| 64 | 2 | 32 | 1,024 | 1,160 | 0.938 |
+F is `16 × (4 + H/2)` even for the last partial group. Useful work is `128H × sum(V)` products per tile. Neither the issue ratio nor an assumed common frequency gives an operator speedup.
 
-F is a **minimum spacing**. Every full 32-rank ingress line needs a write and ACK before the next launch can reserve that register. This adds exposed cycles even with immediate grants. Also count setup, cold start, input starvation, native K64 priority, bank pressure, selector stalls, tail and publication. The post-fill key service test is whether all 17 lines of the next group reach their reserved destinations in time. At mean request-to-return latency L, `ceil(17L/F)` live credits are necessary at that cadence. Four credits at F=392 cover at most 92.24 clocks on average. They provide no tail guarantee.
+The [ordered epilogue](../andante-sm120/datapath.md#stalls-and-finalization) needs one multiplier, FMA and adder per row at initiation interval one. The next use of the same accumulation lane is four edges later. The four load slots and direct lane initialization leave room for the final tree. The [revision 1 FP pipeline](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline) makes a dependent result usable after eight edges. Reusing it unchanged would break this schedule. A slower implementation must reschedule the recurrence and recheck the tail and storage reserve.
 
-A cold read uses at least two L2 operations, lookup and fill. With one operation per clock, the 64 B port can therefore serve at most 32 B/clock of distinct cold reads before fanout, hits, stores, DXA and arbitration. Four fastest scanners together request about 11.1 B/clock for keys. The shared 16 MSHRs, L2 returns, concurrent attention and DDR service still have to support that trace.
+## Group stops and merge service
 
-## Merge service
+Assume rows 0..7 reach the selector 41..48 edges after each key's last pair. Let `d = F/16`. At a launch at most `ceil(48/d)` keys per row remain from earlier groups, including a result on that edge. Sampling the registered stop allows at most one additional group.
 
-Use [one scalar selector](rtl_specs/openbpu4_idx_select.md#revision-2) and two 2,048-rank runs. Count from the edge after a nonfinal full run's last ingress ACK through its release. There are at most 2,048 old winners and 2,048 new ranks, or 128 source lines of 32 ranks. One SMEM transaction gets four clocks for registered request selection, grant, response and return to dispatch. Count any extra arbitration delay separately. The selector must accept one word per active scalar clock, including repeated digits.
+```text
+max records = k + 479 + ceil(48/d) + 16
+            = k + 498 for H32, k + 497 for H64
+capacity    = k + 512
+```
 
-| Step | Worst regular budget in clocks | SMEM transactions |
+Any change that lets issue outrun the selector must preserve this bound or change the launch threshold. Missing data can change the stop trace. Always resample the stop before a delayed launch.
+
+With one split per clock, two clocks to drain counts and one decision per bit, a [merge](../andante-sm120/sram-cim.md#selector-service-bound) of N records costs M clocks. For consecutive groups with the stated tail, budget the following service in local clocks.
+
+```text
+M(N)            = 32 × (ceil(N/32) + 3) + 2N
+nonfinal pause  = 48 + 1 + 8 + sum(M(N) for rows with N >= k+480)
+terminal drain  = 48 + 1 + 8 + sum(M(N) for rows with N > k) + 2 × 8 × k
+```
+
+The 2N term covers the fetch and conditional copy of each record in source order. Each stop pays one tail, one command and eight row checks. Final export includes padded row slots. An empty tile needs no scorer tail. Charge only exposed drain if a wait already drained the pipeline. Add one selector start, programming, `G × F`, pauses, terminal service, exposed refill and store stalls, and writer retirement. Do not add overlapping intervals twice.
+
+For one all-tied row with consecutive group launches and enough groups left, the first nonfinal merge sees k+496 records, costing 3,136 or 7,744 clocks. A strictly decreasing stream can avoid all merges. The same count of admitted ranks can yield different pauses across rows. Replay scores and actual group launches.
+
+## L2 and completion
+
+Let a count valid rows, u count rows with positive bounds and `G = ceil(max(V)/16)`. Count requested bytes before cache effects.
+
+| Transfer | Tile bytes | 64 B lines |
 | --- | ---: | ---: |
-| Eight histogram passes, each with a rank read, 32 scalar steps and two pipeline drain clocks per line, then a 16-bin walk and four control clocks | `8 × (128 × (4+32+2) + 16+4) = 39,072` | 1,024 |
-| Stable pack, 128 rank and 64 ID reads, 64 rank and 64 ID writes, four extra clocks per source line, two per output pair and 32 for setup and retirement | `4096 + 320×4 + 128×4 + 64×2 + 32 = 6,048` | 320 |
-| All 64 ingress writes of the other run | `64 × 4 = 256` | 64 |
-| Total | **45,376** | **1,408** |
+| Q and metadata | `72 × H × u` | `18 × (H/16) × u` |
+| Shared key scan | `1088 × G` | `17 × G` |
+| Ordered IDs and padding | `4 × k × a` | `k × a/16` |
 
-The alternate run needs 128 groups. Its first start is at least e+1 after close e. Its last full rank cannot arrive before `e+128F−1` and still needs a write ACK. Even at H=32, P=4 the interval `128F = 50,176` leaves 4,800 clocks before that boundary. With at most three additional waiting clocks per transaction the total is 49,600. Four extra on every transaction give 51,008 and lose this sufficient bound. Include any additional pause, restart, pipeline or dispatch cycles in the same margin. A release is usable only on the next edge.
+A full tile with all rows nonempty reads 288 or 576 Q lines and writes 256 or 1,024 ID lines. With [pairwise metadata writes](proposal.md#programming-q-and-streaming-k) each Q block requires 16 value writes and 16 metadata writes. If each metadata handshake adds a separate capture edge and blocks the next eight edges, allow at least `16 + 2 × (1 + 8) = 34` clocks per Q block. Eight independent native scans request `17 × sum(ceil(V[r]/16))` key lines in the minimal schedule. L2 hits and coalescing can reduce traffic to DDR on either path.
 
-Correctness does not depend on that service. Retain a sealed run behind the one being merged and stop accepting groups when both are owned. A short final can close almost immediately after a full one. At the last ingress ACK at most one earlier and one final merge remain. With immediate service allow twice the regular merge work excluding ingress, plus up to 64 padding writes and final control. An empty prefix takes only the padding path. No finite wall-clock bound follows under arbitrary SMEM stalls.
+The four read tags serve all four key slots. At uninterrupted cadence a necessary steady-state condition is `17L/F ≤ 4` for mean tag occupancy L including stalls and reuse delay. At H32 this permits about 75 clocks. Four H32 engines together request 13.6 B/clock of key payload. The [shared port](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#mshr-coalescing) handles at most one operation per clock. A cold, distinct read needs a lookup and a fill, capping those reads at 32 B/clock before fanout, native requests, Q loads and stores. This average cannot guarantee deadlines.
 
-### Why this run length
+Measure from preparation through final attention visibility. For a scan-only launch the slowest core's assigned tiles determine the writer tail. Count issuer retries, skew, host submission, I-RAM preload, store acknowledgements, launch drain and the [next launch](supported_instructions.md#request-completion). Overlap only work from independent requests that actually ran concurrently. Compare native, enabled but idle, serialized offload and pipelined requests at matched load.
 
-For L full lines per run and k=2,048 the same budget for a steady full merge is `23104 + 348L` with `64+L` source lines. The fastest fill lower bound is `784L`. A 1,024-rank run (L=32) needs 34,240 clocks against 25,088. L=53 leaves only four clocks. L=64 is the smallest power of two meeting this model, leaving a six-bit line index (use seven bits to count 64 completed lines) and fixed 8 KiB regions. One reusable run saves 8 KiB of SMEM but serializes each following fill behind the merge. Processing multiple ranks per clock requires resolving concurrent hits on one bin and computing a parallel stable prefix.
+## Physical comparison
 
-## Area and timing choices
-
-| Per core | Target | Qualification |
-| --- | --- | --- |
-| Existing arithmetic | P K16 and P K64, unchanged ISA and native issue | No second dot array or K32 pipeline. Software bears any required precision emulation. |
-| Private operand SRAM | `(72+2×17)×64 = 6,784 B`, 106 × 512 bits 1R1W | Two key slots overlap independent L2 returns. One slot saves 1,088 B logically and serializes refill. Check actual macro granularity. |
-| Added FP32 arithmetic | P/2 MUL/FMA lanes and one ADD, II 1, seven stages | A 64-head group needs at least `16×(64+32−4+3)=1,520` operations even with free first initialization. One fewer lane supplies only 1,296 or 1,160 slots at F. |
-| Selector | No private W or run SRAM. Use 40 KiB of existing SMEM including the two output slots. | One ingress, two source and two output rows cost 640 B of registers. Sixteen 13-bit bins cost 26 B. Include steering, counters, pending transaction and any skid storage. |
-| Remaining SMEM | 24,448 B plus 128 B descriptor | Bounded [consumer stripes](../openbpu4/sparse-attention.md#bounded-panel-schedule) trade extra visits for capacity. |
-
-The revision 1 private arrays hold 6,784 operand bytes plus 4,096 winner and 2,048 rank bytes. Removing the latter saves **6,144 logical SRAM bytes**, while replacing a 128 B export register with five lines adds 512 B of row registers before control. Keep separate budgets for the [issue latches](rtl_specs/openbpu4_idx_issue.md#latches-and-beat), [FP state](rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline), descriptor, L2 tags, return storage, telemetry, arithmetic and wiring. These are payload counts. On FPGA, distributed registers and the 1,024-bit paths could outweigh the saved RAMs.
-
-A separate narrow 2,048 × 51-bit winner store plus two 1,024 × 32-bit runs would add 21,248 B and isolate the selector from SMEM. At one rank per cycle even seven five-bit passes would need `7×(3072+2+32)+3072+2 = 24,816` clocks before extra controls against 25,088. Packing these into unused physical depth of operand RAM would require new arbitration and buffering. The existing issuer can consume 13 consecutive read edges, and a returning 64 B line cannot be dropped. The shared SMEM design keeps operand timing independent of selection.
-
-Keep grant inputs registered. Isolate line selection from scalar comparison, compare from destination count updates, and histogram update from the serial bin walk. No combinational path should run from an SMEM grant through selection to K64 issue, from an FP return to a new launch, or from resolved abort back into its detector. Preserve the baseline's narrow native critical paths as a design goal. Verify routed setup, hold, fanout, power and achieved frequency under matched constraints before claiming a physical saving or timing improvement.
-
-## Comparison
-
-Use [the common capacity and timing boundaries](../openbpu4/sparse-attention.md#capacity-and-comparison). Compare native, enabled-but-idle native, serialized IDX and one-row lookahead. Distinguish a reduction in producer work from elapsed clocks hidden by independent consumers. Report simultaneous K16/IDX transfers, selector and grant stalls and useful completed rows at the measured clock. Do not sum overlapping spans or extrapolate a revision 1 result to the new workload.
+Include the cost of isolated read paths, product gates, local reduction trees, metadata routing and key fanout. For the selector include 32 simultaneous bit senses, mask read-before-overwrite, population count and the copy latch. Compare against ordinary SRAM with external logic at the same precision, issue rate and activity. A BRAM plus logic implementation can test behavior. Establishing custom memory area or energy requires characterized macros. Check both clusters with matched clock constraints, arbitration and instrumentation. The U250 50 MHz figure is a target. Report achieved timing and full resource use separately.

@@ -1,25 +1,39 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
-OpenBPU4 defines a Blackwell-style RV64 SIMT baseline across two cluster configurations: **four eight-lane cores for architecture simulation (`OpenBPU4SimConfig`)** and **two eight-lane cores for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) (`OpenBPU4FPGAConfig`)**. Both profiles execute the identical eight-lane ISA and compiled binary image, using core-private paired dot units, four-row-group Tensor Memory (`TMEM`), unified 32-bank Shared Memory (`SMEM`), pipelined 64-bit `DXA`, a shared non-blocking Cluster L2 cache (`WT-WNA`), decoupled `MMA_COMMIT` tracking, and 16-slot byte/arrival barriers, detailed in the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index). The [historical 32-lane prototype](../../integration/openbpu4/README.md) is retained only as an archival build reference and is superseded by this specification.
+**OpenBPU4 is the native baseline for [Andante-OpenBPU4](../andante-openbpu4/README.md).** Its Blackwell-style execution model combines asynchronous matrix operations, explicit tensor memory, bulk copies and byte-counted barriers. Each eight-lane RV64 SIMT core executes the [OpenBPU4 instruction set](supported_instructions.md) with M8 tile shapes. The [SM120 design](../andante-sm120/README.md) supplies the reference indexer architecture for the extension.
+
+The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENABLE_IDX=0`. Both configurations use the same ISA and binary format. A four-core simulation cluster has four paired dot units per core. The two-core [Alveo U250 cluster](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) has two per core. The [module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) describe the eight-lane implementations. The [32-lane prototype](../../integration/openbpu4/README.md) is historical.
 
 ## Native sparse attention
 
-The [five cached-prefill workloads](../workloads.md) use one [software schedule](sparse-attention.md) on both clusters. Keep the native machine at `ENABLE_IDX=0`. A resident owner warp transposes the scan so each lane gets one key and 16 heads per result window. Two dependent MXFP4 K64 operations compute each dot. The scalar FPU performs the ordered signed reduction, then integer code selects in bounded SMEM. This avoids a full score spill. Software expands groups, handles local windows and compression, translates KV pages and executes the same consumer in both builds.
+For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, eight **queries** share each streamed key.
 
-| Boundary | Native baseline | [Andante revision 2 target](../andante-openbpu4/proposal.md) |
+```mermaid
+flowchart TB
+    DX["DXA and LSU stage packed Q and K"] --> S["SMEM operands and TMEM scales"]
+    S --> LOW["M8N16K64 with C = 0"]
+    LOW -->|"Low FP32 D in TMEM"| HIGH["M8N16K64 with accumulation"]
+    HIGH -->|"Commit and wait"| LD["LD16 gives 16 head results per key lane"]
+    LD --> FP["Warp FP32 weighted reduction"]
+    FP --> SEL["Software Top-k in SMEM"]
+    SEL -->|"Ordered logical IDs"| MAP["Native KV mapping and attention"]
+```
+
+| Stage | OpenBPU4 baseline | [Andante-OpenBPU4 target](../andante-openbpu4/proposal.md) |
 | --- | --- | --- |
-| Scan | Warp-issued M8N16K64, TMEM D and register windows | The same K64 lanes with private operand fetch and ordered FP32 reduction |
-| Selection | Four software byte passes and stable compaction | Eight scalar nibble passes through the existing SMEM row port |
-| Handoff | Owner finishes and fences the local list | Last ID write ACK releases a locked phase for that list |
-| Attention | K16, SIMT and LSU/DXA panels | Identical software while the next independent row can use K64 |
+| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
+| Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order in eight private reducers |
+| Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
+| ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
+| Mapping and attention | Native K16, SIMT, LSU and DXA | Identical consumer after loading a joined row |
 
-Keep the same native datatypes, queues and issue widths. In particular, FP8 cache storage does not imply an FP8 MMA instruction. [Mixed precision](sparse-attention.md#mixed-precision) requires software support for any missing arithmetic. Both paths must pass the [SM120 numerical checks](../andante-openbpu4/verification.md#arithmetic). The [current enabled build](../../integration/openbpu4/baseline/README.md#andante-option) implements only the revision 1 extension.
+Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. The [existing CSA-only extension](../andante-openbpu4/README.md#what-runs-today) uses a different data path.
 
 ## 1. Two-core and four-core clusters
 
 Each core hosts one active Cooperative Thread Array (CTA) of 1–8 warps (`8 × 8 = 64` threads per core), private tensor state, and private paired dot arithmetic. Cores execute independently without inter-core tensor arbitration and share a Cluster L2 backing global DDR. Private L1D caches require explicit synchronization and local invalidation.
 
-| Resource | `OpenBPU4SimConfig` | `OpenBPU4FPGAConfig` (Alveo U250 @ 50 MHz / 20 ns) |
+| Resource | `OpenBPU4SimConfig` | `OpenBPU4FPGAConfig` (Alveo U250 target of 50 MHz / 20 ns) |
 | --- | --- | --- |
 | SIMT cores per cluster | `4` | `2` |
 | Warps per core × logical threads per warp | `8 × 8` (`64` threads/core; `256` cluster threads; `1` CTA of `1..8` warps/core) | `8 × 8` (`64` threads/core; `128` cluster threads; `1` CTA of `1..8` warps/core) |
@@ -40,7 +54,7 @@ Each core hosts one active Cooperative Thread Array (CTA) of 1–8 warps (`8 × 
 
 These cluster sizes align directly with two reference points in the [Virgo artifact](https://zenodo.org/records/14835069): in Chipyard `aeb45170`, `VirgoHopperConfig` selects 4 cores with an `8 × 8` warp geometry and a `16 × 16` FP16 array (`256` MACs/cycle), while at `ef9c9a1a` the FireSim `d314c785` VCS metasim script selects `FireSimRadianceClusterSynConfig` with 2 cores and an `8 × 8` FP32 array (`64` MACs/cycle), matching the U250 functional verification point in [paper §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11). OpenBPU4 preserves Virgo's cluster core counts (`4` and `2`), `8 × 8` warp capacity, 8 physical lanes per core, and cluster-wide wide MAC rates (`256` and `64` products/cycle) while moving dot arithmetic inside each core.
 
-Each pair contains two physically distinct pipelines. The native MMA issuer selects one format per beat. The optional per-core indexer can use the otherwise idle K64 path concurrently with K16. A native K64 offer always wins. It cannot block a previous IDX return. A second share of native issue, TMEM, SIMT FPU or D FIFO bandwidth is never implied.
+Each pair contains physically distinct K16 and K64 pipelines. The native issuer selects one format per beat. One assembler and one D FIFO serve both formats. The baseline has no independent indexer issue stream.
 
 ### Eight-lane SIMT cores
 
@@ -79,13 +93,12 @@ clocks. Its unstalled writeback moves to 42, and an isolated dependent
 chain can issue every 44 clocks. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
-The separate [seven-stage IDX arithmetic](../andante-openbpu4/rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline)
-keeps II 1. Native K64 offers retain strict priority over IDX.
+The proposed [SRAM-CIM epilogue](../andante-openbpu4/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
 
 The [existing CSA kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/)
 uses 32 heads in B per command, a producer and reduction workers. Its
 [reader release](../andante-openbpu4/revision-1.md#44-executable-csa-schedule)
-is separate from MMA completion. The new [minimal row kernel](sparse-attention.md#native-row-kernel)
+is separate from MMA completion. The proposed [minimal row kernel](sparse-attention.md#native-row-kernel)
 uses one warp and 16 heads per command. This simplifies ownership at the cost of
 less native overlap. Benchmark both schedules on matching inputs before drawing
 a performance conclusion.
@@ -207,7 +220,7 @@ Each core exposes its `64 KiB` banked SMEM at `[0x0800_0000, 0x0801_0000)` as a 
 | Bank group | `off[6:4]` | Selects one of `8` four-bank (`16 B`) groups (`0..7`) |
 | Byte in word | `off[1:0]` | Selects byte within the `32-bit` bank word |
 
-The [SMEM arbiter](rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) considers `TC > DXA > optional IDX > LSU` by direction and conflicting row. The baseline gives TC read priority over conflicting DXA transfers (assembling pairs of `64 B` L2 returns into aligned `128 B` full-line SMEM writes across all `32` banks) and warp `LSU` requests. Non-conflicting and broadcast `LSU` accesses across lanes `0..7` complete in **1 cycle**, whereas distinct-word accesses hitting the same bank replay conflict subsets across cycles in ascending active-lane order.
+The baseline [SMEM arbiter](rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) applies `TC > DXA > LSU` by direction and conflicting row. TC reads take priority over conflicting DXA transfers (assembling pairs of `64 B` L2 returns into aligned `128 B` full-line SMEM writes across all `32` banks) and warp `LSU` requests. Non-conflicting and broadcast `LSU` accesses across lanes `0..7` complete in **1 cycle**, whereas distinct-word accesses hitting the same bank replay conflict subsets across cycles in ascending active-lane order.
 
 SMEM (`[0x0800_0000, 0x0801_0000)`) and global DDR (`[0x1_0000_0000, ...)`) maintain explicit software-visible synchronization fences:
 - **`FENCE.ASYNC.SMEM`** orders prior generic warp `LSU` stores into Banked SMEM before any younger asynchronous engine operation (`TC` MMA operand reads or `DXA` transfers) consumes those SMEM addresses.
