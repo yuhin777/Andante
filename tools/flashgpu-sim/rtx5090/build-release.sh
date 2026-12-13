@@ -4,7 +4,13 @@ set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 series=("$here/release.series")
 timing=false
-if [[ ${1:-} == --csa ]]; then
+indexer=false
+if [[ ${1:-} == --indexer ]]; then
+    series+=("$here/timing.series" "$here/indexer.series")
+    indexer=true
+    timing=true
+    shift
+elif [[ ${1:-} == --csa ]]; then
     series+=("$here/csa.series" "$here/timing.series" "$here/csa-timing.series")
     timing=true
     shift
@@ -14,7 +20,7 @@ elif [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: tools/flashgpu-sim/build.sh {rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: tools/flashgpu-sim/build.sh {rtx5090|rtx5090-indexer|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -41,6 +47,9 @@ for manifest in "${series[@]}"; do
         (cd "$patchdir" && sha256sum "$patch") >> "$out/patches.sha256"
     done < "$manifest"
 done
+if [[ $indexer == true ]]; then
+    cp "$here"/indexer/{dma.h,scan.h,scan.cc} src/gpgpu-sim/
+fi
 find configs libcuda src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$out/sources.sha256"
 for profile in paper-e3 paper-e5 sparse-5090; do
     bash "$here/stage.sh" "$profile" "$out/$profile" "$PWD"

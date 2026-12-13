@@ -1,0 +1,215 @@
+diff --git a/src/gpgpu-sim/dram.cc b/src/gpgpu-sim/dram.cc
+index 6f53da9..3a71acd 100644
+--- a/src/gpgpu-sim/dram.cc
++++ b/src/gpgpu-sim/dram.cc
+@@ -581,6 +581,9 @@ bool dram_t::issue_col_command(int j) {
+       bk[j]->RTPc = m_config->BL / m_config->data_command_freq_ratio;
+       bkgrp[grp]->RTPLc = m_config->tRTPL;
+       issued = true;
++      if (m_gpu->scan.enabled())
++        m_gpu->scan.dram_read(bk[j]->mrq->data->get_addr(),
++                              bk[j]->mrq->data->andante_sector != 0);
+       if (bk[j]->mrq->data->get_access_type() == L2_WR_ALLOC_R)
+         n_rd_L2_A++;
+       else
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index ab87e55..8f9e955 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -1007,6 +1007,11 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
+ /////////////////////////////////////////////////////////////////////////////
+ 
+ void gpgpu_sim::launch(kernel_info_t *kinfo) {
++  if (const char *mode = getenv("ANDANTE_SCAN")) {
++    if (m_config.num_cluster() != 170 || m_config.num_shader() != 170)
++      abort();
++    scan.bind(mode, *this, *kinfo, m_cluster);
++  }
+   unsigned kernelID = kinfo->get_uid();
+   unsigned long long streamID = kinfo->get_streamID();
+ 
+@@ -1178,6 +1183,9 @@ kernel_info_t *gpgpu_sim::select_kernel() {
+ }
+ 
+ unsigned gpgpu_sim::finished_kernel() {
++  // set_kernel_done has already timestamped retirement. Preserve the stream
++  // and its completion record until any longer scan has actually drained.
++  if (scan.pending() && !m_finished_kernel.empty()) return 0;
+   if (m_finished_kernel.empty()) {
+     last_streamID = -1;
+     return 0;
+@@ -1476,6 +1484,7 @@ bool gpgpu_sim::active() {
+       (gpu_completed_cta >= m_config.gpu_max_completed_cta_opt))
+     return false;
+   if (m_config.gpu_deadlock_detect && gpu_deadlock) return false;
++  if (scan.pending()) return true;
+   for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+     if (m_cluster[i]->get_not_completed() > 0) return true;
+   ;
+@@ -2485,11 +2494,13 @@ int gpgpu_sim::next_clock_domain(void) {
+ }
+ 
+ void gpgpu_sim::issue_block2core() {
++  if (scan.gate()) return;
+   unsigned last_issued = m_last_cluster_issue;
+   for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
+     unsigned idx = (i + last_issued + 1) % m_shader_config->n_simt_clusters;
+     unsigned num = m_cluster[idx]->issue_block2core();
+     if (num) {
++      if (scan.pending()) scan.first_issue(gpu_tot_sim_cycle + gpu_sim_cycle);
+       m_last_cluster_issue = idx;
+       m_total_cta_launched += num;
+     }
+@@ -2681,6 +2692,8 @@ void gpgpu_sim::cycle() {
+           gpu_occupancy.aggregate_theoretical_warp_slots);
+     }
+ #endif
++    // The implicit OpenMP barrier has completed all native injections.
++    if (scan.pending()) scan.tick(gpu_tot_sim_cycle + gpu_sim_cycle, m_cluster);
+     profiler.end_step(profiler.total_core_cycle_time);
+     
+     profiler.start_step();
+@@ -2804,8 +2817,16 @@ void gpgpu_sim::cycle() {
+     }
+ 
+     if (!(gpu_sim_cycle % 50000)) {
+-      // deadlock detection
+-      if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
++      // A stalled offer or an advancing clock alone is not progress.
++      bool advanced = false;
++      if (scan.enabled()) {
++        unsigned retired = m_total_cta_launched;
++        for (unsigned i = 0; i < m_config.num_cluster(); ++i)
++          retired -= m_cluster[i]->get_n_active_cta();
++        advanced = scan.progress(gpu_tot_sim_cycle + gpu_sim_cycle, retired);
++      }
++      if (m_config.gpu_deadlock_detect && !advanced &&
++          gpu_sim_insn == last_gpu_sim_insn) {
+         gpu_deadlock = true;
+       } else {
+         last_gpu_sim_insn = gpu_sim_insn;
+diff --git a/src/gpgpu-sim/gpu-sim.h b/src/gpgpu-sim/gpu-sim.h
+index fb32a40..8904d91 100644
+--- a/src/gpgpu-sim/gpu-sim.h
++++ b/src/gpgpu-sim/gpu-sim.h
+@@ -595,6 +595,7 @@ class gpgpu_sim : public gpgpu_t {
+ 
+   void set_prop(struct cudaDeviceProp *prop);
+ 
++  andante::Scan scan;
+   void launch(kernel_info_t *kinfo);
+   bool can_start_kernel();
+   unsigned finished_kernel();
+diff --git a/src/gpgpu-sim/l2cache.cc b/src/gpgpu-sim/l2cache.cc
+index 2e771e7..75dfe86 100644
+--- a/src/gpgpu-sim/l2cache.cc
++++ b/src/gpgpu-sim/l2cache.cc
+@@ -679,6 +679,8 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
+                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
+                                   m_memcpy_cycle_offset,
+                               events);
++        if (mf->andante_sector && status != RESERVATION_FAIL)
++          ++m_gpu->scan.l2_accesses;
+         if (status != RESERVATION_FAIL &&
+             l2_request_trace::instance().cache_accept_enabled()) {
+           trace_l2_event("CACHE_ACCEPT",
+diff --git a/src/gpgpu-sim/mem_fetch.h b/src/gpgpu-sim/mem_fetch.h
+index b2be46f..9609185 100644
+--- a/src/gpgpu-sim/mem_fetch.h
++++ b/src/gpgpu-sim/mem_fetch.h
+@@ -61,6 +61,9 @@ class mem_fetch {
+             mem_fetch *original_wr_mf = NULL);
+   ~mem_fetch();
+ 
++  // Zero for native traffic. Otherwise (group * 34 + sector + 1) on get_sid().
++  unsigned andante_sector = 0;
++
+   void set_status(enum mem_fetch_status status, unsigned long long cycle);
+   void set_reply() {
+     assert(m_access.get_type() != L1_WRBK_ACC &&
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index 64b0d6b..4dbf4a3 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -6571,7 +6571,33 @@ void simt_core_cluster::cache_invalidate() {
+     m_core[i]->cache_invalidate();
+ }
+ 
++void simt_core_cluster::issue_sector() {
++  andante::Tag tag;
++  if (!producer->dma.offer(tag)) return;
++  auto &port = producer->port;
++  if (!port.grant(!port.native && ::icnt_has_buffer(m_cluster_id, READ_PACKET_SIZE)))
++    return;
++
++  const unsigned index = tag.group * 34 + tag.sector;
++  const new_addr_type addr = producer->address(index);
++  const unsigned offset = addr % MAX_MEMORY_ACCESS_SIZE;
++  mem_access_byte_mask_t bytes;
++  for (unsigned i = 0; i < SECTOR_SIZE; ++i) bytes.set(offset + i);
++  mem_access_sector_mask_t sectors;
++  sectors.set(offset / SECTOR_SIZE);
++  mem_access_t access(GLOBAL_ACC_R, addr, SECTOR_SIZE, false, active_mask_t(),
++                      bytes, sectors, m_gpu->gpgpu_ctx);
++  mem_fetch *mf = new mem_fetch(access, nullptr, 0, READ_PACKET_SIZE, -1, tag.sm,
++                                m_cluster_id, m_mem_config,
++                                m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
++  mf->andante_sector = index + 1;
++  m_core[0]->inc_simt_to_mem(mf->get_num_flits(true));
++  icnt_inject_request_packet(mf);
++  producer->dma.accept(tag);
++}
++
+ bool simt_core_cluster::icnt_injection_buffer_full(unsigned size, bool write) {
++  if (producer && producer->port.reserved) return true;
+   unsigned request_size = size;
+   if (!write) request_size = READ_PACKET_SIZE;
+   return !::icnt_has_buffer(m_cluster_id, request_size);
+@@ -6593,6 +6619,7 @@ bool sst_simt_core_cluster::SST_injection_buffer_full(unsigned size, bool write,
+ }
+ 
+ void simt_core_cluster::icnt_inject_request_packet(class mem_fetch *mf) {
++  if (producer && !mf->andante_sector) producer->port.native = true;
+   // Update stats based on mf type
+   update_icnt_stats(mf);
+ 
+@@ -6717,6 +6744,18 @@ void simt_core_cluster::icnt_cycle() {
+ 
+   while (!m_response_fifo.empty()) {
+     mem_fetch *mf = m_response_fifo.front();
++    if (mf->andante_sector) {
++      const unsigned index = mf->andante_sector - 1;
++      if (!producer || mf->get_type() != READ_REPLY ||
++          mf->get_access_type() != GLOBAL_ACC_R || mf->get_data_size() != 32 ||
++          mf->get_addr() != producer->address(index) ||
++          !producer->dma.reply({mf->get_sid(), index / 34, index % 34}))
++        abort();
++      m_response_fifo.pop_front();
++      m_mem_stats->get_stats()->memlatstat_read_done(mf);
++      delete mf;
++      break;  // One direct-fill write per SM edge.
++    }
+     unsigned cid = m_config->sid_to_cid(mf->get_sid());
+     if (mf->get_access_type() == TMA_ACC_R ||
+         mf->get_access_type() == TMA_ACC_W ||
+diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
+index 575ba54..75a0e5a 100644
+--- a/src/gpgpu-sim/shader.h
++++ b/src/gpgpu-sim/shader.h
+@@ -54,6 +54,7 @@
+ #include "gpu-cache.h"
+ #include "mem_fetch.h"
+ #include "scoreboard.h"
++#include "scan.h"
+ #include "stack.h"
+ #include "stats.h"
+ #include "traffic_breakdown.h"
+@@ -3051,6 +3052,8 @@ class simt_core_cluster {
+ 
+   void core_cycle();
+   void icnt_cycle();
++  andante::Producer *producer = nullptr;
++  void issue_sector();
+ 
+   void reinit();
+   unsigned issue_block2core();
