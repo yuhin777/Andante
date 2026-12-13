@@ -20,14 +20,23 @@ using Vector = std::array<int8_t, 128>;
 using Scores = std::vector<float>;
 using Ids = std::vector<unsigned>;
 constexpr size_t size = 2 * REQUEST_BYTES;
-constexpr unsigned heads = 64, k = 512;
-static_assert(INDEX_K + (49152 / 64) * 1088 <= SCORES);
-static_assert(SCORES + 4 * ROW_STRIDE <= INDEX_IDS);
+constexpr unsigned heads = INDEX_HEADS, k = INDEX_TOPK, rows = SUFFIX_ROWS;
+constexpr unsigned requests = REQUEST_COUNT, batches = HEAD_BATCHES;
+constexpr unsigned max_keys = INDEX_KEYS(rows == 4 ? 49152u : 32768u);
+constexpr unsigned score_stride = 1u << SCORE_LOG2;
+static_assert(max_keys >= k && (batches == 1 || batches == 8));
+static_assert(requests == 1 || requests == 2);
+static_assert(rows/2*128 <= INDEX_Q && INDEX_Q + rows*heads*72 <= INDEX_K);
+static_assert(INDEX_K + (max_keys/16) * 1088 <= SCORES && 4*max_keys <= score_stride);
+static_assert(SCORES + rows*score_stride <= INDEX_IDS);
+static_assert(INDEX_IDS + 4*rows*k <= LOCAL_MAP);
+static_assert(LOCAL_MAP + 4*768 <= GLOBAL_MAP && GLOBAL_MAP + 4*GLOBAL_PAGES <= SINK);
+static_assert(SINK + 32*batches <= LOCAL_KV);
 static_assert(LOCAL_KV + LOCAL_BYTES <= GLOBAL_KV);
 static_assert(GLOBAL_KV + GLOBAL_BYTES <= QUERY);
-static_assert(QUERY + 4 * ROW_STRIDE <= OUTPUT);
-static_assert(OUTPUT + 4 * ROW_STRIDE <= LSE);
-static_assert(LSE + 4 * 256 <= REQUEST_BYTES);
+static_assert(QUERY + rows * ROW_STRIDE <= OUTPUT);
+static_assert(OUTPUT + rows * ROW_STRIDE <= LSE);
+static_assert(LSE + rows * 256 <= REQUEST_BYTES);
 
 void check(bool condition, const std::string& why) {
     if (!condition) throw std::runtime_error(why);
@@ -98,18 +107,18 @@ std::vector<Vector> plane(uint8_t* mem, unsigned count, Rng& rng, float* weights
 }
 
 unsigned live_count(unsigned length, unsigned row) {
-    return (length - 3 + row) / 4;
+    return INDEX_KEYS(length - rows + row + 1);
 }
 
 void descriptors(uint8_t* mem, unsigned length, uint64_t base) {
-    for (unsigned t = 0; t < 2; ++t) {
+    for (unsigned t = 0; t < rows/2; ++t) {
         auto* d = mem + 128*t;
         std::memset(d, 0, 128);
-        store<uint64_t>(d, base + INDEX_Q + 9216*t);
+        store<uint64_t>(d, base + INDEX_Q + 144*heads*t);
         store<uint64_t>(d + 8, base + INDEX_K);
-        store<uint64_t>(d + 16, base + INDEX_IDS + 4096*t);
-        store<uint32_t>(d + 24, length/64);
-        store<uint32_t>(d + 28, 10);
+        store<uint64_t>(d + 16, base + INDEX_IDS + 8*k*t);
+        store<uint32_t>(d + 24, INDEX_KEYS(length)/16);
+        store<uint32_t>(d + 28, 8 + 2*(heads == 64) + (k == 2048));
         store<uint32_t>(d + 32, live_count(length, 2*t));
         store<uint32_t>(d + 36, live_count(length, 2*t+1));
     }
@@ -119,12 +128,12 @@ void descriptors(uint8_t* mem, unsigned length, uint64_t base) {
 // runs. |E2M1| <= 6, scale <= 2, |dot| <= 128*12*12 and |weight| <= 5
 // bound every intermediate by 6 million even for the unused last slot.
 void preflight_index(const uint8_t* mem, unsigned length) {
-    for (unsigned i = 0; i < length/64; ++i)
+    for (unsigned i = 0; i < INDEX_KEYS(length)/16; ++i)
         for (unsigned j = 0; j < 64; ++j) {
             const auto scale = mem[INDEX_K + i*1088 + 1024 + j];
             check(scale == 127 || scale == 128, "unsupported key scale");
         }
-    for (unsigned i = 0; i < 16; ++i) {
+    for (unsigned i = 0; i < rows*heads/16; ++i) {
         const auto* b = mem + INDEX_Q + i*1152;
         for (unsigned j = 0; j < 64; ++j)
             check(b[1024+j] == 127 || b[1024+j] == 128, "unsupported query scale");
@@ -134,13 +143,13 @@ void preflight_index(const uint8_t* mem, unsigned length) {
 }
 
 unsigned query_offset(unsigned row, unsigned h, unsigned d) {
-    return QUERY + ROW_STRIDE*row + 256*(d/16) + 32*h + 2*(d%16);
+    return QUERY + ROW_STRIDE*row + 8192*(h/8) + 256*(d/16) + 32*(h%8) + 2*(d%16);
 }
 
 unsigned kv_offset(const uint8_t* mem, bool local, unsigned id) {
     const auto map = local ? LOCAL_MAP : GLOBAL_MAP;
     const auto page = load<uint32_t>(mem + map + 4*(id/64));
-    check(page < (local ? 8u : 256u), "invalid mapped page");
+    check(page < (local ? 8u : GLOBAL_PAGES), "invalid mapped page");
     return (local ? LOCAL_KV : GLOBAL_KV) + KV_STRIDE*page + 576*(id%64);
 }
 
@@ -149,9 +158,9 @@ void attention_inputs(uint8_t* mem, unsigned length, unsigned req) {
     for (bool local : {true, false}) {
         const auto map = local ? LOCAL_MAP : GLOBAL_MAP;
         // The local ring covers all overlapping windows with disjoint pages.
-        for (unsigned i = local ? length-131 : 0; i < (local ? length : length/4); ++i) {
+        for (unsigned i = local ? length-rows-127 : 0; i < (local ? length : length/4); ++i) {
             const unsigned p = i/64;
-            const unsigned page = local ? (5*p + 3 + req)&7 : (p ^ (p >> 1) ^ (req*129));
+            const unsigned page = local ? (5*p + 3 + req)&7 : (p ^ (p >> 1) ^ (req*(GLOBAL_PAGES/2 + 1)));
             store<uint32_t>(mem + map + 4*p, page);
             auto* x = mem + kv_offset(mem, local, i);
             auto* footer = x - 576*(i%64) + 36864 + 8*(i%64);
@@ -167,10 +176,10 @@ void attention_inputs(uint8_t* mem, unsigned length, unsigned req) {
             if (SINK_ONLY) store<uint16_t>(x+448, bf16(-0x1p54f));
         }
     }
-    for (unsigned h = 0; h < 8; ++h) {
+    for (unsigned h = 0; h < 8*batches; ++h) {
         const float sink = (int(rng.next() & 255) - 96) / 32.f;
         store(mem + SINK + h*4, SINK_ONLY ? -0x1p110f : sink);
-        for (unsigned r = 0; r < 4; ++r)
+        for (unsigned r = 0; r < rows; ++r)
             for (unsigned d = 0; d < 512; ++d)
                 store(mem + query_offset(r,h,d), bf16(SINK_ONLY ?
                     (d == 448 ? 0x1p54f : 0.f) : (int(rng.next()&255)-128)/256.f));
@@ -189,7 +198,7 @@ void score_row(const std::vector<Vector>& q, const std::vector<Vector>& keys,
             dots[i][h] = {bits(float(lo)), bits(float(hi))};
             relu[h] = std::max(hi, 0);
         }
-        for (unsigned j = 0; j < 8; ++j) {
+        for (unsigned j = 0; j < heads/8; ++j) {
             for (unsigned l = 0; l < 4; ++l) {
                 const unsigned h = 8*j + 2*l;
                 const float odd = relu[h+1] * w[h+1];
@@ -222,7 +231,7 @@ void native_dots(Trace& trace, unsigned r, const std::vector<Dot>& dots) {
 
 void folded_dots(Trace& trace, Trace& ranks, unsigned t, unsigned length,
                  const std::vector<Dot>* dots, const Scores* scores) {
-    for (unsigned i = 0; i < length/4; ++i) {
+    for (unsigned i = 0; i < INDEX_KEYS(length); ++i) {
         for (unsigned j = 0; j < heads; j += 8)
             for (unsigned x = 0; x < 16; ++x) {
                 const unsigned r = t*2 + (x&1);
@@ -251,7 +260,10 @@ void process(const std::string& action, const std::string& dir, unsigned length,
     const bool index_only = action == "index";
     check(create || self || action == "check" || index_only, "invalid action");
     check(create || self || native || mode == "serial" || mode == "mixed", "invalid mode");
-    check(length >= 2304 && length <= 49152 && !(length%256), "invalid history");
+    check(rows == 4 ? length >= 2304 && length <= 49152 && !(length%256)
+                    : length == 8192 || length == 16384 || length == 32768, "invalid history");
+    check(create || self || index_only || (k == 512 && heads == 64 && requests == 2),
+          "unqualified attention shape");
     Bytes mem(size, 0xa5), out;
     Trace dots[2], ids[2], ranks[2], copies[2], loads[2];
     if (!create && !self) {
@@ -269,25 +281,29 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             }
         }
     }
-    for (unsigned req = 0; req < 2; ++req) {
+    for (unsigned req = 0; req < requests; ++req) {
         auto* m = mem.data() + REQUEST_BYTES*req;
         Rng rng{0x56b362edu ^ (0x97531cafu * req)};
+#ifdef PROFILE_MISTRAL
+        // The two H32/token profiles use different prepared histories.
+        rng.state ^= 0x120d993bu;
+#endif
         descriptors(m, length, DDR_BASE + req*REQUEST_BYTES);
-        const auto keys = plane(m + INDEX_K, length/4, rng);
-        std::vector<Dot> expect[4];
-        Scores scores[4];
-        attention_inputs(m, length, req);
-        for (unsigned r = 0; r < 4; ++r) {
+        const auto keys = plane(m + INDEX_K, INDEX_KEYS(length), rng);
+        std::vector<Dot> expect[rows];
+        Scores scores[rows];
+        if (k == 512 && heads == 64) attention_inputs(m, length, req);
+        for (unsigned r = 0; r < rows; ++r) {
             float weights[heads];
-            const auto q = plane(m + INDEX_Q + 4608*r, heads, rng, weights);
+            const auto q = plane(m + INDEX_Q + 72*heads*r, heads, rng, weights);
             if (create) continue;
-            expect[r].resize(length/4);
-            scores[r].resize(length/4);
+            expect[r].resize(INDEX_KEYS(length));
+            scores[r].resize(INDEX_KEYS(length));
             score_row(q, keys, weights, expect[r], scores[r]);
             if (native) {
                 native_dots(dots[r%2], r, expect[r]);
-                for (unsigned i = 0; i < length/4; ++i) {
-                    const auto offset = SCORES + ROW_STRIDE*r + 4*i;
+                for (unsigned i = 0; i < INDEX_KEYS(length); ++i) {
+                    const auto offset = SCORES + score_stride*r + 4*i;
                     match(load<uint32_t>(out.data()+req*REQUEST_BYTES+offset),
                           bits(scores[r][i]), r, i, "native score");
                     store(m+offset, scores[r][i]);
@@ -295,24 +311,29 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             }
             const auto selected = winners(scores[r], live_count(length,r));
             if (!self) for (unsigned i = 0; i < k; ++i) {
-                const unsigned pos = INDEX_IDS + 2048*r + 4*i;
+                const unsigned pos = INDEX_IDS + 4*k*r + 4*i;
                 const unsigned id = native ? ids[r%2].word() :
                     load<unsigned>(out.data() + req*REQUEST_BYTES + pos);
                 match(id, selected[i], r, i, "winner");
                 if (!native) store(m+pos, id);
             }
-            if (!index_only)
-                check_consumer(m, r, req, length, selected, self ? nullptr : &copies[r%2],
-                               self ? nullptr : &loads[r%2], native);
+            if (!index_only && k == 512 && heads == 64)
+                for (unsigned b = 0; b < batches; ++b)
+                    check_consumer(m, r, req, length, selected, self ? nullptr : &copies[r%2],
+                                   self ? nullptr : &loads[r%2], native, b);
         }
         preflight_index(m,length);
         if (!create && !self && !native)
-            for (unsigned t = 0; t < 2; ++t) folded_dots(dots[t], ranks[t], t, length, expect, scores);
+            for (unsigned t = 0; t < rows/2; ++t) folded_dots(dots[t%2], ranks[t%2], t, length, expect, scores);
     }
     if (self) return;
     if (create) {
         std::ofstream file(dir + "/input.bin", std::ios::binary);
         check(bool(file.write(reinterpret_cast<char*>(mem.data()), size)), "fixture write failed");
+        if (rows == 16) {
+            std::ofstream shape(dir + "/shape");
+            check(bool(shape << rows << ' ' << k << ' ' << requests << '\n'), "shape write failed");
+        }
         return;
     }
     for (unsigned c = 0; c < 2; ++c) {
@@ -326,8 +347,9 @@ void process(const std::string& action, const std::string& dir, unsigned length,
     }
     for (unsigned i = 0; i < size; ++i)
         if (mem[i] != out[i]) match(out[i], mem[i], i/REQUEST_BYTES, i%REQUEST_BYTES, "DDR byte");
-    std::cout << "PASS " << mode << ' ' << length << " A+B rows=8 H=64 D=128 k=512 "
-              << (index_only ? "index" : "8 attention heads + LSE") << '\n';
+    std::cout << "PASS " << mode << ' ' << length << (requests == 1 ? " A" : " A+B")
+              << " rows=" << rows*requests << " H=" << heads << " D=128 k=" << k << ' '
+              << (index_only ? "index" : std::to_string(8*batches) + " attention heads + LSE") << '\n';
 }
 } // namespace
 

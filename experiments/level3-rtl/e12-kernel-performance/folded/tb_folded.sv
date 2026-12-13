@@ -48,7 +48,7 @@ module tb_folded #(parameter bit ENABLE_FOLD = 0) (
   input wire [3:0] m_axi_gmem_bid,
   input wire [1:0] m_axi_gmem_bresp,
   // Read-only observation ports. No probe drives any production input.
-  input logic [3:0] list_line_i,
+  input logic [5:0] list_line_i,
   output logic [1023:0] list_o [2],
   output logic [31:0] pc_o [2], events_o [2], copy_addr_o [2],
   output logic [19:0] copy_o [2],
@@ -94,7 +94,7 @@ module tb_folded #(parameter bit ENABLE_FOLD = 0) (
       assign rank_o[c] = '0;
     end
     for (genvar b = 0; b < 32; ++b)
-      assign list_o[c][32*b+:32] = `ASY.u_smem_fabric.u_smem.bank[b].mem[{5'd28,list_line_i}];
+      assign list_o[c][32*b+:32] = `ASY.u_smem_fabric.u_smem.bank[b].mem[{3'd7,list_line_i}];
     assign pc_o[c] = `CPU.pc[31:0];
     assign copy_addr_o[c] = `ASY.tma_issue_req.global_addr[31:0];
     assign copy_o[c] = {`ASY.tma_issue_req_valid && `ASY.tma_issue_req_ready,

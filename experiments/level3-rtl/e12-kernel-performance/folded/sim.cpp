@@ -87,6 +87,7 @@ class Host {
     fs::path input, output;
     std::string launch_name;
     bool native, index_only, directed;
+    unsigned rows = 4, k = 512, requests = 2;
     enum class Fault { None, Read, Write, LastWrite };
     Fault inject = Fault::None;
     unsigned fail_offset = 0;
@@ -140,13 +141,16 @@ class Host {
                 const unsigned warp = (event >> 6) & 7;
                 const auto& sym = symbols[(d.pc_o[c] >> 2) & 8191];
                 if (sym.empty() || (warp && sym != "submit")) continue;
+                // Multi-tile issuers can retry for millions of clocks. Count
+                // all instructions and use the admission event for progress.
+                if (rows > 4 && sym == "submit") continue;
                 std::cout << "PC " << launch_name << ' ' << c << ' ' << tick << ' ' << sym
                           << ' ' << h.event[12] << ' ' << h.event[11] << ' ' << h.event[9]
                           << ' ' << h.event[21] << ' ' << h.event[17] << ' ' << h.event[18]
                           << ' ' << h.event[16] << '\n';
                 // Cycle-free observation after the native list fence. No SMEM port request.
                 if (sym == "csa_selected") {
-                    for (int i = 0; i < 16; ++i) {
+                    for (unsigned i = 0; i < k/32; ++i) {
                         d.list_line_i = i;
                         d.eval();
                         const auto* line = &d.list_o[c][0];
@@ -321,7 +325,7 @@ class Host {
         payload = r_wait = b_wait = 0;
         reads = writes = preload = ar_wait = aw_wait = w_wait = r_pending = b_pending = 0;
         std::fill(std::begin(l2),std::end(l2),0);
-        write_reg(0x28,(native || name == "multi") ? 2 : 1);
+        write_reg(0x28,native ? this->rows/2 : (name == "multi" ? 2 : 1));
         if (FOLDED && !native) write_reg(0x2c,rows);
         write_reg(0,1);
         if (directed && FOLDED) {
@@ -436,6 +440,12 @@ public:
         require(directed || (FOLDED ? (mode == "idle" || mode == "serial" || mode == "mixed") :
                          (mode == "native" || mode == "single")), "Wrong image or schedule");
         mem = read_image(input/"input.bin",Memory);
+        if (fs::exists(input/"shape")) {
+            std::ifstream shape(input/"shape");
+            require(bool(shape >> rows >> k >> requests) && (shape >> std::ws).eof() &&
+                    !directed && rows == 16 && (k == 512 || k == 2048) &&
+                    (requests == 2 || (requests == 1 && index_only)), "Invalid matrix shape");
+        }
         auto wall = Clock::now();
         limit = 10000;
         d.ap_rst_n = 0;
@@ -462,14 +472,14 @@ public:
         if (native) {
             const std::string prefix = mode == "single" ? "single" : "native";
             launch(prefix+"A",0);
-            launch(prefix+"B",0);
+            if (requests == 2) launch(prefix+"B",0);
         } else {
-            launch("scanA",4);
+            launch("scanA",rows);
             if (mode == "mixed" && !index_only) {
-                launch("mixed",4);
+                launch("mixed",rows);
             } else {
                 if (!index_only) launch("attendA",0);
-                launch("scanB",4);
+                if (requests == 2) launch("scanB",rows);
             }
             if (!index_only) launch("attendB",0);
         }

@@ -51,7 +51,7 @@ def read(path):
     return result, total
 
 
-def spans(events, full, native):
+def spans(events, full, native, owned_rows, batches):
     # Intervals belong to the instruction that opens them. No summation
     # across cores when measuring critical-path stage durations.
     edges = defaultdict(list)
@@ -61,7 +61,11 @@ def spans(events, full, native):
 
     def cost(name, begin, end):
         a, b = edges[begin], edges[end]
-        require(len(a) == len(b) == 2 and a[0] < b[0] < a[1] < b[1], (name, a, b))
+        if end == 'attention':
+            require(len(b) == owned_rows*batches, (name, b))
+            b = b[::batches]
+        require(len(a) == len(b) == owned_rows and all(x < y for x, y in zip(a, b))
+                and all(y < x for y, x in zip(b, a[1:])), (name, a, b))
         result[name] = sum(y - x for x, y in zip(a, b))
 
     if native:
@@ -73,7 +77,7 @@ def spans(events, full, native):
         if not native:
             cost('reload', 'reload', 'attention')
         for label in ('gather', 'qk', 'softmax', 'pv'):
-            require(len(edges[label]) == 20, (label, len(edges[label])))
+            require(len(edges[label]) == 10*owned_rows*batches, (label, len(edges[label])))
         for (label, start), (_, finish) in zip(events, events[1:]):
             if label in ('gather', 'qk', 'softmax', 'pv', 'attention', 'output'):
                 result['phase_' + label] += finish - start
@@ -81,11 +85,29 @@ def spans(events, full, native):
     return result
 
 
-def summarize(folder, n, scope, mode):
+# Derive counters from the published causal bounds, independently of RV64
+# preprocessor flags and the fixture's descriptor bytes.
+PROFILES = {
+    'CSA': (64, 512, lambda n: n//4),
+    'GLM': (32, 512, lambda n: n//4),
+    'ERNIE': (64, 2048, lambda n: max(0, n-128)),
+    'KIMI': (32, 2048, lambda n: n),
+    'MISTRAL': (32, 2048, lambda n: n),
+}
+
+
+def summarize(folder, n, scope, mode, profile=None, batches=1):
+    heads, budget, bound = PROFILES[profile or 'CSA']
+    rows = 16 if profile else 4
+    requests = 1 if profile and scope == 'index' else 2
+    count = rows*requests
+    reqs = 'A' if requests == 1 else 'A+B'
     check = (folder / (mode + '.check')).read_text()
-    require(f'PASS {mode} {n} A+B rows=8 H=64 D=128 k=512' in check, (folder, mode))
+    work = f'{8*batches} attention heads + LSE' if scope == 'full' else 'index'
+    require(f'PASS {mode} {n} {reqs} rows={count} H={heads} D=128 k={budget} {work}'
+            in check.splitlines(), (folder, mode))
     if scope == 'full':
-        require(check.count('tolerance_misses 0') == 8, 'dense reference')
+        require(check.count('tolerance_misses 0') == count*batches, 'dense reference')
     launches, total = read(folder / (mode + '.log'))
     native = mode in MODES[:3]
     full = scope == 'full'
@@ -94,6 +116,8 @@ def summarize(folder, n, scope, mode):
              ['scanA', 'scanB'] if not full else
              ['scanA', 'mixed', 'attendB'] if mode == 'mixed' else
              ['scanA', 'attendA', 'scanB', 'attendB'])
+    if requests == 1:
+        order = order[:1]
     require(list(launches) == order, list(launches))
     s = Counter()
     time = launches[order[0]]['begin']
@@ -118,15 +142,22 @@ def summarize(folder, n, scope, mode):
         for i, h in enumerate(x['hart']):
             state = x['state'][i]
             require(state['issued'] == h['instructions'], name)
-            require(h['groups'] == scan*(n//64) and h['service'] == h['groups']*2170, name)
-            require(h['issue'] == scan*n*32 and h['live'] == scan*(n*32-128+64*i), name)
-            require(x['idx_rd'+str(i)] == scan*(144+17*(n//64)), name)
-            require(h['admitted'] == scan and h['retired'] == scan*64 == x['idx_wr'+str(i)], name)
-            require(h['k16'] == consume*327680 and h['k64'] == native*n*32, name)
-            require(h['busy'] == 0 or h['last'] - h['start'] + 1 == h['busy'], name)
+            tiles = range(i, rows//2, 2) if scan else ()
+            groups = sum((bound(n-rows+2*t+2)+15)//16 for t in tiles)
+            live = sum(bound(n-rows+2*t+r+1) for t in tiles for r in (0, 1))
+            require(h['groups'] == groups and h['service'] == groups*(16*(4+2*heads)+58), name)
+            require(h['issue'] == 32*heads*groups and h['live'] == heads*live, name)
+            require(x['idx_rd'+str(i)] == len(tiles)*36*(heads//16) + 17*groups, name)
+            require(h['admitted'] == len(tiles), name)
+            require(h['retired'] == len(tiles)*budget//8 == x['idx_wr'+str(i)], name)
+            require(h['k16'] == consume*(rows//2)*batches*163840, name)
+            require(h['k64'] == native*(rows//2)*heads*bound(n), name)
+            interval = h['last'] - h['start'] + 1 if scan else 0
+            require(h['service'] <= h['busy'] <= interval, name)
+            require(len(tiles) > 1 or h['busy'] == interval, name)
             s.update({k: h[k] for k in HART[2:]})
             s.update({'state_'+k: v for k, v in state.items()})
-            stages.append(spans(x['pc'][i], consume, native))
+            stages.append(spans(x['pc'][i], consume, native, rows//2, batches))
         x['stages'] = stages
         owner = max(range(2), key=lambda i: stages[i]['last_row'])
         x['timing_core'] = owner
@@ -149,7 +180,7 @@ def summarize(folder, n, scope, mode):
     s['ddr_bytes'] = s['code_bytes'] + s['read_bytes'] + s['write_bytes']
     s['launches'] = len(order)
     s['tc_beats'] = s['k16'] + s['k64']
-    s['id_reload_bytes'] = int(full and not native) * 8*512*4
+    s['id_reload_bytes'] = int(full and not native) * count*budget*4
     s['id_export_bytes'] = (s['idx_wr0'] + s['idx_wr1'])*64
     for k in ('tc_beats', 'k16', 'k64', 'busy', 'issue', 'live', 'instructions'):
         total[k+'_pct'] = 100*s[k]/(2*time)
@@ -161,47 +192,54 @@ def summarize(folder, n, scope, mode):
     return {**total, **s}, launches
 
 
-def report(base):
+def report(base, cases=None):
     rows, detail = [], {}
-    for n in (24576, 49152):
-        for scope in ('full', 'index'):
-            folder = base / f'{n}-{scope}'
-            if not folder.exists():
-                continue
-            modes = MODES if scope == 'full' else ('native','serial')
-            group = {}
-            for m in modes:
-                row, detail[f'{n}-{scope}-{m}'] = summarize(folder, n, scope, m)
-                rows.append(row)
-                group[m] = row
-            best = min((group[m] for m in modes if m in ('native','single')), key=lambda r:r['cycles'])
-            for m, r in group.items():
-                r['baseline'] = best['mode']
-                r['speedup'] = best['cycles']/r['cycles']
-                if scope == 'index':
-                    r['index_speedup'] = r['speedup']
+    if cases is None:
+        cases = [(f'{n}-{scope}', n, scope, None, 1,
+                  MODES if scope == 'full' else ('native', 'serial'))
+                 for n in (24576, 49152) for scope in ('full', 'index')
+                 if (base / f'{n}-{scope}').exists()]
+    for case, n, scope, profile, batches, modes in cases:
+        folder = base / case
+        group = {}
+        for m in modes:
+            row, detail[f'{case}-{m}'] = summarize(folder, n, scope, m, profile, batches)
+            if profile:
+                row.update(profile=profile, rows_per_request=16, requests=1 if scope == 'index' else 2,
+                           consumer_heads=8*batches if scope == 'full' else 0)
+            rows.append(row)
+            group[m] = row
+        best = min((group[m] for m in modes if m in ('native','single')), key=lambda r:r['cycles'])
+        for m, r in group.items():
+            r['baseline'] = best['mode']
+            r['speedup'] = best['cycles']/r['cycles']
             if scope == 'index':
-                continue
-            def hashes(m):
-                lines = (folder/m/'samples.sha256').read_text().splitlines()
-                return {x.split()[1]: x.split()[0] for x in lines}
+                r['index_speedup'] = r['speedup']
 
-            for a, b in (('native', 'idle'), ('single', 'native'), ('serial', 'mixed')):
+        def hashes(m):
+            lines = (folder/m/'samples.sha256').read_text().splitlines()
+            return {x.split()[1]: x.split()[0] for x in lines}
+
+        for a, b in (('native', 'idle'), ('single', 'native'), ('serial', 'mixed')):
+            if a in group and b in group:
                 require(hashes(a) == hashes(b), f'{a} versus {b} samples differ')
-            for i in range(2):
-                key = f'loads{i}.bin'
-                require(hashes('native')[key] == hashes('mixed')[key], key)
+        if 'idle' in group:
             require(group['idle']['cycles'] == group['native']['cycles'], 'idle drift')
-            serial, mixed = group['serial'], group['mixed']
-            saved = serial['cycles'] - mixed['cycles']
-            mixed['hidden_cycles'] = saved
-            mixed['overlap_efficiency'] = saved / min(serial['scanB'], serial['attendA'])
-            mixed['middle_efficiency'] = (serial['scanB']+serial['attendA']-mixed['mixed']) / min(
-                serial['scanB'], serial['attendA'])
-            mixed['over_serial'] = serial['cycles']/mixed['cycles']
-            require(mixed['tc_and_live'] > 0, 'no simultaneous useful issue')
-            # Independent workloads have the same number of complete consumer beats.
-            require(len({r['k16'] for r in group.values()}) == 1, 'consumer volume')
+        if scope == 'index':
+            continue
+        for i in range(2):
+            key = f'loads{i}.bin'
+            require(hashes('native')[key] == hashes('mixed')[key], key)
+        serial, mixed = group['serial'], group['mixed']
+        saved = serial['cycles'] - mixed['cycles']
+        mixed['hidden_cycles'] = saved
+        mixed['overlap_efficiency'] = saved / min(serial['scanB'], serial['attendA'])
+        mixed['middle_efficiency'] = (serial['scanB']+serial['attendA']-mixed['mixed']) / min(
+            serial['scanB'], serial['attendA'])
+        mixed['over_serial'] = serial['cycles']/mixed['cycles']
+        require(mixed['tc_and_live'] > 0, 'no simultaneous useful issue')
+        # Independent workloads have the same number of complete consumer beats.
+        require(len({r['k16'] for r in group.values()}) == 1, 'consumer volume')
     require(len(rows) > 0, base)
     with (base/'summary.csv').open('w', newline='') as out:
         writer = csv.DictWriter(out, list(dict.fromkeys(k for row in rows for k in row)))

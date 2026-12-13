@@ -1,4 +1,4 @@
-// Native H64 index producer. Each head block stays in its original half
+// Native H32/H64 index producer. Each head block stays in its original half
 // planes with embedded scales and weights. K value copies skip the scale
 // line to meet 128-byte alignment, and the LSU reads the scales directly.
 // Score vectors use exactly the MMA window layout of the common TC path.
@@ -55,20 +55,26 @@
     addi t1, t1, \stride
     scale_pair 0, f2, f10
     scale_pair 32, f3, f11
+    .if INDEX_HEADS == 64 || \stride == 1088
     addi t1, t1, \stride
     scale_pair 0, f4, f12
     scale_pair 32, f5, f13
     addi t1, t1, \stride
     scale_pair 0, f6, f14
     scale_pair 32, f7, f15
+    .else
+    .irp i,4,5,6,7,12,13,14,15
+    fmv.w.x f\i, zero
+    .endr
+    .endif
     checked 7, 0, \column, zero
 .endm
-// Four pairs of M8N16K64 per octet. Low results feed the matching highs.
+// One M8N16K64 pair per 16 heads per octet. Low results feed the matching highs.
 .macro mma_group
     li a3, ((Q_SCALE << 40) | (2 << 18) | (1 << 16))
     add a2, a0, s7
     add a4, a3, s11
-    .rept 3
+    .rept (INDEX_HEADS/16 - 1)
     checked 0, 0, a0, a3
     checked 0, 0, a2, a4
     add a0, a0, s8
@@ -86,26 +92,27 @@ csa_producer:
     li s2, (ddr + INDEX_K + 1024)
     add s2, s2, t0
     li t1, (ddr + INDEX_Q)
-    li t2, 4608
+    li t2, (72*INDEX_HEADS)
     mul t3, t2, s11
     add t1, t1, t3
-    li t4, ((72 << 16) | (36 << 6))
+    li t4, ((72*INDEX_HEADS/64 << 16) | (72*INDEX_HEADS/128 << 6))
     checked 4, 0, t1, t4
     li t1, 2
     expect t1, t2
     li t3, (BIND | (2 << 19))
     checked 5, 0, t3, zero
     li t1, (ddr + INDEX_K)
-    li t2, (((HISTORY/64*17) << 16) | (8 << 6) | 1)
+    li t2, (((INDEX_KEYS(HISTORY)/16*17) << 16) | (8 << 6) | 1)
     checked 4, 0, t1, t2
     li t0, 0
     fetch_keys
     li s0, 0
-    li s1, (HISTORY/256)
-    li s6, ((1 << 40) + (1 << 33) - (48 << 24) + 256)
+    li s1, (INDEX_KEYS(HISTORY)/64)
+    // Retain 64-column octet spacing. Each group ends at H-16.
+    li s6, ((1 << 40) + (1 << 33) - ((INDEX_HEADS-16) << 24) + 256)
     li s7, ((8 << 40) + 512)
     li s8, (16 << 24)
-    li s9, ((1 << 40) - (3 << 33) + (16 << 24) + 768)
+    li s9, ((1 << 40) - (3 << 33) + ((80-INDEX_HEADS) << 24) + 768)
     li s10, ((2 << 40) + 1152)
     li s11, ((8 << 40) + (1 << 21) + 512)
     li t0, 2
@@ -188,7 +195,7 @@ csa_mma_block:
 .globl csa_worker
 csa_worker:
     li s0, 0
-    li s1, (HISTORY/256)
+    li s1, (INDEX_KEYS(HISTORY)/64)
     li gp, (8/WORKERS)
     mul gp, gp, a3
     slli t0, gp, 5
@@ -233,7 +240,7 @@ csa_worker:
     slli t1, s3, 7
     or t0, t0, t1
     li t2, 0x08000440
-    li t3, 4
+    li t3, (INDEX_HEADS/16)
     .irp i,16,17,18,19
     fmv.w.x f\i, zero
     .endr

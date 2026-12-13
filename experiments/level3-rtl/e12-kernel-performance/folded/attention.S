@@ -70,6 +70,9 @@ csa_attention:
     slli tp, gp, 2
     li sp, 0x0800fd00
     add sp, sp, tp
+#if HEAD_BATCHES > 1
+    sw a4, 64(sp)
+#endif
     li s3, 0
     li t0, 14
     li t1, 1
@@ -80,7 +83,7 @@ csa_attention:
     desc GLOBAL_KV, GLOBAL_BYTES, 3, 1
     desc LOCAL_KV, LOCAL_BYTES, 1, 2
     desc GLOBAL_KV, GLOBAL_BYTES, 1, 3
-    desc QUERY, (4*ROW_STRIDE), 64, 4
+    desc QUERY, (SUFFIX_ROWS*ROW_STRIDE), 64, 4
 
     // Resolve only the visited IDs. Stage offsets for 576-byte payloads
     // and for their separate 8-byte scale footers inside each 64-slot page.
@@ -91,7 +94,7 @@ csa_attention:
     add a0, a0, tp
     li s6, LOCAL_MAP
     add s6, s6, s0
-    li s7, (HISTORY-131)
+    li s7, (HISTORY-SUFFIX_ROWS-127)
     add s7, s7, s1
     add s7, s7, gp
     li s8, 16
@@ -132,6 +135,11 @@ csa_attention:
     op 1, 6, zero, zero
     li t0, (4<<16)
     slli t1, s1, 16
+#if HEAD_BATCHES > 1
+    lw t2, 64(sp)
+    slli t2, t2, 13
+    add t1, t1, t2
+#endif
     op 0, 5, t0, t1
 
     // Eight deferred warp sums per head and one running maximum in log2.
@@ -806,6 +814,11 @@ csa_output:
     li t0, SINK
     add t0, t0, s0
     add t0, t0, tp
+#if HEAD_BATCHES > 1
+    lw t1, 64(sp)
+    slli t1, t1, 5
+    add t0, t0, t1
+#endif
     flw f0, 0(t0)
     fmul.s f0, f0, f22
     fmv.w.x f3, zero
@@ -851,12 +864,22 @@ csa_output:
     slli t2, s1, 8
     add t1, t1, t2
     add t1, t1, tp
+#if HEAD_BATCHES > 1
+    lw a4, 64(sp)
+    slli t2, a4, 5
+    add t1, t1, t2
+#endif
     sw t0, 0(t1)
     li s9, OUTPUT
     add s9, s9, s0
     slli t0, s1, 16
     add s9, s9, t0
     add s9, s9, tp
+#if HEAD_BATCHES > 1
+    slli t0, a4, 13
+    add s9, s9, t0
+    addi a4, a4, 1
+#endif
     li a6, 0x7fff
     li a7, -65536
     li s5, 0x10000

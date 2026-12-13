@@ -69,13 +69,15 @@ float sum_eight(const float* x) {
 }
 
 void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const Ids& selected,
-                    Trace* trace, Trace* loads, bool native) {
+                    Trace* trace, Trace* loads, bool native, unsigned batch) {
     const auto copy = [&](unsigned src, unsigned dest, unsigned lines, unsigned ordinal) {
         if (!trace) return;
         match(trace->word(), req*REQUEST_BYTES + src, r, ordinal, "TMA physical source");
         match(trace->word(), ((dest/128)<<10) + lines, r, ordinal, "TMA destination and extent");
     };
-    if (native && trace) {
+    if (batch) {
+        copy(QUERY + ROW_STRIDE*r + batch*8192, 0, 64, 0);
+    } else if (native && trace) {
         copy(INDEX_Q + 4608*r, 0, 36, 0);
         for (unsigned g = 0; g < length/64; ++g)
             copy(INDEX_K + 1088*g, 0x1200 + (g%8)*1024, 8, g);
@@ -88,7 +90,7 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
             const auto address = trace->word();
             if (address == req*REQUEST_BYTES + QUERY + ROW_STRIDE*r) break;
             check(!cached, "native score reload after resident copy");
-            const auto off = address - (req*REQUEST_BYTES + SCORES + ROW_STRIDE*r);
+            const auto off = address - (req*REQUEST_BYTES + SCORES + score_stride*r);
             match(off, next*4, r, next, "native score address");
             const auto lines = trace->word();
             if (!started && lines == (live+31)/32) {
@@ -111,7 +113,7 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
     std::array<unsigned,64> footers{};
     for (unsigned i = 0; i < 640; ++i) {
         const bool local = i < 128;
-        const unsigned id = local ? length-131+r+i : selected.at(i-128);
+        const unsigned id = local ? length-rows-127+r+i : selected.at(i-128);
         const unsigned src = kv_offset(m, local, id);
         const unsigned dst = 0x2000 + (i%64)*640;
         copy(src, dst, 3, i);
@@ -146,8 +148,8 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
     for (unsigned h = 0; h < 8; ++h) {
         uint16_t query[512];
         for (unsigned d = 0; d < 512; ++d)
-            query[d] = load<uint16_t>(m+query_offset(r,h,d));
-        const auto sink = load<float>(m + SINK + 4*h);
+            query[d] = load<uint16_t>(m+query_offset(r,h+8*batch,d));
+        const auto sink = load<float>(m + SINK + 32*batch + 4*h);
         double exact[641];
         exact[640] = sink;
         float top = -1e30f, partial[8]{}, accum[512]{};
@@ -206,13 +208,13 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
             lse = std::max(tokens,sink_log2)
                 + log2_positive(1.f + exp2_negative(-std::abs(tokens-sink_log2)));
         }
-        store(m + LSE + r*256 + 4*h, lse);
+        store(m + LSE + r*256 + 32*batch + 4*h, lse);
 
         if (SINK_ONLY) {
             check(total == 0.f && lse == sink_log2, "underflow requires sink-only LSE");
             for (unsigned d = 0; d < 512; ++d) {
                 check(accum[d] == 0.f, "underflow requires zero numerator");
-                store<uint16_t>(m + OUTPUT + r*ROW_STRIDE + 32*(d/2) + 4*h + 2*(d%2), 0);
+                store<uint16_t>(m + OUTPUT + r*ROW_STRIDE + batch*8192 + 32*(d/2) + 4*h + 2*(d%2), 0);
             }
             continue;
         }
@@ -225,7 +227,7 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
         max_lse_error = std::max(max_lse_error, std::abs(lse-exact_lse));
         for (unsigned d = 0; d < 512; ++d) {
             const auto value = bf16(accum[d]*inv);
-            store(m + OUTPUT + r*ROW_STRIDE + 32*(d/2) + 4*h + 2*(d%2), value);
+            store(m + OUTPUT + r*ROW_STRIDE + batch*8192 + 32*(d/2) + 4*h + 2*(d%2), value);
             double sum = 0, mag = 0;
             for (unsigned i = 0; i < 640; ++i) {
                 const double v = exact[i]*expand(kv[i].key[d]);

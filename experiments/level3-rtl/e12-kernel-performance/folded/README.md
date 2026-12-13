@@ -68,3 +68,41 @@ Native hardware executes K16. For the seven non-rotary chunks, round scaled weig
 - `PC` markers use actual issue ticks. For each launch use the core completing its final row last. The native index stage spans row entry to fenced list readiness. The attention stage spans list readiness or the start of ID reload through the row-done marker. Separate launch overhead and trailing stores account for the residual. In a mixed launch the writer end is local. Publication waits through the entire mixed join. Both timestamps are retained.
 - Use the ratio of complete isolated `index` scope cycles for Indexer speedup. Use the fastest verified full native cycles divided by each full replay's cycles for end-to-end speedup. Overlap efficiency is `(serial total − mixed total) / min(serial attend A, serial scan B)`. Report the unclamped value, including launch savings and contention. Neither stage spans nor simultaneous cycles are substituted for total cycles.
 - Tensor Core issue utilization is the sum of native K16 and K64 beats divided by `2 × total cycles`. Each beat drives a pair of dot lanes. The same denominator gives scheduled, useful and busy fractions for the two Indexers. Also report useful issue per busy clock. L2 bytes count 64 B per accepted lookup. DDR beat bytes include partially strobed stores and code. Account for useful payload separately.
+
+## Sixteen-row matrix
+
+Use the same XRT hierarchy for a second, distinct workload. The passive SMEM address covers the full 2,048-ID list. Build both simulator images from this checkout before running the matrix. The two positional directories are the simulator build and a new run directory.
+
+```bash
+src=experiments/level3-rtl/e12-kernel-performance/folded
+for i in 0 1; do
+    JOBS=8 "$src/sim.sh" build/e12-matrix "$i"
+done
+python3 -B "$src/matrix.py" build/e12-matrix build/matrix-index index --jobs 4
+python3 -B "$src/matrix.py" build/e12-matrix build/matrix-csa csa64 --jobs 12
+```
+
+- `index` executes a **single 16-row request** per image for every [profile and length](../../../../doc/andante-openbpu4/experiments.md#workload-matrix). Use `--profiles GLM KIMI` or `--tokens 8192` to narrow a diagnostic. `--controls` adds a single-warp and an enabled-idle comparison. Without it, the ratio compares the producer with two helpers against one folded scan. A pure scan has no consumer to overlap. These are synthetic prepared vectors with profile-specific bounds, H and k. Kimi and Mistral use distinct seeds at the same index shape.
+- `csa64` executes **two independent 16-row CSA requests** at each length. Compare native with two helpers, enabled idle, serialized and mixed launches. Use `--controls` for the single-warp comparison too. The local list is live across eight M8 calls per row. Each call addresses its own queries, sink, output and base-2 LSE. It gathers all 128 local and 512 compressed entries in order. The checker repeats the physical address checks, ordered reference and dense FP64 gates for every batch. `csa8` restricts this check to the first batch. Neither suite measures sustained throughput or the cost of preparing the history. The remaining four profiles only have index checks in this harness.
+- The matrix uses separate addresses within each 16 MiB arena. It reserves 128 KiB for scores per row, 128 KiB total for IDs and up to 128 compressed KV pages per request. The host checks all untouched DDR bytes. The largest H32/H64 token histories need more storage than the four-row diagnostic and are never truncated to fit the old buffer. Each native warp processes the complete 64-key blocks covering the last bound. Top-k masks the unused slots in earlier rows. Top-512 uses the resident selector and Top-2048 uses the tiled selector with at most 3,072 compacted rank/ID pairs. The 8 KiB SMEM list for Top-2048 covers the saved row word, so the owner retains the row in an FPR through integer selection.
+- The host reads `shape` from the generated matrix inputs for the row count, k and request count. A four-row image uses the original command line and has no such sidecar. Keep the XRT binaries, kernels and inputs from the same source revision. To inspect one build, use `MATRIX_PROFILE=ERNIE "$src/build.sh" build/ernie 32768 --index-only`. Do not export matrix settings into the original four-row run.
+- `--plan` lists work without starting simulations. `--keep-dots` retains the large raw K64 traces as well as their hashes. The driver checks all dot words before compression or removal. `out/` contains the per-mode checks, compressed DDR images and other observations, launch logs, input and sample hashes, programs, compiler versions and reduction. For an archived matrix, repeat just the reduction with the following command from the repository root.
+
+```bash
+PYTHONPATH="$src" python3 -B - build/matrix-index/out <<'PY'
+import json
+from pathlib import Path
+import report
+import sys
+out = Path(sys.argv[1])
+report.report(out, json.loads((out/'cases.json').read_text()))
+PY
+```
+
+A second audit reads the compressed native scoreboard, fenced SMEM IDs, folded ranks and committed DDR lists. It checks the emitted descriptors against the CPU contract, compares every live score across images, repeats exact selection, and checks the aggregate merge clocks per core. The reported logical visit hashes are CPU translations of real winning IDs. Only the CSA consumer tests observe physical KV reads.
+
+```bash
+python3 -B "$src/audit_matrix.py" build/matrix-index/out
+python3 -B "$src/audit_matrix.py" build/matrix-csa/out
+python3 -B -m unittest discover -s "$src" -p test_matrix.py
+```

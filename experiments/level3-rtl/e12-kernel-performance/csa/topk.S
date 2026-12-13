@@ -1,8 +1,14 @@
-// Exact Top-512 for one full OpenBPU4 warp. The caller fences global stores
+// Exact Top-512 or Top-2048 for one full OpenBPU4 warp. The caller fences global stores
 // before entry. a0 points to finite binary32 scores (128 B aligned and
 // allocated up to a whole TMA line), a1 = J, a2 = lane, a3 = SMEM ID list.
 // Clobbers all GPRs except ra and x0. No stack or constant pool is used.
 // Build with -DCSA_TOPK_COMPACT=0 for the same radix search with full scans.
+#ifndef CSA_K
+#define CSA_K 512
+#endif
+#if CSA_K != 512 && (CSA_K != 2048 || CSA_TOPK_12K)
+#error Top-2048 requires the tiled selector with space for its compaction planes
+#endif
 #ifndef CSA_TOPK_COMPACT
 #define CSA_TOPK_COMPACT 1
 #endif
@@ -27,7 +33,7 @@
     .equ CompactHistogram, 0x08000000
     .equ CandidateBase, 0x08008000
     .equ IdDelta, 0x3000
-    .equ MaxExcess, 2560
+    .equ MaxExcess, 3072 - CSA_K
 #endif
 
     .section .text
@@ -110,7 +116,7 @@ csa_topk:
     bltu  t0, a1, .Lreject
 #endif
     slli  a5, a2, 2
-    li    t0, 512
+    li    t0, CSA_K
     bltu  t0, a1, .Lsearch
     // Small rows have no cutoff and issue no score reads.
     add   a3, a3, a5
@@ -143,7 +149,7 @@ csa_topk:
     add   s0, s0, a5
     li    s4, FirstShift
     li    s5, 0
-    li    s6, 512
+    li    s6, CSA_K
     li    s7, FirstMask
 .Lhistogram:
     li    s1, Histogram
@@ -215,11 +221,11 @@ csa_topk:
     sllw  t0, s7, s4
     or    s5, s5, t0
     sub   s8, t1, s6
-    // Exactly 512 keys at or above this prefix ends the search early.
+    // Exactly k keys at or above this prefix ends the search early.
     beqz  s8, .Lpublish
     beqz  s4, .Lpublish
 #if CSA_TOPK_COMPACT
-    // There are 512 + surplus qualifying keys. Compact once, retaining
+    // There are k + surplus qualifying keys. Compact once, retaining
     // both the known winners and unresolved ties in ascending ID order.
     li    t0, 2
     beq   s11, t0, .Lnext_digit
@@ -227,7 +233,12 @@ csa_topk:
     bltu  t0, s8, .Lnext_digit
     // Avoid copying a dense prefix when another scan is cheaper.
     slli  t0, s8, 1
+#if CSA_K == 512
     addi  t0, t0, 1024
+#else
+    li    t1, 2*CSA_K
+    add   t0, t0, t1
+#endif
     bltu  a1, t0, .Lnext_digit
     li    s7, CandidateBase
     li    s8, 0
