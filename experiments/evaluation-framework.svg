@@ -38,7 +38,7 @@
 
   <rect class="card" x="16" y="370" width="808" height="127" rx="10"/>
   <text class="level" x="36" y="397">Level 3 · Blackwell-style RTL architecture comparison</text>
-  <text class="heading" x="36" y="426">Vortex + Allegro baseline and Andante extensions</text>
+  <text class="heading" x="36" y="426">OpenBPU4 with and without the Andante indexer</text>
   <text class="body" x="36" y="455">Compare baseline and Andante cycles, stalls, and utilization on matched RTL workloads.</text>
   <text class="body" x="36" y="479">ASIC synthesis estimates cost. A scaled Xilinx U250 prototype tests execution on hardware.</text>
   <path class="line" d="M72 497v49" marker-end="url(#arrow)"/>
