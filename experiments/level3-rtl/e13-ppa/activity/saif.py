@@ -29,7 +29,7 @@ def instance_paths(stats, top):
     return paths
 
 
-def mapped(buses, drivers):
+def mapped(buses, drivers, pairs):
     samples = {}
     for path, leaf, width, values in buses:
         name = '.'.join(path + (leaf,))
@@ -41,16 +41,19 @@ def mapped(buses, drivers):
     emitted = set()
     with drivers.open() as source:
         for row in source:
-            name, pin = row.rstrip().split('\t')
+            name, pin, *transform = row.rstrip().split('\t')
+            if transform and (transform != ["invert"] or not pin.endswith("/QN")):
+                raise ValueError(f"Invalid polarity for {pin}")
             if name in samples:
                 if pin in emitted:
                     raise ValueError(f"Duplicate driver {pin}")
                 emitted.add(pin)
                 *path, leaf = pin.split('/')
-                yield tuple(path), leaf, 1, samples[name]
+                tc, ones = samples[name]
+                yield tuple(path), leaf, 1, (tc, pairs - int(ones) if transform else ones)
 
 
-def convert(activity, stats, stream, period, top, prefix, drivers=None):
+def convert(activity, stats, stream, period, top, prefix, drivers=None, shared=None):
     paths = instance_paths(stats, top)
     stack = ()
     buses = []
@@ -71,6 +74,8 @@ def convert(activity, stats, stream, period, top, prefix, drivers=None):
             # Exclude verification counters and behavioral RAM internals.
             if ".sram." in name or "_Vpast_" in name:
                 excluded += width
+                continue
+            if shared is not None and (name, width) not in shared:
                 continue
             if not name.startswith(prefix):
                 continue
@@ -103,10 +108,10 @@ def convert(activity, stats, stream, period, top, prefix, drivers=None):
 ''')
     net_open = False
     total = 0
-    selected = mapped(buses, drivers) if drivers else sorted(buses)
+    selected = mapped(buses, drivers, pairs) if drivers else sorted(buses)
     q_pins = primary = 0
     for path, leaf, width, values in selected:
-        q_pins += leaf == "Q" and bool(path)
+        q_pins += leaf in ("Q", "QN") and bool(path)
         primary += not path
         if path != stack:
             if net_open:

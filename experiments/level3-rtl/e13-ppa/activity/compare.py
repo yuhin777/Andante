@@ -27,7 +27,7 @@ def compare(folder, reference, mode, length, expected):
 
     def events(lines):
         return [line.rsplit(" ", 1)[0] if line.startswith("TOTAL ") else line
-                for line in lines if not line.startswith("MACRO ")]
+                for line in lines if not line.startswith(("MACRO ", "E13_EXPORT ", "E13_BITS "))]
 
     need(events(rows) == events(baseline.read_text().splitlines()), f"Event mismatch {log}")
     need(f"PASS {mode} {length} A+B" in (folder / f"{mode}.check").read_text(), log)
@@ -53,6 +53,13 @@ def compare(folder, reference, mode, length, expected):
         need(max(int(reads), int(writes)) <= cycles, r)
         array_counts[name] = (int(reads), int(writes))
     need(len(array_counts) == expected, (mode, len(array_counts), expected))
+    metadata = {}
+    written = {r.split()[1]: int(r.split()[2]) for r in rows if r.startswith("E13_BITS ")}
+    if written:
+        need(written.keys() == array_counts.keys(), "Missing write masks")
+        exports = [int(r.split()[2]) for r in rows if r.startswith("E13_EXPORT ")]
+        need(len(exports) == (0 if mode == "native" else 2), "Missing export counts")
+        metadata["export_reads"] = sum(exports)
     aggregate = {}
     targets = [("iram", "iram"), ("smem", "u_smem"), ("tmem", "tmem"),
                ("l2", "u_l2_cache"), ("l1d", "u_l1d"), ("key", ".fetch."),
@@ -63,11 +70,13 @@ def compare(folder, reference, mode, length, expected):
         need(key, name)
         c = aggregate.setdefault(key, Counter())
         c.update(instances=1, reads=values[0], writes=values[1])
+        if written:
+            c.update(written_bits=written[name])
     if mode == "idle":
         for key in ("key", "query", "metadata", "masks", "candidate"):
             need(aggregate[key]["reads"] + aggregate[key]["writes"] == 0, f"Idle {key} access")
     return dict(tokens=length, mode=mode, cycles=cycles, sampled_pairs=pairs,
-                windows=windows, bits=bits, trace_sha256=digest, macro_enables=aggregate)
+                windows=windows, bits=bits, trace_sha256=digest, macro_enables=aggregate, **metadata)
 
 
 def main():

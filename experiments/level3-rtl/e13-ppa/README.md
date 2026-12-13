@@ -1,6 +1,6 @@
 # E13. Power, performance, and area
 
-**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#physical-evidence)** — Use the [technology binding, mapping and activity flow](FOLDED.md) for the shared two-core RTL and 16-row workload. The revision 1 measurements below have a separate scope.
+**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#physical-evidence)** — Use [ASAP7 synthesis and Modified NeuroSim](asap7/README.md) for the common two-core RTL. Compare ordinary and optimized digital storage before pricing the two conditional CIM substitutions. [Earlier SKY130 work](FOLDED.md) is archived separately. The revision 1 measurements below have a separate scope.
 
 Compare the [OpenBPU4 baseline and Andante configurations](../../../integration/openbpu4/baseline/README.md#andante-option) from the [E12 kernel replay](../e12-kernel-performance/README.md). Measure the cost of enabling the per-core indexer at a fixed core count and dot width. Serial and overlapped IDX use the same hardware, so report one area for both schedules. The existing [synthesis check](../../../test/synth/check.sh) covers elaboration and selected blocks. A full-cluster implementation is required for the area and frequency comparison.
 

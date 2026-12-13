@@ -71,10 +71,10 @@ def source(path):
 def standard(line, roles):
     """Return the pin dictionary for a standard cell, or None for a child."""
     kind = line.split(None, 2)[0]
-    if kind.startswith(STD):
-        if kind not in roles:
-            raise ValueError(f"missing Liberty cell {kind!r}")
+    if kind in roles:
         return roles[kind]
+    if kind.startswith(STD) or kind.endswith(b"_ASAP7_75t_R"):
+        raise ValueError(f"missing Liberty cell {kind!r}")
     return None
 
 
@@ -216,7 +216,7 @@ def wire(number):
     return PREFIX + b"n%d" % number
 
 
-def plant(out, roots, limit):
+def plant(out, roots, limit, cell=CELL, output=b"X"):
     """Build equal-depth trees and distribute remainders across siblings."""
     leaves = {}
     total = height = 0
@@ -234,15 +234,15 @@ def plant(out, roots, limit):
                 parent = wire(start - width + i * width // size) if width else root
                 child = wire(total)
                 out.write(b"  wire " + child + b";\n")
-                out.write(b"  " + CELL + b" " + PREFIX + b"b%d (\n" % total
-                          + b"    .A(" + parent + b"),\n    .X(" + child + b")\n  );\n")
+                out.write(b"  " + cell + b" " + PREFIX + b"b%d (\n" % total
+                          + b"    .A(" + parent + b"),\n    ." + output + b"(" + child + b")\n  );\n")
                 total += 1
             width = size
         leaves[root] = (total - width, width, loads)
     return leaves, total, height
 
 
-def rewrite(path, out, roles, plans, limit, area):
+def rewrite(path, out, roles, plans, limit, area, cell=CELL, output=b"X"):
     stats = {}
     pins = None
     with source(path) as f:
@@ -255,7 +255,7 @@ def rewrite(path, out, roles, plans, limit, area):
                 seen = Counter()
             elif line.endswith(b" (\n"):
                 if leaves is None:
-                    leaves, count, depth = plant(out, roots, limit)
+                    leaves, count, depth = plant(out, roots, limit, cell, output)
                 pins = standard(line, roles)
             elif line == b"  );\n":
                 pins = None
@@ -278,8 +278,8 @@ def rewrite(path, out, roles, plans, limit, area):
     return stats
 
 
-def collapse(path, roles, expected_sha, limit=8):
-    """Recover source by following physical A/X connections, without plans."""
+def collapse(path, roles, expected_sha, limit=8, cell=CELL, output=b"X"):
+    """Recover source by following physical buffer connections, without plans."""
     digest = hashlib.sha256()
     pins = None
     added = maximum = 0
@@ -293,11 +293,11 @@ def collapse(path, roles, expected_sha, limit=8):
                 index = decl[1]
                 child = PREFIX + b"n" + index
                 require(child not in nodes, "duplicate driver")
-                require(f.readline() == b"  " + CELL + b" " + PREFIX + b"b" + index + b" (\n",
+                require(f.readline() == b"  " + cell + b" " + PREFIX + b"b" + index + b" (\n",
                         "wrong buffer instance")
                 src = re.fullmatch(rb"    \.A\((.*)\),\n", f.readline())
                 require(src and BIT.fullmatch(src[1]), "invalid branch source")
-                require(f.readline() == b"    .X(" + child + b")\n" and f.readline() == b"  );\n",
+                require(f.readline() == b"    ." + output + b"(" + child + b")\n" and f.readline() == b"  );\n",
                         "invalid branch output")
                 parent = src[1]
                 if parent.startswith(PREFIX):
@@ -337,19 +337,24 @@ def collapse(path, roles, expected_sha, limit=8):
 def run(path, dest, lib, limit=8):
     require(2 <= limit <= 8, "expected fanout limit from 2 to 8")
     roles, area, lib_sha = liberty(lib)
+    return insert(path, dest, roles, area, lib_sha, limit, CELL, b"X")
+
+
+def insert(path, dest, roles, area, lib_sha, limit, cell, output):
+    require(2 <= limit <= 8, "expected fanout limit from 2 to 8")
     plans, original = analyze(path, roles, limit)
     # No overwriting a previous experiment, even on a validation failure.
     with dest.open("xb") as out:
         if dest.suffix == ".gz":
             gz = gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=1, mtime=0)
             with io.BufferedWriter(gz, buffer_size=1 << 20) as encoded:
-                stats = rewrite(path, encoded, roles, plans, limit, area)
+                stats = rewrite(path, encoded, roles, plans, limit, area, cell, output)
         else:
-            stats = rewrite(path, out, roles, plans, limit, area)
-    added, maximum = collapse(dest, roles, original, limit)
+            stats = rewrite(path, out, roles, plans, limit, area, cell, output)
+    added, maximum = collapse(dest, roles, original, limit, cell, output)
     require(added == sum(m["buffers"] for m in stats.values()), "branch accounting")
     return dict(source_sha256=original, collapsed_sha256=original, liberty_sha256=lib_sha,
-                buffer=CELL.decode(), cell_area_um2=area, buffers=added,
+                buffer=cell.decode(), cell_area_um2=area, buffers=added,
                 added_logic_mm2=round(added * area / 1e6, 12), limit=limit,
                 max_branch_fanout=maximum, modules=stats)
 

@@ -20,6 +20,33 @@ def instrument(out):
             raise ValueError(f"Review E12 hook {anchor}")
         cpp = cpp.replace(anchor, replacement)
     (out / "driver.cpp").write_text(cpp)
+    if not (out / "counts.json").exists():
+        instrument_macros(out)
+    else:
+        preserve_bank_outputs(out)
+    instrument_ports(out)
+
+
+def preserve_bank_outputs(out):
+    # Request the held bank outputs before the slot mux and the TMEM returns.
+    # These buses otherwise disappear into aliases in the optimized model.
+    source_list = out / "files.f"
+    paths = source_list.read_text().splitlines()
+    for module, declaration in (
+        ("openbpu4_tmem_fabric", "logic [15:0][127:0] wr_data_q, rd_data;"),
+        ("openbpu4_fold_fetch", "logic [1:0][511:0] read_q;"),
+    ):
+        i, = [i for i, entry in enumerate(paths) if Path(entry).stem == module]
+        source = Path(paths[i]).read_text()
+        if source.count(declaration) != 1:
+            raise ValueError(f"Review the SRAM probe in {module}")
+        target = out / f"{module}.sv"
+        target.write_text(source.replace(declaration, declaration[:-1] + " /*verilator public_flat_rd*/;"))
+        paths[i] = str(target)
+    source_list.write_text("\n".join(paths) + "\n")
+
+
+def instrument_macros(out):
     model = out / "sram_model.sv"
     sram = model.read_text()
     assert sram.count("endmodule") == 3
@@ -34,6 +61,9 @@ def instrument(out):
   end
   final $display("MACRO %m %0d %0d %0d", clocks, reads, writes);
 endmodule"""))
+
+
+def instrument_ports(out):
     # Expose the full cluster input vectors even when they alias wrapper nets.
     top = Path("rtl/openbpu4/baseline/openbpu4_cluster_top.sv").read_text().split(");", 1)[0]
     probes = []
@@ -65,6 +95,8 @@ def generate(obj):
         elif raw.startswith(prefix):
             name = raw[len(prefix):].replace("__DOT__", ".").replace("__BRA__", "[").replace("__KET__", "]")
             if "__V" in name or "__05" in name or ".sram." in name:
+                continue
+            if re.search(r"(?:^|\.)(?:\w*ram\.(?:mem|bit_enable|reads|writes|clocks|written_bits)|export_reads)$", name):
                 continue
         else:
             continue

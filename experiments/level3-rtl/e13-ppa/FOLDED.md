@@ -1,4 +1,6 @@
-# Folded OpenBPU4 physical experiment
+# Historical SKY130 experiment for folded OpenBPU4
+
+**Archived flow.** Use [ASAP7 and Modified NeuroSim](asap7/README.md) for the architectural comparison. The following instructions preserve the earlier experiments for reference. Keep physical checkpoints and power results separate from the current evaluation.
 
 Use the two-core cluster in [the common production file list](../../../rtl/openbpu4/baseline/files.f). The folded build keeps the two native dot lanes per core and all eight SIMT lanes. Each core adds one two-row engine with four query slices. Both builds select a 128 KiB shared L2, a 512-bit AXI data bus and the same completion rules. The legacy Indexer stays disabled. Only the technology overlay adds SRAM instances. It does not add read latency or change the RV64 programs.
 
