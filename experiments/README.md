@@ -82,11 +82,11 @@ Vary uncertain parameters such as sustained indexer input bandwidth and TopK ser
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
-Integrate the target operations into Vortex and compare two synthesizable configurations. In the baseline, Vortex supplies SIMT execution, warp scheduling, and the register file. Allegro supplies the Blackwell-style asynchronous Tensor Core subsystem. Use two Allegro-Lite cores as the cluster baseline, each with 32 native K64 FP4 units. Andante v1 pairs those 64 units into 32 shared D128 scoring lanes, adds two shared merge engines, and retains BF16 attention on each core. The kernel issues existing DXA copies. Compare complete cluster area, including Key and selection storage, operand delivery, loader, selector and control. Expose the operations and synchronization needed by the representative kernel through RISC-V instructions or intrinsics. [Cluster architecture](../doc/andante-vortex/proposal.md) · [E13 width and area comparisons](level3-rtl/e13-ppa/README.md) · [Vortex](https://github.com/vortexgpgpu/vortex) · [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
+The [E12 kernel replay](level3-rtl/e12-kernel-performance/README.md) runs on the [OpenBPU4 cluster](../integration/openbpu4/baseline/README.md#andante-option). The native baseline disables the per-core Andante indexer (IDX). The two IDX schedules run indexing and attention serially or overlap them across queries. Use the same cluster configurations for [E13 power, performance, and area](level3-rtl/e13-ppa/README.md).
 
 Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
-Use an independent Blackwell-style Vortex/Allegro baseline for the RTL comparison. Exercise the scoring, selection, and overlap ablations on representative shapes and report the implemented resources and clock for each design. RTL measurements of common units can refine the corresponding Level 2 assumptions when precision, throughput, and memory interfaces match.
+The [single Tensor Core integration](../integration/vortex/README.md) for [Vortex](https://github.com/vortexgpgpu/vortex) provides an independent baseline for [E9](level3-rtl/e09-integration/README.md). RTL measurements of common units can refine the corresponding Level 2 assumptions when precision, throughput, and memory interfaces match. [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
 
 ### RTL verification and implementation cost
 
@@ -98,7 +98,7 @@ Use an independent Blackwell-style Vortex/Allegro baseline for the RTL compariso
 | ASIC power, performance, and area | Match the process, target clock, SRAM macros, and activity workload. Report total cluster area and incremental area, critical path and maximum frequency, dynamic and leakage power, energy per kernel, throughput/mm², and throughput/W. An SRAM-CIM variant needs macro area, delay, and access energy in addition to synthesized control logic. |
 | U250 FPGA prototype | Scale the design to fit while preserving the ratios among indexer throughput, Tensor Core throughput, shared-memory bandwidth, and external bandwidth. Verify results, asynchronous overlap, and cycle counts on the board. Report resource use, post-route frequency, and runtime for both designs. |
 
-Attribute speedup to scoring, selection, or overlap using the matched RTL configurations above. Report the workload shape, hardware scale, and memory service model alongside each result.
+Compare native and serial IDX execution to measure the combined effect of hardware scoring and selection. Compare serial and overlapped IDX execution on the same hardware to isolate overlap. Report the workload shape, hardware scale, and memory service model alongside each result.
 
 ## Level 4. Evaluate end-to-end inference serving
 
@@ -140,7 +140,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 | [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | FlashGPU-Sim | P0 |
 | [E7](level2-sm120/e07-design-space/README.md) | SM120 design-space exploration | FlashGPU-Sim | P0 |
 | [E8](level2-sm120/e08-sensitivity/README.md) | SM120 timing sensitivity | FlashGPU-Sim | P1 |
-| [E9](level3-rtl/e09-integration/README.md) | Baseline and Andante RTL integration | Vortex and Allegro | P0 |
+| [E9](level3-rtl/e09-integration/README.md) | Baseline and Andante RTL integration | Vortex/Allegro and OpenBPU4 | P0 |
 | [E10](level3-rtl/e10-verification/README.md) | Functional verification | Verilator | P0 |
 | [E11](level3-rtl/e11-subsystem-timing/README.md) | RTL subsystem timing and backpressure | Verilator | P0 |
 | [E12](level3-rtl/e12-kernel-performance/README.md) | RTL kernel performance | Verilator | P0 |

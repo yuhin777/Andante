@@ -1,8 +1,8 @@
 # Andante
 
-Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The Allegro-Lite baseline pairs a Vortex SIMT core with one physical Tensor Core. MXFP4 index scoring and BF16 attention share that array. Its single slice issue port selects BF16 or MXFP4 arithmetic for all 32 output lanes on each edge. Both formats use the same operand buffers, TMEM and writeback queue. Each lane instantiates separate arithmetic for the two formats. Vortex warps reduce scores, select blocks and address the selected KV. Two live asynchronous MMA records allow software to pipeline commands, and independent warps can stage operands or run scalar work while an MMA executes. The existing Allegro RTL provides the reference asynchronous subsystem described below.
+Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The [SM120 design](doc/andante-sm120/README.md) targets one indexer per SM. The [OpenBPU4 implementation](doc/andante-openbpu4/README.md#what-runs-today) adds an optional indexer to each core.
 
-Andante v1 pairs two BF16 attention cores with a cluster indexer. Its first design point has 32 D=128 MXFP4 dot lanes (64 K64 units in total, matching the two-core baseline count) and two shared merge engines. Queries on the same sequence and KV stream reuse a resident Key tile. Exact selection partitions winner storage across rows and returns ordered logical IDs. A threshold mode emits tile masks from supplied scores. The kernel maps logical items to source coordinates and issues asynchronous panel copies through the existing Vortex DXA. The [area comparison](experiments/level3-rtl/e13-ppa/README.md) evaluates 16, 32 and 64 lanes and isolates the traffic saved by sharing a scan.
+The Allegro-Lite baseline pairs a Vortex SIMT core with one physical Tensor Core. MXFP4 index scoring and BF16 attention share that array. Its single slice issue port selects BF16 or MXFP4 arithmetic for all 32 output lanes on each edge. Both formats use the same operand buffers, TMEM and writeback queue. Each lane instantiates separate arithmetic for the two formats. Vortex warps reduce scores, select blocks and address the selected KV. Two live asynchronous MMA records allow software to pipeline commands, and independent warps can stage operands or run scalar work while an MMA executes. The existing Allegro RTL provides the reference asynchronous subsystem described below.
 
 Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM100a in SystemVerilog. Four Tensor Cores share tensor memory (TMEM), shared memory (SMEM), the Tensor Memory Accelerator (TMA), and memory barriers. The surrounding system provides warp scheduling, register-file access, global memory, and visibility services.
 
@@ -11,7 +11,6 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Experiment framework and directories](experiments/README.md#repository-layout) | E1–E15 entry points for GPU profiling, SM120 simulation, Blackwell-style RTL, and serving evaluation. |
 | [Shared sparse-attention workloads](doc/workloads.md) | Cached-prefill shapes, numerical profiles, selection rules and attention outputs for Andante architectures. |
 | [Andante-SM120 architecture](doc/andante-sm120/README.md) | [Query-resident SRAM-CIM scoring](doc/andante-sm120/datapath.md), [in-memory Top-k](doc/andante-sm120/sram-cim.md) and [request completion](doc/andante-sm120/programming-model.md) on every SM for five DSA and CSA workloads. [Array and selector RTL, replay and speedup model](experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim). |
-| [Andante-Vortex cluster indexer proposal](doc/andante-vortex/proposal.md) and [supported instructions](doc/andante-vortex/supported_instructions.md) | Two-core cluster organization, 32-lane D=128 MXFP4 indexer, two shared merge engines and logical-ID delivery, dual-core broadcast rendezvous, and Vortex instruction encodings. |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
 | [OpenBPU4 baseline RTL and build](integration/openbpu4/baseline/README.md), [proposal](doc/openbpu4/proposal.md), [supported instructions](doc/openbpu4/supported_instructions.md), and [module specifications](doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) | Four-core simulation and two-core Alveo U250 baseline clusters, eight-lane RV64 warps, M8 BF16/FP16/MXFP4 MMA, [proposed native schedule for five profiles](doc/openbpu4/sparse-attention.md) and [historical 32-lane prototype](integration/openbpu4/README.md). |
 | [Andante-OpenBPU4 architecture](doc/andante-openbpu4/README.md) and [verification](doc/andante-openbpu4/verification.md) | Revision 2 targets all five MXFP4 workloads with shared K64 and SMEM selection. The [current build](integration/openbpu4/baseline/README.md#andante-option) and [RTL](rtl/openbpu4/andante/) implement revision 1 CSA. |
@@ -65,7 +64,7 @@ Andante/
 │   │   ├── e07-design-space/             # Architecture parameter sweeps
 │   │   └── e08-sensitivity/              # Sensitivity to timing assumptions
 │   ├── level3-rtl/                       # Experiments using the RTL and test suites
-│   │   ├── e09-integration/              # Vortex, Allegro, and Andante integration
+│   │   ├── e09-integration/              # Vortex/Allegro and OpenBPU4 integration
 │   │   ├── e10-verification/             # Functional correctness
 │   │   ├── e11-subsystem-timing/         # Index visibility, slot reuse, and backpressure
 │   │   ├── e12-kernel-performance/       # Complete-operator and sparse-path RTL timing
@@ -78,7 +77,6 @@ Andante/
 │   ├── andante-openbpu4/                # Proposed five-profile indexer and revision 1 implementation contracts
 │   ├── andante-sm120/                    # SM120 indexer hardware and software specifications
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
-│   ├── andante-vortex/                   # Vortex-based Andante cluster indexer proposal and instruction interface
 │   ├── openbpu4/                         # Baseline cluster architecture, U250 target, eight-lane warp ISA, and RTL module specifications (rtl_specs/)
 │   └── vortex_blackwell/                 # Vortex Tensor Core proposal and instruction interface
 ├── test/                                 # Testbenches, kernel replay, and synthesis checks
