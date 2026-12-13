@@ -2,7 +2,7 @@
 
 The runtime submits a whole-prefix scan on any SM for one tile of adjacent queries. The SM scores the union of their histories once per group of 16 keys, applies each row's causal mask and returns ascending logical IDs. A native attention CTA on any SM can consume the result. Pooling, compression, local windows and attention heads are software concerns.
 
-The interface covers [all five DSA and CSA workloads](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](supported_ptx.md).
+The interface covers [all five DSA and CSA workloads](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md).
 
 ## Tile descriptor and operation contract
 
@@ -88,7 +88,7 @@ Let n be the visible original-token count from the [workload definition](../work
 | Profile | H | k | V[r] | Consumer |
 | --- | ---: | ---: | --- | --- |
 | GLM FP32 weights | 32 | 512 | `floor(n/4)` | Expand b to tokens 4b through 4b+3 and append the last `n mod 4` tokens. Allow up to 2,051 valid tokens. |
-| DeepSeek CSA | 64 | 512 | `min(prepared_entries,floor(n/4))` | Map each ID to one compressed vector. Gather the 128-token local window separately and preserve [sink and LSE semantics](rtx5090.md#kv-panel-lifetime). |
+| DeepSeek CSA | 64 | 512 | `min(prepared_entries,floor(n/4))` | Map the 128-token window and selected vectors through [separate page tables](../workloads.md#csa-page-layout). Preserve the [shared softmax, sink and LSE](../workloads.md#csa-consumer-arithmetic). |
 | ERNIE | 64 | 2,048 | `max(0,n−128)` | Append the last min(n,128) tokens without ranking them. Preserve the sink and BF16 main attention arithmetic. |
 | Kimi | 32 | 2,048 | `n` | The current token competes. Share one ordered list across 96 attention heads. |
 | Mistral | 32 | 2,048 | `n` | Include the current token on a full-index layer and map the list to FP8 latent KV. |

@@ -36,10 +36,38 @@ Use the same checkpoint layer with indexer type `full` on both paths. Its sparse
 
 ## Compressed KV
 
-**DeepSeek-V4-Flash CSA.** Score `min(prepared_entries,floor(n/4))` compressed keys using the 64-head MXFP4 profile. Larger logical ID wins a cutoff tie. Emit up to 512 winners in ascending logical order with `−1` padding. Each winner addresses one compressed vector. Local positions in the 128-token window use a separate mapping from compressed-entry IDs. Both paths use the same mixed FP8/BF16 main KV layout. Visit local tokens and compressed entries under one softmax. Include the sink once in the denominator and return BF16 output and FP32 base-2 log-sum-exp. [Consumer arithmetic](andante-sm120/rtx5090.md#kv-panel-lifetime) · [Model implementation](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/model.py)
+**DeepSeek-V4-Flash CSA.** Score `min(prepared_entries,floor(n/4))` compressed keys using the 64-head MXFP4 profile. Larger logical ID wins a cutoff tie. Emit up to 512 winners in ascending logical order with `−1` padding. Each winner addresses one compressed vector. Gather original tokens in `[max(0,n−128), n)` through the local window. [Model implementation](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/216d76676e09d4e0aa3f73784e9ad53a6d0b2735/inference/model.py)
+
+### CSA page layout
+
+The [CSA operator](../experiments/level1-rtx5090/shared-baseline/batch.py) uses separate page tables for local positions and compressed IDs. Skip padding before lookup. In the corresponding table, index `i` selects physical page `page[i // 64]` and slot `x = i % 64`. Each page contains 64 contiguous 576 B payloads followed by 64 eight-byte footers. Byte offsets below are relative to the page base.
+
+| Offset | Bytes | Contents |
+| --- | ---: | --- |
+| `576 × x` | 448 | E4M3 components in seven groups of 64 |
+| `576 × x + 448` | 128 | 64 BF16 rotary components |
+| `36,864 + 8 × x` | 8 | One UE8M0 scale per E4M3 group, followed by one ignored byte |
+
+The same 512 components supply both K and V. Both execution paths use this layout.
+
+### CSA consumer arithmetic
+
+The matched SM120 consumer processes 64 attention heads in two passes of 32. In each pass visit the local window first, then the compressed list, as separate sequences of 64-entry tiles. Skip empty lists and mask absent lanes before lookup. Compute [one softmax per head](../experiments/level1-rtx5090/shared-baseline/reference.py#L315-L334) across both lists with logits `QKᵀ/√512`. Include the sink once in the denominator. It contributes no value to the numerator.
+
+Use dequantized BF16 keys for QK. For the weighted value product, use tile-local FP8 weights and FP8 values for the first 448 components and BF16 arithmetic for the rotary 64. Match the [pinned consumer](https://github.com/flashinfer-ai/flashinfer/blob/4f3c43cf9029a5028fb0b8e039e91f75b44d6fee/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh) for scaling, masking, rounding and the `−1e30f` floor on the running base-2 maximum. Return BF16 output and FP32 base-2 log-sum-exp (LSE) including the sink. If every valid token weight underflows to zero, return zero output and the sink logit converted to base two.
 
 ## Ranking and output format
 
 For the five matched MXFP4 profiles use two dependent native SM120 K64 operations per D128 dot and the [ordered FP32 weighted-ReLU reduction](andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue). Normalize signed zero to +0. Rank by descending finite FP32 score, then by descending logical ID. Return the retained IDs in ascending order. A row with exclusive bound V has exactly `min(k,V)` valid signed 32-bit IDs, followed by `−1` through slot k−1. Zero is a valid ID. The [runtime](andante-sm120/programming-model.md#from-ready-tiles-to-native-attention) derives the 32-bit count and performs mapping and expansion after selection.
 
 Check the raw score bits, exact ID sequence, padding and mapped entries before comparing throughput. Pin the same native attention implementation, arithmetic, list order and output contract on both paths. Verify all attention heads and required log-sum-exp values against the matched consumer. Report alternative reduction orders, precisions and their error criteria separately.
+
+## Numerical checks
+
+### Fused FP32 ranking
+
+Use `k+1` visible IDs and two active heads with weights `1+2^−23` and `−2^−100`. Give IDs 0 through k−1 dots `(1.5, 0)` and ID k dots `(1.5, 1)`. The fused FP32 result must be `0x3fc00002` for the first k IDs and `0x3fc00001` for the last. Retain IDs 0 through k−1. Rounding an FP64 intermediate again can collapse the difference and shift the winners to IDs 1 through k.
+
+### CSA sink-only underflow
+
+Use one local entry at position zero with no compressed entries. Set one rotary component of Q to `2^54`, the corresponding K and V component to `−2^54`, all other components to zero and the sink to `−2^110`. The token logit exceeds the sink but falls below the [running maximum floor](#csa-consumer-arithmetic). Its weight underflows. Check for zero output and the sink-only base-2 LSE.

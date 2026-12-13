@@ -29,7 +29,7 @@ flowchart LR
 
 ## What transfers from SM120
 
-Use the [streaming datapath](../andante-sm120/datapath.md) and [tile interface](../andante-sm120/programming-model.md) as the numerical and software references. The [RTX 5090 wave model](../andante-sm120/rtx5090.md) has its own CSA scheduling and memory assumptions.
+Use the [streaming datapath](../andante-sm120/datapath.md) and [tile interface](../andante-sm120/programming-model.md) as the numerical and software references. The [RTX 5090 wave model](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) has its own CSA scheduling and memory assumptions.
 
 | Invariant | OpenBPU4 choice | Cost |
 | --- | --- | --- |

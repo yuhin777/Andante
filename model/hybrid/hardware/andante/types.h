@@ -4,7 +4,8 @@
 
 namespace andante {
 
-// Little-endian CTA wire format from supported_ptx.md, in byte-offset order.
+// Persistent-wave CTA descriptor in little-endian byte-offset order.
+// https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md#4-submission-descriptor
 struct Descriptor {
   uint64_t generation, request, layer, epoch, key, q, scales, weights;
   uint64_t output, stride, position;

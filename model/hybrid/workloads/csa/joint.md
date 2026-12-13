@@ -176,7 +176,7 @@ the supported consumer's K16 and K32 instruction mix. It is a design
 constraint. A native K64 client during indexing is unsupported. Preserving
 concurrent K16 and K32 service may require duplicate dispatch, operand
 and writeback stages. Account for these in addition to the
-[private storage and logic budget](../../../../doc/andante-sm120/rtx5090.md#per-sm-allocation).
+[private storage and logic budget](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md#per-sm-allocation).
 No area, power or frequency parity follows from the grant count.
 
 An eight-row scan issues 128 grants per 16-Key group, including padding.

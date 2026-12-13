@@ -1,6 +1,6 @@
 # Andante SM120 for FlashGPU-Sim
 
-This target runs the [SM120 indexer](../../../doc/andante-sm120/rtx5090.md)
+This target runs the [persistent-wave CSA indexer](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md)
 alongside a persistent CUDA attention kernel. It starts from the
 [RTX 5090 baseline](../rtx5090/README.md), applies the release, CSA and
 timing series, then applies [the simulator hooks](runtime.patch) and copies
@@ -43,7 +43,7 @@ Use the original unmarked launcher for native comparisons.
 
 ## Register a launch
 
-Follow the [PTX and descriptor contract](../../../doc/andante-sm120/supported_ptx.md).
+Follow the [PTX and descriptor contract](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md).
 Build one marked `sm_120a` entry with the original PTX 9.2 and cubin images
 in the same binary. Use one submit site and one wave sync site in the loop.
 Create the manifest after linking, then set `ANDANTE_MANIFEST` to its
@@ -66,7 +66,7 @@ every wave and finish with an all-omitted wave. Generations start at one.
 | 2 | Follower | Lower ordinal |
 | 3 | Omitted scan | Ignored, still participates in sync |
 
-`--schedule b32` derives the [170-ordinal mapping](../../../doc/andante-sm120/analysis.md#2-finite-wave-model)
+`--schedule b32` derives the [170-ordinal mapping](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/analysis.md#2-finite-wave-model)
 for the selected row count. The launcher supplies matching device tile
 pointers and buffers. A null pointer omits the scan. A scheduled tile with
 zero valid rows submits a descriptor. Each CTA consumes only its own
@@ -91,13 +91,13 @@ progress or final reports and never wait for a peer to advance or finish.
 All participants still meet at wave sync. The optional follower start delay
 is independent of this choice.
 
-If [L2 measurements](../../../doc/andante-sm120/analysis.md#decision-tests)
+If [L2 measurements](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/analysis.md#decision-tests)
 show that reader skew costs cache hits and stalls the scan, add
 `--peer-feedback` to `manifest.py create` for a controlled comparison.
 This sets the launch-wide boolean `peer_feedback`. Omitted fields in older
 manifests default to false. Keep the same pair placement and follower delay
 for both runs. With feedback enabled, paired scans report every 16 staged
-groups and at completion. The [192/128-group limits](../../../doc/andante-sm120/rtx5090.md#optional-peer-feedback)
+groups and at completion. The [192/128-group limits](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md#optional-peer-feedback)
 gate new groups, and each peer waits for the other's final report before
 reporting local completion. Singletons always bypass feedback.
 
