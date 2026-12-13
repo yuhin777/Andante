@@ -1,4 +1,4 @@
-"""Check the revision 2 example and bounds locally, without RTL or GPU execution."""
+"""CPU checks for grouped MXFP4 scoring and the earlier row examples."""
 
 import random
 import struct
@@ -122,11 +122,74 @@ class Contract(unittest.TestCase):
         k[1025] = 103
         q, k = map(ref.half_planes, (q, k))
         self.assertEqual(ref.dot_halves(q, 0, k, 0), (0x3f800000, 0))
+        self.assertEqual(ref.dot_halves(q, 0, k, 0, legacy=True), (0x3f800000, 0))
         for budget in (512, 2048):
             self.assertEqual(ref.select([0] * (budget + 1), budget, 4),
                              list(range(1, budget + 1)))
             self.assertEqual(ref.select([2**-23] + [0] * budget, budget, 4),
                              [0] + list(range(2, budget + 1)))
+
+    def test_cancelled_and_disjoint_blocks(self):
+        q = block(True)
+        q[0], q[16] = 0x22, 2
+        struct.pack_into("<f", q, 1088, 1.0)
+        q = ref.half_planes(q)
+        for pair, expected in (((0xa2, 0), 0), ((0, 2), 0x27800000)):
+            k = block()
+            k[0], k[1] = pair
+            k[16], k[1025] = 2, 79
+            k = ref.half_planes(k)
+            self.assertEqual(ref.dot_halves(q, 0, k, 0), (expected, expected))
+            self.assertEqual(ref.dot_halves(q, 0, k, 0, legacy=True), (0x27800000,) * 2)
+            score = ref.score([q, block(True)], k, 0)
+            self.assertEqual(ref.bits(score), expected)
+            for budget in (512, 2048):
+                winners = ref.select([score] + [0] * budget, budget, 8)
+                self.assertEqual(winners, [0 if expected else 1] + list(range(2, budget + 1)))
+
+    def test_zero_scale_alignment_and_feedback(self):
+        q, k = block(True), block()
+        q[0] = q[32] = q[48] = k[32] = k[48] = 2
+        k[0] = 10
+        q[1026], k[1026], k[1027] = 0, 254, 92
+        q, k = map(ref.half_planes, (q, k))
+        self.assertEqual(ref.dot_halves(q, 0, k, 0), (0xbf800000, 0x2e000000))
+        self.assertEqual(ref.dot_halves(q, 0, k, 0, legacy=True), (0xbf800000, 0))
+
+    def test_separate_group_truncation(self):
+        # An active cancellation sets E=0. Truncate the two 2^-36 terms
+        # separately. Combining them first would produce one alignment unit.
+        q, k = block(True), block()
+        q[0], k[0] = 0x22, 0xa2
+        q[16] = q[24] = k[16] = k[24] = 2
+        k[1025] = 91
+        q, k = map(ref.half_planes, (q, k))
+        self.assertEqual(ref.dot_halves(q, 0, k, 0), (0, 0))
+
+    def test_subnormal_floor_and_signed_underflow(self):
+        q, k = block(True), block()
+        q[0], k[0], q[1024], k[1024] = 2, 10, 0, 104
+        # -2^-150 rounds toward zero, then the empty high dot adds +0.
+        self.assertEqual(ref.dot_halves(ref.half_planes(q), 0, ref.half_planes(k), 0),
+                         (0x80000000, 0))
+        k[0], k[1024] = 2, 105
+        # The zero C contributes E=-126. The second product at -2^-164
+        # disappears before it can reduce the minimum subnormal.
+        q[16], k[16], q[1025], k[1025] = 1, 9, 0, 92
+        q, k = map(ref.half_planes, (q, k))
+        self.assertEqual(ref.dot_halves(q, 0, k, 0), (1, 1))
+
+    def test_nonfinite_low_or_high_before_relu(self):
+        for z in range(2):
+            q, k = block(True), block()
+            q[32*z], k[32*z] = 2, 10
+            q[1024 + 2*z] = k[1024 + 2*z] = 254
+            with self.assertRaises(ValueError):
+                ref.score([ref.half_planes(q), block(True)], ref.half_planes(k), 0)
+            q[32*z] = k[32*z] = 0
+            q[1024 + 2*z] = 255
+            with self.assertRaises(ValueError):
+                ref.dot_halves(ref.half_planes(q), 0, ref.half_planes(k), 0)
 
     def test_ordered_score_and_live_faults(self):
         q, k = block(True), block()

@@ -1,6 +1,7 @@
-"""CPU reference for the proposed OpenBPU4 row interface, through KV visits.
+"""CPU reference for OpenBPU4 grouped MXFP4 scoring through KV visits.
 
-The dot helper models the local Allegro leaves. It is not an SM120 oracle.
+The version 2 descriptor and selection examples remain for historical tests.
+Use folded.py for the two-row descriptor, selection and group schedule.
 """
 
 import ctypes
@@ -16,6 +17,7 @@ _spec = importlib.util.spec_from_file_location(
 )
 _dot = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_dot)
+_HALF_UNITS = _dot.E2M1_Q + tuple(-x for x in _dot.E2M1_Q)
 
 _fma = ctypes.CDLL(find_library("m")).fmaf
 _fma.argtypes = [ctypes.c_float] * 3
@@ -127,8 +129,39 @@ def bits(x):
     return struct.unpack("<I", struct.pack("<f", x))[0]
 
 
-def dot_halves(q, h, k, t):
-    """Return local K64 partial and final bits from two half-plane blocks."""
+def _grouped_k64(a, b, sa, sb, c):
+    """Align four signed 16-product sums and a finite FP32 accumulator."""
+    _, negative, mantissa, exponent = _dot.decode_fp32_c(c)
+    # Keep the exponent floor of -126 for zero and subnormal C.
+    terms = [((-mantissa if negative else mantissa) << 12, exponent)]
+    for group in range(4):
+        shift = 8 * (group // 2)
+        scale_a, scale_b = (sa >> shift) & 255, (sb >> shift) & 255
+        if 255 in (scale_a, scale_b):
+            raise ValueError("illegal scale")
+        subtotal = 0
+        active = False
+        for i in range(16 * group, 16 * (group + 1)):
+            word, nibble = divmod(i, 8)
+            x = _HALF_UNITS[(a[word] >> (4 * nibble)) & 15]
+            y = _HALF_UNITS[(b[word] >> (4 * nibble)) & 15]
+            product = x * y
+            active |= product != 0
+            subtotal += product
+        # Both groups in a 32-element block share the same exponent. Even
+        # one active group that cancels keeps this exponent in the maximum.
+        if active:
+            terms.append((subtotal << 33, scale_a + scale_b - 254))
+    common = max(e for _, e in terms)
+    total = 0
+    for value, e in terms:
+        magnitude = abs(value) >> (common - e)
+        total += -magnitude if value < 0 else magnitude
+    return _dot.pack_fp32(total, common - 35, canonical_zero=False)
+
+
+def dot_halves(q, h, k, t, *, legacy=False):
+    """Return low and high K64 bits. Set legacy for the original Allegro leaf."""
     partial = 0
     result = []
     for z in range(2):
@@ -136,7 +169,10 @@ def dot_halves(q, h, k, t):
         b = struct.unpack_from("<8I", q, 512 * z + 32 * h)
         sa = struct.unpack_from("<H", k, 1024 + 4 * t + 2 * z)[0]
         sb = struct.unpack_from("<H", q, 1024 + 4 * h + 2 * z)[0]
-        partial = _dot.mxfp4_dot64_fp32(a, b, sa, sb, partial, z == 1)
+        if legacy:
+            partial = _dot.mxfp4_dot64_fp32(a, b, sa, sb, partial, z == 1)
+        else:
+            partial = _grouped_k64(a, b, sa, sb, partial)
         if ((partial >> 23) & 255) == 255:
             raise ValueError("illegal scale or nonfinite dot")
         result.append(partial)
