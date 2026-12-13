@@ -3,6 +3,9 @@
 #ifndef SINK_ONLY
 #define SINK_ONLY 0
 #endif
+#ifndef TIES
+#define TIES 0
+#endif
 #include "../csa/attention_ref.h"
 #include <fstream>
 #include <iostream>
@@ -87,6 +90,7 @@ std::vector<Vector> plane(uint8_t* mem, unsigned count, Rng& rng, float* weights
         }
         if (weights) {
             weights[i] = (int(rng.next() % 20001) - 10000) / 2347.f;
+            if (TIES) weights[i] = 0.f;
             store<float>(b + 1088 + 4*(i%16), weights[i]);
         }
     }

@@ -8,6 +8,9 @@ index=0
 workers=${WORKERS:-2}
 pack=${OPT_PACK:-1}
 sink=${SINK_ONLY:-0}
+topk=${OPT_TOPK:-0}
+ties=${TIES:-0}
+[[ $topk =~ ^[01]$ && $ties =~ ^[01]$ ]]
 [[ $workers =~ ^(1|2|4)$ && $pack =~ ^[01]$ && $sink =~ ^[01]$ ]]
 if [[ ${3:-} == --index-only ]]; then index=1; elif (($# != 2)); then exit 2; fi
 ((history >= 2304 && history <= 49152 && history % 256 == 0))
@@ -25,7 +28,7 @@ build() {
     mkdir -p "$dir"
     "${cc}gcc" "${flags[@]}" -DHISTORY="$history" -DREQUEST="$request" -DNATIVE="$native" \
         -DWORKERS="$workers" -DMIXED="$mixed" -DINDEX_ONLY="$index" -DOPT_PACK="$pack" \
-        -DIMAGE_BASE="$((0x100000000 + request*0x1000000))" \
+        -DCSA_TOPK_12K="$topk" -DIMAGE_BASE="$((0x100000000 + request*0x1000000))" \
         -Wl,--build-id=none,--no-relax,-T,"$here/../csa/kernel.ld" \
         "${sources[@]}" -o "$dir/kernel.elf"
     "${cc}nm" -n "$dir/kernel.elf" > "$dir/kernel.nm"
@@ -42,5 +45,5 @@ for n in 0 1; do
     if ((!index)); then build attend"$label" "$n" 0 0 0; fi
 done
 if ((!index)); then build mixed 0 0 0 1; fi
-"${CXX:-c++}" -std=c++17 -DSINK_ONLY="$sink" -Wall -Wextra -Werror -O3 -ffp-contract=off "$here/fixture.cpp" -o "$out/fixture"
+"${CXX:-c++}" -std=c++17 -DSINK_ONLY="$sink" -DTIES="$ties" -Wall -Wextra -Werror -O3 -ffp-contract=off "$here/fixture.cpp" -o "$out/fixture"
 "$out/fixture" prepare "$out" "$history"

@@ -79,18 +79,29 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
         copy(INDEX_Q + 4608*r, 0, 36, 0);
         for (unsigned g = 0; g < length/64; ++g)
             copy(INDEX_K + 1088*g, 0x1200 + (g%8)*1024, 8, g);
-        // The radix passes stage up to 8192 words per TMA. Their count
-        // depends on the measured score distribution and early compaction.
-        unsigned address;
-        do {
-            address = trace->word();
+        // A complete cached row needs one TMA. The original streaming
+        // binary can revisit a pair of 8192-word and tail transfers.
+        const auto live = live_count(length,r);
+        bool cached = false, started = false;
+        unsigned next = 0;
+        while (true) {
+            const auto address = trace->word();
             if (address == req*REQUEST_BYTES + QUERY + ROW_STRIDE*r) break;
-            const unsigned off = address - (req*REQUEST_BYTES + SCORES + ROW_STRIDE*r);
-            const unsigned expected = std::min(8192u, live_count(length, r) - off/4);
-            check((off == 0 || off == 32768) && off/4 < live_count(length,r),
-                  "unexpected native TMA address");
-            match(trace->word(), (expected+31)/32, r, off/4, "native score copy");
-        } while (true);
+            check(!cached, "native score reload after resident copy");
+            const auto off = address - (req*REQUEST_BYTES + SCORES + ROW_STRIDE*r);
+            match(off, next*4, r, next, "native score address");
+            const auto lines = trace->word();
+            if (!started && lines == (live+31)/32) {
+                cached = true;
+            } else {
+                check(live > 8192, "unexpected streamed score copy");
+                const auto count = std::min(8192u, live-next);
+                match(lines, (count+31)/32, r, next, "native score copy");
+                next = next + count == live ? 0 : next + count;
+            }
+            started = true;
+        }
+        check(started && !next, "incomplete native score transfer");
         match(trace->word(), 64, r, 0, "native query copy");
     } else {
         copy(INDEX_IDS + r*2048, 0xe000, 16, 0);
