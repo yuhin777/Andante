@@ -58,6 +58,18 @@ module openbpu4_tc_dot_array
   assign fp4_beat_ready = &f_ready;
   assign idx_fp4_beat_ready = !fp4_beat_valid && (&f_ready);
 
+  // A UE8M0 code of zero still means 2^-127. Preserve its true
+  // exponent when aligning each group. Keep revision 1 unchanged.
+  function automatic factor_t mx_scale(input logic [7:0] code);
+    factor_t scale;
+    scale = factor_decode(code, 1'b0);
+    if (!ENABLE_IDX) begin
+      scale.sig = 4'd8;
+      scale.e = $signed({1'b0, code}) - 9'sd130;
+    end
+    return scale;
+  endfunction
+
   // The scalar column and scale decoders fan out to every row lane.
   always_comb begin
     for (int k = 0; k < 16; k++)
@@ -65,7 +77,7 @@ module openbpu4_tc_dot_array
     for (int k = 0; k < 64; k++)
       f_b[k] = f_valid ? nibble_decode(f.b[4*k+:4], 1'b0) : '0;
     for (int h = 0; h < 4; h++)
-      f_sb[h] = f_valid ? factor_decode(f.sb[8*(h/2)+:8], 1'b0) : '0;
+      f_sb[h] = f_valid ? mx_scale(f.sb[8*(h/2)+:8]) : '0;
   end
 
   for (genvar p = 0; p < DOT_P; p++) begin : g_lane
@@ -84,14 +96,14 @@ module openbpu4_tc_dot_array
       for (int k = 0; k < 64; k++)
         fp4_req.a[k] = f_valid ? nibble_decode(f.a[p][4*k+:4], 1'b0) : '0;
       for (int h = 0; h < 4; h++)
-        fp4_req.sa[h] = f_valid ? factor_decode(f.sa[p][8*(h/2)+:8], 1'b0) : '0;
+        fp4_req.sa[h] = f_valid ? mx_scale(f.sa[p][8*(h/2)+:8]) : '0;
     end
     blackwell_f16tf32_dot wide (
       .clk, .rst_n, .req_valid(wide_beat_valid),
       .req_ready(w_ready[p]), .req_payload(wide_req),
       .rsp_valid(w_rsp[p]), .rsp_ready(1'b1), .rsp_payload(w_data[p])
     );
-    blackwell_fp4_dot fp4 (
+    blackwell_fp4_dot #(.MX_GROUPED(!ENABLE_IDX)) fp4 (
       .clk, .rst_n, .req_valid(f_valid),
       .req_ready(f_ready[p]), .req_payload(fp4_req),
       .rsp_valid(f_rsp[p]), .rsp_ready(1'b1), .rsp_payload(f_data[p])

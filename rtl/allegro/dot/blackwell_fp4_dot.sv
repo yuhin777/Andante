@@ -1,6 +1,10 @@
 module blackwell_fp4_dot
   import blackwell_dot_pkg::*;
-(
+#(
+  // OpenBPU4's UE8M0 contract includes a cancelled active product block
+  // and the exponent of a zero accumulator in exponent selection.
+  parameter bit MX_GROUPED = 1'b0
+) (
   input logic clk,
   input logic rst_n,
   input logic req_valid,
@@ -77,7 +81,10 @@ module blackwell_fp4_dot
       .sum_o(d0.sigma[h])
     );
     assign nan_scale[h] = req.sa[h].nan || req.sb[h].nan;
-    assign d0.scale[h] = req.sa[h].sig * req.sb[h].sig;
+    // For UE8M0 the two normalized significands are both eight. Use
+    // their otherwise constant product to carry pre-cancellation activity.
+    assign d0.scale[h] = MX_GROUPED ? ((|products) ? 8'd64 : 8'd0) :
+                                      req.sa[h].sig * req.sb[h].sig;
     assign d0.exp[h] = 10'($signed(req.sa[h].e)) + 10'($signed(req.sb[h].e));
     logic [12:0] abs_sigma;
     assign abs_sigma = q0.sigma[h][12] ? -q0.sigma[h] : q0.sigma[h];
@@ -85,7 +92,7 @@ module blackwell_fp4_dot
         d1.gamma[h].mag = abs_sigma * q0.scale[h],
         d1.gamma[h].e = q0.exp[h];
     assign exps[h] = d1.gamma[h].e;
-    assign eligible[h] = (|q0.sigma[h]) && (|q0.scale[h]);
+    assign eligible[h] = (MX_GROUPED || (|q0.sigma[h])) && (|q0.scale[h]);
     // 16 * 12^2 * 15^2 < 2^19, so the scaled group magnitude fits in 19 bits.
     blackwell_dot_align_fixed_rz #(
       .MAG_W(46),
@@ -101,7 +108,7 @@ module blackwell_fp4_dot
   end
   assign d1.special = q0.special, d1.c = q0.c;
   assign exps[4] = q0.c.e;
-  assign eligible[4] = |q0.c.sig;
+  assign eligible[4] = MX_GROUPED || (|q0.c.sig);
   logic emax_vld_unused;
   blackwell_dot_emax_tree #(
     .TERM_N(5),
