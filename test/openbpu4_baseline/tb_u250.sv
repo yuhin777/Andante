@@ -299,6 +299,10 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
     repeat (3) tick();
     rst_n = 1'b1;
     tick();
+    // Both native and revision 1 reserve the folded row-count address.
+    csr_write(12'h02c, 32'd4, 2'b10);
+    csr_read(12'h02c, value, 2'b10);
+    if (value != '0) $fatal(1, "Unexpected row count in disabled build");
     csr_write(12'h000, 1, 2'b10); // Zero DDR aperture.
     csr_write(12'h020, 32'h0100_0000);
     csr_write(12'h010, 32'hffff_ffc0);

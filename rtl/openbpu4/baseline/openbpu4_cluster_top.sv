@@ -74,9 +74,13 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   Cores fold_wr_valid, fold_wr_ready, fold_wr_retire, fold_complete;
   l1d_l2_wr_req_t [NUM_CORES-1:0] fold_wr_req;
   logic [10:0] scan_rows_q;
-  always_ff @(posedge clk) begin
-    if (!rst_n) scan_rows_q <= '0;
-    else if (launch_clear_i) scan_rows_q <= ENABLE_FOLD ? scan_rows_i : '0;
+  if (ENABLE_FOLD) begin : gen_scan_rows
+    always_ff @(posedge clk) begin
+      if (!rst_n) scan_rows_q <= '0;
+      else if (launch_clear_i) scan_rows_q <= scan_rows_i;
+    end
+  end else begin : gen_no_scan_rows
+    assign scan_rows_q = '0;
   end
   idx_fault_info_t [NUM_CORES-1:0] idx_detail;
   idx_perf_t [NUM_CORES-1:0] idx_perf;
@@ -142,7 +146,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       .flush_i(flush),
       .grant_i(grant[c]),
       .foreign_store_i(|(global_store & ~(Cores'(1) << c)) ||
-                       |(fold_wr_valid & fold_wr_ready)),
+                       (ENABLE_FOLD && |(fold_wr_valid & fold_wr_ready))),
       .lock_req_o(lock_req[c]),
       .lock_ready_o(lock_ready[c]),
       .flush_done_o(flush_done[c]),

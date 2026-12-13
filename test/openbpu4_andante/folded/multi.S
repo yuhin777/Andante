@@ -33,12 +33,25 @@ _start:
     csrw 0x00a, t2
     .insn r 0x5b, 6, 1, t6, zero, zero
     bnez t6, .Lfail
+    li t0, 2
+    bgeu s0, t0, .Ltry
+    // No native global stores before submitting the first tile. Each
+    // hart uses its own line, disjoint from all ID and AMO addresses.
+    slli s6, s0, 6
+    li t1, 0x100800080
+    add s6, s6, t1
+    add s6, s6, s1
+    lr.d s7, (s6)
 .Ltry:
     .insn r 0x5b, 1, 3, t6, s2, s0
     beq t6, s4, .Ltry
     bnez t6, .Lfail
     li t0, 2
     bgeu s0, t0, .Lnext
+    // Global SC waits for the active writers. Their accepted ID stores
+    // conservatively invalidate all global reservations on both cores.
+    sc.d t1, s4, (s6)
+    bne t1, s4, .Lfail
     li t0, 0x100800000
     add t0, t0, s1
     amoadd.d t1, s4, (t0)

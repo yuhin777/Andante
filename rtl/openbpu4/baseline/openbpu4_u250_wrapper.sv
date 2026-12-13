@@ -127,10 +127,8 @@ module openbpu4_u250_wrapper
     return (old & ~wmask_q) | (wdata_q & wmask_q);
   endfunction
 
-  assign merged_rows = merge_bytes({21'd0,scan_rows_q});
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      scan_rows_q <= '0;
       accepted_idle_q <= 1'b0;
       aw_q <= 1'b0;
       w_q <= 1'b0;
@@ -169,7 +167,6 @@ module openbpu4_u250_wrapper
             12'h020: bytes_q[31:0] <= merge_bytes(bytes_q[31:0]);
             12'h024: bytes_q[63:32] <= merge_bytes(bytes_q[63:32]);
             12'h028: ctas_q <= merge_bytes(ctas_q);
-            12'h02c: scan_rows_q <= merged_rows[10:0];
             12'h030: timeout_q[31:0] <= merge_bytes(timeout_q[31:0]);
             12'h034: timeout_q[63:32] <= merge_bytes(timeout_q[63:32]);
             default: ; // CONTROL is decoded by the launch FSM.
@@ -177,6 +174,20 @@ module openbpu4_u250_wrapper
         end
       end
     end
+  end
+
+  // Isolate the optional register so the native build has no row state
+  // even with the wrapper and cluster synthesized as separate hierarchies.
+  if (ENABLE_FOLD) begin : gen_scan_rows
+    assign merged_rows = merge_bytes({21'd0,scan_rows_q});
+    always_ff @(posedge clk) begin
+      if (!rst_n) scan_rows_q <= '0;
+      else if (write_pair && write_ok && awaddr_q == 12'h02c)
+        scan_rows_q <= merged_rows[10:0];
+    end
+  end else begin : gen_no_scan_rows
+    assign merged_rows = '0;
+    assign scan_rows_q = '0;
   end
 
   // Accept one read at a time. The response handshake frees the slot for
@@ -204,10 +215,6 @@ module openbpu4_u250_wrapper
       12'h020: read_data = bytes_q[31:0];
       12'h024: read_data = bytes_q[63:32];
       12'h028: read_data = ctas_q;
-      12'h02c: begin
-        read_ok = ENABLE_FOLD;
-        read_data = {21'd0,scan_rows_q};
-      end
       12'h030: read_data = timeout_q[31:0];
       12'h034: read_data = timeout_q[63:32];
       12'h038: read_data = {23'b0, err_core, 4'b0, first_err};
@@ -226,7 +233,10 @@ module openbpu4_u250_wrapper
         read_ok = perf_sel;
         read_data = perf_sel ? perf_bank[perf_word] : 32'b0;
         if ((ENABLE_IDX || ENABLE_FOLD) && s_axi_control_araddr[1:0] == 0) begin
-          if (s_axi_control_araddr == 12'h068 || s_axi_control_araddr == 12'h06c) begin
+          if (ENABLE_FOLD && s_axi_control_araddr == 12'h02c) begin
+            read_ok = 1'b1;
+            read_data = {21'd0,scan_rows_q};
+          end else if (s_axi_control_araddr == 12'h068 || s_axi_control_araddr == 12'h06c) begin
             read_ok = 1'b1;
             read_data = s_axi_control_araddr[2] ? {7'd0, idx_fault[24:0]} : idx_fault.cookie;
           end else if (ENABLE_IDX && s_axi_control_araddr[11:10] == 2'b01 && idx_field < 6'd58) begin
