@@ -7,13 +7,13 @@ import math
 from pathlib import Path
 import sys
 
-from ceiling import sample_counts
-from model.sm120.frontend.prefill import CIM_PROFILES, service, visible
+from ceiling import frontiers, sample_counts
+from model.sm120.frontend.prefill import CIM_PROFILES, TAIL, group_traces, service, visible
 from model.sm120.prefill import LENGTHS, ROWS
 
 
 def check_prefixes(values, k, bounds):
-    """Use a heap over every score, sampling its minimum only when RAM fills."""
+    """Check the archived full-table control independently of the new stop policy."""
     best = list(values[:k])
     heapify(best)
     cutoff = best[0]
@@ -48,6 +48,7 @@ def check_run(root):
             def bound(x):
                 return visible(p, x, x // 4 if key == "csa" else None)
 
+            tile = []
             for row in range(p.rows):
                 scores = array("f")
                 scores.fromfile(stream, 524288)
@@ -55,25 +56,29 @@ def check_run(root):
                     scores.byteswap()
                 if not all(map(math.isfinite, scores)):
                     raise ValueError("Nonfinite replay")
+                tile.append(scores)
                 check_prefixes(scores, p.k, [
                     (bound(n - ROWS + 1 + i), traces[key, n][i])
                     for n in LENGTHS for i in range(row, ROWS, p.rows)
                 ])
             for n in LENGTHS:
                 actual, = (d for d in rows if d["profile"] == name and int(d["n"]) == n)
-                limits = [bound(x) for x in range(n - p.rows + 1, n + 1)]
-                work = service(p, limits, appends=traces[key, n][-p.rows:])
-                cycles = (1 + sum(limits) + work.stall_cycles + 1
+                limits = frontiers(p, n)[-1]
+                trace, = group_traces(p, tile, [limits])
+                work = service(p, limits, trace=trace)
+                # Compressed RTL replay omits scorer bubbles and tail latency.
+                regular = work.stall_cycles - trace.pauses * (TAIL + 1 + p.rows)
+                cycles = (1 + sum(limits) + regular + trace.pauses * (1 + p.rows) + 1
                           + p.rows + work.drain_cycles + 2 * p.rows * p.k)
-                expected = dict(candidates=sum(limits), k=p.k, full=work.regular_merges,
-                                final=work.final_merges, regular_cycles=work.stall_cycles,
+                expected = dict(candidates=sum(limits), k=p.k, pauses=trace.pauses,
+                                merges=work.regular_merges, final=work.final_merges, regular_cycles=regular,
                                 final_cycles=work.drain_cycles, selector_cycles=cycles)
                 for field, value in expected.items():
                     if value != int(actual[field]):
                         raise ValueError(f"{name} {n} {field}: {value} vs {actual[field]}")
         if stream.read(1):
             raise ValueError("Extra score data")
-    print(f"Verified {len(traces) * ROWS} admission counts and {len(rows)} eight-row RTL replays")
+    print(f"Verified {len(traces) * ROWS} control counts and {len(rows)} grouped eight-row RTL replays")
 
 
 if __name__ == "__main__":

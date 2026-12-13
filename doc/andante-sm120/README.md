@@ -14,12 +14,14 @@ flowchart LR
     RAM -->|"6-bit count per group"| RAD["Choose one cutoff bit"]
     RAD -->|"Selected branch"| RAM
     RAD -->|"Resume with new cutoff"| F
-    RAM -->|"Ordered IDs and tile release"| ATTN["Native mapping and attention"]
+    RAM -->|"Ordered IDs"| OUT["Request ID array"]
+    OUT -->|"All writers retired"| JOIN["One launch completion event"]
+    JOIN -->|"Acquire success"| ATTN["Native mapping and attention"]
 ```
 
 One key serves all eight rows. A beat addresses one pair of heads in each row, giving 16 D128 dots. The array replaces the separate query store and digital dot columns. There is no second scorer or prefix CAM. The arithmetic after the in-array reductions stays digital and preserves the two native K64 rounding boundaries.
 
-The second compute array stores candidates. When a row fills, scoring pauses. Each array operation partitions 32 candidates by one rank bit and counts the active ones. The controller chooses the winning prefix bit. After 32 passes the array copies survivors in place and scoring resumes. A long scan with few scores above the current cutoff spends most of its time scoring. A rising or tied stream can spend most of its time selecting. Both return the same IDs as an exhaustive sort.
+The second compute array stores candidates. When a row reaches k+480, stop launching new groups of 16 keys. Let every issued key finish. Merge all rows at or above that threshold, then resume. Each array operation partitions 32 candidates by one rank bit and counts the active ones. The controller chooses the winning prefix bit. After 32 passes the array copies survivors in place. A long scan with few scores above the current cutoff spends most of its time scoring. A rising or tied stream can spend most of its time selecting. Both return the same IDs as an exhaustive sort.
 
 ## Workload boundary
 
@@ -33,7 +35,7 @@ The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows
 | Kimi K3.1 Pro DSA | 32 | 2,048 | n | Share one token list across 96 BF16 attention heads |
 | Mistral Large 4 DSA | 32 | 2,048 | n | Gather FP8 latent KV for a full-index layer |
 
-All five use the same submission, scoring, in-memory selection and publication path. Hardware sees two head counts, two budgets and a bound per row. Software owns all model-specific packing, mappings, local windows, sink handling and output semantics. Every row returns exactly min(k,V) distinct winners in ascending logical ID order, with larger IDs winning ties and −1 for padding.
+All five use the same submission, scoring, in-memory selection and request completion path. Hardware sees two head counts, two budgets and a bound per row. Software owns all model-specific packing, mappings, local windows, sink handling and output semantics. Every row returns exactly min(k,V) distinct winners in ascending logical ID order, with larger IDs winning ties and −1 for padding.
 
 ## Per-SM hardware
 
@@ -46,11 +48,11 @@ All five use the same submission, scoring, in-memory selection and publication p
 | Shared branch masks | 0.625 KiB | Two 80 × 32-bit local masks for one merging row |
 | **Total** | **168.375 KiB** | **172,416 bytes per SM** |
 
-The same circuit serves both budgets. It uses one record port, one 12-bit running sum, a local population counter and a scalar copy cursor. The 512 spare records in each active range absorb admitted candidates. There are no staggered runs, rotating spare, separate winner-ID store, wide packer or cross-SM multicast. Storage counts exclude registers, arithmetic, DMA state, peripheral circuits and physical macro rounding.
+The same circuit serves both budgets. It uses one record port, one 12-bit running sum, a local population counter and a scalar copy cursor. The last 32 of the 512 extra records per row absorb in-flight candidates. There are no staggered runs, rotating spare, separate winner-ID store, wide packer or cross-SM multicast. Storage counts exclude registers, arithmetic, DMA state, peripheral circuits and physical macro rounding.
 
 ## Scheduling for throughput
 
-A prepared request supplies 128 tiles. Issue neighboring tiles first. As soon as the last tile is assigned, any idle engine can start another prepared request. All 170 sites are eligible throughout. Each request owns its own inputs, ID array and publication words. Launch one native attention grid after all its tiles succeed. Preparation and attention share the native device serially and can each overlap other scans.
+A prepared request supplies 128 tiles. Issue neighboring tiles first. As soon as the last tile is assigned, any idle engine can start another prepared request. All 170 sites are eligible throughout. Each request has one ID array and one [launch completion event](programming-model.md#output-and-completion). Release each SM after its stores retire. Launch one native attention grid after the entire request succeeds. Preparation and attention share the native device serially and can each overlap other scans.
 
 The design targets prepared cached prefill with contiguous index history. Paged histories need software packing or native execution. Selection work depends on the actual scores. Use the [request experiment](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput) for the sampled, full-admission and memory-stress cases. Charge any required conversion.
 

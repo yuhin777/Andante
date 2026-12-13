@@ -5,6 +5,7 @@ clocks and dispatch cost are scenarios. No counter is inferred from timing.
 """
 
 import argparse
+from array import array
 import csv
 from dataclasses import asdict, replace
 import json
@@ -12,8 +13,9 @@ from functools import lru_cache
 from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
+import sys
 
-from model.sm120.frontend.prefill import CIM_PROFILES, PROFILES, visible
+from model.sm120.frontend.prefill import CIM_PROFILES, GroupTrace, PROFILES, group_traces, visible
 from model.sm120.predict import ensure_engine_binary
 from model.sm120.prefill import (
     Board, Delivery, Demand, LENGTHS, ROWS, Scenario, frame_ends, simulate, tiles,
@@ -92,7 +94,7 @@ def geometry(profile, length):
 
 # Vary the local service clock. Native service stays in measured microseconds.
 CASES = ("nominal", "relaxed", "half_rate", "fast_clock", "cold", "pressure",
-         "descending", "all_pass", "scalar", "split2")
+         "descending", "all_pass", "scalar", "split2", "previous", "group_only")
 
 
 def sample_counts(path):
@@ -119,13 +121,38 @@ def sample_counts(path):
     return traces
 
 
-def costs(profile, length, traces, label):
+def frontiers(p, length):
+    bounds = [visible(p, x, x // 4 if p.name == "csa" else None)
+              for x in range(length - ROWS + 1, length + 1)]
+    return [bounds[i:i+p.rows] for i in range(0, ROWS, p.rows)]
+
+
+def group_counts(path):
+    """Use the exact native score file, in profiles.h order."""
+    samples = {}
+    with path.open("rb") as stream:
+        for name in ("glm", "csa", "ernie", "kimi", "mistral"):
+            p = CIM_PROFILES[name]
+            scores = []
+            for _ in range(p.rows):
+                row = array("f")
+                row.fromfile(stream, 524288)
+                if sys.byteorder != "little":
+                    row.byteswap()
+                scores.append(row)
+            for n in LENGTHS:
+                samples[name, n] = group_traces(p, scores, frontiers(p, n))
+        if stream.read(1):
+            raise ValueError("Excess score data")
+    return samples
+
+
+def selection(profile, length, samples, label):
     if label == "descending":
-        return [0] * ROWS
+        return [GroupTrace(0, (), (0,) * profile.rows)] * (ROWS // profile.rows)
     if label == "all_pass":
-        return [max(0, visible(profile, x, x // 4 if profile.name == "csa" else None)
-                    - profile.k) for x in range(length - ROWS + 1, length + 1)]
-    return traces[profile.name, length]
+        return group_traces(profile, None, frontiers(profile, length))
+    return samples[profile.name, length]
 
 
 @lru_cache(maxsize=24)
@@ -133,7 +160,7 @@ def scan_ends(profile, latency, credits):
     return frame_ends(profile, profile.max_entries // 16, latency, credits)
 
 
-def study(inputs, traces):
+def study(inputs, previous, samples):
     validate(inputs["records"])
     base = Board(**inputs["board"])
     if base.sms != 170:
@@ -152,11 +179,15 @@ def study(inputs, traces):
             kv_share = .4 if name in ("kimi", "ernie") and label != "cold" else 1.
             scenario = Scenario(label, cold=True, consumer_scale=slow)
             ends = scan_ends(profile, board.dram_cycles, board.credits)
+            joined = label not in ("previous", "group_only")
+            join_cycles = board.dram_cycles + 1 if joined else 0
             for length in LENGTHS:
                 work, demand = geometry(profile, length)
-                appends = costs(profile, length, traces, label)
+                old = label == "previous"
+                appends = previous[name, length] if old else None
+                traces = None if old else selection(profile, length, samples, label)
                 records, counts = tiles(profile, length, demand, board, scenario, ends,
-                                        appends=appends, split_ii=split_ii)
+                                        appends=appends, traces=traces, join=joined, split_ii=split_ii)
                 residence = sum(t[0] + t[1] for t in records)
                 dot = work / (board.sms * freq)
                 inputs_at_length = [d for d in inputs["records"]
@@ -186,7 +217,7 @@ def study(inputs, traces):
                         active = board.sms
                         delivery = Delivery(scan_ext / scan, gather_ext / gather,
                                             ready_rows=ROWS, fit_solo_waves=True,
-                                            request_local=True, producers=active,
+                                            request_local=True, producers=active, join_cycles=join_cycles,
                                             prepare_us=setup if prefetch else 0,
                                             prepare_bytes=prep_bytes if prefetch else 0)
                         run = simulate(engine, board, scenario, profile, records, d["attention"],
@@ -202,7 +233,7 @@ def study(inputs, traces):
                         elif not overlap:
                             serial_dot = residence / (min(active, len(records)) * freq)
                             floor = (prep_floor + max(serial_dot, scan / link, scan_ext / dram)
-                                     + max(attn, gather / link, gather_ext / dram))
+                                     + join_cycles / freq + max(attn, gather / link, gather_ext / dram))
                         else:
                             floor = max(residence / (active * freq), setup + attn, memory)
                         return 32 + max(raw, floor), max(0., floor - raw), run
@@ -218,7 +249,9 @@ def study(inputs, traces):
                                key_bytes=counts["key_bytes"], kv_bytes=counts["kv_bytes"],
                                scan_ext=scan_ext, gather_ext=gather_ext, prep_bytes=prep_bytes,
                                mhz=freq, dot_us=dot, engine_us=residence / (board.sms * freq),
-                               merges=counts["merges"], appends=sum(appends),
+                               merges=counts["merges"], join_cycles=join_cycles,
+                               joins=run.get("joins", 0), pauses=sum(t.pauses for t in traces or []),
+                               appends=sum(appends) if old else sum(t.appends for t in traces),
                                stop_cycles=counts["stop_cycles"], drain_cycles=counts["drain_cycles"],
                                dma_wait=counts["dma_wait"],
                                l2_us=l2_time, dram_us=dram_time, memory_us=memory,
@@ -237,7 +270,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--collect", type=Path, help="Local E5 confirmation directory")
     source.add_argument("--inputs", type=Path, help="Services staged by --collect")
-    parser.add_argument("--admissions", type=Path, help="Native-checked post-seed counts")
+    parser.add_argument("--replay", type=Path, help="Directory with scores.bin and admissions.csv")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if args.collect:
@@ -246,9 +279,10 @@ def main():
             json.dump(data, f, indent=2, allow_nan=False)
     else:
         data = json.loads(args.inputs.read_text())
-        if not args.admissions:
-            parser.error("--inputs requires --admissions from the native replay")
-        result = list(study(data, sample_counts(args.admissions)))
+        if not args.replay:
+            parser.error("--inputs requires --replay from the native run")
+        result = list(study(data, sample_counts(args.replay / "admissions.csv"),
+                            group_counts(args.replay / "scores.bin")))
         if len(result) != len(CIM_PROFILES) * len(LENGTHS) * 3 * len(CASES):
             raise ValueError("Incomplete CIM matrix")
         with args.out.open("x", newline="") as f:

@@ -7,7 +7,9 @@ import subprocess
 import unittest
 
 from ..frontend.dma import cim_frame_ends, dma_reference
-from ..frontend.prefill import CIM_PROFILES, PROFILES, mapped_ids, select_ids, service, shortlist, visible
+from ..frontend.prefill import (
+    CIM_PROFILES, PROFILES, GroupTrace, group_traces, mapped_ids, select_ids, service, shortlist, visible,
+)
 from ..predict import ensure_engine_binary
 from ..prefill import Board, Delivery, Demand, Scenario, service_waves, tiles
 
@@ -76,13 +78,57 @@ class TestCim(unittest.TestCase):
                 scores = [rng.randrange(-4, 5) for _ in range(3*k + 1)]
                 order = sorted(range(len(scores)), key=lambda i: (scores[i], i))
                 self.assertEqual(select_ids(p, scores, row), tuple(sorted(order[-k:])))
-            # A stale minimum admits the run of zeros until the 512th extra.
-            self.assertEqual(shortlist(p, [0] + [1]*(k-1) + [2] + [0]*600)[1], 512)
+            # At k+480 the last keys are still in flight. One more group
+            # launches before the raised cutoff rejects the remaining zeros.
+            stream = [0] + [1]*(k-1) + [2] + [0]*600
+            self.assertEqual(shortlist(p, stream)[1], 496)
+            self.assertEqual(group_traces(p, [stream], [[len(stream)]])[0].appends, 496)
             with self.assertRaises(ValueError):
                 shortlist(p, [1.] * k + [float("nan")])
             for malformed in (None, [], [-1], [True], [2]):
                 with self.assertRaises(ValueError):
                     service(p, [k+1], appends=malformed)
+
+    def test_watermark_and_last_group(self):
+        for p in CIM_PROFILES.values():
+            k = p.k
+            first = k + 496
+            bounds = [[k + 480], [first], [first + 1]]
+            expected = [GroupTrace(0, (), (480,)), GroupTrace(0, (), (496,)),
+                        GroupTrace(1, (496,), (1,))]
+            self.assertEqual(group_traces(p, None, bounds), expected)
+            tied = [1.0] * k + [1.0 - 2**-27] * 497
+            self.assertEqual(group_traces(p, [tied], bounds), expected)
+            with self.assertRaises(ValueError):
+                group_traces(p, [[1] * k + [float("nan")]], [[k + 1]])
+            # The second row crosses during the drain. The third stays live
+            # below the watermark. All three must see their final candidate.
+            data = [[0] * k + [-1] * skip + [1] * (497 - skip) for skip in (0, 16, 17)]
+            limits = [first + 1] * 3
+            trace, = group_traces(p, data, [limits])
+            self.assertEqual(trace, GroupTrace(1, (496, 480), (1, 1, 480)))
+            work = service(p, limits, trace=trace)
+            def cost(n):
+                return 32 * ((n + 31) // 32 + 3) + 2 * n
+            self.assertEqual(work.stall_cycles, 48 + 9 + cost(first) + cost(k + 480))
+            self.assertEqual(work.drain_cycles, 2 * cost(k + 1) + cost(k + 480))
+            self.assertEqual((work.regular_merges, work.final_merges), (2, 3))
+
+    def test_launch_on_crossing_edge(self):
+        for p in CIM_PROFILES.values():
+            pending = 3 if p.heads == 32 else 2
+            # Exactly 479 writes before the decision. Admit every remaining
+            # in-flight candidate and all 16 keys in the new group.
+            skip = 496 - pending - 479
+            stream = [0] * p.k + [-1] * skip + [1] * (513 - skip)
+            bounds = [len(stream)]
+            trace, = group_traces(p, [stream], [bounds])
+            self.assertEqual(trace, GroupTrace(1, (495 + pending,), (1,)))
+            service(p, bounds, trace=trace)
+            for invalid in (GroupTrace(1, (496 + pending,), (1,)), GroupTrace(0, (480,), ()),
+                            GroupTrace(1, (), (2,)), GroupTrace(1, (479,), (0,))):
+                with self.assertRaises(ValueError):
+                    service(p, bounds, trace=invalid)
 
     def test_group_rounding_and_matched_control(self):
         for p in (CIM_PROFILES["csa"], CIM_PROFILES["ernie"]):
@@ -120,6 +166,18 @@ class TestCim(unittest.TestCase):
             last = 8192 if p.k == 512 else (32760 if name == "ernie" else 32768)
             groups = (last * 128 - (8 * sum(range(16)) if p.k == 512 else 2 * sum(range(64))))
             self.assertEqual(counts["key_bytes"], 1088 * groups)
+            joined, traffic = tiles(p, 524288, [Demand(1, visits)] * 128, board,
+                                    Scenario("cold", cold=True), ends, join=True,
+                                    traces=[GroupTrace(0, (), (0,) * 8)] * 128)
+            for old, new in zip(records, joined):
+                self.assertEqual(tuple(x - y for x, y in zip(old, new)), (0, 501, 32, 32))
+            for key in ("scan_offer_bytes", "consumer_offer_bytes"):
+                self.assertEqual(counts[key] - traffic[key], 128 * 32)
+            delayed = 3 * p.frame_cycles - 34 + 1
+            with self.assertRaisesRegex(ValueError, "consecutive key groups"):
+                tiles(p, 524288, [Demand(1, visits)] * 128, replace(board, dram_cycles=delayed),
+                      Scenario("cold", cold=True), cim_frame_ends(p, last, delayed, 136),
+                      join=True, traces=[GroupTrace(0, (), (0,) * 8)] * 128)
 
             extra = [0] * 1024
             extra[0:2] = [512, 1]

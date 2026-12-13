@@ -22,6 +22,7 @@ Vshortlist dut;
 std::mt19937 rng(2026);
 unsigned long long cycles = 0;
 int completed = 0;
+bool stopping = false;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -30,13 +31,14 @@ void check(bool ok, const char* what) {
     }
 }
 
-enum { START = 1, INPUT = 2, END = 4, OUTPUT = 8 };
+enum { START = 1, INPUT = 2, END = 4, OUTPUT = 8, PAUSE = 16 };
 
 void edge(int expected, Word id = 0) {
     dut.clk = 0;
     dut.eval();
     int actual = dut.start_ready | (dut.in_ready << 1) |
-                 (dut.end_ready << 2) | (dut.out_valid << 3);
+                 (dut.end_ready << 2) | (dut.out_valid << 3) | (dut.pause_ready << 4);
+    if (!dut.rst) check(bool(dut.stop_request) == stopping, "registered stop lifetime");
     check(actual == expected, "unexpected service or handshake");
     if (dut.out_valid) check(dut.out_id == id, "ID, ordering or padding");
     dut.clk = 1;
@@ -46,10 +48,11 @@ void edge(int expected, Word id = 0) {
 
 void reset() {
     dut.rst = 1;
-    dut.start_valid = dut.in_valid = dut.end_valid = dut.out_ready = 1;
+    dut.start_valid = dut.in_valid = dut.pause_valid = dut.end_valid = dut.out_ready = 1;
     edge(0);
+    stopping = false;
     dut.rst = 0;
-    dut.start_valid = dut.in_valid = dut.end_valid = dut.out_ready = 0;
+    dut.start_valid = dut.in_valid = dut.pause_valid = dut.end_valid = dut.out_ready = 0;
 }
 
 void start(int k) {
@@ -84,20 +87,32 @@ std::vector<Word> sorted_ids(const Scores& scores, int k, Word base) {
 }
 
 // Predict service separately with a heap of the best k scores so far.
-// Sample its minimum only at the end of seeding and after each full merge.
+// Sample its minimum only at the end of seeding and after each actual row merge.
 struct History {
     std::priority_queue<float, Scores, std::greater<float>> best;
     int size = 0;
     float cutoff = 0;
 
-    bool full(float x, int k) {
-        best.push(x);
-        if (best.size() > size_t(k)) best.pop();
-        if (size < k || x >= cutoff) ++size;
-        bool merge = size == k + 512;
-        if (merge) size = k;
-        if (size == k) cutoff = best.top();
-        return merge;
+    void accept(float x, int k) {
+        if (best.size() < size_t(k)) best.push(x);
+        else if (x > best.top()) {
+            best.pop();
+            best.push(x);
+        }
+        if (size < k || x >= cutoff) {
+            ++size;
+            if (size == k) cutoff = best.top();
+            if (size == k + 480) stopping = true;
+            check(size <= k + 512, "in-flight reserve exhausted");
+        }
+    }
+
+    int merge(int k, bool final) {
+        if (size < k + (final ? 1 : 480)) return 0;
+        int n = size;
+        cutoff = best.top();
+        size = k;
+        return n;
     }
 };
 
@@ -109,56 +124,94 @@ void blocked(int clocks) {
 }
 
 struct Service {
-    int full = 0, final = 0, regular_cycles = 0, final_cycles = 0;
+    int pauses = 0, merges = 0, final = 0;
+    int regular_cycles = 0, final_cycles = 0;
 };
 
-Service tile(const Rows& rows, int k, bool stress) {
+// Compress idle scorer clocks. Each boundary sees only the already committed
+// prefix. Drain the rest of the launched group before handing off the RAM.
+Service tile(const Rows& rows, int k, bool stress, int heads = 32, bool reserve_test = false) {
+    const auto before = cycles;
     Service s;
     History history[8];
     Word base[8];
-    size_t max_n = 0;
+    size_t max_n = 0, pos = 0, candidates = 0;
     for (int r = 0; r < 8; ++r) {
         max_n = std::max(max_n, rows[r].size());
         base[r] = stress ? Word(max_visible - rows[r].size()) : 0u;
+        candidates += rows[r].size();
     }
     start(k);
-    int wait = 0;
-    for (size_t i = 0; i < max_n; ++i) {
-        for (int r = 0; r < 8; ++r) {
-            if (i >= rows[r].size()) continue;
-            dut.in_valid = 1;
-            dut.in_row = r;
-            dut.in_id = base[r] + i;
-            dut.in_rank = rank_of(rows[r][i]);
-            if (stress && !wait && rng() % 8 == 0) {
-                dut.in_valid = 0;
-                edge(INPUT | END);
+    auto feed = [&](size_t limit) {
+        for (; pos < limit; ++pos) {
+            for (int r = 0; r < 8; ++r) {
+                if (pos >= rows[r].size()) continue;
+                if (stress && rng() % 8 == 0) {
+                    dut.in_valid = 0;
+                    edge(INPUT | END | (stopping ? PAUSE : 0));
+                }
                 dut.in_valid = 1;
+                dut.in_row = r;
+                dut.in_id = base[r] + pos;
+                dut.in_rank = rank_of(rows[r][pos]);
+                // An offered candidate always wins, even if filtered out.
+                dut.end_valid = stress && pos + 1 == max_n;
+                dut.pause_valid = stopping && (dut.end_valid || reserve_test);
+                edge(INPUT);
+                dut.end_valid = dut.pause_valid = 0;
+                history[r].accept(rows[r][pos], k);
+                check(bool(dut.stop_request) == stopping, "stop threshold edge");
             }
-            dut.end_valid = i + 1 == max_n && r == 7;
-            // Hold a candidate through the preceding row's entire merge.
-            blocked(wait);
-            wait = 0;
-            edge(INPUT);
-            if (history[r].full(rows[r][i], k)) {
-                wait = merge_cycles(k + 512);
-                ++s.full;
-                s.regular_cycles += wait;
+        }
+        dut.in_valid = 0;
+    };
+    auto drain = [&](bool final) {
+        dut.end_valid = final;
+        dut.pause_valid = stopping;
+        edge(INPUT | END | (final ? 0 : PAUSE));
+        dut.end_valid = dut.pause_valid = 0;
+        int clocks = 0, merges = 0;
+        for (auto& row : history) {
+            int n = row.merge(k, final);
+            if (n) {
+                ++merges;
+                clocks += merge_cycles(n);
+            }
+        }
+        blocked(8 + clocks);
+        if (final) {
+            s.final = merges;
+            s.final_cycles = clocks;
+        } else {
+            check(merges > 0, "empty nonterminal stop");
+            ++s.pauses;
+            s.merges += merges;
+            s.regular_cycles += clocks;
+            stopping = false;
+            check(dut.in_ready && !dut.stop_request, "first legal resume edge");
+        }
+    };
+    if (reserve_test) {
+        // Exercise the entire architectural reserve independently of the
+        // sampled pipeline. The new group can launch on the crossing edge.
+        feed(k + 479);
+        check(!dut.stop_request, "premature stop at launch");
+        feed(k + 480);
+        check(dut.stop_request, "missing stop after launch");
+        feed(k + 512);
+        drain(false);
+    } else {
+        const int pending = heads == 32 ? 3 : 2;
+        for (size_t g = 16; g < max_n; g += 16) {
+            feed(g - pending);
+            if (stopping) {
+                feed(g);
+                drain(false);
             }
         }
     }
-    dut.in_valid = 0;
-    dut.end_valid = 1;
-    blocked(wait);
-    edge(INPUT | END);
-    dut.end_valid = 0;
-    for (const auto& row : history) {
-        if (row.size > k) {
-            ++s.final;
-            s.final_cycles += merge_cycles(row.size);
-        }
-    }
-    blocked(8 + s.final_cycles);
+    feed(max_n);
+    drain(true);
     for (int r = 0; r < 8; ++r) {
         for (Word expected : sorted_ids(rows[r], k, base[r])) {
             edge(0);
@@ -171,22 +224,34 @@ Service tile(const Rows& rows, int k, bool stress) {
             edge(OUTPUT, expected);
         }
     }
+    stopping = false;
+    check(dut.start_ready && !dut.stop_request, "selector retirement");
+    if (!stress)
+        check(cycles - before == 1 + candidates + 9*s.pauses + s.regular_cycles +
+              9 + s.final_cycles + 16*k, "selector service total");
     ++completed;
     return s;
 }
 
 void interruptions() {
-    for (int n : {1, 32, 33, 34, 35, split_cycles(1024) + 1}) {
+    for (int n : {-1, 1, 32, 33, 34, 35, split_cycles(1024) + 1}) {
         start(512);
         dut.in_valid = 1;
         dut.in_rank = 0;
-        dut.in_row = 7;
+        dut.in_row = 0;
         for (int i = 0; i < 1024; ++i) {
             dut.in_id = i;
             edge(INPUT);
+            if (i == 991) stopping = true;
         }
-        blocked(n);
-        reset(); // A split, drain, bit choice or pending compaction write.
+        dut.in_valid = 0;
+        if (n >= 0) {
+            dut.pause_valid = 1;
+            edge(INPUT | END | PAUSE);
+            dut.pause_valid = 0;
+            blocked(1 + n); // Row check plus split, drain, choice or pending copy.
+        }
+        reset();
     }
     start(2048);
     dut.end_valid = 1;
@@ -214,10 +279,10 @@ void replay(const char* path) {
                 v += bound;
             }
             auto before = cycles;
-            auto s = tile(rows, p.k, false);
-            std::printf("replay profile=%s n=%d candidates=%d k=%d full=%d final=%d "
+            auto s = tile(rows, p.k, false, p.heads);
+            std::printf("replay profile=%s n=%d candidates=%d k=%d pauses=%d merges=%d final=%d "
                         "regular_cycles=%d final_cycles=%d selector_cycles=%llu\n",
-                        p.name, n, v, p.k, s.full, s.final,
+                        p.name, n, v, p.k, s.pauses, s.merges, s.final,
                         s.regular_cycles, s.final_cycles, cycles - before);
         }
     }
@@ -246,6 +311,17 @@ int main(int argc, char** argv) {
             }
         }
         tile(rows, k, true);
+        // All rows receive the triggering edge together in logical key order.
+        // Preserve one just-under-threshold row until terminal flush.
+        for (auto& row : rows) row.assign(k + 513, 1.f);
+        rows[1].resize(k + 479);
+        rows[3].resize(k + 480);
+        auto reserve = tile(rows, k, false, 64, true);
+        check(reserve.pauses == 1 && reserve.merges == 7 && reserve.final == 7,
+              "shared reserve and retained short row");
+        for (auto& row : rows) row.assign(k + 480, 1.f);
+        auto terminal = tile(rows, k, true);
+        check(!terminal.pauses && terminal.final == 8, "end wins over pending stop");
         // Overwrite only the live prefix after poisoning every tail lane.
         // Cover all 32 final-group lengths across eight independent rows.
         for (auto& row : rows) row.assign(k + 512, 1.e30f);

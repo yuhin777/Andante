@@ -6,8 +6,11 @@ page placement and attention remain independent checks.
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from heapq import heappush, heapreplace
+from math import isfinite
 import struct
 
 from ._common import require_nonneg_int
@@ -15,6 +18,8 @@ from ._common import require_nonneg_int
 _MAX_PREFIX = 524288
 _RUN = 768
 SLACK = 512
+WATERMARK = 480
+TAIL = 48
 
 
 @dataclass(frozen=True)
@@ -149,8 +154,15 @@ def _merge(pairs: list[tuple[int, int]], k: int, digit_bits: int = 4) -> list[tu
     return [pair for pair in pairs if pair >= cutoff]
 
 
+def _pending(profile: Profile) -> int:
+    # Last pair to row 0..7 is 41..48 edges. The stop decision uses only
+    # appends strictly before this edge, including no same-edge bypass.
+    spacing = profile.frame_cycles // 16
+    return (TAIL + spacing - 1) // spacing
+
+
 def shortlist(profile: Profile, scores: Iterable[float]) -> tuple[tuple[int, ...], int]:
-    """Return IDs and the number of writes after seeding, including partial merges."""
+    """Exact single live row. Other rows can change merge timing but never the winners."""
     _check_profile(profile)
     if not profile.cim:
         raise ValueError("Shortlist requires a CIM profile")
@@ -158,24 +170,128 @@ def shortlist(profile: Profile, scores: Iterable[float]) -> tuple[tuple[int, ...
     records: list[tuple[int, int]] = []
     cutoff = 0xFFFFFFFF
     extra = 0
+    pending = _pending(profile)
+    stop = False
     for i, score in enumerate(scores):
         if i >= profile.max_entries:
             raise ValueError("Too many eligible scores")
         rank = _rank(score)
-        if i < k:
-            cutoff = min(cutoff, rank)
-        elif rank < cutoff:
-            continue
-        else:
-            extra += 1
-        records.append((rank, i))
-        if len(records) == k + SLACK:
+        if i < k or rank >= cutoff:
+            records.append((rank, i))
+            if i < k:
+                cutoff = min(cutoff, rank)
+            else:
+                extra += 1
+        if (i + 1 + pending) % 16 == 0:
+            stop = len(records) >= k + WATERMARK
+        if (i + 1) % 16 == 0 and stop:
             records = _merge(records, k, digit_bits=1)
             cutoff = min(pair[0] for pair in records)
+            stop = False
     if len(records) > k:
         records = _merge(records, k, digit_bits=1)
     ids = tuple(i for _, i in records)
     return ids + (-1,) * (k - len(ids)), extra
+
+
+@dataclass(frozen=True)
+class GroupTrace:
+    """Actual excesses above k at each merge, plus one final excess per row."""
+    pauses: int
+    merged: tuple[int, ...]
+    tails: tuple[int, ...]
+
+    @property
+    def appends(self) -> int:
+        return sum(self.merged) + sum(self.tails)
+
+
+def group_traces(profile: Profile, scores: Sequence[Sequence[float]] | None,
+                 frontiers: Sequence[Sequence[int]]) -> list[GroupTrace]:
+    """Replay shared prefixes once for a series of increasing E7 frontiers.
+
+    Each tile has the same score streams up to its last 16-key group.
+    A heap gives the exact threshold only when the hardware samples it.
+    With scores=None every candidate qualifies, including cutoff ties.
+    """
+    _check_profile(profile)
+    if not profile.cim or not frontiers:
+        raise ValueError("Expected nonempty CIM frontiers")
+    k, rows = profile.k, len(frontiers[0])
+    if not 1 <= rows <= profile.rows or (scores is not None and len(scores) != rows):
+        raise ValueError("Incomplete score streams")
+    if scores is not None:
+        # The rank unit sees binary32. Round host doubles before comparing
+        # a candidate to the current cutoff, including newly created ties.
+        scores = [s if isinstance(s, array) and s.typecode == "f" else array("f", s)
+                  for s in scores]
+        if any(not all(map(isfinite, row)) for row in scores):
+            raise ValueError("Nonfinite replay")
+    pending = _pending(profile)
+    best = [[] for _ in range(rows)]
+    cutoff = [float("-inf")] * rows
+    excess = [0] * rows
+    merged = []
+    cursor = issued = pauses = 0
+
+    def advance(end):
+        nonlocal cursor
+        for r in range(rows):
+            if scores is None:
+                excess[r] += max(0, end - max(cursor, k))
+                continue
+            heap = best[r]
+            for i in range(cursor, end):
+                x = scores[r][i]
+                if i < k:
+                    heappush(heap, x)
+                    if i + 1 == k:
+                        cutoff[r] = heap[0]
+                elif x >= cutoff[r]:
+                    excess[r] += 1
+                    if x > heap[0]:
+                        heapreplace(heap, x)
+        cursor = end
+
+    result = []
+    for bounds in frontiers:
+        if len(bounds) != rows:
+            raise ValueError("Inconsistent tile width")
+        for r, v in enumerate(bounds):
+            if (type(v) is not int or not k <= v <= profile.max_entries
+                    or (scores is not None and v > len(scores[r]))):
+                raise ValueError("Expected a seeded, covered score prefix")
+        before_last = (max(bounds) - 1) // 16 * 16
+        if not issued <= before_last <= min(bounds):
+            raise ValueError("Expected ordered frontiers sharing full earlier groups")
+        while issued < before_last:
+            issued += 16
+            advance(issued - pending)
+            if max(excess) < WATERMARK:
+                continue
+            # Suppress the next group only. Finish every outstanding row,
+            # including rows that reach the watermark during this drain.
+            advance(issued)
+            pauses += 1
+            for r in range(rows):
+                if excess[r] >= WATERMARK:
+                    merged.append(excess[r])
+                    excess[r] = 0
+                    if scores is not None:
+                        cutoff[r] = best[r][0]
+        # The final group always drains directly to end. Snapshot the
+        # remaining inputs without committing them to the next frontier.
+        tails = []
+        for r, v in enumerate(bounds):
+            lo = max(k, cursor)
+            if scores is None:
+                hits = v - lo
+            else:
+                seed = cutoff[r] if cursor >= k else min(scores[r][:k])
+                hits = sum(x >= seed for x in scores[r][lo:v])
+            tails.append(excess[r] + hits)
+        result.append(GroupTrace(pauses, tuple(merged), tuple(tails)))
+    return result
 
 
 def select_ids(profile: Profile, scores: Iterable[float], row: int = 0) -> tuple[int, ...]:
@@ -232,12 +348,12 @@ def _shortlist_cycles(size: int, split_ii: int | None) -> int:
 
 
 def service(profile: Profile, bounds: Sequence[int], *,
-            appends: Sequence[int] | None = None, split_ii: int | None = 1) -> Service:
+            trace: GroupTrace | None = None, appends: Sequence[int] | None = None,
+            split_ii: int | None = 1) -> Service:
     """Count one descriptor's work under the specified single-port timing.
 
-    For CIM pass one post-seed append count per row. Every full merge stalls
-    scoring, including a merge triggered on the last candidate. The archived
-    fixed-run path can overlap regular merges and drains one pending merge.
+    For CIM use a group trace. The appends-only input reproduces the previous
+    full-row freeze control. Archived fixed runs overlap regular merges.
     The caller charges startup, score tail, export and publication.
     split_ii is the spacing between record-array group issues. None selects
     the earlier scalar timing control without changing the selected IDs.
@@ -248,9 +364,9 @@ def service(profile: Profile, bounds: Sequence[int], *,
     if split_ii is not None and (type(split_ii) is not int or split_ii < 1):
         raise ValueError("Expected positive split spacing")
     if profile.cim:
-        if appends is None or len(appends) != len(bounds):
-            raise ValueError("Expected one post-seed append count per row")
-    elif appends is not None or split_ii != 1:
+        if (trace is None) == (appends is None) or (appends is not None and len(appends) != len(bounds)):
+            raise ValueError("Expected a group trace or archived append counts")
+    elif appends is not None or trace is not None or split_ii != 1:
         raise ValueError("Fixed runs do not take selector parameters")
     regular = finals = drain = live = 0
     for row, bound in enumerate(bounds):
@@ -258,6 +374,8 @@ def service(profile: Profile, bounds: Sequence[int], *,
         if bound > profile.max_entries:
             raise ValueError("Index bound exceeds the hardware ID space")
         live += int(bound > 0)
+        if trace is not None:
+            continue
         if appends is not None:
             admitted = require_nonneg_int(appends[row], "post-seed appends")
             if admitted > max(0, bound - profile.k):
@@ -279,12 +397,31 @@ def service(profile: Profile, bounds: Sequence[int], *,
             extra = last + 1
         finals += 1
         drain += _merge_edges(profile.k, extra)
+    groups = (max(bounds) + 15) // 16
     if regular and not profile.cim:
         drain += _merge_edges(profile.k, _RUN)
+    stalls = regular * _shortlist_cycles(profile.k + SLACK, split_ii) if profile.cim else 0
+    if trace is not None:
+        limit = WATERMARK - 1 + 16 + _pending(profile)
+        available = [max(0, v - profile.k) for v in bounds]
+        if (require_nonneg_int(trace.pauses, "pauses") >= max(groups, 1)
+                or len(trace.tails) != len(bounds)
+                or not trace.pauses <= len(trace.merged) <= len(bounds) * trace.pauses
+                or any(type(n) is not int or not WATERMARK <= n <= limit for n in trace.merged)
+                or any(type(n) is not int or not 0 <= n <= min(limit, a)
+                       for n, a in zip(trace.tails, available))
+                or trace.appends > sum(available)):
+            raise ValueError("Invalid group trace")
+        regular = len(trace.merged)
+        finals = sum(n > 0 for n in trace.tails)
+        # One tail, one pause handshake and eight row checks per stop.
+        stalls = trace.pauses * (TAIL + 1 + profile.rows)
+        stalls += sum(_shortlist_cycles(profile.k + n, split_ii) for n in trace.merged)
+        drain = sum(_shortlist_cycles(profile.k + n, split_ii) for n in trace.tails if n)
     return Service(
-        groups=(max(bounds) + 15) // 16,
+        groups=groups,
         frame_cycles=profile.frame_cycles,
-        stall_cycles=regular * _shortlist_cycles(profile.k + SLACK, split_ii) if profile.cim else 0,
+        stall_cycles=stalls,
         regular_merges=regular,
         final_merges=finals,
         drain_cycles=drain,

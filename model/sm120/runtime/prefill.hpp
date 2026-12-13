@@ -19,11 +19,12 @@
 namespace andante::sm120::prefill {
 
 struct Tile {
+  // Version 4 charges only final drain and data visibility in publication.
   double body, publication, ingress_bytes, consumer_bytes;
 };
 
 // tc and tw are the virtual service clock and elapsed wall clock. Scan and
-// consumer work share tc. Publication waits run on tw and use reserved service.
+// consumer work share tc. Writer retirement and request joins run on tw.
 struct Event {
   double due;
   int slot;  // -1 reserves the full native device for one request's preparation.
@@ -67,7 +68,7 @@ inline void run(std::istream& in, std::ostream& out) {
   double consumer, ingress_cap, external_cap, spill;
   require(bool(in >> version >> sms >> batch >> ntiles >> rows >> parts >> overlap
                   >> warm >> epochs >> consumer >> ingress_cap >> external_cap >> spill));
-  require((version >= 1 && version <= 3) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
+  require((version >= 1 && version <= 4) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
           parts >= 1 && parts <= 8 && (overlap == 0 || overlap == 1) &&
           warm >= 0 && warm <= 16 && epochs >= 1 && epochs <= 64 &&
@@ -80,7 +81,8 @@ inline void run(std::istream& in, std::ostream& out) {
   int pack = 1;
   // Version 3 admits one contiguous pack at a time and waits for its own
   // publications. Any complete pack can run ahead of a delayed one.
-  const bool local = version == 3;
+  const bool local = version >= 3;
+  const bool join_request = version == 4;
   if (version >= 2) {
     require(bool(in >> consumer_spill >> pack));
     require(consumer_spill >= 0 && consumer_spill <= 1 && pack > 0 &&
@@ -93,6 +95,11 @@ inline void run(std::istream& in, std::ostream& out) {
     require(producers > 0 && producers <= sms);
     require(preparation >= 0 && preparation <= 1e9 && prepare_bytes >= 0 &&
             prepare_bytes <= 1e11 && (preparation >= 1 || (!preparation && !prepare_bytes)));
+  }
+  int join_cycles = 0;
+  if (join_request) {
+    require(pack == ntiles && producers == sms);
+    require(bool(in >> join_cycles) && join_cycles > 0);
   }
   std::vector<Tile> tiles(ntiles);
   for (auto& t : tiles) {
@@ -109,7 +116,7 @@ inline void run(std::istream& in, std::ostream& out) {
   // waves of producers. Earlier versions require the cohort to fit at once.
   const int cohort = local ? pack : sms / pack * pack;
   const int64_t population = int64_t{batch} * ntiles * rows;
-  // Version 3 writes directly to the request's contiguous native ID array.
+  // Versions 3 and 4 write directly to the request's contiguous native ID array.
   // The request cursor cannot wrap until its final consumer has retired.
   std::vector<Slot> slots(local ? batch * ntiles : 2 * sms);
   std::vector<int> cursor(batch), retired(batch);
@@ -123,11 +130,11 @@ inline void run(std::istream& in, std::ostream& out) {
   bool preparing = false;
   for (int i = 0; i < batch; ++i) replenish(i);
   for (int i = 0; i < producers; ++i) idle.push_back(i);
-  Queue work, publish;
+  Queue work, publish, pending_joins;
   std::vector<Event> events;
   int live = 0, high = 0, active = 0, computing = 0;
   int eligible = 0, peak_scans = 0;
-  int64_t done = 0, start_rows = 0, admissions = 0, reused = 0;
+  int64_t done = 0, start_rows = 0, admissions = 0, reused = 0, joins = 0;
   double tc = 0, tw = 0, tap = 0, reads = 0, gathers = 0;
   double concurrent = 0, pressure = 0, blocked = 0, scan_cycles = 0;
   double first_ready = -1, first_consume = -1, last_ready = -1;
@@ -137,6 +144,20 @@ inline void run(std::istream& in, std::ostream& out) {
       idle.push_back(sm);
       queued[sm] = true;
     }
+  };
+  auto mark_ready = [&]() {
+    if (first_ready < 0) first_ready = tw;
+    last_ready = tw;
+  };
+  auto release_group = [&](int group) {
+    require(received[group] == pack);
+    const int first = group * pack;
+    for (int i = first; i < first + pack; ++i) {
+      require(slots[i].published && slots[i].request == first / ntiles &&
+              slots[i].generation == slots[first].generation);
+      ready.push_back(i);
+    }
+    received[group] = 0;
   };
 
   for (;;) {
@@ -166,7 +187,7 @@ inline void run(std::istream& in, std::ostream& out) {
         // Every part of a row must finish before that row counts.
         const int before = (ctas - s.left) / parts;
         s.left -= e.count;
-        // Version 3 measures whole request retirements at the E5 boundary.
+        // Request-local schedules measure whole retirements at the E5 boundary.
         if (!local) done += (ctas - s.left) / parts - before;
         if (!s.left) {
           const int r = s.request;
@@ -195,17 +216,24 @@ inline void run(std::istream& in, std::ostream& out) {
       } else {
         const int group = e.slot / pack;
         if (++received[group] == pack) {
-          for (int i = group * pack; i < (group + 1) * pack; ++i) {
-            require(slots[i].published && slots[i].request == s.request);
-            ready.push_back(i);
-          }
-          received[group] = 0;
+          // The final writer starts one join. The producer can already take
+          // another request. Generation checks are simulator bookkeeping.
+          if (join_request)
+            pending_joins.push({tw + join_cycles, group * pack, s.generation, 0});
+          else
+            release_group(group);
         }
       }
       scanning[s.producer] = false;
       offer(s.producer);
-      if (first_ready < 0) first_ready = tw;
-      last_ready = tw;
+      if (!join_request) mark_ready();
+    }
+    collect(pending_joins, tw, events);
+    for (const auto& e : events) {
+      require(slots[e.slot].generation == e.generation);
+      release_group(e.slot / pack);
+      ++joins;
+      mark_ready();
     }
     if (warm && tap == 0 && done >= warm * population) {
       tap = tw;
@@ -214,8 +242,9 @@ inline void run(std::istream& in, std::ostream& out) {
       peak_scans = 0;
     }
     if (done >= start_rows + epochs * population && (warm == 0 || tap > 0)) {
-      if (!warm) require(!live && work.empty() && publish.empty() && requests.empty() &&
-                         unprepared.empty() && !preparing);
+      if (!warm) require(!live && work.empty() && publish.empty() && pending_joins.empty() &&
+                         requests.empty() && unprepared.empty() && !preparing &&
+                         ready.empty() && (!join_request || joins == batch));
       break;
     }
 
@@ -256,7 +285,7 @@ inline void run(std::istream& in, std::ostream& out) {
         high = std::max(high, ++live);
       }
     }
-    if (!preparing && !drain && (overlap || (active == 0 && publish.empty()))) {
+    if (!preparing && !drain && (overlap || (active == 0 && publish.empty() && pending_joins.empty()))) {
       // A native grid can require a minimum number of ready rows. P2 has
       // its own whole-cohort gate. Account for a partly issued first tile.
       const int waiting = static_cast<int>(ready.size()) - eligible;
@@ -285,7 +314,7 @@ inline void run(std::istream& in, std::ostream& out) {
       }
     }
 
-    require(!work.empty() || !publish.empty());
+    require(!work.empty() || !publish.empty() || !pending_joins.empty());
     require(live <= static_cast<int>(slots.size()) && active <= producers && computing <= sms);
     // A stress case can exceed the observed solo rate even in isolation.
     // Charge that excess once and retain every byte of the requested payload.
@@ -293,7 +322,8 @@ inline void run(std::istream& in, std::ostream& out) {
     const double scale = std::max({1.0, (reads + gathers + prep_rate) / ingress_cap,
         (spill * reads + consumer_spill * gathers + prep_rate) / external_cap});
     const double next_work = work.empty() ? INFINITY : work.top().due;
-    const double next_ack = publish.empty() ? INFINITY : publish.top().due;
+    const double next_ack = std::min(publish.empty() ? INFINITY : publish.top().due,
+                                     pending_joins.empty() ? INFINITY : pending_joins.top().due);
     const double to_work = (next_work - tc) * scale;
     const double to_ack = next_ack - tw;
     const double dt = std::min(to_work, to_ack);
@@ -320,6 +350,7 @@ inline void run(std::istream& in, std::ostream& out) {
   if (local) {
     out << ",\"peak_scans\":" << peak_scans << ",\"scan_cycles\":" << scan_cycles;
   }
+  if (join_request) out << ",\"joins\":" << joins;
   out << ",\"admissions\":" << admissions << ",\"reused\":" << reused
       << ",\"concurrent_cycles\":" << concurrent << ",\"pressure_cycles\":" << pressure
       << ",\"slot_blocked_sm_cycles\":" << blocked << "}\n";

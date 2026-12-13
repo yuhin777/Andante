@@ -1,4 +1,4 @@
-"""Isolated input DMA and tile publication references for SM120."""
+"""Input DMA, request completion and the archived tile publication reference."""
 
 from __future__ import annotations
 
@@ -216,8 +216,56 @@ def dma_reference(
                      retries, peak, first_start)
 
 
+class RequestJoin:
+    """Functional launch reference for one CIM request, including aborts.
+
+    Admit tiles once in ascending order. The set checks for duplicate or
+    stale callbacks in the simulator. Hardware reuses launch ownership.
+    """
+
+    def __init__(self, tiles: int = 128) -> None:
+        self.tiles = require_pos_int(tiles, "tiles")
+        self.issued = 0
+        self.pending: set[int] = set()
+        self.failure: str | None = None
+        self.completed = False
+
+    def admit(self, tile: int) -> None:
+        if (self.completed or self.failure or self.issued >= self.tiles
+                or require_nonneg_int(tile, "tile") != self.issued):
+            raise ValueError("Invalid tile admission")
+        self.pending.add(tile)
+        self.issued += 1
+
+    def retire(self, tile: int, *, drained: bool, visible: bool,
+               fault: bool = False, cancel: bool = False) -> None:
+        """Include same-edge acceptances in the drain before relinquishing ownership."""
+        if require_nonneg_int(tile, "tile") not in self.pending or not drained:
+            raise ValueError("Writer missing or still active")
+        if not (visible or self.failure or fault or cancel):
+            raise ValueError("Output stores still pending")
+        self.pending.remove(tile)
+        self._abort(fault, cancel)
+
+    def _abort(self, fault: bool, cancel: bool) -> None:
+        if fault:
+            self.failure = "error"
+        elif cancel and not self.failure:
+            self.failure = "cancelled"
+
+    def join(self, *, fault: bool = False, cancel: bool = False) -> str | None:
+        """Observe fault/cancel before the event commits. Only success permits reads."""
+        if self.completed:
+            raise ValueError("Request already completed")
+        self._abort(fault, cancel)
+        if self.pending or (not self.failure and self.issued != self.tiles):
+            return None
+        self.completed = True
+        return self.failure or "success"
+
+
 class CompletionSlot:
-    """One output slot with monotone 62-bit generations.
+    """Archived tile protocol with monotone 62-bit generations.
 
     Collapse a successful terminal store's handoff and atomic release into a
     single event. The caller supplies drain, visibility, queue availability,
