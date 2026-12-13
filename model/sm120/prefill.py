@@ -96,7 +96,8 @@ def preload(sectors: int, latency: int, credits: int) -> int:
 
 
 def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
-          scenario: Scenario, ends: tuple[int, ...], *, appends: list[int] | None = None) -> tuple[list[tuple], dict]:
+          scenario: Scenario, ends: tuple[int, ...], *, appends: list[int] | None = None,
+          split_ii: int | None = 1) -> tuple[list[tuple], dict]:
     """One immutable request. Aggregate offers drive contention, never an extra solo delay."""
     r, h = profile.rows, profile.heads
     if length not in LENGTHS or len(demand) != ROWS // r:
@@ -119,7 +120,7 @@ def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
         n = length - ROWS + i * r + 1
         s = service(profile, [visible(profile, x, x // 4 if profile.name == "csa" else None)
                               for x in range(n, n + r)],
-                    appends=None if appends is None else appends[i*r:(i+1)*r])
+                    appends=None if appends is None else appends[i*r:(i+1)*r], split_ii=split_ii)
         groups += s.groups
         wait = ends[s.groups] - ends[1] - (s.groups - 1) * s.frame_cycles
         if profile.cim:

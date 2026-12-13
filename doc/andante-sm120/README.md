@@ -10,15 +10,16 @@ flowchart LR
     DMA -->|"One held key"| Q
     Q -->|"16-term partial sums"| FP["Scale, K64 feedback and weighted reduction"]
     FP -->|"One candidate at a time"| F["Cutoff filter"]
-    F -->|"Append"| RAM["One 51-bit record RAM"]
-    RAM <-->|"Stop and compact in place"| RAD["Scalar radix selector"]
+    F -->|"51-bit record"| RAM["Candidate SRAM-CIM: partition, count and copy"]
+    RAM -->|"6-bit count per group"| RAD["Choose one cutoff bit"]
+    RAD -->|"Selected branch"| RAM
     RAD -->|"Resume with new cutoff"| F
     RAM -->|"Ordered IDs and tile release"| ATTN["Native mapping and attention"]
 ```
 
 One key serves all eight rows. A beat addresses one pair of heads in each row, giving 16 D128 dots. The array replaces the separate query store and digital dot columns. There is no second scorer or prefix CAM. The arithmetic after the in-array reductions stays digital and preserves the two native K64 rounding boundaries.
 
-The selector trades worst-case throughput for simpler hardware. It can stop the entire scoring pipeline when a row fills, use one narrow port to select and compact, then resume. A long scan with few scores above the current cutoff spends most of its time scoring. A rising or tied stream can spend most of its time selecting. Both return the same IDs as an exhaustive sort.
+The second compute array stores candidates. When a row fills, scoring pauses. Each array operation partitions 32 candidates by one rank bit and counts the active ones. The controller chooses the winning prefix bit. After 32 passes the array copies survivors in place and scoring resumes. A long scan with few scores above the current cutoff spends most of its time scoring. A rising or tied stream can spend most of its time selecting. Both return the same IDs as an exhaustive sort.
 
 ## Workload boundary
 
@@ -41,10 +42,11 @@ All five use the same submission, scoring, in-memory selection and publication p
 | Q SRAM-CIM | 32 KiB | 16 columns × four slices × 32 addresses × 128 bits |
 | Q scales and weights | 4 KiB | 512 heads × 8 bytes |
 | Key ring | 4.25 KiB | Four independently enabled slots of 34 sectors |
-| Candidate RAM | 127.5 KiB | Eight rows × 2,560 records × 51 bits |
-| **Total** | **167.75 KiB** | **171,776 bytes per SM** |
+| Candidate SRAM-CIM | 127.5 KiB | Eight rows × 2,560 records × 51 bits |
+| Shared branch masks | 0.625 KiB | Two 80 × 32-bit local masks for one merging row |
+| **Total** | **168.375 KiB** | **172,416 bytes per SM** |
 
-The same circuit serves both budgets. It uses a fixed row stride, one record per access, 16 counters and a scalar read/write cursor. The 512 spare records in each active range absorb admitted candidates. There are no staggered runs, rotating spare, separate winner-ID store, wide packer or cross-SM multicast. Storage counts exclude registers, arithmetic, DMA state, peripheral circuits and physical macro rounding.
+The same circuit serves both budgets. It uses one record port, one 12-bit running sum, a local population counter and a scalar copy cursor. The 512 spare records in each active range absorb admitted candidates. There are no staggered runs, rotating spare, separate winner-ID store, wide packer or cross-SM multicast. Storage counts exclude registers, arithmetic, DMA state, peripheral circuits and physical macro rounding.
 
 ## Scheduling for throughput
 
@@ -53,7 +55,7 @@ A prepared request supplies 128 tiles. Issue neighboring tiles first. As soon as
 The design targets prepared cached prefill with contiguous index history. Paged histories need software packing or native execution. Selection work depends on the actual scores. Use the [request experiment](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput) for the sampled, full-admission and memory-stress cases. Charge any required conversion.
 
 - [Scoring](datapath.md) covers the array, ordering, key slots and stalls.
-- [Exact Top-k](sram-cim.md) covers the scalar selector, service and tie handling.
+- [Exact Top-k](sram-cim.md) covers in-memory counting, service and tie handling.
 - [Programming model](programming-model.md) covers the descriptor and visibility.
 - [Evaluation](sram-cim-ppa.md) defines the ideal interval and physical controls.
 

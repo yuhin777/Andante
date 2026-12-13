@@ -101,7 +101,8 @@ struct History {
     }
 };
 
-int merge_cycles(int n) { return 8 * (n + 1 + 16) + 2*n; }
+int split_cycles(int n) { return 32 * ((n + 31) / 32 + 3); }
+int merge_cycles(int n) { return split_cycles(n) + 2*n; }
 
 void blocked(int clocks) {
     for (int i = 0; i < clocks; ++i) edge(0);
@@ -175,7 +176,7 @@ Service tile(const Rows& rows, int k, bool stress) {
 }
 
 void interruptions() {
-    for (int n : {1, 8*(1024+17) + 1}) {
+    for (int n : {1, 32, 33, 34, 35, split_cycles(1024) + 1}) {
         start(512);
         dut.in_valid = 1;
         dut.in_rank = 0;
@@ -185,7 +186,7 @@ void interruptions() {
             edge(INPUT);
         }
         blocked(n);
-        reset(); // Pending histogram read or compaction write.
+        reset(); // A split, drain, bit choice or pending compaction write.
     }
     start(2048);
     dut.end_valid = 1;
@@ -245,6 +246,22 @@ int main(int argc, char** argv) {
             }
         }
         tile(rows, k, true);
+        // Overwrite only the live prefix after poisoning every tail lane.
+        // Cover all 32 final-group lengths across eight independent rows.
+        for (auto& row : rows) row.assign(k + 512, 1.e30f);
+        tile(rows, k, false);
+        for (int group = 0; group < 4; ++group) {
+            for (int r = 0; r < 8; ++r) {
+                const int extra = 32 - (8 * group + r);
+                rows[r].clear();
+                for (int i = 0; i < k + extra; ++i) {
+                    // Exercise long common prefixes and cutoff ties at bit zero.
+                    const float a = -1.f;
+                    rows[r].push_back((i % 7) ? a : std::nextafter(a, -2.f));
+                }
+            }
+            tile(rows, k, true);
+        }
         tile({}, k, true);
     }
     if (argc == 2) replay(argv[1]);

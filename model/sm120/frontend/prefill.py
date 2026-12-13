@@ -130,14 +130,15 @@ def _rank(score: float) -> int:
     return bits ^ (0xFFFFFFFF if bits >> 31 else 0x80000000)
 
 
-def _merge(pairs: list[tuple[int, int]], k: int) -> list[tuple[int, int]]:
+def _merge(pairs: list[tuple[int, int]], k: int, digit_bits: int = 4) -> list[tuple[int, int]]:
     """Find the kth largest rank by radix and compact in ascending ID order."""
     tied = pairs
     need = k
-    for shift in range(28, -1, -4):
-        bins: list[list[tuple[int, int]]] = [[] for _ in range(16)]
+    radix = 1 << digit_bits
+    for shift in range(32 - digit_bits, -1, -digit_bits):
+        bins: list[list[tuple[int, int]]] = [[] for _ in range(radix)]
         for pair in tied:
-            bins[(pair[0] >> shift) & 15].append(pair)
+            bins[(pair[0] >> shift) & (radix - 1)].append(pair)
         for bucket in reversed(bins):
             if len(bucket) >= need:
                 tied = bucket
@@ -169,10 +170,10 @@ def shortlist(profile: Profile, scores: Iterable[float]) -> tuple[tuple[int, ...
             extra += 1
         records.append((rank, i))
         if len(records) == k + SLACK:
-            records = _merge(records, k)
+            records = _merge(records, k, digit_bits=1)
             cutoff = min(pair[0] for pair in records)
     if len(records) > k:
-        records = _merge(records, k)
+        records = _merge(records, k, digit_bits=1)
     ids = tuple(i for _, i in records)
     return ids + (-1,) * (k - len(ids)), extra
 
@@ -221,27 +222,36 @@ def _merge_edges(k: int, length: int) -> int:
     return 8 * (lines + 24) + 6 * lines + 20 + 8
 
 
-def _shortlist_cycles(size: int) -> int:
-    return 8 * (size + 1 + 16) + 2 * size
+def _shortlist_cycles(size: int, split_ii: int | None) -> int:
+    if split_ii is None:
+        # Timing control at 26732f3. Same records and post-seed admissions.
+        return 8 * (size + 1 + 16) + 2 * size
+    groups = (size + 31) // 32
+    # Last issue, two return edges and one branch decision per rank bit.
+    return 32 * ((groups - 1) * split_ii + 4) + 2 * size
 
 
 def service(profile: Profile, bounds: Sequence[int], *,
-            appends: Sequence[int] | None = None) -> Service:
+            appends: Sequence[int] | None = None, split_ii: int | None = 1) -> Service:
     """Count one descriptor's work under the specified single-port timing.
 
     For CIM pass one post-seed append count per row. Every full merge stalls
     scoring, including a merge triggered on the last candidate. The archived
     fixed-run path can overlap regular merges and drains one pending merge.
     The caller charges startup, score tail, export and publication.
+    split_ii is the spacing between record-array group issues. None selects
+    the earlier scalar timing control without changing the selected IDs.
     """
     _check_profile(profile)
     if not 1 <= len(bounds) <= profile.rows:
         raise ValueError(f"Expected 1 through {profile.rows} valid rows")
+    if split_ii is not None and (type(split_ii) is not int or split_ii < 1):
+        raise ValueError("Expected positive split spacing")
     if profile.cim:
         if appends is None or len(appends) != len(bounds):
             raise ValueError("Expected one post-seed append count per row")
-    elif appends is not None:
-        raise ValueError("Fixed runs do not take admission counts")
+    elif appends is not None or split_ii != 1:
+        raise ValueError("Fixed runs do not take selector parameters")
     regular = finals = drain = live = 0
     for row, bound in enumerate(bounds):
         _check_prefix(bound)
@@ -256,7 +266,7 @@ def service(profile: Profile, bounds: Sequence[int], *,
             regular += full
             if tail:
                 finals += 1
-                drain += _shortlist_cycles(profile.k + tail)
+                drain += _shortlist_cycles(profile.k + tail, split_ii)
             continue
         extra = bound - profile.k
         if extra <= 0:
@@ -274,7 +284,7 @@ def service(profile: Profile, bounds: Sequence[int], *,
     return Service(
         groups=(max(bounds) + 15) // 16,
         frame_cycles=profile.frame_cycles,
-        stall_cycles=regular * _shortlist_cycles(profile.k + SLACK) if profile.cim else 0,
+        stall_cycles=regular * _shortlist_cycles(profile.k + SLACK, split_ii) if profile.cim else 0,
         regular_merges=regular,
         final_merges=finals,
         drain_cycles=drain,

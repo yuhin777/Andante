@@ -19,7 +19,7 @@ for top in q_slice shortlist; do
     test=shortlist_test
     if [[ $top == q_slice ]]; then test=slice_test; fi
     flags=(--top-module "$top" --assert -Wall "$src/$top.sv")
-    if [[ $top == shortlist ]]; then flags+=("$src/record_ram.sv"); fi
+    if [[ $top == shortlist ]]; then flags+=("$src/record_cim.sv"); fi
     verilator --lint-only "${flags[@]}"
     verilator --cc --exe --build -j "${JOBS:-3}" --Mdir "$out/obj_$top" \
         "${flags[@]}" "$src/$test.cpp"

@@ -53,7 +53,7 @@ class TestCim(unittest.TestCase):
         self.assertEqual(visible(CIM_PROFILES["csa"], 4000, 513), 513)
         self.assertEqual(visible(CIM_PROFILES["ernie"], 127), 0)
 
-    def test_serial_merges(self):
+    def test_in_memory_merges(self):
         rng = random.Random(512)
         for p in (CIM_PROFILES["glm"], CIM_PROFILES["kimi"]):
             k = p.k
@@ -68,8 +68,10 @@ class TestCim(unittest.TestCase):
                 work = service(p, [v], appends=[extra])
                 full, tail = divmod(extra, 512)
                 self.assertEqual((work.regular_merges, work.final_merges), (full, int(tail > 0)))
-                self.assertEqual(work.stall_cycles, full * (10 * (k + 512) + 136))
-                self.assertEqual(work.drain_cycles, (10 * (k + tail) + 136) if tail else 0)
+                self.assertEqual(work.stall_cycles, full * (3168 if k == 512 else 7776))
+                tail_size = k + tail
+                self.assertEqual(work.drain_cycles,
+                                 32 * ((tail_size + 31) // 32 + 3) + 2 * tail_size if tail else 0)
             for row in range(8):
                 scores = [rng.randrange(-4, 5) for _ in range(3*k + 1)]
                 order = sorted(range(len(scores)), key=lambda i: (scores[i], i))
@@ -81,6 +83,24 @@ class TestCim(unittest.TestCase):
             for malformed in (None, [], [-1], [True], [2]):
                 with self.assertRaises(ValueError):
                     service(p, [k+1], appends=malformed)
+
+    def test_group_rounding_and_matched_control(self):
+        for p in (CIM_PROFILES["csa"], CIM_PROFILES["ernie"]):
+            for tail in range(512):
+                args = dict(profile=p, bounds=[p.k + 512 + tail], appends=[512 + tail])
+                model = service(**args)
+                slow = service(**args, split_ii=2)
+                scalar = service(**args, split_ii=None)
+                self.assertEqual(scalar.stall_cycles, 10 * (p.k + 512) + 136)
+                self.assertEqual(slow.stall_cycles - model.stall_cycles, p.k + 512 - 32)
+                self.assertEqual(scalar.drain_cycles, 10 * (p.k + tail) + 136 if tail else 0)
+                if tail:
+                    groups = len(range(0, p.k + tail, 32))
+                    self.assertEqual(model.drain_cycles, 32 * (groups + 3) + 2 * (p.k + tail))
+                    self.assertEqual(slow.drain_cycles - model.drain_cycles, 32 * (groups - 1))
+            for ii in (True, 0, -1, 1.25):
+                with self.assertRaises(ValueError):
+                    service(p, [p.k + 1], appends=[1], split_ii=ii)
 
     def test_full_traffic_at_512ki(self):
         board = Board(170, 2000, 1, 1, 136, 100, 500, 6000, 1600)
@@ -105,8 +125,8 @@ class TestCim(unittest.TestCase):
             extra[0:2] = [512, 1]
             slower, totals = tiles(p, 524288, [Demand(1, visits)] * 128, board,
                                    Scenario("cold", cold=True), ends, appends=extra)
-            self.assertEqual(slower[0][0] - records[0][0], 10 * (p.k + 512) + 136)
-            self.assertEqual(slower[0][1] - records[0][1], 10 * (p.k + 1) + 136)
+            self.assertEqual(slower[0][0] - records[0][0], 3168 if p.k == 512 else 7776)
+            self.assertEqual(slower[0][1] - records[0][1], 3 * p.k + 130)
             self.assertEqual(totals["merges"], 2)
             self.assertEqual(slower[1:], records[1:])
 

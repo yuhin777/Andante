@@ -1,39 +1,65 @@
-# A single-port selector after SRAM-CIM scoring
+# Exact Top-k in the candidate SRAM
 
-The [query array](datapath.md) supplies scores in increasing key ID order. Every valid score meets a scalar cutoff test. The [selector](../../experiments/level2-sm120/e07-design-space/sram-cim/shortlist.sv) can stop the scorer, so one ordinary [single-port RAM](../../experiments/level2-sm120/e07-design-space/sram-cim/record_ram.sv) handles all eight rows. All in-memory products are upstream of this unit.
+The [Q array](datapath.md) computes dot products. A second [digital SRAM-CIM macro](../../experiments/level2-sm120/e07-design-space/sram-cim/record_cim.sv) stores candidates and performs the prefix filtering and counting for Top-k. The [controller](../../experiments/level2-sm120/e07-design-space/sram-cim/shortlist.sv) sees one six-bit count per group and chooses one bit of the cutoff per pass. During compaction the candidate pair stays in a local latch. Only final IDs are exported.
 
 ## Append and stop
 
-A record is `{rank[31:0], logical_id[18:0]}`. Row r owns addresses `2560r .. 2560r+2559`. Use a 15-bit address, a 12-bit count and a 32-bit cutoff per row. Select k = 512 or 2,048 once per tile. The active capacity is k+512 in either mode. One accepted input consumes one edge.
+One record holds a 32-bit unsigned rank and a 19-bit logical ID. Query row r owns addresses `2560r .. 2560r+2559`. The active capacity is k+512 for either k=512 or k=2,048. Use a 15-bit scalar address, a 12-bit count and a 32-bit cutoff per row.
 
-1. Append the first k eligible records in order, tracking their minimum rank. A short row keeps all its records.
-2. Drop any later rank strictly below the saved cutoff. Append an equal rank because its ID is larger. Keep the cutoff unchanged until a merge completes.
-3. When an append reaches k+512, stop input for **all** rows. Select k from this row in place and update its cutoff. The accepted record is already in memory. The next score, its ID and row must stay stable until accepted.
-4. After the last score, accept the end command. Visit all rows in order. Merge each remaining range longer than k and export the IDs. Discard padded rows at the store interface.
+1. Seed the first k eligible candidates in increasing ID order, tracking their minimum rank. A short row keeps all its records.
+2. Discard later ranks strictly below the saved cutoff. Append an equal rank because its ID is larger. Hold the cutoff until the next merge.
+3. An append to position k+511 seals the row. Pause the scorer for all queries. The accepted position has advanced. Preserve the next position and all in-flight work until the selector is ready again.
+4. Select and compact this row in place, update its cutoff and resume. After the final candidate, accept end and visit all eight rows. Merge each residual range longer than k and export the IDs. Suppress stores for padded rows.
 
-The saved minimum is a lower bound on the kth rank of every longer prefix. A rejected record has at least k strictly better predecessors. A record removed by a merge has k better predecessors under the full order including ID. None can enter a later Top-k. This argument holds for any number of stops. The threshold can lag behind the actual kth rank, so an oracle that updates it on every input would undercount work.
+A rejected record has at least k strictly better predecessors. A record removed during a merge already has k better records under the full rank and tie order. None can re-enter Top-k in a longer prefix. The saved cutoff can lag the true kth rank, so admission estimates must retain it until the next hardware merge.
 
-## Scalar merge
+## Array operations
 
-For N records, use the upper four rank bits first and descend to the least significant nibble. Initialize need to k. For each digit, scan the records one at a time. Increment one of 16 twelve-bit counters only if the more significant digits match the already selected prefix. Walk the bins from 15 down to zero. Subtract preceding counts from need. At the first covering bin, record that digit and keep the residual need. Shift through all 16 positions to clear the counters.
+Arrange each query's records as 80 groups of 32 lanes. A scalar access selects one lane. A compute command selects a group and one of its 32 rank bits. Each lane gates the selected rank bit and its complement with a local live bit. A local population counter reduces the high branch. Keep ID columns inactive during these passes. Split, append, scalar fetch, conditional copy and ID read are mutually exclusive on the record port.
 
-After eight passes the selected prefix is the exact kth rank. The count in the last covering bin minus the residual need gives the number of **earliest** equal ranks to skip. Read the source range once more in ascending ID order. Write every larger rank and every equal rank after the skip to consecutive destinations. A read at e captures the source before a conditional write at e+1. The destination never passes the source. Record order is stable across merges, including when the destination equals the source. Exactly k records survive.
+Two local 80 × 32-bit masks store the low and high branches. All eight queries reuse this **640 B** workspace because only one row merges at a time. The mask state is separate from the record port. Read the chosen old mask before writing the two new masks at the same group index. The behavioral interface assumes a local read and update per issued group. A physical design must provide these paths and 32 parallel one-bit senses. A conventional scalar memory with an external comparator cannot deliver this operation in one access.
 
-For example, 513 equal scores with k=512 need one final merge. The first ID loses and IDs 1 through 512 remain. With 1,024 equal scores the last append itself triggers a full merge. There is no second merge at end.
+```text
+for bit from 31 down to 0
+    ones = 0
+    for each group g in the occupied prefix
+        live = valid_lanes(g) if bit == 31 else mask[previous_choice][g]
+        high = live AND selected_rank_bits(g, bit)
+        low  = live AND NOT selected_rank_bits(g, bit)
+        mask[0][g], mask[1][g] = low, high
+        ones += popcount(high)
+    choose one branch for the entire row
+```
+
+The first pass reseeds every addressed group, including a partial last group. Write both masks even when all lanes are dead. Unused lanes, previous rows and an interrupted merge cannot contribute stale hits. A full group returns a count up to 32. The row sum fits in 12 bits.
+
+## Choosing a branch and retaining ties
+
+Start with `need = k` and `skip = N − k` for N records. A full append sets skip directly to 512 because its pre-edge count still excludes the accepted record. At each decision, need is the number still required from the selected prefix. The invariant is `skip = live_count − need`.
+
+| Condition | Cutoff bit | New need | New skip |
+| --- | ---: | --- | --- |
+| ones ≥ need | 1 | need | ones − need |
+| ones < need | 0 | need − ones | skip |
+
+When the high branch contains exactly need records, select it. When taking the low branch all high ranks are already retained, so live count and need decrease equally. After 32 decisions the threshold is the exact kth rank. Skip is the number of earliest equal ranks to discard. For 513 equal scores with k=512 the result is IDs 1 through 512.
+
+Read each source into the macro's 51-bit latch on one edge. On the next edge the macro exposes greater-than and equal flags. Copy the latch to the next destination if greater, or if equal and skip is zero. Decrement a positive skip on equality. The destination never passes the source. Stable copying preserves ascending IDs and grants larger IDs priority at the threshold. Exactly k records survive.
 
 ## Selector service bound
 
-The RAM returns each read on the next clock. A counting pass issues N reads, consumes the final response and walks 16 bins. The last scan always reserves two clocks per source, including discarded records. For a row with a post-seed append count a, including any unmerged suffix, the exact local service is
+Issue one split per group. A split at e updates its masks and captures the high branch. At e+1 register its population count. Accumulate it at e+2. Drain both return edges after the last issue, choose the bit on the next edge and begin the next pass one edge later. The controller never consumes a count from an earlier pass. For a row with a post-seed append count a, including any unmerged suffix,
 
 ```text
-M(N)        = 8 × (N + 1 + 16) + 2N = 10N + 136
+L           = ceil(N / 32)
+M(N)        = 32 × (L + 3) + 2N
 full, tail  = divmod(a, 512)
 scan stops  = full × M(k + 512)
 final drain = M(k + tail) if tail > 0, otherwise 0
 ```
 
-Sum both costs across all rows. A full append at e blocks the next M clocks. Input or end can next transfer at e+M+1. A simultaneous valid candidate takes priority over end. Start and end each cost one edge. End incurs eight row checks in addition to the final drains. The exporter emits eight rows of k words with a read and a send per word. It holds the returned word across backpressure and synthesizes −1 beyond the row count. Each blocked send adds one clock. The local selector is idle on the edge after its last transfer. The outer engine still owes [store visibility and release](programming-model.md#output-and-completion).
+The 2N term reserves a read and a possible copy for each source. Sum both costs across rows. An append filling the active range on e blocks the next M clocks. Input or end can next transfer at e+M+1. A simultaneous candidate takes priority over end. A full last append incurs one complete merge and leaves no residual merge.
 
-Synchronous reset suppresses all transfers and invalidates in-flight work. The next start reinitializes counts and cutoffs. Unwritten records are unreachable. Local reset cannot cancel an already accepted external transaction.
+Start and end each cost one edge. End incurs eight row checks. The exporter emits eight rows of k words, with a read and send per word. Hold the ID throughout output stalls and synthesize −1 beyond the valid count. Each blocked send adds one clock. Local start becomes legal after the last transfer. The engine still owes [store visibility and publication](programming-model.md#output-and-completion). Reset inhibits array commands and invalidates all pending results. Restart reinitializes counts and cutoffs. Accepted external traffic must still drain.
 
-The best case after seeding has a=0. Nondecreasing scores, including all ties, have `a = max(0,V−k)`. The [replay](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) checks both extremes and the cost of real score streams generated from synthetic operands.
+The best case after seeding has a=0. Nondecreasing scores, including all ties, have a=max(0,V−k). [E7](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) checks both extremes, sampled scores, slower group issue and scalar timing at the same admission counts.

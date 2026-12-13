@@ -92,7 +92,7 @@ def geometry(profile, length):
 
 # Vary the local service clock. Native service stays in measured microseconds.
 CASES = ("nominal", "relaxed", "half_rate", "fast_clock", "cold", "pressure",
-         "descending", "all_pass")
+         "descending", "all_pass", "scalar", "split2")
 
 
 def sample_counts(path):
@@ -141,6 +141,8 @@ def study(inputs, traces):
     engine = ensure_engine_binary()
     for name, profile in CIM_PROFILES.items():
         for label in CASES:
+            # Keep scoring, input data, native service and traffic fixed.
+            split_ii = {"scalar": None, "split2": 2}.get(label, 1)
             pressure = label == "pressure"
             freq = {"relaxed": 1500, "half_rate": 1000, "fast_clock": 2407,
                     "pressure": 1500}.get(label, 2000)
@@ -154,7 +156,7 @@ def study(inputs, traces):
                 work, demand = geometry(profile, length)
                 appends = costs(profile, length, traces, label)
                 records, counts = tiles(profile, length, demand, board, scenario, ends,
-                                        appends=appends)
+                                        appends=appends, split_ii=split_ii)
                 residence = sum(t[0] + t[1] for t in records)
                 dot = work / (board.sms * freq)
                 inputs_at_length = [d for d in inputs["records"]
