@@ -3,6 +3,14 @@
 Use this toolchain for independent instruction and calibration probes. The
 [SRAM-CIM throughput model](../../../model/) runs directly on a CPU.
 
+## Concurrent key reads
+
+Build `rtx5090-indexer` to add the [optional series](indexer.series) and
+[direct-fill generator](indexer/) after the ordinary `rtx5090` timing patches.
+Use the [E4 replay driver](../../../experiments/level2-sm120/e04-validation/rtx5090/indexer/) for the disabled control,
+isolated scan and concurrent attention cases. The ordinary publication build
+and all three staged profiles retain their original patch selections and clocks.
+
 ## CSA software instruction probes
 
 Use `bash tools/flashgpu-sim/build.sh rtx5090-csa "$BUILD"` in a fresh directory for the

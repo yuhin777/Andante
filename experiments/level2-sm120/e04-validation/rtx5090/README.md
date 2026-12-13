@@ -8,6 +8,7 @@ For instruction validation and calibration, build FlashGPU-Sim on Linux and sele
 | --- | --- |
 | Full B32 CSA | [Resident and sampled indexer routes, mapping and attention](csa/) |
 | FlashGPU-Sim E3 GEMM and E5 prefill | [GEMM captures and clocks](rtx5090-paper/) · [Single-launch prefill replay](rtx5090-calibration/) |
+| Concurrent index-key reads | [One CSA attention wave with shared and private K traffic](indexer/) |
 | Sparse attention | [Seed-713 wave boundary](rtx5090-attention/) · [Independent prefix pair](rtx5090-holdout/) |
 | Board clocks and MXFP4 | [Clock sampling](rtx5090-clock/) · [K64 arithmetic and service](rtx5090-k64/) |
 | Instruction timing and synchronization | [Timing probes](rtx5090-joint/timing/) · [Early barrier completion](rtx5090-joint/barrier-credit.md) |

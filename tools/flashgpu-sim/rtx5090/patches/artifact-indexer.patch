@@ -1,0 +1,349 @@
+diff --git a/src/gpgpu-sim/dram.cc b/src/gpgpu-sim/dram.cc
+index 6f53da9..3a71acd 100644
+--- a/src/gpgpu-sim/dram.cc
++++ b/src/gpgpu-sim/dram.cc
+@@ -581,6 +581,9 @@ bool dram_t::issue_col_command(int j) {
+       bk[j]->RTPc = m_config->BL / m_config->data_command_freq_ratio;
+       bkgrp[grp]->RTPLc = m_config->tRTPL;
+       issued = true;
++      if (m_gpu->scan.enabled())
++        m_gpu->scan.dram_read(bk[j]->mrq->data->get_addr(),
++                              bk[j]->mrq->data->andante_sector != 0);
+       if (bk[j]->mrq->data->get_access_type() == L2_WR_ALLOC_R)
+         n_rd_L2_A++;
+       else
+diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
+index ab87e55..933e2cb 100644
+--- a/src/gpgpu-sim/gpu-sim.cc
++++ b/src/gpgpu-sim/gpu-sim.cc
+@@ -1007,6 +1007,11 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
+ /////////////////////////////////////////////////////////////////////////////
+ 
+ void gpgpu_sim::launch(kernel_info_t *kinfo) {
++  if (const char *path = getenv("ANDANTE_SCAN")) {
++    if (m_config.num_cluster() != 170 || m_config.num_shader() != 170)
++      abort();
++    scan.bind(path, *this, *kinfo, m_cluster);
++  }
+   unsigned kernelID = kinfo->get_uid();
+   unsigned long long streamID = kinfo->get_streamID();
+ 
+@@ -1178,6 +1183,9 @@ kernel_info_t *gpgpu_sim::select_kernel() {
+ }
+ 
+ unsigned gpgpu_sim::finished_kernel() {
++  // set_kernel_done has already timestamped retirement. Preserve the stream
++  // and its completion record until any longer scan has actually drained.
++  if (scan.pending() && !m_finished_kernel.empty()) return 0;
+   if (m_finished_kernel.empty()) {
+     last_streamID = -1;
+     return 0;
+@@ -1476,6 +1484,7 @@ bool gpgpu_sim::active() {
+       (gpu_completed_cta >= m_config.gpu_max_completed_cta_opt))
+     return false;
+   if (m_config.gpu_deadlock_detect && gpu_deadlock) return false;
++  if (scan.pending()) return true;
+   for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++)
+     if (m_cluster[i]->get_not_completed() > 0) return true;
+   ;
+@@ -2485,11 +2494,13 @@ int gpgpu_sim::next_clock_domain(void) {
+ }
+ 
+ void gpgpu_sim::issue_block2core() {
++  if (scan.gate()) return;
+   unsigned last_issued = m_last_cluster_issue;
+   for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
+     unsigned idx = (i + last_issued + 1) % m_shader_config->n_simt_clusters;
+     unsigned num = m_cluster[idx]->issue_block2core();
+     if (num) {
++      if (scan.pending()) scan.first_issue(gpu_tot_sim_cycle + gpu_sim_cycle);
+       m_last_cluster_issue = idx;
+       m_total_cta_launched += num;
+     }
+@@ -2681,6 +2692,8 @@ void gpgpu_sim::cycle() {
+           gpu_occupancy.aggregate_theoretical_warp_slots);
+     }
+ #endif
++    // The implicit OpenMP barrier has completed all native injections.
++    if (scan.pending()) scan.tick(gpu_tot_sim_cycle + gpu_sim_cycle, m_cluster);
+     profiler.end_step(profiler.total_core_cycle_time);
+     
+     profiler.start_step();
+@@ -2804,8 +2817,16 @@ void gpgpu_sim::cycle() {
+     }
+ 
+     if (!(gpu_sim_cycle % 50000)) {
+-      // deadlock detection
+-      if (m_config.gpu_deadlock_detect && gpu_sim_insn == last_gpu_sim_insn) {
++      // A stalled offer or an advancing clock alone is not progress.
++      bool advanced = false;
++      if (scan.enabled()) {
++        unsigned retired = m_total_cta_launched;
++        for (unsigned i = 0; i < m_config.num_cluster(); ++i)
++          retired -= m_cluster[i]->get_n_active_cta();
++        advanced = scan.progress(gpu_tot_sim_cycle + gpu_sim_cycle, retired);
++      }
++      if (m_config.gpu_deadlock_detect && !advanced &&
++          gpu_sim_insn == last_gpu_sim_insn) {
+         gpu_deadlock = true;
+       } else {
+         last_gpu_sim_insn = gpu_sim_insn;
+diff --git a/src/gpgpu-sim/gpu-sim.h b/src/gpgpu-sim/gpu-sim.h
+index fb32a40..8904d91 100644
+--- a/src/gpgpu-sim/gpu-sim.h
++++ b/src/gpgpu-sim/gpu-sim.h
+@@ -595,6 +595,7 @@ class gpgpu_sim : public gpgpu_t {
+ 
+   void set_prop(struct cudaDeviceProp *prop);
+ 
++  andante::Scan scan;
+   void launch(kernel_info_t *kinfo);
+   bool can_start_kernel();
+   unsigned finished_kernel();
+diff --git a/src/gpgpu-sim/l2cache.cc b/src/gpgpu-sim/l2cache.cc
+index 2e771e7..ac14185 100644
+--- a/src/gpgpu-sim/l2cache.cc
++++ b/src/gpgpu-sim/l2cache.cc
+@@ -687,6 +687,12 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
+         }
+         bool write_sent = was_write_sent(events);
+         bool read_sent = was_read_sent(events);
++        if (mf->andante_sector && status != RESERVATION_FAIL) {
++          if (mf->key_access || write_sent) abort();
++          ++m_gpu->scan.l2_accesses;
++          // A miss may merge or forward through an MSHR without a DRAM request.
++          mf->key_access = status == HIT ? 1 : (read_sent ? 2 : 3);
++        }
+         MEM_SUBPART_GPPRINTF("Probing L2 cache Address=%llx, status=%u\n",
+                             mf->get_addr(), status);
+ 
+diff --git a/src/gpgpu-sim/local_interconnect.cc b/src/gpgpu-sim/local_interconnect.cc
+index 791a5e8..b1c6d94 100644
+--- a/src/gpgpu-sim/local_interconnect.cc
++++ b/src/gpgpu-sim/local_interconnect.cc
+@@ -42,6 +42,7 @@
+ 
+ #include "local_interconnect.h"
+ #include "mem_fetch.h"
++#include "scan.h"
+ 
+ namespace {
+ 
+@@ -245,6 +246,19 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
+   allow_multi_grant =
+       m_type == REQ_NET ? m_localinct_config.multi_grant_request != 0
+                         : m_localinct_config.multi_grant_reply != 0;
++  // Preserve the publication arbitration unless explicitly diagnosing one axis.
++  if (const char *mode = getenv("ANDANTE_NETWORK")) {
++    if (!strcmp(mode, "reply-rr"))
++      relative_reply = m_type == REPLY_NET;
++    else if (!strcmp(mode, "request-voq"))
++      use_voq = use_voq || m_type == REQ_NET;
++    else if (!strcmp(mode, "single")) {
++      if (m_type == REQ_NET) allow_multi_grant = false;
++    } else
++      abort();
++  }
++  measure = andante::metrics_enabled();
++  if (measure) prior.resize(total_nodes);
+   in_buffers.resize(total_nodes);
+   const unsigned queues_per_input = use_voq ? total_nodes : 1;
+   for (unsigned i = 0; i < total_nodes; ++i) {
+@@ -295,8 +309,9 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
+                        void *data, unsigned int size) {
+   assert(input_deviceID < total_nodes);
+   assert(output_deviceID < total_nodes);
+-  in_buffers[input_deviceID][InputQueueIndex(output_deviceID)].push_back(
+-      Packet(data, output_deviceID, size));
++  Packet incoming(data, output_deviceID, size);
++  if (measure) incoming.pushed = cycles;
++  in_buffers[input_deviceID][InputQueueIndex(output_deviceID)].push_back(incoming);
+   in_buffer_occupancy[input_deviceID]++;
+   packets_num++;
+   input_pushes[input_deviceID]++;
+@@ -438,7 +453,7 @@ void xbar_router::iSLIP_Advance() {
+             printf("%d : cycle %llu : send req from %d to %d\n", m_id, cycles,
+                    node_id, i - _n_shader);
+           if (grant_cycles_count == 1) {
+-            if (use_voq) {
++            if (use_voq || relative_reply) {
+               next_node[i] =
+                   (node_id - active_in_buffer_base + 1) % active_in_buffers;
+             } else {
+@@ -543,6 +558,34 @@ void xbar_router::TransferPacket(unsigned input_deviceID,
+ 
+   Packet packet = input_queue.front();
+   assert(packet.output_deviceID == output_deviceID);
++  if (measure) {
++    // TransferPacket is serial. Count grants here, not in parallel Push calls.
++    const auto wait = cycles - packet.pushed;
++    ++grants;
++    wait_sum += wait;
++    wait_max = std::max(wait_max, wait);
++    auto &last = prior[input_deviceID];
++    auto *mf = static_cast<mem_fetch *>(packet.data);
++    if (mf->andante_sector) {
++      if (router_type == REQ_NET) {
++        mf->key_request_wait = wait;
++        // A FIFO head exposed by an earlier output may still win this tick.
++        // VOQs have no single predecessor across destinations.
++        if (!use_voq && last.valid) {
++          const auto eligible = last.tick + (!allow_multi_grant ||
++                                             last.output >= output_deviceID);
++          if (eligible > cycles) abort();
++          if (eligible > packet.pushed)
++            mf->key_predecessor = eligible - packet.pushed;
++        }
++      } else {
++        mf->key_reply_wait = wait;
++      }
++    }
++    last.tick = cycles;
++    last.output = output_deviceID;
++    last.valid = true;
++  }
+   if (router_type == REQ_NET && req_noc_trace::instance().trace_grant()) {
+     req_noc_trace::instance().log_packet(
+         cycles, "GRANT", input_deviceID, output_deviceID,
+@@ -641,6 +684,11 @@ void xbar_router::CollectRequestStats(bool *active,
+ }
+ 
+ void xbar_router::DisplayStats(const char *name) const {
++  if (measure)
++    printf("andante_router net=%s voq=%u multi=%u relative=%u grants=%llu "
++           "wait=%llu longest=%llu conflicts=%llu ticks=%llu\n",
++           name, unsigned(use_voq), unsigned(allow_multi_grant),
++           unsigned(relative_reply), grants, wait_sum, wait_max, conflicts, cycles);
+   printf("%s_Network_injected_packets_num = %lld\n", name, packets_num);
+   printf("%s_Network_cycles = %lld\n", name, cycles);
+   printf("%s_Network_injected_packets_per_cycle = %12.4f%s\n", name,
+diff --git a/src/gpgpu-sim/local_interconnect.h b/src/gpgpu-sim/local_interconnect.h
+index 35ad913..ec2f9ef 100644
+--- a/src/gpgpu-sim/local_interconnect.h
++++ b/src/gpgpu-sim/local_interconnect.h
+@@ -108,6 +108,7 @@ class xbar_router {
+       output_deviceID = m_output_deviceID;
+       size = m_size;
+     }
++    unsigned long long pushed = 0;
+     void* data;
+     unsigned output_deviceID;
+     unsigned size;
+@@ -141,6 +142,14 @@ class xbar_router {
+   unsigned grant_cycles_count;
+   bool use_voq;
+   bool allow_multi_grant;
++  bool relative_reply = false, measure = false;
++  struct PriorGrant {
++    unsigned long long tick = 0;
++    unsigned output = 0;
++    bool valid = false;
++  };
++  std::vector<PriorGrant> prior;
++  unsigned long long grants = 0, wait_sum = 0, wait_max = 0;
+ 
+   friend class LocalInterconnect;
+ };
+diff --git a/src/gpgpu-sim/mem_fetch.h b/src/gpgpu-sim/mem_fetch.h
+index b2be46f..3a808dd 100644
+--- a/src/gpgpu-sim/mem_fetch.h
++++ b/src/gpgpu-sim/mem_fetch.h
+@@ -61,6 +61,11 @@ class mem_fetch {
+             mem_fetch *original_wr_mf = NULL);
+   ~mem_fetch();
+ 
++  // Zero for native traffic. Otherwise (group * 34 + sector + 1) on get_sid().
++  unsigned andante_sector = 0;
++  unsigned key_request_wait = ~0u, key_reply_wait = ~0u, key_predecessor = 0;
++  unsigned key_access = 0;
++
+   void set_status(enum mem_fetch_status status, unsigned long long cycle);
+   void set_reply() {
+     assert(m_access.get_type() != L1_WRBK_ACC &&
+diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
+index 64b0d6b..2668a7f 100644
+--- a/src/gpgpu-sim/shader.cc
++++ b/src/gpgpu-sim/shader.cc
+@@ -6571,7 +6571,33 @@ void simt_core_cluster::cache_invalidate() {
+     m_core[i]->cache_invalidate();
+ }
+ 
++void simt_core_cluster::issue_sector() {
++  andante::Tag tag;
++  if (!producer->dma.offer(tag)) return;
++  auto &port = producer->port;
++  if (!port.grant(!port.native && ::icnt_has_buffer(m_cluster_id, READ_PACKET_SIZE)))
++    return;
++
++  const unsigned index = tag.group * 34 + tag.sector;
++  const new_addr_type addr = producer->address(index);
++  const unsigned offset = addr % MAX_MEMORY_ACCESS_SIZE;
++  mem_access_byte_mask_t bytes;
++  for (unsigned i = 0; i < SECTOR_SIZE; ++i) bytes.set(offset + i);
++  mem_access_sector_mask_t sectors;
++  sectors.set(offset / SECTOR_SIZE);
++  mem_access_t access(GLOBAL_ACC_R, addr, SECTOR_SIZE, false, active_mask_t(),
++                      bytes, sectors, m_gpu->gpgpu_ctx);
++  mem_fetch *mf = new mem_fetch(access, nullptr, 0, READ_PACKET_SIZE, -1, tag.sm,
++                                m_cluster_id, m_mem_config,
++                                m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
++  mf->andante_sector = index + 1;
++  m_core[0]->inc_simt_to_mem(mf->get_num_flits(true));
++  icnt_inject_request_packet(mf);
++  producer->dma.accept(tag);
++}
++
+ bool simt_core_cluster::icnt_injection_buffer_full(unsigned size, bool write) {
++  if (producer && producer->port.reserved) return true;
+   unsigned request_size = size;
+   if (!write) request_size = READ_PACKET_SIZE;
+   return !::icnt_has_buffer(m_cluster_id, request_size);
+@@ -6593,6 +6619,7 @@ bool sst_simt_core_cluster::SST_injection_buffer_full(unsigned size, bool write,
+ }
+ 
+ void simt_core_cluster::icnt_inject_request_packet(class mem_fetch *mf) {
++  if (producer && !mf->andante_sector) producer->port.native = true;
+   // Update stats based on mf type
+   update_icnt_stats(mf);
+ 
+@@ -6717,6 +6744,19 @@ void simt_core_cluster::icnt_cycle() {
+ 
+   while (!m_response_fifo.empty()) {
+     mem_fetch *mf = m_response_fifo.front();
++    if (mf->andante_sector) {
++      const unsigned index = mf->andante_sector - 1;
++      if (!producer || mf->get_type() != READ_REPLY ||
++          mf->get_access_type() != GLOBAL_ACC_R || mf->get_data_size() != 32 ||
++          mf->get_addr() != producer->address(index) ||
++          !producer->dma.reply({mf->get_sid(), index / 34, index % 34}))
++        abort();
++      m_gpu->scan.record(*mf, m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
++      m_response_fifo.pop_front();
++      m_mem_stats->get_stats()->memlatstat_read_done(mf);
++      delete mf;
++      break;  // One direct-fill write per SM edge.
++    }
+     unsigned cid = m_config->sid_to_cid(mf->get_sid());
+     if (mf->get_access_type() == TMA_ACC_R ||
+         mf->get_access_type() == TMA_ACC_W ||
+diff --git a/src/gpgpu-sim/shader.h b/src/gpgpu-sim/shader.h
+index 575ba54..75a0e5a 100644
+--- a/src/gpgpu-sim/shader.h
++++ b/src/gpgpu-sim/shader.h
+@@ -54,6 +54,7 @@
+ #include "gpu-cache.h"
+ #include "mem_fetch.h"
+ #include "scoreboard.h"
++#include "scan.h"
+ #include "stack.h"
+ #include "stats.h"
+ #include "traffic_breakdown.h"
+@@ -3051,6 +3052,8 @@ class simt_core_cluster {
+ 
+   void core_cycle();
+   void icnt_cycle();
++  andante::Producer *producer = nullptr;
++  void issue_sector();
+ 
+   void reinit();
+   unsigned issue_block2core();
