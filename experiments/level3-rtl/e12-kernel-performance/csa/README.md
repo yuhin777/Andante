@@ -30,6 +30,13 @@ python3 "$src/timing.py" "$runs" --json > "$tmp/timing.json"
 
 `matrix.py --plan` lists the commands. Use `--suite edge`, `--suite index` or `--suite full` for one group. The default `all` runs 55 cases.
 
+For a quick two-core check of scan and consumer balance, use `--suite balance` with the `c2i0` and `c2i1` builds. Run four suffix rows at 48 Ki original tokens and one 16-head BF16 batch. Compare native, serialized IDX and lookahead IDX over the same inputs. Inspect the two per-hart rows and both launch and sparse intervals. This three-run control has no 128-row forecast. It uses the revision 1 one-row selector, local phase and BF16 consumer. The proposed two-row indexer has a different interface and requires a separate replay.
+
+```sh
+python3 "$src/matrix.py" "$build" "$tmp/balance" --suite balance --jobs 3
+python3 "$src/timing.py" "$tmp/balance" --json > "$tmp/balance.json"
+```
+
 Use `--suite calibration` with a fresh run directory to refresh the 28 cases needed for a hardware comparison and two edge checks. The suite includes all 20 two- and four-core production runs, the six one-core 128 Ki two- and three-query runs, and the native and IDX three-row edge controls. It checks the case set, 24 comparison rows and three holdouts. It omits the remaining index and short-input controls. Keep their older results separate when comparing revisions.
 
 Use `--suite trimmed` for the 28-case two- and one-core co-scaled CSA sweep: the four edge and tie controls, the two-core `p2_d4` and `p2_d4_idx` Idle-IDX controls, the two-core index-only sweep over `H in {4096, 16384, 32768}` at `Q in {1, 4}`, and the 4× co-scaled `H = 32768 --attn-batches 1` two-core (`Q in {1, 4}`) and one-core holdout (`Q in {2, 3}`) runs. It requires only the `c1*` and `c2*` simulators and checks the case set, nine comparison rows, three `Q = 3` holdouts and exact zero-cycle Idle-IDX delta between `p2_d4` and `p2_d4_idx`. Use `--suite trimmed-4c` for the 18-case four-core co-scaled anchors, index-only sweep (`Q in {1, 8}`) and `p4_d4` / `p4_d4_idx` Idle-IDX control.

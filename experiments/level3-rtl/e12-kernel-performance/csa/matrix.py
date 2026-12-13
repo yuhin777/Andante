@@ -80,6 +80,17 @@ def cases():
                     yield "full", f"p{cores}q{rows}k{kib}_{arm}", spec
 
 
+def one_batch(cores, rows, kib):
+    """Use one complete 16-head BF16 batch on the revision 1 implementation."""
+    for arm in ("native", "serial", "idx"):
+        if rows == 1 and arm == "serial":
+            continue
+        mode = "native" if arm == "native" else "idx"
+        serial = " --serial" if arm == "serial" else ""
+        yield (f"p{cores}q{rows}k{kib}_b1_{arm}",
+               f"{mode} {1024*kib} --cores {cores} --rows {rows}{serial} --attn-batches 1")
+
+
 def trimmed_cases(suite):
     cores = 2 if suite == "trimmed" else 4
     if suite == "trimmed":
@@ -97,24 +108,17 @@ def trimmed_cases(suite):
                 yield (f"p{cores}q{rows}k{kib}_{mode}_io",
                        f"{mode} {1024*kib} --cores {cores} --rows {rows} --index-only")
     for rows in (1, 2 * cores):
-        for arm in ("native", "serial", "idx"):
-            if rows == 1 and arm == "serial":
-                continue
-            mode = "native" if arm == "native" else "idx"
-            serial = " --serial" if arm == "serial" else ""
-            yield (f"p{cores}q{rows}k32_b1_{arm}",
-                   f"{mode} 32768 --cores {cores} --rows {rows}{serial} --attn-batches 1")
+        yield from one_batch(cores, rows, 32)
     if suite == "trimmed":
         for rows in (2, 3):
-            for arm in ("native", "serial", "idx"):
-                mode = "native" if arm == "native" else "idx"
-                serial = " --serial" if arm == "serial" else ""
-                yield (f"p1q{rows}k32_b1_{arm}",
-                       f"{mode} 32768 --cores 1 --rows {rows}{serial} --attn-batches 1")
+            yield from one_batch(1, rows, 32)
 
 
 def selected(suite):
     """Calibration overlaps the edge and full groups. Keep their case definitions shared."""
+    if suite == "balance":
+        yield from one_batch(2, 4, 48)
+        return
     if suite in ("trimmed", "trimmed-4c"):
         yield from trimmed_cases(suite)
         return
@@ -142,6 +146,17 @@ def check_calibration(data):
     if len(data["comparisons"]) != 24 or {x["arm"] for x in data["holdout"]} != {
             "native", "serial", "idx"}:
         raise ValueError("missing production comparison or holdout")
+
+
+def check_balance(data):
+    expected = {name for name, _ in selected("balance")}
+    if not data["build_inventory"] or {r["name"] for r in data["runs"]} != expected:
+        raise ValueError("balance requires three runs from one fresh matrix build")
+    comparisons = data["comparisons"]
+    if (sorted(c["metric"] for c in comparisons) != ["launch", "sparse"]
+            or any((c["cores"], c["history"], c["rows"], c["attn_batches"]) != (2, 49152, 4, 1)
+                   or set(c["anchors"].values()) != expected for c in comparisons)):
+        raise ValueError("missing matched 48 Ki comparison")
 
 
 def check_trimmed(data):
@@ -192,7 +207,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--suite", choices=("edge", "index", "full", "calibration", "all",
-                                            "trimmed", "trimmed-4c"), default="all")
+                                            "trimmed", "trimmed-4c", "balance"), default="all")
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args()
     commands = []
@@ -212,6 +227,8 @@ def main():
     data = analyze(args.output)
     if args.suite == "calibration":
         check_calibration(data)
+    elif args.suite == "balance":
+        check_balance(data)
     elif args.suite == "trimmed":
         check_trimmed(data)
     elif args.suite == "trimmed-4c":

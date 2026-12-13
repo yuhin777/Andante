@@ -294,6 +294,25 @@ class TimingTests(unittest.TestCase):
                                 history=32768, rows=3, attn_batches=4)
             self.assertEqual(timing.analyze(iso_root)["holdout"], [])
 
+    def test_balance_selection_and_checks(self):
+        cases = list(matrix.selected("balance"))
+        common = "49152 --cores 2 --rows 4"
+        self.assertEqual([spec for _, spec in cases], [
+            f"native {common} --attn-batches 1", f"idx {common} --serial --attn-batches 1",
+            f"idx {common} --attn-batches 1"])
+        runs = []
+        for name, spec in cases:
+            run = anchor(spec.split()[0], "--serial" in spec, history=49152, attn_batches=1)
+            run["name"] = name
+            runs.append(run)
+        data = dict(runs=runs, comparisons=timing.compare(runs), build_inventory=True)
+        matrix.check_balance(data)
+        with self.assertRaises(ValueError):
+            matrix.check_balance({**data, "comparisons": timing.compare(runs[::2])})
+        data["comparisons"][0]["history"] = 32768
+        with self.assertRaises(ValueError):
+            matrix.check_balance(data)
+
     def test_trimmed_selection_and_checks(self):
         trimmed = dict(matrix.selected("trimmed"))
         trimmed_4c = dict(matrix.selected("trimmed-4c"))
