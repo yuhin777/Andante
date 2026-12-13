@@ -1,6 +1,8 @@
 # E12. RTL kernel performance
 
-**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#paired-replay)** — Use the 16-row matrix for the new design. The existing CSA harness exercises revision 1.
+**Quick simulation.** Use [short/](short/README.md) for four-row launch plans, prepared index data, reference IDs and RV64 scan kernels for the proposed two-row design. Start with CSA at 24 Ki and one eight-head consumer batch. Use the [16-row full-head matrix](../../../doc/andante-openbpu4/experiments.md#workload-matrix) for application comparisons.
+
+**Existing RTL.** Use [`csa/matrix.py --suite balance`](csa/README.md) for three revision 1 runs with two cores, four rows, 48 Ki original tokens and one 16-head BF16 batch. The remaining sections describe revision 1.
 
 Keep Verilator workload configurations and paired timing reports here. Select verified workloads from [E10](../e10-verification/README.md), use the [E5](../../level2-sm120/e05-operator/README.md) event definitions, and compare production [openbpu4_cluster_top](../../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) across `ENABLE_IDX=0` (native baseline) and `ENABLE_IDX=1` (serial IDX and lookahead-overlapped IDX).
 

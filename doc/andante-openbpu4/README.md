@@ -17,6 +17,7 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 
 The [five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
+- [Short simulation kernels](experiments.md#short-kernels-for-simulation) use one tile per core to find where scanning and attention take similar time.
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.

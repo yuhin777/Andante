@@ -8,6 +8,16 @@ Freeze the [cluster](../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) at `NU
 
 Share the source manifest, register stages, port counts, memory latencies, read-during-write rules, arithmetic, backpressure, program and tests across targets. Only memory implementations, technology mapping, constraints and board infrastructure may differ. A change to service or state capacity requires rechecking both targets. Report physical rounding separately.
 
+## Short kernels for simulation
+
+Start E12 with [four-row kernels](../../experiments/level3-rtl/e12-kernel-performance/short/README.md). Give each core one two-row scan. Shorten the consumer by taking an eight-head batch while keeping **every index head, visible key, Top-k slot and per-head KV visit**. Compare the same active heads in both arms. Use the full-head matrix below for workload correctness and application comparisons.
+
+- **First mixed launch.** Try CSA at 24 Ki original tokens with eight attention heads. Both cores scan 384 groups, giving `384 × 2,170 = 833,280` score clocks per core before setup, merges, memory stalls and export. Use 12 and 48 Ki at fixed heads to locate the crossover. Try 48 Ki with 16 heads and check 192 Ki with all 64 heads occasionally.
+- **Other consumers.** Start BF16 ERNIE at 20 Ki and Kimi at 32 Ki. Keep 2,048 winners. Test Mistral and GLM after qualifying FP8. These are starting points for calibration. In particular, [exact CSA FP8 emulation](../openbpu4/sparse-attention.md#mixed-precision) may move the crossover.
+- **Timing.** Seek a native index share of at least half and an offloaded scan within a factor of 1.25 of attention including ID reload. Freeze shapes using isolated stage times. Compare two native requests against both serialized execution and `scan A → (attend joined A + scan B) → attend joined B`. Charge fill, drain and joins. Only the middle launch can overlap. Use partial-head results for diagnosis, never for completed application rows/s.
+
+The [RV64 scan kernel](../../experiments/level3-rtl/e12-kernel-performance/short/scan.S) targets the proposed instruction. The [existing CSA harness](../../experiments/level3-rtl/e12-kernel-performance/csa/README.md) can run `--suite balance` today at 48 Ki with one 16-head BF16 batch. It uses revision 1 hardware.
+
 ## Workload matrix
 
 Use **R=16 consecutive original suffix rows** at final contexts **L=8, 16 and 32 Ki tokens** for each profile. Count Ki as 1,024. Use one fresh-index layer and the [same prepared operands and consumer](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) for both arms. For row j let `n = L − R + j + 1`. Use fully prepared CSA history by default.
