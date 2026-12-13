@@ -228,25 +228,25 @@ def check_panel_dma(timeline, arrivals, trace, records, done, begins, ends):
           f"first reused low write {min(overwritten)}; five copies / 240 bursts / 1920 beats / 120 lines")
 
 
-def check_dxa_case(timeline, arrivals, trace, records, done, begins, ends):
+def check_tma_case(timeline, arrivals, trace, records, done, begins, ends):
     from panel_dma import LOCAL, SOURCES, panel_bytes
 
     # Transfers: (event, panel, byte_offset_in_panel, dst_bytes, num_lines, bar_slot)
     transfers = (
-        ("dxa1_issue", 0, 1024, 1024, 16, 0),
-        ("dxa2_issue", 1, 0, LOCAL[1], 24, 1),
-        ("dxa3_issue", 2, 0, 0, 8, 2),
-        ("dxa4_issue", 2, 1024, 1024, 16, 3),
-        ("dxa_probe1", 2, 0, 8192, 8, None),
-        ("dxa_probe2", 2, 0, 9216, 8, None),
+        ("tma1_issue", 0, 1024, 1024, 16, 0),
+        ("tma2_issue", 1, 0, LOCAL[1], 24, 1),
+        ("tma3_issue", 2, 0, 0, 8, 2),
+        ("tma4_issue", 2, 1024, 1024, 16, 3),
+        ("tma_probe1", 2, 0, 8192, 8, None),
+        ("tma_probe2", 2, 0, 9216, 8, None),
     )
     starts, finishes = trace["CPSTART"], trace["CPDONE"]
-    require(len(starts) == len(finishes) == len(transfers), f"DXA copy count {starts}/{finishes}")
+    require(len(starts) == len(finishes) == len(transfers), f"TMA copy count {starts}/{finishes}")
     total_lines = sum(t[4] for t in transfers)
     require(len(trace["DRAM_READ"]) == 2 * total_lines and
             len(trace["DRAM_BEAT"]) == 16 * total_lines and
             len(trace["CPWRITE"]) == total_lines,
-            "wrong DXA burst, response beat, or scratch write count")
+            "wrong TMA burst, response beat, or scratch write count")
 
     for idx, ((name, panel, off, dst, lines, bar_slot), (start, fields), (finish, _)) in enumerate(
             zip(transfers, starts, finishes)):
@@ -274,55 +274,55 @@ def check_dxa_case(timeline, arrivals, trace, records, done, begins, ends):
 
     # Verify disjoint OP_STORE (lines 0..7) retired before Transfer 1 (lines 8..23) finished!
     for line in range(8):
-        require(starts[0][0] < timeline[f"dxa1_store{line}"] < finishes[0][0],
-                f"disjoint OP_STORE line {line} ({timeline[f'dxa1_store{line}']}) did not retire during DXA1 ({starts[0][0]}..{finishes[0][0]})")
+        require(starts[0][0] < timeline[f"tma1_store{line}"] < finishes[0][0],
+                f"disjoint OP_STORE line {line} ({timeline[f'tma1_store{line}']}) did not retire during TMA1 ({starts[0][0]}..{finishes[0][0]})")
 
     # Verify inline barrier tags, credits, OB4_WAIT / OB4_WAKE and phase transitions.
-    rejected_dxa = ("invalid_dxa_unprog", "invalid_dxa_coord_align",
-                    "invalid_dxa_coord_oob", "invalid_dxa_inline_bar")
+    rejected_tma = ("invalid_tma_unprog", "invalid_tma_coord_align",
+                    "invalid_tma_coord_oob", "invalid_tma_inline_bar")
     expected_tags = sorted(
-        [(arrivals[name], 5, 0, 0) for name in rejected_dxa] +
+        [(arrivals[name], 5, 0, 0) for name in rejected_tma] +
         [(arrivals[name], 5, 0, (8 | slot) if slot is not None else 0)
          for name, _, _, _, _, slot in transfers] +
-        [(arrivals[f"dxa_mma{i}"], 1, 0, 0) for i in range(3)]
+        [(arrivals[f"tma_mma{i}"], 1, 0, 0) for i in range(3)]
     )
     observed_tags = [(e, int(f["op"]), int(f["warp"]), int(f["tag"], 16)) for e, f in trace["TAG"]]
-    require(observed_tags == expected_tags, f"DXA inline tags mismatch: {observed_tags}")
+    require(observed_tags == expected_tags, f"TMA inline tags mismatch: {observed_tags}")
     expected_credits = [(finishes[i][0], 8, slot) for i, (_, _, _, _, _, slot) in enumerate(transfers) if slot is not None]
     observed_credits = [(e, int(f["op"]), int(f["slot"])) for e, f in trace["CREDIT"]]
-    require(observed_credits == expected_credits, f"DXA credits mismatch: {observed_credits}")
+    require(observed_credits == expected_credits, f"TMA credits mismatch: {observed_credits}")
     waits = [(e, int(f["warp"])) for e, f in trace["WAIT"]]
     wakes = [(e, int(f["warp"])) for e, f in trace["WAKE"]]
-    require(waits == [(arrivals[f"dxa{i}_wait"], 0) for i in range(1, 5)], f"DXA OB4_WAIT mismatch: {waits}")
-    require(wakes == [(finishes[i][0], 0) for i in range(4)], f"DXA OB4_WAKE mismatch: {wakes}")
+    require(waits == [(arrivals[f"tma{i}_wait"], 0) for i in range(1, 5)], f"TMA OB4_WAIT mismatch: {waits}")
+    require(wakes == [(finishes[i][0], 0) for i in range(4)], f"TMA OB4_WAKE mismatch: {wakes}")
     require([(e, int(f["bits"], 16)) for e, f in trace["PHASE"]] ==
             [(finishes[0][0] + 1, 0x01), (finishes[1][0] + 1, 0x03),
              (finishes[2][0] + 1, 0x07), (finishes[3][0] + 1, 0x0f),
              (ends[0][0] + 1, 0x00)],
-            f"DXA phase edges mismatch: {trace['PHASE']}")
+            f"TMA phase edges mismatch: {trace['PHASE']}")
 
     # Verify MMA0 overlapped Transfer 2 and MMA1 overlapped Transfer 3.
     require(len(done) == 3 and [e for e, _ in records["ACCEPT"]] ==
-            [arrivals["dxa_mma0"], arrivals["dxa_mma1"], arrivals["dxa_mma2"]],
-            f"DXA MMA admission/completion mismatch: {records['ACCEPT']}/{done}")
+            [arrivals["tma_mma0"], arrivals["tma_mma1"], arrivals["tma_mma2"]],
+            f"TMA MMA admission/completion mismatch: {records['ACCEPT']}/{done}")
     overlap = []
     for i, copy_idx in ((0, 1), (1, 2)):
         edge, rec = records["ACCEPT"][i]
         issued = [c for c, f in trace["DOTISSUE"] if edge < c < done[i] and int(f["id"]) == rec]
-        require(len(issued) == 64, f"DXA MMA{i} dot issue count {len(issued)}")
+        require(len(issued) == 64, f"TMA MMA{i} dot issue count {len(issued)}")
         overlap.append(sum(starts[copy_idx][0] < c < finishes[copy_idx][0] for c in issued))
-    require(all(overlap), f"DXA copy and MMA dot issue did not overlap: {overlap}")
+    require(all(overlap), f"TMA copy and MMA dot issue did not overlap: {overlap}")
 
-    # Verify back-to-back OP_DXA_ISSUE_1D held on copy_busy (req_op == 5).
+    # Verify back-to-back OP_TMA_ISSUE_1D held on copy_busy (req_op == 5).
     held = trace["CPHOLD"]
     require(held and starts[4][0] < held[0][0] < finishes[4][0] and
             [c for c, _ in held] == list(range(held[0][0], starts[5][0])) and
             all(int(f["src"], 16) == SOURCES[2] and int(f["dst"], 16) == 9216 for _, f in held) and
-            starts[5][0] == finishes[4][0] + 1, f"DXA second probe did not hold cleanly: {held[:3]}")
+            starts[5][0] == finishes[4][0] + 1, f"TMA second probe did not hold cleanly: {held[:3]}")
     require(finishes[5][0] < ends[0][0] < begins[1][0] <= timeline["fresh_copy_wait"] < ends[1][0],
-            "live DXA copy crossed CTA release")
-    print(f"PASS 1D DXA: 4 element sizes, inline barrier + OP_PHASE_WAIT, disjoint OP_STORE overlap "
-          f"(8 stores before CPDONE={finishes[0][0]}), MMA overlaps {overlap}, CPHOLD on OP_DXA_ISSUE_1D, "
+            "live TMA copy crossed CTA release")
+    print(f"PASS 1D TMA: 4 element sizes, inline barrier + OP_PHASE_WAIT, disjoint OP_STORE overlap "
+          f"(8 stores before CPDONE={finishes[0][0]}), MMA overlaps {overlap}, CPHOLD on OP_TMA_ISSUE_1D, "
           f"2048 accumulated FP32 outputs")
 
 
@@ -437,7 +437,7 @@ def check_barrier_case(events, image, commits, requests_warp, begins, ends, done
         grouping = by_warp(name)
         require(set(grouping) == set(mappings) and all(len(v) == 1 for v in grouping.values()),
                 f"{name} did not retire once per warp")
-    for name in ("dxa_cfg", "expect_pair", "bound_copy", "copy_wait", "bind_mma", "bound_mma", "producer_load"):
+    for name in ("tma_cfg", "expect_pair", "bound_copy", "copy_wait", "bind_mma", "bound_mma", "producer_load"):
         grouping = by_warp(name)
         require(set(grouping) == {producer} and len(grouping[producer]) == 1, f"{name} producer ownership")
         want_lanes(grouping[producer][0][1], [0]*32, name)
@@ -658,7 +658,7 @@ def check(build, mode):
         return
 
     begin_ids = [tag for _, tag in begins]
-    cta_count = 2 if mode in ("integrated", "window", "dma", "dxa") else 1
+    cta_count = 2 if mode in ("integrated", "window", "dma", "tma") else 1
     require(len(begins) == len(ends) == cta_count, f"CTA begins/ends {begins}/{ends}")
     require(begin_ids == [tag for _, tag in ends], f"CTA ownership {begins}/{ends}")
     if cta_count == 2:
@@ -768,7 +768,7 @@ def check(build, mode):
             low, high = weights[tile[1]]
             expected = [fp32(low*product(row, column, 0) + high*product(row, column, 1))
                         for row in range(32)]
-        elif mode in ("dma", "dxa") and (tile := re.fullmatch(r"(?:dma|dxa)_sum_(column|copy)(\d+)", event)):
+        elif mode in ("dma", "tma") and (tile := re.fullmatch(r"(?:dma|tma)_sum_(column|copy)(\d+)", event)):
             column = int(tile[2])
             expected = [fp32(sum(product(row, column, panel) for panel in range(3)))
                         for row in range(32)]
@@ -813,7 +813,7 @@ def check(build, mode):
         elif event == "shfl_masked_idx_arch":
             raw = shfl_oracle(shfl_vals, 3, 2, 31, 0, active_mask=0x00ff00ff)
             expected = [raw[i] if ((0x00ff00ff >> i) & 1) else (0xdead0000 | i) for i in range(32)]
-        elif event in ("dxa1_wait", "dxa2_wait", "dxa3_wait", "dxa4_wait"):
+        elif event in ("tma1_wait", "tma2_wait", "tma3_wait", "tma4_wait"):
             expected = [1] * 32
         elif event in ("fresh_read",) or event.startswith("fresh_f") or event.startswith("invalid_"):
             expected = [0xffffffff] * 32
@@ -826,8 +826,8 @@ def check(build, mode):
     if mode == "dma":
         check_panel_dma(timeline, arrivals, dma, records, done, begins, ends)
         return
-    if mode == "dxa":
-        check_dxa_case(timeline, arrivals, dma, records, done, begins, ends)
+    if mode == "tma":
+        check_tma_case(timeline, arrivals, dma, records, done, begins, ends)
         return
     if mode == "tmem-a":
         check_tmem_a_case(timeline, arrivals, dma, records, done, transactions)
@@ -903,7 +903,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "mode",
         choices=("attention-arithmetic", "fma-zero", "integrated", "cross-k",
-                 "queue", "d-base", "window", "mx", "dma", "dxa", "tmem-a",
+                 "queue", "d-base", "window", "mx", "dma", "tma", "tmem-a",
                  "shuffle", "barrier"),
     )
     parser.add_argument("build", type=Path)

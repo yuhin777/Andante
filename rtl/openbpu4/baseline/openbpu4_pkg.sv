@@ -79,12 +79,12 @@ package openbpu4_pkg;
     logic [9:0] tile_lines;
     logic [31:0] total_bursts;
     logic [63:0] global_base;
-  } dxa_desc_t;
+  } tma_desc_t;
 
   typedef struct packed {
     logic [2:0] slot;
-    dxa_desc_t desc;
-  } dxa_desc_wr_t;
+    tma_desc_t desc;
+  } tma_desc_wr_t;
 
   typedef struct packed {
     logic [63:0] global_addr;
@@ -92,12 +92,12 @@ package openbpu4_pkg;
     logic [9:0] tile_lines;
     logic bar_en;
     logic [3:0] bar_slot;
-  } dxa_issue_req_t;
+  } tma_issue_req_t;
 
   typedef struct packed {
     logic [3:0] bar_slot;
     logic [16:0] bytes;
-  } dxa_complete_tx_t;
+  } tma_complete_tx_t;
 
   typedef struct packed {
     logic [2:0] op, wid;
@@ -113,13 +113,13 @@ package openbpu4_pkg;
   typedef struct packed {
     logic [57:0] line_addr;
     logic [2:0] burst_tag;
-  } dxa_l2_rd_req_t;
+  } tma_l2_rd_req_t;
 
   typedef struct packed {
     logic [2:0] burst_tag;
     logic [511:0] data;
     logic err;
-  } dxa_l2_rd_rsp_t;
+  } tma_l2_rd_rsp_t;
 
   typedef struct packed {
     logic [57:0] line_addr;
@@ -150,7 +150,7 @@ package openbpu4_pkg;
     logic [8:0] row;
     logic [1:0] tag;
     logic [1023:0] data;
-  } dxa_smem_wr_req_t;
+  } tma_smem_wr_req_t;
 
   typedef struct packed {
     logic is_write;
@@ -174,9 +174,9 @@ package openbpu4_pkg;
   } lsu_smem_rsp_t;
   typedef lsu_smem_rsp_t lsu_gmem_rsp_t;
 
-  // IDX keeps the DXA line format, with an independent source and tag space.
-  typedef dxa_l2_rd_req_t idx_l2_rd_req_t;
-  typedef dxa_l2_rd_rsp_t idx_l2_rd_rsp_t;
+  // IDX keeps the TMA line format, with an independent source and tag space.
+  typedef tma_l2_rd_req_t idx_l2_rd_req_t;
+  typedef tma_l2_rd_rsp_t idx_l2_rd_rsp_t;
   typedef struct packed {
     logic [2:0] wid;
     logic [4:0] rd;
@@ -268,10 +268,10 @@ package openbpu4_pkg;
 
   // The lowest word in each CSR bank holds the CTA release count.
   typedef struct packed {
-    logic [31:0] mma_to_store_cycles, mma_window_cycles, dxa_mma_cycles;
+    logic [31:0] mma_to_store_cycles, mma_window_cycles, tma_mma_cycles;
     logic [31:0] gmem_fences, smem_fences, phase_tests, phase_waits;
     logic [31:0] expected_bytes, commits, barrier_flips;
     logic [31:0] d_words, fp4_beats, wide_beats, mma_commands;
-    logic [31:0] dxa_lines, dxa_bursts, dxa_commands, cta_releases;
+    logic [31:0] tma_lines, tma_bursts, tma_commands, cta_releases;
   } core_perf_t;
 endpackage

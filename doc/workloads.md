@@ -4,6 +4,8 @@ The five cached-prefill workloads below share the same evaluation rules across A
 
 [Andante-SM120](andante-sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for all five workloads, with Top-512 for GLM and DeepSeek and Top-2048 for ERNIE, Kimi and Mistral.
 
+The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](andante-openbpu4/README.md) ports the SM120 indexer to each core. Both target the same bounds, ordered IDs and native attention outputs below.
+
 ## Cached prefill
 
 Each request appends `C = 1,024` causal queries to its own resident prefix of `L − C` tokens. The target final contexts `L` are 128 Ki, 256 Ki and 512 Ki tokens. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. At each `L`, the large-batch steady-state scenario uses one active-request count at which all compared models, architectures and execution paths have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.

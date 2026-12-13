@@ -176,7 +176,7 @@ class Driver {
             auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
             require(l2(11) == read_bytes && l2(12) == write_bytes, "AXI byte count including drain");
             require(l2(0) + l2(1) + l2(2) == d.l2_hit_cnt_o && l2(0) == d.l2_l1d_hit_cnt_o &&
-                    l2(1) == d.l2_dxa_hit_cnt_o && l2(3) + l2(4) + l2(5) == d.l2_miss_cnt_o,
+                    l2(1) == d.l2_tma_hit_cnt_o && l2(3) + l2(4) + l2(5) == d.l2_miss_cnt_o,
                     "L2 source counts");
             if (!d.first_err_o) {
                 // One install can satisfy several distinct ports. Only later
@@ -351,7 +351,7 @@ public:
         launch(rewrite, 0, 1000);
         require(!d.first_err_o, "DDR rewrite first launch faulted");
         require(d.l2_miss_cnt_o >= 1 &&
-                d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,
+                d.l2_hit_cnt_o == d.l2_tma_hit_cnt_o + d.l2_l1d_hit_cnt_o,
                 "DDR rewrite first launch L2 counter mismatch");
         for (unsigned c = 0; c < TEST_CORES; ++c) {
             uint64_t got = 0;
@@ -363,7 +363,7 @@ public:
         launch(rewrite, 0, 1000);
         require(!d.first_err_o, "DDR rewrite second launch faulted");
         require(d.l2_miss_cnt_o >= 1 &&
-                d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o,
+                d.l2_hit_cnt_o == d.l2_tma_hit_cnt_o + d.l2_l1d_hit_cnt_o,
                 "DDR rewrite second launch L2 counter mismatch");
         for (unsigned c = 0; c < TEST_CORES; ++c) {
             uint64_t got = 0;
@@ -381,11 +381,11 @@ public:
         dump.write(reinterpret_cast<const char*>(memory.data()), memory.size());
         require(dump.good(), "Cannot write " + out);
         std::cout << TEST_CORES << " cores, " << d.elapsed_cycles_o << " cycles, L2 hits "
-                  << d.l2_hit_cnt_o << " (DXA " << d.l2_dxa_hit_cnt_o << ", L1D "
+                  << d.l2_hit_cnt_o << " (TMA " << d.l2_tma_hit_cnt_o << ", L1D "
                   << d.l2_l1d_hit_cnt_o << "), misses " << d.l2_miss_cnt_o << "\n";
         for (unsigned c = 0; c < TEST_CORES; ++c) {
             auto* p = &d.perf_counters_o[c * PerfWords];
-            std::cout << "core " << c << " CTAs " << p[0] << " DXA " << p[1]
+            std::cout << "core " << c << " CTAs " << p[0] << " TMA " << p[1]
                       << " bursts " << p[2] << " lines " << p[3] << " MMA " << p[4]
                       << " wide " << p[5] << " FP4 " << p[6] << " D " << p[7]
                       << " flips " << p[8] << " commits " << p[9]
@@ -398,11 +398,11 @@ public:
                 " at " + std::to_string(d.err_addr_o));
         require(d.cores_idle_o == (1u << TEST_CORES) - 1 &&
                 d.engines_idle_o == (1u << (5 * TEST_CORES)) - 1, "Lost completion status");
-        uint64_t total_dxa_bursts = 0;
+        uint64_t total_tma_bursts = 0;
         for (unsigned c = 0; c < TEST_CORES; ++c) {
             auto* p = &d.perf_counters_o[c * PerfWords];
             auto* s = &d.per_cta_snapshot_o[c * PerfWords];
-            total_dxa_bursts += p[2];
+            total_tma_bursts += p[2];
             require(p[0] == 2 && s[0] == 1, "CTA count or snapshot mismatch");
             require(p[1] == 1 && p[2] == 8 && p[3] == 4 && p[4] == 1 &&
                     p[8] == 4 && p[9] == 1 && p[10] == 512 && !p[12] &&
@@ -419,14 +419,14 @@ public:
             }
         }
         auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
-        require(d.l2_hit_cnt_o == d.l2_dxa_hit_cnt_o + d.l2_l1d_hit_cnt_o + l2(2),
+        require(d.l2_hit_cnt_o == d.l2_tma_hit_cnt_o + d.l2_l1d_hit_cnt_o + l2(2),
                 "L2 hit counter breakdown mismatch");
         require(l2(2) + l2(5) + l2(8) == 0, "IDX L2 requests");
         if (TEST_IDX)
-            require(l2(1) + l2(4) + l2(7) == total_dxa_bursts, "DXA L2 requests");
-        require(d.l2_dxa_hit_cnt_o <= total_dxa_bursts && d.l2_miss_cnt_o > 0,
+            require(l2(1) + l2(4) + l2(7) == total_tma_bursts, "TMA L2 requests");
+        require(d.l2_tma_hit_cnt_o <= total_tma_bursts && d.l2_miss_cnt_o > 0,
                 "L2 counter bound mismatch");
-        require(!d.l2_dxa_hit_cnt_o && d.l2_miss_cnt_o >= 8u * TEST_CORES,
+        require(!d.l2_tma_hit_cnt_o && d.l2_miss_cnt_o >= 8u * TEST_CORES,
                 "Smoke L2 counter mismatch");
     }
 };

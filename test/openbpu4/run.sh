@@ -21,8 +21,8 @@ sources=(-f rtl/openbpu4/files.f "$here/adapter_monitor.sv")
 run_kernel() {
   local scenario=$1 case_dir=$2 status=0
   local args=("+image=$case_dir/kernel.hex")
-  if [[ $scenario == dxa || $scenario == barrier ]]; then args+=(+trace_phases); fi
-  if [[ $scenario == dma || $scenario == dxa || $scenario == tmem-a || $scenario == barrier ]]; then args+=(+trace_dma); fi
+  if [[ $scenario == tma || $scenario == barrier ]]; then args+=(+trace_phases); fi
+  if [[ $scenario == dma || $scenario == tma || $scenario == tmem-a || $scenario == barrier ]]; then args+=(+trace_dma); fi
   if [[ $scenario == integrated ]]; then args+=(+trace_lsu); fi
   if [[ -e "$case_dir/dram.hex" ]]; then args+=("+dram=$case_dir/dram.hex"); fi
   # Chisel prints to stderr and the SV monitors print to stdout. Redirect
@@ -37,7 +37,7 @@ run_kernel() {
   python3 "$here/check_kernel.py" "$scenario" "$case_dir"
 }
 run_kernel "$mode" "$build"
-for scenario in attention-arithmetic fma-zero cross-k queue d-base window mx dma dxa tmem-a shuffle barrier; do
+for scenario in attention-arithmetic fma-zero cross-k queue d-base window mx dma tma tmem-a shuffle barrier; do
   case_dir="$build/$scenario"
   python3 "$here/kernel.py" "$scenario" "$case_dir"
   run_kernel "$scenario" "$case_dir"
@@ -46,6 +46,6 @@ done
 python3 "$here/end_progress.py" "$build/obj/Vkernel_tb" "$build/end-progress"
 python3 "$here/lsu_mmio.py" "$build/obj/Vkernel_tb" "$build/lsu-mmio"
 python3 "$here/phase_capacity.py" "$build/obj/Vkernel_tb" "$build/phase-capacity"
-for fixture in dxa bf16 mxfp4 fp_infinity; do
+for fixture in tma bf16 mxfp4 fp_infinity; do
   python3 "$here/wrappers/run.py" "$build/obj/Vkernel_tb" "$here/wrappers/$fixture.c" "$build/wrappers/$fixture"
 done

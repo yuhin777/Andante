@@ -34,7 +34,7 @@ For standalone Group II, dual-fire/SMEM arbitration, and AXI backpressure sweeps
 
 - **Timing & attribution:** Record `launch` and `sparse` intervals per [model.md](../../../doc/andante-openbpu4/model.md#observed-boundaries) (complete-operator timing starts at query/cache preparation and is reported as pending for prepared-input fixtures); report `native / serial IDX`, `serial IDX / overlapped IDX`, and `native / overlapped IDX` speedups plus each design's clock when converting cycles to time.
 
-- **Correctness gate & consumer control:** Require bitwise score/rank, exact ascending IDs, every DXA KV gather `(addr, row, len)`, BF16 output & FP32 LSE match, `first_err_o == 0`, and drained AXI/L2 before timing; replay frozen/recorded IDs only as an isolated consumer control, never as a complete speedup claim.
+- **Correctness gate & consumer control:** Require bitwise score/rank, exact ascending IDs, every TMA KV gather `(addr, row, len)`, BF16 output & FP32 LSE match, `first_err_o == 0`, and drained AXI/L2 before timing; replay frozen/recorded IDs only as an isolated consumer control, never as a complete speedup claim.
 
 - **Counters:** Capture `core_perf_t`, `idx_totals_t` / `idx_snapshot_t` (`simul_k16_idx_k64_cnt`, `stall_*_cnt`), and `l2_idx_perf_o` (per-source hits/misses/joins, AXI bytes) per [openbpu4_idx_top.md](../../../doc/andante-openbpu4/rtl_specs/openbpu4_idx_top.md#storage-and-counters).
 

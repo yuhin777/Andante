@@ -45,15 +45,15 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   input win_active_t win_active_i,
   input logic win_drained_i,
 
-  output logic dxa_desc_wr_valid,
-  output dxa_desc_wr_t dxa_desc_wr,
-  input logic [7:0] dxa_desc_valid_i,
-  input dxa_desc_t [7:0] dxa_desc_i,
-  output logic dxa_issue_req_valid,
-  input logic dxa_issue_req_ready,
-  output dxa_issue_req_t dxa_issue_req,
-  input logic [15:0][12:0] dxa_pending_lines_i,
-  input logic dxa_drained_i,
+  output logic tma_desc_wr_valid,
+  output tma_desc_wr_t tma_desc_wr,
+  input logic [7:0] tma_desc_valid_i,
+  input tma_desc_t [7:0] tma_desc_i,
+  output logic tma_issue_req_valid,
+  input logic tma_issue_req_ready,
+  output tma_issue_req_t tma_issue_req,
+  input logic [15:0][12:0] tma_pending_lines_i,
+  input logic tma_drained_i,
 
   output logic bar_router_req_valid,
   output bar_router_req_t bar_router_req,
@@ -70,8 +70,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   localparam logic [3:0] Mma = 4'h0, Commit = 4'h1, WaitMma = 4'h2, Read = 4'h3,
                          Desc = 4'h4, Issue = 4'h5, Ld16 = 4'h6, St16 = 4'h7,
                          Init = 4'h8, ExpectTx = 4'h9, Arrive = 4'ha, Test = 4'hb,
-                         PhaseWait = 4'hc, WaitDxa = 4'hd, FenceSmem = 4'he, FenceGmem = 4'hf;
-  typedef enum logic [2:0] {Idle, MmaDrain, DxaDrain, SmemDrain, GmemDrain} drain_t;
+                         PhaseWait = 4'hc, WaitTma = 4'hd, FenceSmem = 4'he, FenceGmem = 4'hf;
+  typedef enum logic [2:0] {Idle, MmaDrain, TmaDrain, SmemDrain, GmemDrain} drain_t;
   custom2_req_t [7:0] req_q;
   custom2_sync_rsp_t [7:0] held_q;
   custom2_sync_rsp_t decision;
@@ -88,7 +88,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   logic [1:0][255:0] a_bank;
   logic [7:0][63:0] c_bank;
   logic [3:0][511:0] sb_bank;
-  dxa_desc_t picked_desc;
+  tma_desc_t picked_desc;
   logic [66:0] picked_offset;
   logic decision_park;
   logic [31:0] decision_status;
@@ -286,14 +286,14 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       logic [13:0] lines;
       logic signed [25:0] balance;
       logic hazard, capacity;
-      dxa_desc_t desc;
+      tma_desc_t desc;
       a = req_q[w].rs1;
       slot = a[22:19];
-      desc = dxa_desc_i[a[18:16]];
+      desc = tma_desc_i[a[18:16]];
       // A 32-bit burst count cannot contain a nonzero byte offset above
       // bit 37. Reject high coordinate bits before the narrow shift.
       offset = {3'd0, req_q[w].rs2[37:0]} << desc.elem_log2;
-      lines = {1'b0, dxa_pending_lines_i[slot]} + {4'd0, desc.tile_lines};
+      lines = {1'b0, tma_pending_lines_i[slot]} + {4'd0, desc.tile_lines};
       balance = $signed({bar_tx_bytes_i[slot][24], bar_tx_bytes_i[slot]}) -
                 $signed({5'd0, lines, 7'd0});
       hazard = 1'b0;
@@ -313,8 +313,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
           hazard = !have_probe || probe != 3'(w) || blocked;
         end
         Issue: begin
-          capacity = dxa_issue_req_ready;
-          dynamic_ok[w] = dxa_desc_valid_i[a[18:16]] && req_q[w].rs2[63:38] == '0 &&
+          capacity = tma_issue_req_ready;
+          dynamic_ok[w] = tma_desc_valid_i[a[18:16]] && req_q[w].rs2[63:38] == '0 &&
                           offset[40:38] == '0 && offset[5:0] == '0 &&
                           {1'b0, offset[37:6]} + {22'd0, desc.tile_lines, 1'b0} <=
                           {1'b0, desc.total_bursts} &&
@@ -359,12 +359,12 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   end
 
   assign cmd = {picked.funct7_lo[0], picked.funct3};
-  assign picked_desc = dxa_desc_i[picked.rs1[18:16]];
+  assign picked_desc = tma_desc_i[picked.rs1[18:16]];
   assign picked_offset = {3'd0, picked.rs2} << picked_desc.elem_log2;
   assign accepted = |(grant & dispatch_ok);
   // Whenever the queue is ready, all hazard-free legal MMAs compete,
   // even those that will reject. Form their first payload independently
-  // of DXA, source validity and the main grant. Only the main grant fires.
+  // of TMA, source validity and the main grant. Only the main grant fires.
   assign mma_grant = rr_grant(mma_candidates, rr_q);
   assign mma_cmd = decode_mma(grant_id(mma_grant), select_req(mma_grant, req_q));
   assign mma_cmd_valid = |(grant & mma_candidates & mma_sources_ok);
@@ -377,11 +377,11 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign win_cmd_valid = |(grant & dispatch_ok & is_window);
   assign win_cmd = {winner, picked.rd, cmd == Read ? 2'd2 : (cmd == St16 ? 2'd1 : 2'd0),
                     picked.rs1[17:16], picked.rs1[8:0]};
-  assign dxa_desc_wr_valid = accepted && cmd == Desc;
-  assign dxa_desc_wr = {picked.rs2[2:0], picked.rs2[4:3], picked.rs2[15:6],
+  assign tma_desc_wr_valid = accepted && cmd == Desc;
+  assign tma_desc_wr = {picked.rs2[2:0], picked.rs2[4:3], picked.rs2[15:6],
                         picked.rs2[47:16], picked.rs1};
-  assign dxa_issue_req_valid = accepted && cmd == Issue;
-  assign dxa_issue_req = {picked_desc.global_base + picked_offset[63:0],
+  assign tma_issue_req_valid = accepted && cmd == Issue;
+  assign tma_issue_req = {picked_desc.global_base + picked_offset[63:0],
                           picked.rs1[15:7], picked_desc.tile_lines,
                           picked.rs1[23], picked.rs1[22:19]};
   assign bar_router_req_valid = accepted && cmd >= Init && cmd <= PhaseWait;
@@ -396,7 +396,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     if (accepted) begin
       case (cmd)
         WaitMma: if (!mma_idle) park_kind = MmaDrain;
-        WaitDxa: if (!dxa_drained_i) park_kind = DxaDrain;
+        WaitTma: if (!tma_drained_i) park_kind = TmaDrain;
         FenceSmem: if (!smem_idle) park_kind = SmemDrain;
         FenceGmem: park_kind = GmemDrain;
         default: ;
@@ -415,7 +415,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       drain_active[w] = drain_q[w] != Idle;
       case (drain_q[w])
         MmaDrain: drain_woke[w] = mma_idle;
-        DxaDrain: drain_woke[w] = dxa_drained_i;
+        TmaDrain: drain_woke[w] = tma_drained_i;
         SmemDrain: drain_woke[w] = smem_idle;
         GmemDrain: drain_woke[w] = l1d_fence_done_i;
         default: drain_woke[w] = 1'b0;
@@ -425,7 +425,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign warp_waiting_o = bar_warp_waiting_i | drain_active;
   assign warp_woke_o = bar_warp_woke_i | drain_woke;
   assign drained = pending_q == '0 && held_valid_q == '0 && drain_active == '0 &&
-                   mma_idle && dxa_drained_i && win_drained_i && bar_drained_i &&
+                   mma_idle && tma_drained_i && win_drained_i && bar_drained_i &&
                    smem_drained_i && tmem_drained_i &&
                    (!ENABLE_IDX || (!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i));
 
@@ -514,7 +514,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   for (genvar s = 0; s < 16; s++) begin : gen_reservation
     assert property (@(posedge clk) disable iff (!rst_n)
                      $signed({bar_tx_bytes_i[s][24], bar_tx_bytes_i[s]}) -
-                     $signed({6'd0, dxa_pending_lines_i[s], 7'd0}) >= -26'sd16777216);
+                     $signed({6'd0, tma_pending_lines_i[s], 7'd0}) >= -26'sd16777216);
   end
 `endif
 endmodule

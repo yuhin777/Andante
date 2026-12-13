@@ -55,7 +55,7 @@ class Driver {
     uint64_t read_bytes = 0, write_bytes = 0;
     uint64_t start = 0;
     struct Counters {
-        uint64_t issue = 0, fp = 0, mma = 0, window = 0, dxa = 0, k64 = 0, k16 = 0;
+        uint64_t issue = 0, fp = 0, mma = 0, window = 0, tma = 0, k64 = 0, k16 = 0;
         uint64_t scan = 0, idx = 0, mma_win = 0, mma_fp = 0, win_fp = 0, idx_k16 = 0;
         uint64_t hazards = 0, wb = 0, first = 0, last = 0, completed = 0;
         uint64_t worker_fp = 0, worker_dot = 0, worker_win = 0, triple = 0, scan_wide = 0;
@@ -111,7 +111,7 @@ class Driver {
             s.fp += fp;
             s.mma += mma;
             s.window += win;
-            s.dxa += (e >> 7) & 1;
+            s.tma += (e >> 7) & 1;
             s.k64 += (e >> 8) & 1;
             s.k16 += wide;
             s.scan += (e >> 10) & 1;
@@ -309,7 +309,7 @@ public:
             dump("copies", s.copies);
             require(s.fp == s.completed, "FP completions after drain");
             std::cout << "H " << h << ' ' << s.issue << ' ' << s.fp << ' ' << s.mma << ' '
-                      << s.window << ' ' << s.dxa << ' ' << s.k64 << ' ' << s.k16 << ' '
+                      << s.window << ' ' << s.tma << ' ' << s.k64 << ' ' << s.k16 << ' '
                       << s.scan << ' ' << s.idx << ' ' << s.mma_win << ' ' << s.mma_fp << ' '
                       << s.win_fp << ' ' << s.idx_k16 << ' ' << s.hazards << ' ' << s.wb
                       << ' ' << s.first << ' ' << s.last << '\n';

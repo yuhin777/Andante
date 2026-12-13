@@ -43,7 +43,7 @@ module openbpu4_tc
   input  logic               dma_rsp_last
 );
   localparam logic [3:0] OP_STORE = 4'd0, OP_MMA = 4'd1, OP_WAIT = 4'd2, OP_READ = 4'd3,
-                         OP_DXA_DESC = 4'd4, OP_DXA_ISSUE_1D = 4'd5, OP_LD16 = 4'd6,
+                         OP_TMA_DESC = 4'd4, OP_TMA_ISSUE_1D = 4'd5, OP_LD16 = 4'd6,
                          OP_ST16 = 4'd7, OP_COPY = 4'd8, OP_WAIT_COPY = 4'd9,
                          OP_EXPECT = 4'd10, OP_ARRIVE = 4'd11, OP_BIND = 4'd12,
                          OP_TEST = 4'd13, OP_PHASE_WAIT = 4'd14;
@@ -64,10 +64,10 @@ module openbpu4_tc
     logic [1:0]  elem_log2;
     logic [9:0]  tile_lines;
     logic [16:0] total_bursts;
-  } dxa_desc_t;
+  } tma_desc_t;
 
   state_e state_q;
-  dxa_desc_t [7:0] dxa_desc_q;
+  tma_desc_t [7:0] tma_desc_q;
   logic [TMEM_COLS-1:0] written_columns_q;
   logic [8:0] d_column, window_base_q;
   logic [1:0] window_owner_q;
@@ -100,31 +100,31 @@ module openbpu4_tc
   logic rs1_uniform, rs2_uniform, legal, can_issue, req_fire;
   logic accumulate, is_mxfp4, a_from_tmem, a_tmem_valid, is_window;
   logic [8:0] scale_a_column, scale_b_column;
-  logic [2:0] dxa_cfg_slot;
-  logic [1:0] dxa_cfg_log2;
-  logic [9:0] dxa_cfg_lines;
-  logic [16:0] dxa_cfg_bursts;
-  dxa_desc_t sel_desc;
-  logic [34:0] dxa_byte_off;
+  logic [2:0] tma_cfg_slot;
+  logic [1:0] tma_cfg_log2;
+  logic [9:0] tma_cfg_lines;
+  logic [16:0] tma_cfg_bursts;
+  tma_desc_t sel_desc;
+  logic [34:0] tma_byte_off;
 
-  assign dxa_cfg_slot   = req_rs2[0][2:0];
-  assign dxa_cfg_log2   = req_rs2[0][4:3];
-  assign dxa_cfg_lines  = req_rs2[0][14:5];
-  assign dxa_cfg_bursts = req_rs2[0][31:15];
-  assign sel_desc       = dxa_desc_q[req_rs1[0][18:16]];
-  assign dxa_byte_off   = ({3'd0, req_rs2[0]} << sel_desc.elem_log2);
+  assign tma_cfg_slot   = req_rs2[0][2:0];
+  assign tma_cfg_log2   = req_rs2[0][4:3];
+  assign tma_cfg_lines  = req_rs2[0][14:5];
+  assign tma_cfg_bursts = req_rs2[0][31:15];
+  assign sel_desc       = tma_desc_q[req_rs1[0][18:16]];
+  assign tma_byte_off   = ({3'd0, req_rs2[0]} << sel_desc.elem_log2);
 
-  assign is_copy_op         = (req_op == OP_COPY) || (req_op == OP_DXA_ISSUE_1D);
-  assign inline_bind_valid  = (req_op == OP_DXA_ISSUE_1D) && req_rs1[0][22];
+  assign is_copy_op         = (req_op == OP_COPY) || (req_op == OP_TMA_ISSUE_1D);
+  assign inline_bind_valid  = (req_op == OP_TMA_ISSUE_1D) && req_rs1[0][22];
   assign inline_bind_slot   = req_rs1[0][21:19];
   assign effective_copy_tag = inline_bind_valid
                             ? (inline_bind_legal ? {1'b1, inline_bind_slot} : 4'd0)
                             : issued_tag;
   assign effective_mma_tag  = issued_tag;
-  assign copy_src_addr      = (req_op == OP_DXA_ISSUE_1D)
-                            ? (sel_desc.base + dxa_byte_off[31:0]) : req_rs1[0];
-  assign copy_dst_line      = (req_op == OP_DXA_ISSUE_1D) ? req_rs1[0][15:7] : req_rs2[0][15:7];
-  assign copy_num_lines     = (req_op == OP_DXA_ISSUE_1D) ? sel_desc.tile_lines : 10'd24;
+  assign copy_src_addr      = (req_op == OP_TMA_ISSUE_1D)
+                            ? (sel_desc.base + tma_byte_off[31:0]) : req_rs1[0];
+  assign copy_dst_line      = (req_op == OP_TMA_ISSUE_1D) ? req_rs1[0][15:7] : req_rs2[0][15:7];
+  assign copy_num_lines     = (req_op == OP_TMA_ISSUE_1D) ? sel_desc.tile_lines : 10'd24;
 
   assign accumulate = req_rs2[0][31];
   assign is_mxfp4 = req_rs2[0][30];
@@ -150,7 +150,7 @@ module openbpu4_tc
   assign is_window = (req_op == OP_READ) || (req_op == OP_LD16) || (req_op == OP_ST16);
   assign is_phase = (req_op >= OP_EXPECT) && (req_op <= OP_PHASE_WAIT);
   assign queue_mma = (req_op == OP_MMA) && (legal || effective_mma_tag[3]);
-  assign can_overlap_mma = is_phase || queue_mma || (req_op == OP_DXA_DESC)
+  assign can_overlap_mma = is_phase || queue_mma || (req_op == OP_TMA_DESC)
                         || (legal && (req_op == OP_WAIT_COPY));
   assign rs1_uniform = (req_rs1 == {32{req_rs1[0]}});
   assign rs2_uniform = (req_rs2 == {32{req_rs2[0]}});
@@ -167,22 +167,22 @@ module openbpu4_tc
       OP_MMA:   legal &= (cmd_status == 32'd0);
       OP_READ:  legal &= rs1_uniform && (req_rs1[0] < 32'(TMEM_COLS))
                                      && written_columns_q[req_rs1[0][8:0]];
-      OP_DXA_DESC:
+      OP_TMA_DESC:
                 legal &= rs1_uniform && rs2_uniform
                                      && (req_rs1[0][5:0] == 6'd0)
-                                     && (dxa_cfg_lines >= 10'd1)
-                                     && (dxa_cfg_lines <= 10'd512)
-                                     && (dxa_cfg_bursts >= {6'd0, dxa_cfg_lines, 1'b0})
-                                     && (({1'b0, req_rs1[0]} + {10'd0, dxa_cfg_bursts, 6'd0}) <= 33'h1_0000_0000);
-      OP_DXA_ISSUE_1D:
+                                     && (tma_cfg_lines >= 10'd1)
+                                     && (tma_cfg_lines <= 10'd512)
+                                     && (tma_cfg_bursts >= {6'd0, tma_cfg_lines, 1'b0})
+                                     && (({1'b0, req_rs1[0]} + {10'd0, tma_cfg_bursts, 6'd0}) <= 33'h1_0000_0000);
+      OP_TMA_ISSUE_1D:
                 legal &= rs1_uniform && rs2_uniform
                                      && (req_rs1[0][31:23] == 9'd0)
                                      && (req_rs1[0][6:0] == 7'd0)
                                      && sel_desc.valid
                                      && (!req_rs1[0][22] || inline_bind_legal)
-                                     && (dxa_byte_off[5:0] == 6'd0)
+                                     && (tma_byte_off[5:0] == 6'd0)
                                      && (({2'd0, req_rs1[0][15:0]} + {1'b0, sel_desc.tile_lines, 7'd0}) <= 18'd65536)
-                                     && (({1'b0, dxa_byte_off[34:6]} + {19'd0, sel_desc.tile_lines, 1'b0}) <= {13'd0, sel_desc.total_bursts});
+                                     && (({1'b0, tma_byte_off[34:6]} + {19'd0, sel_desc.tile_lines, 1'b0}) <= {13'd0, sel_desc.total_bursts});
       OP_LD16, OP_ST16:
                 legal &= rs1_uniform && (req_rs1[0] <= 32'(TMEM_COLS - 16));
       OP_COPY:  legal &= rs1_uniform && rs2_uniform && (req_rs1[0][5:0] == 6'd0)
@@ -197,7 +197,7 @@ module openbpu4_tc
     endcase
   end
 
-  // The backend orders queued MMAs. Non-conflicting panel copies, stores, DXA
+  // The backend orders queued MMAs. Non-conflicting panel copies, stores, TMA
   // descriptor updates, and phase operations overlap backend execution.
   assign busy         = backend_busy || copy_busy || (state_q != IDLE) || (|warp_waiting);
   assign can_issue    = rst_n && !cta_clear && (state_q == IDLE)
@@ -254,7 +254,7 @@ module openbpu4_tc
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
       state_q           <= IDLE;
-      dxa_desc_q        <= '0;
+      tma_desc_q        <= '0;
       written_columns_q <= '0;
       window_base_q     <= '0;
       window_owner_q    <= '0;
@@ -270,13 +270,13 @@ module openbpu4_tc
         if (legal) begin
           case (req_op)
             OP_MMA: written_columns_q[d_column +: 64] <= '1;
-            OP_COPY, OP_DXA_ISSUE_1D: copy_tag_q <= effective_copy_tag;
-            OP_DXA_DESC: begin
-              dxa_desc_q[dxa_cfg_slot].valid        <= 1'b1;
-              dxa_desc_q[dxa_cfg_slot].base         <= req_rs1[0];
-              dxa_desc_q[dxa_cfg_slot].elem_log2    <= dxa_cfg_log2;
-              dxa_desc_q[dxa_cfg_slot].tile_lines   <= dxa_cfg_lines;
-              dxa_desc_q[dxa_cfg_slot].total_bursts <= dxa_cfg_bursts;
+            OP_COPY, OP_TMA_ISSUE_1D: copy_tag_q <= effective_copy_tag;
+            OP_TMA_DESC: begin
+              tma_desc_q[tma_cfg_slot].valid        <= 1'b1;
+              tma_desc_q[tma_cfg_slot].base         <= req_rs1[0];
+              tma_desc_q[tma_cfg_slot].elem_log2    <= tma_cfg_log2;
+              tma_desc_q[tma_cfg_slot].tile_lines   <= tma_cfg_lines;
+              tma_desc_q[tma_cfg_slot].total_bursts <= tma_cfg_bursts;
             end
             OP_EXPECT, OP_ARRIVE, OP_BIND, OP_TEST, OP_PHASE_WAIT:
               result_q <= {32{phase_result}};

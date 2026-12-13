@@ -1,84 +1,79 @@
-# Revision 2 submission and ownership
+# Andante-OpenBPU4 programming model
 
-This is the proposed replacement for the [revision 1 command contract](revision-1.md). The [baseline ISA](../openbpu4/supported_instructions.md) needs no new native operation. The [software schedule](../openbpu4/sparse-attention.md) owns all five workload mappings. A scan is local to one core and one CTA.
+This page proposes an RV64 binding of the [SM120 tile operation](../andante-sm120/programming-model.md). The [native ISA](../openbpu4/supported_instructions.md) stays unchanged. The [current image](../../integration/openbpu4/baseline/README.md#andante-option) uses the separate [revision 1 ABI](revision-1.md). The capability, launch field and instruction below require a new image and runtime.
 
 ## Capability and instruction
 
-After loading the FPGA image, read host AXI4-Lite word `0x064` before selecting the kernel binary. Retain bit 31 (`ENABLE_IDX`). Allocate previously zero bit 30 to the revision 2 layout. Bits 31:30 are `00` for native, `10` for the existing revision 1 and `11` for revision 2. Treat `01` as invalid. A revision 2 implementation accepts only version 2. This avoids dual descriptor decoders. The [current wrapper](../../rtl/openbpu4/baseline/openbpu4_u250_wrapper.sv) cannot advertise revision 2.
+Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/8) and C the number of cores. Cached prefill uses R=1,024 and T=128. Smaller inputs exercise a partial tile. Supply the same launch parameters to simulation and hardware.
 
-<a id="submit"></a>
-
-| Field | Contract |
+| Proposed interface | Contract |
 | --- | --- |
-| `IDX_SUBMIT rd, rs1, rs2` | R type, `.insn r 0x5b, 0, 3, rd, rs1, rs2`. Disabled or unknown opcode combinations fault before reaching the router. |
-| `rs1` | Physical address `0x0800_ff80`, the last SMEM row |
-| `rs2` | Slot in [3:0], destination in bit 4, expected old parity in bit 5. Bits 63:6 zero. |
-| `rd` | All lanes receive zero on acceptance or zero-extended `UINT32_MAX` on rejection. `x0` suppresses the write only. |
+| Host AXI4-Lite `0x064[31:30]` | `00` native, `10` revision 1, `01` SRAM-CIM. Reserve `11` for the retired revision 2 proposal. Read both bits before choosing a binary. |
+| Host `0x02c` | New idle-only launch setting. Bits 10:0 hold R in 0..1,024, upper bits zero. Reset to zero. Latch on accepted start and hold through drain. Zero selects a native-only run. |
+| `AIDX_TRY_SUBMIT rd, rs1, rs2` | Proposed `.insn r 0x5b, 1, 3, rd, rs1, rs2`. Decode all function bits. The existing `funct3=0` CSA submission stays exclusive to revision 1. An unavailable encoding faults before reaching the router. |
+| `rs1` | Physical address `0x0800_ff80` of SMEM row 511 |
+| `rs2` | Tile number t in bits 6:0. Bits 63:7 zero. |
+| `rd` | Uniform zero-extended u32. `0` accepted, `1` busy, `UINT32_MAX` unsupported. `x0` discards only the result. |
 
-Use the full active mask and uniform 64-bit operands. Preserve the two [router visits](rtl_specs/openbpu4_idx_top.md#enable-idx-delta). Static failures reject immediately. A legal request waits for an idle producer. Read the descriptor once, validate it and arbitrate again. Only the second win can transfer ownership, with valid snapshot, claimable slot and matching parity on that edge. A rejected probe has no effect beyond the local read and decision. No L2 request, destination write, arrival or waiter follows. Hold responses independently of execution. A delayed status must never restart a scan.
+Assign tile `t = mhartid + C × j` to local submission ordinal j starting at zero. Each core keeps one launch-scoped count of accepted tiles and at most one active writer. Compute the expected t in widened arithmetic before checking `t < T`. An eight-bit count represents 128 even in a single-core test. The count advances only on acceptance and survives CTA clear. Ownership and order exclude duplicates without a tile bitmap.
+
+### Admission
+
+1. One issuer warp writes a 128 B row with the descriptor in its low 64 B and zeros above it. Execute `FENCE.ASYNC.SMEM`, submit at full mask with uniform 64-bit operands and keep the row immutable through the response. Reserve row 511 only for submission.
+2. Reject a malformed command, a disabled scan at R=0 or a wrong ordinal as unsupported. A legal offer to a busy engine or occupied probe returns busy. Neither outcome starts DMA or a completion obligation. Retry the same unaccepted tile on busy.
+3. On the first [router](../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#router-types) win reserve the idle engine for the probe and offer the row read until grant. Capture once on the next edge, validate the snapshot and return to arbitration. At the second win either reject it or atomically transfer the snapshot and advance the count. Hold a blocked response without repeating the decision. A late rejection only incurred the local read.
+4. On acceptance the warp may reuse row 511 after observing status, run independent work or leave. The scan owns its inputs and output slice through writer retirement. A final `END_WARP` drains local work. A rejection creates no ID stores, phase arrival or wait obligation.
 
 ## Descriptor
 
-Write the entire 128 B little-endian row. The producer consumes just a 32 B header, verifies zeros in the rest and never rereads the descriptor. This replaces the revision 1 mode, original position, compressed capacity and five plane pointers.
+The low half follows the [64 B SM120 field layout](../andante-sm120/programming-model.md#tile-descriptor-and-operation-contract). Use little-endian fields and physical DDR addresses. Payloads use the [OpenBPU4 packing](../openbpu4/sparse-attention.md#prepared-index-data).
 
-| Offset | Type | Field and validity |
+| Byte | Type | Field and validity |
 | ---: | --- | --- |
-| 0 | u16 | `version = 2` |
-| 2 | u16 | `control` bit 0 selects k=2,048 over 512, bit 1 selects H=64 over 32. Other bits zero. |
-| 4 | u32 | `V` in [0,524288], the software-computed exclusive bound |
-| 8 | u32 | Zero |
-| 12 | u32 | `cookie` for fault attribution. No lifetime or ordering function. |
-| 16 | u64 | `Q_base` of this row |
-| 24 | u64 | `K_base` of the contiguous index history for this request and layer |
-| 32..127 | bytes | Zero |
+| 0 | u64 | `Q_base` of this tile, 128 B aligned |
+| 8 | u64 | `K_base` of this request's contiguous logical history, 64 B aligned for L2 |
+| 16 | u64 | `output_base` of this tile, 128 B aligned |
+| 24 | u32 | `pool_blocks` available from `K_base`, in blocks of 16 keys |
+| 28 | u32 | `control`. Bit 0 selects k=2,048 over 512. Bit 1 selects H=64 over 32. Bits 5:2 hold `valid_rows = min(8,R−8t)`. Upper bits zero. |
+| 32 | u32[8] | `V`. Each live row has an exclusive bound up to 131,072 for k=512 or 524,288 for k=2,048. Other entries zero. |
 
-Use [half-plane blocks](../openbpu4/sparse-attention.md#prepared-index-data). For `G=ceil(V/16)>0` require 64 B alignment, `Q_bytes=1152*(H/16)` and `K_bytes=1088*G`. Validate each `base ≥ 0x1_0000_0000` and `base+bytes ≤ 0x1_0000_0000+ddr_bytes` including the padded final block. Widen before rounding, multiplying or shifting and use 65-bit end checks. The final exclusive end may equal the aperture end. Reject wraparound. For `V=0` require both bases zero. Skip all setup, score and selection reads and fill the destination with k words of −1.
+For `a = valid_rows` require `1 ≤ a ≤ 8`. Use 20-bit bounds and a 16-bit count for `G = ceil(max(V)/16) ≤ pool_blocks`. The largest ID fits 19 bits. A tile reads Q row r at `Q_base + 72 × H × r` and group g at `K_base + 1088 × g`. The live output occupies `4 × k × a` bytes at `output_base = request_ids + 4 × k × 8 × t`. Row r starts at `output_base + 4 × k × r`.
 
-Software validates allocation sizes, aliases, profile, preprocessed inputs, page versions and all attention spans. It retains V and k separately for each live row. Inputs are immutable through publication. The scan needs no mapped address lookup, physical KV identifier, global output pointer or MMIO completion word.
+Check control, reserved bytes, alignment and every required span before acceptance. For G positive check `72 × H × a` Q bytes and `1088 × G` K bytes, including the entire last block. For G zero allow null operands, skip all Q and K reads and export all −1. Output is mandatory in both cases. Compute products and exclusive ends without wrap, using 65-bit end checks against the [DDR aperture](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#memory-map). An exact end is legal.
 
-## Local storage
+Software preflights all tiles together. Require the same H, k, history, layer and request, exactly the intended causal bounds, disjoint output slices and no alias with any live input, writer or reader. Reserve the actual allocations. Complete append, conversion and all producer stores before launching. A prior device launch must finish successfully. Preserve input mappings and the final partial block through the last reader.
 
-Offsets are relative to `0x0800_0000`. All ranges are half open. Region i begins at SMEM row `64*i`. A six-bit line and three-bit region form the nine-bit row address.
+## Writer retirement
 
-| Offset | Rows | Owner |
-| --- | ---: | --- |
-| `[0x0000,0x2000)` | 0–63 | ID destination 0 |
-| `[0x2000,0x4000)` | 64–127 | ID destination 1 |
-| `[0x4000,0x6000)` | 128–191 | Retained ranks for the active scan |
-| `[0x6000,0x8000)` | 192–255 | Incoming rank run 0 |
-| `[0x8000,0xa000)` | 256–319 | Incoming rank run 1 |
-| `[0xa000,0xff80)` | 320–510 | [Common attention](../openbpu4/sparse-attention.md#bounded-panel-schedule), 24,448 B |
-| `[0xff80,0x10000)` | 511 | Submission descriptor |
+The selector sends signed i32 logical IDs in [list order](../openbpu4/sparse-attention.md#bit-and-list-contract). Pack 16 words into a 64 B store with all byte enables set. Hold address and data through backpressure. Stall the selector before overwriting a full line. Write exactly `a × k/16` lines, including −1 padding within every valid row. Discard padded rows locally.
 
-At `0x2000*dest + 4*j` store signed little-endian i32 logical ID `ids[j]`. The first `min(V,k)` are strictly increasing. Pad through `k−1` with `0xffff_ffff`. Only 16 or 64 lines belong to this result. Leave the unused suffix of a short-budget slot untouched. During selection the active destination is scratch. No LSU reader, DXA transfer or MMA operand may alias its reservation. An already joined list in the other slot remains readable. In a native-only row the same five regions belong to software.
+Extend the [L2 write tracker](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) with the writer source in each slot. Arbitrate fairly with native clients. Preserve write-through update on hit, no allocation on miss, all same-line hazards and independent AW/W handshakes in FIFO order. Count each accepted indexer line once and retire it by BID on B, separate from native `FENCE.GMEM` accounting. One live tile per core makes source plus core sufficient to route returns. Update a five-bit pending count with both the admission and retirement on a coincident edge.
 
-<a id="ordering"></a>
+Retire a successful tile only after all inputs and internal work drain, the last line transfers and **every** store receives a successful B response. The last-issued line can return first. A failure on the retirement edge wins. Retirement at e first permits a new tile at e+1. No score spill, per-tile status write or local barrier flip is needed.
 
-## Ordering and reuse
+## Request completion
 
-Use one owner warp. Initialize slots 14 and 15 with one arrival each, old phase zero. Use separate slots for attention DXA and commits. Every producer must be installed before its consumers wait. Equivalent multi-warp schedules must collect release from every reader and waiter before reuse.
+For a full request each of four cores accepts 32 tiles, or each of two accepts 64. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
 
 ```text
-START_WARP(1)
-initialize_slots()
-phase[0..1] = 0
-if jobs:
-    submit_checked(jobs[0], 0)
-for i in range(len(jobs)):
-    p = i % 2
-    require(PHASE_WAIT(14+p, phase[p]) == 1)
-    phase[p] ^= 1
-    if i+1 < len(jobs):
-        submit_checked(jobs[i+1], 1-p)
-    attend_all_heads(jobs[i], smem_offset=0x2000*p, count=min(V[i],k[i]))
-    release_after_last_reader(p)
-FENCE.GMEM()
-END_WARP()
+for t in range(mhartid, T, C):
+    write_descriptor_and_fence(t)
+    repeat:
+        result = AIDX_TRY_SUBMIT(0x0800_ff80, t)
+    until result != BUSY
+    if result != ACCEPTED:
+        break  # Missing tile fails the join
+finish_independent_native_work_and_close_CTA()
 ```
 
-- `submit_checked(job,p)` sets `rs2=(14+p) | (p<<4) | (phase[p]<<5)`. It reserves the unowned destination and workspace, completes any prior local DDR writes with `FENCE.GMEM`, writes the descriptor, executes `FENCE.ASYNC.SMEM` and checks the submit status. Freeze the descriptor through that status. Only a successful submission creates a phase obligation. If a submit fails, take a uniform error path, drain accepted work and report failure. Never wait on the rejected request.
-- Claim one [available phase](../openbpu4/rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation). Exclude slot mutations through the final ID ACK. Reads and waits are legal while locked. Ignore earlier scratch ACKs. On final ACK at e deliver exactly one arrival, zero transaction bytes, flip parity, clear lock and release the writer. The next probe may start on e+1. A test on e sees old parity. A wait on e uses updated parity. A wake and the corresponding response can arrive in either order. Resume after both and writeback.
-- Hold the old result and its metadata until the last consumer and waiter have finished. Otherwise a delayed waiter can miss two flips. The next job may update the shared rank planes after writer release. On independent input preparation acquire main Q, KV and page tables separately. `WAIT_MMA`, `WAIT_DXA` and custom fences never substitute for joining a scan.
-- A numeric or access fault after admission [aborts the launch](proposal.md#drain-and-failure). Preserve revision 1 first-error arbitration, cookie and location. Code 8 names the offending group, lane and field. Invalidate even a previously published result from a failed launch. Retry only with validated inputs after full drain.
+- Close admission at normal program exit. Require all expected ordinals on every core, no active probes, responses or writers, and the ordinary CTA, core, cache and AXI drains. At the all-core completion PC with the engines and memory drained, check for missing ordinals independently of the success gate. A short exit latches a nonzero `first_err` and takes the failed drain path. A partial request never publishes.
+- Release one outcome at `cluster_done`. On U250 the host acquires `ap_done` and checks `first_err == 0` before scheduling any reader. The next launch uses the same backing storage and fresh L1D and L2 state. A local `FENCE.GMEM` invalidates only that core's L1D. Neither a fence nor a tile's last B response authorizes a peer read.
+- Distribute the original 1,024 rows of native [attention](../openbpu4/sparse-attention.md#common-attention) across the next launch. Any core may load a joined list. Keep the ID array, KV, page tables and consumer metadata live through the last head and any LSE store.
 
-The serialized control delays the next submission until after the consumer returns. Both schedules have one job per original row and one producer per core. Neither may depend on an unlaunched CTA to release a slot.
+To overlap requests, give one warp the submissions for prepared request B while another runs attention for already joined A on the same core. Keep their SMEM regions and DDR buffers disjoint. Both warps must make progress independently. The join for B waits for the complete launch, including A. The first launch can scan alone and the last can consume alone. This schedule pays for static imbalance, shared issue, launch and preload. It cannot dispatch a second scan request on an early-idle core as SM120 can.
+
+## Faults and restart
+
+Handle unsupported inputs before launch where possible. On a rejected descriptor, stop submitting on that core and exit cleanly so the missing ordinal fails the join. A numeric error on a live operand or result, an access error or a timeout follows the cluster first-error path. Capture raw faults before cancellation. Preserve core, tile, row and offending position for diagnosis. A masked numeric value has no effect. A fault on a fetched line still fails the launch.
+
+Suppress new commitments and success on the detecting edge. Cancel local work and wake or reset blocked warps. Drain all accepted external work, including stalled AR and partially transferred AW/W pairs, through R or B exactly once. Hold the address space through drain. Failure invalidates every output of that launch, including any concurrent native output. Never wait for unsubmitted tiles. Retry or fall back only in a fresh launch after quiescence.

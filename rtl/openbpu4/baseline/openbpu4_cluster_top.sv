@@ -29,7 +29,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   output logic l2_drained_o,
   output logic [31:0] l2_hit_cnt_o,
   output logic [31:0] l2_miss_cnt_o,
-  output logic [31:0] l2_dxa_hit_cnt_o,
+  output logic [31:0] l2_tma_hit_cnt_o,
   output logic [31:0] l2_l1d_hit_cnt_o,
   output logic m_axi_arvalid,
   input logic m_axi_arready,
@@ -76,12 +76,12 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   assign engines_idle_o = cluster_done_o ? saved_engines_q : engines_idle;
   logic [NUM_CORES-1:0][3:0] errors;
   logic [NUM_CORES-1:0][63:0] bad_addr;
-  logic [NUM_CORES-1:0] dxa_rd_req_valid;
-  logic [NUM_CORES-1:0] dxa_rd_req_ready;
-  dxa_l2_rd_req_t [NUM_CORES-1:0] dxa_rd_req;
-  logic [NUM_CORES-1:0] dxa_rd_rsp_valid;
-  logic [NUM_CORES-1:0] dxa_rd_rsp_ready;
-  dxa_l2_rd_rsp_t [NUM_CORES-1:0] dxa_rd_rsp;
+  logic [NUM_CORES-1:0] tma_rd_req_valid;
+  logic [NUM_CORES-1:0] tma_rd_req_ready;
+  tma_l2_rd_req_t [NUM_CORES-1:0] tma_rd_req;
+  logic [NUM_CORES-1:0] tma_rd_rsp_valid;
+  logic [NUM_CORES-1:0] tma_rd_rsp_ready;
+  tma_l2_rd_rsp_t [NUM_CORES-1:0] tma_rd_rsp;
   logic [NUM_CORES-1:0] l1d_rd_req_valid;
   logic [NUM_CORES-1:0] l1d_rd_req_ready;
   l1d_l2_rd_req_t [NUM_CORES-1:0] l1d_rd_req;
@@ -134,12 +134,12 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       .flush_done_o(flush_done[c]),
       .release_o(lock_release[c]),
       .global_store_o(global_store[c]),
-      .dxa_l2_rd_req_valid(dxa_rd_req_valid[c]),
-      .dxa_l2_rd_req_ready(dxa_rd_req_ready[c]),
-      .dxa_l2_rd_req(dxa_rd_req[c]),
-      .dxa_l2_rd_rsp_valid(dxa_rd_rsp_valid[c]),
-      .dxa_l2_rd_rsp_ready(dxa_rd_rsp_ready[c]),
-      .dxa_l2_rd_rsp(dxa_rd_rsp[c]),
+      .tma_l2_rd_req_valid(tma_rd_req_valid[c]),
+      .tma_l2_rd_req_ready(tma_rd_req_ready[c]),
+      .tma_l2_rd_req(tma_rd_req[c]),
+      .tma_l2_rd_rsp_valid(tma_rd_rsp_valid[c]),
+      .tma_l2_rd_rsp_ready(tma_rd_rsp_ready[c]),
+      .tma_l2_rd_rsp(tma_rd_rsp[c]),
       .l2_rd_req_valid(l1d_rd_req_valid[c]),
       .l2_rd_req_ready(l1d_rd_req_ready[c]),
       .l2_rd_req(l1d_rd_req[c]),
@@ -164,12 +164,12 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     .launch_clear_i,
     .abort_i(abort_run),
     .data_buffer_i,
-    .dxa_rd_req_valid,
-    .dxa_rd_req_ready,
-    .dxa_rd_req,
-    .dxa_rd_rsp_valid,
-    .dxa_rd_rsp_ready,
-    .dxa_rd_rsp,
+    .tma_rd_req_valid,
+    .tma_rd_req_ready,
+    .tma_rd_req,
+    .tma_rd_rsp_valid,
+    .tma_rd_rsp_ready,
+    .tma_rd_rsp,
     .l1d_rd_req_valid,
     .l1d_rd_req_ready,
     .l1d_rd_req,
@@ -183,7 +183,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     .l2_drained_o,
     .l2_hit_cnt_o,
     .l2_miss_cnt_o,
-    .l2_dxa_hit_cnt_o,
+    .l2_tma_hit_cnt_o,
     .l2_l1d_hit_cnt_o,
     .l2_axi_err_valid_o,
     .l2_axi_err_is_wr_o,
@@ -341,7 +341,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     if (launch_clear_i) assert (drained && !abort_run && !core_run_en_i);
     if (abort_run || !core_run_en_i) begin
       assert (!(|(idx_rd_req_valid & idx_rd_req_ready)));
-      assert (!(|(dxa_rd_req_valid & dxa_rd_req_ready)));
+      assert (!(|(tma_rd_req_valid & tma_rd_req_ready)));
       assert (!(|(l1d_rd_req_valid & l1d_rd_req_ready)));
       assert (!(|(l1d_wr_req_valid & l1d_wr_req_ready)));
     end

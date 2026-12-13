@@ -34,12 +34,12 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   output logic l1d_fence_req_valid,
   input logic l1d_fence_req_ready,
   input logic l1d_fence_done_i,
-  output logic dxa_l2_rd_req_valid,
-  input logic dxa_l2_rd_req_ready,
-  output dxa_l2_rd_req_t dxa_l2_rd_req,
-  input logic dxa_l2_rd_rsp_valid,
-  output logic dxa_l2_rd_rsp_ready,
-  input dxa_l2_rd_rsp_t dxa_l2_rd_rsp,
+  output logic tma_l2_rd_req_valid,
+  input logic tma_l2_rd_req_ready,
+  output tma_l2_rd_req_t tma_l2_rd_req,
+  input logic tma_l2_rd_rsp_valid,
+  output logic tma_l2_rd_rsp_ready,
+  input tma_l2_rd_rsp_t tma_l2_rd_rsp,
   input logic lsu_smem_req_valid,
   output logic lsu_smem_req_ready,
   input lsu_smem_req_t lsu_smem_req,
@@ -60,7 +60,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   output logic async_idle_o,
   output logic [3:0] engines_idle_o,
   output logic memory_idle_o,
-  output logic dxa_store_o,
+  output logic tma_store_o,
   output core_perf_t events_o
 );
   logic cta_clear;
@@ -88,15 +88,15 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   win_cmd_t win_cmd;
   win_active_t win_active;
   logic win_drained;
-  logic dxa_desc_wr_valid;
-  dxa_desc_wr_t dxa_desc_wr;
-  logic [7:0] dxa_desc_valid;
-  dxa_desc_t [7:0] dxa_desc;
-  logic dxa_issue_req_valid;
-  logic dxa_issue_req_ready;
-  dxa_issue_req_t dxa_issue_req;
-  logic [15:0][12:0] dxa_pending_lines;
-  logic dxa_drained;
+  logic tma_desc_wr_valid;
+  tma_desc_wr_t tma_desc_wr;
+  logic [7:0] tma_desc_valid;
+  tma_desc_t [7:0] tma_desc;
+  logic tma_issue_req_valid;
+  logic tma_issue_req_ready;
+  tma_issue_req_t tma_issue_req;
+  logic [15:0][12:0] tma_pending_lines;
+  logic tma_drained;
   logic bar_router_req_valid;
   bar_router_req_t bar_router_req;
   bar_router_rsp_t bar_router_rsp;
@@ -112,21 +112,21 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   logic [7:0] commit_deliver_valid;
   logic [7:0][3:0] commit_deliver_slot;
   logic [15:0][3:0] commit_slot_count;
-  logic dxa_complete_tx_valid;
-  dxa_complete_tx_t dxa_complete_tx;
-  logic [15:0] dxa_bar_slot_busy;
+  logic tma_complete_tx_valid;
+  tma_complete_tx_t tma_complete_tx;
+  logic [15:0] tma_bar_slot_busy;
   logic [15:0] phase_flip;
   logic mma_admit_fire;
   logic [2:0] mma_admit_wid;
   logic [1:0] mma_admit_rec;
   logic [3:0] engine_done_mask;
-  logic dxa_smem_wr_valid;
-  logic dxa_smem_wr_ready;
-  logic [8:0] dxa_smem_wr_row;
-  logic [1023:0] dxa_smem_wr_data;
-  logic [1:0] dxa_smem_wr_tag;
-  logic dxa_smem_wr_ack_valid;
-  logic [1:0] dxa_smem_wr_ack_tag;
+  logic tma_smem_wr_valid;
+  logic tma_smem_wr_ready;
+  logic [8:0] tma_smem_wr_row;
+  logic [1023:0] tma_smem_wr_data;
+  logic [1:0] tma_smem_wr_tag;
+  logic tma_smem_wr_ack_valid;
+  logic [1:0] tma_smem_wr_ack_tag;
   logic tc_smem_rd_req_valid;
   logic tc_smem_rd_req_ready;
   tc_smem_rd_req_t tc_smem_rd_req;
@@ -244,15 +244,15 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .win_cmd,
     .win_active_i(win_active),
     .win_drained_i(win_drained),
-    .dxa_desc_wr_valid,
-    .dxa_desc_wr,
-    .dxa_desc_valid_i(dxa_desc_valid),
-    .dxa_desc_i(dxa_desc),
-    .dxa_issue_req_valid,
-    .dxa_issue_req_ready,
-    .dxa_issue_req,
-    .dxa_pending_lines_i(dxa_pending_lines),
-    .dxa_drained_i(dxa_drained),
+    .tma_desc_wr_valid,
+    .tma_desc_wr,
+    .tma_desc_valid_i(tma_desc_valid),
+    .tma_desc_i(tma_desc),
+    .tma_issue_req_valid,
+    .tma_issue_req_ready,
+    .tma_issue_req,
+    .tma_pending_lines_i(tma_pending_lines),
+    .tma_drained_i(tma_drained),
     .bar_router_req_valid,
     .bar_router_req,
     .bar_router_rsp,
@@ -283,9 +283,9 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .commit_deliver_valid,
     .commit_deliver_slot,
     .commit_slot_count_i(commit_slot_count),
-    .dxa_complete_tx_valid,
-    .dxa_complete_tx,
-    .dxa_bar_slot_busy_i(dxa_bar_slot_busy),
+    .tma_complete_tx_valid,
+    .tma_complete_tx,
+    .tma_bar_slot_busy_i(tma_bar_slot_busy),
     .bar_valid_o(bar_valid),
     .bar_can_arrive_o(bar_can_arrive),
     .bar_tx_bytes_o(bar_tx_bytes),
@@ -312,35 +312,35 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .commit_any_live
   );
 
-  openbpu4_dxa_engine u_dxa_engine (
+  openbpu4_tma_engine u_tma_engine (
     .clk,
     .rst_n,
     .cta_clear,
-    .dxa_desc_wr_valid,
-    .dxa_desc_wr,
-    .dxa_desc_valid_o(dxa_desc_valid),
-    .dxa_desc_o(dxa_desc),
-    .dxa_issue_req_valid,
-    .dxa_issue_req_ready,
-    .dxa_issue_req,
-    .dxa_l2_rd_req_valid,
-    .dxa_l2_rd_req_ready,
-    .dxa_l2_rd_req,
-    .dxa_l2_rd_rsp_valid,
-    .dxa_l2_rd_rsp_ready,
-    .dxa_l2_rd_rsp,
-    .dxa_smem_wr_valid,
-    .dxa_smem_wr_ready,
-    .dxa_smem_wr_row,
-    .dxa_smem_wr_data,
-    .dxa_smem_wr_tag,
-    .dxa_smem_wr_ack_valid,
-    .dxa_smem_wr_ack_tag,
-    .dxa_complete_tx_valid,
-    .dxa_complete_tx,
-    .dxa_pending_lines_o(dxa_pending_lines),
-    .dxa_bar_slot_busy_o(dxa_bar_slot_busy),
-    .dxa_drained_o(dxa_drained)
+    .tma_desc_wr_valid,
+    .tma_desc_wr,
+    .tma_desc_valid_o(tma_desc_valid),
+    .tma_desc_o(tma_desc),
+    .tma_issue_req_valid,
+    .tma_issue_req_ready,
+    .tma_issue_req,
+    .tma_l2_rd_req_valid,
+    .tma_l2_rd_req_ready,
+    .tma_l2_rd_req,
+    .tma_l2_rd_rsp_valid,
+    .tma_l2_rd_rsp_ready,
+    .tma_l2_rd_rsp,
+    .tma_smem_wr_valid,
+    .tma_smem_wr_ready,
+    .tma_smem_wr_row,
+    .tma_smem_wr_data,
+    .tma_smem_wr_tag,
+    .tma_smem_wr_ack_valid,
+    .tma_smem_wr_ack_tag,
+    .tma_complete_tx_valid,
+    .tma_complete_tx,
+    .tma_pending_lines_o(tma_pending_lines),
+    .tma_bar_slot_busy_o(tma_bar_slot_busy),
+    .tma_drained_o(tma_drained)
   );
 
   openbpu4_smem_fabric #(.ENABLE_IDX(ENABLE_IDX)) u_smem_fabric (
@@ -355,13 +355,13 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .tc_smem_rd_rsp_valid,
     .tc_smem_rd_rsp_ready,
     .tc_smem_rd_rsp,
-    .dxa_smem_wr_valid,
-    .dxa_smem_wr_ready,
-    .dxa_smem_wr_row,
-    .dxa_smem_wr_data,
-    .dxa_smem_wr_tag,
-    .dxa_smem_wr_ack_valid,
-    .dxa_smem_wr_ack_tag,
+    .tma_smem_wr_valid,
+    .tma_smem_wr_ready,
+    .tma_smem_wr_row,
+    .tma_smem_wr_data,
+    .tma_smem_wr_tag,
+    .tma_smem_wr_ack_valid,
+    .tma_smem_wr_ack_tag,
     .lsu_smem_req_valid,
     .lsu_smem_req_ready,
     .lsu_smem_req,
@@ -427,19 +427,19 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   // A held SIMT offer survives a pause. Do not start the AMO flush while
   // that offer is waiting to enter the router, even before probe ownership.
-  assign memory_idle_o = smem_drained && dxa_drained && !dxa_issue_req_valid &&
+  assign memory_idle_o = smem_drained && tma_drained && !tma_issue_req_valid &&
                          (!ENABLE_IDX || (!(|idx_present) && !idx_pending && idx_drained));
-  assign dxa_store_o = dxa_smem_wr_valid && dxa_smem_wr_ready;
-  assign engines_idle_o = {win_drained, bar_drained, dxa_drained,
+  assign tma_store_o = tma_smem_wr_valid && tma_smem_wr_ready;
+  assign engines_idle_o = {win_drained, bar_drained, tma_drained,
                            !mma_any_live && !commit_any_live};
   assign async_idle_o = (&engines_idle_o) && tmem_drained && smem_drained &&
                         (!ENABLE_IDX || (!idx_pending && idx_drained && dot_empty));
   always_comb begin
     events_o = '0;
     events_o.cta_releases = 32'(cta_clear);
-    events_o.dxa_commands = 32'(dxa_issue_req_valid && dxa_issue_req_ready);
-    events_o.dxa_bursts = 32'(dxa_l2_rd_req_valid && dxa_l2_rd_req_ready);
-    events_o.dxa_lines = 32'(dxa_smem_wr_valid && dxa_smem_wr_ready);
+    events_o.tma_commands = 32'(tma_issue_req_valid && tma_issue_req_ready);
+    events_o.tma_bursts = 32'(tma_l2_rd_req_valid && tma_l2_rd_req_ready);
+    events_o.tma_lines = 32'(tma_smem_wr_valid && tma_smem_wr_ready);
     events_o.mma_commands = 32'(mma_admit_fire);
     events_o.wide_beats = 32'(wide_beat);
     events_o.fp4_beats = 32'(fp4_beat);
@@ -453,7 +453,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     end
     events_o.smem_fences = 32'(smem_fence_fire);
     events_o.gmem_fences = 32'(l1d_fence_req_valid && l1d_fence_req_ready);
-    events_o.dxa_mma_cycles = 32'(!dxa_drained && mma_any_live);
+    events_o.tma_mma_cycles = 32'(!tma_drained && mma_any_live);
     events_o.mma_window_cycles = 32'(mma_any_live && win_active.busy);
   end
 `ifndef SYNTHESIS

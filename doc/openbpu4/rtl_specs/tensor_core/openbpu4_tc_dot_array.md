@@ -2,6 +2,8 @@
 
 ## Description
 
+All IDX ports and arbitration rules here belong to the [revision 1 CSA build](../../../andante-openbpu4/revision-1.md). The baseline ties the IDX input low. The proposed [SRAM-CIM scorer](../../../andante-openbpu4/proposal.md#scoring) has its own datapath.
+
 One dot array per OpenBPU4 core instantiates `DOT_P` paired floating-point pipelines—each joining a 5-stage `K16` [blackwell_f16tf32_dot](../../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) unit and a 5-stage `K64` [blackwell_fp4_dot](../../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) unit (`DOT_P = 4` on `OpenBPU4SimConfig`, `DOT_P = 2` on `OpenBPU4FPGAConfig`)—together with a `128 B` slice assembler and a clean `K64` input mux boundary. Both pipelines run at initiation interval `II = 1` with fixed 5-stage latency (`l -> l + 5`). On the final beat `(j = 3, u = u_max)` of an `8 × 4` slice (`e + 5`), the slice assembler combinationally bypasses the `DOT_P` arriving FP32 results with the `32 - DOT_P` buffered cells directly onto `d_slice` (`d_fifo_in_valid = 1`) into [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md)'s 2-entry D [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) so the 8-bank TMEM write port grants on `e + 6`.
 
 <a id="dot-array-ports"></a>

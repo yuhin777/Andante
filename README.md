@@ -1,6 +1,6 @@
 # Andante
 
-Andante investigates whether a dedicated indexer and streaming TopK engine can accelerate sparse attention on a synthesizable GPU. The [SM120 design](doc/andante-sm120/README.md) targets one indexer per SM. The [OpenBPU4 implementation](doc/andante-openbpu4/README.md#what-runs-today) adds an optional indexer to each core.
+Andante investigates whether computing sparse-attention scores and exact Top-k in SRAM can accelerate cached prefill. [Andante-SM120](doc/andante-sm120/README.md) places an asynchronous indexer on every SM. [Andante-OpenBPU4](doc/andante-openbpu4/README.md) adapts that design to each core of the [Blackwell-style OpenBPU4 baseline](doc/openbpu4/proposal.md). The [checked-in OpenBPU4 extension](doc/andante-openbpu4/README.md#what-runs-today) implements an earlier CSA design.
 
 The Allegro-Lite baseline pairs a Vortex SIMT core with one physical Tensor Core. MXFP4 index scoring and BF16 attention share that array. Its single slice issue port selects BF16 or MXFP4 arithmetic for all 32 output lanes on each edge. Both formats use the same operand buffers, TMEM and writeback queue. Each lane instantiates separate arithmetic for the two formats. Vortex warps reduce scores, select blocks and address the selected KV. Two live asynchronous MMA records allow software to pipeline commands, and independent warps can stage operands or run scalar work while an MMA executes. The existing Allegro RTL provides the reference asynchronous subsystem described below.
 
@@ -12,8 +12,8 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Shared sparse-attention workloads](doc/workloads.md) | Cached-prefill shapes, numerical profiles, selection rules and attention outputs for Andante architectures. |
 | [Andante-SM120 architecture](doc/andante-sm120/README.md) | [Query-resident SRAM-CIM scoring](doc/andante-sm120/datapath.md), [in-memory Top-k](doc/andante-sm120/sram-cim.md) and [request completion](doc/andante-sm120/programming-model.md) on every SM for five DSA and CSA workloads. [Array and selector RTL, replay and speedup model](experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim). |
 | [Vortex Blackwell-style Tensor Core proposal](doc/vortex_blackwell/proposal.md) and [supported instructions](doc/vortex_blackwell/supported_instructions.md) | Shared dot array, two-command queue, operand storage and Vortex instruction encodings. |
-| [OpenBPU4 baseline RTL and build](integration/openbpu4/baseline/README.md), [proposal](doc/openbpu4/proposal.md), [supported instructions](doc/openbpu4/supported_instructions.md), and [module specifications](doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) | Four-core simulation and two-core Alveo U250 baseline clusters, eight-lane RV64 warps, M8 BF16/FP16/MXFP4 MMA, [proposed native schedule for five profiles](doc/openbpu4/sparse-attention.md) and [historical 32-lane prototype](integration/openbpu4/README.md). |
-| [Andante-OpenBPU4 architecture](doc/andante-openbpu4/README.md) and [verification](doc/andante-openbpu4/verification.md) | Revision 2 targets all five MXFP4 workloads with shared K64 and SMEM selection. The [current build](integration/openbpu4/baseline/README.md#andante-option) and [RTL](rtl/openbpu4/andante/) implement revision 1 CSA. |
+| [OpenBPU4 Blackwell-style baseline RTL and build](integration/openbpu4/baseline/README.md), [proposal](doc/openbpu4/proposal.md), [supported instructions](doc/openbpu4/supported_instructions.md), and [module specifications](doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index) | Four-core simulation and two-core Alveo U250 baseline clusters, eight-lane RV64 warps, M8 BF16/FP16/MXFP4 MMA, [proposed native schedule for five profiles](doc/openbpu4/sparse-attention.md) and [historical 32-lane prototype](integration/openbpu4/README.md). |
+| [Andante-OpenBPU4 architecture](doc/andante-openbpu4/README.md) and [verification](doc/andante-openbpu4/verification.md) | The proposed per-core indexer shares one key across eight queries, computes scores and exact Top-k in SRAM and publishes IDs once per request. The [current build](integration/openbpu4/baseline/README.md#andante-option) and [RTL](rtl/openbpu4/andante/) implement revision 1 CSA. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
 | [Architecture model](model/README.md) | Portable prediction, workload adapters and shared hardware models for Level 2. |
@@ -74,7 +74,7 @@ Andante/
 │       └── e15-prefill-sensitivity/      # Prefill sparse attention share and TTFT/TPOT sensitivity
 ├── doc/
 │   ├── workloads.md                      # Shared sparse-attention workload specifications
-│   ├── andante-openbpu4/                # Proposed five-profile indexer and revision 1 implementation contracts
+│   ├── andante-openbpu4/                # SRAM-CIM target and revision 1 CSA implementation contracts
 │   ├── andante-sm120/                    # SM120 indexer hardware and software specifications
 │   ├── allegro/                          # Allegro baseline proposals, diagrams, and RTL specifications
 │   ├── openbpu4/                         # Baseline cluster architecture, U250 target, eight-lane warp ISA, and RTL module specifications (rtl_specs/)

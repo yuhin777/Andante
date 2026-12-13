@@ -21,12 +21,12 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
   win_cmd_t win_cmd;
   win_active_t win_active_i;
 
-  logic dxa_desc_wr_valid, dxa_issue_req_valid, dxa_issue_req_ready, dxa_drained_i;
-  dxa_desc_wr_t dxa_desc_wr;
-  logic [7:0] dxa_desc_valid_i;
-  dxa_desc_t [7:0] dxa_desc_i;
-  dxa_issue_req_t dxa_issue_req;
-  logic [15:0][12:0] dxa_pending_lines_i;
+  logic tma_desc_wr_valid, tma_issue_req_valid, tma_issue_req_ready, tma_drained_i;
+  tma_desc_wr_t tma_desc_wr;
+  logic [7:0] tma_desc_valid_i;
+  tma_desc_t [7:0] tma_desc_i;
+  tma_issue_req_t tma_issue_req;
+  logic [15:0][12:0] tma_pending_lines_i;
   logic bar_router_req_valid, bar_drained_i;
   bar_router_req_t bar_router_req;
   bar_router_rsp_t bar_router_rsp;
@@ -101,20 +101,20 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
       logic [2:0] w;
       w = cursor;
       check_rsp(w, w < 3'd2, 8'h20);
-      if (rsp[5] !== saved || dxa_desc_wr_valid !== (w < 3'd2) ||
-          (dxa_desc_wr_valid && (dxa_desc_wr.slot != w || dxa_desc_wr.desc.global_base != req[w].rs1)))
+      if (rsp[5] !== saved || tma_desc_wr_valid !== (w < 3'd2) ||
+          (tma_desc_wr_valid && (tma_desc_wr.slot != w || tma_desc_wr.desc.global_base != req[w].rs1)))
         $fatal(1, "descriptor mismatch for warp %0d", w);
       tick();
     end
-    if (rsp_valid !== 8'h20 || dxa_desc_wr_valid) $fatal(1, "held response repeated a write");
+    if (rsp_valid !== 8'h20 || tma_desc_wr_valid) $fatal(1, "held response repeated a write");
     rsp_ready = '1;
     tick();
   endtask
 
   task automatic issues(input int scale);
     logic [7:0] remaining;
-    dxa_desc_valid_i = 8'd1;
-    dxa_desc_i[0] = {2'(scale), 10'd1, 32'hffff_ffff, DdrBase};
+    tma_desc_valid_i = 8'd1;
+    tma_desc_i[0] = {2'(scale), 10'd1, 32'hffff_ffff, DdrBase};
     for (int w = 0; w < 8; w++) req[w] = request(w, 4'h5, '0, '0);
     req[1].rs2 = 64'hffff_fffd << (6 - scale);
     req[2].rs2 = 64'hffff_fffe << (6 - scale);
@@ -123,18 +123,18 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     req[5].rs2 = 64'd1 << (38 - scale);
     req[6].rs2 = 64'd1 << 63;
     req[7].rs2 = 64'd1;
-    dxa_issue_req_ready = 1'b0;
+    tma_issue_req_ready = 1'b0;
     remaining = '1;
     offer(remaining);
     for (int i = 0; i < 8; i++) begin
       logic [2:0] w;
-      dxa_issue_req_ready = (remaining & 8'hfc) == '0;
+      tma_issue_req_ready = (remaining & 8'hfc) == '0;
       #1;
-      w = first(dxa_issue_req_ready ? remaining : (remaining & 8'hfc));
+      w = first(tma_issue_req_ready ? remaining : (remaining & 8'hfc));
       check_rsp(w, w < 3'd2);
-      if (dxa_issue_req_valid !== (w < 3'd2) ||
-          (dxa_issue_req_valid && dxa_issue_req.global_addr != DdrBase + (req[w].rs2 << scale)))
-        $fatal(1, "DXA offset mismatch for warp %0d scale %0d", w, scale);
+      if (tma_issue_req_valid !== (w < 3'd2) ||
+          (tma_issue_req_valid && tma_issue_req.global_addr != DdrBase + (req[w].rs2 << scale)))
+        $fatal(1, "TMA offset mismatch for warp %0d scale %0d", w, scale);
       remaining[w] = 1'b0;
       tick();
     end
@@ -212,24 +212,24 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     {idx_probe_done, idx_probe_ok, idx_busy_i, idx_claimable_i, bar_parity_i, idx_locked_i} = '0;
     {mma_cmd_ready, mma_live_rd_overlap, mma_live_wr_overlap, mma_any_live_i} = '0;
     {commit_req_ready, commit_any_live_i, win_cmd_ready, win_active_i, valid_map_i} = '0;
-    {dxa_desc_valid_i, dxa_desc_i, dxa_issue_req_ready, dxa_pending_lines_i} = '0;
+    {tma_desc_valid_i, tma_desc_i, tma_issue_req_ready, tma_pending_lines_i} = '0;
     {bar_router_rsp, bar_tx_bytes_i, bar_valid_i, bar_can_arrive_i} = '0;
     {bar_warp_waiting_i, bar_warp_woke_i, l1d_fence_req_ready, l1d_fence_done_i} = '0;
-    {idx_drained_i, dot_empty_i, tmem_drained_i, win_drained_i, dxa_drained_i} = '1;
+    {idx_drained_i, dot_empty_i, tmem_drained_i, win_drained_i, tma_drained_i} = '1;
     {bar_drained_i, smem_lsu_wr_drained_i, smem_drained_i} = '1;
     tick();
     rst_n = 1'b1;
     descriptors();
     // A one-line tile ends exactly at a 4 GiB aperture, then exceeds
     // it by one burst. Exercise the reachable descriptor limit first.
-    dxa_desc_valid_i = 8'd1;
-    dxa_desc_i[0] = {2'd0, 10'd1, 32'h0400_0000, DdrBase};
-    dxa_issue_req_ready = 1'b1;
+    tma_desc_valid_i = 8'd1;
+    tma_desc_i[0] = {2'd0, 10'd1, 32'h0400_0000, DdrBase};
+    tma_issue_req_ready = 1'b1;
     for (int k = 0; k < 2; k++) begin
       req[0] = request(0, 4'h5, 0, 64'hffff_ff80 + 64'(k)*64'd64);
       offer(1);
       check_rsp(0, k == 0);
-      assert (dxa_issue_req_valid == (k == 0));
+      assert (tma_issue_req_valid == (k == 0));
       tick();
     end
     for (int scale = 0; scale < 4; scale++) issues(scale);

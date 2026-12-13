@@ -1,25 +1,39 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
-OpenBPU4 defines a Blackwell-style RV64 SIMT baseline across two cluster configurations: **four eight-lane cores for architecture simulation (`OpenBPU4SimConfig`)** and **two eight-lane cores for the [Alveo U250 prototype](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) (`OpenBPU4FPGAConfig`)**. Both profiles execute the identical eight-lane ISA and compiled binary image, using core-private paired dot units, four-row-group Tensor Memory (`TMEM`), unified 32-bank Shared Memory (`SMEM`), pipelined 64-bit `DXA`, a shared non-blocking Cluster L2 cache (`WT-WNA`), decoupled `MMA_COMMIT` tracking, and 16-slot byte/arrival barriers, detailed in the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index). The [historical 32-lane prototype](../../integration/openbpu4/README.md) is retained only as an archival build reference and is superseded by this specification.
+**OpenBPU4 is the native baseline for [Andante-OpenBPU4](../andante-openbpu4/README.md).** Its Blackwell-style execution model combines asynchronous matrix operations, explicit tensor memory, bulk copies and byte-counted barriers. The [Tensor Memory Accelerator (TMA)](rtl_specs/tma/openbpu4_tma_engine.md) performs asynchronous, contiguous 1D copies from global memory to shared memory (SMEM). Each eight-lane RV64 SIMT core executes the [OpenBPU4 instruction set](supported_instructions.md) with M8 tile shapes. The [SM120 design](../andante-sm120/README.md) supplies the reference indexer architecture for the extension.
+
+The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENABLE_IDX=0`. Both configurations use the same ISA and binary format. A four-core simulation cluster has four paired dot units per core. The two-core [Alveo U250 cluster](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) has two per core. The [module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) describe the eight-lane implementations. The [32-lane prototype](../../integration/openbpu4/README.md) is historical.
 
 ## Native sparse attention
 
-The [five cached-prefill workloads](../workloads.md) use one [software schedule](sparse-attention.md) on both clusters. Keep the native machine at `ENABLE_IDX=0`. A resident owner warp transposes the scan so each lane gets one key and 16 heads per result window. Two dependent MXFP4 K64 operations compute each dot. The scalar FPU performs the ordered signed reduction, then integer code selects in bounded SMEM. This avoids a full score spill. Software expands groups, handles local windows and compression, translates KV pages and executes the same consumer in both builds.
+For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, eight **queries** share each streamed key.
 
-| Boundary | Native baseline | [Andante revision 2 target](../andante-openbpu4/proposal.md) |
+```mermaid
+flowchart TB
+    TMA["TMA and LSU stage packed Q and K"] --> S["SMEM operands and TMEM scales"]
+    S --> LOW["M8N16K64 with C = 0"]
+    LOW -->|"Low FP32 D in TMEM"| HIGH["M8N16K64 with accumulation"]
+    HIGH -->|"Commit and wait"| LD["LD16 gives 16 head results per key lane"]
+    LD --> FP["Warp FP32 weighted reduction"]
+    FP --> SEL["Software Top-k in SMEM"]
+    SEL -->|"Ordered logical IDs"| MAP["Native KV mapping and attention"]
+```
+
+| Stage | OpenBPU4 baseline | [Andante-OpenBPU4 target](../andante-openbpu4/proposal.md) |
 | --- | --- | --- |
-| Scan | Warp-issued M8N16K64, TMEM D and register windows | The same K64 lanes with private operand fetch and ordered FP32 reduction |
-| Selection | Four software byte passes and stable compaction | Eight scalar nibble passes through the existing SMEM row port |
-| Handoff | Owner finishes and fences the local list | Last ID write ACK releases a locked phase for that list |
-| Attention | K16, SIMT and LSU/DXA panels | Identical software while the next independent row can use K64 |
+| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
+| Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order in eight private reducers |
+| Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
+| ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
+| Mapping and attention | Native K16, SIMT, LSU and TMA | Identical consumer after loading a joined row |
 
-Keep the same native datatypes, queues and issue widths. In particular, FP8 cache storage does not imply an FP8 MMA instruction. [Mixed precision](sparse-attention.md#mixed-precision) requires software support for any missing arithmetic. Both paths must pass the [SM120 numerical checks](../andante-openbpu4/verification.md#arithmetic). The [current enabled build](../../integration/openbpu4/baseline/README.md#andante-option) implements only the revision 1 extension.
+Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. The [existing CSA-only extension](../andante-openbpu4/README.md#what-runs-today) uses a different data path.
 
 ## 1. Two-core and four-core clusters
 
 Each core hosts one active Cooperative Thread Array (CTA) of 1–8 warps (`8 × 8 = 64` threads per core), private tensor state, and private paired dot arithmetic. Cores execute independently without inter-core tensor arbitration and share a Cluster L2 backing global DDR. Private L1D caches require explicit synchronization and local invalidation.
 
-| Resource | `OpenBPU4SimConfig` | `OpenBPU4FPGAConfig` (Alveo U250 @ 50 MHz / 20 ns) |
+| Resource | `OpenBPU4SimConfig` | `OpenBPU4FPGAConfig` (Alveo U250 target of 50 MHz / 20 ns) |
 | --- | --- | --- |
 | SIMT cores per cluster | `4` | `2` |
 | Warps per core × logical threads per warp | `8 × 8` (`64` threads/core; `256` cluster threads; `1` CTA of `1..8` warps/core) | `8 × 8` (`64` threads/core; `128` cluster threads; `1` CTA of `1..8` warps/core) |
@@ -40,13 +54,13 @@ Each core hosts one active Cooperative Thread Array (CTA) of 1–8 warps (`8 × 
 
 These cluster sizes align directly with two reference points in the [Virgo artifact](https://zenodo.org/records/14835069): in Chipyard `aeb45170`, `VirgoHopperConfig` selects 4 cores with an `8 × 8` warp geometry and a `16 × 16` FP16 array (`256` MACs/cycle), while at `ef9c9a1a` the FireSim `d314c785` VCS metasim script selects `FireSimRadianceClusterSynConfig` with 2 cores and an `8 × 8` FP32 array (`64` MACs/cycle), matching the U250 functional verification point in [paper §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11). OpenBPU4 preserves Virgo's cluster core counts (`4` and `2`), `8 × 8` warp capacity, 8 physical lanes per core, and cluster-wide wide MAC rates (`256` and `64` products/cycle) while moving dot arithmetic inside each core.
 
-Each pair contains two physically distinct pipelines. The native MMA issuer selects one format per beat. The optional per-core indexer can use the otherwise idle K64 path concurrently with K16. A native K64 offer always wins. It cannot block a previous IDX return. A second share of native issue, TMEM, SIMT FPU or D FIFO bandwidth is never implied.
+Each pair contains physically distinct K16 and K64 pipelines. The native issuer selects one format per beat. One assembler and one D FIFO serve both formats. The baseline has no independent indexer issue stream.
 
 ### Eight-lane SIMT cores
 
 Each core sets `SIMT_Width = 8` and `Warp_Max = 8` (`64` resident threads per core), establishing a **1:1 correspondence between physical SIMT lanes `0..7` and logical threads `0..7`** within every warp. A warp issues one instruction for its active lanes. The U250 FPU can process a single issue in multiple batches.
 
-- **Core and thread identification.** Reading `mhartid` (`0xf14`) returns the zero-based core ID (`0..3` on `OpenBPU4SimConfig`, `0..1` on `OpenBPU4FPGAConfig`), allowing identical instruction images to partition work across cores in software. `LANE_ID` returns physical/logical lane index `0..7`. `START_WARP` accepts a uniform count in `rs1` (`0..1` launches `1` warp; `2..8` launches `2..8` warps) when no CTA is active and assigns CSR `THREAD_BASEID` (`0x00e`) to `8 * wid` (`0, 8, ..., 56`), yielding CTA thread IDs `0..63` via `THREAD_BASEID + LANE_ID`. Nested `START_WARP` instructions advance without allocating a new CTA. Each warp drains its own FP tags and retires via `END_WARP`; intermediate warps exit independently while the final exiting warp drains all decoupled core engines (`MMA`, `DXA`, `TMEM` windows, and commit barriers) and asserts `cta_clear`, resetting CTA validity and barrier state before a successor CTA can launch.
+- **Core and thread identification.** Reading `mhartid` (`0xf14`) returns the zero-based core ID (`0..3` on `OpenBPU4SimConfig`, `0..1` on `OpenBPU4FPGAConfig`), allowing identical instruction images to partition work across cores in software. `LANE_ID` returns physical/logical lane index `0..7`. `START_WARP` accepts a uniform count in `rs1` (`0..1` launches `1` warp; `2..8` launches `2..8` warps) when no CTA is active and assigns CSR `THREAD_BASEID` (`0x00e`) to `8 * wid` (`0, 8, ..., 56`), yielding CTA thread IDs `0..63` via `THREAD_BASEID + LANE_ID`. Nested `START_WARP` instructions advance without allocating a new CTA. Each warp drains its own FP tags and retires via `END_WARP`; intermediate warps exit independently while the final exiting warp drains all decoupled core engines (`MMA`, `TMA`, `TMEM` windows, and commit barriers) and asserts `cta_clear`, resetting CTA validity and barrier state before a successor CTA can launch.
 - **Active lane mask (`SIMTMASK`).** CSR `SIMTMASK` (`0x00a`) holds an 8-bit lane mask `[7:0]`, hardware-initialized to `0xff` on reset and upon `START_WARP` allocation. A value of `0x00` uniformly means zero active lanes across all instructions: scalar/SIMT ALU, FPU, LSU, and `SHFL.*` operations execute as a clean no-op preserving all architectural registers and memory state, whereas `funct7 = 0, 1` commands require `SIMTMASK == 0xff` and reject any `SIMTMASK != 0xff` (including `0x00`) by writing `UINT32_MAX` into `rd` across all 8 lanes while leaving all architectural state (`SMEM`, `TMEM`, `f0..f15`, descriptors, queues, and barriers) untouched.
 - **One-cycle shuffle crossbar.** `SHFL.UP`, `SHFL.DOWN`, `SHFL.BFLY`, and `SHFL.IDX` traverse an 8-lane crossbar over lanes `0..7` in a single cycle, reading pre-instruction source registers across all 8 lanes before writing active destinations and falling back to the issuing lane's own word when the computed source lane is out of bounds or inactive in `SIMTMASK`.
 - **One-cycle LSU coalescing.** The 8-lane LSU coalesces aligned per-lane memory accesses up to an `8 × 8 B = 64 B` contiguous span (matching one `64 B` cache/bus line beat) in a single cycle, while strictly preserving ascending lane order `0..7` when serializing bank conflicts, uncached MMIO operations, or traps/faults.
@@ -79,13 +93,12 @@ clocks. Its unstalled writeback moves to 42, and an isolated dependent
 chain can issue every 44 clocks. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
-The separate [seven-stage IDX arithmetic](../andante-openbpu4/rtl_specs/openbpu4_idx_reduce.md#fp32-pipeline)
-keeps II 1. Native K64 offers retain strict priority over IDX.
+The proposed [SRAM-CIM epilogue](../andante-openbpu4/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
 
 The [existing CSA kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/)
 uses 32 heads in B per command, a producer and reduction workers. Its
 [reader release](../andante-openbpu4/revision-1.md#44-executable-csa-schedule)
-is separate from MMA completion. The new [minimal row kernel](sparse-attention.md#native-row-kernel)
+is separate from MMA completion. The proposed [minimal row kernel](sparse-attention.md#native-row-kernel)
 uses one warp and 16 heads per command. This simplifies ownership at the cost of
 less native overlap. Benchmark both schedules on matching inputs before drawing
 a performance conclusion.
@@ -142,17 +155,17 @@ A **`2,048`-bit validity bitmap `valid_q[3:0][511:0]`** tracks written columns p
 
 ### Cluster memory hierarchy and U250 physical planning
 
-All cores use full 64-bit physical addresses across `LSU`/`L1D`, `DXA` descriptors and coordinates, and Cluster `L2`:
+All cores use full 64-bit physical addresses across `LSU`/`L1D`, `TMA` descriptors and coordinates, and Cluster `L2`:
 
 | Byte range (exclusive end) | Size | Scope and backing store |
 | --- | ---: | --- |
-| `[0x0800_0000, 0x0801_0000)` | `64 KiB` | Per-core 32-bank SMEM (shared by LSU, DXA, and Tensor Core) |
+| `[0x0800_0000, 0x0801_0000)` | `64 KiB` | Per-core 32-bank SMEM (shared by LSU, TMA, and Tensor Core) |
 | `[0x8000_0000, 0x8000_8000)` | `32 KiB` | Per-core preloaded I-RAM (loaded during reset; separate from DDR/L2) |
-| `[0x1_0000_0000, 0x1_0000_0000 + ddr_bytes)` | Up to `4 GiB` | Shared global DDR via private `16 KiB` L1D, pipelined DXA, and Cluster L2 |
+| `[0x1_0000_0000, 0x1_0000_0000 + ddr_bytes)` | Up to `4 GiB` | Shared global DDR via private `16 KiB` L1D, pipelined TMA, and Cluster L2 |
 
 Both buffer bases and `ddr_bytes` are multiples of `64 B` so a legal final-byte access has a full cache line of backing storage. On each accepted launch, invalidate the shared L2 before preload, even when the host reuses the same buffer address. Preserve L2 across CTAs in one launch. On faults, [cluster run control](rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) cancels core work and finishes outstanding AXI4 transfers before reporting failure.
 
-Each core's pipelined DXA sustains up to **`8` outstanding `64 B` bursts**, feeding the shared non-blocking Cluster L2 (`256 KiB` on SIM, `128 KiB` on U250, `64 B/cycle`, `16` MSHRs, **`WT-WNA`** with a `16`-ID AXI4 write tracker and zero dirty-line writebacks) alongside per-core `16 KiB` `WT-WNA` L1D caches (`4`-entry coalescing write buffer). On U250, the Cluster L2 connects to `DDR[0]` through one **`512-bit` AXI4 master** supporting **`16` outstanding AXI read and write IDs**. At `50 MHz` (`20 ns`), peak AXI bandwidth is `64 B/cycle × 50 MHz = 3.20 GB/s`. Sixteen in-flight `64 B` bursts (`8` bursts/core × `2` cores = `1,024 B` total) cover **`1,024 B / 3.20 GB/s = 320 ns`** by Little's Law, as a necessary concurrency budget at peak. Lookups and fills share one L2 port. Distinct cold reads alone therefore cap useful service at 32 B/clock before arbitration, write traffic and latency. No latency-hiding guarantee follows from the ID count.
+Each core's pipelined TMA sustains up to **`8` outstanding `64 B` bursts**, feeding the shared non-blocking Cluster L2 (`256 KiB` on SIM, `128 KiB` on U250, `64 B/cycle`, `16` MSHRs, **`WT-WNA`** with a `16`-ID AXI4 write tracker and zero dirty-line writebacks) alongside per-core `16 KiB` `WT-WNA` L1D caches (`4`-entry coalescing write buffer). On U250, the Cluster L2 connects to `DDR[0]` through one **`512-bit` AXI4 master** supporting **`16` outstanding AXI read and write IDs**. At `50 MHz` (`20 ns`), peak AXI bandwidth is `64 B/cycle × 50 MHz = 3.20 GB/s`. Sixteen in-flight `64 B` bursts (`8` bursts/core × `2` cores = `1,024 B` total) cover **`1,024 B / 3.20 GB/s = 320 ns`** by Little's Law, as a necessary concurrency budget at peak. Lookups and fills share one L2 port. Distinct cold reads alone therefore cap useful service at 32 B/clock before arbitration, write traffic and latency. No latency-hiding guarantee follows from the ID count.
 
 For FPGA implementation, target `xilinx_u250_gen3x16_xdma_4_1_202210_1` ([U250 XDMA 4_1 platform](https://docs.amd.com/r/en-US/ug1120-alveo-platforms/U250-Gen3x16-XDMA-4_1-Platform)), whose dynamic region provides **`1,456K` LUTs, `2,915K` FFs, `2,384` BRAMs, `1,068` URAMs, and `10,634` DSPs**. Request a **`50 MHz` kernel clock** independently of the platform's 300 MHz default ([requested kernel clock](https://docs.amd.com/r/2023.2-English/ug1393-vitis-application-acceleration/Identifying-Platform-Clocks)), and place Cluster L2 and the 512-bit AXI4 bridge in **SLR0** adjacent to `DDR[0]` so cross-SLR wiring remains narrow.
 
@@ -163,25 +176,25 @@ Under an all-BRAM packing assumption, the primary per-core SRAMs map as follows.
 - **TMEM (`64 KiB`, `16 × 256 × 128b` `1R1W`)**: `2` `512 × 72` simple dual-port `RAMB36` primitives per bank (half depth unused) = **`32` `RAMB36`** per core.
 - **I-RAM (`32 KiB`, `4,096 × 64b`)**: **`8` `RAMB36`** per core.
 
-This budget gives **`56` `RAMB36` equivalents per core (`112` for two cores)**. I-RAM has no forced implementation. If each 4,096 × 64 array maps to one UltraRAM, budget 48 BRAM equivalents and one URAM per core (96 BRAM equivalents and two URAM for the pair). Per-core `16 KiB` L1D caches, the `128 KiB` Cluster L2, integer/FP register files, operand/DXA/D FIFOs, and AXI interconnect add extra BRAM, URAM, and logic cost to be verified from post-synthesis utilization and timing reports.
+This budget gives **`56` `RAMB36` equivalents per core (`112` for two cores)**. I-RAM has no forced implementation. If each 4,096 × 64 array maps to one UltraRAM, budget 48 BRAM equivalents and one URAM per core (96 BRAM equivalents and two URAM for the pair). Per-core `16 KiB` L1D caches, the `128 KiB` Cluster L2, integer/FP register files, operand/TMA/D FIFOs, and AXI interconnect add extra BRAM, URAM, and logic cost to be verified from post-synthesis utilization and timing reports.
 
 ## 2. Decoupled engines, banked SMEM and data flow
 
-Within each core, a non-blocking router ([RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index)) dispatches instructions from the 8-lane warp execution unit into four decoupled execution domains—scalar/SIMT/LSU, the Tensor Core (`MMA` queue + commit tracker), the pipelined `DXA` engine, and the `TMEM` register-window engine—coordinated by the 16-slot byte/arrival barrier unit. Solid edges carry commands and data; dashed edges carry write acknowledgements, commit completions, `COMPLETE_TX` notifications, and warp wakeups.
+Within each core, a non-blocking router ([RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index)) dispatches instructions from the 8-lane warp execution unit into four decoupled execution domains—scalar/SIMT/LSU, the Tensor Core (`MMA` queue + commit tracker), the pipelined `TMA` engine, and the `TMEM` register-window engine—coordinated by the 16-slot byte/arrival barrier unit. Solid edges carry commands and data; dashed edges carry write acknowledgements, commit completions, `COMPLETE_TX` notifications, and warp wakeups.
 
 ```mermaid
 flowchart TB
     DDR["512-bit AXI4 DDR[0]"] <-->|"16 read IDs, 64 B/cyc"| L2["Cluster L2 (16 MSHRs, 64 B/cyc)"]
     L2 <--> L1D["16 KiB L1D"]
-    L2 <--> DXA["8-entry DXA FIFO"]
+    L2 <--> TMA["8-entry TMA FIFO"]
     EXU["8-lane Warp EXU & non-blocking router"] <-->|"LSU global"| L1D
     EXU <-->|"LSU SMEM"| SMEM["64 KiB 32-bank SMEM"]
     EXU -->|"MMA"| MMAQ["4-record MMA queue"]
     EXU -->|"MMA_COMMIT"| CT["8-record commit tracker"]
-    EXU -->|"DXA_DESC / DXA_ISSUE_1D"| DXA
+    EXU -->|"TMA_DESC / TMA_ISSUE_1D"| TMA
     EXU <-->|"LD16 / ST16 / READ"| WIN["8-lane TMEM window (f0–f15)"]
     EXU <-->|"EXPECT_TX / PHASE_WAIT / TEST"| BAR["16-slot byte/arrival barriers"]
-    DXA -->|"128 B line"| SMEM
+    TMA -->|"128 B line"| SMEM
     SMEM -->|"128 B/cyc"| BUF["Right-sized A/B/C buffers"]
     MMAQ --> BUF
     BUF --> DOT["P paired K16+K64 lanes + 128 B assembler"]
@@ -192,13 +205,13 @@ flowchart TB
     TMEM -.->|"D write ACKs"| MMAQ
     MMAQ -.->|"engine_done"| CT
     CT -.->|"ARRIVE(1)"| BAR
-    DXA -.->|"COMPLETE_TX(bytes) on final ACK"| BAR
+    TMA -.->|"COMPLETE_TX(bytes) on final ACK"| BAR
     BAR -.->|"Wake parked warps"| EXU
 ```
 
 ### Banked SMEM and memory spaces
 
-Each core exposes its `64 KiB` banked SMEM at `[0x0800_0000, 0x0801_0000)` as a unified memory space directly readable and writable by warp LSU loads/stores, pipelined `DXA`, and Tensor Core operand refills. Thirty-two independent `512 × 32b` banks deliver `128 B/cycle` aggregate throughput. For byte offset `off[15:0]` within SMEM:
+Each core exposes its `64 KiB` banked SMEM at `[0x0800_0000, 0x0801_0000)` as a unified memory space directly readable and writable by warp LSU loads/stores, pipelined `TMA`, and Tensor Core operand refills. Thirty-two independent `512 × 32b` banks deliver `128 B/cycle` aggregate throughput. For byte offset `off[15:0]` within SMEM:
 
 | Physical SMEM field | Offset bits | Definition |
 | --- | --- | --- |
@@ -207,11 +220,11 @@ Each core exposes its `64 KiB` banked SMEM at `[0x0800_0000, 0x0801_0000)` as a 
 | Bank group | `off[6:4]` | Selects one of `8` four-bank (`16 B`) groups (`0..7`) |
 | Byte in word | `off[1:0]` | Selects byte within the `32-bit` bank word |
 
-The [SMEM arbiter](rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) considers `TC > DXA > optional IDX > LSU` by direction and conflicting row. The baseline gives TC read priority over conflicting DXA transfers (assembling pairs of `64 B` L2 returns into aligned `128 B` full-line SMEM writes across all `32` banks) and warp `LSU` requests. Non-conflicting and broadcast `LSU` accesses across lanes `0..7` complete in **1 cycle**, whereas distinct-word accesses hitting the same bank replay conflict subsets across cycles in ascending active-lane order.
+The baseline [SMEM arbiter](rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) applies `TC > TMA > LSU` by direction and conflicting row. TC reads take priority over conflicting TMA transfers (assembling pairs of `64 B` L2 returns into aligned `128 B` full-line SMEM writes across all `32` banks) and warp `LSU` requests. Non-conflicting and broadcast `LSU` accesses across lanes `0..7` complete in **1 cycle**, whereas distinct-word accesses hitting the same bank replay conflict subsets across cycles in ascending active-lane order.
 
 SMEM (`[0x0800_0000, 0x0801_0000)`) and global DDR (`[0x1_0000_0000, ...)`) maintain explicit software-visible synchronization fences:
-- **`FENCE.ASYNC.SMEM`** orders prior generic warp `LSU` stores into Banked SMEM before any younger asynchronous engine operation (`TC` MMA operand reads or `DXA` transfers) consumes those SMEM addresses.
-- **`FENCE.GMEM`** drains prior warp `LSU` global-memory stores from the core's private `16 KiB` **`WT-WNA`** (`Write-Through, Write-Update-on-Hit, No-Write-Allocate`) L1D (`4`-entry coalescing write buffer) through the shared Cluster L2 (`16`-ID AXI4 write tracker) until all `DDR[0]` write responses for the issuing core have transferred, followed by a `1`-cycle L1D clean-line flash-invalidation—establishing visibility at Cluster L2 and DRAM scope before cross-core barriers or `DXA` global-memory reads.
+- **`FENCE.ASYNC.SMEM`** orders prior generic warp `LSU` stores into Banked SMEM before any younger asynchronous engine operation (`TC` MMA operand reads or `TMA` transfers) consumes those SMEM addresses.
+- **`FENCE.GMEM`** drains prior warp `LSU` global-memory stores from the core's private `16 KiB` **`WT-WNA`** (`Write-Through, Write-Update-on-Hit, No-Write-Allocate`) L1D (`4`-entry coalescing write buffer) through the shared Cluster L2 (`16`-ID AXI4 write tracker) until all `DDR[0]` write responses for the issuing core have transferred, followed by a `1`-cycle L1D clean-line flash-invalidation—establishing visibility at Cluster L2 and DRAM scope before cross-core barriers or `TMA` global-memory reads.
 
 ### Concurrent overlap and hazard interlocks
 
@@ -220,17 +233,17 @@ Because the non-blocking router issues directly to independent queues without co
 | Already active work | Concurrent admission and execution rule |
 | --- | --- |
 | Native FP outstanding | A live X or F destination blocks same-warp readers and writers through accepted writeback. Independent work can proceed. FP CSRs and warp exit wait for the issuing warp's tags. |
-| `DXA` active (`1..8` bursts) | New `MMA` commands can use independent SMEM ranges. A consumer of a transfer waits for `WAIT_DXA` or a correctly budgeted `PHASE_WAIT`. Software gives each live transfer a disjoint destination, including transfers still in the 8-entry FIFO. |
-| `MMA` active (`1..4` live records) | Younger `MMA` commands admit into free queue slots and prefetch into alternate A/B/C ping-pong slots; `DXA` can stream into independent SMEM ranges; `LD16`/`ST16`/`READ` execute concurrently on any disjoint `(rg, col)` range. |
-| `LD16`/`ST16`/`READ` active | `DXA`, `MMA` (on disjoint `(rg, col)` ranges), and sibling warps' ALU/FPU/LSU/SHFL operations execute concurrently. Same-warp `f0–f15` consumers/producers are gated per register by `win_freg_busy[wid][15:0]`. |
+| `TMA` active (`1..8` bursts) | New `MMA` commands can use independent SMEM ranges. A consumer of a transfer waits for `WAIT_TMA` or a correctly budgeted `PHASE_WAIT`. Software gives each live transfer a disjoint destination, including transfers still in the 8-entry FIFO. |
+| `MMA` active (`1..4` live records) | Younger `MMA` commands admit into free queue slots and prefetch into alternate A/B/C ping-pong slots; `TMA` can stream into independent SMEM ranges; `LD16`/`ST16`/`READ` execute concurrently on any disjoint `(rg, col)` range. |
+| `LD16`/`ST16`/`READ` active | `TMA`, `MMA` (on disjoint `(rg, col)` ranges), and sibling warps' ALU/FPU/LSU/SHFL operations execute concurrently. Same-warp `f0–f15` consumers/producers are gated per register by `win_freg_busy[wid][15:0]`. |
 
 Hazard correctness relies on targeted hardware interlocks across the producer-consumer DAG:
-1. **DXA and MMA.** The last SMEM line commits on grant `g`. Its registered ACK at `g + 1` retires the transfer and supplies the bound barrier's single `COMPLETE_TX(128*L)`. Software keeps the source immutable and excludes LSU, MMA and other DXA writes from the destination until completion. Use `FENCE.ASYNC.SMEM` for operands staged by warp LSU stores.
+1. **TMA and MMA.** The last SMEM line commits on grant `g`. Its registered ACK at `g + 1` retires the transfer and supplies the bound barrier's single `COMPLETE_TX(128*L)`. Software keeps the source immutable and excludes LSU, MMA and other TMA writes from the destination until completion. Use `FENCE.ASYNC.SMEM` for operands staged by warp LSU stores.
 2. **`MMA <-> MMA`**: The `4-record MMA queue` checks `valid_q[rg][col]` at admission and enforces slice-level `(rg, cb)` TMEM RAW dependencies (`TMEM A`, `old C`, and scales) and FIFO WAW ordering without stalling disjoint row groups.
 3. **Window and MMA.** Check the full column range of `LD16` or `READ` against older unacknowledged D slices. `ST16` also waits for all overlapping TMEM source reads, including future slices. A source stops blocking on the edge after its last required response enters protected operand storage, even if dot issue is later. A pending D write remains a separate hazard. An active `ST16` blocks overlapping younger MMA admission before `valid_q` inspection through the final write ACK (`e_st_ack`), even with `rd = x0`. The window engine serializes other window commands.
 4. **Register hazards.** Per-warp `win_freg_busy` releases each FP register as `ST16` captures it or `LD16` writes it back. A pending window result in a nonzero GPR blocks both reads and writes of that register by the same warp through `async_ireg_wr.fire`, including WBU stalls. Independent registers and other warps remain eligible.
 
-With sufficient service and disjoint live storage these mechanisms permit **3-way pipeline overlap (`DXA(t+1) + MMA(t) + LD16/ST16(t-1)`)** on a single core. While `LD16(t-1)` drains tile `t-1`'s completed row group out of TMEM (or `ST16` writes updated scales), `MMA(t)` executes tile `t` across the paired dot units, and `DXA(t+1)` concurrently streams tile `t+1` from Cluster L2 / `512-bit AXI4` into Banked SMEM.
+With sufficient service and disjoint live storage these mechanisms permit **3-way pipeline overlap (`TMA(t+1) + MMA(t) + LD16/ST16(t-1)`)** on a single core. While `LD16(t-1)` drains tile `t-1`'s completed row group out of TMEM (or `ST16` writes updated scales), `MMA(t)` executes tile `t` across the paired dot units, and `TMA(t+1)` concurrently streams tile `t+1` from Cluster L2 / `512-bit AXI4` into Banked SMEM.
 
 ## 3. Slice timing, dependency tracking and barriers
 
@@ -262,12 +275,12 @@ Synchronization separates asynchronous engine execution from phase signaling thr
 - **16-slot byte/arrival barrier unit (`slot = 0..15`).** Each slot maintains five fields: **`valid`** (1 bit), **`parity`** (1 bit, initialized to `0`), **`init_arrivals`** (`8-bit` unsigned count `1..255` loaded at initialization), **`rem_arrivals`** (`8-bit` remaining arrivals), and **signed 25-bit `tx_bytes`** (`[-16,777,216, +16,777,215]`). A phase completes atomically on any update edge where `valid == 1` and post-update **`rem_arrivals' == 0 && tx_bytes' == 0`**. On completion, hardware flips **`parity <= ~parity`**, reloads **`rem_arrivals <= init_arrivals`**, retains `tx_bytes == 0`, and broadcasts the flip to wake parked warps.
 - **Commit snapshots.** Each core shares eight commit records. On admission `c`, `MMA_COMMIT(s)` snapshots the issuing warp's prior uncommitted records, subtracts `engine_done_mask` on `c`, excludes any new admission on `c` and clears that warp's prior mask. An empty snapshot delivers on `c + 1`. Otherwise delivery follows the last covered ACK by one edge. All satisfied records deliver in parallel and free on delivery.
 - **Arrival budget.** `commit_slot_count[s]` counts all live records for slot `s` before the edge, including those delivering now. `MMA_COMMIT` and `ARRIVE_EXPECT_TX` each require a valid slot with `rem_arrivals > commit_slot_count`. A commit reserves one arrival until delivery. Only current deliveries (`commit_arr_cnt`) and an accepted `ARRIVE_EXPECT_TX` decrement `rem_arrivals`. An exhausted budget rejects the new command with `UINT32_MAX` and preserves independent deliveries.
-- **Byte budget.** `EXPECT_TX` and `ARRIVE_EXPECT_TX` require a valid slot, an unsigned 24-bit argument and `tx_bytes + bytes <= 2^24 - 1` before any same-edge deduction. A bound `DXA_ISSUE_1D` of `L` lines requires `tx_bytes - 128*(pending_lines + L) >= -2^24` in widened signed arithmetic. A failed check returns `UINT32_MAX` with no contribution from that instruction. Reserve all `L` lines from acceptance through the final ACK, across the FIFO and the active table. On that ACK remove the reservation and subtract `128*L` exactly once. The barrier evaluates the combined update before testing for a flip. Early completions may leave a negative balance until software supplies the matching bytes.
-- **Non-arriving consumers (`PHASE_WAIT` / `PHASE_TEST`) and same-edge flip semantics.** Consumer warps do not need to participate in arrival counts: a consumer polls `PHASE_TEST(slot, old_parity)` or blocks with `PHASE_WAIT(slot, old_parity)` against a saved parity bit. On rising edge `e`, the barrier unit commits all `ARRIVE_EXPECT_TX`, `EXPECT_TX`, `MMA_COMMIT -> ARRIVE(1)`, and `DXA -> COMPLETE_TX` updates first:
+- **Byte budget.** `EXPECT_TX` and `ARRIVE_EXPECT_TX` require a valid slot, an unsigned 24-bit argument and `tx_bytes + bytes <= 2^24 - 1` before any same-edge deduction. A bound `TMA_ISSUE_1D` of `L` lines requires `tx_bytes - 128*(pending_lines + L) >= -2^24` in widened signed arithmetic. A failed check returns `UINT32_MAX` with no contribution from that instruction. Reserve all `L` lines from acceptance through the final ACK, across the FIFO and the active table. On that ACK remove the reservation and subtract `128*L` exactly once. The barrier evaluates the combined update before testing for a flip. Early completions may leave a negative balance until software supplies the matching bytes.
+- **Non-arriving consumers (`PHASE_WAIT` / `PHASE_TEST`) and same-edge flip semantics.** Consumer warps do not need to participate in arrival counts: a consumer polls `PHASE_TEST(slot, old_parity)` or blocks with `PHASE_WAIT(slot, old_parity)` against a saved parity bit. On rising edge `e`, the barrier unit commits all `ARRIVE_EXPECT_TX`, `EXPECT_TX`, `MMA_COMMIT -> ARRIVE(1)`, and `TMA -> COMPLETE_TX` updates first:
   - A matching flip wakes an already parked warp on `e`. SIMT retains the wake and the response independently. If the response transfers on `r`, issue can resume from `max(e, r) + 1` subject to writeback. A delayed response cannot park the warp again.
   - A `PHASE_WAIT` accepted on `e` compares its saved parity with post-update parity. A mismatch produces status `1` without parking, including a same-edge flip away from the saved value. A match installs a waiter.
   - A **`PHASE_TEST(slot, old_parity)`** accepted on `e` samples the **pre-edge** parity bit (returning `1` if already flipped, else `0`) without parking.
-- **Visibility fences.** Producers staging SMEM via warp `LSU` stores execute `FENCE.ASYNC.SMEM` before launching `MMA` or `ARRIVE_EXPECT_TX`, while producers publishing global results via `LSU` execute `FENCE.GMEM` before cross-core notification or `DXA` reads.
+- **Visibility fences.** Producers staging SMEM via warp `LSU` stores execute `FENCE.ASYNC.SMEM` before launching `MMA` or `ARRIVE_EXPECT_TX`, while producers publishing global results via `LSU` execute `FENCE.GMEM` before cross-core notification or `TMA` reads.
 
 ## 4. Acceptance
 
@@ -277,8 +290,8 @@ Run RTL lint and simulate the unit, full-core and cluster tests. Follow [E14](..
 
 1. **Eight-lane SIMT core and CTA execution.** Verify `SIMT_Width = 8` and `Warp_Max = 8` (`mhartid` `0..3`/`0..1`, `LANE_ID` `0..7`, `THREAD_BASEID` `0..56`), `SIMTMASK = 0x00` zero-active no-ops on ALU/FPU/LSU/`SHFL.*` alongside `UINT32_MAX` rejection on `funct7 = 0, 1` when `SIMTMASK != 0xff`, 1-cycle 8-lane `SHFL.{UP, DOWN, BFLY, IDX}` with inactive-lane preservation, 1-cycle `64 B` LSU coalescing preserving ascending lane order `0..7` on conflicts/uncached/faults, and `START_WARP`/`END_WARP` CTA drain. Check overlapping FP starts, out-of-order returns, held payloads, register and CSR hazards, cancellation and [matched throughput](../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/) in both builds.
 2. **Paired dot units, M8 shapes, and TMEM row-group folding.** Validate `OpenBPU4SimConfig` (`P = 4`) and `OpenBPU4FPGAConfig` (`P = 2`) across `BF16`, `FP16`, and `MXFP4 K64` for `M8N8`, `M8N16`, and `M8N32` (`S = 2/4/8` slices, `8`/`16` beats/slice), confirming zero D-credit bubbles (`e_0 + 14 < e_0 + 16` SIM, `e_0 + 22 < e_0 + 32` U250), single-cycle `128 B` slice writes with zero multi-round partial writes, `valid_q[3:0][511:0]` per-row-group isolation, and bit-exact identical-binary `mhartid`-partitioned `M32N64`.
-3. **Banked SMEM and 64-bit memory hierarchy.** Test `32`-bank `64 KiB` SMEM addressing (`bank = off[6:2]`, `row = off[15:7]`, `group = off[6:4]`), `TC > DXA > LSU` arbitration priority, 1-cycle broadcast/non-conflicting LSU vs bank-conflict replay, `FENCE.ASYNC.SMEM` and `FENCE.GMEM`, full 64-bit addressing across pipelined `8`-burst `DXA` transfers, non-blocking `16`-MSHR Cluster L2 at `64 B/cycle`, and U250 `512-bit AXI4` `DDR[0]` read/write ID pipelining.
-4. **Cross-engine overlap and hazard interlocks.** Exercise concurrent 3-way **`DXA(t+1) + MMA(t) + LD16/ST16(t-1)`** execution under SMEM bank contention, verify `LD16`/`ST16`/`READ` overlapping live `MMA` on disjoint `(rg, col)` ranges, and verify `win_freg_busy[wid][15:0]` stalls only conflicting `f0..f15` instructions in the issuing warp while sibling warps and independent registers run uninterrupted.
+3. **Banked SMEM and 64-bit memory hierarchy.** Test `32`-bank `64 KiB` SMEM addressing (`bank = off[6:2]`, `row = off[15:7]`, `group = off[6:4]`), `TC > TMA > LSU` arbitration priority, 1-cycle broadcast/non-conflicting LSU vs bank-conflict replay, `FENCE.ASYNC.SMEM` and `FENCE.GMEM`, full 64-bit addressing across pipelined `8`-burst `TMA` transfers, non-blocking `16`-MSHR Cluster L2 at `64 B/cycle`, and U250 `512-bit AXI4` `DDR[0]` read/write ID pipelining.
+4. **Cross-engine overlap and hazard interlocks.** Exercise concurrent 3-way **`TMA(t+1) + MMA(t) + LD16/ST16(t-1)`** execution under SMEM bank contention, verify `LD16`/`ST16`/`READ` overlapping live `MMA` on disjoint `(rg, col)` ranges, and verify `win_freg_busy[wid][15:0]` stalls only conflicting `f0..f15` instructions in the issuing warp while sibling warps and independent registers run uninterrupted.
 5. **Slice timing, queue backpressure, and dependency tracking.** Confirm the exact `e`, `e+1`, `e+5`, `e+6`, `e+7`, `e+9`, `e+10`, `e+11` progression, back-to-back `e + 1` cross-MMA issue, 4-record MMA queue saturation with `e + 11` fifth-command admission, `(rg, cb)` ACK dependency eligibility at `e_ack + 1` for TMEM A / old C vs full-drain for overlapping scales, and FIFO write order under stalled bank ACKs.
 6. **Commit tracking and 16-slot barriers.** Verify the shared eight-record tracker with per-warp snapshots, parallel delivery and rejection when all arrivals are reserved. Stall one bank and check completion order in the integrated engine. Inject younger-first completions only at the tracker unit boundary. Exercise early `COMPLETE_TX`, reserving the last representable bytes, simultaneous completion and issue, and `BAR_INIT` with a bound command still queued. Test `PHASE_TEST` against `PHASE_WAIT` on a flip edge. Delay the wait response past a wake one edge after parking and check for exactly one retirement.
 7. **Cluster isolation and U250 synthesis.** Run multi-core workloads on both 4-core SIM and 2-core U250 with distinct DDR images and matching local slot IDs, verify independent peer CTA release/relaunch, check U250 XDMA `4_1` `@ 50 MHz` SLR0 `DDR[0]` placement and actual SMEM, TMEM and I-RAM primitive packing per [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up), and run the [E12 CSA kernel replays](../../experiments/level3-rtl/e12-kernel-performance/README.md#paired-operator-replays) and [E14 XRT validation](../../experiments/level3-rtl/e14-fpga/README.md#synthesizable-instrumentation-acceptance-and-measurement).

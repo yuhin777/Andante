@@ -81,20 +81,20 @@ def read_tmem(column, rd):
     return r(0x5b, rd, column, 0, 3)
 
 
-def dxa_desc(status, global_base, cfg):
+def tma_desc(status, global_base, cfg):
     return r(0x5b, status, global_base, cfg, 4, 0)
 
 
-def dxa_issue(status, cfg, elem_coord):
+def tma_issue(status, cfg, elem_coord):
     return r(0x5b, status, cfg, elem_coord, 5, 0)
 
 
-def dxa_desc_cfg(slot, elem_log2, tile_lines, total_bursts):
+def tma_desc_cfg(slot, elem_log2, tile_lines, total_bursts):
     return ((slot & 7) | ((elem_log2 & 3) << 3) |
             ((tile_lines & 0x3ff) << 5) | ((total_bursts & 0x1ffff) << 15))
 
 
-def dxa_issue_cfg(local_dst, desc_slot, has_bar=False, bar_slot=0):
+def tma_issue_cfg(local_dst, desc_slot, has_bar=False, bar_slot=0):
     return ((local_dst & 0xffff) | ((desc_slot & 7) << 16) |
             ((bar_slot & 7) << 19) | ((1 << 22) if has_bar else 0))
 
@@ -626,53 +626,53 @@ class Program:
         self.emit(read_tmem(0, 12), "fresh_read")
         self.emit(END_WARP, "end2")
 
-    def dxa(self):
+    def tma(self):
         from panel_dma import LOCAL, SOURCES
 
         self.start_tile()
         for reg, address in zip((22, 23, 24), SOURCES):
             self.li(reg, address)
 
-        # Rejections: unprogrammed slot 7, bad DXA_DESC fields, bad coords, unbound inline bar.
-        self.li(10, dxa_issue_cfg(0, 7))
-        self.emit(dxa_issue(20, 10, 0), "invalid_dxa_unprog")
+        # Rejections: unprogrammed slot 7, bad TMA_DESC fields, bad coords, unbound inline bar.
+        self.li(10, tma_issue_cfg(0, 7))
+        self.emit(tma_issue(20, 10, 0), "invalid_tma_unprog")
         self.li(11, SOURCES[0] + 32)
-        self.li(12, dxa_desc_cfg(7, 2, 8, 16))
-        self.emit(dxa_desc(20, 11, 12), "invalid_dxa_desc_align")
-        self.li(12, dxa_desc_cfg(7, 2, 0, 16))
-        self.emit(dxa_desc(20, 22, 12), "invalid_dxa_desc_zero")
-        self.li(12, dxa_desc_cfg(7, 2, 8, 15))
-        self.emit(dxa_desc(20, 22, 12), "invalid_dxa_desc_bursts")
+        self.li(12, tma_desc_cfg(7, 2, 8, 16))
+        self.emit(tma_desc(20, 11, 12), "invalid_tma_desc_align")
+        self.li(12, tma_desc_cfg(7, 2, 0, 16))
+        self.emit(tma_desc(20, 22, 12), "invalid_tma_desc_zero")
+        self.li(12, tma_desc_cfg(7, 2, 8, 15))
+        self.emit(tma_desc(20, 22, 12), "invalid_tma_desc_bursts")
 
         # Program descriptors across all four element sizes (4B, 2B, 1B, 8B):
         # slot 0 = 8-line A-only (panel 2), slot 1 = 16-line B-only (panel 0),
         # slot 2 = 24-line full panel (panel 1), slot 3 = 16-line B-only (panel 2).
-        self.li(12, dxa_desc_cfg(0, 2, 8, 48))
-        self.emit(dxa_desc(20, 24, 12), "dxa_desc0")
-        self.li(12, dxa_desc_cfg(1, 1, 16, 48))
-        self.emit(dxa_desc(20, 22, 12), "dxa_desc1")
-        self.li(12, dxa_desc_cfg(2, 0, 24, 48))
-        self.emit(dxa_desc(20, 23, 12), "dxa_desc2")
-        self.li(12, dxa_desc_cfg(3, 3, 16, 48))
-        self.emit(dxa_desc(20, 24, 12), "dxa_desc3")
+        self.li(12, tma_desc_cfg(0, 2, 8, 48))
+        self.emit(tma_desc(20, 24, 12), "tma_desc0")
+        self.li(12, tma_desc_cfg(1, 1, 16, 48))
+        self.emit(tma_desc(20, 22, 12), "tma_desc1")
+        self.li(12, tma_desc_cfg(2, 0, 24, 48))
+        self.emit(tma_desc(20, 23, 12), "tma_desc2")
+        self.li(12, tma_desc_cfg(3, 3, 16, 48))
+        self.emit(tma_desc(20, 24, 12), "tma_desc3")
 
-        self.li(10, dxa_issue_cfg(0, 0))
+        self.li(10, tma_issue_cfg(0, 0))
         self.li(11, 1)
-        self.emit(dxa_issue(20, 10, 11), "invalid_dxa_coord_align")
+        self.emit(tma_issue(20, 10, 11), "invalid_tma_coord_align")
         self.li(11, 528)  # 528 * 4 + 1024 = 3136 > 3072
-        self.emit(dxa_issue(20, 10, 11), "invalid_dxa_coord_oob")
-        self.li(10, dxa_issue_cfg(0, 0, has_bar=True, bar_slot=5))
-        self.emit(dxa_issue(20, 10, 0), "invalid_dxa_inline_bar")
+        self.emit(tma_issue(20, 10, 11), "invalid_tma_coord_oob")
+        self.li(10, tma_issue_cfg(0, 0, has_bar=True, bar_slot=5))
+        self.emit(tma_issue(20, 10, 0), "invalid_tma_inline_bar")
 
         # Transfer 1: 16-line B-only of panel 0 to scratch 1024..3071 (slot 1, elem_coord=512),
         # overlapped with 8 disjoint OP_STORE writes for panel 0 A lines 0..7.
         self.li(10, 0)
         self.li(11, 1)
-        self.emit(phase_expect(20, 10, 11), "dxa1_expect")
-        self.emit(phase_arrive(25, 10, 11), "dxa1_arrive")
-        self.li(10, dxa_issue_cfg(1024, 1, has_bar=True, bar_slot=0))
+        self.emit(phase_expect(20, 10, 11), "tma1_expect")
+        self.emit(phase_arrive(25, 10, 11), "tma1_arrive")
+        self.li(10, tma_issue_cfg(1024, 1, has_bar=True, bar_slot=0))
         self.li(11, 512)
-        self.emit(dxa_issue(20, 10, 11), "dxa1_issue")
+        self.emit(tma_issue(20, 10, 11), "tma1_issue")
         # Write panel 0 A (lines 0..7) via disjoint OP_STORE while slot 1 copies B (lines 8..23).
         self.li(4, 0x3f80)
         self.emit(imm(5, 3, 1, 1))
@@ -684,58 +684,58 @@ class Program:
             self.emit(imm(6, 15, 2))
             self.emit(imm(6, 6, 16, 1))
             self.emit(r(0x33, 7, 6, 15, 6))
-            self.emit(st_scratch(10, 7, 20), f"dxa1_store{line}")
+            self.emit(st_scratch(10, 7, 20), f"tma1_store{line}")
             if line + 1 < 8:
                 self.emit(imm(10, 10, 128))
                 self.emit(imm(16, 16, 4))
         self.li(10, 0)
-        self.emit(phase_wait(20, 10, 25), "dxa1_wait")
+        self.emit(phase_wait(20, 10, 25), "tma1_wait")
 
         # Transfer 2: 24-line full panel 1 to LOCAL[1] (4096), overlapped with MMA0 on panel 0.
         self.li(10, 1)
         self.li(11, 1)
-        self.emit(phase_expect(20, 10, 11), "dxa2_expect")
-        self.emit(phase_arrive(25, 10, 11), "dxa2_arrive")
-        self.li(10, dxa_issue_cfg(LOCAL[1], 2, has_bar=True, bar_slot=1))
-        self.emit(dxa_issue(20, 10, 0), "dxa2_issue")
+        self.emit(phase_expect(20, 10, 11), "tma2_expect")
+        self.emit(phase_arrive(25, 10, 11), "tma2_arrive")
+        self.li(10, tma_issue_cfg(LOCAL[1], 2, has_bar=True, bar_slot=1))
+        self.emit(tma_issue(20, 10, 0), "tma2_issue")
         self.li(26, 1024)
-        self.emit(mma(0, 26, 21), "dxa_mma0")
+        self.emit(mma(0, 26, 21), "tma_mma0")
         self.li(10, 1)
-        self.emit(phase_wait(20, 10, 25), "dxa2_wait")
+        self.emit(phase_wait(20, 10, 25), "tma2_wait")
 
         # Transfer 3: 8-line A-only of panel 2 to 0..1023, overlapped with MMA1 on panel 1.
         self.li(10, 2)
         self.li(11, 1)
-        self.emit(phase_expect(20, 10, 11), "dxa3_expect")
-        self.emit(phase_arrive(25, 10, 11), "dxa3_arrive")
-        self.li(10, dxa_issue_cfg(0, 0, has_bar=True, bar_slot=2))
-        self.emit(dxa_issue(20, 10, 0), "dxa3_issue")
+        self.emit(phase_expect(20, 10, 11), "tma3_expect")
+        self.emit(phase_arrive(25, 10, 11), "tma3_arrive")
+        self.li(10, tma_issue_cfg(0, 0, has_bar=True, bar_slot=2))
+        self.emit(tma_issue(20, 10, 0), "tma3_issue")
         self.li(27, LOCAL[1])
         self.li(19, (1 << 31) | (LOCAL[1] + 1024))
-        self.emit(mma(27, 19, 21), "dxa_mma1")
+        self.emit(mma(27, 19, 21), "tma_mma1")
         self.li(10, 2)
-        self.emit(phase_wait(20, 10, 25), "dxa3_wait")
+        self.emit(phase_wait(20, 10, 25), "tma3_wait")
 
         # Transfer 4: 16-line B-only of panel 2 to 1024..3071 (slot 3, elem_coord=128), then MMA2.
         self.li(10, 3)
         self.li(11, 1)
-        self.emit(phase_expect(20, 10, 11), "dxa4_expect")
-        self.emit(phase_arrive(25, 10, 11), "dxa4_arrive")
-        self.li(10, dxa_issue_cfg(1024, 3, has_bar=True, bar_slot=3))
+        self.emit(phase_expect(20, 10, 11), "tma4_expect")
+        self.emit(phase_arrive(25, 10, 11), "tma4_arrive")
+        self.li(10, tma_issue_cfg(1024, 3, has_bar=True, bar_slot=3))
         self.li(11, 128)
-        self.emit(dxa_issue(20, 10, 11), "dxa4_issue")
+        self.emit(tma_issue(20, 10, 11), "tma4_issue")
         self.li(10, 3)
-        self.emit(phase_wait(20, 10, 25), "dxa4_wait")
+        self.emit(phase_wait(20, 10, 25), "tma4_wait")
         self.li(19, (1 << 31) | 1024)
-        self.emit(mma(0, 19, 21), "dxa_mma2")
-        self.emit(wait_mma(20), "dxa_final_wait")
-        self.read_tile("dxa_sum")
+        self.emit(mma(0, 19, 21), "tma_mma2")
+        self.emit(wait_mma(20), "tma_final_wait")
+        self.read_tile("tma_sum")
 
-        # Back-to-back DXA_ISSUE_1D probes CPHOLD on req_op == 5 and END drain.
-        self.li(10, dxa_issue_cfg(8192, 0))
-        self.emit(dxa_issue(20, 10, 0), "dxa_probe1")
-        self.li(10, dxa_issue_cfg(9216, 0))
-        self.emit(dxa_issue(20, 10, 0), "dxa_probe2")
+        # Back-to-back TMA_ISSUE_1D probes CPHOLD on req_op == 5 and END drain.
+        self.li(10, tma_issue_cfg(8192, 0))
+        self.emit(tma_issue(20, 10, 0), "tma_probe1")
+        self.li(10, tma_issue_cfg(9216, 0))
+        self.emit(tma_issue(20, 10, 0), "tma_probe2")
         self.emit(END_WARP, "end")
 
         self.emit(START_WARP, "start2")
@@ -984,8 +984,8 @@ class Program:
             targets[label] = len(self.words)
 
         branch(2, 0, 1, "all_arrive")
-        self.li(10, dxa_desc_cfg(0, 2, 24, 48))
-        self.emit(dxa_desc(20, 8, 10), "dxa_cfg")
+        self.li(10, tma_desc_cfg(0, 2, 24, 48))
+        self.emit(tma_desc(20, 8, 10), "tma_cfg")
         self.emit(phase_expect(20, 0, 5), "expect_pair")
         mark("all_arrive")
         self.emit(phase_arrive(6, 0, 4), "arrive_pair")
@@ -993,8 +993,8 @@ class Program:
         self.emit(imm(7, 0, 0))
         for _ in range(64):
             self.emit(imm(7, 7, 1))
-        self.li(10, dxa_issue_cfg(0, 0, has_bar=True, bar_slot=0))
-        self.emit(dxa_issue(20, 10, 0), "bound_copy")
+        self.li(10, tma_issue_cfg(0, 0, has_bar=True, bar_slot=0))
+        self.emit(tma_issue(20, 10, 0), "bound_copy")
         self.emit(wait_copy(20), "copy_wait")
         self.emit(phase_bind(20, 0), "bind_mma")
         self.emit(mma(0, 9, 21), "bound_mma")
@@ -1048,7 +1048,7 @@ def main():
     parser.add_argument(
         "mode",
         choices=("attention-arithmetic", "fma-zero", "integrated", "cross-k",
-                 "queue", "d-base", "window", "mx", "dma", "dxa", "tmem-a",
+                 "queue", "d-base", "window", "mx", "dma", "tma", "tmem-a",
                  "shuffle", "barrier"),
     )
     parser.add_argument("out", type=Path)
@@ -1068,8 +1068,8 @@ def main():
         program.mxfp4()
     elif args.mode == "dma":
         program.panel_copy()
-    elif args.mode == "dxa":
-        program.dxa()
+    elif args.mode == "tma":
+        program.tma()
     elif args.mode == "tmem-a":
         program.tmem_a()
     elif args.mode == "shuffle":
@@ -1082,7 +1082,7 @@ def main():
         program.attention_arithmetic()
     program.finish()
     args.out.mkdir(parents=True, exist_ok=True)
-    if args.mode in ("dma", "dxa", "barrier"):
+    if args.mode in ("dma", "tma", "barrier"):
         from panel_dma import write_dram
         write_dram(args.out / "dram.hex")
     (args.out / "kernel.hex").write_text("".join(f"{w:08x}\n" for w in program.words))
