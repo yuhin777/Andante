@@ -6,6 +6,163 @@ Keep Xilinx U250 build configurations, board-run instructions, and readback anal
 
 Report output checks, board cycles, post-route frequency, runtime, and resource use. Identify the configuration corresponding to each bitstream.
 
+## Two-core native and folded flow
+
+Use the same 50 MHz kernel, user-managed XRT interface and DDR[0] bank in
+both builds. The hardware entry point fixes revision 1 off. Each build uses
+the production RTL list, two eight-lane cores, two paired dot units per
+core, a 128 KiB shared L2 and a 64-byte AXI port. Only the folded image
+includes the two Indexers.
+
+### Implementation and memory inference
+
+Run from the repository root. Use the [baseline Vortex setup](../../../integration/openbpu4/baseline/README.md)
+and a new scratch path on a case-sensitive Linux filesystem. For physical
+runs use the U250 XDMA 4_1 202210_1 platform, Vivado/Vitis 2023.2 and XRT
+2.16.204 on ICT server 32. Set up the tool environments, platform path
+and license before running. Keep all products outside the source tree.
+
+```bash
+e=experiments/level3-rtl/e14-fpga
+d=$(mktemp -d)
+python3 -B "$e/test_check_reports.py"
+
+"$e/physical.sh" native ooc "$d/native-ooc"
+"$e/physical.sh" native default "$d/native"
+
+# First generate this RTL transcript on the simulation host and copy it over.
+"$e/binding.sh" rtl "$d/reference"
+"$e/physical.sh" engine ooc "$d/engine"
+"$e/binding.sh" mapped "$d/mapped" "$d/engine" "$d/reference/engine.trace"
+
+"$e/physical.sh" folded ooc "$d/folded-ooc"
+"$e/physical.sh" folded default "$d/integrated"
+```
+
+The [OOC flow](../../../integration/openbpu4/baseline/u250/ooc.tcl) runs
+synthesis for the wrappers. The engine also runs placement and routing.
+Only OOC uses a modelled clock source and zero external I/O delays. Recheck
+the BUFGCE site if the platform changes. The script checks all data and
+reset inputs, all outputs, register clocks, and setup, hold and pulse
+coverage. Inspect the [verbose timing checks](https://docs.amd.com/r/2023.2-English/ug835-vivado-tcl-commands/check_timing)
+and the individual unconstrained pins before accepting a run. A missing
+shell delay needs investigation even if the kernel has positive slack.
+Keep the platform XDC intact. Do not apply OOC boundary delays to the shell.
+
+Inspect the hierarchy, [RAM mapping](https://docs.amd.com/r/2023.2-English/ug835-vivado-tcl-commands/report_ram_utilization)
+and primitives for Q slices, metadata, candidate banks, masks, K slots,
+shared memories, I-RAM and DSP usage. The mapped replay
+compares the post-synthesis functional netlist against RTL under the same
+deterministic request, reply and write stalls. It checks clear and restart,
+read addresses, all winning IDs, reordered write completion, same-edge
+acceptance and retirement, and final drain on a two-row H32,
+D128, K512 scan with a nonterminal merge. Use routed STA for timing.
+
+The default Vitis link retains the baseline L2 placement hint. If placement
+shows local congestion, repeat with the same inputs and replace `default`
+with `split` in new directories. The optional [split trial](../../../integration/openbpu4/baseline/u250/split.tcl)
+checks the existing DFX hierarchy and proposes core 0 and L2 in SLR0,
+core 1 in SLR2. Inspect pre-placement child Pblock reports for headroom,
+including LUTRAM sites. Check placed utilization by core and SLR to see
+whether the placer followed the hints. Compare crossings, directional
+congestion, fanout and critical paths with the default link. Preserve each
+checkpoint, report and failing log.
+
+The linked reports live under `u250_ip/reports` in the build directory,
+one level deeper under `folded/` for the integrated image. Review the
+fixed 20 ns clock at the ULP and CU pins, the clock on both cores, the
+separate 4 ns PCIe paths, DFX checks, [route status](https://docs.amd.com/r/2023.2-English/ug835-vivado-tcl-commands/report_route_status)
+and global slacks. A hook failure leaves a diagnostic and blocks acceptance.
+Require a successful link, passing final reports and matching image hashes.
+The Vitis connection summary and packaged metadata must agree on the fixed
+clock. The scalable clock table alone cannot establish the CU frequency.
+
+### Driver regression
+
+Use the [two-request E12 replay](../e12-kernel-performance/folded/) with
+four rows per request, H64, D128, K512 and eight attention heads. Point
+`pair` to its completed directory containing `build/` and `out/`.
+Use the same E12 source revision and RV64 toolchain that produced the pair.
+For the frozen replay, use the E12 scripts and models from `1db6328`.
+The stage script rechecks hashes and reruns the numerical checker on
+the archived RTL samples. It copies the initial image, code and host-side
+DDR reference into a bundle. Keep the traces and expected output on the
+host. The board path has no private score or SMEM tap.
+
+```bash
+f=experiments/level3-rtl/e12-kernel-performance/folded
+"$e/host/build.sh" "$d/pins" "$pair/build"
+"$d/pins/pins1" probes "$d/pins"
+for n in 24576 49152; do
+    WORKERS=2 OPT_PACK=1 OPT_TOPK=1 "$f/build.sh" "$d/input$n" "$n"
+    "$e/host/stage.sh" "$n" "$d/input$n" "$pair/out" "$d/bundle$n"
+    (cd "$d/bundle$n" && sha256sum -c SHA256SUMS)
+    "$d/pins/pins0" native "$d/bundle$n" "$d/native$n.bin"
+    for mode in idle serial mixed; do
+        "$d/pins/pins1" "$mode" "$d/bundle$n" "$d/$mode$n.bin"
+    done
+done
+```
+
+The pins transport uses one outstanding read and write each, stalls the
+two write channels independently, checks every preload beat and watches
+for outstanding responses at completion. Use it for driver correctness.
+The E12 memory model and the physical DDR controller have different service
+conditions. The directed folded probe checks ties at the K512 cutoff,
+an additional candidate region, two submitting harts at K2048, irregular
+row lengths, missing submissions, numerical faults, timeout, drain and
+restart. Each successful test checks the complete 32 MiB image, including
+guard bytes. Full CSA checks cover DDR-visible ID lists, attention and LSE.
+Native lists in SMEM, folded intermediate scores and simultaneous internal
+issues require the E12 RTL probes.
+
+### U250 execution
+
+Build the host with a C++17 compiler, XRT development files, libuuid headers
+and the same RV64 compiler. Use a fresh directory and verify the image and
+bundle hashes at the destination. Identify the user PF with `xbutil examine`.
+Check the site reservation, user processes, memory allocations, KDS contexts
+and pending commands. Avoid programming any occupied or ambiguous device.
+
+```bash
+"$e/host/build.sh" "$d/xrt"
+xbutil examine
+xbutil examine --device "$bdf" --report all
+pf="/sys/bus/pci/devices/$bdf"
+cat "$pf/kdsstat" "$pf/memstat"
+for node in "$pf"/drm/renderD*; do fuser -v "/dev/dri/$(basename "$node")"; done
+```
+
+The commands below program the device. Use only after verifying exclusive
+availability, the matching 4_1 shell, the passing routed images and the
+intended canonical BDF. The host checks interface UUID, bank and active
+contexts before loading. Recheck availability between invocations. Never
+force a reset or unload another user's context.
+
+```bash
+native="$d/native/u250_ip/openbpu4.xclbin"
+folded="$d/integrated/folded/u250_ip/openbpu4.xclbin"
+"$d/xrt/board" probes "$d/xrt" "$bdf" "$folded"
+for n in 24576 49152; do
+    (cd "$d/bundle$n" && sha256sum -c SHA256SUMS)
+    "$d/xrt/board" native "$d/bundle$n" "$d/hw-native$n.bin" "$bdf" "$native"
+    for mode in idle serial mixed; do
+        "$d/xrt/board" "$mode" "$d/bundle$n" "$d/hw-$mode$n.bin" "$bdf" "$folded"
+    done
+done
+```
+
+Archive stdout, stderr, image UUIDs, complete dumps, independent clock
+readback and timestamped idle and load power samples. The elapsed CSR
+covers execution through drain. Program upload, I-RAM preload, host gaps
+and PCIe are outside that counter. Report start-to-idle wall time and
+both transfer directions separately. The folded L2 byte counters count
+whole accepted data beats and exclude instruction preload. The native
+image needs separate traffic instrumentation for write bytes. Report
+execution time from cycles only with an independently verified clock.
+Integrate board power over the stated interval only when the sampling
+rate and workload duration support the measurement.
+
 ## OpenBPU4 bring-up
 
 This section specifies the U250 FPGA wrapper, memory architecture, synthesizable instrumentation, acceptance tests, and measurement methodology for the 2-core, 8-lane, `P = 2` (`2 K16 + 2 K64` per core) OpenBPU4 baseline defined in the [two-core U250 baseline configuration](../../../doc/openbpu4/proposal.md#1-two-core-and-four-core-clusters), [instruction interface](../../../doc/openbpu4/supported_instructions.md), and [RTL module specifications](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#module-index). The [U250 build target](../../../integration/openbpu4/baseline/u250/build.sh) requests a platform link. RTL acceptance alone makes no claim about board operation.
