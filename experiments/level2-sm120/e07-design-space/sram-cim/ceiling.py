@@ -192,6 +192,12 @@ def traffic_shares(profile, label):
     return key_share, kv_share
 
 
+def external_bytes(counts, key_share, kv_share):
+    """Apply locality only to K and KV. Keep the two client offers separate."""
+    return (counts["scan_offer_bytes"] - (1 - key_share) * counts["key_bytes"],
+            counts["consumer_offer_bytes"] - (1 - kv_share) * counts["kv_bytes"])
+
+
 def preparation_bytes(board, setup_us):
     return setup_us * .50 * board.dram_gbps * 1000
 
@@ -225,8 +231,7 @@ def study(inputs, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASE
                                     if (d["name"], d["length"]) == (name, length)]
                 scan = counts["scan_offer_bytes"]
                 gather = counts["consumer_offer_bytes"]
-                scan_ext = scan - (1 - key_share) * counts["key_bytes"]
-                gather_ext = gather - (1 - kv_share) * counts["kv_bytes"]
+                scan_ext, gather_ext = external_bytes(counts, key_share, kv_share)
                 link = board.l2_gbps * 1000
                 dram = board.dram_gbps * 1000
                 for d in inputs_at_length:

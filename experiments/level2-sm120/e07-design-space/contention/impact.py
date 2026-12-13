@@ -58,6 +58,14 @@ def shapes(board, scores):
     return ceiling.group_counts(scores, profiles=PROFILES, lengths=(LENGTH,), replay=replay), diagnostics
 
 
+def check_traffic(counts, reference):
+    """The aggregate memory floor cannot detect bytes shifted between clients."""
+    scan, gather = ceiling.external_bytes(counts, reference["key_share"], reference["kv_share"])
+    if (reference["key_bytes"] != counts["key_bytes"] or reference["kv_bytes"] != counts["kv_bytes"]
+            or reference["scan_ext"] != scan or reference["gather_ext"] != gather):
+        raise ValueError("Selected scan or consumer traffic differs from the replay")
+
+
 def run_case(engine, board, shape, service_row, reference, scenario, params):
     name, offset = service_row["name"], service_row["offset"]
     profile = CIM_PROFILES[name]
@@ -179,12 +187,13 @@ def main():
     details, offsets = [], []
     for key in KEYS:
         name, offset = key
+        shape = shapes_by_profile[name, LENGTH]
+        check_traffic(shape[1], refs[key])
         cases = {}
         for scenario in ("nominal", "ideal", "evidence", "evidence_no_k", "adverse", "adverse_no_k"):
             params = {} if scenario in ("nominal", "ideal") else settings[
                 CIM_PROFILES[name].heads, scenario.removesuffix("_no_k")]
-            cases[scenario] = run_case(args.engine, board, shapes_by_profile[name, LENGTH],
-                                       services[key], refs[key], scenario, params)
+            cases[scenario] = run_case(args.engine, board, shape, services[key], refs[key], scenario, params)
         details.extend(cases.values())
         offsets.append(paired(cases))
         print(f"Checked {name} {offset}", flush=True)

@@ -13,9 +13,13 @@ Use the archived service JSON and checked score stream from the
 scored JSON files from the [E4 paired study](../../e04-validation/rtx5090/indexer/contention.md#paired-replays)
 with the publication network. H64 needs `random` and `sync`. H32 needs `random`
 and `private`. Each needs its own matched solo, joint and Q85 controls in the
-format emitted by `study.py`. No forecast, packet replay or new hardware samples
-are required. Use the existing nine-row nominal schedule and per-offset report
-as independent references.
+format emitted by `study.py`. Keep the capture, observer and timing reference
+fixed within each pair. The importer checks their identities, the held Q1
+grid and the native and simulated Q85 output hashes against the control.
+No forecast, packet replay or new hardware samples are required. Use the
+existing nine-row nominal schedule and per-offset report as independent
+references. The replay checks each client's external bytes separately because
+moving bytes between clients can preserve the aggregate bandwidth floor.
 
 Run from the checkout root on the RTX 5080 host with Python 3.10+, Make and a
 C++17 compiler. Set `RUN` to a new output directory, `INPUTS` to the service JSON,
@@ -102,6 +106,17 @@ scaling and saturation at the observed producer count are assumptions.
 The native service combines mapping and attention. E7 has no finer boundary.
 Short waits may be transient, and other phases, multiple owners and skewed
 tails may behave differently. No claim separates fabric costs by component.
+
+The CTA waves in v4 are an equivalent distribution of the measured service.
+The [E5 Kimi path](../../e05-operator/prefill/native/dispatch.py) runs three
+sequential 32-head calls with layout copies. At one CTA per SM, three separate
+grids would have three partial waves. The equivalent grid has only one.
+Keep the measured aggregate duration, including those copies, exactly once.
+The traffic proxy omits separate copy traffic. Neither the Kimi dispatch nor
+ERNIE's two-dimensional grid establishes the [proposed adjacent head groups](../../../../doc/andante-sm120/programming-model.md#from-ready-tiles-to-native-attention)
+or their KV reuse. Report the [cold, all-pass and clock controls](../README.md#scheduling-and-traffic-assumptions)
+alongside C and D. Both sensitivities retain nominal locality and exclude
+additional stalls during preparation or isolated K service.
 
 ### Read the outputs
 

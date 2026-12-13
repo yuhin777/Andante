@@ -13,12 +13,18 @@ def pair(data, heads, variant):
     obs = data["comparisons"][variant]["observed"]
     if (heads, variant) not in ((64, "random"), (64, "sync"), (32, "random"), (32, "private")):
         raise ValueError("Unexpected E4 condition")
+    identity = ("board_sha256", "app_sha256", "runtime_sha256", "observer_sha256",
+                "manifest_sha256", "blocks_sha256")
     for case, mode, study in ((a, "off85", "uniform"), (d, solo, variant), (j, joint, variant)):
         if (case["case"] != mode or case["study"] != study or "ANDANTE_NETWORK" in case["switches"]
                 or not case["numerics_pass"] or not case["launcher_pass"]
                 or case["clock_domains_mhz"] != "2895:2895:2317:13801"
-                or any(case[k] != a[k] for k in ("board_sha256", "app_sha256", "runtime_sha256"))):
+                or any(case[k] != a[k] for k in identity)):
             raise ValueError("Mismatched E4 inputs or failed launch")
+    # D holds a Q1 grid. Only A and J have the same Q85 outputs.
+    outputs = ("bf16_sha256", "lse_sha256", "native_bf16_sha256", "native_lse_sha256")
+    if d["ctas"] != 2 or any(j[k] != a[k] for k in outputs):
+        raise ValueError("Mismatched E4 grid or Q85 output identity")
     origin = a["first_issue"]
     overlap = j["scan"]["cycles"]
     if (not a["timing"]["passed"] or a["ctas"] != j["ctas"] or a["ctas"] != 170

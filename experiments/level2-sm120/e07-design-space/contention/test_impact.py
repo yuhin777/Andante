@@ -7,10 +7,18 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from impact import CIM_PROFILES, group_traces, pair, paired, service, spans
+from impact import CIM_PROFILES, check_traffic, group_traces, pair, paired, service, spans
 
 
 class TestImpact(unittest.TestCase):
+    def test_external_bytes_per_client(self):
+        counts = dict(key_bytes=80, kv_bytes=160, scan_offer_bytes=88, consumer_offer_bytes=176)
+        row = dict(key_bytes=80, kv_bytes=160, key_share=.5, kv_share=.25, scan_ext=48, gather_ext=56)
+        check_traffic(counts, row)
+        # Same sum and link floor, different solo service and joint pressure.
+        with self.assertRaises(ValueError):
+            check_traffic(counts, dict(row, scan_ext=40, gather_ext=64))
+
     def test_selector_sampling(self):
         p = CIM_PROFILES["csa"]
         for drain, group, excess in ((False, 63, 496), (True, 62, 480)):
@@ -39,7 +47,9 @@ class TestImpact(unittest.TestCase):
                         last_gap_group=20)
             return dict(case=mode, study=variant, switches={}, numerics_pass=True, launcher_pass=True,
                         clock_domains_mhz="2895:2895:2317:13801", board_sha256="b", app_sha256="a",
-                        runtime_sha256="r", first_issue=span if mode == "D" else 0, ctas=170,
+                        runtime_sha256="r", observer_sha256="o", manifest_sha256="m", blocks_sha256="t",
+                        native_bf16_sha256="nb", native_lse_sha256="nl", bf16_sha256="b", lse_sha256="l",
+                        first_issue=span if mode == "D" else 0, ctas=2 if mode == "D" else 170,
                         sites=sites, scan=scan, active_cycles=202000 if mode == "J" else 200000,
                         timing=dict(passed=True))
 
@@ -56,6 +66,10 @@ class TestImpact(unittest.TestCase):
             self.assertAlmostEqual(result["signed_change"], (10 - wait) * 63.5 / 184320)
             self.assertAlmostEqual(result["extra_per_key_cycle"],
                                    (9 if name == "random" else 10) * 63.5 / 184320)
+            for field in ("observer_sha256", "manifest_sha256", "native_bf16_sha256", "lse_sha256"):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    cases = {**data["cases"], name+"-J": dict(j, **{field: "changed"})}
+                    pair(dict(data, cases=cases), 64, name)
             j["sites"][0]["returned"] -= 1
             with self.assertRaises(ValueError):
                 pair(data, 64, name)
@@ -74,16 +88,43 @@ class TestImpact(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("IMPACT_ENGINE"), "Set IMPACT_ENGINE to the compiled E7 engine")
 class TestSchedule(unittest.TestCase):
     def evaluate(self, settings, *, body="4 1 2 5 2", tile="10 1 50 160", prep="0 0",
-                 batch=2, cap=10, overlap=1, check=True):
-        record = (f"4 1 {batch} 1 4 1 {overlap} 0 1 4 {cap} {cap} 1 1 1 {prep} 1 1\n{tile}\n")
+                 batch=2, cap=10, overlap=1, check=True, sms=1, tiles=1, warm=0):
+        header = (f"4 {sms} {batch} {tiles} 4 1 {overlap} {warm} 1 4 {cap} {cap} "
+                  f"1 1 {tiles} {prep} {sms} 1\n")
+        record = header + (tile + "\n") * tiles
         with TemporaryDirectory() as d:
             plan, stats = Path(d) / "plan", Path(d) / "stats"
-            plan.write_text(f"{settings}\n{body}\n")
+            plan.write_text(settings + "\n" + (body + "\n") * tiles)
             proc = subprocess.run([os.environ["IMPACT_ENGINE"], "prefill", plan, stats],
                                   text=True, input=record, capture_output=True, check=check)
             if not check:
                 return proc.returncode
             return {**json.loads(proc.stdout), **json.loads(stats.read_text())}
+
+    def test_two_owners_and_partial_wave(self):
+        # Three new K spans start at 9 beside the first consumer. Two full
+        # waves cost 8 clocks at k=2. The last two CTAs leave k=5/3.
+        run = self.evaluate("0 0 1", batch=3, sms=3, tiles=2, body="2 1 6", tile="7 1 0 0")
+        for field, value in dict(first_consume=9, key_joint=34/3, multi=34/3, joint_sm=34,
+                                 key_sm=52, extra_sm=16, starts=6, last_ready=67/3, cycles=139/3).items():
+            self.assertAlmostEqual(run[field], value)
+
+    def test_warm_window(self):
+        # The first two grids retire at 28 and 44. Count only the next
+        # two grids and their concurrent scans, starting on the tap edge.
+        run = self.evaluate("0 0 0", warm=1, cap=100)
+        for field, value in dict(start_cycle=44, cycles=32, starts=2, attention=32,
+                                 body_joint=20, key_joint=8, key_sm=8).items():
+            self.assertEqual(run[field], value)
+
+    def test_attention_loss_saturates(self):
+        # Fill every SM twice. Only the second request's four useful K
+        # clocks intersect a grid. Extra sites cannot raise the loss above p.
+        run = self.evaluate("0 0.5 0", sms=170, tiles=170, tile="10 1 0 0")
+        self.assertEqual(run["above_reference"], 4)
+        self.assertEqual(run["joint_sm"], 4 * 170)
+        self.assertEqual(run["attention_extra"], 2)
+        self.assertEqual(run["cycles"], 46)
 
     def test_busy_link(self):
         # The second tile starts at 11, its first K span at 12, beside A.
