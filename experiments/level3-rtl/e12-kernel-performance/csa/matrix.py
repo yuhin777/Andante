@@ -12,6 +12,8 @@ from replay import sha
 from timing import analyze
 
 HERE = Path(__file__).resolve().parent
+# Four rows test launch latency. Eight reveal an interior gap. Reserve 32 for validation.
+BALANCE_ROWS = {"balance": (4,), "interval": (8,), "interval-check": (8, 32)}
 
 
 def inventory(build, output):
@@ -116,8 +118,9 @@ def trimmed_cases(suite):
 
 def selected(suite):
     """Calibration overlaps the edge and full groups. Keep their case definitions shared."""
-    if suite == "balance":
-        yield from one_batch(2, 4, 48)
+    if suite in BALANCE_ROWS:
+        for rows in BALANCE_ROWS[suite]:
+            yield from one_batch(2, rows, 48)
         return
     if suite in ("trimmed", "trimmed-4c"):
         yield from trimmed_cases(suite)
@@ -148,14 +151,19 @@ def check_calibration(data):
         raise ValueError("missing production comparison or holdout")
 
 
-def check_balance(data):
-    expected = {name for name, _ in selected("balance")}
-    if not data["build_inventory"] or {r["name"] for r in data["runs"]} != expected:
-        raise ValueError("balance requires three runs from one fresh matrix build")
-    comparisons = data["comparisons"]
-    if (sorted(c["metric"] for c in comparisons) != ["launch", "sparse"]
-            or any((c["cores"], c["history"], c["rows"], c["attn_batches"]) != (2, 49152, 4, 1)
-                   or set(c["anchors"].values()) != expected for c in comparisons)):
+def check_balance(data, suite="balance"):
+    expected = {name for name, _ in selected(suite)}
+    names = [r["name"] for r in data["runs"]]
+    if not data["build_inventory"] or len(names) != len(expected) or set(names) != expected:
+        raise ValueError(f"{suite} requires its matched runs from one fresh matrix build")
+    metrics = {(rows, kind) for rows in BALANCE_ROWS[suite] for kind in ("launch", "sparse")}
+    for c in data["comparisons"]:
+        key = c["rows"], c["metric"]
+        if (key not in metrics or (c["cores"], c["history"], c["attn_batches"]) != (2, 49152, 1)
+                or c["anchors"] != {a: name for a, (name, _) in zip("BSX", one_batch(2, c["rows"], 48))}):
+            raise ValueError("mismatched 48 Ki comparison")
+        metrics.remove(key)
+    if metrics:
         raise ValueError("missing matched 48 Ki comparison")
 
 
@@ -207,7 +215,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--suite", choices=("edge", "index", "full", "calibration", "all",
-                                            "trimmed", "trimmed-4c", "balance"), default="all")
+                                            "trimmed", "trimmed-4c", *BALANCE_ROWS), default="all")
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args()
     commands = []
@@ -227,8 +235,8 @@ def main():
     data = analyze(args.output)
     if args.suite == "calibration":
         check_calibration(data)
-    elif args.suite == "balance":
-        check_balance(data)
+    elif args.suite in BALANCE_ROWS:
+        check_balance(data, args.suite)
     elif args.suite == "trimmed":
         check_trimmed(data)
     elif args.suite == "trimmed-4c":
