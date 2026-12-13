@@ -15,9 +15,9 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
   input logic [7:0] commit_deliver_valid,
   input logic [7:0][3:0] commit_deliver_slot,
   input logic [15:0][3:0] commit_slot_count_i,
-  input logic dxa_complete_tx_valid,
-  input dxa_complete_tx_t dxa_complete_tx,
-  input logic [15:0] dxa_bar_slot_busy_i,
+  input logic tma_complete_tx_valid,
+  input tma_complete_tx_t tma_complete_tx,
+  input logic [15:0] tma_bar_slot_busy_i,
   output logic [15:0] bar_valid_o, bar_can_arrive_o,
   output logic [15:0][24:0] bar_tx_bytes_o,
   output logic [7:0] warp_waiting_o, warp_woke_o,
@@ -44,7 +44,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
   assign {op, wid, target, arg} = bar_router_req;
   assign warp_waiting_o = waiting_q;
   assign bar_drained_o = !(|waiting_q) && !(|commit_deliver_valid) &&
-                         !dxa_complete_tx_valid && !bar_router_req_valid && !(|idx_locked_o);
+                         !tma_complete_tx_valid && !bar_router_req_valid && !(|idx_locked_o);
   assign idx_waiter_wake_o = ENABLE_IDX && idx_arrive_valid && waiter[idx_arrive_slot] &&
                              phase_flip_o[idx_arrive_slot];
 
@@ -70,7 +70,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
       idx_claimable_o[s] = ENABLE_IDX && slot_q[s].valid &&
                            slot_q[s].initial_count == 8'd1 && slot_q[s].remaining == 8'd1 &&
                            slot_q[s].balance == 25'sd0 && commit_slot_count_i[s] == '0 &&
-                           !dxa_bar_slot_busy_i[s] && !waiter[s] && !idx_locked_o[s];
+                           !tma_bar_slot_busy_i[s] && !waiter[s] && !idx_locked_o[s];
       bar_can_arrive_o[s] = slot_q[s].valid && !idx_locked_o[s] &&
                             slot_q[s].remaining > {4'd0, commit_slot_count_i[s]};
     end
@@ -82,7 +82,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
           $signed({2'b00, arg});
     case (op)
       3'd0: legal = arg[23:8] == '0 && arg[7:0] != '0 && !waiter[target] &&
-                    !dxa_bar_slot_busy_i[target] && commit_slot_count_i[target] == '0;
+                    !tma_bar_slot_busy_i[target] && commit_slot_count_i[target] == '0;
       3'd1: legal = bar_valid_o[target] && sum <= 26'sd16777215;
       3'd2: legal = bar_can_arrive_o[target] && sum <= 26'sd16777215;
       3'd3: legal = bar_valid_o[target] && arg[23:1] == '0;
@@ -103,8 +103,8 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
       arrive = (apply_req && op == 3'd2) ||
                (ENABLE_IDX && idx_arrive_valid && idx_arrive_slot == 4'(s));
       credit = apply_req && (op == 3'd1 || op == 3'd2) ? $signed({2'b00, arg}) : 26'sd0;
-      debit = dxa_complete_tx_valid && dxa_complete_tx.bar_slot == 4'(s) ?
-              $signed({9'b0, dxa_complete_tx.bytes}) : 26'sd0;
+      debit = tma_complete_tx_valid && tma_complete_tx.bar_slot == 4'(s) ?
+              $signed({9'b0, tma_complete_tx.bytes}) : 26'sd0;
       balance = $signed({slot_q[s].balance[24], slot_q[s].balance}) + credit - debit;
       balance_next[s] = balance;
       if (apply_req && op == 3'd0) begin
@@ -175,7 +175,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
   end
   for (genvar s = 0; s < 16; s++) begin : gen_bounds
     assert property (@(posedge clk) disable iff (!rst_n) idx_locked_o[s] |->
-                     deliveries[s] == '0 && !(dxa_complete_tx_valid && dxa_complete_tx.bar_slot == 4'(s)) &&
+                     deliveries[s] == '0 && !(tma_complete_tx_valid && tma_complete_tx.bar_slot == 4'(s)) &&
                      !(bar_router_req_valid && legal && target == 4'(s) && op <= 3'd2));
     assert property (@(posedge clk) disable iff (!rst_n)
                      deliveries[s] <= commit_slot_count_i[s] &&
@@ -192,10 +192,10 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
                      slot_q[wait_slot_q[w]].parity == wait_phase_q[w]);
     assert property (@(posedge clk) disable iff (!rst_n) warp_woke_o[w] |=> !waiting_q[w]);
   end
-  assert property (@(posedge clk) disable iff (!rst_n) dxa_complete_tx_valid |->
-                   bar_valid_o[dxa_complete_tx.bar_slot] && dxa_bar_slot_busy_i[dxa_complete_tx.bar_slot]);
+  assert property (@(posedge clk) disable iff (!rst_n) tma_complete_tx_valid |->
+                   bar_valid_o[tma_complete_tx.bar_slot] && tma_bar_slot_busy_i[tma_complete_tx.bar_slot]);
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |->
-                   waiting_q == '0 && commit_slot_count_i == '0 && dxa_bar_slot_busy_i == '0 &&
+                   waiting_q == '0 && commit_slot_count_i == '0 && tma_bar_slot_busy_i == '0 &&
                    idx_locked_o == '0 && !(ENABLE_IDX && (idx_start_valid || idx_arrive_valid)));
 `endif
 endmodule

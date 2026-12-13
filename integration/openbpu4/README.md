@@ -13,7 +13,7 @@ When `OpenBPU4=true` is enabled (the sole `integrated` target of [build.sh](buil
 
 Custom-2 (`opcode 0x5b`) R-type instructions decode as `InstrR` across all 32 lanes, consuming the low 32 bits of each RV64 integer register (or `f0..f15` directly for x16 TMEM windows) and zero-extending each 32-bit integer result into `rd`. Operations with `funct7 = 0` and `funct7 = 1` route to [openbpu4_tc](../../rtl/openbpu4/openbpu4_tc.sv) (`req_op = {instr[25], funct3}`), require all 32 lanes active (`&req_mask`) and uniform control operands, and return `0xffffffff` in every active lane on rejection. Operations with `funct7 = 2` execute in one cycle inside `ALU_SIMT`. [C inline assembly wrappers](include/openbpu4.h)
 
-### `funct7 = 0`: Scratchpad, MMA, 1D DXA, and direct `f0..f15` TMEM windows
+### `funct7 = 0`: Scratchpad, MMA, 1D TMA, and direct `f0..f15` TMEM windows
 
 | funct3 | Operation | rs1 | rs2 | rd in each lane |
 | --- | --- | --- | --- | --- |
@@ -21,8 +21,8 @@ Custom-2 (`opcode 0x5b`) R-type instructions decode as `InstrR` across all 32 la
 | 1 | `OP_MMA` — Launch tensor MMA | Packed A / D descriptor | Packed B / mode descriptor | Admission status |
 | 2 | `OP_WAIT` — Wait for MMA completion | `x0` | `x0` | Status |
 | 3 | `OP_READ` — Read scalar TMEM column | Uniform written column `0..511` | `x0` | FP32 bits for this lane's row |
-| 4 | `OP_DXA_DESC` — Program 1D DXA slot | Uniform 64-byte-aligned `global_base` | Packed `{total_bursts, tile_lines, elem_log2, slot}` | Status |
-| 5 | `OP_DXA_ISSUE_1D` — Launch 1D DXA transfer | Packed `{has_bar, bar_slot, desc_slot, scratch_offset}` | Uniform 1D element coordinate `elem_coord` | Status |
+| 4 | `OP_TMA_DESC` — Program 1D TMA slot | Uniform 64-byte-aligned `global_base` | Packed `{total_bursts, tile_lines, elem_log2, slot}` | Status |
+| 5 | `OP_TMA_ISSUE_1D` — Launch 1D TMA transfer | Packed `{has_bar, bar_slot, desc_slot, scratch_offset}` | Uniform 1D element coordinate `elem_coord` | Status |
 | 6 | `OP_LD16` — Load x16 TMEM window into `f0..f15` | Uniform first column `0..496` | `x0` | Status (also writes `f0..f15`) |
 | 7 | `OP_ST16` — Store `f0..f15` into x16 TMEM window | Uniform first column `0..496` | `x0` | Status after bank ACKs |
 
@@ -31,7 +31,7 @@ Custom-2 (`opcode 0x5b`) R-type instructions decode as `InstrR` across all 32 la
 | funct3 | Operation | rs1 | rs2 | rd in each lane |
 | --- | --- | --- | --- | --- |
 | 0 | `OP_COPY` — Copy fixed 3,072-byte panel | Uniform 64B-aligned global address (`<= 0xffff_f400`) | Uniform 128B-aligned scratch offset (`<= 0x0000_f400`) | Status |
-| 1 | `OP_WAIT_COPY` — Wait for active copy/DXA | `x0` | `x0` | Status |
+| 1 | `OP_WAIT_COPY` — Wait for active copy/TMA | `x0` | `x0` | Status |
 | 2 | `OP_EXPECT` — Register phase event count | Uniform phase slot `0..7` | Uniform transaction count (`pending + count <= 32`) | Status |
 | 3 | `OP_ARRIVE` — Warp barrier arrival | Uniform phase slot `0..7` | Uniform participant count `1..4` | Pre-arrival phase bit (`0`/`1`) |
 | 4 | `OP_BIND` — Bind next launch to phase slot | Uniform phase slot `0..7` | `x0` (ignored) | Status |
@@ -63,7 +63,7 @@ In `ALU_SIMT` (`ALU.scala`), each lane `i` (`0..31`) computes `minLane = i & mas
 
 The backend holds two MMA records in acceptance order. A younger old-C or TMEM A read waits for the overlapping slice's write acknowledgements. Overlapping MXFP4 scales wait for all older write acknowledgements. A full queue can accept the next MMA on the cycle after the oldest completion transfers. A legal MMA or a malformed MMA with a valid binding can queue behind the first command. An unbound malformed MMA waits for backend drain. Descriptor programming, phase operations and a legal `OP_WAIT_COPY` can proceed during an MMA. Scratchpad stores, new copies, `OP_WAIT`, `OP_READ` and x16 windows wait for `backend_busy` to clear.
 
-The scheduler counts warp completions against the accepted START count. An intermediate `END` can retire while a peer is parked. The final `END` waits for `tensorBusy` (`backend_busy || copy_busy || state != IDLE || |warp_waiting`) to clear. CTA release (`cta_clear`) invalidates `written_columns_q`, phase slots and DXA descriptors.
+The scheduler counts warp completions against the accepted START count. An intermediate `END` can retire while a peer is parked. The final `END` waits for `tensorBusy` (`backend_busy || copy_busy || state != IDLE || |warp_waiting`) to clear. CTA release (`cta_clear`) invalidates `written_columns_q`, phase slots and TMA descriptors.
 
 ### Block-scaled MXFP4
 
@@ -77,20 +77,20 @@ The earlier `slots[64]` staging buffer and `SET`/`GET` opcodes have been removed
 - **Window store (`OP_ST16`)**: `openbpu4_tc` steps through `STORE_PREP -> STORE_WINDOW -> STORE_ACK -> RESPONSE`. `STORE_PREP` initiates a 1-cycle synchronous read of `f0` via `rf_float_warps.windowRead` on `rf_banks_2(1)` (`RF.scala`), `STORE_WINDOW` streams `f0..f15` across `store_beat_ready`, and `STORE_ACK` waits for all 16-bank write ACKs (`win_st_done_valid`) before marking `written_columns_q[base +: 16]` and returning status `0`.
 - **Serialization & C wrappers**: `Frontend_SIMD` and `SIMD_ISU` serialize `isTmemWindow` (`isSerialCustom`) instructions so no other FP commit on that warp collides with `freg_wr_valid`. In [openbpu4.h](include/openbpu4.h), `ob4_tmem_ld` and `ob4_tmem_st` move `ob4_window_t`, while `ob4_tmem_ld_word` executes `OP_LD16` and folds out a dynamic index (`index & 15`) across `f0..f15` using only 3 GPRs to avoid spilling all 16 window words under `-O2` (alongside branchless `ob4_window_lane_word` / `ob4_select_word`).
 
-## Programmable 1D DXA and scratchpad overlap
+## Programmable 1D TMA and scratchpad overlap
 
 [openbpu4_panel_copy](../../rtl/openbpu4/openbpu4_panel_copy.sv) copies `1..512` 128-byte lines (`2 * tile_lines` sequential 64-byte `SimpleBusCmd.readBurst` transactions, `size = 3`) from physical global memory (arbitrated onto `io.dmem.mem` with `L1D_Cache_simplebus` in `NutCore.scala`) into the private scratchpad:
 
-- `OP_DXA_DESC` programs slot `rs2[2:0]` (`0..7`) with 64-byte-aligned `global_base` (`rs1`), `elem_log2 = rs2[4:3]` (`0..3` for 1/2/4/8B elements), `tile_lines = rs2[14:5]` (`1..512`), and `total_bursts = rs2[31:15]` (`>= 2 * tile_lines`, `global_base + total_bursts * 64 <= 2^32`).
-- `OP_DXA_ISSUE_1D` reads descriptor slot `rs1[18:16]`, computes the 35-bit byte offset `elem_coord << elem_log2` (requiring 64-byte alignment and `(byte_off >> 6) + 2 * tile_lines <= total_bursts`), targets 128-byte-aligned `scratch_offset = rs1[15:0]` (`scratch_offset + tile_lines * 128 <= 65536`), and supports inline barrier binding when `rs1[22] == 1` (`bar_slot = rs1[21:19]`, requiring no active explicit `OP_BIND` on that warp and `unbound_q[bar_slot] != 0`). If rejected while bound, it settles its event without touching DMA or corrupting `unbound_q` or existing explicit bindings.
+- `OP_TMA_DESC` programs slot `rs2[2:0]` (`0..7`) with 64-byte-aligned `global_base` (`rs1`), `elem_log2 = rs2[4:3]` (`0..3` for 1/2/4/8B elements), `tile_lines = rs2[14:5]` (`1..512`), and `total_bursts = rs2[31:15]` (`>= 2 * tile_lines`, `global_base + total_bursts * 64 <= 2^32`).
+- `OP_TMA_ISSUE_1D` reads descriptor slot `rs1[18:16]`, computes the 35-bit byte offset `elem_coord << elem_log2` (requiring 64-byte alignment and `(byte_off >> 6) + 2 * tile_lines <= total_bursts`), targets 128-byte-aligned `scratch_offset = rs1[15:0]` (`scratch_offset + tile_lines * 128 <= 65536`), and supports inline barrier binding when `rs1[22] == 1` (`bar_slot = rs1[21:19]`, requiring no active explicit `OP_BIND` on that warp and `unbound_q[bar_slot] != 0`). If rejected while bound, it settles its event without touching DMA or corrupting `unbound_q` or existing explicit bindings.
 - Legacy `OP_COPY` (`funct7 = 1, funct3 = 0`) issues a fixed 24-line (3,072-byte) transfer on the same copy engine.
 - While a copy is active, the next copy and conflicting legal MMAs wait through `copy_done`. For `A_TMEM` only the B panel can conflict. With the backend idle, `OP_STORE` may write a line outside `[copy_begin, copy_end)` on any edge when `copy_write` leaves the scratchpad write port free.
 
 ## Multi-warp CTA phases and hardware `OP_PHASE_WAIT`
 
-`START` (`Priviledged.START_WARP`) accepts a uniform warp count `1..4` in `rs1` (`x0` retains 1 warp; `> 4` advances without CTA allocation), assigning CTA thread IDs `0 .. 32 * warp_count - 1` via `THREAD_BASEID` CSR (`0x00e` returning `0, 32, 64, 96`). The CTA shares TMEM, the 64 KiB scratchpad, 8 DXA descriptor slots, and 8 phase slots while each warp owns its own `f0..f15` registers.
+`START` (`Priviledged.START_WARP`) accepts a uniform warp count `1..4` in `rs1` (`x0` retains 1 warp; `> 4` advances without CTA allocation), assigning CTA thread IDs `0 .. 32 * warp_count - 1` via `THREAD_BASEID` CSR (`0x00e` returning `0, 32, 64, 96`). The CTA shares TMEM, the 64 KiB scratchpad, 8 TMA descriptor slots, and 8 phase slots while each warp owns its own `f0..f15` registers.
 
-[openbpu4_phases](../../rtl/openbpu4/openbpu4_phases.sv) tracks `EXPECT` (up to 32 outstanding events per slot), `ARRIVE` (`1..4` participants, once per warp per phase, returning the pre-arrival phase bit), explicit `BIND` (or inline DXA binding), `TEST`, and hardware `OP_PHASE_WAIT`:
+[openbpu4_phases](../../rtl/openbpu4/openbpu4_phases.sv) tracks `EXPECT` (up to 32 outstanding events per slot), `ARRIVE` (`1..4` participants, once per warp per phase, returning the pre-arrival phase bit), explicit `BIND` (or inline TMA binding), `TEST`, and hardware `OP_PHASE_WAIT`:
 
 - `OP_PHASE_WAIT` checks `phase_d[slot] == old_phase` (incorporating same-edge `mma_credit` and `copy_credit`). If the phase has not flipped, `openbpu4_phases` sets `wait_pending_q[wid]`, drives `warp_waiting[wid]` (`OpenBPU4WarpWaiting`), and retires status `1` while parking that warp across `Frontend_SIMD` (`Frontend.scala`), `SIMD_ISU` (`SIMD_ISU.scala`), and `WarpScheduler.scala` (`warp_canbe_fetch`). Unparked warps in the CTA continue normally.
 - Once the configured participants have arrived, a further arrival returns `0xffffffff` even if DMA or MMA credits are still outstanding. The rejected arrival leaves both the participant count and the registered event intact.
@@ -116,6 +116,6 @@ vvp /tmp/ob4-close.vvp
 test/openbpu4_adapter/run.sh
 ```
 
-The full-core regression runs 13 assembly scenarios (`integrated`, `attention-arithmetic`, `fma-zero`, `cross-k`, `queue`, `d-base`, `window`, `mx`, `dma`, `dxa`, `tmem-a`, `shuffle`, and `barrier`), including `MAT4X4` illegal-instruction trap verification and 64-bit LSU coalescing. Additional full-core programs exercise independent warp exit during a phase wait, final CTA drain, translated memory, mixed RAM/device lanes, scalar infinity signs, and invalid arguments to the public DXA, BF16 and MXFP4 wrappers. The standalone adapter suite (`test/openbpu4_adapter/run.sh`) runs `--lint-only --assert -Wall` and `tb_openbpu4_tc` under `-DOPENBPU4_TC_TEST_STALLS`. These checks cover RTL simulation and lint. ASIC synthesis, frequency and area remain unmeasured.
+The full-core regression runs 13 assembly scenarios (`integrated`, `attention-arithmetic`, `fma-zero`, `cross-k`, `queue`, `d-base`, `window`, `mx`, `dma`, `tma`, `tmem-a`, `shuffle`, and `barrier`), including `MAT4X4` illegal-instruction trap verification and 64-bit LSU coalescing. Additional full-core programs exercise independent warp exit during a phase wait, final CTA drain, translated memory, mixed RAM/device lanes, scalar infinity signs, and invalid arguments to the public TMA, BF16 and MXFP4 wrappers. The standalone adapter suite (`test/openbpu4_adapter/run.sh`) runs `--lint-only --assert -Wall` and `tb_openbpu4_tc` under `-DOPENBPU4_TC_TEST_STALLS`. These checks cover RTL simulation and lint. ASIC synthesis, frequency and area remain unmeasured.
 
 See the [execution coverage table](parity.md) for the Vortex Blackwell parity summary and the [full-core regression guide](../../test/openbpu4/README.md) for scenario details.

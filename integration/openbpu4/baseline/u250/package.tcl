@@ -62,7 +62,7 @@ foreach {name offset bits} {
     CONTROL 0x00 32 code_buffer 0x10 64 data_buffer 0x18 64 ddr_bytes 0x20 64
     expected_ctas_per_core 0x28 32 timeout_cycles 0x30 64 first_error 0x38 32
     drain_status 0x3c 32 error_address 0x40 64 elapsed_cycles 0x48 64
-    l2_hits 0x50 32 l2_misses 0x54 32 dxa_hits 0x58 32 l1d_hits 0x5c 32
+    l2_hits 0x50 32 l2_misses 0x54 32 tma_hits 0x58 32 l1d_hits 0x5c 32
     releases 0x60 32 engines_idle 0x64 32
 } {
     set reg [ipx::add_register $name $block]
@@ -83,7 +83,7 @@ if {$enabled} {
     readonly_reg $block idx_cookie 0x68 32
     readonly_reg $block idx_location 0x6c 32
     set i 0
-    foreach field {hit_l1d hit_dxa hit_idx miss_l1d miss_dxa miss_idx join_l1d join_dxa
+    foreach field {hit_l1d hit_tma hit_idx miss_l1d miss_tma miss_idx join_l1d join_tma
                    join_idx installs extra_grants read_bytes write_bytes} {
         readonly_reg $block l2_$field [expr {0x800 + 8*$i}] 64
         incr i
@@ -92,7 +92,7 @@ if {$enabled} {
 for {set c 0} {$c < 2} {incr c} {
     set i 0
     foreach field {releases copies bursts lines mma wide fp4 d_words flips commits expected_bytes
-                   waits tests smem_fences gmem_fences dxa_mma mma_window mma_to_store} {
+                   waits tests smem_fences gmem_fences tma_mma mma_window mma_to_store} {
         set offset [expr {0x100 + 0x100*$c + 4*$i}]
         readonly_reg $block core${c}_run_$field $offset 32
         readonly_reg $block core${c}_last_$field [expr {$offset + 0x80}] 32

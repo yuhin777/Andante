@@ -18,9 +18,9 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
   logic fence_req_valid, fence_req_ready, fence_done_o, l1d_drained_o;
   openbpu4_l1d_cache l1 (.*);
 
-  logic [1:0] dxa_rd_req_valid, dxa_rd_req_ready, dxa_rd_rsp_valid, dxa_rd_rsp_ready;
-  dxa_l2_rd_req_t [1:0] dxa_rd_req;
-  dxa_l2_rd_rsp_t [1:0] dxa_rd_rsp;
+  logic [1:0] tma_rd_req_valid, tma_rd_req_ready, tma_rd_rsp_valid, tma_rd_rsp_ready;
+  tma_l2_rd_req_t [1:0] tma_rd_req;
+  tma_l2_rd_rsp_t [1:0] tma_rd_rsp;
   logic [1:0] l1d_rd_req_valid, l1d_rd_req_ready, l1d_rd_rsp_valid, l1d_rd_rsp_ready;
   l1d_l2_rd_req_t [1:0] l1d_rd_req;
   l1d_l2_rd_rsp_t [1:0] l1d_rd_rsp;
@@ -28,7 +28,7 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
   l1d_l2_wr_req_t [1:0] l1d_wr_req;
   logic l2_drained_o, l2_axi_err_valid_o, l2_axi_err_is_wr_o;
   logic [63:0] l2_axi_err_addr_o;
-  logic [31:0] l2_hit_cnt_o, l2_miss_cnt_o, l2_dxa_hit_cnt_o, l2_l1d_hit_cnt_o;
+  logic [31:0] l2_hit_cnt_o, l2_miss_cnt_o, l2_tma_hit_cnt_o, l2_l1d_hit_cnt_o;
   logic           m_axi_arvalid;
   logic           m_axi_arready;
   logic [3:0]     m_axi_arid;
@@ -96,13 +96,13 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     #1;
   endtask
 
-  task automatic dxa(input logic core, input logic [57:0] line, input logic [2:0] tag);
-    dxa_rd_req_valid[core] = 1'b1;
-    dxa_rd_req[core] = {line, tag};
+  task automatic tma(input logic core, input logic [57:0] line, input logic [2:0] tag);
+    tma_rd_req_valid[core] = 1'b1;
+    tma_rd_req[core] = {line, tag};
     #1;
-    check(dxa_rd_req_ready[core], "expected DXA admission");
+    check(tma_rd_req_ready[core], "expected TMA admission");
     tick();
-    dxa_rd_req_valid[core] = 1'b0;
+    tma_rd_req_valid[core] = 1'b0;
   endtask
 
   task automatic idx(input logic [57:0] line, input logic [2:0] tag);
@@ -156,9 +156,9 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     idx_rd_req_valid = '0;
     idx_rd_req = '0;
     idx_rd_rsp_ready = '0;
-    dxa_rd_req_valid = '0;
-    dxa_rd_req = '0;
-    dxa_rd_rsp_ready = '0;
+    tma_rd_req_valid = '0;
+    tma_rd_req = '0;
+    tma_rd_rsp_ready = '0;
     l1d_rd_req_valid = '0;
     l1d_rd_req = '0;
     l1d_rd_rsp_ready = '1;
@@ -305,26 +305,26 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
 
     // One primary and two secondaries. A same-edge R still joins, and
     // independent destinations transfer together despite a stalled primary.
-    dxa(0, Base, 0);
+    tma(0, Base, 0);
     check(m_axi_arvalid && m_axi_araddr == Device && m_axi_arid == 0 &&
           m_axi_arlen == 0 && m_axi_arsize == 6 && m_axi_arburst == 1, "translated AR");
-    dxa(1, Base, 3);
+    tma(1, Base, 3);
     m_axi_rvalid = 1'b1;
     m_axi_rdata = 512'h12345678;
-    dxa(0, Base, 2);
+    tma(0, Base, 2);
     m_axi_rvalid = 1'b0;
     tick();
-    check(dxa_rd_rsp_valid == 3 && dxa_rd_rsp[0].burst_tag == 0 &&
-          dxa_rd_rsp[1].burst_tag == 3 && dxa_rd_rsp[1].data == m_axi_rdata, "parallel fanout");
+    check(tma_rd_rsp_valid == 3 && tma_rd_rsp[0].burst_tag == 0 &&
+          tma_rd_rsp[1].burst_tag == 3 && tma_rd_rsp[1].data == m_axi_rdata, "parallel fanout");
     l1d_wr_req[1] = {Base, 512'hbe, 64'd1};
     l1d_wr_req_valid[1] = 1'b1;
     #1;
     check(!l1d_wr_req_ready[1] && l2_miss_cnt_o == 1 && !m_axi_arvalid, "pinned fill hazard");
     tick();
-    dxa_rd_rsp_ready = '1;
+    tma_rd_rsp_ready = '1;
     tick();
-    check(dxa_rd_rsp_valid == 1 && dxa_rd_rsp[0].burst_tag == 2 &&
-          dxa_rd_rsp[0].data == m_axi_rdata, "second reply to same port");
+    check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].burst_tag == 2 &&
+          tma_rd_rsp[0].data == m_axi_rdata, "second reply to same port");
     check(l1d_wr_req_ready[1], "release on final enqueue");
     tick();
     l1d_wr_req_valid = '0;
@@ -359,13 +359,13 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     // Two preselected invalid victims alias. A retry held behind the full
     // secondary slot must recheck tags after the second fill evicts the first.
     fresh_run();
-    dxa(0, Base, 0);
-    dxa(0, Base, 1);
-    dxa(1, Base + 512, 0);
-    dxa_rd_req[0] = {Base, 3'd2};
-    dxa_rd_req_valid[0] = 1'b1;
+    tma(0, Base, 0);
+    tma(0, Base, 1);
+    tma(1, Base + 512, 0);
+    tma_rd_req[0] = {Base, 3'd2};
+    tma_rd_req_valid[0] = 1'b1;
     #1;
-    check(!dxa_rd_req_ready[0], "full secondary slot");
+    check(!tma_rd_req_ready[0], "full secondary slot");
     tick();
     m_axi_rid = 0;
     m_axi_rvalid = 1'b1;
@@ -375,14 +375,14 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     m_axi_rdata = 512'h22;
     tick();
     m_axi_rvalid = 1'b0;
-    check(dxa_rd_rsp[0].burst_tag == 0 && dxa_rd_rsp[0].data == 512'h11, "first fill");
+    check(tma_rd_rsp[0].burst_tag == 0 && tma_rd_rsp[0].data == 512'h11, "first fill");
     tick();
-    check(dxa_rd_rsp_valid[1] && dxa_rd_rsp[1].data == 512'h22, "second fill");
+    check(tma_rd_rsp_valid[1] && tma_rd_rsp[1].data == 512'h22, "second fill");
     tick();
-    check(dxa_rd_rsp_valid[0] && dxa_rd_rsp[0].burst_tag == 1 &&
-          dxa_rd_rsp[0].data == 512'h11 && dxa_rd_req_ready[0], "evicted secondary");
+    check(tma_rd_rsp_valid[0] && tma_rd_rsp[0].burst_tag == 1 &&
+          tma_rd_rsp[0].data == 512'h11 && tma_rd_req_ready[0], "evicted secondary");
     tick();
-    dxa_rd_req_valid[0] = 1'b0;
+    tma_rd_req_valid[0] = 1'b0;
     check(m_axi_arvalid && m_axi_araddr == Device && l2_miss_cnt_o == 3, "retry becomes miss");
     tick();
     m_axi_rid = 0;
@@ -391,14 +391,14 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     tick();
     m_axi_rvalid = 1'b0;
     tick();
-    check(dxa_rd_rsp_valid[0] && dxa_rd_rsp[0].burst_tag == 2 &&
-          dxa_rd_rsp[0].data == 512'h33, "fresh retry data");
+    check(tma_rd_rsp_valid[0] && tma_rd_rsp[0].burst_tag == 2 &&
+          tma_rd_rsp[0].data == 512'h33, "fresh retry data");
     tick();
 
     // Exercise every ID and return in reverse order, one primary per tag.
     fresh_run();
     for (int i = 0; i < 16; i++) begin
-      dxa(i[3], Base + 58'(i), i[2:0]);
+      tma(i[3], Base + 58'(i), i[2:0]);
       check(m_axi_arvalid && m_axi_arid == i[3:0], "lowest available read ID");
     end
     tick();
@@ -409,8 +409,8 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
       tick();
       m_axi_rvalid = 1'b0;
       tick();
-      check(dxa_rd_rsp_valid[i[3]] && dxa_rd_rsp[i[3]].burst_tag == i[2:0] &&
-            dxa_rd_rsp[i[3]].data == 512'(i), "out-of-order read ID");
+      check(tma_rd_rsp_valid[i[3]] && tma_rd_rsp[i[3]].burst_tag == i[2:0] &&
+            tma_rd_rsp[i[3]].data == 512'(i), "out-of-order read ID");
     end
     tick();
     check(l2_drained_o && l2_miss_cnt_o == 16, "all read IDs returned");
@@ -458,7 +458,7 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
       // Same core and line, distinct clients. A secondary can still join on R.
       fresh_run();
       idx_rd_rsp_ready = '1;
-      dxa(0, Base, 6);
+      tma(0, Base, 6);
       tick();
       m_axi_rvalid = 1;
       m_axi_rid = 0;
@@ -466,9 +466,9 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
       idx(Base, 1);
       m_axi_rvalid = 0;
       tick();
-      check(dxa_rd_rsp_valid == 1 && dxa_rd_rsp[0] == {3'd6, 512'h1100, 1'b0} &&
+      check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0] == {3'd6, 512'h1100, 1'b0} &&
             idx_rd_rsp_valid == 1 && idx_rd_rsp[0] == {3'd1, 512'h1100, 1'b0},
-            "distinct DXA/IDX tags in a shared fill");
+            "distinct TMA/IDX tags in a shared fill");
       tick();
       check(l2_drained_o, "no spurious fanout");
 
@@ -492,13 +492,13 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
             "same-edge transfer and refill");
       idx(Base, 0);
       idx_rd_rsp_ready[0] = 0;
-      dxa(1, Base + 1, 5);
-      check(dxa_rd_rsp_valid[1] && dxa_rd_rsp[1].data == 512'h2200 &&
+      tma(1, Base + 1, 5);
+      check(tma_rd_rsp_valid[1] && tma_rd_rsp[1].data == 512'h2200 &&
             idx_rd_rsp_valid[0] && idx_rd_rsp[0] == {3'd0, 512'h1100, 1'b0},
             "stalled IDX hit survives a later hit");
       idx_rd_rsp_ready[0] = 1;
       tick();
-      check(l2_drained_o && l2_hit_cnt_o == 2 && l2_l1d_hit_cnt_o == 0 && l2_dxa_hit_cnt_o == 1,
+      check(l2_drained_o && l2_hit_cnt_o == 2 && l2_l1d_hit_cnt_o == 0 && l2_tma_hit_cnt_o == 1,
             "IDX hit must not inflate L1D subtotal");
       check(l2_idx_perf_o == {64'd0, 64'd1, 64'd1, 64'd0, 64'd1, 64'd1,
                               64'd0, 64'd0, 64'd2, 64'd2, 64'd1, 64'd128, 64'd0},
@@ -515,7 +515,7 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
       m_axi_awready = side[0];
       m_axi_wready = !side[0];
       if (ENABLE_IDX) idx(Base, 0);
-      else dxa(0, Base, 0);
+      else tma(0, Base, 0);
       write_line(1, Base + 1, 8'h77);
       tick();
       abort_i = 1'b1;
@@ -525,7 +525,7 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
         #1;
         check(!l2_drained_o && m_axi_arvalid && m_axi_araddr == Device &&
               m_axi_awvalid == !side[0] && m_axi_wvalid == side[0] &&
-              l1d_rd_req_ready == 0 && dxa_rd_rsp_valid == 0 &&
+              l1d_rd_req_ready == 0 && tma_rd_rsp_valid == 0 &&
               idx_rd_req_ready == 0 && idx_rd_rsp_valid == 0, "abort keeps split obligations");
         tick();
       end
@@ -552,7 +552,7 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
       m_axi_bvalid = 1'b0;
       m_axi_rresp = '0;
       m_axi_bresp = '0;
-      check(l2_drained_o && dxa_rd_rsp_valid == 0 && idx_rd_rsp_valid == 0, "abort drain");
+      check(l2_drained_o && tma_rd_rsp_valid == 0 && idx_rd_rsp_valid == 0, "abort drain");
       if (ENABLE_IDX)
         check(l2_idx_perf_o[127:0] == {64'd64, 64'd64}, "count R and partial W through abort");
     end

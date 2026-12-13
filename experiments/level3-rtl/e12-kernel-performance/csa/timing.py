@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
-HART = ("issued fp mma_live window dxa k64 k16 idx_dots idx_busy mma_window mma_fp "
+HART = ("issued fp mma_live window tma k64 k16 idx_dots idx_busy mma_window mma_fp "
         "window_fp idx_busy_k16 hazard wb first_dot last_store").split()
 OVERLAP = "worker_fp worker_fp_dot worker_fp_window triple idx_dot_k16".split()
 SCAN = "rank response request arrival ack grant merge close key admit dot".split()

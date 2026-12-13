@@ -1,6 +1,6 @@
 // Exact Top-512 for one full OpenBPU4 warp. The caller fences global stores
 // before entry. a0 points to finite binary32 scores (128 B aligned and
-// allocated up to a whole DXA line), a1 = J, a2 = lane, a3 = SMEM ID list.
+// allocated up to a whole TMA line), a1 = J, a2 = lane, a3 = SMEM ID list.
 // Clobbers all GPRs except ra and x0. No stack or constant pool is used.
 // Build with -DCSA_TOPK_COMPACT=0 for the same radix search with full scans.
 #ifndef CSA_TOPK_COMPACT
@@ -303,7 +303,7 @@ csa_topk:
     ret
 
 // Stage up to 8192 raw words in [0,0x8000). A resident key array takes
-// the same path through s9..s10 without issuing DXA. s2 advances by the
+// the same path through s9..s10 without issuing TMA. s2 advances by the
 // live count. s3 starts at the original ID of each lane in the new tile.
 .Ltile:
     mv    s9, s0
@@ -334,7 +334,7 @@ csa_topk:
     bnez  t6, .Lreject
     andi  t0, t0, 7
     beqz  t0, .Ltile_done
-    // Raw all-ones maps to rank 1. Ignore arbitrary bytes in DXA padding.
+    // Raw all-ones maps to rank 1. Ignore arbitrary bytes in TMA padding.
     li    t1, -1
     sll   t2, t1, t0
     csrw  0x00a, t2

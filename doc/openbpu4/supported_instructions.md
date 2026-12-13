@@ -8,7 +8,7 @@ The proposed native schedule for the five D128 MXFP4 scans uses the existing 20 
 
 Each core in the [OpenBPU4 cluster](proposal.md) executes a single active CTA of `1..8` warps (`wid = 0..W-1`), with `8` lanes (`0..7`) per warp and up to `64` threads per CTA per core. Both `OpenBPU4SimConfig` (`P = 4` K16 dot units per core, 4 cores per cluster) and `OpenBPU4FPGAConfig` (`P = 2` K16 dot units per core, 2 cores per cluster) expose the exact same ISA, descriptor encodings, and programmer-visible semantics; see the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) for hardware interfaces and cycle timing.
 
-All execution and synchronization namespaces are strictly core-local: warp IDs (`0..7`), integer and floating-point register files (`x0..x31`, `f0..f31`), `SIMTMASK`, Banked SMEM (`64 KiB`), TMEM (`4` row groups × `8` rows × `512` columns × `32` bits = `64 KiB`), DXA descriptors (`0..7`), barrier slots (`0..15`), the 4-record MMA command queue, the 8-entry MMA commit tracker, the 8-entry DXA FIFO, and all wait and fence operations. Any wait, barrier, or fence observes only the issuing core's work. Kernels target RV64IMAFD_Zicsr (`LP64D`): integer operands `rs1` and `rs2` are 64-bit, and 32-bit CUSTOM-2 status or scalar results returned in `rd` are zero-extended to 64 bits (for example, `UINT32_MAX` returns `0x0000_0000_ffff_ffff`).
+All execution and synchronization namespaces are strictly core-local: warp IDs (`0..7`), integer and floating-point register files (`x0..x31`, `f0..f31`), `SIMTMASK`, Banked SMEM (`64 KiB`), TMEM (`4` row groups × `8` rows × `512` columns × `32` bits = `64 KiB`), TMA descriptors (`0..7`), barrier slots (`0..15`), the 4-record MMA command queue, the 8-entry MMA commit tracker, the 8-entry TMA FIFO, and all wait and fence operations. Any wait, barrier, or fence observes only the issuing core's work. Kernels target RV64IMAFD_Zicsr (`LP64D`): integer operands `rs1` and `rs2` are 64-bit, and 32-bit CUSTOM-2 status or scalar results returned in `rd` are zero-extended to 64 bits (for example, `UINT32_MAX` returns `0x0000_0000_ffff_ffff`).
 
 ### Identification, SIMT mask, and CTA control
 
@@ -19,7 +19,7 @@ All execution and synchronization namespaces are strictly core-local: warp IDs (
 | `THREAD_BASEID` | CSR `0x00e` (read-only) | Returns `8 * wid` in `0..56` (`0, 8, …, 56`). Adding `LANE_ID` yields the CTA-local thread ID `0..63`. |
 | `SIMTMASK` | CSR `0x00a` | 8-bit active-lane mask `[7:0]`, hardware-initialized to `0xff` on reset and `START_WARP` allocation. `0x00` means zero active lanes uniformly everywhere: ALU, FPU, LSU, and `SHFL.*` execute as masked no-ops writing zero destinations, while `CUSTOM-2` `funct7 = 0, 1` instructions reject any `SIMTMASK != 0xff` (including `0x00`) by writing `UINT32_MAX` into `rd` across all 8 lanes with zero architectural state mutation. |
 | `START_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00c`, `rs1`, `rd = x0` | With no active CTA on the core, a uniform `rs1` value of `0` or `1` allocates `1` warp, and `2..8` allocates `2..8` warps (`wid = 0..W-1`) with `SIMTMASK` initialized to `0xff`. A uniform `rs1 > 8` or a nested `START_WARP` (when a CTA is already active) advances the PC without allocating a CTA. |
-| `END_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00e`, `rs1 = x0`, `rd = x0` | Each warp waits for its own FP results and accrued flags before retiring. On the final active warp of the CTA, `END_WARP` drains all core async queues (4-record MMA command queue, 8-entry MMA commit tracker, 8-entry DXA FIFO and four active transfers), TMEM register windows (`LD16`/`ST16`/`READ`), and parked barrier waits, then fires `cta_clear` to release the CTA and reset descriptor validity, barrier slots, commit state, and TMEM `valid_q` bits. |
+| `END_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00e`, `rs1 = x0`, `rd = x0` | Each warp waits for its own FP results and accrued flags before retiring. On the final active warp of the CTA, `END_WARP` drains all core async queues (4-record MMA command queue, 8-entry MMA commit tracker, 8-entry TMA FIFO and four active transfers), TMEM register windows (`LD16`/`ST16`/`READ`), and parked barrier waits, then fires `cta_clear` to release the CTA and reset descriptor validity, barrier slots, commit state, and TMEM `valid_q` bits. |
 | Legacy `MAT4X4` | `opcode = 0x2b` | Unmapped; traps as an illegal instruction (`mcause = 2`). |
 
 ### Integer multiplication
@@ -69,8 +69,8 @@ All 20 Blackwell-style baseline instructions use `CUSTOM-2` (`opcode = 0x5b`) R-
 | 0 | 1 | `MMA_COMMIT` | Barrier slot `0..15` | `x0` | `0` on commit snapshot; `UINT32_MAX` on rejection. |
 | 0 | 2 | `WAIT_MMA` | `x0` | `x0` | `0` after core MMA queue and commits drain. |
 | 0 | 3 | `READ` | `{46'd0, rg[1:0], 7'd0, col[8:0]}` | `x0` | Zero-extended cell `(8*rg + i, col)` or `UINT32_MAX`. |
-| 0 | 4 | `DXA_DESC` | 64B-aligned 64-bit `global_base` | `slot`, `elem_log2`, `tile_lines`, `total_bursts` | `0` on update; `UINT32_MAX` on rejection. |
-| 0 | 5 | `DXA_ISSUE_1D` | `smem_offset`, `desc_slot`, `bar_slot`, `bar_en` | 64-bit `elem_coord` | `0` on admission; `UINT32_MAX` on rejection. |
+| 0 | 4 | `TMA_DESC` | 64B-aligned 64-bit `global_base` | `slot`, `elem_log2`, `tile_lines`, `total_bursts` | `0` on update; `UINT32_MAX` on rejection. |
+| 0 | 5 | `TMA_ISSUE_1D` | `smem_offset`, `desc_slot`, `bar_slot`, `bar_en` | 64-bit `elem_coord` | `0` on admission; `UINT32_MAX` on rejection. |
 | 0 | 6 | `LD16` | `{46'd0, rg[1:0], 7'd0, base_col[8:0]}` | `x0` | `0` and 16 NaN-boxed words in `f0..f15`; `UINT32_MAX` on rejection (`f0..f15` unchanged). |
 | 0 | 7 | `ST16` | `{46'd0, rg[1:0], 7'd0, base_col[8:0]}` | `x0` | `0` after final bank ACK; `UINT32_MAX` on rejection (TMEM unchanged). |
 | 1 | 0 | `BAR_INIT` | Barrier slot `0..15` | Initial arrival count `init_arrivals` (`1..255`) | `0` on initialization; `UINT32_MAX` on rejection. |
@@ -78,15 +78,15 @@ All 20 Blackwell-style baseline instructions use `CUSTOM-2` (`opcode = 0x5b`) R-
 | 1 | 2 | `ARRIVE_EXPECT_TX` | Barrier slot `0..15` | Byte count `0..16,777,215` | Pre-arrival phase bit (`0` or `1`); `UINT32_MAX` on rejection. |
 | 1 | 3 | `PHASE_TEST` | Barrier slot `0..15` | Expected phase `0` or `1` | `1` if phase flipped, `0` otherwise; `UINT32_MAX` on rejection. |
 | 1 | 4 | `PHASE_WAIT` | Barrier slot `0..15` | Expected phase `0` or `1` | `1` once phase flips (parks warp if needed); `UINT32_MAX` on rejection. |
-| 1 | 5 | `WAIT_DXA` | `x0` | `x0` | `0` after queued and active DXA transfers drain. |
-| 1 | 6 | `FENCE.ASYNC.SMEM` | `x0` | `x0` | `0` after prior warp SMEM LSU stores are visible to Tensor Core and DXA. |
+| 1 | 5 | `WAIT_TMA` | `x0` | `x0` | `0` after queued and active TMA transfers drain. |
+| 1 | 6 | `FENCE.ASYNC.SMEM` | `x0` | `x0` | `0` after prior warp SMEM LSU stores are visible to Tensor Core and TMA. |
 | 1 | 7 | `FENCE.GMEM` | `x0` | `x0` | `0` after prior warp GMEM LSU stores are visible globally. |
 | 2 | 0 | `SHFL.UP` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i - b` if `i - b >= lo` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 1 | `SHFL.DOWN` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i + b` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 2 | `SHFL.BFLY` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i ^ b` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 3 | `SHFL.IDX` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = lo OR (b AND ~mask)` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 
-The baseline rejects `funct7=3` as illegal. The [existing CSA image](../andante-openbpu4/revision-1.md#submit) enables `funct3=0` there, with a [local phase lock](rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation). The [proposed SRAM-CIM image](../andante-openbpu4/supported_instructions.md#capability-and-instruction) uses `funct3=1` and a request join. Both require full function decode before constructing the [148-bit request](rtl_specs/top/openbpu4_cmd_router.md#router-types). Neither changes the native table. `WAIT_MMA` and `WAIT_DXA` cover only their native engines.
+The baseline rejects `funct7=3` as illegal. The [existing CSA image](../andante-openbpu4/revision-1.md#submit) enables `funct3=0` there, with a [local phase lock](rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation). The [proposed SRAM-CIM image](../andante-openbpu4/supported_instructions.md#capability-and-instruction) uses `funct3=1` and a request join. Both require full function decode before constructing the [148-bit request](rtl_specs/top/openbpu4_cmd_router.md#router-types). Neither changes the native table. `WAIT_MMA` and `WAIT_TMA` cover only their native engines.
 
 **Warp-command rules (`funct7 = 0, 1`):**
 Every instruction with `funct7 = 0` or `funct7 = 1` requires `SIMTMASK == 0xff` and uniform 64-bit `rs1` and `rs2` across all lanes `0..7` (instructions taking `x0` require `0` across all lanes). Return values are 32-bit unsigned integers zero-extended into RV64 `rd`. On any rejection (`SIMTMASK != 0xff` including `0x00`, non-uniform operands, nonzero reserved bits, illegal encodings, out-of-range offsets, disjointness failure, or invalid state), hardware writes `UINT32_MAX` (`0x0000_0000_ffff_ffff`) into `rd` across all 8 lanes with **zero architectural state mutation**.
@@ -144,38 +144,38 @@ TMEM maintains a `2,048`-bit validity vector `valid_q[3:0][511:0]` covering ever
 
 **4-record MMA command queue:**
 Each core implements a `4`-record ordered `MMA` command queue.
-- **Admission:** A legal `MMA` acquires a free queue record, marks `valid_q[d_rg][d_col .. d_col + N - 1]`, registers as an uncommitted `MMA` for the issuing warp's next `MMA_COMMIT`, and returns `0`. When all `4` records are occupied, a legal `MMA` stalls the issuing warp cleanly (while peer warps and DXA continue) until the oldest record retires on rising edge `e` after all its `D` write acknowledgements settle, becoming available for admission on `e + 1`.
+- **Admission:** A legal `MMA` acquires a free queue record, marks `valid_q[d_rg][d_col .. d_col + N - 1]`, registers as an uncommitted `MMA` for the issuing warp's next `MMA_COMMIT`, and returns `0`. When all `4` records are occupied, a legal `MMA` stalls the issuing warp cleanly (while peer warps and TMA continue) until the oldest record retires on rising edge `e` after all its `D` write acknowledgements settle, becoming available for admission on `e + 1`.
 - **Rejection:** Any `MMA` failing mask/uniformity, reserved-zero bits, `n_code`/`fmt` legality, `a_rg`/scale zeroing rules, alignment/bounds, within-command disjointness, or prior-writer `valid_q` checks is rejected immediately with `UINT32_MAX` and **zero state mutation**: it allocates no queue record, accesses no SMEM or TMEM operands, updates no `valid_q` bits, and is excluded from `MMA_COMMIT`.
 
-## 3. Banked SMEM and 64-bit 1D DXA
+## 3. Banked SMEM and 64-bit 1D TMA
 
 Each core owns `64 KiB` of Banked SMEM directly mapped into the core LSU address space over `[0x0800_0000, 0x0801_0000)` (`SMEM_BASE = 0x0800_0000`), organized as `32` banks × `32` bits (word at SMEM byte offset `off` maps to bank `(off >> 2) & 31`; each aligned `128 B` line spans all 32 banks once). Warps read and write SMEM directly using ordinary RV64 LSU loads and stores (honoring `SIMTMASK`). Before a Tensor Core `MMA` reads SMEM bytes written by prior LSU stores, software must execute `FENCE.ASYNC.SMEM` (`funct7 = 1, funct3 = 6`). See the [U250 memory map](../../experiments/level3-rtl/e14-fpga/README.md#kernel-wrapper-memory-map-and-cluster-l2) for the physical DRAM aperture and cluster L2 organization.
 
-### `DXA_DESC` (`funct7 = 0, funct3 = 4`) and `DXA_ISSUE_1D` (`funct7 = 0, funct3 = 5`)
+### `TMA_DESC` (`funct7 = 0, funct3 = 4`) and `TMA_ISSUE_1D` (`funct7 = 0, funct3 = 5`)
 
 | Instruction | Operand | Bits | Field | Encoding and validation rules |
 | --- | --- | --- | --- | --- |
-| `DXA_DESC` | `rs1` | `[63:0]` | `global_base` | 64-byte-aligned 64-bit DRAM byte address (`global_base[5:0] == 0`). |
-| `DXA_DESC` | `rs2` | `[2:0]` | `slot` | Descriptor slot `0..7`. |
-| `DXA_DESC` | `rs2` | `[4:3]` | `elem_log2` | Log2 element size in bytes (`0 -> 1 B`, `1 -> 2 B`, `2 -> 4 B`, `3 -> 8 B`). |
-| `DXA_DESC` | `rs2` | `[5]` | `reserved` | Must be `0`. |
-| `DXA_DESC` | `rs2` | `[15:6]` | `tile_lines` (`L`) | Number of `128 B` SMEM lines per transfer, `1 <= L <= 512`. |
-| `DXA_DESC` | `rs2` | `[47:16]` | `total_bursts` (`T`) | Total `64 B` bursts covered by this descriptor, `2*L <= T <= 2^32 - 1`. |
-| `DXA_DESC` | `rs2` | `[63:48]` | `reserved` | Must be `0`. |
-| `DXA_ISSUE_1D` | `rs1` | `[15:0]` | `smem_offset` | 128-byte-aligned SMEM byte offset (`smem_offset[6:0] == 0`), `smem_offset + 128*L <= 65536`. |
-| `DXA_ISSUE_1D` | `rs1` | `[18:16]` | `desc_slot` | Valid descriptor slot `0..7` previously programmed by `DXA_DESC` in this CTA. |
-| `DXA_ISSUE_1D` | `rs1` | `[22:19]` | `bar_slot` | Initialized barrier slot `0..15` (`valid[bar_slot] == 1`) when `bar_en == 1`; must be `0` if `bar_en == 0`. |
-| `DXA_ISSUE_1D` | `rs1` | `[23]` | `bar_en` | `1` to debit `128*L` from `tx_bytes[bar_slot]` on the final registered SMEM write ACK. `0` selects an unbound transfer. |
-| `DXA_ISSUE_1D` | `rs1` | `[63:24]` | `reserved` | Must be `0`. |
-| `DXA_ISSUE_1D` | `rs2` | `[63:0]` | `elem_coord` | Unsigned 64-bit starting element coordinate. |
+| `TMA_DESC` | `rs1` | `[63:0]` | `global_base` | 64-byte-aligned 64-bit DRAM byte address (`global_base[5:0] == 0`). |
+| `TMA_DESC` | `rs2` | `[2:0]` | `slot` | Descriptor slot `0..7`. |
+| `TMA_DESC` | `rs2` | `[4:3]` | `elem_log2` | Log2 element size in bytes (`0 -> 1 B`, `1 -> 2 B`, `2 -> 4 B`, `3 -> 8 B`). |
+| `TMA_DESC` | `rs2` | `[5]` | `reserved` | Must be `0`. |
+| `TMA_DESC` | `rs2` | `[15:6]` | `tile_lines` (`L`) | Number of `128 B` SMEM lines per transfer, `1 <= L <= 512`. |
+| `TMA_DESC` | `rs2` | `[47:16]` | `total_bursts` (`T`) | Total `64 B` bursts covered by this descriptor, `2*L <= T <= 2^32 - 1`. |
+| `TMA_DESC` | `rs2` | `[63:48]` | `reserved` | Must be `0`. |
+| `TMA_ISSUE_1D` | `rs1` | `[15:0]` | `smem_offset` | 128-byte-aligned SMEM byte offset (`smem_offset[6:0] == 0`), `smem_offset + 128*L <= 65536`. |
+| `TMA_ISSUE_1D` | `rs1` | `[18:16]` | `desc_slot` | Valid descriptor slot `0..7` previously programmed by `TMA_DESC` in this CTA. |
+| `TMA_ISSUE_1D` | `rs1` | `[22:19]` | `bar_slot` | Initialized barrier slot `0..15` (`valid[bar_slot] == 1`) when `bar_en == 1`; must be `0` if `bar_en == 0`. |
+| `TMA_ISSUE_1D` | `rs1` | `[23]` | `bar_en` | `1` to debit `128*L` from `tx_bytes[bar_slot]` on the final registered SMEM write ACK. `0` selects an unbound transfer. |
+| `TMA_ISSUE_1D` | `rs1` | `[63:24]` | `reserved` | Must be `0`. |
+| `TMA_ISSUE_1D` | `rs2` | `[63:0]` | `elem_coord` | Unsigned 64-bit starting element coordinate. |
 
 **64-bit bounds and admission semantics:**
-- `DXA_DESC` evaluates `[global_base, global_base + 64*T)` in full 64-bit unsigned arithmetic with no 32-bit truncation and no 64-bit address wrap, verifying that the entire range lies within the platform DRAM aperture ([U250 memory map](../../experiments/level3-rtl/e14-fpga/README.md#kernel-wrapper-memory-map-and-cluster-l2)). A rejected `DXA_DESC` returns `UINT32_MAX` and leaves the target descriptor slot unmodified.
-- `DXA_ISSUE_1D` computes `off = elem_coord << elem_log2` without 64-bit overflow (`elem_coord >> (64 - elem_log2) == 0` for `elem_log2 > 0`), requiring `off[5:0] == 0` and `(off >> 6) + 2*L <= T` (checked without overflow).
+- `TMA_DESC` evaluates `[global_base, global_base + 64*T)` in full 64-bit unsigned arithmetic with no 32-bit truncation and no 64-bit address wrap, verifying that the entire range lies within the platform DRAM aperture ([U250 memory map](../../experiments/level3-rtl/e14-fpga/README.md#kernel-wrapper-memory-map-and-cluster-l2)). A rejected `TMA_DESC` returns `UINT32_MAX` and leaves the target descriptor slot unmodified.
+- `TMA_ISSUE_1D` computes `off = elem_coord << elem_log2` without 64-bit overflow (`elem_coord >> (64 - elem_log2) == 0` for `elem_log2 > 0`), requiring `off[5:0] == 0` and `(off >> 6) + 2*L <= T` (checked without overflow).
 - A bound issue of `L` lines to slot `s` requires `tx_bytes[s] - 128*(pending_lines[s] + L) >= -2^24` in widened signed arithmetic. Count every line of each accepted bound transfer until its final ACK, including commands still in the FIFO. This reserves room for completions that precede `EXPECT_TX`. An invalid issue returns `UINT32_MAX` without allocating a transfer or changing reservations.
-- A valid issue waits for space in the **8-entry DXA FIFO**, including space from a simultaneous pop. Admission snapshots `(global_base + off, smem_offset, L, bar_en, bar_slot)`. Reprogramming the descriptor cannot change a queued or active transfer. Moving to one of four active entries preserves its reservation.
-- DXA assembles `2*L` bursts of `64 B` into `L` SMEM lines. The final line commits on grant `g`. On its registered ACK at `g + 1`, retire the transfer and, if bound, release all `L` reserved lines and deliver one `COMPLETE_TX(128*L)`. This deduction can leave a negative balance until the matching expectation arrives.
-- Software keeps source bytes immutable after publishing prior LSU stores with `FENCE.GMEM`. Give all live transfers pairwise disjoint SMEM destination ranges `[smem_offset, smem_offset + 128*L)`. Exclude LSU and MMA accesses to each range until `WAIT_DXA` or a correctly budgeted `PHASE_WAIT` proves completion. Hardware does not detect overlapping destinations or guarantee their write order.
+- A valid issue waits for space in the **8-entry TMA FIFO**, including space from a simultaneous pop. Admission snapshots `(global_base + off, smem_offset, L, bar_en, bar_slot)`. Reprogramming the descriptor cannot change a queued or active transfer. Moving to one of four active entries preserves its reservation.
+- TMA assembles `2*L` bursts of `64 B` into `L` SMEM lines. The final line commits on grant `g`. On its registered ACK at `g + 1`, retire the transfer and, if bound, release all `L` reserved lines and deliver one `COMPLETE_TX(128*L)`. This deduction can leave a negative balance until the matching expectation arrives.
+- Software keeps source bytes immutable after publishing prior LSU stores with `FENCE.GMEM`. Give all live transfers pairwise disjoint SMEM destination ranges `[smem_offset, smem_offset + 128*L)`. Exclude LSU and MMA accesses to each range until `WAIT_TMA` or a correctly budgeted `PHASE_WAIT` proves completion. Hardware does not detect overlapping destinations or guarantee their write order.
 
 ## 4. Asynchronous commits, byte barriers and fences
 
@@ -183,24 +183,24 @@ Each core provides **16 core-local barrier slots (`0..15`)**. Every slot holds `
 
 **Phase accounting.** Let `C` count all pre-edge live commits for this slot, including those delivering now, and let `D` count just those deliveries. A new `MMA_COMMIT` or `ARRIVE_EXPECT_TX` needs `rem_arrivals > C`. This reserves one arrival for each admitted commit through delivery. A new commit contributes to `C` on the next edge and does not itself decrement `rem_arrivals` at admission.
 
-For a native slot combine updates once per edge. Subtract `D` and one more for an accepted `ARRIVE_EXPECT_TX` from `rem_arrivals`. Add accepted expectation bytes and subtract the final bound DXA ACK's bytes from `tx_bytes`. Test the positive limit before the deduction. When a valid slot's resulting counts are both zero, flip parity, reload `rem_arrivals = init_arrivals` and wake matching waiters. Software must budget all transfers for a phase before its last arrival can complete it. Reservations protect the numeric bounds and do not themselves contribute to phase completion.
+For a native slot combine updates once per edge. Subtract `D` and one more for an accepted `ARRIVE_EXPECT_TX` from `rem_arrivals`. Add accepted expectation bytes and subtract the final bound TMA ACK's bytes from `tx_bytes`. Test the positive limit before the deduction. When a valid slot's resulting counts are both zero, flip parity, reload `rem_arrivals = init_arrivals` and wake matching waiters. Software must budget all transfers for a phase before its last arrival can complete it. Reservations protect the numeric bounds and do not themselves contribute to phase completion.
 
 | Instruction | `rs1` (`[63:0]`) | `rs2` (`[63:0]`) | Rules and state transitions |
 | --- | --- | --- | --- |
-| `BAR_INIT` `(1, 0)` | `slot` (`0..15`, `rs1[63:4] == 0`) | `init_arrivals` (`1..255`, `rs2[63:8] == 0`) | Requires no pre-edge waiter, queued or active bound DXA, or live commit on this slot. A final ACK or delivery on this edge still blocks initialization. Sets `valid = 1`, `parity = 0`, `init_arrivals = rem_arrivals = rs2[7:0]` and `tx_bytes = 0`. Returns `0`. |
+| `BAR_INIT` `(1, 0)` | `slot` (`0..15`, `rs1[63:4] == 0`) | `init_arrivals` (`1..255`, `rs2[63:8] == 0`) | Requires no pre-edge waiter, queued or active bound TMA, or live commit on this slot. A final ACK or delivery on this edge still blocks initialization. Sets `valid = 1`, `parity = 0`, `init_arrivals = rem_arrivals = rs2[7:0]` and `tx_bytes = 0`. Returns `0`. |
 | `EXPECT_TX` `(1, 1)` | `slot` (`0..15`, `rs1[63:4] == 0`, `valid[slot] == 1`) | `bytes` (`0..16,777,215`, `rs2[63:24] == 0`) | Requires `tx_bytes + bytes <= 16,777,215`. Adds the specified bytes with no arrival and returns `0`. |
 | `ARRIVE_EXPECT_TX` `(1, 2)` | `slot` (`0..15`, `rs1[63:4] == 0`, `valid[slot] == 1`) | `bytes` (`0..16,777,215`, `rs2[63:24] == 0`) | Requires `rem_arrivals > C` and `tx_bytes + bytes <= 16,777,215`. Adds the specified bytes and consumes one arrival atomically. Returns the pre-edge parity bit. |
 | `MMA_COMMIT` `(0, 1)` | `bar_slot` (`0..15`, `rs1[63:4] == 0`, `valid[bar_slot] == 1`) | `x0` (`0`) | Requires `rem_arrivals > C`. Waits for a free entry in the shared eight-record tracker. On acceptance `c`, snapshot prior uncommitted MMA records of this warp, excluding completions and admissions on `c`. Clear the prior warp mask and return `0`. An empty snapshot delivers one arrival on `c + 1`. Otherwise deliver one edge after the final covered D ACK. Satisfied records deliver in parallel and free on delivery. |
 | `PHASE_TEST` `(1, 3)` | `slot` (`0..15`, `rs1[63:4] == 0`, `valid[slot] == 1`) | `expected_phase` (`0` or `1`, `rs2[63:1] == 0`) | **Consumer-only, non-arriving poll.** Requires `valid[slot] == 1`. Modifies no counts and never parks. Samples pre-edge `parity[slot]`: returns `1` if `parity[slot] != expected_phase`, or `0` otherwise. |
 | `PHASE_WAIT` `(1, 4)` | `slot` (`0..15`, `rs1[63:4] == 0`, `valid[slot] == 1`) | `expected_phase` (`0` or `1`, `rs2[63:1] == 0`) | **Consumer-only, non-arriving wait.** Requires `valid[slot] == 1`. Modifies no counts. Evaluates post-same-edge `parity'[slot]`: returns `1` immediately if `parity'[slot] != expected_phase`; otherwise parks only the issuing warp until `parity'[slot] != expected_phase`, then wakes and returns `1`. |
-| `WAIT_MMA` `(0, 2)` | `x0` (`0`) | `x0` (`0`) | Parks the issuing warp until all live commands in the core's 4-record MMA command queue and any pending `MMA_COMMIT` arrivals drain and all `D` write acknowledgements settle; returns `0`. Does not wait for the DXA FIFO. |
-| `WAIT_DXA` `(1, 5)` | `x0` (`0`) | `x0` (`0`) | Returns `0` when both the 8-entry FIFO and the four-entry active table have drained through final SMEM ACKs and any corresponding byte deductions. Independent of the MMA queue. |
-| `FENCE.ASYNC.SMEM` `(1, 6)` | `x0` (`0`) | `x0` (`0`) | Orders all prior warp LSU stores to Banked SMEM `[0x0800_0000, 0x0801_0000)` before subsequent asynchronous Tensor Core (`MMA`) reads or `DXA` transfers; returns `0` once prior SMEM stores commit to the 32-bank SMEM fabric. |
+| `WAIT_MMA` `(0, 2)` | `x0` (`0`) | `x0` (`0`) | Parks the issuing warp until all live commands in the core's 4-record MMA command queue and any pending `MMA_COMMIT` arrivals drain and all `D` write acknowledgements settle; returns `0`. Does not wait for the TMA FIFO. |
+| `WAIT_TMA` `(1, 5)` | `x0` (`0`) | `x0` (`0`) | Returns `0` when both the 8-entry FIFO and the four-entry active table have drained through final SMEM ACKs and any corresponding byte deductions. Independent of the MMA queue. |
+| `FENCE.ASYNC.SMEM` `(1, 6)` | `x0` (`0`) | `x0` (`0`) | Orders all prior warp LSU stores to Banked SMEM `[0x0800_0000, 0x0801_0000)` before subsequent asynchronous Tensor Core (`MMA`) reads or `TMA` transfers; returns `0` once prior SMEM stores commit to the 32-bank SMEM fabric. |
 | `FENCE.GMEM` `(1, 7)` | `x0` (`0`) | `x0` (`0`) | Drains prior warp `LSU` global stores from the core's **`WT-WNA`** (`Write-Through, Write-Update-on-Hit, No-Write-Allocate`) `16 KiB` L1D write buffer through the Cluster L2 until the issuing core has received all of its `DDR[0]` AXI4 write responses—making stores visible at Cluster L2 and DRAM scope—then executes a `1`-cycle L1D clean-line flash-invalidation and returns `0`. Consumer cores reloading shared global buffers written by another core must execute consumer `FENCE.GMEM` invalidation or use disjoint addresses. |
 
 **Retirement and rejection.** A parked wait or fence requires both its response and its wake. The two can arrive in either order or together. The warp writes its result once and may resume on the edge after the later event, subject to writeback. An unparked command needs only its response.
 
-Invalid mask, uniformity, encoding, slot, count or phase checks, conflicting `BAR_INIT` references, exhausted arrival capacity and expectation overflow reject the command. Return `UINT32_MAX` across the eight lanes without parking or modifying the target state. Concurrent independent deliveries and DXA ACKs still take effect. Observe the prior flip with `PHASE_WAIT` or `PHASE_TEST == 1` before reusing a phase.
+Invalid mask, uniformity, encoding, slot, count or phase checks, conflicting `BAR_INIT` references, exhausted arrival capacity and expectation overflow reject the command. Return `UINT32_MAX` across the eight lanes without parking or modifying the target state. Concurrent independent deliveries and TMA ACKs still take effect. Observe the prior flip with `PHASE_WAIT` or `PHASE_TEST == 1` before reusing a phase.
 
 ## 5. Row-grouped TMEM register windows
 
@@ -221,7 +221,7 @@ Each warp tracks `f0..f15` through `LD16` writeback and `ST16` source capture. A
 The self-contained RV64 C11 example below processes `num_tiles` (`1..112`) contiguous `768 B` BF16 input panels starting at 64-byte-aligned 64-bit DRAM address `panel_base`:
 - Each `768 B` panel holds `256 B` of `SMEM A` (`8 × 16` BF16, `8` rows × `32 B`) followed immediately by `512 B` of `SMEM B` (`16 × 16` BF16, `16` columns × `32 B`), representing `6` `128 B` lines (`elem_log2 = 2`, `192` 4-byte elements per tile, `12` `64 B` bursts per tile).
 - Inputs double-buffer between Banked SMEM `0x0800_0000` (offset `0x0000`) and `0x0800_0400` (offset `0x0400`), `M8N16` `BF16` outputs double-buffer in TMEM `rg = 0, d_col = 0` and `d_col = 16`, and finalized FP32 rows (`512 B` per tile) are written to Banked SMEM starting at `0x0800_2000`.
-- Ping-pong barrier slots `0, 1` (`DXA`) and `2, 3` (`MMA_COMMIT`) prevent phase double-flips across iterations and protect SMEM buffer reuse until `MMA(t - 1)` finishes. In each steady-state iteration `t`, `MMA(t)` + `MMA_COMMIT` enters the 4-record Tensor Core queue first; once `PHASE_WAIT` confirms `MMA(t - 1)` completed, `DXA(t + 1)` launches into the freed SMEM buffer and `LD16(t - 1)` + Banked SMEM output stores execute concurrently with **both** `DXA(t + 1)` and `MMA(t)`. A trailing `FENCE.ASYNC.SMEM` ensures all Banked SMEM output stores reach the SMEM fabric.
+- Ping-pong barrier slots `0, 1` (`TMA`) and `2, 3` (`MMA_COMMIT`) prevent phase double-flips across iterations and protect SMEM buffer reuse until `MMA(t - 1)` finishes. In each steady-state iteration `t`, `MMA(t)` + `MMA_COMMIT` enters the 4-record Tensor Core queue first; once `PHASE_WAIT` confirms `MMA(t - 1)` completed, `TMA(t + 1)` launches into the freed SMEM buffer and `LD16(t - 1)` + Banked SMEM output stores execute concurrently with **both** `TMA(t + 1)` and `MMA(t)`. A trailing `FENCE.ASYNC.SMEM` ensures all Banked SMEM output stores reach the SMEM fabric.
 
 ```c
 #include <stdint.h>
@@ -244,7 +244,7 @@ static inline uint32_t ob4_lane_id(void) {
     return (uint32_t)lane;
 }
 
-static inline uint32_t ob4_dxa_desc_1d(uint32_t slot, uint64_t global_base,
+static inline uint32_t ob4_tma_desc_1d(uint32_t slot, uint64_t global_base,
                                        uint32_t elem_log2, uint32_t tile_lines,
                                        uint32_t total_bursts) {
     if (slot > 7u || elem_log2 > 3u || tile_lines == 0u || tile_lines > 512u ||
@@ -263,7 +263,7 @@ static inline uint32_t ob4_dxa_desc_1d(uint32_t slot, uint64_t global_base,
     return (uint32_t)status;
 }
 
-static inline uint32_t ob4_dxa_issue_1d(uint32_t desc_slot, uint32_t smem_offset,
+static inline uint32_t ob4_tma_issue_1d(uint32_t desc_slot, uint32_t smem_offset,
                                         uint64_t elem_coord, uint32_t bar_en,
                                         uint32_t bar_slot) {
     if (desc_slot > 7u || smem_offset > 65535u || bar_en > 1u ||
@@ -406,7 +406,7 @@ uint32_t run_bf16_pipeline(uint64_t panel_base, uint32_t num_tiles) {
     if (num_tiles == 0u || num_tiles > 112u) {
         return UINT32_MAX;
     }
-    if (ob4_dxa_desc_1d(0u, panel_base, 2u, 6u, 12u * num_tiles) != 0u) {
+    if (ob4_tma_desc_1d(0u, panel_base, 2u, 6u, 12u * num_tiles) != 0u) {
         return UINT32_MAX;
     }
     for (uint32_t s = 0u; s < 4u; ++s) {
@@ -416,12 +416,12 @@ uint32_t run_bf16_pipeline(uint64_t panel_base, uint32_t num_tiles) {
     }
 
     const uint32_t lane = ob4_lane_id();
-    uint32_t dxa_phase[2] = {0u, 0u};
+    uint32_t tma_phase[2] = {0u, 0u};
     uint32_t mma_phase[2] = {0u, 0u};
 
-    dxa_phase[0] = ob4_arrive_expect_tx(0u, 768u);
-    if (dxa_phase[0] > 1u ||
-        ob4_dxa_issue_1d(0u, 0x0000u, 0ULL, 1u, 0u) != 0u) {
+    tma_phase[0] = ob4_arrive_expect_tx(0u, 768u);
+    if (tma_phase[0] > 1u ||
+        ob4_tma_issue_1d(0u, 0x0000u, 0ULL, 1u, 0u) != 0u) {
         return UINT32_MAX;
     }
 
@@ -429,7 +429,7 @@ uint32_t run_bf16_pipeline(uint64_t panel_base, uint32_t num_tiles) {
         const uint32_t cur = t & 1u;
         const uint32_t smem_cur = cur ? 0x0400u : 0x0000u;
 
-        if (ob4_phase_wait(cur, dxa_phase[cur]) != 1u) {
+        if (ob4_phase_wait(cur, tma_phase[cur]) != 1u) {
             return UINT32_MAX;
         }
         if (ob4_mma_m8n16_bf16(smem_cur, smem_cur + 256u, 0u, 16u * cur, 0u) != 0u ||
@@ -447,9 +447,9 @@ uint32_t run_bf16_pipeline(uint64_t panel_base, uint32_t num_tiles) {
             if (t + 1u < num_tiles) {
                 const uint32_t nxt = (t + 1u) & 1u;
                 const uint32_t smem_nxt = nxt ? 0x0400u : 0x0000u;
-                dxa_phase[nxt] = ob4_arrive_expect_tx(nxt, 768u);
-                if (dxa_phase[nxt] > 1u ||
-                    ob4_dxa_issue_1d(0u, smem_nxt, (uint64_t)(t + 1u) * 192ULL, 1u, nxt) != 0u) {
+                tma_phase[nxt] = ob4_arrive_expect_tx(nxt, 768u);
+                if (tma_phase[nxt] > 1u ||
+                    ob4_tma_issue_1d(0u, smem_nxt, (uint64_t)(t + 1u) * 192ULL, 1u, nxt) != 0u) {
                     return UINT32_MAX;
                 }
             }
@@ -464,9 +464,9 @@ uint32_t run_bf16_pipeline(uint64_t panel_base, uint32_t num_tiles) {
                 dst[j] = win.words[j];
             }
         } else if (num_tiles > 1u) {
-            dxa_phase[1] = ob4_arrive_expect_tx(1u, 768u);
-            if (dxa_phase[1] > 1u ||
-                ob4_dxa_issue_1d(0u, 0x0400u, 192ULL, 1u, 1u) != 0u) {
+            tma_phase[1] = ob4_arrive_expect_tx(1u, 768u);
+            if (tma_phase[1] > 1u ||
+                ob4_tma_issue_1d(0u, 0x0400u, 192ULL, 1u, 1u) != 0u) {
                 return UINT32_MAX;
             }
         }

@@ -13,9 +13,9 @@ Shared non-blocking Cluster L2 cache parameterized across both OpenBPU4 profiles
 | `launch_clear_i` | Input | `1` bit | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | One cycle on an accepted launch while drained, before I-RAM preload. Synchronously invalidate all ways and clear per-run state. |
 | `abort_i` | Input | `1` bit | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | High from the first fault edge through quiescence. Cancel core traffic and [drain AXI4](#run-control). |
 | `data_buffer_i` | Input | `64` bits | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Level (`64 B`-aligned DDR device base address for `axi_addr` translation). |
-| `dxa_rd_req[NUM_CORES]` | Input | [dxa_l2_rd_req_t](#l2-types) (`61` bits) | [DXA engine](../dxa/openbpu4_dxa_engine.md#dxa-types) (`0..NUM_CORES-1`) | Transfer on `dxa_rd_req[c].fire`. Up to `8` outstanding `64 B` bursts per core (`burst_tag = 0..7`). |
-| `dxa_rd_rsp[NUM_CORES]` | Output | [dxa_l2_rd_rsp_t](#l2-types) (`516` bits) | [DXA engine](../dxa/openbpu4_dxa_engine.md#dxa-types) (`0..NUM_CORES-1`) | Transfer on `dxa_rd_rsp[c].fire`. Out-of-order `64 B` return (`burst_tag`, `data`, `err`). |
-| `idx_rd_req`, `idx_rd_rsp` per core | Input, output | Same 61 and 516 bits as DXA | [Revision 1 fetch client](../../../andante-openbpu4/rtl_specs/openbpu4_idx_fetch.md#fetch-ports) | Independent tags 0..3. No IDX grants when disabled. |
+| `tma_rd_req[NUM_CORES]` | Input | [tma_l2_rd_req_t](#l2-types) (`61` bits) | [TMA engine](../tma/openbpu4_tma_engine.md#tma-types) (`0..NUM_CORES-1`) | Transfer on `tma_rd_req[c].fire`. Up to `8` outstanding `64 B` bursts per core (`burst_tag = 0..7`). |
+| `tma_rd_rsp[NUM_CORES]` | Output | [tma_l2_rd_rsp_t](#l2-types) (`516` bits) | [TMA engine](../tma/openbpu4_tma_engine.md#tma-types) (`0..NUM_CORES-1`) | Transfer on `tma_rd_rsp[c].fire`. Out-of-order `64 B` return (`burst_tag`, `data`, `err`). |
+| `idx_rd_req`, `idx_rd_rsp` per core | Input, output | Same 61 and 516 bits as TMA | [Revision 1 fetch client](../../../andante-openbpu4/rtl_specs/openbpu4_idx_fetch.md#fetch-ports) | Independent tags 0..3. No IDX grants when disabled. |
 | `l1d_rd_req[NUM_CORES]` | Input | [l1d_l2_rd_req_t](#l2-types) (`58` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_rd_req[c].fire`. `64 B` L1D read-miss refill request (`{line_addr:58}`). |
 | `l1d_rd_rsp[NUM_CORES]` | Output | [l1d_l2_rd_rsp_t](#l2-types) (`513` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_rd_rsp[c].fire`. `64 B` L1D refill response (`{data:512, err:1}`). |
 | `l1d_wr_req[NUM_CORES]` | Input | [l1d_l2_wr_req_t](#l2-types) (`634` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_wr_req[c].fire`. `64 B` masked write-through (`{line_addr:58, wdata:512, wstrb:64}`). |
@@ -26,12 +26,12 @@ Shared non-blocking Cluster L2 cache parameterized across both OpenBPU4 profiles
 | `m_axi_aw*` | Output / Input | `AWID[3:0]`, `AWADDR[63:0]`, `AWLEN=0`, `AWSIZE=6`, `AWBURST=1` | External `512`-bit AXI4 `DDR[0]` | `AWID = wr_slot` (`0..15`), single `64 B` beat per write-through. |
 | `m_axi_w*` | Output / Input | `WDATA[511:0]`, `WSTRB[63:0]`, `WLAST=1`, `WVALID`/`WREADY` | External `512`-bit AXI4 `DDR[0]` | One beat per write in `AW` order, with an independent handshake. |
 | `m_axi_b*` | Input / Output | `BID[3:0]`, `BRESP[1:0]`, `BVALID`/`BREADY` | External `512`-bit AXI4 `DDR[0]` | `m_axi_bready = 1'b1`; retires `wr_slot[BID]` and decrements `wr_pending_cnt_q[core_id]`. |
-| `l2_hit_cnt_o`, `l2_miss_cnt_o` | Output | `32` bits each | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Synthesizable E14 Cluster L2 hit and primary miss counters (`dxa` / `l1d` disaggregated subcounters also exported). |
+| `l2_hit_cnt_o`, `l2_miss_cnt_o` | Output | `32` bits each | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Synthesizable E14 Cluster L2 hit and primary miss counters (`tma` / `l1d` disaggregated subcounters also exported). |
 | `l2_axi_err_valid_o`, `l2_axi_err_is_wr_o`, `l2_axi_err_addr_o` | Output | `1` bit, `1` bit, `64` bits | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Report the aligned physical address on a failing handshake. Select `R` (`is_wr = 0`) before `B` (`is_wr = 1`) if both fail. |
 
 ```mermaid
 flowchart LR
-    DXA["dxa_rd_req[NUM_CORES]"] --> ARB["Round-Robin Port Arbiter & Hazard Gates"]
+    TMA["tma_rd_req[NUM_CORES]"] --> ARB["Round-Robin Port Arbiter & Hazard Gates"]
     IDX["Optional idx_rd_req"] --> ARB
     L1R["l1d_rd_req[NUM_CORES]"] --> ARB
     L1W["l1d_wr_req[NUM_CORES]"] --> ARB
@@ -65,8 +65,8 @@ All packed bus types order fields high-to-low:
 
 | Type | Fields (high to low) | Bit counts | Total bits |
 | --- | --- | --- | ---: |
-| `dxa_l2_rd_req_t` | `line_addr`, `burst_tag` (`0..7`) | `58`, `3` | `61` |
-| `dxa_l2_rd_rsp_t` | `burst_tag`, `data`, `err` | `3`, `512`, `1` | `516` |
+| `tma_l2_rd_req_t` | `line_addr`, `burst_tag` (`0..7`) | `58`, `3` | `61` |
+| `tma_l2_rd_rsp_t` | `burst_tag`, `data`, `err` | `3`, `512`, `1` | `516` |
 | `l1d_l2_rd_req_t` | `line_addr` | `58` | `58` |
 | `l1d_l2_rd_rsp_t` | `data`, `err` | `512`, `1` | `513` |
 | `l1d_l2_wr_req_t` | `line_addr`, `wdata`, `wstrb` | `58`, `512`, `64` | `634` |
@@ -85,18 +85,18 @@ Each of the `16` Miss Status Holding Registers (`mshr_q[0..15]`) tracks one outs
 | `r_rcvd`, `r_err`, `r_data` | `1 + 1 + 512` | `m_axi_r.fire` captured DDR payload and error status (`RRESP != 2'b00`). |
 | `victim_way` | `2` | Pre-selected invalid or tree-PLRU way in set `idx`. |
 | `primary_core` | `clog2(NUM_CORES)` | Core index (`0..NUM_CORES-1`) that allocated `mshr_q[m]`. |
-| `primary.src`, `primary.tag` | `2 + 3` | L1D=0, DXA=1, IDX=2, reserved=3. Retain each independent tag. |
+| `primary.src`, `primary.tag` | `2 + 3` | L1D=0, TMA=1, IDX=2, reserved=3. Retain each independent tag. |
 | `installed`, `primary_pending` | `1 + 1` | A successful fill installs once. Track the primary reply independently of the secondary valid bits. |
 | `sec_waiter[0..NUM_CORES-1]` | `NUM_CORES × 6` | Per-core secondary waiter slot `{valid:1, src:2, tag:3}` for multi-core coalescing. |
 
 1. **Port arbitration (`64 B/cycle`):**
    A fair round-robin arbiter (`arb_rr_q`) grants at most one SRAM/pipeline operation per cycle across:
    - Returned MSHRs with either an uninstalled line or a pending reply that can advance (priority over new requests, round-robin among these entries),
-   - Eligible `dxa_rd_req[c]`, `l1d_rd_req[c]` and enabled `idx_rd_req[c]` requests, and
+   - Eligible `tma_rd_req[c]`, `l1d_rd_req[c]` and enabled `idx_rd_req[c]` requests, and
    - Eligible `l1d_wr_req[c]` requests.
    Ineligible/hazard-blocked ports never block other eligible ports in the arbiter.
 2. **Read hit:**
-   A hit needs space in the destination response register. Enqueue the line and requester tag where applicable (`err = 0`), update PLRU and increment `l2_hit_cnt_o` and the matching source counter. Each core has separate single-entry DXA, L1D and optional IDX response registers. Each accepts at most one enqueue per edge and can replace a reply transferring on that edge. Hold stalled replies stable.
+   A hit needs space in the destination response register. Enqueue the line and requester tag where applicable (`err = 0`), update PLRU and increment `l2_hit_cnt_o` and the matching source counter. Each core has separate single-entry TMA, L1D and optional IDX response registers. Each accepts at most one enqueue per edge and can replace a reply transferring on that edge. Hold stalled replies stable.
 3. **Read miss & multi-core secondary coalescing:**
    - **Primary miss:** When `line_addr` matches no L2 way and no active `mshr_q[0..15]`, allocate the lowest free `MSHR[m]` (`~mshr_q[m].valid`), record the primary requester and `victim_way`, set `primary_pending`, clear `installed`, all secondary valid bits, `ar_sent` and `r_rcvd`, and increment `l2_miss_cnt_o`. Select one unsent MSHR for `AR` at a time. Hold its ID and address stable through `m_axi_ar.fire`, then set its `ar_sent` bit. If all `16` MSHRs are full, stall new primary misses while hits, coalesced hits (if slot available), writes, and MSHR fills continue unimpeded.
    - **Secondary coalescing (`sec_waiter[c]`):** When `line_addr` misses in L2 SRAM and matches an active `mshr_q[m]` (`mshr_q[m].valid && !mshr_q[m].r_rcvd && (mshr_q[m].line_addr == line_addr)`):
@@ -104,8 +104,8 @@ Each of the `16` Miss Status Holding Registers (`mshr_q[0..15]`) tracks one outs
      - If the secondary slot is full, or the line is absent and an existing MSHR already has `r_rcvd` set, hold `ready` low. Retry against current tags and outstanding entries. A filled line can be evicted before this request wins arbitration, in which case it can miss again.
 4. **MSHR fill and multi-waiter fanout (`mshr_q[m].r_rcvd == 1`):**
    - On the first grant after a successful return, install the tag and full line at `(set, victim_way)`, update PLRU and set `installed`. A failing `R` handshake triggers [abort](#run-control) before fill or fanout. Further grants for this MSHR only advance replies from `r_data`. They cannot reinstall the line, even after eviction.
-   - Starting on the installation edge, enqueue at most one pending reply per destination register per grant. Distinct registers can accept in parallel. The primary wins a collision with a secondary for the same register. Select tags independently per destination. DXA tag 6 and IDX tag 1 on the same core can both receive one fill on the same edge. Clear `primary_pending` or a secondary valid bit only on that recipient's enqueue. Keep the MSHR and returned data until installation and all enqueues finish, then free the entry for the next edge.
-   - For example, if two transfers to disjoint SMEM rows read the same source line on one core with tags `0` and `2` before `R`, return tag `0` and then tag `2` on separate DXA transfers. Each tag receives exactly one copy from a single `AR`.
+   - Starting on the installation edge, enqueue at most one pending reply per destination register per grant. Distinct registers can accept in parallel. The primary wins a collision with a secondary for the same register. Select tags independently per destination. TMA tag 6 and IDX tag 1 on the same core can both receive one fill on the same edge. Clear `primary_pending` or a secondary valid bit only on that recipient's enqueue. Keep the MSHR and returned data until installation and all enqueues finish, then free the entry for the next edge.
+   - For example, if two transfers to disjoint SMEM rows read the same source line on one core with tags `0` and `2` before `R`, return tag `0` and then tag `2` on separate TMA transfers. Each tag receives exactly one copy from a single `AR`.
 
 <a id="axi-ordering"></a>
 
@@ -123,12 +123,12 @@ Cluster L2 maintains a `16`-slot `AXI4` write tracker (`wr_slot_q[0..15]`, `AWID
 
 #### Exact read-vs-write and write-vs-write hazard interlocks
 
-Before admitting a request on `l1d_wr_req[c]`, `l1d_rd_req[c]`, `dxa_rd_req[c]` or enabled `idx_rd_req[c]`, the arbiter enforces three mandatory same-line hazard gates:
+Before admitting a request on `l1d_wr_req[c]`, `l1d_rd_req[c]`, `tma_rd_req[c]` or enabled `idx_rd_req[c]`, the arbiter enforces three mandatory same-line hazard gates:
 
 1. **MSHR-fill vs incoming write (`mshr_wr_hazard`):**
    An incoming `l1d_wr_req[c]` targeting `line_addr` is **blocked** (`wr_ready = 0`) whenever any active `MSHR[m]` satisfies `mshr_q[m].valid && (mshr_q[m].line_addr == line_addr)`. Holding the write until `MSHR[m]` finishes its `AXI4 R` fill into L2 SRAM prevents stale `AXI4 R` data from overwriting newer store bytes in L2 or reordering `AR` after `AW` in `DDR[0]`.
 2. **Active `wr_slot` vs incoming read (`wr_rd_hazard`):**
-   An incoming `dxa_rd_req[c]`, `idx_rd_req[c]` or `l1d_rd_req[c]` targeting `line_addr` is **blocked** whenever any active `wr_slot_q[k]` satisfies `wr_slot_q[k].valid && (wr_slot_q[k].line_addr == line_addr)` (required for `WT-WNA` write-through serialization so an `AXI4 AR` never overtakes an unacknowledged `AXI4 AW`/`W` in `DDR[0]`, and preventing read allocation of pre-write DDR contents). After a successful `m_axi_b.fire`, the stalled read can compete for a grant starting on the next cycle.
+   An incoming `tma_rd_req[c]`, `idx_rd_req[c]` or `l1d_rd_req[c]` targeting `line_addr` is **blocked** whenever any active `wr_slot_q[k]` satisfies `wr_slot_q[k].valid && (wr_slot_q[k].line_addr == line_addr)` (required for `WT-WNA` write-through serialization so an `AXI4 AR` never overtakes an unacknowledged `AXI4 AW`/`W` in `DDR[0]`, and preventing read allocation of pre-write DDR contents). After a successful `m_axi_b.fire`, the stalled read can compete for a grant starting on the next cycle.
 3. **Active `wr_slot` vs incoming same-line write (`wr_waw_hazard`):**
    An incoming `l1d_wr_req[c]` targeting `line_addr` is **blocked** whenever any active `wr_slot_q[k]` satisfies `wr_slot_q[k].valid && (wr_slot_q[k].line_addr == line_addr)`. Blocking same-line WAW writes until `BVALID` guarantees strict per-line write serialization in `DDR[0]` across cores without relying on `AXI4` inter-ID write ordering (`AWID = 0..15` still pipeline concurrently across distinct cache lines!).
 

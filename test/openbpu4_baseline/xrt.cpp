@@ -167,8 +167,8 @@ class Host {
 
     void cache() {
         const unsigned hits = read(Hits), misses = read(Misses);
-        const unsigned dxa = read(DxaHits), l1d = read(L1dHits);
-        check(misses == reads && !dxa && hits == l1d && misses >= 16, "Smoke L2 counters");
+        const unsigned tma = read(TmaHits), l1d = read(L1dHits);
+        check(misses == reads && !tma && hits == l1d && misses >= 16, "Smoke L2 counters");
         if (!TEST_IDX) return;
         std::array<uint64_t, L2Counters> p{};
         for (unsigned i = 0; i < p.size(); ++i) p[i] = read64(L2 + 8*i);

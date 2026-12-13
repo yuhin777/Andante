@@ -3,7 +3,7 @@
 module tb_openbpu4_tc;
   typedef logic [31:0][31:0] warp_t;
   localparam logic [3:0] STORE = 4'd0, MMA = 4'd1, WAIT_OP = 4'd2, READ_OP = 4'd3,
-                         DXA_DESC = 4'd4, DXA_ISSUE = 4'd5, LD16 = 4'd6, ST16 = 4'd7,
+                         TMA_DESC = 4'd4, TMA_ISSUE = 4'd5, LD16 = 4'd6, ST16 = 4'd7,
                          COPY = 4'd8, WAIT_COPY = 4'd9, EXPECT_OP = 4'd10,
                          ARRIVE = 4'd11, BIND = 4'd12, TEST_OP = 4'd13,
                          PHASE_WAIT = 4'd14;
@@ -70,10 +70,10 @@ module tb_openbpu4_tc;
   int window_requests, store_beats, store_completions;
   int test_stage;
   int warp2_wait_cycles;
-  bit bg_dxa_req, bg_dxa_done;
-  logic [31:0] bg_dxa_gbase;
-  int bg_dxa_lbase, bg_dxa_lines, bg_dxa_loff;
-  bit bg_dxa_second;
+  bit bg_tma_req, bg_tma_done;
+  logic [31:0] bg_tma_gbase;
+  int bg_tma_lbase, bg_tma_lines, bg_tma_loff;
+  bit bg_tma_second;
   always @(posedge clk) begin
     if (rst_n) begin
       if (launches != completions && !busy) $fatal(1, "CTA released with outstanding MMA");
@@ -103,7 +103,7 @@ module tb_openbpu4_tc;
   initial begin
     #500000;
     $fatal(1, "adapter test timeout stage=%0d accepts=%0d replies=%0d req_v=%b req_r=%b rsp_v=%b busy=%b copy_busy=%b warp_wait=%b bg_req=%b bg_done=%b",
-           test_stage, accepts, replies, req_valid, req_ready, rsp_valid, busy, dut.copy_busy, warp_waiting, bg_dxa_req, bg_dxa_done);
+           test_stage, accepts, replies, req_valid, req_ready, rsp_valid, busy, dut.copy_busy, warp_waiting, bg_tma_req, bg_tma_done);
   end
 
   function automatic warp_t broadcast(input logic [31:0] value);
@@ -247,7 +247,7 @@ module tb_openbpu4_tc;
     receive('0);
     if (launches != 8 || completions != 6) $fatal(1, "shifted accumulator was not queued");
     // Non-TMEM descriptor and phase operations remain independent of occupied MMA records.
-    issue(DXA_DESC, broadcast(32'h1000_0000), broadcast((32'd48 << 15) | (32'd24 << 5) | 32'd0));
+    issue(TMA_DESC, broadcast(32'h1000_0000), broadcast((32'd48 << 15) | (32'd24 << 5) | 32'd0));
     receive('0);
     issue(TEST_OP, broadcast(0), broadcast(0));
     receive('0);
@@ -843,18 +843,18 @@ module tb_openbpu4_tc;
     req_wid = 2'd0;
   endtask
 
-  function automatic logic [31:0] dxa_desc_cfg(input int slot, elem_log2, tile_lines, total_bursts);
+  function automatic logic [31:0] tma_desc_cfg(input int slot, elem_log2, tile_lines, total_bursts);
     return (32'(slot) & 32'd7) | ((32'(elem_log2) & 32'd3) << 3)
          | ((32'(tile_lines) & 32'h3ff) << 5) | ((32'(total_bursts) & 32'h1ffff) << 15);
   endfunction
 
-  function automatic logic [31:0] dxa_issue_cfg(input int local_dst_bytes, desc_slot,
+  function automatic logic [31:0] tma_issue_cfg(input int local_dst_bytes, desc_slot,
                                                 input bit has_bar = 1'b0, input int bar_slot = 0);
     return (32'(local_dst_bytes) & 32'hffff) | ((32'(desc_slot) & 32'd7) << 16)
          | ((32'(bar_slot) & 32'd7) << 19) | (has_bar ? 32'h0040_0000 : 32'd0);
   endfunction
 
-  task automatic serve_dxa(input logic [31:0] global_base, input int local_base,
+  task automatic serve_tma(input logic [31:0] global_base, input int local_base,
                            input int num_lines, input int line_offset, input bit second);
     logic [1023:0] expected;
     int word_index, total_bursts;
@@ -864,7 +864,7 @@ module tb_openbpu4_tc;
       repeat (1 + burst % 3) begin
         @(negedge clk);
         if (!dma_req_valid || dma_req_addr != global_base + 32'(64 * burst) || !busy)
-          $fatal(1, "unstable or incorrect DXA DMA read burst %0d", burst);
+          $fatal(1, "unstable or incorrect TMA DMA read burst %0d", burst);
       end
       dma_req_ready = 1'b1;
       @(negedge clk);
@@ -878,12 +878,12 @@ module tb_openbpu4_tc;
         dma_rsp_data = expected[64 * word_index +: 64];
         do @(posedge clk); while (!dma_rsp_ready);
         if (dut.copy_write != (word_index == 15))
-          $fatal(1, "DXA line wrote on the wrong beat");
+          $fatal(1, "TMA line wrote on the wrong beat");
         if (dut.copy_write && ((dut.copy_write_line != 9'(local_base / 128 + burst / 2))
                               || (dut.copy_write_data !== expected)))
-          $fatal(1, "incorrect DXA line %0d", burst / 2);
+          $fatal(1, "incorrect TMA line %0d", burst / 2);
         if (dut.copy_done != ((burst == total_bursts - 1) && (beat == 7)))
-          $fatal(1, "incorrect DXA copy_done timing on burst %0d beat %0d", burst, beat);
+          $fatal(1, "incorrect TMA copy_done timing on burst %0d beat %0d", burst, beat);
         @(negedge clk);
         dma_rsp_valid = 1'b0;
         dma_rsp_last = 1'b0;
@@ -1152,7 +1152,7 @@ module tb_openbpu4_tc;
     end
   endtask
 
-  task automatic check_dxa_1d();
+  task automatic check_tma_1d();
     warp_t expected;
     int copy_launches_before, copy_finishes_before, copy_lines_before;
     int store_stall_cycles;
@@ -1166,49 +1166,49 @@ module tb_openbpu4_tc;
     copy_finishes_before = copy_finishes;
     copy_lines_before = copy_lines;
 
-    // DXA rejections: unprogrammed slot, malformed DXA_DESC, bad coordinates/sizes, illegal inline bind.
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 7)), '0);
+    // TMA rejections: unprogrammed slot, malformed TMA_DESC, bad coordinates/sizes, illegal inline bind.
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 7)), '0);
     receive('1);
-    issue(DXA_DESC, broadcast(32'h1000_0020), broadcast(dxa_desc_cfg(7, 2, 8, 16)));
+    issue(TMA_DESC, broadcast(32'h1000_0020), broadcast(tma_desc_cfg(7, 2, 8, 16)));
     receive('1);
-    issue(DXA_DESC, broadcast(32'h1000_0000), broadcast(dxa_desc_cfg(7, 2, 0, 16)));
+    issue(TMA_DESC, broadcast(32'h1000_0000), broadcast(tma_desc_cfg(7, 2, 0, 16)));
     receive('1);
-    issue(DXA_DESC, broadcast(32'h1000_0000), broadcast(dxa_desc_cfg(7, 2, 513, 1026)));
+    issue(TMA_DESC, broadcast(32'h1000_0000), broadcast(tma_desc_cfg(7, 2, 513, 1026)));
     receive('1);
-    issue(DXA_DESC, broadcast(32'h1000_0000), broadcast(dxa_desc_cfg(7, 2, 8, 15)));
+    issue(TMA_DESC, broadcast(32'h1000_0000), broadcast(tma_desc_cfg(7, 2, 8, 15)));
     receive('1);
-    issue(DXA_DESC, broadcast(32'hffff_fc00), broadcast(dxa_desc_cfg(7, 2, 8, 17)));
+    issue(TMA_DESC, broadcast(32'hffff_fc00), broadcast(tma_desc_cfg(7, 2, 8, 17)));
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 7)), '0);
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 7)), '0);
     receive('1);
 
     // Program slot 1: 8-line (1,024 B A-only) window within a 32-burst (2,048 B) 1D buffer.
-    issue(DXA_DESC, broadcast(32'h8000_0000), broadcast(dxa_desc_cfg(1, 2, 8, 32)));
+    issue(TMA_DESC, broadcast(32'h8000_0000), broadcast(tma_desc_cfg(1, 2, 8, 32)));
     receive('0);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1)), broadcast(272)); // 17 + 16 = 33 > 32
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1)), broadcast(272)); // 17 + 16 = 33 > 32
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1)), broadcast(32'h4000_0000)); // 35-bit overflow
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1)), broadcast(32'h4000_0000)); // 35-bit overflow
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1)), broadcast(1)); // unaligned 4 B
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1)), broadcast(1)); // unaligned 4 B
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1)), broadcast(15)); // unaligned 60 B
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1)), broadcast(15)); // unaligned 60 B
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(65536 - 1024 + 128, 1)), '0); // oversized local_dst
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(65536 - 1024 + 128, 1)), '0); // oversized local_dst
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(64, 1)), '0); // unaligned local_dst
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(64, 1)), '0); // unaligned local_dst
     receive('1);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1) | (1 << 23)), '0); // reserved rs1[31:23]
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1) | (1 << 23)), '0); // reserved rs1[31:23]
     receive('1);
 
     // Illegal inline barrier slot (unbound == 0) must not corrupt unbound_q or existing BIND.
     phase_request(0, EXPECT_OP, 4, 1, 0);
     phase_request(0, ARRIVE, 4, 1, 0);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1, 1'b1, 5)), '0); // slot 5 has unbound == 0
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1, 1'b1, 5)), '0); // slot 5 has unbound == 0
     receive('1);
     phase_request(0, BIND, 4, 0, 0);
     phase_request(0, EXPECT_OP, 5, 1, 0);
     phase_request(0, ARRIVE, 5, 1, 0);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1, 1'b1, 5)), '0); // warp 0 already holds BIND on slot 4
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1, 1'b1, 5)), '0); // warp 0 already holds BIND on slot 4
     receive('1);
     phase_request(1, TEST_OP, 5, 0, 0);
     // Warp 0's BIND on slot 4 remains intact; settle it via rejected unbound COPY.
@@ -1218,14 +1218,14 @@ module tb_openbpu4_tc;
     phase_request(1, TEST_OP, 4, 0, 1);
     // Slot 5 still has unbound == 1; warp 1 inline-binds slot 5 with bad elem_coord, settling 1 event.
     req_wid = 2'd1;
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1, 1'b1, 5)), broadcast(1));
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1, 1'b1, 5)), broadcast(1));
     receive('1);
     phase_request(1, TEST_OP, 5, 0, 1);
     // Slot 5's prior failed inline-bind from warp 0 did not underflow unbound_q[5].
     phase_request(0, EXPECT_OP, 6, 1, 0);
     phase_request(0, ARRIVE, 6, 1, 0);
     req_wid = 2'd0;
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1, 1'b1, 7)), '0); // slot 7 unbound == 0
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1, 1'b1, 7)), '0); // slot 7 unbound == 0
     receive('1);
     phase_request(0, EXPECT_OP, 7, 1, 0);
     phase_request(0, ARRIVE, 7, 1, 0);
@@ -1233,37 +1233,37 @@ module tb_openbpu4_tc;
     phase_request(0, TEST_OP, 7, 0, 0);
 
     if (copy_launches != copy_launches_before || dma_req_valid)
-      $fatal(1, "rejected DXA_ISSUE reached DMA");
+      $fatal(1, "rejected TMA_ISSUE reached DMA");
 
-    // Settle slot 6 via rejected inline-bound DXA_ISSUE and slot 7 via legal 8-line transfer.
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1, 1'b1, 6)), broadcast(1));
+    // Settle slot 6 via rejected inline-bound TMA_ISSUE and slot 7 via legal 8-line transfer.
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1, 1'b1, 6)), broadcast(1));
     receive('1);
     phase_request(0, TEST_OP, 6, 0, 1);
 
-    // 1) 8-line (1,024 B A-only) DXA_ISSUE with inline barrier binding on slot 7.
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(0, 1, 1'b1, 7)), broadcast(256)); // 256 * 4 = 1024
+    // 1) 8-line (1,024 B A-only) TMA_ISSUE with inline barrier binding on slot 7.
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(0, 1, 1'b1, 7)), broadcast(256)); // 256 * 4 = 1024
     receive('0);
-    serve_dxa(32'h8000_0400, 0, 8, 0, 1'b0);
+    serve_tma(32'h8000_0400, 0, 8, 0, 1'b0);
     phase_request(0, TEST_OP, 7, 0, 1);
 
-    // 2) 16-line (2,048 B B-only) DXA_ISSUE to lines 8..23 with disjoint & conflicting OP_STORE overlap.
-    issue(DXA_DESC, broadcast(32'h9000_0000), broadcast(dxa_desc_cfg(2, 1, 16, 64)));
+    // 2) 16-line (2,048 B B-only) TMA_ISSUE to lines 8..23 with disjoint & conflicting OP_STORE overlap.
+    issue(TMA_DESC, broadcast(32'h9000_0000), broadcast(tma_desc_cfg(2, 1, 16, 64)));
     receive('0);
     phase_request(0, EXPECT_OP, 2, 1, 0);
     phase_request(0, ARRIVE, 2, 1, 0);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(1024, 2, 1'b1, 2)), broadcast(1024)); // 1024 * 2 = 2048
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(1024, 2, 1'b1, 2)), broadcast(1024)); // 1024 * 2 = 2048
     receive('0);
     store_stall_cycles = 0;
-    bg_dxa_gbase = 32'h9000_0800;
-    bg_dxa_lbase = 1024;
-    bg_dxa_lines = 16;
-    bg_dxa_loff = 8;
-    bg_dxa_second = 1'b0;
-    bg_dxa_done = 1'b0;
-    bg_dxa_req = 1'b1;
+    bg_tma_gbase = 32'h9000_0800;
+    bg_tma_lbase = 1024;
+    bg_tma_lines = 16;
+    bg_tma_loff = 8;
+    bg_tma_second = 1'b0;
+    bg_tma_done = 1'b0;
+    bg_tma_req = 1'b1;
 
     repeat (4) @(negedge clk);
-    if (!dut.copy_busy) $fatal(1, "DXA 16-line copy was not active for overlap check");
+    if (!dut.copy_busy) $fatal(1, "TMA 16-line copy was not active for overlap check");
     issue(STORE, broadcast(7 * 128), panel_line(7, 1'b0));
     receive('0);
     if (!dut.copy_busy || copy_finishes != copy_finishes_before + 1)
@@ -1283,7 +1283,7 @@ module tb_openbpu4_tc;
       if (!req_ready) store_stall_cycles++;
     end while (!req_ready);
     if (copy_finishes != copy_finishes_before + 2)
-      $fatal(1, "conflicting STORE to line 23 bypassed active DXA transfer");
+      $fatal(1, "conflicting STORE to line 23 bypassed active TMA transfer");
     @(negedge clk);
     req_valid = 1'b0;
     req_rs1 = '1;
@@ -1292,8 +1292,8 @@ module tb_openbpu4_tc;
     if (store_stall_cycles < 4)
       $fatal(1, "conflicting STORE to line 23 stalled only %0d cycles", store_stall_cycles);
     receive('0);
-    while (!bg_dxa_done) @(negedge clk);
-    bg_dxa_req = 1'b0;
+    while (!bg_tma_done) @(negedge clk);
+    bg_tma_req = 1'b0;
     @(negedge clk);
     phase_request(0, TEST_OP, 2, 0, 1);
 
@@ -1303,14 +1303,14 @@ module tb_openbpu4_tc;
     receive('0);
     read_tile(1, 1'b0);
 
-    // 3) 24-line (3,072 B) DXA_ISSUE to lines 488..511 with inline barrier binding on slot 3.
-    issue(DXA_DESC, broadcast(32'ha000_0000), broadcast(dxa_desc_cfg(3, 0, 24, 48)));
+    // 3) 24-line (3,072 B) TMA_ISSUE to lines 488..511 with inline barrier binding on slot 3.
+    issue(TMA_DESC, broadcast(32'ha000_0000), broadcast(tma_desc_cfg(3, 0, 24, 48)));
     receive('0);
     phase_request(0, EXPECT_OP, 3, 1, 0);
     phase_request(0, ARRIVE, 3, 1, 0);
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(65536 - 3072, 3, 1'b1, 3)), '0);
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(65536 - 3072, 3, 1'b1, 3)), '0);
     receive('0);
-    serve_dxa(32'ha000_0000, 62464, 24, 0, 1'b1);
+    serve_tma(32'ha000_0000, 62464, 24, 0, 1'b1);
     phase_request(0, TEST_OP, 3, 0, 1);
 
     issue(MMA, broadcast(62464 | (64 << 16)), broadcast(63488));
@@ -1328,7 +1328,7 @@ module tb_openbpu4_tc;
         copy_finishes != copy_finishes_before + 3 ||
         copy_lines != copy_lines_before + 48 ||
         accepts != replies || busy)
-      $fatal(1, "check_dxa_1d drain or count mismatch");
+      $fatal(1, "check_tma_1d drain or count mismatch");
   endtask
 
   task automatic check_phase_wait();
@@ -1340,7 +1340,7 @@ module tb_openbpu4_tc;
 
     fill_operand(1'b0, A_BASE, 8);
     fill_operand(1'b1, B_BASE, 16);
-    issue(DXA_DESC, broadcast(32'hb000_0000), broadcast(dxa_desc_cfg(0, 2, 8, 16)));
+    issue(TMA_DESC, broadcast(32'hb000_0000), broadcast(tma_desc_cfg(0, 2, 8, 16)));
     receive('0);
 
     // 1) PHASE_WAIT parks warp 0 immediately and returns 1 on rsp_valid; other warps run concurrently;
@@ -1355,16 +1355,16 @@ module tb_openbpu4_tc;
     phase_request(0, PHASE_WAIT, 0, 0, -1);
     if (warp_waiting !== 4'b0001) $fatal(1, "nested PHASE_WAIT altered warp_waiting");
 
-    // Other warps continue issuing ARRIVE, MMA, and DXA_ISSUE without stalling while warp 0 is parked.
+    // Other warps continue issuing ARRIVE, MMA, and TMA_ISSUE without stalling while warp 0 is parked.
     phase_request(1, EXPECT_OP, 1, 1, 0);
     phase_request(1, ARRIVE, 1, 2, 0);
     req_wid = 2'd2;
     issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
     receive('0);
     req_wid = 2'd3;
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(100 * 128, 0, 1'b1, 1)), '0);
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(100 * 128, 0, 1'b1, 1)), '0);
     receive('0);
-    serve_dxa(32'hb000_0000, 100 * 128, 8, 0, 1'b0);
+    serve_tma(32'hb000_0000, 100 * 128, 8, 0, 1'b0);
     req_wid = 2'd2;
     issue(WAIT_OP, '0, '0);
     receive('0);
@@ -1397,20 +1397,20 @@ module tb_openbpu4_tc;
       $fatal(1, "warp_waiting[0] did not clear on MMA credit edge");
     phase_request(0, TEST_OP, 2, 0, 1);
 
-    // 3) warp_waiting clears on the exact DXA_ISSUE completion credit edge while another warp issues MMA.
+    // 3) warp_waiting clears on the exact TMA_ISSUE completion credit edge while another warp issues MMA.
     phase_request(2, EXPECT_OP, 3, 1, 0);
     phase_request(2, ARRIVE, 3, 1, 0);
     req_wid = 2'd1;
-    issue(DXA_ISSUE, broadcast(dxa_issue_cfg(256 * 128, 0, 1'b1, 3)), '0);
+    issue(TMA_ISSUE, broadcast(tma_issue_cfg(256 * 128, 0, 1'b1, 3)), '0);
     receive('0);
     phase_request(2, PHASE_WAIT, 3, 0, 1);
-    if (warp_waiting !== 4'b0100) $fatal(1, "warp 2 failed to park before DXA credit");
+    if (warp_waiting !== 4'b0100) $fatal(1, "warp 2 failed to park before TMA credit");
     req_wid = 2'd3;
     issue(MMA, broadcast(A_BASE), broadcast(B_BASE));
     receive('0);
-    serve_dxa(32'hb000_0000, 256 * 128, 8, 0, 1'b0);
+    serve_tma(32'hb000_0000, 256 * 128, 8, 0, 1'b0);
     if (warp_waiting !== 4'b0000)
-      $fatal(1, "warp_waiting[2] did not clear on DXA copy_done credit edge");
+      $fatal(1, "warp_waiting[2] did not clear on TMA copy_done credit edge");
     phase_request(2, TEST_OP, 3, 0, 1);
 
     // 4) PHASE_WAIT when phase has already flipped never asserts warp_waiting.
@@ -1472,13 +1472,13 @@ module tb_openbpu4_tc;
     tb_freg_wr_addr = '0;
     tb_freg_wr_data = '0;
     test_stage = 0;
-    bg_dxa_req = 1'b0;
-    bg_dxa_done = 1'b0;
-    bg_dxa_gbase = '0;
-    bg_dxa_lbase = 0;
-    bg_dxa_lines = 0;
-    bg_dxa_loff = 0;
-    bg_dxa_second = 1'b0;
+    bg_tma_req = 1'b0;
+    bg_tma_done = 1'b0;
+    bg_tma_gbase = '0;
+    bg_tma_lbase = 0;
+    bg_tma_lines = 0;
+    bg_tma_loff = 0;
+    bg_tma_second = 1'b0;
     repeat (3) @(negedge clk);
     rst_n = 1'b1;
 
@@ -1633,8 +1633,8 @@ module tb_openbpu4_tc;
   initial begin
     @(posedge rst_n);
     while (test_stage != 2) @(negedge clk);
-    check_dxa_1d();
-    if (accepts != replies || busy) $fatal(1, "DXA-1D response or CTA drain mismatch");
+    check_tma_1d();
+    if (accepts != replies || busy) $fatal(1, "TMA-1D response or CTA drain mismatch");
     test_stage = 3;
   end
 
@@ -1649,11 +1649,11 @@ module tb_openbpu4_tc;
   initial begin
     @(posedge rst_n);
     forever begin
-      while (!bg_dxa_req) @(negedge clk);
-      bg_dxa_done = 1'b0;
-      serve_dxa(bg_dxa_gbase, bg_dxa_lbase, bg_dxa_lines, bg_dxa_loff, bg_dxa_second);
-      bg_dxa_done = 1'b1;
-      while (bg_dxa_req) @(negedge clk);
+      while (!bg_tma_req) @(negedge clk);
+      bg_tma_done = 1'b0;
+      serve_tma(bg_tma_gbase, bg_tma_lbase, bg_tma_lines, bg_tma_loff, bg_tma_second);
+      bg_tma_done = 1'b1;
+      while (bg_tma_req) @(negedge clk);
     end
   end
 endmodule

@@ -7,7 +7,7 @@
 | Scoring | M8N16K64 twice per tile of eight keys and 16 heads, then SIMT reduction | Eight query rows, two heads per row per beat, dedicated K64 alignment and ordered FP32 reduction |
 | Selection | A warp merges bounded batches in SMEM | A private 51-bit record array filters, counts and compacts candidates in place |
 | Handoff | Consume a local ID list on its owner core | Write disjoint rows of a DDR ID array and join the request once |
-| Attention | Native K16, SIMT, DXA and LSU | Same native consumer, optionally alongside the next request's scan |
+| Attention | Native K16, SIMT, TMA and LSU | Same native consumer, optionally alongside the next request's scan |
 
 All [five cached-prefill workloads](../workloads.md) use the same packed operands in both paths. A full request contains 128 eight-row tiles. The proposed implementation stripes them across the cores and uses the cluster launch boundary for completion. It trades flexible SM scheduling for a smaller control interface.
 

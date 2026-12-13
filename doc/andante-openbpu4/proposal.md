@@ -20,14 +20,14 @@ flowchart TB
     L -->|"All write responses"| T["Retire tile"]
     T --> J["One successful request join"]
     J --> A["Native mapping and attention"]
-    L -->|"IDs and KV via DXA or LSU"| A
+    L -->|"IDs and KV via TMA or LSU"| A
 ```
 
 ## What changes at the core boundary
 
 | Boundary | OpenBPU4 integration |
 | --- | --- |
-| Native execution | Keep the eight-lane warps, P=4 or 2 paired K16/K64 units, SIMT FPU, TMEM windows, MMA commits, DXA and 16 local barriers. The indexer never issues a native dot, consumes a D credit or writes a phase. |
+| Native execution | Keep the eight-lane warps, P=4 or 2 paired K16/K64 units, SIMT FPU, TMEM windows, MMA commits, TMA and 16 local barriers. The indexer never issues a native dot, consumes a D credit or writes a phase. |
 | Submission | Extend the [router](../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#router-types) with a nonblocking tile admission decision. Read SMEM row 511 once. The scan uses private arrays for operands and selection, and DDR for results. |
 | Scoring and selection | Use the [SM120 query array](../andante-sm120/datapath.md) and [candidate array](../andante-sm120/sram-cim.md) at their full logical width on both clusters. P sets native throughput only. |
 | Memory | Retain four tagged reads per core, repack the SM120 sectors into 64 B lines and add a write client to the [shared L2](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering). All clients compete for the same SRAM port, 16 MSHRs, 16 write slots and DDR link. |

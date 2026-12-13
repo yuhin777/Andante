@@ -18,7 +18,7 @@ static inline uint32_t ob4_idx_submit(uint64_t descriptor, uint64_t binding) {
 }
 #endif
 
-// All 32 lanes execute together. Scratchpad, TMEM base columns, DXA
+// All 32 lanes execute together. Scratchpad, TMEM base columns, TMA
 // descriptors and phase slots are uniform across the warp.
 static inline uint32_t ob4_store_line(uint32_t byte_address, uint32_t lane_word) {
     uint32_t status;
@@ -131,8 +131,8 @@ static inline uint32_t ob4_read_column(uint32_t column) {
     return bits;
 }
 
-// Program a 1D DXA descriptor slot (0..7). Invalid parameters emit rs2 = 0 (tile_lines = 0).
-static inline uint32_t ob4_dxa_program_1d(uint32_t slot, uint32_t global_base,
+// Program a 1D TMA descriptor slot (0..7). Invalid parameters emit rs2 = 0 (tile_lines = 0).
+static inline uint32_t ob4_tma_program_1d(uint32_t slot, uint32_t global_base,
                                           uint32_t total_elems, uint32_t tile_elems,
                                           uint32_t elem_bytes) {
     uint32_t elem_log2 = 0;
@@ -163,31 +163,31 @@ static inline uint32_t ob4_dxa_program_1d(uint32_t slot, uint32_t global_base,
     return status;
 }
 
-static inline uint32_t ob4_raw_dxa_issue_1d(uint32_t rs1, uint32_t elem_coord) {
+static inline uint32_t ob4_raw_tma_issue_1d(uint32_t rs1, uint32_t elem_coord) {
     uint32_t status;
     __asm__ volatile (".insn r 0x5b, 5, 0, %0, %1, %2"
                       : "=r"(status) : "r"(rs1), "r"(elem_coord) : "memory");
     return status;
 }
 
-// Launch a 1D DXA transfer with inline barrier binding (has_bar = 1).
-static inline uint32_t ob4_dxa_issue_1d(uint32_t desc_slot, uint32_t bar_slot,
+// Launch a 1D TMA transfer with inline barrier binding (has_bar = 1).
+static inline uint32_t ob4_tma_issue_1d(uint32_t desc_slot, uint32_t bar_slot,
                                         uint32_t scratch_offset, uint32_t elem_coord) {
     if (bar_slot > 7)
         return UINT32_MAX;
     const uint32_t binding = UINT32_C(0x00400000) | (bar_slot << 19);
     // Reserved bit 23 rejects the transfer while preserving its inline binding.
     if (desc_slot > 7 || scratch_offset > UINT16_MAX)
-        return ob4_raw_dxa_issue_1d(binding | UINT32_C(0x00800000), elem_coord);
-    return ob4_raw_dxa_issue_1d(binding | (desc_slot << 16) | scratch_offset, elem_coord);
+        return ob4_raw_tma_issue_1d(binding | UINT32_C(0x00800000), elem_coord);
+    return ob4_raw_tma_issue_1d(binding | (desc_slot << 16) | scratch_offset, elem_coord);
 }
 
-// Launch a 1D DXA transfer without inline barrier binding (has_bar = 0).
-static inline uint32_t ob4_dxa_issue_1d_unbound(uint32_t desc_slot, uint32_t scratch_offset,
+// Launch a 1D TMA transfer without inline barrier binding (has_bar = 0).
+static inline uint32_t ob4_tma_issue_1d_unbound(uint32_t desc_slot, uint32_t scratch_offset,
                                                 uint32_t elem_coord) {
     if (desc_slot > 7 || scratch_offset > UINT16_MAX)
-        return ob4_raw_dxa_issue_1d(UINT32_C(0x00800000), elem_coord);
-    return ob4_raw_dxa_issue_1d(scratch_offset | (desc_slot << 16), elem_coord);
+        return ob4_raw_tma_issue_1d(UINT32_C(0x00800000), elem_coord);
+    return ob4_raw_tma_issue_1d(scratch_offset | (desc_slot << 16), elem_coord);
 }
 
 typedef struct {

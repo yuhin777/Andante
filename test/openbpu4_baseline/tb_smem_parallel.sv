@@ -7,10 +7,10 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
   logic tc_smem_rd_req_valid, tc_smem_rd_req_ready, tc_smem_rd_rsp_valid, tc_smem_rd_rsp_ready;
   tc_smem_rd_req_t tc_smem_rd_req;
   tc_smem_rd_rsp_t tc_smem_rd_rsp;
-  logic dxa_smem_wr_valid, dxa_smem_wr_ready, dxa_smem_wr_ack_valid;
-  logic [8:0] dxa_smem_wr_row;
-  logic [1023:0] dxa_smem_wr_data;
-  logic [1:0] dxa_smem_wr_tag, dxa_smem_wr_ack_tag;
+  logic tma_smem_wr_valid, tma_smem_wr_ready, tma_smem_wr_ack_valid;
+  logic [8:0] tma_smem_wr_row;
+  logic [1023:0] tma_smem_wr_data;
+  logic [1:0] tma_smem_wr_tag, tma_smem_wr_ack_tag;
   logic idx_smem_rd_req_valid, idx_smem_rd_req_ready, idx_smem_rd_rsp_valid;
   logic [8:0] idx_smem_rd_req;
   logic [1023:0] idx_smem_rd_rsp;
@@ -36,15 +36,15 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     lsu_smem_req_t req;
     #1;
     tc = tc_smem_rd_req_valid;
-    dx_ready = !tc || dxa_smem_wr_row != tc_smem_rd_req.line;
-    dx = dx_ready && dxa_smem_wr_valid;
-    ir_ready = ENABLE_IDX && !tc && !(dx && dxa_smem_wr_row == idx_smem_rd_req);
+    dx_ready = !tc || tma_smem_wr_row != tc_smem_rd_req.line;
+    dx = dx_ready && tma_smem_wr_valid;
+    ir_ready = ENABLE_IDX && !tc && !(dx && tma_smem_wr_row == idx_smem_rd_req);
     iw_ready = ENABLE_IDX && !dx && !(tc && tc_smem_rd_req.line == idx_smem_wr.row);
     ir = ir_ready && idx_smem_rd_req_valid;
     iw = iw_ready && idx_smem_wr_valid;
     space = reply.lane_mask == '0 || lsu_smem_rsp_ready;
     ready = pending.lane_mask == '0 && space;
-    if ({tc_smem_rd_req_ready, dxa_smem_wr_ready, idx_smem_rd_req_ready,
+    if ({tc_smem_rd_req_ready, tma_smem_wr_ready, idx_smem_rd_req_ready,
          idx_smem_wr_ready, idx_store_o, lsu_smem_req_ready} !==
         {1'b1, dx_ready, ir_ready, iw_ready, iw, ready})
       $fatal(1, "cycle %0d request handshake", cycle);
@@ -55,9 +55,9 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     rd = {32{tc || ir}};
     ra = {32{tc ? tc_smem_rd_req.line : idx_smem_rd_req}};
     wr = {32{dx || iw}};
-    wa = {32{dx ? dxa_smem_wr_row : idx_smem_wr.row}};
+    wa = {32{dx ? tma_smem_wr_row : idx_smem_wr.row}};
     be = {128{dx || iw}};
-    wd = dx ? dxa_smem_wr_data : idx_smem_wr.data;
+    wd = dx ? tma_smem_wr_data : idx_smem_wr.data;
     req = ready && lsu_smem_req_valid ? lsu_smem_req : pending;
     if (space) reply = '0;
     grant = '0;
@@ -125,10 +125,10 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
       end
     end
     @(negedge clk);
-    if ({tc_smem_rd_rsp_valid, dxa_smem_wr_ack_valid, idx_smem_rd_rsp_valid,
+    if ({tc_smem_rd_rsp_valid, tma_smem_wr_ack_valid, idx_smem_rd_rsp_valid,
          idx_smem_wr_ack_valid, lsu_smem_rsp_valid} !== {tc, dx, ir, iw, |reply.lane_mask} ||
         (tc && tc_smem_rd_rsp !== {mem[tc_smem_rd_req.line], tc_smem_rd_req.tag}) ||
-        (dx && dxa_smem_wr_ack_tag !== dxa_smem_wr_tag) ||
+        (dx && tma_smem_wr_ack_tag !== tma_smem_wr_tag) ||
         (ir && idx_smem_rd_rsp !== mem[idx_smem_rd_req]) ||
         (lsu_smem_rsp_valid && lsu_smem_rsp !== reply))
       $fatal(1, "cycle %0d response or ACK, LSU mask %h/%h", cycle,
@@ -136,7 +136,7 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     if (smem_drained_o !== !(tc || dx || ir || iw || |reply.lane_mask || |pending.lane_mask))
       $fatal(1, "cycle %0d fabric drain", cycle);
     tc_smem_rd_req_valid = 1'b0;
-    if (dx) dxa_smem_wr_valid = 1'b0;
+    if (dx) tma_smem_wr_valid = 1'b0;
     if (iw) idx_smem_wr_valid = 1'b0;
     if (ir) idx_smem_rd_req_valid = 1'b0;
     if (ready) lsu_smem_req_valid = 1'b0;
@@ -148,11 +148,11 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     lsu_smem_rsp_ready = $urandom_range(3) != 0;
     tc_smem_rd_req_valid = $urandom_range(3) == 0;
     tc_smem_rd_req = {9'($urandom_range(3)), 5'($urandom)};
-    if (!dxa_smem_wr_valid) begin
-      dxa_smem_wr_valid = $urandom_range(3) == 0;
-      dxa_smem_wr_row = 9'($urandom_range(3));
-      dxa_smem_wr_tag = 2'($urandom);
-      for (int b = 0; b < 32; b++) dxa_smem_wr_data[32*b+:32] = $urandom;
+    if (!tma_smem_wr_valid) begin
+      tma_smem_wr_valid = $urandom_range(3) == 0;
+      tma_smem_wr_row = 9'($urandom_range(3));
+      tma_smem_wr_tag = 2'($urandom);
+      for (int b = 0; b < 32; b++) tma_smem_wr_data[32*b+:32] = $urandom;
     end
     if (ENABLE_IDX && !idx_smem_rd_req_valid && !idx_smem_wr_valid) begin
       idx_smem_rd_req_valid = $urandom_range(4) == 0;
@@ -183,10 +183,10 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     tc_smem_rd_rsp_ready = 1'b1;
     tc_smem_rd_req_valid = 1'b0;
     tc_smem_rd_req = '0;
-    dxa_smem_wr_valid = 1'b0;
-    dxa_smem_wr_row = '0;
-    dxa_smem_wr_data = '0;
-    dxa_smem_wr_tag = '0;
+    tma_smem_wr_valid = 1'b0;
+    tma_smem_wr_row = '0;
+    tma_smem_wr_data = '0;
+    tma_smem_wr_tag = '0;
     idx_smem_rd_req_valid = 1'b0;
     idx_smem_rd_req = '0;
     idx_smem_wr_valid = 1'b0;
@@ -201,9 +201,9 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     for (int c = 0; c <= Readback + 512; c++) begin
       lsu_smem_rsp_ready = 1'b1;
       if (c < 512) begin
-        dxa_smem_wr_valid = 1'b1;
-        dxa_smem_wr_row = c[8:0];
-        for (int b = 0; b < 32; b++) dxa_smem_wr_data[32*b+:32] = $urandom;
+        tma_smem_wr_valid = 1'b1;
+        tma_smem_wr_row = c[8:0];
+        for (int b = 0; b < 32; b++) tma_smem_wr_data[32*b+:32] = $urandom;
       end else if (c >= 532 && c < RandomEnd) random_requests();
       else if (c >= Readback && c < Readback + 512) begin
         if (c == Readback && !smem_drained_o) $fatal(1, "failed to drain");
@@ -235,11 +235,11 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
           tc_smem_rd_req.line = c[8:0];
         end
         519: begin
-          // A DXA request losing to TC releases the port to IDX.
+          // A TMA request losing to TC releases the port to IDX.
           tc_smem_rd_req_valid = 1'b1;
           tc_smem_rd_req.line = 9'd2;
-          dxa_smem_wr_valid = 1'b1;
-          dxa_smem_wr_row = 9'd2;
+          tma_smem_wr_valid = 1'b1;
+          tma_smem_wr_row = 9'd2;
           idx_smem_wr_valid = ENABLE_IDX;
           idx_smem_wr.row = 9'd3;
           idx_smem_wr.data = '1;

@@ -6,7 +6,7 @@ Compare the [OpenBPU4 baseline and Andante configurations](../../../integration/
 
 Use the same [E12 cached-prefill and single-query cases](../e12-kernel-performance/README.md#paired-operator-replays) at 32 and 128 Ki original tokens. Keep input order, precision, visibility, rank and tie rules, selected IDs and final attention outputs identical within each pair. Apply the same memory-service limits and arbitration. Record the physical request stream and allow cache hits under the same initial state and policy.
 
-Record accepted K64 and BF16 issues, active lanes, selector intake and backpressure, published IDs, group/barrier timestamps, and cycles with scoring and attention simultaneously issuing. At each measured boundary count Key/scale, score/ID and KV payload bytes, line transactions, returned bytes, port stalls and DXA consumer stalls. Report per-core and cluster totals for replicated transfers. Correlate counters with E12's full-operator and sparse-path intervals and final-output cadence.
+Record accepted K64 and BF16 issues, active lanes, selector intake and backpressure, published IDs, group/barrier timestamps, and cycles with scoring and attention simultaneously issuing. At each measured boundary count Key/scale, score/ID and KV payload bytes, line transactions, returned bytes, port stalls and TMA consumer stalls. Report per-core and cluster totals for replicated transfers. Correlate counters with E12's full-operator and sparse-path intervals and final-output cadence.
 
 ## Implementation cost and area matching
 

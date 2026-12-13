@@ -151,7 +151,7 @@ From a validated `desc_snap_q` (`desc_snap_q[31:0] == 32'h0101_0001`), `openbpu4
 
 1. **Visit 1 and snapshot.** The [router](openbpu4_idx_top.md#enable-idx-delta) selects a statically legal pending request only when there is no probe or active job. A busy producer makes the request wait. A selected static failure returns a rejection without a probe. On `idx_probe_req` at `e_probe` enter `ST_PROBE_RD` and clear the read-sent and validation flags. This visit consumes the buffered request once and produces no status or barrier mutation.
 
-   From `e_probe + 1`, drive `idx_smem_rd_req_valid = run && state_q == ST_PROBE_RD && !probe_rd_sent_q` with row 511. Hold until grant `g_desc`. Any TC read or a granted same-row DXA write can delay it. Set `probe_rd_sent_q` on grant. At `g_desc + 1` capture `idx_smem_rd_rsp` into `desc_snap_q`, clear the sent flag, set `probe_chk_step_q = 0` and enter `ST_PROBE_CHK`.
+   From `e_probe + 1`, drive `idx_smem_rd_req_valid = run && state_q == ST_PROBE_RD && !probe_rd_sent_q` with row 511. Hold until grant `g_desc`. Any TC read or a granted same-row TMA write can delay it. Set `probe_rd_sent_q` on grant. At `g_desc + 1` capture `idx_smem_rd_rsp` into `desc_snap_q`, clear the sent flag, set `probe_chk_step_q = 0` and enter `ST_PROBE_CHK`.
 
 2. **Sequential multi-cycle validator (`ST_PROBE_CHK`, `6` fixed cycles):**
    - **Step `0` (`probe_chk_step_q == 3'd0`, header & scalar bounds):** Evaluate and latch `probe_acc_ok_q <= hdr_ok`, requiring all four conditions:
@@ -213,7 +213,7 @@ For an unstalled start at `s`, `G = 64 / DOT_P` (`16` Sim, `32` FPGA), relative 
   - At `a + 2` through `a + 33` capture `exp_word_data` into `out_row_buf_q[32 * exp_word_idx +: 32]` for consecutive indices 0 through 31. A verification monitor can track the written mask. The fixed stream needs no synthesized mask or row-buffer reset.
   - On `exp_row_done_i == 1'b1` (concurrent with the `32`nd word `exp_word_idx == 5'd31`), capture that word into `out_row_buf_q`, clear `wr_granted_q <= 1'b0`, and transition **`ST_EXPORT_BUILD -> ST_EXPORT_WR`**.
 - **`ST_EXPORT_WR` (aligned `128 B` SMEM write and ACK wait):**
-  - Drive `idx_smem_wr_valid = run && state_q == ST_EXPORT_WR && !wr_granted_q` with `row = 9'd448 + {4'd0, dest_q, row_idx_q}` and `data = out_row_buf_q`. Hold both until grant `g`, first possible at `a + 34`. A granted DXA write or same-row TC read blocks this grant. A DXA offer blocked by TC on another row does not.
+  - Drive `idx_smem_wr_valid = run && state_q == ST_EXPORT_WR && !wr_granted_q` with `row = 9'd448 + {4'd0, dest_q, row_idx_q}` and `data = out_row_buf_q`. Hold both until grant `g`, first possible at `a + 34`. A granted TMA write or same-row TC read blocks this grant. A TMA offer blocked by TC on another row does not.
   - **Non-final row.** Set `wr_granted_q` on grant. At `g + 1` the ACK advances `row_idx_q` and clears `wr_granted_q` and `exp_started_q`. Return to `ST_EXPORT_BUILD` for the next row start at `g + 2`. Immediate grant gives 36 edges per row, from row start through ACK inclusive.
   - **Final row (`row_idx_q == EXP_LAST_ROW`):** On grant `g`, transition **`ST_EXPORT_WR -> ST_PUBLISH`** (**never assert `idx_arrive_valid` on `g`**).
 - **`ST_PUBLISH` (barrier arrival on `e_ack = g + 1`):**

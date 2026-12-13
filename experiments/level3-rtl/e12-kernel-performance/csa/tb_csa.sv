@@ -28,7 +28,7 @@ module tb_csa import openbpu4_pkg::*; #(
   output logic l2_drained_o,
   output logic [31:0] l2_hit_cnt_o,
   output logic [31:0] l2_miss_cnt_o,
-  output logic [31:0] l2_dxa_hit_cnt_o,
+  output logic [31:0] l2_tma_hit_cnt_o,
   output logic [31:0] l2_l1d_hit_cnt_o,
   output logic m_axi_arvalid,
   input logic m_axi_arready,
@@ -76,9 +76,9 @@ module tb_csa import openbpu4_pkg::*; #(
     assign pc_o[c] = `CPU.pc[31:0];
     assign addr_o[c] = dut.gen_core[c].core.lsu_gmem_req.addr[0][31:0];
     assign value_o[c] = `CPU.a[0][31:0];
-    assign copy_addr_o[c] = `ASYNC.dxa_issue_req.global_addr[31:0];
-    assign copy_o[c] = {`ASYNC.dxa_issue_req_valid && `ASYNC.dxa_issue_req_ready,
-                        `ASYNC.dxa_issue_req.smem_row, `ASYNC.dxa_issue_req.tile_lines};
+    assign copy_addr_o[c] = `ASYNC.tma_issue_req.global_addr[31:0];
+    assign copy_o[c] = {`ASYNC.tma_issue_req_valid && `ASYNC.tma_issue_req_ready,
+                        `ASYNC.tma_issue_req.smem_row, `ASYNC.tma_issue_req.tile_lines};
     if (ENABLE_IDX) begin : gen_events
       `define SCAN `ASYNC.gen_idx.u_idx
       assign rank_o[c] = `SCAN.rank_data;
@@ -97,7 +97,7 @@ module tb_csa import openbpu4_pkg::*; #(
       `CPU.exec_q && `CPU.hazard, `CPU.exec_q, `CPU.mask,
       dut.gen_core[c].core.global_store_o, `ASYNC.idx_busy,
       `ASYNC.idx_fp4_beat_valid && `ASYNC.idx_fp4_beat_ready,
-      `ASYNC.wide_beat, `ASYNC.fp4_beat, !`ASYNC.dxa_drained,
+      `ASYNC.wide_beat, `ASYNC.fp4_beat, !`ASYNC.tma_drained,
       `ASYNC.win_active.busy, `ASYNC.mma_any_live, `CPU.fp_start,
       `CPU.issue, `CPU.wid
     };

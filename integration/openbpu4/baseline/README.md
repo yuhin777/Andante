@@ -6,7 +6,7 @@ The same `openbpu4_core_top` implements every core. Set `HART_ID` to its
 cluster index and `DOT_P` to the number of paired wide and FP4 dot units.
 The cluster broadcasts the 32 KiB I-RAM image and shares L2 and one 512-bit
 AXI4 master. Each core has its own scheduler, register files, L1D, 64 KiB
-SMEM, 64 KiB TMEM, barriers, DXA, commit tracker and MMA engine.
+SMEM, 64 KiB TMEM, barriers, TMA, commit tracker and MMA engine.
 
 | Build | Entry point | Cores | `DOT_P` | L2 |
 | --- | --- | ---: | ---: | ---: |
@@ -63,7 +63,7 @@ for idx in 0 1; do ENABLE_IDX=$idx test/openbpu4_baseline/run.sh pe-count; done
 | --- | --- |
 | `lint` | Elaborate and lint the core, four-core cluster and two-core XRT top with Verilator assertions enabled. |
 | `pe-count` | Check per-core arithmetic instances in Verilator XML for both production tops. Each FMA PE has a single-precision and a double-precision unit. Run separately from `all`. This checks hierarchy only. |
-| `unit` | Control, SMEM, DXA, caches, AXI stalls, atomics, both SIMT FP configurations and both dot widths. Compare parallel lane and byte selection, first-fault decoding and signed integer partial products against independent references. Includes [SIMT dependency, saturation, writeback and restart tests](../../../test/openbpu4_baseline/tb_simt_fp.sv), blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
+| `unit` | Control, SMEM, TMA, caches, AXI stalls, atomics, both SIMT FP configurations and both dot widths. Compare parallel lane and byte selection, first-fault decoding and signed integer partial products against independent references. Includes [SIMT dependency, saturation, writeback and restart tests](../../../test/openbpu4_baseline/tb_simt_fp.sv), blocked FP writeback, delayed D acknowledgments, partial old-C responses and window stalls. |
 | `fp-diff` | Linux x86-64 differential tests for the SIMT adapter and both concurrent seven-stage CSA leaf streams against Berkeley SoftFloat. Run separately from `all`. |
 | `single` | Run the one-core profile through the cluster pins. |
 | `sim` | Run the four-core profile. |
@@ -223,16 +223,16 @@ response handshake, allowing one read every two cycles with no stalls.
 | `0x38`, `0x40` | [First fault](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) [3:0], core [8], and 64-bit address |
 | `0x3c` | Core idle [1:0], L1D drained [9:8], L2 drained [16], preload drained [17] |
 | `0x48` | Execution cycles through drain, 64 bits |
-| `0x50..0x5c` | L2 hits, primary misses, DXA hits and L1D hits |
-| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, DXA, barrier, window. Bit 31 of `0x64` reports `ENABLE_IDX`. |
+| `0x50..0x5c` | L2 hits, primary misses, TMA hits and L1D hits |
+| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, TMA, barrier, window. Bit 31 of `0x64` reports `ENABLE_IDX`. |
 | `0x100`, `0x200` | Run counters for cores 0 and 1. Add `0x80` for the last released CTA. |
 
 Each native bank contains 18 independent 32-bit words in
 [`core_perf_t`](../../../rtl/openbpu4/baseline/openbpu4_pkg.sv) order from
 least significant to most significant. The first word counts CTA releases,
-followed by DXA commands, bursts and lines, MMA commands, wide and FP4 beats,
+followed by TMA commands, bursts and lines, MMA commands, wide and FP4 beats,
 D words, barrier flips, commits, `ARRIVE_EXPECT_TX` expected bytes, phase waits
-and tests, SMEM and GMEM fences, DXA/MMA and MMA/window overlap cycles and the
+and tests, SMEM and GMEM fences, TMA/MMA and MMA/window overlap cycles and the
 inclusive interval from the first MMA to the last accepted global store.
 
 The run bank counts events before, during and between CTAs. The snapshot
@@ -253,7 +253,7 @@ the next launch. The first named IDX field has the lowest address.
 | `0x068`, `0x06c` | Fault cookie and `{7'd0, group[15:0], lane[5:0], field[2:0]}`. Only the winning error 8 sets these words. Its address is `0x0800ff80`. |
 | `B = 0x400 + 0x200 × core` | 24 launch totals, 64 bits each. |
 | `B + 0xc0` | Last released CTA, the same 24 fields followed by ten 64-bit timestamps for its latest admitted job. |
-| `0x800..0x864` | Shared hits, misses and joins in L1D, DXA, IDX order, then installs, extra fill grants, AXI R and W bytes. |
+| `0x800..0x864` | Shared hits, misses and joins in L1D, TMA, IDX order, then installs, extra fill grants, AXI R and W bytes. |
 
 The [package script](u250/package.tcl) gives each counter a name and address.
 Run totals include work between CTAs. An abort cancels the current edge and
