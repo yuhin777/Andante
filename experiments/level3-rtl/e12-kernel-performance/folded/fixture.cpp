@@ -253,7 +253,7 @@ void process(const std::string& action, const std::string& dir, unsigned length,
     check(create || self || native || mode == "serial" || mode == "mixed", "invalid mode");
     check(length >= 2304 && length <= 49152 && !(length%256), "invalid history");
     Bytes mem(size, 0xa5), out;
-    Trace dots[2], ids[2], ranks[2], copies[2];
+    Trace dots[2], ids[2], ranks[2], copies[2], loads[2];
     if (!create && !self) {
         out.resize(size);
         std::ifstream file(dir + "/output.bin", std::ios::binary);
@@ -263,7 +263,10 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             dots[c].open(dir, "dots", c);
             if (native) ids[c].open(dir, "ids", c);
             else ranks[c].open(dir, "ranks", c);
-            if (!index_only) copies[c].open(dir, "copies", c);
+            if (!index_only) {
+                copies[c].open(dir, "copies", c);
+                loads[c].open(dir, "loads", c);
+            }
         }
     }
     for (unsigned req = 0; req < 2; ++req) {
@@ -298,7 +301,9 @@ void process(const std::string& action, const std::string& dir, unsigned length,
                 match(id, selected[i], r, i, "winner");
                 if (!native) store(m+pos, id);
             }
-            if (!index_only) check_consumer(m, r, req, length, selected, self ? nullptr : &copies[r%2], native);
+            if (!index_only)
+                check_consumer(m, r, req, length, selected, self ? nullptr : &copies[r%2],
+                               self ? nullptr : &loads[r%2], native);
         }
         preflight_index(m,length);
         if (!create && !self && !native)
@@ -314,7 +319,10 @@ void process(const std::string& action, const std::string& dir, unsigned length,
         dots[c].finish();
         if (native) ids[c].finish();
         else ranks[c].finish();
-        if (!index_only) copies[c].finish();
+        if (!index_only) {
+            copies[c].finish();
+            loads[c].finish();
+        }
     }
     for (unsigned i = 0; i < size; ++i)
         if (mem[i] != out[i]) match(out[i], mem[i], i/REQUEST_BYTES, i%REQUEST_BYTES, "DDR byte");

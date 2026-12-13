@@ -69,7 +69,7 @@ float sum_eight(const float* x) {
 }
 
 void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const Ids& selected,
-                    Trace* trace, bool native) {
+                    Trace* trace, Trace* loads, bool native) {
     const auto copy = [&](unsigned src, unsigned dest, unsigned lines, unsigned ordinal) {
         if (!trace) return;
         match(trace->word(), req*REQUEST_BYTES + src, r, ordinal, "TMA physical source");
@@ -108,6 +108,7 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
         copy(QUERY + ROW_STRIDE*r, 0, 64, 0);
     }
     std::vector<Token> kv(640);
+    std::array<unsigned,64> footers{};
     for (unsigned i = 0; i < 640; ++i) {
         const bool local = i < 128;
         const unsigned id = local ? length-131+r+i : selected.at(i-128);
@@ -117,6 +118,17 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
         copy(src+448, dst+512, 1, i);
         auto& t = kv[i];
         const auto footer = src - 576*(id%64) + 36864 + 8*(id%64);
+        if (loads) {
+            // Each gather takes the residual 64 B in eight lanes, then
+            // fetches one 64-bit footer per logical entry in tile order.
+            for (unsigned lane = 0; lane < 8; ++lane)
+                match(loads->word(), req*REQUEST_BYTES + src + 384 + 8*lane,
+                      r, 8*i+lane, "KV residual address");
+            footers[i%64] = req*REQUEST_BYTES + footer;
+            if (i%64 == 63)
+                for (unsigned j = 0; j < 64; ++j)
+                    match(loads->word(), footers[j], r, i-63+j, "KV scale address");
+        }
         for (unsigned j = 0; j < 7; ++j) {
             t.scale[j] = std::ldexp(1.f, int(m[footer+j])-127);
             for (unsigned d = j*64; d < j*64+64; ++d) {

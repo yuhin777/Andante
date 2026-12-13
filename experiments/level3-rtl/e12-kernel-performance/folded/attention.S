@@ -815,11 +815,19 @@ csa_output:
     fmin.s f2, f2, f3
     exp2 f1
     exp2 f2
+    // A vanished token mass can coincide with a sink far below the
+    // running floor. Use a benign total for division and log2 on those
+    // lanes, then select zero and the original sink with the saved mask.
+    fmv.x.w t0, f21
+    snez s4, t0
+    neg s4, s4
+    fmv.x.w t1, f31
+    xor t0, t0, t1
+    and t0, t0, s4
+    xor t0, t0, t1
+    fmv.w.x f21, t0
     fmadd.s f2, f21, f1, f2
     fdiv.s f4, f1, f2
-    fmv.x.w s4, f21
-    snez s4, s4
-    neg s4, s4
     fmv.x.w t0, f4
     and t0, t0, s4
     fmv.w.x f19, t0
