@@ -2,6 +2,9 @@
 
 For the [five-profile SRAM-CIM architecture](../../doc/andante-sm120/README.md), use
 `CIM_PROFILES` and the [E7 request scheduler](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput).
+The [selected 512 Ki comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)
+uses [compare_throughput](prefill.py) to check the serial stage estimate and
+compare the scheduled completion rate with the measured RTX 5090 pipeline.
 For the earlier conditional B1, P2 and P3 prefill study, see the
 [experiment and scheduling assumptions](../../experiments/level2-sm120/e05-operator/prefill/README.md).
 The `prefill` command shares this executable and uses a separate tile protocol.

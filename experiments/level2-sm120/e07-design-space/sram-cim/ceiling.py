@@ -21,10 +21,13 @@ from model.sm120.prefill import (
     Board, Delivery, Demand, LENGTHS, ROWS, Scenario, frame_ends, simulate, tiles,
 )
 
+OFFSETS = (200000, 300000, 400000)
+DISPATCH_US = 32
+
 
 def validate(records):
     """Check the service matrix and return one representative SM clock in MHz."""
-    expected = {(p, n, s) for p in PROFILES for n in LENGTHS for s in (200000, 300000, 400000)}
+    expected = {(p, n, s) for p in PROFILES for n in LENGTHS for s in OFFSETS}
     keys = {(r["name"], r["length"], r["offset"]) for r in records}
     if keys != expected or len(keys) != len(records):
         raise ValueError("Expected all five profiles and three input offsets at each length")
@@ -53,10 +56,24 @@ def post_run_sm_mhz(case, device_uuid):
     return int(clock)
 
 
+def confirmed_samples(case, arm):
+    samples = [s for s in case["samples"] if s["arm"] == arm]
+    if not case["verified"] or sorted(s["pair"] for s in samples) != list(range(21)):
+        raise ValueError(f"Expected 21 verified {arm} samples at B={case['batch']}")
+    return samples
+
+
+def duration_median(values):
+    if len(values) != 21 or not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in values):
+        raise ValueError("Expected 21 positive finite confirmation durations")
+    return median(values)
+
+
 def collect(root):
     """Read the already audited E5 confirmation and verify the service join."""
     board = Board(**json.loads((root / "calibration.json").read_text())["board"])
     records = []
+    devices = set()
     with (root / "scored/by-input.csv").open() as f:
         for row in csv.DictReader(f):
             name, length = row["profile"], int(row["length"])
@@ -65,25 +82,35 @@ def collect(root):
             key = (name, length, offset)
             if (data["tier"] != "confirm" or data["rows"] != ROWS
                     or key != (data["workload"], data["context"], data["seed_offset"])
-                    or data["device"]["sms"] != board.sms or batch <= 1):
+                    or data["device"]["sms"] != board.sms or batch <= 1
+                    or data["device"]["gpu"] != "NVIDIA GeForce RTX 5090"):
                 raise ValueError(f"Unexpected confirmation cell {key}")
+            devices.add(data["device"]["uuid"].lower().removeprefix("gpu-"))
+            if len(devices) != 1:
+                raise ValueError("Mixed RTX 5090 devices in E5 confirmation")
             one, = (case for case in data["cases"] if case["batch"] == 1)
             full, = (case for case in data["cases"] if case["batch"] == batch)
             sm_mhz = post_run_sm_mhz(full, data["device"]["uuid"])
-            prep = [s for s in one["samples"] if s["arm"] == "serial"]
-            rates = [full["rows_per_window"][-1] * 1e6 / s["window_us"][-1]
-                     for s in full["samples"] if s["arm"] == row["steady_policy"]]
-            convert = median(data["conversion"]["samples_us"])
-            if (not (one["verified"] and full["verified"] and full["steady"]
-                     and data["conversion"]["verified"])
-                    or len(prep) != 21 or len(rates) != 21
-                    or median(rates) != float(row["steady_rows_s"])
+            serial = confirmed_samples(one, "serial")
+            steady = confirmed_samples(full, row["steady_policy"])
+            if (not full["steady"] or full["windows"] != [8, 32]
+                    or full["rows_per_window"] != [n * batch * ROWS for n in (8, 32)]
+                    or any(len(s["window_us"]) != 2 for s in steady)):
+                raise ValueError(f"Invalid completion windows for {key}")
+            # At fixed work the reciprocal preserves the middle of 21 observations.
+            window = duration_median([s["window_us"][-1] for s in steady])
+            rate = full["rows_per_window"][-1] * 1e6 / window
+            convert = duration_median(data["conversion"]["samples_us"])
+            if (not data["conversion"]["verified"] or data["conversion"]["history_bytes"] != 0
+                    or rate != float(row["steady_rows_s"])
                     or convert != float(row["conversion_us"])):
                 raise ValueError(f"Inconsistent measurements for {key}")
             records.append(dict(name=name, length=length, offset=offset, batch=batch, sm_mhz=sm_mhz,
-                                native_rows_s=median(rates), high=float(row["steady_rows_s_high"]),
-                                prepare=median(s["first_qk_us"] for s in prep), convert=convert,
-                                attention=median(s["map_attention_us"] for s in prep)))
+                                steady_policy=row["steady_policy"], native_rows_s=rate,
+                                high=float(row["steady_rows_s_high"]), convert=convert,
+                                prepare=duration_median([s["first_qk_us"] for s in serial]),
+                                index=duration_median([s["index_us"] for s in serial]),
+                                attention=duration_median([s["map_attention_us"] for s in serial])))
     validate(records)
     return dict(board=asdict(board), records=records)
 
@@ -149,7 +176,7 @@ def frontiers(p, length):
     return [bounds[i:i+p.rows] for i in range(0, ROWS, p.rows)]
 
 
-def group_counts(path):
+def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS):
     """Use the exact native score file, in profiles.h order."""
     samples = {}
     with path.open("rb") as stream:
@@ -162,8 +189,9 @@ def group_counts(path):
                 if sys.byteorder != "little":
                     row.byteswap()
                 scores.append(row)
-            for n in LENGTHS:
-                samples[name, n] = group_traces(p, scores, frontiers(p, n))
+            if name in profiles:
+                for n in lengths:
+                    samples[name, n] = group_traces(p, scores, frontiers(p, n))
         if stream.read(1):
             raise ValueError("Excess score data")
     return samples
@@ -182,27 +210,37 @@ def scan_ends(profile, latency, credits):
     return frame_ends(profile, profile.max_entries // 16, latency, credits)
 
 
-def study(inputs, previous, samples):
+def traffic_shares(profile, label):
+    key_share = 1. if label == "cold" or profile.k == 512 else .375
+    kv_share = .4 if profile.name in ("kimi", "ernie") and label != "cold" else 1.
+    return key_share, kv_share
+
+
+def preparation_bytes(board, setup_us):
+    return setup_us * .50 * board.dram_gbps * 1000
+
+
+def study(inputs, previous, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASES):
     nominal_mhz = validate(inputs["records"])
     base = Board(**inputs["board"])
     if base.sms != 170:
         raise ValueError("Expected the 170-SM reference board")
     engine = ensure_engine_binary()
-    for name, profile in CIM_PROFILES.items():
-        for label in CASES:
+    for name in profiles:
+        profile = CIM_PROFILES[name]
+        for label in cases:
             # Keep scoring, input data, native service and traffic fixed.
             split_ii = {"scalar": None, "split2": 2}.get(label, 1)
             pressure = label == "pressure"
             slow = 1.05 if pressure else 1.
             board = point(base, nominal_mhz, label)
             freq = board.mhz
-            key_share = 1. if label == "cold" or profile.k == 512 else .375
-            kv_share = .4 if name in ("kimi", "ernie") and label != "cold" else 1.
+            key_share, kv_share = traffic_shares(profile, label)
             scenario = Scenario(label, cold=True, consumer_scale=slow)
             ends = scan_ends(profile, board.dram_cycles, board.credits)
             joined = label not in ("previous", "group_only")
             join_cycles = board.dram_cycles + 1 if joined else 0
-            for length in LENGTHS:
+            for length in lengths:
                 work, demand = geometry(profile, length)
                 old = label == "previous"
                 appends = previous[name, length] if old else None
@@ -224,7 +262,7 @@ def study(inputs, previous, samples):
                     rate = d["high"] if pressure else d["native_rows_s"]
                     native = ROWS * 1e6 / rate
                     setup = d["prepare"] + d["convert"]
-                    prep_bytes = setup * .50 * base.dram_gbps * 1000
+                    prep_bytes = preparation_bytes(base, setup)
                     setup *= slow
                     attn = d["attention"] * slow
                     l2_time = (scan + gather + prep_bytes) / link
@@ -257,7 +295,7 @@ def study(inputs, previous, samples):
                                      + join_cycles / freq + max(attn, gather / link, gather_ext / dram))
                         else:
                             floor = max(residence / (active * freq), setup + attn, memory)
-                        return 32 + max(raw, floor), max(0., floor - raw), run
+                        return DISPATCH_US + max(raw, floor), max(0., floor - raw), run
 
                     duration, correction, run = evaluate(True, True)
                     serial, _, _ = evaluate(False, True)
@@ -286,6 +324,13 @@ def study(inputs, previous, samples):
                                pressure=run["pressure_cycles"] / run["cycles"])
 
 
+def write_schedule(path, rows):
+    with path.open("x", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -306,10 +351,7 @@ def main():
                             group_counts(args.replay / "scores.bin")))
         if len(result) != len(CIM_PROFILES) * len(LENGTHS) * 3 * len(CASES):
             raise ValueError("Incomplete CIM matrix")
-        with args.out.open("x", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=result[0])
-            writer.writeheader()
-            writer.writerows(result)
+        write_schedule(args.out, result)
 
 
 if __name__ == "__main__":

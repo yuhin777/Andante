@@ -23,6 +23,36 @@ PYTHONPATH=. python3 -B "$sel/check.py" "$RUN/replay"
 - The replay file contains eight arrays of 524,288 binary32 scores per profile. [shortlist_test.cpp](sram-cim/shortlist_test.cpp) drives the last eight rows at each frontier. A full sort checks IDs. A heap predicts the lengths at each pause and at end. The RTL driver compresses the idle scorer clocks and takes the stop decision before the last three H32 or two H64 results per row. The [Python check](sram-cim/check.py) matches actual merge counts, pause counts, cycle totals and tails against RTL. It also checks every entry of `admissions.csv`, the archived full-row control. The grouped model reads `scores.bin` directly because changing when the cutoff advances changes subsequent admissions.
 - For the [logic screen](sram-cim/map.sh) run `bash "$sel/map.sh" "$RUN/map"` in an OpenROAD-flow-scripts environment. The script uses Yosys, ABC and OpenSTA with Nangate45 typical cells and an ideal 2 ns clock. Override `LIBERTY`, `DRIVER` and `STA` for another setup. Check that one [record macro](sram-cim/record_cim.sv) remains as a black box. Only controller register paths are timed. The array, masks, population counter, latch and local comparison are excluded.
 
+## Selected 512 Ki comparison
+
+Use [compare.py](sram-cim/compare.py) to run the nominal [Andante-SM120 schedule](#request-throughput) for DeepSeek CSA, ERNIE and Kimi at eight active requests. These examples were selected after inspecting an earlier sweep. Each request appends 1,024 causal BF16 rows to a private 523,264-token prefix. Count work through the final latent output and required CSA LSE. Exclude initial prefix construction and output projection.
+
+From the checkout root, set `E5` to the corrected, audited [RTX 5090 confirmation](../e05-operator/prefill/native/protocol.md) directory. Use a fresh `RUN` for outputs and the [checked replay](#digital-sram-cim) in `$RUN/replay`. The selected simulation needs only `scores.bin` from that replay. It uses the existing C++17 runtime and Python 3.10+ standard library.
+
+```sh
+sel=experiments/level2-sm120/e07-design-space/sram-cim
+export PYTHONPATH=.
+python3 -B "$sel/test_compare.py"
+python3 -B "$sel/compare.py" --e5 "$E5" --replay "$RUN/replay" \
+    --save-schedule "$RUN/selected.csv"
+python3 -B "$sel/compare.py" --e5 "$E5" --schedule "$RUN/selected.csv" --csv
+```
+
+For a separate simulation host, run `ceiling.py --collect` as shown [below](#request-throughput). Transfer the resulting services and replay and replace `--e5 "$E5"` with `--inputs "$RUN/services.json"`. Regenerate older services to include the native index median and steady policy. The representative clock still uses all 45 confirmation records. Only the nine nominal cases are scheduled.
+
+For each profile and offset (200000, 300000, 400000), use the separate medians of 21 marked B=1 serial samples. Let P, I and A denote `first_qk_us`, `index_us` and `map_attention_us`. Use the measured B=8 pipeline rate over the 32-epoch completion window as the denominator for both comparisons.
+
+```text
+native estimate (rows/s) = 1,024 × 10⁶ / (P + I + A)
+measured rate (rows/s)   = median(completed rows × 10⁶ / window_us)
+Andante rate (rows/s)    = 1,024 × 10⁶ / estimated_us
+speedup                  = Andante rate / measured rate
+```
+
+The indexer replaces I. Charge recurring conversion once alongside P and reuse A from the same offset. The simulator includes the resource limits and dispatch allowance in `estimated_us`. The command rejects missing or duplicate cases and any absolute native error above 5%. This retrospective check applies only to the native estimate.
+
+The table reports median rates in thousands of completed rows/s, maximum absolute native error and the median of the three **paired speedups**. Use `--csv` for rates in rows/s, stage times in µs and signed and absolute errors per offset. The `--schedule` option also accepts a full E7 schedule. It checks inputs, clock, traffic and resource limits without replaying scores. Rerun `--replay` after a change to timing, calibration or score data. All three offsets use the same synthetic score streams per profile. These projections assume the [shared clock and traffic fractions](#scheduling-and-traffic-assumptions).
+
 ## Request throughput
 
 Set `E5` to the audited [operator confirmation](../e05-operator/prefill/native/protocol.md) directory containing `calibration.json`, `scored/by-input.csv` and its referenced raw runs. Stage the resulting service file and the replay directory with the source for remote simulation.

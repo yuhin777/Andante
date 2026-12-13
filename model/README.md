@@ -10,7 +10,8 @@ Run `python3 -B -m model.hybrid list` from this checkout.
 | Validate an untimed SM120 capture bundle or run SM120 plan prediction | [SM120 native model](sm120/) |
 | Predict a captured workload or add a new one | [Request, result and adapter contract](hybrid/) |
 | Check a simple memory service against a held-out size | [Streaming copy](../experiments/level2-sm120/hybrid/copy/) |
-| Compare the RTX 5090 software baseline with Andante | [CSA model](hybrid/workloads/csa/) and [E4–E8 reproduction](../experiments/level2-sm120/hybrid/csa/) |
+| Compare RTX 5090 with Andante-SM120 at 512 Ki and B=8 | [Three-stage estimate and SRAM-CIM replay](../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) |
+| Run the hybrid CSA comparison | [CSA model](hybrid/workloads/csa/) and [E4–E8 reproduction](../experiments/level2-sm120/hybrid/csa/) |
 | Inspect reusable hardware behavior | [Board profile](hybrid/hardware/rtx5090.json), [sector cache](hybrid/hardware/cache.hpp) and [Andante controllers](hybrid/hardware/andante/) |
 
 The [experiments](../experiments/level2-sm120/hybrid/) own capture, fitting,

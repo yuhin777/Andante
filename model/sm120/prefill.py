@@ -16,6 +16,23 @@ ROWS = 1024
 LENGTHS = (131072, 262144, 524288)
 
 
+def compare_throughput(*, prepare_us: float, index_us: float, consumer_us: float,
+                       native_rows_s: float, estimated_us: float) -> dict[str, float]:
+    """Compare one simulated request with the measured native completion rate.
+
+    Estimate native throughput independently from three serial stage medians.
+    The Andante interval already includes conversion, overlap and dispatch.
+    """
+    if not all(type(x) in (int, float) and isfinite(x) and x > 0
+               for x in (prepare_us, index_us, consumer_us, native_rows_s, estimated_us)):
+        raise ValueError("Expected positive finite durations and measured throughput")
+    estimate = ROWS * 1e6 / (prepare_us + index_us + consumer_us)
+    projected = ROWS * 1e6 / estimated_us
+    error = 100 * (estimate / native_rows_s - 1)
+    return dict(estimate_rows_s=estimate, error_pct=error, absolute_error_pct=abs(error),
+                andante_rows_s=projected, speedup=projected / native_rows_s)
+
+
 @dataclass(frozen=True)
 class Board:
     sms: int

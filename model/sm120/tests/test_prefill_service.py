@@ -4,10 +4,26 @@ from dataclasses import replace
 import unittest
 
 from model.sm120.frontend.prefill import PROFILES
-from model.sm120.prefill import Board, Demand, Scenario, frame_ends, interpolate, preload, tiles
+from model.sm120.prefill import (
+    Board, Demand, Scenario, compare_throughput, frame_ends, interpolate, preload, tiles,
+)
 
 
 class TestService(unittest.TestCase):
+    def test_measured_denominator_and_complete_interval(self):
+        args = dict(prepare_us=100, index_us=300, consumer_us=112,
+                    native_rows_s=2500000, estimated_us=256)
+        result = compare_throughput(**args)
+        self.assertEqual(result["estimate_rows_s"], 2000000)
+        self.assertEqual(result["andante_rows_s"], 4000000)
+        self.assertEqual(result["speedup"], 1.6)
+        self.assertAlmostEqual(result["error_pct"], -20)
+        self.assertAlmostEqual(result["absolute_error_pct"], 20)
+        for key in args:
+            for bad in (0, -1, True, float("nan"), float("inf")):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    compare_throughput(**{**args, key: bad})
+
     def test_endpoints_only(self):
         values = {"131072": dict(index_us=0.5, rest_us=2),
                   "524288": dict(index_us=5, rest_us=2)}
