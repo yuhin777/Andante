@@ -22,7 +22,7 @@ flowchart TB
 | Stage | OpenBPU4 baseline | [Andante-OpenBPU4 target](../andante-openbpu4/proposal.md) |
 | --- | --- | --- |
 | D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
-| Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on one time-shared FP32 leaf per indexer |
+| Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
 | Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
 | Mapping and attention | Native K16, SIMT, LSU and TMA | Identical consumer after loading a joined row |

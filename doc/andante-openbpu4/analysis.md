@@ -6,64 +6,83 @@ These are logical sizes and conditional bounds for the [two-row proposal](propos
 
 | Per indexer | Organization | Bytes |
 | --- | --- | ---: |
-| Q SRAM-CIM | 1 × 512 words × 128 bits | 8,192 |
+| Q SRAM-CIM | 4 × 128 words × 128 bits | 8,192 |
 | Scales and weights | 128 words × 64 bits | 1,024 |
 | Key slots | 2 × 17 lines × 64 B | 2,176 |
-| Candidate SRAM-CIM | 8 banks × 544 records × 51 bits | 27,744 |
-| Shared branch masks | 2 × 272 groups × 8 bits | 544 |
-| **Total** | **38.75 KiB per core** | **39,680** |
+| Candidate SRAM-CIM | 8 banks × 640 records × 51 bits | 32,640 |
+| Shared branch masks | 2 × 320 groups × 8 bits | 640 |
+| **Total** | **43.625 KiB per core** | **44,672** |
 
-Both budgets use the same arrays. Two engines add **77.5 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, rank registers, accumulators, copy latch, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
+Both budgets use the same arrays. Two engines add **87.25 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, delayed upper partials and metadata, accumulators, tree registers, copy latch, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
 
-The [eight-row design](https://github.com/yuhin777/Andante/blob/7a3e169c5535fdf8aa10e8d3823aa3096fc2a1b1/doc/andante-openbpu4/analysis.md#private-storage) needed 172,416 B per core. Serializing only the heads into two parallel D128 dots still requires 256 products per beat and retains that large candidate store. Reducing the tile to two rows cuts logical storage by about 77% while retaining key reuse. A single row would drop the last sharing opportunity. One 32-term slice matches a scale block and avoids partial block state across multiple issues. The smaller tile can require four scans of a shared prefix for eight rows. Charge that traffic and the longer arithmetic schedule.
+The [eight-row port](https://github.com/yuhin777/Andante/blob/7a3e169c5535fdf8aa10e8d3823aa3096fc2a1b1/doc/andante-openbpu4/analysis.md#private-storage) needed 172,416 B per core. Two rows retain one shared scan per pair, at the cost of up to four scans for eight adjacent queries. With a fixed product width, more rows improve K reuse but leave the total dot issue count unchanged for identical prefixes.
+
+Compared with the [one-slice proposal](https://github.com/yuhin777/Andante/blob/0368de6af6bd05928552657c6629d2f917bb3b53/doc/andante-openbpu4/analysis.md#private-storage), repartitioning Q adds no logical Q bits. Increasing the reserve from 128 to 512 records adds 4,896 B of records and 96 B of masks per core. The additional compute logic and wiring need separate physical estimates.
 
 ## Score production
 
-At [P=2](../openbpu4/proposal.md), a native core issues up to 128 MXFP4 products per clock. For two nonempty rows covering the same 16 keys, [native software](../openbpu4/sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. This excludes staging, dependencies, TMEM reads, FP32 reduction and selection. The separate indexer issues 32 products per compute clock. Its intended benefit is freeing native resources and limiting area. Any throughput benefit must survive measurement.
+At [P=2](../openbpu4/proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../openbpu4/sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The proposed indexer adds 128 products per core per clock. Its opportunity is to pipeline those extra steps and free native resources.
+
+For W simultaneous products, two complete rows require `2 × 128H / W` compute edges per key. This lower bound excludes loading, pipeline drain, selection and handoff.
+
+| W | H32 | H64 | Interpretation |
+| ---: | ---: | ---: | --- |
+| 32 | 256 | 512 | One scale block per clock |
+| 64 | 128 | 256 | One K64 half per clock |
+| **128** | **64** | **128** | One D128 dot per clock, same product width as a native core |
+| 256 | 32 | 64 | Two dots per clock, double the native width and more downstream bandwidth |
+
+Use the smallest of these widths that matches the P=2 dot issue floor. Only the 128-product version is the [common hardware target](experiments.md#common-build). Test against a tuned native schedule as well as the simple row kernel.
 
 ### One key
 
-Count edge 0 as the first of four [key-load edges](proposal.md#programming-q-and-streaming-k). Let D be the latency from a Q issue to a usable partial, and A the latency from the second partial's use to a reusable K64 result. Target D=4, A=8 and a K64 initiation interval of two. The [interleaving](proposal.md#scoring) needs A ≤ 8. The first high dot of pair p becomes usable at `b[p] = 4 + 16p + 9 + D + A`.
+Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These latencies are timing targets.
 
-Use one fully pipelined FP32 leaf with one issue per edge and a dependent result usable eight edges after issue, following the [dedicated leaf timing](rtl_specs/openbpu4_idx_reduce.md#dedicated-fp32-pipelines). Usable means the registered value can be sampled on that edge. For row r use the following schedule.
+At batch j let `B = 4 + 16j + D + 2A` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, following the [dedicated leaf timing](rtl_specs/openbpu4_idx_reduce.md#dedicated-fp32-pipelines).
 
-| Operation | Issue edge | Dependency |
+| Event | Issue or transfer edge | Dependency |
 | --- | --- | --- |
-| Odd MUL | `b[p]+2r` | Odd dot ready |
-| Even FMA | `b[p]+8+2r` | Odd MUL ready, even dot held since `b[p]+4+2r` |
-| Lane ADD | `b[p]+17+2r` | FMA ready one edge earlier, same lane reused every 64 edges |
-| Lanes 0 + 1 | `u+r` | `u = b[H/2−1]+20` |
-| Lanes 2 + 3 | `u+8+r` | Last lane 3 ready by `u+7` |
-| Final ADD | `u+16+r` | Both tree results ready |
-| Rank transfer | `u+24+r` | One record per edge |
+| Odd MUL | `B+x` | Odd dot and weight |
+| Even FMA | `B+8+x` | Matching even dot and odd product usable together |
+| Lane ADD | `B+16+x` | FMA ready, same lane revisited after 16 clocks |
+| Lanes 0 + 1 | `Z+32+r` | Lane 1 usable at `Z+26+r` |
+| Lanes 2 + 3 | `Z+34+r` | Lane 3 usable at `Z+30+r` |
+| Final ADD | `Z+44+r` | Both saved sums usable by `Z+42+r` |
+| Rank slot | `Z+52+r` | One append or local masked completion per edge |
 
-The pair operations occupy distinct residues 0, 2, 8, 10, 1 and 3 modulo 16 relative to b[0]. An ADD at +16 would collide with the next MUL. Reserve two output registers so a stalled first rank and the second result can coexist. Count both scheduled slots even when masked and delay the next key until both complete. No key crosses the decision edge into the next group.
+The MUL/FMA pipeline alternates eight multiplies and eight fused operations. A single FP32 pipeline for all work would need 2H multiply or fused operations **plus H+6 additions** per key. Only four issue slots would remain for additions.
+
+At the key boundary the old key's lane ADDs end at `Z+23`. Its tree uses `Z+32..35`. The next key's first lane ADDs use `Z+36..43` and take +0. The old final ADDs at `Z+44..45` read saved partial sums while the next key's first lane results arrive. The new key's second batch of lane ADDs starts at `Z+52` on a different path from rank delivery. Retain each old result until its final read.
+
+### One group
+
+The last rank slot for key t is at `tI + Z + 53` relative to the first load of key zero. Both row slots occupy time even on a partial tile. The selector reserves capacity before issue. The next group decision uses both updated counts on the following edge.
 
 ```text
-load and slice issue per key = 4 + 8H
-next key or group check      = u + 26
-F clocks per key             = 4 + 8H + 39 + D + A
-group clocks before pauses   = 16F
+last rank of key 15 = 15I + Z + 53 = 16I + 57
+group clocks F      = 16I + 58
 ```
 
-| H | Native dot issue floor per two rows per group | Indexer load and issue per key | F at target latencies | 16F |
+| H | Native dot issue floor for two rows | Key interval I | Group service F | Mean clocks per key in a group |
 | ---: | ---: | ---: | ---: | ---: |
-| 32 | 1,024 | 260 | 311 | 4,976 |
-| 64 | 2,048 | 516 | 567 | 9,072 |
+| 32 | 1,024 | 68 | 1,146 | 71.625 |
+| 64 | 2,048 | 132 | 2,170 | 135.625 |
 
-These are proposed service conditions. Reserve both row slots even for a single live row. Useful products per tile are `128H × sum(V)`. If timing forces a different pipeline, reschedule both physical targets together and recheck feedback, lane hazards and rank drain.
+The 58-clock tail is shorter than I. At most two keys are live in the scorer. It drains once per group, including a short last group. Score service for a tile is `G × F` before selection pauses, stalls, programming and retirement. Useful products per tile are `128H × sum(V)`. A latency or initiation interval change requires a new schedule and shared verification on both targets.
 
 ## Group stops and merge service
 
-Every group starts with each row at `N ≤ k+112`. At most 16 candidates per row can arrive before both rows drain. The [group check](proposal.md#exact-top-k-and-group-stops) uses the final updated counts. Therefore `N ≤ k+128`, even for all ties and arbitrary refill stalls. Equality at k+112 still permits a group. The final group bypasses the nonfinal pause and merges all rows above k. A speculative second group would invalidate the bound.
+Before launching a group, require `N ≤ k+496` in each row and exclusive append access to the selector. At most 16 candidates per row can arrive. Therefore `N ≤ k+512` even under all ties. Equality at k+496 still permits a full group. The [drained check](proposal.md#exact-top-k-and-group-stops) processes nonfinal rows strictly above k+496. At end it processes every row above k. Never start another group while any rank is outstanding.
 
-Use 12-bit occupancy and total ones counts, a nine-bit split index and ten-bit bank addresses. Pack the two masks as 272 × 16 bits with one read and one delayed write each clock. For a split at e, read records and old masks, form the two new masks and popcount, and consume the count by e+3. Decide the branch at last issue +4. Start the next bit or compaction at +5. Keep the decision independent of any same-edge memory write. Use two clocks per source record during stable compaction, including discarded records.
+Use 12-bit occupancy and total ones counts, a nine-bit split index and ten-bit bank addresses. Pack the two masks as 320 × 16 bits with one read and one delayed write each clock. For a split at e, read records and old masks, form the two new masks and popcount, and consume the count by e+3. Decide the branch at last issue +4. Start the next bit or compaction at +5. Keep the decision independent of a same-edge memory write. Use two clocks per source record during stable compaction, including discarded records.
 
 ```text
 M(N) = 32 × (ceil(N/8) + 4) + 2N
 ```
 
-With all ties and another group left, the first merge sees 640 or 2,176 records and costs 3,968 or 13,184 clocks per affected row. A descending stream can avoid every merge. Check both counts in parallel. If a merge is due, start its first split on the following edge and serialize required merges. With no merge, start the next load on the check edge if ready, wait on a missing block, or proceed to export at end. An empty tile goes straight to padding. Count the check, merge service, exposed refill stalls, final export and writer drain once each. Replay actual ranks to price the pauses.
+With all ties, the first full merge sees 1,024 or 2,560 records and costs 6,272 or 15,488 clocks per affected row. After a merge, another full merge needs 32 groups. Two tied rows thus add 392 or 968 clocks per group in steady state, excluding control. With only 128 spare entries these costs would be 992 or 3,296 clocks per group. A descending stream can avoid every merge.
+
+Check both rows together. With no merge, start the next load on the decision edge or as soon as its key slot is ready. A refill miss alone pays no extra decision clock. For a nonfinal merge charge one decision edge, serialize the required merges and wait only for exposed refill delay. Charge a single end decision before terminal merges or export. An empty tile goes straight to padding. Count final export stalls and writer drain separately.
 
 ## L2 and completion
 
@@ -77,10 +96,10 @@ Let a count real rows, u count rows with positive bounds and `G = ceil(max(V)/16
 
 Two nonempty rows read 72 or 144 Q lines and write 64 or 256 ID lines. Each Q block takes 64 value writes and 32 metadata writes, plus 18 capture edges and exposed read latency. A native row requests at least `17 × ceil(V[r]/16)` key lines for a full scan. Report L2 requests, coalescing, misses and actual DDR bytes separately.
 
-With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ 16F` on average. A long stall can still miss a group deadline. At most one lookup or fill uses the [L2 port](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#mshr-coalescing) per edge. Native reads, TMA and stores compete with both engines. Input serialization leaves the independent write tracker available for multiple outstanding stores.
+With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ F` on average. This allows up to 67.4 clocks per line at H32 or 127.6 at H64. A long stall can still miss a group deadline. In the [CPU service model](../../test/openbpu4_andante/folded.py), each group occupies the reader for 17L clocks. Its first read waits for both reader availability and release of its slot on a previous edge. Load starts when the fill and all preceding selection work are complete. A group's last scheduled Q issue releases its slot at `start + 16I − 1`. At most one lookup or fill uses the [L2 port](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#mshr-coalescing) per edge. Native reads, TMA and stores compete with both engines. Input serialization leaves the independent write tracker available for multiple outstanding stores.
 
 Measure the [complete layer](experiments.md#paired-replay) from preparation through final attention visibility. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
 
 ## Physical comparison
 
-Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, mapped SRAM plus logic, and characterized custom memory. A narrower slice alone cannot establish area, power, timing closure or speedup.
+Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, mapped SRAM plus logic, and characterized custom memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.

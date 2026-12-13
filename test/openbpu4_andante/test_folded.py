@@ -25,7 +25,7 @@ class Workload(unittest.TestCase):
             elif profile == "ernie":
                 groups -= 8
             self.assertEqual((q, history, ids), (18 * h, 8 * groups * 17, k))
-            self.assertEqual(clocks, 4 * groups * 16 * (311 if h == 32 else 567))
+            self.assertEqual(clocks, 4 * groups * (1146 if h == 32 else 2170))
 
     def test_irregular_tiles(self):
         self.assertEqual([t.groups for t in folded.request("kimi", 8193, 3)], [512, 513])
@@ -75,96 +75,148 @@ class ScoreSchedule(unittest.TestCase):
             for r in range(2):
                 for b in range(heads // 16):
                     for line in range(16):
-                        z, j = divmod(line, 8)
                         for i in range(4):
-                            h = 16 * b + 2 * j + i // 2
-                            addr = 4 * (64 * r + h) + 2 * z + i % 2
-                            self.assertNotIn(addr, programmed)
-                            programmed[addr] = (r, b, 64 * line + 16 * i)
-            for r, h, s in folded.slices(heads):
-                addr = 256 * r + 4 * h + s
-                self.assertEqual(programmed.pop(addr),
-                                 (r, h // 16, 512 * (s // 2) + 32 * (h % 16) + 16 * (s % 2)))
-            self.assertFalse(programmed)
+                            loc = folded.q_word(r, b, line, i)
+                            self.assertNotIn(loc, programmed)
+                            programmed[loc] = (r, b, 64 * line + 16 * i)
+            used = set()
+            for edge, key, r, h in folded.q_issues(heads):
+                self.assertNotIn(edge, used)
+                used.add(edge)
+                for s in range(4):
+                    self.assertEqual(programmed[s, 64 * r + h],
+                                     (r, h // 16, 512 * (s // 2) + 32 * (h % 16) + 16 * (s % 2)))
+            interval = 4 + 2 * heads
+            self.assertEqual(used, {i for i in range(16 * interval) if i % interval >= 4})
 
-    def test_dependencies_and_ports(self):
+    def test_group_dependencies_and_ports(self):
         for heads in (32, 64):
-            ready = {}
-            prev = None
-            last_align = -2
-            for edge, (r, h, s) in enumerate(folded.slices(heads), start=4):
-                if s % 2:
-                    self.assertEqual(prev, (r, h, s - 1))
-                    align = edge + 4
-                    self.assertGreaterEqual(align - last_align, 2)
-                    last_align = align
-                    if s == 3:
-                        self.assertLessEqual(ready.pop((r, h, "low")), align)
-                    ready[r, h, "low" if s == 1 else "dot"] = align + 8
-                prev = r, h, s
-            lanes = [[0] * 4 for _ in range(2)]
-            issues = folded.fp_issues(heads)
-            self.assertEqual(len(issues), len({edge for edge, *_ in issues}))
-            for edge, r, op, p in issues:
+            # One high result every occupied issue edge after D + two K64 latencies.
+            dots = {e + 20: (t, r, h) for e, t, r, h in folded.q_issues(heads)}
+            occupied = set()
+            due = {}
+            lanes = [[None] * 4 for _ in range(2)]
+            ranks = []
+            for edge, key, row, op, pair in folded.fp_issues(heads):
+                port = "mul_fma" if op in ("mul", "fma") else "rank" if op == "rank" else "add"
+                self.assertNotIn((edge, port), occupied)
+                occupied.add((edge, port))
+                if op in ("mul", "fma"):
+                    self.assertEqual(dots.pop(edge), (key, row, 2 * pair + (op == "mul")))
                 if op == "mul":
-                    operands = [ready.pop((r, 2 * p + 1, "dot"))]
+                    due[edge + 8, "mul"] = (key, row, pair)
                 elif op == "fma":
-                    operands = [ready.pop((r, 2 * p, "dot")), ready.pop((r, p, "mul"))]
+                    self.assertEqual(due.pop((edge, "mul")), (key, row, pair))
+                    due[edge + 8, "fma"] = (key, row, pair)
                 elif op == "add":
-                    operands = [ready.pop((r, p, "fma")), lanes[r][p % 4]]
-                    lanes[r][p % 4] = edge + 8
+                    self.assertEqual(due.pop((edge, "fma")), (key, row, pair))
+                    lane = pair % 4
+                    if pair >= 4:
+                        self.assertEqual(lanes[row][lane], (key, pair - 4, edge - 8))
+                    lanes[row][lane] = (key, pair, edge + 8)
                 elif op in ("sum01", "sum23"):
-                    operands = lanes[r][:2] if op == "sum01" else lanes[r][2:]
+                    start = 0 if op == "sum01" else 2
+                    for j in (start, start + 1):
+                        owner, p, usable = lanes[row][j]
+                        self.assertEqual((owner, p), (key, heads // 2 - 4 + j))
+                        self.assertLessEqual(usable, edge)
+                    self.assertNotIn((row, op), due)
+                    due[row, op] = (key, edge + 8)
                 elif op == "final":
-                    operands = [ready.pop((r, None, name)) for name in ("sum01", "sum23")]
+                    for part in ("sum01", "sum23"):
+                        owner, usable = due.pop((row, part))
+                        self.assertEqual(owner, key)
+                        self.assertLessEqual(usable, edge)
+                    due[edge + 8, "final"] = (key, row)
                 else:
                     self.assertEqual(op, "rank")
-                    operands = [ready.pop((r, None, "final"))]
-                self.assertLessEqual(max(operands), edge)
-                if op not in ("add", "rank"):
-                    ready[r, p, op] = edge + 8
-            self.assertFalse(ready)
-            self.assertEqual(folded.key_clocks(heads), 4 + 8 * heads + 39 + 4 + 8)
+                    self.assertEqual(due.pop((edge, "final")), (key, row))
+                    ranks.append((edge, key, row))
+            self.assertFalse(dots or due)
+            interval = 4 + 2 * heads
+            self.assertEqual(ranks, [((t + 1) * interval + 56 + r, t, r)
+                                     for t in range(16) for r in range(2)])
+            self.assertEqual(ranks[-1][0] + 1, folded.group_clocks(heads))
         with self.assertRaises(ValueError):
-            folded.fp_issues(32, align_latency=9)
+            folded.group_clocks(16)
+
+    def test_live_and_masked_slots(self):
+        for heads in (32, 64):
+            ranks = [(e, t, r) for e, t, r, op, _ in folded.fp_issues(heads) if op == "rank"]
+            for bounds in ((17, 0), (17,), (15, 16), (1, 32)):
+                live = []
+                for g in range((max(bounds) + 15) // 16):
+                    for edge, t, r in ranks:
+                        if r < len(bounds) and 16 * g + t < bounds[r]:
+                            live.append((16 * g + t, r))
+                    self.assertEqual(edge + 1, folded.group_clocks(heads))
+                scores = [[1.0] * n + [float("nan")] * (32 - n) for n in bounds]
+                ids, merges = folded.select(folded.Tile(heads, 512, bounds), scores)
+                self.assertFalse(merges)
+                for r, n in enumerate(bounds):
+                    self.assertEqual(ids[r], list(range(n)) + [-1] * (512 - n))
+                self.assertEqual(live, [(i, r) for i in range(max(bounds))
+                                        for r, n in enumerate(bounds) if i < n])
+
+
+class GroupService(unittest.TestCase):
+    def test_masked_release_and_late_refill(self):
+        for heads, limit in ((32, 67), (64, 127)):
+            tile = folded.Tile(heads, 512, (33,))
+            f = folded.group_clocks(heads)
+            for latency in (1, limit, limit + 1):
+                first, second, last = folded.group_service(tile, [], latency)
+                self.assertEqual(first.start, 17 * latency)
+                self.assertEqual(first.release, first.start + 16 * (4 + 2 * heads) - 1)
+                self.assertEqual(second.start, first.start + max(f, 17 * latency))
+                self.assertEqual(last.offer, max(first.release + 1, 34 * latency))
+                self.assertEqual(last.end, last.start + f + 1)
+            self.assertEqual(list(folded.group_service(folded.Tile(heads, 512, (0,)), [], 16)), [])
+
+    def test_two_merges_and_one_terminal_check(self):
+        tile = folded.Tile(32, 512, (1025, 1025))
+        _, merges = folded.select(tile, [[0.0] * 1025] * 2)
+        # At 68 clocks per line a refill normally exceeds score time by ten clocks.
+        before, after = list(folded.group_service(tile, merges, 68))[-2:]
+        self.assertEqual(after.start, before.decision + 1 + 2 * 6272)
+        self.assertEqual(after.end, after.decision + 1 + 2 * folded.merge_clocks(513))
 
 
 class Selection(unittest.TestCase):
     def test_bank_capacity(self):
-        for k in (512, 2048):
-            used = {(i % 8, 272 * r + i // 8) for r in range(2) for i in range(k + 128)}
-            self.assertEqual(len(used), 2 * (k + 128))
-            self.assertLess(max(addr for _, addr in used), 544)
+        used = {folded.record_location(r, i) for r in range(2) for i in range(2560)}
+        self.assertEqual(used, {(bank, addr) for bank in range(8) for addr in range(640)})
+        self.assertEqual(folded.record_location(1, 0), (0, 320))
         record_bytes = len(used) * 51 // 8
-        masks = 2 * 272 * 8 // 8
-        self.assertEqual(512 * 16 + 128 * 8 + 2 * 1088 + record_bytes + masks, 39680)
+        masks = 2 * 320 * 8 // 8
+        self.assertEqual(4 * 128 * 16 + 128 * 8 + 2 * 1088 + record_bytes + masks, 44672)
 
     def test_stop_and_terminal_priority(self):
-        for k, cost in ((512, 3968), (2048, 13184)):
-            n = k + 128
+        for k, cost in ((512, 6272), (2048, 15488)):
+            n = k + 512
             self.assertEqual(folded.merge_clocks(n), cost)
             tied = [-0.0, 0.0] * n
-            ids, merges = folded.select(folded.Tile(32, k, (n + 1, k + 112)), [tied, tied])
+            ids, merges = folded.select(folded.Tile(32, k, (n + 1, k + 496)), [tied, tied])
             self.assertEqual(merges, [(n // 16 - 1, 0, n, False),
-                                      (n // 16, 0, k + 1, True), (n // 16, 1, k + 112, True)])
-            self.assertEqual(ids[0], list(range(129, n + 1)))
-            self.assertEqual(ids[1], list(range(112, k + 112)))
+                                      (n // 16, 0, k + 1, True), (n // 16, 1, k + 496, True)])
+            self.assertEqual(ids[0], list(range(513, n + 1)))
+            self.assertEqual(ids[1], list(range(496, k + 496)))
             _, merges = folded.select(folded.Tile(32, k, (n,)), [tied])
             self.assertEqual(merges, [(n // 16 - 1, 0, n, True)])
 
     def test_first_nonfinal_merge_and_preserved_row(self):
         for k in (512, 2048):
-            n = k + 144
-            scores = [[0.0] * (k + x) + [-1.0] * (144 - x) for x in (113, 112)]
+            n = k + 528
+            scores = [[0.0] * (k + x) + [-1.0] * (528 - x) for x in (497, 496)]
             ids, merges = folded.select(folded.Tile(64, k, (n, n)), scores)
-            self.assertEqual(merges, [(n // 16 - 2, 0, k + 113, False),
-                                      (n // 16 - 1, 1, k + 112, True)])
-            self.assertEqual(ids, [list(range(x, k + x)) for x in (113, 112)])
+            self.assertEqual(merges, [(n // 16 - 2, 0, k + 497, False),
+                                      (n // 16 - 1, 1, k + 496, True)])
+            self.assertEqual(ids, [list(range(x, k + x)) for x in (497, 496)])
 
     def test_full_sort_oracle(self):
         rng = random.Random(2026)
         for k in (512, 2048):
-            for n in (0, 1, 15, 16, 17, k - 1, k, k + 1, k + 113, k + 513, 2 * k):
+            for n in (0, 1, 15, 16, 17, k - 1, k, k + 1, k + 497, k + 513, k + 1537, 2 * k):
                 bounds = (n, max(0, n - 7))
                 scores = [[rng.randint(-8, 8) for _ in range(v)] + [float("nan")] for v in bounds]
                 ids, _ = folded.select(folded.Tile(64, k, bounds), scores)

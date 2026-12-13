@@ -7,6 +7,13 @@ from typing import NamedTuple
 
 import mxfp4_contract as ref
 
+# Fixed timing of the proposed common ASIC and FPGA build.
+PARTIAL = 4
+K64 = 8
+FP = 8
+RESERVE = 512
+BANK_STRIDE = (2048 + RESERVE) // 8
+
 
 class Tile(NamedTuple):
     heads: int
@@ -70,38 +77,92 @@ def validate(data, rows, t, ddr_bytes=ref.DDR):
     return tile
 
 
-def slices(heads):
-    """Yield row, head and 32-term block at consecutive Q issues after the key load."""
-    for p in range(heads // 2):
-        for half in range(2):
-            for j in range(4):
-                for i in range(2):
-                    yield j % 2, 2 * p + (j < 2), 2 * half + i
+def key_interval(heads):
+    """Spacing of successive key loads inside a group, including both row slots."""
+    if heads not in (32, 64):
+        raise ValueError("index heads")
+    return 4 + 2 * heads
 
 
-def fp_issues(heads, partial_latency=4, align_latency=8):
-    """Return (edge, row, operation, pair) in order from the first key load."""
-    if heads not in (32, 64) or not 1 <= align_latency <= 8 or partial_latency < 1:
-        raise ValueError("unsupported score schedule")
+def q_word(row, block, line, quarter):
+    """Physical slice and address for one 128-bit write to the Q array."""
+    z, j = divmod(line, 8)
+    head = 16 * block + 2 * j + quarter // 2
+    return 2 * z + quarter % 2, 64 * row + head
+
+
+def q_issues(heads):
+    """Yield (edge, key, row, head) for one group. Each issue reads all four slices."""
+    interval = key_interval(heads)
+    for key in range(16):
+        for batch in range(heads // 8):
+            first = key * interval + 4 + 16 * batch
+            for slot in range(16):
+                lane, row = divmod(slot % 8, 2)
+                head = 8 * batch + 2 * lane + (slot < 8)
+                yield first + slot, key, row, head
+
+
+def fp_issues(heads):
+    """Issue edges for the MUL/FMA port, ADD port and rank path of an entire group."""
+    interval = key_interval(heads)
     events = []
-    first = 4 + 9 + partial_latency + align_latency
-    for p in range(heads // 2):
-        for op, offset in (("mul", 0), ("fma", 8), ("add", 17)):
-            for r in range(2):
-                events.append((first + 16 * p + offset + 2 * r, r, op, p))
-    tree = first + 16 * (heads // 2 - 1) + 20
-    for op, offset in (("sum01", 0), ("sum23", 8), ("final", 16), ("rank", 24)):
-        for r in range(2):
-            events.append((tree + offset + r, r, op, None))
+    for key in range(16):
+        for batch in range(heads // 8):
+            b = key * interval + 4 + PARTIAL + 2 * K64 + 16 * batch
+            for x in range(8):
+                lane, row = divmod(x, 2)
+                pair = 4 * batch + lane
+                events.append((b + x, key, row, "mul", pair))
+                events.append((b + x + FP, key, row, "fma", pair))
+                events.append((b + x + 2 * FP, key, row, "add", pair))
+        # Relative to the last batch. Tree operands live outside the next key's lanes.
+        for op, offset in (("sum01", 32), ("sum23", 34), ("final", 44), ("rank", 52)):
+            for row in range(2):
+                events.append((b + offset + row, key, row, op, None))
     return sorted(events)
 
 
-def key_clocks(heads):
-    return fp_issues(heads)[-1][0] + 1
+def group_clocks(heads):
+    """First load to first legal group decision, with one drain for all 16 keys."""
+    return 16 * key_interval(heads) + 58
+
+
+def record_location(row, index):
+    return index % 8, BANK_STRIDE * row + index // 8
 
 
 def merge_clocks(count):
     return 32 * ((count + 7) // 8 + 4) + 2 * count
+
+
+class Group(NamedTuple):
+    offer: int
+    start: int
+    release: int
+    decision: int
+    end: int
+
+
+def group_service(tile, merges, line_clocks):
+    """From the first K offer through the end check and merges. Excludes Q and export."""
+    if line_clocks < 1:
+        raise ValueError("line service")
+    pauses = [0] * tile.groups
+    for g, _, count, _ in merges:
+        pauses[g] += merge_clocks(count)
+    reader_free = engine_free = 0
+    slot_free = [0, 0]
+    for g, merge in enumerate(pauses):
+        slot = g % 2
+        offer = max(reader_free, slot_free[slot])
+        reader_free = offer + 17 * line_clocks
+        start = max(engine_free, reader_free)
+        slot_free[slot] = start + 16 * key_interval(tile.heads)
+        decision = start + group_clocks(tile.heads)
+        check = int(bool(merge) or g + 1 == tile.groups)
+        engine_free = decision + check + merge
+        yield Group(offer, start, slot_free[slot] - 1, decision, engine_free)
 
 
 def _merge(records, k):
@@ -144,6 +205,8 @@ def select(tile, scores):
     cutoffs = [0] * len(records)
     merges = []
     for g in range(tile.groups):
+        # A group reserves the append port and room for 16 records on both rows.
+        assert all(len(row) <= tile.k + RESERVE - 16 for row in records)
         for key in range(16 * g, 16 * (g + 1)):
             for r, bound in enumerate(tile.bounds):
                 if key >= bound:
@@ -155,8 +218,8 @@ def select(tile, scores):
                         cutoffs[r] = min(records[r])[0]
         final = g + 1 == tile.groups
         for r, row in enumerate(records):
-            assert len(row) <= tile.k + 128
-            if len(row) > tile.k + (0 if final else 112):
+            assert len(row) <= tile.k + RESERVE
+            if len(row) > tile.k + (0 if final else RESERVE - 16):
                 merges.append((g, r, len(row), final))
                 cutoffs[r] = _merge(row, tile.k)
     return [[key for _, key in row] + [-1] * (tile.k - len(row)) for row in records], merges
@@ -169,7 +232,7 @@ def matrix():
             tiles = request(profile, length)
             lines = [sum(values) for values in zip(*(tile.lines() for tile in tiles))]
             groups = max(sum(t.groups for t in tiles[c::2]) for c in range(2))
-            yield profile, length, len(tiles), *lines, groups * 16 * key_clocks(tiles[0].heads)
+            yield profile, length, len(tiles), *lines, groups * group_clocks(tiles[0].heads)
 
 
 if __name__ == "__main__":

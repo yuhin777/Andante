@@ -1,15 +1,17 @@
 # Andante-OpenBPU4
 
-**Two queries share a key stream. One 32-product slice per core scores them over time.** The [Blackwell-style OpenBPU4 baseline](../openbpu4/proposal.md) has two native K64 lanes per core at the hardware design point. A dedicated indexer adds one quarter of that peak product width. It keeps queries and exact Top-k records in private SRAM. Native software still prepares the inputs, translates IDs, gathers KV and runs attention.
+**Two queries share a key stream. Four 32-term SRAM slices issue one complete D128 dot per compute clock.** The indexer starts the next key while the previous key finishes reduction. It drains once per 16 keys and selects exact Top-k in private SRAM. Native software prepares the inputs, translates IDs, gathers KV and runs attention.
+
+At the [Blackwell-style OpenBPU4 hardware point](../openbpu4/proposal.md), the two native K64 lanes already supply 128 MXFP4 products per core per clock. The indexer adds another 128. This doubles installed product width and allows independent attention work. Count both paths in the area and power comparison.
 
 Use **one two-core implementation** for [ASIC PPA and FPGA validation](experiments.md). [Andante-SM120](../andante-sm120/README.md) supplies the simulation reference for the algorithm. The hardware port changes the schedule, tile size, descriptor and memory interface.
 
 | Operation | Andante-SM120 simulation | Andante-OpenBPU4 target |
 | --- | --- | --- |
 | Reuse of a streamed key | Eight adjacent queries | Two adjacent queries |
-| Q-resident products | 64 parallel 32-term slices | One 32-term slice, four issues per D128 dot |
-| Score | Two ordered K64 steps and per-row FP32 reduction | One shared K64 pipeline and one FP32 pipeline per indexer, same rounding order |
-| Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+128 slots per row, drain before each group decision |
+| Q-resident products | 64 parallel 32-term slices | Four parallel 32-term slices, one issue per D128 dot |
+| Score | Two ordered K64 steps and per-row FP32 reduction | Cascaded low/high K64 stages and separate MUL/FMA and ADD pipelines shared by two rows |
+| Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+512 slots per row, reserve a whole group before issue |
 | Publication | Per-request completion across SMs | Disjoint DDR outputs, one cluster launch join |
 | Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | 16 rows at 8/16/32 Ki tokens |
 
@@ -17,7 +19,7 @@ The [five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep
 
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
-- [Storage and service](analysis.md) derives 38.75 KiB per core and the cost of serialization.
+- [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.
 - [Verification](verification.md) includes executable CPU checks and the remaining hardware gates.
 
 ## What runs today
