@@ -4,6 +4,7 @@ module openbpu4_l2_cache
 #(
   parameter int NUM_CORES = 4,
   parameter int L2_BYTES  = 262144,
+  parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input  logic                          clk,
@@ -11,6 +12,9 @@ module openbpu4_l2_cache
   input  logic                          launch_clear_i,
   input  logic                          abort_i,
   input  logic [63:0]                   data_buffer_i,
+  input  logic [NUM_CORES-1:0]          fold_wr_valid,
+  output logic [NUM_CORES-1:0]          fold_wr_ready, fold_wr_retire,
+  input  l1d_l2_wr_req_t [NUM_CORES-1:0] fold_wr_req,
   input  logic [NUM_CORES-1:0]          idx_rd_req_valid,
   output logic [NUM_CORES-1:0]          idx_rd_req_ready,
   input  idx_l2_rd_req_t [NUM_CORES-1:0] idx_rd_req,
@@ -128,6 +132,9 @@ module openbpu4_l2_cache
   logic [15:0] wr_live_q, aw_sent_q, w_sent_q;
   logic [15:0][57:0] wr_line_q;
   core_t [15:0] wr_core_q;
+  logic [15:0] wr_fold_q;
+  logic grant_fold, retire_fold;
+  l1d_l2_wr_req_t write_request;
   (* ram_style = "distributed" *) logic [575:0] wr_payload_mem [0:15];
   logic [575:0] wr_payload_rd;
   logic wr_payload_we;
@@ -231,11 +238,17 @@ module openbpu4_l2_cache
     assign l1d_rd_req_ready[c] = accept && grant_port == port_t'(Base+1);
     assign l1d_wr_req_ready[c] = accept && grant_port == port_t'(Base+2);
     if (ENABLE_IDX) begin : gen_idx_port
-      assign requests[Base+3] = {idx_rd_req_valid[c], 1'b0, SrcIdx, idx_rd_req[c].burst_tag,
-                                 core_t'(c), idx_rd_req[c].line_addr};
-      assign idx_rd_req_ready[c] = accept && grant_port == port_t'(Base+3);
+      // Inputs drain before export. One lookup position serves both phases.
+      wire writer = ENABLE_FOLD && fold_wr_valid[c];
+      wire win = accept && grant_port == port_t'(Base+3);
+      assign requests[Base+3] = {idx_rd_req_valid[c] || writer, writer, SrcIdx,
+                                 idx_rd_req[c].burst_tag, core_t'(c),
+                                 writer ? fold_wr_req[c].line_addr : idx_rd_req[c].line_addr};
+      assign idx_rd_req_ready[c] = win && !writer;
+      assign fold_wr_ready[c] = win && writer;
     end else begin : gen_no_idx_port
       assign idx_rd_req_ready[c] = 1'b0;
+      assign fold_wr_ready[c] = 1'b0;
     end
   end
   for (genvar p = 0; p < Ports; p++) begin : gen_index
@@ -387,6 +400,11 @@ module openbpu4_l2_cache
     end
   end
 
+  // Select once for both the cache hit update and the write-through FIFO.
+  assign grant_fold = ENABLE_FOLD && grant.dest.src == SrcIdx;
+  assign retire_fold = ENABLE_FOLD && wr_fold_q[m_axi_bid];
+  assign write_request = grant_fold ? fold_wr_req[grant.core] : l1d_wr_req[grant.core];
+
   for (genvar w = 0; w < 4; w++) begin : gen_way
     (* ram_style = "distributed" *) logic [57:SetW] tag_mem [0:Sets-1];
     (* ram_style = "block" *) logic [511:0] data_mem [0:Sets-1];
@@ -415,8 +433,8 @@ module openbpu4_l2_cache
     assign data_re = read_hit && hit_vec[grant_port][w];
     assign data_we = way_install || way_wr_hit;
     assign data_waddr = way_install ? fill_set : index;
-    assign data_wdata = way_install ? fill_rdata : l1d_wr_req[grant.core].wdata;
-    assign data_wstrb = way_install ? 64'hFFFF_FFFF_FFFF_FFFF : l1d_wr_req[grant.core].wstrb;
+    assign data_wdata = way_install ? fill_rdata : write_request.wdata;
+    assign data_wstrb = way_install ? 64'hFFFF_FFFF_FFFF_FFFF : write_request.wstrb;
 
     always_ff @(posedge clk) begin
       if (data_re) data_rdata_q <= data_mem[index];
@@ -590,7 +608,7 @@ module openbpu4_l2_cache
   assign wr_payload_we = rst_n && !launch_clear_i && wr_accept;
   always_ff @(posedge clk) begin
     if (wr_payload_we) begin
-      wr_payload_mem[free_wr] <= {l1d_wr_req[grant.core].wdata, l1d_wr_req[grant.core].wstrb};
+      wr_payload_mem[free_wr] <= {write_request.wdata, write_request.wstrb};
     end
   end
 
@@ -607,6 +625,7 @@ module openbpu4_l2_cache
       if (wr_accept) begin
         wr_line_q[free_wr] <= grant.line;
         wr_core_q[free_wr] <= grant.core;
+        wr_fold_q[free_wr] <= grant_fold;
         wr_live_q[free_wr] <= 1'b1;
         aw_sent_q[free_wr] <= 1'b0;
         w_sent_q[free_wr] <= 1'b0;
@@ -619,13 +638,15 @@ module openbpu4_l2_cache
       queued_q <= queued_q + 5'(wr_accept) - 5'(pop);
       if (m_axi_bvalid) wr_live_q[m_axi_bid] <= 1'b0;
       for (int c = 0; c < NUM_CORES; c++) begin
-        wr_pending_q[c] <= wr_pending_q[c] + 5'(wr_accept && grant.core == core_t'(c))
-                           - 5'(m_axi_bvalid && wr_core_q[m_axi_bid] == core_t'(c));
+        wr_pending_q[c] <= wr_pending_q[c] + 5'(wr_accept && !grant_fold && grant.core == core_t'(c))
+                           - 5'(m_axi_bvalid && !retire_fold && wr_core_q[m_axi_bid] == core_t'(c));
       end
     end
   end
 
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_drain
+    assign fold_wr_retire[c] = enabled && m_axi_bvalid && !write_err && retire_fold &&
+                               wr_core_q[m_axi_bid] == core_t'(c);
     assign l2_core_wr_drained_o[c] = wr_pending_q[c] == 0;
   end
   assign l2_drained_o = !(|live_q) && !(|wr_live_q) && !ar_held_q && queued_q == 0 &&
@@ -670,9 +691,10 @@ module openbpu4_l2_cache
         logic [4:0] pending;
         pending = '0;
         for (int m = 0; m < 16; m++) begin
-          pending += 5'(wr_live_q[m] && wr_core_q[m] == core_t'(c));
+          pending += 5'(wr_live_q[m] && !wr_fold_q[m] && wr_core_q[m] == core_t'(c));
         end
         assert (pending == wr_pending_q[c]);
+        if (ENABLE_FOLD) assert (!(idx_rd_req_valid[c] && fold_wr_valid[c]));
       end
       // The only way to create a duplicate is to admit a conflicting line.
       if (alloc || wr_accept) begin

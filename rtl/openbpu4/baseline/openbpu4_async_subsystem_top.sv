@@ -1,11 +1,19 @@
 // The router owns admission. Only the engines mutate their resource state.
 module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
+  parameter int unsigned HART_ID = 0,
+  parameter int unsigned NUM_CORES = 2,
   parameter int unsigned DOT_P = 4,
+  parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk,
   input logic rst_n,
   input logic platform_rst_n, launch_clear_i, abort_i,
+  input logic [10:0] scan_rows_i,
+  output logic fold_complete_o,
+  output logic fold_wr_valid,
+  input logic fold_wr_ready, fold_wr_retire,
+  output l1d_l2_wr_req_t fold_wr_req,
   output logic idx_rd_req_valid,
   input logic idx_rd_req_ready,
   output idx_l2_rd_req_t idx_rd_req,
@@ -96,7 +104,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   logic tma_issue_req_ready;
   tma_issue_req_t tma_issue_req;
   logic [15:0][12:0] tma_pending_lines;
-  logic tma_drained;
+  logic tma_drained, memory_pending;
   logic bar_router_req_valid;
   bar_router_req_t bar_router_req;
   bar_router_rsp_t bar_router_rsp;
@@ -154,7 +162,57 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   logic [289+304*DOT_P-1:0] idx_fp4_beat;
   logic [17+32*DOT_P-1:0] idx_fp4_rsp;
 
-  if (ENABLE_IDX) begin : gen_idx
+  localparam bit HasIndexer = ENABLE_IDX || ENABLE_FOLD;
+  logic [9:0] fold_next;
+  if (!ENABLE_FOLD) begin : gen_no_fold
+    assign fold_complete_o = 1'b1;
+    assign fold_next = 10'd512;
+    assign fold_wr_valid = 1'b0;
+    assign fold_wr_req = '0;
+  end
+  if (ENABLE_FOLD) begin : gen_fold
+    logic [511:0] descriptor;
+    logic [8:0] active_tile;
+    logic [63:0] wr_addr;
+    logic [511:0] wr_data;
+    logic fault_row;
+    logic [18:0] fault_id;
+    logic [5:0] fault_head;
+
+    openbpu4_fold_ctrl #(.NUM_CORES(NUM_CORES), .HART_ID(HART_ID)) ctrl (
+      .clk, .rst_n, .abort_i, .rows_i(scan_rows_i), .ddr_bytes_i,
+      .next_o(fold_next), .complete_o(fold_complete_o),
+      .probe_i(idx_probe_req), .start_i(idx_start_valid), .reject_i(idx_probe_abort),
+      .done_o(idx_probe_done), .ok_o(idx_probe_ok),
+      .smem_valid_o(idx_smem_rd_req_valid), .smem_ready_i(idx_smem_rd_req_ready),
+      .smem_rsp_valid_i(idx_smem_rd_rsp_valid), .smem_rsp_i(idx_smem_rd_rsp),
+      .desc_o(descriptor), .active_tile_o(active_tile)
+    );
+    openbpu4_fold_engine engine (
+      .clk, .rst_n, .clear_i(abort_i), .start_i(idx_start_valid), .desc_i(descriptor),
+      .busy_o(idx_busy), .rd_valid_o(idx_rd_req_valid), .rd_ready_i(idx_rd_req_ready),
+      .rd_o(idx_rd_req), .rsp_valid_i(idx_rd_rsp_valid), .rsp_ready_o(idx_rd_rsp_ready),
+      .rsp_i(idx_rd_rsp), .wr_valid_o(fold_wr_valid), .wr_ready_i(fold_wr_ready),
+      .wr_addr_o(wr_addr), .wr_data_o(wr_data), .wr_retire_i(fold_wr_retire),
+      .fault_o(idx_err_valid_o), .fault_row_o(fault_row),
+      .fault_id_o(fault_id), .fault_head_o(fault_head)
+    );
+    assign fold_wr_req = {wr_addr[63:6],wr_data,64'hffff_ffff_ffff_ffff};
+    assign idx_fault_info_o = {22'd0,active_tile,fault_row,fault_id,fault_head};
+    assign idx_drained = !idx_busy;
+    assign idx_smem_rd_req = 9'd511;
+    for (genvar w = 0; w < 8; w++)
+      assign idx_present[w] = req_valid[w] && req[w].funct7_lo == 2'd3;
+    // No barrier slot, native dot lane or SMEM export for this image.
+    assign idx_arrive_valid = 1'b0;
+    assign idx_arrive_slot = '0;
+    assign idx_smem_wr_valid = 1'b0;
+    assign idx_smem_wr = '0;
+    assign idx_fp4_beat_valid = 1'b0;
+    assign idx_fp4_beat = '0;
+    assign idx_perf_o = '0;
+    assign idx_totals_o = '0;
+  end else if (ENABLE_IDX) begin : gen_idx
     // The optional IDX leaves cancel even private bank ownership and
     // outstanding probes on the fault edge. Keep this reset local to IDX.
     openbpu4_idx_top #(.DOT_P(DOT_P)) u_idx (
@@ -199,13 +257,14 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   // A failed second visit must neither return success nor acquire the
   // barrier lock. Cancel both ends with the same edge as the IDX leaves.
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) u_cmd_router (
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) u_cmd_router (
+    .fold_next_i(fold_next),
     .idx_probe_req, .idx_probe_done, .idx_probe_ok, .idx_start_valid, .idx_start,
     .idx_probe_abort, .idx_busy_i(idx_busy), .idx_drained_i(idx_drained), .dot_empty_i(dot_empty),
     .idx_claimable_i(idx_claimable), .bar_parity_i(bar_parity), .idx_locked_i(idx_locked),
     .idx_step1_reject_o(idx_step1_reject), .idx_pending_o(idx_pending),
     .clk,
-    .rst_n(rst_n && !(ENABLE_IDX && abort_i)),
+    .rst_n(rst_n && !(HasIndexer && abort_i)),
     .ddr_bytes_i,
     .req_valid,
     .req_ready,
@@ -252,7 +311,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .tma_issue_req_ready,
     .tma_issue_req,
     .tma_pending_lines_i(tma_pending_lines),
-    .tma_drained_i(tma_drained),
+    .tma_drained_i(tma_drained), .memory_pending_o(memory_pending),
     .bar_router_req_valid,
     .bar_router_req,
     .bar_router_rsp,
@@ -275,7 +334,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .idx_claimable_o(idx_claimable), .bar_parity_o(bar_parity), .idx_locked_o(idx_locked),
     .idx_waiter_wake_o(idx_waiter_wake),
     .clk,
-    .rst_n(rst_n && !(ENABLE_IDX && abort_i)),
+    .rst_n(rst_n && !(HasIndexer && abort_i)),
     .cta_clear,
     .bar_router_req_valid,
     .bar_router_req,
@@ -343,7 +402,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .tma_drained_o(tma_drained)
   );
 
-  openbpu4_smem_fabric #(.ENABLE_IDX(ENABLE_IDX)) u_smem_fabric (
+  openbpu4_smem_fabric #(.ENABLE_IDX(HasIndexer)) u_smem_fabric (
     .idx_smem_rd_req_valid, .idx_smem_rd_req_ready, .idx_smem_rd_req,
     .idx_smem_rd_rsp_valid, .idx_smem_rd_rsp, .idx_smem_wr_valid, .idx_smem_wr_ready,
     .idx_smem_wr, .idx_smem_wr_ack_valid, .idx_store_o,
@@ -427,13 +486,13 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   // A held SIMT offer survives a pause. Do not start the AMO flush while
   // that offer is waiting to enter the router, even before probe ownership.
-  assign memory_idle_o = smem_drained && tma_drained && !tma_issue_req_valid &&
-                         (!ENABLE_IDX || (!(|idx_present) && !idx_pending && idx_drained));
+  assign memory_idle_o = smem_drained && tma_drained && !memory_pending &&
+                         (!HasIndexer || (!(|idx_present) && !idx_pending && idx_drained));
   assign tma_store_o = tma_smem_wr_valid && tma_smem_wr_ready;
   assign engines_idle_o = {win_drained, bar_drained, tma_drained,
                            !mma_any_live && !commit_any_live};
   assign async_idle_o = (&engines_idle_o) && tmem_drained && smem_drained &&
-                        (!ENABLE_IDX || (!idx_pending && idx_drained && dot_empty));
+                        (!HasIndexer || (!idx_pending && idx_drained && dot_empty));
   always_comb begin
     events_o = '0;
     events_o.cta_releases = 32'(cta_clear);
@@ -457,7 +516,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     events_o.mma_window_cycles = 32'(mma_any_live && win_active.busy);
   end
 `ifndef SYNTHESIS
-  if (ENABLE_IDX) begin : gen_abort_checks
+  if (HasIndexer) begin : gen_abort_checks
     assert property (@(posedge clk) disable iff (!platform_rst_n || launch_clear_i)
       abort_i |-> !(idx_probe_req || idx_start_valid || idx_probe_abort ||
                     idx_step1_reject || (|rsp_valid)));

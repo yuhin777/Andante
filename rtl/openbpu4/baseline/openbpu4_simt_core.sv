@@ -2,6 +2,7 @@
 // warp. The FP tag store tracks independent destinations across all warps.
 module openbpu4_simt_core import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
+  parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0,
   parameter bit SHARE_PES = 1'b0,
   // Only the isolated capacity sweep overrides the production eight slots.
@@ -77,7 +78,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic [7:0] retire;
   logic [2:0] rr_q, wid, chosen, first;
   logic cta_q, closing_q, exec_q, cmd_hold_q, available, done_pc, bad_pc;
-  logic [7:0] eligible, mask;
+  logic [7:0] eligible, sm_resume, mask;
   logic [63:0] pc, next_pc, target;
   logic [63:0] cycles_q;
   logic [7:0][63:0] retired_q;
@@ -181,18 +182,23 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign lsu_idle_o = !(|smem_blocked) && !(|gmem_blocked);
 
   always_comb begin
-    eligible = active_q & ~(pending_q | warp_waiting_i | smem_blocked | gmem_blocked);
+    eligible = active_q & ~(pending_q | warp_waiting_i | gmem_blocked);
     if (div_busy) eligible[div_dst_q.wid] = 1'b0;
     // Other capacity waiters cannot win until fp_next issues. Avoid
     // spending fetch beats on them during a multi-batch divide.
     if (SHARE_PES && |fp_wait_q) eligible &= ~fp_wait_q | (8'b1 << fp_next);
-    chosen = rr_q;
+    // A load result written at this edge is visible at the next execute.
+    // For a store, the memory port must accept it first. Only use an idle
+    // fetch beat, keeping the late SMEM ready path out of the IRAM address.
+    sm_resume = eligible & smem_blocked;
+    eligible &= ~smem_blocked;
+    chosen = (|sm_resume) ? sm_dst.wid : rr_q;
     first = 0;
     for (int i = 7; i >= 0; --i) begin
       if (eligible[rr_q + i[2:0]]) chosen = rr_q + i[2:0];
       if (mask[i]) first = i[2:0];
     end
-    available = |eligible && !closing_q && !idle_o && !pause_i &&
+    available = (|eligible || ((|sm_resume) && sm_ready)) && !closing_q && !idle_o && !pause_i &&
                 (!mul_valid_q || mul_grant);
     fetch_o = exec_q ? pc_q[wid][14:2] : pc_q[chosen][14:2];
   end
@@ -313,7 +319,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   end
 
   assign is_cmd = opcode == 7'h5b &&
-                  (funct7 <= 7'd1 || (ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0));
+                  (funct7 <= 7'd1 || (ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0) ||
+                   (ENABLE_FOLD && funct7 == 7'd3 && fn == 3'd1));
   assign start_warp = opcode == 7'h7b && csr == 12'h00c && fn == 0 && rd == 0;
   assign end_warp = insn == 32'h00e0007b;
   assign is_csr = opcode == 7'h73;
@@ -694,6 +701,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assert ((warp_woke_i & ~pending_q) == 0);
     assert (!cta_close_ack_i || (closing_q && cta_q));
     assert (!(issue && pending_q[wid]));
+    if (exec_q) assert (!smem_blocked[wid]);
     if (closing_q || idle_o || cta_close_ack_i) assert (!fp_busy && fp_wait_q == '0);
     assert ((fp_wait_q & ~active_q) == '0);
     if (exec_q && fp_wait_q[wid]) assert (is_fp && |mask && (fp_denied || !hazard));

@@ -1,7 +1,7 @@
 // U250 two-core kernel. The AXI4-Lite register map is documented below.
 module openbpu4_u250_wrapper
   import openbpu4_pkg::*;
-#(parameter bit ENABLE_IDX = 1'b0) (
+#(parameter bit ENABLE_FOLD = 1'b0, parameter bit ENABLE_IDX = 1'b0) (
   input  logic           clk,
   input  logic           rst_n,
   input  logic           s_axi_control_awvalid,
@@ -66,7 +66,8 @@ module openbpu4_u250_wrapper
   typedef enum logic [2:0] {IDLE, PRE_AR, PRE_R, PRE_COPY, EXECUTE, FAILED} state_t;
   state_t state_q;
   logic [63:0] code_q, data_q, bytes_q, timeout_q;
-  logic [31:0] ctas_q;
+  logic [31:0] ctas_q, merged_rows;
+  logic [10:0] scan_rows_q;
   logic [64:0] code_end, data_end;
   logic [8:0] line_q;
   logic [2:0] word_q;
@@ -118,15 +119,18 @@ module openbpu4_u250_wrapper
   assign start = awaddr_q == 12'h000 && wmask_q[0] && wdata_q[0];
   assign launch = write_pair && start && write_ok;
   assign write_ok = accepted_idle_q && idle && (!start || config_ok) &&
-      (awaddr_q inside {12'h000, 12'h010, 12'h014, 12'h018, 12'h01c, 12'h020,
+      ((ENABLE_FOLD && awaddr_q == 12'h02c && merged_rows <= 32'd1024) ||
+       awaddr_q inside {12'h000, 12'h010, 12'h014, 12'h018, 12'h01c, 12'h020,
                         12'h024, 12'h028, 12'h030, 12'h034});
 
   function automatic logic [31:0] merge_bytes(input logic [31:0] old);
     return (old & ~wmask_q) | (wdata_q & wmask_q);
   endfunction
 
+  assign merged_rows = merge_bytes({21'd0,scan_rows_q});
   always_ff @(posedge clk) begin
     if (!rst_n) begin
+      scan_rows_q <= '0;
       accepted_idle_q <= 1'b0;
       aw_q <= 1'b0;
       w_q <= 1'b0;
@@ -165,6 +169,7 @@ module openbpu4_u250_wrapper
             12'h020: bytes_q[31:0] <= merge_bytes(bytes_q[31:0]);
             12'h024: bytes_q[63:32] <= merge_bytes(bytes_q[63:32]);
             12'h028: ctas_q <= merge_bytes(ctas_q);
+            12'h02c: scan_rows_q <= merged_rows[10:0];
             12'h030: timeout_q[31:0] <= merge_bytes(timeout_q[31:0]);
             12'h034: timeout_q[63:32] <= merge_bytes(timeout_q[63:32]);
             default: ; // CONTROL is decoded by the launch FSM.
@@ -199,6 +204,10 @@ module openbpu4_u250_wrapper
       12'h020: read_data = bytes_q[31:0];
       12'h024: read_data = bytes_q[63:32];
       12'h028: read_data = ctas_q;
+      12'h02c: begin
+        read_ok = ENABLE_FOLD;
+        read_data = {21'd0,scan_rows_q};
+      end
       12'h030: read_data = timeout_q[31:0];
       12'h034: read_data = timeout_q[63:32];
       12'h038: read_data = {23'b0, err_core, 4'b0, first_err};
@@ -212,15 +221,15 @@ module openbpu4_u250_wrapper
       12'h058: read_data = tma_hits;
       12'h05c: read_data = l1d_hits;
       12'h060: read_data = totals[0].cta_releases + totals[1].cta_releases;
-      12'h064: read_data = {ENABLE_IDX, 18'b0, engines_idle[1], 3'b0, engines_idle[0]};
+      12'h064: read_data = {ENABLE_IDX, ENABLE_FOLD, 17'b0, engines_idle[1], 3'b0, engines_idle[0]};
       default: begin
         read_ok = perf_sel;
         read_data = perf_sel ? perf_bank[perf_word] : 32'b0;
-        if (ENABLE_IDX && s_axi_control_araddr[1:0] == 0) begin
+        if ((ENABLE_IDX || ENABLE_FOLD) && s_axi_control_araddr[1:0] == 0) begin
           if (s_axi_control_araddr == 12'h068 || s_axi_control_araddr == 12'h06c) begin
             read_ok = 1'b1;
             read_data = s_axi_control_araddr[2] ? {7'd0, idx_fault[24:0]} : idx_fault.cookie;
-          end else if (s_axi_control_araddr[11:10] == 2'b01 && idx_field < 6'd58) begin
+          end else if (ENABLE_IDX && s_axi_control_araddr[11:10] == 2'b01 && idx_field < 6'd58) begin
             read_ok = 1'b1;
             if (idx_field < 6'd24)
               idx_value = idx_totals[s_axi_control_araddr[9]][23 - int'(idx_field)];
@@ -294,14 +303,14 @@ module openbpu4_u250_wrapper
   end
 
   openbpu4_cluster_top #(
-    .NUM_CORES(2), .DOT_P(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX)
+    .NUM_CORES(2), .DOT_P(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)
   ) cluster (
     .idx_totals_o(idx_totals), .idx_snapshot_o(idx_snapshots),
     .l2_idx_perf_o(l2_idx_perf), .idx_fault_info_o(idx_fault),
     .clk, .rst_n, .launch_clear_i(launch), .core_run_en_i(state_q == EXECUTE),
     .preload_drained_i(!preload), .preload_err_valid_i(preload_error),
     .preload_err_addr_i(preload_addr), .code_buffer_i(code_q), .data_buffer_i(data_q),
-    .ddr_bytes_i(bytes_q), .expected_ctas_per_core_i(ctas_q), .timeout_cycles_i(timeout_q),
+    .scan_rows_i(scan_rows_q), .ddr_bytes_i(bytes_q), .expected_ctas_per_core_i(ctas_q), .timeout_cycles_i(timeout_q),
     .iram_preload_we_i(state_q == PRE_COPY), .iram_preload_addr_i({line_q, word_q}),
     .iram_preload_wdata_i(beat_q[64*word_q +: 64]),
     .m_axi_arvalid(l2_arvalid), .m_axi_arready(!preload && m_axi_arready),

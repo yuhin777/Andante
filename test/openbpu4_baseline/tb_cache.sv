@@ -62,7 +62,8 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
   idx_l2_rd_req_t [1:0] idx_rd_req;
   idx_l2_rd_rsp_t [1:0] idx_rd_rsp;
   logic [831:0] l2_idx_perf_o;
-  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX)) l2 (.*);
+  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX)) l2 (
+    .fold_wr_valid('0), .fold_wr_ready(), .fold_wr_retire(), .fold_wr_req('0), .*);
 
   // Only the enabled L2 has these registers. Release the preload before
   // any AXI handshake so that both carries come from the actual counters.

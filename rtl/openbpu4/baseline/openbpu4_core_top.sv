@@ -1,10 +1,17 @@
 module openbpu4_core_top import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
+  parameter int unsigned NUM_CORES = 2,
   parameter int unsigned DOT_P = 4,
+  parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk, rst_n,
   input logic platform_rst_n, launch_clear_i, abort_i,
+  input logic [10:0] scan_rows_i,
+  output logic fold_complete_o,
+  output logic fold_wr_valid,
+  input logic fold_wr_ready, fold_wr_retire,
+  output l1d_l2_wr_req_t fold_wr_req,
   output logic idx_rd_req_valid,
   input logic idx_rd_req_ready,
   output idx_l2_rd_req_t idx_rd_req,
@@ -135,7 +142,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   );
 
   openbpu4_simt_core #(
-    .HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX), .SHARE_PES(DOT_P == 2)
+    .HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD), .SHARE_PES(DOT_P == 2)
   ) u_simt_core (
     .clk,
     .rst_n,
@@ -194,7 +201,11 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .lsu_idle_o(simt_lsu_idle)
   );
 
-  openbpu4_async_subsystem_top #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) u_async_subsystem_top (
+  openbpu4_async_subsystem_top #(
+    .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD),
+    .NUM_CORES(NUM_CORES), .HART_ID(HART_ID)
+  ) u_async_subsystem_top (
+    .scan_rows_i, .fold_complete_o, .fold_wr_valid, .fold_wr_ready, .fold_wr_req, .fold_wr_retire,
     .platform_rst_n, .launch_clear_i, .abort_i, .cta_active_i(cta_active),
     .idx_rd_req_valid, .idx_rd_req_ready, .idx_rd_req,
     .idx_rd_rsp_valid, .idx_rd_rsp_ready, .idx_rd_rsp, .idx_store_o(idx_store),
