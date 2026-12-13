@@ -5,10 +5,27 @@ import unittest
 
 import numpy as np
 
-from study import blocked, decode, delivery, layout, routers
+from study import blocked, decode, delivery, layout, routers, verify_launch
 
 
 class TestStudy(unittest.TestCase):
+    def test_launch(self):
+        switches = {"ANDANTE_METRICS": "1"}
+        run = dict(case="off85", cpus=list(range(8)), command=["attention_sim"],
+                   app_sha256="app", runtime_sha256="runtime", observer_sha256="observer",
+                   manifest_sha256="manifest", blocks_sha256="blocks", study="uniform",
+                   switches=switches)
+        result = dict(run, active_cycles=100)
+        verify_launch(run, result, switches)
+        for field in run:
+            incomplete = run.copy()
+            del incomplete[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_launch(incomplete, result, switches)
+        for broken in ({}, dict(run, switches={}), dict(run, cpus=[0])):
+            with self.assertRaises(ValueError):
+                verify_launch(broken, result, switches)
+
     def test_skews(self):
         for name, span in (("sync", 0), ("uniform", 1), ("spread4", 4), ("spread8", 8)):
             count, offset, rows = layout(name, 576)

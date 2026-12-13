@@ -185,6 +185,13 @@ def packets(path, case, sites, frame, log):
                 issue_windows=windows.tolist())
 
 
+def verify_launch(run, result, switches):
+    required = {"case", "cpus", "command", "app_sha256", "runtime_sha256", "observer_sha256",
+                "manifest_sha256", "blocks_sha256", "study", "switches"}
+    require(set(run) == required and run["switches"] == switches and
+            all(result.get(k) == v for k, v in run.items()), "Inconsistent launch settings")
+
+
 def measure(root, native, name, variant):
     result = read_case(root, native, name, variant)
     path = root / f"{variant}-{name}"
@@ -194,8 +201,8 @@ def measure(root, native, name, variant):
     if name != "off85":
         switches.update(ANDANTE_SCAN=name, ANDANTE_LAYOUT="layout.txt")
     run = json.loads((path / "run.json").read_text())
-    require(result["switches"] == switches and all(result[k] == v for k, v in run.items()),
-            "Inconsistent launch settings")
+    verify_launch(run, result, switches)
+    require(run["observer_sha256"] == sha(path / "observer.so"), "Changed observer")
     log = (path / "simulation.log").read_text()
     result["routers"] = routers(log, variant, result["memory"]["l2_accesses"])
     hits = re.findall(r"L2_cache_stats_breakdown\[\w+\]\[MSHR_HIT\] = (\d+)", log)
