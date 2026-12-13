@@ -25,4 +25,8 @@ report_worst_slack -max -digits 4
 report_worst_slack -min -digits 4
 report_clock_min_period
 report_clock_min_period -include_port_paths
-report_power -digits 8 > $dir/default_power.rpt
+# The cluster uses the matched SAIF pass in activity/power.tcl.
+# Default activity is useful only for small block smoke tests.
+if {$top ne "openbpu4_cluster_top"} {
+    report_power -digits 8 > $dir/default_power.rpt
+}

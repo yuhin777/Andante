@@ -24,9 +24,20 @@ for arm in ${ARMS:-0}; do
         >"$out/build-$arm.log" 2>&1 || { tail -30 "$out/build-$arm.log"; exit 1; }
     sha256sum "$obj/Vtb_folded" >>"$out/design.sha256"
 done
-for n in 49152 24576; do
+export deadline=40000000
+lengths="49152 24576"
+unset MATRIX_PROFILE HEAD_BATCHES
+if [[ ${CSA64:-0} == 1 ]]; then
+    export MATRIX_PROFILE=CSA HEAD_BATCHES=8 deadline=500000000
+    lengths=32768
+fi
+for n in $lengths; do
     "$src/build.sh" "$OB4_BUILD/$n" "$n"
     (cd "$OB4_BUILD/$n" && sha256sum input.bin */code.bin) >"$out/$n.sha256"
+    if [[ ${CSA64:-0} == 1 ]]; then
+        (cd "$OB4_BUILD/$n" && sha256sum shape) >>"$out/$n.sha256"
+        "$OB4_BUILD/$n/fixture" selftest "$OB4_BUILD/$n" "$n" >"$out/$n.preflight"
+    fi
     for ratio in ${RATIOS:-1/1 5/4 3/2}; do
         [[ $ratio =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]
         for arm in ${ARMS:-0}; do
@@ -44,7 +55,7 @@ replay_service() {
     local arm=$1 mode=$2 n=$3
     export CORE_NUM=$4 CORE_DEN=$5
     local dir="$out/$mode-$n-$4-$5"
-    "$OB4_BUILD/obj$arm/Vtb_folded" "$OB4_BUILD/$n" "$dir" "$mode" full 40000000 \
+    "$OB4_BUILD/obj$arm/Vtb_folded" "$OB4_BUILD/$n" "$dir" "$mode" full "$deadline" \
         >"$dir.log" 2>"$dir.err" || { tail -n10 "$dir.log" "$dir.err"; return 1; }
     "$OB4_BUILD/$n/fixture" check "$dir" "$n" "$mode" >"$dir.check"
     grep "^PASS $mode $n " "$dir.check"

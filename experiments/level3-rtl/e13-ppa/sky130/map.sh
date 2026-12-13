@@ -61,8 +61,13 @@ YOSYS
 # frontend. Report the original and tie-inserted area separately.
 if [[ ${EMIT_LAYOUT:-0} == 1 ]]; then
     cat >>"$out/map.ys" <<YOSYS
+# Drop unused public aliases before insbuf turns dangling alias bits
+# into physical sinks. Preserve all module ports and check both copies.
+clean -purge
+check -mapped -assert
 hilomap -hicell sky130_fd_sc_hd__conb_1 HI -locell sky130_fd_sc_hd__conb_1 LO
 insbuf -buf sky130_fd_sc_hd__buf_4 A X
+clean -purge
 check -mapped -assert
 tee -o $out/layout-area.json stat -json -liberty $LIB -top $top
 write_verilog -noattr -noexpr -nohex -nodec -simple-lhs build/layout.v

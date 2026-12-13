@@ -22,11 +22,14 @@ def hashes(f):
     return {name: sha for sha, name in (row.split() for row in f.read_text().splitlines())}
 
 
-def checks(src, ref, case):
+def checks(src, ref, case, csa64=False):
     arm, mode, n, p, q = case.split()
     name = f"{mode}-{n}-{p}-{q}"
-    frozen = ref / f"{n}-full"
-    original = hashes(ref / f"{n}-full.sha256")
+    if csa64:
+        need(n == "32768", n)
+    frozen = ref / (f"CSA-{n}-csa64" if csa64 else f"{n}-full")
+    shape = ("CSA", 8) if csa64 else (None, 1)
+    original = hashes(frozen / "inputs.sha256" if csa64 else ref / f"{n}-full.sha256")
     need(hashes(src / f"{n}.sha256") == {k: v for k, v in original.items() if k != "fixture"}, n)
     manifest = hashes(src / name / "samples.sha256")
     original = hashes(frozen / mode / "samples.sha256")
@@ -40,13 +43,13 @@ def checks(src, ref, case):
     with tempfile.TemporaryDirectory() as temp:
         for suffix in (".log", ".check"):
             (Path(temp) / (mode + suffix)).symlink_to((src / (name + suffix)).resolve())
-        row, launches = summarize(Path(temp), int(n), "full", mode)
-    base, baseline = summarize(frozen, int(n), "full", mode)
+        row, launches = summarize(Path(temp), int(n), "full", mode, *shape)
+    base, baseline = summarize(frozen, int(n), "full", mode, *shape)
     if p == q:
         del row["wall_s"], base["wall_s"]
         need(row == base and launches == baseline and manifest == original, f"Identity check {name}")
     other = "mixed" if arm == "0" else "native"
-    control, _ = summarize(frozen, int(n), "full", other)
+    control, _ = summarize(frozen, int(n), "full", other, *shape)
     cycles = row["cycles"]
     elapsed = cycles * int(q) / int(p)
     speedup = elapsed / control["cycles"] if arm == "0" else control["cycles"] / elapsed
@@ -61,8 +64,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--csa64", action="store_true")
     args = parser.parse_args()
-    rows = [checks(args.results, args.reference, case) for case in (args.results / "cases").read_text().splitlines()]
+    rows = [checks(args.results, args.reference, case, args.csa64)
+            for case in (args.results / "cases").read_text().splitlines()]
     writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
     writer.writeheader()
     writer.writerows(rows)
