@@ -1,23 +1,27 @@
 # Andante-OpenBPU4
 
-**The proposed Andante-OpenBPU4 architecture adds one asynchronous indexer to each [OpenBPU4 core](../openbpu4/proposal.md).** It adapts [Andante-SM120](../andante-sm120/README.md) to a two- or four-core RV64 cluster using digital compute-in-memory (SRAM-CIM). Eight neighboring queries share one key stream. One array computes MXFP4 products and partial sums in query SRAM. A second array selects the exact Top-k in candidate SRAM. The native cores still prepare inputs, map the selected IDs, gather KV and run attention.
+**Two queries share a key stream. One 32-product slice per core scores them over time.** The [Blackwell-style OpenBPU4 baseline](../openbpu4/proposal.md) has two native K64 lanes per core at the hardware design point. A dedicated indexer adds one quarter of that peak product width. It keeps queries and exact Top-k records in private SRAM. Native software still prepares the inputs, translates IDs, gathers KV and runs attention.
 
-| Stage | [Blackwell-style baseline](../openbpu4/sparse-attention.md) | [Andante target](proposal.md) |
+Use **one two-core implementation** for [ASIC PPA and FPGA validation](experiments.md). [Andante-SM120](../andante-sm120/README.md) supplies the simulation reference for the algorithm. The hardware port changes the schedule, tile size, descriptor and memory interface.
+
+| Operation | Andante-SM120 simulation | Andante-OpenBPU4 target |
 | --- | --- | --- |
-| Scoring | M8N16K64 twice per tile of eight keys and 16 heads, then SIMT reduction | Eight query rows, two heads per row per beat, dedicated K64 alignment and ordered FP32 reduction |
-| Selection | A warp merges bounded batches in SMEM | A private 51-bit record array filters, counts and compacts candidates in place |
-| Handoff | Consume a local ID list on its owner core | Write disjoint rows of a DDR ID array and join the request once |
-| Attention | Native K16, SIMT, TMA and LSU | Same native consumer, optionally alongside the next request's scan |
+| Reuse of a streamed key | Eight adjacent queries | Two adjacent queries |
+| Q-resident products | 64 parallel 32-term slices | One 32-term slice, four issues per D128 dot |
+| Score | Two ordered K64 steps and per-row FP32 reduction | One shared K64 pipeline and one FP32 pipeline per indexer, same rounding order |
+| Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+128 slots per row, drain before each group decision |
+| Publication | Per-request completion across SMs | Disjoint DDR outputs, one cluster launch join |
+| Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | 16 rows at 8/16/32 Ki tokens |
 
-All [five cached-prefill workloads](../workloads.md) use the same packed operands in both paths. A full request contains 128 eight-row tiles. The proposed implementation stripes them across the cores and uses the cluster launch boundary for completion. It trades flexible SM scheduling for a smaller control interface.
+The [five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
-- [Datapath and integration](proposal.md) follow a tile from the descriptor read to the last acknowledged store.
-- [Programming model](supported_instructions.md) defines admission, ownership, launch completion and recovery.
-- [Storage and service](analysis.md) account for both arrays, selection stops, L2 pressure and relaunch.
-- [Verification](verification.md) separates numerical reference checks from the hardware and kernel work still required.
+- [Datapath](proposal.md) follows one tile through the folded scorer and selector.
+- [Programming model](supported_instructions.md) defines submission, ownership and recovery.
+- [Storage and service](analysis.md) derives 38.75 KiB per core and the cost of serialization.
+- [Verification](verification.md) includes executable CPU checks and the remaining hardware gates.
 
 ## What runs today
 
 The [baseline build](../../integration/openbpu4/baseline/README.md) defaults to `ENABLE_IDX=0`. Setting `ENABLE_IDX=1` instantiates the [revision 1 RTL](../../rtl/openbpu4/andante/). It scores **one CSA row** with the native K64 lanes and publishes up to 512 IDs in SMEM by a local phase flip. Use its [instruction contract](revision-1.md), [module specifications](rtl_specs/openbpu4_idx_top.md#module-index), [cycle model](model.md) and [BF16 E12 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) together.
 
-The [superseded revision 2 proposal](https://github.com/yuhin777/Andante/blob/f229cfa36bf5483fc87166c63b4d33ffc11e6034/doc/andante-openbpu4/proposal.md) also borrowed K64 and used SMEM for selection. Its [CPU example](../../test/openbpu4_andante/mxfp4_contract.py) still illustrates the input layout and native schedule. Neither version implements the SRAM-CIM tile interface. The [E7 behavioral arrays](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) are component references for the port.
+The [superseded revision 2 proposal](https://github.com/yuhin777/Andante/blob/f229cfa36bf5483fc87166c63b4d33ffc11e6034/doc/andante-openbpu4/proposal.md) also borrowed K64 and used SMEM for selection. Its [CPU example](../../test/openbpu4_andante/mxfp4_contract.py) illustrates the input layout and native schedule. The [earlier eight-row port](https://github.com/yuhin777/Andante/blob/7a3e169c5535fdf8aa10e8d3823aa3096fc2a1b1/doc/andante-openbpu4/proposal.md) and this two-row design are proposals. The [E7 behavioral arrays](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) are component references.

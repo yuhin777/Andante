@@ -1,5 +1,7 @@
 # E12. RTL kernel performance
 
+**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#paired-replay)** — Use the 16-row matrix for the new design. The existing CSA harness exercises revision 1.
+
 Keep Verilator workload configurations and paired timing reports here. Select verified workloads from [E10](../e10-verification/README.md), use the [E5](../../level2-sm120/e05-operator/README.md) event definitions, and compare production [openbpu4_cluster_top](../../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) across `ENABLE_IDX=0` (native baseline) and `ENABLE_IDX=1` (serial IDX and lookahead-overlapped IDX).
 
 Use [simt-fpu/](simt-fpu/) for matched scalar FP microbenchmarks, [openbpu4_cycles.py](openbpu4_cycles.py) for the [revision 1 analytical model](../../../doc/andante-openbpu4/model.md#analytical-reference-from-pr-45), and [csa/](csa/) for the executable CSA replay harness and [model.md](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model).

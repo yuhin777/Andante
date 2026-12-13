@@ -6,7 +6,7 @@ The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENA
 
 ## Native sparse attention
 
-For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, eight **queries** share each streamed key.
+For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](../andante-openbpu4/experiments.md#common-build).
 
 ```mermaid
 flowchart TB
@@ -22,7 +22,7 @@ flowchart TB
 | Stage | OpenBPU4 baseline | [Andante-OpenBPU4 target](../andante-openbpu4/proposal.md) |
 | --- | --- | --- |
 | D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
-| Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order in eight private reducers |
+| Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on one time-shared FP32 leaf per indexer |
 | Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
 | Mapping and attention | Native K16, SIMT, LSU and TMA | Identical consumer after loading a joined row |

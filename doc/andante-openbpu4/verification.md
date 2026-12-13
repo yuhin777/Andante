@@ -9,10 +9,12 @@ Compare one fresh-index layer on the same input, weights, cache version and cons
 From the repository root with Python 3.11 and libm, run the following reference checks.
 
 ```sh
-python3 -B -m unittest discover -s test/openbpu4_andante -p test_mxfp4_contract.py -v
-python3 -B -m unittest -v model.sm120.tests.test_prefill_cim.TestCim model.sm120.tests.test_request_join.TestLaunchLifetime
+python3.11 -B -m unittest discover -s test/openbpu4_andante -p 'test_*.py' -v
+python3.11 -B test/openbpu4_andante/folded.py
+python3.11 -B -m unittest -v model.sm120.tests.test_prefill_cim.TestCim model.sm120.tests.test_request_join.TestLaunchLifetime
 ```
 
+- The [two-row tests](../../test/openbpu4_andante/test_folded.py) check the [15 cases](experiments.md#workload-matrix), descriptor boundaries, Q addresses, K64 and FP32 issue dependencies, masked score inputs, eight-lane selection, group stops and ties. The [generator](../../test/openbpu4_andante/folded.py) reports requested lines per request and nominal score clocks on the busier core. It takes scores as input for selection. It does not execute the new numerical datapath, model memory stalls or measure hardware.
 - The [OpenBPU4 example](../../test/openbpu4_andante/mxfp4_contract.py) covers the five bounds, half planes, local Allegro dots, ordered reduction, byte-radix selection and logical KV visits. Its version 2 descriptor, nibble selector and service tests cover the retired proposal.
 - The [SM120 tests](../../model/sm120/tests/test_prefill_cim.py) check group launch, exact selection and workload mapping. [Request lifetime tests](../../model/sm120/tests/test_request_join.py) exercise the abstract join. Their 32 B DMA sectors, credit assumptions and GPU scheduler do not describe the OpenBPU4 cluster.
 - The [E7 tests](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) exercise individual array components. Integrated RV64 submission, 64 B memory traffic, launch closure and native attention need separate verification.
@@ -50,14 +52,14 @@ Also check the [two-step cancellation](../andante-sm120/datapath.md#tandem-fp4-d
 
 ## Selection and mapping
 
-Use a full sort by descending finite binary32 score and descending ID as an independent oracle. Compare strictly increasing retained IDs, `min(k,V)`, −1 padding and guard bytes. Check both budgets at V=0, 1, 15, 16, 17, k−1, k, k+1, k+480, k+496 and the maximum legal bound.
+Use a full sort by descending finite binary32 score and descending ID as an independent oracle. Compare strictly increasing retained IDs, `min(k,V)`, −1 padding and guard bytes. Check both budgets at V=0, 1, 15, 16, 17, k−1, k, k+1, k+112, k+113, k+128, k+129 and the maximum legal bound.
 
 | Witness | Required result |
 | --- | --- |
 | k+1 equal scores | IDs 1..k, including across a group boundary |
-| All ties with more groups after k+496 and continuous issue | First pause merges k+496 records. A terminal group goes directly to end. |
+| All ties through k+128 | Continue at k+112. With more groups left, pause at k+128. At end perform only a terminal merge. |
 | Descending scores | No post-seed admissions. Export the first k IDs if V ≥ k. |
-| One row hits the threshold and a second crosses during drain | Merge both. Preserve the cutoff and extra records of a third row below threshold. |
+| V=k+144 in both rows, zero ties for the first k+113 and k+112 respectively, then −1 | On the penultimate group merge only the first row. Preserve the second row's cutoff and excess records. At end merge only the second row. |
 | GLM n=2,051 then 2,052 | Expand 512 groups and three tail tokens, then select 512 of 513 groups with no tail. |
 | ERNIE n=128 then 129 | Empty remote, then remote token zero. Append the excluded local window exactly once. |
 | Kimi and Mistral n=2,049 | A tied current token wins. A low score can exclude it. Verify all 96 Kimi heads and a full-index Mistral layer. |
@@ -67,9 +69,9 @@ Compare addresses, masks, page crossings and every gathered value. Verify the [m
 
 ## Implementation gates
 
-1. **Admission.** Check native, CSA and proposed images for illegal encodings and the full function decode. Try partial masks, changed ordinals, held status, duplicate submits, invalid row counts, unused bounds, short pools, exact aperture ends and wraparound. Busy and unsupported must leave the next ordinal unchanged. Check 128 tiles at C=2 and C=4 and short requests with idle cores.
-2. **Fetch and compute.** Check the [line counts](analysis.md#l2-and-completion) and column mapping on both head counts. Reorder four tags, collide TMA and indexer returns, vary final block occupancy and poison masked rows. Delay a refill through a registered stop. Verify first reuse at e+1, active masks, the recurrence interval and the actual number of in-flight keys.
-3. **Selection.** Stall export at every line boundary. Check old-mask reads, group counts through 32, residual ties and stable copies. Assert no score backpressure during drain and no launch after a registered stop. Verify the [capacity bound](analysis.md#group-stops-and-merge-service) against the actual pipeline.
+1. **Admission.** Check native, CSA and proposed images for illegal encodings and the full function decode. Try partial masks, changed ordinals, held status, duplicate submits, invalid row counts, unused bounds, short pools, exact aperture ends and wraparound. Busy and unsupported must leave the next ordinal unchanged. Exercise R=0, 1, 2, 3, 16, 1,023 and 1,024. Check tile 511, single-core count 512, two-core counts 256, odd tails and idle cores. Reject an extra submission without wrapping.
+2. **Fetch and compute.** Check the [line counts](analysis.md#l2-and-completion) and Q address mapping for both head counts. Assert one pending indexer read through final unpack. Collide TMA and indexer returns, vary final block occupancy and poison masked rows. Delay the alternate slot through a merge. Verify first reuse at e+1, low-result tags, [leaf dependencies](analysis.md#one-key), lane order and rank drain before another key.
+3. **Selection.** Stall export at every line boundary. Check old-mask reads, eight-lane popcounts, tail groups, residual ties and stable copies. Check all 544 addresses per bank. Block row 0 while row 1 finishes. Forbid a group decision until both scheduled slots have completed. With `V=[17,0]` the final key has two masked slots. Require progress without waiting for a rank transfer. Verify the [capacity bound](analysis.md#group-stops-and-merge-service) against the actual pipeline.
 4. **Visibility.** Delay the first B response past the last one, retire a write while admitting another and contend with native stores. Check per-source accounting, global LR invalidation and AMO pause. Early writer reuse must leave the request unpublished. A failed or incomplete launch authorizes no consumer. Relaunch at the same addresses with different data.
 5. **Abort.** Exercise a live arithmetic fault, simultaneous R and B errors, split AW/W acceptance, a fault coincident with retirement and a deadline on normal exit. Require the first error, no false success, drain of all accepted external work and no wait on missing tiles.
-6. **End to end.** Compare native local consumption, enabled but idle, serialized and overlapped schedules at the [same load](../openbpu4/sparse-attention.md#capacity-and-comparison). Check all three lengths, charge conversion and relaunch, and distinguish CPU, RTL, timing, physical macro and board evidence. The [existing regressions](../../integration/openbpu4/baseline/README.md#build-and-run) remain specific to the checked-in hardware.
+6. **End to end.** Compare native local consumption, enabled but idle, serialized and overlapped schedules at the [same load](experiments.md#paired-replay). Check all five profiles and three folded lengths, charge conversion and relaunch, and distinguish CPU, RTL, timing, physical macro and board evidence. The [existing regressions](../../integration/openbpu4/baseline/README.md#build-and-run) remain specific to the checked-in hardware.

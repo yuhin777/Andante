@@ -1,0 +1,46 @@
+# Andante-OpenBPU4 hardware experiments
+
+Use one implementation for FPGA and ASIC. [Andante-SM120](../andante-sm120/README.md) is the simulation reference. Keep GPU tile widths, schedules, performance estimates and energy assumptions out of the hardware comparison. The [current revision 1 image](README.md#what-runs-today) remains a separate regression.
+
+## Common build
+
+Freeze the [cluster](../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) at `NUM_CORES=2`, `DOT_P=2` and `L2_BYTES=131072` for both arms. Fix native units, L1D, TMA, SMEM, TMEM, memory service and instrumentation. Give the new image its [own capability](supported_instructions.md#capability-and-instruction) and one [two-row indexer](proposal.md) per core. The current `ENABLE_IDX=1` switch selects the old CSA extension.
+
+Share the source manifest, register stages, port counts, memory latencies, read-during-write rules, arithmetic, backpressure, program and tests across targets. Only memory implementations, technology mapping, constraints and board infrastructure may differ. A change to service or state capacity requires rechecking both targets. Report physical rounding separately.
+
+## Workload matrix
+
+Use **R=16 consecutive original suffix rows** at final contexts **L=8, 16 and 32 Ki tokens** for each profile. Count Ki as 1,024. Use one fresh-index layer and the [same prepared operands and consumer](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) for both arms. For row j let `n = L − R + j + 1`. Use fully prepared CSA history by default.
+
+| Profile | D128 index heads | k | Exclusive bound V | Required consumer behavior |
+| --- | ---: | ---: | --- | --- |
+| GLM | 32 | 512 | `n//4` | Expand four-token groups and append the tail |
+| DeepSeek CSA | 64 | 512 | `min(prepared_entries,n//4)` | Keep local and compressed pools distinct, check sink and LSE |
+| ERNIE | 64 | 2,048 | `max(0,n−128)` | Append the local window exactly once |
+| Kimi | 32 | 2,048 | `n` | Share the row's IDs across 96 attention heads |
+| Mistral | 32 | 2,048 | `n` | Use a full-index layer with its original latent KV precision |
+
+Eight tiles give each core four submissions, including three opportunities to reuse its engine. Even at 8 Ki every row has more than k candidates. Reducing the suffix 64-fold and the context 16-fold cuts replay work while preserving the real dot, selection and consumer shapes. It changes the selected fraction, reuse and startup costs. Keep comparisons within each size. Never scale those results up to predict long-context speedup.
+
+- **Bring-up.** Run one all-tie tile with R=2, H=32, k=512 and V=[1,024,1,024]. Expect IDs 512..1,023 twice and no core-1 submission. Then use R=3 with unequal bounds across a block boundary, a zero bound and guards around the last row. Run a capped CSA case and an unaligned final context to vary group counts. These are directed tests.
+- **Paired study.** Run all 15 combinations. The largest contiguous index history is `32768 × 68 = 2,228,224` B. Each offloaded request adds 32 or 128 KiB of ID storage. Preflight [all allocations](../openbpu4/sparse-attention.md#capacity-and-comparison), including KV and any overlapping requests.
+- **Optional stress.** Exercise R=1,024 at 128/256/512 Ki separately. Full control-range checks can use synthetic descriptors. Label reduced runs, memory limits and any host streaming explicitly.
+
+Generate the requested line counts and nominal score service with the [CPU reference](../../test/openbpu4_andante/folded.py). It enumerates shapes without running kernels.
+
+```sh
+python3.11 -B test/openbpu4_andante/folded.py
+```
+
+## Paired replay
+
+1. [E10](../../experiments/level3-rtl/e10-verification/README.md) checks the [numerical and integration gates](verification.md). Require equality at both K64 boundaries, scores, selected IDs, physical visits, all heads and any LSE before reporting a matched speedup.
+2. [E11](../../experiments/level3-rtl/e11-subsystem-timing/README.md) checks the [service formulas](analysis.md) against the common RTL. Trace Q writes, read occupancy, feedback, lane hazards, accepted candidates, per-row pauses, B retirement and first legal reuse. Vary refill, arbitration and output stalls. Use 64-bit ticks, deadlines and event totals through host readback.
+3. [E12](../../experiments/level3-rtl/e12-kernel-performance/README.md) compares the native cluster with native code on the enabled idle cluster, serialized offload and overlapped offload. The latter two use the same hardware. In overlap, consume already joined A while scanning independent B. Include fill and drain, charge all launches, conversion, writes, joins, reloads and consumer work. Preserve the native owner's local list on the baseline.
+4. Separate index-only cycles and single-request latency from completed original rows/s. For steady throughput replenish independent requests at a matched active count where all schedules reach a plateau. Record active count, warm-up, sample interval and residency. If capacity or runtime prevents a plateau, label the result as a bounded replay.
+
+## Physical evidence
+
+**[E13 ASIC PPA](../../experiments/level3-rtl/e13-ppa/README.md).** Compare the two complete cluster netlists under matched libraries, PVT, constraints, clocks and activity windows. Start with ordinary compiled SRAM plus digital logic. Account for the [private arrays](analysis.md#private-storage), logic, ports, clock trees, L2 changes, routing and leakage. Report area once per netlist, achieved timing, common-clock cycles, power, energy per completed row and throughput per area. Separate off-chip energy. Only substitute characterized CIM macros at the same interfaces, timing and activity. Label estimates and missing views.
+
+**[E14 FPGA](../../experiments/level3-rtl/e14-fpga/README.md).** Route the native U250 control first. Verify one engine in isolation, then integrate both engines with the same host protocol and counters. Map the 512 × 128-bit Q store beside local product logic. Each 544 × 51-bit candidate bank could use one 1K × 36 and one 1K × 18 memory, or 12 BRAM36 equivalents across eight banks per engine. This is a packing target for records alone. Check actual inference, mask read-before-overwrite, timing and placement. Record post-route setup and hold, clock, LUT/FF/DSP/BRAM/URAM, counters, errors and readback. Treat 50 MHz as a target. Board logic validates behavior and service. Custom SRAM-CIM cost requires separate characterization.

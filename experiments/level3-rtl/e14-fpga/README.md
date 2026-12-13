@@ -1,5 +1,7 @@
 # E14. FPGA prototype
 
+**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#physical-evidence)** — Use the common two-core RTL and workload for the new U250 image. Keep revision 1 bring-up separate.
+
 Keep Xilinx U250 build configurations, board-run instructions, and readback analysis here. Record the scaled compute resources, shared memory, and external bandwidth for each design.
 
 Report output checks, board cycles, post-route frequency, runtime, and resource use. Identify the configuration corresponding to each bitstream.
