@@ -4,13 +4,10 @@
 #include "profiles.h"
 #include <cuda_runtime.h>
 #include <math_constants.h>
-#include <algorithm>
 #include <cmath>
-#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
-#include <vector>
 
 namespace {
 constexpr int count = max_visible;
@@ -156,36 +153,10 @@ __global__ void reduce(const Dot* base, const Dot* model, int heads, int row,
     scores[i] = test;
 }
 
-// Snapshot the post-seed append count before a final partial merge.
-// Repeat these eight rows across adjacent tiles at the actual causal bounds.
-void admissions(FILE* csv, Profile p, int row, const float* scores) {
-    std::vector<int> prefix(count + 1);
-    std::vector<float> buffer;
-    float cutoff = INFINITY;
-    for (int i = 0; i < count; ++i) {
-        prefix[i+1] = prefix[i];
-        if (i < p.k) cutoff = std::min(cutoff, scores[i]);
-        else if (scores[i] < cutoff) continue;
-        else ++prefix[i+1];
-        buffer.push_back(scores[i]);
-        if (int(buffer.size()) == p.k + 512) {
-            auto last = buffer.begin() + p.k - 1;
-            std::nth_element(buffer.begin(), last, buffer.end(), std::greater<float>());
-            cutoff = *last;
-            buffer.resize(p.k);
-        }
-    }
-    for (int n : {131072, 262144, 524288}) {
-        for (int i = row; i < 1024; i += 8) {
-            int v = (n - 1023 + i - p.window) / p.pool;
-            std::fprintf(csv, "%s,%d,%d,%d,%d\n", p.name, n, i, v, prefix[v]);
-        }
-    }
-}
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 2) return 2;
     std::mt19937 rng(56);
     Vector* vectors;
     check(cudaMallocManaged(&vectors, (count + 64 * 8) * sizeof(Vector)));
@@ -215,9 +186,7 @@ int main(int argc, char** argv) {
     check(cudaMalloc(&base, count * 64 * sizeof(Dot)));
     check(cudaMalloc(&model, count * 64 * sizeof(Dot)));
     auto* file = std::fopen(argv[1], "wb");
-    auto* csv = std::fopen(argv[2], "w");
-    if (!file || !csv) return 2;
-    std::fprintf(csv, "profile,length,row,bound,extra\n");
+    if (!file) return 2;
     for (auto profile : profiles) {
         const int heads = profile.heads;
         for (int row = 0; row < 8; ++row) {
@@ -236,8 +205,7 @@ int main(int argc, char** argv) {
                         profile.name, row, heads*count, count, *errors);
             if (*errors) return 1;
             if (std::fwrite(scores, sizeof(float), count, file) != count) return 1;
-            admissions(csv, profile, row, scores);
         }
     }
-    return std::fclose(file) != 0 || std::fclose(csv) != 0;
+    return std::fclose(file) != 0;
 }

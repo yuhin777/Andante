@@ -2,7 +2,9 @@
 
 import unittest
 
-from ceiling import Board, CASES, LENGTHS, PROFILES, point, post_run_sm_mhz, validate
+from ceiling import CASES, LENGTHS, point, post_run_sm_mhz, validate
+from model.sm120.frontend.prefill import CIM_PROFILES
+from model.sm120.prefill import Board
 
 
 class TestClock(unittest.TestCase):
@@ -12,7 +14,7 @@ class TestClock(unittest.TestCase):
         self.records = [
             dict(name=name, length=n, offset=offset, batch=8, sm_mhz=mhz,
                  native_rows_s=1, high=1, prepare=1, convert=1, attention=1)
-            for name in PROFILES for n in LENGTHS
+            for name in CIM_PROFILES for n in LENGTHS
             for offset, mhz in ((200000, 2900), (300000, 1800), (400000, 2500))
         ]
 
@@ -29,6 +31,11 @@ class TestClock(unittest.TestCase):
         board = point(self.base, nominal, "nominal")
         self.assertEqual((board.launch, board.l2_cycles, board.dram_cycles), (84, 251, 752))
         self.assertEqual(board.credits, 136)
+
+    def test_reject_retired_scenarios(self):
+        for label in ("previous", "group_only"):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                point(self.base, 2500, label)
 
     def test_post_run_device_and_clock(self):
         case = dict(before={"clocks.sm": "2900"},

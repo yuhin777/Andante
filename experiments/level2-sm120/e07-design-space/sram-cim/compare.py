@@ -24,7 +24,7 @@ KEYS = [(name, offset) for name in PROFILES for offset in OFFSETS]
 def replay(inputs, directory):
     """Only the nine nominal cells need scheduling. All 45 clocks still contribute."""
     samples = group_counts(directory / "scores.bin", profiles=PROFILES, lengths=(LENGTH,))
-    yield from study(inputs, {}, samples, profiles=PROFILES, lengths=(LENGTH,), cases=("nominal",))
+    yield from study(inputs, samples, profiles=PROFILES, lengths=(LENGTH,), cases=("nominal",))
 
 
 def check_schedule(board, service, row, speedup):

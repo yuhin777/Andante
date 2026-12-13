@@ -23,24 +23,20 @@ BUILD_DIR := build
 ENGINE_BIN := $(BUILD_DIR)/sm120-engine
 TEST_BIN := $(BUILD_DIR)/sm120-engine-tests
 
-COMMON_SRCS := memory/l2.cpp lowered.cpp engine.cpp
-COMMON_HDRS := sha256.hpp lowered.hpp engine.hpp memory/l2.hpp
-TEST_HDRS := $(wildcard tests/*.hpp)
-
 .PHONY: all test clean
 
-all: $(ENGINE_BIN) $(TEST_BIN)
+all: $(ENGINE_BIN)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(ENGINE_BIN): $(COMMON_SRCS) main.cpp prefill.hpp $(COMMON_HDRS) | $(BUILD_DIR)
-	$(CXX) $(ALL_CXXFLAGS) $(COMMON_SRCS) main.cpp -o $@
+$(ENGINE_BIN): main.cpp prefill.hpp Makefile | $(BUILD_DIR)
+	$(CXX) $(ALL_CXXFLAGS) main.cpp -o $@
 
-$(TEST_BIN): $(COMMON_SRCS) tests/test_main.cpp $(COMMON_HDRS) $(TEST_HDRS) | $(BUILD_DIR)
-	$(CXX) $(ALL_CXXFLAGS) $(COMMON_SRCS) tests/test_main.cpp -o $@
+$(TEST_BIN): tests/test_main.cpp prefill.hpp Makefile | $(BUILD_DIR)
+	$(CXX) $(ALL_CXXFLAGS) tests/test_main.cpp -o $@
 
-test: all
+test: $(ENGINE_BIN) $(TEST_BIN)
 	./$(TEST_BIN)
 
 clean:

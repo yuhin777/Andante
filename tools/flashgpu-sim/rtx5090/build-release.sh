@@ -4,11 +4,7 @@ set -eo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 series=("$here/release.series")
 timing=false
-extension=
-if [[ ${1:-} == --hybrid ]]; then
-    extension="$here/../andante-sm120"
-fi
-if [[ ${1:-} == --csa || -n $extension ]]; then
+if [[ ${1:-} == --csa ]]; then
     series+=("$here/csa.series" "$here/timing.series" "$here/csa-timing.series")
     timing=true
     shift
@@ -18,7 +14,7 @@ elif [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
     shift
 fi
 if [[ $# != 1 ]]; then
-    echo "Usage: tools/flashgpu-sim/build.sh {flashgpu-sim|rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
+    echo "Usage: tools/flashgpu-sim/build.sh {rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
     exit 2
 fi
 # Reserve the requested name before installing cleanup so an existing build is untouched.
@@ -45,14 +41,6 @@ for manifest in "${series[@]}"; do
         (cd "$patchdir" && sha256sum "$patch") >> "$out/patches.sha256"
     done < "$manifest"
 done
-if [[ -n $extension ]]; then
-    git apply "$extension/runtime.patch"
-    (cd "$extension" && sha256sum runtime.patch) >> "$out/patches.sha256"
-    mkdir src/gpgpu-sim/andante
-    cp "$extension/runtime.h" "$here/../../../model/hybrid/hardware/andante/"*.h src/gpgpu-sim/andante/
-    cp "$extension/runtime.cc" src/gpgpu-sim/andante.cc
-    cp "$extension/manifest.py" libcuda/
-fi
 find configs libcuda src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$out/sources.sha256"
 for profile in paper-e3 paper-e5 sparse-5090; do
     bash "$here/stage.sh" "$profile" "$out/$profile" "$PWD"
@@ -63,7 +51,3 @@ sha256sum "lib/$GPGPUSIM_CONFIG/libcudart.so" | tee "$out/runtime.sha256"
 if [[ $timing == false ]]; then exit 0; fi
 cmp libcuda/native_k64_schedule.py "lib/$GPGPUSIM_CONFIG/native_k64_schedule.py"
 sha256sum "lib/$GPGPUSIM_CONFIG/native_k64_schedule.py" > "$out/runtime-tools.sha256"
-if [[ -n $extension ]]; then
-    cp libcuda/manifest.py "lib/$GPGPUSIM_CONFIG/"
-    sha256sum "lib/$GPGPUSIM_CONFIG/manifest.py" >> "$out/runtime-tools.sha256"
-fi

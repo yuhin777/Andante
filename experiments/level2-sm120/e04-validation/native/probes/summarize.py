@@ -1,9 +1,9 @@
-"""Validate Stage 1 RTX 5090 probe outputs against roster.json and emit fitting summaries.
+"""Validate Stage 1 RTX 5090 probe outputs against roster.json and emit summaries.
 
 Uses only the Python standard library. Computes median, MAD (median absolute
 deviation), min/max, and sample count n per (config_id, metric, unit), checks
-100% coverage of the frozen calibration/held-out roster, summarizes concurrent
-nvidia-smi clock samples, and writes a draft probe -> profile entry mapping table.
+100% coverage of the frozen calibration/held-out roster, and summarizes concurrent
+nvidia-smi clock samples.
 """
 
 from __future__ import annotations
@@ -151,168 +151,6 @@ def _summarize_clock_nvsmi(nvsmi_csv: Path, clock_log: Path) -> dict[str, Any]:
     }
 
 
-DRAFT_MAPPING: list[dict[str, Any]] = [
-    {
-        "profile_entry": "core_mhz",
-        "spec": "engine.md",
-        "unit": "MHz",
-        "constraining_probes": ["clock_single_cta_compute", "clock_full_sm_compute", "clock_full_sm_memory"],
-        "calibration_rule": "Select sustained SM clock (median/modal clock64/globaltimer MHz paired with nvidia-smi P0 steady-state clock and per-probe aux_mhz).",
-    },
-    {
-        "profile_entry": "issue_per_partition",
-        "spec": "engine.md",
-        "unit": "count",
-        "constraining_probes": ["tput_FFMA_w*_c*", "tput_IMAD_w*_c*", "tput_MUFU_SIN_w*_c*", "mix_FFMA_*"],
-        "calibration_rule": "Compare single-warp vs multi-warp-per-partition cycles/round across 1..12 warps/partition and interleaved mixed-pipe execution.",
-    },
-    {
-        "profile_entry": "units.<unit>.{scope,count,interval,latency}",
-        "spec": "engine.md",
-        "unit": "table",
-        "constraining_probes": ["lat_*", "tput_*_w*_c*", "mix_*"],
-        "calibration_rule": "Dependent chain sets latency; scaling across 1, 2, 4 partitions and 1..12 warps/partition sets scope, count, and interval; mixed pairs constrain shared vs independent issue.",
-    },
-    {
-        "profile_entry": "grid_launch_cycles",
-        "spec": "engine.md",
-        "unit": "cycles",
-        "constraining_probes": ["graph_c*_t*_n*"],
-        "calibration_rule": "Linear slope of CUDA graph elapsed time vs chain length N converted to core cycles via core_mhz.",
-    },
-    {
-        "profile_entry": "cta_launch_cycles",
-        "spec": "engine.md",
-        "unit": "cycles",
-        "constraining_probes": ["dispatch_c*_t*"],
-        "calibration_rule": "Single-wave empty-CTA graph duration minus grid_launch_cycles and stamped CTA body cycles.",
-    },
-    {
-        "profile_entry": "cta_dispatch_per_cycle",
-        "spec": "engine.md",
-        "unit": "count",
-        "constraining_probes": ["dispatch_c*_t*"],
-        "calibration_rule": "Slope of total duration and %globaltimer wave1_stagger_ns / all_start_span_ns across multi-wave CTA counts (1..10,880 CTAs).",
-    },
-    {
-        "profile_entry": "barrier_release_cycles",
-        "spec": "engine.md",
-        "unit": "cycles",
-        "constraining_probes": ["barrier_b*_w*"],
-        "calibration_rule": "Fit cycles_per_join across warps 1..32 per CTA (noting engine.md release delay t + 1 + barrier_release_cycles).",
-    },
-    {
-        "profile_entry": "arbitration",
-        "spec": "engine.md",
-        "unit": "policy",
-        "constraining_probes": ["arb_intra_*", "arb_multi_*"],
-        "calibration_rule": "Compare slow_to_fast_warp_ratio on same partition (~1.0 indicates round_robin; ~2.0 indicates oldest).",
-    },
-    {
-        "profile_entry": "rop_cycles + return_cycles",
-        "spec": "memory.md",
-        "unit": "cycles",
-        "constraining_probes": ["chase_kib{64..65536}_b1_w1_d1", "store_*_mib16_*"],
-        "calibration_rule": "Unloaded L2-hit pointer-chase latency minus L2 lookup/tick conversion constrains rop_cycles + return_cycles; L2 store bandwidth vs load bandwidth cross-checks store ack path.",
-    },
-    {
-        "profile_entry": "l2_mhz, l2_partitions, l2_sets, l2_ways",
-        "spec": "memory.md",
-        "unit": "MHz / count",
-        "constraining_probes": ["read_cg_mib16_*", "l2hash_xor7_p0_s0_*ways", "chase_kib*_b1_w1_d1"],
-        "calibration_rule": "L2 read bandwidth constrains l2_mhz * l2_partitions; pointer-chase cliff between 64-80 MiB and 128 MiB + xor7_p0_s0 16/24/32-way conflict probes check 96 MiB = 128 * 256 * 24 * 128 B.",
-    },
-    {
-        "profile_entry": "l2_hash",
-        "spec": "memory.md",
-        "unit": "policy",
-        "constraining_probes": ["l2hash_spread_all", "l2hash_linear_p0", "l2hash_xor7_p0", "l2hash_xor7_p3"],
-        "calibration_rule": "Discriminate linear vs xor7 by comparing slowdown when targeting constant linear partition vs constant xor7 partition at equal line count.",
-    },
-    {
-        "profile_entry": "l2_mshrs, l2_merge_limit, l2_lookup_queue",
-        "spec": "memory.md",
-        "unit": "count",
-        "constraining_probes": ["chase_mib*_b*_w*_d*", "l2hash_xor7_p0", "merge_same_sector_w*", "merge_distinct_sectors_w*"],
-        "calibration_rule": "Same-sector vs distinct-sector miss scaling across 1..32 warps constrains l2_merge_limit and l2_mshrs; single-partition L2 conflict + burst depth constrain l2_lookup_queue.",
-    },
-    {
-        "profile_entry": "dram_channels, dram_latency_q16, dram_service_q16",
-        "spec": "memory.md",
-        "unit": "count / q16_cycles",
-        "constraining_probes": ["chase_kib{131072..524288}_b1_w1_d1", "copy_*_mib{256..768}_*", "read_cg_mib512_*", "store_*_mib{256..512}_*", "writeback_dirty*_read128"],
-        "calibration_rule": "Unloaded DRAM chase minus L2 round-trip constrains dram_latency_q16; saturated DRAM copy/read/store/writeback bandwidth constrains dram_service_q16 (converted via core_mhz).",
-    },
-    {
-        "profile_entry": "sm_sectors_per_cycle, sm_queue_sectors",
-        "spec": "memory.md",
-        "unit": "count",
-        "constraining_probes": ["stride_stride_*_mib16", "stride_perm_mib16", "chase_mib16_b*_w*_d*", "copy_u*_mib*"],
-        "calibration_rule": "L2-resident stride sweep (4..4096 B) and permutation at fixed useful bytes constrain sm_sectors_per_cycle; single-SM burst depth (1..8) constrains sm_queue_sectors.",
-    },
-    {
-        "profile_entry": "held_out_validation_gates",
-        "spec": "rtx5090-model-plan.md",
-        "unit": "MAPE <= 10%",
-        "constraining_probes": ["tput_*_w{3,12,20,40}_c4", "lat/tput_MUFU_EX2", "mix_FFMA_IMAD_*", "graph/dispatch/barrier held-out", "chase_kib{2048,49152,81920,196608,393216}", "copy/stride/store held-out", "corun_*"],
-        "calibration_rule": "Held-out controls evaluated blind after profile freeze; never used during fitting.",
-    },
-]
-
-
-def _render_mapping_markdown(mapping: list[dict[str, Any]], clock_summary: dict[str, Any]) -> str:
-    lines = [
-        "# Draft Probe-to-Profile Mapping Table",
-        "",
-        "Generated from frozen `roster.json` and collected probe outputs. No fitting is performed here.",
-        "",
-        "## Sustained Clock Regime Summary",
-        "",
-    ]
-    for cid, stats in clock_summary.get("device_clock_mhz", {}).items():
-        lines.append(
-            f"- `{cid}`: median `{stats['median']:.3f}` MHz, MAD `{stats['mad']:.3f}` MHz, "
-            f"range `[{stats['min']:.3f}, {stats['max']:.3f}]`, `n={stats['n']}`"
-        )
-    if clock_summary.get("nvsmi", {}).get("present"):
-        nvsmi = clock_summary["nvsmi"]
-        lines.append("")
-        active = nvsmi.get("active_samples_summary")
-        if active:
-            lines.append(
-                f"- `nvidia-smi` active samples (`n={active['sample_count']}`, pstates `{active['pstates']}`): "
-                f"SM median `{active['sm_mhz']['median']:.1f}` MHz (MAD `{active['sm_mhz']['mad']:.1f}`), "
-                f"mem median `{active['mem_mhz']['median']:.1f}` MHz, "
-                f"power median `{active['power_w']['median']:.1f}` W, "
-                f"temp median `{active['temp_c']['median']:.1f}` C, reasons `{active['clocks_event_reasons']}`"
-            )
-        for wname, ws in nvsmi.get("by_window", {}).items():
-            lines.append(
-                f"- `nvidia-smi` window `{wname}` (`n={ws['sample_count']}`, pstates `{ws['pstates']}`): "
-                f"SM median `{ws['sm_mhz']['median']:.1f}` MHz (MAD `{ws['sm_mhz']['mad']:.1f}`), "
-                f"mem median `{ws['mem_mhz']['median']:.1f}` MHz, "
-                f"power median `{ws['power_w']['median']:.1f}` W, "
-                f"temp median `{ws['temp_c']['median']:.1f}` C, reasons `{ws['clocks_event_reasons']}`"
-            )
-    lines.extend(
-        [
-            "",
-            "## Probe to Profile Entry Mapping",
-            "",
-            "| Profile Entry | Spec | Unit | Constraining Probes | Fitting Role / Rule |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-    )
-    for row in mapping:
-        probes_str = ", ".join(f"`{p}`" for p in row["constraining_probes"])
-        lines.append(
-            f"| `{row['profile_entry']}` | `{row['spec']}` | `{row['unit']}` | "
-            f"{probes_str} | {row['calibration_rule']} |"
-        )
-    lines.append("")
-    return "\n".join(lines)
-
-
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roster_json", type=Path, help="Frozen probes/roster.json")
@@ -321,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
         "--out-dir",
         type=Path,
         default=None,
-        help="Output directory for summary/mapping files (defaults to raw_dir)",
+        help="Output directory for summary files (defaults to raw_dir)",
     )
     parser.add_argument(
         "--subprobe",
@@ -451,10 +289,8 @@ def main(argv: list[str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_summary_json = out_dir / "summary.json"
     out_summary_csv = out_dir / "summary.csv"
-    out_mapping_json = out_dir / "mapping_draft.json"
-    out_mapping_md = out_dir / "mapping_draft.md"
 
-    targets = [out_summary_json, out_summary_csv, out_mapping_json, out_mapping_md]
+    targets = [out_summary_json, out_summary_csv]
     if not args.overwrite:
         for t in targets:
             if t.exists():
@@ -475,18 +311,6 @@ def main(argv: list[str] | None = None) -> None:
             f"{e['registers']},{e['local_bytes']},{e['distinct_sms']},{targets_str}"
         )
     _write_text(out_summary_csv, "\n".join(csv_lines) + "\n", overwrite=args.overwrite)
-
-    _write_text(
-        out_mapping_json,
-        json.dumps({"schema": "andante.sm120.profile-mapping-draft.v1", "mappings": DRAFT_MAPPING}, indent=2)
-        + "\n",
-        overwrite=args.overwrite,
-    )
-    _write_text(
-        out_mapping_md,
-        _render_mapping_markdown(DRAFT_MAPPING, clock_summary),
-        overwrite=args.overwrite,
-    )
 
     print(
         f"Summarized {len(primary_summaries)}/{len(roster_entries)} roster entries "

@@ -1,6 +1,6 @@
 # SM120 service and memory probes
 
-This directory contains the native CUDA probes, build script, frozen calibration/held-out configuration roster, and summary analyzer for calibrating and cross-checking the RTX 5090 (SM120) timing and memory parameters in [`model/sm120/engine.md`](../../../../../model/sm120/engine.md) and [`model/sm120/memory.md`](../../../../../model/sm120/memory.md). Store all collected raw CSVs, logs, summaries, draft mappings, and run reports (`RUN.md`) only in the main checkout's local (gitignored) results directory under `experiments/level2-sm120/e04-validation/results/<run-id>/`, following [experiments/run-record.md](../../../../run-record.md).
+This directory contains the native CUDA probes, build script, frozen calibration/held-out configuration roster, and summary analyzer for measuring RTX 5090 clock, service and memory behavior. Store all collected raw CSVs, logs, summaries, draft mappings, and run reports (`RUN.md`) only in the main checkout's local (gitignored) results directory under `experiments/level2-sm120/e04-validation/results/<run-id>/`, following [experiments/run-record.md](../../../../run-record.md).
 
 ## Files
 
@@ -14,7 +14,7 @@ This directory contains the native CUDA probes, build script, frozen calibration
 | [probe_memory.cu](probe_memory.cu) | Measures pointer-chase latency vs footprint/burst, `cudaMemcpyDeviceToDevice` vs copy/read kernels, fixed-useful-bytes stride/permutation sweeps, store/writeback contrasts, `linear` vs `xor7` L2 partition/set conflicts, MSHR merge scaling, and co-running compute+memory grids |
 | [build.sh](build.sh) | Builds all four probe binaries with CUDA 13.0 (`nvcc -std=c++17 -O3 -arch=sm_120a`) |
 | [roster.json](roster.json) | Frozen Stage 1 calibration vs held-out control configuration roster (`calibration` and `held_out` roles, target parameters, metrics, and units) |
-| [summarize.py](summarize.py) | Standard-library-only analyzer validating collected Stage 1 CSVs against `roster.json` and computing `median`, `MAD`, `min`, `max`, and `n` plus a draft probe-to-profile mapping |
+| [summarize.py](summarize.py) | Standard-library-only analyzer validating collected Stage 1 CSVs against `roster.json` and computing `median`, `MAD`, `min`, `max`, and `n` |
 | [probe_stage2.cu](probe_stage2.cu) | Stage 2b standalone probe suite covering SMEM (`LDS`, `LDS.128`, `LDSM.x4`, `STS`, `ATOMS`), `SHFL`, pure `MUFU.{EX2,RCP,LG2}` and `ALU/CVT` (`HADD2`, `F2FP`, `PRMT`, `IADD3`, `LOP3`), pipe-sharing mixed pairs, L1D (`.ca` vs `.cg`), and TMA `UBLKCP` |
 | [roster_stage2.json](roster_stage2.json) | Frozen Stage 2b calibration vs held-out control configuration roster (`157` configs total: `109` calibration, `48` held-out) |
 | [run_stage2_probes.py](run_stage2_probes.py) | Standard-library-only Stage 2b builder, `cuobjdump --dump-sass` auditor, concurrent `nvidia-smi` clock logger, and `summary.json`/`summary.csv` generator |
@@ -72,7 +72,6 @@ When run on a Stage 1 results directory containing `clock_probe.csv`, `clock_nvs
 
 - `summary.json`: structured summary (`coverage`, `clock_regime`, `entries` with `median`, `mad`, `min`, `max`, `n`, `aux_mhz_median`, and `auxiliary_metrics`).
 - `summary.csv`: flat fitting-ready table of all primary roster metrics.
-- `mapping_draft.json` and `mapping_draft.md`: draft mapping from probe configurations to `engine.md` and `memory.md` board profile entries.
 
 When run on Stage 2b via `run_stage2_probes.py`, `--out-dir` receives:
 
@@ -82,11 +81,11 @@ When run on Stage 2b via `run_stage2_probes.py`, `--out-dir` receives:
 - `env.json`: toolchain versions, GPU attributes, and `ptxas` register/spill compilation log.
 - `summary.json`, `summary.csv`, and `roster_stage2.json`: validated Stage 2b statistics (`median`, `MAD`, `min`, `max`, `n`, `aux_mhz_median`, `registers`, `local_bytes`, `distinct_sms`) alongside the frozen roster copy.
 
-## Fact vs fit vs assumption
+## Scope
 
-1. **Reported device facts (`device_attribute`)**: Static hardware capacities and driver limits from `cudaDeviceGetAttribute` (calibrated separately by [occupancy/](../occupancy/README.md)).
-2. **Observed probe measurements (`probe`)**: Direct hardware observations reported here (`core_mhz` sustained operating point, dependent instruction latencies, barrier release slopes, arbitration ordering ratios, pointer-chase latencies, streaming bandwidths, and L2 conflict behaviors).
-3. **Fitted parameters (`fit`)**: Model parameters derived by matching `engine.md` and `memory.md` simulation predictions against calibration probe metrics (completed after the memory simulator path lands, then tested blind against `held_out` configurations).
-4. **Remaining assumptions (`assumption`)**: Any structural parameters not yet uniquely pinned by a dedicated probe (such as unprobed cache replacement nuances or queue tie-breakers) remain documented assumptions until isolated by a focused probe and test.
+The [occupancy probes](../occupancy/README.md) report hardware capacities and driver limits.
+The service probes report observed timings and bandwidths. The
+[board reader](../../../e05-operator/prefill/board.py) checks the link rates against
+the frozen probe summary before using them for request scheduling.
 
 Recorded measurements, SHA-256 manifests, summaries, and `RUN.md` live locally under `experiments/level2-sm120/e04-validation/results/<run-id>/` (not tracked in Git).

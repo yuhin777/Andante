@@ -1,6 +1,6 @@
 # RTX 5090 experiments
 
-For standalone workload prediction and native holdouts, follow the [hybrid experiments](../../hybrid/).
+For cached-prefill throughput, use the [E7 comparison](../../e07-design-space/README.md#selected-512-ki-comparison).
 
 For instruction validation and calibration, build FlashGPU-Sim on Linux and select the protocol below. The joint protocol runs the published GEMM, prefill and decode captures and Andante sparse-attention prefixes using one runtime. It checks numerical output, launch geometry and timing for each workload. [Model build and clock profiles](../../../../tools/flashgpu-sim/rtx5090/) · [Joint replay commands](rtx5090-joint/release-forward.md)
 

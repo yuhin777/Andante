@@ -17,7 +17,7 @@ speedup    = T / E                          E is predicted complete service
 attainment = I / E
 ```
 
-Let M be the larger of the total L2 and external bytes divided by their respective service rates. Include preparation, queries, keys, ID traffic, any control-case status lines, main I/O and every consumer head pass. A second ceiling is `T / max(I,M)`. Both bounds depend on the assumed clock and services. Always report absolute speedup and frequency alongside attainment. A slower clock can lower the ideal itself.
+Let M be the larger of the total L2 and external bytes divided by their respective service rates. Include preparation, queries, keys, ID traffic, main I/O and every consumer head pass. A second ceiling is `T / max(I,M)`. Both bounds depend on the assumed clock and services. Always report absolute speedup and frequency alongside attainment. A slower clock can lower the ideal itself.
 
 ## Charging the implemented schedule
 
@@ -29,15 +29,11 @@ The sampled selector trace repeats eight synthetic queries per profile at each t
 
 ## Group stops and request completion
 
-Compare three schedules at the same clock, score file, causal limits and native input offsets.
-
-1. `previous` reproduces the [full-row freeze and per-tile release](https://github.com/yuhin777/Andante/blob/0f5c6577b4da86de5f9c7dba948d63d2b246acff/doc/andante-sm120/programming-model.md). Each tile holds its SM for 2L+1 clocks after export. Charge one status sector each way.
-2. `group_only` replays the 16-key stop rule. Recompute thresholds and admissions from binary32 scores because a different merge can change the next cutoff. Retain the previous tile protocol.
-3. `nominal` uses the same group trace and [request join](programming-model.md#output-and-completion). Remove both per-tile status sectors. Preserve the data acknowledgement latency and charge the completion event once. Check the first eligible reuse edge, no cross-request mixing and overlap with preparation and the next request.
+Every case uses 16-key group stops and the [request join](programming-model.md#output-and-completion). Replay thresholds and admissions from binary32 scores. Preserve the data acknowledgement latency and charge the completion event once. Check the first eligible reuse edge, request isolation and overlap with preparation and the next request.
 
 ## Top-k controls
 
-Compare the nominal model with two cases at identical scores, post-seed writes, resident queries, key service and clocks. The scalar control uses the [previous word-at-a-time implementation](https://github.com/yuhin777/Andante/blob/26732f32434a527db024cbd0c2cf8d814f82c298/doc/andante-sm120/sram-cim.md) with eight nibble histograms in succession. Its merge cost is 10N+136. The second control keeps the new binary search and spaces group issues two clocks apart. For spacing q and L groups, each pass takes (L−1)q+4 clocks, including both returns and the decision. All cases keep the same 2N compaction allowance.
+Compare the nominal model with two cases at identical scores, post-seed writes, resident queries, key service and clocks. The scalar timing control charges 10N+136 cycles per merge for eight successive nibble histograms. The second control keeps the binary search and spaces group issues two clocks apart. For spacing q and L groups, each pass takes (L−1)q+4 clocks, including both returns and the decision. All cases keep the same 2N compaction allowance.
 
 Compare paired predicted service intervals before aggregating input offsets. A shorter selection stop can increase interference with a native grid. Report any regression. A faster group search depends on parallel lane sensing and local reduction. It cannot by itself establish a benefit over a conventional banked implementation providing the same group rate. Compare equivalent external masking and counting at matched throughput, including the cost of transporting the sensed bits.
 

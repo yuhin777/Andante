@@ -127,8 +127,7 @@ Use run-pair resampling for within-pool uncertainty and present each
 held-out offset separately with an equal-weight summary. The 2,000
 resamples use a fixed seed. The two nested windows share work. Keep
 within-pool, between-input and model sensitivity separate. Flag estimates
-crossing 1 as unresolved. Never report synthetic P2 or P3 as physical
-accelerator measurements.
+crossing 1 as unresolved. Label SRAM-CIM performance as a projection.
 
 ## Assemble and verify
 
@@ -214,17 +213,9 @@ a timing-derived cache hit rate. For counters use the measured sum of
 read and write bytes on each path. The consumer-only graph excludes
 mapping. Never charge the joint counter on top of the solo counter.
 
-Retrieve the pilot and diagnostic files for offline review. Use `o` for
-their local path and `b` for the matching bundle. Run the following in
-the checkout. The CPU simulation runs on the 5080 host. Use the frozen
-calibration from [archive staging](../README.md#reproduce-a-development-run).
-The same command accepts `check-report.json` instead of `selection.json`
-with `o` pointing to functional outputs. It then writes only a join audit.
-
-```sh
-python3 -B "$e/recheck.py" --root "$o" --pilot "$o/selection.json" --bundle "$b" \
-  --calibration "$CALIBRATION" --workers 4 --out "$RUN/recheck"
-```
+Retrieve the pilot and diagnostic files for offline review. Keep the measured
+pipeline and the [E7 projection](../../../e07-design-space/README.md#selected-512-ki-comparison)
+separate when reporting results.
 
 Before confirmation, archive the pilot decisions, input and source hashes,
 predictions, exclusions and budgets. Check for differing attention symbols

@@ -15,11 +15,10 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from model.sm120.frontend.prefill import CIM_PROFILES, GroupTrace, PROFILES, group_traces, visible
+from model.sm120.frontend.dma import cim_frame_ends
+from model.sm120.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces, visible
 from model.sm120.predict import ensure_engine_binary
-from model.sm120.prefill import (
-    Board, Delivery, Demand, LENGTHS, ROWS, Scenario, frame_ends, simulate, tiles,
-)
+from model.sm120.prefill import Board, Delivery, LENGTHS, ROWS, simulate, tiles
 
 OFFSETS = (200000, 300000, 400000)
 DISPATCH_US = 32
@@ -27,7 +26,7 @@ DISPATCH_US = 32
 
 def validate(records):
     """Check the service matrix and return one representative SM clock in MHz."""
-    expected = {(p, n, s) for p in PROFILES for n in LENGTHS for s in OFFSETS}
+    expected = {(p, n, s) for p in CIM_PROFILES for n in LENGTHS for s in OFFSETS}
     keys = {(r["name"], r["length"], r["offset"]) for r in records}
     if keys != expected or len(keys) != len(records):
         raise ValueError("Expected all five profiles and three input offsets at each length")
@@ -116,7 +115,9 @@ def collect(root):
 
 
 def point(board, nominal_mhz, label):
-    # Keep the historical fixed-frequency controls comparable across runs.
+    if label not in CASES:
+        raise ValueError(f"Unknown SRAM-CIM case {label}")
+    # Keep the fixed-frequency controls comparable across runs.
     mhz = {"relaxed": 1500, "half_rate": 1000, "fast_clock": 2407,
            "pressure": 1500}.get(label, nominal_mhz)
     bandwidth = .90 if label == "pressure" else 1.
@@ -135,39 +136,14 @@ def geometry(profile, length):
                 for n in frontier)
     visits = {"csa": 640, "glm": 2048, "ernie": 2176, "kimi": 2048, "mistral": 2048}
     r = profile.rows
-    # The cold path in tiles() uses visits, including all head passes. Each
-    # complete group of four GLM rows also has 0 + 1 + 2 + 3 tail tokens.
+    # Each complete group of four GLM rows also has 0 + 1 + 2 + 3 tail tokens.
     per_tile = r * visits[profile.name] + (6 * (r // 4) if profile.name == "glm" else 0)
-    return total * profile.heads // 16, [Demand(1, per_tile)] * (ROWS // r)
+    return total * profile.heads // 16, [per_tile] * (ROWS // r)
 
 
 # Vary the local service clock. Native service stays in measured microseconds.
 CASES = ("nominal", "relaxed", "half_rate", "fast_clock", "cold", "pressure",
-         "descending", "all_pass", "scalar", "split2", "previous", "group_only")
-
-
-def sample_counts(path):
-    """Read per-row costs from the native-checked, eight-query synthetic trace."""
-    traces = {}
-    with path.open() as f:
-        for row in csv.DictReader(f):
-            name = row["profile"].lower()
-            name = "csa" if name == "deepseek" else name
-            n, i, v, extra = (int(row[k]) for k in ("length", "row", "bound", "extra"))
-            p = CIM_PROFILES[name]
-            x = n - ROWS + 1 + i
-            bound = visible(p, x, x // 4 if name == "csa" else None)
-            if (n not in LENGTHS or not 0 <= i < ROWS or bound != v
-                    or not 0 <= extra <= max(0, v - p.k)):
-                raise ValueError("Trace disagrees with causal geometry")
-            data = traces.setdefault((name, n), [None] * ROWS)
-            if data[i] is not None:
-                raise ValueError("Duplicate trace row")
-            data[i] = extra
-    if (len(traces) != len(CIM_PROFILES) * len(LENGTHS)
-            or any(None in data for data in traces.values())):
-        raise ValueError("Incomplete trace")
-    return traces
+         "descending", "all_pass", "scalar", "split2")
 
 
 def frontiers(p, length):
@@ -207,7 +183,7 @@ def selection(profile, length, samples, label):
 
 @lru_cache(maxsize=24)
 def scan_ends(profile, latency, credits):
-    return frame_ends(profile, profile.max_entries // 16, latency, credits)
+    return cim_frame_ends(profile, profile.max_entries // 16, latency, credits)
 
 
 def traffic_shares(profile, label):
@@ -220,7 +196,7 @@ def preparation_bytes(board, setup_us):
     return setup_us * .50 * board.dram_gbps * 1000
 
 
-def study(inputs, previous, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASES):
+def study(inputs, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASES):
     nominal_mhz = validate(inputs["records"])
     base = Board(**inputs["board"])
     if base.sms != 170:
@@ -236,22 +212,17 @@ def study(inputs, previous, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, 
             board = point(base, nominal_mhz, label)
             freq = board.mhz
             key_share, kv_share = traffic_shares(profile, label)
-            scenario = Scenario(label, cold=True, consumer_scale=slow)
             ends = scan_ends(profile, board.dram_cycles, board.credits)
-            joined = label not in ("previous", "group_only")
-            join_cycles = board.dram_cycles + 1 if joined else 0
+            join_cycles = board.dram_cycles + 1
             for length in lengths:
-                work, demand = geometry(profile, length)
-                old = label == "previous"
-                appends = previous[name, length] if old else None
-                traces = None if old else selection(profile, length, samples, label)
-                records, counts = tiles(profile, length, demand, board, scenario, ends,
-                                        appends=appends, traces=traces, join=joined, split_ii=split_ii)
+                work, visits = geometry(profile, length)
+                traces = selection(profile, length, samples, label)
+                records, counts = tiles(profile, length, visits, board, ends,
+                                        traces=traces, split_ii=split_ii)
                 residence = sum(t[0] + t[1] for t in records)
                 dot = work / (board.sms * freq)
                 inputs_at_length = [d for d in inputs["records"]
                                     if (d["name"], d["length"]) == (name, length)]
-                producers = board.sms
                 scan = counts["scan_offer_bytes"]
                 gather = counts["consumer_offer_bytes"]
                 scan_ext = scan - (1 - key_share) * counts["key_bytes"]
@@ -273,28 +244,25 @@ def study(inputs, previous, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, 
                     prep_floor = max(setup, prep_bytes / dram)
 
                     def evaluate(overlap, prefetch):
-                        active = board.sms
-                        delivery = Delivery(scan_ext / scan, gather_ext / gather,
-                                            ready_rows=ROWS, fit_solo_waves=True,
-                                            request_local=True, producers=active, join_cycles=join_cycles,
+                        delivery = Delivery(scan_ext / scan, gather_ext / gather, join_cycles,
                                             prepare_us=setup if prefetch else 0,
                                             prepare_bytes=prep_bytes if prefetch else 0)
-                        run = simulate(engine, board, scenario, profile, records, d["attention"],
+                        run = simulate(engine, board, profile, records, d["attention"],
                                        batch=d["batch"], overlap=overlap, warm=4, epochs=32,
-                                       delivery=delivery)
+                                       delivery=delivery, consumer_scale=slow)
                         # The finite window can borrow work from adjacent requests.
                         raw = ROWS * 1e6 / run["rows_per_s"]
                         if not prefetch:
                             raw += prep_floor
-                            floor = prep_floor + max(residence / (active * freq), attn,
+                            floor = prep_floor + max(residence / (board.sms * freq), attn,
                                                      (scan + gather) / link,
                                                      (scan_ext + gather_ext) / dram)
                         elif not overlap:
-                            serial_dot = residence / (min(active, len(records)) * freq)
+                            serial_dot = residence / (min(board.sms, len(records)) * freq)
                             floor = (prep_floor + max(serial_dot, scan / link, scan_ext / dram)
                                      + join_cycles / freq + max(attn, gather / link, gather_ext / dram))
                         else:
-                            floor = max(residence / (active * freq), setup + attn, memory)
+                            floor = max(residence / (board.sms * freq), setup + attn, memory)
                         return DISPATCH_US + max(raw, floor), max(0., floor - raw), run
 
                     duration, correction, run = evaluate(True, True)
@@ -302,15 +270,15 @@ def study(inputs, previous, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, 
                     separate, _, _ = evaluate(True, False)
                     yield dict(profile=name, length=length, offset=d["offset"], batch=d["batch"],
                                scenario=label, native_us=native, prep_us=setup, consumer_us=attn,
-                               rows=profile.rows, producers=producers, peak_scans=run["peak_scans"],
+                               rows=profile.rows, producers=board.sms, peak_scans=run["peak_scans"],
                                mean_scans=run["scan_cycles"] / run["cycles"],
                                key_share=key_share, kv_share=kv_share,
                                key_bytes=counts["key_bytes"], kv_bytes=counts["kv_bytes"],
                                scan_ext=scan_ext, gather_ext=gather_ext, prep_bytes=prep_bytes,
                                mhz=freq, dot_us=dot, engine_us=residence / (board.sms * freq),
                                merges=counts["merges"], join_cycles=join_cycles,
-                               joins=run.get("joins", 0), pauses=sum(t.pauses for t in traces or []),
-                               appends=sum(appends) if old else sum(t.appends for t in traces),
+                               joins=run["joins"], pauses=sum(t.pauses for t in traces),
+                               appends=sum(t.appends for t in traces),
                                stop_cycles=counts["stop_cycles"], drain_cycles=counts["drain_cycles"],
                                dma_wait=counts["dma_wait"],
                                l2_us=l2_time, dram_us=dram_time, memory_us=memory,
@@ -336,7 +304,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--collect", type=Path, help="Local E5 confirmation directory")
     source.add_argument("--inputs", type=Path, help="Services staged by --collect")
-    parser.add_argument("--replay", type=Path, help="Directory with scores.bin and admissions.csv")
+    parser.add_argument("--replay", type=Path, help="Directory with scores.bin")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if args.collect:
@@ -347,9 +315,8 @@ def main():
         data = json.loads(args.inputs.read_text())
         if not args.replay:
             parser.error("--inputs requires --replay from the native run")
-        result = list(study(data, sample_counts(args.replay / "admissions.csv"),
-                            group_counts(args.replay / "scores.bin")))
-        if len(result) != len(CIM_PROFILES) * len(LENGTHS) * 3 * len(CASES):
+        result = list(study(data, group_counts(args.replay / "scores.bin")))
+        if len(result) != len(CIM_PROFILES) * len(LENGTHS) * len(OFFSETS) * len(CASES):
             raise ValueError("Incomplete CIM matrix")
         write_schedule(args.out, result)
 

@@ -61,4 +61,4 @@ The design targets prepared cached prefill with contiguous index history. Paged 
 - [Programming model](programming-model.md) covers the descriptor and visibility.
 - [Evaluation](sram-cim-ppa.md) defines the ideal interval and physical controls.
 
-The [earlier CSA simulator](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) and [archived E5 model](../../experiments/level2-sm120/e05-operator/prefill/) keep separate contracts. Use `CIM_PROFILES` for this design.
+The [throughput model](../../model/) uses `CIM_PROFILES` throughout. The [512 Ki comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) pairs each simulated interval with the measured RTX 5090 pipeline at the same concurrency.

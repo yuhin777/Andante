@@ -1,4 +1,4 @@
-// Memory path probes for RTX 5090 (SM120) against model/sm120/memory.md:
+// Memory path probes for RTX 5090 (SM120) on the native GPU.
 //   M1: Pointer-chase latency vs footprint (L2 hit vs DRAM) and loaded burst depth
 //   M2: Streaming copy (cudaMemcpyDeviceToDevice vs copy kernel vs .cg read stream)
 //   M3: Stride & permutation sweeps at fixed useful bytes
@@ -33,7 +33,7 @@ constexpr int kReps = 11;
 constexpr size_t kMiB = 1ULL << 20;
 constexpr size_t kKiB = 1ULL << 10;
 
-// Exact xor7 L2 partition and set hash from model/sm120/memory.md.
+// Candidate xor7 L2 partition and set hash for the conflict probe.
 inline uint32_t l2_part_xor7(uint64_t addr) {
     const uint64_t a = addr >> 8;
     const uint32_t seed = static_cast<uint32_t>(
