@@ -50,7 +50,7 @@ def write_synthetic_run(root, name, *, mode="native", cores=2, history=32768, ro
         f"PASS {mode} {history} {rows} {cores} {'full' if full else 'index'} dense\n"
     )
     events_lines = []
-    hashes = {"code.bin": hashlib.sha256(code).hexdigest(), "input.bin": "shared_input"}
+    hashes = {"code.bin": hashlib.sha256(code).hexdigest(), "input.bin": f"shared_input_{rows}"}
     for h in range(cores):
         scores_bytes = b""
         copies_bytes = b""
@@ -134,7 +134,9 @@ def write_synthetic_run(root, name, *, mode="native", cores=2, history=32768, ro
                     cur += 75
                 events_lines.append(f"E {cur} {h} 0 csa_attention_done " + " 0" * 11)
                 events_lines.append(f"E {cur + 2} {h} 0 csa_row_done " + " 0" * 11)
-                cursor = cur + 10
+                # A lookahead job starts before the current attention. The other
+                # two schedules start the next producer only after it finishes.
+                cursor = attn_start - 1 if mode == "idx" and not serial else cur + 10
                 last_store = cur - 1
             else:
                 events_lines.append(f"E {export_t + 5} {h} 0 csa_row_done " + " 0" * 11)
@@ -154,6 +156,7 @@ def write_synthetic_run(root, name, *, mode="native", cores=2, history=32768, ro
         workers=4, index_only=index_only, ties=False, staged=False, rescan=False,
         enable_idx=enable_idx, status="pass",
         hashes=hashes, fixture="oracle", sources={},
+        config=f"c{cores}i{int(mode == 'idx' or enable_idx)}",
         executable=f"c{cores}i{int(mode == 'idx' or enable_idx)}",
     )
     if include_attn_batches:
@@ -293,6 +296,25 @@ class TimingTests(unittest.TestCase):
             write_synthetic_run(iso_root, "p1q3k32_b4_native", mode="native", cores=1,
                                 history=32768, rows=3, attn_batches=4)
             self.assertEqual(timing.analyze(iso_root)["holdout"], [])
+
+    def test_balance_selection_and_checks(self):
+        cases = list(matrix.selected("balance"))
+        common = "49152 --cores 2 --rows 4"
+        self.assertEqual([spec for _, spec in cases], [
+            f"native {common} --attn-batches 1", f"idx {common} --serial --attn-batches 1",
+            f"idx {common} --attn-batches 1"])
+        runs = []
+        for name, spec in cases:
+            run = anchor(spec.split()[0], "--serial" in spec, history=49152, attn_batches=1)
+            run["name"] = name
+            runs.append(run)
+        data = dict(runs=runs, comparisons=timing.compare(runs), build_inventory=True)
+        matrix.check_balance(data)
+        with self.assertRaises(ValueError):
+            matrix.check_balance({**data, "comparisons": timing.compare(runs[::2])})
+        data["comparisons"][0]["history"] = 32768
+        with self.assertRaises(ValueError):
+            matrix.check_balance(data)
 
     def test_trimmed_selection_and_checks(self):
         trimmed = dict(matrix.selected("trimmed"))

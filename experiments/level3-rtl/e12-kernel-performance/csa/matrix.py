@@ -12,6 +12,8 @@ from replay import sha
 from timing import analyze
 
 HERE = Path(__file__).resolve().parent
+# Four rows test launch latency. Eight reveal an interior gap. Reserve 32 for validation.
+BALANCE_ROWS = {"balance": (4,), "interval": (8,), "interval-check": (8, 32)}
 
 
 def inventory(build, output):
@@ -80,6 +82,17 @@ def cases():
                     yield "full", f"p{cores}q{rows}k{kib}_{arm}", spec
 
 
+def one_batch(cores, rows, kib):
+    """Use one complete 16-head BF16 batch on the revision 1 implementation."""
+    for arm in ("native", "serial", "idx"):
+        if rows == 1 and arm == "serial":
+            continue
+        mode = "native" if arm == "native" else "idx"
+        serial = " --serial" if arm == "serial" else ""
+        yield (f"p{cores}q{rows}k{kib}_b1_{arm}",
+               f"{mode} {1024*kib} --cores {cores} --rows {rows}{serial} --attn-batches 1")
+
+
 def trimmed_cases(suite):
     cores = 2 if suite == "trimmed" else 4
     if suite == "trimmed":
@@ -97,24 +110,18 @@ def trimmed_cases(suite):
                 yield (f"p{cores}q{rows}k{kib}_{mode}_io",
                        f"{mode} {1024*kib} --cores {cores} --rows {rows} --index-only")
     for rows in (1, 2 * cores):
-        for arm in ("native", "serial", "idx"):
-            if rows == 1 and arm == "serial":
-                continue
-            mode = "native" if arm == "native" else "idx"
-            serial = " --serial" if arm == "serial" else ""
-            yield (f"p{cores}q{rows}k32_b1_{arm}",
-                   f"{mode} 32768 --cores {cores} --rows {rows}{serial} --attn-batches 1")
+        yield from one_batch(cores, rows, 32)
     if suite == "trimmed":
         for rows in (2, 3):
-            for arm in ("native", "serial", "idx"):
-                mode = "native" if arm == "native" else "idx"
-                serial = " --serial" if arm == "serial" else ""
-                yield (f"p1q{rows}k32_b1_{arm}",
-                       f"{mode} 32768 --cores 1 --rows {rows}{serial} --attn-batches 1")
+            yield from one_batch(1, rows, 32)
 
 
 def selected(suite):
     """Calibration overlaps the edge and full groups. Keep their case definitions shared."""
+    if suite in BALANCE_ROWS:
+        for rows in BALANCE_ROWS[suite]:
+            yield from one_batch(2, rows, 48)
+        return
     if suite in ("trimmed", "trimmed-4c"):
         yield from trimmed_cases(suite)
         return
@@ -142,6 +149,22 @@ def check_calibration(data):
     if len(data["comparisons"]) != 24 or {x["arm"] for x in data["holdout"]} != {
             "native", "serial", "idx"}:
         raise ValueError("missing production comparison or holdout")
+
+
+def check_balance(data, suite="balance"):
+    expected = {name for name, _ in selected(suite)}
+    names = [r["name"] for r in data["runs"]]
+    if not data["build_inventory"] or len(names) != len(expected) or set(names) != expected:
+        raise ValueError(f"{suite} requires its matched runs from one fresh matrix build")
+    metrics = {(rows, kind) for rows in BALANCE_ROWS[suite] for kind in ("launch", "sparse")}
+    for c in data["comparisons"]:
+        key = c["rows"], c["metric"]
+        if (key not in metrics or (c["cores"], c["history"], c["attn_batches"]) != (2, 49152, 1)
+                or c["anchors"] != {a: name for a, (name, _) in zip("BSX", one_batch(2, c["rows"], 48))}):
+            raise ValueError("mismatched 48 Ki comparison")
+        metrics.remove(key)
+    if metrics:
+        raise ValueError("missing matched 48 Ki comparison")
 
 
 def check_trimmed(data):
@@ -192,7 +215,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--suite", choices=("edge", "index", "full", "calibration", "all",
-                                            "trimmed", "trimmed-4c"), default="all")
+                                            "trimmed", "trimmed-4c", *BALANCE_ROWS), default="all")
     parser.add_argument("--plan", action="store_true")
     args = parser.parse_args()
     commands = []
@@ -212,6 +235,8 @@ def main():
     data = analyze(args.output)
     if args.suite == "calibration":
         check_calibration(data)
+    elif args.suite in BALANCE_ROWS:
+        check_balance(data, args.suite)
     elif args.suite == "trimmed":
         check_trimmed(data)
     elif args.suite == "trimmed-4c":

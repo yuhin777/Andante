@@ -23,9 +23,39 @@ The [trace reader](../../experiments/level3-rtl/e12-kernel-performance/csa/timin
 - `sparse` spans the first accepted native or IDX K64 beat through the final accepted attention output or LSE store at the core's global interface, inclusive. Take the earliest start and latest end over active harts. Keep the later memory drain in `launch`. A score-only case has no sparse output endpoint.
 - Native `score` spans the owner's row setup through the score-ready marker after all worker fences. `mma_span`, optional `reader_span` and `worker_span` overlap. The producer span ends at return after the MMA drain. The reader span ends at its final join code. The worker span runs from the first ready packet to the last worker’s global-fence issue. The owner’s score-ready marker also includes fence completion and the final join. `topk` covers the selector call. The probe also counts actual cycles in which a worker launches FP work while a K64 beat transfers, a window is busy, or both. No interval union is inferred by summing the spans.
 - IDX `score_select` runs from the first dot to the actual final list acknowledgement. The wait-return marker can lag a completed publication. Report the admit, Key, dot, rank, selector close and merge, SMEM grant, acknowledgement and arrival spans for each job. The K16 and IDX K64 simultaneous-fire count measures a stricter event than attention and scan lifetimes overlapping. The intersection is time with both stages live. Only a paired comparison measures clocks saved.
-- In both arms, `attention` starts at the common routine and ends at its return marker. It partitions exactly into setup/translation and four batches of QK, softmax including LSE and normalization, PV, and output including loop control. PC markers use issue edges and half-open intervals. The final sparse store can precede the return marker.
+- In both arms, `attention` starts at the common routine and ends at its return marker. It partitions exactly into setup/translation and one to four 16-head batches of QK, softmax including LSE and normalization, PV, and output including loop control. PC markers use issue edges and half-open intervals. The final sparse store can precede the return marker.
 
 For a causal sequence, measure `B` on native hardware, `S` with serialized IDX and `X` with one-job lookahead. Report `B/S`, `S/X` and `B/X` at identical boundaries. A single-row decode has no next job. Only the normal IDX entry is measured for decode. It skips lookahead after a last-row branch. Recompute both arms whenever the shared consumer changes.
+
+### Interior interval at 48 Ki
+
+The [48 Ki replay](../../experiments/level3-rtl/e12-kernel-performance/csa/README.md#measure-latency-and-interior-intervals) fixes the two-core P=2 build and one 16-head attention batch. Keep the native, serialized and lookahead arms separate. With four suffix rows each core serves two rows. The sole gap ends at a final join, where lookahead skips a submission. Use the measured launch and sparse times for this short run.
+
+With eight rows each core serves four rows. Let `a[0..3]` be that hart's attention start ticks. Charge the following terms once per hart.
+
+```text
+offset    = first_dot_h − earliest_first_dot
+fill      = a[0] − first_dot_h
+first_gap = a[1] − a[0]
+II        = a[2] − a[1]
+last_gap  = a[3] − a[2]
+drain     = last_store_h + 1 − a[3]
+end_h(w)  = offset + fill + first_gap + (w − 3) × II + last_gap + drain
+```
+
+At w=4, `max_h end_h(w)` must reproduce the eight-row sparse interval exactly. At w=16 the same coefficients predict the **32-row** sparse interval. Add the eight-row launch minus sparse difference once to predict total launch clocks. Preserve each hart's offset and edge costs until after projecting. An interior gap already includes the next submission and any exposed stalls. Do not add the submission correction from the two-wave model below.
+
+Use the measured 32-row run only for checking. For either length discard the first and last start-to-start gaps. The eight-row case has one retained gap per hart and the 32-row case has 13. Take the arithmetic mean on each hart and then the larger of the two means. This estimates the interval for two rows under equal static assignment. Divide the native interval by the lookahead interval for a **rate estimate**. Divide the complete native launch by the complete lookahead launch for **finite-run speedup**. Report `predicted / observed − 1` separately for each timing and ratio. The sign exposes overprediction or underprediction.
+
+Within a length require identical input, host fixture and consumer across arms. Across lengths require the same sources, fixture, consumer and simulator for each arm. The input image changes with the suffix. J ranges from 12,280 to 12,288, so all rows use 192 native panels and 768 IDX groups. Rank distributions, selection work, memory locality and skew may vary. Recheck after any service or schedule change.
+
+### Compare like timing windows
+
+Report native index time (score plus Top-k), native attention, serialized scan I (first dot through publication) and serialized attention A as arithmetic means across all rows at that length. The peak dot time D is 64 clocks per Key at P=2 with 64 D128 heads. All rows in this experiment fill the same number of groups. Use the longest row for D.
+
+For constant scan cost C, use C=D to study raw issue and C=I to study overlap given measured scan service. The idealized interval is `G = max(C,A)`. A finite launch with w waves costs `C + (w−1) × G + A` under the same assumptions. Compare launch times with this finite cost. Compare interior intervals with G only when an interior sample exists. For each boundary the idealized speedup is B divided by that cost. Attainment is that cost divided by X, equivalently observed speedup divided by idealized speedup.
+
+These estimates assume free staging, uniform service and no contention or skew. The model based on I describes the schedule with measured costs. It cannot establish peak dot utilization. Keep the per-length stage model separate from the eight-row forecast. Its 32-row inputs never enter the forecast.
 
 ### Forecast from two measured waves
 

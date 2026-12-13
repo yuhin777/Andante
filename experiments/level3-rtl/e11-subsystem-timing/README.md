@@ -1,5 +1,7 @@
 # E11. RTL subsystem timing and backpressure
 
+**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#paired-replay)** — Trace overlapping key execution, the 16-key drain, selection pauses and writer retirement.
+
 Keep stimulus configurations and timing analysis here. Drive the existing RTL test infrastructure with known memory service and consumer backpressure.
 
 Record command acceptance, final index visibility, barrier release, and slot reuse by group. Report first-group latency, steady-state interval, queue occupancy, and stalls under each service condition; see [E12 RTL kernel performance](../e12-kernel-performance/README.md) for cluster context.

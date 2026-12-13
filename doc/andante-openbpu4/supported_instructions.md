@@ -1,10 +1,10 @@
 # Andante-OpenBPU4 programming model
 
-This page proposes an RV64 binding of the [SM120 tile operation](../andante-sm120/programming-model.md). The [native ISA](../openbpu4/supported_instructions.md) stays unchanged. The [current image](../../integration/openbpu4/baseline/README.md#andante-option) uses the separate [revision 1 ABI](revision-1.md). The capability, launch field and instruction below require a new image and runtime.
+This page proposes a two-row RV64 adaptation of the [SM120 tile operation](../andante-sm120/programming-model.md). The [native ISA](../openbpu4/supported_instructions.md) stays unchanged. The [current image](../../integration/openbpu4/baseline/README.md#andante-option) uses the separate [revision 1 ABI](revision-1.md). The capability, launch field and instruction below require a new image and runtime.
 
 ## Capability and instruction
 
-Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/8) and C the number of cores. Cached prefill uses R=1,024 and T=128. Smaller inputs exercise a partial tile. Supply the same launch parameters to simulation and hardware.
+Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. The [hardware workload](experiments.md#workload-matrix) uses R=16 and T=8. Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
 
 | Proposed interface | Contract |
 | --- | --- |
@@ -12,10 +12,10 @@ Use one cluster launch to index one prepared request. Let R be its number of ori
 | Host `0x02c` | New idle-only launch setting. Bits 10:0 hold R in 0..1,024, upper bits zero. Reset to zero. Latch on accepted start and hold through drain. Zero selects a native-only run. |
 | `AIDX_TRY_SUBMIT rd, rs1, rs2` | Proposed `.insn r 0x5b, 1, 3, rd, rs1, rs2`. Decode all function bits. The existing `funct3=0` CSA submission stays exclusive to revision 1. An unavailable encoding faults before reaching the router. |
 | `rs1` | Physical address `0x0800_ff80` of SMEM row 511 |
-| `rs2` | Tile number t in bits 6:0. Bits 63:7 zero. |
+| `rs2` | Tile number t in bits 8:0. Bits 63:9 zero. |
 | `rd` | Uniform zero-extended u32. `0` accepted, `1` busy, `UINT32_MAX` unsupported. `x0` discards only the result. |
 
-Assign tile `t = mhartid + C × j` to local submission ordinal j starting at zero. Each core keeps one launch-scoped count of accepted tiles and at most one active writer. Compute the expected t in widened arithmetic before checking `t < T`. An eight-bit count represents 128 even in a single-core test. The count advances only on acceptance and survives CTA clear. Ownership and order exclude duplicates without a tile bitmap.
+Assign tile `t = mhartid + C × j` to local submission ordinal j starting at zero. Each core keeps one launch-scoped count of accepted tiles and at most one active writer. Compute the expected t in widened arithmetic before checking `t < T`. Use a ten-bit count to represent 512 accepted tiles even in a single-core test. Reject ordinal 512 before truncating to nine bits. The count advances only on acceptance and survives CTA clear. Ownership and order exclude duplicates without a tile bitmap.
 
 ### Admission
 
@@ -26,18 +26,19 @@ Assign tile `t = mhartid + C × j` to local submission ordinal j starting at zer
 
 ## Descriptor
 
-The low half follows the [64 B SM120 field layout](../andante-sm120/programming-model.md#tile-descriptor-and-operation-contract). Use little-endian fields and physical DDR addresses. Payloads use the [OpenBPU4 packing](../openbpu4/sparse-attention.md#prepared-index-data).
+The low half keeps the base offsets of the [SM120 descriptor](../andante-sm120/programming-model.md#tile-descriptor-and-operation-contract). Narrow the row count and carry only two bounds. Never submit an eight-row descriptor to this image. Use little-endian fields and physical DDR addresses. Payloads use the [OpenBPU4 packing](../openbpu4/sparse-attention.md#prepared-index-data).
 
 | Byte | Type | Field and validity |
 | ---: | --- | --- |
-| 0 | u64 | `Q_base` of this tile, 128 B aligned |
+| 0 | u64 | `Q_base = request_q + 72 × H × 2t` for a nonempty tile, 128 B aligned |
 | 8 | u64 | `K_base` of this request's contiguous logical history, 64 B aligned for L2 |
 | 16 | u64 | `output_base` of this tile, 128 B aligned |
 | 24 | u32 | `pool_blocks` available from `K_base`, in blocks of 16 keys |
-| 28 | u32 | `control`. Bit 0 selects k=2,048 over 512. Bit 1 selects H=64 over 32. Bits 5:2 hold `valid_rows = min(8,R−8t)`. Upper bits zero. |
-| 32 | u32[8] | `V`. Each live row has an exclusive bound up to 131,072 for k=512 or 524,288 for k=2,048. Other entries zero. |
+| 28 | u32 | `control`. Bit 0 selects k=2,048 over 512. Bit 1 selects H=64 over 32. Bits 3:2 hold `valid_rows = min(2,R−2t)`. Upper bits zero. |
+| 32 | u32[2] | `V`. Each live row has an exclusive bound up to 131,072 for k=512 or 524,288 for k=2,048. An unused entry is zero. |
+| 40 | 24 B | Reserved, all zero. The high 64 B of SMEM row 511 must also be zero. |
 
-For `a = valid_rows` require `1 ≤ a ≤ 8`. Use 20-bit bounds and a 16-bit count for `G = ceil(max(V)/16) ≤ pool_blocks`. The largest ID fits 19 bits. A tile reads Q row r at `Q_base + 72 × H × r` and group g at `K_base + 1088 × g`. The live output occupies `4 × k × a` bytes at `output_base = request_ids + 4 × k × 8 × t`. Row r starts at `output_base + 4 × k × r`.
+For `a = valid_rows` require `1 ≤ a ≤ 2`. Use 20-bit bounds and a 16-bit count for `G = ceil(max(V)/16) ≤ pool_blocks`. The largest ID fits 19 bits. A tile reads Q row r at `Q_base + 72 × H × r` and group g at `K_base + 1088 × g`. The live output occupies `4 × k × a` bytes at `output_base = request_ids + 4 × k × 2 × t`. Row r starts at `output_base + 4 × k × r`.
 
 Check control, reserved bytes, alignment and every required span before acceptance. For G positive check `72 × H × a` Q bytes and `1088 × G` K bytes, including the entire last block. For G zero allow null operands, skip all Q and K reads and export all −1. Output is mandatory in both cases. Compute products and exclusive ends without wrap, using 65-bit end checks against the [DDR aperture](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#memory-map). An exact end is legal.
 
@@ -45,15 +46,15 @@ Software preflights all tiles together. Require the same H, k, history, layer an
 
 ## Writer retirement
 
-The selector sends signed i32 logical IDs in [list order](../openbpu4/sparse-attention.md#bit-and-list-contract). Pack 16 words into a 64 B store with all byte enables set. Hold address and data through backpressure. Stall the selector before overwriting a full line. Write exactly `a × k/16` lines, including −1 padding within every valid row. Discard padded rows locally.
+The selector sends signed i32 logical IDs in [list order](../openbpu4/sparse-attention.md#bit-and-list-contract). Pack 16 words into a 64 B store with all byte enables set. Hold address and data through backpressure. Stall the selector before overwriting a full line. Write exactly `a × k/16` lines, including −1 padding within every valid row. Skip absent rows entirely.
 
-Extend the [L2 write tracker](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) with the writer source in each slot. Arbitrate fairly with native clients. Preserve write-through update on hit, no allocation on miss, all same-line hazards and independent AW/W handshakes in FIFO order. Count each accepted indexer line once and retire it by BID on B, separate from native `FENCE.GMEM` accounting. One live tile per core makes source plus core sufficient to route returns. Update a five-bit pending count with both the admission and retirement on a coincident edge.
+Extend the [L2 write tracker](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) with the writer source in each slot. Arbitrate fairly with native clients. Drive both the cache hit update and the write-through FIFO with the winning source's address, data and strobes. Match B by the source and core saved at admission. Preserve write-through update on hit, no allocation on miss, all same-line hazards and independent AW/W handshakes in FIFO order. Count each accepted indexer line once and retire it by BID on B, separate from native `FENCE.GMEM` accounting. One live tile per core makes source plus core sufficient to route returns. Update a five-bit pending count with both the admission and retirement on a coincident edge.
 
 Retire a successful tile only after all inputs and internal work drain, the last line transfers and **every** store receives a successful B response. The last-issued line can return first. A failure on the retirement edge wins. Retirement at e first permits a new tile at e+1. No score spill, per-tile status write or local barrier flip is needed.
 
 ## Request completion
 
-For a full request each of four cores accepts 32 tiles, or each of two accepts 64. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
+At C=2 each core accepts four tiles for R=16 and 256 for R=1,024. With R=1 only core 0 submits. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
 
 ```text
 for t in range(mhartid, T, C):
@@ -68,7 +69,7 @@ finish_independent_native_work_and_close_CTA()
 
 - Close admission at normal program exit. Require all expected ordinals on every core, no active probes, responses or writers, and the ordinary CTA, core, cache and AXI drains. At the all-core completion PC with the engines and memory drained, check for missing ordinals independently of the success gate. A short exit latches a nonzero `first_err` and takes the failed drain path. A partial request never publishes.
 - Release one outcome at `cluster_done`. On U250 the host acquires `ap_done` and checks `first_err == 0` before scheduling any reader. The next launch uses the same backing storage and fresh L1D and L2 state. A local `FENCE.GMEM` invalidates only that core's L1D. Neither a fence nor a tile's last B response authorizes a peer read.
-- Distribute the original 1,024 rows of native [attention](../openbpu4/sparse-attention.md#common-attention) across the next launch. Any core may load a joined list. Keep the ID array, KV, page tables and consumer metadata live through the last head and any LSE store.
+- Distribute the original R rows of native [attention](../openbpu4/sparse-attention.md#common-attention) across the next launch. Any core may load a joined list. Keep the ID array, KV, page tables and consumer metadata live through the last head and any LSE store.
 
 To overlap requests, give one warp the submissions for prepared request B while another runs attention for already joined A on the same core. Keep their SMEM regions and DDR buffers disjoint. Both warps must make progress independently. The join for B waits for the complete launch, including A. The first launch can scan alone and the last can consume alone. This schedule pays for static imbalance, shared issue, launch and preload. It cannot dispatch a second scan request on an early-idle core as SM120 can.
 

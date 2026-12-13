@@ -1,5 +1,7 @@
 # E13. Power, performance, and area
 
+**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#physical-evidence)** — Use the common two-core RTL and 16-row workload for future ASIC PPA. The revision 1 measurements below have a separate scope.
+
 Compare the [OpenBPU4 baseline and Andante configurations](../../../integration/openbpu4/baseline/README.md#andante-option) from the [E12 kernel replay](../e12-kernel-performance/README.md). Measure the cost of enabling the per-core indexer at a fixed core count and dot width. Serial and overlapped IDX use the same hardware, so report one area for both schedules. The existing [synthesis check](../../../test/synth/check.sh) covers elaboration and selected blocks. A full-cluster implementation is required for the area and frequency comparison.
 
 ## Workloads and measurements

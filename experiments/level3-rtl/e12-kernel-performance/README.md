@@ -1,5 +1,9 @@
 # E12. RTL kernel performance
 
+**Quick simulation.** Use [short/](short/README.md) for four-row launch plans, prepared index data, reference IDs and RV64 scan kernels for the proposed two-row design. Start with CSA at 24 Ki and one eight-head consumer batch. Use the [16-row full-head matrix](../../../doc/andante-openbpu4/experiments.md#workload-matrix) for application comparisons.
+
+**Existing RTL.** For [revision 1 at 48 Ki](csa/README.md#measure-latency-and-interior-intervals), use `--suite balance` for four-row latency, `--suite interval` for eight-row interior gaps and `--suite interval-check` for an eight-row prediction checked on 32 rows. Each compares native, serialized IDX and lookahead IDX on two cores with one 16-head BF16 batch. Report [interior and finite timings](csa/interval.py) separately. The remaining sections describe revision 1.
+
 Keep Verilator workload configurations and paired timing reports here. Select verified workloads from [E10](../e10-verification/README.md), use the [E5](../../level2-sm120/e05-operator/README.md) event definitions, and compare production [openbpu4_cluster_top](../../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) across `ENABLE_IDX=0` (native baseline) and `ENABLE_IDX=1` (serial IDX and lookahead-overlapped IDX).
 
 Use [simt-fpu/](simt-fpu/) for matched scalar FP microbenchmarks, [openbpu4_cycles.py](openbpu4_cycles.py) for the [revision 1 analytical model](../../../doc/andante-openbpu4/model.md#analytical-reference-from-pr-45), and [csa/](csa/) for the executable CSA replay harness and [model.md](../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model).

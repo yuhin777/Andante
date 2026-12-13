@@ -1,6 +1,6 @@
 # Native and IDX CSA on the OpenBPU4 cluster
 
-Run the same prepared DeepSeek CSA inputs on the [production RTL](../../../../rtl/openbpu4/baseline/) with and without the Indexer. Every measured row computes 64 MXFP4 index heads, chooses 512 compressed Keys, gathers a separate 128-token local window and computes all 64 BF16 attention heads of width 512. Index-only controls stop after exporting the ordered IDs. The [schedule and ownership rules](../../../../doc/andante-openbpu4/revision-1.md#44-executable-csa-schedule) describe the native producer and the [model](../../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) defines the timing boundaries.
+Run the same prepared DeepSeek CSA inputs on the [production RTL](../../../../rtl/openbpu4/baseline/) with and without the Indexer. A full row scores 64 MXFP4 index heads, selects 512 compressed Keys, gathers a separate 128-token local window and computes all 64 BF16 attention heads of width 512. The short runs execute 16 attention heads over the same complete lists. Index-only controls stop after exporting the ordered IDs. The [schedule and ownership rules](../../../../doc/andante-openbpu4/revision-1.md#44-executable-csa-schedule) describe the native producer and the [model](../../../../doc/andante-openbpu4/model.md#replay-calibrated-csa-model) defines the timing boundaries.
 
 ## Reproduce the RTL measurements
 
@@ -29,6 +29,33 @@ python3 "$src/timing.py" "$runs" --json > "$tmp/timing.json"
 ```
 
 `matrix.py --plan` lists the commands. Use `--suite edge`, `--suite index` or `--suite full` for one group. The default `all` runs 55 cases.
+
+## Measure latency and interior intervals
+
+Use only `c2i0` and `c2i1` for this experiment. The build loop above can use `for n in 2` and skip the default matrix. Keep the 48 Ki context, two cores, one 16-head BF16 batch and all three schedules fixed. Each suite requires a fresh directory. **B** is native, **S** is serialized IDX and **X** is lookahead IDX.
+
+| Suite | Suffix rows | Runs | Question |
+| --- | ---: | ---: | --- |
+| `balance` | 4 | 3 | How long does the whole launch take, including fill and drain? |
+| `interval` | 8 | 3 | What is the start-to-start gap between the middle two attention calls on each hart? |
+| `interval-check` | 8 and 32 | 6 | How accurately do the eight-row gaps predict a longer launch on the same build? |
+
+```sh
+suite=interval
+python3 "$src/matrix.py" "$build" "$tmp/$suite" --suite "$suite" --jobs 3
+python3 "$src/interval.py" "$tmp/$suite"
+python3 "$src/interval.py" "$tmp/$suite" --json > "$tmp/$suite.json"
+```
+
+Run `balance` for bring-up, `interval` for routine timing and `interval-check` periodically. The last suite generates both lengths together. The [report](interval.py) reads validated events, checks the build and input pairing and emits separate launch, sparse and interior ratios. A four-row run has only two rows per core. It has **no interior sample**. There is no 128-row extrapolation for these suites.
+
+Use [the interval formula](../../../../doc/andante-openbpu4/model.md#interior-interval-at-48-ki) for the eight-to-32-row prediction. JSON retains per-hart edge gaps and every interior gap. The interval is clocks per pair of original rows, one per hart. Check `relative_error_32` for each schedule and for B/X, B/S and S/X. Report disagreements and raw observations even when the ratio looks accurate. The check varies the number of suffix rows on a deterministic synthetic stream. It cannot establish a throughput plateau, full-head performance or generalization to a different distribution.
+
+The `stage_model` section reports mean row times, an ideal overlap estimate using peak dot issue and a second estimate using serialized scan service. Compare [matching timing windows](../../../../doc/andante-openbpu4/model.md#compare-like-timing-windows). Four rows yield only a finite launch comparison. Eight and 32 rows also have an interior interval comparison.
+
+This replay uses revision 1's single-row selector and local phase. The [two-row proposal](../short/README.md#measure-independent-requests) times different requests at a cluster join.
+
+## Other suites
 
 Use `--suite calibration` with a fresh run directory to refresh the 28 cases needed for a hardware comparison and two edge checks. The suite includes all 20 two- and four-core production runs, the six one-core 128 Ki two- and three-query runs, and the native and IDX three-row edge controls. It checks the case set, 24 comparison rows and three holdouts. It omits the remaining index and short-input controls. Keep their older results separate when comparing revisions.
 
