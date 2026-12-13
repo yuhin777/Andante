@@ -27,7 +27,7 @@ rtl/openbpu4/baseline/openbpu4_simt_core.sv
 rtl/openbpu4/baseline/openbpu4_amo.sv
 rtl/openbpu4/baseline/openbpu4_cmd_router.sv
 rtl/openbpu4/baseline/openbpu4_barrier_unit.sv
-rtl/openbpu4/baseline/openbpu4_dxa_engine.sv
+rtl/openbpu4/baseline/openbpu4_tma_engine.sv
 rtl/openbpu4/baseline/openbpu4_smem_fabric.sv
 rtl/openbpu4/baseline/openbpu4_tc_commit_tracker.sv
 rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv

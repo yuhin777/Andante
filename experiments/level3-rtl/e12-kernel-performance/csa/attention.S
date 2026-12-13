@@ -65,7 +65,7 @@ csa_attention:
     add s1, s1, sp
 
     // Translate once for all eight traversals. Each lane handles one ID in
-    // an octet. Later DXA issues read a single broadcast word from SMEM.
+    // an octet. Later TMA issues read a single broadcast word from SMEM.
     li s8, 0x0800d400
     add s8, s8, t0
     add a0, a0, t0

@@ -217,7 +217,7 @@ csa_mma_block:
     mma_group
 
     // Keep the MMA queue occupied while starting the alternate panel.
-    // Its prior contents belong to b-1. Join that commit before DXA can
+    // Its prior contents belong to b-1. Join that commit before TMA can
     // overwrite them, independently of the reader's release of D.
     addi t0, s0, 1
     beq t0, s1, .Lloaded

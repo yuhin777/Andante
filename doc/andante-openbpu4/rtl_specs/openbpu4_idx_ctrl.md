@@ -1,25 +1,8 @@
 # openbpu4_idx_ctrl
 
-## Revision 2
-
-Implement the [new descriptor](../supported_instructions.md#descriptor) and retain the two-visit router, lock, live fault selection and teardown protocol. Keep the descriptor at row 511. A static reject causes no read. A successful first visit starts one held read. On grant g the return at g+1 captures the low 256 bits and registers whether any high reserved bit was set. No 1,024-bit second copy or plane array is required.
-
-| Earliest edge | Registered step |
-| --- | --- |
-| g+2 | Validate version, flags, zeros and V. Derive `G=(V+15)>>4` and latch H64 and k2048. |
-| g+3 | Check the Q span with the reused 65-bit end adder. |
-| g+4 | Check the K span using `(G<<10)+(G<<6)` widened before shifting. Precompute the length outside the end adder. |
-| g+5 | Offer the accumulated decision for the second router visit. Hold until selected. Claim only on success with the current slot and parity checks. |
-
-Always check original full-width fields before narrowing. The null-input case still traverses the checks. Record `cookie` independently of releasing the probe. No speculative fetch or selector mutation occurs on rejection.
-
-On acceptance initialize the [selector](openbpu4_idx_select.md#revision-2) even for an empty prefix. Otherwise wait for setup, prime group zero and advance in order. For `g<G`, `live=min(16,V−16g)`. Require the current slot ready, any successor slot free, issue idle and a [rank reservation](openbpu4_idx_select.md#revision-2) available. Commit group start, reservation and any successor fetch together. Use registered capacity checks independent of the start pulse. No partial handshake can consume a reservation or advance only one cursor. Hold the active group through reducer completion, then release the key slot. A final group needs no successor.
-
-Replace `exp_row_start` and the independent W export loop with selector-owned transactions. Use a publication-ready test separate from teardown drain. Require the entire source walk complete, all counts checked, fetch, issue and reduction idle and no pending earlier SMEM work. Permit the final run record, held terminal line and phase lock to remain live. Waiting for full selector drain here would deadlock the terminal write. The latched terminal flag and its unique write ACK on e produce the sole `idx_arrive_valid` when uncancelled. Release lock, busy and selector together for e+1. Never derive finality from a row address alone. An intermediate merge can write the same row. On error retain the first live fault as below and cancel without an arrival.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 
@@ -168,7 +151,7 @@ From a validated `desc_snap_q` (`desc_snap_q[31:0] == 32'h0101_0001`), `openbpu4
 
 1. **Visit 1 and snapshot.** The [router](openbpu4_idx_top.md#enable-idx-delta) selects a statically legal pending request only when there is no probe or active job. A busy producer makes the request wait. A selected static failure returns a rejection without a probe. On `idx_probe_req` at `e_probe` enter `ST_PROBE_RD` and clear the read-sent and validation flags. This visit consumes the buffered request once and produces no status or barrier mutation.
 
-   From `e_probe + 1`, drive `idx_smem_rd_req_valid = run && state_q == ST_PROBE_RD && !probe_rd_sent_q` with row 511. Hold until grant `g_desc`. Any TC read or a granted same-row DXA write can delay it. Set `probe_rd_sent_q` on grant. At `g_desc + 1` capture `idx_smem_rd_rsp` into `desc_snap_q`, clear the sent flag, set `probe_chk_step_q = 0` and enter `ST_PROBE_CHK`.
+   From `e_probe + 1`, drive `idx_smem_rd_req_valid = run && state_q == ST_PROBE_RD && !probe_rd_sent_q` with row 511. Hold until grant `g_desc`. Any TC read or a granted same-row TMA write can delay it. Set `probe_rd_sent_q` on grant. At `g_desc + 1` capture `idx_smem_rd_rsp` into `desc_snap_q`, clear the sent flag, set `probe_chk_step_q = 0` and enter `ST_PROBE_CHK`.
 
 2. **Sequential multi-cycle validator (`ST_PROBE_CHK`, `6` fixed cycles):**
    - **Step `0` (`probe_chk_step_q == 3'd0`, header & scalar bounds):** Evaluate and latch `probe_acc_ok_q <= hdr_ok`, requiring all four conditions:
@@ -230,7 +213,7 @@ For an unstalled start at `s`, `G = 64 / DOT_P` (`16` Sim, `32` FPGA), relative 
   - At `a + 2` through `a + 33` capture `exp_word_data` into `out_row_buf_q[32 * exp_word_idx +: 32]` for consecutive indices 0 through 31. A verification monitor can track the written mask. The fixed stream needs no synthesized mask or row-buffer reset.
   - On `exp_row_done_i == 1'b1` (concurrent with the `32`nd word `exp_word_idx == 5'd31`), capture that word into `out_row_buf_q`, clear `wr_granted_q <= 1'b0`, and transition **`ST_EXPORT_BUILD -> ST_EXPORT_WR`**.
 - **`ST_EXPORT_WR` (aligned `128 B` SMEM write and ACK wait):**
-  - Drive `idx_smem_wr_valid = run && state_q == ST_EXPORT_WR && !wr_granted_q` with `row = 9'd448 + {4'd0, dest_q, row_idx_q}` and `data = out_row_buf_q`. Hold both until grant `g`, first possible at `a + 34`. A granted DXA write or same-row TC read blocks this grant. A DXA offer blocked by TC on another row does not.
+  - Drive `idx_smem_wr_valid = run && state_q == ST_EXPORT_WR && !wr_granted_q` with `row = 9'd448 + {4'd0, dest_q, row_idx_q}` and `data = out_row_buf_q`. Hold both until grant `g`, first possible at `a + 34`. A granted TMA write or same-row TC read blocks this grant. A TMA offer blocked by TC on another row does not.
   - **Non-final row.** Set `wr_granted_q` on grant. At `g + 1` the ACK advances `row_idx_q` and clears `wr_granted_q` and `exp_started_q`. Return to `ST_EXPORT_BUILD` for the next row start at `g + 2`. Immediate grant gives 36 edges per row, from row start through ACK inclusive.
   - **Final row (`row_idx_q == EXP_LAST_ROW`):** On grant `g`, transition **`ST_EXPORT_WR -> ST_PUBLISH`** (**never assert `idx_arrive_valid` on `g`**).
 - **`ST_PUBLISH` (barrier arrival on `e_ack = g + 1`):**

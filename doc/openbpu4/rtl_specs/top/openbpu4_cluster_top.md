@@ -30,7 +30,7 @@ flowchart TB
     TOP --> C0["openbpu4_core_top #(HART_ID=0, DOT_P)"]
     TOP --> C1["openbpu4_core_top #(HART_ID=1, DOT_P)"]
     TOP -.->|"NUM_CORES=4 only"| CN["openbpu4_core_top #(HART_ID=2..3, DOT_P)"]
-    C0 & C1 & CN <-->|"l1d_l2_rd / wr, dxa_l2_rd, optional idx_rd"| L2["openbpu4_l2_cache #(NUM_CORES, L2_BYTES)"]
+    C0 & C1 & CN <-->|"l1d_l2_rd / wr, tma_l2_rd, optional idx_rd"| L2["openbpu4_l2_cache #(NUM_CORES, L2_BYTES)"]
     L2 <-->|"512-bit AXI4 (16 R/W IDs)"| DDR["DDR[0] (SLR0)"]
 ```
 
@@ -62,14 +62,14 @@ The OpenBPU4 modules follow one uniform clocking, handshake, and packing contrac
 | `commit_req_t` | `wid`, `bar_slot` | `3, 4` | `7` | `cmd_router` -> `tc_commit_tracker` |
 | `win_cmd_t` | `wid`, `rd`, `op` (`0=LD16, 1=ST16, 2=READ`), `rg`, `col` | `3, 5, 2, 2, 9` | `21` | `cmd_router` -> `tmem_window` |
 | `win_active_t` | `busy`, `is_st16`, `rg`, `col_lo`, `col_hi` | `1, 1, 2, 9, 9` | `22` | `tmem_window` -> `cmd_router` |
-| `dxa_desc_t` | `elem_log2`, `tile_lines`, `total_bursts`, `global_base` | `2, 10, 32, 64` | `108` | `cmd_router` / `dxa_engine` |
-| `dxa_desc_wr_t` | `slot`, `desc` | `3, 108` | `111` | `cmd_router` -> `dxa_engine` |
-| `dxa_issue_req_t` | `global_addr`, `smem_row`, `tile_lines`, `bar_en`, `bar_slot` | `64, 9, 10, 1, 4` | `88` | `cmd_router` -> `dxa_engine` |
-| `dxa_complete_tx_t` | `bar_slot`, `bytes` | `4, 17` | `21` | `dxa_engine` -> `barrier_unit` |
+| `tma_desc_t` | `elem_log2`, `tile_lines`, `total_bursts`, `global_base` | `2, 10, 32, 64` | `108` | `cmd_router` / `tma_engine` |
+| `tma_desc_wr_t` | `slot`, `desc` | `3, 108` | `111` | `cmd_router` -> `tma_engine` |
+| `tma_issue_req_t` | `global_addr`, `smem_row`, `tile_lines`, `bar_en`, `bar_slot` | `64, 9, 10, 1, 4` | `88` | `cmd_router` -> `tma_engine` |
+| `tma_complete_tx_t` | `bar_slot`, `bytes` | `4, 17` | `21` | `tma_engine` -> `barrier_unit` |
 | `bar_router_req_t` | `op`, `wid`, `slot`, `arg` | `3, 3, 4, 24` | `34` | `cmd_router` -> `barrier_unit` |
 | `bar_router_rsp_t` | `legal`, `park_warp`, `status` | `1, 1, 32` | `34` | `barrier_unit` -> `cmd_router` |
-| `dxa_l2_rd_req_t` | `line_addr`, `burst_tag` | `58, 3` | `61` | `dxa_engine` -> `l2_cache` |
-| `dxa_l2_rd_rsp_t` | `burst_tag`, `data`, `err` | `3, 512, 1` | `516` | `l2_cache` -> `dxa_engine` |
+| `tma_l2_rd_req_t` | `line_addr`, `burst_tag` | `58, 3` | `61` | `tma_engine` -> `l2_cache` |
+| `tma_l2_rd_rsp_t` | `burst_tag`, `data`, `err` | `3, 512, 1` | `516` | `l2_cache` -> `tma_engine` |
 | `l1d_l2_rd_req_t` | `line_addr` | `58` | `58` | `l1d_cache` -> `l2_cache` |
 | `l1d_l2_rd_rsp_t` | `data`, `err` | `512, 1` | `513` | `l2_cache` -> `l1d_cache` |
 | `l1d_l2_wr_req_t` | `line_addr`, `wdata`, `wstrb` | `58, 512, 64` | `634` | `l1d_cache` -> `l2_cache` |
@@ -77,24 +77,24 @@ The OpenBPU4 modules follow one uniform clocking, handshake, and packing contrac
 3. **CTA lifecycle (`START_WARP` / `END_WARP` -> `cta_clear`):**
    - `START_WARP` launches `W = (rs1 <= 1) ? 1 : rs1` warps (`1..8`) when no CTA is active (`!cta_active_q`), initializing `SIMTMASK = 8'hFF` and assigning `THREAD_BASEID = 8 * wid` (`0..56`). A uniform `rs1 > 8` or nested `START_WARP` advances PC without allocating a CTA.
    - Before allocating a CTA, drain any pre-CTA FP instructions. A nested start never waits for peer FP traffic. A warp waits for its own live FP tags, including outstanding flag updates, before exit. The completion PC cannot declare idle with a pending FP result.
-   - Intermediate warps retiring via `END_WARP` deactivate independently. When the final active warp retires, `simt_core` asserts `cta_close_req` and keeps `cta_active_o` high through drain. Once all core async engines, fabrics and pending window/barrier waiters have drained, the command router registers `cta_clear` and `cta_close_ack` high for one cycle. On the next edge, the core samples both pulses, latches the CTA snapshot and clears TMEM `valid_q[3:0][511:0]`, DXA `dxa_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), all 16 barrier slots and 8 waiter entries.
+   - Intermediate warps retiring via `END_WARP` deactivate independently. When the final active warp retires, `simt_core` asserts `cta_close_req` and keeps `cta_active_o` high through drain. Once all core async engines, fabrics and pending window/barrier waiters have drained, the command router registers `cta_clear` and `cta_close_ack` high for one cycle. On the next edge, the core samples both pulses, latches the CTA snapshot and clears TMEM `valid_q[3:0][511:0]`, TMA `tma_desc_valid_q[7:0]`, commit tracker masks (`occupied_q`, `uncommitted_mask_q`), all 16 barrier slots and 8 waiter entries.
 
 <a id="memory-map"></a>
 
 ### 64-bit physical memory map and pre-translation range checks
 
-Every core operates on a unified 64-bit physical address space across instruction fetch, `LSU`, `DXA`, and Cluster `L2`:
+Every core operates on a unified 64-bit physical address space across instruction fetch, `LSU`, `TMA`, and Cluster `L2`:
 
 | Physical byte range (exclusive end) | Size | Target resource and address translation |
 | --- | ---: | --- |
-| `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)` | `64 KiB` | Per-core uncached 32-bank SMEM (`off[15:0] = paddr[15:0]`), arbitrated `TC > DXA > LSU`. |
+| `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)` | `64 KiB` | Per-core uncached 32-bank SMEM (`off[15:0] = paddr[15:0]`), arbitrated `TC > TMA > LSU`. |
 | `[0x0000_0000_8000_0000, 0x0000_0000_8000_8000)` | `32 KiB` | Per-core preloaded `openbpu4_iram` (`0x8000_0000` reset vector; zero AXI4 instruction refills). |
-| `[0x0000_0001_0000_0000, 0x0000_0001_0000_0000 + ddr_bytes_i)` | Up to `4 GiB` | Shared global DDR via private `16 KiB` L1D, pipelined `DXA`, and Cluster `L2`: `axi_addr = data_buffer_i + (paddr - 64'h0000_0001_0000_0000)`. |
+| `[0x0000_0001_0000_0000, 0x0000_0001_0000_0000 + ddr_bytes_i)` | Up to `4 GiB` | Shared global DDR via private `16 KiB` L1D, pipelined `TMA`, and Cluster `L2`: `axi_addr = data_buffer_i + (paddr - 64'h0000_0001_0000_0000)`. |
 
 - **Pre-translation 64-bit byte-span checks (65-bit overflow-free arithmetic):**
   - **Instruction fetch:** Every instruction fetch `[pc, pc + 4)` must satisfy `(pc >= 64'h8000_0000) && ({1'b0, pc} + 65'd4 <= 65'h0_0000_8000_8000)`. Any out-of-range fetch faults (`ERR_FETCH_OOB`) without wrap or AXI access.
   - **`LSU` loads/stores:** For every active lane (`SIMTMASK[i] == 1`), compute `end_paddr = {1'b0, lane_paddr} + (65'd1 << size)` before aperture routing. Every active lane must lie completely inside SMEM (`[0x0800_0000, 0x0801_0000)`) or DDR (`[0x1_0000_0000, 0x1_0000_0000 + ddr_bytes_i)`), and all active lanes within one instruction must target the same aperture. Cross-aperture lanes, unexpected MMIO addresses, or out-of-range spans fault in ascending lane order (`0..7`) with `ERR_LSU_OOB` / `ERR_MMIO` without issuing to SMEM or L1D.
-  - **`DXA` descriptors/issues:** `openbpu4_cmd_router` checks `[global_base, global_base + (total_bursts << 6))` against `[0x1_0000_0000, 0x1_0000_0000 + ddr_bytes_i)` in `65`-bit arithmetic on `DXA_DESC` and overflow-free `(elem_coord << elem_log2)` + burst bounds on `DXA_ISSUE_1D`, rejecting illegal transfers with `UINT32_MAX`.
+  - **`TMA` descriptors/issues:** `openbpu4_cmd_router` checks `[global_base, global_base + (total_bursts << 6))` against `[0x1_0000_0000, 0x1_0000_0000 + ddr_bytes_i)` in `65`-bit arithmetic on `TMA_DESC` and overflow-free `(elem_coord << elem_log2)` + burst bounds on `TMA_ISSUE_1D`, rejecting illegal transfers with `UINT32_MAX`.
 
 <a id="core-boundary"></a>
 
@@ -119,10 +119,10 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
    - Legacy `MAT4X4` (`opcode = 0x2b`) traps as illegal instruction (`mcause = 2` -> `ERR_ILLEGAL_INSTR`).
 3. **`openbpu4_l1d_cache` (`16 KiB` `WT-WNA`):** Connects `simt_core`'s DDR `LSU` port to `openbpu4_l2_cache` (`l1d_l2_rd_*`, `l1d_l2_wr_*`) and accepts `FENCE.GMEM` triggers from `openbpu4_cmd_router`.
 4. **`openbpu4_async_subsystem_top` (core-local async subsystem grouping):** Instantiates and interconnects the core-local asynchronous engines and fabrics:
-   - [openbpu4_cmd_router](openbpu4_cmd_router.md) <-> `simt_core`, [openbpu4_tc_mma_engine](../tensor_core/openbpu4_tc_mma_engine.md), [openbpu4_tc_commit_tracker](../tensor_core/openbpu4_tc_commit_tracker.md), [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md), [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md), [openbpu4_dxa_engine](../dxa/openbpu4_dxa_engine.md), [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md), [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md), and [openbpu4_l1d_cache](../cache/openbpu4_l1d_cache.md).
-   - Connects [openbpu4_tc_dot_array](../tensor_core/openbpu4_tc_dot_array.md) (`#(DOT_P)`) to `openbpu4_tc_mma_engine`, tying `idx_fp4_beat_valid = 1'b0` when disabled. The [enabled subsystem](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#enable-idx-delta) adds per-core read tags, a full-row SMEM client, K64 source tags and one phase lock. Native retirement uses `native_empty_o`. CTA close needs combined emptiness and complete IDX drain.
+   - [openbpu4_cmd_router](openbpu4_cmd_router.md) <-> `simt_core`, [openbpu4_tc_mma_engine](../tensor_core/openbpu4_tc_mma_engine.md), [openbpu4_tc_commit_tracker](../tensor_core/openbpu4_tc_commit_tracker.md), [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md), [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md), [openbpu4_tma_engine](../tma/openbpu4_tma_engine.md), [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md), [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md), and [openbpu4_l1d_cache](../cache/openbpu4_l1d_cache.md).
+   - Connects [openbpu4_tc_dot_array](../tensor_core/openbpu4_tc_dot_array.md) (`#(DOT_P)`) to `openbpu4_tc_mma_engine`, tying `idx_fp4_beat_valid = 1'b0` when disabled. The [revision 1 subsystem](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#enable-idx-delta) adds per-core read tags, a full-row SMEM client, K64 source tags and one phase lock. Native retirement uses `native_empty_o`. CTA close needs combined emptiness and complete IDX drain.
    - Maintains the sole authoritative `2,048`-bit `valid_q` bitmap inside [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md#valid-bitmap) (`valid_map_o`), updated synchronously on `mma_cmd.fire` (`mma_valid_set_en` from `openbpu4_cmd_router`) and `e_st_ack` (`win_st16_valid_set_en` from `openbpu4_tmem_window`), and distributes `cta_clear` across all CTA-scoped state.
-   - For each of the 16 barrier slots, route the DXA engine's unsigned 13-bit `dxa_pending_lines_o` and the barrier's signed 25-bit `bar_tx_bytes_o` to the router. Connect DXA's nonzero reservation bits to the barrier. The tracker supplies 4-bit `commit_slot_count` per slot to the barrier, which exports `bar_can_arrive_o` to the router. These admission checks use pre-edge state.
+   - For each of the 16 barrier slots, route the TMA engine's unsigned 13-bit `tma_pending_lines_o` and the barrier's signed 25-bit `bar_tx_bytes_o` to the router. Connect TMA's nonzero reservation bits to the barrier. The tracker supplies 4-bit `commit_slot_count` per slot to the barrier, which exports `bar_can_arrive_o` to the router. These admission checks use pre-edge state.
 
 <a id="u250-wrapper"></a>
 
@@ -135,20 +135,20 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
    - Pulse `launch_clear_i` once on acceptance. Clear `cluster_done_o`, fault latches, CTA counts, snapshots and cumulative counters. Forward the pulse to [L2](../cache/openbpu4_l2_cache.md#run-control) to invalidate all lines before any preload or core request, including when the host rewrites the same buffer. A normal `cta_clear` leaves L2 and run totals intact. SIM uses the same launch sequence.
    - Hold cores in synchronous reset during preload. The wrapper owns the external read channels until it has copied all `512 × 64 B` from `code_buffer` into every I-RAM and `preload_drained_i` is high. For a simple preload implementation, allow one outstanding read, write eight `64`-bit words per successful beat and issue the next read only after those writes. On a bad response stop preload, report the error, discard the beat and keep cores reset. On success switch the master to L2 and assert `core_run_en_i` so cores boot together at `0x8000_0000`.
 2. **First fault and abort.**
-   - Cluster top latches the first fault once. For simultaneous events choose preload error first, then a core fault (lowest core ID, then SIMT before IDX), then L2 read before write, then timeout. Core codes are `ERR_FETCH_OOB = 1`, `ERR_LSU_OOB = 2`, `ERR_MMIO = 3` and `ERR_ILLEGAL_INSTR = 4`. Record the core ID and offending PC or lane address. A live IDX numeric fault uses `ERR_IDX_DATA = 8`, the descriptor address `0x0800_ff80` and the [fault record](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#fault-priority). For preload and L2 use core ID zero, `ERR_AXI_RD_ERR = 5` or `ERR_AXI_WR_ERR = 6` and the preload device address or L2 physical line address. An invalid DXA command returns status locally without raising a cluster fault.
+   - Cluster top latches the first fault once. For simultaneous events choose preload error first, then a core fault (lowest core ID, then SIMT before IDX), then L2 read before write, then timeout. Core codes are `ERR_FETCH_OOB = 1`, `ERR_LSU_OOB = 2`, `ERR_MMIO = 3` and `ERR_ILLEGAL_INSTR = 4`. Record the core ID and offending PC or lane address. A live IDX numeric fault uses `ERR_IDX_DATA = 8`, the descriptor address `0x0800_ff80` and the [fault record](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#fault-priority). For preload and L2 use core ID zero, `ERR_AXI_RD_ERR = 5` or `ERR_AXI_WR_ERR = 6` and the preload device address or L2 physical line address. An invalid TMA command returns status locally without raising a cluster fault.
    - Count execution edges from the first `core_run_en_i` edge as one. If `timeout_cycles_i = N > 0` and normal completion is still false on edge `N`, latch `ERR_TIMEOUT = 7` with ID and address zero. Normal completion on the deadline wins over timeout. Any other fault on that edge wins over normal completion.
    - At detection edge `e` reduce raw fault presence independently of the priority encoder. Assert `abort_run` and L2 `abort_i` on `e` and through failed drain. Block new core-to-L2 transfers, SIMT RF writes, SMEM writes, counter increments and CTA publication on `e`. Keep same-edge cancellation local to SMEM and, when enabled, the IDX leaves, command router and barrier lock. Raw numeric fault data and native K64 priority remain observable to fault selection.
    - Drive distributed `core_rst_n` from platform reset, launch control and the registered first error. On `e+1` reset the SIMT tag pool, pending FP requests and returns, multiply reservation, parked waits, writebacks, engines, fabrics and L1D. Any internal native update on `e` is discarded before the next launch. Retain first-error metadata and the counter prefix outside local reset. No synthetic `END_WARP`, CTA release or barrier arrival is needed.
    - Keep the L2 master and response paths live. Finish every accepted L2 transaction, including stalled requests and partially transferred `AW`/`W` pairs, through `R` or `B`. L2 discards core replies during abort. Its error detection is independent of `abort_i`. The host must treat output from a failed run as invalid because accepted writes can still reach DDR.
 3. **Synthesizable E14 performance counter ports**
    - Each core counts events throughout a launch in `perf_counters_o`. The per-CTA bank counts from the first edge after a successful `START_WARP` allocation through the edge that samples `cta_clear`, including the drain and release events. On that edge, publish the completed bank in `per_cta_snapshot_o` before clearing the accumulator. Hold the snapshot until the next release or launch clear. A `FENCE.GMEM` accepted between CTAs increments only the run total. The cumulative MMA-to-store interval sums the intervals measured within CTAs.
-   - Check the [image capability](../../../andante-openbpu4/supported_instructions.md#capability-and-instruction) before selecting the descriptor format. AXI4-Lite exposes these counters alongside the `openbpu4_l2_cache` counters.
+   - Check the [current image capability](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#csr-map) before selecting a binary. The [proposed SRAM-CIM launch fields](../../../andante-openbpu4/supported_instructions.md#capability-and-instruction) require a new wrapper. AXI4-Lite exposes these counters alongside the `openbpu4_l2_cache` counters.
      - Per-core `cta_release_cnt[c]`, engine idle bits, and L1D/L2/AXI drain flags
-     - Cluster L2 `l2_hit_cnt`, `l2_miss_cnt`, `l2_dxa_hit_cnt`, `l2_l1d_hit_cnt`
-     - DXA commands, `64 B` bursts, and `128 B` SMEM line writes
+     - Cluster L2 `l2_hit_cnt`, `l2_miss_cnt`, `l2_tma_hit_cnt`, `l2_l1d_hit_cnt`
+     - TMA commands, `64 B` bursts, and `128 B` SMEM line writes
      - Accepted dot-pair beats (`K64` vs `K16`) and acknowledged `128`-bit TMEM D words
      - Barrier flips, `MMA_COMMIT`, `ARRIVE_EXPECT_TX` bytes, `PHASE_WAIT`, `PHASE_TEST` polls and SMEM and GMEM fences
-     - Concurrent `DXA+MMA` and `MMA+Window` overlap cycles, first-`MMA`-to-last-store elapsed cycles, and reset-release-to-DDR-drain cycle count.
+     - Concurrent `TMA+MMA` and `MMA+Window` overlap cycles, first-`MMA`-to-last-store elapsed cycles, and reset-release-to-DDR-drain cycle count.
 4. **Completion and restart.**
    - Both paths require `preload_drained_i`, every `l1d_drained_o`, `l2_drained_o` and no outstanding AXI4 work, including held requests and pending responses. The wrapper reports `ap_done` on the rising transition of `cluster_done_o`. Hold the result and run status until the next accepted launch.
    - **Success** requires execution to have started, no fault, all cores at the completion loop (`0x8000_4000`) with no active CTA, idle engines and fabrics, and `cta_release_cnt[c] == expected_ctas_per_core_i` on every core when the target is nonzero.
@@ -178,7 +178,7 @@ All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` docume
 | `simt` | [openbpu4_simt_fpu, issue scoreboard and writeback](../simt/openbpu4_simt_fpu.md) |
 | `smem` | [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md) |
 | `cache` | [openbpu4_l1d_cache](../cache/openbpu4_l1d_cache.md), [openbpu4_l2_cache](../cache/openbpu4_l2_cache.md) |
-| `dxa` | [openbpu4_dxa_engine](../dxa/openbpu4_dxa_engine.md) |
+| `tma` | [openbpu4_tma_engine](../tma/openbpu4_tma_engine.md) |
 | `tmem` | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md), [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) |
 | `tensor_core` | [openbpu4_tc_mma_engine](../tensor_core/openbpu4_tc_mma_engine.md), [openbpu4_tc_dot_array](../tensor_core/openbpu4_tc_dot_array.md), [openbpu4_tc_commit_tracker](../tensor_core/openbpu4_tc_commit_tracker.md) |
 | `barrier` | [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md) |
@@ -188,7 +188,7 @@ All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` docume
 | Subsystem | Allegro RTL specification | OpenBPU4 use |
 | --- | --- | --- |
 | `base` | [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked_sram.md) | `32`-bank `SMEM` (`32 × 512 × 32b`) and `16`-bank `TMEM` (`16 × 256 × 128b`). |
-| `base` | [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | `8`-entry DXA snapshot FIFO (`88b`) and depth-2 D writeback FIFO (`1,036b`). C uses directly writable bank slots. |
+| `base` | [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | `8`-entry TMA snapshot FIFO (`88b`) and depth-2 D writeback FIFO (`1,036b`). C uses directly writable bank slots. |
 | `base` | [blackwell_pipeline_reg](../../../allegro/rtl_specs/base/blackwell_pipeline_reg.md) | Elastic pipeline stages across `F16`/`FP4` dot datapaths and fabric skid stages. |
 | `dot` | [blackwell_f16tf32_dot](../../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` per-core `5`-stage wide `K16` (`BF16`/`FP16`) pipelines. |
 | `dot` | [blackwell_fp4_dot](../../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` per-core `5`-stage `MXFP4 K64` pipelines (`2x` `UE8M0` scale replication). |

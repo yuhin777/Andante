@@ -1,35 +1,8 @@
 # openbpu4_idx_select
 
-## Revision 2
-
-Use the [five fixed SMEM regions](../supported_instructions.md#local-storage) and [service budget](../analysis.md#merge-service). Replace revision 1's W and rank SRAMs, 256-entry closure rule and export interface. Keep one scalar digit update or one compaction decision per active edge. The only private bulk storage here is five 128 B line registers. Keep valid counts, run metadata, pending transaction, 16 counters, threshold, skip and packing state separately.
-
-### Reservation and closure
-
-- Each physical run has states `free → filling → sealed → merging → free`. Alternate runs in order. Store a 19-bit first logical ID, a 12-bit length through 2,048, and the final flag. Use 20 bits for the exclusive next ID through 524,288. Retained count needs 12 bits. Candidate count, histogram, need, skip and inclusive source progress need **13 bits**, including 4,096 on an all-equal merge.
-- Reserve 1..16 contiguous positions on the same edge as group start. Guard capacity using the pre-edge run state, ingress occupancy and outstanding reservation. The first group in a run records its base. A reservation never crosses a 32-word line since all nonfinal groups have 16 live keys. Consume one reserved position per rank in order. An unfinished ingress register cannot be shared by two runs.
-- Flush each full line and any final partial line. Zero unused lanes and retain the valid length. Freeze the register until its write ACK, then reuse from the next edge. No new group starts while a flush is pending. Mark the run sealed on its final ACK, including an exactly full final run. Start its merge no earlier than the next edge. Continue reserving into a filling run while the other merges. If one is sealed and the other is merging, stall reservations until release. Earlier merges must make progress independently of future input.
-- Use one outstanding operation across all reads and writes. Choose a waiting ingress flush before a new merge transaction. Never withdraw a presented request on an ordinary stall. Hold its source register and tag from dispatch through grant g and the response at g+1. Capture that response exactly once. Four budgeted clocks per transaction cover dispatch, grant, response and transition. Count any additional delay. At scalar line boundaries suspend merge progress for ingress without losing a pending return, digit update, remaining tie count or packed output. A stalled operation cannot be preempted.
-
-### Threshold
-
-Let `w` be the old winner count, `b` the sealed length and `m=w+b`. Visit the w old ranks and b new ranks separately, in ascending logical order, masking unused lanes by each source's length. If `m≤k` keep all valid items, still completing final padding. Otherwise set `need=k` and start with zero bins and an empty prefix.
-
-1. Scan eight four-bit digits from most to least significant. Read one rank line, then issue one valid position per clock. Register the prefix match and digit before incrementing its bin. Handle a continuous stream into the same bin at II 1. Drain all pending increments before walking. Use the chosen higher digits only.
-2. Walk bins 15 through 0, one per edge. Subtract counts strictly smaller than the residual need until the first covering bin. Latch its digit, count and residual, freeze that choice and finish clearing all bins. The chosen prefix is visible on the next pass. At the final walk the prefix is the cutoff and `skip=count−need`.
-3. All scores strictly above the cutoff survive. Skip the first `skip` equal ranks, then retain every later equal. With k=2,048 and a prefix of 4,096 equal candidates, select IDs 2,048..4,095.
-
-### Stable writeback and terminal ACK
-
-Read the old rank and ID lines into their two source registers before any overwrite. For run entries generate IDs from base plus ordinal. Issue scalar comparisons in order, advance `skip` only for a discarded equal, and append the survivor to the two output lines. Keep the comparison and count stages separate. Freeze the next candidate at a flush if the pack register is unavailable. Each full pair writes ranks then IDs in the same destination order. Require both ACKs before reuse. A destination line never overtakes its captured source because compaction only removes entries. Test this even if the packed line becomes full in the middle of a later source line.
-
-Commit the new length `min(m,k)` only after the entire source walk and its writes. A nonfinal run has 2,048 entries and leaves exactly k winners. Its ranks and IDs remain private to the job. On a final run omit rank stores, fill unused ID positions through k with −1 and keep the last ID line in its output register. The empty job synthesizes the same padding without a run. Final ID rows are 0..15 or 0..63 relative to the destination. Do not write the rest of a small slot.
-
-**The last line may fill early.** If IDs 0..2,047 all outrank the second run, the last line fills before examining any incoming rank. Keep it frozen, continue consuming and checking the discarded suffix, require zero residual skip and exactly the expected number of survivors, then drain earlier requests. Never wait for the held line to retire in order to finish the source walk. Mark only this deferred write as terminal. Its ACK releases the last run and returns completion to [control](openbpu4_idx_ctrl.md#revision-2). A previous write to that same address cannot publish. On cancellation discard line valids, reservations, locks and counts without publishing. Clear or reinitialize bins before a new job.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 

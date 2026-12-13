@@ -58,8 +58,8 @@ module openbpu4_u250_wrapper
   // per core (32 bits), 30: timeout_cycles. Writes while busy return SLVERR.
   // 38: first_err[3:0], core_id[8]. 3c: cores_idle[1:0], L1D drained[9:8],
   // L2 drained[16], preload drained[17]. 40: err_addr, 48: elapsed_cycles.
-  // 50/54/58/5c: L2 hits, primary misses, DXA hits, L1D hits. 60: total CTAs.
-  // 64: core 0/1 scheduler, MMA, DXA, barrier and window idle in bits 4:0/12:8.
+  // 50/54/58/5c: L2 hits, primary misses, TMA hits, L1D hits. 60: total CTAs.
+  // 64: core 0/1 scheduler, MMA, TMA, barrier and window idle in bits 4:0/12:8.
   // 100/200: core 0/1 run counters, +80: last CTA. Each bank contains
   // core_perf_t, least significant word first, starting with cta_releases.
   localparam int PerfWords = $bits(core_perf_t) / 32;
@@ -83,7 +83,7 @@ module openbpu4_u250_wrapper
   logic [3:0] first_err;
   logic err_core;
   logic [63:0] err_addr, elapsed;
-  logic [31:0] hits, misses, dxa_hits, l1d_hits;
+  logic [31:0] hits, misses, tma_hits, l1d_hits;
   logic [1:0] cores_idle, l1d_drained;
   logic l2_drained;
   core_perf_t [1:0] totals, snapshots;
@@ -209,7 +209,7 @@ module openbpu4_u250_wrapper
       12'h04c: read_data = elapsed[63:32];
       12'h050: read_data = hits;
       12'h054: read_data = misses;
-      12'h058: read_data = dxa_hits;
+      12'h058: read_data = tma_hits;
       12'h05c: read_data = l1d_hits;
       12'h060: read_data = totals[0].cta_releases + totals[1].cta_releases;
       12'h064: read_data = {ENABLE_IDX, 18'b0, engines_idle[1], 3'b0, engines_idle[0]};
@@ -314,7 +314,7 @@ module openbpu4_u250_wrapper
     .m_axi_wstrb, .m_axi_wlast, .m_axi_bvalid, .m_axi_bready, .m_axi_bid, .m_axi_bresp,
     .cluster_done_o(done), .first_err_o(first_err), .err_core_id_o(err_core),
     .err_addr_o(err_addr), .perf_counters_o(totals), .per_cta_snapshot_o(snapshots),
-    .l2_hit_cnt_o(hits), .l2_miss_cnt_o(misses), .l2_dxa_hit_cnt_o(dxa_hits),
+    .l2_hit_cnt_o(hits), .l2_miss_cnt_o(misses), .l2_tma_hit_cnt_o(tma_hits),
     .l2_l1d_hit_cnt_o(l1d_hits), .elapsed_cycles_o(elapsed), .cores_idle_o(cores_idle),
     .engines_idle_o(engines_idle),
     .l1d_drained_o(l1d_drained), .l2_drained_o(l2_drained)

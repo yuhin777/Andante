@@ -1,16 +1,8 @@
 # openbpu4_idx_issue
 
-## Revision 2
-
-Retain the [registered read schedule](#sram-read-schedule), ping-pong latches, native arbitration, low partials and high-bank credit. Fetch transposes Q into the same internal addresses. Register `last_chunk=(H/DOT_P)−1` on job initialization and distribute the **same** five-bit value to reduction. The four possibilities are 7, 15, 15 and 31 for (H,P)=(32,4),(32,2),(64,4),(64,2). Replace every fixed test for the last chunk, including the beat-30 key prefetch, odd-beat Q reads, retirement, assertions and counters. Widen the chunk before adding one for any comparison with 32.
-
-Use `v=c*DOT_P+p` and `t=beat mod 16`. Every new group begins at chunk zero. An admitted full group issues `32H/DOT_P` beats even on a partial final block. Mask `t≥live` on both halves, substitute zero values and neutral scales, and suppress its faults and rank. Count `2H*live` useful K64 lanes. The grant for each low beat reserves a distinct partial for t and p. The grant for high t=0 reserves the high bank and weights. Keep the five-stage return path advancing across native priority stalls. A following low write cannot overwrite a low partial before that key's high operand has been captured.
-
-For start S, startup edges 0..9 below begin at S+1. Issue at S+11 at the earliest. Assert that every high fire has the matching registered low result, and that no masked key or head beyond H can contribute. Preserve [live fault priority](#live-fault-checks), including on cancellation.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 

@@ -1,26 +1,8 @@
 # openbpu4_idx_top
 
-## Revision 2
-
-This section and the revision 2 sections of its children specify the [five-profile target](../proposal.md). Preserve the current [native integration](#enable-idx-delta), including the enabled submit decode, the barrier lock, SMEM/L2 arbitration, five-edge dot return, reset, first fault, cancellation and cluster drain. No RTL build currently exposes the [revision 2 capability](../supported_instructions.md#capability-and-instruction).
-
-| Owner | New or retained contract |
-| --- | --- |
-| [Control](openbpu4_idx_ctrl.md#revision-2) | Snapshot one descriptor, validate two spans, lock one phase, sequence groups and identify the sole terminal ACK. |
-| [Fetch](openbpu4_idx_fetch.md#revision-2) | Two input cursors. Preserve four read tags and 106 words of private operand storage. |
-| [Issue](openbpu4_idx_issue.md#revision-2) | Derive last chunk from H and P. Use the same low feedback and high bank reservations. |
-| [Reduce](openbpu4_idx_reduce.md#revision-2) | End at the same chunk as issue. Keep the registered FP32 cadence and output up to 16 ordered ranks per group. |
-| [Select](openbpu4_idx_select.md#revision-2) | Eliminate both private selector SRAMs. Use five SMEM regions via the existing read and write channels, only one transaction outstanding across both. |
-
-Distribute the accepted immutable fields `{H64,k2048,V[19:0],G[15:0],Q_line[57:0],K_line[57:0]}` (154 bits). Register the two shape flags locally. A group retains `{group[15:0],slot,live[4:0]}`. Preserve the opaque 17-bit dot tag and the full 57-bit fault record. Carry `last_group` with the reservation, derived from the widened group count. No downstream consumer may infer the job shape from current SMEM or an advancing fetch cursor.
-
-The controller uses the row client during probe. The selector owns that client from successful start through publication. Keep the existing 9-bit read address and 9+1,024-bit write path. Route responses only to the outstanding owner, irrespective of current state transitions. Suppress publication on abort. A selector that has consumed all its source ranks can still own an outstanding write. Include its line buffers, pending grant, response, tail and both run states in drain. A release on e is first usable at e+1.
-
-**Instrumentation.** Keep the [host counter locations](#csr-map) and launch/CTA lifetimes. In a revision 2 image count all accepted IDX SMEM writes and ACKs including scratch, each sealed run retired in the former CSA region count, and `min(V,k)` winners once on publication. Widen the winner increment to 12 bits before adding to the 64-bit totals. Use closure and merge timestamps for the final run, and last ID grant and ACK for publication. Count one arrival at that ACK. Keep `ts_barrier_wake` zero unless a parked waiter actually wakes. Keep SMEM read counts local or trace-only. Compare `(36 or 72) + 17G` input lines only on nonempty jobs. Capture transaction kinds and stall reasons in verification traces. Keep trace-only signals out of the synthesis budget.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 
@@ -50,7 +32,7 @@ See the [architecture](https://github.com/yuhin777/Andante/blob/905e720f98ff46be
 | `idx_drained_o` | Output | `1` bit | [Command router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#drain-control) | Level asserted when zero probe, active job, L2 tag/reply, Operand SRAM read, dot beat, reduction, CSA merge, or unacknowledged SMEM op is active. |
 | `idx_arrive_valid` | Output | `1` bit | [Barrier unit](../../openbpu4/rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | `1`-cycle non-stalling arrival pulse (`1` arrival, `0` bytes) on the exact final export SMEM ACK edge `e_ack = g + 1`. |
 | `idx_arrive_slot` | Output | `4` bits | [Barrier unit](../../openbpu4/rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation) | Locked target barrier slot (`0..15`), valid alongside `idx_arrive_valid`. |
-| `idx_smem_rd_req` | Output | `9` bits (`valid`/`ready`) | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) | Aligned `128 B` SMEM row request (`row = 9'd511` for `[0xff80, 0x10000)` descriptor); transfers on `idx_smem_rd_req.fire` (`TC > DXA > IDX > LSU`). |
+| `idx_smem_rd_req` | Output | `9` bits (`valid`/`ready`) | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) | Aligned `128 B` SMEM row request (`row = 9'd511` for `[0xff80, 0x10000)` descriptor); transfers on `idx_smem_rd_req.fire` (`TC > TMA > IDX > LSU`). |
 | `idx_smem_rd_rsp_valid`, `idx_smem_rd_rsp` | Input | `1` bit, `1,024` bits | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#smem-types) | Non-stalling registered `1,024`-bit SMEM line return at `g + 1` after `idx_smem_rd_req.fire` on `g` (bank `0` in `[31:0]`..bank `31` in `[1023:992]`). |
 | `idx_smem_wr` | Output | [idx_smem_wr_req_t](#idx-types) (`1,033` bits, `valid`/`ready`) | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) | Aligned `128 B` result row write (`{row:9, data:1024}`) targeting `0xe000 + 0x800*dest`; mutually exclusive with `idx_smem_rd_req`. |
 | `idx_smem_wr_ack_valid` | Input | `1` bit | [SMEM fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md#arbitration) | Registered `1`-cycle commit ACK at `g + 1` after `idx_smem_wr.fire` on `g`. Final row ACK is `e_ack`. |
@@ -69,7 +51,7 @@ See the [architecture](https://github.com/yuhin777/Andante/blob/905e720f98ff46be
 ```mermaid
 flowchart TB
     RTR["openbpu4_cmd_router (Visit 1/2, 14b probe)"] <-->|"idx_probe_req, idx_probe_done/ok, idx_start (9b), idx_probe_abort, idx_busy_o, idx_drained_o"| CTRL
-    SMEM["openbpu4_smem_fabric (TC > DXA > IDX > LSU)"] <-->|"idx_smem_rd_req (9b) / rsp (1024b), idx_smem_wr (1033b) / ack"| CTRL
+    SMEM["openbpu4_smem_fabric (TC > TMA > IDX > LSU)"] <-->|"idx_smem_rd_req (9b) / rsp (1024b), idx_smem_wr (1033b) / ack"| CTRL
     CTRL -->|"idx_arrive_valid, idx_arrive_slot (4b) on e_ack"| BAR["openbpu4_barrier_unit (idx_claimable, bar_parity, idx_locked)"]
     CTRL -->|"idx_err_valid_o (code 8), idx_fault_info_o (57b)"| CLU["openbpu4_core_top / openbpu4_cluster_top"]
 
@@ -199,10 +181,10 @@ Add three 16-bit outputs to [barrier_unit](../../../rtl/openbpu4/baseline/openbp
 idx_claimable_o[s] = ENABLE_IDX && slot_q[s].valid &&
     slot_q[s].initial_count == 8'd1 && slot_q[s].remaining == 8'd1 &&
     slot_q[s].balance == 25'sd0 && commit_slot_count_i[s] == 0 &&
-    !dxa_bar_slot_busy_i[s] && !waiter[s] && !idx_locked_o[s]
+    !tma_bar_slot_busy_i[s] && !waiter[s] && !idx_locked_o[s]
 ```
 
-A delivering commit, final bound DXA ACK or waking waiter still occupies its slot for this check. On admission set the lock. While locked, including the release edge, reject `Init`, `ExpectTx` and `Arrive` via the barrier's `legal` check. Mask `bar_can_arrive_o` for `Commit`. In router `Issue`, retain descriptor, span and signed 26-bit balance checks and add `!idx_locked_i[slot]` **inside** the bound branch (`rs1[23]`, slot `rs1[22:19]`). These are dynamic rejections, even when the corresponding FIFO is full. An unbound transfer is independent.
+A delivering commit, final bound TMA ACK or waking waiter still occupies its slot for this check. On admission set the lock. While locked, including the release edge, reject `Init`, `ExpectTx` and `Arrive` via the barrier's `legal` check. Mask `bar_can_arrive_o` for `Commit`. In router `Issue`, retain descriptor, span and signed 26-bit balance checks and add `!idx_locked_i[slot]` **inside** the bound branch (`rs1[23]`, slot `rs1[22:19]`). These are dynamic rejections, even when the corresponding FIFO is full. An unbound transfer is independent.
 
 At `e_ack` add one decrement to the existing `slot_d.remaining` equation only for `idx_arrive_valid && idx_arrive_slot==s`. Leave credit, debit and other slots' deliveries intact. Assert no native debit or commit delivery to this slot and no applied `Init`, `ExpectTx` or `Arrive` (`bar_router_req_valid && legal && target == s && op <= 3'd2`). A presented mutation is allowed and must fail with no native state update. Reload one, flip parity, count the flip and clear the lock on this edge. The lock and busy become available at `e_ack+1`. Preserve the baseline observation split.
 
@@ -212,22 +194,22 @@ At `e_ack` add one decrement to the existing `slot_d.remaining` equation only fo
 | `PHASE_WAIT(b)` / `PHASE_WAIT(!b)` | Compare `slot_d`. Return 1 and pass / return 1 and park for the next flip, subject to the existing waiter legality check. |
 | Previously parked waiter on this slot | Wake on this edge, clear its waiting bit for the next edge. Pulse `idx_waiter_wake_o` once for one or more such waiters. A passing new wait alone produces no pulse. |
 
-Include `!(|idx_locked_o)` in `bar_drained_o`. The probe excludes a concurrent start from teardown and the lock covers arrival. Assert both exclusions explicitly on `cta_clear`, together with the existing waiter, commit, DXA and balance invariants. Clear locks on local reset or CTA clear.
+Include `!(|idx_locked_o)` in `bar_drained_o`. The probe excludes a concurrent start from teardown and the lock covers arrival. Assert both exclusions explicitly on `cta_clear`, together with the existing waiter, commit, TMA and balance invariants. Clear locks on local reset or CTA clear.
 
 #### SMEM, LSU replay and atomics
 
-Keep [smem_fabric](../../../rtl/openbpu4/baseline/openbpu4_smem_fabric.sv) at 32 banks of 512 words with one read and one write per bank. Keep `tc_fire` (9-bit line and 5-bit tag, always ready) and `dxa_fire` (9-bit row, 2-bit tag, 1,024-bit data) unchanged. DXA yields only to a TC read of its own row. Add one mutually exclusive IDX read or write.
+Keep [smem_fabric](../../../rtl/openbpu4/baseline/openbpu4_smem_fabric.sv) at 32 banks of 512 words with one read and one write per bank. Keep `tc_fire` (9-bit line and 5-bit tag, always ready) and `tma_fire` (9-bit row, 2-bit tag, 1,024-bit data) unchanged. TMA yields only to a TC read of its own row. Add one mutually exclusive IDX read or write.
 
 ```text
 idx_smem_rd_req_ready = ENABLE_IDX && !tc_fire &&
-                        !(dxa_fire && dxa_smem_wr_row == idx_smem_rd_req)
-idx_smem_wr_ready     = ENABLE_IDX && !dxa_fire &&
+                        !(tma_fire && tma_smem_wr_row == idx_smem_rd_req)
+idx_smem_wr_ready     = ENABLE_IDX && !tma_fire &&
                         !(tc_fire && tc_smem_rd_req.line == idx_smem_wr.row)
 ```
 
-Use grants throughout. For TC and DXA both offering row 7 and IDX writing row 448, TC and IDX transfer together. A DXA offer alone cannot block IDX. Resolve full-row ownership independently of LSU lane selection. Select full-row addresses, data and byte enables at the bank inputs. A full-row grant owns every bank in its direction. Defer an opposite-direction LSU lane on the same row. Replace both TC/DXA-specific lane guards with those combined grants and rows. Preserve `lsu_smem_req_ready = !replay && rsp_space`, lane-ordered overlapping stores, doubleword all-or-none grants, same-row load sharing, replay masks and first-stall capture of `fresh_rsp`. An accepted LSU request may grant no lanes yet.
+Use grants throughout. For TC and TMA both offering row 7 and IDX writing row 448, TC and IDX transfer together. A TMA offer alone cannot block IDX. Resolve full-row ownership independently of LSU lane selection. Select full-row addresses, data and byte enables at the bank inputs. A full-row grant owns every bank in its direction. Defer an opposite-direction LSU lane on the same row. Replace both TC/TMA-specific lane guards with those combined grants and rows. Preserve `lsu_smem_req_ready = !replay && rsp_space`, lane-ordered overlapping stores, doubleword all-or-none grants, same-row load sharing, replay masks and first-stall capture of `fresh_rsp`. An accepted LSU request may grant no lanes yet.
 
-At `g+1` use `read_q` directly with the registered IDX read valid, or return the registered write ACK. Never generate a TC tag, DXA ACK or LSU response for IDX. Clear both valids on local reset. Include them in `smem_drained_o`, leaving `smem_lsu_wr_drained_o` LSU-only. Route `idx_store_o = idx_smem_wr.fire` alongside `dxa_store_o` to the core. Include the new grant in the registered `invalidate_local_q` term for [LR/SC](../../../rtl/openbpu4/baseline/openbpu4_amo.sv), even for a different SMEM row. Keep the global invalidation path unchanged.
+At `g+1` use `read_q` directly with the registered IDX read valid, or return the registered write ACK. Never generate a TC tag, TMA ACK or LSU response for IDX. Clear both valids on local reset. Include them in `smem_drained_o`, leaving `smem_lsu_wr_drained_o` LSU-only. Route `idx_store_o = idx_smem_wr.fire` alongside `tma_store_o` to the core. Include the new grant in the registered `invalidate_local_q` term for [LR/SC](../../../rtl/openbpu4/baseline/openbpu4_amo.sv), even for a different SMEM row. Keep the global invalidation path unchanged.
 
 <a id="raw-arbitration"></a>
 
@@ -258,13 +240,13 @@ The engine still charges a D credit at the first native beat of a slice and retu
 
 #### L2 requests, return tags and drain
 
-Route independent `idx_rd_req_valid/ready`, `idx_rd_req`, `idx_rd_rsp_valid/ready` and `idx_rd_rsp` through async and core. In cluster and [l2_cache](../../../rtl/openbpu4/baseline/openbpu4_l2_cache.sv) use packed `[NUM_CORES-1:0]` vectors and payload arrays, one per core. Alias the 61/516-bit DXA shapes in the package. Keep separate tag spaces, four outstanding IDX reads and eight possible DXA burst tags per core. The 16 shared read IDs and 16 write IDs remain four bits each.
+Route independent `idx_rd_req_valid/ready`, `idx_rd_req`, `idx_rd_rsp_valid/ready` and `idx_rd_rsp` through async and core. In cluster and [l2_cache](../../../rtl/openbpu4/baseline/openbpu4_l2_cache.sv) use packed `[NUM_CORES-1:0]` vectors and payload arrays, one per core. Alias the 61/516-bit TMA shapes in the package. Keep separate tag spaces, four outstanding IDX reads and eight possible TMA burst tags per core. The 16 shared read IDs and 16 write IDs remain four bits each.
 
-- Use `Stride = ENABLE_IDX ? 4 : 3`, `Ports = Stride * NUM_CORES` and `PortW = $clog2(Ports)`. Map `Stride*c + {0,1,2}` to DXA read, L1D read and L1D write. Generate offset 3 for IDX reads only when enabled. Change request construction, all ready decodes, `port_idx`, tag read replicas, eligibility vectors and wrap logic together. Advance the cursor only on accept, wrapping explicitly at `Ports-1`. A ready returned MSHR takes the one shared grant before any new lookup.
-- Use `src[1:0]` (0 L1D, 1 DXA, 2 IDX, 3 illegal). A `dest_t` is five bits including its three-bit tag. In the disabled generate path the IDX source is unreachable. Keep the legacy L1D and DXA tag and valid timing. Update every `req_t` constructor, `miss_q[m].primary` and `secondary[c]`. Keep `primary_q[m]` and `secondary_q[m][c]` as separate pending bits. Preserve `miss_q[m].core` only for the primary. One secondary **per core** shares capacity across all sources, even for the primary core.
+- Use `Stride = ENABLE_IDX ? 4 : 3`, `Ports = Stride * NUM_CORES` and `PortW = $clog2(Ports)`. Map `Stride*c + {0,1,2}` to TMA read, L1D read and L1D write. Generate offset 3 for IDX reads only when enabled. Change request construction, all ready decodes, `port_idx`, tag read replicas, eligibility vectors and wrap logic together. Advance the cursor only on accept, wrapping explicitly at `Ports-1`. A ready returned MSHR takes the one shared grant before any new lookup.
+- Use `src[1:0]` (0 L1D, 1 TMA, 2 IDX, 3 illegal). A `dest_t` is five bits including its three-bit tag. In the disabled generate path the IDX source is unreachable. Keep the legacy L1D and TMA tag and valid timing. Update every `req_t` constructor, `miss_q[m].primary` and `secondary[c]`. Keep `primary_q[m]` and `secondary_q[m][c]` as separate pending bits. Preserve `miss_q[m].core` only for the primary. One secondary **per core** shares capacity across all sources, even for the primary core.
 - Compare the full 58-bit line against every `wr_live_q/wr_line_q` first. A B response releases a conflicting slot for the next edge. A resident hit needs source-specific reply space. Otherwise join a matching live miss only with `!returned_q[m] && !secondary_q[m][c]`. A join can coincide with its successful R handshake. A returned miss evicted while still live blocks a new miss for that line. Allocate only from pre-edge free IDs. A write waits for all same-line misses and writes. Preserve allocation-time victim selection, installation-time tree update and existing no-duplicate checks.
-- For each source use `space[c] = !valid_q[c] || rsp_ready[c]` in hit eligibility, `can_fill` and destination selection. An uninstalled return can always take an installation grant. Later grants require a deliverable destination. Take every ready destination, with primary priority only for the same `(core,src)`. Replace the single `reply_dest[c]` tag mux with independent DXA and IDX tag selects. A primary DXA tag 6 and secondary IDX tag 1 on core 0 must both return their own tags on the same fill. Two IDX tags on that core need two grants.
-- Use `idx_q`, `idx_sram_q`, `idx_tag_q` and `idx_data_q` like DXA. A hit granted at `g` uses `way_rdata[hit_way_q]` at `g+1`. Capture it on the first stalled edge before a later hit replaces it. For a fill granted at `g` latch `returned_data[fill_id]` directly for `g+1`. Return `err=0`. Preserve data/tag while stalled. A response transfer can free its register for a new enqueue on the **same** edge, with the new payload visible next edge. A fetch tag has no such bypass. Keep the MSHR and returned data through installation and all pending enqueues, even across eviction. Release the ID for the next edge after the final enqueue, independently of response consumption.
+- For each source use `space[c] = !valid_q[c] || rsp_ready[c]` in hit eligibility, `can_fill` and destination selection. An uninstalled return can always take an installation grant. Later grants require a deliverable destination. Take every ready destination, with primary priority only for the same `(core,src)`. Replace the single `reply_dest[c]` tag mux with independent TMA and IDX tag selects. A primary TMA tag 6 and secondary IDX tag 1 on core 0 must both return their own tags on the same fill. Two IDX tags on that core need two grants.
+- Use `idx_q`, `idx_sram_q`, `idx_tag_q` and `idx_data_q` like TMA. A hit granted at `g` uses `way_rdata[hit_way_q]` at `g+1`. Capture it on the first stalled edge before a later hit replaces it. For a fill granted at `g` latch `returned_data[fill_id]` directly for `g+1`. Return `err=0`. Preserve data/tag while stalled. A response transfer can free its register for a new enqueue on the **same** edge, with the new payload visible next edge. A fetch tag has no such bypass. Keep the MSHR and returned data through installation and all pending enqueues, even across eviction. Release the ID for the next edge after the final enqueue, independently of response consumption.
 - Extend `l2_drained_o` with `!(|idx_q)` and leave `l2_core_wr_drained_o` write-only. On abort `enabled` goes low immediately, suppressing accept, fill and internal reply valids. Clear response and primary/secondary pending bits. Release returned misses and those returning now. Keep **all** other accepted misses, including unsent ARs, through their R handshakes. Continue the held-AR cursor, independent AW/W halves at the write FIFO head, and per-ID B accounting. Keep AR/AW/W stability assertions active through abort. Extend abort and no-request-fire assertions to IDX. Platform reset and a drained launch invalidate the cache. CTA release does neither.
 
 #### Native paths that keep their interfaces
@@ -276,7 +258,7 @@ Preserve these boundaries in both builds. In particular, the new command, result
 | [IRAM](../../../rtl/openbpu4/baseline/openbpu4_iram.sv), [integer lane](../../../rtl/openbpu4/baseline/openbpu4_int_lane.sv), [divider](../../../rtl/openbpu4/baseline/openbpu4_divider.sv) and [SIMT FPU](../../../rtl/openbpu4/baseline/openbpu4_simt_fpu.sv) | Preload writes one of 4,096 64-bit words. A fetch selects a 32-bit half one edge later. Keep one-cycle shuffle and ALU results with retry on a write-port conflict. The registered integer partial products use the following fetch beat for X writeback, after any AMO pulse. Keep the integer divider independent. Preserve the warp FPU's eight live tags, registered request, tagged response and per-warp GPR/FPR hazards. Issue an active FP instruction only on `ready_o`. Accept a completed result on `done_o && accept_i`, retaining its record through that edge. Reset cancels outstanding tags. IDX arithmetic uses none of these ports or tags. |
 | [LSU decode](../../../rtl/openbpu4/baseline/openbpu4_lsu_decode.sv) and [two LSU ports](../../../rtl/openbpu4/baseline/openbpu4_lsu_port.sv) | Preserve all active-lane span and alignment checks, the 1,049-bit global request, 16-bit address narrowing per lane for the 665-bit SMEM request and 520-bit lane-group replies. Each aperture retains one request, one load owner and a held writeback. Allow replacement on the last accepted lane group if the request slot is free or transferring and no writeback is held. |
 | [L1D](../../../rtl/openbpu4/baseline/openbpu4_l1d_cache.sv) and AMO | Keep the 58-bit read, 513-bit reply, 634-bit write, one refill and four write-buffer slots. A pop can supply store capacity. Preserve the locked head, same-line checks and fence through L2 write drain and invalidation. IDX reads go directly to L2. Only the core's local reservation invalidation and memory-idle inputs change. |
-| [DXA](../../../rtl/openbpu4/baseline/openbpu4_dxa_engine.sv) | The eight-entry 88-bit issue FIFO can reuse a pop immediately. Allocate the four transfer records and four line slots from pre-edge free masks. Release a line on its SMEM write grant and the transfer record on its last tagged ACK. Only that ACK can debit a bound barrier. Keep both response sinks independent of IDX. |
+| [TMA](../../../rtl/openbpu4/baseline/openbpu4_tma_engine.sv) | The eight-entry 88-bit issue FIFO can reuse a pop immediately. Allocate the four transfer records and four line slots from pre-edge free masks. Release a line on its SMEM write grant and the transfer record on its last tagged ACK. Only that ACK can debit a bound barrier. Keep both response sinks independent of IDX. |
 | [TMEM fabric and return queues](../../../rtl/openbpu4/baseline/openbpu4_tmem_fabric.sv) | Per bank D writes precede window writes. Read priority is C, scale, A, window, skipping same-word conflicts. Grant at `g` returns 128-bit data at `g+2` or a write ACK at `g+3` with the original client tag. The integrated fixed path asserts ready sinks. Only `ENABLE_TEST_STALLS` adds reserved queues (3 reads, 16 ACKs, same-edge capacity reuse only for ACKs). Clear valid maps and pipeline ownership at reset or drained CTA clear. |
 | [TMEM window](../../../rtl/openbpu4/baseline/openbpu4_tmem_window.sv) | Keep the 21-bit command and FPR/GPR busy maps. ST16 sets validity at `ST_ACK && pending_d==0` including current ACKs. Completion may leave a held integer writeback. Accept the next command only in idle with no held writeback or clear. IDX never writes the map. |
 
@@ -286,13 +268,13 @@ Export router `idx_pending_o` from buffered IDX requests and `probe_valid_q`. Us
 
 | Owner | Additional enabled condition |
 | --- | --- |
-| Router `drained` | Require `!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i`. Retain all pending, held, parked, engine and fabric checks. `WAIT_MMA` uses only `!mma_any_live_i && !commit_any_live_i`, `WAIT_DXA` only `dxa_drained_i`. Neither custom fence waits for IDX. |
+| Router `drained` | Require `!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i`. Retain all pending, held, parked, engine and fabric checks. `WAIT_MMA` uses only `!mma_any_live_i && !commit_any_live_i`, `WAIT_TMA` only `tma_drained_i`. Neither custom fence waits for IDX. |
 | Async `async_idle_o` | Add `!idx_pending_o && idx_drained_o && dot_empty_o`. Preserve the four engine bit positions and core scheduler bit. The barrier bit reflects its extended drain. |
 | Async `memory_idle_o` | Require no presented IDX command (including `cmd_hold_q`), pending request, probe or job and all IDX memory work drained. Include presentation to prevent racing an AMO flush. Keep this predicate in local RV64 FENCE start, `lock_ready_o` and `release_o`. Preserve router GMEM fence precedence and cache-flush ownership. |
 
 The issuing warp waits for its own outstanding SIMT FP operations before `END_WARP`. By final close all FP records have retired. A status write targeting a nonzero GPR competes with FP integer results and other writers. A submit using an outstanding FP-to-integer destination as a source or destination waits through the accepting writeback edge. An unrelated FP operation may coexist with the submitted job. The native `LD16` and `ST16` hazard check covers live FP destinations in `f0..f15` as well as older windows.
 
-Pause must allow held command ingress, arbitration, fetch, dot issue, reduction, publication, FP writeback and retirement to progress. Waiting for resume to finish an older job can deadlock a local fence or AMO. Parked warps own no datapath credits. Reads and dots have reserved sinks. Selection and publication can finish without further input. Assume finite higher-priority TC, DXA, native FP4 and WBU work, fair service of eligible requests, eventual AXI responses and software supplying promised arrivals. Strict priority gives no bound under perpetual native K64 traffic.
+Pause must allow held command ingress, arbitration, fetch, dot issue, reduction, publication, FP writeback and retirement to progress. Waiting for resume to finish an older job can deadlock a local fence or AMO. Parked warps own no datapath credits. Reads and dots have reserved sinks. Selection and publication can finish without further input. Assume finite higher-priority TC, TMA, native FP4 and WBU work, fair service of eligible requests, eventual AXI responses and software supplying promised arrivals. Strict priority gives no bound under perpetual native K64 traffic.
 
 After final `END_WARP` the router registers `closing_q` on the close request and drains queued work. Sampling `closing_q && drained` at `d` produces registered `cta_close_ack_o` and `cta_clear_o` sampled at `d+1`. If already closing with only final IDX publication left at `e_ack`, drain first succeeds at `e_ack+1` and release occurs at `e_ack+2`. Capture on release and reopen scheduling afterward. A fault cancels release and snapshot. No consumer acknowledgment is required.
 
@@ -330,14 +312,14 @@ All offsets are bytes, aligned to four. Read 64-bit fields low word first, high 
 | `0x028, 0x030` | RW 32-bit expected CTA count per core and 64-bit timeout, zero disables each. |
 | `0x038, 0x03c` | First error [3:0] and core [8]. Core idle [1:0], L1D drained [9:8], L2 drained [16], preload drained [17]. |
 | `0x040, 0x048` | 64-bit fault address and elapsed cycles. |
-| `0x050, 0x054, 0x058, 0x05c` | 32-bit all-source read hits, primary misses, DXA hits and L1D hits. IDX hits enter only the first aggregate. |
-| `0x060, 0x064` | Sum of CTA releases modulo `2^32`. At `0x064` bits [4:0] and [12:8] retain scheduler, MMA/commit, DXA, barrier and window idle in ascending order. Bit 31 is `ENABLE_IDX`. |
+| `0x050, 0x054, 0x058, 0x05c` | 32-bit all-source read hits, primary misses, TMA hits and L1D hits. IDX hits enter only the first aggregate. |
+| `0x060, 0x064` | Sum of CTA releases modulo `2^32`. At `0x064` bits [4:0] and [12:8] retain scheduler, MMA/commit, TMA, barrier and window idle in ascending order. Bit 31 is `ENABLE_IDX`. |
 | `0x068, 0x06c` | Enabled only. Winning cookie and `{7'd0,group[15:0],lane[5:0],field[2:0]}`, zero unless first error is 8. |
 | `0x100 + 0x100*c + 4*i` | Native run bank, `c=0,1` and `i=0..17`. Add `0x80` for the last released CTA. Keep `PerfWords=18`. |
 | `B = 0x400 + 0x200*c` | Enabled only. Run counts at `B+8*i` for `i=0..23`. Last released CTA at `B+0xc0+8*i` for `i=0..33`, counts followed by timestamps. Ends at `0x5cc` / `0x7cc` inclusive of the final high word. No live mask CSR. |
-| `0x800 + 8*i` | Enabled only. Shared 64-bit L2 run counts, `i=0..12`. Indices 0..2 are hits, 3..5 primary misses, 6..8 joins, each in L1D, DXA, IDX order. Indices 9..12 are installs, extra fanout grants, R bytes and W bytes. Last high word `0x864`. |
+| `0x800 + 8*i` | Enabled only. Shared 64-bit L2 run counts, `i=0..12`. Indices 0..2 are hits, 3..5 primary misses, 6..8 joins, each in L1D, TMA, IDX order. Indices 9..12 are installs, extra fanout grants, R bytes and W bytes. Last high word `0x864`. |
 
-The native order is the low-to-high word order of `core_perf_t`. Indices 0..5 are CTA releases, DXA commands, bursts, lines, MMA commands and wide beats. Indices 6..11 are native FP4 beats, D words, barrier flips, commits, expected bytes and phase waits. Indices 12..17 are phase tests, SMEM fences, GMEM fences, DXA/MMA cycles, MMA/window cycles and MMA-to-store cycles. Keep the original 18-word decoder separate. For IDX enumerate fields in [table order](#storage-and-counters), **most significant field first**. Thus snapshot field `i` uses `idx_perf_o[2182-64*i -: 64]` before splitting into little-endian words. The two cores' first timestamp low words are `0x580` and `0x780`.
+The native order is the low-to-high word order of `core_perf_t`. Indices 0..5 are CTA releases, TMA commands, bursts, lines, MMA commands and wide beats. Indices 6..11 are native FP4 beats, D words, barrier flips, commits, expected bytes and phase waits. Indices 12..17 are phase tests, SMEM fences, GMEM fences, TMA/MMA cycles, MMA/window cycles and MMA-to-store cycles. Keep the original 18-word decoder separate. For IDX enumerate fields in [table order](#storage-and-counters), **most significant field first**. Thus snapshot field `i` uses `idx_perf_o[2182-64*i -: 64]` before splitting into little-endian words. The two cores' first timestamp low words are `0x580` and `0x780`.
 
 <a id="storage-and-counters"></a>
 
@@ -397,7 +379,7 @@ stall_reason_mask = {wait_fetch && no_tag,
 
 An overlapped prefetch alone does not count as a stall. `no_slot` refers to a hardware Key slot. Software separately measures delays waiting for readers to release result destinations. Preserve the independent source counters even if several mask bits coincide.
 
-The [native counters](../../../rtl/openbpu4/baseline/openbpu4_counters.sv) remain in `core_top`. Keep `clear_i = !platform_rst_n || launch_clear_i`, `enable_i = core_rst_n`, `cta_active_i = cta_active` and `store_i = global_store_o`. Sum each 32-bit field independently. `events_o.cta_releases` is the router's registered clear. Snapshot `current_next` on that edge, including the release event. The interval starts at the first native MMA admission in a CTA and ends at its latest accepted global store, inclusive (one if simultaneous). A later store replaces the previous interval contribution in the run total. A CTA without a qualifying store contributes zero. Preserve `expected_bytes` for legal router op 2, native-only MMA, D and DXA events, and `$countones(phase_flip)` including an IDX flip and any simultaneous flips.
+The [native counters](../../../rtl/openbpu4/baseline/openbpu4_counters.sv) remain in `core_top`. Keep `clear_i = !platform_rst_n || launch_clear_i`, `enable_i = core_rst_n`, `cta_active_i = cta_active` and `store_i = global_store_o`. Sum each 32-bit field independently. `events_o.cta_releases` is the router's registered clear. Snapshot `current_next` on that edge, including the release event. The interval starts at the first native MMA admission in a CTA and ends at its latest accepted global store, inclusive (one if simultaneous). A later store replaces the previous interval contribution in the run total. A CTA without a qualifying store contributes zero. Preserve `expected_bytes` for legal router op 2, native-only MMA, D and TMA events, and `$countones(phase_flip)` including an IDX flip and any simultaneous flips.
 
 Use the same ownership rules for IDX.
 
@@ -408,7 +390,7 @@ Use the same ownership rules for IDX.
 
 With IDX enabled, update the following unsigned 64-bit L2 counters alongside the baseline registers. Reset them on platform reset or `launch_clear_i` and preserve them across `cta_clear`. Keep them separate from per-core counts.
 
-- Increment `l2_hit_cnt[src]`, `l2_miss_cnt[src]` or `l2_coal_cnt[src]` on `read_hit`, `alloc` or `join_miss` respectively. Count `install` once and `fill && !install` once per extra grant, independent of fanout. Replace the old `else` after `grant.dest.dxa` with explicit source tests for the two legacy hit subtotals.
+- Increment `l2_hit_cnt[src]`, `l2_miss_cnt[src]` or `l2_coal_cnt[src]` on `read_hit`, `alloc` or `join_miss` respectively. Count `install` once and `fill && !install` once per extra grant, independent of fanout. Replace the old `else` after `grant.dest.tma` with explicit source tests for the two legacy hit subtotals.
 - Count bus traffic on the L2 side of the preload mux. Add 64 to `l2_axi_rd_bytes` on each R handshake and independently to `l2_axi_wr_bytes` on each W handshake, including error and drain edges. A partial `WSTRB` still consumes a full beat. AR, AW and B add no bytes.
 
 ### Reset, drain, and SVA rules
@@ -419,7 +401,7 @@ Check the following at rising edges in addition to the existing native assertion
 
 1. Require `$onehot0({idx_probe_req,idx_start_valid,idx_probe_abort})`. A first visit implies no busy or prior probe and no response to its owner. A final decision implies probe ownership and validation complete. Assert at most one current decision, independently of old held replies.
 2. Require `$onehot0(idx_locked_o)`. Arrival implies a matching lock, busy, final ACK and same-edge flip. Check lock and busy low on the next edge. Check that no native mutation takes effect on a locked slot, even on the last ACK.
-3. Require mutually exclusive IDX SMEM requests, exactly one return on the edge after each grant and no spurious return. Assert no same-bank same-word read/write and the mixed TC/DXA/IDX grant example above.
+3. Require mutually exclusive IDX SMEM requests, exactly one return on the edge after each grant and no spurious return. Assert no same-bank same-word read/write and the mixed TC/TMA/IDX grant example above.
 4. For each committed IDX fire check raw native FP4 absent, a matching IDX response exactly five edges later and no IDX effect on D. Check the converse with a reset-qualified five-edge history. Assert live tags below four, unique owners and stable stalled offers. Verify same-source fanout serialization and distinct tag delivery.
 5. Assert `cta_clear` implies no probe, lock, job, live tag, pending return, pipeline work, outstanding SMEM operation or arrival, and both dot empties. Check the registered close delay, CTA-only snapshot and preservation across local abort.
 6. In the disabled build require `req_ready == (~pending_q & {8{!closing_q}})`, all IDX actions zero, `idx_drained_o` high, native and combined empty equal, and no extra L2 port. In both builds exclude a warp with a held response from reselection.
@@ -459,18 +441,18 @@ Use the six IDX specifications together with the following native contracts. The
 | `top` | [openbpu4_cluster_top](../../openbpu4/rtl_specs/top/openbpu4_cluster_top.md), [openbpu4_cmd_router](../../openbpu4/rtl_specs/top/openbpu4_cmd_router.md) | Modified (`openbpu4_pkg`, `simt_core`, `cmd_router`, `async_subsystem_top`, `core_top`, `cluster_top`, `u250_wrapper`, `openbpu4_xrt`). See [integration delta](#enable-idx-delta). |
 | `simt` | [openbpu4_simt_fpu](../../openbpu4/rtl_specs/simt/openbpu4_simt_fpu.md) | Shared native FP execution, tag lifetime and writeback arbitration in both builds. Only the dedicated reducer has a seven-stage FP32 interface. |
 | `barrier` | [openbpu4_barrier_unit](../../openbpu4/rtl_specs/barrier/openbpu4_barrier_unit.md) | Modified (`idx_claimable_o`, `bar_parity_o`, `idx_locked_o`, locked-slot exclusion, `idx_arrive` on `e_ack`). |
-| `smem` | [openbpu4_smem_fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md) | Modified (full-row `idx_smem_rd`/`wr` ports, work-conserving `TC > DXA > IDX > LSU`, `smem_drained_o`). |
+| `smem` | [openbpu4_smem_fabric](../../openbpu4/rtl_specs/smem/openbpu4_smem_fabric.md) | Modified (full-row `idx_smem_rd`/`wr` ports, work-conserving `TC > TMA > IDX > LSU`, `smem_drained_o`). |
 | `tensor_core` | [openbpu4_tc_dot_array](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_dot_array.md) | Connect via `openbpu4_tensor`. Route native empty to the engine and combined empty to teardown. |
 | `cache` | [openbpu4_l2_cache](../../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) | Modified (`idx_rd_req/rsp[NUM_CORES]`, `2`-bit `src`, `idx_q`, eviction-safe fanout, abort & counters). |
 | `tensor_core` (native) | [openbpu4_tc_mma_engine](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_mma_engine.md), [openbpu4_tc_commit_tracker](../../openbpu4/rtl_specs/tensor_core/openbpu4_tc_commit_tracker.md) | Preserve the native scoreboards, engine port widths and `WAIT_MMA`. Change the source of `dot_empty_i`. |
-| `dxa`, `cache`, `tmem` (unchanged) | [openbpu4_dxa_engine](../../openbpu4/rtl_specs/dxa/openbpu4_dxa_engine.md), [openbpu4_l1d_cache](../../openbpu4/rtl_specs/cache/openbpu4_l1d_cache.md), [openbpu4_tmem_fabric](../../openbpu4/rtl_specs/tmem/openbpu4_tmem_fabric.md), [openbpu4_tmem_window](../../openbpu4/rtl_specs/tmem/openbpu4_tmem_window.md) | Keep all existing ports, native-only `WAIT_DXA` and window interlocks. |
+| `tma`, `cache`, `tmem` (unchanged) | [openbpu4_tma_engine](../../openbpu4/rtl_specs/tma/openbpu4_tma_engine.md), [openbpu4_l1d_cache](../../openbpu4/rtl_specs/cache/openbpu4_l1d_cache.md), [openbpu4_tmem_fabric](../../openbpu4/rtl_specs/tmem/openbpu4_tmem_fabric.md), [openbpu4_tmem_window](../../openbpu4/rtl_specs/tmem/openbpu4_tmem_window.md) | Keep all existing ports, native-only `WAIT_TMA` and window interlocks. |
 
 #### Reused Allegro primitives
 
 | Subsystem | Allegro RTL specification | OpenBPU4 / Andante use |
 | --- | --- | --- |
 | `base` | [blackwell_banked_sram](../../allegro/rtl_specs/base/blackwell_banked_sram.md) | `32`-bank `SMEM` (`32 × 512 × 32b`) and `16`-bank `TMEM` (`16 × 256 × 128b`). |
-| `base` | [blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md) | `8`-entry DXA snapshot FIFO (`88b`) and depth-2 D writeback FIFO (`1,036b`). |
+| `base` | [blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md) | `8`-entry TMA snapshot FIFO (`88b`) and depth-2 D writeback FIFO (`1,036b`). |
 | `base` | [blackwell_pipeline_reg](../../allegro/rtl_specs/base/blackwell_pipeline_reg.md) | Elastic pipeline stages across `F16`/`FP4` dot datapaths. |
 | `dot` | [blackwell_f16tf32_dot](../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` per-core `5`-stage wide `K16` (`BF16`/`FP16`) pipelines (concurrent consumer). |
 | `dot` | [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` per-core `5`-stage `MXFP4 K64` pipelines shared via `K64` mux (`native > IDX`). |

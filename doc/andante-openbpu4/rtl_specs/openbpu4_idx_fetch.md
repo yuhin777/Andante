@@ -1,22 +1,8 @@
 # openbpu4_idx_fetch
 
-## Revision 2
-
-Use the [two half-plane arrays](../../openbpu4/sparse-attention.md#prepared-index-data). Keep the existing four-tag L2 handshake, registered read return, slot ownership and disjoint 106 × 512-bit 1R1W store. The external five-plane cursors below are specific to revision 1. For `G=0` create no request. Otherwise issue one ascending sequence of 64 B lines per array with setup before key groups.
-
-| Source line relative to base | Destination word |
-| --- | --- |
-| Q block `b < H/16`, `18b + 8z + a` for half z and pair a=0..7 | `16b + 8*(a//4) + 4*z + a%4` |
-| Q scale, weight at `18b+16, 18b+17` | `64+b, 68+b` |
-| K group g, `17g + j` for j=0..16 | `72 + 17*(g%2) + j` |
-
-Keep the issue-side word order grouped by **eight** heads. For head 8 in block zero, source low line 4 goes to word 8 and high line 12 goes to word 12. At H=32 leave words 32..63, 66..67 and 70..71 unread. The last key group at V=524,288 is 32,767. Widen g before calculating its 17-line offset or use a 58-bit line cursor. Never truncate to a 16-bit product.
-
-Reserve the exact word and owner for each offered tag, hold through request transfer, then permit only one matching reply write. Reuse a tag and read the word no sooner than the following edge. A stalled offer cannot advance the cursor. Count 36 or 72 setup writes, then 17 writes per group, including a short tail. A group slot cannot be overwritten until the last consumer releases it. Setup cannot overlap a live scan. Keep accepting returning lines during selector backpressure. Record no numeric faults until a live operand is consumed.
-
 ## Revision 1 implementation
 
-The rest of this file describes the [existing CSA build](../revision-1.md). Its fixed fields, capacities, timing and assertions apply to revision 1. For revision 2 use the changes above and only the explicitly retained mechanisms below.
+This specification covers the [checked-in CSA indexer](../revision-1.md). The proposed [SRAM-CIM architecture](../proposal.md) has a separate [tile and completion contract](../supported_instructions.md).
 
 ### Description
 

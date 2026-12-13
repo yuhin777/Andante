@@ -28,21 +28,21 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   win_cmd_t win_cmd;
   win_active_t win_active_i;
 
-  logic dxa_desc_wr_valid, dxa_issue_req_valid, dxa_issue_req_ready, dxa_drained_i;
-  dxa_desc_wr_t dxa_desc_wr;
-  logic [7:0] dxa_desc_valid_i;
-  dxa_desc_t [7:0] dxa_desc_i;
-  dxa_issue_req_t dxa_issue_req;
-  logic [15:0][12:0] dxa_pending_lines_i;
-  logic [15:0] dxa_bar_slot_busy_i;
-  logic dxa_l2_rd_req_valid, dxa_l2_rd_req_ready, dxa_l2_rd_rsp_valid, dxa_l2_rd_rsp_ready;
-  dxa_l2_rd_req_t dxa_l2_rd_req;
-  dxa_l2_rd_rsp_t dxa_l2_rd_rsp;
-  logic dxa_smem_wr_valid, dxa_smem_wr_ready, dxa_smem_wr_ack_valid, dxa_complete_tx_valid;
-  logic [8:0] dxa_smem_wr_row;
-  logic [1023:0] dxa_smem_wr_data;
-  logic [1:0] dxa_smem_wr_tag, dxa_smem_wr_ack_tag;
-  dxa_complete_tx_t dxa_complete_tx;
+  logic tma_desc_wr_valid, tma_issue_req_valid, tma_issue_req_ready, tma_drained_i;
+  tma_desc_wr_t tma_desc_wr;
+  logic [7:0] tma_desc_valid_i;
+  tma_desc_t [7:0] tma_desc_i;
+  tma_issue_req_t tma_issue_req;
+  logic [15:0][12:0] tma_pending_lines_i;
+  logic [15:0] tma_bar_slot_busy_i;
+  logic tma_l2_rd_req_valid, tma_l2_rd_req_ready, tma_l2_rd_rsp_valid, tma_l2_rd_rsp_ready;
+  tma_l2_rd_req_t tma_l2_rd_req;
+  tma_l2_rd_rsp_t tma_l2_rd_rsp;
+  logic tma_smem_wr_valid, tma_smem_wr_ready, tma_smem_wr_ack_valid, tma_complete_tx_valid;
+  logic [8:0] tma_smem_wr_row;
+  logic [1023:0] tma_smem_wr_data;
+  logic [1:0] tma_smem_wr_tag, tma_smem_wr_ack_tag;
+  tma_complete_tx_t tma_complete_tx;
   logic bar_router_req_valid, bar_drained_i;
   bar_router_req_t bar_router_req;
   bar_router_rsp_t bar_router_rsp;
@@ -82,10 +82,10 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     .bar_tx_bytes_o(bar_tx_bytes_i), .warp_waiting_o(bar_warp_waiting_i),
     .warp_woke_o(bar_warp_woke_i), .bar_drained_o(bar_drained_i), .*
   );
-  openbpu4_dxa_engine dxa (
-    .cta_clear(cta_clear_o), .dxa_desc_valid_o(dxa_desc_valid_i), .dxa_desc_o(dxa_desc_i),
-    .dxa_pending_lines_o(dxa_pending_lines_i), .dxa_bar_slot_busy_o(dxa_bar_slot_busy_i),
-    .dxa_drained_o(dxa_drained_i), .*
+  openbpu4_tma_engine tma (
+    .cta_clear(cta_clear_o), .tma_desc_valid_o(tma_desc_valid_i), .tma_desc_o(tma_desc_i),
+    .tma_pending_lines_o(tma_pending_lines_i), .tma_bar_slot_busy_o(tma_bar_slot_busy_i),
+    .tma_drained_o(tma_drained_i), .*
   );
   openbpu4_smem_fabric #(.ENABLE_IDX(ENABLE_IDX)) smem (
     .smem_lsu_wr_drained_o(smem_lsu_wr_drained_i), .smem_drained_o(smem_drained_i), .*
@@ -173,7 +173,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     execute(1, 1, 5, 0, '1);
     execute(1, 4, DdrBase, 64'h2_0040);
     execute(1, 5, 64'ha8_0000, 0, '1);
-    if (!dxa_drained_i || commit_any_live_i) $fatal(1, "lock leaked a reservation");
+    if (!tma_drained_i || commit_any_live_i) $fatal(1, "lock leaked a reservation");
     execute(1, 2, 0, 0);
     execute(1, 13, 0, 0);
     enqueue(2, 12, 5, 1);
@@ -230,28 +230,28 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   endtask
 
   task automatic burst(input logic [2:0] tag, input logic [31:0] value);
-    dxa_l2_rd_rsp_valid = 1'b1;
-    dxa_l2_rd_rsp = {tag, {16{value}}, 1'b0};
+    tma_l2_rd_rsp_valid = 1'b1;
+    tma_l2_rd_rsp = {tag, {16{value}}, 1'b0};
     tick();
-    dxa_l2_rd_rsp_valid = 1'b0;
+    tma_l2_rd_rsp_valid = 1'b0;
   endtask
 
   task automatic read_requests();
     logic [3:0] seen;
     seen = '0;
-    dxa_l2_rd_req_ready = 1'b0;
+    tma_l2_rd_req_ready = 1'b0;
     repeat (6) tick();
-    dxa_l2_rd_req_ready = 1'b1;
+    tma_l2_rd_req_ready = 1'b1;
     for (int i = 0; i < 4; i++) begin
       logic [2:0] tag;
-      tag = dxa_l2_rd_req.burst_tag;
-      if (!dxa_l2_rd_req_valid || tag[2] || seen[tag[1:0]] ||
-          dxa_l2_rd_req.line_addr != DdrBase[63:6] + {55'd0, tag})
-        $fatal(1, "missing, duplicate or misaddressed request %h", dxa_l2_rd_req);
+      tag = tma_l2_rd_req.burst_tag;
+      if (!tma_l2_rd_req_valid || tag[2] || seen[tag[1:0]] ||
+          tma_l2_rd_req.line_addr != DdrBase[63:6] + {55'd0, tag})
+        $fatal(1, "missing, duplicate or misaddressed request %h", tma_l2_rd_req);
       seen[tag[1:0]] = 1'b1;
       tick();
     end
-    dxa_l2_rd_req_ready = 1'b0;
+    tma_l2_rd_req_ready = 1'b0;
   endtask
 
   // One-cycle L2 responder for 512-line transfers. Count both requests and
@@ -265,22 +265,22 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     enqueue(0, 13, 0, 0);
     check_rsp(0, 0, 1);
     tick();
-    dxa_l2_rd_req_ready = 1;
-    while (!dxa_drained_i && cycles < 2048) begin
+    tma_l2_rd_req_ready = 1;
+    while (!tma_drained_i && cycles < 2048) begin
       logic sent;
       logic [2:0] tag;
-      sent = dxa_l2_rd_req_valid;
-      tag = dxa_l2_rd_req.burst_tag;
+      sent = tma_l2_rd_req_valid;
+      tag = tma_l2_rd_req.burst_tag;
       if (sent) bursts++;
-      if (dxa_smem_wr_valid && dxa_smem_wr_ready) writes++;
-      if (dxa_pending_lines_i[6] != 13'd512) $fatal(1, "partial reservation release");
+      if (tma_smem_wr_valid && tma_smem_wr_ready) writes++;
+      if (tma_pending_lines_i[6] != 13'd512) $fatal(1, "partial reservation release");
       tick();
-      dxa_l2_rd_rsp_valid = sent;
-      dxa_l2_rd_rsp = {tag, 512'd0, 1'b0};
+      tma_l2_rd_rsp_valid = sent;
+      tma_l2_rd_rsp = {tag, 512'd0, 1'b0};
       cycles++;
     end
-    dxa_l2_rd_req_ready = 0;
-    if (!warp_woke_o[0] || bursts != 1024 || writes != 512 || dxa_pending_lines_i[6] != 0)
+    tma_l2_rd_req_ready = 0;
+    if (!warp_woke_o[0] || bursts != 1024 || writes != 512 || tma_pending_lines_i[6] != 0)
       $fatal(1, "full transfer: %d bursts, %d writes, %d cycles", bursts, writes, cycles);
     tick();
   endtask
@@ -327,9 +327,9 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     lsu_smem_req_valid = 0;
     lsu_smem_req = '0;
     lsu_smem_rsp_ready = 1;
-    dxa_l2_rd_req_ready = 0;
-    dxa_l2_rd_rsp_valid = 0;
-    dxa_l2_rd_rsp = '0;
+    tma_l2_rd_req_ready = 0;
+    tma_l2_rd_rsp_valid = 0;
+    tma_l2_rd_rsp = '0;
     tick();
     rst_n = 1;
 
@@ -407,7 +407,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     execute(0, 8, 5, 1);
     execute(0, 10, 5, 256);
     execute(0, 5, 64'ha8_0000, 0);
-    if (dxa_pending_lines_i[5] != 2 || dxa_drained_i) $fatal(1, "missing DXA reservation");
+    if (tma_pending_lines_i[5] != 2 || tma_drained_i) $fatal(1, "missing TMA reservation");
     execute(0, 8, 5, 1, '1);
     read_requests();
     burst(3, 32'h33);
@@ -415,28 +415,28 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     tc_smem_rd_req_valid = 1;
     tc_smem_rd_req = {9'd1, 5'd7};
     #1;
-    if (!dxa_smem_wr_valid || dxa_smem_wr_ready || dxa_smem_wr_row != 1)
-      $fatal(1, "TC read did not defer DXA");
-    // The losing DXA write cannot block a disjoint IDX write.
+    if (!tma_smem_wr_valid || tma_smem_wr_ready || tma_smem_wr_row != 1)
+      $fatal(1, "TC read did not defer TMA");
+    // The losing TMA write cannot block a disjoint IDX write.
     idx_smem_wr = {9'd448, {32{32'hca11_ab1e}}};
     idx_smem_wr_valid = ENABLE_IDX;
     #1;
-    if (idx_store_o != ENABLE_IDX) $fatal(1, "IDX write blocked by deferred DXA");
+    if (idx_store_o != ENABLE_IDX) $fatal(1, "IDX write blocked by deferred TMA");
     burst(1, 32'h11);
     idx_smem_wr_valid = 0;
     if (idx_smem_wr_ack_valid != ENABLE_IDX) $fatal(1, "IDX write ACK timing");
     tc_smem_rd_req.line = 9'd7;
     burst(0, 32'h00);
     tc_smem_rd_req_valid = 0;
-    if (!dxa_smem_wr_ack_valid || dxa_complete_tx_valid || dxa_smem_wr_row != 0 ||
-        !dxa_smem_wr_valid || dxa_pending_lines_i[5] != 2) $fatal(1, "partial ACK");
+    if (!tma_smem_wr_ack_valid || tma_complete_tx_valid || tma_smem_wr_row != 0 ||
+        !tma_smem_wr_valid || tma_pending_lines_i[5] != 2) $fatal(1, "partial ACK");
     // Next issue and previous final ACK use the same slot.
     enqueue(1, 5, 64'ha8_0100, 0);
     check_rsp(1, 0);
-    if (!dxa_complete_tx_valid || dxa_complete_tx.bytes != 256 || !phase_flip_o[5] ||
-        !dxa_issue_req_valid || dxa_drained_i) $fatal(1, "final ACK timing");
+    if (!tma_complete_tx_valid || tma_complete_tx.bytes != 256 || !phase_flip_o[5] ||
+        !tma_issue_req_valid || tma_drained_i) $fatal(1, "final ACK timing");
     tick();
-    if (dxa_pending_lines_i[5] != 2 || bar_tx_bytes_i[5] != 0) $fatal(1, "reservation sum");
+    if (tma_pending_lines_i[5] != 2 || bar_tx_bytes_i[5] != 0) $fatal(1, "reservation sum");
     read_requests();
     burst(0, 32'h44);
     burst(2, 32'h66);
@@ -444,9 +444,9 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     burst(3, 32'h77);
     enqueue(2, 13, 0, 0);
     check_rsp(2, 0, 1);
-    if (!dxa_complete_tx_valid || dxa_drained_i) $fatal(1, "final ACK failed to block WAIT_DXA");
+    if (!tma_complete_tx_valid || tma_drained_i) $fatal(1, "final ACK failed to block WAIT_TMA");
     tick();
-    if (!warp_woke_o[2] || !dxa_drained_i || dxa_pending_lines_i[5] != 0 ||
+    if (!warp_woke_o[2] || !tma_drained_i || tma_pending_lines_i[5] != 0 ||
         $signed(bar_tx_bytes_i[5]) != -25'sd256) $fatal(1, "early debit or wake timing");
     execute(0, 10, 5, 256, 1);
 
@@ -567,7 +567,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     repeat (256) full_transfer();
     if (bar_tx_bytes_i[6] != 25'h100_0000) $fatal(1, "wrong negative boundary");
     execute(0, 5, 64'hb0_0000, 0, '1);
-    if (!dxa_drained_i) $fatal(1, "rejected transfer mutated the FIFO");
+    if (!tma_drained_i) $fatal(1, "rejected transfer mutated the FIFO");
     execute(0, 9, 6, 65536);
     full_transfer();
     execute(0, 8, 6, 1);
@@ -717,7 +717,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     if (commit_any_live_i || !bar_drained_i) $fatal(1, "commit saturation cleanup failed");
 
     // cta_close_req_i must block new admissions and wait for MMA, commit,
-    // TMEM/window, and DXA drain before asserting cta_clear_o / cta_close_ack_o.
+    // TMEM/window, and TMA drain before asserting cta_clear_o / cta_close_ack_o.
     execute(0, 4, DdrBase, 64'h2_0040);
     execute(0, 5, 64'd0, 64'd0);
     execute(0, 8, 7, 1);
@@ -730,39 +730,39 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     cta_close_req_i = 1;
     tick();
     if (req_ready != '0 || cta_clear_o || cta_close_ack_o)
-      $fatal(1, "CTA closed or admitted while MMA/DXA active");
+      $fatal(1, "CTA closed or admitted while MMA/TMA active");
     mma_any_live_i = 0;
     tick();
     if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before TMEM/window/commit drain");
     tmem_drained_i = 1;
     win_drained_i = 1;
     tick();
-    if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before commit/DXA drain");
+    if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before commit/TMA drain");
     engine_done_mask = 4'b0001;
     tick();
     engine_done_mask = 0;
     tick();
     if (commit_any_live_i || cta_clear_o || cta_close_ack_o)
-      $fatal(1, "CTA closed before DXA drain");
-    dxa_l2_rd_req_ready = 1;
-    while (!dxa_drained_i) begin
+      $fatal(1, "CTA closed before TMA drain");
+    tma_l2_rd_req_ready = 1;
+    while (!tma_drained_i) begin
       logic sent;
       logic [2:0] tag;
-      sent = dxa_l2_rd_req_valid;
-      tag = dxa_l2_rd_req.burst_tag;
-      if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed while DXA still active");
+      sent = tma_l2_rd_req_valid;
+      tag = tma_l2_rd_req.burst_tag;
+      if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed while TMA still active");
       tick();
-      dxa_l2_rd_rsp_valid = sent;
-      dxa_l2_rd_rsp = {tag, 512'd0, 1'b0};
+      tma_l2_rd_rsp_valid = sent;
+      tma_l2_rd_rsp = {tag, 512'd0, 1'b0};
     end
-    dxa_l2_rd_req_ready = 0;
-    dxa_l2_rd_rsp_valid = 0;
+    tma_l2_rd_req_ready = 0;
+    tma_l2_rd_rsp_valid = 0;
     if (cta_clear_o || cta_close_ack_o) $fatal(1, "CTA closed before post-drain edge");
     tick();
     if (!cta_clear_o || !cta_close_ack_o) $fatal(1, "CTA release");
     cta_close_req_i = 0;
     tick();
-    if (bar_valid_i != 0 || dxa_desc_valid_i != 0 || cta_clear_o || cta_close_ack_o ||
+    if (bar_valid_i != 0 || tma_desc_valid_i != 0 || cta_clear_o || cta_close_ack_o ||
         req_ready != '1)
       $fatal(1, "CTA teardown");
     // Only the disabled build can buffer behind a held response.

@@ -28,12 +28,12 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   output core_perf_t perf_counters_o, per_cta_snapshot_o,
   input logic pause_i, flush_i, grant_i, foreign_store_i,
   output logic lock_req_o, lock_ready_o, flush_done_o, release_o, global_store_o,
-  output logic dxa_l2_rd_req_valid,
-  input logic dxa_l2_rd_req_ready,
-  output dxa_l2_rd_req_t dxa_l2_rd_req,
-  input logic dxa_l2_rd_rsp_valid,
-  output logic dxa_l2_rd_rsp_ready,
-  input dxa_l2_rd_rsp_t dxa_l2_rd_rsp,
+  output logic tma_l2_rd_req_valid,
+  input logic tma_l2_rd_req_ready,
+  output tma_l2_rd_req_t tma_l2_rd_req,
+  input logic tma_l2_rd_rsp_valid,
+  output logic tma_l2_rd_rsp_ready,
+  input tma_l2_rd_rsp_t tma_l2_rd_rsp,
   output logic l2_rd_req_valid,
   input logic l2_rd_req_ready,
   output l1d_l2_rd_req_t l2_rd_req,
@@ -107,7 +107,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   lsu_smem_rsp_t lsu_smem_rsp;
   logic async_idle;
   logic memory_idle;
-  logic dxa_store, idx_store;
+  logic tma_store, idx_store;
   assign perf_release_o = cta_close_ack && !abort_i;
 
   // The launch aperture is static before the first instruction fetch.
@@ -217,12 +217,12 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .l1d_fence_req_valid,
     .l1d_fence_req_ready,
     .l1d_fence_done_i(l1d_fence_done),
-    .dxa_l2_rd_req_valid,
-    .dxa_l2_rd_req_ready,
-    .dxa_l2_rd_req,
-    .dxa_l2_rd_rsp_valid,
-    .dxa_l2_rd_rsp_ready,
-    .dxa_l2_rd_rsp,
+    .tma_l2_rd_req_valid,
+    .tma_l2_rd_req_ready,
+    .tma_l2_rd_req,
+    .tma_l2_rd_rsp_valid,
+    .tma_l2_rd_rsp_ready,
+    .tma_l2_rd_rsp,
     .lsu_smem_req_valid,
     .lsu_smem_req_ready,
     .lsu_smem_req,
@@ -243,7 +243,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .async_idle_o(async_idle),
     .engines_idle_o(engines_idle_o[4:1]),
     .memory_idle_o(memory_idle),
-    .dxa_store_o(dxa_store),
+    .tma_store_o(tma_store),
     .events_o(events)
   );
 
@@ -341,7 +341,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic invalidate_global_q, invalidate_local_q;
   always_ff @(posedge clk) begin
     invalidate_global_q <= rst_n && (foreign_store_i || normal_global_write);
-    invalidate_local_q <= rst_n && (normal_local_write || dxa_store || idx_store);
+    invalidate_local_q <= rst_n && (normal_local_write || tma_store || idx_store);
   end
   openbpu4_amo u_amo (
     .clk, .rst_n, .cta_clear(cta_close_ack), .start_i(run_amo), .global_i(global_q),
