@@ -1,4 +1,4 @@
-"""Prepared MXFP4 prefill for the SRAM-CIM indexer and the PR #56 control.
+"""Prepared MXFP4 prefill for the digital Q array and the archived PR #56 control.
 
 Selection starts at the ordered scorer's FP32 outputs. Native K64 arithmetic,
 page placement and attention remain independent checks.
@@ -13,6 +13,8 @@ import struct
 from ._common import require_nonneg_int
 
 _MAX_PREFIX = 524288
+_RUN = 768
+SLACK = 512
 
 
 @dataclass(frozen=True)
@@ -25,12 +27,13 @@ class Profile:
     cim: bool = False
 
     @property
-    def run(self) -> int:
-        return 1280 if self.cim else 768
-
-    @property
     def max_entries(self) -> int:
         return _MAX_PREFIX // 4 if self.cim and self.k == 512 else _MAX_PREFIX
+
+    @property
+    def frame_cycles(self) -> int:
+        # Four serial key-load edges precede each sweep over head pairs.
+        return 16 * (4 + self.heads // 2) if self.cim else self.rows * self.heads
 
 
 PROFILES = {
@@ -44,26 +47,14 @@ PROFILES = {
 }
 
 
-# Keep the five-profile geometry above for archived comparisons.
 CIM_PROFILES = {
-    "csa": Profile("csa", 64, 512, 8, 3, cim=True),
-    "glm": Profile("glm", 32, 512, 8, 5, cim=True),
-    "ernie": Profile("ernie", 64, 2048, 8, 3, cim=True),
-    "kimi": Profile("kimi", 32, 2048, 8, 5, cim=True),
-    "mistral": Profile("mistral", 32, 2048, 8, 5, cim=True),
-}
-
-
-# Smaller storage control for the E7 traffic comparison only.
-CIM_FOUR_ROWS = {
-    p.name: Profile(p.name, p.heads, p.k, 4, 5 if p.heads == 64 else 9, cim=True)
-    for p in CIM_PROFILES.values()
+    p.name: Profile(p.name, p.heads, p.k, 8, 4, cim=True) for p in PROFILES.values()
 }
 
 
 def _check_profile(profile: Profile) -> None:
     if not isinstance(profile, Profile) or not any(
-        variants.get(profile.name) == profile for variants in (PROFILES, CIM_PROFILES, CIM_FOUR_ROWS)
+        family.get(profile.name) == profile for family in (PROFILES, CIM_PROFILES)
     ):
         raise ValueError(f"Unsupported prefill profile {profile!r}")
 
@@ -121,7 +112,7 @@ def mapped_ids(
 
 
 def _first_run(profile: Profile, row: int) -> int:
-    return profile.run - row * (profile.run // profile.rows)
+    return _RUN - row * (_RUN // profile.rows)
 
 
 def _rank(score: float) -> int:
@@ -157,16 +148,47 @@ def _merge(pairs: list[tuple[int, int]], k: int) -> list[tuple[int, int]]:
     return [pair for pair in pairs if pair >= cutoff]
 
 
+def shortlist(profile: Profile, scores: Iterable[float]) -> tuple[tuple[int, ...], int]:
+    """Return IDs and the number of writes after seeding, including partial merges."""
+    _check_profile(profile)
+    if not profile.cim:
+        raise ValueError("Shortlist requires a CIM profile")
+    k = profile.k
+    records: list[tuple[int, int]] = []
+    cutoff = 0xFFFFFFFF
+    extra = 0
+    for i, score in enumerate(scores):
+        if i >= profile.max_entries:
+            raise ValueError("Too many eligible scores")
+        rank = _rank(score)
+        if i < k:
+            cutoff = min(cutoff, rank)
+        elif rank < cutoff:
+            continue
+        else:
+            extra += 1
+        records.append((rank, i))
+        if len(records) == k + SLACK:
+            records = _merge(records, k)
+            cutoff = min(pair[0] for pair in records)
+    if len(records) > k:
+        records = _merge(records, k)
+    ids = tuple(i for _, i in records)
+    return ids + (-1,) * (k - len(ids)), extra
+
+
 def select_ids(profile: Profile, scores: Iterable[float], row: int = 0) -> tuple[int, ...]:
     """Select from the eligible scores in ID order, using row's slot within the tile."""
     _check_profile(profile)
     if require_nonneg_int(row, "row") >= profile.rows:
         raise ValueError("Row outside the hardware tile")
+    if profile.cim:
+        return shortlist(profile, scores)[0]
     capacity = _first_run(profile, row)
     winners: list[tuple[int, int]] = []
     run: list[tuple[int, int]] = []
     for i, score in enumerate(scores):
-        if i >= profile.max_entries:
+        if i >= _MAX_PREFIX:
             raise ValueError("Too many eligible scores")
         pair = (_rank(score), i)
         if i < profile.k:
@@ -175,7 +197,7 @@ def select_ids(profile: Profile, scores: Iterable[float], row: int = 0) -> tuple
             if len(run) == capacity:
                 winners = _merge(winners + run, profile.k)
                 run = []
-                capacity = profile.run
+                capacity = _RUN
             run.append(pair)
     if run:
         winners = _merge(winners + run, profile.k)
@@ -191,48 +213,68 @@ class Service:
     drain_cycles: int
     query_bytes: int
     output_bytes: int
+    stall_cycles: int = 0
 
 
-def _merge_edges(profile: Profile, length: int) -> int:
-    lines = profile.k // 32 + (length + 31) // 32
-    if profile.cim:
-        return 8 * (2 * lines + 26) + 5 * lines + 28
+def _merge_edges(k: int, length: int) -> int:
+    lines = k // 32 + (length + 31) // 32
     return 8 * (lines + 24) + 6 * lines + 20 + 8
 
 
-def service(profile: Profile, bounds: Sequence[int]) -> Service:
+def _shortlist_cycles(size: int) -> int:
+    return 8 * (size + 1 + 16) + 2 * size
+
+
+def service(profile: Profile, bounds: Sequence[int], *,
+            appends: Sequence[int] | None = None) -> Service:
     """Count one descriptor's work under the specified single-port timing.
 
-    Pass V for valid rows only. Masked slots still cost a full frame. Drain is
-    a conservative post-ingress bound covering at most one pending regular
-    merge and the actual nonempty finals. The caller owns DMA, dot and pacer
-    tail, publication and the terminal atomic.
+    For CIM pass one post-seed append count per row. Every full merge stalls
+    scoring, including a merge triggered on the last candidate. The archived
+    fixed-run path can overlap regular merges and drains one pending merge.
+    The caller charges startup, score tail, export and publication.
     """
     _check_profile(profile)
     if not 1 <= len(bounds) <= profile.rows:
         raise ValueError(f"Expected 1 through {profile.rows} valid rows")
+    if profile.cim:
+        if appends is None or len(appends) != len(bounds):
+            raise ValueError("Expected one post-seed append count per row")
+    elif appends is not None:
+        raise ValueError("Fixed runs do not take admission counts")
     regular = finals = drain = live = 0
     for row, bound in enumerate(bounds):
         _check_prefix(bound)
         if bound > profile.max_entries:
             raise ValueError("Index bound exceeds the hardware ID space")
         live += int(bound > 0)
+        if appends is not None:
+            admitted = require_nonneg_int(appends[row], "post-seed appends")
+            if admitted > max(0, bound - profile.k):
+                raise ValueError("Excess post-seed appends")
+            full, tail = divmod(admitted, SLACK)
+            regular += full
+            if tail:
+                finals += 1
+                drain += _shortlist_cycles(profile.k + tail)
+            continue
         extra = bound - profile.k
         if extra <= 0:
             continue
         first = _first_run(profile, row)
         # A full run is regular only if a later eligible candidate exists.
         if extra > first:
-            subsequent, last = divmod(extra - first - 1, profile.run)
+            subsequent, last = divmod(extra - first - 1, _RUN)
             regular += 1 + subsequent
             extra = last + 1
         finals += 1
-        drain += _merge_edges(profile, extra)
-    if regular:
-        drain += _merge_edges(profile, profile.run)
+        drain += _merge_edges(profile.k, extra)
+    if regular and not profile.cim:
+        drain += _merge_edges(profile.k, _RUN)
     return Service(
         groups=(max(bounds) + 15) // 16,
-        frame_cycles=profile.rows * profile.heads,
+        frame_cycles=profile.frame_cycles,
+        stall_cycles=regular * _shortlist_cycles(profile.k + SLACK) if profile.cim else 0,
         regular_merges=regular,
         final_merges=finals,
         drain_cycles=drain,

@@ -15,48 +15,35 @@ yosys -V
 sta=${STA:-/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/sta}
 "$sta" -version
 sha256sum "$lib"
-# Enable ABC fanout buffering and gate sizing in both builds.
+# Enable ABC fanout buffering and gate sizing for the scalar selector.
 printf 'set_driving_cell %s\nset_load 5.0\n' "${DRIVER:-BUF_X1}" > abc.constr
 
-for mode in cam sram; do
-    if [[ "$mode" == cam ]]; then
-        use_cam=1
-        bank=match_bank
-    else
-        use_cam=0
-        bank=rank_bank
-    fi
-    cat > "$mode.ys" <<EOF
-read_verilog -sv -lib -noassert "$src/match_bank.sv" "$src/rank_bank.sv"
-write_verilog -noattr -blackboxes $mode-bank.v
-read_verilog -sv -noassert "$src/radix_match.sv"
-chparam -set USE_CAM $use_cam radix_match
-hierarchy -check -top radix_match
-synth -noabc -top radix_match
+cat > shortlist.ys <<EOF
+read_verilog -sv -lib -noassert "$src/record_ram.sv"
+write_verilog -noattr -blackboxes record_ram.v
+read_verilog -sv -noassert "$src/shortlist.sv"
+hierarchy -check -top shortlist
+synth -noabc -top shortlist
 dfflibmap -liberty "$lib"
-abc -liberty "$lib" -constr abc.constr -D 1000
+abc -liberty "$lib" -constr abc.constr -D 2000
 clean
 read_liberty -lib -ignore_miss_func "$lib"
 check -assert
-select -assert-count 1 t:$bank
+select -assert-count 1 t:record_ram
 stat -liberty "$lib"
-write_verilog -noattr $mode.v
+write_verilog -noattr shortlist.v
 EOF
-    yosys -ql "$mode.log" "$mode.ys"
-    echo "$mode logic only, excluding one $bank macro"
-    grep -E 'Chip area|Area for cell type' "$mode.log"
-    # Keep only the port declaration of the absent macro. No timing or loads
-    # are assigned to its pins. Compare internal register paths in isolation.
-    cat > "$mode.tcl" <<EOF
+yosys -ql shortlist.log shortlist.ys
+grep -E 'Chip area|Area for cell type' shortlist.log
+cat > shortlist.tcl <<EOF
 read_liberty "$lib"
-read_verilog $mode-bank.v
-read_verilog $mode.v
-link_design radix_match
-create_clock -name core -period 1.0 [get_ports clk]
+read_verilog record_ram.v
+read_verilog shortlist.v
+link_design shortlist
+create_clock -name core -period 2.0 [get_ports clk]
 report_checks -path_delay max -from [all_registers -output_pins] -to [all_registers -data_pins] -digits 4
 EOF
-    "$sta" -no_init -exit "$mode.tcl" > "$mode.sta" 2>&1 || { cat "$mode.sta" >&2; exit 1; }
-    grep -E 'Startpoint:|Endpoint:|slack ' "$mode.sta"
-    grep -q 'slack ' "$mode.sta"
-    if grep -q '^Error:' "$mode.sta"; then exit 1; fi
-done
+"$sta" -no_init -exit shortlist.tcl > shortlist.sta 2>&1 || { cat shortlist.sta >&2; exit 1; }
+grep -E 'Startpoint:|Endpoint:|slack ' shortlist.sta
+grep -q 'slack ' shortlist.sta
+if grep -q '^Error:' shortlist.sta; then exit 1; fi

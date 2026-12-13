@@ -1,6 +1,6 @@
 #pragma once
 
-// The synthetic file contains one array of FP32 scores per profile in this order.
+// The synthetic file contains eight rows of FP32 scores per profile in this order.
 struct Profile {
     const char* name;
     int heads, k, pool, window;

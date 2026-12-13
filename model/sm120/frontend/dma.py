@@ -43,6 +43,27 @@ class DmaResult:
     first_start: int
 
 
+def cim_frame_ends(profile: Profile, groups: int, latency: int, credits: int) -> tuple[int, ...]:
+    """Four direct-fill slots at fixed latency, before adding selector stops.
+
+    Each of the 34 sectors has a reserved destination. The first can issue on
+    the edge after its old group finishes. No port is shared with the reader.
+    """
+    _check_profile(profile)
+    if (not profile.cim or require_pos_int(credits, "credits") != _SECTORS * profile.slots
+            or require_nonneg_int(groups, "groups") > profile.max_entries // 16):
+        raise ValueError("Invalid direct-fill geometry")
+    require_pos_int(latency, "latency")
+    ends = [0]
+    next_issue = 0
+    for g in range(groups):
+        released = ends[max(0, g + 1 - profile.slots)]
+        next_issue = max(next_issue, released) + _SECTORS
+        # Last reply commits at next_issue - 1 + latency.
+        ends.append(max(ends[-1], next_issue + latency) + profile.frame_cycles)
+    return tuple(ends)
+
+
 def dma_reference(
     profile: Profile, groups: int, *, latency: int, credits: int, mapped: bool = False,
     issue_interval: int = 1, skew: Mapping[tuple[int, int], int] | None = None,
@@ -68,7 +89,9 @@ def dma_reference(
     first g groups end at starts[g - 1] + F even when simulated in isolation.
     """
     _check_profile(profile)
-    if require_nonneg_int(groups, "groups") > profile.max_entries // 16 or type(mapped) is not bool:
+    if profile.cim:
+        raise ValueError("Use cim_frame_ends for the direct-fill ring")
+    if require_nonneg_int(groups, "groups") > 32768 or type(mapped) is not bool:
         raise ValueError("Invalid group count or mapping mode")
     require_pos_int(latency, "latency")
     require_pos_int(credits, "credits")

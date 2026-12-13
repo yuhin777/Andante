@@ -6,8 +6,8 @@ import random
 import subprocess
 import unittest
 
-from ..frontend.dma import dma_reference
-from ..frontend.prefill import CIM_PROFILES, PROFILES, mapped_ids, select_ids, service, visible
+from ..frontend.dma import cim_frame_ends, dma_reference
+from ..frontend.prefill import CIM_PROFILES, PROFILES, mapped_ids, select_ids, service, shortlist, visible
 from ..predict import ensure_engine_binary
 from ..prefill import Board, Delivery, Demand, Scenario, service_waves, tiles
 
@@ -21,7 +21,7 @@ class TestCim(unittest.TestCase):
             cap = 131072 if name == "csa" else None
             v = expected[name]
             k = 512 if name in ("csa", "glm") else 2048
-            self.assertEqual((profile.k, profile.rows, profile.run), (k, 8, 1280))
+            self.assertEqual((profile.k, profile.rows, profile.slots), (k, 8, 4))
             self.assertEqual(visible(profile, 524288, cap), v)
             ids = select_ids(profile, [0] * v, 7)
             self.assertEqual(ids, tuple(range(v - k, v)))
@@ -30,11 +30,11 @@ class TestCim(unittest.TestCase):
             self.assertEqual(local, tuple(range(524288 - 128, 524288))
                              if name in ("csa", "ernie") else ())
             with self.assertRaises(ValueError):
-                service(profile, [profile.max_entries + 1])
+                service(profile, [profile.max_entries + 1], appends=[0])
             with self.assertRaises(ValueError):
-                dma_reference(profile, profile.max_entries // 16 + 1, credits=160, latency=1)
+                cim_frame_ends(profile, profile.max_entries // 16 + 1, credits=136, latency=1)
         with self.assertRaises(ValueError):
-            service(replace(PROFILES["ernie"], cim=True), [1])
+            service(replace(PROFILES["ernie"], cim=True), [1], appends=[0])
 
     def test_budget_edges_and_consumer_mapping(self):
         for name, profile in CIM_PROFILES.items():
@@ -53,33 +53,46 @@ class TestCim(unittest.TestCase):
         self.assertEqual(visible(CIM_PROFILES["csa"], 4000, 513), 513)
         self.assertEqual(visible(CIM_PROFILES["ernie"], 127), 0)
 
-    def test_stagger_and_drain(self):
+    def test_serial_merges(self):
         rng = random.Random(512)
         for p in (CIM_PROFILES["glm"], CIM_PROFILES["kimi"]):
+            k = p.k
+            for extra in (0, 1, 511, 512, 513, 1024, 1025):
+                v = k + extra
+                for scores in (range(v), [0.] * v, reversed(range(v))):
+                    ids, writes = shortlist(p, scores)
+                    self.assertIn(writes, (0, extra))
+                    self.assertEqual(ids, tuple(range(writes, writes + k)))
+                self.assertEqual(shortlist(p, reversed(range(v)))[1], 0)
+                self.assertEqual(shortlist(p, [0., -0.] * (v // 2) + [0.] * (v % 2))[1], extra)
+                work = service(p, [v], appends=[extra])
+                full, tail = divmod(extra, 512)
+                self.assertEqual((work.regular_merges, work.final_merges), (full, int(tail > 0)))
+                self.assertEqual(work.stall_cycles, full * (10 * (k + 512) + 136))
+                self.assertEqual(work.drain_cycles, (10 * (k + tail) + 136) if tail else 0)
             for row in range(8):
-                size = p.k + 1280 - row * 160
-                exact = service(p, [0] * row + [size])
-                self.assertEqual((exact.regular_merges, exact.final_merges), (0, 1))
-                self.assertEqual(exact.drain_cycles, 21 * (size // 32) + 236)
-                extra = service(p, [0] * row + [size + 1])
-                self.assertEqual((extra.regular_merges, extra.final_merges), (1, 1))
-                full = 2420 if p.k == 2048 else 1412
-                self.assertEqual(extra.drain_cycles, full + 21 * (p.k // 32 + 1) + 236)
-                scores = [rng.randrange(-4, 4) for _ in range(size + 1281)]
+                scores = [rng.randrange(-4, 5) for _ in range(3*k + 1)]
                 order = sorted(range(len(scores)), key=lambda i: (scores[i], i))
-                self.assertEqual(select_ids(p, scores, row), tuple(sorted(order[-p.k:])))
+                self.assertEqual(select_ids(p, scores, row), tuple(sorted(order[-k:])))
+            # A stale minimum admits the run of zeros until the 512th extra.
+            self.assertEqual(shortlist(p, [0] + [1]*(k-1) + [2] + [0]*600)[1], 512)
+            with self.assertRaises(ValueError):
+                shortlist(p, [1.] * k + [float("nan")])
+            for malformed in (None, [], [-1], [True], [2]):
+                with self.assertRaises(ValueError):
+                    service(p, [k+1], appends=malformed)
 
     def test_full_traffic_at_512ki(self):
-        board = Board(170, 2407, 1, 1, 160, 100, 500, 6000, 1600)
+        board = Board(170, 2000, 1, 1, 136, 100, 500, 6000, 1600)
         # Visits per eight rows, payload bytes, passes and CTA parts.
         checks = {"glm": (16396, 528, 1, 1), "csa": (5120, 584, 2, 2),
                   "kimi": (16384, 1152, 3, 3), "ernie": (17408, 1152, 4, 4),
                   "mistral": (16384, 656, 1, 1)}
         for name, p in CIM_PROFILES.items():
             visits, payload, passes, parts = checks[name]
-            ends = tuple(g * 8 * p.heads for g in range(32769))
+            ends = cim_frame_ends(p, p.max_entries // 16, 500, 136)
             records, counts = tiles(p, 524288, [Demand(1, visits)] * 128, board,
-                                    Scenario("cold", cold=True), ends)
+                                    Scenario("cold", cold=True), ends, appends=[0] * 1024)
             self.assertEqual(service_waves(p, 170, True), (1024 * parts + 169) // 170)
             self.assertEqual(len(records), 128)
             self.assertEqual(counts["kv_bytes"], visits * 128 * payload * passes)
@@ -88,16 +101,27 @@ class TestCim(unittest.TestCase):
             groups = (last * 128 - (8 * sum(range(16)) if p.k == 512 else 2 * sum(range(64))))
             self.assertEqual(counts["key_bytes"], 1088 * groups)
 
-    def test_refill_and_backpressure(self):
+            extra = [0] * 1024
+            extra[0:2] = [512, 1]
+            slower, totals = tiles(p, 524288, [Demand(1, visits)] * 128, board,
+                                   Scenario("cold", cold=True), ends, appends=extra)
+            self.assertEqual(slower[0][0] - records[0][0], 10 * (p.k + 512) + 136)
+            self.assertEqual(slower[0][1] - records[0][1], 10 * (p.k + 1) + 136)
+            self.assertEqual(totals["merges"], 2)
+            self.assertEqual(slower[1:], records[1:])
+
+    def test_four_slots_and_first_reuse(self):
         for p in CIM_PROFILES.values():
-            for mapped in (False, True):
-                trace = dma_reference(p, 128, credits=160, latency=1024, mapped=mapped)
-                self.assertEqual((trace.accepted, trace.bubbles), (128 * 34, 0))
-                self.assertGreater(trace.backpressure, 0)
-                self.assertLessEqual(trace.peak_outstanding, 160)
-            slow = dma_reference(p, 128, credits=160, latency=1600)
-            self.assertGreater(slow.bubbles, 0)
-            self.assertEqual(slow.accepted, 128 * 34)
+            frame = 16 * (p.heads // 2 + 4)
+            for lag in (0, 1, frame):
+                latency = 3 * frame - 34 + lag
+                ends = cim_frame_ends(p, 5, latency, 136)
+                self.assertEqual(ends[:5], (0, *(latency + 34 + i * frame for i in range(1, 5))))
+                self.assertEqual(ends[5] - ends[4], frame + lag)
+            with self.assertRaises(ValueError):
+                cim_frame_ends(p, 1, 1, 135)
+            with self.assertRaises(ValueError):
+                dma_reference(p, 1, credits=136, latency=1)
 
 
 class TestLocalSchedule(unittest.TestCase):

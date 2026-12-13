@@ -8,7 +8,7 @@ from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 
-from .frontend.dma import dma_reference
+from .frontend.dma import cim_frame_ends, dma_reference
 from .frontend.prefill import Profile, service, visible
 from .predict import ensure_engine_binary
 
@@ -70,6 +70,8 @@ def interpolate(anchors: dict, length: int) -> dict[str, float]:
 
 def frame_ends(profile: Profile, groups: int, latency: int, credits: int) -> tuple[int, ...]:
     """Replay the longest contiguous scan once. Earlier groups never see later replies."""
+    if profile.cim:
+        return cim_frame_ends(profile, groups, latency, credits)
     starts = []
     ref = dma_reference(profile, groups, latency=latency, credits=credits, starts=starts)
     frame = profile.rows * profile.heads
@@ -94,11 +96,15 @@ def preload(sectors: int, latency: int, credits: int) -> int:
 
 
 def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
-          scenario: Scenario, ends: tuple[int, ...]) -> tuple[list[tuple], dict]:
+          scenario: Scenario, ends: tuple[int, ...], *, appends: list[int] | None = None) -> tuple[list[tuple], dict]:
     """One immutable request. Aggregate offers drive contention, never an extra solo delay."""
     r, h = profile.rows, profile.heads
     if length not in LENGTHS or len(demand) != ROWS // r:
         raise ValueError("Incomplete request")
+    if appends is not None and len(appends) != ROWS:
+        raise ValueError("Incomplete append trace")
+    if profile.cim and (board.credits != 136 or scenario.credit_divisor != 1):
+        raise ValueError("Direct fill reserves four complete groups")
     item, heads, passes = _PAYLOAD[profile.name]
     # BF16-equivalent Q and output, with explicit CSA LSE. Payload proxy only.
     qdim = 512 if profile.name in ("csa", "glm") else 576
@@ -106,22 +112,36 @@ def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
     latency = board.dram_cycles if scenario.cold else board.l2_cycles
     records = []
     groups = bubbles = merges = kv_bytes = 0
+    stops = drain = wait_cycles = 0
     for i, kv in enumerate(demand):
         if not 0 < kv.distinct <= kv.visits:
             raise ValueError("Invalid gather footprint")
         n = length - ROWS + i * r + 1
         s = service(profile, [visible(profile, x, x // 4 if profile.name == "csa" else None)
-                              for x in range(n, n + r)])
+                              for x in range(n, n + r)],
+                    appends=None if appends is None else appends[i*r:(i+1)*r])
         groups += s.groups
-        bubbles += (ends[s.groups] - ends[1]) // s.frame_cycles - (s.groups - 1)
+        wait = ends[s.groups] - ends[1] - (s.groups - 1) * s.frame_cycles
+        if profile.cim:
+            wait_cycles += wait
+            stops += s.stall_cycles
+            drain += s.drain_cycles
+        else:
+            bubbles += wait // s.frame_cycles
         merges += s.final_merges + s.regular_merges
         # Use one 32 B transfer per edge for Q and output. The 96 B descriptor
         # is passed by value. Setup is proxied by the board's per-CTA launch cost.
         q = preload(s.query_bytes // 32, latency, board.credits // scenario.credit_divisor)
         body = board.launch + q + ends[s.groups]
-        pacer = 31 + 15 * (h // 16)
-        publication = (pacer + s.drain_cycles + s.output_bytes // 32
-                       + 2 * latency * scenario.visibility_scale + 1)
+        if profile.cim:
+            # Start, then freeze the scorer on each full merge. Keep the entire
+            # no-stop DMA wait even when a merge could hide part of that wait.
+            body += 1 + s.stall_cycles
+            # Pipeline tail, end command, row checks, scalar read/send for each ID.
+            export = 48 + 1 + 8 + 2 * r * profile.k
+        else:
+            export = 31 + 15 * (h // 16) + s.output_bytes // 32
+        publication = export + s.drain_cycles + 2 * latency * scenario.visibility_scale + 1
         # Amortize output and ready traffic over service for pressure accounting.
         producer = s.query_bytes + 1088 * s.groups + s.output_bytes + 32
         records_read = kv.visits * passes if scenario.cold else kv.distinct
@@ -132,7 +152,8 @@ def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
                   scan_offer_bytes=sum(t[2] for t in records),
                   consumer_offer_bytes=sum(t[3] for t in records))
     if profile.cim:
-        totals.update(key_bytes=groups * 1088, kv_bytes=kv_bytes)
+        totals.update(key_bytes=groups * 1088, kv_bytes=kv_bytes, stop_cycles=stops,
+                      drain_cycles=drain, dma_wait=wait_cycles)
     return records, totals
 
 

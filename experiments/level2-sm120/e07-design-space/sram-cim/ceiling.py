@@ -13,7 +13,7 @@ from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
 
-from model.sm120.frontend.prefill import CIM_FOUR_ROWS, CIM_PROFILES, PROFILES, visible
+from model.sm120.frontend.prefill import CIM_PROFILES, PROFILES, visible
 from model.sm120.predict import ensure_engine_binary
 from model.sm120.prefill import (
     Board, Delivery, Demand, LENGTHS, ROWS, Scenario, frame_ends, simulate, tiles,
@@ -72,7 +72,7 @@ def collect(root):
 def point(board, mhz, bandwidth):
     def scale(clocks):
         return ceil(clocks * mhz / board.mhz)
-    return replace(board, mhz=mhz, launch=scale(board.launch), credits=160,
+    return replace(board, mhz=mhz, launch=scale(board.launch), credits=136,
                    l2_cycles=scale(board.l2_cycles), dram_cycles=scale(board.dram_cycles),
                    l2_gbps=board.l2_gbps * bandwidth, dram_gbps=board.dram_gbps * bandwidth)
 
@@ -90,9 +90,42 @@ def geometry(profile, length):
     return total * profile.heads // 16, [Demand(1, per_tile)] * (ROWS // r)
 
 
-# Fixed traffic targets, with a full-external control. The same consumer
-# improvement must also be available to the native reference.
-CASES = ("nominal", "unpaced", "cold", "pressure", "busy", "fast", "four_rows", "pair", "quad")
+# Vary the local service clock. Native service stays in measured microseconds.
+CASES = ("nominal", "relaxed", "half_rate", "fast_clock", "cold", "pressure",
+         "descending", "all_pass")
+
+
+def sample_counts(path):
+    """Read per-row costs from the native-checked, eight-query synthetic trace."""
+    traces = {}
+    with path.open() as f:
+        for row in csv.DictReader(f):
+            name = row["profile"].lower()
+            name = "csa" if name == "deepseek" else name
+            n, i, v, extra = (int(row[k]) for k in ("length", "row", "bound", "extra"))
+            p = CIM_PROFILES[name]
+            x = n - ROWS + 1 + i
+            bound = visible(p, x, x // 4 if name == "csa" else None)
+            if (n not in LENGTHS or not 0 <= i < ROWS or bound != v
+                    or not 0 <= extra <= max(0, v - p.k)):
+                raise ValueError("Trace disagrees with causal geometry")
+            data = traces.setdefault((name, n), [None] * ROWS)
+            if data[i] is not None:
+                raise ValueError("Duplicate trace row")
+            data[i] = extra
+    if (len(traces) != len(CIM_PROFILES) * len(LENGTHS)
+            or any(None in data for data in traces.values())):
+        raise ValueError("Incomplete trace")
+    return traces
+
+
+def costs(profile, length, traces, label):
+    if label == "descending":
+        return [0] * ROWS
+    if label == "all_pass":
+        return [max(0, visible(profile, x, x // 4 if profile.name == "csa" else None)
+                    - profile.k) for x in range(length - ROWS + 1, length + 1)]
+    return traces[profile.name, length]
 
 
 @lru_cache(maxsize=24)
@@ -100,41 +133,33 @@ def scan_ends(profile, latency, credits):
     return frame_ends(profile, profile.max_entries // 16, latency, credits)
 
 
-def study(inputs):
+def study(inputs, traces):
     validate(inputs["records"])
     base = Board(**inputs["board"])
     if base.sms != 170:
         raise ValueError("Expected the 170-SM reference board")
     engine = ensure_engine_binary()
-    for name, target in CIM_PROFILES.items():
+    for name, profile in CIM_PROFILES.items():
         for label in CASES:
             pressure = label == "pressure"
-            freq, bw, slow = (2220, .90, 1.05) if pressure else (2407, 1., 1.)
-            profile = CIM_FOUR_ROWS[name] if label == "four_rows" else target
+            freq = {"relaxed": 1500, "half_rate": 1000, "fast_clock": 2407,
+                    "pressure": 1500}.get(label, 2000)
+            bw, slow = (.90, 1.05) if pressure else (1., 1.)
             board = point(base, freq, bw)
-            if profile.rows == 4:
-                board = replace(board, credits=320)
-            # Only index keys and repeated BF16 KV reads get traffic discounts.
-            key_share = {"pair": .50, "quad": .25}.get(label, .375)
-            if label == "cold" or profile.k == 512:
-                key_share = 1.
-            repeated = name in ("kimi", "ernie")
-            kv_share = .4 if repeated and label != "cold" else 1.
-            keep = .75 if repeated and label == "fast" else 1.
-            scenario = Scenario(label, cold=True, consumer_scale=slow * keep)
+            key_share = 1. if label == "cold" or profile.k == 512 else .375
+            kv_share = .4 if name in ("kimi", "ernie") and label != "cold" else 1.
+            scenario = Scenario(label, cold=True, consumer_scale=slow)
             ends = scan_ends(profile, board.dram_cycles, board.credits)
             for length in LENGTHS:
                 work, demand = geometry(profile, length)
-                records, counts = tiles(profile, length, demand, board, scenario, ends)
+                appends = costs(profile, length, traces, label)
+                records, counts = tiles(profile, length, demand, board, scenario, ends,
+                                        appends=appends)
+                residence = sum(t[0] + t[1] for t in records)
                 dot = work / (board.sms * freq)
                 inputs_at_length = [d for d in inputs["records"]
                                     if (d["name"], d["length"]) == (name, length)]
-                # One software limit per shape, shared across all input offsets.
-                # Let scans finish slightly ahead of the native service interval.
-                budget = median(d["prepare"] + d["convert"] + d["attention"]
-                                for d in inputs_at_length)
-                width = 8 * ceil(1.05 * work / (2407 * budget * 8))
-                producers = board.sms if label == "unpaced" else min(board.sms, width)
+                producers = board.sms
                 scan = counts["scan_offer_bytes"]
                 gather = counts["consumer_offer_bytes"]
                 scan_ext = scan - (1 - key_share) * counts["key_bytes"]
@@ -143,11 +168,11 @@ def study(inputs):
                 dram = board.dram_gbps * 1000
                 for d in inputs_at_length:
                     rate = d["high"] if pressure else d["native_rows_s"]
-                    native = ROWS * 1e6 / rate - (1 - keep) * d["attention"]
+                    native = ROWS * 1e6 / rate
                     setup = d["prepare"] + d["convert"]
-                    prep_bytes = setup * (1 if label == "busy" else .50) * base.dram_gbps * 1000
+                    prep_bytes = setup * .50 * base.dram_gbps * 1000
                     setup *= slow
-                    attn = d["attention"] * slow * keep
+                    attn = d["attention"] * slow
                     l2_time = (scan + gather + prep_bytes) / link
                     dram_time = (scan_ext + gather_ext + prep_bytes) / dram
                     memory = max(l2_time, dram_time)
@@ -156,9 +181,7 @@ def study(inputs):
                     prep_floor = max(setup, prep_bytes / dram)
 
                     def evaluate(overlap, prefetch):
-                        # The serialized arm can fill every SM, even when software
-                        # paces scans to leave room for a concurrent native grid.
-                        active = producers if overlap else board.sms
+                        active = board.sms
                         delivery = Delivery(scan_ext / scan, gather_ext / gather,
                                             ready_rows=ROWS, fit_solo_waves=True,
                                             request_local=True, producers=active,
@@ -171,15 +194,15 @@ def study(inputs):
                         raw = ROWS * 1e6 / run["rows_per_s"]
                         if not prefetch:
                             raw += prep_floor
-                            floor = prep_floor + max(work / (active * freq), attn,
+                            floor = prep_floor + max(residence / (active * freq), attn,
                                                      (scan + gather) / link,
                                                      (scan_ext + gather_ext) / dram)
                         elif not overlap:
-                            serial_dot = work / (min(active, len(records)) * freq)
+                            serial_dot = residence / (min(active, len(records)) * freq)
                             floor = (prep_floor + max(serial_dot, scan / link, scan_ext / dram)
                                      + max(attn, gather / link, gather_ext / dram))
                         else:
-                            floor = max(work / (active * freq), setup + attn, memory)
+                            floor = max(residence / (active * freq), setup + attn, memory)
                         return 32 + max(raw, floor), max(0., floor - raw), run
 
                     duration, correction, run = evaluate(True, True)
@@ -192,14 +215,17 @@ def study(inputs):
                                key_share=key_share, kv_share=kv_share,
                                key_bytes=counts["key_bytes"], kv_bytes=counts["kv_bytes"],
                                scan_ext=scan_ext, gather_ext=gather_ext, prep_bytes=prep_bytes,
-                               dot_us=dot, paced_dot_us=work / (producers * freq),
+                               mhz=freq, dot_us=dot, engine_us=residence / (board.sms * freq),
+                               merges=counts["merges"], appends=sum(appends),
+                               stop_cycles=counts["stop_cycles"], drain_cycles=counts["drain_cycles"],
+                               dma_wait=counts["dma_wait"],
                                l2_us=l2_time, dram_us=dram_time, memory_us=memory,
                                ideal_us=ideal, estimated_us=duration, serial_us=serial,
                                separate_setup_us=separate, correction_us=correction,
                                ceiling=native / ideal, speedup=native / duration,
                                link_ceiling=native / max(ideal, memory),
                                attainment=ideal / duration, slack90_us=ideal / .90 - duration,
-                               vs_serial=serial / duration, scan_bubbles=counts["bubbles"],
+                               vs_serial=serial / duration,
                                slots=run["peak_slots"], overlap=run["concurrent_cycles"] / run["cycles"],
                                pressure=run["pressure_cycles"] / run["cycles"])
 
@@ -209,6 +235,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--collect", type=Path, help="Local E5 confirmation directory")
     source.add_argument("--inputs", type=Path, help="Services staged by --collect")
+    parser.add_argument("--admissions", type=Path, help="Native-checked post-seed counts")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if args.collect:
@@ -217,7 +244,9 @@ def main():
             json.dump(data, f, indent=2, allow_nan=False)
     else:
         data = json.loads(args.inputs.read_text())
-        result = list(study(data))
+        if not args.admissions:
+            parser.error("--inputs requires --admissions from the native replay")
+        result = list(study(data, sample_counts(args.admissions)))
         if len(result) != len(CIM_PROFILES) * len(LENGTHS) * 3 * len(CASES):
             raise ValueError("Incomplete CIM matrix")
         with args.out.open("x", newline="") as f:
