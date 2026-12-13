@@ -3,8 +3,9 @@
 Use the [SRAM-CIM model](../../../model/) for all E7 runs. Start with the
 [selected 512 Ki comparison](#selected-512-ki-comparison) to reproduce the
 three-profile comparison, or use the [full study](#request-throughput) for
-all five profiles. Record the source revision and assumptions with the
-[local run](../../run-record.md).
+all five profiles. The [contention experiment](contention/) compares the
+selected schedules with overlap-only sensitivities from E4. Record the
+source revision and assumptions with the [local run](../../run-record.md).
 
 ## Digital SRAM-CIM
 

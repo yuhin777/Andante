@@ -139,7 +139,8 @@ def service_waves(profile: Profile, sms: int) -> int:
 
 def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
              rest_us: float, *, batch: int, overlap: bool, warm: int, epochs: int,
-             delivery: Delivery, consumer_scale: float = 1) -> dict:
+             delivery: Delivery, consumer_scale: float = 1,
+             engine_args: tuple[str, ...] = ()) -> dict:
     """Submit one request shape to the v4 scheduler with one producer per SM."""
     mhz = board.mhz
     if len(records) * profile.rows != ROWS:
@@ -150,7 +151,7 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
               delivery.scan, delivery.gather, len(records), delivery.prepare_us * mhz,
               delivery.prepare_bytes, board.sms, delivery.join_cycles)
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
-    proc = subprocess.run([str(engine), "prefill"], input=data,
+    proc = subprocess.run([str(engine), "prefill", *engine_args], input=data,
                           text=True, capture_output=True, timeout=120)
     if proc.returncode:
         raise RuntimeError(proc.stderr.strip())

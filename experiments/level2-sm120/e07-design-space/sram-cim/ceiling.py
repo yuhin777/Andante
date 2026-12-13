@@ -152,7 +152,7 @@ def frontiers(p, length):
     return [bounds[i:i+p.rows] for i in range(0, ROWS, p.rows)]
 
 
-def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS):
+def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS, replay=group_traces):
     """Use the exact native score file, in profiles.h order."""
     samples = {}
     with path.open("rb") as stream:
@@ -167,7 +167,7 @@ def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS):
                 scores.append(row)
             if name in profiles:
                 for n in lengths:
-                    samples[name, n] = group_traces(p, scores, frontiers(p, n))
+                    samples[name, n] = replay(p, scores, frontiers(p, n))
         if stream.read(1):
             raise ValueError("Excess score data")
     return samples
@@ -190,6 +190,12 @@ def traffic_shares(profile, label):
     key_share = 1. if label == "cold" or profile.k == 512 else .375
     kv_share = .4 if profile.name in ("kimi", "ernie") and label != "cold" else 1.
     return key_share, kv_share
+
+
+def external_bytes(counts, key_share, kv_share):
+    """Apply locality only to K and KV. Keep the two client offers separate."""
+    return (counts["scan_offer_bytes"] - (1 - key_share) * counts["key_bytes"],
+            counts["consumer_offer_bytes"] - (1 - kv_share) * counts["kv_bytes"])
 
 
 def preparation_bytes(board, setup_us):
@@ -225,8 +231,7 @@ def study(inputs, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASE
                                     if (d["name"], d["length"]) == (name, length)]
                 scan = counts["scan_offer_bytes"]
                 gather = counts["consumer_offer_bytes"]
-                scan_ext = scan - (1 - key_share) * counts["key_bytes"]
-                gather_ext = gather - (1 - kv_share) * counts["kv_bytes"]
+                scan_ext, gather_ext = external_bytes(counts, key_share, kv_share)
                 link = board.l2_gbps * 1000
                 dram = board.dram_gbps * 1000
                 for d in inputs_at_length:
