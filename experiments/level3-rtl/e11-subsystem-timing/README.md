@@ -9,7 +9,13 @@ Record command acceptance, final index visibility, barrier release, and slot reu
 > [!NOTE]
 > All cycle targets and crossover expressions below are **analytical/structural contracts**; no measured values from local `results/` directories appear here.
 
-## Hardware configurations
+## Two-row implementation
+
+Run the [engine sweep](../../../test/openbpu4_andante/engine/README.md#fixed-k-line-service) under Verilator for H32 and H64. Check first issue, steady refill, K slot occupancy, delayed lines and blocked stores. Use the [same XRT images as E12](../e12-kernel-performance/folded/README.md) to check contention with concurrent native TMA, K16 and scalar traffic. The [service derivation](../../../doc/andante-openbpu4/analysis.md) distinguishes score service from exposed refill stalls.
+
+## Revision 1 hardware configurations
+
+The following legacy sweeps and counter names belong to `ENABLE_IDX=1`. They do not describe the two-row engine.
 
 | Profile | Cores (`NUM_CORES`) | Paired dot width (`DOT_P`) | Cluster L2 | Arms | Role |
 | --- | ---: | ---: | ---: | --- | --- |

@@ -17,6 +17,7 @@ module tb_fold_engine import openbpu4_pkg::*; (
   output logic [6:0] q_addr,
   output logic [1:0] q_slice,
   output logic [127:0] q_data,
+  output logic [1:0] full_slots,
   output logic [4:0] pending
 );
   idx_l2_rd_req_t rd;
@@ -28,6 +29,7 @@ module tb_fold_engine import openbpu4_pkg::*; (
     .fault_o, .fault_row_o, .fault_id_o, .fault_head_o
   );
   assign rd_addr = {rd.line_addr, 6'b0};
+  assign full_slots = dut.fetch.full_q;
   assign pending = dut.wr_pending_q;
   assign group_start = dut.group_start;
   assign group_done = dut.group_done;

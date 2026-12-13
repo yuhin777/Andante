@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 case ${1:-all} in
-    select|engine|all) ;;
-    *) echo "usage: $0 [select|engine|all]" >&2; exit 2 ;;
+    select|engine|service|all) ;;
+    *) echo "usage: $0 [select|engine|service|all]" >&2; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
@@ -18,11 +18,15 @@ if [[ ${1:-all} == select || ${1:-all} == all ]]; then
         "$rtl/openbpu4_fold_select.sv" "$here/select.cpp"
     "$OB4_BUILD/select/Vopenbpu4_fold_select"
 fi
-if [[ ${1:-all} == engine || ${1:-all} == all ]]; then
+if [[ ${1:-all} != select ]]; then
     integration/openbpu4/baseline/prepare-fpu.sh --if-needed
     verilator "${common[@]}" --top-module tb_fold_engine --Mdir "$OB4_BUILD/engine" \
         "$OB4_BUILD/VortexFPU.sv" rtl/openbpu4/baseline/openbpu4_pkg.sv \
         "$rtl"/openbpu4_fold_{score,select,fetch,engine}.sv \
         "$here/tb_fold_engine.sv" "$here/engine.cpp"
-    "$OB4_BUILD/engine/Vtb_fold_engine"
+    if [[ ${1:-all} == service ]]; then
+        "$OB4_BUILD/engine/Vtb_fold_engine" --service
+    else
+        "$OB4_BUILD/engine/Vtb_fold_engine"
+    fi
 fi

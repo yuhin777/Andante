@@ -152,9 +152,17 @@ struct Test {
         d.clk = 0;
         ++tick;
     }
-    void run(unsigned h, unsigned k, unsigned a, unsigned b, unsigned rows, Mode mode) {
+    void run(unsigned h, unsigned k, unsigned a, unsigned b, unsigned rows, Mode mode,
+             unsigned line_spacing = 0) {
         ++tiles;
         Tile job(h, k, a, b, rows, mode, rng);
+        // Optional E11 sweep. Fill the complete 512-key seed in two rows.
+        // There are no merge pauses, so each bubble is directly observable.
+        const uint64_t submitted = tick;
+        std::vector<uint64_t> ready_at(job.groups);
+        uint64_t first = 0, previous = 0, lost = 0, min_gap = UINT64_MAX, max_gap = 0;
+        std::array<unsigned, 3> occupancy{};
+
         d.start_i = 1;
         d.rsp_valid_i = d.wr_retire_i = 0;
         std::copy(job.desc.begin(), job.desc.end(), &d.desc_i[0]);
@@ -174,7 +182,7 @@ struct Test {
         bool aborted = false;
         const uint64_t deadline = tick + 100000 + 2 * job.groups * service;
         for (; tick < deadline; rise()) {
-            d.rd_ready_i = rng() % 5 != 0;
+            d.rd_ready_i = line_spacing || rng() % 5 != 0;
             d.rsp_valid_i = due == tick;
             if (d.rsp_valid_i) std::copy(req->data.begin(), req->data.end(), &d.rsp_data[0]);
 
@@ -225,14 +233,35 @@ struct Test {
                     req = next;
                     ++reads;
                     ++total_reads;
-                    due = tick + 1 + rng() % 8;
+                    // K commit consumes one edge. With an available slot,
+                    // the next request therefore appears at t + line_spacing.
+                    due = tick + (line_spacing ? (req->writes ? 8 : line_spacing - 1)
+                                              : 1 + rng() % 8);
                     if (mode == Mode::LateFill && !req->writes && req->block == 1 && req->line == 16)
                         due += 2 * service;
+                    if (!req->writes && req->line == 16)
+                        ready_at.at(req->block) = due + 1;
                     earliest = due + 1 + req->writes;
                 }
             }
 
+            if (line_spacing) ++occupancy.at(__builtin_popcount(d.full_slots));
             if (d.group_start) {
+                if (line_spacing) {
+                    const uint64_t ready = ready_at.at(completed);
+                    require(ready && tick == std::max(ready, previous + (completed ? service : 0)),
+                            "first legal K consumer edge");
+                    if (!completed) first = tick;
+                    else {
+                        const uint64_t interval = tick - previous;
+                        if (mode == Mode::Normal)
+                            require(interval == std::max(service, 17 * line_spacing), "refill interval");
+                        min_gap = std::min(min_gap, interval);
+                        max_gap = std::max(max_gap, interval);
+                        lost += interval - service;
+                    }
+                    previous = tick;
+                }
                 require(!group_start && reads >= job.q_lines + 17 * (completed+1), "group readiness");
                 if (reads == job.q_lines + 17 * (completed+1))
                     require(tick > due, "last K reply before use");
@@ -293,6 +322,18 @@ struct Test {
             require(issued == job.groups * 16 * 2 * h && live == (a+b)*h, "issue counts");
             require(ranked[0] == a && ranked[1] == b, "score counts");
             if (mode == Mode::Ties) require(merge == 2 * (6272 + 3234), "tie merges");
+            if (line_spacing) {
+                require(!merge && completed == 32 && first && previous > first, "service sweep");
+                require(occupancy[0]+occupancy[1]+occupancy[2] == tick-submitted-1, "slot samples");
+                require(previous-first == 31*service+lost, "balanced intervals");
+                std::printf("SERVICE H=%u spacing=%u late=%u first=%llu interval_min=%llu "
+                            "interval_max=%llu blocked=%llu slots=%u,%u,%u drain=%llu tile=%llu\n",
+                            h, line_spacing, unsigned(mode == Mode::LateFill),
+                            (unsigned long long)(first-submitted), (unsigned long long)min_gap,
+                            (unsigned long long)max_gap, (unsigned long long)lost,
+                            occupancy[0], occupancy[1], occupancy[2],
+                            (unsigned long long)(tick-previous-service), (unsigned long long)(tick-submitted));
+            }
         }
     }
 };
@@ -304,6 +345,18 @@ int main(int argc, char **argv) {
     t.d.eval();
     t.rise();
     t.d.rst_n = 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--service")) {
+        for (unsigned h : {32u, 64u}) {
+            for (unsigned spacing : {64u, 68u, 128u}) {
+                t.rng.seed(0x4b17u);
+                t.run(h, 512, 512, 512, 2, Mode::Normal, spacing);
+            }
+            t.rng.seed(0x4b17u);
+            t.run(h, 512, 512, 512, 2, Mode::LateFill, 64);
+        }
+        std::puts("PASS folded K service sweep");
+        return 0;
+    }
     t.run(64, 512, 17, 0, 2, Mode::ReadAbort);
     t.run(32, 512, 33, 0, 1, Mode::Normal);
     t.run(64, 512, 17, 0, 2, Mode::BadScale);
