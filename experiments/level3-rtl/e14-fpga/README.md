@@ -77,6 +77,49 @@ Require a successful link, passing final reports and matching image hashes.
 The Vitis connection summary and packaged metadata must agree on the fixed
 clock. The scalable clock table alone cannot establish the CU frequency.
 
+### Optional UltraScale+ synthesis diagnostic
+
+Use this CPU-only check to inspect array choices before Vivado is
+available. It uses the production RTL list and the same Vortex input as
+the engine test. Run on Linux with Yosys, the Slang plugin, Python 3
+and Icarus Verilog. Override `YOSYS` and `SLANG` for a nonstandard install.
+Set `models` to the Yosys data directory containing `simlib.v` and
+`simcells.v`. Set `unisim` to `verilog/src` in the
+[Xilinx open simulation library](https://github.com/Xilinx/XilinxUnisimLibrary/tree/1c8e05fd1e9a79ceb8b996a0996674122eed086f).
+Use a scratch path without spaces.
+
+```bash
+e=experiments/level3-rtl/e14-fpga
+d=$(mktemp -d)
+"$e/binding.sh" rtl "$d/reference"
+for target in engine native folded; do
+    "$e/inference/map.sh" "$target" "$d/reference/VortexFPU.sv" "$d/$target"
+done
+"$e/inference/replay.sh" "$d/engine/memory.v" "$models" "$unisim" \
+    "$d/reference/engine.trace" "$d/replay"
+```
+
+The standalone engine runs `synth_xilinx -family xcup -uram` without pad
+or clock buffers. Compare `memory.json` after RAM selection with
+`final.json` after logic mapping. The replay exercises the RAM checkpoint
+using the engine test and requires an identical control trace. In the
+scratch copy, it checks for unknown controls with a four-state reduction
+to avoid an Icarus 12 issue with `$isunknown` on a concatenation.
+Both cluster runs use generic coarse synthesis with sharing disabled,
+then the Xilinx RAM mapper. They stop before expanding residual memories
+to logic. Review `arrays.csv` for those arrays and `primitives.csv` for
+the selected RAMs. Check `ram36.il` for 72-bit simple dual-port writes.
+Older Yosys builds can duplicate the lower parity inputs on the upper
+port. See the [upstream template fix](https://github.com/YosysHQ/yosys/commit/aba5b279c6ea3c7ef0867f43d2f7d8dc23d9f440).
+These counts depend on the synthesis flow. The
+Vivado functional replay, timing reports and board checks remain required.
+
+Use `xrt-native` and `xrt-folded` in place of the target argument for
+full logic mapping at the `openbpu4_xrt` kernel boundary. Both include
+the same two-core wrapper and disable the legacy Indexer. These larger
+jobs keep Xilinx DSP inference and ABC, omitting the coarse SAT-based
+`share` pass. Budget them separately from the cluster memory checks.
+
 ### Driver regression
 
 Use the [two-request E12 replay](../e12-kernel-performance/folded/) with
