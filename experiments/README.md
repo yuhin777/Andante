@@ -1,10 +1,8 @@
 # Andante evaluation methodology
 
-The [workload framework](level2-sm120/hybrid/) supports portable prediction and independent validation.
+The [SRAM-CIM throughput model](../model/) uses native RTX 5090 preparation and attention times. An asynchronous indexer on each SM scores candidates, selects exact Top-k IDs and joins the other writers before the request enters attention. The [512 Ki comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) measures baseline agreement and projects throughput. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) evaluates serving sensitivity.
 
-The current [RTX 5090 study](level2-sm120/hybrid/csa/) assigns the native K64 FP4 throughput budget exclusively to Indexer QK while a scan is active. Independent K16 and K32 service can require extra hardware. Area and power remain design budgets. Streaming TopK selection and an asynchronous pipeline feed the sparse attention computation. The experiments below test whether these changes shorten DeepSeek-style sparse attention enough to justify their hardware cost and improve inference serving. The sections below define the planned experiments. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) supports 128K mixed iterations and shorter pure-prefill controls.
-
-![Four evaluation levels. GPU profiles isolate scoring, selection and overlap. Microbenchmarks calibrate the SM120 model. FlashGPU-Sim evaluates Andante extensions to that calibrated baseline. Blackwell-style RTL runs compare implementations. A serving simulation measures the prefill sparse attention share and sweeps its speedup to predict TTFT and TPOT.](evaluation-framework.svg)
+![GPU workload checks, SRAM-CIM throughput projections, RTL comparisons and serving sensitivity.](evaluation-framework.svg)
 
 ## Level 1. Establish the motivations for scoring, selection and overlap
 
@@ -18,67 +16,27 @@ The [CSA experiments](level1-rtx5090/README.md) use the same cached-prefill fixt
 
 A separate suite supplies the RTX 5080 model controls. E1 profiles the full batch, E2 measures contention and E3 collects microarchitecture timings.
 
-## Level 2. Evaluate Andante on a calibrated SM120 model
+## Level 2. Compare SRAM-CIM prefill with the RTX 5090 pipeline
 
-For the paper workload, follow the [common model](../model/hybrid/workloads/csa/)
-and [E4–E8 procedure](level2-sm120/hybrid/csa/). The model uses the RTX 5090
-profile for both designs and records retirement and final-store boundaries
-separately. Keep its timing measurements separate from the RTX 5080 calibration.
+### E4. Check the baseline
 
-Use the same SM120 baseline throughout E4–E8. E4 compares the baseline with physical hardware. E5–E8 predict the effect of reallocating the modeled native K64 FP4 resources to the indexer, then enabling hardware selection and overlap. Document the SM120 resource mapping and its area assumptions. Keep warp scheduling, memory service, and other shared resources fixed except for the resource explicitly varied in a comparison. [FlashGPU-Sim](https://github.com/FlashGPU-Sim/FlashGPU-Sim) · [Upstream validation study](https://arxiv.org/abs/2609.15311)
+Use [native service probes](level2-sm120/e04-validation/native/) to characterize launch and memory behavior. Check the three-stage native estimate against measured RTX 5090 throughput. Record per-input errors and the timing boundaries. Independent [instruction probes](level2-sm120/e04-validation/rtx5090/) supply functional and calibration checks.
 
-### E4. Calibrate and test timing
+### E5. Measure the operator
 
-For the RTX 5080 model, adjust the resource counts in `SM120_RTX5090` and fit timing to E3 microbenchmarks. Reserve E1 shapes and E2 contention cases for validation. For covered paths, compare hardware and simulator runs with the same inputs, launch configuration, and timing boundaries. Report predicted versus measured cycles, mean absolute percentage error on held-out cases, and whether the model reproduces the observed slowdown under contention.
+Use the [native protocol](level2-sm120/e05-operator/prefill/native/protocol.md). Record the start of preparation, first index entry and final output in the same execution. The complete operator starts with preparation. The sparse path starts at index entry. Both end at the last required output. Preserve both intervals for E5 and E12. Use the steady completion rate at the selected concurrency for the E7 denominator.
 
-Pin the simulator revision, kernel, and compiler output. Start with an input that takes the sparse path. Identify the PTX operations actually executed, including operand forms, precision, and synchronization variants. Record substitutions, skipped operations, and generic timing fallbacks. Check the selected IDs, resulting KV addresses, and final attention output against the reference on inputs that produce different winners. If the model covers only a fragment, compare the same interval in hardware and report its boundary.
+### E6. Isolate selection and overlap
 
-### E5. Compare complete operator performance
+Use the [matched controls](level2-sm120/e06-ablations/) with the same scores, offsets and native work. Compare serial execution with overlapping independent requests. Vary the cost of each merge while holding admissions fixed.
 
-Compare the optimized full-batch software baseline (B1) with the full modeled Andante extension (P3) on the same inputs. Model Indexer QK service rate, banked SRAM bandwidth, TopK acceptance and publication, finite queues, and contention with attention for memory. Generate KV gather addresses from the indices selected during execution. Check the indices and attention output for each design. For each covered shape, record three timestamps in the same execution of each design: the start of query/KV preparation, the start of Indexer QK for the first query group, and completion of the final attention output write for the batch.
+### E7. Model complete requests
 
-| Measurement in E5 and E12 | Elapsed time | Use |
-| --- | --- | --- |
-| Complete operator | Start of query/KV preparation to final output write | Primary end-to-end comparison, including preparation and compression where used |
-| Sparse path | Start of Indexer QK to the same final output write | Speedup of the scoring, selection, gather, and attention interval used in E15 |
-
-Report both elapsed intervals for B1 and P3 and compute a separate B1/P3 ratio for each. Preserve the timeline when preparation for later groups overlaps the sparse interval. Label E5 results as model predictions.
-
-### E6. Attribute gains to scoring, selection, and overlap
-
-| ID | Configuration | Question |
-| --- | --- | --- |
-| B0 | Calibrated SM120 baseline, original kernel | How fast is the starting implementation? |
-| B1 | Same hardware, optimized software with warp specialization and legal overlap | How fast is the best full-batch software path? Use B1 as the reference for P3. |
-| B1 (matched schedule) | Same B1 hardware and software scoring/TopK, run with P1 group boundaries, group order, and scheduling constraints, including cross-group overlap disabled | What is the software time under the schedule used for the scoring ablation? |
-| B2 | B1 with additional Tensor Core capacity | Would the same area be better spent on shared compute? |
-| B3 | B1 with higher on-chip memory bandwidth | Would extra bandwidth deliver the same benefit? |
-| P1 | Native K64 FP4 budget reassigned to Indexer QK, software TopK, cross-group overlap disabled | What is the net effect of moving the FP4 budget to scoring under the matched schedule? |
-| P2 | P1 plus streaming TopK | What does hardware selection add with cross-group asynchronous overlap disabled? |
-| P3 | Same P2 hardware with cross-group asynchronous overlap enabled | What does overlap across independent query groups add? |
-
-Use the same inputs, precision, selection and tie rules, KV layout, and batch output boundary for every pair. Use the fastest full-batch B1 for the headline B1/P3 result. For attribution on representative shapes, compare matched-schedule B1 with P1 for scoring reallocation, P1 with P2 under that same schedule for streaming TopK, and P2 with P3 on identical hardware for overlap.
-
-P1 through P3 all remove the native K64 FP4 units. Charge any affected work elsewhere in the kernel for execution on the remaining supported paths. For each design, record the resources removed and the area of the indexer, SRAM and peripherals, selector, and control actually present. Compare total SM areas under matched implementation conditions. For B2 and B3, use the net P3 area above B1 as the allowance for extra shared compute or bandwidth. If P3 is the same size or smaller, any positive-area expansion is an over-budget sensitivity point. Report the residual area difference for each control. [Andante SM v1 resource changes](https://github.com/yuhin777/Andante/blob/3ac8268757d1fa94be5d2ded7a093a4ce2863d27/doc/proposals/andante_microarch_brief.md#changes-from-allegro)
-
-### E7. Explore the design space
-
-| Parameter | Candidate values |
-| --- | --- |
-| Context length (tokens) | 4K, 16K, 32K, 64K, 128K |
-| Batch size | 1, 4, 8, 16, 32 |
-| TopK | 128, 256, 512, 1,024 |
-| Indexer input precision | FP4, FP8, FP16 |
-| K64 dot-product units | 32, 64, 128, 256 |
-| Indexer SRAM | 16, 32, 64, 128 KB |
-| TopK input rate (scores/cycle) | 8, 16, 32, 64 |
-| Pipeline buffer depth (entries) | 1, 2, 4, 8 |
-
-Sweep supported workload and hardware combinations in the SM120 model. Record the simulated resource counts and the assumptions for Andante unit timing at each point. Separate precision sweeps from fixed-precision architecture comparisons. For FP4 in particular, report TopK recall against the higher-precision reference and downstream model quality alongside speedup. Look for the point at which faster scoring shifts the bottleneck to selection, gather, or attention.
+The [v4 scheduler](../model/sm120/runtime/) models scan, writer retirement, one join per request and contention with native work. Report median paired speedups over the three offsets. The [selected comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) uses 512 Ki contexts at B=8. The [full study](level2-sm120/e07-design-space/README.md#request-throughput) covers five workloads at 128, 256 and 512 Ki.
 
 ### E8. Test sensitivity to timing assumptions
 
-Vary uncertain parameters such as sustained indexer input bandwidth and TopK service time around their nominal values. Report where the bottleneck shifts and the range over which P3 retains its gain over B1. Use these results to select configurations for RTL implementation.
+Vary [clock, locality and selector assumptions](level2-sm120/e08-sensitivity/). Keep adverse cases and report where the bottleneck changes. Use the resulting operating points to select representative RTL workloads.
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
@@ -135,11 +93,11 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 | [Control E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | SM120 | P0 |
 | [Control E2](level1-rtx5080/e02-contention/README.md) | Resource contention | SM120 | P0 |
 | [Control E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | SM120 | P0 |
-| [E4](level2-sm120/e04-validation/README.md) | SM120 model validation against RTX 5080 and RTX 5090 measurements | FlashGPU-Sim | P0 |
-| [E5](level2-sm120/e05-operator/README.md) | Full-operator speedup on the calibrated SM120 baseline | FlashGPU-Sim | P0 |
-| [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | FlashGPU-Sim | P0 |
-| [E7](level2-sm120/e07-design-space/README.md) | SM120 design-space exploration | FlashGPU-Sim | P0 |
-| [E8](level2-sm120/e08-sensitivity/README.md) | SM120 timing sensitivity | FlashGPU-Sim | P1 |
+| [E4](level2-sm120/e04-validation/README.md) | Native baseline and hardware probes | RTX 5090 | P0 |
+| [E5](level2-sm120/e05-operator/README.md) | Cached-prefill operator measurements | RTX 5090 | P0 |
+| [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | SRAM-CIM model | P0 |
+| [E7](level2-sm120/e07-design-space/README.md) | SM120 design-space exploration | SRAM-CIM model | P0 |
+| [E8](level2-sm120/e08-sensitivity/README.md) | SM120 timing sensitivity | SRAM-CIM model | P1 |
 | [E9](level3-rtl/e09-integration/README.md) | Baseline and Andante RTL integration | Vortex/Allegro and OpenBPU4 | P0 |
 | [E10](level3-rtl/e10-verification/README.md) | Functional verification | Verilator | P0 |
 | [E11](level3-rtl/e11-subsystem-timing/README.md) | RTL subsystem timing and backpressure | Verilator | P0 |
@@ -151,7 +109,7 @@ P0 covers the core architecture and implementation claims. P1 extends the study 
 ## Development order
 
 1. Profile the full-batch software baseline and identify the candidate bottleneck.
-2. Validate the SM120 model against the RTX 5080 and start Vortex/Allegro integration in parallel. Check three feasibility questions early: can FlashGPU-Sim execute the target kernel through its data-dependent gather, can a Vortex kernel issue an Allegro operation and observe completion, and can LLMServingSim schedule the target model with a shape-specific profile?
+2. Verify the RTX 5090 baseline, check the SRAM-CIM replay against RTL and confirm the serving profile supports the target workload.
 3. Compare full operators and ablations on the calibrated SM120 model. Use the design-space and sensitivity results to select representative configurations and workloads for RTL.
 4. Implement both designs, verify their outputs and subsystem timing, and run the paired kernel and ablation tests in Verilator.
 5. Synthesize the RTL and use its resource costs and unit timing to revisit the Level 2 controls and timing assumptions. Evaluate the U250 prototype at the chosen priority.

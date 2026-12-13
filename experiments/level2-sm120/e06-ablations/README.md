@@ -1,7 +1,8 @@
-# E6. SM120 model ablations
+# E6. SRAM-CIM timing controls
 
-Use the [unified RTX 5090 study](../hybrid/csa/) for the paper workload, shared controls and local results.
-
-Keep ablation configurations and paired-run analysis here. Reuse [E5](../e05-operator/README.md) for replay and timing.
-
-Record the fastest B1/P3 comparison separately from the matched-schedule B1/P1, P1/P2, and P2/P3 pairs. Include grouping, overlap policy, removed K64 FP4 resources, and the net area allowance for B2/B3.
+Use the [E7 schedule](../e07-design-space/README.md#request-throughput) at matching
+profile, length, offset, clock and concurrency. Compare nominal completion time
+with serialized execution and with preparation outside the overlap window.
+Use the [Top-k controls](../../../doc/andante-sm120/sram-cim-ppa.md#top-k-controls)
+to vary merge timing while holding group admissions fixed. Report each paired ratio
+separately from speedup over the [measured RTX 5090](../e05-operator/).

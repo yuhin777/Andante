@@ -11,7 +11,7 @@ scores=()
 if [[ $# == 2 ]]; then
     nvcc -gencode=arch=compute_120a,code=sm_120a -std=c++17 -O2 \
         "$src/native.cu" -o "$out/native"
-    "$out/native" "$out/scores.bin" "$out/admissions.csv" | tee "$out/native.log"
+    "$out/native" "$out/scores.bin" | tee "$out/native.log"
     scores=("$out/scores.bin")
 fi
 verilator --version

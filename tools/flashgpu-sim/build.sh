@@ -12,10 +12,6 @@ if [[ -n ${DEPS_PREFIX:-} ]]; then
     export LIBRARY_PATH="$DEPS_PREFIX/usr/lib/x86_64-linux-gnu${LIBRARY_PATH:+:$LIBRARY_PATH}"
 fi
 case ${1:-} in
-    flashgpu-sim|sm120-hybrid|andante-sm120)
-        shift
-        exec bash "$here/andante-sm120/build.sh" "$@"
-        ;;
     rtx5090-csa)
         shift
         exec bash "$here/rtx5090/build-release.sh" --csa "$@"
@@ -29,7 +25,7 @@ case ${1:-} in
         exec bash "$here/rtx5090/build-release.sh" "$@"
         ;;
     *)
-        echo "Usage: $0 {flashgpu-sim|rtx5090|rtx5090-csa|release-forward|andante-sm120|sm120-hybrid} NEW_DIRECTORY" >&2
+        echo "Usage: $0 {rtx5090|rtx5090-csa|release-forward} NEW_DIRECTORY" >&2
         exit 2
         ;;
 esac

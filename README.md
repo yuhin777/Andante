@@ -16,8 +16,8 @@ Allegro implements a single-CTA asynchronous subsystem for NVIDIA Blackwell SM10
 | [Andante-OpenBPU4 architecture](doc/andante-openbpu4/README.md) and [verification](doc/andante-openbpu4/verification.md) | The proposed per-core indexer shares one key across eight queries, computes scores and exact Top-k in SRAM and publishes IDs once per request. The [current build](integration/openbpu4/baseline/README.md#andante-option) and [RTL](rtl/openbpu4/andante/) implement revision 1 CSA. |
 | [Allegro supported PTX](doc/allegro/proposals/supported_ptx.md) | Instructions, operands, completion semantics, and the three target kernels. |
 | [Allegro microarchitecture](doc/allegro/proposals/microarch_brief.md) | How commands move through the subsystem, which resources limit throughput, and how the four Tensor Cores share data. |
-| [Architecture model](model/README.md) | Portable prediction, workload adapters and shared hardware models for Level 2. |
-| [FlashGPU-Sim](tools/flashgpu-sim/) | Instruction validation and calibration for the RTX 5090 baseline and Andante. |
+| [Architecture model](model/README.md) | RTX 5090 baseline and [Andante-SM120 prefill throughput](experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison). |
+| [FlashGPU-Sim](tools/flashgpu-sim/) | Independent RTX 5090 instruction validation and calibration. |
 | [Allegro subsystem RTL](rtl/allegro/top/blackwell_async_subsystem_top.sv) and [module specifications](doc/allegro/rtl_specs/top/blackwell_async_subsystem_top.md#module-index) | The hardware implementation and its contracts for handshakes, ordering, capacity, and timing. |
 | [Allegro cross-MMA design record](doc/allegro/proposals/mma_inter_instruction_pipeline.md) | Instruction sequences, descriptor addresses, and cycle-by-cycle schedules for two FA4 kernels. |
 | [Verification](test/README.md) | Module testbenches and workload replays that check arithmetic results, memory visibility, and handshake timing. |
@@ -29,8 +29,8 @@ Each experiment directory (E1–E15) contains a README describing its inputs and
 ```text
 Andante/
 ├── README.md
-├── model/                                # Level 2 architecture model scaffold
-│   └── README.md                         # Scope of the FlashGPU-Sim integration and SM120 model
+├── model/                                # Andante-SM120 SRAM-CIM throughput model
+│   └── README.md                         # Model entry point and verification commands
 ├── rtl/                                  # Level 3 synthesizable RTL
 │   ├── allegro/                          # Allegro multi-TC baseline
 │   │   ├── files.f                       # Allegro RTL source list

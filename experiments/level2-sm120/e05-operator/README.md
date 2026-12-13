@@ -1,10 +1,9 @@
-# E5. Full-operator speedup on the calibrated SM120 baseline
+# E5. RTX 5090 operator baseline
 
-Use the [unified RTX 5090 study](../hybrid/csa/) for the paper workload, shared controls and local results.
+Use the [native protocol](prefill/native/protocol.md) to measure the [cached-prefill workloads](../../../doc/workloads.md).
+Each request uses a private prefix and 1,024 new BF16 rows. Preserve the complete operator
+and the interval from index entry to final output in the same marked run.
 
-Keep the B1/P3 run settings and full-operator replay drivers here. Select the baseline and Andante units from the same [model revision](../../../model/README.md) and link its [E4 validation record](../e04-validation/README.md).
-
-For each supported input, check selected IDs and final output. Record preparation start, first Indexer QK start, and final batch output write for each design. Report both complete-operator and sparse-path cycles and ratios.
-
-Use the [Andante B32 protocol](andante/README.md) for the independent bounds, full-input
-correctness checks, matched native controls and joint memory replay.
+The [input guide](prefill/) describes the audited files consumed by the
+[SRAM-CIM comparison](../e07-design-space/README.md#selected-512-ki-comparison).
+Keep the raw observations and the [run record](../../run-record.md) in the main checkout.

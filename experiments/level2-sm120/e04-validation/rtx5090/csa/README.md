@@ -1,10 +1,8 @@
-# E4 · Validate the RTX 5090 CSA model
+# E4 · RTX 5090 CSA instruction and native checks
 
-This protocol checks the [hybrid software baseline](../../../../../model/hybrid/workloads/csa/service.md).
-It keeps three independent inputs separate. A functional trace supplies the
-workload and observed output hashes. Q2048 hardware profiles and short
-FlashGPU-Sim replays supply timing parameters. Q1024 native measurements
-supply the verification cases.
+Use FlashGPU-Sim for short instruction replays and independent native runs
+to check the workload and its numerical outputs. The [E7 comparison](../../../e07-design-space/README.md#selected-512-ki-comparison)
+uses the measured E5 pipeline.
 
 Use an absolute, new run directory under the main checkout's
 `experiments/level2-sm120/e04-validation/results/<run-id>/`. Preserve the
@@ -21,8 +19,7 @@ Set `OBJECT` to the registered `attention.o`, `CAP` to the full
 [seed-713 capture](../sparse/), and `HOLDOUT` to the
 [seed-642807 fixture](../rtx5090-joint/release-forward.md) with its
 `ref-q84` and `ref-q86` directories. The archived seed-713 inputs originate
-on SM120 and serve only as a functional oracle. All timing profiles in the
-fit use the RTX 5090 geometry.
+on SM120 and serve only as a functional oracle. Use RTX 5090 geometry for all timing probes.
 
 Run from the repository root with `R` set to an existing absolute scratch
 directory. The commands create fresh subdirectories. The simulator must
@@ -118,45 +115,10 @@ selection, newly appended cache entries and attention against the E1 oracles,
 then collects 21 plain and 21 marked samples. Each series ends with a fresh
 poisoned replay and a comparison of all per-request hashes.
 
-## 3. Fit, predict and check
-
-Set `MATRIX` to the E1 prefill matrix directory. It must contain
-`e1/b32-h{32,64,128,256,512}k-q2048.json` and matching
-`profiles/e1-b32-h…k-q2048.sqlite.gz` single-graph Nsight exports.
-Use the original Q2048 sweep and the same driver with `--nsys` for regeneration.
-Keep the Q1024 target measurements outside calibration. Run the following
-on the collected files, with `HOLDOUT` and `R` pointing at the local copies.
-
-```bash
-python3 "$C/evaluate.py" fit "$MATRIX" "$R/joined" "$R/waves/q84" "$R/waves/q86" \
-    "$HOLDOUT" "$R/calibration.json"
-python3 "$C/evaluate.py" predict "$R/calibration.json" "$R/traces" "$R/predictions"
-python3 "$C/evaluate.py" check "$R/predictions" "$R/native" "$R/validation.json"
-python3 -B -m unittest discover -s model/hybrid -t .
-python3 -B -m unittest discover -s "$C"
-python3 -B "$C/test_oracle.py" "$MATRIX/e1"
-```
-
-The optional archive test expects the original matrix with both B1 and B32
-and both query counts. The fit and prediction commands only need the B32
-calibration subset, the three untimed traces and the simulator replays.
-If Q1024 Nsight exports are available, append `--profiles "$MATRIX/profiles"`
-to `check` to verify each target kernel, CTA count and thread count in order.
-These profiles are only used during validation.
-
-Each context must match the verified fixture, IDs, compressed slots and output
-hashes. Check the plain graph and marked index-to-output medians independently
-within 10%. Retain signed stage errors, median absolute deviations, mean absolute
-percentage errors and adjacent-context ratios. Inspect the individual stages
-before attributing a speedup to any one of them. The index event precedes
-metadata setup. A physical first-QK comparison requires its own evidence.
-
 ## Optional count and map cross-check
 
-The default fit scales count and map time linearly from Q2048. To check this
-assumption, collect a second series on the GPU at seed 1009 using two query
-counts bracketing Q1024 and two other context lengths. Run the same functional
-checks and timing protocol as the main series.
+Collect a second series at seed 1009 using query counts bracketing Q1024 and
+two other context lengths. Apply the same functional checks as the main series.
 
 ```bash
 for h in 96 384; do
@@ -166,9 +128,3 @@ for h in 96 384; do
     done
 done
 ```
-
-After collection, repeat `fit` with `--map-controls "$R/map-controls"` and a
-new output path. Use distinct prediction and check paths. This variant takes
-the median marked count-and-map time across contexts at each query count,
-interpolates at the midpoint and preserves the split between the two kernels.
-Keep both reports. The extra controls do not change the default gates.
