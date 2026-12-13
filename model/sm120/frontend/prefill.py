@@ -190,12 +190,17 @@ class GroupTrace:
 
 
 def group_traces(profile: Profile, scores: Sequence[Sequence[float]] | None,
-                 frontiers: Sequence[Sequence[int]]) -> list[GroupTrace]:
+                 frontiers: Sequence[Sequence[int]], *,
+                 pauses_at: list[tuple[int, tuple[int, ...]]] | None = None,
+                 drain_before_launch: bool = False) -> list[GroupTrace]:
     """Replay shared prefixes once for a series of increasing E7 frontiers.
 
     Each tile has the same score streams up to its last 16-key group.
     A heap gives the exact threshold only when the hardware samples it.
     With scores=None every candidate qualifies, including cutoff ties.
+    Optionally record each pause as (groups issued, merged row excesses).
+    drain_before_launch exposes every prior append to the watermark test.
+    It changes sampling only and assigns no duration to such a wait.
     """
     _check_profile(profile)
     if not frontiers:
@@ -210,7 +215,7 @@ def group_traces(profile: Profile, scores: Sequence[Sequence[float]] | None,
                   for s in scores]
         if any(not all(map(isfinite, row)) for row in scores):
             raise ValueError("Nonfinite replay")
-    pending = _pending(profile)
+    pending = 0 if drain_before_launch else _pending(profile)
     best = [[] for _ in range(rows)]
     cutoff = [float("-inf")] * rows
     excess = [0] * rows
@@ -256,6 +261,8 @@ def group_traces(profile: Profile, scores: Sequence[Sequence[float]] | None,
             # including rows that reach the watermark during this drain.
             advance(issued)
             pauses += 1
+            if pauses_at is not None:
+                pauses_at.append((issued // 16, tuple(n for n in excess if n >= WATERMARK)))
             for r in range(rows):
                 if excess[r] >= WATERMARK:
                     merged.append(excess[r])
@@ -298,6 +305,13 @@ def _shortlist_cycles(size: int, split_ii: int | None) -> int:
     return 32 * ((groups - 1) * split_ii + 4) + 2 * size
 
 
+def pause_cycles(profile: Profile, merged: Sequence[int], *, pauses: int = 1,
+                 split_ii: int | None = 1) -> int:
+    """One tail, handshake and row check sequence per pause, plus all merges."""
+    return pauses * (TAIL + 1 + profile.rows) + sum(
+        _shortlist_cycles(profile.k + n, split_ii) for n in merged)
+
+
 def service(profile: Profile, bounds: Sequence[int], *, trace: GroupTrace,
             split_ii: int | None = 1) -> Service:
     """Count one tile with a single selector shared by all rows.
@@ -328,9 +342,7 @@ def service(profile: Profile, bounds: Sequence[int], *, trace: GroupTrace,
             or trace.appends > sum(available)):
         raise ValueError("Invalid group trace")
 
-    # One tail, one pause handshake and eight row checks per stop.
-    stalls = trace.pauses * (TAIL + 1 + profile.rows)
-    stalls += sum(_shortlist_cycles(profile.k + n, split_ii) for n in trace.merged)
+    stalls = pause_cycles(profile, trace.merged, pauses=trace.pauses, split_ii=split_ii)
     drain = sum(_shortlist_cycles(profile.k + n, split_ii) for n in trace.tails if n)
     return Service(
         groups=groups,

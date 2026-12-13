@@ -23,8 +23,8 @@ struct Tile {
   double body, publication, ingress_bytes, consumer_bytes;
 };
 
-// tc and tw are the virtual service clock and elapsed wall clock. Scan and
-// consumer work share tc. Writer retirement and request joins run on tw.
+// Work completes in virtual service time. Writer retirement and request
+// joins run on the wall clock, independent of the service policy.
 struct Event {
   double due;
   int slot;  // -1 reserves the full native device for one request's preparation.
@@ -63,7 +63,56 @@ inline void require(bool ok) {
   if (!ok) throw std::runtime_error("invalid prefill record or schedule invariant");
 }
 
-inline void run(std::istream& in, std::ostream& out) {
+// One virtual clock per independently progressing class of work. Relative
+// durations enter at push. Keep absolute deadlines and snap to exact edges.
+struct ServiceClock {
+  Queue tasks;
+  double now = 0;
+
+  bool empty() const { return tasks.empty(); }
+  void push(Event e) {
+    e.due += now;
+    tasks.push(e);
+  }
+  void retire(std::vector<Event>& events) { collect(tasks, now, events); }
+  double remaining(double scale) const {
+    return empty() ? INFINITY : (tasks.top().due - now) * scale;
+  }
+  void advance(double dt, double scale) {
+    const double next = empty() ? INFINITY : tasks.top().due;
+    now = remaining(scale) <= dt ? next : std::min(next, now + dt / scale);
+  }
+};
+
+struct Load {
+  double reads, gathers, prep, l2, dram, spill, consumer_spill;
+  int active, computing, sms;
+  bool preparing, measured;
+
+  double pressure(double scan, double attention) const {
+    return std::max({1.0, (scan + attention + prep) / l2,
+                     (spill * scan + consumer_spill * attention + prep) / dram});
+  }
+};
+
+struct Step {
+  double dt, scale;
+};
+
+struct CommonService : ServiceClock {
+  void setup(const std::vector<Tile>&, int) {}
+  Step step(const Load& load, double to_ack) {
+    const double scale = load.pressure(load.reads, load.gathers);
+    const double dt = std::min(remaining(scale), to_ack);
+    advance(dt, scale);
+    return {dt, scale};
+  }
+};
+
+// An experiment may supply another service policy. Admission, dependencies,
+// wall-clock events, the measurement window and the v4 record stay common.
+template <class Service>
+void run(std::istream& in, std::ostream& out, Service& work) {
   int version, sms, batch, ntiles, rows, parts, overlap, warm, epochs;
   int pack, producers, join_cycles;
   double consumer, ingress_cap, external_cap, spill, consumer_spill, preparation, prepare_bytes;
@@ -92,6 +141,7 @@ inline void run(std::istream& in, std::ostream& out) {
   in >> std::ws;
   require(in.eof());
 
+  work.setup(tiles, batch);
   const int ctas = rows * parts;
   const int64_t population = int64_t{batch} * ntiles * rows;
   // Each tile writes a private slice of its request's native ID array.
@@ -107,19 +157,19 @@ inline void run(std::istream& in, std::ostream& out) {
   bool preparing = false;
   for (int i = 0; i < batch; ++i) replenish(i);
   for (int i = 0; i < sms; ++i) idle.push_back(i);
-  Queue work, publish, pending_joins;
+  Queue publish, pending_joins;
   std::vector<Event> events;
   int live = 0, high = 0, active = 0, computing = 0;
   int eligible = 0, peak_scans = 0;
   int64_t done = 0, start_rows = 0, admissions = 0, reused = 0, joins = 0;
-  double tc = 0, tw = 0, tap = 0, reads = 0, gathers = 0;
+  double tw = 0, tap = 0, reads = 0, gathers = 0;
   double concurrent = 0, pressure = 0, scan_cycles = 0;
   double first_ready = -1, first_consume = -1, last_ready = -1;
 
   for (;;) {
     // Complete all returns before allocating anything. Event times denote
     // the first legal reuse edge, one edge after acknowledgement or last use.
-    collect(work, tc, events);
+    work.retire(events);
     for (const auto& e : events) {
       if (e.slot == -1) {
         require(preparing && !computing);
@@ -203,7 +253,7 @@ inline void run(std::istream& in, std::ostream& out) {
       const int request = unprepared.front();
       unprepared.pop_front();
       preparing = true;
-      work.push({tc + preparation, -1, request, 0});
+      work.push({preparation, -1, request, 0});
     }
     // The serial control fills a single request over as many producer
     // waves as needed. Overlap can refill from the next prepared request.
@@ -220,7 +270,7 @@ inline void run(std::istream& in, std::ostream& out) {
         if (cursor[r] == ntiles) requests.pop_front();
         scanning[sm] = true;
         const auto& t = tiles[s.tile];
-        work.push({tc + t.body, id, s.generation, 0});
+        work.push({t.body, id, s.generation, 0});
         reads += t.ingress_bytes / t.body;
         ++active;
         ++admissions;
@@ -240,7 +290,7 @@ inline void run(std::istream& in, std::ostream& out) {
         computing += count;
         s.issued += count;
         gathers += tiles[s.tile].consumer_bytes * count / (ctas * consumer);
-        work.push({tc + consumer, id, s.generation, count});
+        work.push({consumer, id, s.generation, count});
         if (s.issued == ctas) {
           ready.pop_front();
           --eligible;
@@ -256,14 +306,11 @@ inline void run(std::istream& in, std::ostream& out) {
     // A stress case can exceed the observed solo rate even in isolation.
     // Charge that excess once and retain every byte of the requested payload.
     const double prep_rate = preparing ? prepare_bytes / preparation : 0;
-    const double scale = std::max({1.0, (reads + gathers + prep_rate) / ingress_cap,
-        (spill * reads + consumer_spill * gathers + prep_rate) / external_cap});
-    const double next_work = work.empty() ? INFINITY : work.top().due;
     const double next_ack = std::min(publish.empty() ? INFINITY : publish.top().due,
                                      pending_joins.empty() ? INFINITY : pending_joins.top().due);
-    const double to_work = (next_work - tc) * scale;
     const double to_ack = next_ack - tw;
-    const double dt = std::min(to_work, to_ack);
+    const auto [dt, scale] = work.step({reads, gathers, prep_rate, ingress_cap, external_cap,
+        spill, consumer_spill, active, computing, sms, preparing, !warm || tap > 0}, to_ack);
     require(dt >= 0 && std::isfinite(dt));
     if (active && (computing || preparing)) concurrent += dt;
     if (dt > 0) {
@@ -272,8 +319,7 @@ inline void run(std::istream& in, std::ostream& out) {
       scan_cycles += active * dt;
     }
     pressure += dt - dt / scale;
-    tc = to_work <= to_ack ? next_work : std::min(next_work, tc + dt / scale);
-    tw = to_ack <= to_work ? next_ack : std::min(next_ack, tw + dt);
+    tw = to_ack <= dt ? next_ack : std::min(next_ack, tw + dt);
   }
 
   require(tw > tap && done > start_rows && first_consume >= first_ready);
@@ -286,6 +332,11 @@ inline void run(std::istream& in, std::ostream& out) {
       << ",\"joins\":" << joins << ",\"admissions\":" << admissions << ",\"reused\":" << reused
       << ",\"concurrent_cycles\":" << concurrent << ",\"pressure_cycles\":" << pressure
       << ",\"slot_blocked_sm_cycles\":0}\n";
+}
+
+inline void run(std::istream& in, std::ostream& out) {
+  CommonService work;
+  run(in, out, work);
 }
 
 }  // namespace andante::sm120::prefill

@@ -152,7 +152,7 @@ def frontiers(p, length):
     return [bounds[i:i+p.rows] for i in range(0, ROWS, p.rows)]
 
 
-def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS):
+def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS, replay=group_traces):
     """Use the exact native score file, in profiles.h order."""
     samples = {}
     with path.open("rb") as stream:
@@ -167,7 +167,7 @@ def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS):
                 scores.append(row)
             if name in profiles:
                 for n in lengths:
-                    samples[name, n] = group_traces(p, scores, frontiers(p, n))
+                    samples[name, n] = replay(p, scores, frontiers(p, n))
         if stream.read(1):
             raise ValueError("Excess score data")
     return samples
