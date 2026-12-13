@@ -16,6 +16,11 @@ for cfg in 0 1; do
     python3 test/openbpu4_baseline/check_pe.py "$xml" 2
     python3 "$here/hierarchy.py" "$xml" "$cfg"
 done
+param="-GENABLE_FOLD=1'b1"
 verilator --binary --timing --assert --top-module tb_router_parallel --build-jobs "${JOBS:-4}" \
     --Mdir "$OB4_BUILD/router" "$param" "${sources[@]}" test/openbpu4_baseline/tb_router_parallel.sv
 "$OB4_BUILD/router/Vtb_router_parallel"
+verilator --binary --timing --assert --top-module tb_u250 --build-jobs "${JOBS:-4}" \
+    --output-split 18000 --output-split-cfuncs 300 --Mdir "$OB4_BUILD/folded-u250" \
+    "$param" "${sources[@]}" test/openbpu4_baseline/tb_u250.sv
+"$OB4_BUILD/folded-u250/Vtb_u250"

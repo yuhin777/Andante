@@ -18,7 +18,23 @@ test/openbpu4_andante/control/run.sh all
 test/openbpu4_andante/folded/run.sh
 ```
 
-The [arithmetic harness](../../test/openbpu4_andante/score/) exercises both D128 paths and ordered FP32 ranks. [Engine tests](../../test/openbpu4_andante/engine/) cover every final group occupancy, selector spills within its private banks, masked rows and abort. [Admission and L2 tests](../../test/openbpu4_andante/control/) exercise widened spans, single- and dual-core counts, the last ordinal, write tracking and independent fences. The [folded tests](../../test/openbpu4_andante/folded/) check the elaborated native widths, optional instance counts, busy and held replies. Run `probes.sh` there against the two E12 simulator builds for XRT fault injection, split traffic, reset, empty tiles, two CTAs, global LR/SC invalidation by ID stores and AMO handoff.
+The [arithmetic harness](../../test/openbpu4_andante/score/) exercises both D128 paths and ordered FP32 ranks. [Engine tests](../../test/openbpu4_andante/engine/) cover every final group occupancy, selector spills within its private banks, masked rows and abort. [Admission and L2 tests](../../test/openbpu4_andante/control/) exercise widened spans, single- and dual-core counts, the last ordinal, write tracking and independent fences. The [folded tests](../../test/openbpu4_andante/folded/) check the elaborated native widths, optional instance counts, busy and held replies. They also run the U250 register suite with the new capability. This checks masked row updates, write rejection across busy-to-idle transitions, fault priority, stalled reads and the counter windows. Run `probes.sh` there against the two E12 simulator builds for XRT fault injection, split traffic, reset, empty tiles, two CTAs, global LR/SC invalidation by ID stores and AMO handoff.
+
+For a separate reservation test, bind [observe.sv](../../test/openbpu4_andante/folded/observe.sv) to the enabled test top. It checks the issuing core and its peer on every accepted ID store, including the single-tile cases. Its final coverage check requires the full 1,024-row probe. Keep this extra monitor out of the timing builds. The following commands reuse only the native executable from a completed E12 build.
+
+```bash
+src=experiments/level3-rtl/e12-kernel-performance/folded
+tb=test/openbpu4_andante/folded
+pair=$PWD/build/e12-pair/build
+check=$PWD/build/reservation-probe
+mkdir -p "$check"
+ln -s "$pair/obj0" "$check/obj0"
+verilator --cc --assert --build --build-jobs 6 --top-module tb_folded \
+    --Mdir "$check/obj1" "-GENABLE_FOLD=1'b1" "$pair/VortexFPU.sv" \
+    -f rtl/openbpu4/baseline/files.f "$src/tb_folded.sv" "$tb/observe.sv" \
+    --exe "$PWD/$src/sim.cpp" -CFLAGS "-std=c++17 -DFOLDED=1"
+"$tb/probes.sh" "$check"
+```
 
 With a local ORFS Docker image, run [synth.sh](../../test/openbpu4_andante/folded/synth.sh) for the XRT hierarchy imports and coarse synthesis of admission, the TMEM window, the P=2 native dot array and the complete folded engine. It uses the Slang front end and checks the four synthesized blocks without black boxes. It also optimizes the XRT wrapper and cluster independently and checks the driver of each row-count signal. Both registers must disappear from the native image. In the extended image the wrapper holds the host setting and the cluster snapshots it across all CTAs. The native array uses `synth -noshare` because Yosys 0.64+post can remove a shift driver during SAT sharing and retain a reference to it in the accumulator mux. Both import and final structural checks remain enabled. Set `ORFS_IMAGE` to pin an installed image. The script prints the resolved digest.
 
