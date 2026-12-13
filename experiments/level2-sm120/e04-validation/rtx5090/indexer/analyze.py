@@ -7,6 +7,7 @@ import re
 import runpy
 
 from replay import BLOCKS, CAPTURE, JOINT, ROOT, ROWS, sha
+from layouts import description, layout
 
 STEPS = {"setup": ("stock1", "off1", "smoke"), "A": ("stock85", "off85"),
          "D": ("D",), "J": ("J",), "P": ("P",)}
@@ -23,7 +24,7 @@ def require(condition, message):
 def records(log, label):
     for line in re.findall(rf"^{label} (.*)$", log, re.M):
         fields = dict(token.split("=", 1) for token in line.split())
-        yield {key: int(v) if key != "mode" else v for key, v in fields.items()}
+        yield {key: v if key in ("mode", "net") else int(v) for key, v in fields.items()}
 
 
 def traffic(log):
@@ -49,23 +50,24 @@ def traffic(log):
     return result
 
 
-def scan(log, name, score, memory):
+def scan(log, name, score, memory, study=None):
     bind, = records(log, "andante_bind")
     end, = records(log, "andante_done")
     sites = list(records(log, "andante_sm"))
     frame = 320 if "H32" in name else 576
     phase = frame // 2 if name.endswith("-phase") else 0
     groups = 6 if name == "smoke" else 184320 // frame
-    private = name.startswith(("P", "DP"))
-    distinct = groups * 34 * (128 if private else 1)
+    default = "private" if name.startswith(("P", "DP")) else "uniform"
+    owners, offset, plan = layout(study or default, frame)
+    distinct = groups * 34 * owners
     count = groups * 34 * 128
     require((bind["mode"], bind["frame"], bind["groups"], bind["phase"]) ==
             (name, frame, groups, phase), "Unexpected scan settings")
-    require(bind["base"] > 0 and bind["base"] % 128 == 0 and
+    require(bind["base"] > offset and (bind["base"] - offset) % 128 == 0 and
             bind["limit"] - bind["base"] == distinct * 32, "Invalid scan range")
     require(len(sites) == 128, "Incomplete producer set")
     for i, s in enumerate(sites):
-        require((s["sm"], s["skew"]) == (i * 170 // 128, i * frame // 128),
+        require((s["sm"], s["skew"]) == (i * 170 // 128, plan[i][0]),
                 f"Invalid producer mapping at {i}")
         require(s["issued"] == s["returned"] == groups * 34 and
                 s["completed"] == groups and 0 < s["peak"] <= 136, f"Unbalanced DMA at {i}")
@@ -106,8 +108,8 @@ def scan(log, name, score, memory):
                 drain=finish-release-max(s["skew"]+s["last_reply"] for s in sites))
 
 
-def read_case(directory, native, name):
-    path = directory / name
+def read_case(directory, native, name, study=None):
+    path = directory / (f"{study}-{name}" if study else name)
     require((path / "simulation.exit").read_text().strip() == "0", f"Failed replay {name}")
     score = json.loads((path / "score.json").read_text())
     rows = ROWS[name.removesuffix("-phase")]
@@ -123,10 +125,15 @@ def read_case(directory, native, name):
     log = (path / "simulation.log").read_text()
     memory = traffic(log)
     result = dict(score, memory=memory)
+    require(score.get("study") == study, "Unexpected diagnostic mode")
     if name.startswith(("stock", "off")):
-        require(not re.search("^andante_", log, re.M), "Unexpected scan on a control")
+        pattern = "^andante_(?!router )" if study else "^andante_"
+        require(not re.search(pattern, log, re.M), "Unexpected scan on a control")
     else:
-        result["scan"] = scan(log, name, score, memory)
+        if study:
+            require((path / "layout.txt").read_text() ==
+                    description(study, 320 if "H32" in name else 576), "Unexpected layout")
+        result["scan"] = scan(log, name, score, memory, study)
     return result
 
 

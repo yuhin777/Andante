@@ -101,34 +101,159 @@ index fb32a40..8904d91 100644
    bool can_start_kernel();
    unsigned finished_kernel();
 diff --git a/src/gpgpu-sim/l2cache.cc b/src/gpgpu-sim/l2cache.cc
-index 2e771e7..75dfe86 100644
+index 2e771e7..ac14185 100644
 --- a/src/gpgpu-sim/l2cache.cc
 +++ b/src/gpgpu-sim/l2cache.cc
-@@ -679,6 +679,8 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
-                               m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle +
-                                   m_memcpy_cycle_offset,
-                               events);
-+        if (mf->andante_sector && status != RESERVATION_FAIL)
+@@ -687,6 +687,12 @@ void memory_sub_partition::cache_cycle(unsigned cycle) {
+         }
+         bool write_sent = was_write_sent(events);
+         bool read_sent = was_read_sent(events);
++        if (mf->andante_sector && status != RESERVATION_FAIL) {
++          if (mf->key_access || write_sent) abort();
 +          ++m_gpu->scan.l2_accesses;
-         if (status != RESERVATION_FAIL &&
-             l2_request_trace::instance().cache_accept_enabled()) {
-           trace_l2_event("CACHE_ACCEPT",
++          // A miss may merge or forward through an MSHR without a DRAM request.
++          mf->key_access = status == HIT ? 1 : (read_sent ? 2 : 3);
++        }
+         MEM_SUBPART_GPPRINTF("Probing L2 cache Address=%llx, status=%u\n",
+                             mf->get_addr(), status);
+ 
+diff --git a/src/gpgpu-sim/local_interconnect.cc b/src/gpgpu-sim/local_interconnect.cc
+index 791a5e8..032323c 100644
+--- a/src/gpgpu-sim/local_interconnect.cc
++++ b/src/gpgpu-sim/local_interconnect.cc
+@@ -245,6 +245,19 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
+   allow_multi_grant =
+       m_type == REQ_NET ? m_localinct_config.multi_grant_request != 0
+                         : m_localinct_config.multi_grant_reply != 0;
++  // Preserve the publication arbitration unless explicitly diagnosing one axis.
++  if (const char *mode = getenv("ANDANTE_NETWORK")) {
++    if (!strcmp(mode, "reply-rr"))
++      relative_reply = m_type == REPLY_NET;
++    else if (!strcmp(mode, "request-voq"))
++      use_voq = use_voq || m_type == REQ_NET;
++    else if (!strcmp(mode, "single")) {
++      if (m_type == REQ_NET) allow_multi_grant = false;
++    } else
++      abort();
++  }
++  measure = getenv("ANDANTE_METRICS") != nullptr;
++  if (measure) prior.resize(total_nodes);
+   in_buffers.resize(total_nodes);
+   const unsigned queues_per_input = use_voq ? total_nodes : 1;
+   for (unsigned i = 0; i < total_nodes; ++i) {
+@@ -295,8 +308,9 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
+                        void *data, unsigned int size) {
+   assert(input_deviceID < total_nodes);
+   assert(output_deviceID < total_nodes);
+-  in_buffers[input_deviceID][InputQueueIndex(output_deviceID)].push_back(
+-      Packet(data, output_deviceID, size));
++  Packet incoming(data, output_deviceID, size);
++  if (measure) incoming.pushed = cycles;
++  in_buffers[input_deviceID][InputQueueIndex(output_deviceID)].push_back(incoming);
+   in_buffer_occupancy[input_deviceID]++;
+   packets_num++;
+   input_pushes[input_deviceID]++;
+@@ -438,7 +452,7 @@ void xbar_router::iSLIP_Advance() {
+             printf("%d : cycle %llu : send req from %d to %d\n", m_id, cycles,
+                    node_id, i - _n_shader);
+           if (grant_cycles_count == 1) {
+-            if (use_voq) {
++            if (use_voq || relative_reply) {
+               next_node[i] =
+                   (node_id - active_in_buffer_base + 1) % active_in_buffers;
+             } else {
+@@ -543,6 +557,34 @@ void xbar_router::TransferPacket(unsigned input_deviceID,
+ 
+   Packet packet = input_queue.front();
+   assert(packet.output_deviceID == output_deviceID);
++  if (measure) {
++    // TransferPacket is serial. Count grants here, not in parallel Push calls.
++    const auto wait = cycles - packet.pushed;
++    ++grants;
++    wait_sum += wait;
++    wait_max = std::max(wait_max, wait);
++    auto &last = prior[input_deviceID];
++    auto *mf = static_cast<mem_fetch *>(packet.data);
++    if (mf->andante_sector) {
++      if (router_type == REQ_NET) {
++        mf->key_request_wait = wait;
++        // A FIFO head exposed by an earlier output may still win this tick.
++        // VOQs have no single predecessor across destinations.
++        if (!use_voq && last.valid) {
++          const auto eligible = last.tick + (!allow_multi_grant ||
++                                             last.output >= output_deviceID);
++          if (eligible > cycles) abort();
++          if (eligible > packet.pushed)
++            mf->key_predecessor = eligible - packet.pushed;
++        }
++      } else {
++        mf->key_reply_wait = wait;
++      }
++    }
++    last.tick = cycles;
++    last.output = output_deviceID;
++    last.valid = true;
++  }
+   if (router_type == REQ_NET && req_noc_trace::instance().trace_grant()) {
+     req_noc_trace::instance().log_packet(
+         cycles, "GRANT", input_deviceID, output_deviceID,
+@@ -641,6 +683,11 @@ void xbar_router::CollectRequestStats(bool *active,
+ }
+ 
+ void xbar_router::DisplayStats(const char *name) const {
++  if (measure)
++    printf("andante_router net=%s voq=%u multi=%u relative=%u grants=%llu "
++           "wait=%llu longest=%llu conflicts=%llu ticks=%llu\n",
++           name, unsigned(use_voq), unsigned(allow_multi_grant),
++           unsigned(relative_reply), grants, wait_sum, wait_max, conflicts, cycles);
+   printf("%s_Network_injected_packets_num = %lld\n", name, packets_num);
+   printf("%s_Network_cycles = %lld\n", name, cycles);
+   printf("%s_Network_injected_packets_per_cycle = %12.4f%s\n", name,
+diff --git a/src/gpgpu-sim/local_interconnect.h b/src/gpgpu-sim/local_interconnect.h
+index 35ad913..ec2f9ef 100644
+--- a/src/gpgpu-sim/local_interconnect.h
++++ b/src/gpgpu-sim/local_interconnect.h
+@@ -108,6 +108,7 @@ class xbar_router {
+       output_deviceID = m_output_deviceID;
+       size = m_size;
+     }
++    unsigned long long pushed = 0;
+     void* data;
+     unsigned output_deviceID;
+     unsigned size;
+@@ -141,6 +142,14 @@ class xbar_router {
+   unsigned grant_cycles_count;
+   bool use_voq;
+   bool allow_multi_grant;
++  bool relative_reply = false, measure = false;
++  struct PriorGrant {
++    unsigned long long tick = 0;
++    unsigned output = 0;
++    bool valid = false;
++  };
++  std::vector<PriorGrant> prior;
++  unsigned long long grants = 0, wait_sum = 0, wait_max = 0;
+ 
+   friend class LocalInterconnect;
+ };
 diff --git a/src/gpgpu-sim/mem_fetch.h b/src/gpgpu-sim/mem_fetch.h
-index b2be46f..9609185 100644
+index b2be46f..3a808dd 100644
 --- a/src/gpgpu-sim/mem_fetch.h
 +++ b/src/gpgpu-sim/mem_fetch.h
-@@ -61,6 +61,9 @@ class mem_fetch {
+@@ -61,6 +61,11 @@ class mem_fetch {
              mem_fetch *original_wr_mf = NULL);
    ~mem_fetch();
  
 +  // Zero for native traffic. Otherwise (group * 34 + sector + 1) on get_sid().
 +  unsigned andante_sector = 0;
++  unsigned key_request_wait = ~0u, key_reply_wait = ~0u, key_predecessor = 0;
++  unsigned key_access = 0;
 +
    void set_status(enum mem_fetch_status status, unsigned long long cycle);
    void set_reply() {
      assert(m_access.get_type() != L1_WRBK_ACC &&
 diff --git a/src/gpgpu-sim/shader.cc b/src/gpgpu-sim/shader.cc
-index 64b0d6b..4dbf4a3 100644
+index 64b0d6b..2668a7f 100644
 --- a/src/gpgpu-sim/shader.cc
 +++ b/src/gpgpu-sim/shader.cc
 @@ -6571,7 +6571,33 @@ void simt_core_cluster::cache_invalidate() {
@@ -173,7 +298,7 @@ index 64b0d6b..4dbf4a3 100644
    // Update stats based on mf type
    update_icnt_stats(mf);
  
-@@ -6717,6 +6744,18 @@ void simt_core_cluster::icnt_cycle() {
+@@ -6717,6 +6744,19 @@ void simt_core_cluster::icnt_cycle() {
  
    while (!m_response_fifo.empty()) {
      mem_fetch *mf = m_response_fifo.front();
@@ -184,6 +309,7 @@ index 64b0d6b..4dbf4a3 100644
 +          mf->get_addr() != producer->address(index) ||
 +          !producer->dma.reply({mf->get_sid(), index / 34, index % 34}))
 +        abort();
++      m_gpu->scan.record(*mf, m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
 +      m_response_fifo.pop_front();
 +      m_mem_stats->get_stats()->memlatstat_read_done(mf);
 +      delete mf;

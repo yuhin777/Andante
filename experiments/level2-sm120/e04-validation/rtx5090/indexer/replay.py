@@ -12,10 +12,12 @@ import shutil
 import subprocess
 import time
 
+from layouts import NETWORKS, VARIANTS, description
+
 ROOT = Path(__file__).resolve().parents[1]
 JOINT = ROOT / "rtx5090-joint"
 ROWS = {"stock1": 1, "off1": 1, "smoke": 1, "D": 1, "DP": 1, "DH32": 1,
-        "stock85": 85, "off85": 85, "J": 85, "P": 85, "H32": 85, "stock86": 86}
+        "stock85": 85, "off85": 85, "D85": 85, "J": 85, "P": 85, "H32": 85, "stock86": 86}
 CAPTURE = "c4b96c16049ada76a318a64b6db9db04960d77cb3839c5b55dcccd6751ca73fc"
 BLOCKS = "9a65c1ab1ed223277ed5d1917640a392b655a01bec7153146d93ac67321aa954"
 
@@ -74,7 +76,12 @@ def main():
     for name in ("build", "launchers", "inputs", "native", "out"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
     parser.add_argument("--phase", action="store_true", help="Delay a concurrent scan by half a frame")
+    parser.add_argument("--study", choices=VARIANTS, help="Record one contention diagnostic")
     args = parser.parse_args()
+    if args.study and (args.phase or args.case not in ("off85", "D", "D85", "J", "DH32", "H32")):
+        parser.error("Use --study with off85, D, D85, J, DH32 or H32 without --phase")
+    if args.case == "D85" and not args.study:
+        parser.error("The held full-grid control requires --study")
     if args.phase and args.case not in ("J", "P", "H32"):
         parser.error("--phase requires J, P or H32")
     sim = args.build / "simulator"
@@ -101,10 +108,19 @@ def main():
     env, lib, observer = runtime(sim, app, out)
     if not case.startswith(("stock", "off")):
         env["ANDANTE_SCAN"] = case
+    if args.study:
+        env["ANDANTE_METRICS"] = "1"
+        if args.study in NETWORKS:
+            env["ANDANTE_NETWORK"] = args.study
+        if case != "off85":
+            (out / "layout.txt").write_text(description(args.study, 320 if "H32" in case else 576))
+            env["ANDANTE_LAYOUT"] = "layout.txt"
     command = ["timeout", "-k", "3", "2097", "prlimit", "--core=0", f"--as={12 << 30}",
                "--", "env", f"LD_PRELOAD={observer}", str(app), str(capture), str(rows)]
     record = dict(case=case, cpus=cpus, command=command, app_sha256=sha(app), runtime_sha256=sha(lib),
                   observer_sha256=sha(observer), manifest_sha256=CAPTURE, blocks_sha256=BLOCKS)
+    if args.study:
+        record.update(study=args.study, switches={k: v for k, v in env.items() if k.startswith("ANDANTE_")})
     (out / "run.json").write_text(json.dumps(record, indent=2) + "\n")
     record["wall_seconds"] = simulate(out, command, env)
     record["max_rss_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss

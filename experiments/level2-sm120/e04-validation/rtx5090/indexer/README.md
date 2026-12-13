@@ -148,3 +148,6 @@ Archive raw outputs, logs, hashes, progress, analysis and the
 These locality extremes do not establish the DRAM fraction of a long prefix.
 A delayed group can change the selector watermark, so applying a fixed
 aggregate stop count to this stream would give an unsupported estimate.
+
+For launch distributions, address and sharing controls, router interventions
+and packet-level checks, see [Diagnosing contention](contention.md).

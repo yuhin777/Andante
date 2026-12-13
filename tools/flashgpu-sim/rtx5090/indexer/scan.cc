@@ -2,6 +2,7 @@
 #include "scan.h"
 
 #include <cinttypes>
+#include <fstream>
 #include <string>
 
 namespace andante {
@@ -10,7 +11,7 @@ void Scan::bind(const char *mode, gpgpu_sim &gpu, kernel_info_t &kernel,
                 simt_core_cluster **clusters) {
   const std::string name(mode);
   const bool smoke = name == "smoke";
-  isolated = name == "D" || name == "DP" || name == "DH32";
+  isolated = name == "D" || name == "DP" || name == "DH32" || name == "D85";
   const bool stress = name == "H32" || name == "H32-phase" || name == "DH32";
   const bool separate = name == "P" || name == "P-phase" || name == "DP";
   const unsigned frame = stress ? 320 : 576;
@@ -23,7 +24,7 @@ void Scan::bind(const char *mode, gpgpu_sim &gpu, kernel_info_t &kernel,
        name != "J-phase") || !sites.empty() || kernel.get_uid() != 1 ||
       kernel.name() != attention || kernel.threads_per_cta() != 384 ||
       kernel.get_dynamic_smem() != 97936 ||
-      kernel.num_blocks() != (isolated || smoke ? 2 : 170)) {
+      kernel.num_blocks() != ((isolated && name != "D85") || smoke ? 2 : 170)) {
     fprintf(stderr, "Invalid ANDANTE_SCAN case or attention launch: %s\n", mode);
     std::abort();
   }
@@ -31,16 +32,38 @@ void Scan::bind(const char *mode, gpgpu_sim &gpu, kernel_info_t &kernel,
   // Reserve a cold range after the launcher's last allocation. Never call
   // memcpy here, since the publication preset warms L2 on host copies.
   const unsigned stride = groups * 1088;
-  base = reinterpret_cast<uintptr_t>(gpu.gpu_malloc(128 * 576 * 1088));
-  limit = base + (separate ? 128 : 1) * stride;
-  if (base % 128) std::abort();
+  unsigned owners = separate ? 128 : 1, offset = 0, counts[128]{};
+  std::ifstream layout;
+  if (const char *path = getenv("ANDANTE_LAYOUT")) {
+    layout.open(path);
+    if (!(layout >> owners >> offset) || !owners || owners > 128 ||
+        128 % owners || offset > 1048576 || offset % 32 || separate || smoke)
+      std::abort();
+  }
+  const auto allocation = reinterpret_cast<uintptr_t>(
+      gpu.gpu_malloc(128 * 576 * 1088 + 1048576));
+  base = allocation + offset;
+  limit = base + owners * stride;
+  if (!allocation || allocation % 128) std::abort();
+  if (getenv("ANDANTE_METRICS")) {
+    trace = std::fopen("sectors.bin", "wb");
+    if (!trace) std::abort();
+  }
   sites.reserve(128);
   for (unsigned i = 0; i < 128; ++i) {
     const unsigned sm = i * 170 / 128;
-    sites.push_back({sm, i * frame / 128, base + (separate ? i * stride : 0),
+    unsigned skew = i * frame / 128, owner = separate ? i : 0, rotation = 0;
+    if (layout.is_open() && (!(layout >> skew >> owner >> rotation) ||
+        skew > 8 * frame || owner >= owners || rotation >= 34)) std::abort();
+    ++counts[owner];
+    sites.push_back({sm, skew, rotation, base + owner * stride,
                      Dma(sm, groups, frame), {}});
     clusters[sm]->producer = &sites.back();
   }
+  for (unsigned i = 0; i < owners; ++i)
+    if (counts[i] != 128 / owners) std::abort();
+  std::string extra;
+  if (layout >> extra) std::abort();
   // D releases on the first eligible CTA edge, with the CTA held back.
   if (isolated)
     release = gpu.gpu_sim_cycle + gpu.gpu_tot_sim_cycle +
@@ -66,6 +89,8 @@ void Scan::tick(uint64_t cycle, simt_core_cluster **clusters) {
     drained &= p.dma.done();
   }
   if (!drained) return;
+  if (trace && std::fclose(trace)) std::abort();
+  trace = nullptr;
   finish = cycle + 1;
   for (const auto &p : sites) {
     const auto &s = p.dma.stats();
@@ -101,6 +126,20 @@ bool Scan::progress(uint64_t cycle, unsigned retired) {
   const bool advanced = now != last_progress;
   last_progress = now;
   return advanced;
+}
+
+void Scan::record(const mem_fetch &mf, uint64_t edge) {
+  if (!trace) return;
+  if (mf.key_request_wait == ~0u || mf.key_reply_wait == ~0u ||
+      !mf.key_access || edge > UINT32_MAX || mf.get_addr() < base ||
+      mf.get_addr() >= limit) std::abort();
+  const auto &raw = mf.get_tlx_addr();
+  // One row per committed sector. Keep in sync with study.py.
+  const uint32_t row[] = {
+      mf.get_sid(), mf.andante_sector - 1, unsigned((mf.get_addr() - base) / 32),
+      raw.chip, raw.bk, raw.sub_partition, mf.get_timestamp(), unsigned(edge),
+      mf.key_request_wait, mf.key_predecessor, mf.key_reply_wait, mf.key_access};
+  if (std::fwrite(row, sizeof(row), 1, trace) != 1) std::abort();
 }
 
 void Scan::dram_read(uint64_t address, bool tagged) {
