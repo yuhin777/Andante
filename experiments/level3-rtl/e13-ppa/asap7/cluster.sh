@@ -12,5 +12,6 @@ cp "$mapped"/{top,area.json} .
 python3 -B "$here/logic.py" "$mapped" "$lib" reports --buffered netlist.v
 sha256sum netlist.v area.json >reports/buffered.sha256
 sha256sum "$@" "$model/costs.json" >reports/sample.sha256
-python3 -B "$here/annotate.py" "$mapped" reports --shared --period-ps "$PERIOD_PS" "$@"
+python3 -B "$here/annotate.py" "$mapped" reports --shared --period-ps "$PERIOD_PS" \
+    --prefix "${SAMPLE_PREFIX:-}" "$@"
 "$here/timing.sh" --costs "$model/costs.json"
