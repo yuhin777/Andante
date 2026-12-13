@@ -23,6 +23,7 @@ from model.sm120.prefill import (
 
 
 def validate(records):
+    """Check the service matrix and return one representative SM clock in MHz."""
     expected = {(p, n, s) for p in PROFILES for n in LENGTHS for s in (200000, 300000, 400000)}
     keys = {(r["name"], r["length"], r["offset"]) for r in records}
     if keys != expected or len(keys) != len(records):
@@ -32,9 +33,24 @@ def validate(records):
         if len(batches) != 1 or next(iter(batches)) <= 1:
             raise ValueError("Require common active request counts at each length")
     for r in records:
+        if type(r.get("sm_mhz")) is not int or r["sm_mhz"] <= 0:
+            raise ValueError("Missing or invalid sm_mhz in services. Rerun --collect with E5 telemetry.")
         if not all(isfinite(r[k]) and r[k] > 0 for k in
                    ("prepare", "convert", "attention", "native_rows_s", "high")):
             raise ValueError("Nonpositive or nonfinite service")
+    return median(r["sm_mhz"] for r in records)
+
+
+def post_run_sm_mhz(case, device_uuid):
+    """Read the common-batch SM clock using E5's device identity convention."""
+    snapshot = case.get("after") or {}
+    clock = snapshot.get("clocks.sm")
+    uuid = snapshot.get("uuid", "").lower().removeprefix("gpu-")
+    if not uuid or uuid != device_uuid.lower().removeprefix("gpu-"):
+        raise ValueError("Post-run telemetry belongs to a different device or lacks a UUID")
+    if not isinstance(clock, str) or not clock.isdecimal() or int(clock) <= 0:
+        raise ValueError("Expected a positive post-run SM clock in MHz")
+    return int(clock)
 
 
 def collect(root):
@@ -53,6 +69,7 @@ def collect(root):
                 raise ValueError(f"Unexpected confirmation cell {key}")
             one, = (case for case in data["cases"] if case["batch"] == 1)
             full, = (case for case in data["cases"] if case["batch"] == batch)
+            sm_mhz = post_run_sm_mhz(full, data["device"]["uuid"])
             prep = [s for s in one["samples"] if s["arm"] == "serial"]
             rates = [full["rows_per_window"][-1] * 1e6 / s["window_us"][-1]
                      for s in full["samples"] if s["arm"] == row["steady_policy"]]
@@ -63,7 +80,7 @@ def collect(root):
                     or median(rates) != float(row["steady_rows_s"])
                     or convert != float(row["conversion_us"])):
                 raise ValueError(f"Inconsistent measurements for {key}")
-            records.append(dict(name=name, length=length, offset=offset, batch=batch,
+            records.append(dict(name=name, length=length, offset=offset, batch=batch, sm_mhz=sm_mhz,
                                 native_rows_s=median(rates), high=float(row["steady_rows_s_high"]),
                                 prepare=median(s["first_qk_us"] for s in prep), convert=convert,
                                 attention=median(s["map_attention_us"] for s in prep)))
@@ -71,7 +88,12 @@ def collect(root):
     return dict(board=asdict(board), records=records)
 
 
-def point(board, mhz, bandwidth):
+def point(board, nominal_mhz, label):
+    # Keep the historical fixed-frequency controls comparable across runs.
+    mhz = {"relaxed": 1500, "half_rate": 1000, "fast_clock": 2407,
+           "pressure": 1500}.get(label, nominal_mhz)
+    bandwidth = .90 if label == "pressure" else 1.
+
     def scale(clocks):
         return ceil(clocks * mhz / board.mhz)
     return replace(board, mhz=mhz, launch=scale(board.launch), credits=136,
@@ -161,7 +183,7 @@ def scan_ends(profile, latency, credits):
 
 
 def study(inputs, previous, samples):
-    validate(inputs["records"])
+    nominal_mhz = validate(inputs["records"])
     base = Board(**inputs["board"])
     if base.sms != 170:
         raise ValueError("Expected the 170-SM reference board")
@@ -171,10 +193,9 @@ def study(inputs, previous, samples):
             # Keep scoring, input data, native service and traffic fixed.
             split_ii = {"scalar": None, "split2": 2}.get(label, 1)
             pressure = label == "pressure"
-            freq = {"relaxed": 1500, "half_rate": 1000, "fast_clock": 2407,
-                    "pressure": 1500}.get(label, 2000)
-            bw, slow = (.90, 1.05) if pressure else (1., 1.)
-            board = point(base, freq, bw)
+            slow = 1.05 if pressure else 1.
+            board = point(base, nominal_mhz, label)
+            freq = board.mhz
             key_share = 1. if label == "cold" or profile.k == 512 else .375
             kv_share = .4 if name in ("kimi", "ernie") and label != "cold" else 1.
             scenario = Scenario(label, cold=True, consumer_scale=slow)

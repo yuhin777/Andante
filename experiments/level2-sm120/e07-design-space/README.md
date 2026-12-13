@@ -28,6 +28,7 @@ PYTHONPATH=. python3 -B "$sel/check.py" "$RUN/replay"
 Set `E5` to the audited [operator confirmation](../e05-operator/prefill/native/protocol.md) directory containing `calibration.json`, `scored/by-input.csv` and its referenced raw runs. Stage the resulting service file and the replay directory with the source for remote simulation.
 
 ```sh
+PYTHONPATH=. python3 -B "$sel/test_ceiling.py"
 PYTHONPATH=. python3 -B "$sel/ceiling.py" --collect "$E5" --out "$RUN/services.json"
 make -C model/sm120/runtime -j2 test
 python3 -B -m unittest discover -s model/sm120/tests -t . -v
@@ -43,17 +44,21 @@ The [group replay](../../../model/sm120/frontend/prefill.py) samples one continu
 
 ### Scheduling and traffic assumptions
 
-All cases use four warm and 32 measured populations. Hold native durations in microseconds while varying the local engine clock. Scale the input latency in clocks to preserve absolute service time. Reserve 136 sector credits. Model direct writes into four slots, four load edges per key, a 48-edge scorer tail per stop or end, one command and eight row checks, all actual merges and ID export. With latency L in local clocks, reserve L for the last data acknowledgement and L+1 once per request for launch completion. Launch bookkeeping uses reserved service. It generates no separate tile status traffic. Add a 32 µs submission and bookkeeping budget after taking the resource floors. Report the modeled interval alongside serialized execution and the case with preparation outside the overlap window.
+The nominal indexer runs at the representative RTX 5090 SM clock. For each E5 confirmation record, `--collect` takes `after["clocks.sm"]` from the measured common-batch case and saves it as `sm_mhz`. Use the median of all 45 snapshots for every workload and matched comparison. Regenerate older service files with `--collect` to include these snapshots. The model assumes that the added hardware can sustain this clock without reducing native throughput. The snapshots sample a dynamic clock and provide no timing guarantee for the SRAM-CIM arrays.
+
+Keep `board.mhz` as the time base for calibrated delays. Convert launch, L2 and DRAM latency to indexer cycles with `ceil(reference_cycles × indexer_mhz / board.mhz)`. Keep the measured native times and link rates in µs and GB/s unless a scenario explicitly changes them.
+
+All cases use four warm and 32 measured populations. Reserve 136 sector credits. Model direct writes into four slots, four load edges per key, a 48-edge scorer tail per stop or end, one command and eight row checks, all actual merges and ID export. With latency L in local clocks, reserve L for the last data acknowledgement and L+1 once per request for launch completion. Launch bookkeeping uses reserved service. It generates no separate tile status traffic. Add a 32 µs submission and bookkeeping budget after taking the resource floors. Report the modeled interval alongside serialized execution and the case with preparation outside the overlap window.
 
 Count every [logical traffic offer](../../../model/sm120/prefill.py) on L2. Include GLM expansion and tail, separate windows, head passes and CSA LSE. Offer preparation traffic at half the reference external rate over the reference setup duration. Charge all bytes externally except for two locality assumptions. On ERNIE, Kimi and Mistral 37.5% of index-key bytes reach DRAM. On ERNIE and Kimi 40% of main KV visits reach DRAM. These fractions assume reuse by neighboring scans and adjacent head CTAs. No cache tag simulation establishes them.
 
 | Case | Change from the nominal input |
 | --- | --- |
-| nominal | 2,000 MHz scenario, calibrated link rates, sampled group stops and one request join |
-| relaxed, half_rate, fast_clock | 1,500, 1,000 and 2,407 MHz respectively |
+| nominal | Representative SM clock, calibrated link rates, sampled group stops and one request join |
+| relaxed, half_rate, fast_clock | Fixed controls at 1,500, 1,000 and 2,407 MHz respectively. The historical labels preserve CSV compatibility. |
 | cold | Charge every key and every main KV visit externally |
 | pressure | 1,500 MHz, 90% link service, 5% longer native stages and the high native throughput estimate |
-| previous | [Full-row freeze](https://github.com/yuhin777/Andante/blob/0f5c6577b4da86de5f9c7dba948d63d2b246acff/doc/andante-sm120/sram-cim.md) and v3 per-tile publication at 2,000 MHz |
+| previous | [Full-row freeze](https://github.com/yuhin777/Andante/blob/0f5c6577b4da86de5f9c7dba948d63d2b246acff/doc/andante-sm120/sram-cim.md) and v3 per-tile publication at the nominal clock |
 | group_only | Change the previous path to group stops, retaining v3 publication |
 | scalar | Use scalar merge timing at the nominal clock with the same group admissions |
 | split2 | Space Top-k group issues two clocks apart, retaining both response stages |
