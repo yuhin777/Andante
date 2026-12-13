@@ -249,5 +249,5 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
     std::cout << "DENSE " << req << ' ' << r << " relative_rms " << rms
               << " max_abs " << max_diff << " max_lse_error " << max_lse_error
               << " tolerance_misses " << tolerance_misses << '\n';
-    check(max_lse_error < 1.e-4 && rms < .05, "attention vs dense FP64");
+    check(max_lse_error < 1.e-4 && rms < .05 && tolerance_misses == 0, "attention vs dense FP64");
 }

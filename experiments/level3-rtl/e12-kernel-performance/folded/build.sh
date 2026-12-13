@@ -8,7 +8,7 @@ index=0
 workers=${WORKERS:-2}
 pack=${OPT_PACK:-1}
 sink=${SINK_ONLY:-0}
-topk=${OPT_TOPK:-0}
+topk=${OPT_TOPK:-1}
 ties=${TIES:-0}
 [[ $topk =~ ^[01]$ && $ties =~ ^[01]$ ]]
 [[ $workers =~ ^(1|2|4)$ && $pack =~ ^[01]$ && $sink =~ ^[01]$ ]]
