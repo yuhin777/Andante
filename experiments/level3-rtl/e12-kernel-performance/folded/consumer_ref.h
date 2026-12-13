@@ -32,6 +32,7 @@ float raw_fp8(uint8_t x) {
 float quantized_weight(float x) {
     // E4M3 RNE, checked independently of the kernel's bit manipulation.
     // Within this fixture every rounded coefficient is an integer.
+    if (x == 0.f) return 0.f;
     check(x >= 8.f && x < 464.f, "out-of-domain E4M3 probability");
     int e;
     const float m = std::frexp(x, &e);
@@ -184,6 +185,14 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
         }
         store(m + LSE + r*256 + 4*h, lse);
 
+        if (SINK_ONLY) {
+            check(total == 0.f && lse == sink_log2, "underflow requires sink-only LSE");
+            for (unsigned d = 0; d < 512; ++d) {
+                check(accum[d] == 0.f, "underflow requires zero numerator");
+                store<uint16_t>(m + OUTPUT + r*ROW_STRIDE + 32*(d/2) + 4*h + 2*(d%2), 0);
+            }
+            continue;
+        }
         // Separate high-precision dense comparison, independent of the
         // approximation order used by RV64 and the bit-level reference.
         const double max_logit = *std::max_element(exact, exact+641);
@@ -208,6 +217,10 @@ void check_consumer(uint8_t* m, unsigned r, unsigned req, unsigned length, const
             sq_error += diff*diff;
             sq_value += ref*ref;
         }
+    }
+    if (SINK_ONLY) {
+        std::cout << "SINK_ONLY " << req << ' ' << r << " all 8 heads" << '\n';
+        return;
     }
     const double rms = std::sqrt(sq_error/sq_value);
     std::cout << "DENSE " << req << ' ' << r << " relative_rms " << rms

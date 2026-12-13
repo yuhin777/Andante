@@ -1,5 +1,8 @@
 // Host-only generator and oracle. Neither ranks nor results enter the input arena.
 #include "layout.h"
+#ifndef SINK_ONLY
+#define SINK_ONLY 0
+#endif
 #include "../csa/attention_ref.h"
 #include <fstream>
 #include <iostream>
@@ -108,6 +111,24 @@ void descriptors(uint8_t* mem, unsigned length, uint64_t base) {
     }
 }
 
+// Reject raw operands outside this bounded comparison before either binary
+// runs. |E2M1| <= 6, scale <= 2, |dot| <= 128*12*12 and |weight| <= 5
+// bound every intermediate by 6 million even for the unused last slot.
+void preflight_index(const uint8_t* mem, unsigned length) {
+    for (unsigned i = 0; i < length/64; ++i)
+        for (unsigned j = 0; j < 64; ++j) {
+            const auto scale = mem[INDEX_K + i*1088 + 1024 + j];
+            check(scale == 127 || scale == 128, "unsupported key scale");
+        }
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto* b = mem + INDEX_Q + i*1152;
+        for (unsigned j = 0; j < 64; ++j)
+            check(b[1024+j] == 127 || b[1024+j] == 128, "unsupported query scale");
+        for (unsigned j = 0; j < 16; ++j)
+            check(std::abs(load<float>(b+1088+4*j)) <= 5.f, "unsupported weight");
+    }
+}
+
 unsigned query_offset(unsigned row, unsigned h, unsigned d) {
     return QUERY + ROW_STRIDE*row + 256*(d/16) + 32*h + 2*(d%16);
 }
@@ -139,14 +160,16 @@ void attention_inputs(uint8_t* mem, unsigned length, unsigned req) {
             }
             for (unsigned d = 0; d < 64; ++d)
                 store<uint16_t>(x + 448 + 2*d, bf16((int(rng.next()&255)-128)/128.f));
+            if (SINK_ONLY) store<uint16_t>(x+448, bf16(-0x1p54f));
         }
     }
     for (unsigned h = 0; h < 8; ++h) {
         const float sink = (int(rng.next() & 255) - 96) / 32.f;
-        store(mem + SINK + h*4, sink);
+        store(mem + SINK + h*4, SINK_ONLY ? -0x1p110f : sink);
         for (unsigned r = 0; r < 4; ++r)
             for (unsigned d = 0; d < 512; ++d)
-                store(mem + query_offset(r,h,d), bf16((int(rng.next()&255)-128)/256.f));
+                store(mem + query_offset(r,h,d), bf16(SINK_ONLY ?
+                    (d == 448 ? 0x1p54f : 0.f) : (int(rng.next()&255)-128)/256.f));
     }
 }
 
@@ -273,6 +296,7 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             }
             if (!index_only) check_consumer(m, r, req, length, selected, self ? nullptr : &copies[r%2], native);
         }
+        preflight_index(m,length);
         if (!create && !self && !native)
             for (unsigned t = 0; t < 2; ++t) folded_dots(dots[t], ranks[t], t, length, expect, scores);
     }

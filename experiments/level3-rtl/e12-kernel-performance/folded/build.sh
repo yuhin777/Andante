@@ -5,6 +5,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?usage: build.sh OUTPUT HISTORY [--index-only]}
 history=${2:?missing context length in original tokens}
 index=0
+workers=${WORKERS:-2}
+pack=${OPT_PACK:-1}
+sink=${SINK_ONLY:-0}
+[[ $workers =~ ^(1|2|4)$ && $pack =~ ^[01]$ && $sink =~ ^[01]$ ]]
 if [[ ${3:-} == --index-only ]]; then index=1; elif (($# != 2)); then exit 2; fi
 ((history >= 2304 && history <= 49152 && history % 256 == 0))
 mkdir -p "$out"
@@ -20,7 +24,7 @@ build() {
     if [[ $name == scan* ]]; then sources=("$here/../short/scan.S"); fi
     mkdir -p "$dir"
     "${cc}gcc" "${flags[@]}" -DHISTORY="$history" -DREQUEST="$request" -DNATIVE="$native" \
-        -DWORKERS="$workers" -DMIXED="$mixed" -DINDEX_ONLY="$index" \
+        -DWORKERS="$workers" -DMIXED="$mixed" -DINDEX_ONLY="$index" -DOPT_PACK="$pack" \
         -DIMAGE_BASE="$((0x100000000 + request*0x1000000))" \
         -Wl,--build-id=none,--no-relax,-T,"$here/../csa/kernel.ld" \
         "${sources[@]}" -o "$dir/kernel.elf"
@@ -33,10 +37,10 @@ for n in 0 1; do
     label=A
     if ((n)); then label=B; fi
     build scan"$label" "$n" 0 0 0
-    build native"$label" "$n" 1 4 0
+    build native"$label" "$n" 1 "$workers" 0
     build single"$label" "$n" 1 0 0
     if ((!index)); then build attend"$label" "$n" 0 0 0; fi
 done
 if ((!index)); then build mixed 0 0 0 1; fi
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -O3 -ffp-contract=off "$here/fixture.cpp" -o "$out/fixture"
+"${CXX:-c++}" -std=c++17 -DSINK_ONLY="$sink" -Wall -Wextra -Werror -O3 -ffp-contract=off "$here/fixture.cpp" -o "$out/fixture"
 "$out/fixture" prepare "$out" "$history"

@@ -1,6 +1,6 @@
 // One M8 consumer for both paths. gp = lane, tp = 4*lane, sp = private
 // state word. s0 = request base, s1 = suffix row, s2 = tile, s3 = phase.
-// SMEM 0000..1fff Q, 2000..bfff gathered KV, c000..c7ff packed B,
+// SMEM 0000..1fff Q, 2000..bfff gathered KV, c000..cfff packed B,
 // d000..d3ff packed A, d400..ddff payload offsets, e000..e7ff local IDs,
 // e800..f1ff scale offsets, fa00..fbff footers, fc00..fcff partial sums,
 // fd00..feff running state. The row word and submit descriptor stay live.
@@ -232,6 +232,9 @@ csa_gather:
 
 csa_qk:
     masks
+#if OPT_PACK
+    li a7, 0x800
+#endif
     li s4, 0
     andi t0, gp, 3
     slli t0, t0, 2
@@ -292,17 +295,39 @@ csa_qk:
     bnez t3, .Lqk_rope_pack
 .Lqk_issue:
     op 1, 6, zero, zero
+#if OPT_PACK
+    // Pack chunk n into the alternate 2 KiB B panel during the four
+    // MMAs of chunk n-1. Join n-1 before reusing its barrier or B panel.
+    or t1, s4, s5
+    beqz t1, .Lqk_first
+    li t5, 15
+    phase t5, s3
+    xori s3, s3, 1
+.Lqk_first:
+#endif
     mv t0, s9
     op 0, 0, s8, t0
     addi s8, s8, 256
+#if OPT_PACK
+    li t1, (1<<21)
+    or s9, s9, t1
+#else
     li s9, 0x21c000
+#endif
     mv t0, s9
     .rept 3
     addi t0, t0, 512
     op 0, 0, s8, t0
     addi s8, s8, 256
     .endr
+#if OPT_PACK
+    li t5, 15
+    op 0, 1, t5, zero
+    xor s9, s9, a7
+    xor s11, s11, a7
+#else
     commit
+#endif
     addi s6, s6, 64
     addi s7, s7, 1
     addi s5, s5, 1
@@ -315,6 +340,11 @@ csa_qk:
     addi s4, s4, 1
     li t0, 4
     bne s4, t0, .Lqk_panel
+#if OPT_PACK
+    li t5, 15
+    phase t5, s3
+    xori s3, s3, 1
+#endif
     j csa_softmax
 
 .Lfailed:
@@ -640,18 +670,44 @@ csa_pv:
     addi t3, t3, 1
     bnez t2, .Lpv_transpose
     op 1, 6, zero, zero
+#if OPT_PACK
+    li t0, 4
+    beq s10, t0, .Lpv_first
+    li t5, 15
+    phase t5, s3
+    xori s3, s3, 1
+.Lpv_first:
+#endif
     op 0, 0, s5, s6
     li t0, (32<<24)
     add t0, s5, t0
     addi t1, s6, 1024
     op 0, 0, t0, t1
+#if OPT_PACK
+    // Use the same double buffer for the two packed M8N32 matrices.
+    li t5, 15
+    op 0, 1, t5, zero
+    li t0, 0x800
+    xor s9, s9, t0
+    xor s6, s6, t0
+    li t0, (1<<21)
+    or s6, s6, t0
+#else
     commit
+#endif
     li t0, 10240
     add s4, s4, t0
     addi s5, s5, 256
+#if !OPT_PACK
     li s6, 0x22c000
+#endif
     addi s10, s10, -1
     bnez s10, .Lpv_slice
+#if OPT_PACK
+    li t5, 15
+    phase t5, s3
+    xori s3, s3, 1
+#endif
     beq s7, a7, .Ltile_done
 
     li s4, 0x10000
