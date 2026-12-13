@@ -5,26 +5,36 @@ import unittest
 
 import numpy as np
 
-from study import blocked, decode, delivery, layout, routers, verify_launch
+from layouts import launch, layout
+from study import blocked, check_stream, decode, delivery, exposure, routers
 
 
 class TestStudy(unittest.TestCase):
-    def test_launch(self):
-        switches = {"ANDANTE_METRICS": "1"}
-        run = dict(case="off85", cpus=list(range(8)), command=["attention_sim"],
-                   app_sha256="app", runtime_sha256="runtime", observer_sha256="observer",
-                   manifest_sha256="manifest", blocks_sha256="blocks", study="uniform",
-                   switches=switches)
-        result = dict(run, active_cycles=100)
-        verify_launch(run, result, switches)
-        for field in run:
-            incomplete = run.copy()
-            del incomplete[field]
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                verify_launch(incomplete, result, switches)
-        for broken in ({}, dict(run, switches={}), dict(run, cpus=[0])):
+    def test_plan(self):
+        self.assertEqual(launch("off85", None), ({}, None))
+        switches, plan = launch("D85", "uniform")
+        self.assertEqual(switches, {"ANDANTE_METRICS": "1", "ANDANTE_SCAN": "scan.txt"})
+        self.assertEqual(plan.splitlines()[:3], ["D85 170 1 576 320 0", "1 0", "0 0 0"])
+        self.assertEqual(len(plan.splitlines()), 130)
+        self.assertEqual(launch("P-phase", None)[1].splitlines()[:2],
+                         ["P-phase 170 0 576 320 288", "128 0"])
+        self.assertEqual(launch("DH32", "request-voq")[0]["ANDANTE_NETWORK"], "request-voq")
+        for case in (("stock85", "uniform"), ("D85", None), ("P", "r4"), ("off85", "rotate")):
             with self.assertRaises(ValueError):
-                verify_launch(broken, result, switches)
+                launch(*case)
+
+    def test_stream(self):
+        address = np.array([0, 1, 0])
+        issue = np.arange(3)
+        for service, commit in (([2, 2, 1], [4, 3, 5]), ([2, 1, 2], [3, 4, 5]),
+                                ([2, 2, 1], [3, 4, 4])):
+            with self.assertRaises(ValueError):
+                check_stream(address, np.array(service), issue, np.array(commit), 1, 0, 2)
+        grant = check_stream(address, np.array([2, 2, 1]), issue, issue+3, 1, 0, 2)
+        self.assertEqual(grant.tolist(), [2, 3, 4])
+        push = np.arange(68)
+        self.assertEqual(exposure(push, push+2, push+5, np.array([65, 100])),
+                         dict(submitting=3, awaiting_grant=2, after_grant=3))
 
     def test_skews(self):
         for name, span in (("sync", 0), ("uniform", 1), ("spread4", 4), ("spread8", 8)):
@@ -32,13 +42,14 @@ class TestStudy(unittest.TestCase):
             self.assertEqual((count, offset), (1, 0))
             self.assertEqual(rows, [(i * span * 576 // 128, 0, 0) for i in range(128)])
         random = layout("random", 576)
-        self.assertEqual(random, layout("random", 576))
+        self.assertEqual([s for s, _, _ in random[2][:4]], [399, 290, 373, 490])
+        self.assertEqual([s for s, _, _ in layout("random", 320)[2][:4]], [199, 145, 186, 245])
         self.assertNotEqual(random, layout("uniform", 576))
         self.assertTrue(all(0 <= s < 576 for s, _, _ in random[2]))
         uniform = layout("uniform", 576)[2]
         shuffled = layout("permuted", 576)[2]
         self.assertEqual(sorted(shuffled), uniform)
-        self.assertNotEqual(shuffled, uniform)
+        self.assertEqual([s for s, _, _ in shuffled[:4]], [553, 283, 508, 157])
 
     def test_owners_and_mapping(self):
         for name, n in (("r2", 2), ("r4", 4), ("striped4", 4), ("r8", 8), ("private", 128)):

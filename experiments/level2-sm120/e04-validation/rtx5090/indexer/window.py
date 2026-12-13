@@ -4,9 +4,7 @@ The attention wave belongs to another request. This calculation excludes
 request scheduling, Q programming, selection, export, publication and joins.
 """
 
-import argparse
 from collections import deque
-import json
 from math import ceil, inf, isfinite
 from pathlib import Path
 import sys
@@ -93,20 +91,3 @@ def forecast(board, attention, skews, owners, frame=576, phase=0):
                 latency=latency, service=service, key_bytes=SITES*groups*1088,
                 consumer_bytes=payload, solo_attention=attention, solo_scan=solo_scan,
                 all_external=joint(1.), unique_keys=joint(owners/SITES))
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("services", type=Path, help="Archived E7 services.json or its board object")
-    parser.add_argument("attention", type=int, help="Matching simulated Q85 active clocks")
-    parser.add_argument("--owners", type=int, default=1, help="Distinct disjoint K ranges")
-    parser.add_argument("--frame", type=int, choices=(576, 320), default=576)
-    parser.add_argument("--phase", type=int, default=0)
-    parser.add_argument("--skews", type=Path, help="JSON array of wall-clock offsets, default E4 stagger")
-    args = parser.parse_args()
-    data = json.loads(args.services.read_text())
-    offsets = (json.loads(args.skews.read_text()) if args.skews else
-               [i * args.frame // SITES for i in range(SITES)])
-    result = forecast(data.get("board", data), args.attention, offsets, args.owners,
-                      args.frame, args.phase)
-    print(json.dumps(result, indent=2, allow_nan=False))

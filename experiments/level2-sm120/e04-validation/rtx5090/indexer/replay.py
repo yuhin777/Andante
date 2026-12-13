@@ -1,7 +1,6 @@
 """Run one seed-713 attention prefix in a fresh FlashGPU-Sim process on Linux."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,18 +11,17 @@ import shutil
 import subprocess
 import time
 
-from layouts import NETWORKS, VARIANTS, description
+from layouts import CASES, VARIANTS, launch
 
 ROOT = Path(__file__).resolve().parents[1]
 JOINT = ROOT / "rtx5090-joint"
-ROWS = {"stock1": 1, "off1": 1, "smoke": 1, "D": 1, "DP": 1, "DH32": 1,
-        "stock85": 85, "off85": 85, "D85": 85, "J": 85, "P": 85, "H32": 85, "stock86": 86}
 CAPTURE = "c4b96c16049ada76a318a64b6db9db04960d77cb3839c5b55dcccd6751ca73fc"
 BLOCKS = "9a65c1ab1ed223277ed5d1917640a392b655a01bec7153146d93ac67321aa954"
 
 
-def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+CAPTURES = runpy.run_path(str(ROOT / "sparse/verify_capture.py"))
+sha = CAPTURES["digest"]
+REFERENCE = runpy.run_path(str(JOINT / "score-release-q1.py"))
 
 
 def runtime(sim, app, out):
@@ -72,18 +70,16 @@ def simulate(out, command, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=ROWS)
+    parser.add_argument("case", choices=CASES)
     for name in ("build", "launchers", "inputs", "native", "out"):
         parser.add_argument(name, type=lambda path: Path(path).resolve())
-    parser.add_argument("--phase", action="store_true", help="Delay a concurrent scan by half a frame")
     parser.add_argument("--study", choices=VARIANTS, help="Record one contention diagnostic")
     args = parser.parse_args()
-    if args.study and (args.phase or args.case not in ("off85", "D", "D85", "J", "DH32", "H32")):
-        parser.error("Use --study with off85, D, D85, J, DH32 or H32 without --phase")
-    if args.case == "D85" and not args.study:
-        parser.error("The held full-grid control requires --study")
-    if args.phase and args.case not in ("J", "P", "H32"):
-        parser.error("--phase requires J, P or H32")
+    case = args.case
+    try:
+        switches, plan = launch(case, args.study)
+    except ValueError as exc:
+        parser.error(str(exc))
     sim = args.build / "simulator"
     patched = (sim / "src/gpgpu-sim/dma.h").is_file()
     if patched == args.case.startswith("stock"):
@@ -93,39 +89,39 @@ def main():
         parser.error("Reserve eight CPUs for this replay")
     os.sched_setaffinity(0, cpus)
     out, capture = args.out, args.inputs / "seed-713"
-    rows = ROWS[args.case]
+    rows = CASES[case].rows
     app = args.launchers / "attention_sim"
-    case = args.case + ("-phase" if args.phase else "")
     out.mkdir()
-    scorer = runpy.run_path(str(JOINT / "score-release-q1.py"))
-    scorer["verified_bytes"](capture / "manifest.json", CAPTURE)
-    scorer["verified_bytes"](args.native / "blocks.jsonl", BLOCKS)
-    runpy.run_path(str(ROOT / "sparse/verify_capture.py"))["verify"](capture)
-    subprocess.run(["sha256sum", "-c", "launchers.sha256"], cwd=args.launchers, check=True)
+    REFERENCE["verified_bytes"](capture / "manifest.json", CAPTURE)
+    REFERENCE["verified_bytes"](args.native / "blocks.jsonl", BLOCKS)
+    CAPTURES["verify"](capture)
+    registered = (ROOT / "sparse/registered.sha256").read_text()
+    expected, = re.findall(r"^(\w+)  attention\.o$", registered, re.M)
+    REFERENCE["verified_bytes"](args.launchers / "attention.o", expected)
+    sealed = (args.launchers / "launchers.sha256").read_text()
+    executable, = re.findall(r"^(\w+)  attention_sim$", sealed, re.M)
+    REFERENCE["verified_bytes"](app, executable)
     for name in ("gpgpusim.config", "config_ampere_islip.icnt", "sass_primary_hints.rules"):
         shutil.copyfile(args.build / "sparse-5090" / name, out / name)
-    scorer["verified_bytes"](out / "gpgpusim.config", scorer["SHARED_WORD_BOARD_SHA256"])
+    REFERENCE["verified_bytes"](out / "gpgpusim.config", REFERENCE["SHARED_WORD_BOARD_SHA256"])
     env, lib, observer = runtime(sim, app, out)
-    if not case.startswith(("stock", "off")):
-        env["ANDANTE_SCAN"] = case
-    if args.study:
-        env["ANDANTE_METRICS"] = "1"
-        if args.study in NETWORKS:
-            env["ANDANTE_NETWORK"] = args.study
-        if case != "off85":
-            (out / "layout.txt").write_text(description(args.study, 320 if "H32" in case else 576))
-            env["ANDANTE_LAYOUT"] = "layout.txt"
+    if plan:
+        (out / "scan.txt").write_text(plan)
+    env.update(switches)
     command = ["timeout", "-k", "3", "2097", "prlimit", "--core=0", f"--as={12 << 30}",
                "--", "env", f"LD_PRELOAD={observer}", str(app), str(capture), str(rows)]
-    record = dict(case=case, cpus=cpus, command=command, app_sha256=sha(app), runtime_sha256=sha(lib),
+    record = dict(case=case, cpus=cpus, command=command, switches=switches,
+                  app_sha256=executable, runtime_sha256=sha(lib),
                   observer_sha256=sha(observer), manifest_sha256=CAPTURE, blocks_sha256=BLOCKS)
     if args.study:
-        record.update(study=args.study, switches={k: v for k, v in env.items() if k.startswith("ANDANTE_")})
+        record["study"] = args.study
     (out / "run.json").write_text(json.dumps(record, indent=2) + "\n")
     record["wall_seconds"] = simulate(out, command, env)
+    if plan and args.study:
+        record["sectors_sha256"] = sha(out / "sectors.bin")
     record["max_rss_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     native = args.native / f"block-01-q{rows}"
-    score = scorer["score"](out, native / "bf16.bin", native / "lse.bin", rows, shared_word_service=True)
+    score = REFERENCE["score"](out, native / "bf16.bin", native / "lse.bin", rows, shared_word_service=True)
     score.update(record, bf16_sha256=sha(out / "bf16.bin"), lse_sha256=sha(out / "lse.bin"))
     (out / "score.json").write_text(json.dumps(score, indent=2, allow_nan=False) + "\n")
     if not (score["numerics_pass"] and score["launcher_pass"]):

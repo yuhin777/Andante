@@ -9,9 +9,9 @@ import re
 
 import numpy as np
 
-from analyze import TIMING, overlap, read_case, records, require
-from layouts import NETWORKS, VARIANTS, layout
-from replay import BLOCKS, sha
+from analyze import overlap, read_case, records, require, timing
+from layouts import CASES, NETWORKS, VARIANTS, layout
+from replay import sha
 from window import forecast
 
 
@@ -83,6 +83,7 @@ def blocked(sm, sub, issue, wait, prior, full):
     occur during that interval, and core and request clocks advance together.
     Exclude destinations which may have had no receiving capacity.
     """
+    # Shift all ticks by -1 so the earliest grant is at the normalized push tick.
     push = issue.astype(np.int64)
     granted = push + wait
     head = push + prior
@@ -117,16 +118,55 @@ def blocked(sm, sub, issue, wait, prior, full):
     return idle
 
 
-def packets(path, case, sites, frame, log):
+def check_stream(address, access, issue, commit, request, reply, destinations):
+    """A cold pool needs a read for each distinct sector, even when misses merge."""
+    reads = np.bincount(address[access == 2], minlength=destinations)
+    require(np.all(reads > 0), "Cold sector without a read command")
+    # The router advances before SM injection. Zero wait grants on the next edge.
+    grant = issue.astype(np.int64) + 1 + request
+    require(np.all(commit[1:] >= commit[:-1]) and np.all(grant + reply < commit),
+            "Impossible grant or commit order")
+    return grant
+
+
+def exposure(push, grant, write, ends):
+    """Split recurring waits at first-free boundaries, without charging hidden work."""
+    deadlines = ends[:-1]
+
+    def overdue(events):
+        last = events.reshape(-1, 34)[1:].max(axis=1)
+        return np.maximum(0, last + 1 - deadlines)
+
+    sent, served, ready = map(overdue, (push, grant, write))
+    require(np.all(sent <= served) and np.all(served <= ready), "Invalid stage order")
+    return dict(submitting=int(sent.sum()), awaiting_grant=int((served-sent).sum()),
+                after_grant=int((ready-served).sum()))
+
+
+def check_delivery(index, issue, grant, commit, release, sites, frame):
+    # Restore the issue sequence from replies that can arrive out of order.
+    ordered = np.empty((len(issue), 3), dtype=np.int64)
+    ordered[index] = np.column_stack((issue, grant, commit))
+    for row, s in zip(ordered.reshape(128, -1, 3), sites):
+        push, served, write = row.T
+        ends = delivery(push, write, release + s["skew"], frame, s)
+        s["exposure"] = exposure(push, served, write, ends)
+        require(sum(s["exposure"].values()) == s["recurring"], "Invalid stall decomposition")
+
+
+def packets(path, case, log):
     """Decode one little-endian Scan::record row per direct-fill write."""
     variant, scan = case["study"], case["scan"]
-    owners, offset, plan = layout(variant, frame)
-    sectors = 184320 // frame * 34
+    spec = CASES[case["case"]]
+    owners, offset, plan = layout(variant, spec.frame)
+    sectors = spec.groups * 34
     raw = path / "sectors.bin"
     packed = path / "sectors.bin.gz"
     require(raw.is_file() != packed.is_file(), "Expected one sector trace")
     with (raw.open("rb") if raw.is_file() else gzip.open(packed, "rb")) as stream:
         rows = stream.read()
+    digest = hashlib.sha256(rows).hexdigest()
+    require(digest == case.get("sectors_sha256", digest), "Sector trace digest mismatch")
     a = np.frombuffer(rows, dtype="<u4").reshape(-1, 12)
     sm, seq, address, chip, bank, sub, issue, commit, req, prior, reply, access = a.T
     require(len(a) == 128 * sectors and np.all(sm < 170) and np.all(seq < sectors),
@@ -145,21 +185,23 @@ def packets(path, case, sites, frame, log):
     hits, reads, merged = np.bincount(access, minlength=4)[1:].tolist()
     require(reads == scan["dram_reads"] and merged <= case["global_mshr_hits"],
             "K service mismatch")
+    grant = check_stream(address, access, issue, commit, req, reply, len(physical))
     require(np.all(issue >= scan["release"]) and np.all(commit < scan["finish"]) and
-            np.all(issue.astype(np.int64) + req + reply < commit) and np.all(prior <= req),
-            "Impossible queue or commit time")
+            np.all(prior <= req), "Impossible queue or commit time")
+    require(np.unique(grant * 128 + sub).size == len(a), "Two grants to one output")
+    if variant == "single":
+        require(np.unique(grant * 170 + sm).size == len(a), "Two grants from one input")
+    if variant == "request-voq":
+        require(not prior.any(), "FIFO predecessor under VOQ")
     for net, wait in (("Req", req), ("Reply", reply)):
         r = case["routers"][net]
         require(int(wait.sum()) <= r["wait"] and int(wait.max()) <= r["longest"],
                 "K wait exceeds all traffic")
         r["native_mean"] = (r["wait"] - int(wait.sum())) / (r["grants"] - len(a))
-    ordered = np.empty((len(a), 2), dtype=np.uint32)
-    ordered[index] = a[:, 6:8]
-    for row, s in zip(ordered.reshape(128, sectors, 2), sites):
-        delivery(*row.T, scan["release"] + s["skew"], frame, s)
+    check_delivery(index, issue, grant, commit, scan["release"], case["sites"], spec.frame)
     hol = None
     router = case["routers"]["Req"]
-    if case["case"].startswith("D") and router["multi"] and not router["voq"]:
+    if spec.held and router["multi"] and not router["voq"]:
         top, = re.findall(r"^Req_Network_max_output_occupancy_top = (.+)$", log, re.M)
         peaks = {int(k)-170: int(v) for k, v in (pair.split(":") for pair in top.split())}
         full = [k for k, v in peaks.items() if v >= 512]
@@ -173,7 +215,7 @@ def packets(path, case, sites, frame, log):
     windows = np.bincount(bins * 128 + sub, minlength=(int(bins.max())+1)*128).reshape(-1, 128)
     g0 = np.bincount(sub[seq < 34], minlength=128)
     return dict(allocation=scan["base"]-offset, owners=owners, direct_hits=hits,
-                sha256=hashlib.sha256(rows).hexdigest(),
+                sha256=digest,
                 read_commands=reads, merged_or_forwarded=merged,
                 request=distribution(req), reply=distribution(reply), hol=hol,
                 predecessor=None if variant == "request-voq" else distribution(prior),
@@ -185,55 +227,34 @@ def packets(path, case, sites, frame, log):
                 issue_windows=windows.tolist())
 
 
-def verify_launch(run, result, switches):
-    required = {"case", "cpus", "command", "app_sha256", "runtime_sha256", "observer_sha256",
-                "manifest_sha256", "blocks_sha256", "study", "switches"}
-    require(set(run) == required and run["switches"] == switches and
-            all(result.get(k) == v for k, v in run.items()), "Inconsistent launch settings")
-
-
 def measure(root, native, name, variant):
-    result = read_case(root, native, name, variant)
     path = root / f"{variant}-{name}"
-    switches = {"ANDANTE_METRICS": "1"}
-    if variant in NETWORKS:
-        switches["ANDANTE_NETWORK"] = variant
-    if name != "off85":
-        switches.update(ANDANTE_SCAN=name, ANDANTE_LAYOUT="layout.txt")
-    run = json.loads((path / "run.json").read_text())
-    verify_launch(run, result, switches)
-    require(run["observer_sha256"] == sha(path / "observer.so"), "Changed observer")
     log = (path / "simulation.log").read_text()
+    result = read_case(root, native, name, variant, log=log)
     result["routers"] = routers(log, variant, result["memory"]["l2_accesses"])
     hits = re.findall(r"L2_cache_stats_breakdown\[\w+\]\[MSHR_HIT\] = (\d+)", log)
     global_hits, = re.findall(r"L2_cache_stats_breakdown\[GLOBAL_ACC_R\]\[MSHR_HIT\] = (\d+)", log)
     result["mshr_hits"] = sum(map(int, hits))
     result["global_mshr_hits"] = int(global_hits)
-    require(result["wall_seconds"] < 2100, "Diagnostic time budget exceeded")
+    require(all(r["ticks"] == result["total_cycles"] for r in result["routers"].values()),
+            "Router clock mismatch")
     if "scan" in result:
-        sites = list(records(log, "andante_sm"))
-        result["sites"] = sites
+        sites = result["sites"]
         result["stalls"] = {key: distribution([s[key] for s in sites]) for key in
                             ("initial", "recurring", "retries", "elapsed")}
         result["critical"] = max(sites, key=lambda s: s["elapsed"] + s["skew"])
-        result["packets"] = packets(path, result, sites, 320 if "H32" in name else 576, log)
+        result["packets"] = packets(path, result, log)
     return result
 
 
 def study(root, native, board, variants, frame):
-    require(sha(native / "blocks.jsonl") == BLOCKS, "Unexpected timing archive")
-    blocks = [json.loads(line) for line in (native / "blocks.jsonl").read_text().splitlines()]
-    blocks = [b for b in blocks if b["rows"] == 85]
     cases, comparisons = {}, {}
     solo, joint = ("D", "J") if frame == 576 else ("DH32", "H32")
     for v in variants:
         baseline = v if v in NETWORKS else "uniform"
         if baseline + "-off85" not in cases:
             a = measure(root, native, "off85", baseline)
-            require(all(b[k] == a[f"native_{k}_sha256"] for b in blocks for k in ("bf16", "lse")),
-                    "Changed control outputs")
-            a["timing"] = TIMING["score"]({85: a["active_us"]}, blocks, [],
-                                          absolute_limit_pct=10)["cases"][0]
+            a["timing"] = timing(native, {85: a}, [])["cases"][0]
             if baseline == "uniform":
                 require(a["timing"]["passed"], "Calibrated attention control outside timing gate")
             cases[baseline + "-off85"] = a
@@ -243,10 +264,11 @@ def study(root, native, board, variants, frame):
         require(d["scan"]["release"] == j["first_issue"] == a["first_issue"],
                 "Unmatched launch boundary")
         require(d["cpus"] == j["cpus"], "Different CPU sets within pair")
-        owners, _, plan = layout(v, frame)
-        comparisons[v] = dict(observed=overlap(a, j, d),
-                              forecast=forecast(board, a["active_cycles"], [s for s, _, _ in plan],
-                                                owners, frame))
+        comparisons[v] = dict(observed=overlap(a, j, d))
+        if board is not None:
+            owners, _, plan = layout(v, frame)
+            comparisons[v]["forecast"] = forecast(board, a["active_cycles"],
+                                                   [s for s, _, _ in plan], owners, frame)
     if frame == 576 and "uniform" in variants and (root / "uniform-D85").exists():
         held = cases["uniform-D85"] = measure(root, native, "D85", "uniform")
         d = cases["uniform-D"]
@@ -266,10 +288,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", type=Path)
     parser.add_argument("native", type=Path)
-    parser.add_argument("services", type=Path)
+    parser.add_argument("--board", type=Path, help="Add a v4 forecast using E5 calibration or E7 services")
     parser.add_argument("variants", choices=VARIANTS, nargs="+")
     parser.add_argument("--frame", type=int, choices=(576, 320), default=576)
     args = parser.parse_args()
-    result = study(args.cases, args.native, json.loads(args.services.read_text())["board"],
-                   args.variants, args.frame)
+    board = json.loads(args.board.read_text())["board"] if args.board else None
+    result = study(args.cases, args.native, board, args.variants, args.frame)
+    if args.board:
+        result["board_input_sha256"] = sha(args.board)
     print(json.dumps(result, allow_nan=False, separators=(",", ":")))

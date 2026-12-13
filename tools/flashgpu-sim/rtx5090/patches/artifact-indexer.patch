@@ -13,17 +13,17 @@ index 6f53da9..3a71acd 100644
          n_rd_L2_A++;
        else
 diff --git a/src/gpgpu-sim/gpu-sim.cc b/src/gpgpu-sim/gpu-sim.cc
-index ab87e55..8f9e955 100644
+index ab87e55..933e2cb 100644
 --- a/src/gpgpu-sim/gpu-sim.cc
 +++ b/src/gpgpu-sim/gpu-sim.cc
 @@ -1007,6 +1007,11 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
  /////////////////////////////////////////////////////////////////////////////
  
  void gpgpu_sim::launch(kernel_info_t *kinfo) {
-+  if (const char *mode = getenv("ANDANTE_SCAN")) {
++  if (const char *path = getenv("ANDANTE_SCAN")) {
 +    if (m_config.num_cluster() != 170 || m_config.num_shader() != 170)
 +      abort();
-+    scan.bind(mode, *this, *kinfo, m_cluster);
++    scan.bind(path, *this, *kinfo, m_cluster);
 +  }
    unsigned kernelID = kinfo->get_uid();
    unsigned long long streamID = kinfo->get_streamID();
@@ -118,10 +118,18 @@ index 2e771e7..ac14185 100644
                              mf->get_addr(), status);
  
 diff --git a/src/gpgpu-sim/local_interconnect.cc b/src/gpgpu-sim/local_interconnect.cc
-index 791a5e8..032323c 100644
+index 791a5e8..b1c6d94 100644
 --- a/src/gpgpu-sim/local_interconnect.cc
 +++ b/src/gpgpu-sim/local_interconnect.cc
-@@ -245,6 +245,19 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
+@@ -42,6 +42,7 @@
+ 
+ #include "local_interconnect.h"
+ #include "mem_fetch.h"
++#include "scan.h"
+ 
+ namespace {
+ 
+@@ -245,6 +246,19 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
    allow_multi_grant =
        m_type == REQ_NET ? m_localinct_config.multi_grant_request != 0
                          : m_localinct_config.multi_grant_reply != 0;
@@ -136,12 +144,12 @@ index 791a5e8..032323c 100644
 +    } else
 +      abort();
 +  }
-+  measure = getenv("ANDANTE_METRICS") != nullptr;
++  measure = andante::metrics_enabled();
 +  if (measure) prior.resize(total_nodes);
    in_buffers.resize(total_nodes);
    const unsigned queues_per_input = use_voq ? total_nodes : 1;
    for (unsigned i = 0; i < total_nodes; ++i) {
-@@ -295,8 +308,9 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
+@@ -295,8 +309,9 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
                         void *data, unsigned int size) {
    assert(input_deviceID < total_nodes);
    assert(output_deviceID < total_nodes);
@@ -153,7 +161,7 @@ index 791a5e8..032323c 100644
    in_buffer_occupancy[input_deviceID]++;
    packets_num++;
    input_pushes[input_deviceID]++;
-@@ -438,7 +452,7 @@ void xbar_router::iSLIP_Advance() {
+@@ -438,7 +453,7 @@ void xbar_router::iSLIP_Advance() {
              printf("%d : cycle %llu : send req from %d to %d\n", m_id, cycles,
                     node_id, i - _n_shader);
            if (grant_cycles_count == 1) {
@@ -162,7 +170,7 @@ index 791a5e8..032323c 100644
                next_node[i] =
                    (node_id - active_in_buffer_base + 1) % active_in_buffers;
              } else {
-@@ -543,6 +557,34 @@ void xbar_router::TransferPacket(unsigned input_deviceID,
+@@ -543,6 +558,34 @@ void xbar_router::TransferPacket(unsigned input_deviceID,
  
    Packet packet = input_queue.front();
    assert(packet.output_deviceID == output_deviceID);
@@ -197,7 +205,7 @@ index 791a5e8..032323c 100644
    if (router_type == REQ_NET && req_noc_trace::instance().trace_grant()) {
      req_noc_trace::instance().log_packet(
          cycles, "GRANT", input_deviceID, output_deviceID,
-@@ -641,6 +683,11 @@ void xbar_router::CollectRequestStats(bool *active,
+@@ -641,6 +684,11 @@ void xbar_router::CollectRequestStats(bool *active,
  }
  
  void xbar_router::DisplayStats(const char *name) const {

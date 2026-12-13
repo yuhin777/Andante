@@ -12,6 +12,8 @@ class mem_fetch;
 
 namespace andante {
 
+bool metrics_enabled();
+
 // A native burst owns the current injection opportunity. A losing DMA
 // request owns the next available one, even across a full input queue.
 struct Port {
@@ -49,7 +51,7 @@ struct Producer {
 // One launch per process. All timestamps use first-free core edges.
 class Scan {
  public:
-  void bind(const char *mode, gpgpu_sim &gpu, kernel_info_t &kernel,
+  void bind(const char *path, gpgpu_sim &gpu, kernel_info_t &kernel,
             simt_core_cluster **clusters);
   void first_issue(uint64_t cycle);
   bool enabled() const { return !sites.empty(); }

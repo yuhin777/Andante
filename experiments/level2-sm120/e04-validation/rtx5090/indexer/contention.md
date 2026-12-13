@@ -1,21 +1,17 @@
-# E4 · Diagnosing contention on shared index keys
+# E4 · Shared-key contention controls
 
-Start with the [same two builds, launcher, capture and native blocks](README.md#build-and-inputs).
-Run the stock and disabled controls there first. Use Python 3.10+ with NumPy
-1.22+ for packet analysis. Set `SERVICES` to the archived E7
-[`services.json`](../../../e07-design-space/README.md). Use a fresh study
-directory. Keep the board, kernel, SM count, launch, input hashes and CUDA
-toolchain fixed. Run all builds and replays on the RTX 5080 host.
+Use the [base setup and disabled controls](README.md#build-and-inputs) first.
+Keep the same shell, board, launcher and inputs. Use a fresh directory, the
+same eight CPUs per D/J pair, NumPy 1.22+ and gzip. No scheduler or external
+service calibration is needed for the simulation or packet audit.
 
-## Check the router and analysis
+## Router regression
 
-The fixture links the actual optional runtime. It probes the FIFO reply
-pointer with two memory inputs contending for one SM. It also sends both
-orders of a two-output burst through one request input, with and without
-multi-grant. The publication result is a regression control.
+Link the [fixture](../../../../../tools/flashgpu-sim/rtx5090/indexer/test_router.cpp)
+to the optional runtime. It exercises competing replies and both traversal
+orders for two destinations on one input.
 
 ```bash
-set -eo pipefail
 sim="$OUT/indexer/simulator"
 libdir=$(dirname "$sim/$(awk '{print $2}' "$OUT/indexer/runtime.sha256")")
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -I"$sim/src/gpgpu-sim" \
@@ -24,27 +20,23 @@ env -u ANDANTE_NETWORK LD_LIBRARY_PATH="$libdir" "$OUT/test_router"
 for net in reply-rr request-voq single; do
     LD_LIBRARY_PATH="$libdir" ANDANTE_NETWORK="$net" "$OUT/test_router"
 done
-python3 -B "$e4/test_window.py"
-python3 -B "$e4/test_study.py"
 ```
 
-## Run the pairs
+## Paired replays
 
-Use the variables from the build instructions. Keep each pair on the same
-eight CPUs. The 35-minute limit, progress check and numerical checks in the
-[base recipe](README.md#run-and-check) also apply here. A complete trace has
-one 48-byte row per committed K sector. The analysis accepts the binary or
-its gzip equivalent. Keep the output directories separate from ordinary
-replays. Use the calibrated set first.
+Run the calibrated network first. Each launch uses a fresh process and the
+[base acceptance checks](README.md#timing-and-acceptance). The driver clears
+inherited Andante and simulator overrides. Only `--study` enables packet
+tracing and router metrics. `D85` holds all 170 CTAs and checks its entire
+sector trace against D, which holds two.
 
 ```bash
-study="$OUT/contention"
-mkdir "$study"
+mkdir "$OUT/contention"
 diagnose_keys() {
     local variant=$1 mode path
     shift
     for mode in "$@"; do
-        path="$study/$variant-$mode"
+        path="$OUT/contention/$variant-$mode"
         python3 -B "$e4/replay.py" "$mode" "$OUT/indexer" "$OUT/launchers" \
             "$INPUTS" "$NATIVE" "$path" --study "$variant"
         if [[ -e "$path/sectors.bin" ]]; then gzip -1 "$path/sectors.bin"; fi
@@ -53,82 +45,99 @@ diagnose_keys() {
 diagnose_keys uniform off85 D J D85
 calibrated=(uniform sync random permuted spread4 spread8 base32 base4k base64k
             rotate r2 r4 r8 striped4 private)
-for variant in "${calibrated[@]:1}"; do diagnose_keys "$variant" D J; done
-python3 -B "$e4/study.py" "$study" "$NATIVE" "$SERVICES" \
+for v in "${calibrated[@]:1}"; do diagnose_keys "$v" D J; done
+python3 -B "$e4/study.py" "$OUT/contention" "$NATIVE" \
     "${calibrated[@]}" > "$OUT/calibrated.json"
 ```
 
-Run the optional router controls when FIFO arbitration warrants investigation.
-The switches apply to a single process. Each intervention gets its **own**
-disabled Q85 baseline and timing comparison with the archived hardware.
-Retain even a failed timing gate in these diagnostic comparisons. Leave all
-publication files and the calibrated case directories intact.
+For a subset pass only completed variants. Each calibrated pair uses
+`uniform-off85`. The optional S4 interventions each require a separate
+`off85`. Report even a failed S4 timing gate. Never substitute an alternate
+router for the calibrated control. H32 changes the indexer only.
 
 ```bash
 diagnostics=(reply-rr single request-voq)
-for variant in "${diagnostics[@]}"; do diagnose_keys "$variant" off85 D J; done
-python3 -B "$e4/study.py" "$study" "$NATIVE" "$SERVICES" \
+for v in "${diagnostics[@]}"; do diagnose_keys "$v" off85 D J; done
+python3 -B "$e4/study.py" "$OUT/contention" "$NATIVE" \
     "${calibrated[@]}" "${diagnostics[@]}" > "$OUT/h64.json"
 stress=(uniform private random request-voq)
-for variant in "${stress[@]}"; do diagnose_keys "$variant" DH32 H32; done
-python3 -B "$e4/study.py" "$study" "$NATIVE" "$SERVICES" \
+for v in "${stress[@]}"; do diagnose_keys "$v" DH32 H32; done
+python3 -B "$e4/study.py" "$OUT/contention" "$NATIVE" \
     --frame 320 "${stress[@]}" > "$OUT/h32.json"
 ```
 
-## What changes
+[Layouts](layouts.py) generate `scan.txt` for every enabled scan. The first
+line holds the case label, expected CTAs, hold flag, frame, group count and
+phase. Next come owner count and byte offset, then skew, owner and rotation
+for each of 128 producer ranks. Owners use disjoint pools of 1,088 bytes per
+group. All offsets preserve 32 B alignment.
 
-All profiles use producer `i` on SM `floor(170 i / 128)`. The [layout file](layouts.py)
-records owner count, byte offset and one row per producer with skew, owner and
-sector rotation. D holds two CTAs until completion. D85 holds all 170 and
-checks the entire D packet trace, including commit order, against the same
-release edge. J always starts with the first Q85 CTA. H32 changes the frame
-and group count, preserving useful clocks and the CSA consumer.
-
-| Profiles | Perturbation relative to uniform shared K |
+| Control | Change relative to shared K on the publication network |
 | --- | --- |
-| uniform, sync, spread4, spread8 | Start at `floor(i × span × F / 128)` for spans 1, 0, 4, 8. Count skew from common release. |
-| random, permuted | Seed 713. Sample uniformly from [0,F) with replacement or shuffle the exact uniform starts among SMs. |
-| base32, base4k, base64k | Shift the cold allocation by 32, 4,096 or 65,536 bytes. Preserve 32 B alignment. |
-| rotate | Start at sector `floor(34 i / 128)` within each block and wrap once. Same physical set and logical group. Only the order changes. |
-| r2, r4, r8, private | For R owners use `floor(i R / 128)`. Each disjoint pool spans all groups of one scan. Private means R = 128. |
-| striped4 | Use `i mod 4`, spreading an owner's SMs and phases across the window. |
-| reply-rr | Make the FIFO reply round-robin pointer relative to its first input. |
-| single | Disable multiple grants to a single request input on one clock. Retain FIFO. |
-| request-voq | Enable the existing virtual output queues for requests only. Retain the total input limit, output walk and multi-grant. |
+| S1 · uniform, sync, spread4, spread8 | Skew `floor(i × span × F / 128)` with spans 1, 0, 4 and 8. |
+| S1 · random, permuted | Seed 713. Draw from [0,F) with replacement or shuffle the same uniform skews across SMs. |
+| S2 · base32, base4k, base64k | Displace the cold K base by 32, 4,096 or 65,536 bytes. |
+| S2 · rotate | Start at sector `floor(34i/128)` and wrap within the group. |
+| S3 · r2, r4, r8, private | For R owners use `floor(iR/128)`. Private has 128 owners. |
+| S3 · striped4 | Use `i mod 4` to spread each owner's phases and SMs. |
+| S4 · reply-rr | Advance the FIFO reply pointer relative to its first input. |
+| S4 · single | Disable multiple grants per input on requests only. |
+| S4 · request-voq | Enable virtual output queues on requests only. Keep the total input limit and FIFO replies. |
 
-## Audit and interpretation
+## Recompute and interpret
 
-Each trace row has twelve little-endian unsigned 32-bit words. In order they
-are SM, issue ordinal on that SM, physical sector offset from K base, decoded
-channel, bank, subpartition, issue edge, SRAM commit edge, request queue wait,
-FIFO predecessor delay, reply queue wait and L2 outcome. Outcome 1 is a direct
-hit, 2 generates a read and 3 is accepted without a new read through a pending
-or merged access. The DRAM hook counts actual read commands independently.
+[Analysis](study.py) accepts `sectors.bin` or its gzip equivalent. Each
+committed K write supplies twelve little-endian uint32 words, in order
+SM, issue ordinal on that SM, sector offset from K base, channel, bank,
+subpartition, core issue edge, SRAM commit edge, request wait, FIFO predecessor
+delay, reply wait and L2 outcome. Outcomes 1, 2 and 3 mean direct hit, new
+read and merge or forward. The replay records the uncompressed trace digest.
 
-[study.py](study.py) verifies every tag, address and decoded destination,
-reconstructs completion, stalls, retries and credit peaks, checks the actual
-network mode, and pairs scans by frame and layout. `sites` contains the SM
-breakdown. `packets.issue_windows` counts accepted K injections in 1,024-clock
-bins by L2 output, before routing. Request and reply wait run from push to
-crossbar grant. Full-process router, L2 and DRAM counters include the trailing
-kernel in D. Pending hits and MSHR hits overlap other L2 counters.
+- `cases` contains first-free intervals, per-SM `sites` and wait distributions.
+  At equal core and network clocks the router advances before SM injection.
+  The absolute grant is `issue + 1 + request wait`. To compare permuted
+  launches match by skew and physical sector, then compare the first four
+  groups before any slot can be reused.
+- `sites[].exposure` divides recurring stalls at the first free edges after
+  the last issue, last grant and last write of each group. Each boundary is
+  clipped to the previous frame end before differencing. These are observed
+  states during a gap. Earlier queueing can affect all three.
+- `packets` verifies every tag and address, credit peak, slot reuse and
+  completion. `issue_windows` counts K injections by output in 1,024-clock
+  bins. For held multi-grant FIFO scans, `hol` counts idle output opportunities
+  hidden by earlier heads for other outputs, preserving same-pair order and
+  excluding possibly full outputs. These per-sector counts can overlap.
+- Router waits end at grant. FIFO conflicts count competing heads and VOQ
+  exposes more destinations. Process totals include any trailing grid.
+  Count accepted accesses once, excluding reservation retries. Pending hits
+  and MSHR hits overlap. Count 32 B per logical sector and 64 B per modeled
+  DRAM burst, using actual read column commands for K.
+- Cross-check `uniform-off85/D/J` and `private-D/J` against `off85/D/J`
+  and `DP/P` in the base results. Compare CTA boundaries, output hashes,
+  `memory` and `scan`. The upstream parallel push totals can race and the
+  legacy DRAM read summary truncates a sector-to-burst ratio. Use the serial
+  grant counters, cluster sums and per-controller counts. Upstream cache
+  warming can truncate high addresses. The retirement callback has a potential
+  race, so the scorer requires exactly one record.
 
-For held FIFO multi-grant scans, `packets.hol` counts idle destination ticks
-while the packet is hidden behind other destinations. Keep same-pair ordering
-and the recorded grants. Exclude every output that could have filled.
-These opportunities overlap across packets. The broader predecessor time
-also includes unavoidable service to a busy destination. Neither quantity
-can be added to the DMA's exposed stall clocks. FIFO conflicts count competing
-head packets. VOQ exposes more simultaneous destinations per input and changes
-the population used by that counter.
+## Optional v4 comparison
 
-[window.py](window.py) applies the existing fixed-latency recurrence to these
-group counts at the replay clock. It uses the matched Q85 active interval as
-input and integrates the v4 common bandwidth scale over producer starts and
-completions. One scenario charges every logical key byte to external memory.
-The other charges one copy per owner. Both charge the full CSA payload.
-These are payload assumptions, independent of physical burst counts. Compare
-absolute intervals before ratios. This calculation omits the full scheduler,
-query preload, preparation, selector, output publication and joins. A real
-pause can move a selector watermark. Do not apply a measured scan multiplier
-directly to full-request predictions.
+Pass `--board FILE` to the same study command for [absolute forecasts](window.py).
+Use the `board` object in an archived E7 `services.json` or extract the same
+input from the frozen E4 calibration using the [E5 reader](../../../e05-operator/prefill/board.py).
+The latter needs the calibration directory and its referenced probe summary
+under `EXPERIMENTS`, the main checkout's experiments directory.
+
+```bash
+python3 -B "$e4/../../../e05-operator/prefill/board.py" \
+    --experiments "$EXPERIMENTS" --out "$OUT/calibration.json"
+python3 -B "$e4/study.py" "$OUT/contention" "$NATIVE" \
+    --board "$OUT/calibration.json" uniform private > "$OUT/windows.json"
+```
+
+`comparisons` retains the observed intervals. The optional forecast uses
+the matched simulated Q85 control, rescales the fixed latency to 2,895 MHz
+with rounding up and uses 136 credits. It integrates the v4 common bandwidth
+factor, charging full CSA payload and either all K bytes or one copy per
+owner externally. Compare absolute durations before ratios. This calculation
+excludes the full scheduler and selector. Delays may move selector watermarks.

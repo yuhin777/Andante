@@ -73,6 +73,31 @@ static void held_and_reordered() {
   assert(!s.gaps && !s.recurring_wait && s.peak_credits == 34);
 }
 
+// Completing future slots cannot release the head or admit a fifth group.
+static void full_ring() {
+  constexpr unsigned frame = 320;
+  Dma dma(0, 5, frame);
+  Tag req;
+  for (unsigned i = 0; i < 136; ++i) {
+    assert(dma.offer(req));
+    dma.accept(req);
+    dma.tick();
+  }
+  assert(dma.stats().peak_credits == 136);
+  for (unsigned i = 136; i-- > 0;) {
+    assert(!dma.offer(req));
+    assert(dma.reply({0, i / 34, i % 34}));
+    dma.tick();
+  }
+  assert(dma.stats().initial_wait == dma.stats().elapsed);
+  for (unsigned i = 0; i < frame; ++i) {
+    assert(!dma.offer(req));
+    dma.tick();
+  }
+  assert(dma.offer(req) && req.group == 4 && !req.sector);
+  assert(!dma.reply({0, 0, 0}));
+}
+
 // The fixed delay belongs only to this test port. Print the first free
 // edge after each group so Python can compare the entire timing trace.
 static void fixed_latency(unsigned frame, unsigned latency) {
@@ -116,5 +141,6 @@ int main(int argc, char **argv) {
   assert(argc == 3);
   arbitration();
   held_and_reordered();
+  full_ring();
   fixed_latency(std::stoul(argv[1]), std::stoul(argv[2]));
 }
