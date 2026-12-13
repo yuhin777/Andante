@@ -12,6 +12,7 @@ import folded
 import mxfp4_contract as ref
 
 ROWS = 4
+REQUEST_COUNTS = (1, 2, 4, 8)
 # (profile, original Ki tokens, number of attention heads). Always score all heads.
 CASES = {
     "csa24": ("csa", 24, 8),
@@ -27,19 +28,29 @@ CASES = {
 }
 
 
-def launches():
+def labels(requests):
+    if requests not in REQUEST_COUNTS:
+        raise ValueError("expected 1, 2, 4 or 8 independent requests")
+    return "ABCDEFGH"[:requests]
+
+
+def launches(requests=2):
     """Each list is an independent run. Adjacent entries require a successful join."""
     def step(scan=None, consume=None, native=None):
         return dict(scan=scan, consume=consume, native=native, scan_rows=ROWS if scan else 0)
 
+    names = labels(requests)
+    mixed = [step(scan=names[0])]
+    mixed.extend(step(scan=b, consume=a) for a, b in zip(names, names[1:]))
+    mixed.append(step(consume=names[-1]))
     return {
-        "native": [step(native="A"), step(native="B")],
-        "serial": [step(scan="A"), step(consume="A"), step(scan="B"), step(consume="B")],
-        "mixed": [step(scan="A"), step(scan="B", consume="A"), step(consume="B")],
+        "native": [step(native=a) for a in names],
+        "serial": [item for a in names for item in (step(scan=a), step(consume=a))],
+        "mixed": mixed,
     }
 
 
-def plan(profile, ki, heads, first=0):
+def plan(profile, ki, heads, first=0, requests=2):
     full = 96 if profile == "kimi" else 64
     if not (0 <= first < first + heads <= full) or first % 8 or heads % 8:
         raise ValueError("select complete, in-range eight-head batches")
@@ -50,21 +61,21 @@ def plan(profile, ki, heads, first=0):
     bounds = [v for t in tiles for v in t.bounds]
     if min(bounds) <= k:
         raise ValueError("require selection on every row")
-    # Pack two disjoint index images. Each starts with two 128-byte SMEM snapshots.
+    # Pack disjoint index images. Each starts with two 128-byte SMEM snapshots.
     q_offset = 128 * len(tiles)
     k_offset = q_offset + ROWS * h * 72
     id_offset = (k_offset + groups * 1088 + 127) & -128
     span = id_offset + 4 * ROWS * k
     images = {}
-    for i, label in enumerate("AB"):
+    for i, label in enumerate(labels(requests)):
         base = ref.DDR + i * span
         images[label] = dict(base=base, q=base+q_offset, keys=base+k_offset, ids=base+id_offset,
                              end=base+span, seed=0xA11D0000+i)
     return dict(profile=profile, tokens=length, rows=ROWS, index_heads=h, k=k, bounds=bounds,
                 scan_capability=1, expected_ctas_per_core=1, ddr_base=ref.DDR,
-                min_scan_ddr_bytes=max(16 * 1024**2, 2 * span),
+                min_scan_ddr_bytes=max(16 * 1024**2, requests * span),
                 attention_heads=list(range(first, first + heads)), full_heads=full,
-                pool_blocks=groups, images=images, launches=launches(),
+                pool_blocks=groups, images=images, launches=launches(requests),
                 score_clocks_per_core=[t.groups * folded.group_clocks(h) for t in tiles])
 
 
@@ -142,10 +153,12 @@ if __name__ == "__main__":
     parser.add_argument("case", choices=CASES, nargs="?", default="csa24")
     parser.add_argument("--ki", type=int, help="override original context for a calibration run")
     parser.add_argument("--first-head", type=int, default=0)
+    parser.add_argument("--requests", type=int, choices=REQUEST_COUNTS, default=2,
+                        help="number of independent four-row requests in each schedule")
     parser.add_argument("--emit", type=Path, help="new local directory for index images and oracles")
     args = parser.parse_args()
     profile, ki, heads = CASES[args.case]
-    spec = plan(profile, ki if args.ki is None else args.ki, heads, args.first_head)
+    spec = plan(profile, ki if args.ki is None else args.ki, heads, args.first_head, args.requests)
     if args.emit:
         emit(spec, args.emit)
     else:

@@ -50,7 +50,7 @@ def write_synthetic_run(root, name, *, mode="native", cores=2, history=32768, ro
         f"PASS {mode} {history} {rows} {cores} {'full' if full else 'index'} dense\n"
     )
     events_lines = []
-    hashes = {"code.bin": hashlib.sha256(code).hexdigest(), "input.bin": "shared_input"}
+    hashes = {"code.bin": hashlib.sha256(code).hexdigest(), "input.bin": f"shared_input_{rows}"}
     for h in range(cores):
         scores_bytes = b""
         copies_bytes = b""
@@ -134,7 +134,9 @@ def write_synthetic_run(root, name, *, mode="native", cores=2, history=32768, ro
                     cur += 75
                 events_lines.append(f"E {cur} {h} 0 csa_attention_done " + " 0" * 11)
                 events_lines.append(f"E {cur + 2} {h} 0 csa_row_done " + " 0" * 11)
-                cursor = cur + 10
+                # A lookahead job starts before the current attention. The other
+                # two schedules start the next producer only after it finishes.
+                cursor = attn_start - 1 if mode == "idx" and not serial else cur + 10
                 last_store = cur - 1
             else:
                 events_lines.append(f"E {export_t + 5} {h} 0 csa_row_done " + " 0" * 11)
@@ -154,6 +156,7 @@ def write_synthetic_run(root, name, *, mode="native", cores=2, history=32768, ro
         workers=4, index_only=index_only, ties=False, staged=False, rescan=False,
         enable_idx=enable_idx, status="pass",
         hashes=hashes, fixture="oracle", sources={},
+        config=f"c{cores}i{int(mode == 'idx' or enable_idx)}",
         executable=f"c{cores}i{int(mode == 'idx' or enable_idx)}",
     )
     if include_attn_batches:

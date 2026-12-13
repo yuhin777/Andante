@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import joins
 import kernels as k
 
 
@@ -58,6 +59,76 @@ class ShortTests(unittest.TestCase):
         self.assertEqual([s["scan_rows"] for s in runs["mixed"]], [4, 4, 0])
         self.assertEqual([s["consume"] for s in runs["mixed"]], [None, "A", "B"])
         self.assertEqual(len(runs["serial"]), 4)
+
+    def test_request_streams(self):
+        for count in (1, 2, 4, 8):
+            spec = k.plan("kimi", 512, 8, requests=count)
+            images = list(spec["images"].values())
+            self.assertEqual(len(set(v["seed"] for v in images)), count)
+            self.assertEqual(images[-1]["end"] - k.ref.DDR, spec["min_scan_ddr_bytes"])
+            for left, right in zip(images, images[1:]):
+                self.assertEqual(left["end"], right["base"])
+            for arm, steps in spec["launches"].items():
+                ready, done = set(), []
+                for step in steps:
+                    if step["consume"]:
+                        self.assertIn(step["consume"], ready)
+                        done.append(step["consume"])
+                    if step["native"]:
+                        done.append(step["native"])
+                    if step["scan"]:
+                        self.assertNotIn(step["scan"], ready)
+                        ready.add(step["scan"])
+                self.assertEqual(done, list(k.labels(count)))
+                self.assertEqual(len(ready), 0 if arm == "native" else count)
+        with self.assertRaises(ValueError):
+            k.plan("csa", 24, 8, requests=3)
+
+    def capture(self, spec):
+        result = {}
+        for arm, steps in spec["launches"].items():
+            events = [dict(step, first_err=0, tick=(i+1)*10) for i, step in enumerate(steps)]
+            result[arm] = dict(events=events, plan_sha256=joins.plan_digest(spec), config_id="test")
+        return result
+
+    def test_consumer_joins(self):
+        for count in (1, 2, 4, 8):
+            spec = k.plan("csa", 24, 8, requests=count)
+            traces = self.capture(spec)
+            # The first mixed join publishes IDs only. The final consumer drains alone.
+            traces["mixed"]["events"][-1]["tick"] += 17
+            mixed = joins.report(spec, traces)["arms"]["mixed"]
+            self.assertEqual(len(mixed["completed_at"]), count)
+            self.assertEqual(mixed["completed_at"][-1], 10*(count+1)+17)
+            if count <= 2:
+                self.assertNotIn("interval", mixed)
+            else:
+                self.assertEqual(mixed["interior"], [10] * (count-3))
+                self.assertEqual(mixed["interval"], 10)
+            if count == 4:
+                self.assertEqual(mixed["forecast_8_requests"], 107)
+        for field, value in (("first_err", 7), ("tick", 5), ("consume", "B"), ("scan_rows", 0)):
+            bad = [dict(s) for s in traces["mixed"]["events"]]
+            bad[1][field] = value
+            with self.assertRaises(ValueError):
+                joins.report(spec, {**traces, "mixed": {**traces["mixed"], "events": bad}})
+
+    def test_trace_provenance_and_length_check(self):
+        small, large = [k.plan("csa", 24, 8, requests=n) for n in (4, 8)]
+        traces = self.capture(small)
+        short = joins.report(small, traces)
+        long = joins.report(large, self.capture(large))
+        errors = joins.validate(small, short, large, long)
+        self.assertEqual(errors["total"]["native_over_mixed"], 0)
+        self.assertEqual(errors["interval"]["mixed"], 0)
+        traces["serial"]["config_id"] = "changed"
+        with self.assertRaises(ValueError):
+            joins.report(small, traces)
+        other = k.plan("csa", 24, 8, first=8, requests=8)
+        with self.assertRaises(ValueError):
+            joins.report(large, self.capture(other))
+        with self.assertRaises(ValueError):
+            joins.validate(small, short, other, joins.report(other, self.capture(other)))
 
     def test_dense_sign_oracle_against_packed_k64(self):
         rng = random.Random(337)
