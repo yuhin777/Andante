@@ -85,7 +85,7 @@ in `waves` and provide one final status word per ordinal. Each pointer and its
 input ranges must remain valid through consumption. Supply tile-relative
 query and output bases, request-relative page tables, separate page pools
 and disjoint writable ranges. Page entries are nonnegative and mapped slots
-fit signed 32 bits. Follow the [descriptor and residency contract](../../../../doc/andante-sm120/supported_ptx.md).
+fit signed 32 bits. Follow the [descriptor and residency contract](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md).
 Use 384 threads, one CTA per participant, and the matching dynamic allocation.
 
 | Panels | Scratch byte offset | Dynamic shared bytes |

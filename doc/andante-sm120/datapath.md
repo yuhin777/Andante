@@ -1,171 +1,73 @@
-# SM120 MXFP4 streaming indexer
+# Query-resident digital SRAM-CIM scorer
 
-One asynchronous indexer per SM scores a tile of adjacent queries against a shared history. It keeps the best logical IDs on chip until the tile is complete. Native warps can run BF16 K16 or FP8 K32 attention on an earlier tile. Software owns cache preparation, causal bounds and the meaning of an ID. [Submission and completion](programming-model.md) · [Five cached-prefill workloads](../workloads.md#cached-prefill)
+The [indexer](README.md) programs a tile of eight adjacent queries once. Every streamed key addresses all eight queries in parallel. One enabled compute edge processes a pair of heads for each query. All five profiles use the same 16 columns, the same four slices per column and the same [SRAM-CIM selector](sram-cim.md).
 
-The design fixes **128 KiB of private SRAM per SM**, a dedicated array delivering up to 2,048 MACs per clock and a single ordered FP32 reduction. Every row uses the same sequence of 768-entry rank buffers after an initial stagger. This gives the selector a data-independent service schedule. The principal cost is reading and merging scores even when very few could improve the result.
+## Resident queries and local products
 
-```mermaid
-flowchart TB
-    MEM["Device memory and shared L2"] --> DMA["Tagged DMA with reply backpressure"]
-    DMA --> IN["48 KiB input SRAM"]
-    IN --> Q["Query pairs and metadata"]
-    IN --> K["Two stationary 16-key groups"]
-    Q --> DOT["16 columns of two dependent K64 operations"]
-    K --> DOT
-    DOT --> RED["Ordered FP32 weighted ReLU"]
-    RED --> PACER["16 scores per row slot"]
-    PACER --> SEL["80 KiB selector SRAM"]
-    SEL <--> MERGE["Radix threshold and stable compaction"]
-    SEL --> WR["Ascending IDs and atomic completion"]
-    WR --> CTA["Native attention on any SM"]
-```
-
-## Hardware organization and storage
-
-An SM owns one scan at a time. One frame scores one group of 16 keys for `R` rows of `H` heads each. The frame has `F = RH` SM clocks. A row slot lasts `H` clocks, including masked lanes and padded rows. The budget `k` determines `R`. The index dimension is always 128.
-
-| Profile | H | k | R | F | Resident queries | Key slots d | Selector used | Key B/clock |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| GLM | 32 | 512 | 8 | 256 | 18 KiB | 26 | 59 KiB | 4.25 |
-| ERNIE | 64 | 2,048 | 4 | 256 | 18 KiB | 26 | 79 KiB | 4.25 |
-| Kimi and Mistral | 32 | 2,048 | 4 | 128 | 9 KiB | 34 | 79 KiB | 8.50 |
-| DeepSeek CSA | 64 | 512 | 8 | 512 | 36 KiB | 10 | 59 KiB | 2.125 |
-
-Each SRAM has a single logical 128 B port across two power-of-two macros. Input uses 32 + 16 KiB with 32 B write enables. Selection uses 64 + 16 KiB with 64 B write enables. A port accepts one read or write per edge. A read issued at edge `e` returns at `e+1`. A write or release on `e` permits a dependent access or reuse on `e+1`. A consumer and an overwriting register write on the same edge sample the old value unless a bypass is specified. All timing below is a design target conditional on these ports, pipeline latencies and service rules.
-
-## Input DMA, resident queries and key ring
-
-The [device layout](programming-model.md#prepared-inputs) maps directly into the query region. Each 16-head block occupies nine lines, eight for values and one for scales and weights. Allocate `9F/16` lines, including unused rows. Use the remaining whole nine-line slots for a circular key ring. One slot reserves 1,152 B for 34 sectors of 32 B each. The unused 64 B are never consumed.
-
-### Request and return ownership
-
-1. Load the live queries, scales and weights once and finish their SRAM writes. For `G = ceil(max V / 16) = 0` skip all operand reads. Otherwise expand groups in increasing logical order. For mapped keys prefetch consecutive blocks of 16 map entries in two 64 B registers. A map register is reusable after its last address is captured. Keep only one base and a sector cursor while expanding a group.
-2. Reserve slot `g mod d` before issuing any sector of group `g`. Clear its 34-bit receipt mask. Multiple groups can be in flight. Require a destination and backend credit for each accepted request. Tag replies by scan, destination, group and sector or equivalent unique live state. Hold an offered request stable until acceptance or an explicit abort withdrawal. An acceptance on the abort edge transfers ownership and must drain. A retry cannot advance the cursor twice.
-3. A 128 B FIFO accepts four tagged 32 B data replies. Serve these writes on every unreserved edge when nonempty. Map replies use their reserved register halves. When the destination cannot accept a reply, the backend must retain it. Retire each credit exactly once at the matching reply handoff or terminal error. A stale or duplicate reply can neither return credit nor change a live slot. Track transactions buffered locally through their final write or discard.
-4. A sector counts as received only on its masked SRAM write. Drain replies independently of new issue, map fetches and CTA polling. The memory system must provide fair service and permit outstanding responses to drain under backpressure. On error follow the [abort protocol](programming-model.md#faults-and-abort).
-
-### Frame admission and reuse
-
-Prime up to `min(d,G)` slots. For a prospective frame beginning on edge `B`, test the next group's complete mask at `B−32` using state through `B−33`. If incomplete, insert an idle frame and retry the same group at the next boundary, `F` cycles later. Keep draining DMA and all earlier reservations. Never compress missed row slots into a later frame.
-
-For a 16-head block starting at dot issue `t`, read metadata at `t−3` and value pair `j = 0..7` at `t+2j−2`. Capture each response one edge later. The block takes nine of 16 port edges. Reserve its slots even for masked rows. Ring staging for an admitted frame uses the nine non-query offsets below, relative to `B−32`.
+Each [behavioral slice](../../experiments/level2-sm120/e07-design-space/sram-cim/q_slice.sv) stores 32 rows of 32 E2M1 nibbles. Map [prepared query](programming-model.md#prepared-inputs) row r, head h and dimension d as follows.
 
 ```text
-1, 3, 5, 7, 9, 11, 15, 17, 19
+column = 2r + (h mod 2)        address = floor(h/2)
+slice  = floor(d/32)           lane    = d mod 32
 ```
 
-The ninth read returns at `B−12`. After capture in key latch `g mod 2`, the ring slot is free for `g+d` on `B−11`. With five-cycle K64 stages the last high-half use by group `g−2` is at most `B−F+4`, before staging starts. Release a latch after its final high-half read. Advances of the group number, row tags, masks and rank destinations all follow admitted frames.
+Each 32-byte value sector programs two adjacent slices in one column. Route the separate scale and weight sectors into 16 local metadata banks addressed by the same pair index. H32 uses only addresses 0 through 15. Mask absent rows. Finish programming all required sectors before issuing any compute. The next owner reprograms every live location.
 
-At full service the input port demand per frame is `9F/16 + 9 + 34`, or 115/128, 187/256 and 331/512. After the query reads and staging, the port has `7F/16 − 9` potential sector-write edges for 34 sectors. These totals bound average utilization. In 16 cycles with nine query reads, 16 offered sectors can leave nine unwritten, five beyond the FIFO. Upstream retention is essential.
+A key broadcast carries 128 nibbles and four scales. Within each selected SRAM row, gate the decoded key magnitude by the stored fraction and the stored implicit leading bit. Combine the two contributions locally, apply the resident exponent shift and XOR the signs. The magnitude codebook in units of one half is `0,1,2,3,4,6,8,12`. For resident bits `{s,e[1:0],f}` and broadcast magnitude m in these units,
 
-Full rate requires every group to meet the mask deadline above, including any map lookup, translation, issue, return and write delay. For a mean issue-to-handoff latency of `L` cycles, at least `ceil(34L/F)` sector credits per SM are necessary at full rate. At `F=128` and `L=1,024` this is 272. A deep ring alone supplies no such credits. The useful key rate `1,088/F` excludes map traffic, setup, output and competition with attention.
+```text
+t = ((f ? m : 0) + (e != 0 ? 2m : 0)) << max(0, e−1)
+product = (s XOR key_sign) ? −t : t
+```
+
+The design requires isolated compute read paths from resident bits into these gates and a local reduction tree. Sum lanes 0–15 and 16–31 separately in signed quarter units. A slice emits two 13-bit partials, each bounded by ±2,304, plus one bit indicating any nonzero product in the block. A nonzero term that later cancels still sets the bit. No raw Q read port crosses the macro boundary. Across all 64 slices, **2,048 products and 128 group reductions** occur in the memory macros per enabled compute edge. Each enabled edge registers the partials. The pipeline drains at a group stop. The RTL describes observable behavior. Physical bit cells, gating, tree placement, loading and timing need a custom implementation.
+
+## Key delivery
+
+Use four independent single-port slots, each with 34 sectors of 32 bytes and a receipt mask. A contiguous group g of 16 keys occupies slot `g mod 4`. Reserve the slot before its first request. Carry owner, group and sector tags. A slot can fill while a different slot feeds computation. Allow up to 136 outstanding sectors and accept at most one reply per edge directly into a reserved destination. A sector counts only when written. Return its credit once. A stale or duplicate reply cannot alter data or restore credit. A stalled request keeps its payload until accepted or withdrawn on abort.
+
+Start the next group as soon as its last write is visible. Use four enabled edges before every key. Issue two 32-byte value reads and a scale-sector read, then capture the last one-cycle response. Hold the resulting 68 bytes for every pair of heads. This uses one key latch and no replay network. Keep the ring slot until the last key's final pair enters the compute array. Release at e allows its first refill request at e+1. Mask unused rows and IDs at or beyond their exclusive bound V throughout. Missing groups insert bubbles while the pending arithmetic drains. No fixed refill deadline is required.
+
+```text
+P = H/2                      compute beats per key
+F = 16 × (4 + P)             clocks per group before selection stops
+G = ceil(max(V) / 16)        number of groups
+```
+
+For the fixed-latency reference let B[g] be the first free edge after g groups, B[0]=0, and let I be the next free request edge, initially zero. With latency L from sector issue to SRAM commit, iterate from g=0. Set `I = max(I, B[max(0,g+1−4)]) + 34` and `B[g+1] = max(B[g], I+L) + F`. The [DMA model](../../model/sm120/frontend/dma.py) adds selection stops separately and conservatively keeps all of this no-stop wait. Out-of-order service must still wait for every receipt. Timings use contiguous addresses and fixed reply latency.
 
 ## Tandem FP4 dot and ordered epilogue
 
-Each of 16 stationary keys owns a low and a high K64 stage. Each stage handles two blocks of 32 products. The array accepts one broadcast query head per cycle, for `16 × 128 = 2,048` MXFP4 MACs. It has private issue, operands and results. Native FP4 K64 work must serialize on this SM. The native K16 and K32 paths retain their scheduler, register and shared-memory service. Both clients still share translation, L2, fabric, DRAM and power.
+Each D128 result uses two dependent K64 sums. The first starts at +0 and consumes dimensions 0–63. Feed its FP32 result into the second for dimensions 64–127. Both slice pairs compute together. Delay the upper partials and their scales for the low result. Only the alignment, accumulation, conversion and subsequent head reduction sit outside the product macros. Native K16 and K32 remain available. The runtime serializes competing native K64 on the same SM.
 
-### Dot and weight timing
+Use the grouped fixed-point summation in [MMA-Sim, Algorithm 9 and Table III](https://arxiv.org/pdf/2511.10909#page=9) as the arithmetic model. For one K64 step let e be the sum of the unbiased UE8M0 exponents of a 32-value block and c the input FP32 accumulator. Align to the maximum of the exponent of c and the exponents of blocks with any nonzero product. Use −126 for zero or subnormal c. The block activity rule is an explicit [native oracle](../../experiments/level2-sm120/e07-design-space/sram-cim/native.cu) test. It distinguishes a cancelled sum from disjoint nonzero operands.
 
-For each key and head, use one result element of two dependent native SM120 `mma.sync.aligned.m16n8k64` MXFP4 operations as the numerical reference. The dedicated array computes 16 such dots per clock using E2M1 values, UE8M0 block scales and FP32 accumulators. The low stage covers dimensions 0–63 with C = +0. Feed its FP32 result directly to the high stage for dimensions 64–127. **Match the native low and final bits** under the [K64 fragment and feedback contract](rtx5090.md#k64-grants-and-accumulation). Reassociating the dot or assuming a correctly rounded exact sum for each half can change a cutoff.
+For common exponent E truncate each signed quarter-unit group sum scaled by `2^(e−E+33)` toward zero to an integer. Align c to units of `2^(E−35)` with the same truncation. Add the four integers and aligned c exactly, then convert back to FP32 toward zero. A signed 48-bit sum covers four magnitudes of at most 576 plus an aligned accumulator smaller than two, with 35 fractional bits. Use widened signed exponent differences and saturate oversized right shifts to zero. Never merge the two partials before truncation. Require both native K64 boundaries to match. The CUDA check exercises finite synthetic inputs with bounded exponents.
 
-Test cancellation with unit query values at dimensions 0, 32, 64 and 96, unit query scales, key values `1, 1.5, −1, 0` there and key scales `1, 2⁻²⁴, 1, 1`. Set all other dimensions to zero. Give this head unit weight and set the other head weights to zero. Use the test key at ID 0. Add k zero-score keys at IDs 1 through k. Compare both stages and the resulting cutoff against native execution.
+For the cancellation check set query values to one at dimensions 0, 32, 64 and 96 and zero elsewhere. Use unit query scales, key values 1, 1.5, −1 and 0 there and key scales 1, 2⁻²⁴, 1 and 1. Check the low bits against `0x3f800000` and the final result against +0. A changed low result can change cutoff ties.
 
-Each K64 stage has target latency five. Delay the high query half and its two scales by five cycles (170 B). Select low and high key-latch parity independently five clocks apart. A frame switch can have two groups live in the array. Each of the two key latches holds 1,088 B.
-
-Keep one 128 B query pair and two alternating 128 B metadata registers. Each pair broadcasts the odd head and then the even head. The metadata register is ready before the first beat of its block. The last corresponding dot reaches the epilogue at `t+25`. Replacing that metadata bank at `t+30` leaves four intervening edges.
-
-### Reduction and pacing
-
-For one key let `z[x] = max(dot[x], 0)`. For `h = 0..H/8−1` and `l = 0..3` use `x = 8h+2l`. Start each lane at +0 and apply the [FlashInfer reduction order](https://github.com/flashinfer-ai/flashinfer/blob/785218e74a1e70f9a32014d720b5fbac735ee46f/flashinfer/experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh#L2990-L3015).
+At pair index p take h=2p and j=p mod 4. Apply the [native head order](https://github.com/flashinfer-ai/flashinfer/blob/785218e74a1e70f9a32014d720b5fbac735ee46f/flashinfer/experimental/sm120_dsa_indexer/csrc/sm120_dsa_indexer.cuh#L2990-L3015) independently per row. All indicated operations round to nearest binary32 with ties to even and preserve subnormals.
 
 ```text
-odd     = mul_rn(z[x+1], w[x+1])
-pair    = fma_rn(z[x], w[x], odd)
-lane[l] = add_rn(lane[l], pair)
+z[h]    = max(dot[h], 0)
+odd     = mul_rn(z[h+1], weight[h+1])
+pair    = fma_rn(z[h], weight[h], odd)
+lane[j] = add_rn(lane[j], pair)        initially +0
 score   = add_rn(add_rn(lane[0], lane[1]), add_rn(lane[2], lane[3]))
 ```
 
-The epilogue rounds each indicated operation to binary32, nearest with ties to even, preserving subnormals. It uses 16 ReLUs, eight multipliers, eight FMAs and eight adders. Target latency is four clocks for each arithmetic unit. At the odd dot result, multiply keys 0–7, then 8–15 one cycle later. Hold the upper eight odd dots for that cycle. Align the 16 even dots and their scalar weight with the two FMA issues four and five cycles after the odd result. Two alternating even-dot and weight entries suffice with read-old behavior. Lane updates recur every eight clocks.
+## Stalls and finalization
 
-On the first group of eight heads, initialize the lanes directly from each pair, normalizing a signed zero as `+0 + pair` would. Reuse the eight adders for the previous row. Let `v` be the edge of the first such initialization. The two offsets below correspond to low and high groups of eight keys.
+All offsets below count enabled scorer edges. Each row has one multiplier, one FMA, one adder and four accumulators. A pipelined adder takes three edges to register a result, visible on the next edge. Updates of one lane are four edges apart. Initialize the first four lanes directly from the pairs with the signed-zero behavior of adding +0. This frees the adder during initialization.
 
-| Edges relative to v | Previous row operation | Dependency |
-| --- | --- | --- |
-| 0, 1 | Issue `s01 = lane[0] + lane[1]` | Read old lanes before initialization |
-| 2, 3 | Issue `s23 = lane[2] + lane[3]` | Forward the last lane 3 update |
-| 6, 7 | Issue `s01 + s23` | Hold s01 and forward s23 |
-| 10, 11 | Capture low and high scores | One 16-score pacer |
+Let u follow the last pair update issued for a key. The next four slots are free from the key loads. Issue the sums of lanes 0+1 at u+1 and 2+3 at u+3. Issue their sum at u+7, during direct initialization of the next key. The first normal update for the next key can issue at u+8. Retain the final results at u+10 and serialize the eight scores in row order starting at u+11. Keep these slots even when no next group arrives. The minimum distance between successive output vectors is 20 enabled edges. The model reserves 48 clocks after last issue for the pipeline and serialization, allowing up to 29 edges to the last pair update. This is a service assumption. Longer latency or initiation intervals must be charged explicitly.
 
-Supply the same finalization slots when the next row is padded, a frame stalls or the scan ends. On eligible lanes check for nonfinite dots **before** ReLU and nonfinite scores before ranking. Reserved scale `0xff` must propagate NaN even with a zero multiplier. Nonfinite weights and nonfinite arithmetic must propagate to a check. Mask numeric faults by row and logical ID throughout.
+### Group launch and drain
 
-Starting at `v+11`, emit key positions 0 through 15 at intervals of `H/16` clocks. The last position leaves at `v+41` or `v+71`, before the next low scores arrive at `v+H+10`. Suppress invalid positions without advancing any later slot. Canonicalize either score zero to +0. For a finite FP32 bit pattern, flip the sign bit for nonnegative values and complement every bit for negative values. Larger unsigned ranks win.
+Only the first key-load edge commits a group of 16 keys. Filling a DMA slot makes its data available without committing a launch. Sample the registered `stop_request` before launching. If it rises on the launch edge, finish this entire group. Never commit a second group in advance. Keep arithmetic, valid bits, reads, metadata, accumulators and the output cursor advancing through the last issued result. The selector accepts every candidate until the drain handshake. DMA can continue into its reserved slots.
 
-## Exact Top-K with flat SRAM
+The [selector](sram-cim.md#append-and-stop) requests a stop at k+480 records. Under the modeled schedule, the eight results for each key arrive 41 through 48 edges after its last pair enters the scorer. At the next group launch the preceding key's results are due 40 through 47 edges later. With a minimum spacing of 20 edges (H32) or 36 (H64), three or two old keys per row may still be outstanding. Include an arrival on the launch edge. A row below the threshold can therefore grow to at most `k + 479 + 3 + 16 = k + 498`, within the k+512 capacity. Longer tails or additional committed groups require a new bound. Even shorter tails can change the admission trace.
 
-### Layout and run ownership
+After the last scheduled position drains, offer `pause_valid` if a stop is pending and more groups remain. If no group remains, offer `end_valid` directly. No command shares an accepted edge with a candidate. Resume on the first legal edge after the selector clears its stop. A missed DMA deadline may drain earlier keys before launch. The trace model assumes consecutive groups between stops and checks this condition for the studied link latencies. Physical designs must sample the live stop signal after any wait.
 
-The selector has 640 lines. Each winner row owns `k/32` rank lines and `k/32` ID lines. Place these tables first, followed by `R+1` runs of 24 rank lines each. The selector uses `8Rk + 4(R+1) × 768` bytes. The largest layout uses 632 lines. Each run has a logical base and a valid count. Its ID at offset `i` is `base+i`. Only the winner table stores explicit 32-bit IDs.
-
-One 16-rank register collects a row slot. On the edge after position 15, write its 64 B half-line if it contains any valid ranks. Preserve the other half. The first `min(k,V[r])` candidates of each row go directly to winners in ascending ID order. Generate their ID half-line on the following edge from the saved base. No later slot overlaps this second write. Short, exact-budget and empty rows need no merge. Mask partial lines by valid count on every read.
-
-Subsequent scores enter the row's current run in scan order. The first length after k is `768 − r × (768/R)`. All subsequent runs have capacity 768. A row never skips an eligible score.
-
-| R | First lengths for rows 0 through R−1 | Full-run period | Minimum regular close gap |
-| ---: | --- | ---: | ---: |
-| 4 | 768, 576, 384, 192 | 192H | 47H |
-| 8 | 768, 672, 576, 480, 384, 288, 192, 96 | 384H | 47H |
-
-A **regular close** is the last rank write of a full run with more eligible IDs in that row. On this edge, seal its base and count and swap in the sole spare. The sealed run is readable on the next edge. A **final close** retains its run even if exactly full. At end of input, finish any regular merge and then merge nonempty finals in row order. A run retiring on `e` becomes reusable on `e+1`.
-
-A regular close after `c` post-k candidates is in slot `(c/16−1)R+r` relative to the first post-k frame. Consecutive regular closes visit rows in descending order, 47 row slots apart, with `47+R` slots across the wrap. Truncating a prefix deletes regular closes. Bubbles only increase the separation. The earliest regular close follows the final possible seed rank slot by 48 row slots.
-
-### Radix threshold and stable compaction
-
-The scheduler grants the paced half-line write first. A merge advances one **active edge** on each other clock. A priority write freezes all merge stages, including counters, packing and the walk. Capture a pending synchronous read once in its response register even during a freeze. Consume it once on resume. The following indices count active edges starting at zero.
-
-For a run with `b` valid ranks, set `N = (k/32) + ceil(b/32)`. Read old winners followed by the run. Find the kth largest rank in eight passes of four bits, most significant first. Initialize `need = k`. In each pass include only valid ranks matching the chosen higher digits.
-
-- Issue one 32-rank line on each of the first N edges. Decode its selected digit into 16 bin counts. Pipeline the reduction and accept one line per active edge, including repeated hits on a single bin. The sixteen 12-bit histogram counters each cover all 2,816 possible candidates.
-- Reserve eight edges after the last read for return, reduction and the last counter update to become visible. Walk bins 15 down to 0 in 16 edges, clearing every visited bin. While seeking, subtract each bin smaller than `need`. At the first bin covering `need`, latch its digit, residual need and count. Freeze the choice for the rest of the walk. The next pass sees the updated prefix and cleared counters.
-- After the last walk the prefix is the exact threshold. Skip the first `last_count − need` ties and retain all subsequent ties and every strictly better rank. Ascending input IDs give larger IDs priority at the cutoff. Stable packing preserves ascending order. A candidate discarded in an earlier merge already had at least k better candidates in that prefix.
-
-Use a six-edge period per 32-source line for the in-place pass. Read each rank line and either read the old ID line or generate the incoming IDs. On phase 2, forward the returning ID line directly to beat 0 while latching it for later beats. If a priority write delayed phase 2, beat 0 takes the saved response. Hold both lines through beat 3. Each beat carries its valid mask. Compute tie skips and output offsets in stream order, forwarding the remaining skip count and packed length between beats.
-
-| Phase | Source and pipeline | Selector port |
-| --- | --- | --- |
-| 0, 1 | Fetch next rank and ID, or generate the ID | Read on 0 and, for old winners, 1 |
-| 2, 3 | Issue beats 0 and 1 | Write a completed output rank line on 2 and its ID line on 3, if present |
-| 4, 5 | Issue beats 2 and 3 | Idle |
-
-Append survivors **eight active edges after issue**. The four appends land at phases 4, 5, 0, 1. At most 31 residual pairs plus 32 new pairs occupy a 64-pair register ring. Bank it by packed position modulo eight. Each beat writes at most once per bank. A completed line drains in phases 2 and 3 before the next append. Never write a destination until both fields of its old source line have been captured. Stability gives `output index ≤ source index`, and the pipeline delay enforces the edge ordering. After N periods issue no further reads. The last append is at `6N+7`, the last possible ID write at `6N+9`. Allow `6N+20` edges for compaction including drain and eight more per merge for dispatch, initialization and retirement. Exactly k pairs remain.
-
-### Selector service bound
-
-| k | Maximum N | Active edges A per merge | Finish after a close at H=32 / 64 | Post-ingress bound |
-| ---: | ---: | ---: | ---: | ---: |
-| 2,048 | 88 | 1,452 | +1,498 / +1,475 | 7,260 |
-| 512 | 40 | 780 | +805 / +792 | 7,020 |
-
-Here `A = 8(N+24) + 6N + 20 + 8`. After a regular close on `e`, at most one rank write occurs every H clocks. No seed ID writes remain. Finishing A active edges takes at most `A + floor((A−1)/(H−1))` clocks after e. The tight case frees the spare at `e+1,499` before the earliest next close at `e+1,504`. Do not start a frame unless its future selector accesses are reserved. In particular, an implementation that needs extra active edges must throttle admission before it risks a second regular close without a spare. The bound requires the stated pipeline and port timing.
-
-After the last ingress write, at most one regular merge and R finals remain. Allow `(R+1)A` clocks before export. The bound excludes the dot and pacer tail before that write, export stalls, memory visibility and completion. Stream only valid winner lines through the now free 128 B DMA buffer and generate padding locally as specified in [output publication](programming-model.md#output-and-completion).
-
-### Why 768 entries
-
-The run length must fit the memory budget and leave time for a serial bin walk and an eight-lane packer. With `R=4` and `k=2,048`, the four winner rows occupy 64 KiB, leaving 16 KiB for five runs. A 1,024-entry run would require 20 KiB. At 640 entries the minimum gap falls to 39 row slots, leaving `39 × 31 = 1,209` active edges at H=32 for a merge needing 1,396. The 768-entry run fits both budgets and keeps every regular boundary 32-aligned in both modes.
-
-## Physical validation
-
-The SRAM figure covers the four macros. The following local payloads add 4,490 B at the specified pipeline depths, before implementation overhead.
-
-| Local payload | Bytes | Components |
-| --- | ---: | --- |
-| Keys | 2,176 | Two 1,088 B latches |
-| Queries | 554 | 128 B pair, two 128 B metadata blocks, 170 B high-half delay |
-| Epilogue | 552 | 32 B odd dots, 128 B even dots, 8 B even weights, 256 B lanes, 64 B s01, 64 B pacer |
-| Selector | 856 | 64 B ingress, 24 B histogram, 256 B source pair, 512 B packed ring |
-| DMA and command | 352 | Two 64 B map buffers, 128 B reply or export FIFO, 96 B descriptor |
-
-Budget receipt masks (up to 34 × 34 bits), tags, credits, arithmetic and histogram pipelines, pending responses and control separately. The packed ring excludes all eight in-flight compaction stages. Check the 544-bit query distribution, key bank selection, FP32 bypasses, histogram updates, compaction feedback and SRAM write enables with the target macros. The [GB202 density reference](analysis.md#gb202-area-reference) is only a gross storage proxy.
-
-Before claiming throughput, verify the service deadlines with concurrent native attention, including cold starts, map fetches, skew, late returns and aborts. Measure selector activity for low-survival streams. The [RTX 5090 CSA simulator](rtx5090.md) retains its own wave schedule and storage geometry.
+Detect reserved scale 0xff, nonfinite weights, nonfinite dots before ReLU and nonfinite final scores for live positions only. Follow the [abort contract](programming-model.md#faults-and-abort). For ranking, canonicalize either zero to +0, complement all bits of negative scores and flip the sign bit of nonnegative scores. Larger unsigned ranks win.

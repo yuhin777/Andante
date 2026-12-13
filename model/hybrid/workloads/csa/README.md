@@ -127,7 +127,7 @@ vary write exposure and selector duration. These terms never adjust E5.
 
 ## Scope of the design claim
 
-The [design](../../../../doc/andante-sm120/rtx5090.md) reassigns the K64 budget
+The [persistent-wave design](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) reassigns the K64 budget
 during scanning. Each SM has four grants per 16 cycles, or 2,048 dense MACs
 per cycle. There is no concurrent native K64 budget. Independent K16/K32
 service, private bandwidth, SRAM organization, arbitration and clock

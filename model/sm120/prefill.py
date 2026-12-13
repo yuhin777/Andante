@@ -8,8 +8,8 @@ from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 
-from .frontend.dma import dma_reference
-from .frontend.prefill import Profile, service, visible
+from .frontend.dma import cim_frame_ends, dma_reference
+from .frontend.prefill import GroupTrace, Profile, TAIL, service, visible
 from .predict import ensure_engine_binary
 
 ROWS = 1024
@@ -70,6 +70,8 @@ def interpolate(anchors: dict, length: int) -> dict[str, float]:
 
 def frame_ends(profile: Profile, groups: int, latency: int, credits: int) -> tuple[int, ...]:
     """Replay the longest contiguous scan once. Earlier groups never see later replies."""
+    if profile.cim:
+        return cim_frame_ends(profile, groups, latency, credits)
     starts = []
     ref = dma_reference(profile, groups, latency=latency, credits=credits, starts=starts)
     frame = profile.rows * profile.heads
@@ -94,42 +96,77 @@ def preload(sectors: int, latency: int, credits: int) -> int:
 
 
 def tiles(profile: Profile, length: int, demand: list[Demand], board: Board,
-          scenario: Scenario, ends: tuple[int, ...]) -> tuple[list[tuple], dict]:
+          scenario: Scenario, ends: tuple[int, ...], *, appends: list[int] | None = None,
+          traces: list[GroupTrace] | None = None, join: bool = False,
+          split_ii: int | None = 1) -> tuple[list[tuple], dict]:
     """One immutable request. Aggregate offers drive contention, never an extra solo delay."""
     r, h = profile.rows, profile.heads
     if length not in LENGTHS or len(demand) != ROWS // r:
         raise ValueError("Incomplete request")
+    if appends is not None and len(appends) != ROWS:
+        raise ValueError("Incomplete append trace")
+    if traces is not None and len(traces) != len(demand):
+        raise ValueError("Expected a group trace for every tile")
+    if join and not profile.cim:
+        raise ValueError("Request join requires the CIM schedule")
+    if profile.cim and (board.credits != 136 or scenario.credit_divisor != 1):
+        raise ValueError("Direct fill reserves four complete groups")
     item, heads, passes = _PAYLOAD[profile.name]
     # BF16-equivalent Q and output, with explicit CSA LSE. Payload proxy only.
     qdim = 512 if profile.name in ("csa", "glm") else 576
     main_io = r * heads * (2 * (qdim + 512) + 4 * (profile.name == "csa"))
     latency = board.dram_cycles if scenario.cold else board.l2_cycles
     records = []
-    groups = bubbles = merges = 0
+    groups = bubbles = merges = kv_bytes = 0
+    stops = drain = wait_cycles = 0
     for i, kv in enumerate(demand):
         if not 0 < kv.distinct <= kv.visits:
             raise ValueError("Invalid gather footprint")
         n = length - ROWS + i * r + 1
         s = service(profile, [visible(profile, x, x // 4 if profile.name == "csa" else None)
-                              for x in range(n, n + r)])
+                              for x in range(n, n + r)],
+                    trace=None if traces is None else traces[i],
+                    appends=None if appends is None else appends[i*r:(i+1)*r], split_ii=split_ii)
         groups += s.groups
-        bubbles += (ends[s.groups] - ends[1]) // s.frame_cycles - (s.groups - 1)
+        wait = ends[s.groups] - ends[1] - (s.groups - 1) * s.frame_cycles
+        if traces is not None and wait:
+            # A gap can move a watermark crossing ahead of the next launch.
+            # It needs a new replay with the delayed issue edges.
+            raise ValueError("Group trace assumes consecutive key groups between pauses")
+        if profile.cim:
+            wait_cycles += wait
+            stops += s.stall_cycles
+            drain += s.drain_cycles
+        else:
+            bubbles += wait // s.frame_cycles
         merges += s.final_merges + s.regular_merges
-        # Use one 32 B transfer per edge for Q and output. The 96 B descriptor
-        # is passed by value. Setup is proxied by the board's per-CTA launch cost.
+        # Charge setup once per tile. The descriptor is passed by value.
         q = preload(s.query_bytes // 32, latency, board.credits // scenario.credit_divisor)
         body = board.launch + q + ends[s.groups]
-        pacer = 31 + 15 * (h // 16)
-        publication = (pacer + s.drain_cycles + s.output_bytes // 32
-                       + 2 * latency * scenario.visibility_scale + 1)
-        # Amortize output and ready traffic over service for pressure accounting.
-        producer = s.query_bytes + 1088 * s.groups + s.output_bytes + 32
+        if profile.cim:
+            # Keep the entire no-stop DMA wait even when a drain could hide it.
+            body += 1 + s.stall_cycles
+            # Pipeline tail, end command, row checks, scalar read/send for each ID.
+            export = TAIL + 1 + 8 + 2 * r * profile.k
+        else:
+            export = 31 + 15 * (h // 16) + s.output_bytes // 32
+        # A joined tile owes only store visibility. No tile status line is
+        # written or read. Charge the completion event once in the scheduler.
+        visibility = latency * scenario.visibility_scale
+        retirement = export + s.drain_cycles + (visibility if join else 2 * visibility + 1)
+        status = 0 if join else 32
+        producer = s.query_bytes + 1088 * s.groups + s.output_bytes + status
         records_read = kv.visits * passes if scenario.cold else kv.distinct
-        consumer = main_io + records_read * item + s.output_bytes + 32
-        records.append((body, publication, producer, consumer))
-    return records, dict(groups=groups, bubbles=bubbles, merges=merges,
-                         scan_offer_bytes=sum(t[2] for t in records),
-                         consumer_offer_bytes=sum(t[3] for t in records))
+        kv_bytes += records_read * item
+        consumer = main_io + records_read * item + s.output_bytes + status
+        records.append((body, retirement, producer, consumer))
+    totals = dict(groups=groups, bubbles=bubbles, merges=merges,
+                  scan_offer_bytes=sum(t[2] for t in records),
+                  consumer_offer_bytes=sum(t[3] for t in records))
+    if profile.cim:
+        totals.update(key_bytes=groups * 1088, kv_bytes=kv_bytes, stop_cycles=stops,
+                      drain_cycles=drain, dma_wait=wait_cycles)
+    return records, totals
 
 
 @dataclass(frozen=True)
@@ -139,17 +176,36 @@ class Delivery:
     gather: float
     ready_rows: int = 128
     fit_solo_waves: bool = False
+    request_local: bool = False
+    prepare_us: float = 0
+    prepare_bytes: float = 0
+    producers: int | None = None
+    join_cycles: int = 0
 
     def __post_init__(self) -> None:
-        if (not 0 <= self.scan <= 1 or not 0 <= self.gather <= 1
+        if (type(self.join_cycles) is not int or self.join_cycles < 0
+                or (self.join_cycles and (not self.request_local or self.ready_rows != ROWS))
+                or type(self.request_local) is not bool
+                or not all(isfinite(v) and v >= 0 for v in (self.prepare_us, self.prepare_bytes))
+                or (self.producers is not None and (not self.request_local
+                    or type(self.producers) is not int or self.producers <= 0))
+                or (self.prepare_us and not self.request_local)
+                or (self.prepare_bytes and not self.prepare_us)
+                or not 0 <= self.scan <= 1 or not 0 <= self.gather <= 1
                 or type(self.ready_rows) is not int or self.ready_rows < 1
                 or ROWS % self.ready_rows):
             raise ValueError("Invalid delivery scenario")
 
 
+def _parts(profile: Profile) -> int:
+    # The E7 row-major consumer groups Kimi's three 32-head CTAs by row.
+    if profile.cim and profile.name == "kimi":
+        return 3
+    return {"csa": 2, "ernie": 4}.get(profile.name, 1)
+
+
 def service_waves(profile: Profile, sms: int, fit_solo: bool) -> float:
-    parts = {"csa": 2, "ernie": 4}.get(profile.name, 1)
-    waves = ROWS * parts / sms
+    waves = ROWS * _parts(profile) / sms
     return ceil(waves) if fit_solo else waves
 
 
@@ -158,29 +214,40 @@ def simulate(engine: Path, board: Board, scenario: Scenario, profile: Profile,
              warm: int, epochs: int, delivery: Delivery | None = None) -> dict:
     """Equal-duration CTA equivalents. Successful release and ready main inputs only."""
     mhz = board.mhz if scenario.mhz is None else scenario.mhz
-    parts = {"csa": 2, "ernie": 4}.get(profile.name, 1)
+    parts = _parts(profile)
     # Use the measured per-row capacity, retaining a partial last wave as a
     # conservative penalty. All heads and mapping costs are bundled in rest_us.
     if len(records) * profile.rows != ROWS:
         raise ValueError("A prefill request must contain exactly 1024 rows")
     waves = service_waves(profile, board.sms, bool(delivery and delivery.fit_solo_waves))
     service_cycles = rest_us * mhz * scenario.consumer_scale / waves
-    header = (2 if delivery else 1, board.sms, batch, len(records), profile.rows, parts, int(overlap), warm,
+    version = 1 if delivery is None else (3 if delivery.request_local else 2)
+    if delivery and delivery.join_cycles:
+        if not profile.cim or delivery.producers not in (None, board.sms):
+            raise ValueError("Request join requires every SM")
+        version = 4
+    header = (version, board.sms, batch, len(records), profile.rows, parts, int(overlap), warm,
               epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
               delivery.scan if delivery else int(scenario.cold))
     if delivery:
         if delivery.ready_rows % profile.rows:
             raise ValueError("Consumer groups must contain whole tiles")
         header += (delivery.gather, delivery.ready_rows // profile.rows)
+        if delivery.request_local:
+            header += (delivery.prepare_us * mhz, delivery.prepare_bytes, delivery.producers or board.sms)
+            if version == 4:
+                header += (delivery.join_cycles,)
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(ensure_engine_binary(engine)), "prefill"], input=data,
                           text=True, capture_output=True, timeout=120)
     if proc.returncode:
         raise RuntimeError(proc.stderr.strip())
     result = json.loads(proc.stdout)
+    slot_limit = batch * len(records) if version >= 3 else board.sms * (1 + overlap)
     if (result["completed_rows"] < batch * ROWS * epochs or result["cycles"] <= 0
             or (not overlap and result["concurrent_cycles"] != 0)
-            or result["peak_slots"] > board.sms * (1 + overlap)):
+            or (version == 4 and result["joins"] < batch * (warm + epochs))
+            or result["peak_slots"] > slot_limit):
         raise RuntimeError("Invalid scheduling result")
     result["rows_per_s"] = result["completed_rows"] * mhz * 1e6 / result["cycles"]
     return result
