@@ -1,8 +1,28 @@
 # Verifying the OpenBPU4 port
 
-[Native schedule](../openbpu4/sparse-attention.md) · [SRAM-CIM target](proposal.md) · [Proposed interface](supported_instructions.md) · [Current hardware](README.md#what-runs-today)
+[Native schedule](../openbpu4/sparse-attention.md) · [SRAM-CIM target](proposal.md) · [Programming interface](supported_instructions.md) · [Current hardware](README.md#what-runs-today)
 
 Compare one fresh-index layer on the same input, weights, cache version and consumer. Check both dot boundaries, the ordered score, the complete ID list, the physical gathers and all output heads in that order. Qualify each arithmetic path before attributing throughput to the architecture.
+
+## Executable RTL coverage
+
+Use the [baseline setup](../../integration/openbpu4/baseline/README.md) with an independent build directory. The module scripts use the same source tree as the [paired experiment](../../experiments/level3-rtl/e12-kernel-performance/folded/README.md).
+
+```sh
+test/openbpu4_baseline/run.sh pe-count
+test/openbpu4_baseline/run.sh all
+test/openbpu4_baseline/run.sh fp-diff
+test/openbpu4_andante/score/run.sh
+test/openbpu4_andante/engine/run.sh
+test/openbpu4_andante/control/run.sh all
+test/openbpu4_andante/folded/run.sh
+```
+
+The [arithmetic harness](../../test/openbpu4_andante/score/) exercises both D128 paths and ordered FP32 ranks. [Engine tests](../../test/openbpu4_andante/engine/) cover every final group occupancy, selector spills within its private banks, masked rows and abort. [Admission and L2 tests](../../test/openbpu4_andante/control/) exercise widened spans, single- and dual-core counts, the last ordinal, write tracking and independent fences. The [folded tests](../../test/openbpu4_andante/folded/) check the elaborated native widths, optional instance counts, busy and held replies. Run `probes.sh` there against the two E12 simulator builds for XRT fault injection, split traffic, reset, empty tiles, two CTAs and AMO handoff.
+
+With a local ORFS Docker image, run [synth.sh](../../test/openbpu4_andante/folded/synth.sh) for the XRT hierarchy imports and coarse synthesis of admission, the TMEM window, the P=2 native dot array and the complete folded engine. It uses the Slang front end and checks the four synthesized blocks without black boxes. The native array uses `synth -noshare` because Yosys 0.64+post can remove a shift driver during SAT sharing and retain a reference to it in the accumulator mux. Both import and final structural checks remain enabled. Set `ORFS_IMAGE` to pin an installed image. The script prints the resolved digest.
+
+These checks target a digital SRAM implementation. E12 verifies the bounded eight-head CSA consumer. The broader workload matrix, GPU equivalence beyond the tested arithmetic and target-specific physical signoff remain separate gates.
 
 ## CPU contract checks
 
@@ -15,20 +35,20 @@ python3.11 -B -m unittest -v model.sm120.tests.test_prefill_cim.TestCim model.sm
 ```
 
 - The [two-row tests](../../test/openbpu4_andante/test_folded.py) check the [15 cases](experiments.md#workload-matrix), descriptor boundaries, four-slice Q addressing, two overlapping keys, FP32 port conflicts and dependencies across all 16 keys, masked score inputs, eight-lane selection, group stops, ties and alternating slot reuse with fixed line service. The [generator](../../test/openbpu4_andante/folded.py) reports requested lines per request and nominal score clocks on the busier core. It takes scores as input for selection. The separate `group_service` helper models fixed line spacing and overlap with merges. These checks do not execute the new numerical datapath, model L2 arbitration or measure hardware.
-- The [OpenBPU4 example](../../test/openbpu4_andante/mxfp4_contract.py) covers the five bounds, half planes, local Allegro dots, ordered reduction, byte-radix selection and logical KV visits. Its version 2 descriptor, nibble selector and service tests cover the retired proposal.
+- The [OpenBPU4 example](../../test/openbpu4_andante/mxfp4_contract.py) covers the five bounds, half planes, grouped and legacy dots, ordered reduction, byte-radix selection and logical KV visits. Its version 2 descriptor, nibble selector and service tests cover the retired proposal.
 - The [SM120 tests](../../model/sm120/tests/test_prefill_cim.py) check group launch, exact selection and workload mapping. [Request lifetime tests](../../model/sm120/tests/test_request_join.py) exercise the abstract join. Their 32 B DMA sectors, credit assumptions and GPU scheduler do not describe the OpenBPU4 cluster.
-- The [E7 tests](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) exercise individual array components. Integrated RV64 submission, 64 B memory traffic, launch closure and native attention need separate verification.
+- The [E7 tests](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) exercise individual array components. The paired XRT replay checks integrated RV64 submission, 64 B memory traffic, launch closure and native attention separately.
 
 ## Arithmetic
 
 **A cancelled block can change the cutoff.** Use the [E7 vectors](../../experiments/level2-sm120/e07-design-space/sram-cim/native.cu) for head 1, keys 2 and 3. Q is +1 at dimensions 0, 1 and 32. All unspecified values are zero. Scales are one except for the key's dimensions 32..63, where the scale is `2^−48` (code 79).
 
-| K values before scaling | SM120 grouped reference, low and final | Current OpenBPU4 CPU reference, low and final |
+| K values before scaling | Grouped OpenBPU4 and SM120 reference, low and final | Legacy Allegro comparator, low and final |
 | --- | --- | --- |
 | +1 at 0, −1 at 1, +1 at 32 | `0x00000000` | `0x27800000` |
 | +1 at 2 and 32 | `0x27800000` | `0x27800000` |
 
-In the first case the [query array](../andante-sm120/datapath.md#resident-queries-and-local-products) sees two nonzero products in the first block. Its exponent remains active, so the second block's term truncates to zero. The [local model](../../test/vortex_blackwell/reference.py) excludes zero group sums from exponent selection and preserves the tiny term. In the second case the first block has disjoint nonzeros and no active product. Both models preserve `2^−48`. Reproduce the local side below.
+In the first case the [query array](../andante-sm120/datapath.md#resident-queries-and-local-products) sees two nonzero products in the first block. Its exponent remains active, so the second block's term truncates to zero. The [local model](../../test/vortex_blackwell/reference.py) excludes zero group sums from exponent selection and preserves the tiny term. In the second case the first block has disjoint nonzeros and no active product. Both models preserve `2^−48`. Compare both CPU paths below.
 
 ```sh
 PYTHONPATH=test/openbpu4_andante python3 -B - <<'PY'
@@ -40,13 +60,16 @@ for pair in [(0xa2, 0), (0, 2)]:
     k[0], k[1] = pair
     k[16], k[1025] = 2, 79
     dots = ref.dot_halves(ref.half_planes(q), 0, ref.half_planes(k), 0)
-    assert dots == (0x27800000, 0x27800000)
+    expected = 0 if pair[0] else 0x27800000
+    assert dots == (expected, expected)
+    assert ref.dot_halves(ref.half_planes(q), 0, ref.half_planes(k), 0,
+                          legacy=True) == (0x27800000, 0x27800000)
 PY
 ```
 
-Give ID 0 the cancelling key, IDs 1..k zero keys and the active head unit weight. The SM120 reference retains 1..k. The current local model retains 0 and 2..k. This is a reference-level discrepancy. Run native GPU fragments, the OpenBPU4 leaf and the new scorer independently before claiming hardware agreement.
+Give ID 0 the cancelling key, IDs 1..k zero keys and the active head unit weight. The SM120 reference retains 1..k. The legacy model retains 0 and 2..k. Both OpenBPU4 configurations in E12 use the grouped rule. This comparison makes no claim about GPU silicon.
 
-**Scale code zero needs its own check.** Set Q to +1 at dimensions 0, 64 and 96, K to −1, +1 and +1 there, and all other values to zero. Use Q scale bytes `[127,127,0,127]` and K scale bytes `[127,127,254,92]`. The low dot is −1. In the high half the first scale product is one. The grouped reference preserves `−1 + 1 + 2^−35`, giving `0x2e000000`. The [local scale representation](../allegro/rtl_specs/dot/blackwell_fp4_dot.md#products-within-groups-scaling-across-groups-and-reduction) for code zero raises the alignment exponent by one here. The local model returns +0. Correcting the activity test alone would leave this case open.
+**Scale code zero needs its own check.** Set Q to +1 at dimensions 0, 64 and 96, K to −1, +1 and +1 there, and all other values to zero. Use Q scale bytes `[127,127,0,127]` and K scale bytes `[127,127,254,92]`. The low dot is −1. In the high half the first scale product is one. The grouped reference preserves `−1 + 1 + 2^−35`, giving `0x2e000000`. The [local scale representation](../allegro/rtl_specs/dot/blackwell_fp4_dot.md#products-within-groups-scaling-across-groups-and-reduction) for code zero raises the alignment exponent by one here. The legacy model returns +0. The grouped paths use the raw scale code in the signed exponent. Correcting the activity test alone would leave this case open.
 
 Also check the [two-step cancellation](../andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue) with low `0x3f800000` and final +0, both zero signs, scale codes 0 and 254, subnormals and the [fused ranking discriminator](../workloads.md#fused-fp32-ranking). Trace all four sum lanes through the last head at H32 and H64. Inject scale 255 even on a zero product, nonfinite weights, nonfinite dots before ReLU and nonfinite final scores. Only live candidates can raise numeric faults.
 
@@ -69,7 +92,7 @@ Compare addresses, masks, page crossings and every gathered value. Verify the [m
 
 ## Implementation gates
 
-1. **Admission.** Check native, CSA and proposed images for illegal encodings and the full function decode. Try partial masks, changed ordinals, held status, duplicate submits, invalid row counts, unused bounds, short pools, exact aperture ends and wraparound. Busy and unsupported must leave the next ordinal unchanged. Exercise R=0, 1, 2, 3, 16, 1,023 and 1,024. Check tile 511, single-core count 512, two-core counts 256, odd tails and idle cores. Reject an extra submission without wrapping.
+1. **Admission.** Check native, revision 1 and folded images for illegal encodings and the full function decode. Try partial masks, changed ordinals, held status, duplicate submits, invalid row counts, unused bounds, short pools, exact aperture ends and wraparound. Busy and unsupported must leave the next ordinal unchanged. Exercise R=0, 1, 2, 3, 16, 1,023 and 1,024. Check tile 511, single-core count 512, two-core counts 256, odd tails and idle cores. Reject an extra submission without wrapping.
 2. **Fetch and compute.** Check the [line counts](analysis.md#l2-and-completion) and Q address mapping for both head counts. Assert one pending indexer read through final unpack. Collide TMA and indexer returns, vary final block occupancy and poison masked rows. Delay the alternate slot through a merge. For one real row with V=33, release slot 0 on the masked final issue of group 0 and permit its refill at e+1 for group 2. Carry all high partials alongside their own low result. Change the K latch at the first legal edge. Check the [two FP32 issue ports](analysis.md#one-key), same-lane recurrence, and old tree sums when new lane results arrive. Require 1,146 or 2,170 clocks per unstalled group. Leave no pending key across the group decision.
 3. **Selection.** Stall export at every line boundary. Check old-mask reads, eight-lane popcounts, tail groups, residual ties and stable copies. Check all 640 addresses per bank. Deny admission when a row lacks 16 free slots. Once admitted, assert continuous append availability through all 32 scheduled slots. Forbid a split, copy, export or second group before drain. With `V=[17,0]` the final key has two masked slots. Require progress without waiting for a rank transfer. Verify the [capacity bound](analysis.md#group-stops-and-merge-service) against the actual pipeline.
 4. **Visibility.** Delay the first B response past the last one, retire a write while admitting another and contend with native stores. Check per-source accounting, global LR invalidation and AMO pause. Early writer reuse must leave the request unpublished. A failed or incomplete launch authorizes no consumer. Relaunch at the same addresses with different data.

@@ -1,6 +1,6 @@
 # Short index and attention kernels
 
-Start with **`csa24`** to look for overlap on the proposed [two-core Andante-OpenBPU4](../../../../doc/andante-openbpu4/experiments.md). Use the [revision 1 controls](../csa/README.md#measure-latency-and-interior-intervals) with `--suite interval` for interior timing on existing RTL. It has a different selector, handoff, attention precision and minimum batch size.
+Use [folded/](../folded/README.md) for actual XRT replay. This directory provides independent CPU calculations and scan preparation for the [two-core design](../../../../doc/andante-openbpu4/experiments.md). The [revision 1 controls](../csa/README.md#measure-latency-and-interior-intervals) have a different selector, handoff, attention precision and minimum batch size.
 
 ## Choose a shape
 
@@ -35,8 +35,8 @@ python3.11 -B "$src/kernels.py" csa24 --emit "$tmp/case"
 
 - [kernels.py](kernels.py) emits `plan.json` and one independent prepared index image per request. The default is two requests. Each image contains two 128 B descriptors, four Q rows, one shared K pool and poisoned ID space. The plan records physical DDR addresses, the minimum scan aperture and per-core **score-only** clocks. Use `--first-head 8` to rotate an M8 slice without changing the index data. Use `--ki` for a separate calibration run.
 - Dense unit-scale E2M1 signs give `dot = 128 − 2 × popcount(q XOR key)`. Signed integral weights of magnitude at most 127 keep all sums exact in FP32. Compare the [streaming selector](../../../../test/openbpu4_andante/folded.py) with a full sort. Keep `*.expected.ids` and `*.expected.json` on the host. They contain ordered little-endian i32 lists, logical visits and row merge events. These inputs isolate ownership and selection. Keep rounding, distribution and [numerical qualification](../../../../doc/andante-openbpu4/verification.md) as separate tests.
-- [scan.S](scan.S) builds standalone **index-only** programs for the [proposed image](../../../../doc/andante-openbpu4/supported_instructions.md#capability-and-instruction). Require capability `01` and two cores. Load every request image from the plan into one DDR arena at its own `base − ddr_base` offset. Start a scan with the corresponding `*.scan.bin`, `expected_ctas_per_core=1` and `0x02c=4`. Core c submits descriptor c from SMEM row 511. A missing submission must fail the join. After successful completion compare the entire ID array and verify that every other byte is unchanged, including the neighboring request.
-- The generator stops at logical visits. The new two-row RTL, physical KV and page fixtures, full native and mixed programs and numerical attention oracles remain to be implemented. Reserve all of those buffers separately and check aggregate capacity. An index-only B binary cannot execute the mixed step.
+- [scan.S](scan.S) builds standalone **index-only** programs for the [folded image](../../../../doc/andante-openbpu4/supported_instructions.md#capability-and-instruction). Require capability `01` and two cores. Load every request image from the plan into one DDR arena at its own `base − ddr_base` offset. Start a scan with the corresponding `*.scan.bin`, `expected_ctas_per_core=1` and `0x02c=4`. Core c submits descriptor c from SMEM row 511. A missing submission must fail the join. After successful completion compare the entire ID array and verify that every other byte is unchanged, including the neighboring request.
+- This generator stops at logical visits. The [paired fixture](../folded/fixture.cpp) builds separate paged KV arenas and validates real mixed programs. An index-only binary cannot execute the mixed step.
 
 ## Time the same work
 
@@ -78,7 +78,7 @@ The optional `--check` compares the four-request prediction with an eight-reques
 ```sh
 python3.11 -B "$src/kernels.py" csa24 --requests 4 --emit "$tmp/four"
 python3.11 -B "$src/kernels.py" csa24 --requests 8 --emit "$tmp/eight"
-# Once the proposed device and consumer provide validated launch traces
+# For the independent planning trace format only
 python3.11 -B "$src/joins.py" "$tmp/four/plan.json" "$tmp/four-joins.json" \
     --check "$tmp/eight/plan.json" "$tmp/eight-joins.json"
 ```

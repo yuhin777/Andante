@@ -1,6 +1,6 @@
 # OpenBPU4 baseline and Andante RTL
 
-[Baseline RTL](../../../rtl/openbpu4/baseline/) · [Andante RTL](../../../rtl/openbpu4/andante/) · [ISA](../../../doc/openbpu4/supported_instructions.md) · [Module contracts](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](../../../test/openbpu4_baseline/run.sh)
+[Baseline RTL](../../../rtl/openbpu4/baseline/) · [Folded RTL](../../../rtl/openbpu4/folded/) · [ISA](../../../doc/openbpu4/supported_instructions.md) · [Module contracts](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](../../../test/openbpu4_baseline/run.sh)
 
 The same `openbpu4_core_top` implements every core. Set `HART_ID` to its
 cluster index and `DOT_P` to the number of paired wide and FP4 dot units.
@@ -16,15 +16,17 @@ SMEM, 64 KiB TMEM, barriers, TMA, commit tracker and MMA engine.
 
 ## Andante option
 
-This build implements the existing CSA-only command. The proposed [SRAM-CIM indexer](../../../doc/andante-openbpu4/README.md) requires different hardware, a tile descriptor and DDR result stores. Use revision 1 software with this RTL.
+Use the [common manifest](../../../rtl/openbpu4/baseline/files.f) and select one configuration at the cluster or XRT top. The baseline SIMT, Tensor Core, SMEM, TMEM, TMA, L1D and cluster control remain shared.
 
-Both builds use the same [source list](../../../rtl/openbpu4/baseline/files.f).
-The baseline directory contains the shared packages, SIMT and memory paths,
-Tensor Core and cluster wrappers. The sibling [Andante directory](../../../rtl/openbpu4/andante/)
-contains the [Indexer top](../../../rtl/openbpu4/andante/openbpu4_idx_top.sv),
-descriptor control, fetch, issue, reduction and selection. The default
-`ENABLE_IDX=0` reads the same sources and instantiates no Indexer. Set
-`ENABLE_IDX=1` at the selected top to instantiate one per core.
+| ENABLE_FOLD | ENABLE_IDX | Capability | Program |
+| --- | --- | --- | --- |
+| 0 | 0 | 00 | Native and single-warp control |
+| 1 | 0 | 01 | [Two-row scan, native idle control and mixed CSA](../../../experiments/level3-rtl/e12-kernel-performance/folded/README.md) |
+| 0 | 1 | 10 | [Revision 1](../../../rtl/openbpu4/andante/) |
+
+The [folded programming interface](../../../doc/andante-openbpu4/supported_instructions.md) uses `.insn r 0x5b, 1, 3`. Set launch rows even when they are zero. Only issue after fencing the descriptor at `0x0800ff80`. Retry status 1. Check the launch error after done and idle before reading any IDs. Use the [qualification commands](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for the shared paths, both arithmetic engines, folded control and XRT. The regression switch `ENABLE_IDX` below selects revision 1 only.
+
+### Revision 1
 
 The [revision 1 contract](../../../doc/andante-openbpu4/revision-1.md)
 defines submission, descriptor layout and the cycle model. The revision 1
@@ -194,9 +196,9 @@ for matched program timing and the isolated capacity sweep.
 
 ## U250 host interface
 
-[Build the kernel](u250/build.sh) with `ENABLE_IDX=0` or `ENABLE_IDX=1`.
+[Build the kernel](u250/build.sh) with both options off, `ENABLE_FOLD=1` or `ENABLE_IDX=1`.
 The script selects separate output directories and sets the packaged IP
-parameter. Pass `--package-only` to stop at the Vivado `.xo` and kernel XML.
+parameters. Pass `--package-only` to stop at the Vivado `.xo` and kernel XML.
 Use Vivado and Vitis for
 `xilinx_u250_gen3x16_xdma_4_1_202210_1`. The [IP packaging script](u250/package.tcl)
 uses the [user-managed kernel protocol](https://docs.amd.com/r/en-US/ug1702-vitis-accelerated-reference/package_xo-Command)
@@ -220,11 +222,13 @@ response handshake, allowing one read every two cycles with no stalls.
 | `0x10`, `0x18` | Code and data device addresses, 64 bits each |
 | `0x20` | DDR bytes, 64 bits, a multiple of 64 from 16 MiB to 4 GiB |
 | `0x28`, `0x30` | CTA target per core (32 bits) and cycle limit (64 bits). Zero disables each check. |
+| `0x2c` | Folded image only. Write 0..1,024 scan rows while idle. |
 | `0x38`, `0x40` | [First fault](../../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) [3:0], core [8], and 64-bit address |
 | `0x3c` | Core idle [1:0], L1D drained [9:8], L2 drained [16], preload drained [17] |
 | `0x48` | Execution cycles through drain, 64 bits |
 | `0x50..0x5c` | L2 hits, primary misses, TMA hits and L1D hits |
-| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, TMA, barrier, window. Bit 31 of `0x64` reports `ENABLE_IDX`. |
+| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, TMA, barrier, window. Bits 31 and 30 of `0x64` report `ENABLE_IDX` and `ENABLE_FOLD`. |
+| `0x68`, `0x6c` | Folded numerical fault. Tile and row in the first word, ID and head in the second. |
 | `0x100`, `0x200` | Run counters for cores 0 and 1. Add `0x80` for the last released CTA. |
 
 Each native bank contains 18 independent 32-bit words in
@@ -243,7 +247,7 @@ MMA-to-store interval is the sum of the per-CTA intervals.
 
 ### Enabled register banks
 
-Check the capability bit before reading [IDX registers](u250/registers.h).
+The following cookie, detail and per-core banks describe revision 1 only. The L2 bank is shared by both extensions. Check both capability bits before reading [optional registers](u250/registers.h).
 Disabled images return `SLVERR` for these addresses. Read the low word at
 the listed address and the high word at `+4` after completion, before starting
 the next launch. The first named IDX field has the lowest address.

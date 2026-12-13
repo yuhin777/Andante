@@ -1,6 +1,6 @@
 # E11. RTL subsystem timing and backpressure
 
-**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#paired-replay)** — Trace overlapping key execution, the 16-key drain, selection pauses and writer retirement.
+**Timing and backpressure.** Use the [folded RTL benches](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/folded/README.md) records complete launch and stage intervals separately.
 
 Keep stimulus configurations and timing analysis here. Drive the existing RTL test infrastructure with known memory service and consumer backpressure.
 

@@ -1,14 +1,16 @@
 # Andante-OpenBPU4 hardware experiments
 
-Use one implementation for FPGA and ASIC. [Andante-SM120](../andante-sm120/README.md) is the simulation reference. Keep GPU tile widths, schedules, performance estimates and energy assumptions out of the hardware comparison. The [current revision 1 image](README.md#what-runs-today) remains a separate regression.
+Use one implementation for FPGA and ASIC. [Andante-SM120](../andante-sm120/README.md) is the simulation reference. Keep GPU tile widths, schedules, performance estimates and energy assumptions out of the hardware comparison. The [revision 1 image](README.md#what-runs-today) remains a separate regression.
 
 ## Common build
 
-Freeze the [cluster](../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) at `NUM_CORES=2`, `DOT_P=2` and `L2_BYTES=131072` for both arms. Fix native units, L1D, TMA, SMEM, TMEM, memory service and instrumentation. Give the new image its [own capability](supported_instructions.md#capability-and-instruction) and one [two-row indexer](proposal.md) per core. Each engine has four 32-term Q slices, two pipelined K64 stages, one MUL/FMA and one ADD pipeline, and eight candidate banks. The current `ENABLE_IDX=1` switch selects the old CSA extension.
+Freeze the [cluster](../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) at `NUM_CORES=2`, `DOT_P=2` and `L2_BYTES=131072` for both arms. Fix native units, L1D, TMA, SMEM, TMEM, memory service and instrumentation. The `ENABLE_FOLD=1` image has its [own capability](supported_instructions.md#capability-and-instruction) and one [two-row indexer](proposal.md) per core. Each engine has four 32-term Q slices, two pipelined K64 stages, one MUL/FMA and one ADD pipeline, and eight candidate banks. The current `ENABLE_IDX=1` switch selects the old CSA extension.
 
 Share the source manifest, register stages, port counts, memory latencies, read-during-write rules, arithmetic, backpressure, program and tests across targets. Only memory implementations, technology mapping, constraints and board infrastructure may differ. A change to service or state capacity requires rechecking both targets. Report physical rounding separately.
 
 ## Short kernels for simulation
+
+The [paired XRT driver](../../experiments/level3-rtl/e12-kernel-performance/folded/README.md) implements the two-request CSA diagnostic at 24 and 48 Ki. It also times the native single-warp comparison and isolated scan launches. The other profiles and longer throughput studies below remain a separate matrix.
 
 Start E12 with [four-row kernels](../../experiments/level3-rtl/e12-kernel-performance/short/README.md). Give each core one two-row scan. Shorten the consumer by taking an eight-head batch while keeping **every index head, visible key, Top-k slot and per-head KV visit**. Compare the same active heads in both arms. Use the full-head matrix below for workload correctness and application comparisons.
 
@@ -16,7 +18,7 @@ Start E12 with [four-row kernels](../../experiments/level3-rtl/e12-kernel-perfor
 - **Other consumers.** Start BF16 ERNIE at 20 Ki and Kimi at 32 Ki. Keep 2,048 winners. Test Mistral and GLM after qualifying FP8. These are starting points for calibration. In particular, [exact CSA FP8 emulation](../openbpu4/sparse-attention.md#mixed-precision) may move the crossover.
 - **Timing.** Seek a native index share of at least half and an offloaded scan within a factor of 1.25 of attention including ID reload. Freeze shapes using isolated stage times. Compare two native requests against both serialized execution and `scan A → (attend joined A + scan B) → attend joined B`. Charge fill, drain and joins. Only the middle launch can overlap. Use partial-head results for diagnosis, never for completed application rows/s.
 
-The [RV64 scan kernel](../../experiments/level3-rtl/e12-kernel-performance/short/scan.S) targets the proposed instruction. Use [independent requests](../../experiments/level3-rtl/e12-kernel-performance/short/README.md#measure-independent-requests) to measure the proposed pipeline. One request gives latency. Two give one mixed launch. Four give the first interior consumer-to-consumer interval. Eight give a 32-row check. Preserve a continuous time base across all launches. A mixed join completes the previous request's consumer and publishes the next request's IDs. Count each output once.
+The [RV64 scan kernel](../../experiments/level3-rtl/e12-kernel-performance/short/scan.S) targets the two-row instruction. Use [independent requests](../../experiments/level3-rtl/e12-kernel-performance/short/README.md#measure-independent-requests) to measure the pipeline. One request gives latency. Two give one mixed launch. Four give the first interior consumer-to-consumer interval. Eight give a 32-row check. Preserve a continuous time base across all launches. A mixed join completes the previous request's consumer and publishes the next request's IDs. Count each output once.
 
 The [existing CSA harness](../../experiments/level3-rtl/e12-kernel-performance/csa/README.md#measure-latency-and-interior-intervals) uses one-row revision 1 hardware at 48 Ki with a 16-head BF16 batch. Run four rows for launch latency, eight for the [interior start interval](model.md#interior-interval-at-48-ki) and 32 to check the prediction. A two-wave launch includes only a terminal gap. Keep its ratio separate from the sustained-rate estimate.
 

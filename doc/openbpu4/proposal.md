@@ -2,7 +2,9 @@
 
 **OpenBPU4 is the native baseline for [Andante-OpenBPU4](../andante-openbpu4/README.md).** Its Blackwell-style execution model combines asynchronous matrix operations, explicit tensor memory, bulk copies and byte-counted barriers. The [Tensor Memory Accelerator (TMA)](rtl_specs/tma/openbpu4_tma_engine.md) performs asynchronous, contiguous 1D copies from global memory to shared memory (SMEM). Each eight-lane RV64 SIMT core executes the [OpenBPU4 instruction set](supported_instructions.md) with M8 tile shapes. The [SM120 design](../andante-sm120/README.md) supplies the reference indexer architecture for the extension.
 
-The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENABLE_IDX=0`. Both configurations use the same ISA and binary format. A four-core simulation cluster has four paired dot units per core. The two-core [Alveo U250 cluster](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) has two per core. The [module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) describe the eight-lane implementations. The [32-lane prototype](../../integration/openbpu4/README.md) is historical.
+The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENABLE_IDX=0` and `ENABLE_FOLD=0`. Both configurations use the same ISA and binary format. A four-core simulation cluster has four paired dot units per core. The two-core [Alveo U250 cluster](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) has two per core. The [module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) describe the eight-lane implementations. The [32-lane prototype](../../integration/openbpu4/README.md) is historical.
+
+The [RTL review](rtl-review.md) records differences from the original plan, including grouped MXFP4, RF sampling, SMEM eligibility and TMA quiescence. The [two-request CSA programs](../../experiments/level3-rtl/e12-kernel-performance/folded/) share one consumer on both hardware builds.
 
 ## Native sparse attention
 
@@ -19,7 +21,7 @@ flowchart TB
     SEL -->|"Ordered logical IDs"| MAP["Native KV mapping and attention"]
 ```
 
-| Stage | OpenBPU4 baseline | [Andante-OpenBPU4 target](../andante-openbpu4/proposal.md) |
+| Stage | OpenBPU4 baseline | [Andante-OpenBPU4](../andante-openbpu4/proposal.md) |
 | --- | --- | --- |
 | D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
 | Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
@@ -68,7 +70,7 @@ Each core sets `SIMT_Width = 8` and `Warp_Max = 8` (`64` resident threads per co
 ### Native floating-point execution
 
 The [SIMT FPU](rtl_specs/simt/openbpu4_simt_fpu.md) uses the existing
-eight-lane Vortex STD arithmetic in both `ENABLE_IDX` settings. The core
+eight-lane Vortex STD arithmetic in all feature configurations. The core
 alternates synchronous fetch and execute. A warp can issue independent
 FP instructions on consecutive execute opportunities, interleave other
 instructions or yield to other warps. Eight shared tags retain destinations,
@@ -93,15 +95,14 @@ clocks. Its unstalled writeback moves to 42, and an isolated dependent
 chain can issue every 44 clocks. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
-The proposed [SRAM-CIM epilogue](../andante-openbpu4/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
+The [SRAM-CIM epilogue](../andante-openbpu4/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
 
-The [existing CSA kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/)
-uses 32 heads in B per command, a producer and reduction workers. Its
-[reader release](../andante-openbpu4/revision-1.md#44-executable-csa-schedule)
-is separate from MMA completion. The proposed [minimal row kernel](sparse-attention.md#native-row-kernel)
-uses one warp and 16 heads per command. This simplifies ownership at the cost of
-less native overlap. Benchmark both schedules on matching inputs before drawing
-a performance conclusion.
+The [revision 1 CSA kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/)
+uses 32 heads in B per command. The [paired E12 kernel](../../experiments/level3-rtl/e12-kernel-performance/folded/)
+uses 16 heads per command in both the single-warp implementation and the producer
+with reduction workers. The latter separates reader release from MMA completion
+and overlaps successive panels. See the [ownership and synchronization review](rtl-review.md#native-row-ownership)
+for the scratch layout, fences and controls.
 
 ### Paired dot units and M8 MMA shapes
 
