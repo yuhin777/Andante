@@ -90,7 +90,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   custom2_sync_rsp_t decision;
   drain_t [7:0] drain_q;
   drain_t park_kind;
-  logic [7:0] pending_q, held_valid_q, candidate, probe_candidates, eligible;
+  logic [7:0] pending_q, held_valid_q, candidate, probe_candidates;
+  logic [7:0] base_eligible, base_grant;
+  logic query_first;
   logic [7:0] is_vec;
   logic vec_sources_ok, vec_eligible;
   // One registered TMEM query. The full request and the response credit
@@ -112,15 +114,17 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
   logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
   logic [7:0] bar_candidates, bar_grant;
-  custom2_req_t desc_pick, bar_pick;
+  logic [7:0] issue_candidates, issue_grant;
+  logic [7:0][31:0] issue_bursts;
+  custom2_req_t desc_pick, bar_pick, issue_pick;
   logic desc_ok, probe_read_ok;
   logic [7:0][3:0] opcode;
   mma_cmd_t [7:0] decoded;
   logic [1:0][255:0] a_bank;
   logic [7:0][63:0] c_bank;
   logic [3:0][511:0] sb_bank;
-  tma_desc_t picked_desc;
-  logic [66:0] picked_offset;
+  tma_desc_t issue_desc;
+  logic [31:0] issue_offset;
   logic decision_park;
   logic [31:0] decision_status;
   logic [2:0] rr_q, probe_rr_q, probe, winner;
@@ -376,6 +380,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     assign bar_candidates[w] = candidate[w] && early_ok[w] &&
                                opcode[w] >= Init && opcode[w] <= PhaseWait;
     assign desc_candidates[w] = candidate[w] && !non_native[w] && opcode[w] == Desc;
+    assign issue_candidates[w] = candidate[w] && !non_native[w] && opcode[w] == Issue;
     assign mma_hazard[w] = window_hazard(decoded[w], win_active_i) ||
                            (vec_busy && vector_hazard(decoded[w],vec_active));
     assign mma_sources_ok[w] = valid_sources(decoded[w]);
@@ -425,7 +430,6 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign vec_eligible = query_q.valid && query_q.vector &&
                         (!query_q.static_ok || (win_cmd_ready && !blocked && !vec_busy && vec_cmd_ready));
   assign query_ready = query_q.vector ? vec_eligible : (have_probe && !blocked);
-  assign query_granted = |(grant & query_owner);
   assign vec_cmd_valid = rst_n && query_granted && query_q.vector &&
                          query_q.static_ok && vec_sources_ok;
 
@@ -454,6 +458,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       // A 32-bit burst count cannot contain a nonzero byte offset above
       // bit 37. Reject high coordinate bits before the narrow shift.
       offset = {3'd0, req_q[w].rs2[37:0]} << desc.elem_log2;
+      issue_bursts[w] = offset[37:6];
       lines = {1'b0, tma_pending_lines_i[slot]} + {4'd0, desc.tile_lines};
       balance = $signed({bar_tx_bytes_i[slot][24], bar_tx_bytes_i[slot]}) -
                 $signed({5'd0, lines, 7'd0});
@@ -470,9 +475,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
           capacity = commit_req_ready;
           dynamic_ok[w] = bar_can_arrive_i[a[3:0]];
         end
-        Read, Ld16, St16: begin
-          hazard = !have_probe || probe != 3'(w) || blocked;
-        end
+        // Legal windows compete only through the registered probe.
+        // Malformed scalar windows still reject in the base arbiter.
+        Read, Ld16, St16: hazard = 1'b1;
         Issue: begin
           capacity = tma_issue_req_ready;
           dynamic_ok[w] = tma_desc_valid_i[a[18:16]] && req_q[w].rs2[63:38] == '0 &&
@@ -486,16 +491,21 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         FenceGmem: capacity = !lsu_gmem_store_inflight_i && l1d_fence_req_ready;
         default: ;
       endcase
-      eligible[w] = is_vec[w] ? (vec_eligible && query_owner[w]) :
-                    visit2[w] || (candidate[w] && (non_native[w] ?
-                    (ENABLE_FOLD || !idx_static_ok[w] || (!probe_valid_q && !idx_busy_i)) :
-                    (!early_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)))));
+      base_eligible[w] = !is_vec[w] && (visit2[w] || (candidate[w] && (non_native[w] ?
+                         (ENABLE_FOLD || !idx_static_ok[w] || (!probe_valid_q && !idx_busy_i)) :
+                         (!early_ok[w] || (!hazard && (!dynamic_ok[w] || capacity))))));
     end
   end
 
-  assign selected = |eligible;
-  assign grant = rr_grant(eligible, rr_q);
-  assign winner = grant_id(grant);
+  // The only late contender is a single registered Window/Vector owner.
+  // Compute both possible outcomes before the live Tensor query returns.
+  // Removing a losing owner cannot change the order of any other class.
+  assign base_grant = rr_grant(base_eligible, rr_q);
+  assign query_first = |(rr_grant(base_eligible | query_owner, rr_q) & query_owner);
+  assign query_granted = query_ready && query_first;
+  assign selected = (|base_eligible) || query_ready;
+  assign grant = query_granted ? query_owner : base_grant;
+  assign winner = query_granted ? probe : grant_id(base_grant);
   assign picked = select_req(grant, req_q);
   // A first visit consumes the request without answering it. The second
   // competes in the same arbitration using only the retained context.
@@ -526,8 +536,6 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   end
 
   assign cmd = {picked.funct7_lo[0], picked.funct3};
-  assign picked_desc = tma_desc_i[picked.rs1[18:16]];
-  assign picked_offset = {3'd0, picked.rs2} << picked_desc.elem_log2;
   assign accepted = |(grant & dispatch_ok);
   // Whenever the queue is ready, all hazard-free legal MMAs compete,
   // even those that will reject. Form their first payload independently
@@ -545,12 +553,26 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign win_cmd = {probe, req_q[probe].rd, query_q.op == Read[2:0] ? 2'd2 :
                     (query_q.op == St16[2:0] ? 2'd1 : 2'd0), win_qry_rg, win_qry_col};
   assign tma_desc_wr_valid = accepted && cmd == Desc;
-  assign tma_desc_wr = {picked.rs2[2:0], picked.rs2[4:3], picked.rs2[15:6],
-                        picked.rs2[47:16], picked.rs1};
-  assign tma_issue_req_valid = accepted && cmd == Issue;
-  assign tma_issue_req = {picked_desc.global_base + picked_offset[63:0],
-                          picked.rs1[15:7], picked_desc.tile_lines,
-                          picked.rs1[23], picked.rs1[22:19]};
+  assign tma_desc_wr = {desc_pick.rs2[2:0], desc_pick.rs2[4:3], desc_pick.rs2[15:6],
+                        desc_pick.rs2[47:16], desc_pick.rs1};
+
+  // When the FIFO is ready every Issue competes, even a rejection. A
+  // successful grant must therefore be the first Issue in main RR order.
+  // Under backpressure a later reject can win but never writes the FIFO.
+  // Reuse the checked burst offset. Only aligned offsets below 2^38 bytes
+  // can pass, so the low six base bits need no adder.
+  assign issue_grant = rr_grant(issue_candidates, rr_q);
+  assign issue_pick = select_req(issue_grant, req_q);
+  assign issue_desc = tma_desc_i[issue_pick.rs1[18:16]];
+  always_comb begin
+    issue_offset = '0;
+    for (int w = 0; w < 8; w++)
+      issue_offset |= issue_bursts[w] & {32{issue_grant[w]}};
+  end
+  assign tma_issue_req_valid = !query_granted && |(base_grant & issue_candidates & dispatch_ok);
+  assign tma_issue_req = {issue_desc.global_base + {26'd0, issue_offset, 6'd0},
+                          issue_pick.rs1[15:7], issue_desc.tile_lines,
+                          issue_pick.rs1[23], issue_pick.rs1[22:19]};
   // Every statically legal barrier competes without a capacity or hazard
   // test. A window probe can delay the first barrier in RR order, but it
   // cannot select a different one. Present its payload ahead of the main
@@ -559,7 +581,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign bar_pick = select_req(bar_grant, req_q);
   assign bar_router_req = {bar_pick.funct3, grant_id(bar_grant),
                            bar_pick.rs1[3:0], bar_pick.rs2[23:0]};
-  assign bar_router_req_valid = |(grant & bar_candidates);
+  assign bar_router_req_valid = !query_granted && |(base_grant & bar_candidates);
   assign smem_fence_fire_o = accepted && cmd == FenceSmem;
   assign l1d_fence_req_valid = accepted && cmd == FenceGmem;
 
@@ -655,7 +677,23 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   end
 
 `ifndef SYNTHESIS
+  // Compare with direct round-robin arbitration and the original wide
+  // grant-dependent payload. Ignore untransferred data on invalid cycles.
+  logic [7:0] eligible;
+  tma_desc_t picked_desc;
+  assign eligible = base_eligible | (query_ready ? query_owner : 8'd0);
+  assign picked_desc = tma_desc_i[picked.rs1[18:16]];
   always_ff @(posedge clk) if (rst_n) begin
+    assert ((base_eligible & probe_candidates) == '0);
+    assert (grant == rr_grant(eligible, rr_q));
+    assert (winner == grant_id(grant));
+    assert (tma_issue_req_valid == (accepted && cmd == Issue));
+    if (tma_issue_req_valid) begin
+      assert (grant == issue_grant && tma_issue_req_ready);
+      assert (tma_issue_req == {picked_desc.global_base + (picked.rs2 << picked_desc.elem_log2),
+                                picked.rs1[15:7], picked_desc.tile_lines,
+                                picked.rs1[23], picked.rs1[22:19]});
+    end
     if (query_q.valid) begin
       assert (probe_candidates[probe] && query_q.vector == is_vec[probe]);
       assert (query_q.op == req_q[probe].funct3);

@@ -145,6 +145,75 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     end
   endtask
 
+  // A live Window probe arbitrates against two TMA issues. The older
+  // valid Issue supplies the speculative payload. With a full FIFO the
+  // younger malformed offset can reject without consuming that payload.
+  task automatic issue_contention();
+    logic [63:0] coord, updated_base;
+    custom2_sync_rsp_t rejected, accepted;
+    req[7] = request(7, 4'h2, 0, 0);
+    offer(8'h80);
+    check_rsp(3'd7, 1'b1);
+    tick();
+    valid_map_i = '1;
+    win_cmd_ready = 1'b1;
+    req[0] = request(0, 4'h3, 64'h2_01ff, 0);
+    offer(8'h01);
+    assert (!rsp_valid[0] && !win_cmd_valid);
+
+    bar_valid_i[12] = 1'b1;
+    tma_desc_valid_i = 8'h84;
+    tma_desc_i[7] = {2'd3,10'd503,32'hffff_ffff,DdrBase};
+    tma_desc_i[2] = {2'd2,10'd1,32'd64,DdrBase + 64'd128};
+    coord = 64'hffff_fc00 << 3;
+    req[1] = request(1, 4'h5, {40'd0,1'b1,4'd12,3'd7,9'd9,7'd0}, coord);
+    req[3] = request(3, 4'h5, {45'd0,3'd2,16'd0}, 64'd1);
+    tma_issue_req_ready = 1'b1;
+    offer(8'h0a);
+    assert (win_cmd_valid && rsp_valid == 8'h01 && !tma_issue_req_valid);
+    mma_live_rd_overlap = 1'b1;
+    #1;
+    assert (!win_cmd_valid && rsp_valid == 8'h02 && tma_issue_req_valid);
+    assert (tma_issue_req == {DdrBase + (coord << 3),9'd9,10'd503,1'b1,4'd12});
+
+    tma_issue_req_ready = 1'b0;
+    rsp_ready[3] = 1'b0;
+    #1;
+    check_rsp(3'd3, 1'b0);
+    assert (!tma_issue_req_valid && !win_cmd_valid);
+    rejected = rsp[3];
+    tick();
+    assert (rsp_valid == 8'h08 && !tma_issue_req_valid && !win_cmd_valid);
+    // The visible descriptor is live until dispatch. Exercise a carry
+    // across the high burst bits and the last legal SMEM line.
+    updated_base = DdrBase + 64'hffff_ffc0;
+    tma_desc_i[7].global_base = updated_base;
+    mma_live_rd_overlap = 1'b0;
+    tma_issue_req_ready = 1'b1;
+    #1;
+    assert (win_cmd_valid && !tma_issue_req_valid && rsp_valid == 8'h09);
+    assert (rsp[0] == {3'd0,5'd1,2'b10,32'd0} && rsp[3] == rejected);
+    cursor = 3'd1;
+    tick();
+    rsp_ready[1] = 1'b0;
+    #1;
+    check_rsp(3'd1, 1'b1, 8'h08);
+    assert (!win_cmd_valid && tma_issue_req_valid && rsp[3] == rejected);
+    assert (tma_issue_req == {updated_base + (coord << 3),9'd9,10'd503,1'b1,4'd12});
+    accepted = rsp[1];
+    repeat (3) begin
+      tick();
+      assert (!tma_issue_req_valid && !win_cmd_valid && rsp_valid == 8'h0a);
+      assert (rsp[1] == accepted && rsp[3] == rejected && !memory_pending_o);
+    end
+    rsp_ready = '1;
+    tick();
+    assert (!tma_issue_req_valid && rsp_valid == 0);
+    bar_valid_i = '0;
+    win_cmd_ready = 1'b0;
+    $display("PASS Window override, TMA full-FIFO reject, dynamic address and held replies");
+  endtask
+
   // Compare the banked reads with a scalar walk of each required column.
   // Rotate row groups and vary every source independently of the RR cursor.
   task automatic sources(input int n, trial);
@@ -320,6 +389,7 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     tick();
     assert (!memory_pending_o);
     for (int scale = 0; scale < 4; scale++) issues(scale);
+    issue_contention();
     for (int n = 0; n < 3; n++) begin
       for (int trial = 0; trial < 512; trial++) sources(n, trial);
     end
