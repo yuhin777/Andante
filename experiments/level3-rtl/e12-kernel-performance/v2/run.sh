@@ -15,6 +15,10 @@ if ((DOTS3)) && [[ ${CSA_SCHEDULE:-reference} != reference ]]; then
     echo "CSA schedules do not apply to dots3" >&2
     exit 2
 fi
+case ${OB4_CORE_PS-5000} in
+    5000|2500|2000) ;;
+    *) echo "OB4_CORE_PS must be 5000, 2500 or 2000" >&2; exit 2 ;;
+esac
 mkdir "$base"
 base=$(cd "$base" && pwd)
 export JOBS=${JOBS:-8} OB4_BUILD="$base/build"
@@ -27,7 +31,8 @@ mkdir "$out"
     verilator --version
     "${CROSS_COMPILE:-riscv64-unknown-elf-}gcc" --version
     "${CXX:-c++}" --version
-    echo "HISTORY=$HISTORY HEAD_BATCHES=$HEAD_BATCHES DOTS3=$DOTS3 JOBS=$JOBS CSA_SCHEDULE=${CSA_SCHEDULE:-reference}"
+    echo "HISTORY=$HISTORY HEAD_BATCHES=$HEAD_BATCHES DOTS3=$DOTS3 JOBS=$JOBS CSA_SCHEDULE=${CSA_SCHEDULE:-reference}" \
+        "RF_ADDR_BITS=7 F_WORD_BITS=32 OB4_CORE_PS=${OB4_CORE_PS-5000} AXI_SLOT_PS=5000"
 } >"$out/environment"
 integration/openbpu4/baseline/prepare-fpu.sh
 sha256sum "$OB4_BUILD/VortexFPU.sv" >"$out/fpu.sha256"

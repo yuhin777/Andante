@@ -1,5 +1,6 @@
 // Cycle driver for the production XRT pins. All non-pin signals are read-only.
 #include "Vtb_v2.h"
+#include "absolute_service.h"
 #include "toggles.h"
 #ifdef DOTS3
 #include "dots3/layout.h"
@@ -22,11 +23,10 @@
 
 namespace {
 using Bytes = std::vector<uint8_t>;
-using Line = std::array<uint8_t,64>;
 using Clock = std::chrono::steady_clock;
 using Tick = uint64_t;
 namespace fs = std::filesystem;
-constexpr Tick Code = 0x170000000ULL, Data = 0x240000000ULL;
+using ob4::AxiService;
 constexpr unsigned Memory = REQUEST_COUNT * REQUEST_BYTES, Program = 32768;
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -43,9 +43,6 @@ template<class T> void save(const fs::path& path, const std::vector<T>& v) {
     if (!out.write(reinterpret_cast<const char*>(v.data()), sizeof(T)*v.size()))
         throw std::runtime_error("Write failed " + path.string());
 }
-struct Response { unsigned id; Tick due; Line data; bool error = false; };
-struct Address { unsigned id; unsigned offset; };
-struct Payload { Line data; uint64_t mask; };
 struct Trace {
     std::vector<uint32_t> dots, ranks, ids, copies, loads, maploads, main, masses;
     uint32_t mass[8][16]{};
@@ -87,14 +84,10 @@ struct Counters {
 class Host {
     Vtb_v2 d;
     Bytes code, mem;
-    std::deque<Response> r, b;
-    std::deque<Address> aw;
-    std::deque<Payload> w;
+    AxiService axi;
     Tick tick = 0, limit = 0, deadline;
     ToggleWindow activity;
-    Tick reads = 0, writes = 0, preload = 0, ar_wait = 0, aw_wait = 0, w_wait = 0;
-    Tick payload = 0, r_wait = 0, b_wait = 0;
-    Tick r_pending = 0, b_pending = 0, l2[18]{};
+    Tick l2[18]{};
     std::array<Trace,2> trace;
     std::array<Counters,2> counts{};
     std::array<std::string,Program/4> symbols;
@@ -102,7 +95,6 @@ class Host {
     std::string launch_name;
     bool native, index_only;
     unsigned rows = SUFFIX_ROWS, k = INDEX_TOPK, requests = REQUEST_COUNT;
-    unsigned sent_lines = 0;
     // Optional passive sample of three complete paired tiles on core 0.
     // The PC is an issue marker only when bit 9 of events is set.
     std::ofstream sample;
@@ -212,100 +204,28 @@ class Host {
             }
         }
     }
-    static unsigned offset(Tick addr) {
-        require(addr >= Data && addr < Data + Memory && !(addr & 63), "DDR address");
-        return unsigned(addr - Data);
-    }
     void cycle() {
         require(tick < limit, "Simulation watchdog");
         d.ap_clk = 0;
-        d.m_axi_gmem_arready = tick % 5 != 0;
-        d.m_axi_gmem_awready = tick % 7 != 1;
-        d.m_axi_gmem_wready = tick % 3 != 2;
-        if (!d.m_axi_gmem_rvalid && !r.empty()) {
-            auto it = std::find_if(r.begin(),r.end(),[&](auto& x){return x.due <= tick;});
-            if (it != r.end()) {
-                d.m_axi_gmem_rvalid = 1;
-                d.m_axi_gmem_rid = it->id;
-                d.m_axi_gmem_rresp = it->error ? 2 : 0;
-                std::memcpy(&d.m_axi_gmem_rdata[0],it->data.data(),64);
-                r.erase(it);
-            }
-        }
-        if (!d.m_axi_gmem_bvalid && !b.empty()) {
-            auto it = std::find_if(b.begin(),b.end(),[&](auto& x){return x.due <= tick;});
-            if (it != b.end()) {
-                d.m_axi_gmem_bvalid = 1;
-                d.m_axi_gmem_bid = it->id;
-                d.m_axi_gmem_bresp = it->error ? 2 : 0;
-                b.erase(it);
-            }
-        }
+        axi.drive(d, tick);
         d.eval();
         if (d.ap_rst_n) activity.sample(tick);
         if (d.run_o) monitor();
-        const bool read = d.m_axi_gmem_rvalid && d.m_axi_gmem_rready;
-        const bool resp = d.m_axi_gmem_bvalid && d.m_axi_gmem_bready;
+        const auto transfers = axi.sample(d, code, mem);
         const bool ctrl_aw = d.s_axi_control_awvalid && d.s_axi_control_awready;
         const bool ctrl_w = d.s_axi_control_wvalid && d.s_axi_control_wready;
         const bool ctrl_ar = d.s_axi_control_arvalid && d.s_axi_control_arready;
-        ar_wait += d.m_axi_gmem_arvalid && !d.m_axi_gmem_arready;
-        aw_wait += d.m_axi_gmem_awvalid && !d.m_axi_gmem_awready;
-        w_wait += d.m_axi_gmem_wvalid && !d.m_axi_gmem_wready;
-        r_pending += !r.empty() || d.m_axi_gmem_rvalid;
-        b_pending += !b.empty() || d.m_axi_gmem_bvalid;
-        r_wait += d.m_axi_gmem_rvalid && !read;
-        b_wait += d.m_axi_gmem_bvalid && !resp;
-        if (d.m_axi_gmem_arvalid && d.m_axi_gmem_arready) {
-            const Tick a = d.m_axi_gmem_araddr;
-            const unsigned id = d.m_axi_gmem_arid;
-            require(!d.m_axi_gmem_arlen && d.m_axi_gmem_arsize == 6 &&
-                    d.m_axi_gmem_arburst == 1 && !(a&63), "AXI AR");
-            Response entry{id, tick + 3 + (id*7)%11, {}};
-            if (a >= Code && a < Code+Program) {
-                require(a == Code + preload, "Unexpected IRAM preload");
-                std::memcpy(entry.data.data(),code.data()+(a-Code),64);
-                preload += 64;
-            } else {
-                std::memcpy(entry.data.data(),mem.data()+offset(a),64);
-                reads += 64;
-            }
-            r.push_back(entry);
-        }
-        if (d.m_axi_gmem_awvalid && d.m_axi_gmem_awready) {
-            require(!d.m_axi_gmem_awlen && d.m_axi_gmem_awsize == 6 &&
-                    d.m_axi_gmem_awburst == 1, "AXI AW");
-            aw.push_back({d.m_axi_gmem_awid,offset(d.m_axi_gmem_awaddr)});
-        }
-        if (d.m_axi_gmem_wvalid && d.m_axi_gmem_wready) {
-            require(d.m_axi_gmem_wlast && d.m_axi_gmem_wstrb, "AXI W");
-            Payload entry{{},d.m_axi_gmem_wstrb};
-            std::memcpy(entry.data.data(),&d.m_axi_gmem_wdata[0],64);
-            w.push_back(entry);
-            writes += 64;
-            payload += __builtin_popcountll(entry.mask);
-        }
-        if (!aw.empty() && !w.empty()) {
-            auto a = aw.front();
-            for (int i=0; i<64; ++i)
-                if ((w.front().mask >> i)&1) mem[a.offset+i] = w.front().data[i];
-            ++sent_lines;
-            b.push_back({a.id,tick + 5 + (a.id*11)%23,{},false});
-            aw.pop_front();
-            w.pop_front();
-        }
         d.ap_clk = 1;
         d.eval();
-        if (read) d.m_axi_gmem_rvalid = 0;
-        if (resp) d.m_axi_gmem_bvalid = 0;
+        transfers.release(d);
         if (ctrl_aw) d.s_axi_control_awvalid = 0;
         if (ctrl_w) d.s_axi_control_wvalid = 0;
         if (ctrl_ar) d.s_axi_control_arvalid = 0;
         ++tick;
         if (!(tick % 250000))
             std::cerr << "progress " << launch_name << " tick=" << tick << " pc=" << std::hex
-                      << d.pc_o[0] << "," << d.pc_o[1] << std::dec << " reads=" << reads
-                      << " writes=" << writes << '\n';
+                      << d.pc_o[0] << "," << d.pc_o[1] << std::dec << " reads=" << axi.counts.reads
+                      << " writes=" << axi.counts.writes << '\n';
     }
     void write_reg(unsigned addr, uint32_t value, bool reject=false) {
         d.s_axi_control_awaddr = addr;
@@ -330,12 +250,13 @@ class Host {
         write_reg(addr+4,value>>32);
     }
     void print_counters(Tick begin, Tick done) {
+        const auto& bus = axi.counts;
         std::cout << "JOIN " << launch_name << ' ' << begin << ' ' << done << ' ' << tick
-                  << ' ' << preload << ' ' << reads << ' ' << writes << ' ' << ar_wait
-                  << ' ' << aw_wait << ' ' << w_wait << ' ' << r_pending << ' ' << b_pending;
+                  << ' ' << bus.preload << ' ' << bus.reads << ' ' << bus.writes << ' ' << bus.ar_wait
+                  << ' ' << bus.aw_wait << ' ' << bus.w_wait << ' ' << bus.r_pending << ' ' << bus.b_pending;
         for (auto n : l2) std::cout << ' ' << n;
         std::cout << '\n';
-        std::cout << "AXI " << launch_name << ' ' << payload << ' ' << r_wait << ' ' << b_wait
+        std::cout << "AXI " << launch_name << ' ' << bus.payload << ' ' << bus.r_wait << ' ' << bus.b_wait
                   << ' ' << counts[0].concurrent << ' ' << counts[1].concurrent << '\n';
         for (int c = 0; c < 2; ++c) {
             auto& h = counts[c];
@@ -375,17 +296,14 @@ class Host {
         const auto start = tick;
         limit = tick + deadline + 50000;
         counts = {};
-        sent_lines = 0;
-        payload = r_wait = b_wait = 0;
-        reads = writes = preload = ar_wait = aw_wait = w_wait = r_pending = b_pending = 0;
+        axi.counts = {};
         std::fill(std::begin(l2),std::end(l2),0);
         write_reg(0x28,native ? this->rows/2 : 1);
         if (FOLDED && !native) write_reg(0x2c,rows);
         write_reg(0,1);
         while (!d.done_o) cycle();
         const auto done = tick;
-        require(aw.empty() && w.empty() && r.empty() && b.empty() &&
-                !d.m_axi_gmem_rvalid && !d.m_axi_gmem_bvalid, "Unfinished AXI traffic");
+        require(axi.drained(d), "Unfinished AXI traffic");
         auto status = read_reg(0);
         while ((status & 6) != 6) status = read_reg(0);
         const auto err = read_reg(0x38);
@@ -399,11 +317,12 @@ class Host {
         // Failed launches reset the PCs instead of parking them at the exit.
         const unsigned required = err ? 0x30300 : 0x30303;
         require((status & 6) == 6 && (drain & required) == required, "Publication before drain");
-        require(preload == Program, "Incomplete IRAM preload");
+        require(axi.counts.preload == Program, "Incomplete IRAM preload");
         print_counters(start, done);
     }
 public:
-    Host(fs::path in, fs::path out, Tick timeout) : deadline(timeout), input(in), output(out) {}
+    Host(fs::path in, fs::path out, Tick timeout)
+        : axi(std::getenv("OB4_CORE_PS")), deadline(timeout), input(in), output(out) {}
     void run(const std::string& mode, bool scan_only) {
         native = mode == "native";
         index_only = scan_only;
@@ -413,6 +332,9 @@ public:
             sample.open(output/"schedule.txt");
             require(sample.good(), "Opening schedule trace");
         }
+        if (axi.core_ps != AxiService::SlotPs)
+            std::cout << "SERVICE " << mode << " core_ps=" << axi.core_ps
+                      << " slot_ps=" << AxiService::SlotPs << " deadline_ticks=" << deadline << '\n';
         mem = read_image(input/"input.bin",Memory);
         auto wall = Clock::now();
         limit = 10000;
@@ -428,8 +350,8 @@ public:
         d.ap_rst_n = 1;
         tick = 0;
         require((read_reg(0x64)>>30) == FOLDED, "Incorrect image capability");
-        configure(0x10,Code);
-        configure(0x18,Data);
+        configure(0x10,AxiService::Code);
+        configure(0x18,AxiService::Data);
         configure(0x20,Memory);
         configure(0x30,deadline);
         if (native) {

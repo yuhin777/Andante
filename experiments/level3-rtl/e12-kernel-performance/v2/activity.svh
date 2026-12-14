@@ -132,17 +132,24 @@
     // IRAM unconditionally reads on non-write edges, even in reset gaps.
     // Integer x0 is excluded by the local write condition on each lane.
     `ACT_BANK(iram, c, 0, 64, 0, !`ACT_CORE.u_iram.we_i, `ACT_CORE.u_iram.we_i, 64)
-    wire [7:0] addr_a = {`ACT_SIMT.wid, `ACT_SIMT.rs1};
-    wire [7:0] addr_b = {`ACT_SIMT.wid, `ACT_SIMT.rs2};
-    wire [7:0] addr_c = {`ACT_SIMT.wid, `ACT_SIMT.rs3};
-    `ACT_ADDR(xf_rs1, c, 0, 8, addr_a)
-    `ACT_ADDR(xf_rs2, c, 1, 8, addr_b)
-    `ACT_ADDR(f_rs3, c, 2, 8, addr_c)
+    // The attention file drops the high warp tag and stores only the
+    // payload of each NaN-boxed single. Check against the physical arrays.
+    initial begin
+      assert ($size(`ACT_SIMT.gen_rf[0].x_mem) == 128);
+      assert ($size(`ACT_SIMT.gen_rf[0].f_mem) == 128);
+      assert ($bits(`ACT_SIMT.gen_rf[0].f_mem[0]) == 32);
+    end
+    wire [6:0] addr_a = {`ACT_SIMT.wid[1:0], `ACT_SIMT.rs1};
+    wire [6:0] addr_b = {`ACT_SIMT.wid[1:0], `ACT_SIMT.rs2};
+    wire [6:0] addr_c = {`ACT_SIMT.wid[1:0], `ACT_SIMT.rs3};
+    `ACT_ADDR(xf_rs1, c, 0, 7, addr_a)
+    `ACT_ADDR(xf_rs2, c, 1, 7, addr_b)
+    `ACT_ADDR(f_rs3, c, 2, 7, addr_c)
     for (genvar b = 0; b < 8; ++b) begin : rf_lane
       `ACT_BANK(x_rf, c, b, 64, 2, 1'b0,
                 `ACT_SIMT.x_we && `ACT_SIMT.x_wmask[b] && `ACT_SIMT.x_waddr[4:0] != 0, 64)
-      `ACT_BANK(f_rf, c, b, 64, 3, `ACT_SIMT.rst_n && `ACT_SIMT.win_freg_rd_req_valid,
-                `ACT_SIMT.f_we && `ACT_SIMT.f_wmask[b], 64)
+      `ACT_BANK(f_rf, c, b, 32, 3, `ACT_SIMT.rst_n && `ACT_SIMT.win_freg_rd_req_valid,
+                `ACT_SIMT.f_we && `ACT_SIMT.f_wmask[b], 32)
     end
     `ACT_ADDR(l1_tag, c, 0, 6, `ACT_L1.set_idx)
     for (genvar w = 0; w < 4; ++w) begin : l1_way

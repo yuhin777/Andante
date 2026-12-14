@@ -160,7 +160,7 @@ def inspect_toggle_file(path, total, folded, boundary):
     return dict(signals=len(count), bits=sum(count.values()), ones=ones, transitions=transitions)
 
 
-def check_activity(files, launches, total, active, mixed, full):
+def check_activity(files, launches, total, active, mixed, full, rf=(8, 64)):
     events, banks, addresses = defaultdict(dict), [], []
     for row in active:
         c = int(row["core"])
@@ -188,8 +188,13 @@ def check_activity(files, launches, total, active, mixed, full):
     expected_ports = {(-1, "l2_return", 0, 4), (-1, "l2_payload", 0, 4)}
     expected_ports.update((-1, "l2_tag", p, 9) for p in range(8 if mixed else 6))
     for c in (0, 1):
-        expected_ports.update([(c, "xf_rs1", 0, 8), (c, "xf_rs2", 1, 8),
-                               (c, "f_rs3", 2, 8), (c, "l1_tag", 0, 6)])
+        expected_ports.update([(c, "xf_rs1", 0, rf[0]), (c, "xf_rs2", 1, rf[0]),
+                               (c, "f_rs3", 2, rf[0]), (c, "l1_tag", 0, 6)])
+        for role, width in (("x_rf", 64), ("f_rf", rf[1])):
+            lanes = [b for b in banks if b["core"] == c and b["role"] == role]
+            require({b["bank"] for b in lanes} == set(range(8)) and
+                    all(b["word_bits"] == width and b["write_bits"] == width*b["write"]
+                        for b in lanes), f"{role} physical width")
     ports = {(int(a["core"]), a["role"], int(a["port"]), int(a["bits"])) for a in addresses}
     require(ports == expected_ports and len(ports) == len(addresses), "address port coverage")
     require(len(banks) == (188 if mixed else 156), "missing bank")
@@ -317,7 +322,27 @@ def check_publication(launch, label, index, history, pcs):
             f"{where} PC outside execution")
 
 
+def service(folder, mode):
+    env = dict(item.split("=") for item in (folder/"environment").read_text().splitlines()[-1].split())
+    keys = {"RF_ADDR_BITS", "F_WORD_BITS", "OB4_CORE_PS", "AXI_SLOT_PS"}
+    require(not keys.intersection(env) or keys.issubset(env), "incomplete service metadata")
+    rf = int(env.get("RF_ADDR_BITS", 8)), int(env.get("F_WORD_BITS", 64))
+    require(rf in ((7, 32), (8, 64)), "unknown register profile")
+    ps = int(env.get("OB4_CORE_PS", 5000))
+    require(ps in (2000, 2500, 5000) and int(env.get("AXI_SLOT_PS", 5000)) == 5000,
+            "invalid AXI service settings")
+    records = [x.split() for x in (folder/(mode+".log")).read_text().splitlines()
+               if x.startswith("SERVICE ")]
+    require(len(records) == int(ps != 5000), "missing or unexpected service record")
+    if records:
+        require(records[0] == ["SERVICE", mode, f"core_ps={ps}", "slot_ps=5000",
+                               "deadline_ticks=80000000"],
+                "clock metadata mismatch")
+    return rf, ps
+
+
 def arm(folder, mode, history, batches):
+    rf, ps = service(folder, mode)
     log = folder/(mode+".log")
     launches, total, seconds, active = parse(log, mode)
     pcs, _, _ = read(log, symbol_aliases(folder))
@@ -359,8 +384,15 @@ def arm(folder, mode, history, batches):
     result = dict(ticks=total, configuration=start, completed_A=launches[first]["join"]["status_end"],
                   completed_B=launches[last]["join"]["status_end"], totals=summary, launches=launches,
                   wall_seconds=seconds, checker=checks[-1], raw_sha256=traces)
+    if rf == (7, 32):
+        require(active, "missing attention activity counters")
+        result["simulated_time_ps"] = total * ps
+        result["issue_per_core_tick"] = [
+            sum(l["cores"][c]["STATE"]["issue"] for l in launches.values()) /
+            sum(l["run_cycles"] for l in launches.values()) for c in (0, 1)]
     if active:
-        result["activity"] = check_activity(directory, launches, total, active, mixed, history == 90112)
+        result["activity"] = check_activity(directory, launches, total, active, mixed,
+                                            history == 90112, rf)
     return result
 
 

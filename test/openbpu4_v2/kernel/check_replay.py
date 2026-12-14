@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 import sys
 import tarfile
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from check_schedule import trace
 
@@ -30,7 +30,33 @@ def reject(reason):
         raise AssertionError('accepted invalid evidence for ' + reason)
 
 
+def check_service():
+    directory = MagicMock()
+    files = {"environment": Mock(), "native.log": Mock()}
+    directory.__truediv__.side_effect = files.__getitem__
+    metadata = files["environment"].read_text
+    records = files["native.log"].read_text
+    metadata.return_value = "HISTORY=24576"
+    records.return_value = ""
+    assert report.service(directory, "native") == ((8, 64), 5000)
+    metadata.return_value += " OB4_CORE_PS=2000"
+    with reject("incomplete service metadata"):
+        report.service(directory, "native")
+    metadata.return_value += " AXI_SLOT_PS=5000 RF_ADDR_BITS=7 F_WORD_BITS=32"
+    with reject("missing or unexpected service record"):
+        report.service(directory, "native")
+    record = "SERVICE native core_ps=2000 slot_ps=5000 deadline_ticks=80000000"
+    records.return_value = record
+    assert report.service(directory, "native") == ((7, 32), 2000)
+    for bad in (record[:-1], record + " extra", record.replace("native", "mixed"),
+                record.replace("2000", "2500"), record.replace("5000", "2000")):
+        records.return_value = bad
+        with reject("clock metadata mismatch"):
+            report.service(directory, "native")
+
+
 def check(folder):
+    check_service()
     # Start from a complete accepted pair. Mutate only in-memory copies.
     result = report.analyze(folder)
     env = result['environment']
