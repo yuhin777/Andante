@@ -97,7 +97,10 @@ def check_index_packing(original, packed, scales):
 
 def _check_index_packing_chunk(original, packed, scales):
     groups = original.double().reshape(-1, 4, 32)
-    exp = (groups.abs().amax(-1).clamp_min(6. * (2. ** -126)) / 6.).log2().ceil()
+    # For m * 2**k, 0.5 <= m < 1, the 6 * 2**(k-3) cutoff is exactly
+    # m = 0.75. A rounded log2 just above an integer would raise the scale.
+    m, k = torch.frexp(groups.abs().amax(-1).clamp_min(6. * (2. ** -126)))
+    exp = (k - 3 + (m > .75).int()).double()
     torch.testing.assert_close(scales.reshape(-1, 4), (exp + 127).byte(), atol=0, rtol=0)
     magnitude = (groups / exp.exp2().unsqueeze(-1)).abs()
     # Threshold comparison assigns half-way values to the even adjacent code.

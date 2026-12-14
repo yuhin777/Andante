@@ -1,6 +1,6 @@
 # Query-resident digital SRAM-CIM scorer
 
-The [indexer](README.md) programs a tile of eight adjacent queries once. Every streamed key addresses all eight queries in parallel. One enabled compute edge processes a pair of heads for each query. All five profiles use the same 16 columns, the same four slices per column and the same [SRAM-CIM selector](sram-cim.md).
+The [indexer](README.md) programs a tile of eight adjacent queries once. Every streamed key addresses all eight queries in parallel. One enabled compute edge processes a pair of heads for each query. All profiles use the same 16 columns, the same four slices per column and the same [SRAM-CIM selector](sram-cim.md).
 
 ## Resident queries and local products
 

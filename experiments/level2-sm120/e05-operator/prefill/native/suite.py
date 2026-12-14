@@ -13,7 +13,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 FILES = ("benchmark.py", "operator_input.py", "convert.py", "dispatch.py", "pressure.py", "pressure_panel.py",
          "pressure_ncu.py", "suite.py", "evaluate.py", "audit_pressure.py", "remaining.py",
-         "active.py", "layout.py")
+         "active.py", "layout.py", "selector_trace.py", "selector_trace.cpp")
 LENGTHS = (131072, 262144, 524288)
 MODELS = ("csa", "glm", "ernie", "kimi", "mistral")
 SENSITIVE = tuple((m, n) for m in ("mistral", "kimi", "ernie") for n in LENGTHS

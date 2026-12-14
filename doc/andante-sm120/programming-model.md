@@ -2,7 +2,7 @@
 
 The runtime submits a whole-prefix scan on any SM for one tile of adjacent queries. The SM scores the union of their histories once per group of 16 keys, applies each row's causal mask and returns ascending logical IDs. A native attention CTA on any SM can consume the result. Pooling, compression, local windows and attention heads are software concerns.
 
-The interface covers [all five DSA and CSA workloads](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md).
+The interface covers [the DSA and CSA workloads](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md).
 
 ## Tile descriptor and operation contract
 
@@ -92,7 +92,9 @@ Let n be the visible original-token count from the [workload definition](../work
 | ERNIE | 64 | 2,048 | `max(0,n−128)` | Append the last min(n,128) tokens without ranking them. Preserve the sink and BF16 main attention arithmetic. |
 | Kimi | 32 | 2,048 | `n` | The current token competes. Share one ordered list across 96 attention heads. |
 | Mistral | 32 | 2,048 | `n` | Include the current token on a full-index layer and map the list to FP8 latent KV. |
+| A.X-K2 | 64 | 2,048 | `n` | Share IDs across 64 main heads using FP8 KV. |
+| dots3-note-prev | 64 | 2,048 | `n` | Use the same IDs for all four BF16 passes and wait for every output copy. |
 
 Skip padding before any lookup. For ERNIE, place the four 16-head CTAs of a row next to each other in issue order. For Kimi, group its three 32-head CTAs in the same way. They may reuse recent KV lines. Preserve arithmetic, output order and strides. Apply consumer changes to both execution paths and keep the previous native dispatch as a control.
 
-Native FP4 K64 work and indexing serialize on the same SM. A runtime can choose native execution when service is unfavorable. The offload study always schedules all five profiles through the indexer, including cases where that choice loses.
+Native FP4 K64 work and indexing serialize on the same SM. A runtime can choose native execution when service is unfavorable. The offload study always schedules all profiles through the indexer, including cases where that choice loses.

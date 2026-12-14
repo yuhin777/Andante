@@ -6,6 +6,11 @@ at B=8. The predictions cover one synthetic cached-prefill layer, from recurring
 preparation through the last latent output and any required LSE. Keep conversion,
 all 1,024 rows, all offsets, one 128-tile join per request and dispatch.
 
+The [seven-profile replay](../sram-cim/expanded.md) applies the same controls
+to all B=8 cases. A.X-K2 at 256 Ki and dots3-note-prev at 512 Ki each supply
+independent pause sequences per tile and offset. Both transfer the H64 CSA
+parameters across workloads. Their attention penalties remain assumptions.
+
 ## Reproduce
 
 Use the archived service JSON and checked score stream from the
