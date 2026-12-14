@@ -249,7 +249,7 @@ def measure(config, out, work, tech):
             raise ValueError("Unexpected hierarchy command")
         text = text.replace("\nhierarchy ", " probe.sv\nhierarchy ")
         if config.get("inline"):
-            # Flatten only the probe boundary. Preserve internal pipeline hierarchy.
+            # Selecting the divider instance also flattens its pipeline descendants.
             h = f"hierarchy -check -top {top}\n"
             text = text.replace(h, h + f"flatten -noscopeinfo {top}/div_unit\n" + h)
     text = text.replace("reports/", f"{out}/")

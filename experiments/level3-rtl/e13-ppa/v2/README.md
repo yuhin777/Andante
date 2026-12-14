@@ -120,3 +120,7 @@ failures before making a frequency claim.
 ## Verify transferred runs
 
 Run `python3 -B "$scripts/audit_screen.py" "$archive" "$audit_output" "$destination/$id"` after fetch. Additional managed output directories may follow. The audit also needs `preflight/axes.json` and `t4-native-receiver-a/reports/technology.json` in the same closure archive. It checks the transferred hashes, reference tools and library, graph ledger and reported arcs. The JSON preserves warnings, constraints diagnostics, electrical failures, and the number and location of out-of-range observations on each reported path. Empty samples identify unreported paths. Pairwise visible data arcs cannot cover unreported paths, setup surfaces or an uncharacterized macro. Review the raw evidence before ranking a change.
+
+## Interpret the inline divider control
+
+Yosys can recursively flatten the selected probe's entire divider hierarchy. Check `area.json` for remaining submodules. The inline comparison changes the mapping boundary throughout the divider and enables constant propagation. It cannot separate the contribution of those effects. Keep the unrestricted and tied hierarchical controls, verify the patched arithmetic and stage contract, and compare a fully integrated graph before adopting this mapping.
