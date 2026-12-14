@@ -79,9 +79,12 @@ The historical driver recipe binds specific cells and wires in the historical IR
 ## Stage and run the continuous two-pass control
 
 Use [cluster_stage.py](cluster_stage.py) with the same closure archive.
-It copies only sealed files, verifies the support hashes and the seven
-unchanged storage bindings, then checks that only Folded differs between
-the two scripts. The new source set comes from a committed descendant
+It copies sealed files, verifies the support hashes and all seven storage
+bindings, then checks that only Folded differs between the two scripts.
+For a reviewed cache revision it also reconstructs the archived binding
+byte for byte before connecting both address inputs to the shared row.
+Capacity, byte masks, write and read enables, macro timing and logical
+ports remain unchanged. The new source set comes from a committed descendant
 of T4. A modified binding or FPU preparation recipe needs its own review.
 
 ```sh
@@ -110,8 +113,9 @@ predecessor netlist exactly after collapsing the new trees. This method
 omits the T4 isolation list. An absolute comparison with an isolated
 control also contains that methodology difference.
 
-The screen keeps the 5 ns global max and min queries, library checks
-and interface constraints. It adds I/O paths, per-bank-family setup
+The screen changes the archived 5000 ps clock to 2000 ps and requests
+the first 100 paths for both setup and hold. It retains the uncertainty,
+library checks and interface constraints. It adds I/O paths, per-bank-family setup
 queries and an IRAM to SMEM query. A legitimate empty targeted query can
 follow removal of a dependency. Investigate all empty global checks,
 unconstrained endpoints, extrapolations, setup, hold and electrical
@@ -128,3 +132,5 @@ Yosys can recursively flatten the selected probe's entire divider hierarchy. Che
 ## Check Window store completion
 
 Stage each revision with `module_screen.py stage "$archive" "$input" window native --revision "$revision" --keep-repaired` and run the standard module screen. The Window has no arm-dependent parameters. Compare both directions of the unchanged interface under identical loading. Inspect grant readiness and dependency permission into publication and the asynchronous X offer. In the split implementation those four combinational queries should be empty. Require paths from acknowledgement inputs to both outputs, from dependency permission to register data and from the full unfiltered reports. Inspect any missing witness before attributing a change to RTL. The isolated timing excludes the upstream Tensor dependency and downstream X arbitration and register file. Never add these cut delays to infer a cluster frequency.
+
+See the [commit and L1D workflow](tracker_screen.md) for a linked control cut with the archived SRAM receivers.

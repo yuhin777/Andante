@@ -1,4 +1,4 @@
-"""Run one continuous attention map and a reversible two-pass 5 ns cluster screen."""
+"""Run one continuous attention map and a reversible two-pass 2 ns cluster screen."""
 import argparse
 import json
 import os
@@ -81,6 +81,10 @@ def queries(source):
     check, = [s for s in source.splitlines() if s.endswith(" > reports/violations.rpt")]
     require(check.startswith("report_check_types -max_slew -max_capacitance -max_fanout "),
             "Changed library checks")
+    require(prefix.count("-period 5000") == 1 and prefix.count("-group_path_count 10 ") == 1,
+            "Review clock budget and report depth")
+    prefix = prefix.replace("-period 5000", "-period 2000")
+    prefix = prefix.replace("-group_path_count 10 ", "-group_path_count 100 ")
     return prefix + """
 puts "GLOBAL_PATHS_DONE"
 flush stdout
