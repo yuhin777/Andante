@@ -22,7 +22,7 @@ For each workload, measure one sparse-attention layer that computes fresh indice
 
 ### Additional SM120 fixtures
 
-The [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) uses B=8 with 1,024 new causal rows. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
+The [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and compares sustained throughput at B=8 with 1,024 new causal rows. This comparison fixes concurrency in advance and makes no throughput plateau claim. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
 
 | Workload | Final length | Hidden width / Q rank | Main heads | Main KV and consumer |
 | --- | ---: | ---: | ---: | --- |
