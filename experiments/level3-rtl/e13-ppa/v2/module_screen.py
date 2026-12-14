@@ -11,7 +11,8 @@ import subprocess
 import time
 
 
-TOP = {"router": "openbpu4_cmd_router", "simt": "openbpu4_simt_core", "divider": "VX_fdivsqrt_unit"}
+TOP = {"router": "openbpu4_cmd_router", "simt": "openbpu4_simt_core", "divider": "VX_fdivsqrt_unit",
+       "window": "openbpu4_tmem_window"}
 SEALS = {
     "inputs-t4": "f2b0e3771468a5d43ac4abd1b1c05e13f47d7e6544416fcfe955fccab7a1d80d",
     "tools-t4": "4bcf61fcc61a462a0d53ab2933a19785dffe06cc27174c27a467855817a52c2c",
@@ -110,6 +111,10 @@ def stage(args):
         params.update(ENABLE_K32=1, ENABLE_DIRECT=1)
     elif args.block == "simt":
         params.update(HART_ID=1, SHARE_PES=1, FP_TAG_BITS=3)
+    elif args.block == "window":
+        if args.request_peer:
+            raise ValueError("Window has no command request peer")
+        params = {}
     if args.attention:
         if not (args.worktree or args.revision) or args.block != "simt":
             raise ValueError("Attention profile requires a SIMT replacement")
@@ -182,6 +187,25 @@ set_input_delay -max {wake} -clock core $wake
 set_input_transition {slew} $wake
 sample stress_wake -from $wake -to [all_registers -data_pins]
 """
+    elif config["block"] == "window":
+        control += """
+set dep [get_ports win_dep_ok_i]
+set ack [get_ports win_wr_ack_valid*]
+set ready [get_ports win_wr_req_ready*]
+set publish [get_ports win_st16_valid_set_en]
+set offer [get_ports async_ireg_wr_valid]
+if {[llength $dep] != 1 || [llength $ack] != 16 || [llength $ready] != 16 ||
+    [llength $publish] != 1 || [llength $offer] != 1} {error "Window ports changed"}
+sample dep_offer -from $dep -to $offer
+sample dep_publish -from $dep -to $publish
+sample ready_offer -from $ready -to $offer
+sample ready_publish -from $ready -to $publish
+sample ack_offer -from $ack -to $offer
+sample ack_publish -from $ack -to $publish
+sample dep_register -from $dep -to [all_registers -data_pins]
+sample offer -to $offer
+"""
+        sensitivity = ""
     else:
         control += """
 set query [get_ports {win_qry_* vec_cmd*}]

@@ -124,3 +124,7 @@ Run `python3 -B "$scripts/audit_screen.py" "$archive" "$audit_output" "$destinat
 ## Interpret the inline divider control
 
 Yosys can recursively flatten the selected probe's entire divider hierarchy. Check `area.json` for remaining submodules. The inline comparison changes the mapping boundary throughout the divider and enables constant propagation. It cannot separate the contribution of those effects. Keep the unrestricted and tied hierarchical controls, verify the patched arithmetic and stage contract, and compare a fully integrated graph before adopting this mapping.
+
+## Check Window store completion
+
+Stage each revision with `module_screen.py stage "$archive" "$input" window native --revision "$revision" --keep-repaired` and run the standard module screen. The Window has no arm-dependent parameters. Compare both directions of the unchanged interface under identical loading. Inspect grant readiness and dependency permission into publication and the asynchronous X offer. In the split implementation those four combinational queries should be empty. Require paths from acknowledgement inputs to both outputs, from dependency permission to register data and from the full unfiltered reports. Inspect any missing witness before attributing a change to RTL. The isolated timing excludes the upstream Tensor dependency and downstream X arbitration and register file. Never add these cut delays to infer a cluster frequency.
