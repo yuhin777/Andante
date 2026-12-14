@@ -134,3 +134,29 @@ Yosys can recursively flatten the selected probe's entire divider hierarchy. Che
 Stage each revision with `module_screen.py stage "$archive" "$input" window native --revision "$revision" --keep-repaired` and run the standard module screen. The Window has no arm-dependent parameters. Compare both directions of the unchanged interface under identical loading. Inspect grant readiness and dependency permission into publication and the asynchronous X offer. In the split implementation those four combinational queries should be empty. Require paths from acknowledgement inputs to both outputs, from dependency permission to register data and from the full unfiltered reports. Inspect any missing witness before attributing a change to RTL. The isolated timing excludes the upstream Tensor dependency and downstream X arbitration and register file. Never add these cut delays to infer a cluster frequency.
 
 See the [commit and L1D workflow](tracker_screen.md) for a linked control cut with the archived SRAM receivers.
+
+## Audit a continuous cluster
+
+For a managed run staged as a single tarball, compare the actual clock
+script and report scope, including expanded graph hashes when available.
+
+```sh
+python3 -B "$scripts/cluster_audit.py" "$archive" "$bundle" "$run" "$output"
+```
+
+Use `--reports-only` for an early read before downloading large graphs,
+area text and mapping logs. This verifies downloaded reports and the
+recorded graph digests. The output lists each omitted file. Repeat after
+retrieval to check the graph contents. Only the archived C5 control uses
+`--historical-5ns`. Compare fixed-graph setup slack at a common clock
+period and inspect minimum delay independently. The captured path cohort
+is a ranked sample, not a count of every violating endpoint.
+
+The mapping recipe is unchanged. Any nominal period carried by the raw
+mapping ledger is distinct from the clock used by OpenSTA. Verify
+`reports/screen.tcl` before interpreting slack. Review electrical
+violations, library table coverage, power, physical timing and SRAM
+model uncertainty separately.
+
+See the [SMEM return calibration](smem_screen.md) to trace the paired
+operand slots and downstream FP4 logic.
