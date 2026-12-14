@@ -5,7 +5,6 @@ from pathlib import Path
 
 from ceiling import frontiers, group_counts
 from model.sm120.frontend.prefill import CIM_PROFILES, TAIL, service
-from model.sm120.prefill import LENGTHS
 
 
 def check_run(root):
@@ -13,7 +12,7 @@ def check_run(root):
     with (root / "shortlist.log").open() as f:
         rows = [dict(field.split("=") for field in line.split()[1:])
                 for line in f if line.startswith("replay ")]
-    if len(rows) != len(CIM_PROFILES) * len(LENGTHS):
+    if len(rows) != len(samples):
         raise ValueError("Incomplete selector replay")
     checked = set()
     for row in rows:

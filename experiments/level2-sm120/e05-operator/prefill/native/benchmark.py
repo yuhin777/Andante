@@ -24,6 +24,7 @@ ARMS = ("serial", "pipeline")
 # Paired repetitions, warm completion epochs, short and long observation windows.
 PROTOCOL = {"check": (2, 1, 1, 2), "pilot": (5, 2, 4, 8), "confirm": (21, 2, 8, 32)}
 HOLDOUT = (200000, 300000, 400000)
+EXTRA = {"ax": 262144, "dots_bf": 524288}
 COUNTS = (1, 2, 4, 8, 16, 32)
 
 
@@ -68,7 +69,13 @@ class Request:
         from batch import digest
         from operator_input import make_request
 
-        self.op = op = make_request(torch, name, length, seed)
+        collector = None
+        if first and name in EXTRA:
+            from selector_trace import Collector
+            collector = Collector(length)
+        self.op = op = make_request(torch, name, length, seed, collector=collector)
+        if collector is not None:
+            self.trace, self.stops = collector.finish()
         self.record = dict(op.record)
         if name == "csa":
             self.record["validation"]["backend"] = kernels.BACKENDS["csa"]
@@ -290,6 +297,9 @@ def sweep(torch, args, name, length, directory, device, sources):
             pool.append(req)
             record["requests"].append(req.record)
             if len(pool) == 1:
+                if name in EXTRA:
+                    record.update(trace=req.trace, stops=req.stops, geometry=vars(req.op.c),
+                                  main_kv=str(req.op.kv.dtype))
                 record["ids"] = capture.save_ids(directory, "first", req.op.results[0])
         if len(pool) >= b:
             steady = len(pool) == needed
@@ -318,13 +328,20 @@ def main():
     cli.add_argument("--tier", choices=PROTOCOL, default="check")
     cli.add_argument("--uuid")
     cli.add_argument("--offset", type=int, default=0)
-    cli.add_argument("--workload", nargs="+", choices=capture.PROFILES, default=capture.PROFILES)
+    cli.add_argument("--workload", nargs="+", choices=(*capture.PROFILES, *EXTRA),
+                     default=capture.PROFILES)
     cli.add_argument("--context", nargs="+", choices=capture.LENGTHS, type=int, default=capture.LENGTHS)
     cli.add_argument("--counts", nargs="+", choices=COUNTS, type=int, default=[1, 2])
     cli.add_argument("--spare", choices=("one", "double"), default="one")
     args = cli.parse_args()
     check_args(args)
+    for name in args.workload:
+        if name in EXTRA and list(args.context) != [EXTRA[name]]:
+            cli.error(f"{name} requires --context {EXTRA[name]}")
     sources = capture.sources()
+    if set(args.workload).intersection(EXTRA):
+        for name in ("selector_trace.py", "selector_trace.cpp"):
+            sources[name] = sha(ROOT / name)
     for name in ("benchmark.py", "operator_input.py", "convert.py", "dispatch.py"):
         sources[name] = sha(ROOT / name)
     import torch

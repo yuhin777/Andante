@@ -9,7 +9,10 @@ import sys
 ROWS = 1024
 # Hidden width, query adapter rank (zero means direct Q), nonrotary Q width.
 SHAPES = {"glm": (4096, 1536, 256), "ernie": (4096, 1024, 192),
-          "kimi": (7168, 1536, 128), "mistral": (6144, 0, 64)}
+          "kimi": (7168, 1536, 128), "mistral": (6144, 0, 64),
+          "ax": (7168, 1536, 128), "dots_bf": (5120, 1024, 128)}
+# Unpooled D128 MXFP4 with 64 index heads, keyed by main head count.
+TOKEN_HEADS = {"ax": 64, "dots_bf": 128}
 CSA_FIELDS = ("q_a", "q_b", "kv", "q_index", "head_weights", "sink", "hadamard")
 
 
@@ -45,11 +48,14 @@ def _parameters(torch, name, c):
     if name == "glm":
         p["gate"] = matrix(128, hidden)
         p["ape"] = matrix(4, 128).float()
-    if name in ("glm", "ernie"):
+    if name in ("glm", "ernie") or name in TOKEN_HEADS:
         h = torch.ones((1, 1), device="cuda")
         for _ in range(7):
             h = torch.cat((torch.cat((h, h), 1), torch.cat((h, -h), 1)), 0)
         p["hadamard"] = (h / math.sqrt(128)).bfloat16()
+    if name == "ax":
+        # Keep the screening RNG order, including the initial unfused Q draw.
+        p["q"] = matrix(c.heads * (nope + c.rope + 128), 2 * rank, gain=.6)
     if name == "ernie":
         p["sink"] = torch.empty(c.heads, device="cuda").uniform_(3, 7, generator=rng)
     if name == "mistral":
@@ -160,13 +166,16 @@ class _CSA(_Request):
 
 
 class _DSA(_Request):
-    def __init__(self, torch, name, length, seed):
+    def __init__(self, torch, name, length, seed, collector):
         import dsa
         from batch import pack_index
         from dsa_native import NativeFP8Consumer
         from dsa_sglang import SGLangBF16Consumer
         self.torch, self.name, self.length = torch, name, length
-        if name == "mistral":
+        if name in TOKEN_HEADS:
+            c = replace(dsa.CONTRACTS["kimi"], model=name, revision="shape-only",
+                        index_heads=64, heads=TOKEN_HEADS[name], scale=192**-.5)
+        elif name == "mistral":
             c = replace(dsa.CONTRACTS["kimi"], heads=64, scale=128**-.5)
         else:
             c = dsa.CONTRACTS["glm_mxfp4" if name == "glm" else name]
@@ -200,12 +209,12 @@ class _DSA(_Request):
         self.support = self.maps.get("mapped", self.ids)
         self.lse = None
         self.consumer = None
-        if name in ("glm", "mistral"):
+        if name in ("glm", "mistral", "ax"):
             self.consumer = NativeFP8Consumer(c, self.query, kv, self.support, self.output)
             self.kv = self.consumer.packed.view(length, -1)
         else:
             self.kv = kv
-            if name == "kimi":
+            if name in ("kimi", "dots_bf"):
                 SGLangBF16Consumer.requested_heads = 32
                 self.consumer = SGLangBF16Consumer(c, self.query, kv, self.ids, self.output)
         del kv
@@ -217,7 +226,7 @@ class _DSA(_Request):
         self.index()
         self.mapping()
         self.attention()
-        validation = self._validate()
+        validation = self._validate(collector)
         self.finish(name, length, seed, signature, validation,
                     [self.q, self.qs, self.k, self.ks, self.weights, self.query, self.kv]
                     + ([self.p["sink"]] if c.local else []))
@@ -240,7 +249,10 @@ class _DSA(_Request):
         width, rank, nope = SHAPES[self.name]
         eps = 1e-6 if self.name == "ernie" else 1e-5
         h = self.hidden
-        latent = fn.rms_norm(h @ p["qa"].T, (rank,), eps=eps) if rank else h
+        raw_latent = (h @ p["qa"].T) if rank else h
+        latent = fn.rms_norm(raw_latent, (rank,), eps=eps) if rank else h
+        if self.name == "dots_bf":
+            latent = latent * math.sqrt(width / rank)
         source = latent if rank else fn.layer_norm(h, (width,), eps=1e-6)
         iq = (source @ p["iq"].T).view(ROWS, c.index_heads, 128)
         projected = h @ p["ik_weight"].T
@@ -248,7 +260,7 @@ class _DSA(_Request):
         t.mul(projected[:, 128:].float(), (128 * c.index_heads)**-.5, out=self.weights)
         if self.name == "mistral":
             iq = self._ssmax(iq, "index")
-        if self.name in ("mistral", "ernie"):
+        if self.name in ("mistral", "ernie") or self.name in TOKEN_HEADS:
             iq = t.cat((self._rotate(iq[..., :64]), iq[..., 64:]), -1)
             ik = t.cat((self._rotate(ik[:, :64]), ik[:, 64:]), -1)
         if self.name == "glm":
@@ -263,7 +275,11 @@ class _DSA(_Request):
             check_index_packing(iq, self.q, self.qs)
             check_index_packing(ik, self.k[-nk:], self.ks[-nk:])
 
-        rawq = (latent @ p["q"].T).view(ROWS, c.heads, nope + c.rope)
+        if self.name == "ax":
+            fused = t.cat((latent, raw_latent), -1) @ p["q"].T
+            rawq = fused.view(ROWS, c.heads, nope + c.rope + 128)[:, :, :nope + c.rope]
+        else:
+            rawq = (latent @ p["q"].T).view(ROWS, c.heads, nope + c.rope)
         if self.name == "mistral":
             rawq = self._ssmax(rawq, "main")
         t.bmm(rawq[..., :nope].transpose(0, 1), p["absorb"].transpose(1, 2),
@@ -272,7 +288,11 @@ class _DSA(_Request):
         kv = fn.rms_norm(rawkv[:, :512], (512,), weight=p["kv_gain"], eps=eps)
         if c.rope:
             self.query[..., 512:].copy_(self._rotate(rawq[..., nope:]))
-            kv = t.cat((kv, self._rotate(rawkv[:, 512:])), -1)
+            tail = rawkv[:, 512:]
+            if self.name == "dots_bf":
+                # Fold the static KV LoRA gain into the synthetic norm weights.
+                tail = fn.rms_norm(tail, (64,), eps=eps)
+            kv = t.cat((kv, self._rotate(tail)), -1)
         dst = self.kv[-ROWS:]
         if dst.dtype == t.uint8:
             block = kv[:, :512].reshape(ROWS, 4, 128).float()
@@ -311,7 +331,7 @@ class _DSA(_Request):
         else:
             self.consumer.launch()
 
-    def _validate(self):
+    def _validate(self, collector):
         from batch import digest
         from reference import ordered_head_scores
         from dsa import unpack
@@ -337,6 +357,8 @@ class _DSA(_Request):
                 dots = t.nn.functional.pad(dots, (0, 0, 0, 32))
                 w = t.nn.functional.pad(w, (0, 32))
             dense = ordered_head_scores(dots, w)
+            if collector is not None:
+                collector.add(first, dense, self.ids)
             dense.masked_fill_(positions[None] >= bound[sl, None], -t.inf)
             cutoff = dense.topk(c.k, sorted=False).values.amin(1, keepdim=True)
             ties = dense == cutoff
@@ -375,7 +397,7 @@ class _DSA(_Request):
                     backend=self.consumer.backend if self.consumer else "E01 Triton with sink")
 
 
-def make_request(torch, name, length, seed):
+def make_request(torch, name, length, seed, *, collector=None):
     if (not __debug__ or name not in (*SHAPES, "csa") or length not in (131072, 262144, 524288)
             or type(seed) is not int or not 0 <= seed < 2**31):
         raise ValueError("Expected a supported 1024-row fixture and integer seed with assertions enabled")
@@ -383,4 +405,4 @@ def make_request(torch, name, length, seed):
     if package.is_dir() and str(package) not in sys.path:
         sys.path.insert(0, str(package))
     torch.backends.cuda.matmul.allow_tf32 = False
-    return _CSA(torch, length, seed) if name == "csa" else _DSA(torch, name, length, seed)
+    return _CSA(torch, length, seed) if name == "csa" else _DSA(torch, name, length, seed, collector)

@@ -20,13 +20,15 @@ from model.sm120.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces,
 from model.sm120.predict import ensure_engine_binary
 from model.sm120.prefill import Board, Delivery, LENGTHS, ROWS, simulate, tiles
 
+# The original score file covers only the five profiles swept at all lengths.
+REFERENCE_PROFILES = ("csa", "glm", "ernie", "kimi", "mistral")
 OFFSETS = (200000, 300000, 400000)
 DISPATCH_US = 32
 
 
 def validate(records):
     """Check the service matrix and return one representative SM clock in MHz."""
-    expected = {(p, n, s) for p in CIM_PROFILES for n in LENGTHS for s in OFFSETS}
+    expected = {(p, n, s) for p in REFERENCE_PROFILES for n in LENGTHS for s in OFFSETS}
     keys = {(r["name"], r["length"], r["offset"]) for r in records}
     if keys != expected or len(keys) != len(records):
         raise ValueError("Expected all five profiles and three input offsets at each length")
@@ -134,10 +136,10 @@ def geometry(profile, length):
     frontier = range(length - ROWS + 1, length + 1)
     total = sum(visible(profile, n, n // 4 if profile.name == "csa" else None)
                 for n in frontier)
-    visits = {"csa": 640, "glm": 2048, "ernie": 2176, "kimi": 2048, "mistral": 2048}
+    visits = {"csa": 640, "glm": 2048, "ernie": 2176}.get(profile.name, profile.k)
     r = profile.rows
     # Each complete group of four GLM rows also has 0 + 1 + 2 + 3 tail tokens.
-    per_tile = r * visits[profile.name] + (6 * (r // 4) if profile.name == "glm" else 0)
+    per_tile = r * visits + (6 * (r // 4) if profile.name == "glm" else 0)
     return total * profile.heads // 16, [per_tile] * (ROWS // r)
 
 
@@ -152,8 +154,10 @@ def frontiers(p, length):
     return [bounds[i:i+p.rows] for i in range(0, ROWS, p.rows)]
 
 
-def group_counts(path, *, profiles=CIM_PROFILES, lengths=LENGTHS, replay=group_traces):
+def group_counts(path, *, profiles=REFERENCE_PROFILES, lengths=LENGTHS, replay=group_traces):
     """Use the exact native score file, in profiles.h order."""
+    if set(profiles) - set(REFERENCE_PROFILES):
+        raise ValueError("This profile requires per-offset E5 score replay")
     samples = {}
     with path.open("rb") as stream:
         for name in ("glm", "csa", "ernie", "kimi", "mistral"):
@@ -188,7 +192,7 @@ def scan_ends(profile, latency, credits):
 
 def traffic_shares(profile, label):
     key_share = 1. if label == "cold" or profile.k == 512 else .375
-    kv_share = .4 if profile.name in ("kimi", "ernie") and label != "cold" else 1.
+    kv_share = .4 if profile.name in ("kimi", "ernie", "dots_bf") and label != "cold" else 1.
     return key_share, kv_share
 
 
@@ -202,9 +206,15 @@ def preparation_bytes(board, setup_us):
     return setup_us * .50 * board.dram_gbps * 1000
 
 
-def study(inputs, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASES):
+def study(inputs, samples, *, profiles=REFERENCE_PROFILES, lengths=LENGTHS, cases=CASES):
     nominal_mhz = validate(inputs["records"])
     base = Board(**inputs["board"])
+    yield from schedule(base, nominal_mhz, inputs["records"], samples,
+                        profiles=profiles, lengths=lengths, cases=cases)
+
+
+def schedule(base, nominal_mhz, services, samples, *, profiles, lengths, cases=CASES):
+    """Schedule a validated service set sharing one score trace per shape."""
     if base.sms != 170:
         raise ValueError("Expected the 170-SM reference board")
     engine = ensure_engine_binary()
@@ -227,7 +237,7 @@ def study(inputs, samples, *, profiles=CIM_PROFILES, lengths=LENGTHS, cases=CASE
                                         traces=traces, split_ii=split_ii)
                 residence = sum(t[0] + t[1] for t in records)
                 dot = work / (board.sms * freq)
-                inputs_at_length = [d for d in inputs["records"]
+                inputs_at_length = [d for d in services
                                     if (d["name"], d["length"]) == (name, length)]
                 scan = counts["scan_offer_bytes"]
                 gather = counts["consumer_offer_bytes"]
@@ -321,7 +331,7 @@ def main():
         if not args.replay:
             parser.error("--inputs requires --replay from the native run")
         result = list(study(data, group_counts(args.replay / "scores.bin")))
-        if len(result) != len(CIM_PROFILES) * len(LENGTHS) * len(OFFSETS) * len(CASES):
+        if len(result) != len(REFERENCE_PROFILES) * len(LENGTHS) * len(OFFSETS) * len(CASES):
             raise ValueError("Incomplete CIM matrix")
         write_schedule(args.out, result)
 

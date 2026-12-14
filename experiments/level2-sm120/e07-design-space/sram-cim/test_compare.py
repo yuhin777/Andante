@@ -8,9 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from ceiling import LENGTHS, OFFSETS, collect
+from ceiling import LENGTHS, OFFSETS, REFERENCE_PROFILES, collect
 from compare import LENGTH, PROFILES, compare, report
-from model.sm120.frontend.prefill import CIM_PROFILES
 
 
 def fixture(root):
@@ -20,7 +19,7 @@ def fixture(root):
     (root / "calibration.json").write_text(json.dumps(dict(board=board)))
     (root / "scored").mkdir()
     rows, schedule = [], []
-    for name in CIM_PROFILES:
+    for name in REFERENCE_PROFILES:
         for n in LENGTHS:
             for i, offset in enumerate(OFFSETS):
                 selected = n == LENGTH and name in PROFILES

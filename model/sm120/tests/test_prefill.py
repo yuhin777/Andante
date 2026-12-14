@@ -1,4 +1,4 @@
-"""Functional and service checks for the five matched prefill profiles."""
+"""Functional and service checks for the matched prefill profiles."""
 
 from dataclasses import replace
 import unittest
@@ -34,7 +34,7 @@ class TestPrefillMapping(unittest.TestCase):
             remote, local = mapped_ids(profile, n, ids)
             self.assertEqual(remote, tuple(range(n - 128)))
             self.assertEqual(local, tuple(range(n - 128, n)))
-        for name in ("kimi", "mistral"):
+        for name in ("kimi", "mistral", "ax", "dots_bf"):
             profile = CIM_PROFILES[name]
             # The current token can lose or win under the same prefix.
             for last in (-1, 0):
@@ -82,7 +82,7 @@ class TestTileService(unittest.TestCase):
             self.assertEqual(work.output_bytes, 2 * 2048 * 4)
             self.assertEqual((work.regular_merges, work.final_merges, work.drain_cycles), (0, 0, 0))
 
-    def test_all_five_profiles_and_fifteen_frontiers(self):
+    def test_all_profiles_and_frontiers(self):
         total = 0
         for p in CIM_PROFILES.values():
             trace = GroupTrace(0, (), (0,) * p.rows)
@@ -98,4 +98,4 @@ class TestTileService(unittest.TestCase):
                     self.assertEqual(work.output_bytes, p.rows * p.k * 4)
                     self.assertEqual(work.stall_cycles + work.drain_cycles, 0)
                     total += p.rows
-        self.assertEqual(total, 15360)
+        self.assertEqual(total, 7 * 3 * 1024)

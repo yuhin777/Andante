@@ -34,8 +34,10 @@ The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows
 | ERNIE-5.5-Flash-Preview DSA | 64 | 2,048 | max(0, n−128) | Gather remote tokens and append the excluded window |
 | Kimi K3.1 Pro DSA | 32 | 2,048 | n | Share one token list across 96 BF16 attention heads |
 | Mistral Large 4 DSA | 32 | 2,048 | n | Gather FP8 latent KV for a full-index layer |
+| A.X-K2 at 256 Ki | 64 | 2,048 | n | Share one token list across 64 FP8-KV attention heads |
+| dots3-note-prev at 512 Ki | 64 | 2,048 | n | Read BF16 latent KV in four passes of 32 heads |
 
-All five use the same submission, scoring, in-memory selection and request completion path. Hardware sees two head counts, two budgets and a bound per row. Software owns all model-specific packing, mappings, local windows, sink handling and output semantics. Every row returns exactly min(k,V) distinct winners in ascending logical ID order, with larger IDs winning ties and −1 for padding.
+All seven use the same submission, scoring, in-memory selection and request completion path. Hardware sees two head counts, two budgets and a bound per row. Software owns all model-specific packing, mappings, local windows, sink handling and output semantics. Every row returns exactly min(k,V) distinct winners in ascending logical ID order, with larger IDs winning ties and −1 for padding.
 
 ## Per-SM hardware
 

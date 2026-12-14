@@ -54,7 +54,8 @@ class Board:
 # Bytes per stored KV record, main heads, passes per logical KV visit.
 # The latter reflect the pinned consumer's head grouping. They do not imply misses.
 _PAYLOAD = {"csa": (584, 64, 2), "glm": (528, 64, 1), "ernie": (1152, 64, 4),
-            "kimi": (1152, 96, 3), "mistral": (656, 64, 1)}
+            "kimi": (1152, 96, 3), "mistral": (656, 64, 1),
+            "ax": (656, 64, 1), "dots_bf": (1152, 128, 4)}
 
 
 def preload(sectors: int, latency: int, credits: int) -> int:
@@ -130,7 +131,8 @@ class Delivery:
 
 
 def _parts(profile: Profile) -> int:
-    return {"csa": 2, "ernie": 4, "kimi": 3}.get(profile.name, 1)
+    # Each modeled head partition makes one logical KV pass.
+    return _PAYLOAD[profile.name][2]
 
 
 def service_waves(profile: Profile, sms: int) -> int:

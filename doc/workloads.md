@@ -1,8 +1,8 @@
 # Andante sparse-attention workloads
 
-The five cached-prefill workloads below share numerical and consumer rules across Andante architectures. Match the workload size within each comparison. For each workload, compare native and offloaded execution on the same inputs and MXFP4 index profile. The comparison uses signed FP32 head weights and the same ordered MXFP4 scorer in both paths. GLM, Kimi and Mistral also have published FP8 index paths for separate precision comparisons.
+The original five cached-prefill workloads share numerical and consumer rules across Andante architectures. Match the workload size within each comparison. For each workload, compare native and offloaded execution on the same inputs and MXFP4 index profile. The comparison uses signed FP32 head weights and the same ordered MXFP4 scorer in both paths. GLM, Kimi and Mistral also have published FP8 index paths for separate precision comparisons.
 
-[Andante-SM120](andante-sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for all five workloads, with Top-512 for GLM and DeepSeek and Top-2048 for ERNIE, Kimi and Mistral.
+[Andante-SM120](andante-sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for the five shared workloads and two SM120 extensions. GLM and DeepSeek use Top-512. The other profiles use Top-2048.
 
 The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](andante-openbpu4/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 performance protocol](andante-openbpu4/experiments.md#current-performance-workload) selects one complete CSA workload and defines its finite comparison. The other profiles remain numerical and future coverage contracts.
 
@@ -10,7 +10,7 @@ The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan 
 
 Each request appends C causal queries to its own resident prefix of `L − C` tokens. SM120 simulation uses C=1,024 at L=128, 256 and 512 Ki tokens. For OpenBPU4, C is the suffix length R in the RTL protocol. Keep its finite pair separate from the large-batch series. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. At each `L`, the large-batch steady-state scenario uses one active-request count at which all compared execution paths in that series have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.
 
-Each of the five workloads measures one sparse-attention layer that computes fresh indices. Include recurring layout conversion, submission, index scoring, Top-K selection, publication, mapping, KV gathers and that layer's attention. Report one-time history preparation separately. Count each original query row once, when all its attention heads and any required log-sum-exp output are ready. For the steady-state scenario at each context length and matched request count, speedup is the offloaded path's steady-state throughput in completed rows per second divided by the native path's throughput.
+For each workload, measure one sparse-attention layer that computes fresh indices. Include recurring layout conversion, submission, index scoring, Top-K selection, publication, mapping, KV gathers and that layer's attention. Report one-time history preparation separately. Count each original query row once, when all its attention heads and any required log-sum-exp output are ready. At each context length and matched request count, speedup is the offloaded path's steady-state throughput in completed rows per second divided by the native path's throughput.
 
 | Workload | Index Q/K and D128 heads | Selected unit and budget | Attention reads |
 | --- | --- | --- | --- |
@@ -19,6 +19,17 @@ Each of the five workloads measures one sparse-attention layer that computes fre
 | Kimi K3.1 Pro DSA | MXFP4, 32 heads | Up to 2,048 visible tokens | One list shared by 96 attention heads |
 | Mistral Large 4 DSA | MXFP4 (assumed), 32 heads | Up to 2,048 visible tokens | Selected FP8 latent KV for sparse MLA |
 | DeepSeek-V4-Flash CSA | MXFP4, 64 heads | Up to 512 entries at 4:1 compression | One vector per selected entry and a separately paged 128-token local window |
+
+### Additional SM120 fixtures
+
+The [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and compares sustained throughput at B=8 with 1,024 new causal rows. This comparison fixes concurrency in advance and makes no throughput plateau claim. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
+
+| Workload | Final length | Hidden width / Q rank | Main heads | Main KV and consumer |
+| --- | ---: | ---: | ---: | --- |
+| A.X-K2 | 256 Ki | 7,168 / 1,536 | 64 | FP8 latent records, one FlashInfer prefill call |
+| dots3-note-prev | 512 Ki | 5,120 / 1,024 | 128 | BF16 latent records, four SGLang passes of 32 heads with layout copies |
+
+The [A.X-K2 fixture](https://huggingface.co/skt/A.X-K2/blob/main/config.json) charges a fused Q and gate projection and uses the synthetic E5 rotary convention. The [dots3-note-prev fixture](https://huggingface.co/dots-studio/dots3-note-prev/blob/main/config.json) rescales Q and normalizes the rotary part of K. Its scope excludes sliding-window layers. Both use generated parameters and histories. The fixtures support operator comparisons without establishing checkpoint equivalence.
 
 ## Four-token groups
 
@@ -60,7 +71,7 @@ Use dequantized BF16 keys for QK. For the weighted value product, use tile-local
 
 ## Ranking and output format
 
-For the five matched MXFP4 profiles use two dependent native SM120 K64 operations per D128 dot and the [ordered FP32 weighted-ReLU reduction](andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue). Normalize signed zero to +0. Rank by descending finite FP32 score, then by descending logical ID. Return the retained IDs in ascending order. A row with exclusive bound V has exactly `min(k,V)` valid signed 32-bit IDs, followed by `−1` through slot k−1. Zero is a valid ID. The [runtime](andante-sm120/programming-model.md#from-ready-tiles-to-native-attention) derives the 32-bit count and performs mapping and expansion after selection.
+For all matched MXFP4 profiles use two dependent native SM120 K64 operations per D128 dot and the [ordered FP32 weighted-ReLU reduction](andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue). Normalize signed zero to +0. Rank by descending finite FP32 score, then by descending logical ID. Return the retained IDs in ascending order. A row with exclusive bound V has exactly `min(k,V)` valid signed 32-bit IDs, followed by `−1` through slot k−1. Zero is a valid ID. The [runtime](andante-sm120/programming-model.md#from-ready-tiles-to-native-attention) derives the 32-bit count and performs mapping and expansion after selection.
 
 Check the raw score bits, exact ID sequence, padding and mapped entries before comparing throughput. Pin the same native attention implementation, arithmetic, list order and output contract on both paths. Verify all attention heads and required log-sum-exp values against the matched consumer. Report alternative reduction orders, precisions and their error criteria separately.
 
