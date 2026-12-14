@@ -178,3 +178,8 @@ Declare `reports`, `graphs` and `cross.v.gz` under both `native/` and
 serial STA invocations. No gates, intermediate netlists or timing
 graphs are shared. Audit both arms independently with `--arm native`
 and `--arm andante` using the same bundle and managed record.
+
+The [optional electrical diagnostic](root_repair.md) traces primitives
+through hierarchy aliases on a sealed graph. It requires explicit site
+review and preserves the timing contract. Run `python3 -B root_repair_test.py`
+for parser, polarity and byte restoration tests before preparing a trial.
