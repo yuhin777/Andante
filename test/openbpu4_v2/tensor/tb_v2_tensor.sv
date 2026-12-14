@@ -120,6 +120,29 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   logic [5:0] long_tail;
   logic [4:0] short_tail;
   logic [3:0] last_done;
+  // Cold contiguous N8 under free service grants A0, A1 and B0 at
+  // admission +1, +2 and +3. The first beat waits for the stored B0
+  // even though all other sources are usable on its return edge.
+  int cold_admit;
+  always_ff @(posedge clk) if (rst_n && free_service) begin
+    if (mma_admit_fire && !mma_any_live) cold_admit <= cycles;
+    if (mma_any_live && cycles <= cold_admit + 36) begin
+      assert (engine.issue == (cycles >= cold_admit + 5));
+      if (cycles == cold_admit + 3)
+        assert (tc_smem_rd_req_valid && tc_smem_rd_req_ready &&
+                tc_smem_rd_req.tag == {engine.exec_q,3'b100});
+      if (cycles == cold_admit + 4) begin
+        assert (tc_smem_rd_rsp_valid && tc_smem_rd_rsp.tag == {engine.exec_q,3'b100});
+        assert (engine.first_beat && (&engine.a_ready) && !engine.b_ready &&
+                !engine.operands_ready && !block_short && engine.credits_q == 2);
+        if (engine.cmd.fmt == 2)
+          assert ((&engine.sa_rcvd_q[engine.exec_q[0]]) && (&engine.sb_rcvd_q[0]));
+      end
+      if (cycles == cold_admit + 5)
+        assert (engine.first_beat && engine.b_line_rcvd_q[0] && engine.operands_ready);
+      if (cycles == cold_admit + 36) assert (engine.end_cmd);
+    end
+  end
   always_ff @(posedge clk) if (rst_n) begin
     cycles <= cycles + 1;
     if (cycles > 10000) $fatal(1, "Tensor watchdog");
@@ -226,6 +249,8 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     mma_cmd.wid = 1;
     mma_cmd.n_code = n;
     mma_cmd.fmt = fmt;
+    // Read the two K64 scale banks together so B0 is the last operand.
+    if (free_service && fmt == 2) mma_cmd.sb_col = 9'd4;
     mma_cmd.a_tmem = from_tmem;
     mma_cmd.a_addr = from_tmem ? 16'd64 : (16'(fmt) << 11);
     mma_cmd.b_offset = (16'(fmt) << 11) + 16'd256;

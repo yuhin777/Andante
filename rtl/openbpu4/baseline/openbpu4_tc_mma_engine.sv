@@ -629,9 +629,10 @@ module openbpu4_tc_mma_engine
     a_ready = a_line_rcvd_q[exec_q[0]];
     b_columns = b_q[s_q[0]];
     b_ready = b_line_rcvd_q[s_q[0]];
-    // An SMEM response can feed a beat on the capture edge. TMEM operands
-    // always come from the already registered, completely received slot.
-    if (tc_smem_rd_rsp_valid && !raw_rsp && smem_rsp_tag[4:3] == exec_q) begin
+    // Direct-enabled builds consume every operand from a completed slot.
+    // Capture SMEM at g+1 and first use it at g+2, including contiguous
+    // layouts. Only the original engine forwards returns into the dots.
+    if (!ENABLE_DIRECT && tc_smem_rd_rsp_valid && !raw_rsp && smem_rsp_tag[4:3] == exec_q) begin
       if (!smem_rsp_tag[2]) begin
         if (smem_rsp_tag[0]) a_rows[7:4] = tc_smem_rd_rsp.data;
         else a_rows[3:0] = tc_smem_rd_rsp.data;
@@ -722,6 +723,12 @@ module openbpu4_tc_mma_engine
       assert (!d_slice_valid || d_slice_ready);
       assert (!direct_busy || mma_any_live);
       assert (!raw_ready || raw_valid);
+      if (ENABLE_DIRECT && (wide_beat_valid || fp4_beat_valid || k32_beat_valid)) begin
+        assert (b_line_rcvd_q[s_q[0]] && b_col == b_q[s_q[0]][j_q]);
+        if (!cmd.a_tmem) assert (&a_line_rcvd_q[exec_q[0]]);
+        for (int p = 0; p < DOT_P; ++p)
+          assert (a[p] == a_q[exec_q[0]][DOT_P*int'(u_q)+p]);
+      end
       if (copy_valid && copy_ready) begin
         assert (!b_line_rcvd_q[copy_idx[0]]);
         assert (!end_slice || s_q[0] != copy_idx[0]);
