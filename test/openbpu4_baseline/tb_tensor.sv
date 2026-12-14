@@ -409,6 +409,28 @@ module tb_tensor
       repeat (5) @(negedge clk);
       if (!dot_empty_o) $fatal(1, "IDX drain");
     end
+    // Publish ST16 with the last ACK even if X cannot accept its status.
+    async_ireg_wr_ready = 1'b0;
+    send_win(2'd1, 2'd3, 9'd493, 5'd31);
+    while (!dut.win_st16_valid_set_en) begin
+      if (async_ireg_wr_valid || (|valid_map_o[3][508:493])) $fatal(1, "early ST16 publish");
+      @(negedge clk);
+    end
+    if ($countones(dut.win_wr_ack_valid) != 8 || !win_active_o.busy ||
+        !async_ireg_wr_valid || async_ireg_wr !== {3'd2, 5'd31, 8'hff, 512'd0} ||
+        (|valid_map_o[3][508:493])) $fatal(1, "final ST16 ACK or status");
+    saved = async_ireg_wr;
+    repeat (4) begin
+      @(negedge clk);
+      if (dut.win_st16_valid_set_en || win_active_o.busy || win_cmd_ready || win_drained_o ||
+          !async_ireg_wr_valid || async_ireg_wr !== saved || !win_ireg_busy_o[2][31] ||
+          valid_map_o[3][508:493] != '1) $fatal(1, "ST16 status hold");
+    end
+    async_ireg_wr_ready = 1'b1;
+    @(negedge clk);
+    if (!win_drained_o || !win_cmd_ready || win_ireg_busy_o[2][31] || async_ireg_wr_valid)
+      $fatal(1, "ST16 first reuse edge");
+
     cta_clear = 1'b1;
     @(negedge clk);
     if (!stalls_done) $fatal(1, "stall tests did not finish");
