@@ -15,6 +15,7 @@ module openbpu4_vec
   output logic [1:0] slot_live_o,
   output logic [1:0][2:0] slot_wid_o,
 
+  output logic tc_smem_rd_intent_o,
   output logic tc_smem_rd_req_valid,
   input logic tc_smem_rd_req_ready,
   output tc_smem_rd_req_t tc_smem_rd_req,
@@ -84,7 +85,10 @@ module openbpu4_vec
   wire sm_reply = tc_smem_rd_rsp_valid && busy_o &&
                   tc_smem_rd_rsp.tag[4:2] == {2'd0,epoch_q} &&
                   {1'b0,sm_block} < sm_sent_q && !sm_have_q[sm_block];
-  assign tc_smem_rd_req_valid = busy_o && !clear && sm_sent_q < sm_lines;
+  // The integrated fabric steers the row from local intent. Its reset
+  // also suppresses all grants. Standalone clients see qualified valid.
+  assign tc_smem_rd_req_valid = rst_n && tc_smem_rd_intent_o;
+  assign tc_smem_rd_intent_o = busy_o && !cta_clear && sm_sent_q < sm_lines;
   assign tc_smem_rd_req.line = active_o.smem[15:7] + 9'(sm_sent_q);
   assign tc_smem_rd_req.tag = {2'd0,epoch_q,sm_sent_q[1:0]};
   assign tc_smem_rd_rsp_ready = 1'b1;

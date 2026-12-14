@@ -10,6 +10,7 @@ module openbpu4_direct_fetch
   input logic [1:0] cmd_rec,
   input logic cmd_gen,
   input logic [3:0] live_records, live_gen,
+  output logic tc_smem_rd_intent_o,
   output logic tc_smem_rd_req_valid,
   input logic tc_smem_rd_req_ready,
   output tc_smem_rd_req_t tc_smem_rd_req,
@@ -104,7 +105,10 @@ module openbpu4_direct_fetch
   wire accept = cmd_valid && cmd_ready;
   // A two-step return occupies the selection path on two successive edges.
   // Leave one gap between its row grants. A footer needs no selection edge.
-  assign tc_smem_rd_req_valid = enabled && active_q && !full_q[fill_q] && !issued_q &&
+  // The integrated fabric steers the row from local intent. Its reset
+  // also suppresses all grants. Standalone clients see qualified valid.
+  assign tc_smem_rd_req_valid = rst_n && tc_smem_rd_intent_o;
+  assign tc_smem_rd_intent_o = !cta_clear && active_q && !full_q[fill_q] && !issued_q &&
                                 !(pending_q && !return_footer_q && dual_step);
   assign tc_smem_rd_req = {footer_q ? footer_line_q : line_q, raw_tag};
   assign tc_smem_rd_rsp_ready = 1'b1;

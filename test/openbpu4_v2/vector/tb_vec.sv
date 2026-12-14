@@ -57,7 +57,7 @@ module tb_vec
     .clk, .rst_n, .cta_clear, .vec_cmd_valid(valid), .vec_cmd_ready(ready), .vec_cmd(cmd),
     .busy_o(busy), .done_o(done), .active_o(active), .flags_o(flags),
     .slot_live_o(live), .slot_wid_o(slot_wid),
-    .tc_smem_rd_req_valid(sm_valid), .tc_smem_rd_req_ready(sm_ready), .tc_smem_rd_req(sm_req),
+    .tc_smem_rd_intent_o(), .tc_smem_rd_req_valid(sm_valid), .tc_smem_rd_req_ready(sm_ready), .tc_smem_rd_req(sm_req),
     .tc_smem_rd_rsp_valid(sm_reply), .tc_smem_rd_rsp_ready(sm_take), .tc_smem_rd_rsp(sm_rsp),
     .win_rd_req_valid(rd_valid), .win_rd_req_ready(rd_ready), .win_rd_req(rd_req),
     .win_rd_rsp_valid(rd_reply), .win_rd_rsp_ready(rd_take), .win_rd_rsp(rd_rsp),

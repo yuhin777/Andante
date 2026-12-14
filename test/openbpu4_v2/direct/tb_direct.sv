@@ -41,7 +41,7 @@ module tb_direct import openbpu4_pkg::*; (
   assign req_line = req.line;
   assign req_tag = req.tag;
   openbpu4_direct_fetch dut (
-    .tc_smem_rd_req_valid(req_valid), .tc_smem_rd_req_ready(req_ready), .tc_smem_rd_req(req),
+    .tc_smem_rd_intent_o(), .tc_smem_rd_req_valid(req_valid), .tc_smem_rd_req_ready(req_ready), .tc_smem_rd_req(req),
     .tc_smem_rd_rsp_valid(rsp_valid), .tc_smem_rd_rsp_ready(rsp_ready),
     .tc_smem_rd_rsp({rsp_data, rsp_tag}), .*
   );
