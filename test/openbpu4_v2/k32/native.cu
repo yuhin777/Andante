@@ -2,7 +2,10 @@
 // position 1 across rows 8..15 and the common B vector across all columns.
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -10,7 +13,15 @@
 #include <vector>
 
 namespace {
-constexpr unsigned pairs = 36945, lanes = 32, registers = 4;
+void check(bool ok, const char* message) {
+    if (ok) return;
+    std::fprintf(stderr, "%s\n", message);
+    std::exit(1);
+}
+#include "../../../experiments/level3-rtl/e12-kernel-performance/v2/k32_ref.h"
+
+constexpr unsigned lanes = 32, registers = 4;
+constexpr unsigned public_pairs = 36945, csa_pairs = 8*8*10*7*4*2;
 struct Input {
     uint32_t a[16], b[8], c[2];
 };
@@ -60,6 +71,7 @@ bool words(std::istringstream& line, uint32_t (&out)[N]) {
 }
 
 bool read_inputs(const char* file, std::vector<Input>& inputs, std::vector<Expected>& expected) {
+    const unsigned pairs = unsigned(inputs.size());
     std::ifstream in(file);
     if (!in) {
         std::fprintf(stderr, "Cannot open %s\n", file);
@@ -78,6 +90,14 @@ bool read_inputs(const char* file, std::vector<Input>& inputs, std::vector<Expec
             std::fprintf(stderr, "Malformed K32 transaction at %s line %u\n", file, i+1);
             return false;
         }
+        for (unsigned p = 0; p < 2; ++p) {
+            const auto a = reinterpret_cast<const uint8_t*>(v.a+8*p);
+            const auto b = reinterpret_cast<const uint8_t*>(v.b);
+            if (k32_bits(a,b,v.c[p]) != expected[i].d[p]) {
+                std::fprintf(stderr, "Host oracle mismatch at pair %u lane %u\n", i,p);
+                return false;
+            }
+        }
     }
     if ((in >> extra) || !in.eof()) {
         std::fprintf(stderr, "Extra or unreadable data after %u pairs in %s\n", pairs, file);
@@ -87,6 +107,7 @@ bool read_inputs(const char* file, std::vector<Input>& inputs, std::vector<Expec
 }
 
 int compare(const std::vector<Expected>& expected, const std::vector<Result>& results) {
+    const unsigned pairs = unsigned(expected.size());
     unsigned pair_errors = 0, position_errors = 0, errors = 0, nan_positions = 0;
     for (unsigned i = 0; i < pairs; ++i) {
         bool bad[2]{};
@@ -125,14 +146,18 @@ int compare(const std::vector<Expected>& expected, const std::vector<Result>& re
 } while (false)
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "Usage: native_k32 K32_VECTORS.txt\n");
+    const bool csa = argc == 3 && std::string(argv[2]) == "--csa88";
+    if (argc != 2 && !csa) {
+        std::fprintf(stderr, "Usage: native_k32 K32_VECTORS.txt [--csa88]\n");
         return 2;
     }
+    check_k32();
+    const unsigned pairs = csa ? csa_pairs : public_pairs;
     std::vector<Input> inputs(pairs);
     std::vector<Expected> expected(pairs);
     if (!read_inputs(argv[1], inputs, expected)) return 2;
 
+    std::printf("C++ oracle verified %u positions\n", 2*pairs);
     int device;
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDevice(&device));
