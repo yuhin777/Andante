@@ -8,8 +8,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../../.."
 export ENABLE_IDX=${ENABLE_IDX:-0}
 [[ $ENABLE_IDX == 0 || $ENABLE_IDX == 1 ]] || { echo "ENABLE_IDX must be 0 or 1" >&2; exit 2; }
+export ENABLE_FOLD=${ENABLE_FOLD:-0}
+[[ $ENABLE_FOLD =~ ^[01]$ && $ENABLE_FOLD$ENABLE_IDX != 11 ]] || {
+    echo "Set at most one of ENABLE_FOLD and ENABLE_IDX to 1" >&2
+    exit 2
+}
 export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4-baseline"}
 if [[ $ENABLE_IDX == 1 ]]; then OB4_BUILD="$OB4_BUILD/idx"; fi
+if [[ $ENABLE_FOLD == 1 ]]; then OB4_BUILD="$OB4_BUILD/folded"; fi
 "$here/../prepare-fpu.sh"
 OB4_BUILD=$(cd "$OB4_BUILD" && pwd)
 out="$OB4_BUILD/u250_ip"

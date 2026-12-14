@@ -41,6 +41,11 @@ rtl/openbpu4/andante/openbpu4_idx_issue.sv
 rtl/openbpu4/andante/openbpu4_idx_reduce.sv
 rtl/openbpu4/andante/openbpu4_idx_select.sv
 rtl/openbpu4/andante/openbpu4_idx_top.sv
+rtl/openbpu4/folded/openbpu4_fold_ctrl.sv
+rtl/openbpu4/folded/openbpu4_fold_fetch.sv
+rtl/openbpu4/folded/openbpu4_fold_select.sv
+rtl/openbpu4/folded/openbpu4_fold_score.sv
+rtl/openbpu4/folded/openbpu4_fold_engine.sv
 rtl/openbpu4/baseline/openbpu4_async_subsystem_top.sv
 rtl/openbpu4/baseline/openbpu4_l1d_cache.sv
 rtl/openbpu4/baseline/openbpu4_counters.sv

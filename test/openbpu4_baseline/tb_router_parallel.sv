@@ -1,5 +1,5 @@
 // Standalone router tests with all eight request ports active.
-module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
+module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0, ENABLE_FOLD = 1'b0) ();
   logic clk, rst_n;
   logic [63:0] ddr_bytes_i;
   logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
@@ -36,11 +36,13 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
   logic smem_lsu_wr_drained_i, smem_drained_i;
   logic smem_fence_fire_o;
   logic l1d_fence_req_valid, l1d_fence_req_ready, l1d_fence_done_i;
+  logic memory_pending_o;
   logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i;
   logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i;
   logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
   idx_start_t idx_start;
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.*);
+  logic [9:0] fold_next_i;
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) router (.*);
 
   logic [2:0] cursor;
 
@@ -200,7 +202,71 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     end
   endtask
 
+  task automatic submits();
+    custom2_req_t legal;
+    custom2_sync_rsp_t saved;
+    logic [2:0] owner, rival;
+    fold_next_i = 10'd511;
+    legal = {2'd3, 3'd1, 5'd21, 8'hff, 2'b11, SmemBase + 64'hff80, 64'd511};
+    // Malformed requests reject before probing, even when busy.
+    idx_busy_i = 1;
+    for (int i = 0; i < 6; i++) begin
+      req[0] = legal;
+      case (i)
+        0: req[0].rs1[32] = !legal.rs1[32];
+        1: req[0].rs2[9] = 1;
+        2: req[0].rs2_uniform = 0;
+        3: req[0].simt_mask[7] = 0;
+        4: req[0].funct3 = 0;
+        5: fold_next_i = 10'd512;
+        default: ;
+      endcase
+      offer(1);
+      assert (idx_step1_reject_o && !idx_probe_req);
+      check_rsp(0, 0);
+      tick();
+    end
+    fold_next_i = 10'd511;
+    offer(1);
+    assert (rsp_valid == 1 && rsp[0] == {3'd0,5'd21,2'b00,32'd1} && !idx_probe_req);
+    tick();
+    idx_busy_i = 0;
+    for (int good = 0; good <= 1; good++) begin
+      owner = cursor;
+      rival = cursor + 3'd1;
+      req[owner] = legal;
+      req[rival] = legal;
+      rsp_ready[owner] = 0;
+      offer((8'd1 << owner) | (8'd1 << rival));
+      assert (idx_probe_req && rsp_valid == 0);
+      tick();
+      assert (!idx_probe_req && !req_ready[owner] && rsp_valid == (8'd1 << rival) &&
+              rsp[rival] == {rival,5'd21,2'b00,32'd1});
+      tick();
+      assert (rsp_valid == 0 && idx_pending_o);
+      idx_probe_done = 1;
+      idx_probe_ok = good[0];
+      #1;
+      assert (idx_start_valid == good[0] && idx_probe_abort != good[0]);
+      check_rsp(owner,good[0]);
+      saved = rsp[owner];
+      tick();
+      idx_probe_done = 0;
+      repeat (4) begin
+        tick();
+        assert (rsp_valid == (8'd1 << owner) && rsp[owner] == saved && !req_ready[owner] &&
+                idx_pending_o && !idx_probe_abort && !idx_start_valid && !idx_probe_req);
+      end
+      rsp_ready = '1;
+      tick();
+      assert (!idx_pending_o);
+    end
+    $display("PASS folded command, ordinal 511, BUSY, probe collision and held replies");
+  endtask
+
   initial begin
+    logic [2:0] losing;
+    fold_next_i = 10'd512;
     clk = 1'b0;
     rst_n = 1'b0;
     cursor = '0;
@@ -232,10 +298,29 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
       assert (tma_issue_req_valid == (k == 0));
       tick();
     end
+    // An older warp wins the grant. A valid TMA is already pending even
+    // though neither the engine nor its launch pulse indicates activity.
+    req[cursor] = request(int'(cursor), 4'h2, 0, 0);
+    losing = cursor + 3'd1;
+    req[losing] = request(int'(losing), 4'h5, 0, 0);
+    req_valid = (8'b1 << cursor) | (8'b1 << losing);
+    #1;
+    assert (memory_pending_o && !tma_issue_req_valid);
+    tick();
+    req_valid = '0;
+    #1;
+    assert (memory_pending_o && !tma_issue_req_valid);
+    check_rsp(cursor, 1);
+    tick();
+    assert (memory_pending_o && tma_issue_req_valid);
+    check_rsp(cursor, 1);
+    tick();
+    assert (!memory_pending_o);
     for (int scale = 0; scale < 4; scale++) issues(scale);
     for (int n = 0; n < 3; n++) begin
       for (int trial = 0; trial < 512; trial++) sources(n, trial);
     end
+    if (ENABLE_FOLD) submits();
     if (rsp_valid != '0 || req_ready != '1) $fatal(1, "router did not drain");
     $display("PASS router parallel arbitration, descriptor checks and MMA source banks");
     $finish;

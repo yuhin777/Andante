@@ -59,6 +59,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   lsu_smem_req_t lsu_smem_req;
   lsu_smem_rsp_t lsu_smem_rsp;
 
+  logic memory_pending_o;
   logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i;
   logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i;
   logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
@@ -71,7 +72,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   logic idx_smem_wr_valid, idx_smem_wr_ready, idx_smem_wr_ack_valid, idx_store_o;
   idx_smem_wr_req_t idx_smem_wr;
 
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.*);
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.fold_next_i(10'd512), .*);
   openbpu4_tc_commit_tracker tracker (
     .cta_clear(cta_clear_o), .commit_any_live(commit_any_live_i), .*
   );

@@ -2,7 +2,7 @@
 
 [Workload contracts](../workloads.md) · [Baseline ISA](supported_instructions.md) · [Andante offload](../andante-openbpu4/proposal.md) · [Acceptance](../andante-openbpu4/verification.md)
 
-The [Blackwell-style baseline](proposal.md) computes one row at a time with native MMA, warp code and bounded software selection. [Andante-OpenBPU4](../andante-openbpu4/README.md) offloads scoring and selection for two adjacent rows to a per-core SRAM-CIM indexer. Both read the same prepared bytes and call the same mapping and attention routine. The five-profile schedule below is a software target. The [existing E12 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) covers a prepared BF16-only CSA consumer.
+The [native baseline](proposal.md) computes each row with MMA, SIMT arithmetic and software Top-k. [Andante-OpenBPU4](../andante-openbpu4/README.md) indexes two adjacent rows per core. The [paired CSA implementation](../../experiments/level3-rtl/e12-kernel-performance/folded/) shares prepared bytes and a paged mixed-precision consumer. The general five-profile schedule below also covers software outside that bounded fixture. The [revision 1 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) has a different BF16 consumer.
 
 ## Jobs and causal bounds
 
@@ -55,11 +55,13 @@ score = add_rn(add_rn(s[0],s[1]), add_rn(s[2],s[3]))
 
 Use binary32 nearest-even with gradual underflow at each indicated operation. Normalize either final zero to +0. For unsigned bits `x` use `rank = sign ? (~x & 0xffffffff) : (x ^ 0x80000000)`. Compare unsigned ranks, then logical IDs, both descending. Return exactly `min(k,V)` distinct signed i32 IDs in **ascending ID order**, then `−1` through slot `k−1`. Derive the count from the saved bound. Zero is valid.
 
-The [native Allegro leaf](../allegro/rtl_specs/dot/blackwell_fp4_dot.md) chooses the common exponent from nonzero scaled group sums and a nonzero accumulator. The [SM120 reference](../andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue) includes a block with any nonzero product, even when the group cancels. The [cancellation example](../andante-openbpu4/verification.md#arithmetic) changes the winning IDs. Both designs truncate, so matching the final rounding mode alone is insufficient.
+The shared [native array](../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv) selects `MX_GROUPED=1` for both E12 hardware configurations. Each active 32-term group contributes its exponent even when nonzero products cancel. Align and truncate each signed 16-term partial separately. Include zero C at its specified exponent and interpret scale code zero as −127. The [legacy Allegro mode](../allegro/rtl_specs/dot/blackwell_fp4_dot.md) uses a different activity test. See the [cutoff witnesses](../andante-openbpu4/verification.md#arithmetic) and the [grouped reference](../../test/openbpu4_andante/mxfp4_contract.py).
 
 For a matched run qualify each implementation independently against both K64 boundaries and the ordered score. Use a qualified native leaf in **both** builds or charge a validated software implementation of any missing native arithmetic. The SRAM-CIM scorer must implement the reference directly. Keep current local-only results separate from matched comparisons.
 
 ## Native row kernel
+
+For the specific CSA pair, see [native execution and storage](rtl-review.md#native-row-ownership). E12 uses a 64-key double buffer, complete group score stores and an in-place resident selector for up to 12,288 keys. The general schedule and addresses below describe a lower-capacity streaming alternative.
 
 Use one owner warp as the minimal schedule. Branch uniformly. Compute lane predicates as data, mask stores as needed and restore `SIMTMASK=0xff` before commands. Check all command statuses. Abort a failed job without parking on any unsatisfied expectation. A multi-warp variant must preserve the same bytes, arithmetic and reader release. All addresses below are core-local SMEM offsets. Add `0x08000000` only for LSU accesses.
 

@@ -1,6 +1,6 @@
 # Andante-OpenBPU4 storage and service
 
-These are logical sizes and conditional bounds for the [two-row proposal](proposal.md). The [revision 1 model](model.md) describes a different producer. The [SM120 study](../andante-sm120/sram-cim-ppa.md) has its own scheduler, memory system and degree of parallelism.
+These are logical sizes and conditional bounds for the [two-row RTL](proposal.md). The [revision 1 model](model.md) describes a different producer. The [SM120 study](../andante-sm120/sram-cim-ppa.md) has its own scheduler, memory system and degree of parallelism.
 
 ## Private storage
 
@@ -21,7 +21,7 @@ Compared with the [one-slice proposal](https://github.com/yuhin777/Andante/blob/
 
 ## Score production
 
-At [P=2](../openbpu4/proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../openbpu4/sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The proposed indexer adds 128 products per core per clock. Its opportunity is to pipeline those extra steps and free native resources.
+At [P=2](../openbpu4/proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../openbpu4/sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The folded indexer adds 128 products per core per clock. Its opportunity is to pipeline those extra steps and free native resources.
 
 For W simultaneous products, two complete rows require `2 × 128H / W` compute edges per key. This lower bound excludes loading, pipeline drain, selection and handoff.
 
@@ -36,7 +36,7 @@ Use the smallest of these widths that matches the P=2 dot issue floor. Only the 
 
 ### One key
 
-Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These latencies are timing targets.
+Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These are registered RTL latencies checked by the [score bench](../../test/openbpu4_andante/score/). Achievable clock frequency requires separate physical timing.
 
 At batch j let `B = 4 + 16j + D + 2A` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, following the [dedicated leaf timing](rtl_specs/openbpu4_idx_reduce.md#dedicated-fp32-pipelines).
 
