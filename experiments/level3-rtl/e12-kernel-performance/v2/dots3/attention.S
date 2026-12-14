@@ -53,8 +53,12 @@ csa_attention:
     li t1, ((SUFFIX_ROWS*QUERY_STRIDE/64 << 16) | (72 << 6) | 4)
     op 0, 4, t0, t1
     li t0, (4<<16)
-    li t1, QUERY_STRIDE
-    mul t1, t1, s1
+#if QUERY_STRIDE != 147456 || KV_STRIDE != 1152 || ROW_STRIDE != 131072
+#error "Update the dots3 stride expansions for this layout"
+#endif
+    slli t1, s1, 17               // 128 heads of 1152 bytes
+    slli t2, s1, 14
+    add t1, t1, t2
     op 0, 5, t0, t1
     li t0, GLOBAL_KV
     add t0, t0, s0
@@ -92,7 +96,6 @@ csa_gather:
     add s4, s4, s1
     li s5, GLOBAL_MAP
     add s5, s5, s0
-    li s6, KV_STRIDE
     li s7, HISTORY
     li s8, 4
     addi s9, sp, 128
@@ -103,7 +106,9 @@ csa_gather:
     add t4, t4, s5
     lwu t4, 0(t4)
     bounds t4, s7
-    mul t4, t4, s6
+    slli t0, t4, 10               // Physical record * (1024 + 128)
+    slli t4, t4, 7
+    add t4, t4, t0
     sw t4, 0(s9)
     addi s9, s9, 32
     addi s11, s11, 32
@@ -279,8 +284,7 @@ csa_output:
     fdiv.s f19, f31, f19, rne
     li s9, OUTPUT
     add s9, s9, s0
-    li t0, ROW_STRIDE
-    mul t0, t0, s1
+    slli t0, s1, 17               // 128 heads of 1024 bytes
     add s9, s9, t0
     add s9, s9, tp
     li a6, 0x7fff

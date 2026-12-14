@@ -34,8 +34,9 @@
     or t3, t3, t1
     li t4, (BIND | (1 << 16) | KEY_BASE)
     add t3, t3, t4
-    li t4, 4352
-    mul t4, t4, t0
+    slli t4, t0, 12               // Four key groups of 1088 bytes
+    slli t2, t0, 8
+    add t4, t4, t2
     .rept 3
     checked 5, 0, t3, t4
     addi t3, t3, 1024
@@ -93,7 +94,17 @@ csa_producer:
     add s2, s2, t0
     li t1, (ddr + INDEX_Q)
     li t2, (72*INDEX_HEADS)
-    mul t3, t2, s11
+    // Query offset uses the same byte stride as the barrier credit in t2.
+#if INDEX_HEADS == 64
+    slli t3, s11, 12
+    slli t4, s11, 9
+#elif INDEX_HEADS == 32
+    slli t3, s11, 11
+    slli t4, s11, 8
+#else
+#error "Unsupported producer head count"
+#endif
+    add t3, t3, t4
     add t1, t1, t3
     li t4, ((72*INDEX_HEADS/64 << 16) | (72*INDEX_HEADS/128 << 6))
     checked 4, 0, t1, t4
@@ -196,8 +207,16 @@ csa_mma_block:
 csa_worker:
     li s0, 0
     li s1, (INDEX_KEYS(HISTORY)/64)
-    li gp, (8/WORKERS)
-    mul gp, gp, a3
+    // First octet owned by this helper.
+#if WORKERS == 1
+    slli gp, a3, 3
+#elif WORKERS == 2
+    slli gp, a3, 2
+#elif WORKERS == 4
+    slli gp, a3, 1
+#else
+#error "Unsupported producer helper count"
+#endif
     slli t0, gp, 5
     slli t1, a2, 2
     add t0, t0, t1

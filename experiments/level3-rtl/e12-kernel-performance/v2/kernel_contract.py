@@ -29,7 +29,7 @@ CUSTOM = (
 # Register roles in order of rd, rs1, rs2, rs3. A dash means a non-register field.
 INT = {
     0x33: {(0, 0): 'ADD', (32, 0): 'SUB', (0, 1): 'SLL', (0, 3): 'SLTU',
-           (0, 4): 'XOR', (0, 6): 'OR', (0, 7): 'AND', (1, 0): 'MUL'},
+           (0, 4): 'XOR', (0, 6): 'OR', (0, 7): 'AND'},
     0x3b: {(32, 0): 'SUBW', (0, 1): 'SLLW', (0, 5): 'SRLW'},
 }
 REG = {

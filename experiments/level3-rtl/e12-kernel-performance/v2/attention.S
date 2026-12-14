@@ -119,8 +119,6 @@ csa_gather:
     add s4, s4, tp
     li a0, (HISTORY-SUFFIX_ROWS+1)
     add a0, a0, s1
-    li a1, KV_STRIDE
-    li a2, 576
     li a3, 36864
     li a5, 8
     li a6, 2
@@ -162,13 +160,23 @@ csa_gather:
     add t0, t0, s6
     lwu t0, 0(t0)
     bounds t0, a4
-    mul t0, t0, a1
+#if KV_STRIDE != 37376
+#error "CSA page stride must cover 64 payloads and footers"
+#endif
+    // Physical page * (32768 + 4096 + 512).
+    slli t1, t0, 15
+    slli t2, t0, 12
+    slli t0, t0, 9
+    add t1, t1, t2
+    add t0, t1, t0
+    // Reuse the 8-byte footer offset for the 576-byte payload.
     andi t1, t4, 63
-    mul t2, t1, a2
+    slli t3, t1, 3
+    add t2, t1, t3
+    slli t2, t2, 6
     add t2, t2, t0
     sw t2, 0(s4)
-    slli t1, t1, 3
-    add t1, t1, t0
+    add t1, t3, t0
     add t1, t1, a3
     sw t1, 256(s4)
     addi s4, s4, 32
@@ -466,8 +474,8 @@ csa_release:
     jr t5
 .Ldone_pv:
     andi t0, s4, 1
-    li t1, 12
-    mul t0, t0, t1
+    neg t0, t0                     // Select slot 3 or 15.
+    andi t0, t0, 12
     addi t0, t0, 3
     srli t1, s4, 1
     andi t1, t1, 1
@@ -530,8 +538,8 @@ csa_issuer:
     li s2, 0
 
 csa_qk:
-    li s3, 3
-    mul s3, s3, s2                // Scratch group = 3*b
+    slli s3, s2, 1
+    add s3, s3, s2                // Scratch group = 3*b
     li s4, 4
     li s5, qk_scaled
     slli t0, s2, 13
@@ -599,8 +607,8 @@ csa_softmax_ready:
     li s2, 1
 #endif
 .Lissuer_pv:
-    li s3, 3
-    mul s3, s3, s2
+    slli s3, s2, 1
+    add s3, s3, s2
     li s4, 0
     li s5, (pv_fp8 | (256<<24) | 192)
     slli t0, s3, 33

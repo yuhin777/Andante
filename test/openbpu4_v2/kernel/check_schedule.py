@@ -173,7 +173,7 @@ def trace(code, syms, tiles, tile=None):
             result = 0
         elif op == 0x33:
             a, b = regs[x], regs[y]
-            result = {(0, 0): a+b, (0, 4): a^b, (0, 6): a|b, (1, 0): a*b}[f7, fn]
+            result = {(0, 0): a+b, (32, 0): a-b, (0, 4): a^b, (0, 6): a|b, (1, 0): a*b}[f7, fn]
         elif op == 0x5b:
             if not rd:
                 raise ValueError(f'unchecked command at {pc:#x}')
