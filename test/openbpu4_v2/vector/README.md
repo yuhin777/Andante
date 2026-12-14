@@ -58,3 +58,14 @@ The router owns descriptor rejection, interval arbitration and validity
 publication. Core tests must separately check command parking, wake and
 writeback, scalar exception flag merging, faults and CTA drain. This
 standalone driver makes no claim about cluster service or replay timing.
+
+To check the integrated completion rule, run
+`FIXED_TMEM_ACK=1 bash test/openbpu4_v2/vector/run.sh`. Grant stalls,
+split writes and stale responses remain enabled. Simulation also checks
+the tagged implementation on every active edge. Use the default command
+to test the tagged implementation directly.
+
+Run `bash test/openbpu4_v2/cancel/vector.sh` for the production Tensor
+and fixed TMEM. The test checks reset at a read, a write and several
+points around the last acknowledgement. It then restarts with different
+data and checks payload, ownership and map publication.
