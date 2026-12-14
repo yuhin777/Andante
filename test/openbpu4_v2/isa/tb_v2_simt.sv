@@ -172,6 +172,53 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       $fatal(1,"x%0d got %h expected %h",addr,dut.gen_rf[0].x_mem[addr],value);
   endtask
 
+  // Poison the reply bus after a single transfer. WAIT returns one and
+  // needs a separate wake. Only nonzero destinations compete for X.
+  task automatic command_status(input logic [31:0] status, input bit park = 0,
+                                input logic [4:0] rd = 31);
+    rom[0] = custom(1,park ? 4 : 3,int'(rd));
+    rom[1] = 32'h0000_0013;
+    reset_core();
+    repeat (2) tick();
+    assert (req_valid == 1 && req[0].rd == rd && dut.issue);
+    tick();
+    warp_waiting_i = 8'(park);
+    rsp_valid = 1;
+    rsp[0] = {3'd0,rd,1'b0,park,status};
+    #1;
+    assert (rsp_ready[0] && dut.pending_q == 1 && !dut.x_we && !dut.issue);
+    tick();
+    rsp_valid = 0;
+    rsp[0] = {3'd0,5'd12,2'b10,32'hbad0_cafe};
+    if (park) begin
+      #1;
+      assert (dut.pending_q == 1 && !dut.x_we && !dut.issue);
+      tick();
+      warp_woke_i = 1;
+      #1;
+      assert (!dut.x_we && dut.retire[0] == (rd == 0));
+      tick();
+      warp_woke_i = 0;
+      warp_waiting_i = 0;
+    end
+    if (rd != 0) begin
+      async_ireg_wr = {3'd0,5'd19,8'hff,{8{64'h9876}}};
+      async_ireg_wr_valid = 1;
+      #1;
+      assert (dut.retire_x_req == 1 && dut.retire_x_grant == 0 &&
+              async_ireg_wr_ready && dut.x_we && dut.x_waddr == 19);
+      tick();
+      async_ireg_wr_valid = 0;
+      #1;
+      assert (dut.retire_x_grant == 1 && dut.x_we && dut.x_waddr == {3'd0,rd} &&
+              dut.x_wmask == '1 && dut.x_wdata === {8{{32'd0,status}}});
+      tick();
+      check_x(int'(rd),{32'd0,status});
+    end
+    #1;
+    assert (dut.pending_q == 0 && dut.retired_q[0] == 1 && !dut.x_we);
+  endtask
+
   // Bit 5 changes the offset source from I-immediate 0 to S-immediate 1.
   // Fetch both instructions at the same PC with an identical legal base.
   task automatic memory_fault;
@@ -445,14 +492,20 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     memory_fault();
     command_hazard();
     command_drain();
+    command_status(0);
+    command_status(1);
+    command_status('1);
+    command_status(1,1);
+    command_status(1,1,0);
+    if (!ATTENTION_ONLY) command_status(32'h8123_4567);
     if (ENABLE_VEC) begin
       stranded_slot();
       stranded_pre_cta();
       for (int i = 0; i < 3; ++i) parked(i);
       concurrent_flags();
     end
-    $display("PASS SIMT all 1024 CUSTOM-2 encodings, vector=%b folded=%b, LW/SW fault and ST16 hazard",
-             ENABLE_VEC,ENABLE_FOLD);
+    $display("PASS SIMT all 1024 CUSTOM-2 encodings, vector=%b folded=%b attention=%b, LW/SW fault and ST16 hazard",
+             ENABLE_VEC,ENABLE_FOLD,ATTENTION_ONLY);
     $finish;
   end
 endmodule

@@ -102,3 +102,11 @@ pre-fix reproducer should run with `EXPECT_STARVATION=1`.
 For paired runs also check the [linked image inventory](../../doc/openbpu4/v2/workload-contract.md)
 and [absolute external service](../../experiments/level3-rtl/e12-kernel-performance/v2/absolute-service.md).
 A static audit cannot replace an RTL workload replay.
+
+Use `bash test/openbpu4_v2/isa/run.sh compact` for the paired Router
+and `attention` for the paired SIMT receiver. The `all` target also
+checks the full-word peers. The tests cover valid and poisoned replies,
+zero-extended rejection, delayed wake, x0, held status, writeback
+contention and a generic status outside the paired code set. See
+the [electrical comparison](../../experiments/level3-rtl/e13-ppa/v2/barrier-screen.md)
+for the separate control with registered response loads.

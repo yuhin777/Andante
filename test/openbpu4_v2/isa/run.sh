@@ -27,6 +27,7 @@ simt() {
 case ${1:-all} in
     barrier) barrier ;;
     router) router router ;;
+    compact) router compact "-GCOMPACT_STATUS=1'b1" ;;
     disabled) router disabled "-GENABLE_K32=1'b0" "-GENABLE_DIRECT=1'b0" "-GENABLE_VEC=1'b0" ;;
     simt) simt simt ;;
     attention) simt attention "-GATTENTION_ONLY=1'b1" ;;
@@ -34,10 +35,11 @@ case ${1:-all} in
     all)
         barrier
         router router
+        router compact "-GCOMPACT_STATUS=1'b1"
         router disabled "-GENABLE_K32=1'b0" "-GENABLE_DIRECT=1'b0" "-GENABLE_VEC=1'b0"
         simt simt
         simt attention "-GATTENTION_ONLY=1'b1"
         simt simt-disabled "-GENABLE_VEC=1'b0" "-GENABLE_FOLD=1'b0"
         ;;
-    *) echo "usage: run.sh [barrier|router|disabled|simt|attention|simt-disabled|all]" >&2; exit 2 ;;
+    *) echo "usage: run.sh [barrier|router|compact|disabled|simt|attention|simt-disabled|all]" >&2; exit 2 ;;
 esac

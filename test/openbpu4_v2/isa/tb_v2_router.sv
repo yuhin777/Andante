@@ -3,7 +3,8 @@
 module tb_v2_router import openbpu4_pkg::*; #(
   parameter bit ENABLE_K32 = 1'b1,
   parameter bit ENABLE_DIRECT = 1'b1,
-  parameter bit ENABLE_VEC = 1'b1
+  parameter bit ENABLE_VEC = 1'b1,
+  parameter bit COMPACT_STATUS = 1'b0
 ) ();
   logic clk = 0, rst_n = 0;
   logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
@@ -36,7 +37,8 @@ module tb_v2_router import openbpu4_pkg::*; #(
   assign win_cmd_ready = !win_active_i.busy && !vec_busy;
   assign vec_cmd_ready = win_cmd_ready && permit;
   openbpu4_cmd_router #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT),
-                         .ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(1'b1)) dut (
+                         .ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(1'b1),
+                         .COMPACT_STATUS(COMPACT_STATUS)) dut (
     .ddr_bytes_i(64'h4000000), .lsu_smem_store_inflight_i('0), .lsu_gmem_store_inflight_i('0),
     .fold_next_i('0), .idx_probe_done('0), .idx_probe_ok('0), .idx_drained_i(!idx_busy_i),
     .dot_empty_i(1'b1), .idx_claimable_i('0), .bar_parity_i('0), .idx_locked_i('0), .idx_start(),
@@ -257,6 +259,34 @@ module tb_v2_router import openbpu4_pkg::*; #(
     tick();
     assert (rsp_valid == 0 && req_ready == '1);
     if (ENABLE_VEC) complete_vec();
+  endtask
+
+  // A well-formed TEST can still be rejected by the Barrier. The full
+  // reply must survive backpressure and unrelated invalid peer data.
+  task automatic barrier_status(input logic [31:0] status);
+    custom2_sync_rsp_t expected;
+    expected = {3'd5,5'd31,2'b00,status};
+    rsp_ready[5] = 0;
+    offer(barrier(3,31,9,0),5);
+    expect_bar = 1;
+    bar_router_rsp = {status != 32'hffff_ffff,1'b0,status};
+    #1;
+    assert (bar_router_req_valid && rsp_valid == 8'h20 && rsp[5] === expected);
+    tick();
+    expect_bar = 0;
+    bar_router_rsp = {2'b11,32'hbad0_cafe};
+    repeat (2) begin
+      #1;
+      assert (!bar_router_req_valid && !req_ready[5] && rsp_valid == 8'h20 &&
+              rsp[5] === expected);
+      tick();
+    end
+    rsp_ready[5] = 1;
+    #1;
+    assert (rsp_valid == 8'h20 && rsp[5] === expected);
+    tick();
+    assert (req_ready == '1 && rsp_valid == 0);
+    cases++;
   endtask
 
   task automatic check_mma;
@@ -684,6 +714,10 @@ module tb_v2_router import openbpu4_pkg::*; #(
     repeat (2) tick();
     rst_n = 1;
     barrier_contention();
+    barrier_status(0);
+    barrier_status(1);
+    barrier_status('1);
+    if (!COMPACT_STATUS) barrier_status(32'h8123_4567);
     check_mma();
     if (ENABLE_VEC) begin
       probe_recheck();
@@ -692,8 +726,8 @@ module tb_v2_router import openbpu4_pkg::*; #(
     end
     fence_drain();
     assert (rsp_valid == 0 && req_ready == 8'hff && !vec_busy && !(|vec_slot_live));
-    $display("PASS V2 router decisions=%0d vector_starts=%0d K32=%b direct=%b vector=%b",
-             cases,vector_starts,ENABLE_K32,ENABLE_DIRECT,ENABLE_VEC);
+    $display("PASS V2 router decisions=%0d vector_starts=%0d K32=%b direct=%b vector=%b compact=%b",
+             cases,vector_starts,ENABLE_K32,ENABLE_DIRECT,ENABLE_VEC,COMPACT_STATUS);
     $finish;
   end
 endmodule
