@@ -11,7 +11,7 @@ import dispatch
 def case(model, short):
     # The two compressed profiles use a resident-only launch at 128 Ki.
     ns = "flashinfer::sm120_dsa_indexer::"
-    heads = 64 if model in ("csa", "ernie") else 32
+    heads = 64 if model in ("csa", "ernie", "ax", "dots_bf") else 32
 
     def score(mode, slots):
         return f"void {ns}score_kernel<{heads}, ({ns}Mode){mode}, true, {slots}>(params)"
@@ -21,7 +21,7 @@ def case(model, short):
         names += [score(3, 2), score(0, 4), ns + "tau_kernel(params)", score(1, 4),
                   ns + "finalize_kernel(params)", score(2, 4)]
     names += ["pointwise_conversion"]
-    names += [dispatch.ATTENTION[model]] * (3 if model == "kimi" else 1)
+    names += [dispatch.ATTENTION[model]] * {"kimi": 3, "dots_bf": 4}.get(model, 1)
     return dict(workload=model, context=131072 if short else 524288,
                 requests=[dict(validation=dict(backend=dispatch.BACKENDS[model]))],
                 dispatch=dict(status="recorded", kernels=names))
@@ -38,7 +38,7 @@ class DispatchTests(unittest.TestCase):
         request.verify.assert_called_once()
 
     def test_attention_count_and_backend(self):
-        for model in ("csa", "glm", "ernie", "kimi", "mistral"):
+        for model in ("csa", "glm", "ernie", "kimi", "mistral", "ax", "dots_bf"):
             for short in (True, False):
                 with self.subTest(model=model, short=short):
                     record = case(model, short)
@@ -56,6 +56,15 @@ class DispatchTests(unittest.TestCase):
                     record["requests"][0]["validation"]["backend"] = "different backend"
                     with self.assertRaisesRegex(ValueError, "attention backend"):
                         dispatch.dispatch(record)
+
+    def test_new_profiles_require_64_index_heads_and_distinct_consumers(self):
+        for model in ("ax", "dots_bf"):
+            with self.assertRaisesRegex(ValueError, "index kernels"):
+                dispatch.index(model, benchmark.EXTRA[model], case("kimi", False)["dispatch"]["kernels"])
+        dots = case("dots_bf", False)
+        dots["requests"][0]["validation"]["backend"] = dispatch.BACKENDS["ax"]
+        with self.assertRaisesRegex(ValueError, "attention backend"):
+            dispatch.dispatch(dots)
 
     def test_reject_deduplicated_index_and_attention(self):
         record = case("kimi", True)
