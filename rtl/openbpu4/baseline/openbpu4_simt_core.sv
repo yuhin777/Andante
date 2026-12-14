@@ -318,7 +318,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign mem_fp = opcode == 7'h07 || opcode == 7'h27;
   assign atomic = !ATTENTION_ONLY && opcode == 7'h2f;
   assign mem = opcode == 7'h03 || opcode == 7'h23 || mem_fp || atomic;
-  openbpu4_lsu_decode decode_addr (
+  openbpu4_lsu_decode #(.ROUTE_ONLY(ATTENTION_ONLY)) decode_addr (
     .instr_i(insn), .mask_i(mask), .base_i(a), .data_i(mem_fp ? fb : b), .ddr_bytes_i,
     .mem_o(op), .global_o(global_addr), .error_o(mem_error), .bad_addr_o(bad_addr)
   );
@@ -600,7 +600,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign hold_slot = cmd_hold_q ? !req_ready[wid] :
                      (pause_i || (can_offer && wb_stall) || (cmd_offer && !req_ready[wid]) ||
                       (slot_hit && mul_valid_q && mul_dst_q.wid == wid));
-  wire mem_candidate = can_offer && mem && mem_error == 0;
+  // Both access errors (2 and 3) set bit 1. Bit 0 identifies the first
+  // bad lane's error class and need not feed either port's issue path.
+  wire mem_candidate = can_offer && mem && !mem_error[1];
   wire sm_admit = sm_ready && |(sm_turn & contender);
   wire gm_admit = gm_ready && |(gm_turn & contender);
   assign mem_grant = mem_candidate &&
@@ -861,6 +863,12 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
               (global_addr ? gm_ready && owns_turn(gm_wait_q, gm_dst.wid, wid) :
                              sm_ready && owns_turn(sm_wait_q, sm_dst.wid, wid))))));
     assert (!mem_grant || (!wb_stall && issue && !fault_now_o));
+    if (can_offer && mem) assert (mem_error[1] == (|mem_error));
+    if (mem_candidate) begin
+      if (mask == 0) assert (!global_addr);
+      for (int i = 0; i < 8; ++i)
+        if (mask[i]) assert (global_addr == (op.addr[i] >= DdrBase));
+    end
     assert ((offer && writes_x_1cyc) == (issue && writes_x_1cyc));
     assert ((warp_woke_i & ~pending_q) == 0);
     assert (!cta_close_ack_i || (closing_q && cta_q));

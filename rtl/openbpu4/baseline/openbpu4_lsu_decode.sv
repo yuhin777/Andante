@@ -1,5 +1,7 @@
 // Check every active span before either memory port sees the request.
-module openbpu4_lsu_decode import openbpu4_pkg::*; (
+module openbpu4_lsu_decode import openbpu4_pkg::*; #(
+  parameter bit ROUTE_ONLY = 1'b0
+) (
   input logic [31:0] instr_i,
   input logic [7:0] mask_i,
   input logic [7:0][63:0] base_i, data_i,
@@ -55,14 +57,17 @@ module openbpu4_lsu_decode import openbpu4_pkg::*; (
     assign first_bad[i] = fault[i] && !(|(fault & Earlier));
   end
 
-  // Any pair of active SMEM and DDR lanes faults in either order. A
-  // third aperture already faults by itself. The abort path can therefore
-  // reduce tags without the ordered prefix used to identify the first lane.
-  wire any_fault = (|(mask_i & (unaligned | ~(smem_tag | in_ddr)))) ||
-                   ((|(mask_i & smem_tag)) && (|(mask_i & ddr_tag)));
+  // Admission requires every active lane to fit the same aperture.
+  // An empty mask satisfies both reductions and cannot fault.
+  wire all_smem = &(~mask_i | smem_tag);
+  wire all_ddr = &(~mask_i | in_ddr);
+  wire any_fault = (|(mask_i & unaligned)) || !(all_smem || all_ddr);
 
-  // The original lane walk stops after updating the aperture on a fault.
-  assign global_o = |(in_ddr & ((|fault) ? first_bad : mask_i));
+  // ROUTE_ONLY consumers use global_o only on legal requests. This
+  // keeps lane ordering and DDR span checks off the aperture select.
+  // Generic consumers also see the first failing lane's in-range bit.
+  assign global_o = ROUTE_ONLY ? (|(mask_i & ddr_tag)) :
+                                 (|(in_ddr & ((|fault) ? first_bad : mask_i)));
   assign error_o = {2'b00, any_fault, |(mmio & first_bad)};
   always_comb begin
     bad_addr_o = '0;

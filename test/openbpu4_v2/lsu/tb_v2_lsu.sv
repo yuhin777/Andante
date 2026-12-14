@@ -6,13 +6,18 @@ module tb_v2_lsu import openbpu4_pkg::*; ();
   logic [7:0] mask_i;
   logic [7:0][63:0] base_i, data_i, address;
   logic [63:0] ddr_bytes_i;
-  lsu_gmem_req_t mem_o;
-  logic global_o;
-  logic [3:0] error_o;
-  logic [63:0] bad_addr_o;
-  int unsigned checks, legal, mixed, mmio;
+  lsu_gmem_req_t mem_o, route_mem;
+  logic global_o, route_global;
+  logic [3:0] error_o, route_error;
+  logic [63:0] bad_addr_o, route_bad;
+  int unsigned checks, legal, mixed, mmio, distinct_fault_routes;
   logic [7:0] saw_mmio, saw_oob, saw_global_fault;
   openbpu4_lsu_decode dut (.*);
+  openbpu4_lsu_decode #(.ROUTE_ONLY(1'b1)) route (
+    .instr_i, .mask_i, .base_i, .data_i, .ddr_bytes_i,
+    .mem_o(route_mem), .global_o(route_global),
+    .error_o(route_error), .bad_addr_o(route_bad)
+  );
 
   task automatic check(input logic [1:0] size);
     logic [63:0] bytes, bad, offset;
@@ -72,6 +77,12 @@ module tb_v2_lsu import openbpu4_pkg::*; ();
       $fatal(1, "vector=%0d insn=%h mask=%h bytes=%h addr=%h got %0d/%h/%b expected %0d/%h/%b",
              checks, instr_i, mask_i, ddr_bytes_i, address, error_o, bad_addr_o, global_o,
              code, bad, global_ref);
+    if (route_mem !== mem_o || {route_bad,route_error} !== {bad,code} ||
+        route_global !== (|(mask_i & ddr)) || (code == 0 && route_global !== global_ref))
+      $fatal(1, "route vector=%0d insn=%h mask=%h bytes=%h addr=%h got %0d/%h/%b expected %0d/%h/%b",
+             checks, instr_i, mask_i, ddr_bytes_i, address, route_error, route_bad, route_global,
+             code, bad, |(mask_i & ddr));
+    if (code != 0 && route_global != global_ref) distinct_fault_routes++;
     if (code == 0) legal++;
     else if (code == 3) begin
       mmio++;
@@ -90,12 +101,23 @@ module tb_v2_lsu import openbpu4_pkg::*; ();
     legal = 0;
     mixed = 0;
     mmio = 0;
+    distinct_fault_routes = 0;
     saw_mmio = 0;
     saw_oob = 0;
     saw_global_fault = 0;
     data_i = '0;
     for (int size = 0; size < 4; size++) begin
       bytes = 64'd1 << size;
+      // Cross zero (modulo 2^64) and 4 GiB in both directions with
+      // every signed immediate choice in both I and S encodings.
+      // Poison other lanes with independent MMIO and mixed accesses.
+      ddr_bytes_i = '1;
+      address = {DdrBase + DdrBase, SmemBase - 64'd1, SmemBase + 64'd65536,
+                 SmemBase, DdrBase - bytes, DdrBase, 64'd0, 64'd0 - bytes};
+      for (int m = 0; m < 256; m++) begin
+        mask_i = 8'(m);
+        repeat (8) check(2'(size));
+      end
       // All 4^8 lane strings, with a poisoned inactive lane and two
       // choices for the faulting symbol. Include the empty mask.
       ddr_bytes_i = 256;
@@ -141,10 +163,11 @@ module tb_v2_lsu import openbpu4_pkg::*; ();
         end
       end
     end
-    assert (checks == 4 * (2*65536 + 4*17*28*64) && mmio > 0);
+    assert (checks == 4 * (8*256 + 2*65536 + 4*17*28*64) && mmio > 0);
+    assert (distinct_fault_routes > 0);
     assert (&saw_mmio && &saw_oob && &saw_global_fault && legal > 0 && mixed > 0);
-    $display("PASS LSU fast predicates, %0d vectors, %0d legal, %0d mixed, %0d MMIO",
-             checks, legal, mixed, mmio);
+    $display("PASS LSU fast predicates, %0d vectors, %0d legal, %0d mixed, %0d MMIO, %0d distinct fault routes",
+             checks, legal, mixed, mmio, distinct_fault_routes);
     $finish;
   end
 endmodule
