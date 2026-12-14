@@ -1,6 +1,14 @@
 # OpenBPU4 V2 architecture specification
 
-**Proposed target for Native and Andante-OpenBPU4.** The [current baseline](../proposal.md) and [implemented ISA](../supported_instructions.md) remain V1. This specification defines the next two-core design. It does not enable new instructions in an existing image.
+**V2 is an opt-in build of the shared two-core design.** The
+[XRT top](../../../rtl/openbpu4/baseline/openbpu4_xrt.v) defaults to the
+[baseline instruction set](../supported_instructions.md). Enable
+`ENABLE_K32`, `ENABLE_DIRECT` and `ENABLE_VEC` together for both V2 builds.
+Keep `ENABLE_IDX=0`. Native uses `ENABLE_FOLD=0` and Andante uses
+`ENABLE_FOLD=1`. Both use the same [source list](../../../rtl/openbpu4/baseline/files.f)
+and [Main kernel](../../../experiments/level3-rtl/e12-kernel-performance/v2/README.md).
+See [verification](../../../test/openbpu4_v2/README.md) for directed checks
+and native fragment alignment.
 
 [Instruction encoding and arithmetic](isa.md) · [Core datapath and timing](execution.md) · [Paged CSA kernel](csa.md)
 

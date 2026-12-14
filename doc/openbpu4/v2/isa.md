@@ -2,7 +2,7 @@
 
 [Architecture](README.md) · [Execution](execution.md) · [CSA use](csa.md)
 
-These are proposed additions to the [V1 instruction interface](../supported_instructions.md). Bind the binary to an image advertising its native capabilities through the build configuration. The full V2 profile requires K32, direct B layouts and vector commands on **both** builds. The three capabilities can be tested independently. They do not consume the [Indexer revision bits](../../andante-openbpu4/supported_instructions.md#capability-and-instruction). No new discovery CSR is required.
+The V2 build extends the [V1 instruction interface](../supported_instructions.md). Bind the binary to an image advertising its native capabilities through the build configuration. The full V2 profile requires K32, direct B layouts and vector commands on **both** builds. The three capabilities can be tested independently. They do not consume the [Indexer revision bits](../../andante-openbpu4/supported_instructions.md#capability-and-instruction). No new discovery CSR is required.
 
 ## Decode and status
 
@@ -86,4 +86,4 @@ Use `Vector(2,3,3,a,b,c).value()` in the [integer reference](../../../test/dot/r
 
 **Vector.** Use fixed RNE and gradual underflow for binary32 multiply, fused multiply-add and narrowing, independent of `frm`. Use RISC-V `FMAX.S` semantics including +0 over −0, the numeric argument over one NaN and canonical `0x7fc00000` for two NaNs. Use the same canonical NaN for FP32 arithmetic. Pack E4M3 with signed zero, minimum subnormal `2^−9`, saturation at ±448 including infinities, and NaN `0x7f`. For `a=1+2^−23` and `b=1−2^−23`, `fma32(−1,1,mul32(a,b))` gives +0 but `fma32(a,b,−1)` gives `−2^−46`. Preserve both rounding boundaries.
 
-For the proposed vector interface, accrue IEEE arithmetic flags, including invalid on signaling NaNs, and detect tininess after rounding. BF16 conversion follows IEEE narrowing. For E4M3, finite magnitudes above 448 and infinities clamp with OF and NX. Signaling NaN raises NV. Other inexact finite conversions raise NX with UF for tiny inexact results. OR flags over all steps and lanes into the owner's `fflags` on successful completion, including concurrent scalar writeback. Set FS Dirty and retain V1 CSR ordering. Verify these conversion and flag choices independently before enabling the profile.
+For the vector interface, accrue IEEE arithmetic flags, including invalid on signaling NaNs, and detect tininess after rounding. BF16 conversion follows IEEE narrowing. For E4M3, finite magnitudes above 448 and infinities clamp with OF and NX. Signaling NaN raises NV. Other inexact finite conversions raise NX with UF for tiny inexact results. OR flags over all steps and lanes into the owner's `fflags` on successful completion, including concurrent scalar writeback. Set FS Dirty and retain V1 CSR ordering. Verify these conversion and flag choices independently before enabling the profile.
