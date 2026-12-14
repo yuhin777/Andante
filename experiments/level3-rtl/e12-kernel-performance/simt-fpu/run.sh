@@ -15,7 +15,14 @@ case ${FP_SLOTS:-default} in
     *) echo "Expected FP_SLOTS in {2,4,8,16}" >&2; exit 2 ;;
 esac
 cd "$repo"
-if grep -q 'cancel_i' rtl/openbpu4/baseline/openbpu4_simt_core.sv; then
+core=rtl/openbpu4/baseline/openbpu4_simt_core.sv
+if grep -q 'fault_now_o' "$core"; then
+    settings+=(-DBENCH_HAS_FAULT_NOW)
+fi
+if grep -q 'vec_owners' "$core"; then
+    settings+=(-DBENCH_HAS_VEC)
+fi
+if grep -q 'cancel_i' "$core"; then
     settings+=(-DBENCH_HAS_CANCEL)
 fi
 case ${FP_SHARED:-0} in

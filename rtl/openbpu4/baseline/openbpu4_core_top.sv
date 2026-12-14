@@ -33,6 +33,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   input logic [63:0] iram_preload_wdata_i,
   output logic idle_o,
   output logic [4:0] engines_idle_o,
+  output logic fault_now_o,
   output logic [3:0] error_o,
   output logic [63:0] bad_addr_o,
   output core_perf_t perf_counters_o, per_cta_snapshot_o,
@@ -193,6 +194,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .fetch_o(fetch),
     .instr_i(instr),
     .idle_o(simt_idle),
+    .fault_now_o,
     .error_o,
     .bad_addr_o,
     .pause_i(pause_i || fence_pending_q),
@@ -295,10 +297,11 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   // their fabrics before the cache blocks new traffic and drains through B.
   // A buffered FENCE.GMEM wins a tie. A concurrent AMO waits for this core
   // to finish, so the local drain must keep progressing even under pause_i.
+  // A dispatched FENCE.GMEM is already pending in the router. memory_idle
+  // covers it and unaccepted offers without waiting for the winning grant.
   assign local_fence_start = fence_pending_q && simt_lsu_idle && memory_idle &&
-                             cache_fence_req_ready && !l1d_fence_req_valid;
-  assign lock_ready_o = simt_lsu_idle && memory_idle && l1d_drained_o &&
-                        !l1d_fence_req_valid && !fence_pending_q;
+                             cache_fence_req_ready;
+  assign lock_ready_o = simt_lsu_idle && memory_idle && l1d_drained_o && !fence_pending_q;
   assign cache_fence_req_valid = flush_i || l1d_fence_req_valid || local_fence_start;
   assign l1d_fence_req_ready = cache_fence_req_ready;
   assign l1d_fence_done = cache_fence_done && fence_owner_q == RouterFence;
@@ -399,6 +402,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
 `ifndef SYNTHESIS
   always_ff @(posedge clk) if (rst_n) begin
     if (amo_busy) assert (grant_i);
+    if (l1d_fence_req_valid) assert (!memory_idle);
     assert ($onehot0({flush_i, l1d_fence_req_valid, local_fence_start}));
     if (flush_i) assert (cache_fence_req_ready);
     if (cache_fence_done) assert (fence_owner_q != NoFence);

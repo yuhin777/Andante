@@ -55,6 +55,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   output logic [12:0] fetch_o,
   input logic [31:0] instr_i,
   output logic idle_o,
+  output logic fault_now_o,
   output logic [3:0] error_o,
   output logic [63:0] bad_addr_o,
   input logic pause_i,
@@ -347,12 +348,15 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign writes_x_1cyc = !cmd_hold_q && writes_x && !is_cmd && !is_fp && !is_div && !is_mul &&
                          !mem && (rd != 5'd0) && (|mask);
   assign wb_stall = x_wbu_valid && writes_x_1cyc;
+  // Commands and memory operations need only the operand scoreboard.
+  // FP admission, warp control and divider stalls apply to other opcodes.
+  wire operand_hazard =
+    (reads_a && x_busy[rs1]) || (reads_b && x_busy[rs2]) ||
+    (writes_x && x_busy[rd]) || (reads_fa && f_busy[rs1]) ||
+    (reads_fb && f_busy[rs2]) || (is_fp && use_c && f_busy[rs3]) ||
+    (writes_f && f_busy[rd]) || (is_cmd && funct7 == 0 && fn >= 6 && |f_busy[15:0]);
   always_comb begin
-    hazard = (reads_a && x_busy[rs1]) || (reads_b && x_busy[rs2]) ||
-             (writes_x && x_busy[rd]) || (reads_fa && f_busy[rs1]) ||
-             (reads_fb && f_busy[rs2]) || (is_fp && use_c && f_busy[rs3]) ||
-             (writes_f && f_busy[rd]);
-    if (is_cmd && funct7 == 0 && fn >= 6 && |f_busy[15:0]) hazard = 1'b1;
+    hazard = operand_hazard;
     // Sources are captured at issue. A younger writer cannot clobber an
     // older operand, even if the Vortex request is still backpressured.
     fp_denied = is_fp && |mask && !hazard &&
@@ -412,13 +416,20 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     endcase
   end
 
+  // Abort needs presence on this edge. Selecting the first failing lane
+  // and distinguishing MMIO from an aperture error only affects the report.
+  wire active_exec = exec_q && !cmd_hold_q && !pause_i;
+  assign fault_now_o = active_exec &&
+    (done_pc ? (ENABLE_VEC && vec_owners[wid]) :
+               (bad_pc || !legal || (!operand_hazard && mem && mem_error[1])));
+
   always_comb begin
     error_o = 0;
     bad_addr_o = pc;
     // A pre-CTA return has no END_WARP to reject a stranded PACK.
-    if (exec_q && !cmd_hold_q && !pause_i && done_pc && ENABLE_VEC && vec_owners[wid])
+    if (active_exec && done_pc && ENABLE_VEC && vec_owners[wid])
       error_o = 4;
-    if (exec_q && !cmd_hold_q && !pause_i && !done_pc) begin
+    if (active_exec && !done_pc) begin
       if (bad_pc) error_o = 1;
       else if (!legal) error_o = 4;
       else if (!hazard && mem && mem_error != 0) begin
@@ -496,10 +507,11 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     end
   end
 
-  // A command cannot be a single-cycle X writer. Its presentation feeds
-  // the memory drain check for AMO, so exclude the X arbiter from that cone.
-  wire can_offer = exec_q && !cmd_hold_q && !pause_i && !done_pc && !hazard && error_o == 0;
-  wire cmd_offer = can_offer && is_cmd;
+  // is_cmd implies legal and excludes memory operations and single-cycle
+  // X writes. Keep the AMO drain check independent of FP admission and
+  // memory fault classification. A held request still survives a pause.
+  wire can_offer = active_exec && !done_pc && !hazard && error_o == 0;
+  wire cmd_offer = active_exec && !done_pc && !bad_pc && is_cmd && !operand_hazard;
   wire offer = can_offer && !wb_stall;
   assign issue = cmd_hold_q ? req_ready[wid] :
                  (offer && (!is_cmd || req_ready[wid]) &&
@@ -742,6 +754,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       end
       assert (active_q[fp_dst_q.wid]);
     end
+    assert (fault_now_o == (|error_o));
     assert (cmd_offer == (offer && is_cmd));
     assert (x_wbu_valid == (amo_x_grant || mul_grant || async_x_grant || sm_x_grant ||
                             gm_x_grant || div_x_grant || fp_x_grant || retire_x_grant_any));

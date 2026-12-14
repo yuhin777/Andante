@@ -13,22 +13,26 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   logic [7:0] warp_waiting_i, warp_woke_i, vec_owners;
   logic vec_publish;
   logic [4:0] vec_flags;
+  logic fault_now_o;
   logic [3:0] error_o;
   logic [63:0] bad_addr_o;
+  logic lsu_smem_req_valid, lsu_gmem_req_valid, lsu_smem_rsp_valid, lsu_smem_rsp_ready;
+  lsu_smem_req_t lsu_smem_req;
+  lsu_smem_rsp_t lsu_smem_rsp;
   logic [12:0] fetch_o;
   logic [31:0] instr_i, rom [16];
   logic cta_close_req_o;
   localparam logic [31:0] end_warp = 32'h00e0_007b;
   always_ff @(posedge clk) instr_i <= rom[fetch_o[3:0]];
+  always_ff @(posedge clk) if (rst_n) assert (fault_now_o == (|error_o));
 
   openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
     .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
     .lsu_smem_store_inflight_o(), .lsu_gmem_store_inflight_o(), .cta_active_o(),
-    .cta_close_ack_i(1'b0), .lsu_smem_req_valid(), .lsu_smem_req_ready(1'b1),
-    .lsu_smem_req(), .lsu_smem_rsp_valid(1'b0), .lsu_smem_rsp_ready(), .lsu_smem_rsp('0),
+    .cta_close_ack_i(1'b0), .lsu_smem_req_ready(1'b1),
     .win_freg_wr_valid(1'b0), .win_freg_wr_ready(), .win_freg_wr('0),
     .win_freg_rd_req_valid(1'b0), .win_freg_rd_req('0), .win_freg_rd_rsp_data(),
-    .win_freg_busy_i('0), .win_ireg_busy_i('0), .lsu_gmem_req_valid(),
+    .win_freg_busy_i('0), .win_ireg_busy_i('0),
     .lsu_gmem_req_ready(1'b1), .lsu_gmem_req(), .lsu_gmem_rsp_valid(1'b0),
     .lsu_gmem_rsp_ready(), .lsu_gmem_rsp('0), .idle_o(),
     .fence_issue_o(), .amo_issue_o(), .amo_global_o(), .amo_wid_o(), .amo_fn_o(),
@@ -49,6 +53,8 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     cancel_i = 0;
     async_ireg_wr_valid = 0;
     async_ireg_wr = '0;
+    lsu_smem_rsp_valid = 0;
+    lsu_smem_rsp = '0;
     req_ready = '1;
     rsp_valid = '0;
     rsp = '0;
@@ -74,6 +80,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
                     (ENABLE_VEC && sub >= 2 && sub <= 4)));
         shuffle = f == 2 && sub < 4;
         if (req_valid !== 8'(command) || dut.issue !== (command || shuffle) ||
+            fault_now_o !== !(command || shuffle) ||
             error_o !== (command || shuffle ? 4'd0 : 4'd4) || bad_addr_o !== IramBase)
           $fatal(1, "CUSTOM-2 %0d/%0d request=%h issue=%b error=%h", f,sub,req_valid,dut.issue,error_o);
         if (command) begin
@@ -132,7 +139,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     rom[2] = end_warp;
     vec_owners = 1;
     repeat (5) tick();
-    assert (error_o == 4 && bad_addr_o == IramBase+64'd8 &&
+    assert (fault_now_o && error_o == 4 && bad_addr_o == IramBase+64'd8 &&
             !dut.issue && !cta_close_req_o && !req_valid[0]);
   endtask
 
@@ -144,7 +151,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     vec_owners = 1;
     repeat (3) tick();
     assert (dut.pc == DonePc && !dut.cta_q && dut.retired_q[0] == 1);
-    assert (error_o == 4 && bad_addr_o == DonePc && !dut.idle_o &&
+    assert (fault_now_o && error_o == 4 && bad_addr_o == DonePc && !dut.idle_o &&
             !dut.issue && !cta_close_req_o && req_valid == 0);
     tick();
     assert (!dut.idle_o && !cta_close_req_o && dut.retired_q[0] == 1);
@@ -159,6 +166,52 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   task automatic check_x(input int addr, input logic [63:0] value);
     if (dut.gen_rf[0].x_mem[addr] !== value)
       $fatal(1,"x%0d got %h expected %h",addr,dut.gen_rf[0].x_mem[addr],value);
+  endtask
+
+  // Bit 5 changes the offset source from I-immediate 0 to S-immediate 1.
+  // Fetch both instructions at the same PC with an identical legal base.
+  task automatic memory_fault;
+    localparam logic [31:0] load = 32'h0001_a083;  // lw x1,0(x3)
+    localparam logic [31:0] store = 32'h0001_a0a3; // sw x0,1(x3)
+    assert ((load ^ store) == 32'h20);
+    for (int i = 0; i < 2; ++i) begin
+      rom[0] = 32'h0800_01b7; // lui x3,0x8000
+      rom[1] = i == 0 ? load : store;
+      rom[2] = 32'h0000_0013;
+      reset_core();
+      repeat (3) tick();
+      assert (dut.exec_q && dut.pc == IramBase+64'd4 && instr_i == rom[1] &&
+              dut.a == {8{SmemBase}} && dut.retired_q[0] == 1);
+      pause_i = 1;
+      #1;
+      assert (!fault_now_o && error_o == 0 && !dut.issue && !dut.mem_issue);
+      tick();
+      assert (dut.exec_q && !fault_now_o && error_o == 0 && !dut.issue &&
+              !lsu_smem_req_valid && !lsu_gmem_req_valid);
+      pause_i = 0;
+      #1;
+      if (i == 0) begin
+        assert (!fault_now_o && error_o == 0 && bad_addr_o == IramBase+64'd4 &&
+                dut.issue && dut.mem_issue && req_valid == 0);
+        tick();
+        assert (lsu_smem_req_valid && !lsu_gmem_req_valid && !lsu_smem_req.is_write &&
+                lsu_smem_req.lane_mask == 8'hff && lsu_smem_req.addr == '0 &&
+                lsu_smem_req.size == {8{2'd2}} && dut.retired_q[0] == 2);
+        tick();
+        assert (!lsu_smem_req_valid && lsu_smem_rsp_ready);
+        lsu_smem_rsp = {8'hff,{8{64'h8000_1234}}};
+        lsu_smem_rsp_valid = 1;
+        tick();
+        lsu_smem_rsp_valid = 0;
+        check_x(1,64'hffff_ffff_8000_1234);
+      end else begin
+        assert (fault_now_o && error_o == 2 && bad_addr_o == SmemBase+64'd1 &&
+                !dut.issue && !dut.mem_issue && req_valid == 0);
+        tick();
+        assert (!lsu_smem_req_valid && !lsu_gmem_req_valid && dut.retired_q[0] == 1 &&
+                dut.pc == IramBase+64'd4 && !fault_now_o && error_o == 0);
+      end
+    end
   endtask
   task automatic parked(input int order);
     logic [4:0] rd;
@@ -207,12 +260,42 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     if (rd != 0) check_x(6,0);
   endtask
 
-  task automatic concurrent_flags;
+  task automatic divide_program;
     boot();
     rom[2] = 32'h00300113;  // addi x2,x0,3
     rom[3] = {7'h68,5'd0,5'd1,3'd0,5'd1,7'h53}; // fcvt.s.w f1,x1
     rom[4] = {7'h68,5'd0,5'd2,3'd0,5'd3,7'h53}; // fcvt.s.w f3,x2
     rom[5] = {7'h0c,5'd3,5'd1,3'd0,5'd2,7'h53}; // fdiv.s f2,f1,f3
+  endtask
+
+  // ST16 consumes f0..f15. The real divider owns f2 through the writeback
+  // edge. An early offer could capture a stale register window in the router.
+  task automatic command_hazard;
+    bit retried, writeback;
+    divide_program();
+    rom[6] = custom(0,7);
+    retried = 0;
+    while (!(dut.fp_start && dut.rd == 2)) tick();
+    tick();
+    do begin
+      writeback = dut.fp_done && dut.fp_accept && dut.fp_dst_q.rd == 2;
+      assert (dut.f_busy[2] && req_valid == 0 && !dut.issue && !dut.cmd_hold_q && !fault_now_o);
+      if (dut.exec_q) begin
+        assert (instr_i == rom[6] && dut.hazard);
+        retried = 1;
+      end
+      tick();
+    end while (!writeback);
+    assert (retried && !dut.f_busy[2]);
+    if (!dut.exec_q) tick();
+    assert (dut.issue && req_valid == 1 && !fault_now_o &&
+            req[0] == {2'd0,3'd7,5'd6,8'hff,2'b11,128'd0});
+    tick();
+    assert (dut.pending_q == 1 && req_valid == 0 && dut.retired_q[0] == 6);
+  endtask
+
+  task automatic concurrent_flags;
+    divide_program();
     rom[6] = custom(3,4);
     rom[7] = 32'h001023f3;
     rom[8] = end_warp;
@@ -246,6 +329,8 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   initial begin
     cycles = 0;
     decode();
+    memory_fault();
+    command_hazard();
     command_drain();
     if (ENABLE_VEC) begin
       stranded_slot();
@@ -253,7 +338,8 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       for (int i = 0; i < 3; ++i) parked(i);
       concurrent_flags();
     end
-    $display("PASS SIMT all 1024 CUSTOM-2 encodings, vector=%b folded=%b",ENABLE_VEC,ENABLE_FOLD);
+    $display("PASS SIMT all 1024 CUSTOM-2 encodings, vector=%b folded=%b, LW/SW fault and ST16 hazard",
+             ENABLE_VEC,ENABLE_FOLD);
     $finish;
   end
 endmodule

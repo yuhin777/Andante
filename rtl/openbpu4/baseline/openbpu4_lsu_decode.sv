@@ -55,9 +55,15 @@ module openbpu4_lsu_decode import openbpu4_pkg::*; (
     assign first_bad[i] = fault[i] && !(|(fault & Earlier));
   end
 
+  // Any pair of active SMEM and DDR lanes faults in either order. A
+  // third aperture already faults by itself. The abort path can therefore
+  // reduce tags without the ordered prefix used to identify the first lane.
+  wire any_fault = (|(mask_i & (unaligned | ~(smem_tag | in_ddr)))) ||
+                   ((|(mask_i & smem_tag)) && (|(mask_i & ddr_tag)));
+
   // The original lane walk stops after updating the aperture on a fault.
   assign global_o = |(in_ddr & ((|fault) ? first_bad : mask_i));
-  assign error_o = {2'b00, |fault, |(mmio & first_bad)};
+  assign error_o = {2'b00, any_fault, |(mmio & first_bad)};
   always_comb begin
     bad_addr_o = '0;
     for (int i = 0; i < 8; ++i)

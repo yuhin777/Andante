@@ -21,6 +21,12 @@ module tb_simt_perf import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0);
 `endif
     .ENABLE_IDX(ENABLE_IDX)
   ) dut (
+`ifdef BENCH_HAS_FAULT_NOW
+    .fault_now_o(),
+`endif
+`ifdef BENCH_HAS_VEC
+    .vec_owners('0), .vec_publish('0), .vec_wid('0), .vec_flags('0),
+`endif
 `ifdef BENCH_HAS_CANCEL
     .cancel_i(1'b0),
 `endif

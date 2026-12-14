@@ -90,6 +90,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   logic [NUM_CORES-1:0][4:0] engines_idle, saved_engines_q;
   assign cores_idle_o = cluster_done_o ? saved_idle_q : core_idle;
   assign engines_idle_o = cluster_done_o ? saved_engines_q : engines_idle;
+  Cores fault_now;
   logic [NUM_CORES-1:0][3:0] errors;
   logic [NUM_CORES-1:0][63:0] bad_addr;
   logic [NUM_CORES-1:0] tma_rd_req_valid;
@@ -141,6 +142,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       .iram_preload_wdata_i,
       .idle_o(core_idle[c]),
       .engines_idle_o(engines_idle[c]),
+      .fault_now_o(fault_now[c]),
       .error_o(errors[c]),
       .bad_addr_o(bad_addr[c]),
       .perf_counters_o(perf_counters_o[c]),
@@ -326,7 +328,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   // Fault classification and hart/address priority are off both paths.
   assign kill_now = preload_err_valid_i ||
                     (running && (missing || (deadline && !normal) || l2_axi_err_valid_o ||
-                                 (|idx_error) || (|errors)));
+                                 (|idx_error) || (|fault_now)));
   assign abort_run = !launch_clear_i && (kill_now || first_err_o != 0);
   assign core_rst_n = rst_n && core_run_en_i && !launch_clear_i && first_err_o == 0;
 

@@ -26,6 +26,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
   bar_router_rsp_t bar_router_rsp;
   logic [7:0] bar_warp_waiting_i, bar_warp_woke_i;
   logic expect_bar, mma_live_wr_overlap;
+  logic expect_memory, expect_fence, l1d_fence_req_ready, l1d_fence_done_i;
   logic win_cmd_valid, smem_fence_fire_o, l1d_fence_req_valid, memory_pending_o;
   win_active_t win_active_i;
   win_cmd_t win_cmd;
@@ -46,7 +47,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
     .tma_desc_i('0), .tma_issue_req_ready(1'b1), .tma_issue_req(), .tma_pending_lines_i('0),
     .tma_drained_i(1'b1), .bar_tx_bytes_i('0), .bar_valid_i('0), .bar_can_arrive_i('0),
     .bar_drained_i(1'b1), .smem_lsu_wr_drained_i(1'b1), .smem_drained_i(1'b1),
-    .l1d_fence_req_ready(1'b1), .l1d_fence_done_i('0), .*
+    .*
   );
 
   always_ff @(posedge clk) begin
@@ -74,7 +75,8 @@ module tb_v2_router import openbpu4_pkg::*; #(
     if (rst_n)
       assert (!(idx_probe_req || idx_probe_abort || idx_start_valid || idx_step1_reject_o ||
                 idx_pending_o || commit_req_valid || tma_desc_wr_valid || tma_issue_req_valid ||
-                (bar_router_req_valid !== expect_bar) || l1d_fence_req_valid || memory_pending_o));
+                (bar_router_req_valid !== expect_bar) || (l1d_fence_req_valid !== expect_fence) ||
+                (memory_pending_o !== expect_memory)));
   end
 
   function automatic custom2_req_t mma(input int fmt, n, layout = 0, base = 'h4000,
@@ -556,7 +558,53 @@ module tb_v2_router import openbpu4_pkg::*; #(
     tick();
   endtask
 
+  // Count FENCE.GMEM from the incoming offer through dispatch. A held
+  // response cannot reissue the fence, even when its warp has woken.
+  task automatic fence_drain;
+    custom2_req_t r;
+    r = {2'd1,3'd7,5'd4,8'hff,2'b11,64'd0,64'd0};
+    l1d_fence_req_ready = 0;
+    expect_memory = 1;
+    rsp_ready[3] = 0;
+    offer(r, 3);
+    repeat (2) begin
+      assert (!req_ready[3] && !rsp_valid[3]);
+      tick();
+    end
+    l1d_fence_req_ready = 1;
+    expect_fence = 1;
+    #1;
+    assert (rsp_valid[3] && rsp[3].park_warp && rsp[3].status == 0);
+    tick();
+    expect_memory = 0;
+    expect_fence = 0;
+    l1d_fence_req_ready = 0;
+    assert (warp_waiting_o[3] && !warp_woke_o[3] && rsp_valid[3]);
+    tick();
+    l1d_fence_done_i = 1;
+    #1;
+    assert (warp_woke_o[3] && !req_ready[3] && rsp_valid[3]);
+    tick();
+    l1d_fence_done_i = 0;
+    rsp_ready[3] = 1;
+    tick();
+    assert (req_ready[3] && !(|warp_waiting_o) && !rsp_valid[3]);
+    // A rejected offer also counts while pending but never reaches L1D.
+    l1d_fence_req_ready = 1;
+    expect_memory = 1;
+    r.rs1 = 1;
+    offer(r, 3);
+    assert (rsp_valid[3] && rsp[3].status == '1 && !rsp[3].park_warp);
+    tick();
+    expect_memory = 0;
+    tick();
+  endtask
+
   initial begin
+    expect_memory = 0;
+    expect_fence = 0;
+    l1d_fence_req_ready = 1;
+    l1d_fence_done_i = 0;
     req = '0;
     req_valid = 0;
     rsp_ready = '1;
@@ -582,6 +630,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
       check_vector();
       interlocks();
     end
+    fence_drain();
     assert (rsp_valid == 0 && req_ready == 8'hff && !vec_busy && !(|vec_slot_live));
     $display("PASS V2 router decisions=%0d vector_starts=%0d K32=%b direct=%b vector=%b",
              cases,vector_starts,ENABLE_K32,ENABLE_DIRECT,ENABLE_VEC);

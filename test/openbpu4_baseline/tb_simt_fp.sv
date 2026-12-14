@@ -39,7 +39,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     .lsu_gmem_store_inflight_o(), .lsu_smem_req_ready(1'b1), .lsu_gmem_req_ready(1'b1),
     .lsu_gmem_req(), .win_freg_rd_req_valid(1'b0), .win_freg_rd_req('0),
     .win_freg_rd_rsp_data(), .idle_o(), .fence_issue_o(), .amo_global_o(),
-    .amo_wid_o(), .amo_fn_o(), .amo_op_o(), .amo_result_i({8{64'hcafe}}), .lsu_idle_o(), .*
+    .amo_wid_o(), .amo_fn_o(), .amo_op_o(), .amo_result_i({8{64'hcafe}}), .lsu_idle_o(), .fault_now_o(), .*
   );
 
   int pos;
