@@ -9,7 +9,7 @@ from pathlib import Path
 from struct import unpack
 import tarfile
 
-from phases import require
+from phases import read, require, symbol_aliases
 from report import STATES, V2
 
 
@@ -21,6 +21,14 @@ def image(archive, label):
                if len(x := line.split()) == 3 and x[1] == 'T' and x[2].startswith('csa_')}
     # Derive PCs from real instructions. Cross-check disassembly against text.
     names = {v: k for k, v in symbols.items()}
+    # Identify the dynamic tile front end by encodings, not fixed offsets.
+    # Ignore the map subroutine while it runs for the next tile under QK.
+    for word, role in [(0x0272abdb, 'bind'), (0x000a6383, 'entry'),
+                       (0x000ae383, 'footer'), (0x0372cfdb, 'gather_wait')]:
+        pc, = (pc for pc in range(names['gather'], names['tile_ready'], 4)
+               if words[(pc-0x80000000)//4] == word)
+        require(pc not in symbols, role)
+        symbols[pc] = role
     start = names['softmax']
     ops = {}
     for line in member('kernel.dump').decode().splitlines():
@@ -96,6 +104,11 @@ def tile(rows, symbols, points):
                 if ev & (1 << 22):
                     cost['issuer_wb_stall'] += 1
             cost['window_active'] += ev >> 14 & 1
+            cost['tma_live'] += ev >> 13 & 1
+            cost['tma_wait'] += ev >> 28 & 1
+            cost['gmem_blocked_flag'] += ev >> 18 & 1
+            cost['smem_blocked_flag'] += ev >> 17 & 1
+            cost['D_ack'] += rows[t][8] >> 18 & 63
             while dot:
                 k = (dot & -dot).bit_length()-1
                 cost[flag_names[k]] += 1
@@ -116,6 +129,13 @@ def tile(rows, symbols, points):
     q = times['tile_ready'][0]
     join = times.get('qk_join', times['softmax'][1:])[0]
     portion('gather', 0, q)
+    require(len(times['entry']) == 64, 'gather count')
+    bind, entry, footer, wait = (times[k][0] for k in ('bind', 'entry', 'footer', 'gather_wait'))
+    portion('offsets', 0, bind)
+    portion('bind_and_setup', bind, entry)
+    portion('entries', entry, footer)
+    portion('footers', footer, wait)
+    portion('gather_join', wait, q)
     portion('QK0', q, times['softmax'][0])
     portion('QK1_tail', times['pv'][0], join)
     portion('QK1', times['softmax'][0], join)
@@ -138,23 +158,61 @@ def tile(rows, symbols, points):
         require(start < pack < finish <= release[8*b], 'first PACK completion')
         prep.append(finish-start)
     spans, position, last = [], 0, q
+    admissions = [t for t, (_, dot) in enumerate(events) if dot >> 16 & 1]
+    require(len(admissions) == 2*(128+28+8), 'missing command')
+    cmd = 0
     for name, count, fmt in [('QK0', 8192, 1), ('QK1', 8192, 1)] + [
             ('PV%d.%d' % (b, g), 1024 if g == 7 else 512, 1 if g == 7 else 2)
             for b in range(2) for g in range(8)]:
         chunk = beats[position:position+count]
         require(all(k == fmt for _, k in chunk), 'MMA format sequence')
         first, stop = chunk[0][0], chunk[-1][0]+1
+        accept = admissions[cmd]
+        cmd += count // (64 if name.startswith('QK') else 128)
+        require(accept < first, 'MMA accepted too late')
+        marker = times['qk'][int(name[-1])] if name.startswith('QK') else (
+            release[8*int(name[2])+int(name[-1])])
+        require(marker <= accept, 'admission before release')
+        # This classification charges one reason per *empty array* edge.
+        # Foreground labels are evidence of a condition, not causal latency.
+        gap = Counter()
+        for _, dot in events[last:first]:
+            if not (dot >> 10 & 1):
+                gap['not_executing'] += 1
+            elif dot & (7 << 11):
+                gap['missing_ABC'] += 1
+            elif dot >> 14 & 1:
+                gap['no_credit'] += 1
+            elif dot >> 9 & 1:
+                gap['guard'] += 1
+            else:
+                gap['other'] += 1
+        require(sum(gap.values()) == first-last, 'gap closure')
         spans.append(dict(name=name, active=count, start=first, end=stop, gap=first-last,
-                          internal=stop-first-count))
+                          internal=stop-first-count, release=marker, first_admission=accept,
+                          release_minus_previous_end=marker-last, release_to_admission=accept-marker,
+                          admission_to_beat=first-accept, gap_states=gap))
         position += count
         last = stop
     require(position == len(beats) and last == q + sum(
         x['gap'] + x['internal'] + x['active'] for x in spans), 'time closure')
+    # Mark vector issue to terminal event, inclusive. UPDATE includes
+    # prescale as the same opcode. All commands share one vector pipe.
+    vec = [(t, flag_names[k]) for t, (_, dot) in enumerate(events)
+           for k in (25, 26, 27) if dot >> k & 1]
+    require(len(vec) == len(readies) and cmd == len(admissions), 'command accounting')
+    commands = []
+    for (a, name), z in zip(vec, readies):
+        require(a <= z and (not commands or a >= commands[-1]['end']), 'vector overlap')
+        commands.append(dict(op=name, start=a, end=z+1, cycles=z+1-a,
+                             dot_work=sum(bool(dot & 3) for _, dot in events[a:z+1])))
     return dict(ticks=len(rows), first_prep_through_pack=prep, intervals=portions,
+                vectors=commands,
                 array=spans, after_last_beat=len(rows)-last, coverage=coverage)
 
 
 def samples(path, mode):
+    traces, _, _ = read(path/(mode+'.log'), symbol_aliases(path))
     current = None
     result = defaultdict(list)
     with tarfile.open(path/'programs.tgz', 'r:gz') as archive, gzip.open(path/(mode+'.txt.gz'), 'rt') as f:
@@ -165,6 +223,7 @@ def samples(path, mode):
             if current != launch:
                 if rows:
                     result[current].append(tile(rows, syms, points))
+                require(t == traces[launch][0][0, 'gather'][0].tick, 'wrong sample start')
                 syms, points = image(archive, launch)
                 current, prev, rows = launch, t-1, []
             require(t == prev+1, 'sample gap')
@@ -176,6 +235,13 @@ def samples(path, mode):
         result[current].append(tile(rows, syms, points))
     order = ('mixed', 'attendB') if mode == 'mixed' else ('nativeA', 'nativeB')
     require(tuple(result) == order and all(len(v) == 3 for v in result.values()), 'sample coverage')
+    for name, records in result.items():
+        # Guard the last tail as well. All beats can be present in a
+        # truncated file that ends before the next gather.
+        gathers = traces[name][0][0, 'gather']
+        for i, record in enumerate(records):
+            require(record['ticks'] == gathers[i+1].tick - gathers[i].tick,
+                    f'{name} tile {i} sample extent')
     return result
 
 

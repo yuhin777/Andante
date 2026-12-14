@@ -21,9 +21,12 @@ def analyze(folder):
     resource_floor = 4*8*32//2
     nominal = 96+144+96+160+100-32
     isolated = 632
+    first = p['launches']['nativeA']['cores'][0]['rows'][0]['cohorts'][0]['tiles'][0]
+    issuer_note = ('Issue PCs are on warp 0 for PV0 and warp 1 for PV1.'
+                   if 'qk_join' in first else 'Warp 1 starts are separate.')
     result = dict(active_beats_per_group=resource_floor, modeled_owner=nominal,
                   modeled_isolated=isolated, modeled_margin=isolated-nominal,
-                  measurement='Warp 0 release PC to next release PC. Warp 1 starts are separate. '
+                  measurement=f'Warp 0 release PC to next release PC. {issuer_note} '
                               'The markers precede acceptance and include waits. The interval from '
                               'release 6 to rotary release 7 includes prescale and a final wait. '
                               'The steady ordinary comparison uses only intervals 1 through 5. '

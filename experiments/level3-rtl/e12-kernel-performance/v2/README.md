@@ -54,7 +54,8 @@ launch. Native uses the resident selector at 24 Ki and the tiled selector
 for full CSA and dots3. Native score passes, compaction and Folded ID
 reloads all run inside the timed workload.
 
-For CSA, warp 0 controls DMA, softmax, vector correction and output. Warp 1
+In the reference CSA schedule, warp 0 controls DMA, softmax, vector correction
+and output. Warp 1
 issues matrix commands. The producer helper or Folded submission uses
 warp 2 when required. Two M8 batches reuse each of ten 64-token gathers
 per cohort. QK retains ordered BF16 feedback and token-specific scales.
@@ -73,6 +74,68 @@ FP32 LSE, poison and guards. The dense comparison is a separate numerical
 check. For a CPU-only witness build `fixture.cpp` with `-std=c++17 -O3
 -ffp-contract=off -DHISTORY=24576 -DHEAD_BATCHES=2 -DTIES=1 -DSINK_ONLY=1`
 and run `fixture selftest . 24576`.
+
+## Experimental CSA schedules
+
+`CSA_SCHEDULE` selects an assembly schedule for all five CSA consumer images.
+The default `reference` follows the published protocol. The alternatives
+change software ownership or timing. They do not select different hardware.
+The BF16 diagnostic accepts only the default.
+
+| Option | Change relative to the reference |
+| --- | --- |
+| `exp8` | Interleave eight independent mass exponentials. Preserve the clamp, per-element RNE operations, fused Horner order and reduction tree. Save max and alpha as exact bits. |
+| `map` | Compute only the following tile's offsets after the gather fence, in the current offset table. Never cross a cohort or overwrite current payloads, footers or IDs. |
+| `overlap` | Warp 1 computes the second softmax while warp 0 issues PV0 directly. Warp 1 still issues QK and PV1. |
+| `combined` | Enable all three changes. |
+
+In the split schedule, slot 8 advances three times per tile. Its old parities
+are p, 1−p and p. Warp 0 publishes the gathered tile. Seeing QK0 done on
+slot 9 proves the issuer observed it. Warp 0 publishes the first batch's
+completed masses and preparation. Warp 1 waits for QK1 on slot 10 and
+that second event on slot 8 before using its own registers, state and
+scratch group 3. It fences and signals the third event. Warp 0 observes
+this before preparing PV1, hence also before publishing the next tile.
+The next old parity is 1−p. Both warps wait independently on slot 10.
+PV0 needs only batch 0 data and can start after this join.
+
+Warp 0 pre-packs groups 0 and 1 under QK1. Only the coefficients for group 2
+can be started at that point. Group 2 waits for done0 and UPDATE0 to free
+the even A, D and sigma slots. All PV commits still use 3 and 15, with
+four flips per slot per batch. Ready slots 11 and 13 are needed only for
+PV1. The issuer consumes every event before reuse. Warp 0 retains vector
+operations, all DMA and all output. The final raw row lifetime still
+extends through both PV batches. On malformed input, an offset check can
+trap one tile earlier. Floating-point sticky flags may move to the peer.
+The numerical contract for valid workloads concerns the ordered results.
+
+Use Python 3.10 or newer for the optional trace reducers. Set
+`OB4_SCHEDULE_TRACE=1` during replay to save a passive cycle sample for
+core 0 on the first three tiles of every consumer launch. Leave the
+variable unset to disable sampling. Match the simulator binary within
+each arm, the service, the workload, the checker and the frozen inputs.
+Reusing the same two simulators with separate linked program directories
+avoids build differences. The checker for the split schedule is
+[check_schedule.py](../../../../test/openbpu4_v2/kernel/check_schedule.py).
+It checks descriptors and ownership at linked instruction addresses.
+It cannot establish dynamic progress or arithmetic equivalence.
+
+```sh
+# Use distinct run folders. Each paired evidence folder must contain
+# the validated results produced by run.sh or the equivalent replay.
+python3 -B "$v2/schedule_sample.py" combined/evidence
+python3 -B "$v2/schedule_compare.py" reference/evidence combined/evidence
+python3 -B "$v2/schedule_baseline.py" "$absolute_e12_results_root"
+```
+
+`schedule_baseline.py` checks the archived CSA pairs and nominal model.
+`schedule_compare.py` rejects differing simulators, inputs and raw stream
+hashes within each arm. A single-option diagnostic may supply only
+the Andante arm. Use elapsed ticks and disjoint tile cuts to measure gains.
+`schedule_sample.py` checks exact PC words for the softmax boundaries.
+It separates actual array beats from software PCs and vector command
+edges. Its gap state labels describe conditions seen on an empty edge.
+They cannot prove how many clocks would disappear if a resource changed.
 
 ## Timing and evidence
 
