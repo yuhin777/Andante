@@ -22,8 +22,13 @@ module tb_v2_router import openbpu4_pkg::*; #(
   logic [1:0][2:0] vec_slot_wid;
   logic idx_busy_i, idx_probe_req, idx_probe_abort, idx_pending_o, idx_step1_reject_o, idx_start_valid;
   logic commit_req_valid, tma_desc_wr_valid, tma_issue_req_valid, bar_router_req_valid;
+  bar_router_req_t bar_router_req;
+  bar_router_rsp_t bar_router_rsp;
+  logic [7:0] bar_warp_waiting_i, bar_warp_woke_i;
+  logic expect_bar, mma_live_wr_overlap;
   logic win_cmd_valid, smem_fence_fire_o, l1d_fence_req_valid, memory_pending_o;
   win_active_t win_active_i;
+  win_cmd_t win_cmd;
   logic win_cmd_ready;
   int cases, vector_starts;
 
@@ -35,12 +40,11 @@ module tb_v2_router import openbpu4_pkg::*; #(
     .fold_next_i('0), .idx_probe_done('0), .idx_probe_ok('0), .idx_drained_i(!idx_busy_i),
     .dot_empty_i(1'b1), .idx_claimable_i('0), .bar_parity_i('0), .idx_locked_i('0), .idx_start(),
     .win_qry_rg(), .win_qry_col(), .win_qry_is_ld16(), .mma_live_rd_overlap('0),
-    .mma_live_wr_overlap('0), .mma_any_live_i('0), .commit_req_ready(1'b1),
+    .mma_any_live_i('0), .commit_req_ready(1'b1),
     .commit_req(), .commit_any_live_i('0), .tmem_drained_i(1'b1),
-    .win_cmd(), .win_drained_i(win_cmd_ready), .tma_desc_wr(), .tma_desc_valid_i('0),
+    .win_drained_i(win_cmd_ready), .tma_desc_wr(), .tma_desc_valid_i('0),
     .tma_desc_i('0), .tma_issue_req_ready(1'b1), .tma_issue_req(), .tma_pending_lines_i('0),
-    .tma_drained_i(1'b1), .bar_router_req(), .bar_router_rsp('0), .bar_tx_bytes_i('0),
-    .bar_valid_i('0), .bar_can_arrive_i('0), .bar_warp_waiting_i('0), .bar_warp_woke_i('0),
+    .tma_drained_i(1'b1), .bar_tx_bytes_i('0), .bar_valid_i('0), .bar_can_arrive_i('0),
     .bar_drained_i(1'b1), .smem_lsu_wr_drained_i(1'b1), .smem_drained_i(1'b1),
     .l1d_fence_req_ready(1'b1), .l1d_fence_done_i('0), .*
   );
@@ -70,7 +74,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
     if (rst_n)
       assert (!(idx_probe_req || idx_probe_abort || idx_start_valid || idx_step1_reject_o ||
                 idx_pending_o || commit_req_valid || tma_desc_wr_valid || tma_issue_req_valid ||
-                bar_router_req_valid || l1d_fence_req_valid || memory_pending_o));
+                (bar_router_req_valid !== expect_bar) || l1d_fence_req_valid || memory_pending_o));
   end
 
   function automatic custom2_req_t mma(input int fmt, n, layout = 0, base = 'h4000,
@@ -152,6 +156,98 @@ module tb_v2_router import openbpu4_pkg::*; #(
     offer(r,w);
     check_decision(w,ok);
     if (ok && r.funct7_lo == 3) complete_vec();
+  endtask
+
+  function automatic custom2_req_t barrier(input logic [2:0] op, input logic [4:0] rd,
+                                            input logic [3:0] slot, input logic [63:0] arg);
+    return {2'd1,op,rd,8'hff,2'b11,60'd0,slot,arg};
+  endfunction
+
+  // W2's first reply stays backpressured through every subsequent decision.
+  // Poison the peer response on other grants. Its request payload is a don't-care
+  // until valid, even when the next legal barrier has already been selected.
+  task automatic check_contender(input logic [2:0] w, input bit fire,
+                                 input logic [31:0] status, input bit park = 0);
+    custom2_req_t r;
+    logic window, vector;
+    r = req[w];
+    window = r.funct7_lo == 0;
+    vector = r.funct7_lo == 3;
+    expect_bar = fire;
+    bar_router_rsp = fire ? {1'b1,park,status} : {2'b11,32'hbad0_cafe};
+    #1;
+    assert (rsp_valid === (8'h04 | (8'd1 << w)) && !req_ready[2] &&
+            rsp[2] === {3'd2,5'd12,2'b01,32'd1} &&
+            rsp[w] === {w,r.rd,window,park || vector,status})
+      else $fatal(1, "barrier arbitration W%0d replies=%h W2=%h winner=%h",w,rsp_valid,rsp[2],rsp[w]);
+    assert (warp_waiting_o == (bar_warp_waiting_i | (vec_busy ? 8'h02 : 8'h00)) &&
+            warp_woke_o == bar_warp_woke_i);
+    assert (!mma_cmd_valid && !mma_valid_set_en && win_cmd_valid == window &&
+            vec_cmd_valid == vector && bar_router_req_valid == fire);
+    if (bar_router_req_valid)
+      assert (bar_router_req === {r.funct3,w,r.rs1[3:0],r.rs2[23:0]});
+    if (window)
+      assert (win_cmd_ready && win_cmd == {w,r.rd,1'b0,r.funct3[0],r.rs1[17:16],r.rs1[8:0]});
+    if (vector)
+      assert (vec_cmd_ready && vec_cmd == {w,r.rd,r.funct3,r.rs1[10:0],r.rs1[21:11],r.rs1[32:22],
+                                           r.rs2[15:0],r.rs2[18:16],r.rs2[19],r.rs2[20],r.rs2[63:32]});
+    cases++;
+    tick();
+    expect_bar = 0;
+  endtask
+
+  task automatic barrier_contention;
+    // Set the main cursor to W1. Its blocked probe rotates to W4 even
+    // though a barrier wins the main grant and parks on slot 11.
+    send(mma(0,1),1,0);
+    req[0] = barrier(4,10,5,2);               // Invalid Wait phase.
+    req[1] = ENABLE_VEC ? vec(2,64,128,384,'hfa00) :
+                         {2'd0,3'd7,5'd11,8'hff,2'b11,64'h2_0080,64'd0};
+    req[2] = barrier(4,12,11,1);
+    req[3] = barrier(0,13,1,0);               // Zero Init count.
+    req[4] = {2'd0,3'd6,5'd14,8'hff,2'b11,64'h1_0100,64'd0};
+    req[5] = barrier(0,15,4,255);
+    req[6] = barrier(2,16,7,64'h100_0000);    // Arrive overflow before truncation.
+    req[7] = barrier(2,17,11,0);
+    vec_hazard = ENABLE_VEC;
+    mma_live_wr_overlap = !ENABLE_VEC;
+    rsp_ready[2] = 0;
+    assert (req_ready == '1);
+    req_valid = '1;
+    tick();
+    req_valid = '0;
+    check_contender(2,1,1,1);
+    bar_warp_waiting_i = 8'h04;
+    vec_hazard = 0;
+    mma_live_wr_overlap = 0;
+    // W4 keeps the probe across the static reject, then beats a legal Init.
+    check_contender(3,0,'1);
+    check_contender(4,0,0);
+    // Refill lower-numbered ports. W7's Arrive must still beat W3 and W4
+    // in round-robin order, even with the malformed W6 ahead of it.
+    assert (req_ready[3] && req_ready[4]);
+    req[3] = barrier(1,23,4,64'hdb_7788);
+    req[4] = barrier(3,24,4,1);
+    req_valid = 8'h18;
+    check_contender(5,1,0);
+    req_valid = '0;
+    check_contender(6,0,'1);
+    bar_warp_woke_i = 8'h04;
+    check_contender(7,1,1);
+    bar_warp_woke_i = 0;
+    bar_warp_waiting_i = 0;
+
+    // After wrap W1 dispatches once before either younger barrier.
+    check_contender(0,0,'1);
+    check_contender(1,0,0);
+    check_contender(3,1,0);
+    check_contender(4,1,1);
+    assert (rsp_valid == 8'h04 && rsp[2] == {3'd2,5'd12,2'b01,32'd1} &&
+            !bar_router_req_valid && !win_cmd_valid && !vec_cmd_valid);
+    rsp_ready = '1;
+    tick();
+    assert (rsp_valid == 0 && req_ready == '1);
+    if (ENABLE_VEC) complete_vec();
   endtask
 
   task automatic check_mma;
@@ -466,6 +562,11 @@ module tb_v2_router import openbpu4_pkg::*; #(
     rsp_ready = '1;
     valid_map_i = '1;
     win_active_i = '0;
+    mma_live_wr_overlap = 0;
+    expect_bar = 0;
+    bar_router_rsp = '0;
+    bar_warp_waiting_i = 0;
+    bar_warp_woke_i = 0;
     idx_busy_i = 1;
     vec_done = 0;
     vec_hazard = 0;
@@ -475,6 +576,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
     cases = 0;
     repeat (2) tick();
     rst_n = 1;
+    barrier_contention();
     check_mma();
     if (ENABLE_VEC) begin
       check_vector();

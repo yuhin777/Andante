@@ -96,7 +96,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   logic [7:0] drain_active, drain_woke, early_ok, dynamic_ok, is_window;
   logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
   logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
-  custom2_req_t desc_pick;
+  logic [7:0] bar_candidates, bar_grant;
+  custom2_req_t desc_pick, bar_pick;
   logic desc_ok, probe_read_ok;
   logic [7:0][3:0] opcode;
   mma_cmd_t [7:0] decoded;
@@ -357,6 +358,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     assign opcode[w] = {req_q[w].funct7_lo[0], req_q[w].funct3};
     assign decoded[w] = decode_mma(3'(w), req_q[w]);
     assign early_ok[w] = !non_native[w] && !is_vec[w] && legal_early(opcode[w], req_q[w], decoded[w]);
+    assign bar_candidates[w] = candidate[w] && early_ok[w] &&
+                               opcode[w] >= Init && opcode[w] <= PhaseWait;
     assign desc_candidates[w] = candidate[w] && !non_native[w] && opcode[w] == Desc;
     assign mma_hazard[w] = window_hazard(decoded[w], win_active_i) ||
                            (vec_busy && vector_hazard(decoded[w],vec_active));
@@ -507,8 +510,15 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign tma_issue_req = {picked_desc.global_base + picked_offset[63:0],
                           picked.rs1[15:7], picked_desc.tile_lines,
                           picked.rs1[23], picked.rs1[22:19]};
-  assign bar_router_req_valid = accepted && cmd >= Init && cmd <= PhaseWait;
-  assign bar_router_req = {picked.funct3, winner, picked.rs1[3:0], picked.rs2[23:0]};
+  // Every statically legal barrier competes without a capacity or hazard
+  // test. A window probe can delay the first barrier in RR order, but it
+  // cannot select a different one. Present its payload ahead of the main
+  // grant so the barrier can check the old slot and compute credit early.
+  assign bar_grant = rr_grant(bar_candidates, rr_q);
+  assign bar_pick = select_req(bar_grant, req_q);
+  assign bar_router_req = {bar_pick.funct3, grant_id(bar_grant),
+                           bar_pick.rs1[3:0], bar_pick.rs2[23:0]};
+  assign bar_router_req_valid = |(grant & bar_candidates);
   assign smem_fence_fire_o = accepted && cmd == FenceSmem;
   assign l1d_fence_req_valid = accepted && cmd == FenceGmem;
 
@@ -607,6 +617,14 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   end
 
 `ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n) begin
+    assert (!(|(bar_candidates & ~eligible)));
+    assert (bar_router_req_valid == (accepted && cmd >= Init && cmd <= PhaseWait));
+    if (bar_router_req_valid) begin
+      assert (bar_grant == grant);
+      assert (bar_router_req == {picked.funct3, winner, picked.rs1[3:0], picked.rs2[23:0]});
+    end
+  end
   assert property (@(posedge clk) disable iff (!rst_n)
                    vec_cmd_valid |-> !accepted && !idx_probe_req && !idx_start_valid &&
                    !win_cmd_valid && !mma_cmd_valid && decision_park);
