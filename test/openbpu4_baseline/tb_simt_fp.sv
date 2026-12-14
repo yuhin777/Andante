@@ -371,7 +371,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     // complete while paused. Release exactly one FP latency before DIV.
     do @(negedge clk); while (!(dut.exec_q && dut.wid == 1 && dut.rd == 16));
     pause_i = 1;
-    while (int'(dut.divider.steps_q) > latency+1) @(negedge clk);
+    while (int'(dut.gen_div.divider.steps_q) > latency+1) @(negedge clk);
     pause_i = 0;
     while (!dut.div_done) @(negedge clk);
     assert (dut.fp_x_req && dut.div_x_req && (dut.fp_accept != dut.div_accept))

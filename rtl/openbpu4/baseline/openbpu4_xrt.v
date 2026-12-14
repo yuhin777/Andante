@@ -1,6 +1,7 @@
 // Plain Verilog boundary for Vivado IP packager. All architectural state
 // resides in the same two-core wrapper used by the RTL regression.
-module openbpu4_xrt #(parameter ENABLE_K32 = 1'b0,
+module openbpu4_xrt #(parameter ATTENTION_ONLY = 1'b0,
+  parameter ENABLE_K32 = 1'b0,
   parameter ENABLE_DIRECT = 1'b0,
   parameter ENABLE_VEC = 1'b0,
   parameter ENABLE_FOLD = 1'b0, parameter ENABLE_IDX = 1'b0) (
@@ -53,7 +54,7 @@ module openbpu4_xrt #(parameter ENABLE_K32 = 1'b0,
   input wire [3:0] m_axi_gmem_bid,
   input wire [1:0] m_axi_gmem_bresp
 );
-  openbpu4_u250_wrapper #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) kernel (
+  openbpu4_u250_wrapper #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) kernel (
     .clk(ap_clk),
     .rst_n(ap_rst_n),
     .s_axi_control_awvalid(s_axi_control_awvalid),

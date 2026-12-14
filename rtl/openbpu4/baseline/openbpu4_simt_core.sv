@@ -5,6 +5,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0,
+  parameter bit ATTENTION_ONLY = 1'b0,
   parameter bit SHARE_PES = 1'b0,
   // Only the isolated capacity sweep overrides the production eight slots.
   parameter int unsigned FP_TAG_BITS = 3
@@ -154,26 +155,35 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign pc = pc_q[wid];
   assign mask = mask_q[wid];
 
+  // The paired attention ABI admits up to four warp IDs. Keep external
+  // transaction tags unchanged, and reject larger launches before activation.
+  localparam int unsigned RF_W = ATTENTION_ONLY ? 7 : 8;
+  localparam int unsigned F_W = ATTENTION_ONLY ? 32 : 64;
+  typedef logic [RF_W-1:0] rf_addr_t;
+  function automatic logic [63:0] boxed(input logic [F_W-1:0] value);
+    return {{(64-F_W){1'b1}}, value};
+  endfunction
+
   for (genvar l = 0; l < 8; ++l) begin : gen_rf
-    (* ram_style = "distributed" *) logic [63:0] x_mem [0:255];
-    (* ram_style = "distributed" *) logic [63:0] f_mem [0:255];
+    (* ram_style = "distributed" *) logic [63:0] x_mem [0:(1<<RF_W)-1];
+    (* ram_style = "distributed" *) logic [F_W-1:0] f_mem [0:(1<<RF_W)-1];
     logic [31:0] win_rd_q;
 
-    assign a[l] = (rs1 == 5'd0) ? 64'd0 : x_mem[{wid, rs1}];
-    assign b[l] = (rs2 == 5'd0) ? 64'd0 : x_mem[{wid, rs2}];
-    assign fa[l] = f_mem[{wid, rs1}];
-    assign fb[l] = f_mem[{wid, rs2}];
-    assign fc[l] = f_mem[{wid, rs3}];
+    assign a[l] = (rs1 == 5'd0) ? 64'd0 : x_mem[rf_addr_t'({wid, rs1})];
+    assign b[l] = (rs2 == 5'd0) ? 64'd0 : x_mem[rf_addr_t'({wid, rs2})];
+    assign fa[l] = boxed(f_mem[rf_addr_t'({wid, rs1})]);
+    assign fb[l] = boxed(f_mem[rf_addr_t'({wid, rs2})]);
+    assign fc[l] = boxed(f_mem[rf_addr_t'({wid, rs3})]);
 
     always_ff @(posedge clk) begin
       if (x_we && x_wmask[l] && (x_waddr[4:0] != 5'd0)) begin
-        x_mem[x_waddr] <= x_wdata[l];
+        x_mem[rf_addr_t'(x_waddr)] <= x_wdata[l];
       end
     end
 
     always_ff @(posedge clk) begin
       if (f_we && f_wmask[l]) begin
-        f_mem[f_waddr] <= f_wdata[l];
+        f_mem[rf_addr_t'(f_waddr)] <= f_wdata[l][F_W-1:0];
       end
     end
 
@@ -181,7 +191,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       if (!rst_n) begin
         win_rd_q <= 32'd0;
       end else if (win_freg_rd_req_valid) begin
-        win_rd_q <= f_mem[{win_freg_rd_req.wid, 1'b0, win_freg_rd_req.freg_idx}][31:0];
+        win_rd_q <= f_mem[rf_addr_t'({win_freg_rd_req.wid, 1'b0, win_freg_rd_req.freg_idx})][31:0];
       end
     end
 
@@ -232,18 +242,24 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
 
   for (genvar i = 0; i < 8; ++i) begin : gen_alu
     assign words[i] = a[i][31:0];
-    openbpu4_int_lane #(.LANE(i)) lane (
+    openbpu4_int_lane #(.LANE(i), .LOW_MUL_ONLY(ATTENTION_ONLY)) lane (
       .clk, .mul_start_i(mul_start), .mul_result_o(mul_result[i]),
       .instr_i(insn), .a_i(a[i]), .b_i(b[i]), .words_i(words), .mask_i(mask),
       .result_o(alu[i]), .take_o(take[i])
     );
   end
-  openbpu4_divider divider (
-    .clk, .rst_n, .start_i(div_start), .accept_i(div_accept),
-    .word_i(opcode[3]), .signed_i(!fn[0]),
-    .rem_i(fn[1]), .a_i(a), .b_i(b), .busy_o(div_busy), .done_o(div_done),
-    .result_o(div_result)
-  );
+  if (ATTENTION_ONLY) begin : gen_no_div
+    assign div_done = 1'b0;
+    assign div_busy = 1'b0;
+    assign div_result = '0;
+  end else begin : gen_div
+    openbpu4_divider divider (
+      .clk, .rst_n, .start_i(div_start), .accept_i(div_accept),
+      .word_i(opcode[3]), .signed_i(!fn[0]),
+      .rem_i(fn[1]), .a_i(a), .b_i(b), .busy_o(div_busy), .done_o(div_done),
+      .result_o(div_result)
+    );
+  end
   openbpu4_simt_fpu #(.TAG_BITS(FP_TAG_BITS), .SHARE_PES(SHARE_PES)) fpu (
     .clk, .rst_n, .start_i(fp_start), .accept_i(fp_accept),
     .instr_i(insn), .wid_i(wid), .frm_i(fcsr_q[wid][7:5]),
@@ -281,13 +297,13 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   // Every memory instruction is validated as a vector before issue. Store
   // acceptance and data return are tracked separately for the two apertures.
   assign mem_fp = opcode == 7'h07 || opcode == 7'h27;
-  assign atomic = opcode == 7'h2f;
+  assign atomic = !ATTENTION_ONLY && opcode == 7'h2f;
   assign mem = opcode == 7'h03 || opcode == 7'h23 || mem_fp || atomic;
   openbpu4_lsu_decode decode_addr (
     .instr_i(insn), .mask_i(mask), .base_i(a), .data_i(mem_fp ? fb : b), .ddr_bytes_i,
     .mem_o(op), .global_o(global_addr), .error_o(mem_error), .bad_addr_o(bad_addr)
   );
-  assign fence_issue_o = !cmd_hold_q && issue && opcode == 7'h0f && |mask;
+  assign fence_issue_o = !ATTENTION_ONLY && !cmd_hold_q && issue && opcode == 7'h0f && |mask;
   assign amo_issue_o = !cmd_hold_q && issue && atomic && |mask;
   assign amo_global_o = global_addr;
   assign amo_op_o = op;
@@ -356,7 +372,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign fp_csr = is_csr && csr inside {12'h001, 12'h002, 12'h003, 12'h300};
   assign is_fp = opcode inside {7'h43, 7'h47, 7'h4b, 7'h4f, 7'h53};
   assign is_mul = opcode inside {7'h33, 7'h3b} && funct7 == 1 && !fn[2];
-  assign is_div = opcode inside {7'h33, 7'h3b} && funct7 == 1 && fn[2];
+  assign is_div = !ATTENTION_ONLY && opcode inside {7'h33, 7'h3b} && funct7 == 1 && fn[2];
   assign command = {insn[26:25], fn, rd, mask, a == {8{a[0]}}, b == {8{b[0]}}, a[0], b[0]};
   assign reads_a = is_fp ? src_int : (is_csr ? !fn[2] :
                    !(opcode inside {7'h37, 7'h17, 7'h6f, 7'h0f}));
@@ -435,6 +451,17 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       7'h5b: legal = is_cmd || (funct7 == 2 && !fn[2]);
       default: legal = is_fp && fp_legal;
     endcase
+    if (ATTENTION_ONLY) begin
+      if (opcode inside {7'h0f, 7'h2f}) legal = 1'b0;
+      if (opcode inside {7'h33, 7'h3b} && funct7 == 1)
+        legal = opcode == 7'h33 && fn == 0;
+      if (mem_fp && fn != 2) legal = 1'b0;
+      // FCVT.S.D also reads a double even though fmt denotes single.
+      if (is_fp && (insn[25] || (opcode == 7'h53 && insn[31:27] == 5'h08)))
+        legal = 1'b0;
+      if (start_warp && !cta_q && !operand_hazard && (!command.rs1_uniform || a[0] > 4))
+        legal = 1'b0;
+    end
   end
 
   // Abort needs presence on this edge. Selecting the first failing lane
@@ -466,7 +493,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign sm_wb_valid = |sm_dst.mask;
   assign gm_wb_valid = |gm_dst.mask;
 
-  assign amo_req = amo_done_i && (amo_dst_q.rd != 5'd0) && (|amo_dst_q.mask);
+  assign amo_req = !ATTENTION_ONLY && amo_done_i && (amo_dst_q.rd != 5'd0) && (|amo_dst_q.mask);
   assign async_req = async_ireg_wr_valid && (async_ireg_wr.rd != 5'd0) &&
                      (|async_ireg_wr.lane_mask);
   assign sm_x_req = sm_wb_valid && !sm_dst.fp && (sm_dst.rd != 5'd0);
@@ -703,7 +730,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
           endcase
           if (csr <= 3) fs_q[wid] <= 2'b11;
         end
-        if (!cmd_hold_q && start_warp && !cta_q && command.rs1_uniform && a[0] <= 8) begin
+        if (!cmd_hold_q && start_warp && !cta_q && command.rs1_uniform && a[0] <= (ATTENTION_ONLY ? 64'd4 : 64'd8)) begin
           cta_q <= 1'b1;
           for (int w = 0; w < 8; ++w) begin
             active_q[w] <= w == 0 || 64'(w) < a[0];
@@ -791,6 +818,16 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     if (mul_valid_q) assert (!(exec_q && wid == mul_dst_q.wid) && !mul_start && mul_dst_q.rd != 0);
     if (issue || fault_now_o || |req_valid) assert (exec_q && slot_pc_q == pc[14:2]);
     if (retry_x_q) assert (exec_q && writes_x_1cyc);
+    if (ATTENTION_ONLY) begin
+      assert (active_q[7:4] == 0 && !amo_issue_o && !fence_issue_o && !div_start);
+      if (x_we) assert (!x_waddr[7]);
+      if (f_we) begin
+        assert (!f_waddr[7]);
+        for (int l = 0; l < 8; l++)
+          if (f_wmask[l]) assert (&f_wdata[l][63:32]);
+      end
+      if (win_freg_rd_req_valid) assert (!win_freg_rd_req.wid[2]);
+    end
     if (cancel_i) assert (!x_we && !f_we);
     assert ($onehot0({amo_x_grant, mul_grant, async_x_grant, sm_x_grant, gm_x_grant,
                       div_x_grant, fp_x_grant, retire_x_grant_any, issue && writes_x_1cyc}));

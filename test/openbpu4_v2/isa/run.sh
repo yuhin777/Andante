@@ -29,13 +29,15 @@ case ${1:-all} in
     router) router router ;;
     disabled) router disabled "-GENABLE_K32=1'b0" "-GENABLE_DIRECT=1'b0" "-GENABLE_VEC=1'b0" ;;
     simt) simt simt ;;
+    attention) simt attention "-GATTENTION_ONLY=1'b1" ;;
     simt-disabled) simt simt-disabled "-GENABLE_VEC=1'b0" "-GENABLE_FOLD=1'b0" ;;
     all)
         barrier
         router router
         router disabled "-GENABLE_K32=1'b0" "-GENABLE_DIRECT=1'b0" "-GENABLE_VEC=1'b0"
         simt simt
+        simt attention "-GATTENTION_ONLY=1'b1"
         simt simt-disabled "-GENABLE_VEC=1'b0" "-GENABLE_FOLD=1'b0"
         ;;
-    *) echo "usage: run.sh [barrier|router|disabled|simt|simt-disabled|all]" >&2; exit 2 ;;
+    *) echo "usage: run.sh [barrier|router|disabled|simt|attention|simt-disabled|all]" >&2; exit 2 ;;
 esac

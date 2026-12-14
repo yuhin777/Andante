@@ -2,6 +2,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
   parameter int unsigned NUM_CORES = 2,
   parameter int unsigned DOT_P = 4,
+  parameter bit ATTENTION_ONLY = 1'b0,
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_VEC = 1'b0,
@@ -148,7 +149,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .wdata_i(iram_preload_wdata_i), .fetch_i(fetch), .instr_o(instr)
   );
 
-  openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC),
+  openbpu4_simt_core #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_VEC(ENABLE_VEC),
     .HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD), .SHARE_PES(DOT_P == 2)
   ) u_simt_core (
     .clk,
@@ -324,75 +325,96 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     end
   end
 
-  // The scheduler stops at an atomic instruction. Drain both ordinary ports,
-  // invalidate stale private copies, then use the existing lane replay paths.
-  logic global_q, started_q, finished_q, amo_busy;
-  logic [2:0] wid_q;
-  logic [4:0] fn_q;
-  lsu_gmem_req_t op_q, atomic_req;
-  lsu_smem_req_t atomic_smem;
-  logic atomic_valid, atomic_ready, atomic_rsp_ready;
-  wire run_amo = grant_i && !started_q;
-  wire normal_local_write = simt_lsu_smem_req_valid && simt_lsu_smem_req_ready &&
-                            simt_lsu_smem_req.is_write;
-  wire normal_global_write = simt_lsu_gmem_req_valid && simt_lsu_gmem_req_ready &&
-                             simt_lsu_gmem_req.is_write;
   assign global_store_o = lsu_gmem_req_valid && lsu_gmem_req_ready && lsu_gmem_req.is_write;
-  assign release_o = grant_i && finished_q && l1d_drained_o && memory_idle;
-  always_ff @(posedge clk) begin
-    if (!rst_n || release_o) begin
-      lock_req_o <= 1'b0;
-      started_q <= 1'b0;
-      finished_q <= 1'b0;
-    end else begin
-      if (amo_issue) begin
-        lock_req_o <= 1'b1;
-        global_q <= amo_global;
-        wid_q <= amo_wid;
-        fn_q <= amo_fn;
-        op_q <= amo_op;
+  logic amo_busy;
+  if (ATTENTION_ONLY) begin : gen_plain_lsu
+    assign lock_req_o = 1'b0;
+    assign release_o = 1'b0;
+    assign amo_busy = 1'b0;
+    assign amo_done = 1'b0;
+    assign amo_result = '0;
+    assign lsu_smem_req_valid = simt_lsu_smem_req_valid;
+    assign lsu_smem_req = simt_lsu_smem_req;
+    assign simt_lsu_smem_req_ready = lsu_smem_req_ready;
+    assign simt_lsu_smem_rsp = lsu_smem_rsp;
+    assign simt_lsu_smem_rsp_valid = lsu_smem_rsp_valid;
+    assign lsu_smem_rsp_ready = simt_lsu_smem_rsp_ready;
+    assign lsu_gmem_req_valid = simt_lsu_gmem_req_valid;
+    assign lsu_gmem_req = simt_lsu_gmem_req;
+    assign simt_lsu_gmem_req_ready = lsu_gmem_req_ready;
+    assign simt_lsu_gmem_rsp = lsu_gmem_rsp;
+    assign simt_lsu_gmem_rsp_valid = lsu_gmem_rsp_valid;
+    assign lsu_gmem_rsp_ready = simt_lsu_gmem_rsp_ready;
+  end else begin : gen_atomic
+    // The scheduler stops at an atomic instruction. Drain both ordinary ports,
+    // invalidate stale private copies, then use the existing lane replay paths.
+    logic global_q, started_q, finished_q;
+    logic [2:0] wid_q;
+    logic [4:0] fn_q;
+    lsu_gmem_req_t op_q, atomic_req;
+    lsu_smem_req_t atomic_smem;
+    logic atomic_valid, atomic_ready, atomic_rsp_ready;
+    wire run_amo = grant_i && !started_q;
+    wire normal_local_write = simt_lsu_smem_req_valid && simt_lsu_smem_req_ready &&
+                              simt_lsu_smem_req.is_write;
+    wire normal_global_write = simt_lsu_gmem_req_valid && simt_lsu_gmem_req_ready &&
+                               simt_lsu_gmem_req.is_write;
+    assign release_o = grant_i && finished_q && l1d_drained_o && memory_idle;
+    always_ff @(posedge clk) begin
+      if (!rst_n || release_o) begin
+        lock_req_o <= 1'b0;
+        started_q <= 1'b0;
+        finished_q <= 1'b0;
+      end else begin
+        if (amo_issue) begin
+          lock_req_o <= 1'b1;
+          global_q <= amo_global;
+          wid_q <= amo_wid;
+          fn_q <= amo_fn;
+          op_q <= amo_op;
+        end
+        if (run_amo) started_q <= 1'b1;
+        if (amo_done) finished_q <= 1'b1;
       end
-      if (run_amo) started_q <= 1'b1;
-      if (amo_done) finished_q <= 1'b1;
     end
+    // The drain and flush sequence separates a normal store from the next SC.
+    // Register invalidations to keep the cache ready path out of the AMO ALU.
+    logic invalidate_global_q, invalidate_local_q;
+    always_ff @(posedge clk) begin
+      invalidate_global_q <= rst_n && (foreign_store_i || normal_global_write);
+      invalidate_local_q <= rst_n && (normal_local_write || tma_store || idx_store);
+    end
+    openbpu4_amo u_amo (
+      .clk, .rst_n, .cta_clear(cta_close_ack), .start_i(run_amo), .global_i(global_q),
+      .wid_i(wid_q), .funct5_i(fn_q), .op_i(op_q),
+      .invalidate_global_i(invalidate_global_q),
+      .invalidate_local_i(invalidate_local_q),
+      .busy_o(amo_busy), .done_o(amo_done), .result_o(amo_result),
+      .req_valid(atomic_valid), .req_ready(atomic_ready), .req(atomic_req),
+      .rsp_valid(grant_i && (global_q ? lsu_gmem_rsp_valid : lsu_smem_rsp_valid)),
+      .rsp_ready(atomic_rsp_ready), .rsp(global_q ? lsu_gmem_rsp : lsu_smem_rsp)
+    );
+    assign atomic_smem.is_write = atomic_req.is_write;
+    assign atomic_smem.lane_mask = atomic_req.lane_mask;
+    assign atomic_smem.size = atomic_req.size;
+    assign atomic_smem.wdata = atomic_req.wdata;
+    for (genvar i = 0; i < 8; ++i) begin : gen_atomic_offset
+      assign atomic_smem.addr[i] = atomic_req.addr[i][15:0];
+    end
+    assign atomic_ready = grant_i && (global_q ? lsu_gmem_req_ready : lsu_smem_req_ready);
+    assign lsu_smem_req_valid = grant_i ? (!global_q && atomic_valid) : simt_lsu_smem_req_valid;
+    assign lsu_smem_req = grant_i ? atomic_smem : simt_lsu_smem_req;
+    assign simt_lsu_smem_req_ready = !grant_i && lsu_smem_req_ready;
+    assign simt_lsu_smem_rsp = lsu_smem_rsp;
+    assign simt_lsu_smem_rsp_valid = !grant_i && lsu_smem_rsp_valid;
+    assign lsu_smem_rsp_ready = grant_i ? atomic_rsp_ready : simt_lsu_smem_rsp_ready;
+    assign lsu_gmem_req_valid = grant_i ? (global_q && atomic_valid) : simt_lsu_gmem_req_valid;
+    assign lsu_gmem_req = grant_i ? atomic_req : simt_lsu_gmem_req;
+    assign simt_lsu_gmem_req_ready = !grant_i && lsu_gmem_req_ready;
+    assign simt_lsu_gmem_rsp = lsu_gmem_rsp;
+    assign simt_lsu_gmem_rsp_valid = !grant_i && lsu_gmem_rsp_valid;
+    assign lsu_gmem_rsp_ready = grant_i ? atomic_rsp_ready : simt_lsu_gmem_rsp_ready;
   end
-  // The drain and flush sequence separates a normal store from the next SC.
-  // Register invalidations to keep the cache ready path out of the AMO ALU.
-  logic invalidate_global_q, invalidate_local_q;
-  always_ff @(posedge clk) begin
-    invalidate_global_q <= rst_n && (foreign_store_i || normal_global_write);
-    invalidate_local_q <= rst_n && (normal_local_write || tma_store || idx_store);
-  end
-  openbpu4_amo u_amo (
-    .clk, .rst_n, .cta_clear(cta_close_ack), .start_i(run_amo), .global_i(global_q),
-    .wid_i(wid_q), .funct5_i(fn_q), .op_i(op_q),
-    .invalidate_global_i(invalidate_global_q),
-    .invalidate_local_i(invalidate_local_q),
-    .busy_o(amo_busy), .done_o(amo_done), .result_o(amo_result),
-    .req_valid(atomic_valid), .req_ready(atomic_ready), .req(atomic_req),
-    .rsp_valid(grant_i && (global_q ? lsu_gmem_rsp_valid : lsu_smem_rsp_valid)),
-    .rsp_ready(atomic_rsp_ready), .rsp(global_q ? lsu_gmem_rsp : lsu_smem_rsp)
-  );
-  assign atomic_smem.is_write = atomic_req.is_write;
-  assign atomic_smem.lane_mask = atomic_req.lane_mask;
-  assign atomic_smem.size = atomic_req.size;
-  assign atomic_smem.wdata = atomic_req.wdata;
-  for (genvar i = 0; i < 8; ++i) begin : gen_atomic_offset
-    assign atomic_smem.addr[i] = atomic_req.addr[i][15:0];
-  end
-  assign atomic_ready = grant_i && (global_q ? lsu_gmem_req_ready : lsu_smem_req_ready);
-  assign lsu_smem_req_valid = grant_i ? (!global_q && atomic_valid) : simt_lsu_smem_req_valid;
-  assign lsu_smem_req = grant_i ? atomic_smem : simt_lsu_smem_req;
-  assign simt_lsu_smem_req_ready = !grant_i && lsu_smem_req_ready;
-  assign simt_lsu_smem_rsp = lsu_smem_rsp;
-  assign simt_lsu_smem_rsp_valid = !grant_i && lsu_smem_rsp_valid;
-  assign lsu_smem_rsp_ready = grant_i ? atomic_rsp_ready : simt_lsu_smem_rsp_ready;
-  assign lsu_gmem_req_valid = grant_i ? (global_q && atomic_valid) : simt_lsu_gmem_req_valid;
-  assign lsu_gmem_req = grant_i ? atomic_req : simt_lsu_gmem_req;
-  assign simt_lsu_gmem_req_ready = !grant_i && lsu_gmem_req_ready;
-  assign simt_lsu_gmem_rsp = lsu_gmem_rsp;
-  assign simt_lsu_gmem_rsp_valid = !grant_i && lsu_gmem_rsp_valid;
-  assign lsu_gmem_rsp_ready = grant_i ? atomic_rsp_ready : simt_lsu_gmem_rsp_ready;
 
   openbpu4_counters u_counters (
     .clk, .clear_i(counter_reset_i), .enable_i(rst_n && !abort_i), .cta_active_i(cta_active),

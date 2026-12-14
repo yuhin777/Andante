@@ -4,6 +4,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   parameter int unsigned NUM_CORES = 4,
   parameter int unsigned DOT_P = 4,
   parameter int unsigned L2_BYTES = 262144,
+  parameter bit ATTENTION_ONLY = 1'b0,
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_VEC = 1'b0,
@@ -122,7 +123,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     end else begin : gen_no_snapshot
       assign idx_snapshot_o[c] = '0;
     end
-    openbpu4_core_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .HART_ID(c), .NUM_CORES(NUM_CORES), .DOT_P(DOT_P),
+    openbpu4_core_top #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .HART_ID(c), .NUM_CORES(NUM_CORES), .DOT_P(DOT_P),
                          .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) core (
       .scan_rows_i(scan_rows_q), .fold_complete_o(fold_complete[c]),
       .fold_wr_valid(fold_wr_valid[c]), .fold_wr_ready(fold_wr_ready[c]),
@@ -248,9 +249,9 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   typedef enum logic [1:0] {Run, Invalidate, Exclusive} lock_state_t;
   lock_state_t lock_q;
   Cores owner_q;
-  assign paused = |lock_req || lock_q != Run;
-  assign flush = lock_q == Run && (|lock_req) && (&lock_ready);
-  assign grant = lock_q == Exclusive ? owner_q : '0;
+  assign paused = !ATTENTION_ONLY && (|lock_req || lock_q != Run);
+  assign flush = !ATTENTION_ONLY && lock_q == Run && (|lock_req) && (&lock_ready);
+  assign grant = !ATTENTION_ONLY && lock_q == Exclusive ? owner_q : '0;
   assign picked = lock_req & (~lock_req + Cores'(1));
   always_ff @(posedge clk) begin
     if (!core_rst_n) begin

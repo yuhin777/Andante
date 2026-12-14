@@ -1,6 +1,7 @@
 // Integer execution and the one-beat subwarp shuffle crossbar.
 module openbpu4_int_lane #(
-  parameter int unsigned LANE = 0
+  parameter int unsigned LANE = 0,
+  parameter bit LOW_MUL_ONLY = 1'b0
 ) (
   input logic clk, mul_start_i,
   input logic [31:0] instr_i,
@@ -39,7 +40,8 @@ module openbpu4_int_lane #(
   wire [33:0] middle = {2'b0, ll_q[63:32]} + {2'b0, lh_q[31:0]} + {2'b0, hl_q[31:0]};
   wire [63:0] upper = hh_q[63:0] + {{30{lh_q[65]}}, lh_q[65:32]} +
                       {{30{hl_q[65]}}, hl_q[65:32]} + {62'd0, middle[33:32]};
-  assign mul_result_o = word_q ? {{32{ll_q[31]}}, ll_q[31:0]} :
+  assign mul_result_o = LOW_MUL_ONLY ? {middle[31:0], ll_q[31:0]} :
+                        word_q ? {{32{ll_q[31]}}, ll_q[31:0]} :
                         high_q ? upper : {middle[31:0], ll_q[31:0]};
 
   logic [63:0] value;

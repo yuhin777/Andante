@@ -1,6 +1,7 @@
 // Decode before funct7 is reduced to the router transaction. The command
 // peer can deliver a reply before, with, or after completion and wake.
 module tb_v2_simt import openbpu4_pkg::*; #(
+  parameter bit ATTENTION_ONLY = 1'b0,
   parameter bit ENABLE_VEC = 1'b1,
   parameter bit ENABLE_FOLD = 1'b1
 ) ();
@@ -29,7 +30,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     if (dut.exec_q && !dut.bad_pc) assert (dut.insn == rom[dut.pc[5:2]]);
   end
 
-  openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
+  openbpu4_simt_core #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
     .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
     .lsu_smem_store_inflight_o(), .lsu_gmem_store_inflight_o(), .cta_active_o(),
     .cta_close_ack_i(1'b0), .lsu_smem_req_ready(1'b1),
@@ -363,8 +364,45 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     assert (dut.retired_q[0] == 11);
   endtask
 
+  task automatic profile;
+    logic [31:0] unsupported [10];
+    unsupported = '{
+      32'h0200_4033, 32'h0200_1033, 32'h0200_003b, // DIV, MULH, MULW
+      32'h0000_302f, 32'h0000_000f,               // AMOADD.D, FENCE
+      32'h0000_3007, 32'h0000_3027,               // FLD, FSD
+      32'h0200_0053, 32'h4010_0053, 32'h0200_0043 // FADD.D, FCVT.S.D, FMADD.D
+    };
+    foreach (unsupported[i]) begin
+      rom[0] = unsupported[i];
+      reset_core();
+      repeat (2) tick();
+      assert (fault_now_o && error_o == 4 && !dut.issue && !dut.mem_issue &&
+              !dut.fp_start && !dut.mul_start && !dut.div_start && !dut.amo_issue_o);
+    end
+    rom[0] = 32'h0050_0093;
+    rom[1] = 32'h00c0_807b;
+    reset_core();
+    repeat (3) tick();
+    assert (fault_now_o && error_o == 4 && !dut.issue && !dut.cta_q);
+    // Exercise every physical bank and the highest legal destination.
+    rom[0] = 32'h0040_0093;
+    rom[2] = 32'h00e0_2ff3; // csrr x31, thread base
+    rom[3] = 32'h01ff_8f93; // addi x31,x31,31
+    rom[4] = 32'h03ff_8f33; // mul x30,x31,x31
+    rom[5] = 32'hf00f_0fd3; // fmv.w.x f31,x30
+    rom[6] = 32'he00f_8ed3; // fmv.x.w x29,f31
+    rom[7] = end_warp;
+    reset_core();
+    while (!cta_close_req_o) tick();
+    for (int w = 0; w < 4; ++w) begin
+      check_x(w*32+29, (64'(w)*8+31)*(64'(w)*8+31));
+      assert (dut.retired_q[w] == (w == 0 ? 8 : 6));
+    end
+  endtask
+
   initial begin
     cycles = 0;
+    if (ATTENTION_ONLY) profile();
     pipeline();
     decode();
     memory_fault();
