@@ -92,7 +92,22 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   drain_t park_kind;
   logic [7:0] pending_q, held_valid_q, candidate, probe_candidates, eligible;
   logic [7:0] is_vec;
-  logic vec_static_ok, vec_sources_ok, vec_eligible;
+  logic vec_sources_ok, vec_eligible;
+  // One registered TMEM query. The full request and the response credit
+  // stay in the owning warp until the main arbiter actually selects it.
+  typedef struct packed {
+    logic valid;
+    logic [2:0] wid;
+    logic vector;
+    logic [2:0] op;
+    logic [10:0] x, y, z;
+    logic mode, slot, static_ok;
+  } query_t;
+  query_t query_q, query_next;
+  logic [7:0] query_owner, query_pick;
+  logic query_ready, query_granted, query_rotate;
+  custom2_req_t query_req;
+  vec_cmd_t query_vec;
   logic [7:0] drain_active, drain_woke, early_ok, dynamic_ok, is_window;
   logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
   logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
@@ -375,28 +390,54 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign desc_pick = select_req(desc_grant, req_q);
   assign desc_ok = legal_desc(desc_pick, ddr_bytes_i);
 
-  // A single dependency query serves the legal window candidates. A blocked
-  // probe rotates independently so a disjoint sibling can reach arbitration.
+  // Prepare the next probe in parallel with the current hazard check.
+  // Excluding the resident owner unconditionally keeps grant and overlap
+  // off the selector, and prevents a just-consumed request from reappearing.
   assign probe_candidates = candidate & ((early_ok & is_window) | is_vec);
-  assign have_probe = win_cmd_ready && (|probe_candidates);
-  assign probe = (|probe_candidates) ? grant_id(rr_grant(probe_candidates, probe_rr_q)) : probe_rr_q;
-  assign win_qry_rg = req_q[probe].rs1[17:16];
-  assign win_qry_col = req_q[probe].rs1[8:0];
+  assign probe = query_q.wid;
+  assign query_owner = query_q.valid ? (8'd1 << probe) : 8'd0;
+  assign query_pick = rr_grant(probe_candidates & ~query_owner,
+                               query_q.valid ? probe + 3'd1 : probe_rr_q);
+  assign query_req = select_req(query_pick, req_q);
+  assign query_vec = {grant_id(query_pick),query_req.rd,query_req.funct3,
+                      query_req.rs1[10:0],query_req.rs1[21:11],query_req.rs1[32:22],
+                      query_req.rs2[15:0],query_req.rs2[18:16],query_req.rs2[19],
+                      query_req.rs2[20],query_req.rs2[63:32]};
+  assign query_next = {|query_pick, query_vec.wid, query_req.funct7_lo[1], query_vec.op,
+                       query_req.funct7_lo[1] ? query_vec.x :
+                         {query_req.rs1[17:16],query_req.rs1[8:0]},
+                       query_vec.y, query_vec.z, query_vec.mode, query_vec.slot,
+                       legal_vector(query_req, query_vec)};
+
+  // Only immutable fields cross this boundary. The hazard tracker, source
+  // map, retained slots and target capacity are sampled at the actual grant.
+  assign have_probe = query_q.valid && win_cmd_ready;
+  assign win_qry_rg = query_q.x[10:9];
+  assign win_qry_col = query_q.x[8:0];
+  assign win_qry_is_ld16 = query_q.op != Read[2:0];
   assign probe_read_ok = valid_map_i[win_qry_rg][win_qry_col];
-  assign win_qry_is_ld16 = opcode[probe] != Read;
-  assign vec_cmd = {probe,req_q[probe].rd,req_q[probe].funct3,req_q[probe].rs1[10:0],
-                    req_q[probe].rs1[21:11],req_q[probe].rs1[32:22],req_q[probe].rs2[15:0],
-                    req_q[probe].rs2[18:16],req_q[probe].rs2[19],req_q[probe].rs2[20],
-                    req_q[probe].rs2[63:32]};
-  assign blocked = is_vec[probe] ? vec_hazard :
-                   (opcode[probe] == St16 ? mma_live_wr_overlap : mma_live_rd_overlap);
-  // Reject malformed instructions without waiting for the shared window.
-  // Check source validity and slot ownership only after hazards clear.
-  assign vec_static_ok = legal_vector(req_q[probe],vec_cmd);
+  assign vec_cmd = {probe,req_q[probe].rd,query_q.op,query_q.x,query_q.y,query_q.z,
+                    req_q[probe].rs2[15:0],req_q[probe].rs2[18:16],
+                    query_q.mode,query_q.slot,req_q[probe].rs2[63:32]};
+  assign blocked = query_q.vector ? vec_hazard :
+                   (query_q.op == St16[2:0] ? mma_live_wr_overlap : mma_live_rd_overlap);
   assign vec_sources_ok = valid_vector_sources(vec_cmd);
-  assign vec_eligible = probe_candidates[probe] && is_vec[probe] &&
-                        (!vec_static_ok || (have_probe && !blocked && !vec_busy && vec_cmd_ready));
-  assign vec_cmd_valid = rst_n && vec_eligible && grant[probe] && vec_static_ok && vec_sources_ok;
+  assign vec_eligible = query_q.valid && query_q.vector &&
+                        (!query_q.static_ok || (win_cmd_ready && !blocked && !vec_busy && vec_cmd_ready));
+  assign query_ready = query_q.vector ? vec_eligible : (have_probe && !blocked);
+  assign query_granted = |(grant & query_owner);
+  assign vec_cmd_valid = rst_n && query_granted && query_q.vector &&
+                         query_q.static_ok && vec_sources_ok;
+
+  // Keep an eligible loser. A blocked owner yields to the next candidate
+  // without leaving a hole. Even while the port is busy a malformed vector
+  // must be able to reach the arbiter for rejection.
+  assign query_rotate = !query_ready && (|query_pick) &&
+                        (win_cmd_ready || |(probe_candidates & is_vec));
+  always_ff @(posedge clk) begin
+    if (!rst_n || cta_clear_o) query_q <= '0;
+    else if (!query_q.valid || query_granted || query_rotate) query_q <= query_next;
+  end
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
@@ -445,7 +486,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         FenceGmem: capacity = !lsu_gmem_store_inflight_i && l1d_fence_req_ready;
         default: ;
       endcase
-      eligible[w] = is_vec[w] ? (vec_eligible && probe == 3'(w)) :
+      eligible[w] = is_vec[w] ? (vec_eligible && query_owner[w]) :
                     visit2[w] || (candidate[w] && (non_native[w] ?
                     (ENABLE_FOLD || !idx_static_ok[w] || (!probe_valid_q && !idx_busy_i)) :
                     (!early_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)))));
@@ -501,8 +542,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign commit_req_valid = accepted && cmd == Commit;
   assign commit_req = {winner, picked.rs1[3:0]};
   assign win_cmd_valid = |(grant & dispatch_ok & is_window);
-  assign win_cmd = {winner, picked.rd, cmd == Read ? 2'd2 : (cmd == St16 ? 2'd1 : 2'd0),
-                    picked.rs1[17:16], picked.rs1[8:0]};
+  assign win_cmd = {probe, req_q[probe].rd, query_q.op == Read[2:0] ? 2'd2 :
+                    (query_q.op == St16[2:0] ? 2'd1 : 2'd0), win_qry_rg, win_qry_col};
   assign tma_desc_wr_valid = accepted && cmd == Desc;
   assign tma_desc_wr = {picked.rs2[2:0], picked.rs2[4:3], picked.rs2[15:6],
                         picked.rs2[47:16], picked.rs1};
@@ -576,11 +617,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       cta_close_ack_o <= closing_q && drained;
       if (closing_q && drained) closing_q <= 1'b0;
       else if (cta_close_req_i && !cta_close_ack_o) closing_q <= 1'b1;
-      if (have_probe || |(probe_candidates & is_vec)) begin
-        if (!have_probe || blocked || (is_vec[probe] && !vec_eligible) ||
-            (selected && winner == probe)) probe_rr_q <= probe + 3'd1;
-        else probe_rr_q <= probe;
-      end
+      if (query_q.valid && (query_granted || query_rotate)) probe_rr_q <= probe + 3'd1;
+      else if (query_ready) probe_rr_q <= probe;
       if (selected) rr_q <= winner + 3'd1;
     end
   end
@@ -618,6 +656,23 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
 `ifndef SYNTHESIS
   always_ff @(posedge clk) if (rst_n) begin
+    if (query_q.valid) begin
+      assert (probe_candidates[probe] && query_q.vector == is_vec[probe]);
+      assert (query_q.op == req_q[probe].funct3);
+      if (query_q.vector) begin
+        assert ({query_q.z,query_q.y,query_q.x} == req_q[probe].rs1[32:0]);
+        assert ({query_q.slot,query_q.mode} == req_q[probe].rs2[20:19]);
+        assert (query_q.static_ok == legal_vector(req_q[probe], vec_cmd));
+      end else begin
+        assert (query_q.x == {req_q[probe].rs1[17:16],req_q[probe].rs1[8:0]});
+      end
+    end
+    if (query_granted) assert (query_ready);
+    if (win_cmd_valid) begin
+      assert (query_granted && !query_q.vector && win_cmd_ready && !blocked);
+      assert (win_cmd == {winner, picked.rd, cmd == Read ? 2'd2 : (cmd == St16 ? 2'd1 : 2'd0),
+                          picked.rs1[17:16], picked.rs1[8:0]});
+    end
     assert (!(|(bar_candidates & ~eligible)));
     assert (bar_router_req_valid == (accepted && cmd >= Init && cmd <= PhaseWait));
     if (bar_router_req_valid) begin
@@ -628,6 +683,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assert property (@(posedge clk) disable iff (!rst_n)
                    vec_cmd_valid |-> !accepted && !idx_probe_req && !idx_start_valid &&
                    !win_cmd_valid && !mma_cmd_valid && decision_park);
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   query_ready && !query_granted |=> $stable(query_q));
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   query_granted |=> !(|(query_owner & $past(query_owner))));
   initial assert ($bits(req_q[0]) == 148 && $bits(decision) == 42 && $bits(probe_ctx_q) == 14);
   assert property (@(posedge clk) disable iff (!rst_n)
                    $onehot0({idx_probe_req, idx_start_valid, idx_probe_abort}));

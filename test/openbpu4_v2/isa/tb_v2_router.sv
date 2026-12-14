@@ -109,6 +109,13 @@ module tb_v2_router import openbpu4_pkg::*; #(
     tick();
     req_valid = '0;
     #1;
+    // All vectors, including malformed ones, and the legal windows in
+    // these tests take one edge to launch the registered dependency query.
+    if ((r.funct7_lo == 3 && ENABLE_VEC) ||
+        (r.funct7_lo == 0 && r.funct3 inside {3'd3,3'd6,3'd7})) begin
+      assert (!rsp_valid[w] && !vec_cmd_valid && !win_cmd_valid);
+      tick();
+    end
   endtask
   task automatic check_decision(input logic [2:0] w, input bit ok);
     custom2_req_t r;
@@ -199,8 +206,8 @@ module tb_v2_router import openbpu4_pkg::*; #(
   endtask
 
   task automatic barrier_contention;
-    // Set the main cursor to W1. Its blocked probe rotates to W4 even
-    // though a barrier wins the main grant and parks on slot 11.
+    // Set the main cursor to W1. A barrier parks on slot 11 during
+    // query capture. Its held response cannot block the next decision.
     send(mma(0,1),1,0);
     req[0] = barrier(4,10,5,2);               // Invalid Wait phase.
     req[1] = ENABLE_VEC ? vec(2,64,128,384,'hfa00) :
@@ -220,10 +227,10 @@ module tb_v2_router import openbpu4_pkg::*; #(
     req_valid = '0;
     check_contender(2,1,1,1);
     bar_warp_waiting_i = 8'h04;
+    // W1 rotates on the blocked probe as W3 rejects. W4 beats a legal Init.
+    check_contender(3,0,'1);
     vec_hazard = 0;
     mma_live_wr_overlap = 0;
-    // W4 keeps the probe across the static reject, then beats a legal Init.
-    check_contender(3,0,'1);
     check_contender(4,0,0);
     // Refill lower-numbered ports. W7's Arrive must still beat W3 and W4
     // in round-robin order, even with the malformed W6 ahead of it.
@@ -558,6 +565,58 @@ module tb_v2_router import openbpu4_pkg::*; #(
     tick();
   endtask
 
+  // A sibling MMA wins on the first hazard-free vector query. Its new D
+  // invalidates that permission. A disjoint LD16 can still make progress.
+  task automatic probe_recheck;
+    custom2_req_t r;
+    send(mma(0,1),1,7);
+    req[1] = vec(2,64,128,384,'hfa00);
+    req_valid = 8'h02;
+    tick();
+    assert (!rsp_valid[1] && !vec_cmd_valid && !req_ready[1]);
+    r = mma(0,1);
+    r.rs1[34:24] = 11'd128;
+    req[0] = r;
+    req[2] = {2'd0,3'd6,5'd7,8'hff,2'b11,64'h3_01f0,64'd0};
+    req_valid = 8'h05;
+    tick();
+    req_valid = '0;
+    assert (vec_cmd.wid == 1 && !vec_hazard && !vec_cmd_valid);
+    check_decision(0,1);
+    vec_hazard = 1;
+    #1;
+    assert (vec_cmd.wid == 1 && rsp_valid == 0 && !vec_cmd_valid && !win_cmd_valid);
+    tick();
+    assert (rsp_valid == 8'h04 && rsp[2].is_async_win && win_cmd_valid &&
+            win_cmd == {3'd2,5'd7,2'd0,2'd3,9'd496});
+    tick();
+    assert (vec_cmd.wid == 1 && rsp_valid == 0 && !vec_cmd_valid);
+    vec_hazard = 0;
+    #1;
+    check_decision(1,1);
+    complete_vec();
+    assert (req_ready == '1 && rsp_valid == 0);
+
+    // Reset cancels a blocked resident query and all refill candidates.
+    req[0] = req[1];
+    vec_hazard = 1;
+    req_valid = 8'h03;
+    tick();
+    req_valid = '0;
+    tick();
+    assert (req_ready == 8'hfc && rsp_valid == 0 && !vec_cmd_valid);
+    rst_n = 0;
+    vec_hazard = 0;
+    #1;
+    assert (!vec_cmd_valid && rsp_valid == 0);
+    tick();
+    rst_n = 1;
+    repeat (3) begin
+      assert (req_ready == '1 && rsp_valid == 0 && !vec_cmd_valid);
+      tick();
+    end
+  endtask
+
   // Count FENCE.GMEM from the incoming offer through dispatch. A held
   // response cannot reissue the fence, even when its warp has woken.
   task automatic fence_drain;
@@ -627,6 +686,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
     barrier_contention();
     check_mma();
     if (ENABLE_VEC) begin
+      probe_recheck();
       check_vector();
       interlocks();
     end
