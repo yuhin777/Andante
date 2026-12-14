@@ -2,6 +2,7 @@
 // arithmetic result before the edge that consumes it.
 #include "Vtb_vec.h"
 #include "verilated.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -55,6 +56,35 @@ struct Tick {
     U rd = 0, wr = 0, rtag[16]{}, wtag[16]{}, data[16][4]{};
 };
 
+// Synthetic TC reservations for both four-column bank sets. The first
+// vector read offer is time zero. Rotary always reads C. Ordinary K32
+// reads C only during the second panel of its full 512-clock period.
+struct Contention {
+    U phase = 0, group = 0, samples = 0, shortest = 2048, longest = 0;
+    U denied_a = 0, denied_c = 0, denied_d = 0, within_budget = 0;
+    bool rotary = false;
+
+    void drive(Vtb_vec &d, U tick) const {
+        U k = phase + tick;
+        U selected = ((k/16) ^ group) & 1 ? 0xff00 : 0x00ff;
+        if (!(k%128)) d.rd_ready = 0;
+        if ((rotary || k%512 >= 256) && k%16 == 3) d.rd_ready &= ~selected;
+        if (k%16 == 7) d.wr_ready &= ~selected;
+    }
+    void observe(const Vtb_vec &d, U tick) {
+        U rd = __builtin_popcount(d.rd_valid & ~d.rd_ready);
+        if (!((tick + phase)%128)) denied_a += rd;
+        else denied_c += rd;
+        denied_d += __builtin_popcount(d.wr_valid & ~d.wr_ready);
+    }
+    void finish(U reuse) {
+        ++samples;
+        shortest = std::min(shortest, reuse);
+        longest = std::max(longest, reuse);
+        within_budget += reuse <= 160;
+    }
+};
+
 struct Test {
     Vtb_vec d;
     std::mt19937 rng{0xa112};
@@ -82,7 +112,7 @@ struct Test {
         check(!d.live && !d.busy && !d.done && d.ready && !d.wb, "reset drain");
         live = epoch = 0;
     }
-    void run(const Command &c, U abort_at=0) {
+    void run(const Command &c, U abort_at=0, Contention *pressure=nullptr) {
         id = c.id;
         d.wid = c.wid; d.op = c.op; d.mode = c.mode; d.slot = c.slot;
         d.x = c.x; d.y = c.y; d.z = c.z; d.smem = c.smem; d.scale_idx = c.scale;
@@ -115,8 +145,9 @@ struct Test {
         epoch ^= 1;
         U loads[32]{}, stores[17]{};
         U sent_sm = 0, launches = 0, returns = 0, acks = 0, reads = 0;
-        std::vector<Tick> ticks(2052);
-        for (now = 0; now < 2048; ++now) {
+        const U limit = pressure ? 256 : 2048;
+        std::vector<Tick> ticks(limit+12);
+        for (now = 0; now < limit; ++now) {
             if (abort_at && now == abort_at) {
                 ++reset_probes;
                 reset(false);
@@ -129,6 +160,7 @@ struct Test {
             d.sm_ready = !jitter || rng() % 3;
             d.rd_ready = jitter ? (rng() | rng()) : 0xffff;
             d.wr_ready = block ? 0 : jitter ? (rng() | rng()) : 0xffff;
+            if (pressure && now) pressure->drive(d, now-1);
             d.sm_reply = t.sm;
             if (t.sm) {
                 d.sm_rtag = t.stag;
@@ -154,6 +186,7 @@ struct Test {
                 }
             }
             d.eval();
+            if (pressure && now) pressure->observe(d, now-1);
             check(d.ready == !now && d.busy == !!now, "command ownership");
             check(d.live == live, "early slot change", d.live, live);
             for (U j = 0; j < 2; ++j)
@@ -224,8 +257,9 @@ struct Test {
                 check(reads == c.count()*2 && sent_sm == c.lines(), "read coverage");
                 check(returns == c.count() && tm == expected, "memory guard");
                 check(d.flags == flags, "accrued flags", d.flags, flags);
-                if (!c.stalls) check(now <= (c.pair() ? 160u : 96u), "uncontended service", now);
-                if (c.pair() && c.stalls == 0) {
+                if (pressure) pressure->finish(now);
+                if (!pressure && !c.stalls) check(now <= (c.pair() ? 160u : 96u), "uncontended service", now);
+                if (!pressure && c.pair() && c.stalls == 0) {
                     update = now;
                     check(now == 147, "first UPDATE reuse from read epoch", now, 147);
                 }
@@ -244,25 +278,58 @@ struct Test {
 
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
-    if (argc != 2) return 2;
+    bool sweep = argc == 3 && std::strcmp(argv[2], "--sweep") == 0;
+    if (argc != 2 && !sweep) return 2;
     std::ifstream in(argv[1]);
     Test t;
     t.reset(false);
     U count = 0;
-    Command c;
+    Command c, pack, update;
     while (c.read(in)) {
         t.check(c.id == count++, "fixture order");
         if (c.id == 0)
             for (U age : {1, 2, 3, 5, 15, 24, 36, 65, 82}) t.run(c, age);
         if (c.op == 3 && !c.mode && !c.slot && !t.live && !c.stalls) {
+            pack = c;
             t.run(c, 30);
             t.run(c);
             t.reset(true);
         }
+        if (c.pair() && !c.stalls) update = c;
         t.run(c);
     }
     t.check(in.eof() && count > 150 && !t.live && t.denied && t.write_denied && t.update &&
             t.blocked_update > t.update && t.reset_probes == 10, "coverage");
+    if (sweep) {
+        for (bool rotary : {false, true}) {
+            Contention pressure;
+            pressure.rotary = rotary;
+            for (U scratch : {0u, 3u}) {
+                U numerator = scratch ^ 1;
+                pressure.group = rotary ? numerator : scratch;
+                for (U g = rotary ? 6 : 0; g < 7; ++g) {
+                    pack.slot = update.slot = g % 2;
+                    pack.x = scratch*512 + 128;
+                    pack.y = scratch*512 + 192 + 32*(g%2);
+                    update.x = numerator*512 + 64*g;
+                    update.y = scratch*512 + 256 + 64*(g%2);
+                    for (pressure.phase = 0; pressure.phase < (rotary ? 128 : 512); ++pressure.phase) {
+                        // Reload the actual slot before each use. UPDATE's
+                        // timing starts only after this PACK has drained.
+                        t.run(pack);
+                        t.run(update, 0, &pressure);
+                    }
+                }
+            }
+            t.check(pressure.samples == (rotary ? 256u : 7168u) && pressure.denied_a &&
+                    pressure.denied_c && pressure.denied_d && !t.live, "contention coverage");
+            std::printf("PASS pressure=%s samples=%u reuse_min=%u reuse_max=%u within_160=%u "
+                        "denied_a=%u denied_c=%u denied_d=%u\n",
+                        rotary ? "rotary" : "ordinary", pressure.samples, pressure.shortest,
+                        pressure.longest, pressure.within_budget, pressure.denied_a,
+                        pressure.denied_c, pressure.denied_d);
+        }
+    }
     t.d.final();
     std::printf("PASS vector commands=%u lane_checks=%u resets=%u denied_read=%u denied_write=%u "
                 "update_free=%u update_write_denial=%u\n",

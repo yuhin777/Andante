@@ -5,6 +5,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   parameter int unsigned DOT_P = 4,
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
+  parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
@@ -37,6 +38,10 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   output custom2_sync_rsp_t [7:0] rsp,
   output logic [7:0] warp_waiting_o,
   output logic [7:0] warp_woke_o,
+  output logic [7:0] vec_owners,
+  output logic vec_publish,
+  output logic [2:0] vec_wid,
+  output logic [4:0] vec_flags,
   input logic lsu_smem_store_inflight_i,
   input logic lsu_gmem_store_inflight_i,
   input logic cta_close_req_i,
@@ -143,6 +148,14 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   logic tc_smem_rd_rsp_valid;
   logic tc_smem_rd_rsp_ready;
   tc_smem_rd_rsp_t tc_smem_rd_rsp;
+  logic vec_cmd_valid, vec_cmd_ready, vec_hazard, vec_busy, vec_done;
+  vec_cmd_t vec_cmd, vec_active;
+  logic [1:0] vec_slot_live;
+  logic [1:0][2:0] vec_slot_wid;
+  assign vec_owners = (vec_slot_live[0] ? 8'd1 << vec_slot_wid[0] : 8'd0) |
+                      (vec_slot_live[1] ? 8'd1 << vec_slot_wid[1] : 8'd0);
+  assign vec_publish = vec_done && rst_n && !abort_i;
+  assign vec_wid = vec_active.wid;
   logic [15:0] same_word_defer;
   logic wide_beat;
   logic fp4_beat;
@@ -204,7 +217,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     assign idx_drained = !idx_busy;
     assign idx_smem_rd_req = 9'd511;
     for (genvar w = 0; w < 8; w++)
-      assign idx_present[w] = req_valid[w] && req[w].funct7_lo == 2'd3;
+      assign idx_present[w] = req_valid[w] && req[w].funct7_lo == 2'd3 && req[w].funct3 < 2;
     // No barrier slot, native dot lane or SMEM export for this image.
     assign idx_arrive_valid = 1'b0;
     assign idx_arrive_slot = '0;
@@ -232,7 +245,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
       .native_k16_fire_i(wide_beat), .native_k64_fire_i(fp4_beat)
     );
     for (genvar w = 0; w < 8; w++) begin : gen_present
-      assign idx_present[w] = req_valid[w] && req[w].funct7_lo == 2'd3;
+      assign idx_present[w] = req_valid[w] && req[w].funct7_lo == 2'd3 && req[w].funct3 < 2;
     end
   end else begin : gen_no_idx
     assign idx_probe_done = 1'b0;
@@ -259,14 +272,14 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   // A failed second visit must neither return success nor acquire the
   // barrier lock. Cancel both ends with the same edge as the IDX leaves.
-  openbpu4_cmd_router #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) u_cmd_router (
+  openbpu4_cmd_router #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) u_cmd_router (
     .fold_next_i(fold_next),
     .idx_probe_req, .idx_probe_done, .idx_probe_ok, .idx_start_valid, .idx_start,
     .idx_probe_abort, .idx_busy_i(idx_busy), .idx_drained_i(idx_drained), .dot_empty_i(dot_empty),
     .idx_claimable_i(idx_claimable), .bar_parity_i(bar_parity), .idx_locked_i(idx_locked),
     .idx_step1_reject_o(idx_step1_reject), .idx_pending_o(idx_pending),
     .clk,
-    .rst_n(rst_n && !(HasIndexer && abort_i)),
+    .rst_n(rst_n && !abort_i),
     .ddr_bytes_i,
     .req_valid,
     .req_ready,
@@ -300,6 +313,8 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .mma_valid_d_col,
     .mma_valid_n_code,
     .tmem_drained_i(tmem_drained),
+    .vec_cmd_valid, .vec_cmd_ready, .vec_cmd, .vec_hazard, .vec_busy, .vec_done,
+    .vec_active, .vec_slot_live, .vec_slot_wid,
     .win_cmd_valid,
     .win_cmd_ready,
     .win_cmd,
@@ -336,7 +351,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .idx_claimable_o(idx_claimable), .bar_parity_o(bar_parity), .idx_locked_o(idx_locked),
     .idx_waiter_wake_o(idx_waiter_wake),
     .clk,
-    .rst_n(rst_n && !(HasIndexer && abort_i)),
+    .rst_n(rst_n && !abort_i),
     .cta_clear,
     .bar_router_req_valid,
     .bar_router_req,
@@ -433,11 +448,11 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .smem_drained_o(smem_drained)
   );
 
-  openbpu4_tensor #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) u_tensor (
+  openbpu4_tensor #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) u_tensor (
     .idx_fp4_beat_valid, .idx_fp4_beat_ready, .idx_fp4_beat, .idx_fp4_rsp_valid, .idx_fp4_rsp,
-    .dot_empty_o(dot_empty),
+    .dot_empty_o(dot_empty), .vec_flags,
     .clk,
-    .rst_n,
+    .rst_n(rst_n && !abort_i),
     .cta_clear,
     .mma_cmd_valid,
     .mma_cmd_ready,
@@ -464,6 +479,8 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .mma_valid_n_code,
     .valid_map_o(valid_map),
     .same_word_defer_o(same_word_defer),
+    .vec_cmd_valid, .vec_cmd_ready, .vec_cmd, .vec_hazard, .vec_busy, .vec_done,
+    .vec_active, .vec_slot_live, .vec_slot_wid,
     .win_cmd_valid,
     .win_cmd_ready,
     .win_cmd,
@@ -491,9 +508,9 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   assign memory_idle_o = smem_drained && tma_drained && !memory_pending &&
                          (!HasIndexer || (!(|idx_present) && !idx_pending && idx_drained));
   assign tma_store_o = tma_smem_wr_valid && tma_smem_wr_ready;
-  assign engines_idle_o = {win_drained, bar_drained, tma_drained,
+  assign engines_idle_o = {win_drained && vec_slot_live == 0, bar_drained, tma_drained,
                            !mma_any_live && !commit_any_live};
-  assign async_idle_o = (&engines_idle_o) && tmem_drained && smem_drained &&
+  assign async_idle_o = (&engines_idle_o) && tmem_drained && smem_drained && dot_empty &&
                         (!HasIndexer || (!idx_pending && idx_drained && dot_empty));
   always_comb begin
     events_o = '0;

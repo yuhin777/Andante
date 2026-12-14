@@ -11,4 +11,4 @@ verilator --cc --assert --build -j "${JOBS:-4}" -CFLAGS "-std=c++17" \
     --top-module tb_vec --Mdir "$OB4_BUILD/vector" "$OB4_BUILD/VortexFPU.sv" \
     rtl/openbpu4/baseline/openbpu4_{pkg,tensor_pkg}.sv \
     rtl/openbpu4/v2/openbpu4_vec{_lane,}.sv "$here/tb_vec.sv" --exe "$here/vector.cpp"
-"$OB4_BUILD/vector/Vtb_vec" "$OB4_BUILD/vector.txt"
+"$OB4_BUILD/vector/Vtb_vec" "$OB4_BUILD/vector.txt" "$@"

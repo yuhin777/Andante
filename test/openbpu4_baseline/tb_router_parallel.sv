@@ -42,7 +42,10 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
   logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
   idx_start_t idx_start;
   logic [9:0] fold_next_i;
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) router (.*);
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) router (
+    .vec_cmd_valid(), .vec_cmd(), .vec_cmd_ready(1'b0), .vec_hazard(1'b0),
+    .vec_busy(1'b0), .vec_done(1'b0), .vec_active('0), .vec_slot_live('0), .vec_slot_wid('0),
+    .*);
 
   logic [2:0] cursor;
 

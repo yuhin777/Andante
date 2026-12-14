@@ -2,6 +2,7 @@
 module openbpu4_cmd_router import openbpu4_pkg::*; #(
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
+  parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
@@ -37,6 +38,12 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   output commit_req_t commit_req,
   input logic commit_any_live_i,
 
+  output logic vec_cmd_valid,
+  output vec_cmd_t vec_cmd,
+  input logic vec_cmd_ready, vec_hazard, vec_busy, vec_done,
+  input vec_cmd_t vec_active,
+  input logic [1:0] vec_slot_live,
+  input logic [1:0][2:0] vec_slot_wid,
   input logic [3:0][511:0] valid_map_i,
   output logic mma_valid_set_en,
   output logic [1:0] mma_valid_d_rg,
@@ -77,13 +84,15 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                          Desc = 4'h4, Issue = 4'h5, Ld16 = 4'h6, St16 = 4'h7,
                          Init = 4'h8, ExpectTx = 4'h9, Arrive = 4'ha, Test = 4'hb,
                          PhaseWait = 4'hc, WaitTma = 4'hd, FenceSmem = 4'he, FenceGmem = 4'hf;
-  typedef enum logic [2:0] {Idle, MmaDrain, TmaDrain, SmemDrain, GmemDrain} drain_t;
+  typedef enum logic [2:0] {Idle, MmaDrain, TmaDrain, SmemDrain, GmemDrain, VecDrain} drain_t;
   custom2_req_t [7:0] req_q;
   custom2_sync_rsp_t [7:0] held_q;
   custom2_sync_rsp_t decision;
   drain_t [7:0] drain_q;
   drain_t park_kind;
   logic [7:0] pending_q, held_valid_q, candidate, probe_candidates, eligible;
+  logic [7:0] is_vec;
+  logic vec_ok, vec_eligible;
   logic [7:0] drain_active, drain_woke, early_ok, dynamic_ok, is_window;
   logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
   logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
@@ -158,6 +167,48 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     d_end = {1'b0, m.d_col} + (10'd8 << m.n_code);
     return win.busy && (overlap(win.rg, win.col_lo, win_end, m.d_rg, m.d_col, d_end) ||
                         (win.is_st16 && source_overlap(m, win.rg, win.col_lo, win_end)));
+  endfunction
+
+  // An active vector protects its future reads until publication. A read
+  // of X or Y can share a read-only MMA source but must block a younger D.
+  function automatic logic vector_hazard(input mma_cmd_t m, input vec_cmd_t v);
+    win_active_t x, y, z;
+    x = {1'b1,v.op == 4,v.x[10:9],v.x[8:0],v.x[8:0] | 9'd63};
+    y = {v.op != 4 || !v.mode,v.op != 4,v.y[10:9],v.y[8:0],
+         v.y[8:0] | (v.op == 3 ? 9'd31 : 9'd63)};
+    z = {v.op == 2,1'b1,v.z[10:9],v.z[8:0],v.z[8:0]};
+    return window_hazard(m,x) || window_hazard(m,y) || window_hazard(m,z);
+  endfunction
+
+  function automatic logic valid_vector(input custom2_req_t r, input vec_cmd_t v);
+    logic [16:0] end_addr;
+    logic [16:0] span;
+    logic [10:0] x, y, z;
+    logic xy, xz, yz, common;
+    x = v.x;
+    y = v.y;
+    z = v.z;
+    // Aligned 64-column X contains the complete Y slot or none of it.
+    xy = x[10:6] == y[10:6];
+    xz = x[10:6] == z[10:6];
+    yz = y[10:6] == z[10:6];
+    span = v.op == 2 ? 17'd512 : (v.op == 3 ? 17'd64 : 17'd32);
+    end_addr = {1'b0,v.smem} + span;
+    common = (&r.simt_mask) && r.rs1_uniform && r.rs2_uniform &&
+             r.rs1[63:33] == 0 && r.rs2[31:21] == 0 && end_addr <= 17'd65536 &&
+             x[5:0] == 0 && (&valid_map_i[x[10:9]][{x[8:6],6'd0}+:64]);
+    case (v.op)
+      3'd2: return common && !xy && !xz && !yz && y[5:0] == 0 && z[1:0] == 0 &&
+                    v.smem[6:0] == 0 && v.scale_idx < 7 && !v.mode && !v.slot;
+      3'd3: return common && !xy && y[4:0] == 0 && z == 0 && v.floor_bits == 0 &&
+                    v.scale_idx == 0 && (v.mode ? v.smem == 0 && !v.slot :
+                    v.smem[5:0] == 0 && !vec_slot_live[v.slot]);
+      3'd4: return common && z == 0 && v.floor_bits == 0 && v.scale_idx == 0 &&
+                    v.smem[4:0] == 0 && (v.mode ? y == 0 && !v.slot :
+                    !xy && y[5:0] == 0 && (&valid_map_i[y[10:9]][{y[8:6],6'd0}+:64]) &&
+                    vec_slot_live[v.slot] && vec_slot_wid[v.slot] == v.wid);
+      default: return 1'b0;
+    endcase
   endfunction
 
   function automatic logic legal_b(input custom2_req_t r, input mma_cmd_t m);
@@ -285,7 +336,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       (pending_q[w] && !non_native[w] && opcode[w] inside {Issue,FenceGmem});
     assign owns[w] = probe_valid_q && probe_ctx_q.wid == 3'(w);
     assign visit2[w] = owns[w] && idx_probe_done && !held_valid_q[w];
-    assign non_native[w] = req_q[w].funct7_lo[1];
+    assign is_vec[w] = ENABLE_VEC && req_q[w].funct7_lo == 3 &&
+                       req_q[w].funct3 inside {3'd2,3'd3,3'd4};
+    assign non_native[w] = req_q[w].funct7_lo[1] && !is_vec[w];
     assign idx_static_ok[w] = req_q[w].funct7_lo == 2'd3 && (&req_q[w].simt_mask) &&
                               req_q[w].rs1_uniform && req_q[w].rs2_uniform &&
                               req_q[w].rs1 == SmemBase + 64'hff80 &&
@@ -294,9 +347,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                                 req_q[w].rs2 == {55'd0,fold_next_i[8:0]}));
     assign opcode[w] = {req_q[w].funct7_lo[0], req_q[w].funct3};
     assign decoded[w] = decode_mma(3'(w), req_q[w]);
-    assign early_ok[w] = !non_native[w] && legal_early(opcode[w], req_q[w], decoded[w]);
+    assign early_ok[w] = !non_native[w] && !is_vec[w] && legal_early(opcode[w], req_q[w], decoded[w]);
     assign desc_candidates[w] = candidate[w] && !non_native[w] && opcode[w] == Desc;
-    assign mma_hazard[w] = window_hazard(decoded[w], win_active_i);
+    assign mma_hazard[w] = window_hazard(decoded[w], win_active_i) ||
+                           (vec_busy && vector_hazard(decoded[w],vec_active));
     assign mma_sources_ok[w] = valid_sources(decoded[w]);
     assign mma_candidates[w] = candidate[w] && early_ok[w] && opcode[w] == Mma && !mma_hazard[w];
     assign dispatch_ok[w] = candidate[w] && early_ok[w] && dynamic_ok[w] &&
@@ -311,14 +365,22 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
   // A single dependency query serves the legal window candidates. A blocked
   // probe rotates independently so a disjoint sibling can reach arbitration.
-  assign probe_candidates = candidate & early_ok & is_window;
+  assign probe_candidates = candidate & ((early_ok & is_window) | is_vec);
   assign have_probe = win_cmd_ready && (|probe_candidates);
   assign probe = (|probe_candidates) ? grant_id(rr_grant(probe_candidates, probe_rr_q)) : probe_rr_q;
   assign win_qry_rg = req_q[probe].rs1[17:16];
   assign win_qry_col = req_q[probe].rs1[8:0];
   assign probe_read_ok = valid_map_i[win_qry_rg][win_qry_col];
   assign win_qry_is_ld16 = opcode[probe] != Read;
-  assign blocked = opcode[probe] == St16 ? mma_live_wr_overlap : mma_live_rd_overlap;
+  assign vec_cmd = {probe,req_q[probe].rd,req_q[probe].funct3,req_q[probe].rs1[10:0],
+                    req_q[probe].rs1[21:11],req_q[probe].rs1[32:22],req_q[probe].rs2[15:0],
+                    req_q[probe].rs2[18:16],req_q[probe].rs2[19],req_q[probe].rs2[20],
+                    req_q[probe].rs2[63:32]};
+  assign blocked = is_vec[probe] ? vec_hazard :
+                   (opcode[probe] == St16 ? mma_live_wr_overlap : mma_live_rd_overlap);
+  assign vec_ok = valid_vector(req_q[probe],vec_cmd);
+  assign vec_eligible = have_probe && is_vec[probe] && !blocked && !vec_busy && vec_cmd_ready;
+  assign vec_cmd_valid = rst_n && vec_eligible && grant[probe] && vec_ok;
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
@@ -367,7 +429,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         FenceGmem: capacity = !lsu_gmem_store_inflight_i && l1d_fence_req_ready;
         default: ;
       endcase
-      eligible[w] = visit2[w] || (candidate[w] && (non_native[w] ?
+      eligible[w] = is_vec[w] ? (vec_eligible && probe == 3'(w)) :
+                    visit2[w] || (candidate[w] && (non_native[w] ?
                     (ENABLE_FOLD || !idx_static_ok[w] || (!probe_valid_q && !idx_busy_i)) :
                     (!early_ok[w] || (!hazard && (!dynamic_ok[w] || capacity)))));
     end
@@ -440,7 +503,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign smem_idle = smem_lsu_wr_drained_i && !lsu_smem_store_inflight_i;
   always_comb begin
     park_kind = Idle;
-    if (accepted) begin
+    if (vec_cmd_valid) park_kind = VecDrain;
+    else if (accepted) begin
       case (cmd)
         WaitMma: if (!mma_idle) park_kind = MmaDrain;
         WaitTma: if (!tma_drained_i) park_kind = TmaDrain;
@@ -452,7 +516,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   end
   assign decision_park = bar_router_req_valid ? bar_router_rsp.park_warp : (park_kind != Idle);
   assign decision_status = busy_response ? 32'd1 : bar_router_req_valid ? bar_router_rsp.status :
-                                                  (accepted ? 32'd0 : 32'hffff_ffff);
+                                                  ((accepted || vec_cmd_valid) ? 32'd0 : 32'hffff_ffff);
   assign decision = final_visit ?
                     {probe_ctx_q.wid, probe_ctx_q.rd, 2'b00, claim_ok ? 32'd0 : 32'hffff_ffff} :
                     {winner, picked.rd, win_cmd_valid, decision_park, decision_status};
@@ -461,6 +525,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     for (int w = 0; w < 8; w++) begin
       drain_active[w] = drain_q[w] != Idle;
       case (drain_q[w])
+        VecDrain: drain_woke[w] = vec_done && vec_active.wid == 3'(w);
         MmaDrain: drain_woke[w] = mma_idle;
         TmaDrain: drain_woke[w] = tma_drained_i;
         SmemDrain: drain_woke[w] = smem_idle;
@@ -472,7 +537,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign warp_waiting_o = bar_warp_waiting_i | drain_active;
   assign warp_woke_o = bar_warp_woke_i | drain_woke;
   assign drained = pending_q == '0 && held_valid_q == '0 && drain_active == '0 &&
-                   mma_idle && tma_drained_i && win_drained_i && bar_drained_i &&
+                   mma_idle && tma_drained_i && win_drained_i && !vec_busy && vec_slot_live == 0 && bar_drained_i &&
                    smem_drained_i && tmem_drained_i &&
                    dot_empty_i && (!HasIndexer || (!probe_valid_q && !idx_busy_i && idx_drained_i));
 
@@ -500,7 +565,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     logic warp_hit, consume;
     assign consume = grant[w] && candidate[w];
     assign warp_hit = (consume && !first_visit) || (final_visit && owns[w]);
-    assign rsp_valid[w] = (!HasIndexer || rst_n) && (held_valid_q[w] || warp_hit);
+    assign rsp_valid[w] = rst_n && (held_valid_q[w] || warp_hit);
     assign rsp[w] = warp_hit ? decision : held_q[w];
     always_ff @(posedge clk) begin
       if (!rst_n) begin
@@ -528,6 +593,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   end
 
 `ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!rst_n)
+                   vec_cmd_valid |-> !accepted && !idx_probe_req && !idx_start_valid &&
+                   !win_cmd_valid && !mma_cmd_valid && decision_park);
   initial assert ($bits(req_q[0]) == 148 && $bits(decision) == 42 && $bits(probe_ctx_q) == 14);
   assert property (@(posedge clk) disable iff (!rst_n)
                    $onehot0({idx_probe_req, idx_start_valid, idx_probe_abort}));

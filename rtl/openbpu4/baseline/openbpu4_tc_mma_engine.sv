@@ -13,6 +13,8 @@ module openbpu4_tc_mma_engine
   output logic [1:0] mma_admit_rec,
   output logic [3:0] engine_done_mask,
   output logic mma_any_live,
+  input vec_cmd_t vec_cmd,
+  output logic vec_hazard,
   input logic [1:0] win_qry_rg,
   input logic [8:0] win_qry_col,
   input logic win_qry_is_ld16,
@@ -204,6 +206,18 @@ module openbpu4_tc_mma_engine
     end
     return hazard;
   endfunction
+  // The vector query shares the registered command probe with the window.
+  // X is a writer only for UPDATE. PACK reserves both halves of its slot.
+  always_comb begin
+    vec_hazard = overlap(vec_cmd.x[10:9], vec_cmd.x[8:0],
+                         vec_cmd.x[8:0] | 9'd63, vec_cmd.op == 4);
+    if (vec_cmd.op != 4 || !vec_cmd.mode)
+      vec_hazard |= overlap(vec_cmd.y[10:9], vec_cmd.y[8:0],
+                            vec_cmd.y[8:0] | (vec_cmd.op == 3 ? 9'd31 : 9'd63),
+                            vec_cmd.op != 4);
+    if (vec_cmd.op == 2)
+      vec_hazard |= overlap(vec_cmd.z[10:9], vec_cmd.z[8:0], vec_cmd.z[8:0], 1'b1);
+  end
   logic [9:0] win_qry_hi_sum;
   logic [8:0] win_qry_hi16;
   assign win_qry_hi_sum = {1'b0, win_qry_col} + 10'd15;
@@ -277,7 +291,9 @@ module openbpu4_tc_mma_engine
     for (int k = 0; k < 2; k++)
       if (b_owner[k].valid && b_owner[k].rec == copy_rec && b_owner[k].s == copy_idx &&
           rec_cmd_q[copy_rec].layout != 0 && copy_gen == generation_q[copy_rec] &&
-          !b_line_sent_q[copy_idx[0]]) copy_ready = 1'b1;
+          !b_line_sent_q[copy_idx[0]] &&
+          !(tc_smem_rd_rsp_valid && tc_smem_rd_rsp.tag[2] && !tc_smem_rd_rsp.tag[0]))
+        copy_ready = 1'b1;
   end
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
@@ -708,8 +724,7 @@ module openbpu4_tc_mma_engine
       if (copy_valid && copy_ready) begin
         assert (!b_line_rcvd_q[copy_idx[0]]);
         assert (!end_slice || s_q[0] != copy_idx[0]);
-        assert (!tc_smem_rd_rsp_valid || !smem_rsp_tag[2] || raw_rsp ||
-                smem_rsp_tag[1] != copy_idx[0]);
+        assert (!tc_smem_rd_rsp_valid || !smem_rsp_tag[2] || raw_rsp);
       end
       assert (mma_any_live || (dot_empty_i && !d_valid));
       assert (!(|(engine_done_mask & rec_terminal_q)));

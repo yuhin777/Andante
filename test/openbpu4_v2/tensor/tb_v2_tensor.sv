@@ -44,6 +44,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
       {17'd42, {192{4'h2}}, {6{8'h7f}}, 64'd0};
   openbpu4_tc_commit_tracker commits (.*);
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(1'b1)) engine (
+    .vec_cmd('0), .vec_hazard(),
     .win_qry_rg('0), .win_qry_col('0), .win_qry_is_ld16(1'b0),
     .mma_live_rd_overlap(), .mma_live_wr_overlap(), .win_dep_rg_i('0),
     .win_dep_col_lo_i('0), .win_dep_col_hi_i('0), .win_dep_is_st16_i(1'b0),

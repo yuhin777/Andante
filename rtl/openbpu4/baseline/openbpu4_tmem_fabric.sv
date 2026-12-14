@@ -5,6 +5,8 @@ module openbpu4_tmem_fabric
   input logic clk,
   input logic rst_n,
   input logic cta_clear,
+  input logic vec_done,
+  input vec_cmd_t vec_active,
   input logic mma_valid_set_en,
   input logic [1:0] mma_valid_d_rg,
   input logic [8:0] mma_valid_d_col,
@@ -84,10 +86,28 @@ module openbpu4_tmem_fabric
                                        ({16{prev}} & st_span[31:16]);
     end
   end
+  // Publish only settled writes. UPDATE is in-place on valid X. A narrow
+  // PACK also invalidates the unused high half, including stale BF16 data.
+  logic [3:0][511:0] vec_set, vec_clear;
+  for (genvar g = 0; g < 4; ++g) begin : g_vec_valid
+    for (genvar s = 0; s < 16; ++s) begin : g_slot
+      wire pack_hit = vec_done && vec_active.op == 3 && vec_active.y[10:5] == {2'(g),4'(s)};
+      wire mul_hit = vec_done && vec_active.op == 2 && vec_active.y[10:6] == {2'(g),3'(s/2)};
+      wire max_hit = vec_done && vec_active.op == 2 && vec_active.z[10:5] == {2'(g),4'(s)};
+      wire [31:0] max_bit = {31'd0,max_hit} << vec_active.z[4:0];
+      assign vec_set[g][32*s+:32] = max_bit | {32{mul_hit}} |
+          {{16{pack_hit && vec_active.mode}},{16{pack_hit}}};
+      assign vec_clear[g][32*s+:32] = {{16{pack_hit && !vec_active.mode}},16'd0};
+    end
+  end
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) valid_map_o <= '0;
-    else valid_map_o <= valid_map_o | mma_set | st_set;
+    else valid_map_o <= (valid_map_o & ~vec_clear) | vec_set | mma_set | st_set;
   end
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n && !cta_clear)
+    assert (((vec_clear | vec_set) & (mma_set | st_set)) == '0);
+`endif
 
   logic [15:0] rd_en_q, wr_en_q, bank_busy;
   logic [15:0][7:0] rd_addr_q, wr_addr_q;

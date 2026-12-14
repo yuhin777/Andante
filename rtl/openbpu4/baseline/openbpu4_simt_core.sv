@@ -2,6 +2,7 @@
 // warp. The FP tag store tracks independent destinations across all warps.
 module openbpu4_simt_core import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
+  parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0,
   parameter bit SHARE_PES = 1'b0,
@@ -19,6 +20,10 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   input custom2_sync_rsp_t [7:0] rsp,
   input logic [7:0] warp_waiting_i,
   input logic [7:0] warp_woke_i,
+  input logic [7:0] vec_owners,
+  input logic vec_publish,
+  input logic [2:0] vec_wid,
+  input logic [4:0] vec_flags,
   output logic lsu_smem_store_inflight_o,
   output logic lsu_gmem_store_inflight_o,
   output logic cta_active_o,
@@ -320,7 +325,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
 
   assign is_cmd = opcode == 7'h5b &&
                   (funct7 <= 7'd1 || (ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0) ||
-                   (ENABLE_FOLD && funct7 == 7'd3 && fn == 3'd1));
+                   (ENABLE_FOLD && funct7 == 7'd3 && fn == 3'd1) ||
+                   (ENABLE_VEC && funct7 == 7'd3 && fn inside {3'd2,3'd3,3'd4}));
   assign start_warp = opcode == 7'h7b && csr == 12'h00c && fn == 0 && rd == 0;
   assign end_warp = insn == 32'h00e0007b;
   assign is_csr = opcode == 7'h73;
@@ -398,7 +404,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         legal = fn[1:0] != 0 && csr_known && !(csr_ro && csr_write);
         result = {8{csr_old}};
       end
-      7'h7b: legal = start_warp || end_warp;
+      7'h7b: legal = start_warp || (end_warp && !(ENABLE_VEC && vec_owners[wid]));
       7'h5b: legal = is_cmd || (funct7 == 2 && !fn[2]);
       default: legal = is_fp && fp_legal;
     endcase
@@ -670,6 +676,13 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       if (fp_done && fp_accept) begin
         fcsr_q[fp_dst_q.wid][4:0] <= fcsr_q[fp_dst_q.wid][4:0] | flags;
         fs_q[fp_dst_q.wid] <= 2'b11;
+      end
+      // Scalar pipeline results can retire while a vector has parked this
+      // warp. Preserve both flag sets on a simultaneous publication.
+      if (ENABLE_VEC && vec_publish) begin
+        fcsr_q[vec_wid][4:0] <= fcsr_q[vec_wid][4:0] | vec_flags |
+            ((fp_done && fp_accept && fp_dst_q.wid == vec_wid) ? flags : 5'd0);
+        fs_q[vec_wid] <= 2'b11;
       end
       if (sm_dst.fp && sm_wb_valid && sm_wb_ready) fs_q[sm_dst.wid] <= 2'b11;
       if (gm_dst.fp && gm_wb_valid && gm_wb_ready) fs_q[gm_dst.wid] <= 2'b11;

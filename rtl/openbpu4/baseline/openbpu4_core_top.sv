@@ -4,6 +4,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   parameter int unsigned DOT_P = 4,
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
+  parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
@@ -62,7 +63,10 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic [7:0] rsp_ready;
   custom2_sync_rsp_t [7:0] rsp;
   logic [7:0] warp_waiting;
-  logic [7:0] warp_woke;
+  logic [7:0] warp_woke, vec_owners;
+  logic vec_publish;
+  logic [2:0] vec_wid;
+  logic [4:0] vec_flags;
   logic lsu_smem_store_inflight;
   logic lsu_gmem_store_inflight;
   logic cta_active;
@@ -143,7 +147,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .wdata_i(iram_preload_wdata_i), .fetch_i(fetch), .instr_o(instr)
   );
 
-  openbpu4_simt_core #(
+  openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC),
     .HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD), .SHARE_PES(DOT_P == 2)
   ) u_simt_core (
     .clk,
@@ -157,7 +161,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .rsp_ready,
     .rsp,
     .warp_waiting_i(warp_waiting),
-    .warp_woke_i(warp_woke),
+    .warp_woke_i(warp_woke), .vec_owners, .vec_publish, .vec_wid, .vec_flags,
     .lsu_smem_store_inflight_o(lsu_smem_store_inflight),
     .lsu_gmem_store_inflight_o(lsu_gmem_store_inflight),
     .cta_active_o(cta_active),
@@ -203,7 +207,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .lsu_idle_o(simt_lsu_idle)
   );
 
-  openbpu4_async_subsystem_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT),
+  openbpu4_async_subsystem_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC),
     .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD),
     .NUM_CORES(NUM_CORES), .HART_ID(HART_ID)
   ) u_async_subsystem_top (
@@ -222,7 +226,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .rsp_ready,
     .rsp,
     .warp_waiting_o(warp_waiting),
-    .warp_woke_o(warp_woke),
+    .warp_woke_o(warp_woke), .vec_owners, .vec_publish, .vec_wid, .vec_flags,
     .lsu_smem_store_inflight_i(lsu_smem_store_inflight),
     .lsu_gmem_store_inflight_i(lsu_gmem_store_inflight),
     .cta_close_req_i(cta_close_req),

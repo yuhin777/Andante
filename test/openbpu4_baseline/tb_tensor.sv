@@ -55,7 +55,10 @@ module tb_tensor
   logic idx_fp4_beat_valid, idx_fp4_beat_ready, idx_fp4_rsp_valid, dot_empty_o;
   logic [289+304*DOT_P-1:0] idx_fp4_beat;
   logic [17+32*DOT_P-1:0] idx_fp4_rsp;
-  openbpu4_tensor #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) dut (.*);
+  openbpu4_tensor #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) dut (
+    .vec_cmd_valid(1'b0), .vec_cmd('0), .vec_cmd_ready(), .vec_hazard(), .vec_busy(),
+    .vec_done(), .vec_active(), .vec_flags(), .vec_slot_live(), .vec_slot_wid(), .*
+  );
   // Unit E2M1 inputs and unit UE8M0 factors give exactly 64.0 per lane.
   logic [16:0] idx_tag_q;
   logic [4:0] idx_due_q;
@@ -469,6 +472,7 @@ module tb_tensor_stalls
   // After direct initialization, let the engine drive writes. Gate both
   // sides of the ACK handshake so the fabric retains every blocked tag.
   openbpu4_tmem_fabric #(.ENABLE_TEST_STALLS(1'b1)) fabric (
+    .vec_done(1'b0), .vec_active('0),
     .tc_d_wr_req_valid(checking_c ? d_req_valid : tc_d_wr_req_valid),
     .tc_d_wr_req(checking_c ? d_req : tc_d_wr_req),
     .tc_d_wr_ack_ready(checking_c ? d_ack_ready & ack_allow : tc_d_wr_ack_ready),
@@ -495,6 +499,7 @@ module tb_tensor_stalls
     .d_slice_valid, .d_slice_ready, .d_slice, .native_empty_o(dot_empty), .empty_o()
   );
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P)) engine (
+    .vec_cmd('0), .vec_hazard(),
     .clk, .rst_n, .cta_clear(1'b0), .mma_cmd_valid, .mma_cmd_ready, .mma_cmd,
     .mma_admit_fire(), .mma_admit_wid(), .mma_admit_rec(), .engine_done_mask, .mma_any_live,
     .win_qry_rg('0), .win_qry_col('0), .win_qry_is_ld16(1'b0),

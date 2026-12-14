@@ -33,6 +33,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
   always_ff @(posedge clk) instr_i <= rom[fetch_o];
 
   openbpu4_simt_core #(.ENABLE_IDX(ENABLE_IDX), .SHARE_PES(SHARE_PES)) dut (
+    .vec_owners('0), .vec_publish(1'b0), .vec_wid('0), .vec_flags('0),
     .ddr_bytes_i(64'h10000), .req_ready('1), .req(), .rsp_ready(),
     .warp_waiting_i('0), .warp_woke_i('0), .lsu_smem_store_inflight_o(),
     .lsu_gmem_store_inflight_o(), .lsu_smem_req_ready(1'b1), .lsu_gmem_req_ready(1'b1),

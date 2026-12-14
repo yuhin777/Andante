@@ -36,6 +36,8 @@ rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv
 rtl/openbpu4/baseline/openbpu4_tc_mma_engine.sv
 rtl/openbpu4/baseline/openbpu4_tmem_fabric.sv
 rtl/openbpu4/baseline/openbpu4_tmem_window.sv
+rtl/openbpu4/v2/openbpu4_vec_lane.sv
+rtl/openbpu4/v2/openbpu4_vec.sv
 rtl/openbpu4/baseline/openbpu4_tensor.sv
 rtl/openbpu4/andante/openbpu4_idx_ctrl.sv
 rtl/openbpu4/andante/openbpu4_idx_fetch.sv

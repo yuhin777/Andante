@@ -72,7 +72,10 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   logic idx_smem_wr_valid, idx_smem_wr_ready, idx_smem_wr_ack_valid, idx_store_o;
   idx_smem_wr_req_t idx_smem_wr;
 
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.fold_next_i(10'd512), .*);
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (
+    .vec_cmd_valid(), .vec_cmd(), .vec_cmd_ready(1'b0), .vec_hazard(1'b0),
+    .vec_busy(1'b0), .vec_done(1'b0), .vec_active('0), .vec_slot_live('0), .vec_slot_wid('0),
+    .fold_next_i(10'd512), .*);
   openbpu4_tc_commit_tracker tracker (
     .cta_clear(cta_clear_o), .commit_any_live(commit_any_live_i), .*
   );

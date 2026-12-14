@@ -3,6 +3,7 @@ module openbpu4_u250_wrapper
   import openbpu4_pkg::*;
 #(parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
+  parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0, parameter bit ENABLE_IDX = 1'b0) (
   input  logic           clk,
   input  logic           rst_n,
@@ -314,7 +315,7 @@ module openbpu4_u250_wrapper
     end
   end
 
-  openbpu4_cluster_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT),
+  openbpu4_cluster_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC),
     .NUM_CORES(2), .DOT_P(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)
   ) cluster (
     .idx_totals_o(idx_totals), .idx_snapshot_o(idx_snapshots),
