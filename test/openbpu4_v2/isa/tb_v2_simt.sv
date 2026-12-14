@@ -1,0 +1,189 @@
+// Decode before funct7 is reduced to the router transaction. The command
+// peer can deliver a reply before, with, or after completion and wake.
+module tb_v2_simt import openbpu4_pkg::*; #(
+  parameter bit ENABLE_VEC = 1'b1,
+  parameter bit ENABLE_FOLD = 1'b1
+) ();
+  logic clk = 0, rst_n = 0;
+  logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
+  custom2_req_t [7:0] req;
+  custom2_sync_rsp_t [7:0] rsp;
+  logic [7:0] warp_waiting_i, warp_woke_i, vec_owners;
+  logic vec_publish;
+  logic [4:0] vec_flags;
+  logic [3:0] error_o;
+  logic [63:0] bad_addr_o;
+  logic [12:0] fetch_o;
+  logic [31:0] instr_i, rom [16];
+  logic cta_close_req_o;
+  localparam logic [31:0] end_warp = 32'h00e0_007b;
+  always_ff @(posedge clk) instr_i <= rom[fetch_o[3:0]];
+
+  openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
+    .cancel_i('0), .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
+    .lsu_smem_store_inflight_o(), .lsu_gmem_store_inflight_o(), .cta_active_o(),
+    .cta_close_ack_i(1'b0), .lsu_smem_req_valid(), .lsu_smem_req_ready(1'b1),
+    .lsu_smem_req(), .lsu_smem_rsp_valid(1'b0), .lsu_smem_rsp_ready(), .lsu_smem_rsp('0),
+    .win_freg_wr_valid(1'b0), .win_freg_wr_ready(), .win_freg_wr('0),
+    .win_freg_rd_req_valid(1'b0), .win_freg_rd_req('0), .win_freg_rd_rsp_data(),
+    .async_ireg_wr_valid(1'b0), .async_ireg_wr_ready(), .async_ireg_wr('0),
+    .win_freg_busy_i('0), .win_ireg_busy_i('0), .lsu_gmem_req_valid(),
+    .lsu_gmem_req_ready(1'b1), .lsu_gmem_req(), .lsu_gmem_rsp_valid(1'b0),
+    .lsu_gmem_rsp_ready(), .lsu_gmem_rsp('0), .idle_o(), .pause_i(1'b0),
+    .fence_issue_o(), .amo_issue_o(), .amo_global_o(), .amo_wid_o(), .amo_fn_o(),
+    .amo_op_o(), .amo_done_i(1'b0), .amo_result_i('0), .lsu_idle_o(), .*
+  );
+
+  int cycles;
+  task automatic tick;
+    #4 clk = 1;
+    #4 clk = 0;
+    #1;
+    cycles++;
+    if (cycles > 10000) $fatal(1, "SIMT timeout at pc=%h insn=%h", dut.pc, instr_i);
+  endtask
+  task automatic reset_core;
+    rst_n = 0;
+    req_ready = '1;
+    rsp_valid = '0;
+    rsp = '0;
+    warp_waiting_i = 0;
+    warp_woke_i = 0;
+    vec_owners = 0;
+    vec_publish = 0;
+    vec_flags = 0;
+    repeat (2) tick();
+    rst_n = 1;
+  endtask
+  function automatic logic [31:0] custom(input int f7, fn, rd = 6);
+    return {7'(f7),5'd0,5'd0,3'(fn),5'(rd),7'h5b};
+  endfunction
+  task automatic decode;
+    bit command, shuffle;
+    for (int f = 0; f < 128; ++f) begin
+      for (int sub = 0; sub < 8; ++sub) begin
+        rom[0] = custom(f,sub);
+        reset_core();
+        tick();
+        command = f <= 1 || (f == 3 && ((ENABLE_FOLD && sub == 1) ||
+                    (ENABLE_VEC && sub >= 2 && sub <= 4)));
+        shuffle = f == 2 && sub < 4;
+        if (req_valid !== 8'(command) || dut.issue !== (command || shuffle) ||
+            error_o !== (command || shuffle ? 4'd0 : 4'd4) || bad_addr_o !== IramBase)
+          $fatal(1, "CUSTOM-2 %0d/%0d request=%h issue=%b error=%h", f,sub,req_valid,dut.issue,error_o);
+        if (command) begin
+          assert (req[0] == {2'(f),3'(sub),5'd6,8'hff,2'b11,128'd0});
+        end
+      end
+    end
+  endtask
+
+  task automatic boot;
+    rom[0] = 32'h00100093;     // addi x1,x0,1
+    rom[1] = 32'h00c0807b;     // START_WARP x1
+    reset_core();
+  endtask
+  task automatic stranded_slot;
+    boot();
+    rom[2] = end_warp;
+    vec_owners = 1;
+    repeat (5) tick();
+    assert (error_o == 4 && bad_addr_o == IramBase+64'd8 &&
+            !dut.issue && !cta_close_req_o && !req_valid[0]);
+  endtask
+
+  task automatic check_x(input int addr, input logic [63:0] value);
+    if (dut.gen_rf[0].x_mem[addr] !== value)
+      $fatal(1,"x%0d got %h expected %h",addr,dut.gen_rf[0].x_mem[addr],value);
+  endtask
+  task automatic parked(input int order);
+    logic [4:0] rd;
+    custom2_req_t held;
+    rd = order == 1 ? 5'd0 : 5'd6;
+    boot();
+    rom[2] = custom(3,2,int'(rd));
+    rom[3] = 32'h001023f3;     // csrr x7,fflags
+    rom[4] = 32'h30002473;     // csrr x8,mstatus
+    rom[5] = end_warp;
+    req_ready = 0;
+    while (req_valid == 0) tick();
+    held = req[0];
+    repeat (3) begin
+      tick();
+      assert (req_valid == 1 && req[0] == held && !dut.issue);
+    end
+    req_ready = '1;
+    tick();
+    assert (dut.pending_q == 1);
+    warp_waiting_i = 1;
+    rsp[0] = {3'd0,rd,2'b01,32'd0};
+    vec_flags = 5'h15;
+    for (int i = 0; i < 6; ++i) begin
+      rsp_valid = 8'(i == (order == 1 ? 5 : 0));
+      vec_publish = i == (order == 0 ? 5 : 0);
+      warp_woke_i = 8'(vec_publish);
+      #1;
+      assert (dut.pending_q == 1 && !dut.issue && rsp_ready[0]);
+      tick();
+      if (vec_publish) warp_waiting_i = 0;
+      if (order == 2) break;
+    end
+    rsp_valid = 0;
+    warp_woke_i = 0;
+    vec_publish = 0;
+    assert (dut.pending_q == 0 && dut.retired_q[0] == 3);
+    while (!cta_close_req_o) tick();
+    assert (dut.retired_q[0] == 6 && dut.fcsr_q[0] == 8'h15 && dut.fs_q[0] == 3);
+    check_x(7,64'h15);
+    check_x(8,64'h6000);
+    if (rd != 0) check_x(6,0);
+  endtask
+
+  task automatic concurrent_flags;
+    boot();
+    rom[2] = 32'h00300113;  // addi x2,x0,3
+    rom[3] = {7'h68,5'd0,5'd1,3'd0,5'd1,7'h53}; // fcvt.s.w f1,x1
+    rom[4] = {7'h68,5'd0,5'd2,3'd0,5'd3,7'h53}; // fcvt.s.w f3,x2
+    rom[5] = {7'h0c,5'd3,5'd1,3'd0,5'd2,7'h53}; // fdiv.s f2,f1,f3
+    rom[6] = custom(3,4);
+    rom[7] = 32'h001023f3;
+    rom[8] = end_warp;
+    while (req_valid == 0) tick();
+    tick();
+    assert (dut.pending_q == 1 && dut.fp_busy);
+    warp_waiting_i = 1;
+    rsp_valid = 1;
+    rsp[0] = {3'd0,5'd6,2'b01,32'd0};
+    tick();
+    rsp_valid = 0;
+    while (!(dut.fp_done && dut.fp_accept && dut.fp_dst_q.rd == 2)) begin
+      assert (!dut.issue && dut.pending_q == 1);
+      tick();
+    end
+    // Publish NV|OF on the same edge on which 1/3 contributes NX.
+    assert (dut.flags == 5'h01 && dut.fp_result[0][31:0] == 32'h3eaa_aaab);
+    vec_publish = 1;
+    vec_flags = 5'h14;
+    warp_woke_i = 1;
+    tick();
+    vec_publish = 0;
+    warp_woke_i = 0;
+    warp_waiting_i = 0;
+    assert (dut.fcsr_q[0] == 8'h15 && dut.pending_q == 0);
+    while (!cta_close_req_o) tick();
+    check_x(7,64'h15);
+    assert (dut.retired_q[0] == 9);
+  endtask
+
+  initial begin
+    cycles = 0;
+    decode();
+    if (ENABLE_VEC) begin
+      stranded_slot();
+      for (int i = 0; i < 3; ++i) parked(i);
+      concurrent_flags();
+    end
+    $display("PASS SIMT all 1024 CUSTOM-2 encodings, vector=%b folded=%b",ENABLE_VEC,ENABLE_FOLD);
+    $finish;
+  end
+endmodule
