@@ -5,11 +5,14 @@ from collections import Counter, defaultdict
 import csv
 import gzip
 import hashlib
+from itertools import groupby
 import json
 from pathlib import Path
+import re
+import struct
 import tarfile
 
-from phases import ORDERS, require
+from phases import ORDERS, read, require, symbol_aliases
 from taps import probes
 
 
@@ -38,8 +41,19 @@ def fields(keys, values):
 
 
 def hashes(path):
-    pairs = (line.split(maxsplit=1) for line in path.read_text().splitlines())
-    return {name: sha for sha, name in pairs}
+    result = {}
+    for line in path.read_text().splitlines():
+        sha, name = line.split(maxsplit=1)
+        require(name not in result and re.fullmatch("[0-9a-f]{64}", sha), f"bad digest entry {name}")
+        result[name] = sha
+    return result
+
+
+def check_streams(traces):
+    # A pair of equally truncated manifests would otherwise compare equal.
+    kinds = ("copies", "dots", "ids", "loads", "main", "maploads", "masses", "ranks")
+    expected = {f"{name}{c}.bin" for name in kinds for c in (0, 1)} | {"output.bin"}
+    require(set(traces) == expected, "raw stream manifest")
 
 
 def sha256(data):
@@ -101,10 +115,15 @@ def check_core(core, label, index, history, batches):
             f"{where} instructions")
     require(h["wide"] == k16 and h["fp4"] == v["k64"] and h["mma_accept"] == v["accepted"],
             f"{where} counter aliases")
+    # One Native 64-key panel issues 8 octets x 8 K64 commands, then
+    # commits once. Main uses one QK commit and one per PV group.
+    panels = 2*(keys(3)//64) if native else 0
+    commands = panels*64 + tiles*(72+32 if dots else 128+28+8)
+    commits = panels + tiles*(2 if dots else 9)
+    require(v["accepted"] == commands and v["commit"] == commits, f"{where} MMA or commit count")
     require(v["vec_done"] == v["mulmax"] + v["pack"] + v["update"], f"{where} vector drain")
-    if not dots:
-        require((v["mulmax"], v["pack"], v["update"]) == (7*tiles, 8*tiles, 8*tiles),
-                f"{where} vector operations")
+    vectors = (0, tiles, 0) if dots else (7*tiles, 8*tiles, 8*tiles)
+    require((v["mulmax"], v["pack"], v["update"]) == vectors, f"{where} vector operations")
     require(h["fold_issue"] == padded*folded and h["fold_live"] == live*folded, f"{where} Folded live")
     require(h["groups"] == keys(3)//16*folded and h["service"] == h["groups"]*2170,
             f"{where} Folded groups")
@@ -226,7 +245,23 @@ def check_activity(files, launches, total, active, mixed, full):
     return dict(events=events, banks=banks, async_addresses=addresses, toggles=bits)
 
 
-def check_programs(folder, inputs):
+def check_schedule(main, table, schedule):
+    """Verify explicit CSA options against the linked code, including the exponent loop."""
+    symbols = {x.split()[2] for x in table if " T csa_" in x}
+    require(("csa_qk_join" in symbols) == (schedule in ("overlap", "combined")) and
+            ("csa_next_map" in symbols) == (schedule in ("map", "combined")),
+            "CSA schedule markers")
+    # The unrolled mass code has either four quartets or two octets.
+    # Ignore scalar conversions and register selection, but check every
+    # run of adjacent FCVT.W.S instructions with RNE.
+    conversions = (word & 0xfff0707f == 0xc0000053 for word, in struct.iter_unpack("<I", main))
+    runs = [sum(group) for match, group in groupby(conversions) if match]
+    expected = [8, 8] if schedule in ("exp8", "combined") else [4]*4
+    require(schedule in ("reference", "exp8", "map", "overlap", "combined") and
+            [n for n in runs if n > 1] == expected, "CSA exponent schedule")
+
+
+def check_programs(folder, inputs, schedule=None):
     with tarfile.open(folder/"programs.tgz", "r:gz") as archive:
         images, mains = {}, set()
         for name in ("nativeA", "nativeB", "scanA", "scanB", "attendA", "attendB", "mixed"):
@@ -245,13 +280,47 @@ def check_programs(folder, inputs):
                 main = archive.extractfile(key).read()
                 require(sha256(main) == inputs[key] and image[start:].startswith(main), key)
                 require(not any(image[start+len(main):]), "unexpected code after Main")
+            if schedule is not None:
+                check_schedule(main, table, schedule)
             mains.add(sha256(main))
         require(len(mains) == 1, "consumer differs across launches")
         return dict(code_sha256=images, common_main_sha256=mains.pop(), padded=key not in inputs)
 
 
+def check_publication(launch, label, index, history, pcs):
+    """A and B are independent. Neither launch may borrow the other's writer retirements."""
+    h, join = launch["cores"][index]["HART"], launch["join"]
+    # The wrapper stays in EXECUTE from the end of preload until done.
+    # STATE counts each of those edges once, including the final one.
+    done = join["done"]
+    first = done - sum(launch["cores"][index]["STATE"].values())
+    where = f"{label} core {index}"
+    folded = label in ("scanA", "mixed")
+    # Two rows per core. Each line contains sixteen 32-bit IDs.
+    lines = 2*(2048 if history == 14336 else 512)//16 if folded else 0
+    require(h["idx_start"] == int(folded) and h["fold_retire"] == join[f"fold{index}"] == lines,
+            f"{where} Folded publication")
+    if folded:
+        submit = pcs[0 if label == "scanA" else 2, "submit"]
+        require(submit and first <= submit[0].tick <= submit[-1].tick < h["fold_start"] <=
+                h["fold_last"] < done, f"{where} Folded execution outside launch")
+    else:
+        require(h["fold_busy"] == 0, f"{where} unexpected Folded work")
+    if label != "scanA":
+        # arm() checks that start equals the previous checked status end.
+        # This bounds reload A after scan A and reload B after the mixed join.
+        begin = pcs[0, "native" if label.startswith("native") else "reload"]
+        end = pcs[0, "row_done"]
+        require(len(begin) == len(end) == 2 and first <= begin[0].tick < end[0].tick <
+                begin[1].tick < end[1].tick < done, f"{where} consumer outside launch")
+    require(all(first <= edge.tick < done for events in pcs.values() for edge in events),
+            f"{where} PC outside execution")
+
+
 def arm(folder, mode, history, batches):
-    launches, total, seconds, active = parse(folder/(mode+".log"), mode)
+    log = folder/(mode+".log")
+    launches, total, seconds, active = parse(log, mode)
+    pcs, _, _ = read(log, symbol_aliases(folder))
     mixed = mode == "mixed"
     first, last = (("mixed", "attendB") if mixed else ("nativeA", "nativeB"))
     checks = (folder/(mode+".check")).read_text().strip().splitlines()
@@ -275,6 +344,7 @@ def arm(folder, mode, history, batches):
         for c, core in enumerate(launch["cores"]):
             run_clocks.add(sum(core["STATE"].values()))
             summary.update(check_core(core, label, c, history, batches))
+            check_publication(launch, label, c, history, pcs[label][c])
         require(len(run_clocks) == 1, "core windows disagree")
         launch["run_cycles"] = run_clocks.pop()
         require(0 < launch["run_cycles"] <= launch["elapsed"], "bad run length")
@@ -285,6 +355,7 @@ def arm(folder, mode, history, batches):
     summary["physical_kv_visits"] = 8*(2048 if history == 14336 else 640*(batches//2))
     directory = folder/mode
     traces = hashes(directory/"samples.sha256")
+    check_streams(traces)
     result = dict(ticks=total, configuration=start, completed_A=launches[first]["join"]["status_end"],
                   completed_B=launches[last]["join"]["status_end"], totals=summary, launches=launches,
                   wall_seconds=seconds, checker=checks[-1], raw_sha256=traces)
@@ -293,12 +364,41 @@ def arm(folder, mode, history, batches):
     return result
 
 
+def profile(env):
+    history, batches = int(env["HISTORY"]), int(env["HEAD_BATCHES"])
+    dots = history == 14336
+    require(history in (14336, 24576, 90112) and int(env.get("DOTS3", dots)) == int(dots)
+            and batches in ((1,) if dots else (2, 4, 8)), "invalid workload profile")
+    return history, batches
+
+
+def check_dots3(folder, inputs, pair):
+    """Mirror the per-core stream names used by dots3/fixture.cpp."""
+    expected = hashes(folder/"dots3-inputs.sha256")
+    require(expected["input.bin"] == inputs["input.bin"], "BF16 input image")
+    for mode, arm_data in pair.items():
+        native = mode == "native"
+        prefix = "native-" if native else "folded-"
+        for kind in ("main", "masses", "maploads", "loads", "ids" if native else "ranks", "dots", "copies"):
+            for c in (0, 1):
+                key = f"{kind}{c}.bin"
+                oracle = (prefix if kind in ("dots", "copies") else "") + key
+                require(arm_data["raw_sha256"][key] == expected["expected/"+oracle],
+                        f"{mode} frozen BF16 {key}")
+
+
 def analyze(folder):
     env = dict(item.split("=") for item in (folder/"environment").read_text().splitlines()[-1].split())
-    history, batches = int(env["HISTORY"]), int(env["HEAD_BATCHES"])
+    history, batches = profile(env)
     inputs = hashes(folder/"inputs.sha256")
-    programs = check_programs(folder, inputs)
+    schedule = env.get("CSA_SCHEDULE")
+    if history == 14336:
+        require(schedule in (None, "reference"), "CSA option on BF16 run")
+        schedule = None
+    programs = check_programs(folder, inputs, schedule)
     pair = {mode: arm(folder, mode, history, batches) for mode in ORDERS}
+    if history == 14336:
+        check_dots3(folder, inputs, pair)
     native, mixed = pair["native"], pair["mixed"]
     for c in (0, 1):
         for kind in ("main", "masses", "maploads", "loads"):

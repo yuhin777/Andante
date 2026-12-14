@@ -123,6 +123,7 @@ It cannot establish dynamic progress or arithmetic equivalence.
 ```sh
 # Use distinct run folders. Each paired evidence folder must contain
 # the validated results produced by run.sh or the equivalent replay.
+python3 -B test/openbpu4_v2/kernel/check_replay.py combined/evidence
 python3 -B "$v2/schedule_sample.py" combined/evidence
 python3 -B "$v2/schedule_compare.py" reference/evidence combined/evidence
 python3 -B "$v2/schedule_baseline.py" "$absolute_e12_results_root"
@@ -148,10 +149,21 @@ R becomes eligible after 3 + (7 × RID mod 11) ticks. B becomes eligible
 ordered response queues, first eligible response, RTL outstanding limits
 and cold start. Timed clocks exclude host preparation and trace processing.
 
-- `report.py` checks launch joins, service counts, logical padding, conservation
-  of accepted dots and D acknowledgements, exact consumer identity, per-core
-  state partitions and activity coverage. Ratios use Native ticks divided
-  by Andante ticks. The middle interval enters elapsed time once.
+- `report.py` checks per-core MMA, vector and commit counts, dot and D
+  conservation, logical padding, instruction partitions, stream manifests
+  and activity coverage. It checks producer starts and writer retirements
+  separately for each launch. Both consumer rows must complete before done.
+  A reload must start after the previous status check. Completion and
+  external drain come from the live driver. A PC marker alone cannot prove
+  a writer ACK. Ratios use Native ticks divided by Andante ticks. The
+  middle interval enters elapsed time once.
+- Each consumer must contain the same linked Main. When `CSA_SCHEDULE`
+  is present, the linked split and offset markers and the lengths of the
+  RNE conversion groups must agree with that option. Older archives without
+  this field retain their image hashes. Use [check_replay.py](../../../../test/openbpu4_v2/kernel/check_replay.py)
+  on a complete combined pair to exercise the rejection paths in memory.
+  Add `--dots3 dots3/evidence` to check the fixed M8 profile and the
+  separate BF16 per-core reference digests.
 - `phases.py` reconstructs per-warp boundaries from linked symbols and the
   actual issued instruction stream. Stage windows may overlap. PV utilization
   includes preparation and the final correction. The report identifies

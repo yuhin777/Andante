@@ -149,6 +149,12 @@ def trace(code, syms, tiles, tile=None):
                     regs.pop(clobber, None)
                 step = 4
             elif w0 and rd == 30 and pc + 4 == syms.get('csa_next_ready'):
+                # The non-relaxed gather starts with a conditional branch,
+                # jal t5 to the translator, and a jump over its body.
+                gather = syms['csa_gather']
+                first_call = code[(gather-0x80000000)//4+1]
+                if pc + step != gather + 12 or first_call != 0x00800f6f:  # jal t5, +8
+                    raise ValueError(f'wrong translation target at {pc:#x}')
                 yield pc, ('map', regs[18])
                 step = 4  # Opaque optional map translation in the combined image.
         elif insn in (0x000e8067, 0x000f0067):  # jr t4 or jr t5

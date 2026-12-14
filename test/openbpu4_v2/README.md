@@ -55,3 +55,18 @@ record reuse at e+11. Add one clock to each offset for K32. The contention
 case permits delays and requires conservation of beats, slices and ACKs.
 The vector contention sweep prices a bank reservation pattern independently
 of the complete kernel replay.
+
+## Limits of the timing checks
+
+The integrated TMEM fabric gives D writes priority. With two positions per
+beat a slice needs sixteen issue edges, longer than the three-edge write
+ACK latency. The synthetic bank test checks progress under denial. It does
+not establish a grant-after-ACK guarantee for overlapping clear writes
+when an external test double can hold and then release two queued slices
+on consecutive edges.
+
+During a first fault, a pending peer commit can reach the local tracker
+on the fault edge before its reset. The transient busy indication can be
+visible until reset. Check recovery at the architectural boundary, including
+no published arrival from that discarded snapshot, external drain and a
+clean next launch. See the [cluster protocol](../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md).

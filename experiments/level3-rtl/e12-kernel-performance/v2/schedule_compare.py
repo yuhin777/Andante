@@ -94,10 +94,10 @@ def analyze(paths):
         name = path.parent.name if path.name == 'evidence' else path.name
         require(name not in result, 'duplicate variant')
         env = dict(x.split('=') for x in (path/'environment').read_text().splitlines()[-1].split())
-        history, batches = int(env['HISTORY']), int(env['HEAD_BATCHES'])
-        require(history in (24576, 90112) and batches in (2, 4, 8), 'unexpected CSA shape')
+        history, batches = report.profile(env)
+        require(history != 14336, 'unexpected BF16 profile')
         files = report.hashes(path/'inputs.sha256')
-        programs = report.check_programs(path, files)
+        programs = report.check_programs(path, files, env.get('CSA_SCHEDULE'))
         image = {k: v for k, v in files.items() if k.endswith('.bin') and '/' not in k}
         require('input.bin' in image and not programs['padded'], 'missing inputs or Main section')
         if i == 0:
