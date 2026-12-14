@@ -15,6 +15,7 @@ test/openbpu4_v2/tensor/run.sh
 test/openbpu4_v2/vector/run.sh --sweep
 test/openbpu4_v2/isa/run.sh all
 test/openbpu4_v2/lsu/run.sh
+test/openbpu4_v2/fp_profile/run.sh
 test/openbpu4_v2/cancel/run.sh
 ```
 
@@ -77,8 +78,10 @@ clean next launch. See the [cluster protocol](../../doc/openbpu4/rtl_specs/top/o
 ## Pipeline regressions
 
 The ISA suite includes the paired attention profile, rejected features,
-the highest physical register bank, tagged consecutive issue and held
-commands. Exercise both serializer settings in the baseline SIMT FP
+the highest physical register bank, tagged consecutive issue, shared
+FP cadence and held commands. The [profile differential](fp_profile/run.sh)
+compares single-precision requests, responses, stalls, tags, masks, flags
+and raw bits with the generic FPU, including subnormal promotion. Exercise both serializer settings in the baseline SIMT FP
 suite, including saturation, writeback contention, retained status and
 flag updates. Keep the [LSU oracle](lsu/run.sh) and
 [shared SMEM cancellation test](cancel/run.sh) in the fast loop. The

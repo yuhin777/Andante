@@ -107,7 +107,7 @@ module tb_v2_lsu import openbpu4_pkg::*; ();
               0: address[i] = 64'(i);
               1: address[i] = SmemBase + 64'(8*i);
               2: address[i] = DdrBase + 64'(8*i);
-              3: address[i] = mode == 0 ? DdrBase - 64'(i+1) :
+              3: address[i] = mode == 0 ? DdrBase - (64'(i) + 64'd1) :
                               DdrBase + ddr_bytes_i + 64'(8*i);
             endcase
           end
