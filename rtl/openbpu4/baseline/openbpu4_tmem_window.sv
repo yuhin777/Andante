@@ -84,8 +84,10 @@ module openbpu4_tmem_window
   assign replies = win_rd_rsp_valid[7:0] | win_rd_rsp_valid[15:8];
   assign block_sent = &(sent_q | grants);
   assign block_received = &(received_q | replies);
-  assign pending_d = pending_q + 6'($countones(wr_fire)) - 6'($countones(win_wr_ack_valid));
-  assign win_st16_valid_set_en = state_q == ST_ACK && pending_d == '0;
+  wire [5:0] ack_count = 6'($countones(win_wr_ack_valid));
+  assign pending_d = pending_q + 6'($countones(wr_fire)) - ack_count;
+  // Only ST_ISSUE can add writes. Keep grant selection out of ST_ACK publication.
+  assign win_st16_valid_set_en = state_q == ST_ACK && pending_q == ack_count;
   assign win_st16_rg = cmd_q.rg;
   assign win_st16_base = cmd_q.col;
   // Reuse the synchronous RF port every cycle within a four-column
@@ -214,6 +216,8 @@ module openbpu4_tmem_window
     if (win_freg_rd_req_valid) assert (win_freg_busy_o[cmd_q.wid][win_freg_rd_req.freg_idx]);
     if (async_ireg_wr_valid) assert (async_ireg_wr.rd != '0);
     assert (int'(pending_q) >= $countones(win_wr_ack_valid));
+    if (state_q == ST_ACK) assert (wr_fire == '0);
+    assert (win_st16_valid_set_en == (state_q == ST_ACK && pending_d == '0));
     for (int b = 0; b < 16; b++) begin
       if (win_rd_rsp_valid[b])
         assert (state_q == READ_BLOCK && win_rd_rsp[b].tag == {blk_q, b[2:0]} &&
