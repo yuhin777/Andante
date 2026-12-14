@@ -103,10 +103,22 @@ For paired runs also check the [linked image inventory](../../doc/openbpu4/v2/wo
 and [absolute external service](../../experiments/level3-rtl/e12-kernel-performance/v2/absolute-service.md).
 A static audit cannot replace an RTL workload replay.
 
-Use `bash test/openbpu4_v2/isa/run.sh compact` for the paired Router
+Use `bash test/openbpu4_v2/isa/run.sh compact` for the compact status encoder
 and `attention` for the paired SIMT receiver. The `all` target also
 checks the full-word peers. The tests cover valid and poisoned replies,
 zero-extended rejection, delayed wake, x0, held status, writeback
 contention and a generic status outside the paired code set. See
 the [electrical comparison](../../experiments/level3-rtl/e13-ppa/v2/barrier-screen.md)
 for the separate control with registered response loads.
+
+Run [the attention Router comparison](isa/router_attention.sh) from a
+checkout with C9 history. For a source bundle set `OB4_ROUTER_REF` to
+the unmodified C9 Router source. The test validates its digest, exercises
+both arms and checks port wrap, fence priority, held probe ownership,
+aborts and wakeups against the eight-port implementation.
+
+[tensor/run.sh](tensor/run.sh) checks cold contiguous operands separately
+from contended traffic. The free-service case separates K64 scale banks
+to expose the final B return. Use the baseline cache tests for same-way
+retry, a concurrent refill and store on different ways, full-byte writes,
+L2 installation priority and cancellation.

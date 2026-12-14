@@ -106,7 +106,10 @@ for operand fields, failure modes, alignment and status.
   invalidates the two-helper Native baseline.
 - Three active contexts fit a 128-entry file per lane with a two-bit
   physical warp index and five-bit register index. Retain three-bit external transaction tags.
-  Only IDs 0–3 may access physical storage. Reject a nonuniform or
+  Only IDs 0–3 may access physical storage. The paired Router accepts
+  those same ports. All eight response-ready bits must be high, including
+  during pause. Revisit its cursors and held responses before enabling
+  additional contexts or output backpressure. Reject a nonuniform or
   oversized initial START after its source becomes readable. The separate
   historical four-helper experiment needs five contexts and uses the
   generic build. The selected paired kernels and two-helper matrix never
@@ -209,6 +212,7 @@ instructions and the resulting execution time in both arms.
 | Store the low 32 F bits and regenerate the high all-ones box | Only single-precision writes from FP, FLW and LD16 are live. Reject double load, store, arithmetic and conversion including FCVT.S.D. Assert the box on every enabled F write. Raw transport must preserve all low bits |
 | Remove the integer divider, all scalar integer products, RV64 A and standard FENCE operations | All linked products have constant strides or counts. Request ownership and ordered publication use the custom fences and joins. Reject removed opcodes with no side effects. Preserve the scalar floating-point divider |
 | Defer further narrowing | Optional shuffle forms, FP16, unused direct layouts, arbitrary rounding controls and unused TMA modes need separate cost and encoding checks. Keep FP exceptions and signed data. A single trace cannot justify removing a selector, hazard or barrier |
+| Classify LSU routes in parallel | An admitted vector has one legal aperture for every active lane. A mixed or malformed vector cannot issue even if its speculative route differs. Keep the first failing lane, address and fault priority. Inactive lanes and an empty mask must follow the architectural rules. |
 | Preserve first-use interlocks and separate X and F arbitration | Software cannot predict asynchronous completion under backpressure. Test simultaneous wake, reply, WB denial and cancellation, plus a divide or masked store crossing a warp switch |
 
 The [kernel inventory](../../../experiments/level3-rtl/e12-kernel-performance/v2/kernel_contract.py)

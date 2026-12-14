@@ -46,6 +46,8 @@ Budget 1,024 B for the two stripe buffers, four 128 B allocations for line captu
 
 Decode formats 0/1, 2 and 3 explicitly. At each accepted beat send two packed 256-bit A rows, one broadcast 256-bit B column and two C words to one family. For K32 use two [low-only leaves](../../../rtl/allegro/dot/blackwell_f4f6f8_dot.sv). Decode 32 bytes per operand using `low_decode(raw,3,0)`, share B decode and set both decoded scale adjustments to `{nan=0,e=0}`. Keep wide decoded requests local. Both positions fire together.
 
+With `ENABLE_DIRECT`, capture SMEM A and contiguous B on grant + 1. Use each line no earlier than grant + 2, after the corresponding received flags and data have been stored. Retain completed slots through stalls. This may delay a cold first beat. Adjacent ready beats can still issue on consecutive edges. Raw B follows the collector protocol above. No return may bypass initial credit reservation.
+
 Use a single tagged native return path. K16 and native K64 return five clocks after acceptance. K32 returns after six. A K32 accepted at e followed by a short beat at e+1 would put **both returns at e+6**. Inhibit short acceptance and its outgoing request valid on that next edge. Hold the pending short beat, cursor and operands. One idle edge satisfies the guard. Consecutive K32 and short-to-long transitions need no bubble. Keep any independent legacy Indexer response separate and arbitrate shared inputs by actual grants.
 
 Reserve one of two D FIFO credits on the first beat of each four-column slice. Require one-hot native returns. Include the last result in the assembled slice on the capture edge and never stall a reserved return. Retry only ungranted banks. Restore the credit on the final write grant, independently of ACK tracking.

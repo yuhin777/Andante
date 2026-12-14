@@ -117,7 +117,7 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 | `last_slice` | 1 | `[1024]` | `1` when `s == S - 1` (final slice of `rec_id`). |
 | `data` | 1,024 | `[1023:0]` | `8 × 4` FP32 cells (`data[row=0..7][col=0..3][31:0]`). |
 
-- **SMEM read channel (`128 B/cyc`):** `tc_smem_rd_req` arbitrates oldest command first (`A` lines `a_addr[15:7] + 0/1` and `B` line `b_offset[15:7] + s`) with `tc_smem_tag_t = {rec_id:2, is_b:1, slot_idx:1, half:1}` (`5` bits). Returns arriving on `tc_smem_rd_rsp` write the tagged `A`/`B` slot and can forward directly on the same cycle to unblock the executing beat.
+- **SMEM read channel (`128 B/cyc`):** `tc_smem_rd_req` arbitrates oldest command first (`A` lines `a_addr[15:7] + 0/1` and `B` line `b_offset[15:7] + s`) with `tc_smem_tag_t = {rec_id:2, is_b:1, slot_idx:1, half:1}` (`5` bits). Returns arriving on `tc_smem_rd_rsp` write the tagged `A`/`B` slot and can forward on the same cycle when `ENABLE_DIRECT=0`. The [direct-enabled engine](../../v2/execution.md) consumes complete registered slots from the following cycle.
 - **TMEM read channels (`16` banks):**
   - `tc_c_rd_req` (`TC_C_RD_TAG_W = 6`: `{rec_id:2, slot_idx:1, lane_idx:3}`): Reads all 8 rows of `(d_rg, cb)` across `{cb[0] ^ d_rg[0], 0..7}` at word `{d_rg, cb[6:1]}` (`1` cycle grant, `L_rd = 3`).
     - Before sending bank requests, associate a free slot with the record and slice, clear both masks and reserve all eight rows. Mark `sent[lane_idx]` on each grant. On each tagged response transfer write that slot's row and set `rcvd[lane_idx]`. Never resend a granted row. The last response captured on `r` makes the slice usable on `r + 1`.

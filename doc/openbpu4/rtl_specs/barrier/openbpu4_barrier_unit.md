@@ -50,7 +50,7 @@ flowchart LR
 
 ### Barrier slot storage and interface types
 
-Each of the `16` core-local barrier slots (`slot = 0..15`) is stored in flip-flops (`43` bits/slot = `688` FFs total) alongside `8` warp waiter entries (`48` FFs total), cleared to zero on `!rst_n || cta_clear`:
+Each of the `16` core-local barrier slots (`slot = 0..15`) is stored in flip-flops (`43` bits/slot = `688` FFs total) alongside `8` warp waiter entries with `40` state bits in total. Reset and CTA clear zero the following state.
 
 | Slot field | Type / width | Legal range | Semantics |
 | --- | --- | --- | --- |
@@ -124,15 +124,15 @@ Because `bar_router_rsp` is evaluated on the same edge `t` as all barrier update
 - **`PHASE_TEST(s, expected_phase)`** samples **pre-edge `parity_q[s]`**, returning `status = {31'd0, (parity_q[s] != arg[0])}` without modifying counts or parking. If `arg[0] == parity_q[s]` and the slot flips on edge `t`, `PHASE_TEST` on `t` returns `0` and observes `1` starting on `t + 1`.
 - **`PHASE_WAIT(s, expected_phase)`** samples **post-flip `parity_d[s]`**:
   - **Same-edge completion (`parity_d[s] != arg[0]`):** Returns `legal = 1'b1, park_warp = 1'b0, status = 32'd1` immediately on edge `t` without parking the warp.
-  - **Pending phase (`parity_d[s] == arg[0]`):** Returns `legal = 1'b1, park_warp = 1'b1, status = 32'd1`, sets `warp_waiting_d[wid] = 1'b1`, `wait_slot_d[wid] = s`, and `wait_phase_d[wid] = arg[0]`, and stalls only warp `wid` while sibling warps continue issuing.
+  - **Pending phase (`parity_d[s] == arg[0]`):** Returns `legal = 1'b1, park_warp = 1'b1, status = 32'd1`, sets `warp_waiting_d[wid] = 1'b1`, `wait_slot_d[wid] = s`, and stalls only warp `wid` while sibling warps continue issuing.
 - **Parked warp wakeup (`warp_waiting_o` / `warp_woke_o`):**
-  - On every rising edge `e`, for each previously parked warp `w = 0..7` (`warp_waiting_q[w] == 1'b1`), hardware checks `parity_d[wait_slot_q[w]] != wait_phase_q[w]`.
+  - On every rising edge `e`, for each previously parked warp `w = 0..7` (`warp_waiting_q[w] == 1'b1`), hardware checks the flip of the selected slot. A waiter starts with matching parity and prevents reinitialization. The first flip wakes it. A simulation-only register `wait_phase_q[w]` records the requested phase and checks equivalence to `parity_d[wait_slot_q[w]] != wait_phase_q[w]`.
   - When the comparison is true on flip edge `e`, `warp_woke_o[w]` pulses while `warp_waiting_o[w]` is still high. Clear the waiter on that edge, making `warp_waiting_o[w]` low at `e + 1`. This also releases the slot's waiter reference for `BAR_INIT`.
   - Parking and wakeup proceed independently of WBU readiness. The [router](../top/openbpu4_cmd_router.md#drain-control) holds the historical response stable, and SIMT saves the wake even if it precedes `rsp[w].fire` on edge `r`. The wait retires once with status `1`. Issue may resume at `max(e, r) + 1`, subject to register retirement.
 
 ### Reset, drain, and SVA rules
 
-- `!rst_n` and `cta_clear` synchronously clear all `16` barrier slots (`valid_q`, `parity_q`, `init_arrivals_q`, `rem_arrivals_q`, `tx_bytes_q`) and all `8` warp waiter entries (`warp_waiting_q`, `wait_slot_q`, `wait_phase_q`) to `0`.
+- `!rst_n` and `cta_clear` synchronously clear all `16` barrier slots (`valid_q`, `parity_q`, `init_arrivals_q`, `rem_arrivals_q`, `tx_bytes_q`) and all `8` warp waiter entries (`warp_waiting_q` and `wait_slot_q`) to `0`. The verification copy of the requested phase clears on the same edge.
 - `bar_drained_o` asserts whenever `warp_waiting_q == 8'h00`, `idx_locked_o == 0` and no `commit_deliver_valid`, `tma_complete_tx_valid`, or `bar_router_req_valid` transaction is active. Initialized `valid_q` slots do not block `bar_drained_o`.
 - Check these assertions outside reset. Sample the teardown preconditions on `cta_clear` itself.
   1. For every `s`, `commit_arr_cnt[s] <= commit_slot_count_i[s]`, `commit_slot_count_i[s] <= rem_arrivals_q[s]` and `commit_deliver_valid[r] |-> valid_q[commit_deliver_slot[r]]`.
