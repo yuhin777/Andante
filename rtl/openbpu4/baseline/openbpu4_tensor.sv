@@ -168,10 +168,11 @@ module openbpu4_tensor
   assign win_wr_req = vec_busy ? vector_wr : scalar_wr;
   assign win_rd_rsp_ready = '1;
   assign win_wr_ack_ready = '1;
+  logic vec_settled;
   if (ENABLE_VEC) begin : g_vector
-    openbpu4_vec vector (
+    openbpu4_vec #(.FIXED_TMEM_ACK(1'b1)) vector (
       .clk, .rst_n, .cta_clear, .vec_cmd_valid, .vec_cmd_ready(vec_ready), .vec_cmd,
-      .busy_o(vec_busy), .done_o(vec_done), .active_o(vec_active), .flags_o(vec_flags),
+      .busy_o(vec_busy), .done_o(vec_done), .settled_o(vec_settled), .active_o(vec_active), .flags_o(vec_flags),
       .slot_live_o(vec_slot_live), .slot_wid_o(vec_slot_wid),
       .tc_smem_rd_intent_o(vec_rd_valid), .tc_smem_rd_req_valid(),
       .tc_smem_rd_req_ready(vec_rd_ready),
@@ -183,7 +184,7 @@ module openbpu4_tensor
       .win_wr_ack_valid(win_wr_ack_valid & {16{vec_busy}}), .win_wr_ack_ready(), .win_wr_ack
     );
   end else begin : g_no_vector
-    assign {vec_ready,vec_busy,vec_done,vec_active,vec_flags,vec_slot_live,vec_slot_wid,
+    assign {vec_ready,vec_busy,vec_done,vec_settled,vec_active,vec_flags,vec_slot_live,vec_slot_wid,
             vec_rd_valid,vec_rd,vector_rd_v,vector_rd,vector_wr_v,vector_wr} = '0;
   end
 
@@ -209,8 +210,28 @@ module openbpu4_tensor
     .win_wr_ack_valid(win_wr_ack_valid & {16{!vec_busy}}), .win_wr_ack_ready(),
     .valid_map_i(valid_map_o), .drained_o(scalar_win_drained), .*
   );
-  openbpu4_tmem_fabric tmem (.drained_o(tmem_drained_o), .*);
+  // No response stalls. The valid map has the same synchronous clear
+  // as Vector, so abort cannot publish a settled command.
+  openbpu4_tmem_fabric #(.ENABLE_TEST_STALLS(1'b0)) tmem (
+    .vec_done(vec_settled), .drained_o(tmem_drained_o), .*
+  );
 `ifndef SYNTHESIS
+  // Check the fixed return promise bank by bank, including ownership
+  // changes and split grants. No delayed grant survives a clear.
+  logic [2:0][15:0] granted_q;
+  win_wr_ack_t [2:0][15:0] granted_tag_q;
+  always_ff @(posedge clk) begin
+    if (!rst_n || cta_clear) granted_q <= '0;
+    else begin
+      assert (win_wr_ack_valid == granted_q[2]);
+      granted_q <= {granted_q[1:0], win_wr_req_valid & win_wr_req_ready};
+      for (int b = 0; b < 16; b++) begin
+        if (granted_q[2][b]) assert (win_wr_ack[b] == granted_tag_q[2][b]);
+        granted_tag_q[0][b] <= win_wr_req[b].tag;
+      end
+      granted_tag_q[2:1] <= granted_tag_q[1:0];
+    end
+  end
   assert property (@(posedge clk) disable iff (!rst_n)
       vec_cmd_valid |-> vec_cmd_ready && vec_ready && !vec_hazard && !win_cmd_valid);
   assert property (@(posedge clk) disable iff (!rst_n)

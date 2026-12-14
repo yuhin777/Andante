@@ -2,7 +2,7 @@
 module tb_vec
   import openbpu4_pkg::*;
   import openbpu4_tensor_pkg::*;
-(
+#(parameter bit FIXED_TMEM_ACK = 1'b0) (
   input logic clk, rst_n, cta_clear, valid,
   input logic [2:0] wid, op, scale_idx,
   input logic [10:0] x,y,z,
@@ -53,9 +53,9 @@ module tb_vec
     assign rd_rsp[b] = {rd_data[b],rd_rtag[b]};
     assign wr_ack[b] = wr_rtag[b];
   end
-  openbpu4_vec dut (
+  openbpu4_vec #(.FIXED_TMEM_ACK(FIXED_TMEM_ACK)) dut (
     .clk, .rst_n, .cta_clear, .vec_cmd_valid(valid), .vec_cmd_ready(ready), .vec_cmd(cmd),
-    .busy_o(busy), .done_o(done), .active_o(active), .flags_o(flags),
+    .busy_o(busy), .done_o(done), .settled_o(), .active_o(active), .flags_o(flags),
     .slot_live_o(live), .slot_wid_o(slot_wid),
     .tc_smem_rd_intent_o(), .tc_smem_rd_req_valid(sm_valid), .tc_smem_rd_req_ready(sm_ready), .tc_smem_rd_req(sm_req),
     .tc_smem_rd_rsp_valid(sm_reply), .tc_smem_rd_rsp_ready(sm_take), .tc_smem_rd_rsp(sm_rsp),

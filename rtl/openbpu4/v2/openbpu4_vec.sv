@@ -4,12 +4,12 @@
 module openbpu4_vec
   import openbpu4_pkg::*;
   import openbpu4_tensor_pkg::*;
-(
+#(parameter bit FIXED_TMEM_ACK = 1'b0) (
   input logic clk, rst_n, cta_clear,
   input logic vec_cmd_valid,
   output logic vec_cmd_ready,
   input vec_cmd_t vec_cmd,
-  output logic busy_o, done_o,
+  output logic busy_o, done_o, settled_o,
   output vec_cmd_t active_o,
   output logic [4:0] flags_o,
   output logic [1:0] slot_live_o,
@@ -264,7 +264,31 @@ module openbpu4_vec
   wire [7:0] wr_grant = wr_fire[7:0] | wr_fire[15:8];
   wire wr_pop = request_write && (&(sent_q | wr_grant));
   assign win_wr_ack_ready = '1;
-  assign done_o = busy_o && !clear && wr_q == num_writes && !(|pending_d);
+  // The integrated fabric accepts a subset of banks on each edge and
+  // returns every granted bank exactly three edges later. The last
+  // outstanding grant of the final block is also the last ACK to arrive.
+  // Keep the tagged tracker for elastic peers and as a simulation oracle.
+  wire tagged_done = busy_o && wr_q == num_writes && !(|pending_d);
+  if (FIXED_TMEM_ACK) begin : g_fixed_ack
+    logic [2:0] last_q;
+    wire last_grant = wr_pop && wr_q + 5'd1 == num_writes;
+    always_ff @(posedge clk) begin
+      if (clear || start) last_q <= '0;
+      else last_q <= {last_q[1:0], last_grant};
+    end
+    assign settled_o = last_q[2];
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) if (!clear) begin
+      assert (settled_o == tagged_done);
+      if (settled_o) assert ((|win_wr_ack_valid) && !(|wr_fire));
+    end
+`endif
+  end else begin : g_tagged_ack
+    assign settled_o = tagged_done;
+  end
+  // Only the synchronous, clear-dominated valid map uses settled_o.
+  // All command, slot and warp side effects use the qualified event.
+  assign done_o = !clear && settled_o;
 
   for (genvar s = 0; s < 4; ++s) begin : g_output
     for (genvar r = 0; r < 8; ++r) begin : g_row
