@@ -40,7 +40,7 @@ Vary [clock, locality and selector assumptions](level2-sm120/e08-sensitivity/). 
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
-The [OpenBPU4 experiment protocol](../doc/andante-openbpu4/experiments.md#current-performance-workload) defines the single [E12](level3-rtl/e12-kernel-performance/README.md) comparison and the [E13](level3-rtl/e13-ppa/README.md) activity window. Compare each Native cluster with its Folded counterpart on the same complete requests. Keep the one-row IDX studies as historical regressions.
+The [OpenBPU4 experiment protocol](../doc/andante-openbpu4/experiments.md) defines the [E12](level3-rtl/e12-kernel-performance/README.md) diagnostics and full evaluation. Only the full evaluation supplies the [E13](level3-rtl/e13-ppa/README.md) activity window. Compare each Native cluster with its Folded counterpart on the same complete requests. Keep the one-row IDX studies as historical regressions.
 
 Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 

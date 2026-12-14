@@ -1,8 +1,8 @@
 # Short index and attention kernels
 
-These cases are diagnostics for the two-row schedule. The [E12 protocol](../../../../doc/andante-openbpu4/experiments.md#current-performance-workload) owns all performance inputs and comparisons. Use `csa24` for a small overlap check. Use the [revision 1 controls](../csa/README.md#measure-latency-and-interior-intervals) with `--suite interval` for interior timing on existing RTL. It has a different selector, handoff, attention precision and minimum batch size.
+The [E12 protocol](../../../../doc/andante-openbpu4/experiments.md#fast-iteration) defines the V2 diagnostics. This historical generator uses `csa24` for a single M8 batch. Only `csa24x16` matches the fast CSA shape. Neither case executes the V2 kernel. The generator has no dots3 consumer. Use the [revision 1 controls](../csa/README.md#measure-latency-and-interior-intervals) with `--suite interval` for interior timing on existing RTL. It has a different selector, handoff, attention precision and minimum batch size.
 
-## Choose a shape
+## Historical generator shapes
 
 Four consecutive suffix rows give each core **one complete two-row scan**. A shorter suffix leaves a row slot or a core empty. Each row scores the entire visible prefix with all 32 or 64 D128 index heads. Keep exact Top-512 or Top-2,048. Reduce the number of independent **attention** heads in multiples of eight, the [native M8 batch](../../../../doc/openbpu4/sparse-attention.md#bounded-panel-schedule). Every active head visits the full ordered list and uses its original dimensions, precision, normalization and any sink. Both arms compute the same heads.
 
@@ -50,7 +50,7 @@ Start each schedule with pristine images. Use independent histories, outputs and
 
 Program `0x02c` only on an image that exposes it. Zero denotes a launch without an indexer submission. The baseline wrapper has no scan-row setting.
 
-For a mixed CTA, one warp submits B's tile and a second consumes rows c and c+2 of **joined A** on core c. Keep the descriptor at `0xff80` disjoint from [attention scratch](../../../../doc/openbpu4/sparse-attention.md#common-attention). Pass A's row count separately. TMA the entire joined list once per row, wait for completion and retain it across active head batches. Release A only after its final reader. The middle join covers both A's outputs and B's ID stores. Verify all gathers, active outputs and required LSE, plus untouched guards on omitted heads. Never supply golden IDs to a timed pair.
+In this historical schedule one warp submits B's tile and a second consumes rows c and c+2 of **joined A** on core c. The [V2 CSA protocol](../../../../doc/openbpu4/v2/csa.md#two-warp-protocol) uses two Main warps in addition to the mixed submitter. Keep the descriptor at `0xff80` disjoint from [attention scratch](../../../../doc/openbpu4/sparse-attention.md#common-attention). Pass A's row count separately. TMA the entire joined list once per row, wait for completion and retain it across active head batches. Release A only after its final reader. The middle join covers both A's outputs and B's ID stores. Verify all gathers, active outputs and required LSE, plus untouched guards on omitted heads. Never supply golden IDs to a timed pair.
 
 Use the [E12 definitions](../../../../doc/andante-openbpu4/experiments.md#performance-checks) for stage boundaries. Check the mixed join and charge fill and drain. A partial-head interval cannot establish application speedup. Record host simulation time separately.
 

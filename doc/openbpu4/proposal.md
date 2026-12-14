@@ -286,7 +286,7 @@ Synchronization separates asynchronous engine execution from phase signaling thr
 
 ## 4. Acceptance
 
-Apply the [same correctness gates as offload](../andante-openbpu4/verification.md) to every [native profile](sparse-attention.md) as it is qualified. Time only the [current RTL workload](../andante-openbpu4/experiments.md#current-performance-workload). Keep the revision 1 tests below as hardware regressions. A BF16 CSA replay cannot establish mixed-precision attention or Top-2,048 coverage.
+Apply the [same correctness gates as offload](../andante-openbpu4/verification.md) to every [native profile](sparse-attention.md) as it is qualified. Follow the [E12 protocol](../andante-openbpu4/experiments.md) for targeted regressions and full evaluation. Keep the revision 1 tests below as hardware regressions. A BF16 CSA replay cannot establish mixed-precision attention or Top-2,048 coverage.
 
 Run RTL lint and simulate the unit, full-core and cluster tests. Follow [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for Alveo U250 synthesis and board readback. Report simulated core cycles, post-route FPGA timing/utilization, and board readback separately.
 

@@ -1,6 +1,6 @@
 # E13. Power, performance, and area
 
-**Current scope.** Use the [E12 workload](../../../doc/andante-openbpu4/experiments.md#current-performance-workload) and [physical accounting](../../../doc/andante-openbpu4/experiments.md#physical-evidence) for the four matched clusters. Derive activity from the same finite pair, including both pipeline edges, with matched external service. Report ASAP7 logic and Modified NeuroSim storage separately. Retain earlier traces and synthesis as calibration evidence only.
+**Current scope.** Use only the [full E12 evaluation](../../../doc/andante-openbpu4/experiments.md#full-architecture-evaluation) and [physical accounting](../../../doc/andante-openbpu4/experiments.md#physical-evidence) for the four matched clusters. Derive activity from the same finite pair, including both pipeline edges, with matched external service. Report ASAP7 logic and Modified NeuroSim storage separately. Keep partial-head diagnostics out of E13 activity. Retain earlier traces and synthesis as calibration evidence only.
 
 ## Revision 1 reference
 

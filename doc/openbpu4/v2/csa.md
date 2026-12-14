@@ -4,11 +4,11 @@
 
 ## Work and launch boundaries
 
-Use the [E12 workload](../../andante-openbpu4/experiments.md#current-performance-workload) for the independent requests, suffix length R and final length L. DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../../workloads.md#ranking-and-output-format) and all 64 D512 Main heads. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
+Take the independent requests, suffix length R, final length L and active Main head count from the [E12 protocol](../../andante-openbpu4/experiments.md). DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../../workloads.md#ranking-and-output-format) and the full D512 computation for each active Main head. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
 
 Assign Main row r to core `r mod 2`. Native consumes its own fenced ID list. With [Folded](../../andante-openbpu4/supported_instructions.md#request-completion), join the whole producer launch before reloading the list. A mixed launch may consume joined A while warp 2 submits B. Use disjoint request storage, page maps and descriptors. Wait for **both** jobs at the join before consuming B. A local barrier or cache fence cannot publish a request across cores.
 
-Run four cohorts per row. Cohort c processes batches b=0 and 1 with heads `16*c+8*b+lane`. The two M8 query panels and both numerator arrays stay resident across the ten tiles. For each tile gather once, execute both QK batches, then execute both PV batches before replacing any raw row. This yields 40 gathers and 80 M8 computations per row. Preserve the common consumer code on both arms. Producer setup, list reload and independent submission belong outside that body.
+Run P complete cohorts per row, where P is the active Main head count divided by 16. The [diagnostic](../../andante-openbpu4/experiments.md#csa-diagnostic) runs the first cohort. [Full evaluation](../../andante-openbpu4/experiments.md#full-architecture-evaluation) runs all four. Cohort c processes batches b=0 and 1 with heads `16*c+8*b+lane`. The two M8 query panels and both numerator arrays stay resident across the ten tiles. For each tile gather once, execute both QK batches, then execute both PV batches before replacing any raw row. This yields `10*P` gathers and `20*P` M8 tile computations per row. Keep the original full-row strides even when only the first cohort runs. Preserve the common consumer code on both arms. Producer setup, list reload and independent submission belong outside that body.
 
 ## Local storage
 
@@ -74,7 +74,7 @@ For example, the first ordinary group in scratch 0 uses the following register v
 
 ## Two-warp protocol
 
-Warp 0 owns gather, softmax, correction and output. Warp 1 issues all Main MMA and their commits. Allocate peers at CTA start. A nested `START_WARP` cannot create the issuer later. Use a private loop count or publish the control record with a store fence before the handoff. A Native CTA covers one row. A Folded consumer CTA covers all rows assigned to its core, in increasing order. For even R its issuer expects `40 * (R/2)` cohort tiles. Restart the online state for every new row and cohort.
+Warp 0 owns gather, softmax, correction and output. Warp 1 issues all Main MMA and their commits. Allocate peers at CTA start. A nested `START_WARP` cannot create the issuer later. Use a private loop count or publish the control record with a store fence before the handoff. A Native CTA covers one row. A Folded consumer CTA covers all rows assigned to its core, in increasing order. Both warps must agree on `10*P` cohort tiles per Native CTA and, for even R, `10*P*(R/2)` per Folded consumer CTA. The issuer must neither exit early nor wait for a discarded cohort. Restart the online state for every new row and cohort.
 
 | Slots | Producer and event | Consumer |
 | --- | --- | --- |

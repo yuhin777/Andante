@@ -1,6 +1,6 @@
 # E12. RTL kernel performance
 
-**Current E12 protocol.** The [single performance workload](../../../doc/andante-openbpu4/experiments.md#current-performance-workload) defines the full CSA inputs, required fixture changes and [four comparison arms](../../../doc/andante-openbpu4/experiments.md#paired-replay). The historical drivers below have different scopes. No default suite in this directory implements the new point.
+Use the [E12 protocol](../../../doc/andante-openbpu4/experiments.md) for all RTL performance inputs and timing rules. For [Fast Iteration](../../../doc/andante-openbpu4/experiments.md#fast-iteration), choose the CSA or BF16 diagnostic according to the change. Reserve the [four comparison arms](../../../doc/andante-openbpu4/experiments.md#paired-replay) for [Full Architecture Evaluation](../../../doc/andante-openbpu4/experiments.md#full-architecture-evaluation). The historical drivers below do not implement these V2 replays.
 
 **Diagnostics.** [Short kernels](short/README.md) generate small launch plans, prepared index data, reference IDs and scan kernels. Partial heads and [historical matrix cases](../../../doc/andante-openbpu4/experiments.md#workload-matrix) stay outside the performance comparison.
 

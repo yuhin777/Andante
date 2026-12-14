@@ -13,11 +13,11 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 | Score | Two ordered K64 steps and per-row FP32 reduction | Cascaded low/high K64 stages and separate MUL/FMA and ADD pipelines shared by two rows |
 | Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+512 slots per row, reserve a whole group before issue |
 | Publication | Per-request completion across SMs | Disjoint DDR outputs, one cluster launch join |
-| Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | [Single full-head CSA pair](experiments.md#current-performance-workload) |
+| Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | [Targeted V2 diagnostics](experiments.md#fast-iteration), then [full CSA](experiments.md#full-architecture-evaluation) |
 
-The [five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
+The [original five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
-- [E12](experiments.md#current-performance-workload) defines the performance comparison. [Short kernels](experiments.md#short-kernels-for-simulation) diagnose individual stages. The [matrix](experiments.md#workload-matrix) records prior coverage and deferred work.
+- [E12](experiments.md) defines the workload for each stage. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [historical matrix](experiments.md#workload-matrix) records prior coverage.
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.

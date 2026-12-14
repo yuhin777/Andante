@@ -1,6 +1,6 @@
 # Revision 1 CSA cycle estimates
 
-This historical model applies only to the [one-row revision 1 kernel](revision-1.md) and its BF16 consumer. Use the [current workload](experiments.md#current-performance-workload), [V2 calibration method](experiments.md#choosing-the-point) and [Folded service equations](analysis.md) for new RTL work. The revision 1 commands below reproduce that earlier study.
+This historical model applies only to the [one-row revision 1 kernel](revision-1.md) and its BF16 consumer. Use the [E12 diagnostics](experiments.md#fast-iteration), [full CSA calibration method](experiments.md#choosing-the-point) and [Folded service equations](analysis.md) for new RTL work. The revision 1 commands below reproduce that earlier study.
 
 ## Replay-calibrated CSA model
 

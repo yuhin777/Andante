@@ -4,7 +4,7 @@ This page proposes a two-row RV64 adaptation of the [SM120 tile operation](../an
 
 ## Capability and instruction
 
-Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [E12 protocol](experiments.md#current-performance-workload). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
+Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [E12 request shape](experiments.md#shared-request-shape). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
 
 | Proposed interface | Contract |
 | --- | --- |
