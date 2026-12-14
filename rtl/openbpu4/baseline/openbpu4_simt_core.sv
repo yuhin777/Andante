@@ -525,10 +525,12 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assign answer[w] = rsp_valid[w] ? rsp[w] : saved_q[w];
     assign retire_ready[w] = pending_q[w] && (answered_q[w] || rsp_valid[w]) &&
                              (!answer[w].park_warp || woke_q[w] || warp_woke_i[w]);
-    assign retire_x_req[w] = retire_ready[w] && !answer[w].is_async_win &&
-                             (answer[w].rd != 5'd0);
-    assign retire[w] = retire_ready[w] &&
-                       (!retire_x_req[w] || retire_x_grant[w]);
+    // Only retained response and wake tokens enter X arbitration. A live
+    // synchronous writer cannot use the no-write retirement shortcut.
+    assign retire_x_req[w] = pending_q[w] && answered_q[w] && !saved_q[w].is_async_win &&
+                             saved_q[w].rd != 0 && (!saved_q[w].park_warp || woke_q[w]);
+    assign retire[w] = retire_x_grant[w] ||
+                       (retire_ready[w] && (answer[w].is_async_win || answer[w].rd == 0));
   end
 
   always_comb begin
@@ -574,10 +576,10 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         x_wdata = fp_result;
       end else if (retire_x_grant_any) begin
         x_we = 1'b1;
-        x_waddr = {retire_win_w, answer[retire_win_w].rd};
+        x_waddr = {retire_win_w, saved_q[retire_win_w].rd};
         x_wmask = 8'hff;
-        x_wdata = {8{{32'b0, answer[retire_win_w].status}}};
-      end else if (issue && writes_x_1cyc) begin
+        x_wdata = {8{{32'b0, saved_q[retire_win_w].status}}};
+      end else if (offer && writes_x_1cyc) begin
         x_we = 1'b1;
         x_waddr = {wid, rd};
         x_wmask = mask;
@@ -732,7 +734,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     if ($test$plusargs("trace") && HART_ID == 0 && issue)
       $display("issue %d warp=%0d pc=%h insn=%h mask=%h a=%h b=%h dst=%h",
                cycles_q, wid, pc, insn, mask, a[0], b[0], result[0]);
-    assert ((rsp_valid & ~pending_q) == 0);
+    assert ((rsp_valid & ~pending_q) == 0 && (rsp_valid & answered_q) == 0);
+    assert ((retire_x_grant & ~retire_x_req) == 0);
+    assert ((offer && writes_x_1cyc) == (issue && writes_x_1cyc));
     assert ((warp_woke_i & ~pending_q) == 0);
     assert (!cta_close_ack_i || (closing_q && cta_q));
     assert (!(issue && pending_q[wid]));

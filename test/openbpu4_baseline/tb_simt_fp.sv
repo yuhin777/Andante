@@ -332,15 +332,18 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     end
     assert (!async_ireg_wr_valid);
 
-    // A synchronous reply can complete immediately or retire from saved_q.
+    // A live reply is captured while the older FP response wins X.
     while (!req_valid[0]) @(negedge clk);
     while (!dut.fp_x_req) @(negedge clk);
     rsp_valid[0] = 1;
     rsp[0] = {3'd0, 5'd14, 1'b0, 1'b0, 32'd0};
     @(posedge clk);
-    assert (dut.fp_x_req && dut.retire_x_any);
+    assert (dut.fp_x_req && dut.fp_x_grant && !dut.retire_x_any && !dut.retire[0]);
     @(negedge clk);
     rsp_valid = 0;
+    rsp[0] = '1;
+    @(posedge clk);
+    assert (dut.retire_x_grant[0] && dut.x_we && dut.x_waddr == 14 && dut.x_wdata == '0);
     closed();
     check(0, 8, SmemBase);
     check(0, 9, 'hcafe);

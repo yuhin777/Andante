@@ -252,6 +252,12 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     rsp_valid = 0;
     warp_woke_i = 0;
     vec_publish = 0;
+    if (rd != 0) begin
+      assert (dut.pending_q == 1 && dut.retired_q[0] == 2);
+      #1;
+      assert (dut.retire_x_grant == 1 && dut.x_we && dut.x_waddr == 6);
+      tick();
+    end
     assert (dut.pending_q == 0 && dut.retired_q[0] == 3);
     while (!cta_close_req_o) tick();
     assert (dut.retired_q[0] == 6 && dut.fcsr_q[0] == 8'h15 && dut.fs_q[0] == 3);
@@ -320,7 +326,9 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     vec_publish = 0;
     warp_woke_i = 0;
     warp_waiting_i = 0;
-    assert (dut.fcsr_q[0] == 8'h15 && dut.pending_q == 0);
+    assert (dut.fcsr_q[0] == 8'h15 && dut.pending_q == 1);
+    tick();
+    assert (dut.pending_q == 0);
     while (!cta_close_req_o) tick();
     check_x(7,64'h15);
     assert (dut.retired_q[0] == 9);
