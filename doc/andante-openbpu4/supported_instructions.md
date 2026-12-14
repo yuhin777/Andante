@@ -4,7 +4,7 @@ This page proposes a two-row RV64 adaptation of the [SM120 tile operation](../an
 
 ## Capability and instruction
 
-Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. The [hardware workload](experiments.md#workload-matrix) uses R=16 and T=8. Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
+Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [E12 protocol](experiments.md#current-performance-workload). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
 
 | Proposed interface | Contract |
 | --- | --- |
@@ -54,7 +54,7 @@ Retire a successful tile only after all inputs and internal work drain, the last
 
 ## Request completion
 
-At C=2 each core accepts four tiles for R=16 and 256 for R=1,024. With R=1 only core 0 submits. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
+At C=2 each core accepts one tile for R=4, four for R=16 and 256 for R=1,024. With R=1 only core 0 submits. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../openbpu4/rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
 
 ```text
 for t in range(mhartid, T, C):

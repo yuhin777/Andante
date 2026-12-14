@@ -4,7 +4,7 @@
 
 ## Work and launch boundaries
 
-Use two independent DeepSeek-V4-Flash CSA requests. For each final length L of 8, 16 or 32 Ki tokens, append 16 rows per request. Row r sees `n=L−16+r+1` tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../../workloads.md#ranking-and-output-format) and all 64 D512 Main heads. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
+Use the [E12 workload](../../andante-openbpu4/experiments.md#current-performance-workload) for the independent requests, suffix length R and final length L. DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../../workloads.md#ranking-and-output-format) and all 64 D512 Main heads. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
 
 Assign Main row r to core `r mod 2`. Native consumes its own fenced ID list. With [Folded](../../andante-openbpu4/supported_instructions.md#request-completion), join the whole producer launch before reloading the list. A mixed launch may consume joined A while warp 2 submits B. Use disjoint request storage, page maps and descriptors. Wait for **both** jobs at the join before consuming B. A local barrier or cache fence cannot publish a request across cores.
 
@@ -74,7 +74,7 @@ For example, the first ordinary group in scratch 0 uses the following register v
 
 ## Two-warp protocol
 
-Warp 0 owns gather, softmax, correction and output. Warp 1 issues all Main MMA and their commits. Allocate peers at CTA start. A nested `START_WARP` cannot create the issuer later. Use a private loop count or publish the control record with a store fence before the handoff. A Native CTA covers one row. A Folded consumer CTA can cover eight rows on its core.
+Warp 0 owns gather, softmax, correction and output. Warp 1 issues all Main MMA and their commits. Allocate peers at CTA start. A nested `START_WARP` cannot create the issuer later. Use a private loop count or publish the control record with a store fence before the handoff. A Native CTA covers one row. A Folded consumer CTA covers all rows assigned to its core, in increasing order. For even R its issuer expects `40 * (R/2)` cohort tiles. Restart the online state for every new row and cohort.
 
 | Slots | Producer and event | Consumer |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Short index and attention kernels
 
-Start with **`csa24`** to look for overlap on the proposed [two-core Andante-OpenBPU4](../../../../doc/andante-openbpu4/experiments.md). Use the [revision 1 controls](../csa/README.md#measure-latency-and-interior-intervals) with `--suite interval` for interior timing on existing RTL. It has a different selector, handoff, attention precision and minimum batch size.
+These cases are diagnostics for the two-row schedule. The [E12 protocol](../../../../doc/andante-openbpu4/experiments.md#current-performance-workload) owns all performance inputs and comparisons. Use `csa24` for a small overlap check. Use the [revision 1 controls](../csa/README.md#measure-latency-and-interior-intervals) with `--suite interval` for interior timing on existing RTL. It has a different selector, handoff, attention precision and minimum batch size.
 
 ## Choose a shape
 
@@ -12,13 +12,13 @@ Four consecutive suffix rows give each core **one complete two-row scan**. A sho
 | `csa12`, `csa48` | 12, 48 | 8 | Halve or double the scan at fixed consumer work |
 | `csa24x16` | 24 | 16 | Change only the number of consumer heads |
 | `csa48x16` | 48 | 16 | Double both parts and check sensitivity to fixed costs |
-| `csa192x64` | 192 | 64 | Occasional long, full-head check with the same four rows |
+| `csa192x64` | 192 | 64 | Deferred long-context shape with the same four rows |
 | `ernie20` | 20 | 8 | BF16, H64, 2,048 remote visits followed by 128 local visits and one sink |
 | `kimi32` | 32 | 8 | BF16, H32, 2,048 token visits and a shared list |
 | `mistral32` | 32 | 8 | Same index shape as Kimi with the Mistral FP8 latent consumer |
 | `glm144` | 144 | 8 | H32, 512 groups expanded to 2,048 tokens plus the causal tail |
 
-For CSA, 24 Ki / 8, 48 Ki / 16 and 192 Ki / 64 have **768 visible compressed entries per active attention head** on the last row. The short case executes one eighth of the long case's score groups and head batches. It also selects 1/12 of the last row's candidates instead of 1/96. Merge frequency, cache behavior, reuse and launch costs can all change. Run the full-head check before drawing conclusions about long contexts. Keep [full-workload comparisons](../../../../doc/andante-openbpu4/experiments.md#workload-matrix) separate.
+For CSA, 24 Ki / 8, 48 Ki / 16 and 192 Ki / 64 have **768 visible compressed entries per active attention head** on the last row. The short case executes one eighth of the long case's score groups and head batches. It also selects 1/12 of the last row's candidates instead of 1/96. Merge frequency, cache behavior, reuse and launch costs can all change. This historical sizing rule does not predict the V2 crossing. A generated plan is distinct from a completed replay.
 
 ## Generate and build
 
@@ -36,7 +36,7 @@ python3.11 -B "$src/kernels.py" csa24 --emit "$tmp/case"
 - [kernels.py](kernels.py) emits `plan.json` and one independent prepared index image per request. The default is two requests. Each image contains two 128 B descriptors, four Q rows, one shared K pool and poisoned ID space. The plan records physical DDR addresses, the minimum scan aperture and per-core **score-only** clocks. Use `--first-head 8` to rotate an M8 slice without changing the index data. Use `--ki` for a separate calibration run.
 - Dense unit-scale E2M1 signs give `dot = 128 − 2 × popcount(q XOR key)`. Signed integral weights of magnitude at most 127 keep all sums exact in FP32. Compare the [streaming selector](../../../../test/openbpu4_andante/folded.py) with a full sort. Keep `*.expected.ids` and `*.expected.json` on the host. They contain ordered little-endian i32 lists, logical visits and row merge events. These inputs isolate ownership and selection. Keep rounding, distribution and [numerical qualification](../../../../doc/andante-openbpu4/verification.md) as separate tests.
 - [scan.S](scan.S) builds standalone **index-only** programs for the [proposed image](../../../../doc/andante-openbpu4/supported_instructions.md#capability-and-instruction). Require capability `01` and two cores. Load every request image from the plan into one DDR arena at its own `base − ddr_base` offset. Start a scan with the corresponding `*.scan.bin`, `expected_ctas_per_core=1` and `0x02c=4`. Core c submits descriptor c from SMEM row 511. A missing submission must fail the join. After successful completion compare the entire ID array and verify that every other byte is unchanged, including the neighboring request.
-- The generator stops at logical visits. The new two-row RTL, physical KV and page fixtures, full native and mixed programs and numerical attention oracles remain to be implemented. Reserve all of those buffers separately and check aggregate capacity. An index-only B binary cannot execute the mixed step.
+- The generator stops at logical visits. Physical KV and page fixtures, executable consumers and numerical oracles are outside this generator. Reserve all of those buffers separately and check aggregate capacity. An index-only B binary cannot execute the mixed step.
 
 ## Time the same work
 
@@ -52,13 +52,11 @@ Program `0x02c` only on an image that exposes it. Zero denotes a launch without 
 
 For a mixed CTA, one warp submits B's tile and a second consumes rows c and c+2 of **joined A** on core c. Keep the descriptor at `0xff80` disjoint from [attention scratch](../../../../doc/openbpu4/sparse-attention.md#common-attention). Pass A's row count separately. TMA the entire joined list once per row, wait for completion and retain it across active head batches. Release A only after its final reader. The middle join covers both A's outputs and B's ID stores. Verify all gathers, active outputs and required LSE, plus untouched guards on omitted heads. Never supply golden IDs to a timed pair.
 
-1. Measure the fastest qualified native index time N to local list readiness and its attention time A. From the serial launches measure scan B through join I and consumption of A including reload C. Keep consistent launch boundaries. A useful initial band is **`N/(N+A) ≥ 0.5` and `0.8 ≤ I/C ≤ 1.25`**. These are screening criteria. More index work alone can leave the consumer idle.
-2. Start with one shape. If the consumer dominates, increase Ki. If the scan dominates, decrease Ki. Try `Ki × C/I` rounded to a nearby whole Ki, then remeasure. Retain both flanks and freeze shapes before timing mixed execution. Test BF16 ERNIE and Kimi early. Exact CSA FP8 PV emulation can move the crossing substantially.
-3. Time the middle launch M. Compare M with `max(I,C)` and `I+C` to expose contention and launch savings. Include fill and drain in the two-request comparison. Even with identical requests and perfect overlap the pair costs `I + max(I,C) + C`. A longer stream has a different limit. Report elapsed clocks and host simulation time separately. Partial-head kernels cannot establish completed model rows/s or application speedup.
+Use the [E12 definitions](../../../../doc/andante-openbpu4/experiments.md#performance-checks) for stage boundaries. Check the mixed join and charge fill and drain. A partial-head interval cannot establish application speedup. Record host simulation time separately.
 
 ## Measure independent requests
 
-Keep **four suffix rows per request**. A single longer suffix still has just one request join. Instead, vary the number of consecutive independent requests. Each request has a different seed and a disjoint DDR span. For m requests, native has m launches, serial has 2m, and mixed has one scan, m−1 mixed launches and one final consumer. Keep one scan request live per launch. After each successful mixed join, the next consumer may read that scan's IDs.
+The optional interval diagnostic below is separate from the finite performance pair. Keep **four suffix rows per request**. A single longer suffix still has just one request join. Instead, vary the number of consecutive independent requests. Each request has a different seed and a disjoint DDR span. For m requests, native has m launches, serial has 2m, and mixed has one scan, m−1 mixed launches and one final consumer. Keep one scan request live per launch. After each successful mixed join, the next consumer may read that scan's IDs.
 
 | `--requests` | Total rows | Mixed launches between fill and drain | Use |
 | ---: | ---: | ---: | --- |

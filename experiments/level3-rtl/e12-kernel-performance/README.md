@@ -1,8 +1,10 @@
 # E12. RTL kernel performance
 
-**Quick simulation.** Use [short/](short/README.md) for four-row launch plans, prepared index data, reference IDs and RV64 scan kernels for the proposed two-row design. Start with CSA at 24 Ki and one eight-head consumer batch. Use the [16-row full-head matrix](../../../doc/andante-openbpu4/experiments.md#workload-matrix) for application comparisons.
+**Current E12 protocol.** The [single performance workload](../../../doc/andante-openbpu4/experiments.md#current-performance-workload) defines the full CSA inputs, required fixture changes and [four comparison arms](../../../doc/andante-openbpu4/experiments.md#paired-replay). The historical drivers below have different scopes. No default suite in this directory implements the new point.
 
-**Existing RTL.** For [revision 1 at 48 Ki](csa/README.md#measure-latency-and-interior-intervals), use `--suite balance` for four-row latency, `--suite interval` for eight-row interior gaps and `--suite interval-check` for an eight-row prediction checked on 32 rows. Each compares native, serialized IDX and lookahead IDX on two cores with one 16-head BF16 batch. Report [interior and finite timings](csa/interval.py) separately. The remaining sections describe revision 1.
+**Diagnostics.** [Short kernels](short/README.md) generate small launch plans, prepared index data, reference IDs and scan kernels. Partial heads and [historical matrix cases](../../../doc/andante-openbpu4/experiments.md#workload-matrix) stay outside the performance comparison.
+
+**Legacy control.** For [revision 1 at 48 Ki](csa/README.md#measure-latency-and-interior-intervals), use `--suite balance` for four-row latency, `--suite interval` for eight-row interior gaps and `--suite interval-check` for an eight-row prediction checked on 32 rows. Each compares native, serialized IDX and lookahead IDX on two cores with one 16-head BF16 batch. Report [interior and finite timings](csa/interval.py) separately. The remaining sections describe revision 1.
 
 Keep Verilator workload configurations and paired timing reports here. Select verified workloads from [E10](../e10-verification/README.md), use the [E5](../../level2-sm120/e05-operator/README.md) event definitions, and compare production [openbpu4_cluster_top](../../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv) across `ENABLE_IDX=0` (native baseline) and `ENABLE_IDX=1` (serial IDX and lookahead-overlapped IDX).
 
