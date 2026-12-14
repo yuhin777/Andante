@@ -1,5 +1,6 @@
 // One pending request and one independent writeback holding register per warp.
 module openbpu4_cmd_router import openbpu4_pkg::*; #(
+  parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
@@ -128,7 +129,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
   function automatic mma_cmd_t decode_mma(input logic [2:0] w, input custom2_req_t r);
     return {w, r.rs2[19:18], r.rs2[17:16], r.rs2[20], r.rs2[21], r.rs1[17:16],
-            r.rs1[15:0], r.rs2[15:0], r.rs1[34:24], r.rs1[50:40], r.rs2[50:40]};
+            r.rs1[15:0], r.rs2[15:0], r.rs1[34:24], r.rs1[50:40], r.rs2[50:40], 21'd0};
   endfunction
 
   // Use exclusive 10-bit endpoints so column 511 can be the last valid cell.
@@ -162,7 +163,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     sb_end = {1'b0, m.sb_col} + (10'd1 << m.n_code);
     b_end = {1'b0, m.b_offset} + (17'd256 << m.n_code);
     return {r.rs1[63:51], r.rs1[39:35], r.rs1[23:18], r.rs2[63:51], r.rs2[39:22]} == '0 &&
-           m.n_code != 2'd3 && m.fmt != 2'd3 && m.d_col[1:0] == '0 && d_end <= 10'd512 &&
+           m.n_code != 2'd3 && (ENABLE_K32 || m.fmt != 2'd3) && m.d_col[1:0] == '0 && d_end <= 10'd512 &&
            m.b_offset[6:0] == '0 && b_end <= 17'd65536 &&
            (m.a_tmem ? (m.a_addr[1:0] == '0 && m.a_addr <= 16'd504) :
                        (m.a_rg == '0 && m.a_addr[6:0] == '0 && m.a_addr <= 16'd65280)) &&
@@ -446,7 +447,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign drained = pending_q == '0 && held_valid_q == '0 && drain_active == '0 &&
                    mma_idle && tma_drained_i && win_drained_i && bar_drained_i &&
                    smem_drained_i && tmem_drained_i &&
-                   (!HasIndexer || (!probe_valid_q && !idx_busy_i && idx_drained_i && dot_empty_i));
+                   dot_empty_i && (!HasIndexer || (!probe_valid_q && !idx_busy_i && idx_drained_i));
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin

@@ -3,7 +3,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
   parameter int unsigned NUM_CORES = 2,
   parameter int unsigned DOT_P = 4,
-  parameter bit ENABLE_FOLD = 1'b0,
+  parameter bit ENABLE_K32 = 1'b0, parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk,
@@ -257,7 +257,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   // A failed second visit must neither return success nor acquire the
   // barrier lock. Cancel both ends with the same edge as the IDX leaves.
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) u_cmd_router (
+  openbpu4_cmd_router #(.ENABLE_K32(ENABLE_K32), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) u_cmd_router (
     .fold_next_i(fold_next),
     .idx_probe_req, .idx_probe_done, .idx_probe_ok, .idx_start_valid, .idx_start,
     .idx_probe_abort, .idx_busy_i(idx_busy), .idx_drained_i(idx_drained), .dot_empty_i(dot_empty),
@@ -431,7 +431,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .smem_drained_o(smem_drained)
   );
 
-  openbpu4_tensor #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) u_tensor (
+  openbpu4_tensor #(.ENABLE_K32(ENABLE_K32), .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) u_tensor (
     .idx_fp4_beat_valid, .idx_fp4_beat_ready, .idx_fp4_beat, .idx_fp4_rsp_valid, .idx_fp4_rsp,
     .dot_empty_o(dot_empty),
     .clk,

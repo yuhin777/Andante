@@ -51,6 +51,8 @@ module openbpu4_tc_mma_engine
   output logic wide_beat_valid,
   input logic wide_beat_ready,
   output logic [274+288*DOT_P-1:0] wide_beat,
+  output logic k32_beat_valid,
+  input logic k32_beat_ready, block_short,
   output logic fp4_beat_valid,
   input logic fp4_beat_ready,
   output logic [289+304*DOT_P-1:0] fp4_beat,
@@ -96,7 +98,8 @@ module openbpu4_tc_mma_engine
   assign last_s = s_q == last_slice(cmd);
   assign first_beat = j_q == 2'd0 && u_q == 2'd0;
   assign last_beat = j_q == 2'd3 && u_q == U_MAX;
-  assign issue = wide_beat_o || fp4_beat_o;
+  wire k32_beat = k32_beat_valid && k32_beat_ready;
+  assign issue = wide_beat_o || fp4_beat_o || k32_beat;
   assign end_slice = issue && last_beat;
   assign end_cmd = end_slice && last_s;
   assign mma_cmd_ready = rec_count_q < 3'd4 && !cta_clear;
@@ -573,8 +576,11 @@ module openbpu4_tc_mma_engine
   assign beat_tag = {exec_q, cmd.d_rg, cmd.d_col[8:2] + 7'(s_q), last_s, j_q, u_q, last_beat};
   assign wide_beat = {beat_tag, cmd.fmt[0], a, b_col, c};
   assign fp4_beat = {beat_tag, a, b_col, sa, sb_q[s_q[0]][j_q], c};
-  assign wide_beat_valid = operands_ready && cmd.fmt != 2'd2;
-  assign fp4_beat_valid = operands_ready && cmd.fmt == 2'd2;
+  // Suppress the request itself, so the held cursor cannot feed a short
+  // leaf on the one edge reserved by an older six-cycle K32 return.
+  assign wide_beat_valid = operands_ready && !block_short && !cmd.fmt[1];
+  assign fp4_beat_valid = operands_ready && !block_short && cmd.fmt == 2'd2;
+  assign k32_beat_valid = operands_ready && cmd.fmt == 2'd3;
   assign wide_beat_o = wide_beat_valid && wide_beat_ready;
   assign fp4_beat_o = fp4_beat_valid && fp4_beat_ready;
 
@@ -635,7 +641,7 @@ module openbpu4_tc_mma_engine
       assert (mma_any_live || (dot_empty_i && !d_valid));
       assert (!(|(engine_done_mask & rec_terminal_q)));
       if (mma_admit_fire) begin
-        assert (!rec_valid_q[tail_q] && mma_cmd.fmt != 2'd3 && mma_cmd.n_code != 2'd3);
+        assert (!rec_valid_q[tail_q] && mma_cmd.n_code != 2'd3);
         assert (mma_cmd.d_col[1:0] == '0 && mma_cmd.b_offset[6:0] == '0);
         assert ({1'b0, mma_cmd.d_col} + (10'd8 << mma_cmd.n_code) <= 10'd512);
         assert (mma_cmd.a_tmem ? (mma_cmd.a_addr <= 16'd504 && mma_cmd.a_addr[1:0] == '0) :

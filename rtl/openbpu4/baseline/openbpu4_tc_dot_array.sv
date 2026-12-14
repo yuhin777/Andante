@@ -3,6 +3,7 @@ module openbpu4_tc_dot_array
   import openbpu4_tensor_pkg::*;
 #(
   parameter int unsigned DOT_P = 4,
+  parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk,
@@ -11,6 +12,8 @@ module openbpu4_tc_dot_array
   input logic wide_beat_valid,
   output logic wide_beat_ready,
   input logic [274+288*DOT_P-1:0] wide_beat,
+  input logic k32_beat_valid,
+  output logic k32_beat_ready, block_short,
   input logic fp4_beat_valid,
   output logic fp4_beat_ready,
   input logic [289+304*DOT_P-1:0] fp4_beat,
@@ -50,7 +53,25 @@ module openbpu4_tc_dot_array
   wide_t [15:0] w_b;
   nibble_t [63:0] f_b;
   factor_t [3:0] f_sb;
+  logic k32_rsp, k32_empty;
+  logic [DOT_P-1:0][31:0] k32_data;
+  dot_tag_t k32_tag;
+  // K16 and K32 use the same packed operand bus, with disjoint enables.
   assign w = wide_beat;
+  if (ENABLE_K32) begin : g_k32
+    openbpu4_k32 #(.DOT_P(DOT_P)) low (
+      .clk, .rst_n, .req_valid(k32_beat_valid), .req_ready(k32_beat_ready),
+      .req_tag(w.tag), .a(w.a), .b(w.b), .c(w.c), .rsp_valid(k32_rsp),
+      .rsp_tag(k32_tag), .d(k32_data), .block_short_o(block_short), .empty_o(k32_empty)
+    );
+  end else begin : g_no_k32
+    assign k32_beat_ready = 1'b0;
+    assign block_short = 1'b0;
+    assign k32_rsp = 1'b0;
+    assign k32_empty = 1'b1;
+    assign k32_data = '0;
+    assign k32_tag = '0;
+  end
   assign f = fp4_beat_valid ? fp4_beat : idx_fp4_beat;
   assign f_valid = fp4_beat_valid || (ENABLE_IDX && idx_fp4_beat_valid);
   assign idx_fire = ENABLE_IDX && idx_fp4_beat_valid && idx_fp4_beat_ready;
@@ -133,12 +154,12 @@ module openbpu4_tc_dot_array
   logic cta_rsp, assembling_q;
   logic [DOT_P-1:0][31:0] data;
   logic [7:0][3:0][31:0] asm_buf_q;
-  assign cta_rsp = w_rsp[0] || (f_rsp[0] && !is_idx_q[4]);
-  assign tag = w_rsp[0] ? w_tag_q[4] : f_tag_q[4];
-  assign data = w_rsp[0] ? w_data : f_data;
+  assign cta_rsp = k32_rsp || w_rsp[0] || (f_rsp[0] && !is_idx_q[4]);
+  assign tag = k32_rsp ? k32_tag : w_rsp[0] ? w_tag_q[4] : f_tag_q[4];
+  assign data = k32_rsp ? k32_data : w_rsp[0] ? w_data : f_data;
   // Native retirement ignores unrelated IDX beats in the shared pipeline.
-  assign native_empty_o = !(|w_valid_q) && !(|(f_valid_q & ~is_idx_q)) && !assembling_q;
-  assign empty_o = !(|w_valid_q) && !(|f_valid_q) && !assembling_q;
+  assign native_empty_o = k32_empty && !(|w_valid_q) && !(|(f_valid_q & ~is_idx_q)) && !assembling_q;
+  assign empty_o = k32_empty && !(|w_valid_q) && !(|f_valid_q) && !assembling_q;
   assign d_slice_valid = cta_rsp && tag.last_beat;
   always_comb begin
     d_slice = {tag.rec_id, tag.rg, tag.cb, tag.last_slice, asm_buf_q};
@@ -166,7 +187,7 @@ module openbpu4_tc_dot_array
   assert property (@(posedge clk) disable iff (!rst_n)
                    idx_fire |-> !fp4_beat_valid);
   assert property (@(posedge clk) disable iff (!rst_n)
-                   idx_fp4_rsp_valid && !w_rsp[0] |-> !d_slice_valid && !cta_rsp);
+                   idx_fp4_rsp_valid && !w_rsp[0] && !k32_rsp |-> !d_slice_valid && !cta_rsp);
   assert property (@(posedge clk) disable iff (!rst_n)
                    cta_clear |-> empty_o && native_empty_o && !idx_fire);
   if (!ENABLE_IDX) begin : gen_disabled
@@ -174,8 +195,9 @@ module openbpu4_tc_dot_array
                      native_empty_o == empty_o && !idx_fp4_rsp_valid);
   end
   always_ff @(posedge clk) if (rst_n) begin
-    assert (!(wide_beat_valid && fp4_beat_valid));
-    assert (!(w_rsp[0] && f_rsp[0] && !is_idx_q[4]));
+    assert ($onehot0({wide_beat_valid, fp4_beat_valid, k32_beat_valid}));
+    assert (!block_short || !(wide_beat_valid || fp4_beat_valid));
+    assert ($onehot0({w_rsp[0], f_rsp[0] && !is_idx_q[4], k32_rsp}));
     assert (wide_beat_ready && fp4_beat_ready);
     assert (w_rsp == {DOT_P{w_valid_q[4]}} && f_rsp == {DOT_P{f_valid_q[4]}});
     assert (!d_slice_valid || d_slice_ready);

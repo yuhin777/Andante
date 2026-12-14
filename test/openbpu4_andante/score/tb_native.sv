@@ -11,6 +11,7 @@ module tb_native (
 );
   openbpu4_tc_dot_array #(.DOT_P(2), .ENABLE_IDX(0)) dut (
     .clk, .rst_n, .cta_clear(1'b0),
+    .k32_beat_valid(1'b0), .k32_beat_ready(), .block_short(),
     .wide_beat_valid(1'b0), .wide_beat_ready(), .wide_beat('0),
     .fp4_beat_valid(fire_i), .fp4_beat_ready(ready_o),
     .fp4_beat({17'd1,a_i,b_i,sa_i,sb_i,c_i}),

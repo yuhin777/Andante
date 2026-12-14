@@ -3,6 +3,7 @@ module openbpu4_tensor
   import openbpu4_tensor_pkg::*;
 #(
   parameter int unsigned DOT_P = 4,
+  parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk,
@@ -104,6 +105,7 @@ module openbpu4_tensor
   logic [8:0] win_dep_col_hi_o;
   logic win_dep_is_st16_o;
   logic win_dep_ok_i;
+  logic k32_beat_valid, k32_beat_ready, block_short;
   logic wide_beat_valid;
   logic wide_beat_ready;
   logic [274+288*DOT_P-1:0] wide_beat;
@@ -124,7 +126,7 @@ module openbpu4_tensor
     .win_dep_ok_o(win_dep_ok_i),
     .*
   );
-  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) dots (
+  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(ENABLE_K32), .ENABLE_IDX(ENABLE_IDX)) dots (
     .native_empty_o(native_empty), .empty_o(dot_empty_o), .*
   );
   openbpu4_tmem_window window (
@@ -134,7 +136,7 @@ module openbpu4_tensor
 `ifndef SYNTHESIS
   assert property (@(posedge clk) disable iff (!rst_n)
       cta_clear |-> (!mma_any_live && dot_empty_o && !d_slice_valid &&
-                     !wide_beat_valid && !fp4_beat_valid &&
+                     !wide_beat_valid && !fp4_beat_valid && !k32_beat_valid &&
                      tmem_drained_o && win_drained_o));
   assert property (@(posedge clk) disable iff (!rst_n)
       !mma_any_live |-> native_empty);

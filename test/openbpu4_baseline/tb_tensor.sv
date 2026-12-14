@@ -482,11 +482,13 @@ module tb_tensor_stalls
   tc_smem_rd_req_t smem_req;
   tc_smem_rd_rsp_t smem_rsp;
   logic smem_req_v, smem_rsp_v;
+  logic k32_beat_valid, k32_beat_ready, block_short;
   logic wide_beat_valid, wide_beat_ready, d_slice_valid, d_slice_ready, dot_empty;
   d_slice_req_t d_slice;
   logic [274+288*DOT_P-1:0] wide_beat;
   openbpu4_tc_dot_array #(.DOT_P(DOT_P)) dots (
-    .clk, .rst_n, .cta_clear(1'b0), .wide_beat_valid, .wide_beat_ready, .wide_beat,
+    .clk, .rst_n, .cta_clear(1'b0), .k32_beat_valid, .k32_beat_ready, .block_short,
+    .wide_beat_valid, .wide_beat_ready, .wide_beat,
     .fp4_beat_valid(1'b0), .fp4_beat_ready(), .fp4_beat('0),
     .idx_fp4_beat_valid(1'b0), .idx_fp4_beat('0), .idx_fp4_beat_ready(),
     .idx_fp4_rsp_valid(), .idx_fp4_rsp(),
@@ -510,7 +512,8 @@ module tb_tensor_stalls
     .tc_a_rd_rsp_valid('0), .tc_a_rd_rsp_ready(), .tc_a_rd_rsp('0),
     .tc_d_wr_req_valid(d_req_valid), .tc_d_wr_req_ready, .tc_d_wr_req(d_req),
     .tc_d_wr_ack_valid(tc_d_wr_ack_valid & ack_allow), .tc_d_wr_ack_ready(d_ack_ready),
-    .tc_d_wr_ack, .wide_beat_valid, .wide_beat_ready, .wide_beat,
+    .tc_d_wr_ack, .k32_beat_valid, .k32_beat_ready, .block_short,
+    .wide_beat_valid, .wide_beat_ready, .wide_beat,
     .fp4_beat_valid(), .fp4_beat_ready(1'b1), .fp4_beat(),
     .d_slice_valid, .d_slice_ready, .d_slice, .dot_empty_i(dot_empty),
     .wide_beat_o(), .fp4_beat_o(), .d_ack_count_o()

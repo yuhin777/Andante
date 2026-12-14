@@ -2,7 +2,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
   parameter int unsigned NUM_CORES = 2,
   parameter int unsigned DOT_P = 4,
-  parameter bit ENABLE_FOLD = 1'b0,
+  parameter bit ENABLE_K32 = 1'b0, parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk, rst_n,
@@ -201,7 +201,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .lsu_idle_o(simt_lsu_idle)
   );
 
-  openbpu4_async_subsystem_top #(
+  openbpu4_async_subsystem_top #(.ENABLE_K32(ENABLE_K32),
     .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD),
     .NUM_CORES(NUM_CORES), .HART_ID(HART_ID)
   ) u_async_subsystem_top (
