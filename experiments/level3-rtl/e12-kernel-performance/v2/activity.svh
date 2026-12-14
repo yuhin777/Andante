@@ -152,14 +152,23 @@
                 8 * $countones(`ACT_WAY.data_wstrb))
       `undef ACT_WAY
     end
+    wire [31:0] sm_conflict;
+    wire [15:0] tm_conflict;
     for (genvar b = 0; b < 32; ++b) begin : smem_bank
+      assign sm_conflict[b] = `ACT_SM.read_enable[b] && `ACT_SM.write_enable[b] &&
+                              `ACT_SM.read_addr[b] == `ACT_SM.write_addr[b];
       `ACT_BANK(smem, c, b, 32, 0, `ACT_SM.read_enable[b], `ACT_SM.write_enable[b],
                 8 * $countones(`ACT_SM.write_byte_mask[b]))
     end
     for (genvar b = 0; b < 16; ++b) begin : tmem_bank
+      assign tm_conflict[b] = `ACT_TM.rd_en_q[b] && `ACT_TM.wr_en_q[b] &&
+                              `ACT_TM.rd_addr_q[b] == `ACT_TM.wr_addr_q[b];
       `ACT_BANK(tmem, c, b, 128, 0, `ACT_TM.rd_en_q[b], `ACT_TM.wr_en_q[b],
                 8 * $countones(`ACT_TM.wr_mask_q[b]))
     end
+
+    `ACT_SUM(smem_same_row, c, |sm_conflict, $countones(sm_conflict))
+    `ACT_SUM(tmem_same_row, c, |tm_conflict, $countones(tm_conflict))
 
     // These are interface handshakes or operation counts, distinct from
     // physical bank activations. L2 receives all five clients across both arms.
@@ -257,6 +266,8 @@
         wire rd = `ACT_SELECT.read_bank && (`ACT_SELECT.split || sel) && !wr;
         `ACT_BANK(fold_candidate, c, b, 51, 0, rd, wr, 51)
       end
+      `ACT_EVENT(fold_mask_same_row, c, `ACT_SELECT.split && `ACT_SELECT.split_valid_q[0] &&
+                 `ACT_SELECT.split_q == `ACT_SELECT.split_addr_q)
       `ACT_BANK(fold_mask, c, 0, 16, 0, `ACT_SELECT.split, `ACT_SELECT.split_valid_q[0], 16)
       `ACT_EVENT(fold_start, c, `ACT_FOLD.start_i)
       `ACT_EVENT(fold_q_lines, c, `ACT_FOLD.rd_valid_o && `ACT_FOLD.rd_ready_i && `ACT_FOLD.fetch.query_q)

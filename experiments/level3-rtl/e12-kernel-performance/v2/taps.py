@@ -3,7 +3,19 @@ from pathlib import Path
 import sys
 
 
-def probes(fold):
+def probes(fold, boundary=True):
+    cluster = "dut.kernel.cluster."
+    if boundary:
+        # The clock is accounted for separately using the absolute tick count.
+        # Observe the cluster pins directly through preload and launch clear.
+        for item in ("rst_n launch_clear_i core_run_en_i preload_drained_i preload_err_valid_i "
+                     "preload_err_addr_i/64 code_buffer_i/64 data_buffer_i/64 ddr_bytes_i/64 "
+                     "expected_ctas_per_core_i/32 scan_rows_i/11 timeout_cycles_i/64 "
+                     "iram_preload_we_i iram_preload_addr_i/12 iram_preload_wdata_i/64 "
+                     "cluster_done_o first_err_o/4 err_core_id_o err_addr_o/64 elapsed_cycles_o/64 "
+                     "cores_idle_o/2 l1d_drained_o/2 engines_idle_o/10 l2_drained_o").split():
+            name, _, width = item.partition("/")
+            yield cluster+name, int(width or 1)
     for bus in ["s_axi_control", "m_axi_gmem"]:
         names = {
             "awaddr": 12 if bus == "s_axi_control" else 64,
@@ -22,6 +34,8 @@ def probes(fold):
                 names[ch+"size"], names[ch+"len"], names[ch+"burst"] = 3, 8, 2
         for name, width in names.items():
             yield "dut."+bus+"_"+name, width
+            if boundary and bus == "m_axi_gmem":
+                yield cluster+"m_axi_"+name, width
     for c in range(2):
         core = f"dut.kernel.cluster.gen_core[{c}].core."
         sub = core + "u_async_subsystem_top."
