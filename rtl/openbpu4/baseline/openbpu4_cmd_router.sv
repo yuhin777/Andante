@@ -4,7 +4,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
-  parameter bit ENABLE_IDX = 1'b0
+  parameter bit ENABLE_IDX = 1'b0,
+  parameter bit COMPACT_STATUS = 1'b0
 ) (
   input logic clk, rst_n,
   input logic [63:0] ddr_bytes_i,
@@ -666,7 +667,12 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         reply.status = claim_ok ? 32'd0 : 32'hffff_ffff;
       end else if (bar_candidates[w]) begin
         reply.park_warp = bar_router_rsp.park_warp;
-        reply.status = bar_router_rsp.status;
+        // The integrated Barrier returns only 0, 1 and all ones. Consume
+        // two bits here so the aliased error bit does not drive 31
+        // independent status selects at every fixed warp port.
+        reply.status = COMPACT_STATUS ?
+                       {{31{bar_router_rsp.status[1]}}, bar_router_rsp.status[0]} :
+                       bar_router_rsp.status;
       end else if (is_vec[w] && query_q.static_ok && vec_sources_ok) begin
         local_drain = VecDrain;
         reply.park_warp = 1'b1;
@@ -760,6 +766,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     assert (!(|(bar_candidates & ~eligible)));
     assert (bar_router_req_valid == (accepted && cmd >= Init && cmd <= PhaseWait));
     if (bar_router_req_valid) begin
+      if (COMPACT_STATUS)
+        assert (bar_router_rsp.status inside {32'd0, 32'd1, 32'hffff_ffff});
       assert (bar_grant == grant);
       assert (bar_router_req == {picked.funct3, winner, picked.rs1[3:0], picked.rs2[23:0]});
     end

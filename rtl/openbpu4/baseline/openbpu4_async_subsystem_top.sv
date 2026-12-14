@@ -7,7 +7,8 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
-  parameter bit ENABLE_IDX = 1'b0
+  parameter bit ENABLE_IDX = 1'b0,
+  parameter bit COMPACT_STATUS = 1'b0
 ) (
   input logic clk,
   input logic rst_n,
@@ -273,7 +274,10 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   // A failed second visit must neither return success nor acquire the
   // barrier lock. Cancel both ends with the same edge as the IDX leaves.
-  openbpu4_cmd_router #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) u_cmd_router (
+  openbpu4_cmd_router #(
+    .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC),
+    .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD), .COMPACT_STATUS(COMPACT_STATUS)
+  ) u_cmd_router (
     .fold_next_i(fold_next),
     .idx_probe_req, .idx_probe_done, .idx_probe_ok, .idx_start_valid, .idx_start,
     .idx_probe_abort, .idx_busy_i(idx_busy), .idx_drained_i(idx_drained), .dot_empty_i(dot_empty),

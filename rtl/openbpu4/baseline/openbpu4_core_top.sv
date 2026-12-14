@@ -211,6 +211,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   );
 
   openbpu4_async_subsystem_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC),
+    .COMPACT_STATUS(ATTENTION_ONLY),
     .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD),
     .NUM_CORES(NUM_CORES), .HART_ID(HART_ID)
   ) u_async_subsystem_top (

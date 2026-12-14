@@ -81,7 +81,13 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic [7:0][7:0] mask_q, fcsr_q;
   logic [7:0][1:0] fs_q;
   logic [7:0] active_q, pending_q, woke_q, answered_q;
-  custom2_sync_rsp_t [7:0] saved_q, answer;
+  localparam int unsigned STATUS_W = ATTENTION_ONLY ? 2 : 32;
+  typedef struct packed {
+    logic [4:0] rd;
+    logic is_async_win, park_warp;
+    logic [STATUS_W-1:0] status;
+  } reply_t;
+  reply_t [7:0] saved_q, incoming, answer;
   logic [7:0] retire;
   logic [2:0] rr_q, wid, chosen, first;
   logic cta_q, closing_q, exec_q, cmd_hold_q, available, done_pc, bad_pc;
@@ -618,7 +624,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign req = {8{cmd_hold_q ? cmd_req_q : command}};
   assign rsp_ready = '1;
   for (genvar w = 0; w < 8; ++w) begin : gen_retire
-    assign answer[w] = rsp_valid[w] ? rsp[w] : saved_q[w];
+    assign incoming[w] = {rsp[w].rd, rsp[w].is_async_win, rsp[w].park_warp,
+                          rsp[w].status[STATUS_W-1:0]};
+    assign answer[w] = rsp_valid[w] ? incoming[w] : saved_q[w];
     assign retire_ready[w] = pending_q[w] && (answered_q[w] || rsp_valid[w]) &&
                              (!answer[w].park_warp || woke_q[w] || warp_woke_i[w]);
     // Only retained response and wake tokens enter X arbitration. A live
@@ -629,6 +637,11 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
                        (retire_ready[w] && (answer[w].is_async_win || answer[w].rd == 0));
   end
 
+  // Status 11 represents a rejected command. Expand the error to a
+  // 32-bit word, then zero extend it just like the generic response.
+  wire [STATUS_W-1:0] retire_code = saved_q[retire_win_w].status;
+  wire [31:0] retire_status = ATTENTION_ONLY ? {{31{retire_code[1]}}, retire_code[0]} :
+                                              32'(retire_code);
   always_comb begin
     x_we = 1'b0;
     x_waddr = '0;
@@ -674,7 +687,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         x_we = 1'b1;
         x_waddr = {retire_win_w, saved_q[retire_win_w].rd};
         x_wmask = 8'hff;
-        x_wdata = {8{{32'b0, saved_q[retire_win_w].status}}};
+        x_wdata = {8{{32'b0, retire_status}}};
       end else if (offer && writes_x_1cyc) begin
         x_we = 1'b1;
         x_waddr = {wid, rd};
@@ -809,7 +822,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       for (int w = 0; w < 8; ++w) begin
         if (req_valid[w] && req_ready[w]) pending_q[w] <= 1'b1;
         if (rsp_valid[w]) begin
-          saved_q[w] <= rsp[w];
+          saved_q[w] <= incoming[w];
           answered_q[w] <= 1'b1;
         end
         if (warp_woke_i[w]) woke_q[w] <= 1'b1;
@@ -886,6 +899,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     if (issue || fault_now_o || |req_valid) assert (exec_q && slot_pc_q == pc[14:2]);
     if (retry_x_q) assert (exec_q && writes_x_1cyc);
     if (ATTENTION_ONLY) begin
+      for (int w = 0; w < 8; ++w)
+        if (rsp_valid[w]) assert (rsp[w].status inside {32'd0, 32'd1, 32'hffff_ffff});
       assert (active_q[7:4] == 0 && !amo_issue_o && !fence_issue_o && !div_start);
       if (x_we) assert (!x_waddr[7]);
       if (f_we) begin
