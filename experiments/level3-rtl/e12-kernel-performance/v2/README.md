@@ -25,6 +25,8 @@ JOBS=8 bash "$v2/run.sh" replay csa24
 python3 -B "$v2/report.py" replay/evidence > replay/counters.json
 python3 -B "$v2/phases.py" replay/evidence > replay/phases.json
 python3 -B "$v2/traffic.py" replay/evidence > replay/traffic.json
+# CSA profiles only
+python3 -B "$v2/cadence.py" replay/evidence > replay/cadence.json
 ```
 
 | Profile | Original history per request | Selection | Main heads and purpose |
@@ -90,6 +92,10 @@ and cold start. Timed clocks exclude host preparation and trace processing.
   actual issued instruction stream. Stage windows may overlap. PV utilization
   includes preparation and the final correction. The report identifies
   upper bounds supplied by software markers.
+- `cadence.py` compares steady ordinary-group release intervals with the
+  active-issue floor, the modeled owner recurrence and the separate isolated
+  service allowance. Release and issuer PCs bound software progress. Hardware
+  completion can occur at a different edge.
 - `traffic.py` decodes accepted addresses and reports distinct logical pages,
   physical slots, gather visits, TMA bytes, lane accesses and reloads.
   Requested bytes and external transfers have separate meanings.
@@ -102,7 +108,7 @@ and cold start. Timed clocks exclude host preparation and trace processing.
   or physical glitches. Coverage is limited to listed probes. These data
   alone cannot establish energy, power or an achieved clock.
 
-Archive the entire `evidence` directory, the three derived reports and the
+Archive the entire `evidence` directory, the applicable derived reports and the
 run record. It contains build logs, input and source hashes, program images,
 stream checksums, checker logs and service counters. For CSA the checker
 consumes every raw word before [retention](retain.py). The archive keeps
