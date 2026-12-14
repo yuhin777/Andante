@@ -25,6 +25,7 @@ JOBS=8 bash "$v2/run.sh" replay csa24
 python3 -B "$v2/report.py" replay/evidence > replay/counters.json
 python3 -B "$v2/phases.py" replay/evidence > replay/phases.json
 python3 -B "$v2/traffic.py" replay/evidence > replay/traffic.json
+python3 -B "$v2/balance.py" replay/evidence > replay/balance.json
 # CSA profiles only
 python3 -B "$v2/cadence.py" replay/evidence > replay/cadence.json
 ```
@@ -92,6 +93,11 @@ and cold start. Timed clocks exclude host preparation and trace processing.
   actual issued instruction stream. Stage windows may overlap. PV utilization
   includes preparation and the final correction. The report identifies
   upper bounds supplied by software markers.
+- `balance.py` partitions Native and Andante time and counts Main beats
+  issued alongside live Folded work on the same core. It also estimates
+  isolated scan B and consumer A costs using the observed scan A and
+  consumer B residuals. The serial and ideal intervals are model outputs.
+  The signed residual includes both model error and interference.
 - `cadence.py` compares steady ordinary-group release intervals with the
   active-issue floor, the modeled owner recurrence and the separate isolated
   service allowance. Release and issuer PCs bound software progress. Hardware
