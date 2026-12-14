@@ -26,6 +26,16 @@ of an m16n8k32 fragment. The checker tests all output registers, including NaN
 bits. Cases include every E4M3 operand pair, feedback, signed zeros, gradual
 underflow and cancellation across the K16 boundary.
 
+To align against the full CSA operand distribution, run
+`test/openbpu4_v2/k32/align.sh` on the designated SM120 host with a fresh
+`OB4_BUILD`. This runs the public vectors first, then regenerates the 88 Ki
+CPU fixture. Check the printed input, map, ID, mass and Main hashes against
+E12. [check_csa.py](k32/check_csa.py) reads the frozen token addresses,
+scale bytes and masses. For every head pair, tile and scale group it rotates
+the sampled value column and compares both K32 steps with the E12 feedback
+stream. The C++ verifier and CUDA kernel consume those same transactions.
+The register count includes lane replicas. No RTL build is required here.
+
 ## Checks by layer
 
 | Layer | Evidence and boundary |
