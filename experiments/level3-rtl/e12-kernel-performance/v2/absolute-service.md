@@ -2,11 +2,13 @@
 
 [Driver](sim.cpp) · [Service model](absolute_service.h) · [Common experiment rules](../../../../doc/andante-openbpu4/experiments.md#common-build) · [Standalone test](../../../../test/openbpu4_v2/kernel/check_absolute_service.cpp)
 
-The V2 driver accepts `OB4_CORE_PS` at run time. The accepted values are `5000` (default), `2500` and `2000`. Other strings, including an empty value, fail. Both arms in [run.sh](run.sh) inherit the same period. No rebuild is needed to change the clock on an existing executable that contains this driver. Keep each output directory distinct.
+The V2 driver accepts `OB4_CORE_PS` at run time. The accepted values are `5000` (default), `3333`, `2500` and `2000`. Other strings, including an empty value, fail. Both arms in [run.sh](run.sh) inherit the same period. No rebuild is needed to change the clock on an existing executable that contains this driver. Keep each output directory distinct.
 
 ```sh
 OB4_CORE_PS=2000 CSA_SCHEDULE=combined bash experiments/level3-rtl/e12-kernel-performance/v2/run.sh "$NEW_DIRECTORY" csa24
 ```
+
+The near-300 MHz scenario uses a literal 3333 ps core interval (about 300.03 MHz). The service phase follows that integer interval across all launches. Do not round the ratio to three core cycles per two external slots.
 
 The reference clock preserves the original log records. A faster run writes a `SERVICE` record with the core period, external slot period and deadline in core ticks, and every paired run records both periods and the attention register widths on the final `HISTORY` line of `evidence/environment`. The run manifest hashes the service header through its existing `*.h` pattern. The deadline and simulation watchdog remain cycle budgets. A timeout invalidates the launch at the selected period. Use the same budget for both arms and check completion and drain.
 

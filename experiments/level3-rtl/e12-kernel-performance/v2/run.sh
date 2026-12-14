@@ -16,8 +16,8 @@ if ((DOTS3)) && [[ ${CSA_SCHEDULE:-reference} != reference ]]; then
     exit 2
 fi
 case ${OB4_CORE_PS-5000} in
-    5000|2500|2000) ;;
-    *) echo "OB4_CORE_PS must be 5000, 2500 or 2000" >&2; exit 2 ;;
+    5000|3333|2500|2000) ;;
+    *) echo "OB4_CORE_PS must be 5000, 3333, 2500 or 2000" >&2; exit 2 ;;
 esac
 mkdir "$base"
 base=$(cd "$base" && pwd)

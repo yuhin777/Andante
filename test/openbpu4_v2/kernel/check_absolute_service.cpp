@@ -217,7 +217,7 @@ void rejects(F test) {
     throw std::runtime_error("Accepted invalid configuration or transfer");
 }
 void invalid() {
-    for (const auto* p : {"", "0", "1", "2ns", "2000ps", "5000 ", "-2000", "5001"})
+    for (const auto* p : {"", "0", "1", "2ns", "2000ps", "5000 ", "-2000", "3333.333", "3334", "5001"})
         rejects([&] { AxiService bus(p); });
     for (unsigned i = 0; i < 6; ++i) {
         AxiService bus("5000");
@@ -241,7 +241,7 @@ void invalid() {
 } // namespace
 
 int main() {
-    for (const auto* ps : std::array<const char*,4>{nullptr, "5000", "2500", "2000"}) {
+    for (const auto* ps : std::array<const char*,5>{nullptr, "5000", "3333", "2500", "2000"}) {
         calendar(ps);
         differential(ps);
         std::cout << "PASS AXI epoch and ordering " << (ps ? ps : "default") << '\n';

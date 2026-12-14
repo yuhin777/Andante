@@ -26,9 +26,10 @@ class AxiService {
 
     static Time period(const char* ps) {
         if (!ps || !std::strcmp(ps, "5000")) return 5000;
+        if (!std::strcmp(ps, "3333")) return 3333;
         if (!std::strcmp(ps, "2500")) return 2500;
         if (!std::strcmp(ps, "2000")) return 2000;
-        throw std::invalid_argument("OB4_CORE_PS must be 5000, 2500 or 2000");
+        throw std::invalid_argument("OB4_CORE_PS must be 5000, 3333, 2500 or 2000");
     }
     static void require(bool ok, const char* message) {
         if (!ok) throw std::runtime_error(message);

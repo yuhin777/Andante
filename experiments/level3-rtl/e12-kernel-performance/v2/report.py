@@ -329,7 +329,7 @@ def service(folder, mode):
     rf = int(env.get("RF_ADDR_BITS", 8)), int(env.get("F_WORD_BITS", 64))
     require(rf in ((7, 32), (8, 64)), "unknown register profile")
     ps = int(env.get("OB4_CORE_PS", 5000))
-    require(ps in (2000, 2500, 5000) and int(env.get("AXI_SLOT_PS", 5000)) == 5000,
+    require(ps in (2000, 2500, 3333, 5000) and int(env.get("AXI_SLOT_PS", 5000)) == 5000,
             "invalid AXI service settings")
     records = [x.split() for x in (folder/(mode+".log")).read_text().splitlines()
                if x.startswith("SERVICE ")]
