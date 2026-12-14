@@ -5,7 +5,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0,
-  parameter bit COMPACT_STATUS = 1'b0
+  parameter bit COMPACT_STATUS = 1'b0,
+  parameter bit ATTENTION_ONLY = 1'b0
 ) (
   input logic clk, rst_n,
   input logic [63:0] ddr_bytes_i,
@@ -112,7 +113,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   logic [7:0] drain_active, drain_woke, early_ok, dynamic_ok, is_window;
   logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
   logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
-  logic [7:0] bar_candidates, bar_grant;
+  logic [7:0] bar_candidates, bar_grant, fence_smem, fence_gmem;
+  localparam logic [7:0] WarpPorts = ATTENTION_ONLY ? 8'h0f : 8'hff;
   logic [7:0] issue_candidates, issue_grant;
   logic [7:0][31:0] issue_bursts;
   custom2_req_t desc_pick, bar_pick, issue_pick;
@@ -133,6 +135,11 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   logic probe_valid_q, first_visit, final_visit, claim_ok;
   custom2_req_t picked;
   logic [3:0] cmd;
+
+  // The cursor after warp 3 skips the empty upper half in attention mode.
+  function automatic logic [2:0] successor(input logic [2:0] owner);
+    return ATTENTION_ONLY ? {1'b0, owner[1:0] + 2'd1} : owner + 3'd1;
+  endfunction
 
   // Two fixed-priority scans in parallel. Prefer the suffix at or above
   // the cursor and wrap to the first set bit only when the suffix is empty.
@@ -348,7 +355,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     return ok && (&r.simt_mask) && r.rs1_uniform && r.rs2_uniform;
   endfunction
 
-  assign req_ready = ~pending_q & {8{!closing_q}} &
+  assign req_ready = WarpPorts & ~pending_q & {8{!closing_q}} &
                      ~(HasIndexer ? (owns | held_valid_q) : 8'd0);
   assign idx_pending_o = HasIndexer && (probe_valid_q || |(pending_q & non_native) ||
                           (ENABLE_FOLD && |(held_valid_q & non_native)));
@@ -358,9 +365,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     // Include held offers and requests that lost arbitration. A TMA or
     // fence must not enter the shared memory path after the AMO flush.
     assign memory_pending[w] =
-      (req_valid[w] && {req[w].funct7_lo,req[w].funct3} inside {5'h05,5'h0f}) ||
+      (WarpPorts[w] && req_valid[w] && {req[w].funct7_lo,req[w].funct3} inside {5'h05,5'h0f}) ||
       (pending_q[w] && !non_native[w] && opcode[w] inside {Issue,FenceGmem});
-    assign owns[w] = probe_valid_q && probe_ctx_q.wid == 3'(w);
+    assign owns[w] = WarpPorts[w] && probe_valid_q && probe_ctx_q.wid == 3'(w);
     assign visit2[w] = owns[w] && idx_probe_done && !held_valid_q[w];
     assign is_vec[w] = ENABLE_VEC && req_q[w].funct7_lo == 3 &&
                        req_q[w].funct3 inside {3'd2,3'd3,3'd4};
@@ -374,6 +381,8 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     assign opcode[w] = {req_q[w].funct7_lo[0], req_q[w].funct3};
     assign decoded[w] = decode_mma(3'(w), req_q[w]);
     assign early_ok[w] = !non_native[w] && !is_vec[w] && legal_early(opcode[w], req_q[w], decoded[w]);
+    assign fence_smem[w] = candidate[w] && early_ok[w] && opcode[w] == FenceSmem;
+    assign fence_gmem[w] = candidate[w] && early_ok[w] && opcode[w] == FenceGmem;
     assign bar_candidates[w] = candidate[w] && early_ok[w] &&
                                opcode[w] >= Init && opcode[w] <= PhaseWait;
     assign desc_candidates[w] = candidate[w] && !non_native[w] && opcode[w] == Desc;
@@ -399,7 +408,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign probe = query_q.wid;
   assign query_owner = query_q.valid ? (8'd1 << probe) : 8'd0;
   assign query_pick = rr_grant(probe_candidates & ~query_owner,
-                               query_q.valid ? probe + 3'd1 : probe_rr_q);
+                               query_q.valid ? successor(probe) : probe_rr_q);
   assign query_req = select_req(query_pick, req_q);
   assign query_vec = {grant_id(query_pick),query_req.rd,query_req.funct3,
                       query_req.rs1[10:0],query_req.rs1[21:11],query_req.rs1[32:22],
@@ -579,8 +588,10 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign bar_router_req = {bar_pick.funct3, grant_id(bar_grant),
                            bar_pick.rs1[3:0], bar_pick.rs2[23:0]};
   assign bar_router_req_valid = !query_granted && |(base_grant & bar_candidates);
-  assign smem_fence_fire_o = accepted && cmd == FenceSmem;
-  assign l1d_fence_req_valid = accepted && cmd == FenceGmem;
+  // Store drain and cache capacity already qualify the grant. A fence
+  // needs no other command's dynamic checks or selected payload bits.
+  assign smem_fence_fire_o = |(grant & fence_smem);
+  assign l1d_fence_req_valid = |(grant & fence_gmem);
 
   assign mma_idle = !mma_any_live_i && !commit_any_live_i;
   assign smem_idle = smem_lsu_wr_drained_i && !lsu_smem_store_inflight_i;
@@ -644,13 +655,14 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       cta_close_ack_o <= closing_q && drained;
       if (closing_q && drained) closing_q <= 1'b0;
       else if (cta_close_req_i && !cta_close_ack_o) closing_q <= 1'b1;
-      if (query_q.valid && (query_granted || query_rotate)) probe_rr_q <= probe + 3'd1;
+      if (query_q.valid && (query_granted || query_rotate)) probe_rr_q <= successor(probe);
       else if (query_ready) probe_rr_q <= probe;
-      if (selected) rr_q <= winner + 3'd1;
+      if (selected) rr_q <= successor(winner);
     end
   end
 
   for (genvar w = 0; w < 8; w++) begin : gen_warp_q
+    localparam bit ActivePort = WarpPorts[w];
     logic warp_hit, consume;
     drain_t local_drain;
     custom2_sync_rsp_t reply;
@@ -695,7 +707,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
     assign consume = grant[w] && candidate[w];
     assign warp_hit = (consume && !first_visit) || (final_visit && owns[w]);
-    assign rsp_valid[w] = rst_n && (held_valid_q[w] || warp_hit);
+    assign rsp_valid[w] = ActivePort && rst_n && (held_valid_q[w] || warp_hit);
     assign rsp[w] = held_valid_q[w] ? held_q[w] : reply;
 `ifndef SYNTHESIS
     always_ff @(posedge clk) if (rst_n && warp_hit) begin
@@ -704,7 +716,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     end
 `endif
     always_ff @(posedge clk) begin
-      if (!rst_n) begin
+      if (!rst_n || !ActivePort) begin
         pending_q[w] <= 1'b0;
         req_q[w] <= '0;
         held_q[w] <= '0;
@@ -715,7 +727,12 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         if (consume) pending_q[w] <= 1'b0;
         else if (req_ready[w] && req_valid[w]) pending_q[w] <= 1'b1;
 
-        if (warp_hit && !rsp_ready[w]) begin
+        // The integrated attention SIMT accepts every response, even
+        // during pause. Only the generic interface needs a second copy.
+        if (ATTENTION_ONLY) begin
+          held_q[w] <= '0;
+          held_valid_q[w] <= 1'b0;
+        end else if (warp_hit && !rsp_ready[w]) begin
           held_q[w] <= reply;
           held_valid_q[w] <= 1'b1;
         end else if (held_valid_q[w] && rsp_ready[w]) begin
@@ -736,6 +753,15 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign eligible = base_eligible | (query_ready ? query_owner : 8'd0);
   assign picked_desc = tma_desc_i[picked.rs1[18:16]];
   always_ff @(posedge clk) if (rst_n) begin
+    if (ATTENTION_ONLY) begin
+      assert (req_valid[7:4] == '0 && rsp_ready == '1);
+      assert (pending_q[7:4] == '0 && held_valid_q == '0 && drain_active[7:4] == '0);
+      assert (!rr_q[2] && !probe_rr_q[2] && !(query_q.valid && probe[2]));
+      assert (!(probe_valid_q && probe_ctx_q.wid[2]) && grant[7:4] == '0);
+    end
+    assert (l1d_fence_req_valid == (accepted && cmd == FenceGmem));
+    assert (smem_fence_fire_o == (accepted && cmd == FenceSmem));
+    if (l1d_fence_req_valid) assert (!lsu_gmem_store_inflight_i && l1d_fence_req_ready);
     assert ((base_eligible & probe_candidates) == '0);
     assert (grant == rr_grant(eligible, rr_q));
     assert (winner == grant_id(grant));
@@ -795,7 +821,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                    drained && !probe_valid_q && !idx_start_valid);
   if (!HasIndexer) begin : gen_disabled
     assert property (@(posedge clk) disable iff (!rst_n)
-                     req_ready == (~pending_q & {8{!closing_q}}) &&
+                     req_ready == (WarpPorts & ~pending_q & {8{!closing_q}}) &&
                      !(idx_probe_req || idx_start_valid || idx_probe_abort || idx_step1_reject_o));
   end
   assert property (@(posedge clk) disable iff (!rst_n) mma_cmd_valid |->
