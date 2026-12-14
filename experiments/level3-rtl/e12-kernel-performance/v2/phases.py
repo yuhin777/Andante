@@ -182,7 +182,22 @@ def summarize_core(labels, launch, core, dots, cohorts, clock):
     ready = take('tile_ready', count)
     qk = take('qk', count*batches, 1)
     qk_done = take('qk_done', count*batches, 1)
-    softmax = take('softmax', count*batches)
+    split = (0, 'qk_join') in labels
+    ahead = (0, 'next_map') in labels
+    if ahead:
+        next_map = take('next_map', count-2*cohorts)
+        next_ready = take('next_ready', count-2*cohorts)
+    if split:
+        require(not dots, 'unexpected BF16 schedule')
+        qk_join = take('qk_join', count)
+        softmax = [x for pair in zip(take('softmax', count), take('softmax', count, 1))
+                   for x in pair]
+        setup = take('owner_begin', count)
+        prepared = take('owner_ready', count)
+        soft_wait = take('wait_softmax', count)
+        soft_end = take('softmax_ready', count, 1)
+    else:
+        softmax = take('softmax', count*batches)
     packs = take('pack', count*groups)
     updates = take('update', count*groups)
     releases = take('release', count*(1 if dots else 16))
@@ -192,8 +207,17 @@ def summarize_core(labels, launch, core, dots, cohorts, clock):
         pv = take('pv', count*2)
         prepare = take('prepare', count*14)
         prescale = take('prescale', count*2)
-        ordinary = take('ordinary', count*14, 1)
-        rotary = take('rotary', count*2, 1)
+        if split:
+            local = take('self_issue', count*8)
+            returned = take('self_return', count*8)
+            remote = take('ordinary', count*7, 1)
+            ordinary = [x for i in range(count)
+                        for x in local[8*i:8*i+7] + remote[7*i:7*i+7]]
+            rotary = [x for pair in zip(take('self_rotary', count), take('rotary', count, 1))
+                      for x in pair]
+        else:
+            ordinary = take('ordinary', count*14, 1)
+            rotary = take('rotary', count*2, 1)
 
     def tile(i, end):
         start, publish = gathers[i], ready[i]
@@ -208,9 +232,15 @@ def summarize_core(labels, launch, core, dots, cohorts, clock):
         ordered(done[-1], soft[-1])
         owner.add('gather', start, publish)
         owner.add('qk_wait', publish, soft[0])
-        overlap.add('qk_with_startup_and_drain', publish, soft[-1])
+        joined = qk_join[i] if split else soft[-1]
+        overlap.add('qk_with_startup_and_drain', publish, joined)
         record = dict(gather=start.tick, tile_ready=publish.tick, qk=ticks(q),
                       qk_done=ticks(done), softmax=ticks(soft), final_update=last.tick, end=end.tick)
+        if ahead and (i+1) % tiles:
+            z = i-i//tiles
+            ordered(publish, next_map[z], next_ready[z], soft[0])
+            overlap.add('translate_next', next_map[z], next_ready[z])
+            record.update(next_map=next_map[z].tick, next_ready=next_ready[z].tick)
         if dots:
             prep = packs[i]
             release = releases[i]
@@ -224,14 +254,34 @@ def summarize_core(labels, launch, core, dots, cohorts, clock):
             p = 14*i
             prep, prep1 = pv[j:j+2]
             release, release1 = releases[16*i], releases[16*i+8]
-            ordered(soft[0], prep, prepare[p], packs[p], soft[1], release,
+            ordered(soft[0], prep, prepare[p], packs[p], release,
                     updates[p+6], prep1, release1, last)
             owner.add('softmax', soft[0], prep)
-            owner.add('pv_prepare', prep, soft[1])
-            owner.add('softmax', soft[1], release)
             overlap.add('qk_with_softmax_0', soft[0], prep)
-            overlap.add('qk_with_pv_prepare_0', prep, soft[1])
-            overlap.add('pv_with_softmax_1', soft[1], release)
+            overlap.add('qk_with_pv_prepare_0', prep, joined)
+            if split:
+                ordered(packs[p], prepare[p+1], packs[p+1], prepare[p+2], setup[i],
+                        prepared[i], joined, release)
+                ordered(prepared[i], soft[1], soft_end[i], prep1)
+                ordered(updates[p+6], soft_wait[i], prep1)
+                for g in range(8):
+                    k = i*8+g
+                    ordered(releases[16*i+g], local[k], returned[k],
+                            releases[16*i+g+1] if g < 7 else updates[p+6])
+                    roles[0].add('self_issue_to_commit_return', local[k], returned[k])
+                owner.add('pv_prepare', prep, release)
+                roles[1].add('softmax', soft[1], soft_end[i])
+                overlap.add('pv_with_softmax_1', soft[1], soft_end[i])
+                overlap.add('softmax_join', soft_wait[i], prep1)
+                record.update(qk_join=joined.tick, owner_begin=setup[i].tick,
+                              owner_ready=prepared[i].tick, wait_softmax=soft_wait[i].tick,
+                              softmax_ready=soft_end[i].tick,
+                              self_return=ticks(returned[8*i:8*i+8]))
+            else:
+                ordered(packs[p], soft[1], release)
+                owner.add('pv_prepare', prep, soft[1])
+                owner.add('softmax', soft[1], release)
+                overlap.add('pv_with_softmax_1', soft[1], release)
             for b, limit in enumerate((release1, end)):
                 offset = p+7*b
                 for g in range(7):
@@ -239,9 +289,10 @@ def summarize_core(labels, launch, core, dots, cohorts, clock):
                     ordered(prepare[k], packs[k], releases[16*i+8*b+g], ordinary[k],
                             updates[k], limit)
                 ordered(prescale[j+b], releases[16*i+8*b+7], rotary[j+b], limit)
-                roles[1].add('pv_issue_to_owner_observation', ordinary[offset], limit)
-                roles[1].add('ordinary_to_rotary_issue', ordinary[offset], rotary[j+b])
-                roles[1].add('rotary_issue_to_owner_observation', rotary[j+b], limit)
+                issuer = roles[0 if split and b == 0 else 1]
+                issuer.add('pv_issue_to_owner_observation', ordinary[offset], limit)
+                issuer.add('ordinary_to_rotary_issue', ordinary[offset], rotary[j+b])
+                issuer.add('rotary_issue_to_owner_observation', rotary[j+b], limit)
             record.update(pv_prepare=[prep.tick, prep1.tick], pack=ticks(packs[p:p+14]),
                           prepare=ticks(prepare[p:p+14]),
                           release=ticks(releases[16*i:16*i+16]), ordinary=ticks(ordinary[p:p+14]),
@@ -346,6 +397,8 @@ def analyze(folder):
             require(cohorts in (1, 2, 4), 'Unknown V2 cohort count')
             result['workload'] = dict(profile='dots3' if dots else 'CSA',
                                       active_main_heads=8 if dots else 16*cohorts)
+            split = (0, 'qk_join') in first
+            ahead = (0, 'next_map') in first
             share['T_native'] = total
         for name, labels in launches.items():
             cores = [summarize_core(x, name, c, dots, cohorts, joins.get(name))
@@ -386,6 +439,19 @@ def analyze(folder):
         'Folded submission PCs mark attempts only. Writer service, export, publication, join '
         'checks and oracle validation require independent evidence.'
     ]
+    if split:
+        result['method'][3:5] = [
+            'Warp 1 computes QK and the second softmax, warp 0 issues PV0, warp 1 issues PV1. '
+            'Warp 0 retains all sigma, preparation and update ownership. Use warp0_disjoint '
+            'and outside_owner_rows for time. Peer intervals are non-additive.',
+            'QK runs from tile_ready to the warp 0 qk_join PC after the slot 10 wait. '
+            'PV0 ordinary markers are warp 0 self_issue. PV1 uses warp 1 ordinary as before. '
+            'Both markers precede physical MMA admission. Softmax join includes setup and '
+            'observation delay. It need not imply a blocked owner.'
+        ]
+    if ahead:
+        result['method'].append('Gather excludes any earlier map lookahead, which is inside '
+                                'the previous tile. Only full elapsed deltas measure gains.')
     return result
 
 

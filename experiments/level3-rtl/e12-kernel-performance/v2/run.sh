@@ -11,6 +11,10 @@ case ${2:-csa24} in
     dots3) export HISTORY=14336 HEAD_BATCHES=1 DOTS3=1 ;;
     *) exit 2 ;;
 esac
+if ((DOTS3)) && [[ ${CSA_SCHEDULE:-reference} != reference ]]; then
+    echo "CSA schedules do not apply to dots3" >&2
+    exit 2
+fi
 mkdir "$base"
 base=$(cd "$base" && pwd)
 export JOBS=${JOBS:-8} OB4_BUILD="$base/build"
@@ -23,7 +27,7 @@ mkdir "$out"
     verilator --version
     "${CROSS_COMPILE:-riscv64-unknown-elf-}gcc" --version
     "${CXX:-c++}" --version
-    echo "HISTORY=$HISTORY HEAD_BATCHES=$HEAD_BATCHES DOTS3=$DOTS3 JOBS=$JOBS"
+    echo "HISTORY=$HISTORY HEAD_BATCHES=$HEAD_BATCHES DOTS3=$DOTS3 JOBS=$JOBS CSA_SCHEDULE=${CSA_SCHEDULE:-reference}"
 } >"$out/environment"
 integration/openbpu4/baseline/prepare-fpu.sh
 sha256sum "$OB4_BUILD/VortexFPU.sv" >"$out/fpu.sha256"
@@ -37,7 +41,11 @@ if ((DOTS3)); then
     cp "$input/SHA256SUMS" "$out/dots3-inputs.sha256"
 else
     "$here/assemble.sh" "$input" "$HISTORY" "$HEAD_BATCHES"
-    python3 test/openbpu4_v2/kernel/check_issuer.py "$input" "$HEAD_BATCHES" >"$out/issuer.log"
+    case ${CSA_SCHEDULE:-reference} in
+        overlap|combined) check=check_schedule.py ;;
+        *) check=check_issuer.py ;;
+    esac
+    python3 "test/openbpu4_v2/kernel/$check" "$input" "$HEAD_BATCHES" >"$out/issuer.log"
     "${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror \
         -DHISTORY="$HISTORY" -DHEAD_BATCHES="$HEAD_BATCHES" "$here/fixture.cpp" -o "$input/fixture"
     "$input/fixture" prepare "$input" "$HISTORY" >"$out/prepare.log" 2>&1
@@ -67,6 +75,7 @@ arm() {
     tail -1 "$out/$mode.check"
     tail -1 "$out/$mode.log"
     gzip -1 "$dir/activity.tsv"
+    if [[ -f $dir/schedule.txt ]]; then gzip -1c "$dir/schedule.txt" > "$out/$mode.txt.gz"; fi
     if ((DOTS3)); then
         gzip -1 "$dir"/*.bin
         mv "$dir" "$out/$mode"

@@ -33,6 +33,83 @@
     fmul.s \x, f16, f17
     fmul.s \x, \x, f18
 .endm
+#if CSA_EXP8
+// Each of the eight chains keeps the original per-element Horner order.
+// f16..f23 first hold the rounded integer as FP32, then the polynomial.
+// The integer exponents live in a0..a3 and t0..t3 until conversion to a
+// power-of-two factor. The final product uses the exact 2^-126 as before.
+.macro exp8 a, b, c, d, e, f, g, h
+    fcvt.w.s a0, \a, rne
+    fcvt.w.s a1, \b, rne
+    fcvt.w.s a2, \c, rne
+    fcvt.w.s a3, \d, rne
+    fcvt.w.s t0, \e, rne
+    fcvt.w.s t1, \f, rne
+    fcvt.w.s t2, \g, rne
+    fcvt.w.s t3, \h, rne
+    fcvt.s.w f16, a0
+    fcvt.s.w f17, a1
+    fcvt.s.w f18, a2
+    fcvt.s.w f19, a3
+    fcvt.s.w f20, t0
+    fcvt.s.w f21, t1
+    fcvt.s.w f22, t2
+    fcvt.s.w f23, t3
+    fsub.s \a, \a, f16
+    fsub.s \b, \b, f17
+    fsub.s \c, \c, f18
+    fsub.s \d, \d, f19
+    fsub.s \e, \e, f20
+    fsub.s \f, \f, f21
+    fsub.s \g, \g, f22
+    fsub.s \h, \h, f23
+    .irp v,\a,\b,\c,\d,\e,\f,\g,\h
+    fmul.s \v, \v, f24
+    .endr
+    fmadd.s f16, f25, \a, f26
+    fmadd.s f17, f25, \b, f26
+    fmadd.s f18, f25, \c, f26
+    fmadd.s f19, f25, \d, f26
+    fmadd.s f20, f25, \e, f26
+    fmadd.s f21, f25, \f, f26
+    fmadd.s f22, f25, \g, f26
+    fmadd.s f23, f25, \h, f26
+    .irp v,a0,a1,a2,a3,t0,t1,t2,t3
+    addi \v, \v, 253
+    slli \v, \v, 23
+    .endr
+    .irp coeff,f27,f28,f29,f30,f31,f31
+    fmadd.s f16, f16, \a, \coeff
+    fmadd.s f17, f17, \b, \coeff
+    fmadd.s f18, f18, \c, \coeff
+    fmadd.s f19, f19, \d, \coeff
+    fmadd.s f20, f20, \e, \coeff
+    fmadd.s f21, f21, \f, \coeff
+    fmadd.s f22, f22, \g, \coeff
+    fmadd.s f23, f23, \h, \coeff
+    .endr
+    fmv.w.x \a, a0
+    fmv.w.x \b, a1
+    fmv.w.x \c, a2
+    fmv.w.x \d, a3
+    fmv.w.x \e, t0
+    fmv.w.x \f, t1
+    fmv.w.x \g, t2
+    fmv.w.x \h, t3
+    fmul.s \a, \a, f16
+    fmul.s \b, \b, f17
+    fmul.s \c, \c, f18
+    fmul.s \d, \d, f19
+    fmul.s \e, \e, f20
+    fmul.s \f, \f, f21
+    fmul.s \g, \g, f22
+    fmul.s \h, \h, f23
+    fmv.w.x f16, s10
+    .irp v,\a,\b,\c,\d,\e,\f,\g,\h
+    fmul.s \v, \v, f16
+    .endr
+.endm
+#else
 .macro exp4 a, b, c, d
     .irp v,\a,\b,\c,\d
     fmax.s \v, \v, f23
@@ -79,6 +156,7 @@
     fmul.s \v, \v, f16
     .endr
 .endm
+#endif
 
 csa_softmax:
     slli s4, s7, 7
@@ -125,10 +203,26 @@ csa_softmax:
     .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
     fsub.s f\i, f\i, f20
     .endr
+#if CSA_EXP8
+    // Clamp all sixteen differences while f23 still contains the floor.
+    // Save max and alpha as exact bits. t4 is the caller's link register.
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    fmax.s f\i, f\i, f23
+    .endr
+    fmv.x.w t5, f20
+    fmv.x.w t6, f21
+    exp8 f0, f1, f2, f3, f4, f5, f6, f7
+    exp8 f8, f9, f10, f11, f12, f13, f14, f15
+    fmv.w.x f20, t5
+    fmv.w.x f21, t6
+    flit f22, 0x3d8293ee
+    flit f23, 0xc3160000
+#else
     exp4 f0, f1, f2, f3
     exp4 f4, f5, f6, f7
     exp4 f8, f9, f10, f11
     exp4 f12, f13, f14, f15
+#endif
     op 0, 7, s5, zero
     flw f16, 0(s6)
     flw f17, 32(s6)

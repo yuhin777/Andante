@@ -52,6 +52,11 @@
     add sp, sp, tp                 // Lane's running maximum
 .endm
 
+.equ qk_scaled, (((1 << 7) | (5 << 1) | 1) << 40)
+.equ qk_bf16,   (((2 << 7) | (5 << 1)) << 40)
+.equ pv_fp8,    (((5 << 7) | (5 << 1)) << 40)
+.equ pv_bf16,   (((4 << 7) | (5 << 1)) << 40)
+
 .globl csa_attention, csa_cohort, csa_gather, csa_tile_ready, csa_attention_done
 csa_attention:
     mv s0, a0
@@ -59,7 +64,7 @@ csa_attention:
     mv gp, a2
     slli tp, gp, 2
     li s11, 0                      // Even M8 batch index
-    li s3, 0                       // Slots 8, 9 and 10 flip ten times per cohort.
+    li s3, 0                       // Even flip count for slots 8, 9 and 10 per cohort.
     desc LOCAL_KV, LOCAL_BYTES, 3, 0
     desc GLOBAL_KV, GLOBAL_BYTES, 3, 1
     desc LOCAL_KV, LOCAL_BYTES, 1, 2
@@ -102,7 +107,13 @@ csa_cohort:
     li s2, 0
 
 csa_gather:
-    // Keep only this tile's offsets. Entries 0..127 come from the causal
+#if CSA_AHEAD
+    bnez s2, .Lhave_map
+    jal t5, .Ltranslate_tile
+    j .Lhave_map
+.Ltranslate_tile:
+#endif
+    // Keep one tile of offsets. Entries 0..127 come from the causal
     // local window. The remaining tiles consume the selected list in order.
     li s4, 0x0800f800
     add s4, s4, tp
@@ -165,6 +176,20 @@ csa_gather:
     bnez a5, .Lmap
     op 1, 6, zero, zero
 
+#if CSA_AHEAD
+    jr t5
+.Lhave_map:
+    // PV and softmax clobber both pool registers. Recreate them from
+    // the current tile number, independent of the earlier translation.
+    li s8, LOCAL_KV
+    li s9, ((1<<23) | (14<<19) | 0x4000)
+    li t0, 2
+    bltu s2, t0, .Lpool_selected
+    li s8, GLOBAL_KV
+    li s9, ((1<<23) | (14<<19) | (1<<16) | 0x4000)
+.Lpool_selected:
+    add s8, s8, s0
+#endif
     // Two TMAs cover 512 bytes per entry. One LSU operation across all
     // lanes moves the other 64 payload bytes. Keep the alignment gap.
     li t0, 14
@@ -209,11 +234,56 @@ csa_gather:
 csa_tile_ready:
     li t0, 8
     signal t0, s3
+#if CSA_AHEAD
+    // No current-tile reader needs the offset table after the gather
+    // fence. Refill just those 512 B during QK0. Keep payload, footer,
+    // TMA byte count and ID lifetime unchanged through the last UPDATE.
+    li t0, 9
+    beq s2, t0, .Lno_next
+.globl csa_next_map, csa_next_ready
+csa_next_map:
+    addi s2, s2, 1
+    jal t5, .Ltranslate_tile
+csa_next_ready:
+    addi s2, s2, -1
+.Lno_next:
+#endif
     li t0, 9
     phase t0, s3
     batch 0
     jal t4, csa_softmax
     jal t4, csa_pv
+#if CSA_OVERLAP
+    // A and sigma have two slots. Only compute the coefficients for g2.
+    // They remain in f20/f21 until done0 and UPDATE0 free the even slot.
+    li s4, 1
+    jal t5, csa_prepare
+    jal t5, csa_pack
+    li s4, 2
+    jal t5, csa_prepare
+.globl csa_owner_begin, csa_owner_ready, csa_qk_join, csa_wait_softmax
+csa_owner_begin:
+    li s5, (pv_fp8 | (256<<24) | 192)
+    li s6, ((1<<20) | (3<<18) | (2<<16) | 0x4000)
+    li s10, ((64<<24) | 32)
+    li a0, (32<<24)
+    li a1, ((1<<21) | 20480)
+    li a2, 3
+    li a3, 7
+csa_owner_ready:
+    // Slot 8 flips three times. QK0 completion proves the issuer took
+    // the tile. Release the second softmax only after the first masses.
+    li t0, 8
+    xori t1, s3, 1
+    signal t0, t1
+    li t0, 10
+    phase t0, s3
+csa_qk_join:
+    jal t4, .Lself_start
+csa_wait_softmax:
+    li t0, 8
+    phase t0, s3
+#else
     // Even A and sigma remain live through softmax 1. Its state and
     // scratch group are disjoint. Do not release group 0 prematurely.
     li t0, 10
@@ -222,6 +292,7 @@ csa_tile_ready:
     jal t4, csa_softmax
     batch 0
     jal t4, .Lrun_pv
+#endif
     // The old odd slot still holds rotary A. The even slot was freed
     // by UPDATE6. Prepare the next group 0 before waiting for done7.
     batch 1
@@ -249,8 +320,8 @@ csa_tile_ready:
 csa_attention_done:
     ret
 
-// Precompute the group-zero vector descriptors. a4..a7, s8 and s9 stay
-// live during softmax 1. Slots are indexed only by g mod 2, across batches.
+// Precompute group-zero vector descriptors. Keep a4..a7, s8 and s9
+// live until the final UPDATE. Both batches share the parity slots.
 .globl csa_pv, csa_prepare, csa_update, csa_prescale, csa_pack, csa_release
 csa_pv:
     addi t0, s7, 64
@@ -295,11 +366,22 @@ csa_pv:
     jal t5, csa_pack
     jal t5, csa_release
     li s4, 2
+#if CSA_OVERLAP
+    j .Loverlap
+.Lself_start:
+    li s4, 0
+    jal t5, csa_release
+    li s4, 1
+    jal t5, csa_release
+    li s4, 2
+    j .Lprepared
+#endif
 .Loverlap:
     // Both divides issue before waiting for the previous use of this
     // slot. UPDATE uses only integer descriptors. The stores after it
     // also wait for the scalar scoreboard to release the true results.
     jal t5, csa_prepare
+.Lprepared:
     addi s4, s4, -2
     jal t5, .Ldone_pv
     jal t5, csa_update
@@ -369,9 +451,12 @@ csa_update:
     op 3, 4, t0, t1
     jr t5
 
-// Each ready/done pair flips four times per batch. The expected old
-// parity for group g is bit 1 of g, including across both M8 batches.
+// Each done slot flips four times per batch. Ready slots do the same
+// only for peer issue. Their old parity is bit 1 of the group index.
 csa_release:
+#if CSA_OVERLAP
+    beqz s7, csa_self_issue
+#endif
     andi t0, s4, 1
     slli t0, t0, 1
     addi t0, t0, 11
@@ -389,14 +474,52 @@ csa_release:
     phase t0, t1
     jr t5
 
-// Warp 1 owns every Main MMA and commit. Keep B in the gathered array.
+#if CSA_OVERLAP
+// Warp 0 issues batch 0 locally. Descriptors survive vector calls in
+// s5/s6/s10 and a0..a3. Neither g1 nor g2 can overwrite an older sigma.
+// Preserve the alternating done slots and all checked commit responses.
+.globl csa_self_issue, csa_self_return, csa_self_rotary
+csa_self_issue:
+    beq s4, a3, csa_self_rotary
+    op 0, 0, s5, s6
+    add t0, s5, a0
+    addi t1, s6, 32
+    op 0, 0, t0, t1
+    addi t0, s5, 8
+    add t1, s6, a1
+    op 0, 0, t0, t1
+    add t0, t0, a0
+    addi t1, t1, 32
+    op 0, 0, t0, t1
+    op 0, 1, a2, zero
+    xori a2, a2, 12
+    xor s5, s5, s10
+    addi s6, s6, 64
+csa_self_return:
+    jr t5
+
+csa_self_rotary:
+    li s5, (pv_bf16 | (1<<33) | (448<<24) | 224)
+    li s6, ((1<<21) | (1<<20) | (2<<16) | 0x4200)
+    li a1, 10240
+    li t3, 4
+.Lowner_rotary:
+    op 0, 0, s5, s6
+    add t0, s5, a0
+    addi t1, s6, 64
+    op 0, 0, t0, t1
+    addi s5, s5, 8
+    add s6, s6, a1
+    addi t3, t3, -1
+    bnez t3, .Lowner_rotary
+    op 0, 1, a2, zero
+    j csa_self_return
+#endif
+
+// Warp 1 owns QK and the peer-issued PV commands. B stays in the gathered array.
 // The split 22-bit extension is {rs1[50:40], rs2[50:40]}. With pitch
 // five, layout and pitch occupy the high eleven bits except for the top
 // footer bit. All QK footer lines (500..503) have this bit set.
-.equ qk_scaled, (((1 << 7) | (5 << 1) | 1) << 40)
-.equ qk_bf16,   (((2 << 7) | (5 << 1)) << 40)
-.equ pv_fp8,    (((5 << 7) | (5 << 1)) << 40)
-.equ pv_bf16,   (((4 << 7) | (5 << 1)) << 40)
 .globl csa_issuer, csa_qk, csa_qk_done, csa_ordinary, csa_rotary, csa_issuer_done
 csa_issuer:
     mv s0, a0
@@ -457,6 +580,24 @@ csa_qk_done:
     xori s2, s2, 1
     bnez s2, csa_qk
 
+#if CSA_OVERLAP
+    // Both warps wait for QK1 completion. The second slot-8 event also
+    // orders the two mass streams if warp 0 encounters arbitrary stalls.
+    li t0, 10
+    phase t0, s1
+    li t0, 8
+    xori t1, s1, 1
+    phase t0, t1
+    .insn r 0x33, 0, 0x60, tp, zero, zero
+    slli tp, tp, 2
+    batch 1
+    jal t4, csa_softmax
+.globl csa_softmax_ready
+csa_softmax_ready:
+    li t0, 8
+    signal t0, s1
+    li s2, 1
+#endif
 .Lissuer_pv:
     li s3, 3
     mul s3, s3, s2

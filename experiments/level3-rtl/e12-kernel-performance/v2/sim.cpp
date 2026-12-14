@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -102,10 +103,23 @@ class Host {
     bool native, index_only;
     unsigned rows = SUFFIX_ROWS, k = INDEX_TOPK, requests = REQUEST_COUNT;
     unsigned sent_lines = 0;
+    // Optional passive sample of three complete paired tiles on core 0.
+    // The PC is an issue marker only when bit 9 of events is set.
+    std::ofstream sample;
+    unsigned sample_tiles = 0;
     void monitor() {
         for (unsigned i = 0; i < 18; ++i) l2[i] += (d.l2_o >> i) & 1;
         for (int c = 0; c < 2; ++c) {
             const unsigned event = d.events_o[c], dot = d.dot_o[c], copy = d.copy_o[c];
+            if (!c && sample.is_open() && sample_tiles < 4) {
+                if ((event & 512) && symbols[(d.pc_o[c] >> 2) & 8191] == "csa_gather")
+                    ++sample_tiles;
+                if (sample_tiles && sample_tiles < 4)
+                    sample << launch_name << ' ' << tick << ' ' << d.pc_o[c] << ' '
+                           << event << ' ' << d.v2_o[c] << ' ' << d.sm_rd_o[c] << ' '
+                           << d.sm_wr_o[c] << ' ' << d.tm_rd_o[c] << ' ' << d.tm_wr_o[c]
+                           << ' ' << d.d_grant_o[c] << ' ' << d.bytes_o[c] << '\n';
+            }
             auto& h = counts[c];
             auto& t = trace[c];
             for (unsigned i = 9; i < 32; ++i) h.event[i] += (event >> i) & 1;
@@ -345,6 +359,7 @@ class Host {
     }
     void launch(const std::string& name, unsigned rows, unsigned expect = 0) {
         launch_name = name;
+        sample_tiles = 0;
         code = read_image(input/name/"code.bin",Program);
         symbols.fill("");
         std::ifstream nm(input/name/"kernel.nm");
@@ -394,6 +409,10 @@ public:
         index_only = scan_only;
         require(!index_only || mode != "mixed", "Mixed replay requires both consumers");
         require(FOLDED ? (mode == "serial" || mode == "mixed") : native, "Wrong configuration");
+        if (std::getenv("OB4_SCHEDULE_TRACE")) {
+            sample.open(output/"schedule.txt");
+            require(sample.good(), "Opening schedule trace");
+        }
         mem = read_image(input/"input.bin",Memory);
         auto wall = Clock::now();
         limit = 10000;
@@ -432,6 +451,10 @@ public:
         save(output/"output.bin",mem);
         for (int c=0; c<2; ++c) trace[c].finish(output,c);
         activity.finish(output/"activity.tsv", tick);
+        if (sample.is_open()) {
+            sample.close();
+            require(sample.good(), "Writing schedule trace");
+        }
         d.final();
     }
 };

@@ -12,8 +12,19 @@ fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 cc=${CROSS_COMPILE:-riscv64-unknown-elf-}
+# The reference binary remains the default. All five consumer images receive
+# the same scheduling options. Only the shared Main reads these defines.
+case ${CSA_SCHEDULE:-reference} in
+    reference) overlap=0; ahead=0; exp8=0 ;;
+    exp8)      overlap=0; ahead=0; exp8=1 ;;
+    map)       overlap=0; ahead=1; exp8=0 ;;
+    overlap)   overlap=1; ahead=0; exp8=0 ;;
+    combined)  overlap=1; ahead=1; exp8=1 ;;
+    *) echo "Unknown CSA_SCHEDULE" >&2; exit 2 ;;
+esac
 flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles
-       -DHISTORY="$history" -DHEAD_BATCHES="$batches" -DWORKERS=2 -I"$here")
+       -DHISTORY="$history" -DHEAD_BATCHES="$batches" -DWORKERS=2 -I"$here"
+       -DCSA_OVERLAP="$overlap" -DCSA_AHEAD="$ahead" -DCSA_EXP8="$exp8")
 # Keep the two-helper producer verbatim except for its layout header and
 # post-fence continuation. Fail if the inherited handoff changes.
 awk '

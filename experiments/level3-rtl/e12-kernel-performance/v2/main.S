@@ -1,4 +1,4 @@
-// Warp 0 owns the row, warp 1 issues Main MMA. Warp 2 reduces Native
+// Warp 0 owns the row. Warp 1 issues QK and at least PV1. Warp 2 reduces Native
 // scores or submits the independent B descriptor during mixed replay.
 .option norvc
 .option norelax
