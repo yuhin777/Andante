@@ -31,6 +31,7 @@ rtl/openbpu4/baseline/openbpu4_tma_engine.sv
 rtl/openbpu4/baseline/openbpu4_smem_fabric.sv
 rtl/openbpu4/baseline/openbpu4_tc_commit_tracker.sv
 rtl/openbpu4/v2/openbpu4_k32.sv
+rtl/openbpu4/v2/openbpu4_direct_fetch.sv
 rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv
 rtl/openbpu4/baseline/openbpu4_tc_mma_engine.sv
 rtl/openbpu4/baseline/openbpu4_tmem_fabric.sv

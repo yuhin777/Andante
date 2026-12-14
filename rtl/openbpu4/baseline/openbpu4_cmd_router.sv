@@ -1,6 +1,7 @@
 // One pending request and one independent writeback holding register per warp.
 module openbpu4_cmd_router import openbpu4_pkg::*; #(
   parameter bit ENABLE_K32 = 1'b0,
+  parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
@@ -128,8 +129,11 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   endfunction
 
   function automatic mma_cmd_t decode_mma(input logic [2:0] w, input custom2_req_t r);
+    logic [21:0] ext;
+    ext = {r.rs1[50:40], r.rs2[50:40]};
     return {w, r.rs2[19:18], r.rs2[17:16], r.rs2[20], r.rs2[21], r.rs1[17:16],
-            r.rs1[15:0], r.rs2[15:0], r.rs1[34:24], r.rs1[50:40], r.rs2[50:40], 21'd0};
+            r.rs1[15:0], r.rs2[15:0], r.rs1[34:24], ext,
+            (r.rs2[19:18] == 2'd2 ? 21'd0 : ext[20:0])};
   endfunction
 
   // Use exclusive 10-bit endpoints so column 511 can be the last valid cell.
@@ -156,18 +160,41 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                         (win.is_st16 && source_overlap(m, win.rg, win.col_lo, win_end)));
   endfunction
 
+  function automatic logic legal_b(input custom2_req_t r, input mma_cmd_t m);
+    logic [18:0] step, span, end_addr;
+    logic [16:0] contiguous_end;
+    logic [6:0] row_bytes;
+    logic format_ok;
+    contiguous_end = {1'b0, m.b_offset} + (17'd256 << m.n_code);
+    if (m.layout == 0)
+      return m.b_offset[6:0] == 0 && contiguous_end <= 17'd65536 &&
+             (m.fmt == 2'd2 || {r.rs1[50:40],r.rs2[50:40]} == 0);
+    // Shift then subtract one step. 31*63*128 + base can exceed 18 bits.
+    step = {6'd0,m.pitch,7'd0};
+    span = ((m.layout == 5) ? (step << 5) : (step << 4)) - step;
+    row_bytes = (m.layout == 1) ? 7'd16 : (m.layout == 4 ? 7'd64 : 7'd32);
+    end_addr = {3'd0,m.b_offset} + span + {12'd0,row_bytes};
+    case (m.layout)
+      3'd1,3'd2: format_ok = m.fmt == 0 && m.n_code == 1;
+      3'd3,3'd4: format_ok = m.fmt == 0 && m.n_code == 2;
+      3'd5: format_ok = m.fmt == 3 && m.n_code == 2;
+      default: format_ok = 1'b0;
+    endcase
+    return ENABLE_DIRECT && !r.rs1[50] && format_ok && m.pitch != 0 &&
+           (m.b_offset[6:0] & (row_bytes - 7'd1)) == 0 && end_addr <= 19'd65536 &&
+           (m.layout == 1 ? m.scale_idx < 7 : {m.footer_line,m.scale_idx} == 0);
+  endfunction
+
   function automatic logic legal_mma(input custom2_req_t r, input mma_cmd_t m);
     logic [9:0] d_end, sb_end;
-    logic [16:0] b_end;
     d_end = {1'b0, m.d_col} + (10'd8 << m.n_code);
     sb_end = {1'b0, m.sb_col} + (10'd1 << m.n_code);
-    b_end = {1'b0, m.b_offset} + (17'd256 << m.n_code);
     return {r.rs1[63:51], r.rs1[39:35], r.rs1[23:18], r.rs2[63:51], r.rs2[39:22]} == '0 &&
            m.n_code != 2'd3 && (ENABLE_K32 || m.fmt != 2'd3) && m.d_col[1:0] == '0 && d_end <= 10'd512 &&
-           m.b_offset[6:0] == '0 && b_end <= 17'd65536 &&
+           legal_b(r,m) &&
            (m.a_tmem ? (m.a_addr[1:0] == '0 && m.a_addr <= 16'd504) :
                        (m.a_rg == '0 && m.a_addr[6:0] == '0 && m.a_addr <= 16'd65280)) &&
-           (m.fmt == 2'd2 ? sb_end <= 10'd512 : {m.sa_rg, m.sa_col, m.sb_rg, m.sb_col} == '0) &&
+           (m.fmt != 2'd2 || sb_end <= 10'd512) &&
            !source_overlap(m, m.d_rg, m.d_col, d_end);
   endfunction
 

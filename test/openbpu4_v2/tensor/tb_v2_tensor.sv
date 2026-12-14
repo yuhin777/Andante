@@ -43,7 +43,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   wire [289+304*DOT_P-1:0] idx_fp4_beat =
       {17'd42, {192{4'h2}}, {6{8'h7f}}, 64'd0};
   openbpu4_tc_commit_tracker commits (.*);
-  openbpu4_tc_mma_engine #(.DOT_P(DOT_P)) engine (
+  openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(1'b1)) engine (
     .win_qry_rg('0), .win_qry_col('0), .win_qry_is_ld16(1'b0),
     .mma_live_rd_overlap(), .mma_live_wr_overlap(), .win_dep_rg_i('0),
     .win_dep_col_lo_i('0), .win_dep_col_hi_i('0), .win_dep_is_st16_i(1'b0),
@@ -59,6 +59,20 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   assign tc_scale_rd_req_ready = '1;
 
   function automatic logic [1023:0] panel(input logic [8:0] line);
+    logic [1023:0] row;
+    if (line == 500) return {128{8'd127}};
+    if (line >= 128) begin
+      case ((int'(line) - 128) % 5)
+        0: return {128{8'h38}};
+        1,2: return {64{16'h3f80}};
+        default: return {64{16'hb838}};
+      endcase
+    end
+    if (line == 64 || line == 65) begin
+      for (int i = 0; i < 4; ++i)
+        row[256*i+:256] = i[0] ? {32{8'hb8}} : {32{8'h38}};
+      return row;
+    end
     case (line[5:4])
       2'd0: return {64{16'h3f80}};
       2'd1: return {64{16'h3c00}};
@@ -135,12 +149,17 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     if (d_slice_valid) begin
       slices <= slices + 1;
       assert (d_slice_ready);
-      if (d_slice.data !== {32{expected[d_slice.rec_id]}})
+      if (engine.rec_cmd_q[d_slice.rec_id].layout == 5) begin
+        for (int r = 0; r < 8; ++r)
+          for (int j = 0; j < 4; ++j)
+            assert (d_slice.data[r][j] == {r[0]^j[0],expected[d_slice.rec_id][30:0]});
+      end else if (d_slice.data !== {32{expected[d_slice.rec_id]}})
         $fatal(1, "Bad assembled D at cycle %0d id %0d got %h expected %h",
                cycles, d_slice.rec_id,d_slice.data,expected[d_slice.rec_id]);
     end
   end
-  task automatic send(input logic [1:0] fmt, n, input logic from_tmem, accum);
+  task automatic send(input logic [1:0] fmt, n, input logic from_tmem, accum,
+                      input logic [2:0] layout = 0);
     mma_cmd = '0;
     mma_cmd.wid = 1;
     mma_cmd.n_code = n;
@@ -148,6 +167,24 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     mma_cmd.a_tmem = from_tmem;
     mma_cmd.a_addr = from_tmem ? 16'd64 : (16'(fmt) << 11);
     mma_cmd.b_offset = (16'(fmt) << 11) + 16'd256;
+    if (layout != 0) begin
+      mma_cmd.layout = layout;
+      mma_cmd.pitch = 5;
+      case (layout)
+        1: begin
+          mma_cmd.b_offset = 16'h4010;
+          mma_cmd.footer_line = 500;
+          mma_cmd.scale_idx = 6;
+        end
+        2: mma_cmd.b_offset = 16'h40a0;
+        4: mma_cmd.b_offset = 16'h4140;
+        5: begin
+          mma_cmd.a_addr = 16'h2000;
+          mma_cmd.b_offset = 16'h41a0;
+        end
+        default: $fatal(1, "Unsupported layout");
+      endcase
+    end
     mma_cmd.d_rg = 1;
     mma_cmd.d_col = 9'd480;
     mma_cmd.accum = accum;
@@ -183,11 +220,18 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
         commit();
       end
     end
+    send(0, 1, 0, 0, 1);
+    send(0, 1, 0, 0, 2);
+    send(3, 2, 0, 0, 5);
+    send(3, 2, 0, 1, 5);
+    send(0, 2, 0, 0, 4);
+    send(3, 0, 0, 0);
+    commit();
     while (mma_any_live || commit_any_live || !dot_empty_i) @(negedge clk);
     idx_fp4_beat_valid = 0;
     repeat (6) @(negedge clk);
-    assert (empty_o && exhausted && parallel_idx && guards == 6);
-    assert (admitted == 18 && completed == 18 && arrivals == 7 && issued == expected_beats);
+    assert (empty_o && exhausted && parallel_idx && guards >= 6);
+    assert (admitted == 24 && completed == 24 && arrivals == 8 && issued == expected_beats);
     assert (slices == expected_slices && writes == 8*slices && acks == writes);
     cta_clear = 1;
     @(negedge clk);

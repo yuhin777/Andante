@@ -1,7 +1,7 @@
 module openbpu4_tc_mma_engine
   import openbpu4_pkg::*;
   import openbpu4_tensor_pkg::*;
-#(parameter int unsigned DOT_P = 4) (
+#(parameter int unsigned DOT_P = 4, parameter bit ENABLE_DIRECT = 1'b0) (
   input logic clk,
   input logic rst_n,
   input logic cta_clear,
@@ -252,6 +252,60 @@ module openbpu4_tc_mma_engine
   logic [1:0][7:0] c_sent_q, c_rcvd_q, sa_sent_q, sa_rcvd_q, sa_returns;
   logic [1:0][3:0] sb_sent_q, sb_rcvd_q, sb_returns;
 
+  // Select the oldest direct descriptor which has not reached the collector.
+  // Record reuse requires the final D ACK, strictly after the last stripe copy.
+  logic [3:0] direct_pending_q, generation_q;
+  logic raw_valid, raw_ready, direct_busy, copy_valid, copy_ready, copy_gen;
+  logic direct_valid, direct_ready;
+  rec_t direct_rec, copy_rec;
+  slice_t copy_idx;
+  logic [3:0][255:0] copy_data;
+  tc_smem_rd_req_t raw_req;
+  wire raw_rsp = tc_smem_rd_rsp_valid && tc_smem_rd_rsp.tag[2] && tc_smem_rd_rsp.tag[0];
+  always_comb begin
+    direct_valid = 1'b0;
+    direct_rec = head_q;
+    for (int i = 0; i < 4; i++) begin
+      rec_t r;
+      r = head_q + rec_t'(i);
+      if (!direct_valid && direct_pending_q[r]) begin
+        direct_valid = 1'b1;
+        direct_rec = r;
+      end
+    end
+    copy_ready = 1'b0;
+    for (int k = 0; k < 2; k++)
+      if (b_owner[k].valid && b_owner[k].rec == copy_rec && b_owner[k].s == copy_idx &&
+          rec_cmd_q[copy_rec].layout != 0 && copy_gen == generation_q[copy_rec] &&
+          !b_line_sent_q[copy_idx[0]]) copy_ready = 1'b1;
+  end
+  always_ff @(posedge clk) begin
+    if (!rst_n || cta_clear) begin
+      direct_pending_q <= '0;
+      generation_q <= '0;
+    end else begin
+      if (mma_admit_fire) begin
+        generation_q[tail_q] <= ~generation_q[tail_q];
+        direct_pending_q[tail_q] <= ENABLE_DIRECT && mma_cmd.layout != 0;
+      end
+      if (direct_valid && direct_ready) direct_pending_q[direct_rec] <= 1'b0;
+    end
+  end
+  if (ENABLE_DIRECT) begin : g_fetch
+    openbpu4_direct_fetch fetch (
+      .clk, .rst_n, .cta_clear, .cmd_valid(direct_valid), .cmd_ready(direct_ready),
+      .cmd(rec_cmd_q[direct_rec]), .cmd_rec(direct_rec), .cmd_gen(generation_q[direct_rec]),
+      .live_records(rec_valid_q), .live_gen(generation_q),
+      .tc_smem_rd_req_valid(raw_valid), .tc_smem_rd_req_ready(raw_ready),
+      .tc_smem_rd_req(raw_req), .tc_smem_rd_rsp_valid(raw_rsp), .tc_smem_rd_rsp_ready(),
+      .tc_smem_rd_rsp, .slice_valid(copy_valid), .slice_ready(copy_ready),
+      .slice_rec(copy_rec), .slice_gen(copy_gen), .slice_idx(copy_idx),
+      .slice_data(copy_data), .busy(direct_busy)
+    );
+  end else begin : g_contiguous
+    assign {direct_ready,raw_valid,raw_req,copy_valid,copy_rec,copy_gen,copy_idx,copy_data,direct_busy} = '0;
+  end
+
   tc_smem_rd_req_t smem_pick, smem_hold_q;
   logic smem_pick_valid, smem_hold_valid_q;
   always_comb begin
@@ -269,12 +323,16 @@ module openbpu4_tc_mma_engine
       for (int k = 0; k < 2; k++) begin
         slice_t s;
         s = b_owner[k].s;
-        if (b_owner[k].valid && b_owner[k].rec == r &&
+        if (b_owner[k].valid && b_owner[k].rec == r && rec_cmd_q[r].layout == 0 &&
             !b_line_sent_q[s[0]] && !smem_pick_valid) begin
           smem_pick_valid = 1'b1;
           smem_pick = {rec_cmd_q[r].b_offset[15:7] + 9'(s), r, 1'b1, s[0], 1'b0};
         end
       end
+    end
+    if (!smem_pick_valid && raw_valid) begin
+      smem_pick_valid = 1'b1;
+      smem_pick = raw_req;
     end
   end
   assign tc_smem_rd_req_valid = smem_hold_valid_q || smem_pick_valid;
@@ -282,6 +340,8 @@ module openbpu4_tc_mma_engine
   assign tc_smem_rd_rsp_ready = 1'b1;
   wire [4:0] smem_req_tag = tc_smem_rd_req.tag;
   wire [4:0] smem_rsp_tag = tc_smem_rd_rsp.tag;
+  assign raw_ready = tc_smem_rd_req_valid && tc_smem_rd_req_ready &&
+                     smem_req_tag[2] && smem_req_tag[0];
   always_ff @(posedge clk) begin
     if (!rst_n || cta_clear) begin
       smem_hold_valid_q <= 1'b0;
@@ -292,11 +352,16 @@ module openbpu4_tc_mma_engine
     end else begin
       smem_hold_valid_q <= tc_smem_rd_req_valid && !tc_smem_rd_req_ready;
       if (!smem_hold_valid_q) smem_hold_q <= smem_pick;
-      if (tc_smem_rd_req_valid && tc_smem_rd_req_ready) begin
+      if (tc_smem_rd_req_valid && tc_smem_rd_req_ready && !raw_ready) begin
         if (smem_req_tag[2]) b_line_sent_q[smem_req_tag[1]] <= 1'b1;
         else a_line_sent_q[smem_req_tag[1]][smem_req_tag[0]] <= 1'b1;
       end
-      if (tc_smem_rd_rsp_valid) begin
+      if (copy_valid && copy_ready) begin
+        b_q[copy_idx[0]] <= copy_data;
+        b_line_sent_q[copy_idx[0]] <= 1'b1;
+        b_line_rcvd_q[copy_idx[0]] <= 1'b1;
+      end
+      if (tc_smem_rd_rsp_valid && !raw_rsp) begin
         if (smem_rsp_tag[2]) begin
           b_line_rcvd_q[smem_rsp_tag[1]] <= 1'b1;
           b_q[smem_rsp_tag[1]] <= tc_smem_rd_rsp.data;
@@ -549,7 +614,7 @@ module openbpu4_tc_mma_engine
     b_ready = b_line_rcvd_q[s_q[0]];
     // An SMEM response can feed a beat on the capture edge. TMEM operands
     // always come from the already registered, completely received slot.
-    if (tc_smem_rd_rsp_valid && smem_rsp_tag[4:3] == exec_q) begin
+    if (tc_smem_rd_rsp_valid && !raw_rsp && smem_rsp_tag[4:3] == exec_q) begin
       if (!smem_rsp_tag[2]) begin
         if (smem_rsp_tag[0]) a_rows[7:4] = tc_smem_rd_rsp.data;
         else a_rows[3:0] = tc_smem_rd_rsp.data;
@@ -638,11 +703,19 @@ module openbpu4_tc_mma_engine
       assert (rec_count_q <= 3'd4 && int'(rec_count_q) == $countones(rec_valid_q));
       assert (credits_q <= 2'd2 && int'(credits_q) + int'(d_occupancy) + int'(inflight_q) == 2);
       assert (!d_slice_valid || d_slice_ready);
+      assert (!direct_busy || mma_any_live);
+      assert (!raw_ready || raw_valid);
+      if (copy_valid && copy_ready) begin
+        assert (!b_line_rcvd_q[copy_idx[0]]);
+        assert (!end_slice || s_q[0] != copy_idx[0]);
+        assert (!tc_smem_rd_rsp_valid || !smem_rsp_tag[2] || raw_rsp ||
+                smem_rsp_tag[1] != copy_idx[0]);
+      end
       assert (mma_any_live || (dot_empty_i && !d_valid));
       assert (!(|(engine_done_mask & rec_terminal_q)));
       if (mma_admit_fire) begin
         assert (!rec_valid_q[tail_q] && mma_cmd.n_code != 2'd3);
-        assert (mma_cmd.d_col[1:0] == '0 && mma_cmd.b_offset[6:0] == '0);
+        assert (mma_cmd.d_col[1:0] == '0 && (mma_cmd.layout != 0 || mma_cmd.b_offset[6:0] == '0));
         assert ({1'b0, mma_cmd.d_col} + (10'd8 << mma_cmd.n_code) <= 10'd512);
         assert (mma_cmd.a_tmem ? (mma_cmd.a_addr <= 16'd504 && mma_cmd.a_addr[1:0] == '0) :
                 (mma_cmd.a_addr[6:0] == '0 && mma_cmd.a_addr <= 16'd65280));

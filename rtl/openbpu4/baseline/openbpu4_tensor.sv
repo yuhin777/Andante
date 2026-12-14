@@ -4,6 +4,7 @@ module openbpu4_tensor
 #(
   parameter int unsigned DOT_P = 4,
   parameter bit ENABLE_K32 = 1'b0,
+  parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_IDX = 1'b0
 ) (
   input logic clk,
@@ -117,7 +118,7 @@ module openbpu4_tensor
   d_slice_req_t d_slice;
   logic native_empty;
 
-  openbpu4_tc_mma_engine #(.DOT_P(DOT_P)) engine (
+  openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(ENABLE_DIRECT)) engine (
     .dot_empty_i(native_empty),
     .win_dep_rg_i(win_dep_rg_o),
     .win_dep_col_lo_i(win_dep_col_lo_o),
