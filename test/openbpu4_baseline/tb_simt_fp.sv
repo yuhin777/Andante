@@ -128,7 +128,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
       inversion = 0;
     end else begin
       if (error_o != 0 && !expect_fault)
-        $fatal(1, "unexpected error %d pc=%h insn=%h", error_o, dut.pc, instr_i);
+        $fatal(1, "unexpected error %d pc=%h insn=%h", error_o, dut.pc, dut.insn);
       // A warp waiting solely for capacity can be passed by each of its
       // seven peers at most once, even if vacancies appear intermittently.
       saw_wait |= dut.fp_wait_q;
@@ -141,6 +141,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
         end
       end
       if (dut.issue) begin
+        assert (dut.insn == rom[dut.pc[14:2]]);
         assert (!(dut.reads_a && px[dut.wid][dut.rs1]));
         assert (!(dut.reads_b && px[dut.wid][dut.rs2]));
         assert (!(dut.reads_fa && pf[dut.wid][dut.rs1]));
@@ -313,9 +314,8 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     while (!(dut.fp_start && dut.rd == 11)) @(negedge clk);
     @(negedge clk);
     pause_i = 1;
-    repeat (latency-2) @(negedge clk);
+    repeat (latency-1) @(negedge clk);
     pause_i = 0;
-    @(negedge clk);
     async_ireg_wr_valid = 1;
     async_ireg_wr = {3'd0, 5'd19, 8'hff, {8{64'h9876}}};
     @(posedge clk);
@@ -367,9 +367,11 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     emit({7'd1, 5'd0, 5'd0, 3'd4, 5'd9, 7'h33}); // warp 0: div x9,x0,x0
     emit(EndWarp);
     while (!dut.div_start) @(negedge clk);
-    @(negedge clk);
+    // Stop on the actual FMV.X.D slot. The older FMV.D.X is free to
+    // complete while paused. Release exactly one FP latency before DIV.
+    do @(negedge clk); while (!(dut.exec_q && dut.wid == 1 && dut.rd == 16));
     pause_i = 1;
-    while (int'(dut.divider.steps_q) > latency+2) @(negedge clk);
+    while (int'(dut.divider.steps_q) > latency+1) @(negedge clk);
     pause_i = 0;
     while (!dut.div_done) @(negedge clk);
     assert (dut.fp_x_req && dut.div_x_req && (dut.fp_accept != dut.div_accept))
@@ -475,7 +477,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     while (!dut.mul_valid_q) @(negedge clk);
     amo_done_i = 1;
     @(posedge clk);
-    assert (dut.amo_x_grant && !dut.mul_grant && !dut.available);
+    assert (dut.amo_x_grant && !dut.mul_grant && !dut.issue && !dut.mul_start);
     @(negedge clk);
     amo_done_i = 0;
     @(posedge clk);

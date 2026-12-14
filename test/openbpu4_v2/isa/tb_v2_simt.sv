@@ -24,7 +24,10 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   logic cta_close_req_o;
   localparam logic [31:0] end_warp = 32'h00e0_007b;
   always_ff @(posedge clk) instr_i <= rom[fetch_o[3:0]];
-  always_ff @(posedge clk) if (rst_n) assert (fault_now_o == (|error_o));
+  always_ff @(posedge clk) if (rst_n) begin
+    assert (fault_now_o == (|error_o));
+    if (dut.exec_q && !dut.bad_pc) assert (dut.insn == rom[dut.pc[5:2]]);
+  end
 
   openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
     .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
@@ -45,7 +48,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     #4 clk = 0;
     #1;
     cycles++;
-    if (cycles > 10000) $fatal(1, "SIMT timeout at pc=%h insn=%h", dut.pc, instr_i);
+    if (cycles > 20000) $fatal(1, "SIMT timeout at pc=%h insn=%h", dut.pc, dut.insn);
   endtask
   task automatic reset_core;
     rst_n = 0;
@@ -75,7 +78,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       for (int sub = 0; sub < 8; ++sub) begin
         rom[0] = custom(f,sub);
         reset_core();
-        tick();
+        repeat (2) tick();
         command = f <= 1 || (f == 3 && ((ENABLE_FOLD && sub == 1) ||
                     (ENABLE_VEC && sub >= 2 && sub <= 4)));
         shuffle = f == 2 && sub < 4;
@@ -99,7 +102,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     req_ready = 0;
     async_ireg_wr_valid = 1;
     async_ireg_wr = {3'd0,5'd19,8'hff,{8{64'h9876}}};
-    tick();
+    repeat (2) tick();
     assert (async_ireg_wr_ready && dut.x_wbu_valid && dut.x_we && !dut.wb_stall);
     assert (req_valid == 1 && !dut.issue);
     held = req[0];
@@ -122,7 +125,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     assert (dut.x_wbu_valid && !dut.x_we && !dut.f_we);
     tick();
     reset_core();
-    tick();
+    repeat (2) tick();
     assert (dut.pending_q == 0 && !dut.cmd_hold_q && req_valid == 1);
     pause_i = 1;
     #1;
@@ -138,7 +141,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     boot();
     rom[2] = end_warp;
     vec_owners = 1;
-    repeat (5) tick();
+    repeat (4) tick();
     assert (fault_now_o && error_o == 4 && bad_addr_o == IramBase+64'd8 &&
             !dut.issue && !cta_close_req_o && !req_valid[0]);
   endtask
@@ -149,16 +152,16 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     rom[0] = 32'h0000_406f;  // jal x0, +0x4000
     reset_core();
     vec_owners = 1;
-    repeat (3) tick();
-    assert (dut.pc == DonePc && !dut.cta_q && dut.retired_q[0] == 1);
+    repeat (5) tick();
+    assert (dut.exec_q && dut.pc == DonePc && !dut.cta_q && dut.retired_q[0] == 1);
     assert (fault_now_o && error_o == 4 && bad_addr_o == DonePc && !dut.idle_o &&
             !dut.issue && !cta_close_req_o && req_valid == 0);
     tick();
     assert (!dut.idle_o && !cta_close_req_o && dut.retired_q[0] == 1);
     // The identical PC sequence terminates normally without a live slot.
     reset_core();
-    repeat (3) tick();
-    assert (dut.pc == DonePc && error_o == 0 && !dut.issue);
+    repeat (5) tick();
+    assert (dut.exec_q && dut.pc == DonePc && error_o == 0 && !dut.issue);
     tick();
     assert (dut.idle_o && !cta_close_req_o && dut.retired_q[0] == 1);
   endtask
@@ -180,7 +183,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       rom[2] = 32'h0000_0013;
       reset_core();
       repeat (3) tick();
-      assert (dut.exec_q && dut.pc == IramBase+64'd4 && instr_i == rom[1] &&
+      assert (dut.exec_q && dut.pc == IramBase+64'd4 && dut.insn == rom[1] &&
               dut.a == {8{SmemBase}} && dut.retired_q[0] == 1);
       pause_i = 1;
       #1;
@@ -287,13 +290,13 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       writeback = dut.fp_done && dut.fp_accept && dut.fp_dst_q.rd == 2;
       assert (dut.f_busy[2] && req_valid == 0 && !dut.issue && !dut.cmd_hold_q && !fault_now_o);
       if (dut.exec_q) begin
-        assert (instr_i == rom[6] && dut.hazard);
+        assert (dut.insn == rom[6] && dut.hazard);
         retried = 1;
       end
       tick();
     end while (!writeback);
     assert (retried && !dut.f_busy[2]);
-    if (!dut.exec_q) tick();
+    while (!dut.exec_q) tick();
     assert (dut.issue && req_valid == 1 && !fault_now_o &&
             req[0] == {2'd0,3'd7,5'd6,8'hff,2'b11,128'd0});
     tick();
@@ -334,8 +337,35 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     assert (dut.retired_q[0] == 9);
   endtask
 
+  // Check consecutive issue, pause stability and recovery from a branch
+  // whose two younger IRAM words would fault or enqueue a command.
+  task automatic pipeline;
+    rom[0] = 32'h0010_0093; // addi x1,x0,1
+    for (int i = 1; i < 9; ++i) rom[i] = 32'h0010_8093;
+    rom[9] = 32'h0000_0663; // beq x0,x0,+12
+    rom[10] = '1;
+    rom[11] = custom(1,7);
+    rom[12] = 32'h0010_8113; // addi x2,x1,1
+    reset_core();
+    repeat (2) tick();
+    for (int i = 0; i < 10; ++i) begin
+      assert (dut.issue && dut.pc == IramBase + 64'(i)*4 && dut.insn == rom[i]);
+      tick();
+    end
+    check_x(1,9);
+    repeat (2) begin
+      assert (!dut.issue && !fault_now_o && req_valid == 0 && !dut.x_we);
+      tick();
+    end
+    assert (dut.issue && dut.insn == rom[12]);
+    tick();
+    check_x(2,10);
+    assert (dut.retired_q[0] == 11);
+  endtask
+
   initial begin
     cycles = 0;
+    pipeline();
     decode();
     memory_fault();
     command_hazard();

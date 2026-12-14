@@ -134,7 +134,15 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic x_we, f_we;
   logic [7:0] x_waddr, f_waddr, x_wmask, f_wmask;
   lanes_t x_wdata, f_wdata;
-  wire [31:0] insn = instr_i;
+  // IRAM is immutable during a launch. Only its word index is needed to
+  // validate a speculative return. Protection and reporting use the full PC.
+  logic [31:0] insn;
+  logic [12:0] return_pc_q, slot_pc_q;
+  logic [2:0] return_wid_q;
+  logic return_valid_q, slot_valid_q, slot_hit, hold_slot;
+  logic [12:0] fetch_base;
+  logic predict_slot, predict_return;
+  logic [7:0] runnable;
   assign opcode = insn[6:0];
   assign funct7 = insn[31:25];
   assign fn = insn[14:12];
@@ -190,31 +198,43 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign lsu_idle_o = !(|smem_blocked) && !(|gmem_blocked);
 
   always_comb begin
-    eligible = active_q & ~(pending_q | warp_waiting_i | gmem_blocked);
-    if (div_busy) eligible[div_dst_q.wid] = 1'b0;
-    // Other capacity waiters cannot win until fp_next issues. Avoid
-    // spending fetch beats on them during a multi-batch divide.
+    runnable = active_q & ~(pending_q | warp_waiting_i | gmem_blocked);
+    if (div_busy) runnable[div_dst_q.wid] = 1'b0;
+    eligible = runnable & ~smem_blocked;
+    // Preserve rotating FP admission across short windows of capacity.
     if (SHARE_PES && |fp_wait_q) eligible &= ~fp_wait_q | (8'b1 << fp_next);
-    // A load result written at this edge is visible at the next execute.
-    // For a store, the memory port must accept it first. Only use an idle
-    // fetch beat, keeping the late SMEM ready path out of the IRAM address.
-    sm_resume = eligible & smem_blocked;
-    eligible &= ~smem_blocked;
+    // An idle fetch beat can look ahead for a blocked local load. Neither
+    // the port's live ready nor any writeback grant drives the address.
+    sm_resume = runnable & smem_blocked;
     chosen = (|sm_resume) ? sm_dst.wid : rr_q;
     first = 0;
     for (int i = 7; i >= 0; --i) begin
       if (eligible[rr_q + i[2:0]]) chosen = rr_q + i[2:0];
       if (mask[i]) first = i[2:0];
     end
-    available = (|eligible || ((|sm_resume) && sm_ready)) && !closing_q && !idle_o && !pause_i &&
-                (!mul_valid_q || mul_grant);
-    fetch_o = exec_q ? pc_q[wid][14:2] : pc_q[chosen][14:2];
+    available = (|eligible || |sm_resume) && !closing_q && !idle_o && !pause_i;
   end
+
+  // F selects a warp. R tags the synchronous return. X checks the tag
+  // against the committed PC and live owners before decoding side effects.
+  // Predict at most two sequential words, even with a single runnable warp.
+  // A redirect or failed issue automatically resynchronizes at pc_q.
+  assign slot_hit = slot_valid_q && slot_pc_q == pc[14:2];
+  assign exec_q = slot_hit && runnable[wid] && !smem_blocked[wid] &&
+                  !closing_q && !idle_o && !(mul_valid_q && mul_dst_q.wid == wid);
+  assign fetch_base = pc_q[chosen][14:2];
+  assign predict_slot = slot_hit && chosen == wid;
+  assign predict_return = return_valid_q && chosen == return_wid_q &&
+                          return_pc_q == fetch_base + 13'(predict_slot);
+  // A capacity waiter repeatedly presents its current instruction so an
+  // intermittent FP vacancy cannot fall between speculative fetches.
+  assign fetch_o = fp_wait_q[chosen] ? fetch_base : fetch_base + 13'(predict_slot) + 13'(predict_return);
+
   for (genvar i = 0; i < 8; ++i) begin : gen_alu
     assign words[i] = a[i][31:0];
     openbpu4_int_lane #(.LANE(i)) lane (
       .clk, .mul_start_i(mul_start), .mul_result_o(mul_result[i]),
-      .instr_i, .a_i(a[i]), .b_i(b[i]), .words_i(words), .mask_i(mask),
+      .instr_i(insn), .a_i(a[i]), .b_i(b[i]), .words_i(words), .mask_i(mask),
       .result_o(alu[i]), .take_o(take[i])
     );
   end
@@ -226,7 +246,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   );
   openbpu4_simt_fpu #(.TAG_BITS(FP_TAG_BITS), .SHARE_PES(SHARE_PES)) fpu (
     .clk, .rst_n, .start_i(fp_start), .accept_i(fp_accept),
-    .instr_i, .wid_i(wid), .frm_i(fcsr_q[wid][7:5]),
+    .instr_i(insn), .wid_i(wid), .frm_i(fcsr_q[wid][7:5]),
     .mask_i(mask), .a_i(src_int ? a : fa), .b_i(fb), .c_i(fc),
     .legal_o(fp_legal), .src_int_o(src_int), .dst_int_o(dst_int),
     .uses_b_o(use_b), .uses_c_o(use_c), .busy_o(fp_busy), .done_o(fp_done),
@@ -264,7 +284,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign atomic = opcode == 7'h2f;
   assign mem = opcode == 7'h03 || opcode == 7'h23 || mem_fp || atomic;
   openbpu4_lsu_decode decode_addr (
-    .instr_i, .mask_i(mask), .base_i(a), .data_i(mem_fp ? fb : b), .ddr_bytes_i,
+    .instr_i(insn), .mask_i(mask), .base_i(a), .data_i(mem_fp ? fb : b), .ddr_bytes_i,
     .mem_o(op), .global_o(global_addr), .error_o(mem_error), .bad_addr_o(bad_addr)
   );
   assign fence_issue_o = !cmd_hold_q && issue && opcode == 7'h0f && |mask;
@@ -365,6 +385,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     if ((fp_csr || end_warp) && fp_warp_busy) hazard = 1'b1;
     if (is_csr && csr == 12'h300 && |win_freg_busy_i[wid]) hazard = 1'b1;
     if (start_warp && !cta_q && fp_busy) hazard = 1'b1;
+    if (is_mul && mul_valid_q) hazard = 1'b1;
     if (is_div && div_busy) hazard = 1'b1;
     legal = 1'b1;
     next_pc = pc + 64'd4;
@@ -454,8 +475,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign fp_x_req = fp_done && !fp_dst_q.fp && (fp_dst_q.rd != 5'd0) && (|fp_dst_q.mask);
   assign retire_x_any = |retire_x_req;
 
-  // Reserve the following fetch beat for MUL. If a non-retryable AMO
-  // completion wins, hold the product and delay fetch until its write.
+  // MUL owns X on the next beat unless a non-retryable AMO intervenes.
+  // Its warp resumes only after the write. Other warps can still issue.
   assign mul_start = !cmd_hold_q && issue && is_mul && |mask && rd != 0;
   assign mul_grant = mul_valid_q && !amo_req;
   always_ff @(posedge clk) begin
@@ -513,6 +534,12 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   wire can_offer = active_exec && !done_pc && !hazard && error_o == 0;
   wire cmd_offer = active_exec && !done_pc && !bad_pc && is_cmd && !operand_hazard;
   wire offer = can_offer && !wb_stall;
+  // A command already offered must drain even while paused. A scalar X
+  // loser retains its retry priority. Neither a speculative return nor a
+  // paused slot owns a memory transaction. Revisit a displaced warp first.
+  assign hold_slot = cmd_hold_q ? !req_ready[wid] :
+                     (pause_i || (can_offer && wb_stall) || (cmd_offer && !req_ready[wid]) ||
+                      (slot_hit && mul_valid_q && mul_dst_q.wid == wid));
   assign issue = cmd_hold_q ? req_ready[wid] :
                  (offer && (!is_cmd || req_ready[wid]) &&
                   (!mem || atomic || mask == 0 || (global_addr ? gm_ready : sm_ready)));
@@ -624,7 +651,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       retired_q <= '0;
       rr_q <= 0;
       wid <= 0;
-      exec_q <= 1'b0;
+      slot_valid_q <= 1'b0;
+      return_valid_q <= 1'b0;
+      return_wid_q <= '0;
       cmd_hold_q <= 1'b0;
       cmd_req_q <= '0;
       retry_x_q <= 1'b0;
@@ -636,29 +665,25 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       woke_q <= '0;
     end else begin
       cycles_q <= cycles_q + 1'b1;
-      if (!exec_q && available) begin
-        wid <= chosen;
-        rr_q <= chosen + 1'b1;
-        exec_q <= 1'b1;
-      end else if (cmd_hold_q) begin
-        // Keep an offered router command asserted across pause_i until fire.
-        if (req_ready[wid]) begin
-          cmd_hold_q <= 1'b0;
-          exec_q <= 1'b0;
-        end
+      return_valid_q <= available && !hold_slot;
+      if (!hold_slot) begin
+        return_wid_q <= chosen;
+        return_pc_q <= fetch_o;
+        if (available) rr_q <= chosen + 3'd1;
+        slot_valid_q <= return_valid_q;
+        wid <= return_wid_q;
+        slot_pc_q <= return_pc_q;
+        insn <= instr_i;
+      end else if (return_valid_q) begin
+        rr_q <= return_wid_q;
+      end
+      if (cmd_hold_q) begin
+        if (req_ready[wid]) cmd_hold_q <= 1'b0;
       end else if (exec_q && !pause_i) begin
-        // Skip a resource hazard and retry when this warp next wins the grant.
-        // A presented command keeps the instruction and operands until fire.
-        retry_x_q <= 1'b0;
-        if (wb_stall && !hazard && !done_pc && error_o == 0) begin
-          retry_x_q <= 1'b1;
-          exec_q <= 1'b1;
-        end else if (cmd_offer && !req_ready[wid]) begin
+        retry_x_q <= can_offer && wb_stall;
+        if (cmd_offer && !req_ready[wid]) begin
           cmd_hold_q <= 1'b1;
           cmd_req_q <= command;
-          exec_q <= 1'b1;
-        end else begin
-          exec_q <= 1'b0;
         end
         if (done_pc && !fp_busy && !(ENABLE_VEC && vec_owners[wid])) idle_o <= 1'b1;
       end
@@ -763,7 +788,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assert (x_wbu_valid == (amo_x_grant || mul_grant || async_x_grant || sm_x_grant ||
                             gm_x_grant || div_x_grant || fp_x_grant || retire_x_grant_any));
     assert (!(x_wbu_valid && issue && writes_x_1cyc));
-    if (mul_valid_q) assert (!exec_q && !mul_start && mul_dst_q.rd != 0);
+    if (mul_valid_q) assert (!(exec_q && wid == mul_dst_q.wid) && !mul_start && mul_dst_q.rd != 0);
+    if (issue || fault_now_o || |req_valid) assert (exec_q && slot_pc_q == pc[14:2]);
+    if (retry_x_q) assert (exec_q && writes_x_1cyc);
     if (cancel_i) assert (!x_we && !f_we);
     assert ($onehot0({amo_x_grant, mul_grant, async_x_grant, sm_x_grant, gm_x_grant,
                       div_x_grant, fp_x_grant, retire_x_grant_any, issue && writes_x_1cyc}));
