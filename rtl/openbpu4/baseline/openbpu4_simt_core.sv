@@ -117,6 +117,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic reads_a, reads_b, reads_fa, reads_fb, writes_f;
   logic mem, mem_fp, atomic, is_fp, is_div, is_cmd, start_warp, end_warp, is_csr;
   logic sm_ready, gm_ready, global_addr, mem_issue, mem_grant, offer;
+  localparam int unsigned LSU_WARPS = ATTENTION_ONLY ? 4 : 8;
+  typedef logic [LSU_WARPS-1:0] contenders_t;
+  contenders_t sm_wait_q, gm_wait_q, sm_turn, gm_turn, contender;
   logic [3:0] mem_error;
   logic [63:0] bad_addr;
   logic [31:0] x_busy, f_busy;
@@ -242,8 +245,11 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   // sequential match and falls back to repeated current-PC fetches.
   // Only registered instruction and PC tags affect this prediction.
   wire fp_duplicate = SHARE_PES && is_fp && predict_slot && predict_return;
+  // A denied load or store still owns its PC. Retry it without relying
+  // on the aperture's combinational response or a live writeback grant.
+  wire [7:0] retry_pc = fp_wait_q | 8'(sm_wait_q) | 8'(gm_wait_q);
   assign fetch_o = fp_duplicate ? fetch_base + 13'd1 :
-                   fp_wait_q[chosen] ? fetch_base : fetch_base + 13'(predict_slot) + 13'(predict_return);
+                   retry_pc[chosen] ? fetch_base : fetch_base + 13'(predict_slot) + 13'(predict_return);
 
   for (genvar i = 0; i < 8; ++i) begin : gen_alu
     assign words[i] = a[i][31:0];
@@ -317,6 +323,21 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign amo_wid_o = wid;
   assign amo_fn_o = insn[31:27];
   assign mem_issue = mem_grant && !atomic && |mask;
+
+  // A port keeps its last accepted warp until the next issue. Select the
+  // next waiter strictly after it, wrapping once. No wait is possible
+  // before the first acceptance because the empty port starts ready.
+  function automatic contenders_t aperture_turn(input contenders_t waiting,
+                                                input logic [2:0] last);
+    contenders_t higher, pool;
+    higher = waiting & (({LSU_WARPS{1'b1}} << last) << 1);
+    pool = |higher ? higher : waiting;
+    return |waiting ? (pool & (~pool + LSU_WARPS'(1))) : '1;
+  endfunction
+  assign sm_turn = aperture_turn(sm_wait_q, sm_dst.wid);
+  assign gm_turn = aperture_turn(gm_wait_q, gm_dst.wid);
+  assign contender = LSU_WARPS'(1) << wid;
+
   openbpu4_lsu_port smem_port (
     .clk, .rst_n, .issue_i(mem_issue && !global_addr), .ready_o(sm_ready),
     .wid_i(wid), .rd_i(rd), .funct3_i(fn), .fp_i(mem_fp), .op_i(op),
@@ -573,8 +594,22 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign hold_slot = cmd_hold_q ? !req_ready[wid] :
                      (pause_i || (can_offer && wb_stall) || (cmd_offer && !req_ready[wid]) ||
                       (slot_hit && mul_valid_q && mul_dst_q.wid == wid));
-  assign mem_grant = can_offer && mem && mem_error == 0 &&
-                     (atomic || mask == 0 || (global_addr ? gm_ready : sm_ready));
+  wire mem_candidate = can_offer && mem && mem_error == 0;
+  wire sm_admit = sm_ready && |(sm_turn & contender);
+  wire gm_admit = gm_ready && |(gm_turn & contender);
+  assign mem_grant = mem_candidate &&
+                     (atomic || mask == 0 || (global_addr ? gm_admit : sm_admit));
+  // Retry the same architectural PC, including when another waiter
+  // owns an otherwise ready port. No packet or drain credit is allocated.
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      sm_wait_q <= '0;
+      gm_wait_q <= '0;
+    end else if (mem_candidate && !atomic && |mask) begin
+      if (global_addr) gm_wait_q <= gm_admit ? gm_wait_q & ~contender : gm_wait_q | contender;
+      else sm_wait_q <= sm_admit ? sm_wait_q & ~contender : sm_wait_q | contender;
+    end
+  end
   assign issue = cmd_hold_q ? req_ready[wid] :
                  (mem_grant || (offer && !mem && (!is_cmd || req_ready[wid])));
   assign fp_start = offer && is_fp && |mask;
@@ -789,6 +824,17 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   end
 `ifndef SYNTHESIS
   initial assert ($bits(command) == 148 && $bits(rsp[0]) == 42);
+  // Independent cyclic walk for the reservation check. A free port
+  // may have promised its next acceptance to a different warp.
+  function automatic logic owns_turn(input contenders_t waiting, input logic [2:0] last,
+                                     input logic [2:0] current);
+    int unsigned index;
+    for (int unsigned i = 1; i <= LSU_WARPS; ++i) begin
+      index = (int'(last) + i) % LSU_WARPS;
+      if (waiting[index]) return index == int'(current);
+    end
+    return 1'b1;
+  endfunction
   always_ff @(posedge clk) if (rst_n) begin
     if ($test$plusargs("trace") && HART_ID == 0 && issue)
       $display("issue %d warp=%0d pc=%h insn=%h mask=%h a=%h b=%h dst=%h",
@@ -798,7 +844,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assert (issue == (cmd_hold_q ? req_ready[wid] :
             (active_exec && !done_pc && !hazard && error_o == 0 && !wb_stall &&
              (!is_cmd || req_ready[wid]) &&
-             (!mem || atomic || mask == 0 || (global_addr ? gm_ready : sm_ready)))));
+             (!mem || atomic || mask == 0 ||
+              (global_addr ? gm_ready && owns_turn(gm_wait_q, gm_dst.wid, wid) :
+                             sm_ready && owns_turn(sm_wait_q, sm_dst.wid, wid))))));
     assert (!mem_grant || (!wb_stall && issue && !fault_now_o));
     assert ((offer && writes_x_1cyc) == (issue && writes_x_1cyc));
     assert ((warp_woke_i & ~pending_q) == 0);
@@ -806,6 +854,13 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     assert (!(issue && pending_q[wid]));
     if (exec_q) assert (!smem_blocked[wid]);
     if (closing_q || idle_o || cta_close_ack_i) assert (!fp_busy && fp_wait_q == '0);
+    if (closing_q || idle_o || cta_close_ack_i) assert (!(|sm_wait_q || |gm_wait_q));
+    assert (!(|(sm_wait_q & gm_wait_q)));
+    assert (((sm_wait_q | gm_wait_q) & ~active_q[LSU_WARPS-1:0]) == '0);
+    if (|sm_wait_q) assert ($onehot(sm_turn) && |(sm_turn & sm_wait_q));
+    if (|gm_wait_q) assert ($onehot(gm_turn) && |(gm_turn & gm_wait_q));
+    if (active_exec && |((sm_wait_q | gm_wait_q) & contender))
+      assert (mem_candidate && !atomic && |mask && (global_addr == |(gm_wait_q & contender)));
     assert ((fp_wait_q & ~active_q) == '0);
     if (exec_q && fp_wait_q[wid]) assert (is_fp && |mask && (fp_denied || !hazard));
     if (issue && !cmd_hold_q && (fp_csr || end_warp)) assert (!fp_warp_busy);
