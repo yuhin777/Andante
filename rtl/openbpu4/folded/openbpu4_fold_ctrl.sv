@@ -11,7 +11,7 @@ module openbpu4_fold_ctrl import openbpu4_pkg::*; #(
   output logic complete_o,
   input logic probe_i, start_i, reject_i,
   output logic done_o, ok_o,
-  output logic smem_valid_o,
+  output logic smem_valid_o, smem_intent_o,
   input logic smem_ready_i, smem_rsp_valid_i,
   input logic [1023:0] smem_rsp_i,
   output logic [511:0] desc_o,
@@ -37,7 +37,9 @@ module openbpu4_fold_ctrl import openbpu4_pkg::*; #(
   // Bit 9 makes the sentinel unequal to any legal nine-bit operand.
   assign next_o = complete_o || rows_i > 11'd1024 ? 10'd512 : expected[9:0];
   assign required_rows = rows_i[0] && expected + 12'd1 == {1'b0,tiles} ? 2'd1 : 2'd2;
-  assign smem_valid_o = state_q == Read && !abort_i;
+  // Integrated SMEM selects the row before the same-edge abort veto.
+  assign smem_intent_o = state_q == Read;
+  assign smem_valid_o = smem_intent_o && !abort_i;
   assign done_o = state_q == Decision;
   assign desc_o = {192'd0,snapshot_q};
   assign {v1,v0,control,pool,out_base,k_base,q_base} = snapshot_q;

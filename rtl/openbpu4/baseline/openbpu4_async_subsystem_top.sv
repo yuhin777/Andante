@@ -199,7 +199,8 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
       .next_o(fold_next), .complete_o(fold_complete_o),
       .probe_i(idx_probe_req), .start_i(idx_start_valid), .reject_i(idx_probe_abort),
       .done_o(idx_probe_done), .ok_o(idx_probe_ok),
-      .smem_valid_o(idx_smem_rd_req_valid), .smem_ready_i(idx_smem_rd_req_ready),
+      .smem_intent_o(idx_smem_rd_req_valid), .smem_valid_o(),
+      .smem_ready_i(idx_smem_rd_req_ready),
       .smem_rsp_valid_i(idx_smem_rd_rsp_valid), .smem_rsp_i(idx_smem_rd_rsp),
       .desc_o(descriptor), .active_tile_o(active_tile)
     );

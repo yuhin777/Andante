@@ -239,6 +239,14 @@ module openbpu4_smem_fabric import openbpu4_pkg::*; #(
   end
 
 `ifndef SYNTHESIS
+  // Reset includes the local abort edge. Old combinational intent may
+  // remain visible, but no SRAM action or new credit can cross that edge.
+  assert property (@(posedge clk) !rst_n |->
+                   !(tc_fire || tma_fire || idx_read_fire || idx_store_o || lsu_fire ||
+                     (|read_enable) || (|write_enable)));
+  assert property (@(posedge clk) !rst_n |=>
+                   !(tc_smem_rd_rsp_valid || tma_smem_wr_ack_valid || idx_smem_rd_rsp_valid ||
+                     idx_smem_wr_ack_valid || lsu_smem_rsp_valid || (|remaining_q)));
   for (genvar b = 0; b < 32; b++) begin : gen_row_check
     assert property (@(posedge clk) disable iff (!rst_n)
                      !(read_enable[b] && write_enable[b] && read_addr[b] == write_addr[b]));
