@@ -2,8 +2,7 @@
 
 import unittest
 
-from ceiling import CASES, LENGTHS, point, post_run_sm_mhz, validate
-from model.sm120.frontend.prefill import CIM_PROFILES
+from ceiling import CASES, LENGTHS, REFERENCE_PROFILES, point, post_run_sm_mhz, validate
 from model.sm120.prefill import Board
 
 
@@ -14,7 +13,7 @@ class TestClock(unittest.TestCase):
         self.records = [
             dict(name=name, length=n, offset=offset, batch=8, sm_mhz=mhz,
                  native_rows_s=1, high=1, prepare=1, convert=1, attention=1)
-            for name in CIM_PROFILES for n in LENGTHS
+            for name in REFERENCE_PROFILES for n in LENGTHS
             for offset, mhz in ((200000, 2900), (300000, 1800), (400000, 2500))
         ]
 

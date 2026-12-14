@@ -26,13 +26,26 @@ def spans(profile, bounds, trace, stops, body):
     frame = work.frame_cycles
     parts = [body - work.groups * frame - work.stall_cycles]
     last = 0
-    for group, merged in stops[:trace.pauses]:
+    stops = stops[:trace.pauses]
+    if (len(stops) != trace.pauses
+            or tuple(n for _, sizes in stops for n in sizes) != trace.merged):
+        raise ValueError("Pause sizes do not match the selector trace")
+    for group, merged in stops:
+        if type(group) is not int or not 1 <= len(merged) <= profile.rows:
+            raise ValueError("Invalid group position or paused row count")
         parts.extend(((group - last) * frame, pause_cycles(profile, merged)))
         last = group
     parts.append((work.groups - last) * frame)
     if min(parts) <= 0 or sum(parts) != body:
         raise ValueError("Invalid selector or key phase boundary")
     return " ".join(map(str, [len(parts), *parts]))
+
+
+def segmented(profile, bounds, traces, stops_by_tile, records, counts):
+    """Use one sequence of actual stop locations per tile."""
+    phases = [spans(profile, b, t, stops, r[0])
+              for b, t, stops, r in zip(bounds, traces, stops_by_tile, records, strict=True)]
+    return records, counts, "\n".join(phases)
 
 
 def shapes(board, scores):
@@ -50,9 +63,7 @@ def shapes(board, scores):
                                     pauses=sum(t.pauses for t in traces),
                                     appends=sum(t.appends for t in traces), **counts))
             if not drain:
-                phases = [spans(profile, b, t, stops, r[0])
-                          for b, t, r in zip(bounds, traces, records, strict=True)]
-                shape = records, counts, "\n".join(phases)
+                shape = segmented(profile, bounds, traces, [stops] * len(traces), records, counts)
         return shape
 
     return ceiling.group_counts(scores, profiles=PROFILES, lengths=(LENGTH,), replay=replay), diagnostics
@@ -160,6 +171,27 @@ def paired(cases):
     return row
 
 
+def parameters(h64, h32):
+    settings = {}
+    for heads, path, stress in ((64, h64, "sync"), (32, h32, "private")):
+        data = json.loads(path.read_text())
+        for name, condition in (("evidence", "random"), ("adverse", stress)):
+            settings[heads, name] = pair(data, heads, condition)
+    return settings
+
+
+def sensitivities(engine, board, shape, service_row, reference, settings):
+    """Transfer E4 parameters by index head count, holding the measured rate fixed."""
+    check_traffic(shape[1], reference)
+    heads = CIM_PROFILES[service_row["name"]].heads
+    cases = {}
+    for scenario in ("nominal", "ideal", "evidence", "evidence_no_k", "adverse", "adverse_no_k"):
+        params = {} if scenario in ("nominal", "ideal") else settings[
+            heads, scenario.removesuffix("_no_k")]
+        cases[scenario] = run_case(engine, board, shape, service_row, reference, scenario, params)
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("inputs", "scores", "selected", "h64", "h32", "engine", "out"):
@@ -178,22 +210,13 @@ def main():
         refs[key] = {k: float(v) for k, v in row.items() if k not in ("profile", "scenario")}
     services = {(r["name"], r["offset"]): r for r in inputs["records"] if r["length"] == LENGTH}
 
-    settings = {}
-    for heads, path, stress in ((64, args.h64, "sync"), (32, args.h32, "private")):
-        data = json.loads(path.read_text())
-        for name, condition in (("evidence", "random"), ("adverse", stress)):
-            settings[heads, name] = pair(data, heads, condition)
+    settings = parameters(args.h64, args.h32)
     shapes_by_profile, feedback = shapes(board, args.scores)
     details, offsets = [], []
     for key in KEYS:
         name, offset = key
         shape = shapes_by_profile[name, LENGTH]
-        check_traffic(shape[1], refs[key])
-        cases = {}
-        for scenario in ("nominal", "ideal", "evidence", "evidence_no_k", "adverse", "adverse_no_k"):
-            params = {} if scenario in ("nominal", "ideal") else settings[
-                CIM_PROFILES[name].heads, scenario.removesuffix("_no_k")]
-            cases[scenario] = run_case(args.engine, board, shape, services[key], refs[key], scenario, params)
+        cases = sensitivities(args.engine, board, shape, services[key], refs[key], settings)
         details.extend(cases.values())
         offsets.append(paired(cases))
         print(f"Checked {name} {offset}", flush=True)

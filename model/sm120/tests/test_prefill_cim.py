@@ -1,4 +1,4 @@
-"""The five-profile SRAM-CIM indexer and joined request traffic."""
+"""The SRAM-CIM indexer and joined request traffic."""
 
 from dataclasses import replace
 import random
@@ -14,7 +14,7 @@ from ..prefill import Board, service_waves, tiles
 class TestCim(unittest.TestCase):
     def test_all_profiles_and_id_limits(self):
         expected = {"csa": 131072, "glm": 131072, "ernie": 524160,
-                    "kimi": 524288, "mistral": 524288}
+                    "kimi": 524288, "mistral": 524288, "ax": 524288, "dots_bf": 524288}
         self.assertEqual(set(CIM_PROFILES), set(expected))
         for name, profile in CIM_PROFILES.items():
             cap = 131072 if name == "csa" else None
@@ -146,7 +146,8 @@ class TestCim(unittest.TestCase):
         # Visits per eight rows, payload bytes, passes and CTA parts.
         checks = {"glm": (16396, 528, 1, 1), "csa": (5120, 584, 2, 2),
                   "kimi": (16384, 1152, 3, 3), "ernie": (17408, 1152, 4, 4),
-                  "mistral": (16384, 656, 1, 1)}
+                  "mistral": (16384, 656, 1, 1), "ax": (16384, 656, 1, 1),
+                  "dots_bf": (16384, 1152, 4, 4)}
         for name, p in CIM_PROFILES.items():
             visits, payload, passes, parts = checks[name]
             ends = cim_frame_ends(p, p.max_entries // 16, 500, 136)
@@ -155,6 +156,10 @@ class TestCim(unittest.TestCase):
             self.assertEqual(service_waves(p, 170), (1024 * parts + 169) // 170)
             self.assertEqual(len(records), 128)
             self.assertEqual(counts["kv_bytes"], visits * 128 * payload * passes)
+            if name in ("ax", "dots_bf"):
+                heads = 64 if name == "ax" else 128
+                other = 1024 * (heads * 2 * (576 + 512) + 4 * 2048)
+                self.assertEqual(counts["consumer_offer_bytes"], counts["kv_bytes"] + other)
             # Each 16-key boundary is shared by at least two adjacent tiles.
             last = 8192 if p.k == 512 else (32760 if name == "ernie" else 32768)
             groups = last * 128 - (8 * sum(range(16)) if p.k == 512 else 2 * sum(range(64)))

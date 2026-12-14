@@ -34,6 +34,18 @@ class TestImpact(unittest.TestCase):
                              f"4 9 {group * 576} {cost.stall_cycles} {(65 - group) * 576}")
             self.assertEqual(spans(p, [992], first, stops, 9 + 62 * 576), f"2 9 {62 * 576}")
 
+    def test_each_tile_has_its_own_pause_sequence(self):
+        p = CIM_PROFILES["ax"]
+        stops = []
+        trace, = group_traces(p, None, [[3100] * 8], pauses_at=stops)
+        work = service(p, [3100] * 8, trace=trace)
+        body = 9 + work.groups * p.frame_cycles + work.stall_cycles
+        spans(p, [3100] * 8, trace, stops, body)
+        for bad in ([], [(g, sizes[:-1]) for g, sizes in stops],
+                    [(0, sizes) for _, sizes in stops], list(reversed(stops))):
+            with self.assertRaises(ValueError):
+                spans(p, [3100] * 8, trace, bad, body)
+
     def test_use_recurring_service_and_wave_intersection(self):
         # Synthetic H64 pair. Vary the critical tail without multiplying that
         # straggler's delay across the board. Change initial fill separately.

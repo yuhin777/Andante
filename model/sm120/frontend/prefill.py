@@ -45,6 +45,8 @@ CIM_PROFILES = {
         Profile("ernie", 64, 2048),
         Profile("kimi", 32, 2048),
         Profile("mistral", 32, 2048),
+        Profile("ax", 64, 2048),
+        Profile("dots_bf", 64, 2048),
     )
 }
 

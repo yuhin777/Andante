@@ -3,13 +3,15 @@
 Use the [SRAM-CIM model](../../../model/) for all E7 runs. Start with the
 [selected 512 Ki comparison](#selected-512-ki-comparison) to reproduce the
 three-profile comparison, or use the [full study](#request-throughput) for
-all five profiles. The [contention experiment](contention/) compares the
+the original five profiles. The [seven-profile comparison](sram-cim/expanded.md)
+adds A.X-K2 and dots3-note-prev with separate E5 runs and per-offset score
+replay. The [contention experiment](contention/) compares the
 selected schedules with overlap-only sensitivities from E4. Record the
 source revision and assumptions with the [local run](../../run-record.md).
 
 ## Digital SRAM-CIM
 
-[Andante-SM120](../../../doc/andante-sm120/README.md) computes MXFP4 products and signed group sums in query SRAM on every SM. A second SRAM-CIM partitions 32 candidates per access and counts live rank bits for exact Top-k on all five cached-prefill workloads. A row reaching k+480 stops new launches of 16-key groups. In-flight results continue through the scorer. The amount of work depends on the stream of scores. This study connects the [arithmetic and selection contracts](../../../doc/andante-sm120/datapath.md) to the [throughput model](../../../doc/andante-sm120/sram-cim-ppa.md) using exact merge lengths at group boundaries.
+[Andante-SM120](../../../doc/andante-sm120/README.md) computes MXFP4 products and signed group sums in query SRAM on every SM. A second SRAM-CIM partitions 32 candidates per access and counts live rank bits for exact Top-k on all cached-prefill workloads. A row reaching k+480 stops new launches of 16-key groups. In-flight results continue through the scorer. The amount of work depends on the stream of scores. This study connects the [arithmetic and selection contracts](../../../doc/andante-sm120/datapath.md) to the [throughput model](../../../doc/andante-sm120/sram-cim-ppa.md) using exact merge lengths at group boundaries.
 
 Run from the checkout root with Python 3.10+, Verilator 5, Make and a C++17 compiler. Use a fresh local result directory in `RUN`. The native arithmetic check requires a CUDA toolkit and an SM120a GPU.
 

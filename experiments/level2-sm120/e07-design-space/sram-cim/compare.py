@@ -38,7 +38,7 @@ def check_schedule(board, service, row, speedup):
     local = (1 - key_share) * float(row["key_bytes"]) + (1 - kv_share) * float(row["kv_bytes"])
     dram = external / (board.dram_gbps * 1000)
     l2 = (external + local) / (board.l2_gbps * 1000)
-    expected = dict(batch=BATCH, rows=profile.rows, producers=board.sms, mhz=board.mhz,
+    expected = dict(batch=service["batch"], rows=profile.rows, producers=board.sms, mhz=board.mhz,
                     join_cycles=board.dram_cycles + 1, key_share=key_share, kv_share=kv_share,
                     prep_us=setup, consumer_us=service["attention"], prep_bytes=prep,
                     dram_us=dram, l2_us=l2, memory_us=max(dram, l2),
@@ -50,6 +50,20 @@ def check_schedule(board, service, row, speedup):
     minimum = DISPATCH_US + max(setup + service["attention"], engine, dram, l2)
     if not isfinite(engine) or engine <= 0 or float(row["estimated_us"]) + 1e-8 < minimum:
         raise ValueError(f"Invalid resource or dispatch time for {key}")
+
+
+def compare_cell(board, service, row):
+    """Pair native stages and the projected interval at one input offset."""
+    key = service["name"], service["length"], service["offset"]
+    if (row["profile"], int(row["length"]), int(row["offset"])) != key or row["scenario"] != "nominal":
+        raise ValueError(f"Wrong nominal schedule for {key}")
+    stages = dict(prepare_us=service["prepare"], index_us=service["index"],
+                  consumer_us=service["attention"], native_rows_s=service["native_rows_s"],
+                  estimated_us=float(row["estimated_us"]))
+    rates = compare_throughput(**stages)
+    check_schedule(board, service, row, rates["speedup"])
+    return dict(profile=key[0], length=key[1], offset=key[2], batch=service["batch"],
+                sm_mhz=board.mhz, conversion_us=service["convert"], **stages, **rates)
 
 
 def compare(inputs, schedule, *, save_schedule=None):
@@ -78,17 +92,10 @@ def compare(inputs, schedule, *, save_schedule=None):
 
     results = []
     for key in KEYS:
-        name, offset = key
-        service, row = services[key], matched[key]
-        stages = dict(prepare_us=service["prepare"], index_us=service["index"],
-                      consumer_us=service["attention"], native_rows_s=service["native_rows_s"],
-                      estimated_us=float(row["estimated_us"]))
-        rates = compare_throughput(**stages)
-        check_schedule(board, service, row, rates["speedup"])
-        if not .95 <= rates["estimate_rows_s"] / service["native_rows_s"] <= 1.05:
+        rates = compare_cell(board, services[key], matched[key])
+        if not .95 <= rates["estimate_rows_s"] / rates["native_rows_s"] <= 1.05:
             raise ValueError(f"Native error exceeds 5% for {key} ({rates['error_pct']:+.3f}%)")
-        results.append(dict(profile=name, length=LENGTH, offset=offset, batch=BATCH,
-                            sm_mhz=board.mhz, conversion_us=service["convert"], **stages, **rates))
+        results.append(rates)
     if save_schedule:
         write_schedule(save_schedule, [matched[key] for key in KEYS])
     return results
