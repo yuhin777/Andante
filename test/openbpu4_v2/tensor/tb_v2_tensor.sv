@@ -6,7 +6,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   always #5 clk = ~clk;
   int cycles, admitted, completed, issued, slices, writes, acks, arrivals, guards;
   int expected_beats, expected_slices;
-  logic exhausted, parallel_idx;
+  logic exhausted, parallel_idx, free_service;
   logic mma_cmd_valid, mma_cmd_ready, mma_admit_fire, mma_any_live;
   mma_cmd_t mma_cmd;
   logic [2:0] mma_admit_wid;
@@ -53,10 +53,11 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(1'b1), .ENABLE_IDX(1'b1)) dots (
     .native_empty_o(dot_empty_i), .*
   );
-  assign tc_smem_rd_req_ready = cycles % 7 != 4;
-  assign tc_d_wr_req_ready = cycles < 76 ? '0 : cycles % 5 == 3 ? 16'h5555 : 16'hffff;
-  assign tc_a_rd_req_ready = cycles % 3 == 1 ? 16'h3333 : '1;
-  assign tc_c_rd_req_ready = cycles % 3 == 2 ? 16'hcccc : '1;
+  assign tc_smem_rd_req_ready = free_service || cycles % 7 != 4;
+  assign tc_d_wr_req_ready = free_service ? '1 :
+      cycles < 76 ? '0 : cycles % 5 == 3 ? 16'h5555 : 16'hffff;
+  assign tc_a_rd_req_ready = !free_service && cycles % 3 == 1 ? 16'h3333 : '1;
+  assign tc_c_rd_req_ready = !free_service && cycles % 3 == 2 ? 16'hcccc : '1;
   assign tc_scale_rd_req_ready = '1;
 
   function automatic logic [1023:0] panel(input logic [8:0] line);
@@ -159,8 +160,68 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
                cycles, d_slice.rec_id,d_slice.data,expected[d_slice.rec_id]);
     end
   end
+  // Sample before the rising-edge updates. Four N8 commands occupy the
+  // queue. The held N16 request must get exactly the vacated head ID.
+  // The next slice needs 16 accepted beats, beyond this observation window.
+  task automatic check_reuse(input logic [1:0] fmt);
+    int e, latency, capture, grant, ack, retire, deliver;
+    logic [1:0] id;
+    id = admitted[1:0];
+    latency = fmt == 3 ? 6 : 5;
+    do begin
+      @(posedge clk);
+      assert (mma_cmd_valid && !mma_cmd_ready && !mma_admit_fire);
+      assert (!engine.retire && !engine_done_mask[id] && commit_deliver_valid == 0);
+    end while (!engine.end_cmd);
+    e = cycles;
+    assert (engine.beat_tag == {id,2'd1,7'd121,1'b1,2'd3,2'd3,1'b1});
+    assert ({k32_beat_valid && k32_beat_ready,fp4_beat_o,wide_beat_o} ==
+            {fmt == 3,fmt == 2,!fmt[1]});
+    for (int dt = 0; dt <= latency+6; ++dt) begin
+      if (dt != 0) @(posedge clk);
+      assert (cycles == e + dt && mma_cmd_valid && mma_admit_rec == id);
+      assert (d_slice_valid == (dt == latency));
+      assert (engine.pop == (dt == latency+1));
+      assert (engine.d_occupancy == 2'(dt == latency+1));
+      assert (engine.wr_fire == (dt == latency+1 ? 16'h00ff : 16'd0));
+      assert (tc_d_wr_ack_valid == (dt == latency+4 ? 16'h00ff : 16'd0));
+      assert (engine_done_mask == (dt == latency+4 ? (4'd1 << id) : 4'd0));
+      assert (engine.retire == (dt == latency+5));
+      assert (commit_deliver_valid == 8'(dt == latency+5));
+      assert (commit_slot_count[9] == 4'(dt <= latency+5));
+      assert (commits.pending_q[0] == (dt <= latency+4 ? (4'd1 << id) : 4'd0));
+      assert (mma_cmd_ready == (dt == latency+6) && mma_admit_fire == mma_cmd_ready);
+      assert (engine.rec_valid_q[id] == !mma_cmd_ready);
+      assert (engine.rec_count_q == (mma_cmd_ready ? 3'd3 : 3'd4));
+      if (d_slice_valid) begin
+        capture = cycles;
+        assert (d_slice_ready && d_slice.rec_id == id && d_slice.last_slice && d_slice.cb == 121);
+      end
+      if (engine.pop) begin
+        grant = cycles;
+        for (int b = 0; b < 8; ++b)
+          assert (tc_d_wr_req[b].tag == {id,3'd1,b[2:0]} && tc_d_wr_req[b].addr == 124);
+      end
+      if (|tc_d_wr_ack_valid) begin
+        ack = cycles;
+        for (int b = 0; b < 8; ++b)
+          assert (tc_d_wr_ack_ready[b] && tc_d_wr_ack[b] == {id,3'd1,b[2:0]});
+      end
+      if (engine.retire) begin
+        retire = cycles;
+        assert (engine.head_q == id);
+      end
+      if (commit_deliver_valid[0]) begin
+        deliver = cycles;
+        assert (commit_deliver_slot[0] == 9);
+      end
+    end
+    $display("FREE fmt=%0d record=%0d e=%0d capture=%0d grant=%0d ack_done=%0d retire=%0d commit=%0d reuse=%0d",
+             fmt,id,e,capture,grant,ack,retire,deliver,cycles);
+  endtask
+
   task automatic send(input logic [1:0] fmt, n, input logic from_tmem, accum,
-                      input logic [2:0] layout = 0);
+                      input logic [2:0] layout = 0, input bit timed = 0);
     mma_cmd = '0;
     mma_cmd.wid = 1;
     mma_cmd.n_code = n;
@@ -190,7 +251,8 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     mma_cmd.d_col = 9'd480;
     mma_cmd.accum = accum;
     mma_cmd_valid = 1;
-    do @(posedge clk); while (!mma_cmd_ready);
+    if (timed) check_reuse(fmt);
+    else do @(posedge clk); while (!mma_cmd_ready);
     @(negedge clk);
     mma_cmd_valid = 0;
     expected_slices += 2 << n;
@@ -202,14 +264,28 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     @(negedge clk);
     commit_req_valid = 0;
   endtask
-  initial begin
-    commit_req = {3'd1,4'd9};
-    commit_req_valid = 0;
-    mma_cmd_valid = 0;
-    mma_cmd = '0;
-    idx_fp4_beat_valid = 0;
-    repeat (3) @(negedge clk);
-    rst_n = 1;
+  task automatic free_timing;
+    for (int f = 0; f < 4; ++f) begin
+      send(f[1:0], 0, 0, 0);
+      commit(); // Snapshot just the head, before filling the other entries.
+      repeat (3) send(f[1:0], 0, 0, 0);
+      send(f[1:0], 1, 0, 0, 0, 1);
+      // Five admissions per case rotate the reused ID through 0..3.
+      assert (engine.rec_valid_q[f[1:0]] && engine.rec_cmd_q[f[1:0]].n_code == 1 &&
+              !engine.rec_terminal_q[f[1:0]] && engine.slice_ack_q[f[1:0]] == '0);
+      commit();
+      while (mma_any_live || commit_any_live || !dot_empty_i) @(negedge clk);
+      assert (empty_o && engine.credits_q == 2 && arrivals == 2*(f+1));
+    end
+    assert (admitted == 20 && completed == 20 && issued == 768 && slices == 48);
+    assert (writes == 384 && acks == writes && !exhausted);
+    cta_clear = 1;
+    @(negedge clk);
+    $display("TENSOR FREE PASS records=%0d commits=%0d beats=%0d slices=%0d ACKs=%0d",
+             admitted,arrivals,issued,slices,acks);
+  endtask
+
+  task automatic contention;
     idx_fp4_beat_valid = 1;
     commit();
     // Alternate N and A locations and read every result back as C.
@@ -238,6 +314,19 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     @(negedge clk);
     $display("TENSOR PASS records=%0d commits=%0d guards=%0d beats=%0d slices=%0d ACKs=%0d",
              admitted,arrivals,guards,issued,slices,acks);
+  endtask
+
+  initial begin
+    free_service = $test$plusargs("free_service");
+    commit_req = {3'd1,4'd9};
+    commit_req_valid = 0;
+    mma_cmd_valid = 0;
+    mma_cmd = '0;
+    idx_fp4_beat_valid = 0;
+    repeat (3) @(negedge clk);
+    rst_n = 1;
+    if (free_service) free_timing();
+    else contention();
     $finish;
   end
 endmodule
