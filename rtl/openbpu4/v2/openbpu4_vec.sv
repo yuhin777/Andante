@@ -242,7 +242,9 @@ module openbpu4_vec
   // Launch reserves a whole 128 B block. In-order results permit one
   // completion cursor. A blocked write holds all of its data through
   // the last bank grant. The maximum remains in prior storage instead.
-  logic [3:0][7:0][127:0] outputs_q;
+  // Static word boundaries give each 128-bit register one writer, even
+  // when synthesis lowers indexed subwords before resolving array indices.
+  logic [127:0] outputs_q [4][8];
   logic [4:0] filled_q;
   logic [7:0] sent_q;
   logic [16:0][7:0] pending_q, pending_d;
@@ -260,14 +262,16 @@ module openbpu4_vec
   assign win_wr_ack_ready = '1;
   assign done_o = busy_o && !clear && wr_q == num_writes && !(|pending_d);
 
-  for (genvar r = 0; r < 8; ++r) begin : g_output
-    always_ff @(posedge clk) if (write_result) begin
-      if (pack_bf16)
-        outputs_q[result_block[1:0]][r][16*wb.step[2:0]+:16] <= value[r][15:0];
-      else if (pack_e4m3)
-        outputs_q[result_block[1:0]][r][8*wb.step[3:0]+:8] <= value[r][7:0];
-      else
-        outputs_q[result_block[1:0]][r][32*wb.step[1:0]+:32] <= value[r];
+  for (genvar s = 0; s < 4; ++s) begin : g_output
+    for (genvar r = 0; r < 8; ++r) begin : g_row
+      always_ff @(posedge clk) if (write_result && result_block[1:0] == 2'(s)) begin
+        if (pack_bf16)
+          outputs_q[s][r][16*wb.step[2:0]+:16] <= value[r][15:0];
+        else if (pack_e4m3)
+          outputs_q[s][r][8*wb.step[3:0]+:8] <= value[r][7:0];
+        else
+          outputs_q[s][r][32*wb.step[1:0]+:32] <= value[r];
+      end
     end
   end
   for (genvar b = 0; b < 16; ++b) begin : g_write
