@@ -1,5 +1,5 @@
 // Directed edge checks for the private cache and the shared DDR bridge.
-module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
+module tb_cache #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'b0);
   import openbpu4_pkg::*;
   localparam logic [57:0] Base = DdrBase[63:6];
   localparam logic [63:0] Device = 64'h2_1000_0000;
@@ -62,7 +62,7 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
   idx_l2_rd_req_t [1:0] idx_rd_req;
   idx_l2_rd_rsp_t [1:0] idx_rd_rsp;
   logic [831:0] l2_idx_perf_o;
-  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX)) l2 (
+  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) l2 (
     .fold_wr_valid('0), .fold_wr_ready(), .fold_wr_retire(), .fold_wr_req('0), .*);
 
   // Only the enabled L2 has these registers. Release the preload before
@@ -133,6 +133,138 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
     #1;
     check(l2_drained_o && l2_hit_cnt_o == 0 && l2_miss_cnt_o == 0 &&
           l2_idx_perf_o == '0, "fresh L2");
+  endtask
+
+  // Exercise independent row selects with 64 active bytes per access.
+  task automatic full_line(input bit store, input logic [57:0] line, input logic [511:0] value);
+    lsu_gmem_req.is_write = store;
+    lsu_gmem_req.lane_mask = '1;
+    lsu_gmem_req.size = '1;
+    lsu_gmem_req.wdata = value;
+    for (int i = 0; i < 8; ++i) lsu_gmem_req.addr[i] = {line,3'(i),3'd0};
+    lsu_gmem_req_valid = 1;
+    #1;
+  endtask
+
+  task automatic l1_read(input logic [57:0] line, input logic [511:0] value, input bit miss);
+    full_line(0,line,0);
+    check(lsu_gmem_req_ready, "full-line load");
+    tick();
+    lsu_gmem_req_valid = 0;
+    if (miss) begin
+      check(l2_rd_req_valid && l2_rd_req.line_addr == line, "refill line");
+      tick();
+      l2_rd_rsp = {value,1'b0};
+      l2_rd_rsp_valid = 1;
+      tick();
+      l2_rd_rsp_valid = 0;
+    end
+    check(!l2_rd_req_valid && lsu_gmem_rsp_valid && lsu_gmem_rsp == {8'hff,value},
+          "private array readback");
+    tick();
+  endtask
+
+  task automatic l1_collision;
+    localparam logic [57:0] First = Base + 3, Second = Base + 67, Other = Base + 56;
+    localparam logic [511:0] A = {8{64'h1234_5678_9abc_def0}}, B = {8{64'hcafe_1133_5577_99bb}};
+    rst_n = 0;
+    tick();
+    rst_n = 1;
+    l1_read(First,A,1);
+    l1_read(Second,B,1);
+    full_line(0,Other,0);
+    check(lsu_gmem_req_ready, "other set load");
+    tick();
+    lsu_gmem_req_valid = 0;
+    check(l2_rd_req_valid && l2_rd_req.line_addr == Other, "other set miss");
+    tick();
+    l2_rd_rsp = {~B,1'b0};
+    l2_rd_rsp_valid = 1;
+    full_line(1,Second,~A);
+    check(lsu_gmem_req_ready && l1.gen_way[0].way_refill && l1.gen_way[1].way_store &&
+          (&l1.gen_way[0].data_wstrb) && (&l1.gen_way[1].data_wstrb), "different-way store plus refill");
+    tick();
+    lsu_gmem_req_valid = 0;
+    l2_rd_rsp_valid = 0;
+    check(lsu_gmem_rsp_valid && lsu_gmem_rsp == {8'hff,~B} &&
+          l2_wr_req_valid && l2_wr_req == {Second,~A,64'hffff_ffff_ffff_ffff}, "two row transfers");
+    tick();
+    l1_read(First,A,0);
+    l1_read(Second,~A,0);
+    l1_read(Other,~B,0);
+    // A fresh store cannot leak through a simultaneous fence or local reset.
+    fence_req_valid = 1;
+    full_line(1,Second,A);
+    check(!lsu_gmem_req_ready && !l1.gen_way[1].data_we, "fence denied a fresh store");
+    tick();
+    fence_req_valid = 0;
+    rst_n = 0;
+    #1;
+    check(!l1.gen_way[1].data_we && !l2_wr_req_valid, "reset suppresses pending store");
+    tick();
+    rst_n = 1;
+    lsu_gmem_req_valid = 0;
+    #1;
+    check(l1d_drained_o && !l2_wr_req_valid, "no private store after reset");
+  endtask
+
+  task automatic return_miss(input logic [57:0] line, input logic [511:0] value);
+    tma(0,line,1);
+    check(m_axi_arvalid && m_axi_araddr == Device + ({line,6'd0} - DdrBase), "shared miss");
+    m_axi_rid = m_axi_arid;
+    tick();
+    m_axi_rvalid = 1;
+    m_axi_rdata = value;
+    tick();
+    m_axi_rvalid = 0;
+    #1;
+    check(l2.install && l2.fill_set == line[8:0], "pending shared installation");
+  endtask
+
+  task automatic l2_collision;
+    localparam logic [57:0] Old = Base + 9, New = Base + 498;
+    localparam logic [511:0] A = {8{64'h9b14_7315_cabc_a751}}, B = {8{64'hdec0_de00_f00d_1234}};
+    tma_rd_rsp_ready = '1;
+    for (int kill = 0; kill < 2; ++kill) begin
+      fresh_run();
+      return_miss(Old,A);
+      tick();
+      check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == A, "seed shared row");
+      tick();
+      return_miss(New,kill != 0 ? ~B : B);
+      l1d_wr_req[1] = {Old,~A,64'hffff_ffff_ffff_ffff};
+      l1d_wr_req_valid[1] = 1;
+      abort_i = 1'(kill);
+      #1;
+      check(!l1d_wr_req_ready[1] && !l2.accept && l2.gen_way[0].data_we == !abort_i &&
+            l2.gen_way[0].tag_we == !abort_i, "fill priority and kill");
+      tick();
+      if (abort_i) begin
+        l1d_wr_req_valid = 0;
+        check(l2_drained_o && l2.valid_q[New[8:0]] == 0 && tma_rd_rsp_valid == 0 &&
+              !m_axi_awvalid && !m_axi_wvalid, "no installation or admission on abort");
+        fresh_run();
+        check(!l2.install && !m_axi_awvalid && !m_axi_wvalid, "no stale retry on relaunch");
+      end else begin
+        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == B && l1d_wr_req_ready[1] &&
+              l2.gen_way[0].way_wr_hit, "held hit wins after installation");
+        tick();
+        l1d_wr_req_valid = 0;
+        check(m_axi_awvalid && m_axi_wvalid && m_axi_awaddr == Device + 9*64 &&
+              m_axi_wdata == ~A && (&m_axi_wstrb), "whole shared write-through");
+        m_axi_bid = m_axi_awid;
+        tick();
+        m_axi_bvalid = 1;
+        tick();
+        m_axi_bvalid = 0;
+        tma(0,Old,2);
+        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == ~A, "updated shared row");
+        tma(0,New,3);
+        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == B, "filled shared row");
+        tick();
+        check(l2_hit_cnt_o == 2 && l2_drained_o, "both shared rows hit");
+      end
+    end
   endtask
 
   initial begin
@@ -558,7 +690,10 @@ module tb_cache #(parameter bit ENABLE_IDX = 1'b0);
         check(l2_idx_perf_o[127:0] == {64'd64, 64'd64}, "count R and partial W through abort");
     end
     fresh_run();
-    $display("PASS tb_cache");
+    l1_collision();
+    l2_collision();
+    $display("PASS tb_cache IDX=%b Fold=%b, independent refill rows, fill priority and abort",
+             ENABLE_IDX,ENABLE_FOLD);
     $finish;
   end
 endmodule
