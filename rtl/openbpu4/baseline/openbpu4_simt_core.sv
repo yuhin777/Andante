@@ -126,6 +126,8 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic fp_f_req, sm_f_req, gm_f_req, win_f_req;
   logic amo_x_grant, async_x_grant, sm_x_grant, gm_x_grant, div_x_grant, fp_x_grant;
   logic retire_x_grant_any;
+  logic [5:0] x_requests;
+  logic x_service;
   logic fp_f_grant, sm_f_grant, gm_f_grant, win_f_grant;
   logic x_wbu_valid, f_wbu_valid;
   logic x_we, f_we;
@@ -453,9 +455,10 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     end else if (mul_grant) mul_valid_q <= 1'b0;
   end
   assign amo_x_grant = amo_req;
+  assign x_service = !amo_req && !mul_valid_q && !(retry_x_q && !pause_i);
+  assign x_requests = {retire_x_any, fp_x_req, div_x_req, gm_x_req, sm_x_req, async_req};
   openbpu4_wb_arbiter #(.N(6)) x_arb (
-    .clk, .rst_n, .enable_i(!amo_req && !mul_valid_q && !(retry_x_q && !pause_i)),
-    .req_i({retire_x_any, fp_x_req, div_x_req, gm_x_req, sm_x_req, async_req}),
+    .clk, .rst_n, .enable_i(x_service), .req_i(x_requests),
     .grant_o({retire_x_grant_any, fp_x_grant, div_x_grant, gm_x_grant, sm_x_grant,
               async_x_grant})
   );
@@ -463,8 +466,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     .clk, .rst_n, .enable_i(retire_x_grant_any),
     .req_i(retire_x_req), .grant_o(retire_x_grant)
   );
-  assign x_wbu_valid = amo_x_grant || mul_grant || async_x_grant || sm_x_grant || gm_x_grant ||
-                       div_x_grant || fp_x_grant || retire_x_grant_any;
+  // A nonempty enabled arbiter always awards one slot. Keep the stall
+  // decision off the high-fanout data selects. Only actual grants retire.
+  assign x_wbu_valid = amo_req || mul_valid_q || (x_service && |x_requests);
 
   assign fp_f_req = fp_done && fp_dst_q.fp && (|fp_dst_q.mask);
   assign sm_f_req = sm_wb_valid && sm_dst.fp;
@@ -492,14 +496,17 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     end
   end
 
-  wire offer = exec_q && !cmd_hold_q && !pause_i && !done_pc && !hazard && !wb_stall &&
-               error_o == 0;
+  // A command cannot be a single-cycle X writer. Its presentation feeds
+  // the memory drain check for AMO, so exclude the X arbiter from that cone.
+  wire can_offer = exec_q && !cmd_hold_q && !pause_i && !done_pc && !hazard && error_o == 0;
+  wire cmd_offer = can_offer && is_cmd;
+  wire offer = can_offer && !wb_stall;
   assign issue = cmd_hold_q ? req_ready[wid] :
                  (offer && (!is_cmd || req_ready[wid]) &&
                   (!mem || atomic || mask == 0 || (global_addr ? gm_ready : sm_ready)));
   assign fp_start = !cmd_hold_q && issue && is_fp && |mask;
   assign div_start = !cmd_hold_q && issue && is_div && |mask;
-  assign req_valid = (cmd_hold_q || (offer && is_cmd)) ? (8'b1 << wid) : '0;
+  assign req_valid = (cmd_hold_q || cmd_offer) ? (8'b1 << wid) : '0;
   assign req = {8{cmd_hold_q ? cmd_req_q : command}};
   assign rsp_ready = '1;
   for (genvar w = 0; w < 8; ++w) begin : gen_retire
@@ -632,7 +639,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         if (wb_stall && !hazard && !done_pc && error_o == 0) begin
           retry_x_q <= 1'b1;
           exec_q <= 1'b1;
-        end else if (offer && is_cmd && !req_ready[wid]) begin
+        end else if (cmd_offer && !req_ready[wid]) begin
           cmd_hold_q <= 1'b1;
           cmd_req_q <= command;
           exec_q <= 1'b1;
@@ -735,6 +742,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       end
       assert (active_q[fp_dst_q.wid]);
     end
+    assert (cmd_offer == (offer && is_cmd));
+    assert (x_wbu_valid == (amo_x_grant || mul_grant || async_x_grant || sm_x_grant ||
+                            gm_x_grant || div_x_grant || fp_x_grant || retire_x_grant_any));
     assert (!(x_wbu_valid && issue && writes_x_1cyc));
     if (mul_valid_q) assert (!exec_q && !mul_start && mul_dst_q.rd != 0);
     if (cancel_i) assert (!x_we && !f_we);
