@@ -4,6 +4,8 @@
 
 The proposed native schedule for the five D128 MXFP4 scans uses the existing 20 CUSTOM-2 operations with RV64 arithmetic and memory instructions. The [two K64 steps](sparse-attention.md#direct-score-windows) use the same D address with `accum=0` then `1`. The layout and ordering requirements below apply at both H values and both selection budgets. `fmt=3` remains illegal. The [FP8 consumer](sparse-attention.md#mixed-precision) uses software where the native instruction set lacks the required arithmetic.
 
+The [proposed V2 instructions](v2/isa.md) define a separate capability profile for native K32, direct B layouts and TMEM vector commands. The tables below describe V1.
+
 ## 1. Eight-lane warp interface and CTA control
 
 Each core in the [OpenBPU4 cluster](proposal.md) executes a single active CTA of `1..8` warps (`wid = 0..W-1`), with `8` lanes (`0..7`) per warp and up to `64` threads per CTA per core. Both `OpenBPU4SimConfig` (`P = 4` K16 dot units per core, 4 cores per cluster) and `OpenBPU4FPGAConfig` (`P = 2` K16 dot units per core, 2 cores per cluster) expose the exact same ISA, descriptor encodings, and programmer-visible semantics; see the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) for hardware interfaces and cycle timing.

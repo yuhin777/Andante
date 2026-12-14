@@ -1,5 +1,7 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
+The [V2 specification](v2/README.md) extends this baseline with native E4M3 K32 and direct operand fetch. This page describes V1.
+
 **OpenBPU4 is the native baseline for [Andante-OpenBPU4](../andante-openbpu4/README.md).** Its Blackwell-style execution model combines asynchronous matrix operations, explicit tensor memory, bulk copies and byte-counted barriers. The [Tensor Memory Accelerator (TMA)](rtl_specs/tma/openbpu4_tma_engine.md) performs asynchronous, contiguous 1D copies from global memory to shared memory (SMEM). Each eight-lane RV64 SIMT core executes the [OpenBPU4 instruction set](supported_instructions.md) with M8 tile shapes. The [SM120 design](../andante-sm120/README.md) supplies the reference indexer architecture for the extension.
 
 The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENABLE_IDX=0`. Both configurations use the same ISA and binary format. A four-core simulation cluster has four paired dot units per core. The two-core [Alveo U250 cluster](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) has two per core. The [module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) describe the eight-lane implementations. The [32-lane prototype](../../integration/openbpu4/README.md) is historical.
