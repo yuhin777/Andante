@@ -214,6 +214,84 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     $display("PASS Window override, TMA full-FIFO reject, dynamic address and held replies");
   endtask
 
+  // The Window can suppress a waiting scalar in the same cycle. Only
+  // actual winners may capture a response or enter a drain. Exercise
+  // simultaneous retained replies while all of their live sources change.
+  task automatic reply_contention();
+    custom2_sync_rsp_t [7:0] saved;
+    req[7] = request(7, 4'h2, 0, 0);
+    offer(8'h80);
+    check_rsp(3'd7, 1'b1);
+    tick();
+    valid_map_i = '1;
+    win_cmd_ready = 1'b1;
+    mma_live_rd_overlap = 1'b1;
+    mma_any_live_i = 1'b1;
+    tma_drained_i = 1'b0;
+    lsu_smem_store_inflight_i = 1'b1;
+    l1d_fence_req_ready = 1'b1;
+    bar_router_rsp = {2'b11,32'd1};
+    rsp_ready = '0;
+    req[0] = request(0, 4'h3, 64'h1_0010, 0);
+    req[2] = request(2, 4'h2, 0, 0); // WAIT.MMA
+    req[3] = request(3, 4'hc, 0, 0); // phase wait
+    req[4] = request(4, 4'hd, 0, 0); // WAIT.TMA
+    req[5] = request(5, 4'hf, 0, 0); // global fence
+    req[6] = request(6, 4'he, 0, 0); // shared fence
+    req[7] = request(7, 4'h3, 64'h4_0000, 0); // malformed READ
+    offer(8'h01);
+    offer(8'hfc);
+    assert (rsp_valid == 8'h04 && rsp[2].park_warp && !win_cmd_valid);
+    mma_live_rd_overlap = 1'b0;
+    #1;
+    assert (rsp_valid == 8'h01 && rsp[0] == {3'd0,5'd1,2'b10,32'd0} && win_cmd_valid);
+    saved[0] = rsp[0];
+    tick();
+    assert (warp_waiting_o == 0);
+    for (int w = 2; w < 8; ++w) begin
+      assert (rsp_valid == ((8'hff >> (7-w)) & 8'hfd));
+      assert (rsp[w] == {3'(w),5'(w+1),1'b0,w != 7,
+                         w == 3 ? 32'd1 : w == 7 ? 32'hffff_ffff : 32'd0});
+      assert (bar_router_req_valid == (w == 3));
+      assert (l1d_fence_req_valid == (w == 5));
+      assert (smem_fence_fire_o == (w == 6));
+      saved[w] = rsp[w];
+      tick();
+      if (w == 3) bar_router_rsp = '0;
+    end
+    cursor = 3'd0;
+    assert (rsp_valid == 8'hfd && warp_waiting_o == 8'h74);
+    // Without an Indexer the pending slot can accept a different request
+    // even while the older response owns the reply port.
+    if (!ENABLE_IDX && !ENABLE_FOLD) begin
+      req[0] = request(0, 4'h2, 0, 0);
+      req[0].rd = 5'd31;
+      offer(8'h01);
+    end else assert (req_ready == 8'h02);
+    valid_map_i = '0;
+    win_cmd_ready = 1'b0;
+    mma_any_live_i = 1'b0;
+    tma_drained_i = 1'b1;
+    lsu_smem_store_inflight_i = 1'b0;
+    l1d_fence_done_i = 1'b1;
+    #1;
+    assert (warp_woke_o == 8'h74 && !bar_router_req_valid && !l1d_fence_req_valid &&
+            !smem_fence_fire_o && !win_cmd_valid);
+    tick();
+    l1d_fence_done_i = 1'b0;
+    l1d_fence_req_ready = 1'b0;
+    assert (rsp_valid == 8'hfd && warp_waiting_o == '0 && warp_woke_o == '0);
+    for (int w = 0; w < 8; ++w) if (w != 1) assert (saved[w] == rsp[w]);
+    rsp_ready = '1;
+    tick();
+    if (!ENABLE_IDX && !ENABLE_FOLD) begin
+      check_rsp(3'd0, 1'b1);
+      tick();
+    end
+    assert (rsp_valid == 0 && req_ready == '1);
+    $display("PASS late Window selection, local park, simultaneous wakes and held reply reuse");
+  endtask
+
   // Compare the banked reads with a scalar walk of each required column.
   // Rotate row groups and vary every source independently of the RR cursor.
   task automatic sources(input int n, trial);
@@ -390,6 +468,7 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     assert (!memory_pending_o);
     for (int scale = 0; scale < 4; scale++) issues(scale);
     issue_contention();
+    reply_contention();
     for (int n = 0; n < 3; n++) begin
       for (int trial = 0; trial < 512; trial++) sources(n, trial);
     end

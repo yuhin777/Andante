@@ -87,9 +87,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   typedef enum logic [2:0] {Idle, MmaDrain, TmaDrain, SmemDrain, GmemDrain, VecDrain} drain_t;
   custom2_req_t [7:0] req_q;
   custom2_sync_rsp_t [7:0] held_q;
-  custom2_sync_rsp_t decision;
   drain_t [7:0] drain_q;
-  drain_t park_kind;
   logic [7:0] pending_q, held_valid_q, candidate, probe_candidates;
   logic [7:0] base_eligible, base_grant;
   logic query_first;
@@ -125,8 +123,6 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   logic [3:0][511:0] sb_bank;
   tma_desc_t issue_desc;
   logic [31:0] issue_offset;
-  logic decision_park;
-  logic [31:0] decision_status;
   logic [2:0] rr_q, probe_rr_q, probe, winner;
   logic have_probe, blocked, selected, accepted, closing_q, drained;
   logic mma_idle, smem_idle;
@@ -587,6 +583,13 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
   assign mma_idle = !mma_any_live_i && !commit_any_live_i;
   assign smem_idle = smem_lsu_wr_drained_i && !lsu_smem_store_inflight_i;
+
+`ifndef SYNTHESIS
+  // Reference the original grant-dependent response on each real hit.
+  custom2_sync_rsp_t decision;
+  drain_t park_kind;
+  logic decision_park;
+  logic [31:0] decision_status;
   always_comb begin
     park_kind = Idle;
     if (vec_cmd_valid) park_kind = VecDrain;
@@ -606,6 +609,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   assign decision = final_visit ?
                     {probe_ctx_q.wid, probe_ctx_q.rd, 2'b00, claim_ok ? 32'd0 : 32'hffff_ffff} :
                     {winner, picked.rd, win_cmd_valid, decision_park, decision_status};
+`endif
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
@@ -647,10 +651,52 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
 
   for (genvar w = 0; w < 8; w++) begin : gen_warp_q
     logic warp_hit, consume;
+    drain_t local_drain;
+    custom2_sync_rsp_t reply;
+
+    // A response port has a fixed warp owner. Prepare its payload before
+    // the live Tensor query returns. The shared barrier and source probes
+    // describe the winner only. A loser never captures their speculative
+    // values. An Indexer second visit uses its retained context.
+    always_comb begin
+      local_drain = Idle;
+      reply = {3'(w), req_q[w].rd, 2'b00, 32'hffff_ffff};
+      if (owns[w]) begin
+        reply.rd = probe_ctx_q.rd;
+        reply.status = claim_ok ? 32'd0 : 32'hffff_ffff;
+      end else if (bar_candidates[w]) begin
+        reply.park_warp = bar_router_rsp.park_warp;
+        reply.status = bar_router_rsp.status;
+      end else if (is_vec[w] && query_q.static_ok && vec_sources_ok) begin
+        local_drain = VecDrain;
+        reply.park_warp = 1'b1;
+        reply.status = 32'd0;
+      end else if (dispatch_ok[w]) begin
+        case (opcode[w])
+          WaitMma: if (!mma_idle) local_drain = MmaDrain;
+          WaitTma: if (!tma_drained_i) local_drain = TmaDrain;
+          FenceSmem: if (!smem_idle) local_drain = SmemDrain;
+          FenceGmem: local_drain = GmemDrain;
+          default: ;
+        endcase
+        reply.is_async_win = is_window[w];
+        reply.park_warp = local_drain != Idle;
+        reply.status = 32'd0;
+      end else if (ENABLE_FOLD && idx_static_ok[w] && (probe_valid_q || idx_busy_i)) begin
+        reply.status = 32'd1;
+      end
+    end
+
     assign consume = grant[w] && candidate[w];
     assign warp_hit = (consume && !first_visit) || (final_visit && owns[w]);
     assign rsp_valid[w] = rst_n && (held_valid_q[w] || warp_hit);
-    assign rsp[w] = warp_hit ? decision : held_q[w];
+    assign rsp[w] = held_valid_q[w] ? held_q[w] : reply;
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) if (rst_n && warp_hit) begin
+      assert (!held_valid_q[w] && rsp[w] == decision);
+      assert (local_drain == park_kind);
+    end
+`endif
     always_ff @(posedge clk) begin
       if (!rst_n) begin
         pending_q[w] <= 1'b0;
@@ -664,13 +710,13 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
         else if (req_ready[w] && req_valid[w]) pending_q[w] <= 1'b1;
 
         if (warp_hit && !rsp_ready[w]) begin
-          held_q[w] <= decision;
+          held_q[w] <= reply;
           held_valid_q[w] <= 1'b1;
         end else if (held_valid_q[w] && rsp_ready[w]) begin
           held_valid_q[w] <= 1'b0;
         end
 
-        if (warp_hit && park_kind != Idle) drain_q[w] <= park_kind;
+        if (warp_hit && local_drain != Idle) drain_q[w] <= local_drain;
         else if (drain_woke[w]) drain_q[w] <= Idle;
       end
     end
