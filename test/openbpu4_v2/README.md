@@ -14,6 +14,8 @@ test/openbpu4_v2/direct/run.sh
 test/openbpu4_v2/tensor/run.sh
 test/openbpu4_v2/vector/run.sh --sweep
 test/openbpu4_v2/isa/run.sh all
+test/openbpu4_v2/lsu/run.sh
+test/openbpu4_v2/cancel/run.sh
 ```
 
 The second command requires a CUDA toolkit with `sm_120a` support and an
@@ -70,3 +72,20 @@ on the fault edge before its reset. The transient busy indication can be
 visible until reset. Check recovery at the architectural boundary, including
 no published arrival from that discarded snapshot, external drain and a
 clean next launch. See the [cluster protocol](../../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md).
+
+
+## Pipeline regressions
+
+The ISA suite includes the paired attention profile, rejected features,
+the highest physical register bank, tagged consecutive issue and held
+commands. Exercise both serializer settings in the baseline SIMT FP
+suite, including saturation, writeback contention, retained status and
+flag updates. Keep the [LSU oracle](lsu/run.sh) and
+[shared SMEM cancellation test](cancel/run.sh) in the fast loop. The
+first compares ordered lane diagnostics with early transfer predicates.
+The second checks held intent through cancellation, g+1 returns and a
+fresh launch with contending Direct, TMA and Folded clients.
+
+For paired runs also check the [linked image inventory](../../doc/openbpu4/v2/workload-contract.md)
+and [absolute external service](../../experiments/level3-rtl/e12-kernel-performance/v2/absolute-service.md).
+A static audit cannot replace an RTL workload replay.

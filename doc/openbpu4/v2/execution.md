@@ -6,7 +6,7 @@ All edges below are rising edges. A grant accepts a request. Hold valid, payload
 
 ## Admission and ownership
 
-Extend the [command router](../rtl_specs/top/openbpu4_cmd_router.md) with a native vector class. Check masks, full descriptors and enabled features before allocating state. Capture the warp ID, destination, inputs and a response credit together. Use registered eligibility and one admission order for conflicting requests. A blocked offer holds no partial set of resources needed by its predecessor.
+Extend the [command router](../rtl_specs/top/openbpu4_cmd_router.md) with a native vector class. Check masks, full descriptors and enabled features before allocating state. Capture the warp ID, destination, inputs and a response credit together. Register the immutable Window or Vector query fields. Recheck live eligibility and use one admission order for conflicting requests. See the [pipeline contract](pipeline.md) for the exact ownership edges. A blocked offer holds no partial set of resources needed by its predecessor.
 
 The [MMA engine](../rtl_specs/tensor_core/openbpu4_tc_mma_engine.md) retains four ordered records. Admission makes D logically valid for a dependent MMA, with the pending writer interlock still active. Preserve the [commit tracker](../rtl_specs/tensor_core/openbpu4_tc_commit_tracker.md). A commit covers only the issuer's older unfinished, uncommitted records. Subtract completions on the snapshot edge and exclude new admissions on that edge. Deliver an empty snapshot one edge later. A nonempty snapshot delivers one arrival on the edge after its last completion. Commit admission alone cannot release operands.
 

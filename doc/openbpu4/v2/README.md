@@ -4,13 +4,14 @@
 [XRT top](../../../rtl/openbpu4/baseline/openbpu4_xrt.v) defaults to the
 [baseline instruction set](../supported_instructions.md). Enable
 `ENABLE_K32`, `ENABLE_DIRECT` and `ENABLE_VEC` together for both V2 builds.
+Use `ATTENTION_ONLY=1` for the paired [attention profile](workload-contract.md).
 Keep `ENABLE_IDX=0`. Native uses `ENABLE_FOLD=0` and Andante uses
 `ENABLE_FOLD=1`. Both use the same [source list](../../../rtl/openbpu4/baseline/files.f)
 and [Main kernel](../../../experiments/level3-rtl/e12-kernel-performance/v2/README.md).
 See [verification](../../../test/openbpu4_v2/README.md) for directed checks
 and native fragment alignment.
 
-[Instruction encoding and arithmetic](isa.md) · [Core datapath and timing](execution.md) · [Paged CSA kernel](csa.md)
+[Pipeline and ownership](pipeline.md) · [Instruction encoding and arithmetic](isa.md) · [Core datapath and timing](execution.md) · [Paged CSA kernel](csa.md)
 
 ## Design boundary
 
@@ -52,7 +53,7 @@ flowchart LR
 
 | Per core unless stated | V2 requirement |
 | --- | --- |
-| SIMT and memory | Eight RV64 lanes, eight warps, one CTA, existing issue path, 64 KiB each of SMEM and TMEM, shared 128 KiB cluster L2 |
+| SIMT and memory | Eight RV64 lanes, four physical warp contexts in the paired profile, one CTA, tagged fetch and in-order issue, 64 KiB each of SMEM and TMEM, shared 128 KiB cluster L2 |
 | Asynchronous execution | Four MMA records, eight commits, eight TMA FIFO entries, four active transfers, sixteen barriers. Keep the existing 1D TMA, phase waits and memory fences |
 | Tensor Core | `DOT_P=2`. Keep BF16/FP16 K16 and MXFP4 K64. Add two [Allegro low-precision dots](../../allegro/rtl_specs/dot/blackwell_f4f6f8_dot.md) for unscaled E4M3 K32. Share issue, operand slots and D assembly |
 | Operand supply | Two 32 × 16 B stripe buffers, one row selection path, eight BF16 conversion lanes, one 128 B copy to a B slot per clock |

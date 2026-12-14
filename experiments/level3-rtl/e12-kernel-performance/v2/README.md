@@ -3,10 +3,13 @@
 This driver compares OpenBPU4 V2 Native with Andante-OpenBPU4 V2 using the
 [same Main kernel](../../../../doc/openbpu4/v2/csa.md). It follows the
 [finite E12 timing rules](../../../../doc/andante-openbpu4/experiments.md).
-The two Verilator images both use two cores, eight lanes, eight warps,
+The two Verilator images both use two cores, eight lanes, four physical warp contexts,
 `DOT_P=2`, 128 KiB shared L2 and the production XRT wrapper. Both enable
 K32, Direct Fetch and eight-lane vector operations. Both disable the optional
 legacy Indexer. Only Andante enables one Folded engine per core.
+Both set `ATTENTION_ONLY=1`. Use [the workload contract](../../../../doc/openbpu4/v2/workload-contract.md)
+and its linked image audit before adding a kernel. Regenerate earlier
+images containing scalar integer products before using this profile.
 
 ## Reproduction
 
@@ -143,9 +146,11 @@ They cannot prove how many clocks would disappear if a resource changed.
 The clock starts at configuration after four reset edges. A launch ends
 after drain, all write responses, completion and status checks. The AXI
 service phase continues across launches. Every transfer is one 64 B beat.
-AR, AW and W stall at t mod 5 = 0, t mod 7 = 1 and t mod 3 = 2 respectively.
-R becomes eligible after 3 + (7 × RID mod 11) ticks. B becomes eligible
-5 + (11 × BID mod 23) ticks after AW and W pair. Both drivers use the same
+Use the [absolute service model](absolute-service.md). At external epoch
+s, AR, AW and W stall at s mod 5 = 0, s mod 7 = 1 and s mod 3 = 2
+respectively. R becomes eligible 3 + (7 × RID mod 11) external periods
+after AR. B becomes eligible 5 + (11 × BID mod 23) external periods after
+AW and W pair. The service periods remain 5 ns for every core period. Both drivers use the same
 ordered response queues, first eligible response, RTL outstanding limits
 and cold start. Timed clocks exclude host preparation and trace processing.
 
