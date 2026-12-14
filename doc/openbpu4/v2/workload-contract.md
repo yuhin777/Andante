@@ -70,7 +70,7 @@ for operand fields, failure modes, alignment and status.
 | Resource | Minimum operations and dependencies |
 | --- | --- |
 | Control | START_WARP, END_WARP, LANE_ID, CSR reads of mhartid and THREAD_BASEID, CSR writes of SIMTMASK, JAL, JALR, BEQ, BNE, BLT, BGE, BLTU, BGEU. Keep illegal-word traps on failure branches |
-| Integer | LUI, AUIPC, ADD, ADDI, ADDIW, SUB, SUBW, MUL, AND, ANDI, OR, XOR, XORI, SLTU, SLTIU, SLL, SLLI, SLLW, SRLI, SRLIW, SRLW, SRAIW. Keep RV64 sign extension on W operations |
+| Integer | LUI, AUIPC, ADD, ADDI, ADDIW, SUB, SUBW, AND, ANDI, OR, XOR, XORI, SLTU, SLTIU, SLL, SLLI, SLLW, SRLI, SRLIW, SRLW, SRAIW. Keep RV64 sign extension on W operations |
 | Exchange | SHFL.UP, SHFL.BFLY and SHFL.IDX on low words. Selection and bounds checks need lane exchange, masked stores and first-active-lane control |
 | Memory | LW, LWU, LD, SW, SD, FLW, FSW. Check every active address before issue. Preserve aligned row fragments, per-lane masks, split responses and store visibility |
 | Scalar FP32 | FADD, FSUB, FMUL, FDIV, FMADD, FMIN, FMAX, FSGNJN, FSGNJX, FCVT.W.S, FCVT.S.W, FMV.X.W, FMV.W.X. Explicit RNE and dynamic rounding with reset frm=RNE. No selected kernel changes frm |
@@ -111,6 +111,27 @@ for operand fields, failure modes, alignment and status.
   historical four-helper experiment needs five contexts and uses the
   generic build. The selected paired kernels and two-helper matrix never
   require it.
+
+### Constant integer products
+
+C3 removes scalar integer multiplication from the paired profile. The
+generic core can still run earlier binaries. Apply the same expansion
+to both arms of a comparison and reassemble all images from one revision.
+The constants below describe storage layouts or software ownership.
+Input IDs, page numbers, row ordinals and helper IDs remain runtime values.
+
+| Use | RV64 computation |
+| --- | --- |
+| Native key group and query offset | Advance four physical groups by (4096 + 256) bytes per block. Scale the row by (4096 + 512) for 64 heads or (2048 + 256) for 32. Preserve the query byte credit |
+| Native helper ownership | Multiply the helper ID by 8, 4 or 2 with a shift for one, two or four helpers. The single-warp code bypasses the helper entry |
+| CSA physical map | After both required bounds checks, multiply the physical page by (32768 + 4096 + 512). For in-page token i, use (i + 8i) × 64 for the payload and 36864 + 8i for the scale |
+| CSA scratch and phase | Select group 2b + b for batch b. Convert the low group bit to an all-zero or all-one mask, AND with 12 and add 3 for done slot 3 or 15 |
+| dots3 map | Scale each physical record by (1024 + 128) after lookup. Query rows use (131072 + 16384) and output rows use 131072 |
+
+All additions and shifts preserve the low 64 bits. Keep the original map
+loads, status checks, per-lane masks and tile visits. A changed layout
+requires checking the stride expansions again. Charge the additional
+instructions and the resulting execution time in both arms.
 
 ### Numerical boundaries
 
@@ -186,8 +207,7 @@ for operand fields, failure modes, alignment and status.
 | --- | --- |
 | Use a 128-entry X file and a 128-entry F file per lane | Four addressable contexts cover three live warps. Check the first illegal launch, external return tags, reset, closing and repeated CTA allocation before reuse |
 | Store the low 32 F bits and regenerate the high all-ones box | Only single-precision writes from FP, FLW and LD16 are live. Reject double load, store, arithmetic and conversion including FCVT.S.D. Assert the box on every enabled F write. Raw transport must preserve all low bits |
-| Remove the integer divider, high and word multiplier results, RV64 A and standard FENCE operations | The linked programs require low MUL only. Request ownership and ordered publication use the custom fences and joins. Reject removed opcodes with no side effects. Preserve the scalar floating-point divider |
-| Keep full MUL low bits for now | The current products use constant strides or counts. Shift and add expansion is possible but spends issue slots in translation loops. Compare complete pair time after changing both schedules and rebuilding every image |
+| Remove the integer divider, all scalar integer products, RV64 A and standard FENCE operations | All linked products have constant strides or counts. Request ownership and ordered publication use the custom fences and joins. Reject removed opcodes with no side effects. Preserve the scalar floating-point divider |
 | Defer further narrowing | Optional shuffle forms, FP16, unused direct layouts, arbitrary rounding controls and unused TMA modes need separate cost and encoding checks. Keep FP exceptions and signed data. A single trace cannot justify removing a selector, hazard or barrier |
 | Preserve first-use interlocks and separate X and F arbitration | Software cannot predict asynchronous completion under backpressure. Test simultaneous wake, reply, WB denial and cancellation, plus a divide or masked store crossing a warp switch |
 
@@ -200,7 +220,9 @@ It checks the immediate before each START, identical linked Main images
 and Folded binding. Trace mode also checks full-run warp instruction totals,
 named PC markers and any available core-0 schedule samples. The optional
 samples cover only part of Main. The built-in list is stricter than the
-hardware. Review any new encoding before admitting it.
+hardware. Review any new encoding before admitting it. The C3 inventory
+rejects integer MUL. Use the inventory from the corresponding earlier
+revision when reading pre-C3 trace archives.
 
 ```sh
 v2=experiments/level3-rtl/e12-kernel-performance/v2

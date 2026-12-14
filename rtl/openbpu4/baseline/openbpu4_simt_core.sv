@@ -116,7 +116,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   logic legal, hazard, issue, writes_x, writes_x_1cyc, wb_stall;
   logic reads_a, reads_b, reads_fa, reads_fb, writes_f;
   logic mem, mem_fp, atomic, is_fp, is_div, is_cmd, start_warp, end_warp, is_csr;
-  logic sm_ready, gm_ready, global_addr, mem_issue;
+  logic sm_ready, gm_ready, global_addr, mem_issue, mem_grant, offer;
   logic [3:0] mem_error;
   logic [63:0] bad_addr;
   logic [31:0] x_busy, f_busy;
@@ -242,7 +242,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
 
   for (genvar i = 0; i < 8; ++i) begin : gen_alu
     assign words[i] = a[i][31:0];
-    openbpu4_int_lane #(.LANE(i), .LOW_MUL_ONLY(ATTENTION_ONLY)) lane (
+    openbpu4_int_lane #(.LANE(i), .ENABLE_MUL(!ATTENTION_ONLY)) lane (
       .clk, .mul_start_i(mul_start), .mul_result_o(mul_result[i]),
       .instr_i(insn), .a_i(a[i]), .b_i(b[i]), .words_i(words), .mask_i(mask),
       .result_o(alu[i]), .take_o(take[i])
@@ -303,13 +303,13 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     .instr_i(insn), .mask_i(mask), .base_i(a), .data_i(mem_fp ? fb : b), .ddr_bytes_i,
     .mem_o(op), .global_o(global_addr), .error_o(mem_error), .bad_addr_o(bad_addr)
   );
-  assign fence_issue_o = !ATTENTION_ONLY && !cmd_hold_q && issue && opcode == 7'h0f && |mask;
-  assign amo_issue_o = !cmd_hold_q && issue && atomic && |mask;
+  assign fence_issue_o = !ATTENTION_ONLY && offer && opcode == 7'h0f && |mask;
+  assign amo_issue_o = mem_grant && atomic && |mask;
   assign amo_global_o = global_addr;
   assign amo_op_o = op;
   assign amo_wid_o = wid;
   assign amo_fn_o = insn[31:27];
-  assign mem_issue = !cmd_hold_q && issue && mem && !atomic && |mask;
+  assign mem_issue = mem_grant && !atomic && |mask;
   openbpu4_lsu_port smem_port (
     .clk, .rst_n, .issue_i(mem_issue && !global_addr), .ready_o(sm_ready),
     .wid_i(wid), .rd_i(rd), .funct3_i(fn), .fp_i(mem_fp), .op_i(op),
@@ -371,7 +371,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign is_csr = opcode == 7'h73;
   assign fp_csr = is_csr && csr inside {12'h001, 12'h002, 12'h003, 12'h300};
   assign is_fp = opcode inside {7'h43, 7'h47, 7'h4b, 7'h4f, 7'h53};
-  assign is_mul = opcode inside {7'h33, 7'h3b} && funct7 == 1 && !fn[2];
+  assign is_mul = !ATTENTION_ONLY && opcode inside {7'h33, 7'h3b} && funct7 == 1 && !fn[2];
   assign is_div = !ATTENTION_ONLY && opcode inside {7'h33, 7'h3b} && funct7 == 1 && fn[2];
   assign command = {insn[26:25], fn, rd, mask, a == {8{a[0]}}, b == {8{b[0]}}, a[0], b[0]};
   assign reads_a = is_fp ? src_int : (is_csr ? !fn[2] :
@@ -454,7 +454,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
     if (ATTENTION_ONLY) begin
       if (opcode inside {7'h0f, 7'h2f}) legal = 1'b0;
       if (opcode inside {7'h33, 7'h3b} && funct7 == 1)
-        legal = opcode == 7'h33 && fn == 0;
+        legal = 1'b0;
       if (mem_fp && fn != 2) legal = 1'b0;
       // FCVT.S.D also reads a double even though fmt denotes single.
       if (is_fp && (insn[25] || (opcode == 7'h53 && insn[31:27] == 5'h08)))
@@ -504,7 +504,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
 
   // MUL owns X on the next beat unless a non-retryable AMO intervenes.
   // Its warp resumes only after the write. Other warps can still issue.
-  assign mul_start = !cmd_hold_q && issue && is_mul && |mask && rd != 0;
+  assign mul_start = offer && is_mul && |mask && rd != 0;
   assign mul_grant = mul_valid_q && !amo_req;
   always_ff @(posedge clk) begin
     if (!rst_n) mul_valid_q <= 1'b0;
@@ -558,20 +558,23 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   // is_cmd implies legal and excludes memory operations and single-cycle
   // X writes. Keep the AMO drain check independent of FP admission and
   // memory fault classification. A held request still survives a pause.
-  wire can_offer = active_exec && !done_pc && !hazard && error_o == 0;
+  // LSU readiness and address faults qualify only memory operations.
+  // Memory never competes for the single-cycle X slot.
+  wire can_offer = active_exec && !done_pc && !bad_pc && !hazard && legal;
   wire cmd_offer = active_exec && !done_pc && !bad_pc && is_cmd && !operand_hazard;
-  wire offer = can_offer && !wb_stall;
+  assign offer = can_offer && !wb_stall;
   // A command already offered must drain even while paused. A scalar X
   // loser retains its retry priority. Neither a speculative return nor a
   // paused slot owns a memory transaction. Revisit a displaced warp first.
   assign hold_slot = cmd_hold_q ? !req_ready[wid] :
                      (pause_i || (can_offer && wb_stall) || (cmd_offer && !req_ready[wid]) ||
                       (slot_hit && mul_valid_q && mul_dst_q.wid == wid));
+  assign mem_grant = can_offer && mem && mem_error == 0 &&
+                     (atomic || mask == 0 || (global_addr ? gm_ready : sm_ready));
   assign issue = cmd_hold_q ? req_ready[wid] :
-                 (offer && (!is_cmd || req_ready[wid]) &&
-                  (!mem || atomic || mask == 0 || (global_addr ? gm_ready : sm_ready)));
-  assign fp_start = !cmd_hold_q && issue && is_fp && |mask;
-  assign div_start = !cmd_hold_q && issue && is_div && |mask;
+                 (mem_grant || (offer && !mem && (!is_cmd || req_ready[wid])));
+  assign fp_start = offer && is_fp && |mask;
+  assign div_start = offer && is_div && |mask;
   assign req_valid = (cmd_hold_q || cmd_offer) ? (8'b1 << wid) : '0;
   assign req = {8{cmd_hold_q ? cmd_req_q : command}};
   assign rsp_ready = '1;
@@ -788,6 +791,11 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
                cycles_q, wid, pc, insn, mask, a[0], b[0], result[0]);
     assert ((rsp_valid & ~pending_q) == 0 && (rsp_valid & answered_q) == 0);
     assert ((retire_x_grant & ~retire_x_req) == 0);
+    assert (issue == (cmd_hold_q ? req_ready[wid] :
+            (active_exec && !done_pc && !hazard && error_o == 0 && !wb_stall &&
+             (!is_cmd || req_ready[wid]) &&
+             (!mem || atomic || mask == 0 || (global_addr ? gm_ready : sm_ready)))));
+    assert (!mem_grant || (!wb_stall && issue && !fault_now_o));
     assert ((offer && writes_x_1cyc) == (issue && writes_x_1cyc));
     assert ((warp_woke_i & ~pending_q) == 0);
     assert (!cta_close_ack_i || (closing_q && cta_q));

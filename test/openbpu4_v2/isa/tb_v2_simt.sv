@@ -365,9 +365,9 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   endtask
 
   task automatic profile;
-    logic [31:0] unsupported [10];
+    logic [31:0] unsupported [11];
     unsupported = '{
-      32'h0200_4033, 32'h0200_1033, 32'h0200_003b, // DIV, MULH, MULW
+      32'h0200_4033, 32'h0200_1033, 32'h0200_003b, 32'h03ff_8f33, // DIV, MULH, MULW, MUL
       32'h0000_302f, 32'h0000_000f,               // AMOADD.D, FENCE
       32'h0000_3007, 32'h0000_3027,               // FLD, FSD
       32'h0200_0053, 32'h4010_0053, 32'h0200_0043 // FADD.D, FCVT.S.D, FMADD.D
@@ -377,7 +377,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       reset_core();
       repeat (2) tick();
       assert (fault_now_o && error_o == 4 && !dut.issue && !dut.mem_issue &&
-              !dut.fp_start && !dut.mul_start && !dut.div_start && !dut.amo_issue_o);
+              !dut.fp_start && !dut.mul_start && !dut.div_start && !dut.amo_issue_o && !dut.x_we && !dut.f_we);
     end
     rom[0] = 32'h0050_0093;
     rom[1] = 32'h00c0_807b;
@@ -388,14 +388,14 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     rom[0] = 32'h0040_0093;
     rom[2] = 32'h00e0_2ff3; // csrr x31, thread base
     rom[3] = 32'h01ff_8f93; // addi x31,x31,31
-    rom[4] = 32'h03ff_8f33; // mul x30,x31,x31
+    rom[4] = 32'h01ff_8f33; // add x30,x31,x31
     rom[5] = 32'hf00f_0fd3; // fmv.w.x f31,x30
     rom[6] = 32'he00f_8ed3; // fmv.x.w x29,f31
     rom[7] = end_warp;
     reset_core();
     while (!cta_close_req_o) tick();
     for (int w = 0; w < 4; ++w) begin
-      check_x(w*32+29, (64'(w)*8+31)*(64'(w)*8+31));
+      check_x(w*32+29, (64'(w)*8+31)*64'd2);
       assert (dut.retired_q[w] == (w == 0 ? 8 : 6));
     end
   endtask
