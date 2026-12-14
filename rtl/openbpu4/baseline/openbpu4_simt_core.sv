@@ -236,9 +236,14 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   assign predict_slot = slot_hit && chosen == wid;
   assign predict_return = return_valid_q && chosen == return_wid_q &&
                           return_pc_q == fetch_base + 13'(predict_slot);
-  // A capacity waiter repeatedly presents its current instruction so an
-  // intermittent FP vacancy cannot fall between speculative fetches.
-  assign fetch_o = fp_wait_q[chosen] ? fetch_base : fetch_base + 13'(predict_slot) + 13'(predict_return);
+  // A shared FP instruction uses two batches. If its successor is
+  // already returning for this warp, fetch that successor again. A
+  // one-beat denial then retries immediately. A longer wait loses the
+  // sequential match and falls back to repeated current-PC fetches.
+  // Only registered instruction and PC tags affect this prediction.
+  wire fp_duplicate = SHARE_PES && is_fp && predict_slot && predict_return;
+  assign fetch_o = fp_duplicate ? fetch_base + 13'd1 :
+                   fp_wait_q[chosen] ? fetch_base : fetch_base + 13'(predict_slot) + 13'(predict_return);
 
   for (genvar i = 0; i < 8; ++i) begin : gen_alu
     assign words[i] = a[i][31:0];

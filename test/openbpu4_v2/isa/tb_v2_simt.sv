@@ -30,7 +30,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     if (dut.exec_q && !dut.bad_pc) assert (dut.insn == rom[dut.pc[5:2]]);
   end
 
-  openbpu4_simt_core #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
+  openbpu4_simt_core #(.SHARE_PES(ATTENTION_ONLY), .ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
     .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
     .lsu_smem_store_inflight_o(), .lsu_gmem_store_inflight_o(), .cta_active_o(),
     .cta_close_ack_i(1'b0), .lsu_smem_req_ready(1'b1),
@@ -364,6 +364,30 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     assert (dut.retired_q[0] == 11);
   endtask
 
+  // A single warp can saturate a two-batch serializer. Each transfer
+  // writes a distinct F destination. A dependent move checks the drain.
+  task automatic shared_fp_cadence;
+    int starts, previous;
+    starts = 0;
+    previous = 0;
+    boot();
+    for (int i = 0; i < 10; ++i)
+      rom[2+i] = {7'h78,5'd0,5'd1,3'd0,5'(i),7'h53}; // fmv.w.x fi,x1
+    rom[12] = 32'he004_85d3; // fmv.x.w x11,f9
+    rom[13] = end_warp;
+    while (!cta_close_req_o) begin
+      if (dut.fp_start && dut.pc < IramBase+64'd48) begin
+        assert (dut.pc == IramBase + 64'd8 + 64'(starts)*4);
+        if (starts != 0) assert (cycles - previous == 2);
+        previous = cycles;
+        starts++;
+      end
+      tick();
+    end
+    assert (starts == 10 && dut.retired_q[0] == 14 && !dut.fp_busy);
+    check_x(11,64'd1);
+  endtask
+
   task automatic profile;
     logic [31:0] unsupported [11];
     unsupported = '{
@@ -402,7 +426,10 @@ module tb_v2_simt import openbpu4_pkg::*; #(
 
   initial begin
     cycles = 0;
-    if (ATTENTION_ONLY) profile();
+    if (ATTENTION_ONLY) begin
+      profile();
+      shared_fp_cadence();
+    end
     pipeline();
     decode();
     memory_fault();
