@@ -20,13 +20,15 @@ def sha(path, compressed=False):
     return h.hexdigest()
 
 
-def check_transfer(root, record, bundle, allow_sparse):
+def check_transfer(root, record, bundle, allow_sparse, prefix):
     require(record["state"] == "succeeded" and record["exit_code"] == 0 and
             record["archive"]["status"] == "verified", "managed terminal state")
     require(record["source_files"][bundle.name]["sha256"] == sha(bundle), "input archive")
     omitted = []
     for sub, key in (("logs", "logs"), ("artifacts", "files")):
         for name, meta in record["archive"][key].items():
+            if key == "files" and prefix and not name.startswith(prefix):
+                continue
             rel = Path(name)
             require(not rel.is_absolute() and ".." not in rel.parts, name)
             f = root / sub / rel
@@ -60,7 +62,7 @@ def check_input(bundle, reports, arm):
     return release["git_sha"]
 
 
-def check_logic(root, run, src, census, revision, tech):
+def check_logic(root, run, src, census, revision, tech, prefix):
     raw = read(src / census["arm"] / "logic.json")
     buf, local, cross = [read(src / (n + ".json")) for n in ("buffers", "local8", "cross")]
     ram = read(src / "storage.json")
@@ -78,8 +80,8 @@ def check_logic(root, run, src, census, revision, tech):
     for name, key, source in (("graphs/netlist.v.gz", "mapped", raw),
                               ("graphs/local8/netlist.v.gz", "local", local),
                               ("cross.v.gz", "repaired", cross)):
-        require(run["archive"]["files"][name]["sha256"] == census[key + "_sha256"], name)
-        graph = root / "artifacts" / name
+        require(run["archive"]["files"][prefix + name]["sha256"] == census[key + "_sha256"], name)
+        graph = root / "artifacts" / prefix / name
         if graph.is_file():
             require(sha(graph, compressed=True) == source["netlist_sha256"], "expanded " + name)
     repair_area = buf["buffers"] * tech["area_um2"][buf["buffer"]]
@@ -132,20 +134,23 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("archive", "bundle", "run", "output"):
         p.add_argument(name, type=Path)
+    p.add_argument("--arm", choices=("native", "andante"), help="Paired run subdirectory")
     p.add_argument("--reports-only", action="store_true")
     p.add_argument("--historical-5ns", action="store_true")
     args = p.parse_args()
     run = read(args.run / "run.json")
-    missing = check_transfer(args.run, run, args.bundle, args.reports_only)
+    prefix = args.arm + "/" if args.arm else ""
+    missing = check_transfer(args.run, run, args.bundle, args.reports_only, prefix)
     axes, reference = inventory(args.archive)
     from technology import IMAGE, same_technology
-    src = args.run / "artifacts/reports"
+    src = args.run / "artifacts" / prefix / "reports"
     tech = read(src / "technology.json")
     require(run["environment"]["image_id"] == IMAGE and same_technology(tech, reference),
             "binary or library change")
     census = read(src / "census.json")
+    require(not args.arm or args.arm == census["arm"], "arm folder")
     revision = check_input(args.bundle, src, census["arm"])
-    result = check_logic(args.run, run, src, census, revision, tech)
+    result = check_logic(args.run, run, src, census, revision, tech, prefix)
     result.update(check_timing(src, axes, 5000 if args.historical_5ns else 2000))
     result["omitted"] = missing
     write(args.output, result)

@@ -160,3 +160,21 @@ model uncertainty separately.
 
 See the [SMEM return calibration](smem_screen.md) to trace the paired
 operand slots and downstream FP4 logic.
+
+For hosts with sufficient headroom, [cluster_pair.sh](cluster_pair.sh)
+can overlap the two independent maps inside one reservation. Archive
+the clean stage as a tarball and synchronize it with the launcher and
+both SHA256 hashes. Require measured memory headroom for two concurrent
+map and preparation processes or the largest single STA, whichever is
+larger. Keep the sequential workflow above when capacity is tight.
+
+```sh
+sha256sum -c bundle.sha256
+bash cluster_pair.sh cluster.tgz "$cell_limit"
+```
+
+Declare `reports`, `graphs` and `cross.v.gz` under both `native/` and
+`andante/` as outputs. Both preparations must complete before the two
+serial STA invocations. No gates, intermediate netlists or timing
+graphs are shared. Audit both arms independently with `--arm native`
+and `--arm andante` using the same bundle and managed record.
