@@ -29,11 +29,12 @@ integration/openbpu4/baseline/prepare-fpu.sh
 sha256sum "$OB4_BUILD/VortexFPU.sv" >"$out/fpu.sha256"
 mapfile -t rtl <rtl/openbpu4/baseline/files.f
 sha256sum "${rtl[@]}" rtl/openbpu4/baseline/files.f "$here"/{*.S,*.inc,*.h,*.cpp,*.sh,*.sv} \
-    "$here"/../{csa/topk.S,csa/kernel.ld,csa/attention.h,csa/attention_ref.h,csa/stable_exp.h,folded/producer.S} \
+    "$here"/../{csa/topk.S,csa/kernel.ld,csa/attention.h,csa/attention_ref.h,csa/stable_exp.h,folded/producer.S,short/scan.S} \
     >"$out/source.sha256"
 if ((DOTS3)); then
     "$here/dots3/build.sh" "$input" >"$out/prepare.log" 2>&1
-    sha256sum "$here"/dots3/* >>"$out/source.sha256"
+    sha256sum "$here"/dots3/* test/openbpu4_andante/score/arithmetic.h >>"$out/source.sha256"
+    cp "$input/SHA256SUMS" "$out/dots3-inputs.sha256"
 else
     "$here/assemble.sh" "$input" "$HISTORY" "$HEAD_BATCHES"
     python3 test/openbpu4_v2/kernel/check_issuer.py "$input" "$HEAD_BATCHES" >"$out/issuer.log"
@@ -57,7 +58,9 @@ arm() {
         return 1
     }
     (cd "$dir" && sha256sum *.bin >samples.sha256)
-    "$input/fixture" check "$dir" "$HISTORY" "$mode" >"$out/$mode.check" 2>&1 || {
+    local check_args=("$dir" "$HISTORY" "$mode")
+    if ((DOTS3)); then check_args=("$input" "$dir" "$mode"); fi
+    "$input/fixture" check "${check_args[@]}" >"$out/$mode.check" 2>&1 || {
         tail -20 "$out/$mode.check" >&2
         return 1
     }
