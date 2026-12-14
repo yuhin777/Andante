@@ -39,7 +39,8 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
   logic [23:0] arg;
   logic legal;
   logic [15:0] waiter;
-  logic signed [25:0] sum;
+  logic signed [25:0] sum, target_debit, credited_balance;
+  logic [15:0] return_flip;
 
   assign {op, wid, target, arg} = bar_router_req;
   assign warp_waiting_o = waiting_q;
@@ -92,28 +93,43 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
     if (op <= 3'd2 && idx_locked_o[target]) legal = 1'b0;
   end
 
+  // Only the selected slot can receive explicit credit. Compute that
+  // alternative once, in parallel with returns. The late fire selects
+  // between balances instead of feeding an adder in each slot. Legality
+  // still uses the pre-debit sum, including on a simultaneous TMA return.
+  assign target_debit = tma_complete_tx_valid && tma_complete_tx.bar_slot == target ?
+                        $signed({9'b0, tma_complete_tx.bytes}) : 26'sd0;
+  assign credited_balance = sum - target_debit;
+
   always_comb begin
     slot_d = slot_q;
     phase_flip_o = '0;
     for (int s = 0; s < 16; s++) begin
-      logic apply_req, arrive;
-      logic signed [25:0] credit, debit, balance;
+      logic apply_req, apply_credit, idx_arrive, arrive, credit_flip;
+      logic [7:0] remaining;
+      logic signed [25:0] prior, debit, balance;
       apply_req = bar_router_req_valid && legal && target == 4'(s);
-      // The lock excludes an explicit arrival even on the final ACK.
-      arrive = (apply_req && op == 3'd2) ||
-               (ENABLE_IDX && idx_arrive_valid && idx_arrive_slot == 4'(s));
-      credit = apply_req && (op == 3'd1 || op == 3'd2) ? $signed({2'b00, arg}) : 26'sd0;
+      apply_credit = apply_req && (op == 3'd1 || op == 3'd2);
+      idx_arrive = ENABLE_IDX && idx_arrive_valid && idx_arrive_slot == 4'(s);
+      arrive = idx_arrive || (apply_req && op == 3'd2);
+      remaining = slot_q[s].remaining - {4'd0, deliveries[s]};
+      prior = $signed({slot_q[s].balance[24], slot_q[s].balance});
       debit = tma_complete_tx_valid && tma_complete_tx.bar_slot == 4'(s) ?
               $signed({9'b0, tma_complete_tx.bytes}) : 26'sd0;
-      balance = $signed({slot_q[s].balance[24], slot_q[s].balance}) + credit - debit;
+      balance = apply_credit ? credited_balance : prior - debit;
       balance_next[s] = balance;
+      // Compare before the final subtract. A locked Indexer slot excludes
+      // explicit arrivals through the final ACK, so at most one can apply.
+      return_flip[s] = slot_q[s].valid && remaining == {7'd0, idx_arrive} && prior == debit;
+      credit_flip = slot_q[s].valid && remaining == {7'd0, idx_arrive || op == 3'd2} &&
+                    sum == target_debit;
       if (apply_req && op == 3'd0) begin
         slot_d[s] = {1'b1, 1'b0, arg[7:0], arg[7:0], 25'd0};
       end else begin
-        slot_d[s].remaining = slot_q[s].remaining - {4'd0, deliveries[s]} - {7'd0, arrive};
+        slot_d[s].remaining = remaining - {7'd0, arrive};
         slot_d[s].balance = balance[24:0];
-        if (slot_q[s].valid && slot_d[s].remaining == '0 && balance == 26'sd0) begin
-          phase_flip_o[s] = 1'b1;
+        phase_flip_o[s] = apply_credit ? credit_flip : return_flip[s];
+        if (phase_flip_o[s]) begin
           slot_d[s].parity = !slot_q[s].parity;
           slot_d[s].remaining = slot_q[s].initial_count;
         end
@@ -137,7 +153,9 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
         3'd3: bar_router_rsp.status[0] = slot_q[target].parity != arg[0];
         3'd4: begin
           bar_router_rsp.status = 32'd1;
-          bar_router_rsp.park_warp = slot_d[target].parity == arg[0];
+          // WAIT cannot add credit or arrive. It observes the phase after
+          // simultaneous COMMIT, TMA and Indexer returns, even before fire.
+          bar_router_rsp.park_warp = (slot_q[target].parity ^ return_flip[target]) == arg[0];
           if (bar_router_req_valid && bar_router_rsp.park_warp) begin
             waiting_d[wid] = 1'b1;
             wait_slot_d[wid] = target;
@@ -164,6 +182,8 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
   end
 
 `ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!rst_n) legal && op == 3'd4 |->
+                   bar_router_rsp.park_warp == (slot_d[target].parity == arg[0]));
   assert property (@(posedge clk) disable iff (!rst_n) $onehot0(idx_locked_o));
   if (ENABLE_IDX) begin : gen_lock_checks
     assert property (@(posedge clk) disable iff (!rst_n) idx_start_valid |->

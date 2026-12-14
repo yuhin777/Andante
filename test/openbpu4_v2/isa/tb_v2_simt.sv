@@ -5,6 +5,8 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   parameter bit ENABLE_FOLD = 1'b1
 ) ();
   logic clk = 0, rst_n = 0;
+  logic pause_i, cancel_i, async_ireg_wr_valid, async_ireg_wr_ready;
+  async_ireg_wr_t async_ireg_wr;
   logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
   custom2_req_t [7:0] req;
   custom2_sync_rsp_t [7:0] rsp;
@@ -20,16 +22,15 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   always_ff @(posedge clk) instr_i <= rom[fetch_o[3:0]];
 
   openbpu4_simt_core #(.ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD)) dut (
-    .cancel_i('0), .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
+    .ddr_bytes_i(64'h4000000), .vec_wid(3'd0),
     .lsu_smem_store_inflight_o(), .lsu_gmem_store_inflight_o(), .cta_active_o(),
     .cta_close_ack_i(1'b0), .lsu_smem_req_valid(), .lsu_smem_req_ready(1'b1),
     .lsu_smem_req(), .lsu_smem_rsp_valid(1'b0), .lsu_smem_rsp_ready(), .lsu_smem_rsp('0),
     .win_freg_wr_valid(1'b0), .win_freg_wr_ready(), .win_freg_wr('0),
     .win_freg_rd_req_valid(1'b0), .win_freg_rd_req('0), .win_freg_rd_rsp_data(),
-    .async_ireg_wr_valid(1'b0), .async_ireg_wr_ready(), .async_ireg_wr('0),
     .win_freg_busy_i('0), .win_ireg_busy_i('0), .lsu_gmem_req_valid(),
     .lsu_gmem_req_ready(1'b1), .lsu_gmem_req(), .lsu_gmem_rsp_valid(1'b0),
-    .lsu_gmem_rsp_ready(), .lsu_gmem_rsp('0), .idle_o(), .pause_i(1'b0),
+    .lsu_gmem_rsp_ready(), .lsu_gmem_rsp('0), .idle_o(),
     .fence_issue_o(), .amo_issue_o(), .amo_global_o(), .amo_wid_o(), .amo_fn_o(),
     .amo_op_o(), .amo_done_i(1'b0), .amo_result_i('0), .lsu_idle_o(), .*
   );
@@ -44,6 +45,10 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   endtask
   task automatic reset_core;
     rst_n = 0;
+    pause_i = 0;
+    cancel_i = 0;
+    async_ireg_wr_valid = 0;
+    async_ireg_wr = '0;
     req_ready = '1;
     rsp_valid = '0;
     rsp = '0;
@@ -76,6 +81,45 @@ module tb_v2_simt import openbpu4_pkg::*; #(
         end
       end
     end
+  endtask
+
+  // An unrelated X return must not delay a command. An offer held
+  // across pause can drain, but a fresh command cannot start there.
+  task automatic command_drain;
+    custom2_req_t held;
+    rom[0] = custom(1,7);
+    reset_core();
+    req_ready = 0;
+    async_ireg_wr_valid = 1;
+    async_ireg_wr = {3'd0,5'd19,8'hff,{8{64'h9876}}};
+    tick();
+    assert (async_ireg_wr_ready && dut.x_wbu_valid && dut.x_we && !dut.wb_stall);
+    assert (req_valid == 1 && !dut.issue);
+    held = req[0];
+    tick();
+    pause_i = 1;
+    async_ireg_wr_valid = 0;
+    repeat (3) begin
+      #1;
+      assert (req_valid == 1 && req[0] == held && !dut.issue);
+      tick();
+    end
+    req_ready = 1;
+    #1;
+    assert (dut.issue && req_valid == 1 && req[0] == held);
+    tick();
+    assert (dut.pending_q == 1 && req_valid == 0);
+    cancel_i = 1;
+    async_ireg_wr_valid = 1;
+    #1;
+    assert (dut.x_wbu_valid && !dut.x_we && !dut.f_we);
+    tick();
+    reset_core();
+    tick();
+    assert (dut.pending_q == 0 && !dut.cmd_hold_q && req_valid == 1);
+    pause_i = 1;
+    #1;
+    assert (req_valid == 0 && !dut.issue);
   endtask
 
   task automatic boot;
@@ -132,6 +176,10 @@ module tb_v2_simt import openbpu4_pkg::*; #(
       tick();
       assert (req_valid == 1 && req[0] == held && !dut.issue);
     end
+    pause_i = 0;
+    cancel_i = 0;
+    async_ireg_wr_valid = 0;
+    async_ireg_wr = '0;
     req_ready = '1;
     tick();
     assert (dut.pending_q == 1);
@@ -198,6 +246,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
   initial begin
     cycles = 0;
     decode();
+    command_drain();
     if (ENABLE_VEC) begin
       stranded_slot();
       stranded_pre_cta();

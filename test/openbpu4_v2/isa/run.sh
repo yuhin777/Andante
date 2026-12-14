@@ -12,6 +12,9 @@ bench() {
     verilator "${common[@]}" --top-module "$top" --Mdir "$out/$name" "$@" "$here/$top.sv"
     "$out/$name/V$top"
 }
+barrier() {
+    bench tb_v2_barrier barrier rtl/openbpu4/baseline/openbpu4_{pkg,barrier_unit}.sv
+}
 router() {
     bench tb_v2_router "$1" rtl/openbpu4/baseline/openbpu4_{pkg,cmd_router}.sv "${@:2}"
 }
@@ -22,15 +25,17 @@ simt() {
         "${@:2}"
 }
 case ${1:-all} in
+    barrier) barrier ;;
     router) router router ;;
     disabled) router disabled "-GENABLE_K32=1'b0" "-GENABLE_DIRECT=1'b0" "-GENABLE_VEC=1'b0" ;;
     simt) simt simt ;;
     simt-disabled) simt simt-disabled "-GENABLE_VEC=1'b0" "-GENABLE_FOLD=1'b0" ;;
     all)
+        barrier
         router router
         router disabled "-GENABLE_K32=1'b0" "-GENABLE_DIRECT=1'b0" "-GENABLE_VEC=1'b0"
         simt simt
         simt simt-disabled "-GENABLE_VEC=1'b0" "-GENABLE_FOLD=1'b0"
         ;;
-    *) echo "usage: run.sh [router|disabled|simt|simt-disabled|all]" >&2; exit 2 ;;
+    *) echo "usage: run.sh [barrier|router|disabled|simt|simt-disabled|all]" >&2; exit 2 ;;
 esac
