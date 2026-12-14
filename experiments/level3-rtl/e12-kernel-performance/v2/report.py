@@ -147,9 +147,12 @@ def check_activity(files, launches, total, active, mixed, full):
         c = int(row["core"])
         if row["type"] == "bank":
             b = {k: (v if k == "role" else int(v)) for k, v in row.items() if k != "type"}
-            require(b["simultaneous"] <= min(b["read"], b["write"]) <= total,
-                    "invalid bank overlap")
-            require(b["write_bits"] <= b["word_bits"]*b["write"], "write mask")
+            r, w, both = b["read"], b["write"], b["simultaneous"]
+            require(0 <= both <= min(r, w) and r+w-both <= total, "invalid bank overlap")
+            require(0 <= b["write_bits"] <= b["word_bits"]*w, "write mask")
+            expected_bytes = b["write_bits"]//8 if b["word_bits"] % 8 == 0 else 0
+            require(b["mask_bytes"] == expected_bytes and
+                    (b["word_bits"] % 8 or b["write_bits"] % 8 == 0), "mask bytes")
             if b["role"] == "iram":
                 require(b["read"] + b["write"] == total and b["write"] == 4096*len(launches),
                         "IRAM preload or idle service")
@@ -158,7 +161,18 @@ def check_activity(files, launches, total, active, mixed, full):
             require(row["name"] not in events[c], "duplicate event")
             events[c][row["name"]] = int(row["count"])
         else:
+            require(row["type"] == "address", "unknown activity record")
+            changes, toggles = int(row["changes"]), int(row["toggles"])
+            require(0 <= changes < total and changes <= toggles <= changes*int(row["bits"]),
+                    "asynchronous address changes")
             addresses.append(row)
+    expected_ports = {(-1, "l2_return", 0, 4), (-1, "l2_payload", 0, 4)}
+    expected_ports.update((-1, "l2_tag", p, 9) for p in range(8 if mixed else 6))
+    for c in (0, 1):
+        expected_ports.update([(c, "xf_rs1", 0, 8), (c, "xf_rs2", 1, 8),
+                               (c, "f_rs3", 2, 8), (c, "l1_tag", 0, 6)])
+    ports = {(int(a["core"]), a["role"], int(a["port"]), int(a["bits"])) for a in addresses}
+    require(ports == expected_ports and len(ports) == len(addresses), "address port coverage")
     require(len(banks) == (188 if mixed else 156), "missing bank")
     require(len({(x["core"], x["role"], x["bank"]) for x in banks}) == len(banks), "duplicate bank")
     e = events[-1]
@@ -179,18 +193,29 @@ def check_activity(files, launches, total, active, mixed, full):
         def access(role, field):
             return sum(b[field] for b in banks if b["core"] == c and b["role"] == role)
         if mixed:
+            require(x["fold_start"] == x["fold_writer_join"] == 2 and
+                    x["fold_writer_lines"] == x["fold_writer_retires"] ==
+                    sum(l["cores"][c]["HART"]["fold_retire"] for l in launches.values()),
+                    f"core {c} publication")
+            require(x["fold_k_fill"] == x["fold_k_release"] and
+                    x["fold_split"] == x["fold_mask_feedback"], "Folded release")
             require(access("fold_candidate", "read") ==
                     8*x["fold_split"]+x["fold_copy_read"]+x["fold_export_live"], "candidate reads")
             require(access("fold_candidate", "write") ==
                     x["fold_append"]+x["fold_copy_write"], "candidate writes")
         for role in ("smem", "tmem"):
             for field in ("read", "write"):
-                expected = sum(sum(l["cores"][c][role+"_"+field]) for l in launches.values())
-                require(expected == access(role, field), f"{role} {field} outside observed launches")
+                actual = {b["bank"]: b[field] for b in banks if b["core"] == c and b["role"] == role}
+                expected = {i: sum(l["cores"][c][role+"_"+field][i] for l in launches.values())
+                            for i in range(32 if role == "smem" else 16)}
+                require(expected == actual, f"{role} bank {field} mismatch")
             expected = sum(l["cores"][c]["V2"][role+"_mask_bytes"] for l in launches.values())
             require(access(role, "mask_bytes") == expected, role+" byte mask")
     boundary = "smem_same_row" in events[0]
     require(boundary or not full, "missing cluster activity probes")
+    per_core = (80 if mixed else 53) + int(boundary)*(3 if mixed else 2)
+    require({k: len(v) for k, v in events.items()} == {-1: 20, 0: per_core, 1: per_core},
+            "event coverage")
     if boundary:
         for c in (0, 1):
             require(events[c]["smem_same_row"] == events[c]["tmem_same_row"] == 0,
