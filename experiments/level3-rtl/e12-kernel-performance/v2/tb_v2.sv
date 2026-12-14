@@ -67,6 +67,7 @@ module tb_v2 #(parameter bit ENABLE_FOLD = 0) (
   output logic [31:0] bytes_o [2],
   output logic [31:0] l2_o,
   output logic [3:0] err_o,
+  `include "tap_ports.svh"
   output logic done_o, run_o
 );
   openbpu4_xrt #(.ENABLE_FOLD(ENABLE_FOLD), .ENABLE_K32(1'b1), .ENABLE_VEC(1'b1), .ENABLE_DIRECT(1'b1)) dut (.*);
@@ -203,4 +204,6 @@ module tb_v2 #(parameter bit ENABLE_FOLD = 0) (
   end
   `undef L2
   `undef CL
+  `include "activity.svh"
+  `include "tap_wires.svh"
 endmodule

@@ -28,7 +28,7 @@ mkdir "$out"
 integration/openbpu4/baseline/prepare-fpu.sh
 sha256sum "$OB4_BUILD/VortexFPU.sv" >"$out/fpu.sha256"
 mapfile -t rtl <rtl/openbpu4/baseline/files.f
-sha256sum "${rtl[@]}" rtl/openbpu4/baseline/files.f "$here"/{*.S,*.inc,*.h,*.cpp,*.sh,*.sv} \
+sha256sum "${rtl[@]}" rtl/openbpu4/baseline/files.f "$here"/{*.S,*.inc,*.h,*.cpp,*.sh,*.sv,*.svh,taps.py,retain.py} \
     "$here"/../{csa/topk.S,csa/kernel.ld,csa/attention.h,csa/attention_ref.h,csa/stable_exp.h,folded/producer.S,short/scan.S} \
     >"$out/source.sha256"
 if ((DOTS3)); then
@@ -42,11 +42,11 @@ else
         -DHISTORY="$HISTORY" -DHEAD_BATCHES="$HEAD_BATCHES" "$here/fixture.cpp" -o "$input/fixture"
     "$input/fixture" prepare "$input" "$HISTORY" >"$out/prepare.log" 2>&1
 fi
-(cd "$input" && sha256sum *.bin fixture */code.bin >"$out/inputs.sha256" &&
-    tar -czf "$out/programs.tgz" */{code.bin,kernel.nm,kernel.dump})
+(cd "$input" && sha256sum *.bin fixture */code.bin */main.bin >"$out/inputs.sha256" &&
+    tar -czf "$out/programs.tgz" */{code.bin,kernel.nm,kernel.dump} */main.bin)
 arm() {
     local mode=$1 cfg=$2
-    local dir=$out/$mode sim=$OB4_BUILD/obj$cfg/Vtb_v2
+    local dir=$base/raw-$mode sim=$OB4_BUILD/obj$cfg/Vtb_v2
     "$here/sim.sh" "$OB4_BUILD" "$cfg" >"$out/$mode.build" 2>&1 || {
         tail -25 "$out/$mode.build" >&2
         return 1
@@ -66,7 +66,13 @@ arm() {
     }
     tail -1 "$out/$mode.check"
     tail -1 "$out/$mode.log"
-    gzip -1 "$dir"/*.bin
+    gzip -1 "$dir/activity.tsv"
+    if ((DOTS3)); then
+        gzip -1 "$dir"/*.bin
+        mv "$dir" "$out/$mode"
+    else
+        python3 -B "$here/retain.py" "$dir" "$input" "$HISTORY" "$out/$mode"
+    fi
 }
 # Use two disjoint builds and independent simulators. Every arm uses one
 # continuous clock across its own configuration and launches.

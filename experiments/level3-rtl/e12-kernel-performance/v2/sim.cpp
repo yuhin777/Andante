@@ -1,5 +1,6 @@
 // Cycle driver for the production XRT pins. All non-pin signals are read-only.
 #include "Vtb_v2.h"
+#include "toggles.h"
 #ifdef DOTS3
 #include "dots3/layout.h"
 #else
@@ -89,6 +90,7 @@ class Host {
     std::deque<Address> aw;
     std::deque<Payload> w;
     Tick tick = 0, limit = 0, deadline;
+    ToggleWindow activity;
     Tick reads = 0, writes = 0, preload = 0, ar_wait = 0, aw_wait = 0, w_wait = 0;
     Tick payload = 0, r_wait = 0, b_wait = 0;
     Tick r_pending = 0, b_pending = 0, l2[18]{};
@@ -226,6 +228,7 @@ class Host {
             }
         }
         d.eval();
+        if (d.ap_rst_n) activity.sample(tick);
         if (d.run_o) monitor();
         const bool read = d.m_axi_gmem_rvalid && d.m_axi_gmem_rready;
         const bool resp = d.m_axi_gmem_bvalid && d.m_axi_gmem_bready;
@@ -402,6 +405,7 @@ public:
         d.m_axi_gmem_rlast = 1;
         d.list_line_i = 0;
         for (int i = 0; i < 4; ++i) cycle();
+        activity.bind(d);
         d.ap_rst_n = 1;
         tick = 0;
         require((read_reg(0x64)>>30) == FOLDED, "Incorrect image capability");
@@ -427,6 +431,7 @@ public:
         std::cout << "TOTAL " << mode << ' ' << tick << ' ' << seconds << '\n';
         save(output/"output.bin",mem);
         for (int c=0; c<2; ++c) trace[c].finish(output,c);
+        activity.finish(output/"activity.tsv", tick);
         d.final();
     }
 };

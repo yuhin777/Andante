@@ -65,14 +65,14 @@ struct Trace {
     std::ofstream expected;
     std::string path;
     void open(const std::string& dir, const std::string& name, unsigned c,
-              bool writing = false, bool optional = false) {
+              bool writing = false) {
         path = dir + "/" + name + std::to_string(c) + ".bin";
         if (writing) {
             expected.open(path, std::ios::binary);
             check(expected.good(), "cannot create " + path);
         } else {
             data.open(path, std::ios::binary);
-            check(optional || data.good(), "missing " + path);
+            check(data.good(), "missing " + path);
         }
     }
     uint32_t word() {
@@ -333,14 +333,11 @@ void process(const std::string& action, const std::string& dir, unsigned length,
                 core.copies.open(dir, "copies", c);
                 core.loads.open(dir, "loads", c);
                 core.main.open(dir, "main", c);
-                core.masses.open(dir, "masses", c, false, true);
-                core.maploads.open(dir, "maploads", c, false, true);
+                core.masses.open(dir, "masses", c);
+                core.maploads.open(dir, "maploads", c);
             }
         }
     }
-    check(cores[0].masses.data.is_open() == cores[1].masses.data.is_open() &&
-          cores[0].maploads.data.is_open() == cores[1].maploads.data.is_open(),
-          "missing one core of an optional trace");
     for (unsigned req = 0; req < requests; ++req) {
         auto* m = mem.data() + REQUEST_BYTES*req;
         const auto suffix = std::to_string(req) + ".bin";
