@@ -92,7 +92,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
   drain_t park_kind;
   logic [7:0] pending_q, held_valid_q, candidate, probe_candidates, eligible;
   logic [7:0] is_vec;
-  logic vec_ok, vec_eligible;
+  logic vec_static_ok, vec_sources_ok, vec_eligible;
   logic [7:0] drain_active, drain_woke, early_ok, dynamic_ok, is_window;
   logic [7:0] grant, desc_candidates, desc_grant, dispatch_ok;
   logic [7:0] mma_candidates, mma_grant, mma_sources_ok, mma_hazard;
@@ -180,7 +180,7 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     return window_hazard(m,x) || window_hazard(m,y) || window_hazard(m,z);
   endfunction
 
-  function automatic logic valid_vector(input custom2_req_t r, input vec_cmd_t v);
+  function automatic logic legal_vector(input custom2_req_t r, input vec_cmd_t v);
     logic [16:0] end_addr;
     logic [16:0] span;
     logic [10:0] x, y, z;
@@ -196,19 +196,28 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
     end_addr = {1'b0,v.smem} + span;
     common = (&r.simt_mask) && r.rs1_uniform && r.rs2_uniform &&
              r.rs1[63:33] == 0 && r.rs2[31:21] == 0 && end_addr <= 17'd65536 &&
-             x[5:0] == 0 && (&valid_map_i[x[10:9]][{x[8:6],6'd0}+:64]);
+             x[5:0] == 0;
     case (v.op)
       3'd2: return common && !xy && !xz && !yz && y[5:0] == 0 && z[1:0] == 0 &&
                     v.smem[6:0] == 0 && v.scale_idx < 7 && !v.mode && !v.slot;
       3'd3: return common && !xy && y[4:0] == 0 && z == 0 && v.floor_bits == 0 &&
                     v.scale_idx == 0 && (v.mode ? v.smem == 0 && !v.slot :
-                    v.smem[5:0] == 0 && !vec_slot_live[v.slot]);
+                    v.smem[5:0] == 0);
       3'd4: return common && z == 0 && v.floor_bits == 0 && v.scale_idx == 0 &&
                     v.smem[4:0] == 0 && (v.mode ? y == 0 && !v.slot :
-                    !xy && y[5:0] == 0 && (&valid_map_i[y[10:9]][{y[8:6],6'd0}+:64]) &&
-                    vec_slot_live[v.slot] && vec_slot_wid[v.slot] == v.wid);
+                    !xy && y[5:0] == 0);
       default: return 1'b0;
     endcase
+  endfunction
+
+  function automatic logic valid_vector_sources(input vec_cmd_t v);
+    logic x_ready, y_ready;
+    x_ready = &valid_map_i[v.x[10:9]][{v.x[8:6],6'd0}+:64];
+    y_ready = &valid_map_i[v.y[10:9]][{v.y[8:6],6'd0}+:64];
+    if (v.op == 3 && !v.mode) return x_ready && !vec_slot_live[v.slot];
+    if (v.op == 4 && !v.mode) return x_ready && y_ready && vec_slot_live[v.slot] &&
+                                     vec_slot_wid[v.slot] == v.wid;
+    return x_ready;
   endfunction
 
   function automatic logic legal_b(input custom2_req_t r, input mma_cmd_t m);
@@ -378,9 +387,13 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
                     req_q[probe].rs2[63:32]};
   assign blocked = is_vec[probe] ? vec_hazard :
                    (opcode[probe] == St16 ? mma_live_wr_overlap : mma_live_rd_overlap);
-  assign vec_ok = valid_vector(req_q[probe],vec_cmd);
-  assign vec_eligible = have_probe && is_vec[probe] && !blocked && !vec_busy && vec_cmd_ready;
-  assign vec_cmd_valid = rst_n && vec_eligible && grant[probe] && vec_ok;
+  // Reject malformed instructions without waiting for the shared window.
+  // Check source validity and slot ownership only after hazards clear.
+  assign vec_static_ok = legal_vector(req_q[probe],vec_cmd);
+  assign vec_sources_ok = valid_vector_sources(vec_cmd);
+  assign vec_eligible = probe_candidates[probe] && is_vec[probe] &&
+                        (!vec_static_ok || (have_probe && !blocked && !vec_busy && vec_cmd_ready));
+  assign vec_cmd_valid = rst_n && vec_eligible && grant[probe] && vec_static_ok && vec_sources_ok;
 
   always_comb begin
     for (int w = 0; w < 8; w++) begin
@@ -553,8 +566,9 @@ module openbpu4_cmd_router import openbpu4_pkg::*; #(
       cta_close_ack_o <= closing_q && drained;
       if (closing_q && drained) closing_q <= 1'b0;
       else if (cta_close_req_i && !cta_close_ack_o) closing_q <= 1'b1;
-      if (have_probe) begin
-        if (blocked || (selected && winner == probe)) probe_rr_q <= probe + 3'd1;
+      if (have_probe || |(probe_candidates & is_vec)) begin
+        if (!have_probe || blocked || (is_vec[probe] && !vec_eligible) ||
+            (selected && winner == probe)) probe_rr_q <= probe + 3'd1;
         else probe_rr_q <= probe;
       end
       if (selected) rr_q <= winner + 3'd1;

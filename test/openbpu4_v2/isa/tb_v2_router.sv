@@ -356,6 +356,15 @@ module tb_v2_router import openbpu4_pkg::*; #(
     permit = 1;
     #1;
     check_decision(1,1);
+    // A malformed mask is a static error. Warp 3 needs no vector resource
+    // to reject it while warp 1 is parked on an in-flight command.
+    count = vector_starts;
+    r = scale;
+    r.simt_mask = 8'h7f;
+    assert (vec_busy && !vec_cmd_ready && warp_waiting_o == 8'h02);
+    send(r,0,3);
+    assert (vec_busy && vec_active.wid == 1 && warp_waiting_o == 8'h02 &&
+            warp_woke_o == 0 && vector_starts == count);
     // Read-only X may be shared. A read of Y is fenced through completion.
     r = mma(3,2,5);
     r.rs2[20] = 1;

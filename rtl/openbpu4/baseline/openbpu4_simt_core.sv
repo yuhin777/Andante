@@ -413,6 +413,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   always_comb begin
     error_o = 0;
     bad_addr_o = pc;
+    // A pre-CTA return has no END_WARP to reject a stranded PACK.
+    if (exec_q && !cmd_hold_q && !pause_i && done_pc && ENABLE_VEC && vec_owners[wid])
+      error_o = 4;
     if (exec_q && !cmd_hold_q && !pause_i && !done_pc) begin
       if (bad_pc) error_o = 1;
       else if (!legal) error_o = 4;
@@ -636,7 +639,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         end else begin
           exec_q <= 1'b0;
         end
-        if (done_pc && !fp_busy) idle_o <= 1'b1;
+        if (done_pc && !fp_busy && !(ENABLE_VEC && vec_owners[wid])) idle_o <= 1'b1;
       end
       if (issue) begin
         pc_q[wid] <= cmd_hold_q ? next_pc : target;

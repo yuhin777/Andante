@@ -92,6 +92,26 @@ module tb_v2_simt import openbpu4_pkg::*; #(
             !dut.issue && !cta_close_req_o && !req_valid[0]);
   endtask
 
+  task automatic stranded_pre_cta;
+    // A direct jump can terminate a launch before START_WARP. A retained
+    // slot makes arrival at DonePc illegal even on this implicit exit.
+    rom[0] = 32'h0000_406f;  // jal x0, +0x4000
+    reset_core();
+    vec_owners = 1;
+    repeat (3) tick();
+    assert (dut.pc == DonePc && !dut.cta_q && dut.retired_q[0] == 1);
+    assert (error_o == 4 && bad_addr_o == DonePc && !dut.idle_o &&
+            !dut.issue && !cta_close_req_o && req_valid == 0);
+    tick();
+    assert (!dut.idle_o && !cta_close_req_o && dut.retired_q[0] == 1);
+    // The identical PC sequence terminates normally without a live slot.
+    reset_core();
+    repeat (3) tick();
+    assert (dut.pc == DonePc && error_o == 0 && !dut.issue);
+    tick();
+    assert (dut.idle_o && !cta_close_req_o && dut.retired_q[0] == 1);
+  endtask
+
   task automatic check_x(input int addr, input logic [63:0] value);
     if (dut.gen_rf[0].x_mem[addr] !== value)
       $fatal(1,"x%0d got %h expected %h",addr,dut.gen_rf[0].x_mem[addr],value);
@@ -180,6 +200,7 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     decode();
     if (ENABLE_VEC) begin
       stranded_slot();
+      stranded_pre_cta();
       for (int i = 0; i < 3; ++i) parked(i);
       concurrent_flags();
     end
