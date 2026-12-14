@@ -89,13 +89,32 @@ uint32_t rank_code(float value) {
     return b >> 31 ? ~b : b ^ 0x80000000u;
 }
 
+unsigned native_passes(const std::vector<float>& score, unsigned live, float threshold) {
+    // The Native selector negates negative raw bits modulo 2^32. Folded
+    // complements them. Both preserve order but radix prefixes can differ.
+    auto key = [](float x) {
+        const uint32_t raw = bits(x);
+        return raw >> 31 ? 0u - raw : raw ^ 0x80000000u;
+    };
+    const uint32_t cutoff = key(threshold);
+    unsigned passes = 1; // Final emission or compaction pass
+    for (unsigned shift : {23, 15, 7, 0}) {
+        ++passes;
+        unsigned count = 0;
+        for (unsigned i = 0; i < live; ++i)
+            count += (key(score[i]) >> shift) >= (cutoff >> shift);
+        if (count == k || (count <= 3072 && 2*count <= live)) break;
+    }
+    return passes;
+}
+
 using Pair = std::array<uint32_t, 2>;
 using Fragments = std::array<Pair, heads>;
 struct Row {
     std::vector<Fragments> dots = std::vector<Fragments>(n);
     std::vector<float> score = std::vector<float>(n);
     Stream ids;
-    unsigned passes = 1;
+    unsigned passes = 0;
 };
 
 void produce(const uint8_t* m, const std::vector<Vector>& keys, unsigned r, Row& out) {
@@ -122,17 +141,8 @@ void produce(const uint8_t* m, const std::vector<Vector>& keys, unsigned r, Row&
             return out.score[a] == out.score[b] ? a > b : out.score[a] > out.score[b];
         });
     out.ids.resize(k);
-    const auto cutoff = rank_code(out.score[out.ids.back()]);
+    out.passes = native_passes(out.score, live, out.score[out.ids.back()]);
     std::sort(out.ids.begin(), out.ids.end());
-    // Each unresolved prefix requires a fresh pass over the tiled input.
-    // A final pass emits the compacted array or the ordered winning IDs.
-    for (unsigned shift : {23, 15, 7, 0}) {
-        ++out.passes;
-        unsigned count = 0;
-        for (unsigned i = 0; i < live; ++i)
-            count += (rank_code(out.score[i]) >> shift) >= (cutoff >> shift);
-        if (count == k || (count <= 3072 && 2*count <= live)) break;
-    }
 }
 
 void index_traces(Core* cores, const Row* row) {
@@ -302,6 +312,12 @@ struct Reference {
 };
 
 void selftest() {
+    std::vector<float> scores(n, -4.f);
+    std::fill_n(scores.begin(), k-1, 1.f);
+    scores[k-1] = -1.f;
+    std::fill_n(scores.begin()+k, 1025, -1.1f);
+    require(native_passes(scores, n, -1.f) == 2 && rank_code(-1.f) == 0x407fffffu,
+            "negative cutoff on a radix boundary");
     require(bits(exponential(-INFINITY)) == 0 && exponential(0.f) == 1.f, "exponential endpoints");
     for (int j = 0; j < 6400; ++j) {
         const float x = -float(j) / 128.f;
