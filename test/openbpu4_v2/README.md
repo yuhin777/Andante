@@ -1,0 +1,47 @@
+# OpenBPU4 V2 verification
+
+These tests exercise the [V2 contract](../../doc/openbpu4/v2/README.md).
+Run from the checkout root on a little-endian Linux host with Python 3,
+Verilator, a C++17 compiler and Make. Set `VORTEX_SOURCE` to the checkout
+expected by [prepare-fpu.sh](../../integration/openbpu4/baseline/prepare-fpu.sh).
+Use a fresh directory for `OB4_BUILD`. Each test builds only its target.
+
+```sh
+export JOBS=4 OB4_BUILD="$PWD/build/v2-check"
+test/openbpu4_v2/k32/run.sh
+test/openbpu4_v2/k32/native.sh "$OB4_BUILD/k32.txt"
+test/openbpu4_v2/direct/run.sh
+test/openbpu4_v2/tensor/run.sh
+test/openbpu4_v2/vector/run.sh --sweep
+test/openbpu4_v2/isa/run.sh all
+```
+
+The second command requires a CUDA toolkit with `sm_120a` support and an
+SM120 GPU. It checks primitive arithmetic and measures no performance.
+Without a GPU the first command still checks the RTL against the independent
+integer [dot oracle](../dot/reference.py). The input file packs two little-endian
+A rows, one B column, two C words and two reference words per line. Reuse it to
+compare the same cases with hardware. The two A rows occupy opposite halves
+of an m16n8k32 fragment. The checker tests all output registers, including NaN
+bits. Cases include every E4M3 operand pair, feedback, signed zeros, gradual
+underflow and cancellation across the K16 boundary.
+
+## Checks by layer
+
+| Layer | Evidence and boundary |
+| --- | --- |
+| [Direct Fetch](direct/README.md) | Reconstruct each B stripe from a byte-addressed SMEM image. Check scales, both transposes, copies, generation changes, held requests and stale responses. |
+| [Tensor](tensor/tb_v2_tensor.sv) | Drive the real issue engine, dot array and commit queue against a bank model. Exercise both A locations, all three N sizes, clear, accumulate, Direct Fetch, partial writes, credit exhaustion, queue wrap and an independent Indexer return. |
+| [Vector](vector/README.md) | Check exact arithmetic, flags, ordered dependencies, partial bank grants, both slots and bounded synthetic contention. |
+| [ISA](isa/README.md) | Check full instruction decode, descriptor legality, asynchronous status, hazard ordering, parked warps, error exits and simultaneous exception flag publication. |
+| [Paired kernel](../../experiments/level3-rtl/e12-kernel-performance/v2/README.md) | Check common linked bytes, indices, physical visits, every Main feedback result, completion, masks, counters and activity at the XRT boundary. |
+
+The tensor driver also accepts `free` or `contention` to run one pattern.
+In the free case it fills the four records and holds a fifth request through
+retirement of the first. Relative to the final accepted beat at e, the
+contract requires K16 and K64 capture at e+5, last D grant at e+6, final ACK
+and engine completion at e+9, retirement and covering commit at e+10, and
+record reuse at e+11. Add one clock to each offset for K32. The contention
+case permits delays and requires conservation of beats, slices and ACKs.
+The vector contention sweep prices a bank reservation pattern independently
+of the complete kernel replay.
