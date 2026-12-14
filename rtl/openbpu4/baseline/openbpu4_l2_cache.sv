@@ -116,7 +116,7 @@ module openbpu4_l2_cache
   logic [511:0] fill_rdata;
   set_t fill_set;
   id_t ar_rr_q, held_id_q, fill_rr_q, fill_id, free_id;
-  logic ar_held_q, fill, install;
+  logic ar_held_q, fill, install, fill_payload;
   logic [15:0] can_fill;
   logic take_primary;
   cores_t take_secondary;
@@ -219,7 +219,11 @@ module openbpu4_l2_cache
       if (can_fill[fill_rr_q + id_t'(i)]) fill_id = fill_rr_q + id_t'(i);
     end
     fill = enabled && |can_fill;
-    install = fill && !installed_q[fill_id];
+    // A fill and a new request cannot access the data array together.
+    // Select the row and write payload once for every way. A late kill
+    // suppresses the actual port enables without changing the payload.
+    fill_payload = (|can_fill) && !installed_q[fill_id];
+    install = enabled && fill_payload;
   end
   assign fill_set = set_t'(miss_q[fill_id].line);
   assign fill_rdata = returned_data[fill_id];
@@ -411,7 +415,7 @@ module openbpu4_l2_cache
     logic [Ports-1:0][57:SetW] tag_rd;
     logic [511:0] data_rdata_q;
     logic tag_we, way_install, way_wr_hit, data_re, data_we;
-    set_t data_waddr;
+    set_t data_addr;
     logic [511:0] data_wdata;
     logic [63:0] data_wstrb;
 
@@ -432,15 +436,24 @@ module openbpu4_l2_cache
     assign way_wr_hit = wr_accept && hit_vec[grant_port][w];
     assign data_re = read_hit && hit_vec[grant_port][w];
     assign data_we = way_install || way_wr_hit;
-    assign data_waddr = way_install ? fill_set : index;
-    assign data_wdata = way_install ? fill_rdata : write_request.wdata;
-    assign data_wstrb = way_install ? 64'hFFFF_FFFF_FFFF_FFFF : write_request.wstrb;
+    assign data_addr = fill_payload ? fill_set : index;
+    assign data_wdata = fill_payload ? fill_rdata : write_request.wdata;
+    assign data_wstrb = fill_payload ? 64'hFFFF_FFFF_FFFF_FFFF : write_request.wstrb;
+
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) if (rst_n) begin
+      assert (!(data_re && data_we));
+      if (!enabled) assert (!(data_re || data_we || tag_we));
+      if (data_re || way_wr_hit) assert (!fill_payload && data_addr == index);
+      if (way_install) assert (data_we && fill_payload && data_addr == fill_set);
+    end
+`endif
 
     always_ff @(posedge clk) begin
-      if (data_re) data_rdata_q <= data_mem[index];
+      if (data_re) data_rdata_q <= data_mem[data_addr];
       if (data_we) begin
         for (int b = 0; b < 64; b++) begin
-          if (data_wstrb[b]) data_mem[data_waddr][8*b +: 8] <= data_wdata[8*b +: 8];
+          if (data_wstrb[b]) data_mem[data_addr][8*b +: 8] <= data_wdata[8*b +: 8];
         end
       end
     end

@@ -231,7 +231,7 @@ module openbpu4_l1d_cache
     (* ram_style = "block" *) logic [511:0] data_mem [0:63];
     logic [511:0] data_rdata_q;
     logic way_refill, way_store, tag_we, data_re, data_we;
-    logic [5:0] data_waddr;
+    logic [5:0] data_addr;
     logic [511:0] data_wdata;
     logic [63:0] data_wstrb;
 
@@ -240,9 +240,19 @@ module openbpu4_l1d_cache
     assign tag_we = rst_n && way_refill;
     assign data_re = rst_n && load && hits[w];
     assign data_we = rst_n && (way_refill || way_store);
-    assign data_waddr = way_refill ? miss_line_q[5:0] : set_idx;
+    // Each data bank has a single row. A refill blocks loads, but a
+    // store to a different way can still use its own lookup row.
+    assign data_addr = way_refill ? miss_line_q[5:0] : set_idx;
     assign data_wdata = way_refill ? l2_rd_rsp.data : store_data;
     assign data_wstrb = way_refill ? 64'hFFFF_FFFF_FFFF_FFFF : store_mask;
+
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) if (rst_n) begin
+      assert (!(data_re && data_we));
+      if (data_re || way_store) assert (!way_refill && data_addr == set_idx);
+      if (way_refill) assert (data_we && data_addr == miss_line_q[5:0]);
+    end
+`endif
 
     assign way_tags[w] = tag_mem[set_idx];
     assign way_rdata[w] = data_rdata_q;
@@ -252,10 +262,10 @@ module openbpu4_l1d_cache
     end
 
     always_ff @(posedge clk) begin
-      if (data_re) data_rdata_q <= data_mem[set_idx];
+      if (data_re) data_rdata_q <= data_mem[data_addr];
       if (data_we) begin
         for (int b = 0; b < 64; b++) begin
-          if (data_wstrb[b]) data_mem[data_waddr][8*b +: 8] <= data_wdata[8*b +: 8];
+          if (data_wstrb[b]) data_mem[data_addr][8*b +: 8] <= data_wdata[8*b +: 8];
         end
       end
     end
