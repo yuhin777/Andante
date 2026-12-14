@@ -408,8 +408,18 @@ module tb_v2_simt import openbpu4_pkg::*; #(
     reset_core();
     repeat (3) tick();
     assert (fault_now_o && error_o == 4 && !dut.issue && !dut.cta_q);
+    // All lane counts fit the physical file. They must also agree.
+    rom[0] = 32'hc000_00b3; // lane_id x1
+    rom[1] = 32'h0010_f093; // andi x1,x1,1
+    rom[2] = 32'h0010_8093; // addi x1,x1,1
+    rom[3] = 32'h00c0_807b; // start_warp x1
+    reset_core();
+    repeat (5) tick();
+    assert (dut.a[0] == 1 && dut.a[1] == 2 && !dut.command.rs1_uniform);
+    assert (fault_now_o && error_o == 4 && !dut.issue && !dut.cta_q);
     // Exercise every physical bank and the highest legal destination.
     rom[0] = 32'h0040_0093;
+    rom[1] = 32'h00c0_807b;
     rom[2] = 32'h00e0_2ff3; // csrr x31, thread base
     rom[3] = 32'h01ff_8f93; // addi x31,x31,31
     rom[4] = 32'h01ff_8f33; // add x30,x31,x31
