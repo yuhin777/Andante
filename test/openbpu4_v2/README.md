@@ -89,6 +89,16 @@ first compares ordered lane diagnostics with early transfer predicates.
 The second checks held intent through cancellation, g+1 returns and a
 fresh launch with contending Direct, TMA and Folded clients.
 
+Run `bash test/openbpu4_v2/lsu/turn.sh attention` and repeat with
+`generic`. The [progress test](lsu/tb_lsu_turn.sv) makes three warps
+load five rows of one SMEM bank in a loop. It also checks four GMEM
+contenders, independent service across apertures and preservation of
+unissued waiters as accepted requests drain during a pause. GMEM uses a
+port model. The SMEM case uses the fabric and banked RAM. For a historical
+comparison set `RTL_ROOT` to an archived source tree and `VORTEX_FPU`
+to the same prepared file. Use `t4` for the old interface. Only the
+pre-fix reproducer should run with `EXPECT_STARVATION=1`.
+
 For paired runs also check the [linked image inventory](../../doc/openbpu4/v2/workload-contract.md)
 and [absolute external service](../../experiments/level3-rtl/e12-kernel-performance/v2/absolute-service.md).
 A static audit cannot replace an RTL workload replay.

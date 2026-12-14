@@ -20,7 +20,11 @@ if [[ -z ${VORTEX_FPU:-} ]]; then
     VORTEX_FPU="$OB4_BUILD/VortexFPU.sv"
 fi
 args=()
-if [[ ${EXPECT_STARVATION:-0} == 1 ]]; then args+=(+expect-starvation); fi
+if [[ ${EXPECT_STARVATION:-0} == 1 ]]; then
+    args+=(+expect-starvation)
+elif [[ $profile != t4 ]]; then
+    flags+=(-DTURN_WAIT)
+fi
 verilator --binary --timing --assert --output-split 18000 --output-split-cfuncs 300 \
     --build-jobs "${JOBS:-2}" --Mdir "$out" --top-module tb_lsu_turn "${flags[@]}" \
     "$VORTEX_FPU" rtl/allegro/common/blackwell_banked_sram.sv \

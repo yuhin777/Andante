@@ -14,13 +14,30 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
   logic [3:0] error_o;
   logic fault_now_o;
   logic [7:0] req_valid;
-  logic lsu_gmem_req_valid;
+  logic lsu_gmem_req_valid, lsu_gmem_req_ready = 1;
+  logic lsu_gmem_rsp_valid = 0, lsu_gmem_rsp_ready;
+  lsu_gmem_req_t lsu_gmem_req;
+  lsu_gmem_rsp_t lsu_gmem_rsp = '0;
+  logic pause_i = 0, extra = 0, ddr_only = 0, tc_read = 0;
 
   // Match the synchronous instruction RAM. A speculative fetch of the
   // illegal word after JAL must never raise a fault.
   always_ff @(posedge clk) begin
-    case (fetch_o)
-      0: instr_i <= 32'h0030_0093; // ADDI x1,x0,3
+    // The second loop starts four warps. W0 and W1 keep their SMEM
+    // base unless all four target DDR. W2 and W3 use DDR at 4 GiB.
+    if (extra && fetch_o >= 5) case (fetch_o)
+      5: instr_i <= ddr_only ? 32'h0100_0213 : 32'h00e0_2273; // x4 = 16 or THREAD_BASEID
+      6: instr_i <= 32'h0042_5213; // SRLI x4,x4,4
+      7: instr_i <= 32'h0002_0663; // BEQ x4,x0,+12
+      8: instr_i <= 32'h0010_0193; // ADDI x3,x0,1
+      9: instr_i <= 32'h0201_9193; // SLLI x3,x3,32
+      10: instr_i <= 32'h0031_0133;
+      11: instr_i <= 32'h00af_d073;
+      12: instr_i <= Load;
+      13: instr_i <= 32'hffdf_f06f;
+      default: instr_i <= '0;
+    endcase else case (fetch_o)
+      0: instr_i <= extra ? 32'h0040_0093 : 32'h0030_0093; // ADDI x1,x0,4 or 3
       1: instr_i <= 32'h00c0_807b; // START_WARP x1
       2: instr_i <= 32'hc000_0133; // LANE_ID x2
       3: instr_i <= 32'h0071_1113; // SLLI x2,x2,7
@@ -50,15 +67,15 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
     .win_freg_rd_req_valid(1'b0), .win_freg_rd_req('0), .win_freg_rd_rsp_data(),
     .async_ireg_wr_valid(1'b0), .async_ireg_wr_ready(), .async_ireg_wr('0),
     .win_freg_busy_i('0), .win_ireg_busy_i('0),
-    .lsu_gmem_req_valid, .lsu_gmem_req_ready(1'b1), .lsu_gmem_req(),
-    .lsu_gmem_rsp_valid(1'b0), .lsu_gmem_rsp_ready(), .lsu_gmem_rsp('0),
-    .fetch_o, .instr_i, .idle_o(), .fault_now_o, .error_o, .bad_addr_o(), .pause_i(1'b0),
+    .lsu_gmem_req_valid, .lsu_gmem_req_ready, .lsu_gmem_req,
+    .lsu_gmem_rsp_valid, .lsu_gmem_rsp_ready, .lsu_gmem_rsp,
+    .fetch_o, .instr_i, .idle_o(), .fault_now_o, .error_o, .bad_addr_o(), .pause_i,
     .fence_issue_o(), .amo_issue_o(), .amo_global_o(), .amo_wid_o(), .amo_fn_o(), .amo_op_o(),
     .amo_done_i(1'b0), .amo_result_i('0), .lsu_idle_o()
   );
   openbpu4_smem_fabric fabric (
     .clk, .rst_n,
-    .tc_smem_rd_req_valid(1'b0), .tc_smem_rd_req_ready(), .tc_smem_rd_req('0),
+    .tc_smem_rd_req_valid(tc_read), .tc_smem_rd_req_ready(), .tc_smem_rd_req('0),
     .tc_smem_rd_rsp_valid(), .tc_smem_rd_rsp_ready(1'b1), .tc_smem_rd_rsp(),
     .tma_smem_wr_valid(1'b0), .tma_smem_wr_ready(), .tma_smem_wr_row('0),
     .tma_smem_wr_data('0), .tma_smem_wr_tag('0), .tma_smem_wr_ack_valid(), .tma_smem_wr_ack_tag(),
@@ -94,6 +111,71 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
     #4 clk = 0;
     #1;
   endtask
+`ifdef TURN_WAIT
+  // The DDR peer exercises the real GMEM port with five disjoint lane
+  // responses. It is a port fixture, without L1 or AXI timing assumptions.
+  task automatic port_turns(input bit global_only);
+    int accepted [4], fire, stop;
+    logic [7:0] waiting;
+    lsu_gmem_req_t held;
+    bit stalled;
+    rst_n = 0;
+    extra = 1;
+    ddr_only = global_only;
+    lsu_gmem_req_ready = global_only;
+    lsu_gmem_rsp_valid = 0;
+    stalled = 0;
+    fire = -10;
+    stop = -1;
+    for (int i = 0; i < 4; i++) accepted[i] = 0;
+    repeat (2) tick();
+    rst_n = 1;
+    #1;
+    for (int t = 0; t < Limit; t++) begin
+      // First hold GMEM while SMEM makes progress. Pause the scheduler
+      // with both queues contested, drain the issued requests and resume.
+      if (!global_only && stop < 0 && stalled && accepted[0]+accepted[1] >= 4 &&
+          |dut.sm_wait_q && |dut.gm_wait_q) begin
+        stop = t;
+        waiting = {dut.gm_wait_q[3:0],dut.sm_wait_q[3:0]};
+        lsu_gmem_req_ready = 1;
+      end
+      // Occupy the SMEM read port until the second local warp has
+      // actually competed. Release it as soon as the pause begins.
+      tc_read = !global_only && stop < 0 && stalled && accepted[0]+accepted[1] >= 4;
+      pause_i = stop >= 0 && t < stop+12;
+      lsu_gmem_rsp_valid = t-fire >= 1 && t-fire <= 5;
+      lsu_gmem_rsp.lane_mask = lsu_gmem_rsp_valid ? (8'd1 << (t-fire-1)) : 0;
+      #1;
+      assert (!fault_now_o && error_o == 0 && req_valid == 0 && dut.pending_q == 0);
+      if (pause_i) begin
+        assert (!dut.issue && waiting == {dut.gm_wait_q[3:0],dut.sm_wait_q[3:0]});
+        if (t >= stop+8)
+          assert (dut.lsu_idle_o && !lsu_smem_req_valid && !lsu_gmem_req_valid);
+      end
+      if (lsu_gmem_rsp_valid) assert (lsu_gmem_rsp_ready);
+      if (stalled) assert (lsu_gmem_req_valid && lsu_gmem_req == held);
+      stalled = lsu_gmem_req_valid && !lsu_gmem_req_ready;
+      if (stalled) held = lsu_gmem_req;
+      if (lsu_gmem_req_valid && lsu_gmem_req_ready) begin
+        assert (t-fire > 5 && !lsu_gmem_req.is_write && lsu_gmem_req.lane_mask == 8'h1f);
+        for (int l = 0; l < 5; l++)
+          assert (lsu_gmem_req.addr[l] == DdrBase + (64'(l) << 7));
+        fire = t;
+      end
+      if (dut.mem_issue) begin
+        assert (dut.insn == Load && dut.wid < 4 && dut.global_addr == (global_only || dut.wid[1]));
+        accepted[dut.wid[1:0]]++;
+      end
+      tick();
+    end
+    $display("PORTS ddr_only=%b pause_at=%0d issues=%p", global_only, stop, accepted);
+    if (!global_only) assert (stop >= 0 && stop+12 < Limit);
+    for (int i = 0; i < 4; i++)
+      assert (accepted[i] >= 8) else $fatal(1, "No repeated service for W%0d", i);
+  endtask
+`endif
+
   int attempts [3], grants [3], previous [3], longest [3];
   int last_issue, age, owner, w;
   bit witness;
@@ -165,6 +247,11 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
       for (int i = 0; i < 3; i++)
         assert (longest[i] <= 128) else $fatal(1, "W%0d made no bounded progress", i);
       $display("PASS bounded SMEM progress for all three warps");
+`ifdef TURN_WAIT
+      port_turns(1'b1);
+      port_turns(1'b0);
+      $display("PASS GMEM and independent SMEM turns, pause and drain");
+`endif
     end
     $finish;
   end

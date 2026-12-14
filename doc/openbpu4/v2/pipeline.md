@@ -37,6 +37,10 @@ The prediction can step over the current X and R tags for the chosen warp. Both 
 
 Memory address faults and port readiness qualify memory issue only. Preserve the first failing lane, the full fault address, alignment checks and the mixed-aperture rule. The masked-off case needs no transfer. The generic atomic path still drains ordinary requests before exclusive access. The paired profile rejects atomics and standard FENCE. Keep both custom fences.
 
+Round-robin fetch cannot by itself guarantee access to a port with intermittent capacity. A denied ordinary load or store keeps its PC. Record one bit per warp at the target aperture only after operand, mask, address and instruction validation. Include denials due to an older reservation. While any bit is set, reserve the next issue for the first set bit strictly after the port's last accepted warp, wrapping once. The existing destination register retains that index until a new issue. An empty port starts ready, so its uninitialized destination never selects a first owner. Prefer the current PC on a waiter retry. Live aperture readiness does not select an instruction address.
+
+The waiting instruction has not transferred data or allocated a drain credit. It cannot acquire a new dependency while it owns its warp's PC. Pause preserves the reservations and lets accepted traffic drain. Clear a waiter on issue or reset. A new contender can get ahead in cyclic order, but each successful grant to another warp strictly shortens the distance to an existing waiter. This bounds interference in grants assuming eventual service, eventual unpause and recurring fetch opportunities. No wall-clock bound follows under arbitrary backpressure.
+
 The FP scoreboard reserves on start and clears only on result acceptance. Reuse starts on the following edge. A write to x0 can still own FP flags. END and FP control operations observe all pending effects. An X writer losing the port holds X and receives retry priority. The generic nonretryable AMO and reserved MUL beat retain priority. No acceptance, speculative data or denied response may create a second architectural result.
 
 ## Asynchronous commands
