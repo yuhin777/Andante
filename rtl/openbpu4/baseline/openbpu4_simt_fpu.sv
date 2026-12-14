@@ -2,7 +2,8 @@
 // destination records double as the scoreboard for the warp in decode.
 module openbpu4_simt_fpu #(
   parameter int unsigned TAG_BITS = 3,
-  parameter bit SHARE_PES = 1'b0
+  parameter bit SHARE_PES = 1'b0,
+  parameter bit ATTENTION_ONLY = 1'b0
 ) (
   input  logic clk, rst_n, start_i, accept_i,
   input  logic [31:0] instr_i,
@@ -41,13 +42,16 @@ module openbpu4_simt_fpu #(
   logic [7:0][63:0] a_q, b_q, c_q;
   logic [4:0] vx_flags;
   logic use_rm, check_a, ready, has_flags;
-  wire dbl = instr_i[25];
+  // The paired profile accepts only single-precision operands and results.
+  // Tie the format at the source. Keep fmt[1] for fused signs and RV64
+  // integer conversions. Preserve raw FMV.W.X payloads.
+  wire dbl = !ATTENTION_ONLY && instr_i[25];
   wire [2:0] f3 = instr_i[14:12];
   wire [4:0] rs2 = instr_i[24:20];
 
   // The SIMT core checks the major opcode and suppresses empty-mask starts.
   always_comb begin
-    legal_o = !instr_i[26];
+    legal_o = !instr_i[26] && !(ATTENTION_ONLY && instr_i[25]);
     src_int_o = 1'b0;
     dst_int_o = 1'b0;
     uses_b_o = 1'b1;
@@ -87,7 +91,7 @@ module openbpu4_simt_fpu #(
           op = INST_FPU_F2F;
           uses_b_o = 1'b0;
           check_a = dbl; // FCVT.D.S reads a single, FCVT.S.D reads a double.
-          if (rs2 != {4'b0, ~dbl}) legal_o = 1'b0;
+          if (ATTENTION_ONLY || rs2 != {4'b0, ~dbl}) legal_o = 1'b0;
         end
         5'h14: begin
           op = INST_FPU_CMP;
@@ -199,6 +203,8 @@ module openbpu4_simt_fpu #(
 `ifndef SYNTHESIS
   initial assert (TAG_BITS >= 1 && TAG_BITS <= 4);
   always_ff @(posedge clk) if (rst_n) begin
+    if (ATTENTION_ONLY && start_i)
+      assert (!instr_i[25] && !fmt[0] && op != INST_FPU_F2F);
     if (start_i) assert (ready_o && legal_o && |mask_i && !live_q[alloc_tag]);
     if (req_valid_q) assert (live_q[req_tag_q]);
     if (done_o) begin

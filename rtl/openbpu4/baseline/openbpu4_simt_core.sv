@@ -265,7 +265,9 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       .result_o(div_result)
     );
   end
-  openbpu4_simt_fpu #(.TAG_BITS(FP_TAG_BITS), .SHARE_PES(SHARE_PES)) fpu (
+  openbpu4_simt_fpu #(
+    .TAG_BITS(FP_TAG_BITS), .SHARE_PES(SHARE_PES), .ATTENTION_ONLY(ATTENTION_ONLY)
+  ) fpu (
     .clk, .rst_n, .start_i(fp_start), .accept_i(fp_accept),
     .instr_i(insn), .wid_i(wid), .frm_i(fcsr_q[wid][7:5]),
     .mask_i(mask), .a_i(src_int ? a : fa), .b_i(fb), .c_i(fc),
@@ -461,9 +463,6 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
       if (opcode inside {7'h33, 7'h3b} && funct7 == 1)
         legal = 1'b0;
       if (mem_fp && fn != 2) legal = 1'b0;
-      // FCVT.S.D also reads a double even though fmt denotes single.
-      if (is_fp && (insn[25] || (opcode == 7'h53 && insn[31:27] == 5'h08)))
-        legal = 1'b0;
       if (start_warp && !cta_q && !operand_hazard && (!command.rs1_uniform || a[0] > 4))
         legal = 1'b0;
     end
