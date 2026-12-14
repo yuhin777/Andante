@@ -84,7 +84,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     .cta_clear(cta_clear_o), .commit_slot_count_i(commit_slot_count),
     .bar_valid_o(bar_valid_i), .bar_can_arrive_o(bar_can_arrive_i),
     .bar_tx_bytes_o(bar_tx_bytes_i), .warp_waiting_o(bar_warp_waiting_i),
-    .warp_woke_o(bar_warp_woke_i), .bar_drained_o(bar_drained_i), .*
+    .warp_woke_o(bar_warp_woke_i), .bar_quiet_o(), .bar_drained_o(bar_drained_i), .*
   );
   openbpu4_tma_engine tma (
     .cta_clear(cta_clear_o), .tma_desc_valid_o(tma_desc_valid_i), .tma_desc_o(tma_desc_i),

@@ -17,7 +17,7 @@ module tb_v2_barrier import openbpu4_pkg::*; ();
   openbpu4_barrier_unit dut (
     .cta_clear(1'b0), .idx_start_valid(1'b0), .idx_start('0), .idx_arrive_valid(1'b0),
     .idx_arrive_slot('0), .idx_claimable_o(), .idx_locked_o(), .idx_waiter_wake_o(),
-    .bar_valid_o(), .bar_can_arrive_o(), .bar_drained_o(), .*
+    .bar_valid_o(), .bar_can_arrive_o(), .bar_quiet_o(), .bar_drained_o(), .*
   );
 
   task automatic drive(input logic [2:0] op, input logic [23:0] arg,

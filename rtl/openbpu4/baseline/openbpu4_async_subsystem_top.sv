@@ -72,7 +72,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   output async_ireg_wr_t async_ireg_wr,
   output logic [7:0][15:0] win_freg_busy_o,
   output logic [7:0][31:1] win_ireg_busy_o,
-  output logic async_idle_o,
+  output logic async_idle_o, exit_idle_o,
   output logic [3:0] engines_idle_o,
   output logic memory_idle_o,
   output logic tma_store_o,
@@ -120,7 +120,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   logic [15:0] bar_can_arrive;
   logic [7:0] bar_warp_waiting;
   logic [7:0] bar_warp_woke;
-  logic bar_drained;
+  logic bar_drained, bar_quiet;
   logic smem_lsu_wr_drained;
   logic smem_drained;
   logic smem_fence_fire;
@@ -367,7 +367,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .bar_tx_bytes_o(bar_tx_bytes),
     .warp_waiting_o(bar_warp_waiting),
     .warp_woke_o(bar_warp_woke),
-    .bar_drained_o(bar_drained),
+    .bar_drained_o(bar_drained), .bar_quiet_o(bar_quiet),
     .phase_flip_o(phase_flip)
   );
 
@@ -510,8 +510,13 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   assign tma_store_o = tma_smem_wr_valid && tma_smem_wr_ready;
   assign engines_idle_o = {win_drained && vec_slot_live == 0, bar_drained, tma_drained,
                            !mma_any_live && !commit_any_live};
-  assign async_idle_o = (&engines_idle_o) && tmem_drained && smem_drained && dot_empty &&
-                        (!HasIndexer || (!idx_pending && idx_drained && dot_empty));
+  // The live barrier request remains part of ordinary engine status and
+  // CTA drain. At program exit SIMT has no pending Router transaction.
+  wire other_idle = engines_idle_o[3] && (&engines_idle_o[1:0]) &&
+                    tmem_drained && smem_drained && dot_empty &&
+                    (!HasIndexer || (!idx_pending && idx_drained));
+  assign async_idle_o = other_idle && bar_drained;
+  assign exit_idle_o = other_idle && bar_quiet;
   always_comb begin
     events_o = '0;
     events_o.cta_releases = 32'(cta_clear);

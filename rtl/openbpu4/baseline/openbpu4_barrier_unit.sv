@@ -21,7 +21,7 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
   output logic [15:0] bar_valid_o, bar_can_arrive_o,
   output logic [15:0][24:0] bar_tx_bytes_o,
   output logic [7:0] warp_waiting_o, warp_woke_o,
-  output logic bar_drained_o,
+  output logic bar_drained_o, bar_quiet_o,
   output logic [15:0] phase_flip_o
 );
   typedef struct packed {
@@ -44,8 +44,9 @@ module openbpu4_barrier_unit import openbpu4_pkg::*; #(
 
   assign {op, wid, target, arg} = bar_router_req;
   assign warp_waiting_o = waiting_q;
-  assign bar_drained_o = !(|waiting_q) && !(|commit_deliver_valid) &&
-                         !tma_complete_tx_valid && !bar_router_req_valid && !(|idx_locked_o);
+  assign bar_quiet_o = !(|waiting_q) && !(|commit_deliver_valid) &&
+                       !tma_complete_tx_valid && !(|idx_locked_o);
+  assign bar_drained_o = bar_quiet_o && !bar_router_req_valid;
   assign idx_waiter_wake_o = ENABLE_IDX && idx_arrive_valid && waiter[idx_arrive_slot] &&
                              phase_flip_o[idx_arrive_slot];
 

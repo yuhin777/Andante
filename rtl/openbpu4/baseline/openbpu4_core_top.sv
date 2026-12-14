@@ -120,7 +120,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   logic lsu_smem_rsp_valid;
   logic lsu_smem_rsp_ready;
   lsu_smem_rsp_t lsu_smem_rsp;
-  logic async_idle;
+  logic async_idle, exit_idle;
   logic memory_idle;
   logic tma_store, idx_store;
   assign perf_release_o = cta_close_ack && !abort_i;
@@ -260,7 +260,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     .async_ireg_wr,
     .win_freg_busy_o(win_freg_busy),
     .win_ireg_busy_o(win_ireg_busy),
-    .async_idle_o(async_idle),
+    .async_idle_o(async_idle), .exit_idle_o(exit_idle),
     .engines_idle_o(engines_idle_o[4:1]),
     .memory_idle_o(memory_idle),
     .tma_store_o(tma_store),
@@ -293,7 +293,19 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   );
 
   assign engines_idle_o[0] = simt_idle && simt_lsu_idle && !lock_req_o;
-  assign idle_o = engines_idle_o[0] && async_idle;
+  assign idle_o = engines_idle_o[0] && exit_idle;
+`ifndef SYNTHESIS
+  // The Router consumes only accepted SIMT offers. A warp cannot become
+  // idle before its reply and any required wake and writeback have arrived.
+  always_ff @(posedge clk) if (rst_n) begin
+    assert ((u_async_subsystem_top.u_cmd_router.pending_q & ~u_simt_core.pending_q) == 0);
+    assert (idle_o == (engines_idle_o[0] && async_idle));
+    if (simt_idle) begin
+      assert (u_simt_core.pending_q == '0);
+      assert (!u_async_subsystem_top.bar_router_req_valid);
+    end
+  end
+`endif
   // RV64 FENCE pauses only this scheduler. Let older LSU requests reach
   // their fabrics before the cache blocks new traffic and drains through B.
   // A buffered FENCE.GMEM wins a tie. A concurrent AMO waits for this core
