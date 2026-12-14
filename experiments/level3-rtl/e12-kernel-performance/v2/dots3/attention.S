@@ -233,8 +233,9 @@ csa_update:
     li s5, 0x20000
     li s6, 0x10200
 .Ladd:
-    op 0, 6, s4, zero
+    // LD16 writes f0..f15. Start the independent alpha move before its status check.
     fmv.w.x f31, s7
+    op 0, 6, s4, zero
     fmul.s f16, f0, f31, rne
     fmul.s f17, f1, f31, rne
     fmul.s f18, f2, f31, rne
