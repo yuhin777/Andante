@@ -1,11 +1,11 @@
 """Build replay inputs from the production bank model, pinned libraries and a trace manifest."""
 
-import json
-from pathlib import Path
-import sys
-from tempfile import TemporaryDirectory
-import re
 import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parents[4] / "openbpu4/asic")]
@@ -39,6 +39,9 @@ def make(metadata, model, out):
     with (out / "cells.txt").open("w") as f:
         for typ, (inputs, y, lut) in sorted(lib.items()):
             print(typ, y, "DFF" if lut is None else lut, len(inputs), *inputs, file=f)
+    with (out / "caps.txt").open("w") as f:
+        for typ, (inputs, _, _) in sorted(lib.items()):
+            print(typ, *(f"{pin} {cap}" for pin, cap in inputs.items()), file=f)
     with (out / "banks.txt").open("w") as f:
         for name, spec in model["specs"].items():
             print(name, spec["words"], spec["width"], file=f)

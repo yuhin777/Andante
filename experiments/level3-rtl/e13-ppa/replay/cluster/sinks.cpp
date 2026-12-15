@@ -43,24 +43,7 @@ class PinAudit {
         }
     }
     void read(const char* file) {
-        std::ifstream f(file);
-        check(bool(f),"cannot open node activity");
-        string line;
-        for (auto& a:activity) {
-            check(bool(std::getline(f,line)),"short node activity");
-            auto split=line.find(' ');
-            check(split!=string::npos,"malformed activity");
-            Str view(line);
-            auto tc=decimal(view.substr(0,split));
-            auto hi=decimal(view.substr(split+1));
-            check(tc<=steps && hi<=steps && tc<=2*std::min(hi,steps-hi)+1,
-                  "impossible sampled counter");
-            a={uint32_t(tc),uint32_t(hi)};
-        }
-        check(!std::getline(f,line) && f.eof(),"unexpected extra activity or read error");
-        check(activity[0].tc==0 && activity[0].high==0 &&
-              activity[1].tc==0 && activity[1].high==steps,"constant state mismatch");
-        check(!activity[Clock].tc && !activity[Clock].high,"reserved clock ID is not a data node");
+        read_activity(file,steps,activity);
     }
     void standard() {
         std::vector<std::array<Group,6>> by_type(d.cells.size());

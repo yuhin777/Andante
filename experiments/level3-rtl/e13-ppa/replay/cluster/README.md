@@ -100,3 +100,86 @@ external inputs to these tools.
    glitch energy. Pin-load energy must not be added again where the
    power tool already accounts for that load. A matching prefix cannot
    establish full-request power or gate coverage outside its interval.
+
+## Reuse activity after mapped repairs
+
+Run `python3 -B check_transfer.py "$OUT/tables"` from this source
+directory. The test compares direct event replay with graph contraction
+for two seeds, repeated module scopes, paired DDR delays and fanout
+isolation. It also injects structural and activity errors. Use `--save`
+with a new directory to inspect the miniature design.
+
+Treat the original capture and its map as immutable. Record a trusted
+JSON receipt with `netlist`, `graph`, `tc_sha256`, `bank_sha256` and
+`sinks_sha256` (lowercase SHA-256 of uncompressed bytes), `steps`
+(END minus BEGIN), `flops`, `comb` and `banks`. The last three fields
+are the last three integers in the graph header. Match all of these
+against the completed replay before using the receiver ledger.
+
+Compile `transfer.cpp` with the same flags as `graph.cpp`. In `OUT`,
+use the original netlist, the independently authenticated repaired map
+and a fresh prefix. `SRC` points to this source directory.
+
+```sh
+STEPS=$((END-BEGIN))
+pins=(tables/cells.txt tables/pins.txt tables/banks.txt "$top")
+./transfer "$NETLIST" "$FIXED" "${pins[@]}" activity.txt "$STEPS" fixed
+./sinks "$FIXED" "${pins[@]}" fixed.check fixed.tc "$STEPS" > fixed.tsv
+cmp fixed.check fixed.graph
+cmp fixed.check.counts fixed.graph.counts
+python3 -B "$SRC/verify_transfer.py" "$NETLIST" "$FIXED" activity.txt \
+  original.json banks.tsv fixed --post-sha256 "$FIXED_SHA" \
+  --pre-sinks receivers.tsv --post-sinks fixed.tsv > transfer.json
+```
+
+Gate identity follows the structural instance walk. The only recognized
+insertions are the repair generator's root isolation buffers and paired
+DDR inverters. A changed functional instance, sink, clock, bank, order,
+polarity or unsupported repair invalidates reuse. Rebuild all counts on
+the post graph, complement dwell for an inverted output and keep the
+original bank events. Compare a representative prefix from reset using
+`--post-tc` and `--post-banks` with independently replayed post-map files.
+A buffer changes its driver's load. Reprice the new graph even if the
+counter proof succeeds. This proof applies only to synchronous settled
+activity and says nothing about pulses or physical delays.
+
+## Price a settled standard-cell trajectory
+
+Use the pinned ASIC tool image and a fresh output directory. Supply a
+receipt as above for the **same** map and counter file. For transferred
+data use `post_netlist`, `post_graph` and `post_tc` in the three
+corresponding receipt fields. Recompute the inventory from `fixed.graph`.
+`STA_SHA` is the qualified binary hash in the original technology record.
+The host needs GNU sort. Set `--top openbpu4_fold_boundary` for Folded
+inputs. An ordinary integer width partitions compact driver IDs. A width
+beginning with `@` limits a weighted count of context and target cells.
+It is a resource heuristic and has no electrical meaning.
+
+```sh
+python3 -B "$SRC/price.py" "$MANIFEST" "$BANKS" "$FIXED" fixed.tc \
+  fixed.json "$OUT/priced" --sta-sha256 "$STA_SHA" --width @3520000
+```
+
+Use `--project-only` to inspect the graph, cell ownership, output
+loads and SAIF without running OpenSTA. Use `--keep-parts` to retain
+the large intermediates after successful pricing. The default keeps
+hashes and removes each completed temporary part in the new destination.
+
+For each target gate, preserve the transitive input cone up to primary
+inputs, synchronous SRAM outputs or register Q. Preserve real receiver
+pins on off-cone gates and add all SRAM and cluster-output loads. Only
+target cells enter the bill. The reducer checks disjoint IDs, recovered
+cell census and exact SAIF pin-name coverage including replicas. Scopes
+are specialized module names. Repeated unspecialized names aggregate
+when grouped by name.
+
+The model uses 3333 ps, 0.70 V, 20 ps ideal clock and input slew, 1 fF
+per SRAM input and 3.898 fF per external output. Treat the results as
+an ideal-net scenario. Use internal and leakage energy from `energy.json`.
+Charge switching once from the complete receiver inventory including
+clock pins at two transitions per tick. Cross-check its non-clock standard
+inputs against `input_switch_uJ`. Do not also add `sta_output_switch_uJ`
+or another clock charge. Price SRAM internal events and standby once
+outside this ledger. Omit delivery terms already covered by receiver
+loads. Keep off-chip service, wire RC, clock distribution and glitch
+sensitivity explicit and separate.

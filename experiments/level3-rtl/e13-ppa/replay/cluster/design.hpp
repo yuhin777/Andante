@@ -60,6 +60,31 @@ uint64_t decimal(Str s) {
     if (s.empty() || r.ec!=std::errc{} || r.ptr!=end) fail("bad unsigned number "+string(s));
     return n;
 }
+// Use the same canonical format for sink checks, transfer and projection.
+// The first charged sample may differ from the last uncharged sample.
+template<class Record>
+void read_activity(const char* file,uint64_t steps,std::vector<Record>& activity) {
+    check(steps>0 && steps<=UINT32_MAX && activity.size()>Clock,"invalid activity dimensions");
+    std::ifstream f(file);
+    check(bool(f),"cannot open node activity");
+    string line;
+    for (auto& a:activity) {
+        check(bool(std::getline(f,line)),"short node activity");
+        auto split=line.find(' ');
+        check(split!=string::npos,"malformed activity");
+        Str view(line);
+        auto tc=decimal(view.substr(0,split));
+        auto hi=decimal(view.substr(split+1));
+        check(tc<=steps && hi<=steps && tc<=2*std::min(hi,steps-hi)+1,
+              "impossible sampled counter");
+        a={uint32_t(tc),uint32_t(hi)};
+    }
+    check(!std::getline(f,line) && f.eof(),"unexpected extra activity or read error");
+    check(activity[0].tc==0 && activity[0].high==0 &&
+          activity[1].tc==0 && activity[1].high==steps,"constant state mismatch");
+    check(!activity[Clock].tc && !activity[Clock].high,"reserved clock ID is not a data node");
+}
+
 bool space(char c) { return c==' ' || c=='\n' || c=='\t' || c=='\r' || c=='\f'; }
 bool digit(char c) { return c>='0' && c<='9'; }
 bool ident(char c) {
@@ -196,6 +221,9 @@ struct Writer {
 };
 
 struct Design {
+    // Only power projection needs one ownership record per standard cell.
+    bool record_owners=false;
+    std::vector<std::pair<Id,Id>> owners;
     std::unordered_map<Str,Module> modules;
     std::unordered_map<Str,Id> cells_by_name, rams_by_name, ports_by_name;
     std::vector<Cell> cells;
@@ -336,6 +364,7 @@ struct Design {
 // scopes keep symbol tables, while the full graph stores only integer IDs.
 struct Scope {
     Design& d;
+    const Id scope=Id(d.scopes.size()-1);
     Lexer l;
     std::unordered_map<Str,Wire> wires;
     std::unordered_set<Str> header,instances;
@@ -492,6 +521,7 @@ struct Scope {
         l.need(")");
         l.need(";");
         gate.y=d.driver(gate.y);
+        if(d.record_owners)d.owners.emplace_back(gate.y,scope);
         if (c.d>=0) d.ff.push_back({gate.a[c.d],gate.y,gate.a[1-c.d]});
         else d.gates.push_back(gate);
         ++c.count;
