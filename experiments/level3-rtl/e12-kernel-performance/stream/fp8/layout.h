@@ -1,7 +1,6 @@
 // Constants HISTORY, INDEX_HEADS, HEAD_BATCHES, REQUEST_COUNT, SCALE_BITS,
 // GLM and MISTRAL precede this file in the generated header.
 #define DDR_BASE      0x100000000
-#define REQUEST_BYTES 0x2000000
 #define SUFFIX_ROWS   4
 #define MAIN_HEADS    64
 #define INDEX_Q       0x001000
@@ -10,9 +9,18 @@
 #define SCORE_LOG2    17
 #define INDEX_IDS     0x2d0000
 #define GLOBAL_MAP    0x2e0000
+#if GLM && HISTORY > 32768
+// Up to 32,768 index keys, 131,072 map entries and 66 MiB of compact KV.
+#define REQUEST_BYTES 0x4800000
+#define GLOBAL_KV     0x380000
+#define QUERY         0x4600000
+#define OUTPUT        0x4700000
+#else
+#define REQUEST_BYTES 0x2000000
 #define GLOBAL_KV     0x300000
 #define QUERY         0x1900000
 #define OUTPUT        0x1a00000
+#endif
 #define ROW_STRIDE    65536
 #define LIST          0x0800e000
 #define LIVE_LIST     0x0800d800

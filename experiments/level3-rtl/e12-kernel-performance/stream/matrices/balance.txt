@@ -1,0 +1,8 @@
+# Mixed launches. Use matching resident or tiled controls on each profile.
+csa csa 18432 6 16
+token dots3 15360 6 8
+token ernie 16384 6 8
+token kimi 24576 6 8
+fp8 mistral 27648 6 8
+fp8 axk2 16384 6 8
+fp8 glm 131072 6 8

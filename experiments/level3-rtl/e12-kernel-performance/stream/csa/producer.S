@@ -208,7 +208,14 @@ csa_mma_block:
     checked 1, 0, t1, zero
     // In steady state A(g) is sealed. Wait for B(g-1) before reusing
     // its K slot for g+1 and overlap this issue with reduction.
+#if HISTORY == 24576
     li t0, (2*93)
+#elif HISTORY == 18432
+    // The last packet has no successor. Both rows must skip the prefetch.
+    li t0, (2*(INDEX_KEYS(HISTORY)/64-1))
+#else
+#error Unqualified two-row score layout
+#endif
     bgeu s0, t0, .Ltail
     bnez s3, .Lloaded
     beqz s0, .Lprefetch

@@ -190,13 +190,13 @@
 +                    "Incomplete Native pair");
 +            // Preserve raw K64 pairs. Only the oracle view is deinterleaved.
 +            const auto& raw=trace[c].dots;
-+            constexpr unsigned n=64*64*2;
-+            require(raw.size()==REQUEST_COUNT*192*n,"K64 count");
++            constexpr unsigned n=64*64*2, packets=2*INDEX_KEYS(HISTORY)/64;
++            require(raw.size()==REQUEST_COUNT*packets*n,"K64 count");
 +            save(output/("raw"+std::to_string(c)+".bin"),raw);
 +            std::vector<uint32_t> ordered;
 +            for(unsigned req=0; req<REQUEST_COUNT; ++req)
 +                for(unsigned r=0; r<2; ++r)
-+                    for(unsigned g=req*192+r; g<(req+1)*192; g+=2)
++                    for(unsigned g=req*packets+r; g<(req+1)*packets; g+=2)
 +                        ordered.insert(ordered.end(),raw.begin()+g*n,raw.begin()+(g+1)*n);
 +            trace[c].dots.swap(ordered);
 +        }

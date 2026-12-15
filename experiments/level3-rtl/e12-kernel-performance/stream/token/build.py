@@ -26,8 +26,8 @@ SHAPES = {
 
 def setup(out, profile, history, requests, heads, scores='auto'):
     hidden, rank, nope, index, total, window = SHAPES[profile]
-    if not (2048 + window < history <= 16384 and history % 64 == 0):
-        raise ValueError('Expected a multiple of 64 with a genuine Top-2048 cutoff, at most 16384')
+    if not (2048 + window < history <= 32768 and history % 64 == 0):
+        raise ValueError('Expected a multiple of 64 with a genuine Top-2048 cutoff, at most 32768')
     if not (0 < heads <= total and heads % 8 == 0 and 1 <= requests <= 26):
         raise ValueError('Expected complete M8 groups and 1 through 26 requests')
     if scores == 'auto':
@@ -42,12 +42,15 @@ def setup(out, profile, history, requests, heads, scores='auto'):
     for name in ('prepare.h', 'fixture.cpp'):
         copyfile(BASE / name, src / name)
     run(['patch', '-F', '0', '-p1', '-i', HERE / 'stream.patch'], cwd=src, check=True)
+    # Keep the previous header and addresses through 16 Ki. Longer histories
+    # double each region after the index K base and the DDR score row pitch.
+    wide = int(history > 16384)
     # Padding all Q/O rows to 128 slots retains the checked shift-add
     # expansions. Only live M8 groups are transferred. Guard the rest.
     layout = f"""#pragma once
 #define HISTORY {history}
 #define REQUEST_COUNT {requests}
-#define REQUEST_BYTES 0x2000000
+#define REQUEST_BYTES {0x2000000 << wide:#x}
 #define SUFFIX_ROWS 4
 #define HIDDEN_WIDTH {hidden}
 #define Q_RANK {rank}
@@ -62,16 +65,16 @@ def setup(out, profile, history, requests, heads, scores='auto'):
 #define DDR_BASE 0x100000000
 #define INDEX_Q 0x001000
 #define INDEX_K 0x010000
-#define SCORES 0x120000
-#define SCORE_LOG2 16
-#define INDEX_IDS 0x160000
-#define GLOBAL_MAP 0x180000
+#define SCORES {0x120000 << wide:#x}
+#define SCORE_LOG2 {16 + wide}
+#define INDEX_IDS {0x160000 << wide:#x}
+#define GLOBAL_MAP {0x180000 << wide:#x}
 #define SINK (GLOBAL_MAP + 4*HISTORY)
-#define GLOBAL_KV 0x200000
+#define GLOBAL_KV {0x200000 << wide:#x}
 #define KV_STRIDE 1152
 #define GLOBAL_BYTES (HISTORY * KV_STRIDE)
-#define QUERY 0x1500000
-#define OUTPUT 0x1600000
+#define QUERY {0x1500000 << wide:#x}
+#define OUTPUT {0x1600000 << wide:#x}
 #define QUERY_STRIDE (128 * KV_STRIDE)
 #define ROW_STRIDE (128 * 1024)
 #define LIST 0x0800e000

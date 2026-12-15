@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The archived R-B two-row producer is qualified for 24 Ki. Other small
-# shapes use U (SMEM and four-vector histogram), longer rows use tiles.
+# R-B has two local planes at fixed offsets. At 18 Ki they are disjoint
+# from both K slots. At 24 Ki the overlapping tail has a dedicated schedule.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
@@ -14,7 +14,7 @@ ref=$PWD/openbpu4/test/kernel/reference
 mkdir -p "$out"
 cd "$out"
 use_rb=0
-if ((history==24576)) && [[ ${CSA_VARIANT:-rb} == rb ]]; then use_rb=1; fi
+if ((history==24576 || history==18432)) && [[ ${CSA_VARIANT:-rb} == rb ]]; then use_rb=1; fi
 local_scores=$((history<=32768))
 {
     echo "#define HISTORY $history"
@@ -54,7 +54,7 @@ image() {
     local -a src=(boot.S "$k/csa/attention.S")
     if ((native)); then
         if ((use_rb)); then
-            src=("$here/boot.S" "$k/csa/attention.S" "$here/producer.S" "$k/common/topk.S")
+            src=("$here/boot.S" "$k/csa/attention.S" "$here/producer.S" topk.S)
         else
             src+=("$k/common/producer.S" topk.S)
         fi

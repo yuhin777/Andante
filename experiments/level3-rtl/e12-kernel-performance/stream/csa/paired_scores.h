@@ -10,8 +10,8 @@
 // Observe the existing pre-edge fabric probes. Each helper writes disjoint
 // whole words, possibly out of order. No simulator internals or extra cycles.
 class LocalScores {
-    static constexpr unsigned words=2*INDEX_KEYS(HISTORY), first=0;
-    static_assert(words*4==0xc000);
+    static constexpr unsigned stride=0x6000/4, keys=INDEX_KEYS(HISTORY), words=2*keys;
+    static_assert(HISTORY==24576 || HISTORY==18432);
     const uint32_t *addr, *data, *mask;
     bool active = false;
     std::array<unsigned,256> deposits{};
@@ -42,16 +42,19 @@ public:
             const auto* p = addr+(9*b)/32;
             uint32_t row = p[0] >> offset;
             if (offset > 23) row |= p[1] << (32-offset);
-            const unsigned i = (row & 511)*32 + b - first;
-            if (i >= words) continue;
+            const unsigned physical = (row & 511)*32 + b;
+            if (physical >= stride+keys) continue;
+            if (physical >= keys && physical < stride)
+                throw std::runtime_error("Unexpected write between score planes");
+            const unsigned i = physical < stride ? physical : physical-stride+keys;
             if (((mask[b/8] >> (4*(b%8))) & 15) != 15 || seen[i])
                 throw std::runtime_error("Partial or repeated Native score write");
             if (dma) {
-                if (i < 0xbc00/4 || ++deposits[i-0xbc00/4] > 47)
+                if (physical < 0xbc00/4 || ++deposits[physical-0xbc00/4] > 47)
                     throw std::runtime_error("Unexpected DMA into score space");
                 continue;
             }
-            if (i>=0xbc00/4 && deposits[i-0xbc00/4]!=47)
+            if (physical>=0xbc00/4 && deposits[physical-0xbc00/4]!=47)
                 throw std::runtime_error("Early overlap");
             seen.set(i);
             values[values.size()-words+i] = data[b];

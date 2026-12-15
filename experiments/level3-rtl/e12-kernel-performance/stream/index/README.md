@@ -48,7 +48,7 @@ The default Native selector uses resident SMEM scores and a four-vector
 histogram through 8,192 padded keys. Larger rows use DDR scores and the
 existing selector, with tiles above 12,288 keys for Top-512 and above 8,192
 for Top-2048. The optional modes are `unroll4`, `scalar` and `ddr`.
-The separate two-row R-B producer is specific to the 24 Ki CSA comparison.
+The separate two-row R-B producer is specific to the 18 and 24 Ki CSA comparisons.
 Do not infer which schedule wins on a new shape without a matched replay.
 
 Each Native producer processes whole 64-key blocks. Tail work is charged

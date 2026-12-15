@@ -14,7 +14,7 @@ bash "$token/build.sh" "$OUT" ernie 2304 2 8
 
 The arguments are output directory, profile, final context length, request
 count and active Main heads. Use 1–26 requests, multiples of eight heads up
-to the total below, and lengths divisible by 64 up to 16 Ki. The shortest
+to the total below, and lengths divisible by 64 up to 32 Ki. The shortest
 admitted length is 2,112 for dots3 and Kimi or 2,240 for ERNIE. Each of
 the four suffix rows has more than 2,048 eligible candidates. This bound
 keeps every selected ID valid. The index-only driver covers shorter lists.
@@ -51,6 +51,13 @@ selected list per row across sequential M8 groups. Each group loads its
 own query, gathers the support again, resets the running attention state
 and writes a separate BF16 output. The 128-slot row pitch is shared across
 profiles. Extra slots remain poisoned.
+
+Histories through 16 Ki retain a 32 MiB arena per request and a 64 KiB
+DDR score pitch. Above 16 Ki each request owns 64 MiB with a 128 KiB
+pitch. At the 32 Ki bound all index keys fit before the first score row
+and all 1,152-byte KV records fit before the query region. The Native
+selector still stages at most 8,192 scores per copy. The reference checks
+each tile address, its rounded final transfer and every repeated pass.
 
 The build verifies the ISA, linked Main identity and the issuer command
 sequence. The frozen oracle validates every active result against dense

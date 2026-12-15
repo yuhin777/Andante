@@ -16,7 +16,7 @@
 +            if (r < 2) {
 +                copy(INDEX_Q + 4608*r, 0xdc00, 36, 0);
 +                copy(INDEX_Q + 4608*(r+2), 0xee00, 36, 1);
-+                for (unsigned g = 0; g < 96; ++g) {
++                for (unsigned g = 0; g < max_keys/64; ++g) {
 +                    const unsigned key = g <= 92 && !(g&1) ? 0xbc00 : 0xcc00;
 +                    for (unsigned j=0; j<4; ++j)
 +                        copy(INDEX_K + 1088*(4*g+j), key+1024*j, 8, 4*g+j);

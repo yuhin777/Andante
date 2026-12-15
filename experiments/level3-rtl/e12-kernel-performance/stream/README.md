@@ -29,6 +29,26 @@ execute even when Main is restricted.
   model or checkpoint inference is inferred. The FP8 profiles document
   the paired OpenBPU4 arithmetic, including its differences from GPU kernels.
 
+## Stage balance
+
+Use the [balance matrix](matrices/balance.txt) and the independent
+[count control](matrices/balance-count.txt) to study stage overlap with
+the minimum complete group in each Main schedule. CSA processes two M8
+batches per gathered cohort. The other profiles process one M8 batch.
+Keep all four rows and all Indexer heads. This changes the number of
+independent Main outputs and leaves the work per active head unchanged.
+The resulting rates belong only to the stated partial-head operator.
+
+Choose contexts using earlier measured index windows and measured Main
+windows to locate candidate crossings. Recheck each candidate on hardware
+simulation with both stages actually running. Report the ratio of the
+Quad engine envelope to the concurrent Main issue window, and separately
+the Native score and selection share. Near unity indicates a balanced
+pair of stages. Busy-time balance and simultaneous useful issue measure
+different effects. The tested contexts need not maximize speedup over all
+possible schedules and lengths. Retain the tested cases on either side
+of a crossing as sensitivity controls.
+
 ## Build and run
 
 Use Linux, GNU coreutils, Python 3.10+, C++17, GNU RV64 bare-metal tools,
@@ -87,9 +107,11 @@ picosecond, with 10,000 units per core tick and 15,000 units per
 Preserve all admission masks, response delays, edge ordering and
 backpressure. Keep the same calendar through the entire arm.
 
-Use the E13 R-B two-row K reuse producer at 24 Ki CSA. Its two score
-planes, packet tail, selection and list handoff have a layout specific to
-6,144 entries per row. The second local list moves to the common Main ABI
+Use the E13 R-B two-row K reuse producer at 24 Ki CSA. At 18 Ki,
+the rows hold 4,608 entries each with a gap before the second plane.
+The K slots alternate without overlapping the score planes and the
+last packet skips prefetch. At 24 Ki the last packets share a K slot
+and the checker verifies the overlap with the second score tail. The second local list moves to the common Main ABI
 after the first Main. Charge the move and verify both lists and every
 alternating K64 block. Set `CSA_VARIANT=u` to repeat this shape with
 two helpers, resident scores and a four-vector histogram. Other short

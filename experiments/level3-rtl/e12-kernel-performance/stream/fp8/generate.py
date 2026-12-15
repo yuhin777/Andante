@@ -100,8 +100,9 @@ if __name__ == "__main__":
         raise ValueError("unknown FP8 profile")
     if not (1 <= requests <= 26 and 8 <= active <= 64 and active % 8 == 0):
         raise ValueError("need 1..26 requests and 1..8 M8 batches")
-    if not (2304 <= length <= 32768 and length % 256 == 0):
-        raise ValueError("need 2304..32768 tokens, multiple of 256")
+    limit = 131072 if profile == "glm" else 32768
+    if not (2304 <= length <= limit and length % 256 == 0):
+        raise ValueError(f"need 2304..{limit} tokens, multiple of 256")
     scaled = 1 / math.sqrt(dict(glm=256, mistral=128, axk2=192)[profile])
     scale = struct.unpack("<I", struct.pack("<f", scaled))[0]
     values = dict(HISTORY=length, REQUEST_COUNT=requests, HEAD_BATCHES=active // 8,

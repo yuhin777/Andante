@@ -15,8 +15,9 @@ transformer and checkpoint equivalence are outside that boundary.
 
 Run from the repository root with a new output directory. The arguments
 are output directory, profile, context length, number of requests and
-active Main heads. Use lengths from 2,304 through 32,768 in steps of 256,
-1 through 26 requests, and 8 through 64 active heads in steps of eight.
+active Main heads. Lengths start at 2,304 tokens in steps of 256 and
+extend through 131,072 for GLM and 32,768 for Mistral and A.X-K2.
+Use 1 through 26 requests and 8 through 64 active heads in steps of eight.
 All four suffix rows have more candidates than the selection budget.
 Shorter all-qualifying and padded lists belong in the index-only tests.
 Only 64 active heads can count a completed original row.
@@ -37,7 +38,9 @@ bash "$fp8/build.sh" "$OUT" glm 2304 2 8
 and the E12 host rounding convention. The CPU random-number implementation
 depends on the C++ standard library. Retain the toolchain and input hashes
 with each pair. The model seed is 1000713. Request j uses seed 713 + 97j
-in a disjoint 32 MiB arena. The Mistral profile normalizes the input for
+in a disjoint arena. Each request uses 32 MiB through 32,768 tokens.
+Longer GLM requests use 72 MiB to fit the expanded map and compact KV.
+The Mistral profile normalizes the input for
 its direct index Q projection, applies learned per-head affine log-position
 scales and uses interleaved rotation. A.X-K2 projects the concatenated
 normalized and original latent vectors with extra gate columns. GLM pools
@@ -45,7 +48,8 @@ each component of the four incoming index keys with learned gate and
 position terms, before the index mixing transform.
 
 Native uses two scoring helpers, local scores and the unrolled histogram
-up to 8,192 keys. Larger token profiles use the tiled exact DDR selector.
+up to 8,192 keys. Larger profiles use the tiled exact DDR selector in
+8,192-key chunks. GLM counts one index key per complete four-token group.
 The host compares K64 feedback, both arms' ordered winners and either
 Native scores or the Folded rank stream. Native moves the fenced list
 from 0xe000 to 0xd800. Folded transfers it directly to 0xd800 after
