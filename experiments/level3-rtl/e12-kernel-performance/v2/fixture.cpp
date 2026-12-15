@@ -106,9 +106,9 @@ struct Trace {
     }
 };
 struct Core {
-    Trace dots, ids, ranks, copies, loads, maploads, main, masses;
+    Trace dots, ids, ranks, copies, loads, maploads, main, masses, captured;
     void finish() {
-        for (Trace* t : {&dots, &ids, &ranks, &copies, &loads, &maploads, &main, &masses})
+        for (Trace* t : {&dots, &ids, &ranks, &copies, &loads, &maploads, &main, &masses, &captured})
             t->finish();
     }
 };
@@ -304,7 +304,10 @@ void folded_dots(Trace& trace, Trace& ranks, unsigned t, unsigned length,
 void process(const std::string& action, const std::string& dir, unsigned length,
              const std::string& mode) {
     const bool create = action == "prepare", self = action == "selftest";
-    const bool native = mode == "native" || mode == "idle";
+    const bool local = mode == "resident" || mode == "resident_idle";
+    check(!local || (length == 24576 && HEAD_BATCHES != 8 && action == "check"),
+          "invalid resident profile");
+    const bool native = mode == "native" || mode == "idle" || local;
     const bool index_only = action == "index", replay = !create && !self;
     check(create || self || action == "check" || index_only, "invalid action");
     check(!replay || native || mode == "serial" || mode == "mixed", "invalid mode");
@@ -327,6 +330,7 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             core.masses.open(dir, "masses_expected", c, true);
         } else if (replay) {
             core.dots.open(dir, "dots", c);
+            if (local) core.captured.open(dir, "scores", c);
             if (native) core.ids.open(dir, "ids", c);
             else core.ranks.open(dir, "ranks", c);
             if (!index_only) {
@@ -380,6 +384,10 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             if (replay && native) {
                 native_dots(core.dots, r, expect[r]);
                 for (unsigned i = 0; i < max_keys; ++i) {
+                    if (local) {
+                        match(core.captured.word(), bits(scores[r][i]), r, i, "SMEM score");
+                        continue;  // DDR scratch must still contain its original poison.
+                    }
                     const unsigned offset = SCORES + score_stride*r + 4*i;
                     match(load<uint32_t>(out.data()+req*REQUEST_BYTES+offset),
                           bits(scores[r][i]), r, i, "native score");
@@ -397,7 +405,7 @@ void process(const std::string& action, const std::string& dir, unsigned length,
             const auto kv = read_kv(m, r, selected[r]);
             const auto passes = score_passes(scores[r], selected[r], live_count(length,r));
             for (unsigned cohort = 0; cohort < batches/2; ++cohort) {
-                check_addresses(core, kv, native, r, req, cohort, passes);
+                check_addresses(core, kv, native, r, req, cohort, local ? 0 : passes);
                 std::vector<Tile> tiles(10);
                 for (unsigned b = 0; b < 2; ++b)
                     check_batch(m, r, req, 2*cohort+b, kv, tiles);
@@ -436,7 +444,7 @@ void process(const std::string& action, const std::string& dir, unsigned length,
 
 int main(int argc, char** argv) {
     try {
-        check(argc == 4 || argc == 5, "fixture prepare|index|check|selftest DIR TOKENS [native|serial|mixed]");
+        check(argc == 4 || argc == 5, "fixture prepare|index|check|selftest DIR TOKENS [native|idle|serial|mixed|resident|resident_idle]");
         process(argv[1], argv[2], std::stoul(argv[3]), argc == 5 ? argv[4] : "");
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

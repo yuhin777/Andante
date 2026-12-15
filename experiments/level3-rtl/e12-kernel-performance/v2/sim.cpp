@@ -6,6 +6,7 @@
 #include "dots3/layout.h"
 #else
 #include "layout.h"
+#include "local_scores.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -94,6 +95,10 @@ class Host {
     fs::path input, output;
     std::string launch_name;
     bool native, index_only;
+#ifdef LOCAL_SCORE_OFFSET
+    bool local_scores = false;
+    LocalScores scores[2];
+#endif
     unsigned rows = SUFFIX_ROWS, k = INDEX_TOPK, requests = REQUEST_COUNT;
     // Optional passive sample of three complete paired tiles on core 0.
     // The PC is an issue marker only when bit 9 of events is set.
@@ -102,6 +107,9 @@ class Host {
     void monitor() {
         for (unsigned i = 0; i < 18; ++i) l2[i] += (d.l2_o >> i) & 1;
         for (int c = 0; c < 2; ++c) {
+#ifdef LOCAL_SCORE_OFFSET
+            if (local_scores) scores[c].observe(d.sm_wr_o[c]);
+#endif
             const unsigned event = d.events_o[c], dot = d.dot_o[c], copy = d.copy_o[c];
             if (!c && sample.is_open() && sample_tiles < 4) {
                 if ((event & 512) && symbols[(d.pc_o[c] >> 2) & 8191] == "csa_gather")
@@ -192,6 +200,12 @@ class Host {
                           << ' ' << h.event[12] << ' ' << h.event[11] << ' ' << h.event[9]
                           << ' ' << h.event[21] << ' ' << h.event[17] << ' ' << h.event[18]
                           << ' ' << h.event[16] << ' ' << warp << ' ' << h.v2[1] << '\n';
+#ifdef LOCAL_SCORE_OFFSET
+                if (local_scores && warp == 0) {
+                    if (sym == "csa_native") scores[c].begin();
+                    if (sym == "csa_scores_ready") scores[c].publish();
+                }
+#endif
                 // Cycle-free observation after the native list fence. No SMEM port request.
                 if (warp == 0 && sym == "csa_selected") {
                     for (unsigned i = 0; i < k/32; ++i) {
@@ -318,16 +332,33 @@ class Host {
         const unsigned required = err ? 0x30300 : 0x30303;
         require((status & 6) == 6 && (drain & required) == required, "Publication before drain");
         require(axi.counts.preload == Program, "Incomplete IRAM preload");
+#ifdef LOCAL_SCORE_OFFSET
+        if (native && !index_only && !expect) {
+            // One 512-element BF16 vector and one FP32 LSE per active head.
+            // A wrong score image or head count must fail even before the oracle.
+            constexpr unsigned attention_bytes = 8*HEAD_BATCHES*(512*2 + 4);
+            const unsigned score_bytes = local_scores ? 0 : 4*INDEX_KEYS(HISTORY);
+            require(axi.counts.payload == SUFFIX_ROWS*(attention_bytes + score_bytes),
+                    "Wrong Native score layout or Main batch count");
+        }
+#endif
         print_counters(start, done);
     }
 public:
     Host(fs::path in, fs::path out, Tick timeout)
         : axi(std::getenv("OB4_CORE_PS")), deadline(timeout), input(in), output(out) {}
     void run(const std::string& mode, bool scan_only) {
-        native = mode == "native";
+        // A fresh reset leaves scan_rows at zero. The enabled-idle controls
+        // execute both Native launches with exactly the same register writes.
+        native = !FOLDED && mode == "native";
+#ifdef LOCAL_SCORE_OFFSET
+        local_scores = mode == (FOLDED ? "resident_idle" : "resident");
+        native |= !scan_only && (HEAD_BATCHES == 2 || HEAD_BATCHES == 4)
+               && (local_scores || (FOLDED && mode == "idle"));
+#endif
         index_only = scan_only;
         require(!index_only || mode != "mixed", "Mixed replay requires both consumers");
-        require(FOLDED ? (mode == "serial" || mode == "mixed") : native, "Wrong configuration");
+        require(native || (FOLDED && (mode == "serial" || mode == "mixed")), "Wrong configuration");
         if (std::getenv("OB4_SCHEDULE_TRACE")) {
             sample.open(output/"schedule.txt");
             require(sample.good(), "Opening schedule trace");
@@ -347,6 +378,10 @@ public:
         d.list_line_i = 0;
         for (int i = 0; i < 4; ++i) cycle();
         activity.bind(d);
+#ifdef LOCAL_SCORE_OFFSET
+        if (local_scores)
+            for (unsigned c = 0; c < 2; ++c) scores[c].bind(activity, c);
+#endif
         d.ap_rst_n = 1;
         tick = 0;
         require((read_reg(0x64)>>30) == FOLDED, "Incorrect image capability");
@@ -372,6 +407,11 @@ public:
         std::cout << "TOTAL " << mode << ' ' << tick << ' ' << seconds << '\n';
         save(output/"output.bin",mem);
         for (int c=0; c<2; ++c) trace[c].finish(output,c);
+#ifdef LOCAL_SCORE_OFFSET
+        if (local_scores)
+            for (unsigned c = 0; c < 2; ++c)
+                save(output/("scores"+std::to_string(c)+".bin"), scores[c].result());
+#endif
         activity.finish(output/"activity.tsv", tick);
         if (sample.is_open()) {
             sample.close();

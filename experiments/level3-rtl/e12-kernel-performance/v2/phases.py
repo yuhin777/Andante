@@ -26,10 +26,17 @@ class Edge:
     counts: tuple
 
 
-def symbol_aliases(folder):
+def launch_order(mode):
+    # These controls use the Native launch protocol on either cluster.
+    if mode in ('idle', 'resident', 'resident_idle'):
+        return ORDERS['native']
+    return ORDERS[mode]
+
+
+def symbol_aliases(folder, archive_name='programs.tgz'):
     """sim.cpp keeps the last matching text symbol at a linked address."""
     aliases = {}
-    path = folder / 'programs.tgz'
+    path = folder / archive_name
     if path.exists():
         with tarfile.open(path, 'r:gz') as archive:
             for member in archive:
@@ -79,7 +86,7 @@ def read(path, aliases):
                 previous[launch, core] = edge
                 for label in aliases.get(launch, {}).get(token, [token]):
                     launches[launch][core][warp, label.removeprefix('csa_')].append(edge)
-    require(total and tuple(launches) == ORDERS[path.stem], f'Incomplete pair in {path}')
+    require(total and tuple(launches) == launch_order(path.stem), f'Incomplete pair in {path}')
     if joins:
         require(tuple(joins) == tuple(launches) and list(joins.values())[-1][2] == total,
                 f'Incomplete timing in {path}')

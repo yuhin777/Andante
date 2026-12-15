@@ -27,9 +27,15 @@
     add a1, a1, s11
     srli a1, a1, 2
     lane a2
+#if CSA_SMEM_SCORES
+    // The query and two key buffers end at 0x3200. Scores are dead before
+    // the first Main gather reuses offset 0x4000.
+    li a0, (0x08000000 + LOCAL_SCORE_OFFSET)
+#else
     slli t0, s11, SCORE_LOG2
     li a0, (ddr + SCORES)
     add a0, a0, t0
+#endif
 .endm
 
 _start:

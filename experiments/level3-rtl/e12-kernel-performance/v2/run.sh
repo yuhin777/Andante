@@ -19,6 +19,10 @@ case ${OB4_CORE_PS-5000} in
     5000|3333|2500|2000) ;;
     *) echo "OB4_CORE_PS must be 5000, 3333, 2500 or 2000" >&2; exit 2 ;;
 esac
+if [[ ${CSA_SCORES:-ddr} != ddr || ${CSA_HISTOGRAM:-scalar} != scalar ]]; then
+    echo "Use native_controls.sh after the DDR pair to measure SMEM scores" >&2
+    exit 2
+fi
 mkdir "$base"
 base=$(cd "$base" && pwd)
 export JOBS=${JOBS:-8} OB4_BUILD="$base/build"

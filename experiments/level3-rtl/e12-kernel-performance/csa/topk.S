@@ -1,3 +1,9 @@
+#if CSA_SMEM_SCORES && (!CSA_TOPK_12K || HISTORY != 24576 || LOCAL_SCORE_OFFSET != 0x4000)
+#error "Local scores need the 24 Ki CSA resident layout"
+#endif
+#if CSA_HIST4 && !CSA_SMEM_SCORES
+#error "Unrolled histogram needs disjoint local scores"
+#endif
 // Exact Top-512 or Top-2048 for one full OpenBPU4 warp. The caller fences global stores
 // before entry. a0 points to finite binary32 scores (128 B aligned and
 // allocated up to a whole TMA line), a1 = J, a2 = lane, a3 = SMEM ID list.
@@ -52,6 +58,68 @@
     xor   t0, t0, t2
     subw  t0, t0, t1
     .endm
+
+#if CSA_HIST4
+// Unroll only a resident histogram. Four source vectors are independent,
+// but successive keys of one lane may select the very same bin. Do all
+// histogram reads and writes in their original order. While reading a bin,
+// convert the next key using only registers. s8 is dead until .Lfound.
+    .macro count_ready key, next, off, first
+    .if \first
+    sw    \key, \off(s9)
+    srliw t1, \key, FirstShift
+    .else
+    and   t1, \key, s7
+    .endif
+    slli  t1, t1, 5
+    add   t1, t1, s1
+    lw    t3, 0(t1)
+    .if \first
+    .ifnb \next
+    sraiw t2, \next, 31
+    or    \key, t2, a4
+    xor   \next, \next, \key
+    subw  \next, \next, t2
+    .endif
+    addi  t3, t3, 1
+    .else
+    sltu  t2, s7, \key
+    xori  t2, t2, 1
+    .ifnb \next
+    xor   \next, \next, s5
+    srlw  \next, \next, s4
+    .endif
+    add   t3, t3, t2
+    .endif
+    sw    t3, 0(t1)
+    .endm
+
+    .macro count_four first
+    // s10 includes the same lane offset as s9. Leave 0..3 full vectors
+    // to the original code, including the masked final compacted vector.
+    addi  t6, s10, -96
+    bgeu  s9, t6, .Ltail\@
+.Lfour\@:
+    lw    t0, 0(s9)
+    lw    t4, 32(s9)
+    lw    t5, 64(s9)
+    lw    s8, 96(s9)
+    .if \first
+    key_from_raw
+    .else
+    xor   t0, t0, s5
+    srlw  t0, t0, s4
+    .endif
+    count_ready t0, t4,  0, \first
+    count_ready t4, t5, 32, \first
+    count_ready t5, s8, 64, \first
+    count_ready s8,   , 96, \first
+    addi  s9, s9, 128
+    bltu  s9, t6, .Lfour\@
+    bgeu  s9, s10, .Lcutoff
+.Ltail\@:
+    .endm
+#endif
 
 // Histogram layout is bin-major, with a private word per lane. Different
 // lanes always address different banks, even for an all-equal vector.
@@ -112,7 +180,11 @@
 csa_topk:
 #if CSA_TOPK_12K
     // The in-place compactor cannot coexist with a second input refill.
+#if CSA_SMEM_SCORES
+    li    t0, INDEX_KEYS(HISTORY)
+#else
     li    t0, TileWords
+#endif
     bltu  t0, a1, .Lreject
 #endif
     slli  a5, a2, 2
@@ -145,7 +217,13 @@ csa_topk:
     // s11 = 0 for raw DDR tiles, 1 for a cached row, 2 for compacted
     // keys and IDs. Digits run MSB first, either 9/8/8/7 or 8/8/8/8.
     li    s11, 0
+#if CSA_SMEM_SCORES
+    // Joined Native helpers stored raw scores in one local row. The first
+    // histogram converts them in place. Compaction still writes at offset 0.
+    mv    s0, a0
+#else
     li    s0, 0x08000000
+#endif
     add   s0, s0, a5
     li    s4, FirstShift
     li    s5, 0
@@ -178,6 +256,9 @@ csa_topk:
     bltu  t0, a1, .Lstream_first
     // A row fitting in one tile pays for conversion only once.
     li    s11, 1
+#if CSA_HIST4
+    count_four 1
+#endif
 .Lcache_first:
     first_digit 1
     bltu  s9, s10, .Lcache_first
@@ -188,6 +269,9 @@ csa_topk:
     j     .Lcount_next
 .Lrefine:
     beqz  s11, .Lstream_refine
+#if CSA_HIST4
+    count_four 0
+#endif
 .Lcached_refine:
     refine_digit 0
     bltu  s9, s10, .Lcached_refine
@@ -362,6 +446,7 @@ csa_topk:
     slli  t1, s2, 2
     add   s2, s2, t0
     bnez  s11, .Ltile_done
+#if !CSA_SMEM_SCORES
     add   t1, t1, a0
     addi  t2, t0, 31
     srli  t2, t2, 5
@@ -374,6 +459,7 @@ csa_topk:
     bnez  t6, .Lreject
     .insn r 0x5b, 5, 1, t6, zero, zero
     bnez  t6, .Lreject
+#endif
     andi  t0, t0, 7
     beqz  t0, .Ltile_done
     // Raw all-ones maps to rank 1. Ignore arbitrary bytes in TMA padding.

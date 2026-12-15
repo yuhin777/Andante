@@ -22,6 +22,24 @@ case ${CSA_SCHEDULE:-reference} in
     combined)  overlap=1; ahead=1; exp8=1 ;;
     *) echo "Unknown CSA_SCHEDULE" >&2; exit 2 ;;
 esac
+case ${CSA_SCORES:-ddr} in
+    ddr) local_scores=0 ;;
+    smem) local_scores=1
+        if ((history != 24576 || batches == 8)); then
+            echo "SMEM scores require the 24 Ki CSA H16 or H32 profile" >&2
+            exit 2
+        fi ;;
+    *) echo "Unknown CSA_SCORES" >&2; exit 2 ;;
+esac
+case ${CSA_HISTOGRAM:-scalar} in
+    scalar) hist4=0 ;;
+    unroll4) hist4=1
+        if ((!local_scores)); then
+            echo "Unrolled histogram requires SMEM scores" >&2
+            exit 2
+        fi ;;
+    *) echo "Unknown CSA_HISTOGRAM" >&2; exit 2 ;;
+esac
 flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles
        -DHISTORY="$history" -DHEAD_BATCHES="$batches" -DWORKERS=2 -I"$here"
        -DCSA_OVERLAP="$overlap" -DCSA_AHEAD="$ahead" -DCSA_EXP8="$exp8")
@@ -47,6 +65,7 @@ build_image() {
     if [[ $name == scan* ]]; then sources=("$here/scan.S"); fi
     mkdir -p "$dir"
     "${cc}gcc" "${flags[@]}" -DREQUEST="$request" -DNATIVE="$native" -DMIXED="$mixed" \
+        -DCSA_SMEM_SCORES="$((native * local_scores))" -DCSA_HIST4="$((native * hist4))" \
         -DCSA_TOPK_12K="$resident" -include "$here/layout.h" \
         -Wl,--build-id=none,--no-relax,-T,"$here/../csa/kernel.ld" \
         "${sources[@]}" -o "$dir/kernel.elf"

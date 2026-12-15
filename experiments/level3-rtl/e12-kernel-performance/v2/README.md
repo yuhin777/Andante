@@ -78,6 +78,45 @@ check. For a CPU-only witness build `fixture.cpp` with `-std=c++17 -O3
 -ffp-contract=off -DHISTORY=24576 -DHEAD_BATCHES=2 -DTIES=1 -DSINK_ONLY=1`
 and run `fixture selftest . 24576`.
 
+## Native controls for 24 Ki CSA
+
+A completed `combined` replay from the same checkout supplies both simulators,
+the input arena, oracle and unchanged Main. Use a new output directory for
+each control. Keep the original replay and build directories in place.
+
+```sh
+CSA_SCHEDULE=combined OB4_CORE_PS=3333 bash "$v2/run.sh" pair csa24
+bash "$v2/native_controls.sh" pair resident
+CSA_HISTOGRAM=unroll4 bash "$v2/native_controls.sh" pair unrolled
+```
+
+The ordinary pair always uses DDR scores and the scalar histogram.
+Each control replays the original Native program on the enabled cluster
+with no Folded launch (`idle`). It then runs the SMEM version on Native
+(`resident`) and on enabled hardware (`resident_idle`). All Native modes
+use the same two launches. [The reducer](native_controls.py) reads both
+evidence directories and checks the input hashes, schedule, Main, outputs,
+score bits and transfers. Enabled-idle cases require the enabled physical
+port and bank inventory with zero Folded traffic and execution.
+
+`CSA_SCORES=smem` is a Native assembly option for the 24 Ki H16 and H32
+diagnostics only. Each helper fences its SMEM stores before arriving on
+slot 12. The passive [score observer](local_scores.h) checks every word at
+the join, before the selector converts scores in place. The fixture still
+checks all DDR bytes, including the unused score area. Q and double-buffered
+K end at byte 0x3200. The 6,144 scores occupy [0x4000, 0xa000), before
+the histogram at 0xc000. At most 2,048 compacted ranks fit in [0, 0x2000).
+Their histogram ends at 0x4000 and their IDs replace the first histogram
+below the final list at 0xe000. Main reuses this scratch only after the
+list fence. Longer histories still use their original tiled selector.
+
+The optional `CSA_HISTOGRAM=unroll4` preloads four independent vectors
+and overlaps key conversion with a bin read. Each lane updates repeated
+bins in order. The original loop handles the last zero to three vectors.
+Build [the observer test](../../../../test/openbpu4_v2/kernel/check_local_scores.cpp)
+with a C++17 compiler to check packed addresses, partial writes, repeated
+writes and incomplete publication without running RTL.
+
 ## Experimental CSA schedules
 
 `CSA_SCHEDULE` selects an assembly schedule for all five CSA consumer images.

@@ -14,6 +14,8 @@
 #define ROW_STRIDE    65536
 #define LIST          0x0800e000
 #if HISTORY == 24576
+// Native producer scratch for an optional resident score row, before Main.
+#define LOCAL_SCORE_OFFSET 0x4000
 #define REQUEST_BYTES 0x1000000
 #define SCORES        0x100000
 #define SCORE_LOG2    16

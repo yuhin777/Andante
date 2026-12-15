@@ -12,7 +12,7 @@ import re
 import struct
 import tarfile
 
-from phases import ORDERS, read, require, symbol_aliases
+from phases import ORDERS, launch_order, read, require, symbol_aliases
 from taps import probes
 
 
@@ -49,10 +49,12 @@ def hashes(path):
     return result
 
 
-def check_streams(traces):
+def check_streams(traces, resident=False):
     # A pair of equally truncated manifests would otherwise compare equal.
     kinds = ("copies", "dots", "ids", "loads", "main", "maploads", "masses", "ranks")
     expected = {f"{name}{c}.bin" for name in kinds for c in (0, 1)} | {"output.bin"}
+    if resident:
+        expected.update(("scores0.bin", "scores1.bin"))
     require(set(traces) == expected, "raw stream manifest")
 
 
@@ -86,7 +88,7 @@ def parse(path, mode):
         elif kind == "TOTAL":
             require(total is None and name == mode, "ambiguous total")
             total, seconds = int(data[0]), float(data[1])
-    require(tuple(launches) == ORDERS[mode] and total, "wrong launch sequence or missing total")
+    require(tuple(launches) == launch_order(mode) and total, "wrong launch sequence or missing total")
     return launches, total, seconds, active
 
 
@@ -160,7 +162,7 @@ def inspect_toggle_file(path, total, folded, boundary):
     return dict(signals=len(count), bits=sum(count.values()), ones=ones, transitions=transitions)
 
 
-def check_activity(files, launches, total, active, mixed, full, rf=(8, 64)):
+def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *, idle=False):
     events, banks, addresses = defaultdict(dict), [], []
     for row in active:
         c = int(row["core"])
@@ -186,7 +188,7 @@ def check_activity(files, launches, total, active, mixed, full, rf=(8, 64)):
                     "asynchronous address changes")
             addresses.append(row)
     expected_ports = {(-1, "l2_return", 0, 4), (-1, "l2_payload", 0, 4)}
-    expected_ports.update((-1, "l2_tag", p, 9) for p in range(8 if mixed else 6))
+    expected_ports.update((-1, "l2_tag", p, 9) for p in range(8 if enabled else 6))
     for c in (0, 1):
         expected_ports.update([(c, "xf_rs1", 0, rf[0]), (c, "xf_rs2", 1, rf[0]),
                                (c, "f_rs3", 2, rf[0]), (c, "l1_tag", 0, 6)])
@@ -197,7 +199,7 @@ def check_activity(files, launches, total, active, mixed, full, rf=(8, 64)):
                         for b in lanes), f"{role} physical width")
     ports = {(int(a["core"]), a["role"], int(a["port"]), int(a["bits"])) for a in addresses}
     require(ports == expected_ports and len(ports) == len(addresses), "address port coverage")
-    require(len(banks) == (188 if mixed else 156), "missing bank")
+    require(len(banks) == (188 if enabled else 156), "missing bank")
     require(len({(x["core"], x["role"], x["bank"]) for x in banks}) == len(banks), "duplicate bank")
     e = events[-1]
     require(e["samples"] == total, "window length")
@@ -216,8 +218,14 @@ def check_activity(files, launches, total, active, mixed, full, rf=(8, 64)):
                 x["vec_wr_grants"] == x["vec_wr_acks"], "vector ownership or ACK")
         def access(role, field):
             return sum(b[field] for b in banks if b["core"] == c and b["role"] == role)
-        if mixed:
-            require(x["fold_start"] == x["fold_writer_join"] == 2 and
+        if enabled:
+            if idle:
+                require(not any(v for k, v in x.items() if k.startswith("fold_")),
+                        "unexpected Folded activity while idle")
+                require(not any(b["read"] or b["write"] for b in banks
+                                if b["core"] == c and b["role"].startswith("fold_")),
+                        "unexpected Folded bank access while idle")
+            require(x["fold_start"] == x["fold_writer_join"] == (0 if idle else 2) and
                     x["fold_writer_lines"] == x["fold_writer_retires"] ==
                     sum(l["cores"][c]["HART"]["fold_retire"] for l in launches.values()),
                     f"core {c} publication")
@@ -237,16 +245,16 @@ def check_activity(files, launches, total, active, mixed, full, rf=(8, 64)):
             require(access(role, "mask_bytes") == expected, role+" byte mask")
     boundary = "smem_same_row" in events[0]
     require(boundary or not full, "missing cluster activity probes")
-    per_core = (80 if mixed else 53) + int(boundary)*(3 if mixed else 2)
+    per_core = (80 if enabled else 53) + int(boundary)*(3 if enabled else 2)
     require({k: len(v) for k, v in events.items()} == {-1: 20, 0: per_core, 1: per_core},
             "event coverage")
     if boundary:
         for c in (0, 1):
             require(events[c]["smem_same_row"] == events[c]["tmem_same_row"] == 0,
                     "physical SMEM/TMEM conflict")
-            if mixed:
+            if enabled:
                 require(events[c]["fold_mask_same_row"] == 0, "Folded mask conflict")
-    bits = inspect_toggle_file(files/"activity.tsv.gz", total, mixed, boundary)
+    bits = inspect_toggle_file(files/"activity.tsv.gz", total, enabled, boundary)
     return dict(events=events, banks=banks, async_addresses=addresses, toggles=bits)
 
 
@@ -266,8 +274,8 @@ def check_schedule(main, table, schedule):
             [n for n in runs if n > 1] == expected, "CSA exponent schedule")
 
 
-def check_programs(folder, inputs, schedule=None):
-    with tarfile.open(folder/"programs.tgz", "r:gz") as archive:
+def check_programs(folder, inputs, schedule=None, archive_name="programs.tgz"):
+    with tarfile.open(folder/archive_name, "r:gz") as archive:
         images, mains = {}, set()
         for name in ("nativeA", "nativeB", "scanA", "scanB", "attendA", "attendB", "mixed"):
             image = archive.extractfile(name+"/code.bin").read()
@@ -345,11 +353,19 @@ def arm(folder, mode, history, batches):
     rf, ps = service(folder, mode)
     log = folder/(mode+".log")
     launches, total, seconds, active = parse(log, mode)
-    pcs, _, _ = read(log, symbol_aliases(folder))
+    resident = mode in ("resident", "resident_idle")
+    idle = mode in ("idle", "resident_idle")
+    if resident or idle:
+        require(history == 24576 and batches in (2, 4) and rf == (7, 32), "Native control profile")
+    archive_name = "resident-programs.tgz" if resident else "programs.tgz"
+    pcs, _, _ = read(log, symbol_aliases(folder, archive_name))
     mixed = mode == "mixed"
     first, last = (("mixed", "attendB") if mixed else ("nativeA", "nativeB"))
     checks = (folder/(mode+".check")).read_text().strip().splitlines()
     require(checks[-1].startswith("PASS ") and mode in checks[-1], mode+" correctness")
+    if resident or idle:
+        require(checks[-1].startswith(f"PASS {mode} {history} A+B rows=8 H=64 D=128 k=512 "),
+                "Native control checker mode")
     if history != 14336:
         require(f"Main={8*batches} " in checks[-1] and "checked_masses=1 checked_maploads=1" in checks[-1],
                 "missing required CSA probes")
@@ -359,6 +375,9 @@ def arm(folder, mode, history, batches):
         join, axi = launch["join"], launch["axi"]
         require(join["start"] == previous < join["done"] < join["status_end"], "join order")
         require(join["preload_bytes"] == 32768, "missing program bytes")
+        if idle:
+            require(not any(join[key] for key in ("idx0", "idx1", "fold0", "fold1")) and
+                    not (axi["concurrent0"] or axi["concurrent1"]), "unexpected index transfer while idle")
         previous = join["status_end"]
         launch["elapsed"] = previous - join["start"]
         for key in ("read_bytes", "write_bytes", "preload_bytes"):
@@ -380,7 +399,7 @@ def arm(folder, mode, history, batches):
     summary["physical_kv_visits"] = 8*(2048 if history == 14336 else 640*(batches//2))
     directory = folder/mode
     traces = hashes(directory/"samples.sha256")
-    check_streams(traces)
+    check_streams(traces, resident)
     result = dict(ticks=total, configuration=start, completed_A=launches[first]["join"]["status_end"],
                   completed_B=launches[last]["join"]["status_end"], totals=summary, launches=launches,
                   wall_seconds=seconds, checker=checks[-1], raw_sha256=traces)
@@ -391,8 +410,8 @@ def arm(folder, mode, history, batches):
             sum(l["cores"][c]["STATE"]["issue"] for l in launches.values()) /
             sum(l["run_cycles"] for l in launches.values()) for c in (0, 1)]
     if active:
-        result["activity"] = check_activity(directory, launches, total, active, mixed,
-                                            history == 90112, rf)
+        result["activity"] = check_activity(directory, launches, total, active, mixed or idle,
+                                            history == 90112 or resident or idle, rf, idle=idle)
     return result
 
 

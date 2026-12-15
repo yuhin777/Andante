@@ -232,7 +232,11 @@ csa_worker:
     expect t0, zero
     addi s0, s0, 1
     bne s0, s1, .Lnext
+#if CSA_SMEM_SCORES
+    checked 6, 1, zero, zero
+#else
     checked 7, 1, zero, zero
+#endif
     li t0, 12
     expect t0, zero
     .word 0x00e0007b

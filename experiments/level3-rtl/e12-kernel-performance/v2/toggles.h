@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Count synchronous bit transitions and dwell times without writing a
@@ -27,6 +28,11 @@ class ToggleWindow {
 public:
     void bind(Vtb_v2& d) {
 #include "tap_bind.inc"
+    }
+    const uint32_t* words(const std::string& name, unsigned width) const {
+        for (const auto& bus : buses)
+            if (bus.path == name && bus.width == width) return bus.words;
+        throw std::runtime_error("Missing activity probe " + name);
     }
     void sample(uint64_t tick) {
         if (tick != samples++) throw std::runtime_error("Activity sample gap");
