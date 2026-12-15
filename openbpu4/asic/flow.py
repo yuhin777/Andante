@@ -230,7 +230,8 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
     (dest / "map.ys").write_text(mapping(release))
     (dest / "files.f").write_text("+incdir+bound\n"+"\n".join(sources)+"\n")
     for name in ("flow.py", "memory.py", "bind.py", "interface.py", "technology.py", "graph.py",
-                 "receivers.py", "read.tcl", "timing.tcl", "constraints.tcl", "physical.tcl", "power.tcl"):
+                 "receivers.py", "repair.py", "repair_graph.py", "repair_checks.py",
+                 "read.tcl", "timing.tcl", "constraints.tcl", "physical.tcl", "power.tcl"):
         shutil.copyfile(HERE / name, dest / name)
     shutil.copytree(HERE / "neurosim", dest / "neurosim", ignore=shutil.ignore_patterns("__pycache__"))
     save(dest / "inputs.json", {str(p.relative_to(dest)): digest(p)
@@ -319,9 +320,11 @@ def ddr_coverage(path):
     data = path.read_text()
     sources = re.findall(r"^Startpoint: ddr_bytes_i\[(\d+)\] ", data, re.M)
     endpoints = re.findall(r"^Endpoint: (\S+)", data, re.M)
-    expected = {(bit, f"gen_core[{core}].core") for bit in range(64) for core in range(CACHE["NUM_CORES"])}
-    observed = {(int(bit), pin.split("/")[0]) for bit, pin in zip(sources, endpoints)}
-    if (observed != expected or len(sources) != len(endpoints)
+    scopes = {pin.rpartition("/")[0] for pin in endpoints}
+    expected = {(bit, scope) for bit in range(64) for scope in scopes}
+    observed = {(int(bit), pin.rpartition("/")[0]) for bit, pin in zip(sources, endpoints)}
+    if (len(scopes) != CACHE["NUM_CORES"] or "" in scopes or observed != expected
+            or len(sources) != len(expected) or len(sources) != len(endpoints)
             or len(set(endpoints)) != len(endpoints) or len(sources) != data.count("slack (")):
         raise ValueError(f"Incomplete DDR input paths in {path}")
     return set(zip(sources, endpoints))
@@ -351,6 +354,8 @@ def analyze(d, args):
         if not re.search(r"^saif\s+[1-9]\d*\s*$", (OUT / "coverage.rpt").read_text(), re.M):
             raise ValueError("No annotated SAIF pins. Discard this power report.")
         return
+    (OUT / "sta.json").unlink(missing_ok=True)
+    (OUT / "closure.json").unlink(missing_ok=True)
     run([STA, "-no_init", "-exit", "timing.tcl"], OUT / "sta.log", env)
     receivers = None
     for mode in ("max", "min"):
@@ -363,6 +368,8 @@ def analyze(d, args):
                     raise ValueError("DDR receiver coverage differs across paths")
                 receivers = seen
     if receivers:
+        from repair import receipt
+        save(OUT / "sta.json", receipt(OUT))
         print("DDR input-to-register paths per edge and mode:", len(receivers))
 
 
@@ -381,6 +388,11 @@ def main():
     a.add_argument("--raw", action="store_true", help="Omit both charged buffer passes")
     for name in ("verify", "map", "sta", "run", "physical"):
         cmd.add_parser(name)
+    a = cmd.add_parser("close", help="Repair a buffered cluster in a new directory and repeat STA")
+    a.add_argument("dest", type=Path)
+    a.add_argument("--prepare-only", action="store_true", help="Defer STA to check-closure")
+    a.add_argument("--receipt-sha256", help="Trusted digest for a pre-receipt STA archive")
+    cmd.add_parser("check-closure", help="Run STA and qualify the prepared graph")
     a = cmd.add_parser("power")
     a.add_argument("saif", type=Path)
     a.add_argument("scope")
@@ -393,6 +405,19 @@ def main():
     d = verify()
     if args.command == "verify":
         print(d["target"], d["arm"], digest(Path("inputs.json")))
+        return
+    if args.command in ("close", "check-closure"):
+        from repair import prepare, qualify
+        if args.command == "close":
+            prepare(d, args.dest, args.receipt_sha256)
+            if args.prepare_only:
+                return
+            os.chdir(args.dest)
+            d = verify()
+        if not (OUT / "repair.json").exists():
+            raise ValueError("Expected a prepared repair")
+        analyze(d, args)
+        qualify(d)
         return
     if args.command in ("map", "run"):
         synthesize(d)
