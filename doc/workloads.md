@@ -2,9 +2,9 @@
 
 The original five cached-prefill workloads share numerical and consumer rules across Andante architectures. Match the workload size within each comparison. For each workload, compare native and offloaded execution on the same inputs and MXFP4 index profile. The comparison uses signed FP32 head weights and the same ordered MXFP4 scorer in both paths. GLM, Kimi and Mistral also have published FP8 index paths for separate precision comparisons.
 
-[Andante-SM120](andante-sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for the five shared workloads and two SM120 extensions. GLM and DeepSeek use Top-512. The other profiles use Top-2048.
+[Andante-SM120](sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for the five shared workloads and two SM120 extensions. GLM and DeepSeek use Top-512. The other profiles use Top-2048.
 
-The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](andante-openbpu4/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 E12 protocol](andante-openbpu4/experiments.md) selects partial-head diagnostics and a separate full-head comparison. Its BF16 diagnostic reuses the dots3 numerical contract below. Only full-head runs can count completed rows.
+The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](openbpu4/folded/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 E12 protocol](openbpu4/folded/experiments.md) selects partial-head diagnostics and a separate full-head comparison. Its BF16 diagnostic reuses the dots3 numerical contract below. Only full-head runs can count completed rows.
 
 ## Cached prefill
 
@@ -53,7 +53,7 @@ Use the same checkpoint layer with indexer type `full` on both paths. Its sparse
 
 ### CSA page layout
 
-The [CSA operator](../experiments/level1-rtx5090/shared-baseline/batch.py) uses separate page tables for local positions and compressed IDs. Skip padding before lookup. In the corresponding table, index `i` selects physical page `page[i // 64]` and slot `x = i % 64`. Each page contains 64 contiguous 576 B payloads followed by 64 eight-byte footers. Byte offsets below are relative to the page base.
+The [CSA operator](../sm120/kernels/csa/batch.py) uses separate page tables for local positions and compressed IDs. Skip padding before lookup. In the corresponding table, index `i` selects physical page `page[i // 64]` and slot `x = i % 64`. Each page contains 64 contiguous 576 B payloads followed by 64 eight-byte footers. Byte offsets below are relative to the page base.
 
 | Offset | Bytes | Contents |
 | --- | ---: | --- |
@@ -65,13 +65,13 @@ The same 512 components supply both K and V. Both execution paths use this layou
 
 ### CSA consumer arithmetic
 
-The matched SM120 consumer processes 64 attention heads in two passes of 32. In each pass visit the local window first, then the compressed list, as separate sequences of 64-entry tiles. Skip empty lists and mask absent lanes before lookup. Compute [one softmax per head](../experiments/level1-rtx5090/shared-baseline/reference.py#L315-L334) across both lists with logits `QKᵀ/√512`. Include the sink once in the denominator. It contributes no value to the numerator.
+The matched SM120 consumer processes 64 attention heads in two passes of 32. In each pass visit the local window first, then the compressed list, as separate sequences of 64-entry tiles. Skip empty lists and mask absent lanes before lookup. Compute [one softmax per head](../sm120/kernels/csa/reference.py#L315-L334) across both lists with logits `QKᵀ/√512`. Include the sink once in the denominator. It contributes no value to the numerator.
 
 Use dequantized BF16 keys for QK. For the weighted value product, use tile-local FP8 weights and FP8 values for the first 448 components and BF16 arithmetic for the rotary 64. Match the [pinned consumer](https://github.com/flashinfer-ai/flashinfer/blob/4f3c43cf9029a5028fb0b8e039e91f75b44d6fee/include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh) for scaling, masking, rounding and the `−1e30f` floor on the running base-2 maximum. Return BF16 output and FP32 base-2 log-sum-exp (LSE) including the sink. If every valid token weight underflows to zero, return zero output and the sink logit converted to base two.
 
 ## Ranking and output format
 
-For all matched MXFP4 profiles use two dependent native SM120 K64 operations per D128 dot and the [ordered FP32 weighted-ReLU reduction](andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue). Normalize signed zero to +0. Rank by descending finite FP32 score, then by descending logical ID. Return the retained IDs in ascending order. A row with exclusive bound V has exactly `min(k,V)` valid signed 32-bit IDs, followed by `−1` through slot k−1. Zero is a valid ID. The [runtime](andante-sm120/programming-model.md#from-ready-tiles-to-native-attention) derives the 32-bit count and performs mapping and expansion after selection.
+For all matched MXFP4 profiles use two dependent native SM120 K64 operations per D128 dot and the [ordered FP32 weighted-ReLU reduction](sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue). Normalize signed zero to +0. Rank by descending finite FP32 score, then by descending logical ID. Return the retained IDs in ascending order. A row with exclusive bound V has exactly `min(k,V)` valid signed 32-bit IDs, followed by `−1` through slot k−1. Zero is a valid ID. The [runtime](sm120/programming-model.md#from-ready-tiles-to-native-attention) derives the 32-bit count and performs mapping and expansion after selection.
 
 Check the raw score bits, exact ID sequence, padding and mapped entries before comparing throughput. Pin the same native attention implementation, arithmetic, list order and output contract on both paths. Verify all attention heads and required log-sum-exp values against the matched consumer. Report alternative reduction orders, precisions and their error criteria separately.
 

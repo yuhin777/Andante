@@ -1,8 +1,8 @@
 # E10. Functional verification
 
-**Functional suites.** Use the [folded RTL benches](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/v2/README.md) records complete launch and stage intervals separately.
+**Functional suites.** Use the [folded RTL benches](../../../doc/openbpu4/folded/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/README.md) records complete launch and stage intervals separately.
 
-Keep representative workloads, suite selections, and correctness reports here. Add reusable module benches and kernel replay checks to the existing [verification tree](../../../test/README.md).
+Keep representative workloads, suite selections, and correctness reports here. Add reusable module benches and kernel replay checks to the existing [verification tree](../../../openbpu4/test/components.md).
 
 Record input and reference revisions, selection rules, output tolerances, and the first failing event or the checks passed. Identify which design/shape pairs are ready for E12 timing.
 

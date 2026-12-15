@@ -2,7 +2,7 @@
 
 ## Description
 
-Owns the core-private `64 KiB` Tensor Memory (`TMEM`) array (`32 rows × 512 cols × 32 bits`, organized as `4` row groups of `8 × 512` cells) implemented as a single `16`-bank × `256`-word × `128`-bit `1R1W` [banked SRAM](../../../allegro/rtl_specs/base/blackwell_banked_sram.md) partitioned into two bank groups of eight banks. Arbitrates four per-bank read clients in strict priority (`tc_c_rd > tc_scale_rd > tc_a_rd > win_rd`) and two per-bank write clients in strict priority (`tc_d_wr > win_wr`), enforces per-bank same-word read deferral without a combinational path from reads to write grants, aligns pipeline timing to `L_rd = 3` and `L_ACK = 3`, and owns the authoritative `2,048`-bit `valid_q[3:0][511:0]` column validity bitmap.
+Owns the core-private `64 KiB` Tensor Memory (`TMEM`) array (`32 rows × 512 cols × 32 bits`, organized as `4` row groups of `8 × 512` cells) implemented as a single `16`-bank × `256`-word × `128`-bit `1R1W` [banked SRAM](../../allegro/rtl_specs/base/blackwell_banked_sram.md) partitioned into two bank groups of eight banks. Arbitrates four per-bank read clients in strict priority (`tc_c_rd > tc_scale_rd > tc_a_rd > win_rd`) and two per-bank write clients in strict priority (`tc_d_wr > win_wr`), enforces per-bank same-word read deferral without a combinational path from reads to write grants, aligns pipeline timing to `L_rd = 3` and `L_ACK = 3`, and owns the authoritative `2,048`-bit `valid_q[3:0][511:0]` column validity bitmap.
 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
 | --- | --- | --- | --- | --- |
@@ -155,4 +155,4 @@ end
 
 | Submodule | Instances | Connections and parent control |
 | --- | --- | --- |
-| [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked_sram.md) | 1 | Parameterized as `BANKS = 16`, `DEPTH = 256`, `WORD_W = 128` (`64 KiB` total). Driven by registered per-bank `bank_rd_en_q`/`bank_rd_addr_q` and `bank_wr_en_q`/`bank_wr_addr_q`/`bank_wr_data_q`/`bank_wr_mask_q`. |
+| [blackwell_banked_sram](../../allegro/rtl_specs/base/blackwell_banked_sram.md) | 1 | Parameterized as `BANKS = 16`, `DEPTH = 256`, `WORD_W = 128` (`64 KiB` total). Driven by registered per-bank `bank_rd_en_q`/`bank_rd_addr_q` and `bank_wr_en_q`/`bank_wr_addr_q`/`bank_wr_data_q`/`bank_wr_mask_q`. |

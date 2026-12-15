@@ -10,7 +10,7 @@ import re
 from statistics import median
 
 
-# Pinned by shared-baseline/reference.py. Keep this checker free of CUDA imports.
+# Pinned by sm120/kernels/csa/reference.py. Keep this checker free of CUDA imports.
 REVISION = "4f3c43cf9029a5028fb0b8e039e91f75b44d6fee"
 SOURCES = {
     "dsa_indexer.py": "f84b94b53b0a10c773bb9fd2a747e9e86f2d127293c21e5517770c0cbaa5628a",

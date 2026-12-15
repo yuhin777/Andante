@@ -1,0 +1,29 @@
+"""Check both packaged designs, including the absence of optional instances."""
+from collections import Counter
+from sys import argv
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "core"))
+from check_pe import cells
+
+expected = Counter(
+    openbpu4_simt_core=2,
+    openbpu4_tc_dot_array=2,
+    blackwell_f16tf32_dot=4,
+    blackwell_fp4_dot=4,
+)
+folded = int(argv[2])
+if folded:
+    expected.update(
+        openbpu4_fold_ctrl=2, openbpu4_fold_engine=2,
+        openbpu4_fold_score=2, openbpu4_fold_score_slice=8,
+        openbpu4_fold_score_k64=4, openbpu4_fold_select=2, openbpu4_fold_fetch=2,
+    )
+actual = Counter()
+for _, name in cells(argv[1]):
+    if name in expected or name.startswith(("openbpu4_idx_", "openbpu4_fold_")):
+        actual[name] += 1
+if actual != expected:
+    raise ValueError(f"missing {expected - actual}, excess {actual - expected}")
+print("PASS XRT structural check", folded, dict(actual))

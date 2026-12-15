@@ -36,7 +36,7 @@ bash "$C/run.sh" "$R/build" "$R/modules" "$CAP" "$R/joined" 2
 bash "$C/waves.sh" "$R/build" "$R/apps/attention_sim" "$HOLDOUT" "$R/waves"
 ```
 
-The resident driver accepts an even query prefix from 2 to 1,024. It preserves
+The resident driver uses the [shared SM120 launchers](../../../../../sm120/kernels/csa/). It accepts an even query prefix from 2 to 1,024. It preserves
 the prepared operand extents, causal origin, page tables, pools and device
 code. The host limits the row count and CTA grids. The default two-row
 case exercises one complete query block. The observer records the first

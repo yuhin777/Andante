@@ -2,7 +2,7 @@
 
 ## Description
 
-Owns the core-private `64 KiB` (`32 banks × 512 words × 32 bits`) unified Banked Shared Memory (`SMEM`) mapped to `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)`, backed by one `32`-bank `1R1W` [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked_sram.md). Serves one `1024-bit` (`128 B`) aligned full-line Tensor Core operand read port (`tc_smem_rd`), one `1024-bit` (`128 B`) aligned full-line TMA write port (`tma_smem_wr`), and one `8`-lane RV64 `LSU` port (`sb`/`sh`/`sw`/`sd`, up to `64 B/cycle`). Arbitrates bank contention in strict priority order **`TC > TMA > LSU`**, supports concurrent `1R + 1W` operation across distinct rows (`128 B/cyc` read + `128 B/cyc` write), enforces same-word write-priority/read-deferral between `TMA_WR` and `LSU_RD` (`read_addr != write_addr`), replays bank-conflicting `LSU` lanes in ascending lane order (`0..7`), and exports `smem_lsu_wr_drained_o` for `FENCE.ASYNC.SMEM`. See [OpenBPU4 microarchitecture](../../proposal.md#banked-smem-and-memory-spaces).
+Owns the core-private `64 KiB` (`32 banks × 512 words × 32 bits`) unified Banked Shared Memory (`SMEM`) mapped to `[0x0000_0000_0800_0000, 0x0000_0000_0801_0000)`, backed by one `32`-bank `1R1W` [blackwell_banked_sram](../../allegro/rtl_specs/base/blackwell_banked_sram.md). Serves one `1024-bit` (`128 B`) aligned full-line Tensor Core operand read port (`tc_smem_rd`), one `1024-bit` (`128 B`) aligned full-line TMA write port (`tma_smem_wr`), and one `8`-lane RV64 `LSU` port (`sb`/`sh`/`sw`/`sd`, up to `64 B/cycle`). Arbitrates bank contention in strict priority order **`TC > TMA > LSU`**, supports concurrent `1R + 1W` operation across distinct rows (`128 B/cyc` read + `128 B/cyc` write), enforces same-word write-priority/read-deferral between `TMA_WR` and `LSU_RD` (`read_addr != write_addr`), replays bank-conflicting `LSU` lanes in ascending lane order (`0..7`), and exports `smem_lsu_wr_drained_o` for `FENCE.ASYNC.SMEM`. See [OpenBPU4 microarchitecture](../../proposal.md#banked-smem-and-memory-spaces).
 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
 | --- | --- | --- | --- | --- |
@@ -78,7 +78,7 @@ For any 16-bit SMEM byte offset `off[15:0]` (`0..65,535`):
 
 ### Strict `TC > TMA > LSU` priority, same-word deferral, and replay
 
-Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked_sram.md) provides `1R + 1W` ports per bank (`read_enable[31:0]`, `write_enable[31:0]`) and requires `read_addr[b] != write_addr[b]` whenever both `read_enable[b]` and `write_enable[b]` assert on the same rising edge, `openbpu4_smem_fabric` resolves all contenders combinationally at grant edge `g` before sampling `blackwell_banked_sram` on edge `g`:
+Because [blackwell_banked_sram](../../allegro/rtl_specs/base/blackwell_banked_sram.md) provides `1R + 1W` ports per bank (`read_enable[31:0]`, `write_enable[31:0]`) and requires `read_addr[b] != write_addr[b]` whenever both `read_enable[b]` and `write_enable[b]` assert on the same rising edge, `openbpu4_smem_fabric` resolves all contenders combinationally at grant edge `g` before sampling `blackwell_banked_sram` on edge `g`:
 
 1. **Strict priority and `1R + 1W` concurrency (`TC > TMA > LSU`):**
    - **Priority 0 (`TC_RD`):** Whenever `tc_smem_rd_req.valid` is asserted (and the `1`-cycle output register `tc_rsp_q` is ready, guaranteed since `tc_smem_rd_rsp_ready == 1'b1`), `TC_RD` unconditionally wins the read ports across all `32` banks at `tc_row = tc_smem_rd_req.line` (`tc_smem_rd_req_ready = 1'b1`).
@@ -131,4 +131,4 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
 
 | Submodule | Instances | Connections and parent control |
 | --- | ---: | --- |
-| [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked_sram.md) | `1` | Parameterized as `BANKS = 32`, `DEPTH = 512`, `WORD_W = 32` (`64 KiB`; `32 × RAMB18E2` = `16 RAMB36` on U250). Parent drives `read_enable`/`read_addr` and `write_enable`/`write_addr`/`write_data`/`write_byte_mask` directly on grant edge `g`. |
+| [blackwell_banked_sram](../../allegro/rtl_specs/base/blackwell_banked_sram.md) | `1` | Parameterized as `BANKS = 32`, `DEPTH = 512`, `WORD_W = 32` (`64 KiB`; `32 × RAMB18E2` = `16 RAMB36` on U250). Parent drives `read_enable`/`read_addr` and `write_enable`/`write_addr`/`write_data`/`write_byte_mask` directly on grant edge `g`. |

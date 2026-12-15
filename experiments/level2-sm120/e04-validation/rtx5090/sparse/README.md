@@ -15,7 +15,7 @@ git -C "$FI" submodule update --init --recursive
 bash "$SHARED/build.sh" "$FI" "$APPS"
 ```
 
-CUDA 13.2 derives file-local device symbol names from a logical source pathname. The build passes the original spelling to the CUDA front end as metadata and reads `attention.cu` from this checkout. The build fails if any image lacks the registered raw PTX or CUBIN. It records the extracted file hashes in `device-images.txt` and the complete host file hashes in `launchers.sha256`. For an exact repetition, use the original object to relink the launchers in a fresh directory, or use copies of the frozen binaries. Set `OBJECT` to the archived production `attention.o`. This mode verifies its registered SHA-256 before linking and needs only the CUDA toolkit. Check the historical image hashes and the complete host binary hashes separately.
+CUDA 13.2 derives file-local device symbol names from a logical source pathname. The build passes the original spelling to the CUDA front end as metadata and reads the [shared launcher](../../../../../sm120/kernels/csa/attention.cu) from this checkout. The build fails if any image lacks the registered raw PTX or CUBIN. It records the extracted file hashes in `device-images.txt` and the complete host file hashes in `launchers.sha256`. For an exact repetition, use the original object to relink the launchers in a fresh directory, or use copies of the frozen binaries. Set `OBJECT` to the archived production `attention.o`. This mode verifies its registered SHA-256 before linking and needs only the CUDA toolkit. Check the historical image hashes and the complete host binary hashes separately.
 
 ```bash
 bash "$SHARED/build.sh" --object "$OBJECT" "$FROZEN_APPS"

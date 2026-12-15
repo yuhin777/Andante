@@ -1,0 +1,31 @@
+{
+  "repository": "https://github.com/neurosim/NeuroSim",
+  "commit": "38eedf926fc1a712df3627f36bb82b097ba6b9cb",
+  "subdir": "Inference_pytorch/NeuroSIM",
+  "sha256": {
+    "Buffer.cpp": "e7cb53104d551a8ebaf6c38635a7b2b843357d4698c3d652838905bd7adec282",
+    "Buffer.h": "66081681744a5935bfaacf204727aac5559b7248a9f7afda9f579c88da43628c",
+    "DFF.cpp": "5e4dcaf9030499930708af83723ffe2bcbbf1e70df1852dbb1ee1199497d9f06",
+    "DFF.h": "8a9ff4eb471bd557c0065fbda0ce2c4ac7ce5b087e2fcbcd7ea780f673720d50",
+    "FunctionUnit.cpp": "9366cd00a6ea8597326335c7458264621a4cd60251656cdc0e7e1c474a177d20",
+    "FunctionUnit.h": "25fa46998097b9ccb94fec69a8f5f71f05c01dcb8020dd8f16abe6411de1977f",
+    "InputParameter.h": "9541ee61516fcc60d746fdd3cd360919bcad862cbe6fecd06da8b30828414e6f",
+    "MemCell.h": "69ebde5371f9d151d1b3c22936502f8ccaf90cfa4f3802302106440c780ec55b",
+    "Param.cpp": "410ab94046fee81fba3bf5893cd49f3c8b8e0b2286a3a28e1c4228edd31999c2",
+    "Param.h": "45e72a5b4c8e2789946dc9d8847e387c0fd7523bff0c40164e9448f4e094f545",
+    "Precharger.cpp": "bd9d44f4ee24a47bc48b616afbf5d00d6c26bd593248c7832aab977910446359",
+    "Precharger.h": "7ad470a2fa6c41cb771424326e5d318152ce0c237c5c086c40d67498425c533c",
+    "RowDecoder.cpp": "b98d57c1f99bc15dc6aa4d66d5f3b2821b22432a58a14b87903f1fd9909596a8",
+    "RowDecoder.h": "d676867d93b6b55158822401ce403467abeee702abcca879ad508351b6091995",
+    "SRAMWriteDriver.cpp": "b0b0eb925b3c7a511e689aaf17017fed2ef133253b9a40480217c05a218e5520",
+    "SRAMWriteDriver.h": "7cd8b63935e75c7bb26e2b78d18f1150c1cc9ff55c9b017e6ace8ff99e2b2be3",
+    "SenseAmp.cpp": "55a9a73340f21c20af176dafdc2354e7e36dad99bd9ef52e23af865aedcad24b",
+    "SenseAmp.h": "cf4151bf0ba6b3217b8f61a427022d17b1851c68088f6e5909aa586671702f58",
+    "Technology.cpp": "971238a4572d8d76da22cf867a0e5789cdc1fbb9f1651a7a14ab8c77861e5f34",
+    "Technology.h": "7bbfdde9f4f0868da2f23fd942c1361ba048fbb5f7696e710a833088b6a49a7a",
+    "constant.h": "266a9dc383647356671190302b84f91869c7fa68949ebe94a343de9f3d4d4d28",
+    "formula.cpp": "177367eef79c7670cbaea72316c9406c08d1d594b2c9153a5988fc1a5169257f",
+    "formula.h": "987af6076b65598d15039d098fd1b98923797baa3f50b380e116f33a7b93d0fa",
+    "typedef.h": "f8fff200aa09affc38738dfce866ff059b4a4b17dea2ea39e0541cd345a10b4b"
+  }
+}

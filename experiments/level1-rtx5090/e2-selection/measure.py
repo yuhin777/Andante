@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=13)
     opt = parser.parse_args()
     sys.path.insert(0, str(opt.e1.resolve()))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
     from batch import Batch, digest
     from sweep import SEED
 

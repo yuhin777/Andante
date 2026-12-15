@@ -3,7 +3,7 @@
 import unittest
 
 from ceiling import CASES, LENGTHS, REFERENCE_PROFILES, point, post_run_sm_mhz, validate
-from model.sm120.prefill import Board
+from sm120.model.prefill import Board
 
 
 class TestClock(unittest.TestCase):

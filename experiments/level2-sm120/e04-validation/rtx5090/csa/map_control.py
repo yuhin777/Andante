@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     sys.path.insert(0, str(args.baseline.resolve()))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "sm120/kernels/csa"))
     from batch import Batch
     import reference
     from sweep import measure, memory_phase, save

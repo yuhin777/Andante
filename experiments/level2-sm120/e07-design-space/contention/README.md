@@ -39,10 +39,10 @@ sel="$e7/sram-cim"
 exp="$e7/contention"
 mkdir "$RUN"
 export IMPACT_ENGINE="$RUN/e7-impact"
-make -C model/sm120/runtime -j2 test
+make -C sm120/model/runtime -j2 test
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -I. "$exp/service.cpp" -o "$IMPACT_ENGINE"
 python3 -B "$exp/test_impact.py" -v
-python3 -B -m unittest discover -s model/sm120/tests -t . -v
+python3 -B -m unittest discover -s sm120/test -t . -v
 python3 -B -m unittest discover -s "$sel" -v
 python3 -B "$sel/compare.py" --inputs "$INPUTS" --replay "$REPLAY" \
     --save-schedule "$RUN/selected.csv"
@@ -57,11 +57,11 @@ python3 -B "$exp/impact.py" --inputs "$INPUTS" --scores "$REPLAY/scores.bin" \
 
 ## What changes
 
-The [v4 scheduler](../../../../model/sm120/runtime/prefill.hpp) owns all queues,
+The [v4 scheduler](../../../../sm120/model/runtime/prefill.hpp) owns all queues,
 admission decisions and wall-clock publication and join events. Its default
 policy still runs preparation, scan bodies and attention on a common virtual
 clock. The [experimental policy](service.cpp) changes progress between events.
-It splits the same tile body at the [actual group stops](../../../../model/sm120/frontend/prefill.py).
+It splits the same tile body at the [actual group stops](../../../../sm120/model/frontend/prefill.py).
 Startup and selector pauses use one clock, useful K frames another, and native
 work a third. All clocks retain the v4 byte offers per unit of work. A producer
 may overlap another request's grid. Its own grid must wait for every writer.
@@ -118,7 +118,7 @@ sequential 32-head calls with layout copies. At one CTA per SM, three separate
 grids would have three partial waves. The equivalent grid has only one.
 Keep the measured aggregate duration, including those copies, exactly once.
 The traffic proxy omits separate copy traffic. Neither the Kimi dispatch nor
-ERNIE's two-dimensional grid establishes the [proposed adjacent head groups](../../../../doc/andante-sm120/programming-model.md#from-ready-tiles-to-native-attention)
+ERNIE's two-dimensional grid establishes the [proposed adjacent head groups](../../../../doc/sm120/programming-model.md#from-ready-tiles-to-native-attention)
 or their KV reuse. Report the [cold, all-pass and clock controls](../README.md#scheduling-and-traffic-assumptions)
 alongside C and D. Both sensitivities retain nominal locality and exclude
 additional stalls during preparation or isolated K service.

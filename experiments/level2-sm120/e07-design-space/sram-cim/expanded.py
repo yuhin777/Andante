@@ -9,8 +9,8 @@ import sys
 
 import ceiling
 from compare import BATCH, compare_cell
-from model.sm120.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces
-from model.sm120.prefill import Board, ROWS, tiles
+from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces
+from sm120.model.prefill import Board, ROWS, tiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contention"))
 

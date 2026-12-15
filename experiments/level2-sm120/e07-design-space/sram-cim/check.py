@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from ceiling import frontiers, group_counts
-from model.sm120.frontend.prefill import CIM_PROFILES, TAIL, service
+from sm120.model.frontend.prefill import CIM_PROFILES, TAIL, service
 
 
 def check_run(root):

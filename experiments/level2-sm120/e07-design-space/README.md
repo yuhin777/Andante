@@ -1,6 +1,6 @@
 # E7. SM120 design-space exploration
 
-Use the [SRAM-CIM model](../../../model/) for all E7 runs. Start with the
+Use the [SRAM-CIM model](../../../sm120/) for all E7 runs. Start with the
 [selected 512 Ki comparison](#selected-512-ki-comparison) to reproduce the
 three-profile comparison, or use the [full study](#request-throughput) for
 the original five profiles. The [seven-profile comparison](sram-cim/expanded.md)
@@ -11,7 +11,7 @@ source revision and assumptions with the [local run](../../run-record.md).
 
 ## Digital SRAM-CIM
 
-[Andante-SM120](../../../doc/andante-sm120/README.md) computes MXFP4 products and signed group sums in query SRAM on every SM. A second SRAM-CIM partitions 32 candidates per access and counts live rank bits for exact Top-k on all cached-prefill workloads. A row reaching k+480 stops new launches of 16-key groups. In-flight results continue through the scorer. The amount of work depends on the stream of scores. This study connects the [arithmetic and selection contracts](../../../doc/andante-sm120/datapath.md) to the [throughput model](../../../doc/andante-sm120/sram-cim-ppa.md) using exact merge lengths at group boundaries.
+[Andante-SM120](../../../doc/sm120/README.md) computes MXFP4 products and signed group sums in query SRAM on every SM. A second SRAM-CIM partitions 32 candidates per access and counts live rank bits for exact Top-k on all cached-prefill workloads. A row reaching k+480 stops new launches of 16-key groups. In-flight results continue through the scorer. The amount of work depends on the stream of scores. This study connects the [arithmetic and selection contracts](../../../doc/sm120/datapath.md) to the [throughput model](../../../doc/sm120/sram-cim-ppa.md) using exact merge lengths at group boundaries.
 
 Run from the checkout root with Python 3.10+, Verilator 5, Make and a C++17 compiler. Use a fresh local result directory in `RUN`. The native arithmetic check requires a CUDA toolkit and an SM120a GPU.
 
@@ -63,17 +63,17 @@ Set `E5` to the audited [operator confirmation](../e05-operator/prefill/native/p
 ```sh
 PYTHONPATH=. python3 -B "$sel/test_ceiling.py"
 PYTHONPATH=. python3 -B "$sel/ceiling.py" --collect "$E5" --out "$RUN/services.json"
-make -C model/sm120/runtime -j2 test
-python3 -B -m unittest discover -s model/sm120/tests -t . -v
+make -C sm120/model/runtime -j2 test
+python3 -B -m unittest discover -s sm120/test -t . -v
 PYTHONPATH=. python3 -B "$sel/ceiling.py" --inputs "$RUN/services.json" \
     --replay "$RUN/replay" --out "$RUN/schedule.csv"
 ```
 
 The full schedule contains 450 rows across five profiles, three lengths, three offsets and ten cases. Use the measured steady native policy at the recorded batch. Use single-request medians for preparation, conversion and the attention consumer. Keep all three input offsets at each length. The [driver](sram-cim/ceiling.py) repeats one native-checked set of eight synthetic queries across 128 tiles, applying the exact per-row bound at each position. The three native offsets share the same selector trace. The score sample is independent of the E5 hidden rows. Compare paired ratios before aggregating offsets.
 
-The [v4 scheduler](../../../model/sm120/runtime/) requires a positive `join_cycles` delay for every request. Use 170 producers and one pack of 128 tiles per request. Each producer becomes free after its own ID writes retire. The last writer starts a single request completion event. A native grid begins only after that event and main inputs are ready. Permit refill from a second prepared request during the first request's scans and join. Native preparation and attention serialize with each other. Recycle a request after its final consumer retires. The [functional reference](../../../model/sm120/frontend/dma.py) covers cancellation and failure while the throughput model assumes success.
+The [v4 scheduler](../../../sm120/model/runtime/) requires a positive `join_cycles` delay for every request. Use 170 producers and one pack of 128 tiles per request. Each producer becomes free after its own ID writes retire. The last writer starts a single request completion event. A native grid begins only after that event and main inputs are ready. Permit refill from a second prepared request during the first request's scans and join. Native preparation and attention serialize with each other. Recycle a request after its final consumer retires. The [functional reference](../../../sm120/model/frontend/dma.py) covers cancellation and failure while the throughput model assumes success.
 
-The [group replay](../../../model/sm120/frontend/prefill.py) samples one continuous prefix per profile up to the last group of each tile. The five mappings place all per-row tails within that group. Each earlier pause counts every row at or above the watermark after the pipeline drains. Capture the final residuals separately for each frontier. The driver rejects extra DMA gaps that could move a crossing ahead of launch. Such points require replay at the delayed issue times.
+The [group replay](../../../sm120/model/frontend/prefill.py) samples one continuous prefix per profile up to the last group of each tile. The five mappings place all per-row tails within that group. Each earlier pause counts every row at or above the watermark after the pipeline drains. Capture the final residuals separately for each frontier. The driver rejects extra DMA gaps that could move a crossing ahead of launch. Such points require replay at the delayed issue times.
 
 ### Scheduling and traffic assumptions
 
@@ -83,7 +83,7 @@ Keep `board.mhz` as the time base for calibrated delays. Convert launch, L2 and 
 
 All cases use four warm and 32 measured populations. Reserve 136 sector credits. Model direct writes into four slots, four load edges per key, a 48-edge scorer tail per stop or end, one command and eight row checks, all actual merges and ID export. With latency L in local clocks, reserve L for the last data acknowledgement and L+1 once per request for launch completion. Launch bookkeeping uses reserved service. It generates no separate tile status traffic. Add a 32 µs submission and bookkeeping budget after taking the resource floors. Report the modeled interval alongside serialized execution and the case with preparation outside the overlap window.
 
-Count every [logical traffic offer](../../../model/sm120/prefill.py) on L2. Include GLM expansion and tail, separate windows, head passes and CSA LSE. Offer preparation traffic at half the reference external rate over the reference setup duration. Charge all bytes externally except for two locality assumptions. On ERNIE, Kimi and Mistral 37.5% of index-key bytes reach DRAM. On ERNIE and Kimi 40% of main KV visits reach DRAM. These fractions assume reuse by neighboring scans and adjacent head CTAs. No cache tag simulation establishes them.
+Count every [logical traffic offer](../../../sm120/model/prefill.py) on L2. Include GLM expansion and tail, separate windows, head passes and CSA LSE. Offer preparation traffic at half the reference external rate over the reference setup duration. Charge all bytes externally except for two locality assumptions. On ERNIE, Kimi and Mistral 37.5% of index-key bytes reach DRAM. On ERNIE and Kimi 40% of main KV visits reach DRAM. These fractions assume reuse by neighboring scans and adjacent head CTAs. No cache tag simulation establishes them.
 
 | Case | Change from the nominal input |
 | --- | --- |
@@ -96,4 +96,4 @@ Count every [logical traffic offer](../../../model/sm120/prefill.py) on L2. Incl
 | descending | No post-seed writes |
 | all_pass | Every candidate admitted, as for all ties or a rising stream |
 
-`peak_scans` and `mean_scans` measure scan bodies including stops. `engine_us` includes final drain, export and writer retirement. The request join holds no engine. `joins` counts completed events including warm-up. `pauses` counts nonfinal group stops per request. `stop_cycles` includes each pause's tail, command, checks and merges. `drain_cycles` counts final merges only. `attainment` uses the ideal at the stated frequency. For the [matched Top-k comparison](../../../doc/andante-sm120/sram-cim-ppa.md#top-k-controls), divide scalar service time by nominal service time for each profile, length and offset. Keep this ratio distinct from speedup over the native GPU. These are fixed-concurrency synthetic projections. Retain adverse cases. Report no physical speedup or energy attribution without a matched implementation.
+`peak_scans` and `mean_scans` measure scan bodies including stops. `engine_us` includes final drain, export and writer retirement. The request join holds no engine. `joins` counts completed events including warm-up. `pauses` counts nonfinal group stops per request. `stop_cycles` includes each pause's tail, command, checks and merges. `drain_cycles` counts final merges only. `attainment` uses the ideal at the stated frequency. For the [matched Top-k comparison](../../../doc/sm120/sram-cim-ppa.md#top-k-controls), divide scalar service time by nominal service time for each profile, length and offset. Keep this ratio distinct from speedup over the native GPU. These are fixed-concurrency synthetic projections. Retain adverse cases. Report no physical speedup or energy attribution without a matched implementation.

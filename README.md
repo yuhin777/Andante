@@ -1,20 +1,30 @@
 # Andante
 
-Andante studies sparse-attention indexing on two platforms. [OpenBPU4](doc/openbpu4/v2/README.md) is a programmable RTL processor. [SM120](doc/andante-sm120/README.md) models a GPU implementation. Both use the [workload definitions](doc/workloads.md).
+Andante studies sparse-attention indexing on a programmable processor and a GPU. Start with the [workloads and numerical contract](doc/workloads.md). Each platform contains the source and tests needed for its own build.
 
-## OpenBPU4
+| Platform | Engineering entry points | Architecture |
+| --- | --- | --- |
+| [OpenBPU4](openbpu4/README.md) | [RTL](openbpu4/rtl/README.md) · [RV64 kernels](openbpu4/kernels/README.md) · [Simulation](openbpu4/sim/README.md) · [ASIC](openbpu4/asic/README.md) · [FPGA](openbpu4/fpga/README.md) · [Tests](openbpu4/test/README.md) | [Processor](doc/openbpu4/README.md) · [Folded Indexer](doc/openbpu4/folded/README.md) |
+| [SM120](sm120/README.md) | [Performance model](sm120/model/README.md) · [CUDA kernels](sm120/kernels/csa/README.md) · [Tests](sm120/test/) | [Model and programming interface](doc/sm120/README.md) |
 
-[Build the two images](integration/openbpu4/baseline/README.md) · [Shared ISA](doc/openbpu4/supported_instructions.md) · [Folded Indexer](doc/andante-openbpu4/README.md) · [Verification](test/openbpu4_v2/README.md)
+OpenBPU4 uses the same base processor and Main Attention program for both configurations. Native selects in software. Andante enables one two-row Folded Indexer per core with `ENABLE_FOLD=1`. Each D32 bank retains one K word and registers four-product sums before exact D16 reductions. Simulation, ASIC and FPGA use a common functional RTL manifest.
 
-Native uses the shared tensor lanes and software selection. Andante enables one two-row Folded Indexer per core with `ENABLE_FOLD=1`. Each D32 bank retains one K word and registers four-product sums before exact D16 reductions. Both arms execute the same Main program for a given profile.
+## First CPU checks
 
-From the repository root with Python 3.11, libm and Icarus Verilog, use a fresh directory for the slice check.
+Run from the checkout root with Python 3.11, Make and a C++17 compiler. The last command also requires Icarus Verilog and a fresh output directory.
 
 ```sh
-python3.11 -B -m unittest discover -s test/openbpu4_andante -p 'test_*.py'
-python3.11 -B test/openbpu4_andante/score/quad.py build/quad
+python3.11 -B tools/check-layout.py
+python3.11 -B -m unittest discover -s sm120/test -t .
+make -C sm120/model/runtime -j2 test
+python3.11 -B -m unittest discover -s openbpu4/test/folded
+python3.11 -B openbpu4/test/folded/score/quad.py build/quad
 ```
 
-## Research and releases
+Next, [assemble the RV64 programs](openbpu4/kernels/README.md) and [build the Verilator pair](openbpu4/sim/README.md), or [prepare the SM120 kernels](sm120/kernels/csa/README.md). Each platform guide lists its toolchain and external inputs. Neither platform needs a paper experiment checkout for these builds.
 
-Start with [E12 replay](experiments/level3-rtl/e12-kernel-performance/README.md), the [experiment index](experiments/README.md) and the [run record](experiments/run-record.md). Preserve generated artifacts and measurements in the originating local results tree. Use [annotated tags](doc/openbpu4/releases.md) for prior implementations and their original reproduction procedures.
+## Experiments and source history
+
+The [experiment index](experiments/README.md) groups calibration, ablations, workload replay and serving studies. Use the [run record](experiments/run-record.md) to record inputs and service conditions. Preserve local results under `experiments/<level>/<experiment-id>/results/<run-id>/`. See [tools](tools/README.md) for independent checks and calibration utilities.
+
+Use `main` for the current implementation. The [release index](doc/openbpu4/releases.md) identifies annotated tags, exact commits and reproduction procedures for older source trees. Follow paths in the matching checkout when replaying an archived run.

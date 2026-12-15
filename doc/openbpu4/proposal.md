@@ -1,9 +1,9 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
-Use the [V2 core and instruction contracts](v2/README.md) for the current paired design and the [pipeline specification](v2/pipeline.md) for ownership and latency. The common building blocks below also serve wider verification configurations. They share one RTL source list. The evaluation uses the two-core attention profile with four active warps per core and a 128 KiB L2.
+Use the [V2 core and instruction contracts](README.md) for the current paired design and the [pipeline specification](pipeline.md) for ownership and latency. The common building blocks below also serve wider verification configurations. They share one RTL source list. The evaluation uses the two-core attention profile with four active warps per core and a 128 KiB L2.
 ## Native sparse attention
 
-For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](../andante-openbpu4/experiments.md#common-build).
+For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](folded/experiments.md#common-build).
 
 ```mermaid
 flowchart TB
@@ -16,7 +16,7 @@ flowchart TB
     SEL -->|"Ordered logical IDs"| MAP["Native KV mapping and attention"]
 ```
 
-| Stage | OpenBPU4 baseline | [Andante-OpenBPU4](../andante-openbpu4/proposal.md) |
+| Stage | OpenBPU4 baseline | [Andante-OpenBPU4](folded/proposal.md) |
 | --- | --- | --- |
 | D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
 | Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
@@ -24,7 +24,7 @@ flowchart TB
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
 | Mapping and attention | Native K16, SIMT, LSU and TMA | Identical consumer after loading a joined row |
 
-Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. The [existing CSA-only extension](../andante-openbpu4/README.md#what-runs-today) uses a different data path.
+Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. The [existing CSA-only extension](folded/README.md#what-runs-today) uses a different data path.
 
 ## 1. Two-core and four-core clusters
 
@@ -80,7 +80,7 @@ cover the FMA stream even though its arithmetic alone has twelve stages.
 The shared issue limit is four active lane FMAs or eight FLOPs per clock
 per core at full mask. Division, dependencies, return contention and
 non-FP instructions can lower it. The [sizing comparison](rtl_specs/simt/openbpu4_simt_fpu.md#latency-and-sizing)
-and [scan service calculation](../andante-openbpu4/analysis.md#score-production)
+and [scan service calculation](folded/analysis.md#score-production)
 separate these limits from predictions for complete schedules.
 
 For [U250](rtl_specs/simt/openbpu4_simt_fpu.md#physical-lanes-on-u250)
@@ -90,11 +90,11 @@ clocks. Its unstalled writeback moves to 42, and an isolated dependent
 chain can issue every 44 clocks. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
-The [SRAM-CIM epilogue](../andante-openbpu4/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
+The [SRAM-CIM epilogue](folded/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
 
 ### Paired dot units and M8 MMA shapes
 
-Each core owns `P` paired `(wide K16, scaled K64)` dot units (`P = 4` on `OpenBPU4SimConfig`, `P = 2` on `OpenBPU4FPGAConfig`) feeding a shared `128 B` slice assembler. The `wide K16` datapath implements [BF16/FP16 decode, align, reduce and pack](../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack) with runtime 1-bit dtype selection (`BF16` or `FP16`) producing an `FP32` result. The `MXFP4 K64` datapath implements [scaled FP4 arithmetic](../allegro/rtl_specs/dot/blackwell_fp4_dot.md), reducing two `K32` `UE8M0` scale groups (`K0–31` in bits `[7:0]`, `K32–63` in bits `[15:8]`) per `K64` vector into `FP32`. Both profiles execute the identical architectural `M8` shapes defined in [supported instructions](supported_instructions.md):
+Each core owns `P` paired `(wide K16, scaled K64)` dot units (`P = 4` on `OpenBPU4SimConfig`, `P = 2` on `OpenBPU4FPGAConfig`) feeding a shared `128 B` slice assembler. The `wide K16` datapath implements [BF16/FP16 decode, align, reduce and pack](allegro/rtl_specs/dot/blackwell_f16tf32_dot.md#decode-align-reduce-and-pack) with runtime 1-bit dtype selection (`BF16` or `FP16`) producing an `FP32` result. The `MXFP4 K64` datapath implements [scaled FP4 arithmetic](allegro/rtl_specs/dot/blackwell_fp4_dot.md), reducing two `K32` `UE8M0` scale groups (`K0–31` in bits `[7:0]`, `K32–63` in bits `[15:8]`) per `K64` vector into `FP32`. Both profiles execute the identical architectural `M8` shapes defined in [supported instructions](supported_instructions.md):
 
 | MMA shape | `8 × 4` slices (`S`) | Outputs (`FP32` cells / bytes) | A operand (`SMEM` or `TMEM`) | B operand (`SMEM`) | `MXFP4` scales (`A + B` in `TMEM`) | Ideal cycles (`SIM` `P=4` / `U250` `P=2`) |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
@@ -273,4 +273,4 @@ Synchronization separates asynchronous engine execution from phase signaling thr
 
 ## 4. Acceptance
 
-Follow the [verification guide](../andante-openbpu4/verification.md) for both configurations.
+Follow the [verification guide](folded/verification.md) for both configurations.

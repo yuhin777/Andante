@@ -105,7 +105,7 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 | `B` streaming ping-pong | `272 B` | `2` slots (`s[0]`) × (`4 × 32 B` B columns + `4 × 2 B` B scales). Each slot fetches `1` SMEM line (`128 B`) + `4` TMEM `sb` words (`L_rd = 3`). Released on `(s, 3, FOLD_U - 1)` so `slot 0` prefetches `Y`'s slice `0` while `X` executes its final odd slice `S-1` in `slot 1`. |
 | Old-C reservations | `2 × 128 B` (`256 B`) | Two ordered slots, each with eight independently writable 128-bit rows and 8-bit `sent` and `rcvd` masks. Reserve in slice issue order for `accum == 1`. Overwrite mode uses no slot and injects FP32 positive zero. |
 | Slice assembler ([openbpu4_tc_dot_array](openbpu4_tc_dot_array.md#slice-assembler)) | `128 B` | Assembles `DOT_P` FP32 outputs/cycle across `4 * FOLD_U` beats; combinationally bypasses final `DOT_P` words onto `d_slice` on `e + 5`. |
-| `D` writeback FIFO ([blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md)) | `256 B` (`1,036b` × `2`) | `DEPTH = 2`, `WIDTH = 1,036` bits (`d_slice_req_t`), `2` pre-issue credits (`d_credits_q`, reset to `2`). Reserve on `(s, 0, 0)` issue. Pop and restore credit on the last bank grant `g`. Issue can use that credit from `g + 1`. |
+| `D` writeback FIFO ([blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md)) | `256 B` (`1,036b` × `2`) | `DEPTH = 2`, `WIDTH = 1,036` bits (`d_slice_req_t`), `2` pre-issue credits (`d_credits_q`, reset to `2`). Reserve on `(s, 0, 0)` issue. Pop and restore credit on the last bank grant `g`. Issue can use that credit from `g + 1`. |
 
 #### `d_slice_req_t` (`1,036` bits, high to low)
 
@@ -117,7 +117,7 @@ An `M8N{N}` command (`S = N / 4 ∈ {2, 4, 8}` slices) executes in triple-nested
 | `last_slice` | 1 | `[1024]` | `1` when `s == S - 1` (final slice of `rec_id`). |
 | `data` | 1,024 | `[1023:0]` | `8 × 4` FP32 cells (`data[row=0..7][col=0..3][31:0]`). |
 
-- **SMEM read channel (`128 B/cyc`):** `tc_smem_rd_req` arbitrates oldest command first (`A` lines `a_addr[15:7] + 0/1` and `B` line `b_offset[15:7] + s`) with `tc_smem_tag_t = {rec_id:2, is_b:1, slot_idx:1, half:1}` (`5` bits). Returns arriving on `tc_smem_rd_rsp` write the tagged `A`/`B` slot and can forward on the same cycle when `ENABLE_DIRECT=0`. The [direct-enabled engine](../../v2/execution.md) consumes complete registered slots from the following cycle.
+- **SMEM read channel (`128 B/cyc`):** `tc_smem_rd_req` arbitrates oldest command first (`A` lines `a_addr[15:7] + 0/1` and `B` line `b_offset[15:7] + s`) with `tc_smem_tag_t = {rec_id:2, is_b:1, slot_idx:1, half:1}` (`5` bits). Returns arriving on `tc_smem_rd_rsp` write the tagged `A`/`B` slot and can forward on the same cycle when `ENABLE_DIRECT=0`. The [direct-enabled engine](../../execution.md) consumes complete registered slots from the following cycle.
 - **TMEM read channels (`16` banks):**
   - `tc_c_rd_req` (`TC_C_RD_TAG_W = 6`: `{rec_id:2, slot_idx:1, lane_idx:3}`): Reads all 8 rows of `(d_rg, cb)` across `{cb[0] ^ d_rg[0], 0..7}` at word `{d_rg, cb[6:1]}` (`1` cycle grant, `L_rd = 3`).
     - Before sending bank requests, associate a free slot with the record and slice, clear both masks and reserve all eight rows. Mark `sent[lane_idx]` on each grant. On each tagged response transfer write that slot's row and set `rcvd[lane_idx]`. Never resend a granted row. The last response captured on `r` makes the slice usable on `r + 1`.
@@ -176,5 +176,5 @@ Let rising edge `e` be the final sub-slice issue `(S-1, 3, FOLD_U - 1)` of the o
 | Submodule / peer | Instances | Connections and parent control |
 |---|---:|---|
 | [openbpu4_tc_dot_array](openbpu4_tc_dot_array.md) | 1 (peer) | Consumes `wide_beat`/`fp4_beat` (`DOT_P` lanes, `II=1`) and feeds `1,036`-bit `d_slice` into D FIFO on `e + 5`. |
-| [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Depth-2 D writeback FIFO (`WIDTH = 1,036`). |
+| [blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Depth-2 D writeback FIFO (`WIDTH = 1,036`). |
 | [openbpu4_tc_commit_tracker](openbpu4_tc_commit_tracker.md) | 1 (peer) | Receives `mma_admit_*` at admission and `engine_done_mask[3:0]` on `e + 9` ACK settlement. |

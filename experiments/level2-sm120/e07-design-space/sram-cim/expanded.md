@@ -75,10 +75,10 @@ e7="$l2/e07-design-space"
 export PYTHONPATH=".:$l2/e05-operator/prefill/native"
 mkdir "$RUN"
 export IMPACT_ENGINE="$RUN/e7-impact"
-make -C model/sm120/runtime -j2 test
+make -C sm120/model/runtime -j2 test
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -I. \
     "$e7/contention/service.cpp" -o "$IMPACT_ENGINE"
-python3 -B -m unittest discover -s model/sm120/tests -t . -v
+python3 -B -m unittest discover -s sm120/test -t . -v
 python3 -B -m unittest discover -s "$e7/sram-cim" -v
 python3 -B "$e7/contention/test_impact.py" -v
 python3 -B "$e7/sram-cim/expanded.py" \

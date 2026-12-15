@@ -4,7 +4,6 @@ import ctypes as ct
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import sys
 import time
@@ -15,7 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
-sys.path.insert(0, os.environ.get("E1_DIR", str(Path(__file__).resolve().parents[1] / "shared-baseline")))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
 from batch import digest, pack_index
 from prep import Prepared
 from reference import dequant_index, gen, ordered_head_scores

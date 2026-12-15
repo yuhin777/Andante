@@ -2,7 +2,7 @@
 
 ## Description
 
-The core-local Tensor Memory Accelerator (`TMA`) copies contiguous 1D regions from cluster L2 into banked shared memory (`SMEM`) asynchronously using 64-bit global addresses. It maintains `8` 108-bit descriptor slots (`tma_desc_valid_q[7:0]`, `tma_desc_q[7:0]`), an `8`-entry transfer snapshot [FIFO](../../../allegro/rtl_specs/base/blackwell_fifo.md) capturing resolved `TMA_ISSUE_1D` parameters, up to `8` outstanding `64 B` L2 read bursts (`burst_tag = 0..7`) backed by a tag-indexed `4 × 128 B` (`8 × 64 B`) out-of-order assembly buffer, aligned `128 B` SMEM line commits (`TC > TMA > LSU`), `tma_complete_tx` on the registered final write ACK, per-slot line reservations for admission and `BAR_INIT` exclusion, and `tma_drained` for `WAIT_TMA` and `cta_clear`.
+The core-local Tensor Memory Accelerator (`TMA`) copies contiguous 1D regions from cluster L2 into banked shared memory (`SMEM`) asynchronously using 64-bit global addresses. It maintains `8` 108-bit descriptor slots (`tma_desc_valid_q[7:0]`, `tma_desc_q[7:0]`), an `8`-entry transfer snapshot [FIFO](../../allegro/rtl_specs/base/blackwell_fifo.md) capturing resolved `TMA_ISSUE_1D` parameters, up to `8` outstanding `64 B` L2 read bursts (`burst_tag = 0..7`) backed by a tag-indexed `4 × 128 B` (`8 × 64 B`) out-of-order assembly buffer, aligned `128 B` SMEM line commits (`TC > TMA > LSU`), `tma_complete_tx` on the registered final write ACK, per-slot line reservations for admission and `BAR_INIT` exclusion, and `tma_drained` for `WAIT_TMA` and `cta_clear`.
 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
 | --- | --- | --- | --- | --- |
@@ -119,4 +119,4 @@ The SMEM fabric commits a line at `tma_smem_wr.fire` on edge `g` and returns its
 
 | Submodule | Instances | Connections and parent control |
 | --- | --- | --- |
-| [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Parameterized as `WIDTH = 88` (`$bits(tma_issue_req_t)`), `DEPTH = 8`. Buffers resolved `TMA_ISSUE_1D` transfer snapshots and exposes occupancy for `tma_drained_o`. |
+| [blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md) | 1 | Parameterized as `WIDTH = 88` (`$bits(tma_issue_req_t)`), `DEPTH = 8`. Buffers resolved `TMA_ISSUE_1D` transfer snapshots and exposes occupancy for `tma_drained_o`. |

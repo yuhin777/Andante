@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 import gc
 import json
 from pathlib import Path
+import sys
 
 import pynvml
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
 from batch import Batch, digest
 import reference
 from run import summarize, warm_graph

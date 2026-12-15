@@ -5,8 +5,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
-from model.sm120.frontend.dma import cim_frame_ends
-from model.sm120.frontend.prefill import CIM_PROFILES
+from sm120.model.frontend.dma import cim_frame_ends
+from sm120.model.frontend.prefill import CIM_PROFILES
 
 
 def main(binary):

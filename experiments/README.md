@@ -1,6 +1,6 @@
 # Andante evaluation methodology
 
-The [SRAM-CIM throughput model](../model/) uses native RTX 5090 preparation and attention times. An asynchronous indexer on each SM scores candidates, selects exact Top-k IDs and joins the other writers before the request enters attention. The [512 Ki comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) measures baseline agreement and projects throughput. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) evaluates serving sensitivity.
+The [SRAM-CIM throughput model](../sm120/model/) uses native RTX 5090 preparation and attention times. An asynchronous indexer on each SM scores candidates, selects exact Top-k IDs and joins the other writers before the request enters attention. The [512 Ki comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) measures baseline agreement and projects throughput. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) evaluates serving sensitivity.
 
 ![GPU workload checks, SRAM-CIM throughput projections, RTL comparisons and serving sensitivity.](evaluation-framework.svg)
 
@@ -32,7 +32,7 @@ Use the [matched controls](level2-sm120/e06-ablations/) with the same scores, of
 
 ### E7. Model complete requests
 
-The [v4 scheduler](../model/sm120/runtime/) models scan, writer retirement, one join per request and contention with native work. Report median paired speedups over the three offsets. The [selected comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) uses 512 Ki contexts at B=8. The [full study](level2-sm120/e07-design-space/README.md#request-throughput) covers five workloads at 128, 256 and 512 Ki.
+The [v4 scheduler](../sm120/model/runtime/) models scan, writer retirement, one join per request and contention with native work. Report median paired speedups over the three offsets. The [selected comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) uses 512 Ki contexts at B=8. The [full study](level2-sm120/e07-design-space/README.md#request-throughput) covers five workloads at 128, 256 and 512 Ki.
 
 ### E8. Test sensitivity to timing assumptions
 
@@ -40,11 +40,11 @@ Vary [clock, locality and selector assumptions](level2-sm120/e08-sensitivity/). 
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
-The [OpenBPU4 experiment protocol](../doc/andante-openbpu4/experiments.md) defines the [E12](level3-rtl/e12-kernel-performance/README.md) diagnostics and full evaluation. Only the full evaluation supplies the [E13](level3-rtl/e13-ppa/README.md) activity window. Compare each Native cluster with its Folded counterpart on the same complete requests. Keep the one-row IDX studies as historical regressions.
+The [OpenBPU4 experiment protocol](../doc/openbpu4/folded/experiments.md) defines the [E12](level3-rtl/e12-kernel-performance/README.md) diagnostics and full evaluation. Only the full evaluation supplies the [E13](level3-rtl/e13-ppa/README.md) activity window. Compare each Native cluster with its Folded counterpart on the same complete requests. Keep the one-row IDX studies as historical regressions.
 
 Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
-The [single Tensor Core integration](../integration/vortex/README.md) for [Vortex](https://github.com/vortexgpgpu/vortex) provides an independent baseline for [E9](level3-rtl/e09-integration/README.md). RTL measurements of common units can refine the corresponding Level 2 assumptions when precision, throughput, and memory interfaces match. [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
+The [single Tensor Core integration](../openbpu4/tools/vortex/README.md) for [Vortex](https://github.com/vortexgpgpu/vortex) provides an independent baseline for [E9](level3-rtl/e09-integration/README.md). RTL measurements of common units can refine the corresponding Level 2 assumptions when precision, throughput, and memory interfaces match. [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
 
 ### RTL verification and implementation cost
 
@@ -52,7 +52,7 @@ The [single Tensor Core integration](../integration/vortex/README.md) for [Vorte
 | --- | --- |
 | Functional verification | Compare modules with Python or C++ golden models. Exercise barrier phase changes, full queues, read-after-write hazards, backpressure, and concurrent operations in randomized subsystem tests. Check final indices and complete kernel outputs against PyTorch or CUDA. |
 | RTL subsystem timing | Under a specified memory service rate, exercise command acceptance, index publication, barrier release, and slot reuse with an available or stalled consumer. Check event order and cycle counts against the subsystem contract. Record queue occupancy, backpressure, and unit utilization to explain E12 timing. |
-| Kernel performance | Follow the [finite launch boundaries](../doc/andante-openbpu4/experiments.md#paired-replay). Report cycles and time for the full pair and stage breakdowns with overlap counted once. Use achieved clocks and matched absolute memory service for implementation-time comparisons. |
+| Kernel performance | Follow the [finite launch boundaries](../doc/openbpu4/folded/experiments.md#paired-replay). Report cycles and time for the full pair and stage breakdowns with overlap counted once. Use achieved clocks and matched absolute memory service for implementation-time comparisons. |
 | ASIC power, performance, and area | Match the process, target clock, SRAM macros, and activity workload. Report total cluster area and incremental area, critical path and maximum frequency, dynamic and leakage power, energy per kernel, throughput/mm², and throughput/W. An SRAM-CIM variant needs macro area, delay, and access energy in addition to synthesized control logic. |
 | U250 FPGA prototype | Scale the design to fit while preserving the ratios among indexer throughput, Tensor Core throughput, shared-memory bandwidth, and external bandwidth. Verify results, asynchronous overlap, and cycle counts on the board. Report resource use, post-route frequency, and runtime for both designs. |
 
@@ -81,7 +81,7 @@ Each experiment ID in the inventory links to its experiment directory. Keep work
 | [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
 | [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
 
-The [Level 2 model](../model/README.md) and [Level 3 RTL](../rtl/) live alongside this directory at the repository root. Experiments reference those implementations by revision. Shared [test suites](../test/README.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. For a completed experiment, place a [run record](run-record.md) in its `results/<run-id>/` directory and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
+Reusable code belongs to the [SM120](../sm120/README.md) or [OpenBPU4](../openbpu4/README.md) platform. Keep campaign configuration, calibration probes, ablations and analysis here. Preserve the original `<level>/<experiment-id>/results/<run-id>/` path for every local archive. Experiments reference those implementations by revision. Shared [test suites](../openbpu4/test/components.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. For a completed experiment, place a [run record](run-record.md) in its `results/<run-id>/` directory and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
 
 ## Experiment inventory
 

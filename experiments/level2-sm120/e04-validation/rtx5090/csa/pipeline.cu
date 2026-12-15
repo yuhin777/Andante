@@ -1,4 +1,5 @@
 // Launch the native indexer, captured Triton kernels and DSv4 attention on a single stream.
+#include "index.h"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -16,9 +17,6 @@
 
 void csa_launch_attention(__nv_bfloat16*, uint8_t*, int32_t*, uint8_t*, int32_t*,
                           int32_t*, int32_t*, const float*, __nv_bfloat16*, float*);
-void csa_prepare_index(const char*, int);
-void csa_launch_index(int32_t*);
-void csa_verify_metadata();
 
 namespace {
 unsigned rows;
@@ -76,6 +74,22 @@ T* poisoned(size_t n) {
     T* ptr = allocate<T>(n);
     check(cudaMemset(ptr, 0xa5, n * sizeof(T)));
     return ptr;
+}
+
+void verify_metadata(const CsaRowBounds& bounds) {
+    std::vector<int32_t> lo(rows), hi(rows);
+    std::vector<uint32_t> masks(bounds.row_ctas);
+    check(cudaMemcpy(lo.data(), bounds.lo, lo.size()*sizeof(int32_t), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(hi.data(), bounds.hi, hi.size()*sizeof(int32_t), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(masks.data(), bounds.classes, masks.size()*sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for (unsigned i = 0; i < rows; ++i) {
+        if (lo[i] != 0 || hi[i] != (130048 + static_cast<int>(i) + 1) / 4)
+            throw std::runtime_error("row bounds mismatch at " + std::to_string(i));
+    }
+    for (auto mask : masks) {
+        if (mask != 2) throw std::runtime_error("resident class mask mismatch");
+    }
+    std::printf("PASS %u causal row bounds and %d resident class masks\n", rows, bounds.row_ctas);
 }
 
 struct TritonKernel {
@@ -144,7 +158,14 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("prefix must be an even integer from 2 through 1024");
     check(cudaFree(nullptr));
     auto* ids = poisoned<int32_t>(capacity*k);
-    csa_prepare_index(dir.c_str(), rows);
+    // Keep the allocation order and full TMA backing extents of the registered replay.
+    constexpr int nkeys = 32768;
+    auto* q_index = upload<uint8_t>(dir+"/q_index.bin", capacity*heads*64);
+    auto* keys = upload<uint8_t>(dir+"/k.bin", nkeys*64);
+    auto* qs = upload<uint32_t>(dir+"/qs.bin", capacity*heads);
+    auto* ks = upload<uint32_t>(dir+"/ks.bin", nkeys);
+    auto* weights = upload<float>(dir+"/weights.bin", capacity*heads);
+    const auto bounds = csa_prepare_index(rows, q_index, keys, qs, ks, weights);
     TritonKernel count(argv[2], "count_ids"), map(argv[2], "map_batch");
     auto* main_pages = upload<int32_t>(dir+"/table_main.bin", 2048);
     auto* extra_pages = upload<int32_t>(dir+"/table_extra.bin", 512);
@@ -174,7 +195,7 @@ int main(int argc, char** argv) try {
     check(cudaDeviceSynchronize());
     uint64_t ack = 0, cycle = 0;
     observe_output_status(&ack, &cycle);
-    csa_verify_metadata();
+    verify_metadata(bounds);
     verify(ids, rows*k, dir+"/ids.bin");
     verify(counts, rows, dir+"/counts.bin");
     verify(lens, rows, dir+"/lens.bin");

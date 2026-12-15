@@ -12,8 +12,8 @@ from ceiling import (
     DISPATCH_US, OFFSETS, collect, group_counts, point, preparation_bytes, study, traffic_shares,
     validate, write_schedule,
 )
-from model.sm120.frontend.prefill import CIM_PROFILES
-from model.sm120.prefill import Board, ROWS, compare_throughput
+from sm120.model.frontend.prefill import CIM_PROFILES
+from sm120.model.prefill import Board, ROWS, compare_throughput
 
 PROFILES = ("csa", "ernie", "kimi")
 LENGTH = 524288

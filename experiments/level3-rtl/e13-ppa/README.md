@@ -1,7 +1,9 @@
 # E13. Power, performance, and area
 
-Use the [full E12 evaluation](../../../doc/andante-openbpu4/experiments.md#full-architecture-evaluation)
-and [physical accounting rules](../../../doc/andante-openbpu4/experiments.md#physical-evidence)
+Prepare new matched jobs using the [ASIC flow](../../../openbpu4/asic/README.md). Keep campaigns, sampling decisions and run records here. The adapter stages a fresh graph. Use the exact tagged scripts and local artifacts below when replaying a historical graph.
+
+Use the [full E12 evaluation](../../../doc/openbpu4/folded/experiments.md#full-architecture-evaluation)
+and [physical accounting rules](../../../doc/openbpu4/folded/experiments.md#physical-evidence)
 for the four matched clusters. Bind both edges of the activity window to the
 same complete requests and absolute memory service in each pair. Record the
 mapped design identity, clock and units, PVT, load and timing assumptions,
@@ -27,7 +29,7 @@ Read each recipe at its matching tag. Paths below are relative to
 | `openbpu4/v1-physical` (`e89ae26`) | `asap7/README.md`, `neurosim/README.md` and `service/README.md` describe the earlier folded pair. `FOLDED.md` covers SKY130. |
 | `openbpu4/c12` (`4557017`) | `v2/README.md` covers block and cluster screens. See `v2/barrier-screen.md`, `v2/tracker_screen.md`, `v2/smem_screen.md`, `v2/root_repair.md`, `v2/c12_point.md` and `v2/power_c12/README.md` for controls, timing and activity diagnostics. |
 | `openbpu4/d32-macro` (`75dc167`) | `v2/cim_d32/README.md` indexes operand reconstruction, arithmetic, reuse, read-port, decoder, column, glitch and layout experiments. Start the standalone scorer comparison in `v2/cim_d32/macro/README.md`. Its extraction requires the pre-integration C12 scorer. |
-| `openbpu4/fold-quad` (`e55c734`) | Repository path `test/openbpu4_andante/score/quad.py` checks the first integrated four-product implementation. Use the [current regression](../../../doc/andante-openbpu4/verification.md#retained-key-d32-regression) for a new checkout. |
+| `openbpu4/fold-quad` (`e55c734`) | Repository path `test/openbpu4_andante/score/quad.py` checks the first integrated four-product implementation. Use the [current regression](../../../doc/openbpu4/folded/verification.md#retained-key-d32-regression) for a new checkout. |
 
 Fetch the selected tag and inspect the complete source in a fresh directory.
 Run this example from the repository root.

@@ -2,7 +2,7 @@
 
 Replay FlashInfer attention with frozen seed-713 IDs while **another request**
 streams keys through 128 simulated producers. The optional client models the
-[direct-fill key ring](../../../../../doc/andante-sm120/datapath.md#key-delivery)
+[direct-fill key ring](../../../../../doc/sm120/datapath.md#key-delivery)
 after query programming. It occupies no native warps, registers or CTA slots.
 It excludes score arithmetic, selection pauses, ID stores and request joins.
 See [E7](../../../e07-design-space/) for complete request projections.
@@ -58,7 +58,7 @@ Both builds use the publication release and timing series. Only the second
 appends [indexer.series](../../../../../tools/flashgpu-sim/rtx5090/indexer.series)
 and copies the three client sources. Compare `sources.sha256` across build
 locations since the ELF embeds build paths. Only the DMA unit test supplies
-fixed returns. It checks every [v4 frame boundary](../../../../../model/sm120/frontend/dma.py),
+fixed returns. It checks every [v4 frame boundary](../../../../../sm120/model/frontend/dma.py),
 including `34 + L = 3F` and the following clock, and tests backpressure,
 reordered writes, stale tags and first legal reuse.
 

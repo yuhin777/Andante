@@ -14,8 +14,8 @@ from evidence import pair
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sram-cim"))
 import ceiling
 from compare import BATCH, KEYS, LENGTH, PROFILES, compare
-from model.sm120.frontend.prefill import CIM_PROFILES, group_traces, pause_cycles, service
-from model.sm120.prefill import Board, Delivery, ROWS, simulate, tiles
+from sm120.model.frontend.prefill import CIM_PROFILES, group_traces, pause_cycles, service
+from sm120.model.prefill import Board, Delivery, ROWS, simulate, tiles
 
 SCENARIOS = ("ideal", "nominal", "evidence", "adverse")
 

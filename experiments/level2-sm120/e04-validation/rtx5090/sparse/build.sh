@@ -2,6 +2,7 @@
 # Build the three sparse prefix launchers with one production kernel object.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
+kernels=$(cd "$src/../../../../../sm120/kernels/csa" && pwd)
 cuda=${CUDA_INSTALL_PATH:-/usr/local/cuda-13.2}
 if [[ ${1:-} == --object && $# == 3 ]]; then
     object=$(realpath "$2")
@@ -14,17 +15,10 @@ elif [[ $# == 2 ]]; then
     fi=$(realpath "$1")
     out=$(realpath -m "$2")
     mkdir "$out"
-    (cd "$fi" && sha256sum -c "$src/flashinfer-headers.sha256")
-    flags=(-std=c++17 -O3 --expt-relaxed-constexpr
-        -gencode arch=compute_120a,code=sm_120a -gencode arch=compute_120a,code=compute_120a
-        -I"$fi/include" -I"$fi/3rdparty/cutlass/include"
-        -I"$fi/3rdparty/cccl/cub" -I"$fi/3rdparty/cccl/libcudacxx/include"
-        -I"$fi/flashinfer/experimental/sm120_dsa_indexer/csrc")
     # cudafe uses this logical filename to name file-local symbols in PTX and CUBIN.
     # nvcc still reads the source from this checkout.
     logical_name=/home/lyx/work/e4-kernel-loads-2k49II/replay/attention.cu
-    "$cuda/bin/nvcc" "${flags[@]}" --use_fast_math -Xptxas=-v \
-        -Xcudafe="--orig_src_path_name,$logical_name" -c "$src/attention.cu" -o "$out/attention.o"
+    CSA_ATTENTION_SOURCE_NAME="$logical_name" "$kernels/build.sh" "$fi" "$out" attention
 else
     echo "Usage: $0 FLASHINFER_SOURCE NEW_DIRECTORY | --object REGISTERED_ATTENTION_O NEW_DIRECTORY" >&2
     exit 2

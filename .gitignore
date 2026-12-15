@@ -5,3 +5,6 @@ __pycache__/
 obj_dir/
 
 /build/
+/openbpu4/build/
+/sm120/build/
+/experiments/*/*/results/
