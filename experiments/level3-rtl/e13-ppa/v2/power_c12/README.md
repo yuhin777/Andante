@@ -61,3 +61,14 @@ Provide a JSON list of contiguous intervals in order. Each entry has `file` (gzi
 ```sh
 python3 -B segments.py "$E13" "$R/bindings" "$MANIFEST" "$R/bounded-native" native
 ```
+
+## Bounded power accounting
+
+After validating the installed reader, compare its flat nine-digit instance reports and exact monitor ownership against every group and the Total row.
+
+```sh
+python3 -B reconcile.py "$READER" "$E13/20261214-v2-physical-preflight"
+python3 -B test_reconcile.py "$READER" "$E13/20261214-v2-physical-preflight"
+```
+
+The negative controls require the archived group/Total discrepancies to be detected. Summation uses separate compensated totals for internal, switching and leakage power. Preserve negative values where the library permits them. The diagnostic tolerance covers printing and aggregation on this small monitor only. For a real block require its complete independent instance inventory, unambiguous group classification, the executed graph and activity certificate, and the same units. Keep partial blocks ineligible for whole-chip power. Missing owners and unreconciled group sums must be investigated before any energy claim.
