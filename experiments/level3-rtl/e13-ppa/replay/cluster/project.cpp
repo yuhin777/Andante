@@ -155,8 +155,22 @@ struct Projection {
                 if(emit(begin,end,{})<=limit)pass=mid;
                 else fail=mid;
             }
-            check(pass>0,"budget below a single block's electrical cone");
             Id end=std::min(d.nets,begin+pass*block);
+            // A coarse block may combine several large but independent cones.
+            // Refine only an overflowing first block, never the electrical cone.
+            if (!pass) {
+                Id bad=std::min(d.nets,begin+block);
+                while (end+1<bad) {
+                    Id mid=end+(bad-end)/2;
+                    if (emit(begin,mid,{})<=limit) end=mid;
+                    else bad=mid;
+                }
+                if (end==begin) {
+                    std::cerr<<"target "<<begin<<" needs "<<emit(begin,begin+1,{})
+                             <<" weighted cells for budget "<<limit<<'\n';
+                    check(false,"budget below one target's electrical cone");
+                }
+            }
             emit(begin,end,"part-"+std::to_string(begin));
             begin=end;
         }

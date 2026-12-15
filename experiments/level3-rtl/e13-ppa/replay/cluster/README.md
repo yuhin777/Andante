@@ -153,7 +153,11 @@ corresponding receipt fields. Recompute the inventory from `fixed.graph`.
 The host needs GNU sort. Set `--top openbpu4_fold_boundary` for Folded
 inputs. An ordinary integer width partitions compact driver IDs. A width
 beginning with `@` limits a weighted count of context and target cells.
-It is a resource heuristic and has no electrical meaning.
+It is a resource heuristic and has no electrical meaning. When the first
+coarse block exceeds the limit, the projector searches within that block
+for a smaller group of targets. It stops with the target identifier and
+required count if a single cone still exceeds the limit. Increase the
+budget only if the host can fit the complete cone and its receivers.
 
 ```sh
 python3 -B "$SRC/price.py" "$MANIFEST" "$BANKS" "$FIXED" fixed.tc \
