@@ -1,5 +1,8 @@
 # E13. Power, performance, and area
 
+Use the [Folded Indexer replay](replay/README.md) for a controlled comparison
+of the C12 and integrated Quad scorers through selection and write retirement.
+
 Prepare new matched jobs using the [ASIC flow](../../../openbpu4/asic/README.md). Keep campaigns, sampling decisions and run records here. The adapter stages a fresh graph. Use the exact tagged scripts and local artifacts below when replaying a historical graph.
 
 Use the [full E12 evaluation](../../../doc/openbpu4/folded/experiments.md#full-architecture-evaluation)
