@@ -1,0 +1,171 @@
+# E12 continuous OpenBPU4 replay
+
+This extends the [paired E12 protocol](../README.md) to a fixed supply of
+independent requests. The [workload contract](../../../../doc/openbpu4/workload-contract.md)
+and the [device families](../../../../doc/workloads.md) define the boundary.
+Each request uses one four-row causal suffix over a separate prepared history.
+All active heads use the same selected lists within each row. All Indexer heads
+execute even when Main is restricted.
+
+| Family | Profile | Index heads | Selection | Full Main heads |
+| --- | --- | ---: | --- | ---: |
+| csa | csa | 64 | 512 compressed entries and local window | 64 |
+| [fp8](fp8/) | glm | 32 | 512 groups expanded to tokens and visible tail | 64 |
+| [token](token/) | ernie | 64 | 2,048 remote IDs and 128 recent tokens, sink | 64 |
+| token | kimi | 32 | 2,048 tokens | 96 |
+| fp8 | mistral | 32 | 2,048 tokens | 64 |
+| token | dots3 | 64 | 2,048 tokens | 128 |
+| fp8 | axk2 | 64 | 2,048 tokens | 64 |
+
+* [Index-only](index/) uses a separate bounded input distribution and publishes
+  the entire list to DDR on **both** arms. Kimi and Mistral share one shape,
+  as do dots3 and A.X-K2. Use one representative per identical input and image.
+* A partial run uses the indicated Main heads. The measured rate counts those
+  diagnostic requests. No multiplication by a head ratio is valid.
+* Full coverage denotes one freshly indexed sparse-attention layer at its
+  prepared operand boundary. Projection, rotation, quantization, original
+  history construction, model loading, inter-layer sharing and downstream
+  operators are outside timing. No time for a transformer block, complete
+  model or checkpoint inference is inferred. The FP8 profiles document
+  the paired OpenBPU4 arithmetic, including its differences from GPU kernels.
+
+## Build and run
+
+Use Linux, GNU coreutils, Python 3.10+, C++17, GNU RV64 bare-metal tools,
+Verilator with assertions and the pinned Vortex preparation described in E12.
+Use a fresh output tree outside tracked files. Run from the repository root.
+
+```sh
+st=experiments/level3-rtl/e12-kernel-performance/stream
+out=$(mktemp -d)
+export OB4_BUILD="$out/build"
+bash openbpu4/tools/prepare-fpu.sh
+JOBS=6 bash "$st/build-rtl.sh" "$OB4_BUILD" >"$out/build.log" 2>&1
+bash "$st/case.sh" "$OB4_BUILD" "$out/one" csa csa 24576 6 64
+python3 -B "$st/reduce.py" --out "$out/one/analysis" "$out/one/evidence"
+python3 -B "$st/ddr.py" capture "$out/one/pages.gz" --case "$out/one"
+python3 -B "$st/ddr.py" inspect "$out/one/pages.gz" --input "$out/one/input/input.bin"
+```
+
+The last five arguments to `case.sh` are family, profile, original token
+length at the last row, request count and active Main heads. Use 1–26
+requests, zero heads for Index-only and the head multiples documented by
+each consumer. CSA supports 16, 32 and 64 heads. The base publication
+protocol always charges code, selection and memory service. Default cases
+run the two binaries consecutively. Set `PARALLEL=1` on two reserved CPUs.
+Simulation wall time never enters the measured cycle ratios.
+
+A matrix starts with a fresh working directory containing the repository
+paths used above. Reserve two CPU slots per simultaneous pair. The build
+directory can be shared read-only. Run separate matrices in separate
+working directories. Retain the raw `cases/` tree or its hashes, DDR
+changes, sources and checks along with `evidence/`.
+
+```sh
+python3 -B "$st/matrix.py" "$OB4_BUILD" "$st/matrices/smoke.txt" --pairs 2
+python3 -B "$st/reduce.py" --out "$out/index" evidence/index-*
+```
+
+[Smoke](matrices/smoke.txt) and [contexts](matrices/contexts.txt) cover the
+index. [Consumers](matrices/consumers.txt), [partial](matrices/partial.txt)
+and [full](matrices/full.txt) separate the two non-CSA families by scope.
+[Streams](matrices/streams.txt), [reuse](matrices/reuse.txt),
+[count](matrices/count.txt) and [long](matrices/long.txt) specify CSA controls.
+A matrix entry is a plan. Only a successful archived pair qualifies as evidence.
+
+## Physical and software controls
+
+Build the two production XRT variants once. The difference is
+`ENABLE_FOLD`. Both have two cores, four warp contexts per core, eight
+lanes, DOT_P=2, K32, Direct Fetch, vector operations and a 128 KiB shared
+L2. Generate just the six passive SMEM probes needed to check the local
+scores. Timing includes all preloads, transfers, fences, cache effects,
+contention, outstanding writer acknowledgments and host status reads.
+[Service specialization](service.py) expresses time in thirds of a
+picosecond, with 10,000 units per core tick and 15,000 units per
+[absolute service slot](../../../../openbpu4/sim/absolute_service.h).
+Preserve all admission masks, response delays, edge ordering and
+backpressure. Keep the same calendar through the entire arm.
+
+Use the E13 R-B two-row K reuse producer at 24 Ki CSA. Its two score
+planes, packet tail, selection and list handoff have a layout specific to
+6,144 entries per row. The second local list moves to the common Main ABI
+after the first Main. Charge the move and verify both lists and every
+alternating K64 block. Set `CSA_VARIANT=u` to repeat this shape with
+two helpers, resident scores and a four-vector histogram. Other short
+shapes use that U schedule with per-row selection. The Top-2048 extension
+puts the compacted rank and ID planes below the histogram. The tiled DDR
+selector handles histories beyond the resident limit. Qualify each
+schedule in its actual layout. A global optimality claim would require
+additional implementations and measurements.
+
+The [host overlay](host.patch) applies only to a private copy of the
+simulator. Both arms read the same hashed input, generated before either
+submission. [Audit](audit.py) checks legal device encodings, launch counts
+and byte equality of each linked Main. Inputs are hashed again after
+replay. Ordered CPU oracles check intermediate arithmetic, every selected
+ID, physical memory accesses, mass and output words, CSA LSE and arena
+guards. Separate dense references apply the family-specific tolerances.
+Every consumer and every active head must pass. The reducer checks measured
+K16/K32/K64 work, completion, vector retirement, writer strobes, local and
+DDR score placement and key trace hashes before computing timing.
+
+## Interpreting the evidence
+
+Native executes one complete launch per request. Quad runs scan A,
+then Main A with scan B, Main B with scan C and so on, ending with
+Main alone. Both jobs in each mixed launch must join. There is one reset
+and configuration per arm. No host idle interval, queueing model or
+interpolation is inserted. Index-only runs one publishing launch per request.
+
+* A launch runs from its request register programming through the observed
+  status. The total includes the initial configuration. Each request runs
+  from the start of its indexing launch to the status of its consuming launch.
+  Two Quad lifetimes may overlap. The sum of these latencies exceeds the
+  stream time in that case.
+* Let C[i] be the status tick completing request i, starting at i=1. The
+  first-completion interval is C[1], including the standalone scan on Quad.
+  The interior is C[N−1] − C[1] and drain is C[N] − C[N−1]. For Quad the
+  final scan is already part of the previous launch. Also retain the exact
+  standalone scan end tick. The symmetric exclusions on Native and Index-only
+  are measurement cuts. An isolated run and a two-request pair have no
+  interior rate.
+* Divide N−2 by interior seconds. Speedup divides Quad throughput by Native
+  throughput. The finite speedup separately divides total Native ticks by
+  total Quad ticks. Record every interval, min, max, and rates for increasing
+  measured prefixes. Compare separately generated runs at different N
+  using matching request hashes. These tests change duration at fixed
+  scheduling depth. They do not establish saturation for arbitrary queue depths.
+* For each launch choose the hart finishing Main last, or selecting last
+  without Main. Sum that hart's issue-PC windows, using csa_native to
+  csa_selected, csa_attention to csa_attention_done, and selection, handoff
+  or reload to Main entry. R-B counts its shared producer once through the
+  second selection. Quad index spans the first through last busy edge of
+  either engine inclusive. These internal windows have different boundaries
+  from isolated DDR publication. Mixed windows can overlap. Their sum
+  cannot replace launch time.
+* Utilization counts observed per-core events over two times the measured
+  launch intervals. Tensor utilization uses K16/K32/K64 beat cycles.
+  Live overlap counts Main beats coinciding with a live D128 issue **on
+  the same core** divided by all Main beats. A second ratio uses all live
+  D128 issues as denominator. Busy overlap includes waits and merge.
+  External bytes count preload, reads and whole write beats. Enabled
+  strobe bytes identify payload. The clock is a simulated service condition,
+  independent of synthesis and physical timing closure.
+
+The reducer writes `metrics.json` with all launch windows and `arms.csv`
+with one record per arm. The optional `--archives` argument expects
+`<directory>/<run suffix>/<case or pilot>.gz` for managed receipts under
+`ob4-stream-<run suffix>/artifacts/evidence`. Each [DDR archive](ddr.py)
+stores changed pages, the initial and final hashes and individual input
+arena hashes. Supply the regenerated input and `--dest` with an empty
+directory to reconstruct and verify both final images.
+
+Check the reducer on a verified consumer capture with at least four requests.
+The test rejects corrupt service, timeline, publication, submit, marker,
+overlap, head-count, trace, oracle and completion evidence in disposable
+copies.
+
+```sh
+python3 -B "$st/check_reducer.py" "$out/one/evidence"
+```

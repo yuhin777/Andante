@@ -1,0 +1,27 @@
+--- a/consumer_ref.h
++++ b/consumer_ref.h
+@@ -93,14 +93,16 @@
+     };
+     if (cohort == 0) {
+         if (native) {
+-            copy(INDEX_Q + 4608*r, 0, 36, 0);
+-            for (unsigned g = 0; g < max_keys/16; ++g)
+-                copy(INDEX_K + 1088*g, 0x1200 + (g%8)*1024, 8, g);
+-            const unsigned live = live_count(HISTORY,r);
+-            for (unsigned p = 0; p < passes; ++p)
+-                for (unsigned start = 0; start < live; start += 8192)
+-                    copy(SCORES + score_stride*r + 4*start, 0,
+-                         (std::min(8192u, live-start)+31)/32, start);
++            match(passes, 0, r, 0, "Resident score copies");
++            if (r < 2) {
++                copy(INDEX_Q + 4608*r, 0xdc00, 36, 0);
++                copy(INDEX_Q + 4608*(r+2), 0xee00, 36, 1);
++                for (unsigned g = 0; g < 96; ++g) {
++                    const unsigned key = g <= 92 && !(g&1) ? 0xbc00 : 0xcc00;
++                    for (unsigned j=0; j<4; ++j)
++                        copy(INDEX_K + 1088*(4*g+j), key+1024*j, 8, 4*g+j);
++                }
++            }
+         } else {
+             copy(INDEX_IDS + r*2048, 0xe000, 16, 0);
+         }

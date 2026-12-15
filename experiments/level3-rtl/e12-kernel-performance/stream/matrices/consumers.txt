@@ -1,0 +1,6 @@
+fp8 glm 2304 1 8
+token kimi 2304 1 8
+fp8 mistral 2304 1 8
+token ernie 2304 1 8
+token dots3 2304 1 8
+fp8 axk2 2304 1 8

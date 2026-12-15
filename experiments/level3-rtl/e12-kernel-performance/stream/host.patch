@@ -1,0 +1,215 @@
+--- a/sim.cpp
++++ b/sim.cpp
+@@ -1,11 +1,11 @@
+ // Cycle driver for the production XRT pins. All non-pin signals are read-only.
+ #include "Vtb_v2.h"
+-#include "absolute_service.h"
++#include "stream_service.h"
+ #include "toggles.h"
+-#ifdef DOTS3
+-#include "../kernels/dots3/layout.h"
++#include "layout.h"
++#ifdef STREAM_RB
++#include "csa/paired_scores.h"
+ #else
+-#include "../kernels/csa/layout.h"
+ #include "local_scores.h"
+ #endif
+ #include <algorithm>
+@@ -95,6 +95,14 @@
+     fs::path input, output;
+     std::string launch_name;
+     bool native, index_only;
++#ifdef STREAM_RB
++    unsigned attention_entries[2]{}, handoffs[2]{};
++#endif
++#ifdef TOKEN_MASSES_64
++    static constexpr unsigned mass_limit = 128;
++#else
++    static constexpr unsigned mass_limit = INDEX_TOPK == 2048 ? 96 : 128;
++#endif
+ #ifdef LOCAL_SCORE_OFFSET
+     bool local_scores = false;
+     LocalScores scores[2];
+@@ -139,7 +147,7 @@
+                 t.main.push_back(uint32_t(d.main_o[c] >> 32));
+             }
+             unsigned meta = d.mass_meta_o[c], base = (meta >> 4) & 511;
+-            if ((meta >> 13) && base >= 64 && base < (k == 2048 ? 96u : 128u)) {
++            if ((meta >> 13) && base >= 64 && base < mass_limit) {
+                 require(t.field == (meta & 15), "Unexpected ST16 column");
+                 for (unsigned l = 0; l < 8; ++l) t.mass[l][t.field] = d.mass_o[c][l];
+                 if (++t.field == 16) {
+@@ -206,10 +214,37 @@
+                     if (sym == "csa_scores_ready") scores[c].publish();
+                 }
+ #endif
++#ifdef STREAM_RB
++                // These asynchronous testbench probes never drive a dut input.
++                if (native && warp == 0 && (sym == "csa_attention" || sym == "csa_handoff")) {
++                    const bool handoff = sym == "csa_handoff";
++                    const unsigned n = attention_entries[c];
++                    require(t.ids.size()==(n/2+1)*2*k,"Unselected Native row");
++                    if (handoff) {
++                        require(n==2*handoffs[c]+1,"Handoff phase");
++                        ++handoffs[c];
++                    } else {
++                        require(handoffs[c]==(n+1)/2,"Main phase");
++                        ++attention_entries[c];
++                    }
++                    for (unsigned i=0; i<2*k/32; ++i) {
++                        d.list_line_i=i;
++                        d.eval();
++                        const unsigned slot=(!handoff && (n&1)) || i>=k/32;
++                        for (unsigned j=0; j<32; ++j)
++                            require(d.list_o[c][j]==t.ids[(n/2*2+slot)*k+(i%(k/32))*32+j],
++                                    "Native Main list handoff");
++                    }
++                }
++#endif
+                 // Cycle-free observation after the native list fence. No SMEM port request.
+                 if (warp == 0 && sym == "csa_selected") {
+                     for (unsigned i = 0; i < k/32; ++i) {
++#ifdef STREAM_RB
++                        d.list_line_i = ((t.ids.size()/k)%2)*(k/32)+i;
++#else
+                         d.list_line_i = i;
++#endif
+                         d.eval();
+                         const auto* line = &d.list_o[c][0];
+                         t.ids.insert(t.ids.end(), line, line+32);
+@@ -223,7 +258,6 @@
+         d.ap_clk = 0;
+         axi.drive(d, tick);
+         d.eval();
+-        if (d.ap_rst_n) activity.sample(tick);
+         if (d.run_o) monitor();
+         const auto transfers = axi.sample(d, code, mem);
+         const bool ctrl_aw = d.s_axi_control_awvalid && d.s_axi_control_awready;
+@@ -236,7 +270,7 @@
+         if (ctrl_w) d.s_axi_control_wvalid = 0;
+         if (ctrl_ar) d.s_axi_control_arvalid = 0;
+         ++tick;
+-        if (!(tick % 250000))
++        if (!(tick % 100000))
+             std::cerr << "progress " << launch_name << " tick=" << tick << " pc=" << std::hex
+                       << d.pc_o[0] << "," << d.pc_o[1] << std::dec << " reads=" << axi.counts.reads
+                       << " writes=" << axi.counts.writes << '\n';
+@@ -312,7 +346,11 @@
+         counts = {};
+         axi.counts = {};
+         std::fill(std::begin(l2),std::end(l2),0);
++#ifdef STREAM_RB
++        write_reg(0x28,1);
++#else
+         write_reg(0x28,native ? this->rows/2 : 1);
++#endif
+         if (FOLDED && !native) write_reg(0x2c,rows);
+         write_reg(0,1);
+         while (!d.done_o) cycle();
+@@ -332,40 +370,26 @@
+         const unsigned required = err ? 0x30300 : 0x30303;
+         require((status & 6) == 6 && (drain & required) == required, "Publication before drain");
+         require(axi.counts.preload == Program, "Incomplete IRAM preload");
+-#ifdef LOCAL_SCORE_OFFSET
+-        if (native && !index_only && !expect) {
+-            // One 512-element BF16 vector and one FP32 LSE per active head.
+-            // A wrong score image or head count must fail even before the oracle.
+-            constexpr unsigned attention_bytes = 8*HEAD_BATCHES*(512*2 + 4);
+-            const unsigned score_bytes = local_scores ? 0 : 4*INDEX_KEYS(HISTORY);
+-            require(axi.counts.payload == SUFFIX_ROWS*(attention_bytes + score_bytes),
+-                    "Wrong Native score layout or Main batch count");
+-        }
+-#endif
+         print_counters(start, done);
+     }
+ public:
+     Host(fs::path in, fs::path out, Tick timeout)
+-        : axi(std::getenv("OB4_CORE_PS")), deadline(timeout), input(in), output(out) {}
++        : axi("300MHz"), deadline(timeout), input(in), output(out) {}
+     void run(const std::string& mode, bool scan_only) {
+-        // A fresh reset leaves scan_rows at zero. The enabled-idle controls
+-        // execute both Native launches with exactly the same register writes.
+-        native = !FOLDED && mode == "native";
+-#ifdef LOCAL_SCORE_OFFSET
+-        local_scores = mode == (FOLDED ? "resident_idle" : "resident");
+-        native |= !scan_only && (HEAD_BATCHES == 2 || HEAD_BATCHES == 4)
+-               && (local_scores || (FOLDED && mode == "idle"));
+-#endif
++        native = !FOLDED;
++        require(mode == (native ? "native" : "mixed"), "Wrong hardware arm");
++        require(requests >= 1 && requests <= 26 && rows == 4, "Bad stream size");
+         index_only = scan_only;
+-        require(!index_only || mode != "mixed", "Mixed replay requires both consumers");
+-        require(native || (FOLDED && (mode == "serial" || mode == "mixed")), "Wrong configuration");
++#ifdef LOCAL_SCORE_OFFSET
++        local_scores = native;
++#endif
+         if (std::getenv("OB4_SCHEDULE_TRACE")) {
+             sample.open(output/"schedule.txt");
+             require(sample.good(), "Opening schedule trace");
+         }
+         if (axi.core_ps != AxiService::SlotPs)
+-            std::cout << "SERVICE " << mode << " core_ps=" << axi.core_ps
+-                      << " slot_ps=" << AxiService::SlotPs << " deadline_ticks=" << deadline << '\n';
++            std::cout << "SERVICE " << mode << " core_thirds_ps=" << axi.core_ps
++                      << " slot_thirds_ps=" << AxiService::SlotPs << " deadline_ticks=" << deadline << '\n';
+         mem = read_image(input/"input.bin",Memory);
+         auto wall = Clock::now();
+         limit = 10000;
+@@ -389,22 +413,36 @@
+         configure(0x18,AxiService::Data);
+         configure(0x20,Memory);
+         configure(0x30,deadline);
+-        if (native) {
+-            const std::string prefix = "native";
+-            launch(prefix+"A",0);
+-            if (requests == 2) launch(prefix+"B",0);
++        const auto label = [](unsigned n) { return std::string(1, char('A'+n)); };
++        if (native || index_only) {
++            for (unsigned j=0; j<requests; ++j)
++                launch((native ? "native" : "scan")+label(j),native ? 0 : rows);
+         } else {
+             launch("scanA",rows);
+-            if (mode == "mixed" && !index_only) {
+-                launch("mixed",rows);
+-            } else {
+-                if (!index_only) launch("attendA",0);
+-                if (requests == 2) launch("scanB",rows);
+-            }
+-            if (!index_only) launch("attendB",0);
++            for (unsigned j=0; j+1<requests; ++j) launch("mixed"+label(j),rows);
++            launch("attend"+label(requests-1),0);
+         }
+         const double seconds = std::chrono::duration<double>(Clock::now()-wall).count();
+         std::cout << "TOTAL " << mode << ' ' << tick << ' ' << seconds << '\n';
++#ifdef STREAM_RB
++        if (native) {
++        for (unsigned c=0; c<2; ++c) {
++            require(attention_entries[c]==2*requests && handoffs[c]==requests && trace[c].ids.size()==2*requests*k,
++                    "Incomplete Native pair");
++            // Preserve raw K64 pairs. Only the oracle view is deinterleaved.
++            const auto& raw=trace[c].dots;
++            constexpr unsigned n=64*64*2;
++            require(raw.size()==REQUEST_COUNT*192*n,"K64 count");
++            save(output/("raw"+std::to_string(c)+".bin"),raw);
++            std::vector<uint32_t> ordered;
++            for(unsigned req=0; req<REQUEST_COUNT; ++req)
++                for(unsigned r=0; r<2; ++r)
++                    for(unsigned g=req*192+r; g<(req+1)*192; g+=2)
++                        ordered.insert(ordered.end(),raw.begin()+g*n,raw.begin()+(g+1)*n);
++            trace[c].dots.swap(ordered);
++        }
++        }
++#endif
+         save(output/"output.bin",mem);
+         for (int c=0; c<2; ++c) trace[c].finish(output,c);
+ #ifdef LOCAL_SCORE_OFFSET
+@@ -412,7 +450,6 @@
+             for (unsigned c = 0; c < 2; ++c)
+                 save(output/("scores"+std::to_string(c)+".bin"), scores[c].result());
+ #endif
+-        activity.finish(output/"activity.tsv", tick);
+         if (sample.is_open()) {
+             sample.close();
+             require(sample.good(), "Writing schedule trace");

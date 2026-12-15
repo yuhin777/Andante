@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The archived R-B two-row producer is qualified for 24 Ki. Other small
+# shapes use U (SMEM and four-vector histogram), longer rows use tiles.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$1"; out=$(cd "$1" && pwd)
+[[ $2 == csa ]]
+history=$3 requests=$4 heads=$5
+((requests >= 1 && requests <= 26 && (heads == 16 || heads == 32 || heads == 64)))
+((history == 90112 || (history >= 2304 && history <= 32768 && history%256 == 0)))
+k=$PWD/openbpu4/kernels
+s=$PWD/openbpu4/sim
+ref=$PWD/openbpu4/test/kernel/reference
+mkdir -p "$out"
+cd "$out"
+use_rb=0
+if ((history==24576)) && [[ ${CSA_VARIANT:-rb} == rb ]]; then use_rb=1; fi
+local_scores=$((history<=32768))
+{
+    echo "#define HISTORY $history"
+    echo "#define HEAD_BATCHES $((heads/8))"
+    if ((use_rb)); then echo '#define STREAM_RB 1'; fi
+    sed -e "s/^#define REQUEST_COUNT .*/#define REQUEST_COUNT $requests/" \
+        -e 's/HISTORY == 24576/HISTORY <= 32768/' "$k/csa/layout.h"
+} >layout.h
+cp "$ref"/{consumer_ref,k32_ref,attention_ref}.h .
+if ((use_rb)); then patch -p1 < "$here/reuse.patch"; fi
+sed -e 's@#include "../kernels/csa/layout.h"@#include "layout.h"@' \
+    -e 's@../test/kernel/reference/@@g' \
+    -e 's/requests == 2/requests >= 1 \&\& requests <= 26/' \
+    -e 's/length == 24576 \&\& HEAD_BATCHES != 8/length <= 32768/' \
+    -e 's/(req\*(GLOBAL_PAGES\/2 + 1))/((req*(GLOBAL_PAGES\/2 + 1)) \& (GLOBAL_PAGES-1))/' \
+    -e 's/ A+B rows=/ rows=/' "$s/fixture.cpp" > fixture.cpp
+"${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -I"$ref" fixture.cpp -o oracle
+cat >fixture <<'WRAP'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == check && $4 =~ ^(native|mixed)$ ]]
+mode=$4
+if [[ $mode == native ]] && grep -q '^#define HISTORY [0-9]' "$2/layout.h" &&
+        ! grep -q '^#define HISTORY 90112$' "$2/layout.h"; then mode=resident; fi
+exec "$2/oracle" check "$3" "$(awk '$2=="HISTORY" {print $3}' "$2/layout.h")" "$mode"
+WRAP
+chmod +x fixture
+./oracle prepare . "$history"
+if [[ ${FIXTURE_ONLY:-0} == 1 ]]; then exit 0; fi
+cc=${CROSS_COMPILE:-riscv64-unknown-elf-}
+python3 "$here/../index/selector.py" "$k/common/topk.S" topk.S
+sed 's/(DDR_BASE + REQUEST_BYTES)/(DDR_BASE + (REQUEST+1)*REQUEST_BYTES)/' "$k/csa/main.S" > boot.S
+flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles -no-pie -static
+       -DWORKERS=2 -I"$k/csa" -DCSA_OVERLAP=1 -DCSA_AHEAD=1 -DCSA_EXP8=1 -include "$out/layout.h")
+image() {
+    local dir=$1 req=$2 native=$3 mixed=$4
+    local -a src=(boot.S "$k/csa/attention.S")
+    if ((native)); then
+        if ((use_rb)); then
+            src=("$here/boot.S" "$k/csa/attention.S" "$here/producer.S" "$k/common/topk.S")
+        else
+            src+=("$k/common/producer.S" topk.S)
+        fi
+    fi
+    if [[ $dir == scan* ]]; then src=("$k/common/scan.S"); fi
+    mkdir "$dir"
+    "${cc}gcc" "${flags[@]}" -DREQUEST="$req" -DNATIVE="$native" -DMIXED="$mixed" \
+        -DCSA_SMEM_SCORES="$((native*local_scores))" -DCSA_HIST4="$((native*local_scores))" \
+        -DCSA_TOPK_12K="$local_scores" -Wl,--build-id=none,--no-relax,-T,"$k/common/kernel.ld" \
+        "${src[@]}" -o "$dir/kernel.elf"
+    "${cc}nm" -n "$dir/kernel.elf" > "$dir/kernel.nm"
+    "${cc}objcopy" -O binary --pad-to 0x80008000 "$dir/kernel.elf" "$dir/code.bin"
+    test "$(wc -c < "$dir/code.bin")" -eq 32768
+    if [[ $dir != scan* ]]; then
+        "${cc}objcopy" -O binary --only-section=.attention "$dir/kernel.elf" "$dir/main.bin"
+        test -s "$dir/main.bin"
+        cmp nativeA/main.bin "$dir/main.bin"
+    fi
+}
+alphabet=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+image scanA 0 0 0
+for ((j=0; j<requests; ++j)); do
+    label=${alphabet:j:1}
+    image native"$label" "$j" 1 0
+    if ((j+1 < requests)); then image mixed"$label" "$j" 0 1; else image attend"$label" "$j" 0 0; fi
+done
