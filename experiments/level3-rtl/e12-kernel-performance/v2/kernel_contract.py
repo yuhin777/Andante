@@ -18,7 +18,6 @@ import tarfile
 BASE = 0x80000000
 MAIN = 0x4004
 V2 = dict(nativeA=3, nativeB=3, attendA=2, attendB=2, mixed=3, scanA=1, scanB=1)
-INDEX = dict(nativeA=3, nativeB=3, singleA=1, singleB=1, scanA=1, scanB=1)
 CUSTOM = (
     ('MMA', 'MMA_COMMIT', 'WAIT_MMA', 'READ', 'TMA_DESC', 'TMA_ISSUE_1D', 'LD16', 'ST16'),
     ('BAR_INIT', None, 'ARRIVE_EXPECT_TX', 'PHASE_TEST', 'PHASE_WAIT', 'WAIT_TMA',
@@ -135,10 +134,9 @@ def scan(label, code, expected_warps):
                 zero_words=words.count(0), **{k: sorted(v) for k, v in regs.items()}), pcs
 
 
-def programs(path, shape):
-    keys = [label + '/code.bin' for label in shape]
-    if shape == V2:
-        keys.extend(label + '/main.bin' for label in shape if not label.startswith('scan'))
+def programs(path):
+    keys = [label + '/code.bin' for label in V2]
+    keys.extend(label + '/main.bin' for label in V2 if not label.startswith('scan'))
     if path.is_dir() and not (path / 'programs.tgz').exists():
         return {k: (path / k).read_bytes() for k in keys}
     data = {}
@@ -149,13 +147,13 @@ def programs(path, shape):
                 require(member.isfile() and key not in data and 0 < member.size <= 32768, key)
                 data[key] = tar.extractfile(member).read()
     # Early dots3 archives retained code.bin but no standalone .attention.
-    if shape == V2 and not any(k.endswith('/main.bin') for k in data):
+    if not any(k.endswith('/main.bin') for k in data):
         keys = [k for k in keys if k.endswith('/code.bin')]
     require(data.keys() == set(keys), f'{path} missing {set(keys) - data.keys()}')
     return data
 
 
-def traces(path, shape, pcs):
+def traces(path, pcs):
     # PC events in *.log are named markers only. The optional *.txt.gz files
     # sample all cycles of a bounded core-0 interval, including non-issue cycles.
     result = {}
@@ -174,7 +172,7 @@ def traces(path, shape, pcs):
                     else:
                         require(len(fields) == 48 and key not in by_warp, line)
                         counts = list(map(int, fields[-8:]))
-                        n = shape[fields[1]]
+                        n = V2[fields[1]]
                         require(min(counts[:n]) > 0 and not any(counts[n:]), line)
                         by_warp[key] = counts
                     continue
@@ -183,7 +181,7 @@ def traces(path, shape, pcs):
                 fields = line.split()
                 require(len(fields) == 14, line)
                 launch, core, warp = fields[1], int(fields[2]), int(fields[12])
-                require(launch in launches and core in (0, 1) and 0 <= warp < shape[launch], line)
+                require(launch in launches and core in (0, 1) and 0 <= warp < V2[launch], line)
                 markers[f'{launch}.c{core}.w{warp}'] += 1
         require(markers, f'{path} missing {arm} markers')
         require(keys == totals.keys() == by_warp.keys() and
@@ -197,20 +195,20 @@ def traces(path, shape, pcs):
                     launch, pc, events = fields[0], int(fields[2]), int(fields[3])
                     if events & 512:
                         warp = events >> 6 & 7
-                        require(launch in launches and warp < shape[launch] and pc in pcs[launch], line)
+                        require(launch in launches and 0 <= warp < V2[launch] and pc in pcs[launch], line)
                         issued[f'{launch}.w{warp}.{pcs[launch][pc]}'] += 1
         result[arm] = dict(marker_counts=markers, warp_instructions=by_warp, sampled_issues=issued)
     return result
 
 
-def audit(path, shape, dynamic):
-    data = programs(path, shape)
+def audit(path, dynamic):
+    data = programs(path)
     images, pcs = {}, {}
     main = data.get('nativeA/main.bin')
-    for label, warps in shape.items():
+    for label, warps in V2.items():
         code = data[label + '/code.bin']
         images[label], pcs[label] = scan(label, code, warps)
-        if shape == V2 and not label.startswith('scan'):
+        if not label.startswith('scan'):
             suffix = code[MAIN:]
             require(any(suffix) and data['nativeA/code.bin'][MAIN:] == suffix,
                     f'{label} diverging Main image')
@@ -218,24 +216,22 @@ def audit(path, shape, dynamic):
                 require(main and data[label + '/main.bin'] == main and suffix.startswith(main)
                         and not any(suffix[len(main):]), f'{label} diverging Main section')
     result = dict(images=images)
-    if shape == V2:
-        result['main_with_padding_sha256'] = sha256(data['nativeA/code.bin'][MAIN:]).hexdigest()
+    result['main_with_padding_sha256'] = sha256(data['nativeA/code.bin'][MAIN:]).hexdigest()
     if main is not None:
         result['main_sha256'] = sha256(main).hexdigest()
     if dynamic:
-        result['trace'] = traces(path, shape, pcs)
+        result['trace'] = traces(path, pcs)
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('inputs', type=Path, nargs='+', help='link directory, programs.tgz or E12 evidence')
-    parser.add_argument('--index-only', action='store_true', help='folded/build.sh two-helper index matrix')
     parser.add_argument('--trace', action='store_true', help='read PC logs and optional E12 cycle samples')
     args = parser.parse_args()
-    if args.trace and (args.index_only or any(not p.is_dir() for p in args.inputs)):
+    if args.trace and any(not p.is_dir() for p in args.inputs):
         parser.error('--trace requires V2 evidence directories')
-    runs = {str(p): audit(p, INDEX if args.index_only else V2, args.trace) for p in args.inputs}
+    runs = {str(p): audit(p, args.trace) for p in args.inputs}
     images = [image for run in runs.values() for image in run['images'].values()]
     ops = sum((Counter(image['static']) for image in images), Counter())
     union = {key: sorted({reg for image in images for reg in image[key]})

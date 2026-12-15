@@ -1,7 +1,11 @@
 """Check both packaged designs, including the absence of optional instances."""
 from collections import Counter
 from sys import argv
-from xml.etree.ElementTree import iterparse
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "openbpu4_baseline"))
+from check_pe import cells
 
 expected = Counter(
     openbpu4_simt_core=2,
@@ -17,12 +21,7 @@ if folded:
         openbpu4_fold_score_k64=4, openbpu4_fold_select=2, openbpu4_fold_fetch=2,
     )
 actual = Counter()
-for _, cell in iterparse(argv[1], events=("start",)):
-    if cell.tag == "netlist":
-        break
-    if cell.tag != "cell":
-        continue
-    name = cell.get("submodname", "").split("__", 1)[0]
+for _, name in cells(argv[1]):
     if name in expected or name.startswith(("openbpu4_idx_", "openbpu4_fold_")):
         actual[name] += 1
 if actual != expected:

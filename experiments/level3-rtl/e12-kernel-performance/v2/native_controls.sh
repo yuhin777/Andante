@@ -27,7 +27,7 @@ cd "$here/../../../.."
     sha256sum -c "$ev/source.sha256" "$ev/fpu.sha256" "$ev/native.sha256" "$ev/mixed.sha256"
     (cd "$pair/input"; sha256sum -c "$ev/inputs.sha256")
     for file in "$here"/{sim.cpp,local_scores.h,toggles.h,fixture.cpp,absolute_service.h,assemble.sh,main.S,layout.h} \
-                "$here"/../{csa/topk.S,folded/producer.S}; do
+                "$here"/common/{topk.S,producer.S,kernel.ld} test/openbpu4_v2/kernel/{check_issuer,check_schedule}.py; do
         grep -q "^$(sha256sum "$file" | cut -d' ' -f1) " "$ev/source.sha256"
     done
     for cfg in 0 1; do

@@ -5,8 +5,7 @@ module openbpu4_tensor
   parameter int unsigned DOT_P = 4,
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
-  parameter bit ENABLE_VEC = 1'b0,
-  parameter bit ENABLE_IDX = 1'b0
+  parameter bit ENABLE_VEC = 1'b0
 ) (
   input logic clk,
   input logic rst_n,
@@ -58,11 +57,6 @@ module openbpu4_tensor
   output async_ireg_wr_t async_ireg_wr,
   output logic [7:0][15:0] win_freg_busy_o,
   output logic [7:0][31:1] win_ireg_busy_o,
-  input logic idx_fp4_beat_valid,
-  output logic idx_fp4_beat_ready,
-  input logic [289+304*DOT_P-1:0] idx_fp4_beat,
-  output logic idx_fp4_rsp_valid,
-  output logic [17+32*DOT_P-1:0] idx_fp4_rsp,
   output logic dot_empty_o,
   output logic wide_beat_o,
   output logic fp4_beat_o,
@@ -124,7 +118,6 @@ module openbpu4_tensor
   logic d_slice_valid;
   logic d_slice_ready;
   d_slice_req_t d_slice;
-  logic native_empty;
   logic scalar_win_ready, scalar_win_drained;
   logic mma_rd_valid, mma_rd_ready, vec_rd_valid, vec_rd_ready, vec_ready;
   tc_smem_rd_req_t mma_rd, vec_rd;
@@ -191,7 +184,7 @@ module openbpu4_tensor
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(ENABLE_DIRECT)) engine (
     .tc_smem_rd_req_valid(mma_rd_valid), .tc_smem_rd_req_ready(mma_rd_ready),
     .tc_smem_rd_req(mma_rd), .tc_smem_rd_rsp_valid(tc_smem_rd_rsp_valid && !return_vec_q),
-    .tc_smem_rd_rsp_ready(), .dot_empty_i(native_empty),
+    .tc_smem_rd_rsp_ready(), .dot_empty_i(dot_empty_o),
     .win_dep_rg_i(win_dep_rg_o),
     .win_dep_col_lo_i(win_dep_col_lo_o),
     .win_dep_col_hi_i(win_dep_col_hi_o),
@@ -199,8 +192,8 @@ module openbpu4_tensor
     .win_dep_ok_o(win_dep_ok_i),
     .*
   );
-  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(ENABLE_K32), .ENABLE_IDX(ENABLE_IDX)) dots (
-    .native_empty_o(native_empty), .empty_o(dot_empty_o), .*
+  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(ENABLE_K32)) dots (
+    .empty_o(dot_empty_o), .*
   );
   openbpu4_tmem_window window (
     .win_cmd_ready(scalar_win_ready),
@@ -244,6 +237,6 @@ module openbpu4_tensor
                      !wide_beat_valid && !fp4_beat_valid && !k32_beat_valid &&
                      tmem_drained_o && win_drained_o));
   assert property (@(posedge clk) disable iff (!rst_n)
-      !mma_any_live |-> native_empty);
+      !mma_any_live |-> dot_empty_o);
 `endif
 endmodule

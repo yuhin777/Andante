@@ -4,8 +4,7 @@ module openbpu4_l2_cache
 #(
   parameter int NUM_CORES = 4,
   parameter int L2_BYTES  = 262144,
-  parameter bit ENABLE_FOLD = 1'b0,
-  parameter bit ENABLE_IDX = 1'b0
+  parameter bit ENABLE_FOLD = 1'b0
 ) (
   input  logic                          clk,
   input  logic                          rst_n,
@@ -80,7 +79,7 @@ module openbpu4_l2_cache
   localparam int Sets = L2_BYTES / (4 * 64);
   localparam int SetW = $clog2(Sets);
   localparam int CoreW = NUM_CORES > 1 ? $clog2(NUM_CORES) : 1;
-  localparam int Stride = ENABLE_IDX ? 4 : 3;
+  localparam int Stride = ENABLE_FOLD ? 4 : 3;
   localparam int Ports = NUM_CORES * Stride;
   localparam logic [1:0] SrcL1d = 2'd0, SrcTma = 2'd1, SrcIdx = 2'd2;
   localparam int PortW = $clog2(Ports);
@@ -180,7 +179,7 @@ module openbpu4_l2_cache
   endfunction
 
   assign enabled = rst_n && !launch_clear_i && !abort_i;
-  assign idx_rd_rsp_valid = idx_q & {NUM_CORES{enabled && ENABLE_IDX}};
+  assign idx_rd_rsp_valid = idx_q & {NUM_CORES{enabled && ENABLE_FOLD}};
   assign idx_space = ~idx_q | idx_rd_rsp_ready;
   assign tma_rd_rsp_valid = tma_q & {NUM_CORES{enabled}};
   assign l1d_rd_rsp_valid = l1d_q & {NUM_CORES{enabled}};
@@ -191,7 +190,7 @@ module openbpu4_l2_cache
     case (dest.src)
       SrcL1d: return l1d_space[core];
       SrcTma: return tma_space[core];
-      SrcIdx: return ENABLE_IDX && idx_space[core];
+      SrcIdx: return ENABLE_FOLD && idx_space[core];
       default: return 1'b0;
     endcase
   endfunction
@@ -241,9 +240,9 @@ module openbpu4_l2_cache
     assign tma_rd_req_ready[c] = accept && grant_port == port_t'(Base);
     assign l1d_rd_req_ready[c] = accept && grant_port == port_t'(Base+1);
     assign l1d_wr_req_ready[c] = accept && grant_port == port_t'(Base+2);
-    if (ENABLE_IDX) begin : gen_idx_port
+    if (ENABLE_FOLD) begin : gen_idx_port
       // Inputs drain before export. One lookup position serves both phases.
-      wire writer = ENABLE_FOLD && fold_wr_valid[c];
+      wire writer = fold_wr_valid[c];
       wire win = accept && grant_port == port_t'(Base+3);
       assign requests[Base+3] = {idx_rd_req_valid[c] || writer, writer, SrcIdx,
                                  idx_rd_req[c].burst_tag, core_t'(c),
@@ -330,7 +329,7 @@ module openbpu4_l2_cache
       // Distinct ports can both take the returned data, with different tags.
       enq_tma[c] = (to_primary && primary.src == SrcTma) ||
                    (to_secondary && secondary.src == SrcTma);
-      enq_idx[c] = ENABLE_IDX && ((to_primary && primary.src == SrcIdx) ||
+      enq_idx[c] = ENABLE_FOLD && ((to_primary && primary.src == SrcIdx) ||
                                   (to_secondary && secondary.src == SrcIdx));
       enq_l1d[c] = (to_primary && primary.src == SrcL1d) ||
                    (to_secondary && secondary.src == SrcL1d);
@@ -338,7 +337,7 @@ module openbpu4_l2_cache
       reply_idx_tag[c] = to_primary && primary.src == SrcIdx ? primary.tag : secondary.tag;
       if (read_hit && grant.core == core_t'(c)) begin
         enq_tma[c] = grant.dest.src == SrcTma;
-        enq_idx[c] = ENABLE_IDX && grant.dest.src == SrcIdx;
+        enq_idx[c] = ENABLE_FOLD && grant.dest.src == SrcIdx;
         enq_l1d[c] = grant.dest.src == SrcL1d;
         reply_tma_tag[c] = grant.dest.tag;
         reply_idx_tag[c] = grant.dest.tag;
@@ -347,7 +346,7 @@ module openbpu4_l2_cache
   end
 
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_rsp_out
-    assign idx_rd_rsp[c] = ENABLE_IDX ?
+    assign idx_rd_rsp[c] = ENABLE_FOLD ?
       {idx_tag_q[c], idx_sram_q[c] ? way_rdata[hit_way_q] : idx_data_q[c], 1'b0} : '0;
     assign tma_rd_rsp[c] = {tma_tag_q[c], tma_sram_q[c] ? way_rdata[hit_way_q] : tma_data_q[c], 1'b0};
     assign l1d_rd_rsp[c] = {l1d_sram_q[c] ? way_rdata[hit_way_q] : l1d_data_q[c], 1'b0};
@@ -486,7 +485,7 @@ module openbpu4_l2_cache
     end
   end
 
-  if (ENABLE_IDX) begin : gen_perf
+  if (ENABLE_FOLD) begin : gen_perf
     logic [2:0][63:0] hits_q, misses_q, joins_q;
     logic [63:0] installs_q, extra_grants_q, rd_bytes_q, wr_bytes_q;
     assign l2_idx_perf_o = {hits_q[0], hits_q[1], hits_q[2],
@@ -672,13 +671,13 @@ module openbpu4_l2_cache
                                       : {wr_line_q[m_axi_bid], 6'b0};
 
 `ifndef SYNTHESIS
-  initial assert ($bits(dest_t) == 5 && Ports == (ENABLE_IDX ? 4 : 3) * NUM_CORES);
+  initial assert ($bits(dest_t) == 5 && Ports == (ENABLE_FOLD ? 4 : 3) * NUM_CORES);
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_idx_checks
     assert property (@(posedge clk) disable iff (!enabled)
                      idx_rd_rsp_valid[c] && !idx_rd_rsp_ready[c] |=>
                      idx_rd_rsp_valid[c] && $stable(idx_rd_rsp[c]));
     assert property (@(posedge clk) disable iff (!enabled)
-                     idx_rd_req_ready[c] |-> ENABLE_IDX && !idx_rd_req[c].burst_tag[2]);
+                     idx_rd_req_ready[c] |-> ENABLE_FOLD && !idx_rd_req[c].burst_tag[2]);
     assert property (@(posedge clk) disable iff (!enabled)
                      take_primary && miss_q[fill_id].core == core_t'(c) && take_secondary[c] |->
                      miss_q[fill_id].primary.src != miss_q[fill_id].secondary[c].src);

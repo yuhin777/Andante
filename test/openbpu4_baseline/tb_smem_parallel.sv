@@ -1,6 +1,6 @@
 // Compare every grant edge with a serial byte-addressed model. Keep each
 // unaccepted request stable, including while a previous LSU group replays.
-module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
+module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD = 1'b0) ();
   logic clk = 1'b0;
   always #5 clk = !clk;
   logic rst_n;
@@ -14,20 +14,18 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
   logic idx_smem_rd_req_valid, idx_smem_rd_req_ready, idx_smem_rd_rsp_valid;
   logic [8:0] idx_smem_rd_req;
   logic [1023:0] idx_smem_rd_rsp;
-  logic idx_smem_wr_valid, idx_smem_wr_ready, idx_smem_wr_ack_valid, idx_store_o;
-  idx_smem_wr_req_t idx_smem_wr;
   logic lsu_smem_req_valid, lsu_smem_req_ready, lsu_smem_rsp_valid, lsu_smem_rsp_ready;
   lsu_smem_req_t lsu_smem_req;
   lsu_smem_rsp_t lsu_smem_rsp;
   logic smem_lsu_wr_drained_o, smem_drained_o;
-  openbpu4_smem_fabric #(.ENABLE_IDX(ENABLE_IDX)) dut (.*);
+  openbpu4_smem_fabric #(.ENABLE_FOLD(ENABLE_FOLD)) dut (.*);
 
   logic [1023:0] mem [512];
   lsu_smem_req_t pending;
   lsu_smem_rsp_t reply;
 
   task automatic check_edge(input int cycle);
-    logic tc, dx, ir, iw, dx_ready, ir_ready, iw_ready, space, ready;
+    logic tc, dx, ir, dx_ready, ir_ready, space, ready;
     logic [31:0] rd, wr;
     logic [31:0][8:0] ra, wa;
     logic [31:0][3:0] be;
@@ -38,15 +36,13 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     tc = tc_smem_rd_req_valid;
     dx_ready = !tc || tma_smem_wr_row != tc_smem_rd_req.line;
     dx = dx_ready && tma_smem_wr_valid;
-    ir_ready = ENABLE_IDX && !tc && !(dx && tma_smem_wr_row == idx_smem_rd_req);
-    iw_ready = ENABLE_IDX && !dx && !(tc && tc_smem_rd_req.line == idx_smem_wr.row);
+    ir_ready = ENABLE_FOLD && !tc && !(dx && tma_smem_wr_row == idx_smem_rd_req);
     ir = ir_ready && idx_smem_rd_req_valid;
-    iw = iw_ready && idx_smem_wr_valid;
     space = reply.lane_mask == '0 || lsu_smem_rsp_ready;
     ready = pending.lane_mask == '0 && space;
     if ({tc_smem_rd_req_ready, tma_smem_wr_ready, idx_smem_rd_req_ready,
-         idx_smem_wr_ready, idx_store_o, lsu_smem_req_ready} !==
-        {1'b1, dx_ready, ir_ready, iw_ready, iw, ready})
+         lsu_smem_req_ready} !==
+        {1'b1, dx_ready, ir_ready, ready})
       $fatal(1, "cycle %0d request handshake", cycle);
     if (smem_lsu_wr_drained_o !== !((pending.is_write && |pending.lane_mask) ||
                                    (lsu_smem_req_valid && lsu_smem_req.is_write)))
@@ -54,10 +50,10 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
 
     rd = {32{tc || ir}};
     ra = {32{tc ? tc_smem_rd_req.line : idx_smem_rd_req}};
-    wr = {32{dx || iw}};
-    wa = {32{dx ? tma_smem_wr_row : idx_smem_wr.row}};
-    be = {128{dx || iw}};
-    wd = dx ? tma_smem_wr_data : idx_smem_wr.data;
+    wr = {32{dx}};
+    wa = {32{tma_smem_wr_row}};
+    be = {128{dx}};
+    wd = tma_smem_wr_data;
     req = ready && lsu_smem_req_valid ? lsu_smem_req : pending;
     if (space) reply = '0;
     grant = '0;
@@ -126,18 +122,17 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     end
     @(negedge clk);
     if ({tc_smem_rd_rsp_valid, tma_smem_wr_ack_valid, idx_smem_rd_rsp_valid,
-         idx_smem_wr_ack_valid, lsu_smem_rsp_valid} !== {tc, dx, ir, iw, |reply.lane_mask} ||
+         lsu_smem_rsp_valid} !== {tc, dx, ir, |reply.lane_mask} ||
         (tc && tc_smem_rd_rsp !== {mem[tc_smem_rd_req.line], tc_smem_rd_req.tag}) ||
         (dx && tma_smem_wr_ack_tag !== tma_smem_wr_tag) ||
         (ir && idx_smem_rd_rsp !== mem[idx_smem_rd_req]) ||
         (lsu_smem_rsp_valid && lsu_smem_rsp !== reply))
       $fatal(1, "cycle %0d response or ACK, LSU mask %h/%h", cycle,
              lsu_smem_rsp.lane_mask, reply.lane_mask);
-    if (smem_drained_o !== !(tc || dx || ir || iw || |reply.lane_mask || |pending.lane_mask))
+    if (smem_drained_o !== !(tc || dx || ir || |reply.lane_mask || |pending.lane_mask))
       $fatal(1, "cycle %0d fabric drain", cycle);
     tc_smem_rd_req_valid = 1'b0;
     if (dx) tma_smem_wr_valid = 1'b0;
-    if (iw) idx_smem_wr_valid = 1'b0;
     if (ir) idx_smem_rd_req_valid = 1'b0;
     if (ready) lsu_smem_req_valid = 1'b0;
   endtask
@@ -154,12 +149,9 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
       tma_smem_wr_tag = 2'($urandom);
       for (int b = 0; b < 32; b++) tma_smem_wr_data[32*b+:32] = $urandom;
     end
-    if (ENABLE_IDX && !idx_smem_rd_req_valid && !idx_smem_wr_valid) begin
+    if (ENABLE_FOLD && !idx_smem_rd_req_valid) begin
       idx_smem_rd_req_valid = $urandom_range(4) == 0;
-      idx_smem_wr_valid = !idx_smem_rd_req_valid && $urandom_range(4) == 0;
       idx_smem_rd_req = 9'($urandom_range(3));
-      idx_smem_wr.row = 9'($urandom_range(3));
-      for (int b = 0; b < 32; b++) idx_smem_wr.data[32*b+:32] = $urandom;
     end
     if (!lsu_smem_req_valid) begin
       lsu_smem_req_valid = 1'b1;
@@ -189,8 +181,6 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
     tma_smem_wr_tag = '0;
     idx_smem_rd_req_valid = 1'b0;
     idx_smem_rd_req = '0;
-    idx_smem_wr_valid = 1'b0;
-    idx_smem_wr = '0;
     lsu_smem_rsp_ready = 1'b1;
     lsu_smem_req_valid = 1'b0;
     lsu_smem_req = '0;
@@ -235,17 +225,12 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
           tc_smem_rd_req.line = c[8:0];
         end
         519: begin
-          // A TMA request losing to TC releases the port to IDX.
+          // TC blocks both requests. On the next edge TMA wins over a same-row read.
           tc_smem_rd_req_valid = 1'b1;
           tc_smem_rd_req.line = 9'd2;
           tma_smem_wr_valid = 1'b1;
           tma_smem_wr_row = 9'd2;
-          idx_smem_wr_valid = ENABLE_IDX;
-          idx_smem_wr.row = 9'd3;
-          idx_smem_wr.data = '1;
-        end
-        520: begin
-          idx_smem_rd_req_valid = ENABLE_IDX;
+          idx_smem_rd_req_valid = ENABLE_FOLD;
           idx_smem_rd_req = 9'd2;
         end
         522: begin
@@ -265,7 +250,7 @@ module tb_smem_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b
       check_edge(c);
     end
     if (!smem_drained_o) $fatal(1, "final response did not drain");
-    $display("PASS SMEM parallel arbitration, replay and full readback (IDX=%b)", ENABLE_IDX);
+    $display("PASS SMEM parallel arbitration, replay and full readback (Fold=%b)", ENABLE_FOLD);
     $finish;
   end
 endmodule

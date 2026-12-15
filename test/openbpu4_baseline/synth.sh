@@ -8,24 +8,24 @@ mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)
 out=$OB4_BUILD
 vivado_check() {
-    local top=$1 idx=$2 action=$3 dir
-    dir="$out/synth-$top-$idx"
+    local top=$1 fold=$2 action=$3 dir
+    dir="$out/synth-$top-$fold"
     mkdir -p "$dir"
     vivado -mode batch -nojournal -log "$dir/$action.log" -source test/openbpu4_baseline/synth.tcl \
-        -tclargs "$top" "$idx" "$action"
+        -tclargs "$top" "$fold" "$action"
 }
 
 case "${1:-all}" in
     vivado|vivado-full)
         integration/openbpu4/baseline/prepare-fpu.sh --if-needed
-        for idx in 0 1; do
+        for fold in 0 1; do
             if [[ $1 == vivado-full ]]; then
-                vivado_check openbpu4_xrt "$idx" synth
+                vivado_check openbpu4_xrt "$fold" synth
             else
-                vivado_check openbpu4_xrt "$idx" elab
+                vivado_check openbpu4_xrt "$fold" elab
             fi
         done
-        vivado_check openbpu4_idx_top 1 synth
+        vivado_check openbpu4_fold_engine 1 synth
         exit 0 ;;
     all) targets=(openbpu4_iram openbpu4_tc_commit_tracker openbpu4_counters
                   openbpu4_l1d_cache openbpu4_l2_cache openbpu4_simt_core

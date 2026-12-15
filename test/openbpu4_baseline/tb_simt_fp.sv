@@ -1,7 +1,7 @@
 // Exercise the scheduler, synchronous fetch, two RF write ports and FP
 // return path. Only the memory, router and atomic peers are testbench models.
 module tb_simt_fp import openbpu4_pkg::*; #(
-  parameter bit ENABLE_IDX = 1'b0, parameter bit SHARE_PES = 1'b0
+  parameter bit ENABLE_FOLD = 1'b0, parameter bit SHARE_PES = 1'b0
 );
   typedef logic [31:0] insn_t;
   typedef logic [4:0] reg_t;
@@ -32,7 +32,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
   insn_t rom [0:8191], instr_i;
   always_ff @(posedge clk) instr_i <= rom[fetch_o];
 
-  openbpu4_simt_core #(.ENABLE_IDX(ENABLE_IDX), .SHARE_PES(SHARE_PES)) dut (
+  openbpu4_simt_core #(.ENABLE_FOLD(ENABLE_FOLD), .SHARE_PES(SHARE_PES)) dut (
     .vec_owners('0), .vec_publish(1'b0), .vec_wid('0), .vec_flags('0),
     .ddr_bytes_i(64'h10000), .req_ready('1), .req(), .rsp_ready(),
     .warp_waiting_i('0), .warp_woke_i('0), .lsu_smem_store_inflight_o(),

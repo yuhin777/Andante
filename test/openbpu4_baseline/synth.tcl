@@ -13,13 +13,13 @@ while {[gets $sources path] >= 0} {
 close $sources
 set args [list -top $top -part $part -mode out_of_context -verilog_define SYNTHESIS]
 if {$top eq "openbpu4_xrt"} {
-    lappend args -generic ENABLE_IDX=$enabled
+    lappend args -generic ENABLE_FOLD=$enabled
     if {$action eq "synth"} {
         read_xdc integration/openbpu4/baseline/u250/synth.xdc
         read_xdc integration/openbpu4/baseline/u250/ooc_50mhz.xdc
     }
-} else {
-    lappend args -generic DOT_P=2
+} elseif {$top ne "openbpu4_fold_engine"} {
+    error "Unknown synthesis target $top"
 }
 if {$action eq "elab"} {
     synth_design -rtl {*}$args
@@ -31,4 +31,4 @@ if {$action eq "elab"} {
     report_utilization -hierarchical -file [file join $out utilization.rpt]
     report_utilization -file [file join $out resources.rpt]
 }
-puts "PASS Vivado $action $top ENABLE_IDX=$enabled"
+puts "PASS Vivado $action $top ENABLE_FOLD=$enabled"

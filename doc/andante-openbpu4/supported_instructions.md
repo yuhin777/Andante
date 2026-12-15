@@ -1,6 +1,6 @@
 # Andante-OpenBPU4 programming model
 
-This is the RV64 interface for the [folded implementation](../../rtl/openbpu4/folded/). The [native ISA](../openbpu4/supported_instructions.md) is shared. [Revision 1](revision-1.md) selects another image and encoding.
+This is the RV64 interface for the [folded implementation](../../rtl/openbpu4/folded/). The [native ISA](../openbpu4/supported_instructions.md) is shared.
 
 ## Capability and instruction
 
@@ -8,9 +8,9 @@ Use one cluster launch to index one prepared request. Let R be its number of ori
 
 | Interface | Contract |
 | --- | --- |
-| Host AXI4-Lite `0x064[31:30]` | `00` native, `10` revision 1, `01` SRAM-CIM. Reserve `11` for the retired revision 2 proposal. Read both bits before choosing a binary. |
+| Host AXI4-Lite `0x064[31:30]` | `00` Native, `01` Folded. Bit 31 reads zero. Read the capability before choosing a binary. |
 | Host `0x02c` | New idle-only launch setting. Bits 10:0 hold R in 0..1,024, upper bits zero. Reset to zero. Latch on accepted start and hold through drain. Zero selects a native-only run. |
-| `AIDX_TRY_SUBMIT rd, rs1, rs2` | `.insn r 0x5b, 1, 3, rd, rs1, rs2`. Decode all function bits. The existing `funct3=0` CSA submission stays exclusive to revision 1. An unavailable encoding faults before reaching the router. |
+| `AIDX_TRY_SUBMIT rd, rs1, rs2` | `.insn r 0x5b, 1, 3, rd, rs1, rs2`. Decode all function bits. `funct3=0` is illegal for this function. An unavailable encoding faults before reaching the router. |
 | `rs1` | Physical address `0x0800_ff80` of SMEM row 511 |
 | `rs2` | Tile number t in bits 8:0. Bits 63:9 zero. |
 | `rd` | Uniform zero-extended u32. `0` accepted, `1` busy, `UINT32_MAX` unsupported. `x0` discards only the result. |
@@ -77,6 +77,6 @@ To overlap requests, give one warp the submissions for prepared request B while 
 
 Handle unsupported inputs before launch where possible. On a rejected descriptor, stop submitting on that core and exit cleanly so the missing ordinal fails the join. A numeric error on a live operand or result, an access error or a timeout follows the cluster first-error path. Capture raw faults before cancellation. Preserve core, tile, row and offending position for diagnosis. A masked numeric value has no effect. A fault on a fetched line still fails the launch.
 
-Read `0x038[3:0]` and hart bit 8 after done and idle. Code 8 records a live numerical error. Read `0x068` as `(tile << 1) | row_in_tile` and `0x06c` as `(logical_key << 6) | head`. Code 9 denotes a missing submission at drained exit. Both use `0x0800ff80` in the error address register. A shared L2 R/B failure uses code 5/6, hart field zero and the original DDR address before buffer translation. Preserve the baseline priority for a simultaneous SIMT fault. For either extension, read the common L2 bank at `0x800`. Revision 1 counter windows at `0x400` and `0x600` remain exclusive to that image.
+Read `0x038[3:0]` and hart bit 8 after done and idle. Code 8 records a live numerical error. Read `0x068` as `(tile << 1) | row_in_tile` and `0x06c` as `(logical_key << 6) | head`. Code 9 denotes a missing submission at drained exit. Both use `0x0800ff80` in the error address register. A shared L2 R/B failure uses code 5/6, hart field zero and the original DDR address before buffer translation. Preserve the baseline priority for a simultaneous SIMT fault. The Folded image exposes the L2 counter bank at `0x800`.
 
 Suppress new commitments and success on the detecting edge. Cancel local work and wake or reset blocked warps. Drain all accepted external work, including stalled AR and partially transferred AW/W pairs, through R or B exactly once. Hold the address space through drain. Failure invalidates every output of that launch, including any concurrent native output. Never wait for unsubmitted tiles. Retry or fall back only in a fresh launch after quiescence.

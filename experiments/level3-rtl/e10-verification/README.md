@@ -1,6 +1,6 @@
 # E10. Functional verification
 
-**Functional suites.** Use the [folded RTL benches](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/folded/README.md) records complete launch and stage intervals separately.
+**Functional suites.** Use the [folded RTL benches](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/v2/README.md) records complete launch and stage intervals separately.
 
 Keep representative workloads, suite selections, and correctness reports here. Add reusable module benches and kernel replay checks to the existing [verification tree](../../../test/README.md).
 
@@ -16,4 +16,4 @@ python3 experiments/level3-rtl/e10-verification/check_csa_capture.py /path/to/h1
 
 The capture's factors are one or two and its weights are signed multiples of one half with magnitude at most one. Twice each decoded coordinate is an integer of magnitude at most 24. In eighths of a score unit even the largest possible absolute sum, 64 × 2 × 128 × 24² = 9,437,184, fits exactly in binary32. This makes the fixture suitable for an exact cross-check.
 
-A two-candidate example shows why the reduction order matters outside this fixture. Give ID 0 zero dots and ID 1 positive dots 3 and 1 on heads 0 and 1, with all other dots zero. Use weights 1 + 2⁻²³ and −(3 + 2⁻²¹). Rounding both products separately in binary32 gives a zero tie, so the larger ID ranks first. The [OpenBPU4 revision 1 schedule](../../../doc/andante-openbpu4/revision-1.md#directly-reducing-result-windows) fuses the first multiply with the second product. ID 1 then scores −2⁻²³ and ID 0 ranks first.
+A two-candidate example shows why the reduction order matters outside this fixture. Give ID 0 zero dots and ID 1 positive dots 3 and 1 on heads 0 and 1, with all other dots zero. Use weights 1 + 2⁻²³ and −(3 + 2⁻²¹). Rounding both products separately in binary32 gives a zero tie, so the larger ID ranks first. The [OpenBPU4 revision 1 schedule](https://github.com/yuhin777/Andante/blob/e5f871d/doc/andante-openbpu4/revision-1.md#directly-reducing-result-windows) fuses the first multiply with the second product. ID 1 then scores −2⁻²³ and ID 0 ranks first.

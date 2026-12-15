@@ -21,12 +21,11 @@ The [original five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bou
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.
-- [Verification](verification.md) covers CPU checks, Verilator tests, XRT probes and synthesis checks.
+- [Verification](verification.md) covers CPU checks, Verilator tests, XRT interfaces and synthesis checks.
 
 ## What runs today
 
-The [native build](../../integration/openbpu4/baseline/README.md) defaults both feature parameters to zero. Set `ENABLE_FOLD=1` for [two-row RTL](../../rtl/openbpu4/folded/) and use the [paired E12 replay](../../experiments/level3-rtl/e12-kernel-performance/folded/README.md). Both builds retain the native K16 and corrected K64 paths. The [RTL review](../openbpu4/rtl-review.md) maps each contract to its implementation and tests.
 
-`ENABLE_IDX=1` alone selects the [revision 1 regression](../../rtl/openbpu4/andante/). It scores one CSA row on shared K64 lanes and publishes IDs in SMEM. Keep its [ISA](revision-1.md), [modules](rtl_specs/openbpu4_idx_top.md#module-index), [cycle model](model.md) and [BF16 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) together.
+Both images use [the same V2 sources](../../rtl/openbpu4/baseline/files.f) and [attention profile](../openbpu4/v2/workload-contract.md). Native sets `ENABLE_FOLD=0`. Andante sets `ENABLE_FOLD=1` and adds one [two-row engine](../../rtl/openbpu4/folded/) to each core. The XRT capability is bit 30 at `0x064`. A launch with zero scan rows leaves the engine idle.
 
-Revision 2 and the earlier eight-row port are historical proposals. The [E7 behavioral arrays](../../experiments/level2-sm120/e07-design-space/sram-cim/) remain component references. The current design models SRAM with adjacent digital compute. Memory macro characterization, target frequencies and physical resource costs are open.
+Each D32 slice retains its K word and registers four-product sums before independent D16 reductions. Full Q words feed digital logic. The model assumes no arithmetic inside a bitcell. Distinguish the architectural comparison with Native from a circuit comparison with equally optimized nearby digital logic.

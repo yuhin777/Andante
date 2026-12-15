@@ -1,5 +1,5 @@
 // Standalone router tests with all eight request ports active.
-module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0, ENABLE_FOLD = 1'b0) ();
+module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD = 1'b0) ();
   logic clk, rst_n;
   logic [63:0] ddr_bytes_i;
   logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
@@ -38,11 +38,9 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
   logic l1d_fence_req_valid, l1d_fence_req_ready, l1d_fence_done_i;
   logic memory_pending_o;
   logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i;
-  logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i;
   logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
-  idx_start_t idx_start;
   logic [9:0] fold_next_i;
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) router (
+  openbpu4_cmd_router #(.ENABLE_FOLD(ENABLE_FOLD)) router (
     .vec_cmd_valid(), .vec_cmd(), .vec_cmd_ready(1'b0), .vec_hazard(1'b0),
     .vec_busy(1'b0), .vec_done(1'b0), .vec_active('0), .vec_slot_live('0), .vec_slot_wid('0),
     .*);
@@ -263,7 +261,7 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     assert (rsp_valid == 8'hfd && warp_waiting_o == 8'h74);
     // Without an Indexer the pending slot can accept a different request
     // even while the older response owns the reply port.
-    if (!ENABLE_IDX && !ENABLE_FOLD) begin
+    if (!ENABLE_FOLD) begin
       req[0] = request(0, 4'h2, 0, 0);
       req[0].rd = 5'd31;
       offer(8'h01);
@@ -284,7 +282,7 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     for (int w = 0; w < 8; ++w) if (w != 1) assert (saved[w] == rsp[w]);
     rsp_ready = '1;
     tick();
-    if (!ENABLE_IDX && !ENABLE_FOLD) begin
+    if (!ENABLE_FOLD) begin
       check_rsp(3'd0, 1'b1);
       tick();
     end
@@ -425,7 +423,7 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     req = '0;
     rsp_ready = '1;
     {lsu_smem_store_inflight_i, lsu_gmem_store_inflight_i, cta_close_req_i} = '0;
-    {idx_probe_done, idx_probe_ok, idx_busy_i, idx_claimable_i, bar_parity_i, idx_locked_i} = '0;
+    {idx_probe_done, idx_probe_ok, idx_busy_i} = '0;
     {mma_cmd_ready, mma_live_rd_overlap, mma_live_wr_overlap, mma_any_live_i} = '0;
     {commit_req_ready, commit_any_live_i, win_cmd_ready, win_active_i, valid_map_i} = '0;
     {tma_desc_valid_i, tma_desc_i, tma_issue_req_ready, tma_pending_lines_i} = '0;

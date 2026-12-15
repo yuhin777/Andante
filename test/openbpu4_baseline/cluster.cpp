@@ -19,15 +19,11 @@ constexpr uint64_t DeviceBase = 0x240000000ULL;
 constexpr size_t DdrBytes = 16 * 1024 * 1024;
 constexpr size_t CodeBytes = 32768;
 constexpr unsigned PerfWords = 18;
-#if TEST_IDX
-constexpr unsigned P = TEST_CORES == 2 ? 2 : 4;
-#endif
 
-// IDX CSR fields are MSB first within each hart. Each 64-bit field is
-// exported by Verilator as two adjacent little-endian words.
+// The packed L2 bank exposes its first field at the most significant end.
 template<class Bank>
-uint64_t field(const Bank& bank, unsigned fields, unsigned hart, unsigned index) {
-    const auto word = 2 * ((hart + 1) * fields - index - 1);
+uint64_t l2_field(const Bank& bank, unsigned index) {
+    const auto word = 2 * (12 - index);
     return uint64_t(bank[word+1]) << 32 | bank[word];
 }
 
@@ -172,8 +168,8 @@ class Driver {
                 !d.m_axi_bvalid && d.l2_drained_o, "Done with live AXI traffic");
         d.core_run_en_i = 0;
         cycle();
-        if (TEST_IDX) {
-            auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
+        if (TEST_FOLD) {
+            auto l2 = [&](unsigned i) { return l2_field(d.l2_idx_perf_o, i); };
             require(l2(11) == read_bytes && l2(12) == write_bytes, "AXI byte count including drain");
             require(l2(0) + l2(1) + l2(2) == d.l2_hit_cnt_o && l2(0) == d.l2_l1d_hit_cnt_o &&
                     l2(1) == d.l2_tma_hit_cnt_o && l2(3) + l2(4) + l2(5) == d.l2_miss_cnt_o,
@@ -196,6 +192,7 @@ public:
         d.preload_err_valid_i = d.m_axi_rvalid = d.m_axi_bvalid = 0;
         d.preload_err_addr_i = d.iram_preload_addr_i = d.iram_preload_wdata_i = 0;
         d.expected_ctas_per_core_i = d.timeout_cycles_i = 0;
+        d.scan_rows_i = 0; // The smoke image never submits Folded work.
         d.data_buffer_i = DeviceBase;
         d.code_buffer_i = DeviceBase - CodeBytes;
         d.ddr_bytes_i = DdrBytes;
@@ -204,10 +201,6 @@ public:
         d.rst_n = 1;
     }
     ~Driver() { d.final(); }
-
-#if TEST_IDX
-#include "../openbpu4_andante/jobs.h"
-#endif
 
     void local_fence() {
         // Each hart warms a distinct line. Only hart 0 fences, then reads a
@@ -300,8 +293,8 @@ public:
               0x00a19073, 0x0000b103}, 2, 0x100000000ULL);
         require(!d.l2_miss_cnt_o && !d.l2_hit_cnt_o, "Mixed access reached L2");
         test({0x0000002b}, 4, 0x80000000);            // Legacy MAT4X4.
-        if (!TEST_IDX) test({0x0600005b}, 4, 0x80000000);
-        test({0x0600105b}, 4, 0x80000000); // Invalid IDX subfunction.
+        test({0x0600005b}, 4, 0x80000000); // Reserved subfunction.
+        if (!TEST_FOLD) test({0x0600105b}, 4, 0x80000000); // Folded command unavailable.
         test({0x0000006f}, 7, 0, 1);
         // A completed CTA remains visible after a later instruction faults.
         Bytes partial(CodeBytes);
@@ -410,19 +403,12 @@ public:
             // Eight warps fence in CTA 1, then warp 0 fences between CTAs and in CTA 2.
             require(p[14] == 10, "Smoke FENCE.GMEM launch total mismatch");
             require(s[14] == 1, "Smoke FENCE.GMEM second CTA snapshot mismatch");
-            if (TEST_IDX) {
-                for (unsigned i = 0; i < 24; ++i)
-                    require(field(d.idx_totals_o, 24, c, i) == (i == 8 ? p[5] : 0),
-                            "Unexpected IDX total in smoke");
-                for (unsigned i = 0; i < 34; ++i)
-                    require(!field(d.idx_snapshot_o, 34, c, i), "Unexpected IDX snapshot in smoke");
-            }
         }
-        auto l2 = [&](unsigned i) { return field(d.l2_idx_perf_o, 13, 0, i); };
+        auto l2 = [&](unsigned i) { return l2_field(d.l2_idx_perf_o, i); };
         require(d.l2_hit_cnt_o == d.l2_tma_hit_cnt_o + d.l2_l1d_hit_cnt_o + l2(2),
                 "L2 hit counter breakdown mismatch");
-        require(l2(2) + l2(5) + l2(8) == 0, "IDX L2 requests");
-        if (TEST_IDX)
+        require(l2(2) + l2(5) + l2(8) == 0, "Unexpected Folded L2 requests");
+        if (TEST_FOLD)
             require(l2(1) + l2(4) + l2(7) == total_tma_bursts, "TMA L2 requests");
         require(d.l2_tma_hit_cnt_o <= total_tma_bursts && d.l2_miss_cnt_o > 0,
                 "L2 counter bound mismatch");
@@ -437,9 +423,6 @@ int main(int argc, char** argv) {
     try {
         Driver driver;
         if (argc >= 2 && std::string(argv[1]) == "faults") driver.faults();
-#if TEST_IDX
-        else if (argc >= 3 && std::string(argv[1]) == "jobs") driver.jobs(argv[2]);
-#endif
         else {
             require(argc >= 4, "Usage: cluster smoke DIR DUMP [+trace] or cluster faults");
             std::string mode(argv[1]);

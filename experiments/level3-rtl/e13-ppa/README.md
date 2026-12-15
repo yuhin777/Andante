@@ -1,23 +1,50 @@
 # E13. Power, performance, and area
 
-**Current scope.** Use only the [full E12 evaluation](../../../doc/andante-openbpu4/experiments.md#full-architecture-evaluation) and [physical accounting](../../../doc/andante-openbpu4/experiments.md#physical-evidence) for the four matched clusters. Derive activity from the same finite pair, including both pipeline edges, with matched external service. Report ASAP7 logic and Modified NeuroSim storage separately. Keep partial-head diagnostics out of E13 activity. Retain earlier traces and synthesis as calibration evidence only.
+Use the [full E12 evaluation](../../../doc/andante-openbpu4/experiments.md#full-architecture-evaluation)
+and [physical accounting rules](../../../doc/andante-openbpu4/experiments.md#physical-evidence)
+for the four matched clusters. Bind both edges of the activity window to the
+same complete requests and absolute memory service in each pair. Record the
+mapped design identity, clock and units, PVT, load and timing assumptions,
+activity coverage, and the ownership of each memory, clock and monitor cost.
+Report ASAP7 logic and storage estimates separately. Partial-head diagnostics
+and earlier timing screens cannot qualify a new netlist for power.
 
-## Revision 1 reference
+Distinguish the Folded scheduling and hardware benefit from the cost of the
+compute macro. Compare conventional arithmetic, optimized nearby arithmetic
+and the integrated macro at equal capacity, precision and throughput. Give
+the nearby implementation the same retained key and exact reductions. Count
+drivers, captures, control and wires once. A change in array shape or
+placement needs its own comparison. The production RTL infers ordinary
+memory and does not require a custom bitcell.
 
-Compare the [OpenBPU4 baseline and Andante configurations](../../../integration/openbpu4/baseline/README.md#andante-option) from the [E12 kernel replay](../e12-kernel-performance/README.md). Measure the cost of enabling the per-core indexer at a fixed core count and dot width. Serial and overlapped IDX use the same hardware, so report one area for both schedules. The existing [synthesis check](../../../test/synth/check.sh) covers elaboration and selected blocks. A full-cluster implementation is required for the area and frequency comparison.
+## Reproduce historical experiments
 
-## Workloads and measurements
+Read each recipe at its matching tag. Paths below are relative to
+`experiments/level3-rtl/e13-ppa/` unless marked as repository paths.
 
-For revision 1 only, use the same [E12 cached-prefill and single-query cases](../e12-kernel-performance/README.md#paired-operator-replays) at 32 and 128 Ki original tokens. Keep input order, precision, visibility, rank and tie rules, selected IDs and final attention outputs identical within each pair. Apply the same memory-service limits and arbitration. Record the physical request stream and allow cache hits under the same initial state and policy.
+| Tag and revision | Entry points and scope |
+| --- | --- |
+| `openbpu4/v1-physical` (`e89ae26`) | `asap7/README.md`, `neurosim/README.md` and `service/README.md` describe the earlier folded pair. `FOLDED.md` covers SKY130. |
+| `openbpu4/c12` (`4557017`) | `v2/README.md` covers block and cluster screens. See `v2/barrier-screen.md`, `v2/tracker_screen.md`, `v2/smem_screen.md`, `v2/root_repair.md`, `v2/c12_point.md` and `v2/power_c12/README.md` for controls, timing and activity diagnostics. |
+| `openbpu4/d32-macro` (`75dc167`) | `v2/cim_d32/README.md` indexes operand reconstruction, arithmetic, reuse, read-port, decoder, column, glitch and layout experiments. Start the standalone scorer comparison in `v2/cim_d32/macro/README.md`. Its extraction requires the pre-integration C12 scorer. |
+| `openbpu4/fold-quad` (`e55c734`) | Repository path `test/openbpu4_andante/score/quad.py` checks the first integrated four-product implementation. Use the [current regression](../../../doc/andante-openbpu4/verification.md#retained-key-d32-regression) for a new checkout. |
 
-Record accepted K64 and BF16 issues, active lanes, selector intake and backpressure, published IDs, group/barrier timestamps, and cycles with scoring and attention simultaneously issuing. At each measured boundary count Key/scale, score/ID and KV payload bytes, line transactions, returned bytes, port stalls and TMA consumer stalls. Report per-core and cluster totals for replicated transfers. Correlate counters with E12's full-operator and sparse-path intervals and final-output cadence.
+Fetch the selected tag and inspect the complete source in a fresh directory.
+Run this example from the repository root.
 
-## Implementation cost and area matching
+```sh
+tag=openbpu4/d32-macro
+git fetch origin "refs/tags/$tag:refs/tags/$tag"
+git rev-parse "$tag^{commit}"
+archive=$(mktemp -d)
+git archive "$tag" | tar -xf - -C "$archive"
+cd "$archive/experiments/level3-rtl/e13-ppa/v2/cim_d32"
+cat README.md
+```
 
-For synthesis and implementation, use the same process/library, SRAM compiler and port assumptions, timing corners, constraints, physical flow and switching-activity workload. Report total cluster area and its signed difference from the native cluster, achieved Fmax and critical path, dynamic/leakage power, kernel energy, queries/s/mm² and queries/J. Convert each design's measured cycles to elapsed time at its own achieved frequency. State whether external service is fixed in bytes/s or bytes/edge, and charge the same absolute bandwidth and latency for the frequency-adjusted comparison. Identify macro estimates and their source, including any CIM area, delay and energy assumptions.
-
-Report the area of each cluster and the contributions of the indexer, its storage and control logic. Count shared arithmetic and memory once.
-
-1. For **equal dot-unit count**, compare the native and IDX builds at the same core count and dot width.
-2. For **iso-area**, implement a general-purpose native alternative, for example extra shared-use TC capacity or operand bandwidth. State the target total cluster area and matching tolerance before implementation. Report the actual signed area difference and achieved timing for the closest points. Label a pair iso-area only when it meets that tolerance.
-3. For **a fixed area budget**, state the cap (e.g. baseline cluster area), list feasible implementations and compare the fastest measured point under it for each workload. Show over-budget points and the excess separately. If no native or specialized point matches the target, report the unmatched areas and measured performance. Treat any interpolation as a prediction.
+For recipes that read Git history, use a separate checkout at the same tag.
+The tags contain source only. Supply the matching ignored E12 and E13 archives,
+prepared Vortex FPU, technology files and tool versions listed in each recipe.
+Keep original inputs intact and use a fresh results directory. Preserve the
+[run record](../../run-record.md) and all measurements in the main checkout's
+local `experiments/level3-rtl/e13-ppa/results/<run-id>/` directory.

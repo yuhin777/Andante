@@ -1,10 +1,10 @@
-# OpenBPU4 Blackwell-style baseline instruction interface
+# OpenBPU4 shared instructions
 
 [Native five-profile kernels](sparse-attention.md) · [Baseline datapath](proposal.md) · [Optional SRAM-CIM submission](../andante-openbpu4/supported_instructions.md)
 
-The proposed native schedule for the five D128 MXFP4 scans uses the existing 20 CUSTOM-2 operations with RV64 arithmetic and memory instructions. The [two K64 steps](sparse-attention.md#direct-score-windows) use the same D address with `accum=0` then `1`. The layout and ordering requirements below apply at both H values and both selection budgets. `fmt=3` remains illegal. The [FP8 consumer](sparse-attention.md#mixed-precision) uses software where the native instruction set lacks the required arithmetic.
+The [attention profile](v2/workload-contract.md) uses four warp contexts and eight lanes. Use the tables below for shared fields and general diagnostic builds. The [V2 instructions](v2/isa.md) define the additional K32 format, direct layouts and vector commands. Their format and validity rules take precedence.
 
-The [proposed V2 instructions](v2/isa.md) define a separate capability profile for native K32, direct B layouts and TMEM vector commands. The tables below describe V1.
+Native scoring uses two grouped K64 steps with the same D address, first with `accum=0` and then with `accum=1`. The [Folded submission](../andante-openbpu4/supported_instructions.md) is available only in the Andante configuration.
 
 ## 1. Eight-lane warp interface and CTA control
 
@@ -88,7 +88,7 @@ All 20 Blackwell-style baseline instructions use `CUSTOM-2` (`opcode = 0x5b`) R-
 | 2 | 2 | `SHFL.BFLY` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i ^ b` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 3 | `SHFL.IDX` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = lo OR (b AND ~mask)` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 
-The baseline rejects `funct7=3` as illegal. The [existing CSA image](../andante-openbpu4/revision-1.md#submit) enables `funct3=0` there, with a [local phase lock](rtl_specs/barrier/openbpu4_barrier_unit.md#same-edge-aggregation). The [SRAM-CIM image](../andante-openbpu4/supported_instructions.md#capability-and-instruction) uses `funct3=1` and a request join. Both require full function decode before constructing the [148-bit request](rtl_specs/top/openbpu4_cmd_router.md#router-types). Neither changes the native table. `WAIT_MMA` and `WAIT_TMA` cover only their native engines.
+Use `funct7=3` for [V2 vector operations](v2/isa.md) and [Folded submission](../andante-openbpu4/supported_instructions.md) where enabled. Reject the unavailable `funct3=0` submission.
 
 **Warp-command rules (`funct7 = 0, 1`):**
 Every instruction with `funct7 = 0` or `funct7 = 1` requires `SIMTMASK == 0xff` and uniform 64-bit `rs1` and `rs2` across all lanes `0..7` (instructions taking `x0` require `0` across all lanes). Return values are 32-bit unsigned integers zero-extended into RV64 `rd`. On any rejection (`SIMTMASK != 0xff` including `0x00`, non-uniform operands, nonzero reserved bits, illegal encodings, out-of-range offsets, disjointness failure, or invalid state), hardware writes `UINT32_MAX` (`0x0000_0000_ffff_ffff`) into `rd` across all 8 lanes with **zero architectural state mutation**.

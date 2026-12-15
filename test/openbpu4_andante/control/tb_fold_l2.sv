@@ -49,7 +49,7 @@ module tb_fold_l2;
       .fence_done_o(fence_done[c]), .l1d_drained_o(drained[c])
     );
   end
-  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_IDX(1), .ENABLE_FOLD(1)) l2 (
+  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_FOLD(1)) l2 (
     .data_buffer_i(Device), .abort_i(cancel || l2_axi_err_valid_o),
     .m_axi_rlast(1'b1), .tma_rd_rsp_ready(2'b11), .*
   );

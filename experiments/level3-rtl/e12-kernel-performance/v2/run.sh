@@ -41,12 +41,15 @@ mkdir "$out"
 integration/openbpu4/baseline/prepare-fpu.sh
 sha256sum "$OB4_BUILD/VortexFPU.sv" >"$out/fpu.sha256"
 mapfile -t rtl <rtl/openbpu4/baseline/files.f
-sha256sum "${rtl[@]}" rtl/openbpu4/baseline/files.f "$here"/{*.S,*.inc,*.h,*.cpp,*.sh,*.sv,*.svh,taps.py,retain.py} \
-    "$here"/../{csa/topk.S,csa/kernel.ld,csa/attention.h,csa/attention_ref.h,csa/stable_exp.h,folded/producer.S,short/scan.S} \
+sha256sum "${rtl[@]}" rtl/openbpu4/baseline/files.f \
+    integration/openbpu4/baseline/{prepare-fpu.sh,vortex-fpu.patch} \
+    "$here"/{*.S,*.inc,*.h,*.cpp,*.sh,*.sv,*.svh,*.py} "$here"/common/{*.S,*.h,kernel.ld} \
+    test/openbpu4_v2/kernel/{check_issuer,check_schedule,check_replay}.py \
     >"$out/source.sha256"
 if ((DOTS3)); then
     "$here/dots3/build.sh" "$input" >"$out/prepare.log" 2>&1
-    sha256sum "$here"/dots3/* test/openbpu4_andante/score/arithmetic.h >>"$out/source.sha256"
+    sha256sum "$here"/dots3/{*.S,*.h,*.cpp,*.sh,*.py} \
+        test/openbpu4_andante/score/arithmetic.h >>"$out/source.sha256"
     cp "$input/SHA256SUMS" "$out/dots3-inputs.sha256"
 else
     "$here/assemble.sh" "$input" "$HISTORY" "$HEAD_BATCHES"
@@ -54,7 +57,7 @@ else
         overlap|combined) check=check_schedule.py ;;
         *) check=check_issuer.py ;;
     esac
-    python3 "test/openbpu4_v2/kernel/$check" "$input" "$HEAD_BATCHES" >"$out/issuer.log"
+    python3 -B "test/openbpu4_v2/kernel/$check" "$input" "$HEAD_BATCHES" >"$out/issuer.log"
     "${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror \
         -DHISTORY="$HISTORY" -DHEAD_BATCHES="$HEAD_BATCHES" "$here/fixture.cpp" -o "$input/fixture"
     "$input/fixture" prepare "$input" "$HISTORY" >"$out/prepare.log" 2>&1

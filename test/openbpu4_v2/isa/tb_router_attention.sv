@@ -1,4 +1,4 @@
-// Compare the four-port paired router with the eight-port 44de0b4 router.
+// Compare the four-port paired router with the eight-port configuration of the same router.
 // One instruction broadcasts to the eight ports and every reply transfers.
 module tb_router_attention import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD = 1'b0) ();
   localparam logic [4:0] Commit = 5'h01, Store = 5'h07, Smem = 5'h0e, Gmem = 5'h0f, Fold = 5'h19;
@@ -15,9 +15,9 @@ module tb_router_attention import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD =
     .rsp_ready('1), .rsp_valid(), .rsp(), .warp_waiting_o(), .warp_woke_o(), \
     .lsu_smem_store_inflight_i, .lsu_gmem_store_inflight_i, .cta_close_req_i, \
     .cta_close_ack_o(), .cta_clear_o(), .fold_next_i('0), .idx_probe_done, .idx_probe_ok, \
-    .idx_busy_i('0), .idx_drained_i('1), .dot_empty_i('1), .idx_claimable_i('0), \
-    .bar_parity_i('0), .idx_locked_i('0), .idx_probe_req(), .idx_probe_abort(), \
-    .idx_start_valid(), .idx_start(), .idx_step1_reject_o(), .idx_pending_o(), \
+    .idx_busy_i('0), .idx_drained_i('1), .dot_empty_i('1), \
+    .idx_probe_req(), .idx_probe_abort(), \
+    .idx_start_valid(), .idx_step1_reject_o(), .idx_pending_o(), \
     .mma_cmd_valid(), .mma_cmd_ready('1), .mma_cmd(), .win_qry_rg(), .win_qry_col(), \
     .win_qry_is_ld16(), .mma_live_rd_overlap('0), .mma_live_wr_overlap, .mma_any_live_i('0), \
     .commit_req_valid(), .commit_req_ready, .commit_req(), .commit_any_live_i('0), \
@@ -36,7 +36,7 @@ module tb_router_attention import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD =
   openbpu4_cmd_router #(.ATTENTION_ONLY(1'b1), .COMPACT_STATUS(1'b1), .ENABLE_VEC(1'b1),
                         .ENABLE_DIRECT(1'b1), .ENABLE_K32(1'b1), .ENABLE_FOLD(ENABLE_FOLD))
     dut (`ROUTER_PEERS);
-  reference_cmd_router #(.COMPACT_STATUS(1'b1), .ENABLE_VEC(1'b1),
+  openbpu4_cmd_router #(.COMPACT_STATUS(1'b1), .ENABLE_VEC(1'b1),
                          .ENABLE_DIRECT(1'b1), .ENABLE_K32(1'b1), .ENABLE_FOLD(ENABLE_FOLD))
     orig (`ROUTER_PEERS);
 `undef ROUTER_PEERS
@@ -63,7 +63,6 @@ module tb_router_attention import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD =
             dut.idx_step1_reject_o == orig.idx_step1_reject_o);
     if (dut.commit_req_valid) assert (dut.commit_req == orig.commit_req);
     if (dut.win_cmd_valid) assert (dut.win_cmd == orig.win_cmd);
-    if (dut.idx_start_valid) assert (dut.idx_start == orig.idx_start);
     assert (!(dut.vec_cmd_valid || dut.mma_cmd_valid || dut.tma_desc_wr_valid ||
               dut.tma_issue_req_valid || dut.bar_router_req_valid));
   end
@@ -168,7 +167,7 @@ module tb_router_attention import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD =
       idx_probe_done = 1;
       idx_probe_ok = 1;
       reply(0,0);
-      assert (dut.idx_start_valid && dut.idx_start == 0);
+      assert (dut.idx_start_valid);
       tick();
       idx_probe_done = 0;
       idx_probe_ok = 0;
@@ -223,7 +222,7 @@ module tb_router_attention import openbpu4_pkg::*; #(parameter bit ENABLE_FOLD =
     assert (dut.cta_close_ack_o && dut.cta_clear_o && dut.req_ready == 8'h0f);
     cta_close_req_i = 0;
     tick();
-    $display("PASS four-port Router vs 44de0b4, Fold=%b, arbitration, fences, wake, probe, query wrap", ENABLE_FOLD);
+    $display("PASS four-port Router vs eight-port Router, Fold=%b, arbitration, fences, wake, probe, query wrap", ENABLE_FOLD);
     $finish;
   end
 endmodule
