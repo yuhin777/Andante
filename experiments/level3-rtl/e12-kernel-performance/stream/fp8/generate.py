@@ -100,7 +100,7 @@ if __name__ == "__main__":
         raise ValueError("unknown FP8 profile")
     if not (1 <= requests <= 26 and 8 <= active <= 64 and active % 8 == 0):
         raise ValueError("need 1..26 requests and 1..8 M8 batches")
-    limit = 131072 if profile == "glm" else 32768
+    limit = dict(glm=163840, mistral=40960, axk2=32768)[profile]
     if not (2304 <= length <= limit and length % 256 == 0):
         raise ValueError(f"need 2304..{limit} tokens, multiple of 256")
     scaled = 1 / math.sqrt(dict(glm=256, mistral=128, axk2=192)[profile])
@@ -108,6 +108,10 @@ if __name__ == "__main__":
     values = dict(HISTORY=length, REQUEST_COUNT=requests, HEAD_BATCHES=active // 8,
                   INDEX_HEADS=64 if profile == "axk2" else 32, SCALE_BITS=hex(scale),
                   GLM=int(profile == "glm"), MISTRAL=int(profile == "mistral"))
+    if length > 131072:
+        # The C++ simulator multiplies two macros to get the aperture size.
+        # At 88 MiB per request, 24 or more requests exceed signed int.
+        values["REQUEST_COUNT"] = f"{requests}u"
     defs = "".join(f"#define {k} {v}\n" for k, v in values.items())
     (out / "layout.h").write_text("#pragma once\n" + defs + (here / "layout.h").read_text())
     program(out)

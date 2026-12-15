@@ -16,7 +16,7 @@ transformer and checkpoint equivalence are outside that boundary.
 Run from the repository root with a new output directory. The arguments
 are output directory, profile, context length, number of requests and
 active Main heads. Lengths start at 2,304 tokens in steps of 256 and
-extend through 131,072 for GLM and 32,768 for Mistral and A.X-K2.
+extend through 163,840 for GLM, 40,960 for Mistral and 32,768 for A.X-K2.
 Use 1 through 26 requests and 8 through 64 active heads in steps of eight.
 All four suffix rows have more candidates than the selection budget.
 Shorter all-qualifying and padded lists belong in the index-only tests.
@@ -39,7 +39,9 @@ and the E12 host rounding convention. The CPU random-number implementation
 depends on the C++ standard library. Retain the toolchain and input hashes
 with each pair. The model seed is 1000713. Request j uses seed 713 + 97j
 in a disjoint arena. Each request uses 32 MiB through 32,768 tokens.
-Longer GLM requests use 72 MiB to fit the expanded map and compact KV.
+GLM uses 72 MiB from 33,024 through 131,072 tokens and 88 MiB beyond.
+Mistral continues to use 32 MiB. Both profiles above 32,768 index keys
+use a 256 KiB score row pitch and an expanded map region.
 The Mistral profile normalizes the input for
 its direct index Q projection, applies learned per-head affine log-position
 scales and uses interleaved rotation. A.X-K2 projects the concatenated

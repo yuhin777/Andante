@@ -58,19 +58,21 @@ def parse(log, names, mode):
     return stages, markers, total, wall
 
 
-def expected_mma(profile, heads):
+def expected_main(profile, heads):
     # Counts per hart, including masked Main tiles. Two rows, eight heads per batch.
+    # Per M8 tile, count K16 beats, K32 beats, MMA accepts, commits and
+    # the exact operation mix of the vector unit (mulmax, pack, update).
     batches = heads // 8
     if profile == "csa":
         tiles = 20*batches
-        per_tile = (128*64+8*128, 28*128, 164, 9)
+        per_tile = (128*64+8*128, 28*128, 164, 9, 7, 8, 8)
     elif profile in ("kimi", "ernie", "dots3"):
         tiles = 2*batches*(68 if profile == "ernie" else 64)
-        per_tile = (72*64+32*128, 0, 104, 2)
+        per_tile = (72*64+32*128, 0, 104, 2, 0, 1, 0)
     else:
         tiles = 2*batches*(34 if profile == "glm" else 32)
         k16 = 128 if profile == "glm" else 144
-        per_tile = (k16*64, 32*128, k16+32, 9)
+        per_tile = (k16*64, 32*128, k16+32, 9, 0, 8, 8)
     return tuple(tiles*v for v in per_tile)
 
 
@@ -85,7 +87,7 @@ def counters(stage, name, profile, length, heads, indexing, main, resident):
         visible = length-3+r
         return visible//4 if k == 512 else visible-128*(profile == "ernie")
     padded = (keys(3)+63)//64*64
-    k16, k32, accepted, commits = expected_mma(profile, heads if main else 0)
+    k16, k32, accepted, commits, *vec = expected_main(profile, heads if main else 0)
     out = defaultdict(int)
     for c, core in enumerate(stage["cores"]):
         u, v, s = core["HART"], core["V2"], core["STATE"]
@@ -97,6 +99,7 @@ def counters(stage, name, profile, length, heads, indexing, main, resident):
         beats = v["k16"]+v["k32"]
         require(v["k64"] == 2*padded*h*native, "Native padded score beats")
         require((v["k16"],v["k32"]) == (k16,k32), "incorrect Main head or tile count")
+        require([v[k] for k in ("mulmax", "pack", "update")] == vec, "vector operation mix")
         require(v["accepted"] == accepted+v["k64"]//64 and
                 v["commit"] == commits+native*2*(padded//64), "MMA command counts")
         require(v["pop"] == v["end_slice"] == v["slice_return"] and

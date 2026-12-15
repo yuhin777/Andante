@@ -5,7 +5,7 @@ import re
 from shutil import copytree
 from tempfile import TemporaryDirectory
 
-from reduce import analyze, RATE, require
+from reduce import analyze, RATE, require, V2
 
 
 def check(directory):
@@ -43,6 +43,15 @@ def check(directory):
         reject("mixed.log",r"^PC mixedA 0 .*? submit .*\n","","submit and join")
         reject("native.log",r"^PC nativeA 0 .*? csa_attention_done .*\n","","Main markers")
         reject("mixed.log",r"^(AXI mixedA .* )\d+$",r"\g<1>999999999","overlap")
+        # Preserve the total retirement count while corrupting the mix.
+        def change_mix(match):
+            words = match.group().split()
+            for op, diff in [("mulmax", 1), ("pack", -1)]:
+                pos = 3 + V2.split().index(op)
+                words[pos] = str(int(words[pos]) + diff)
+            return " ".join(words)
+
+        reject("mixed.log",r"^V2 mixedA 0 .*",change_mix,"vector operation mix")
         reject("commands.log",r"^(CASE \w+ \w+ \d+ \d+ )\d+$",
                r"\g<1>"+str(16 if good["heads"] == 8 else 8),"incorrect Main head")
         reject("mixed.sha256",r"^[a-f0-9]{64}  main0.bin$","0"*64+"  main0.bin","main0.bin")

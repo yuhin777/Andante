@@ -5,6 +5,23 @@
 #define MAIN_HEADS    64
 #define INDEX_Q       0x001000
 #define INDEX_K       0x010000
+#if (GLM && HISTORY > 131072) || (MISTRAL && HISTORY > 32768)
+// Up to 40,960 index keys. Keep four non-overlapping 256 KiB score rows.
+#define SCORES        0x2c0000
+#define SCORE_LOG2    18
+#define INDEX_IDS     0x3d0000
+#define GLOBAL_MAP    0x3e0000
+#define GLOBAL_KV     0x480000
+#if GLM
+#define REQUEST_BYTES 0x5800000
+#define QUERY         0x5700000
+#define OUTPUT        0x5780000
+#else
+#define REQUEST_BYTES 0x2000000
+#define QUERY         0x1f00000
+#define OUTPUT        0x1f80000
+#endif
+#else
 #define SCORES        0x240000
 #define SCORE_LOG2    17
 #define INDEX_IDS     0x2d0000
@@ -20,6 +37,7 @@
 #define GLOBAL_KV     0x300000
 #define QUERY         0x1900000
 #define OUTPUT        0x1a00000
+#endif
 #endif
 #define ROW_STRIDE    65536
 #define LIST          0x0800e000

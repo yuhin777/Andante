@@ -1,0 +1,7 @@
+# Measured follow-up points near expected stage crossings. Retain both sweeps.
+token dots3 16384 4 8
+token ernie 18432 4 8
+token kimi 30720 4 8
+fp8 axk2 19456 4 8
+fp8 mistral 35840 4 8
+fp8 glm 151552 4 8

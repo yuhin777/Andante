@@ -46,8 +46,12 @@ Quad engine envelope to the concurrent Main issue window, and separately
 the Native score and selection share. Near unity indicates a balanced
 pair of stages. Busy-time balance and simultaneous useful issue measure
 different effects. The tested contexts need not maximize speedup over all
-possible schedules and lengths. Retain the tested cases on either side
-of a crossing as sensitivity controls.
+possible schedules and lengths. Use the [second sweep](matrices/refine.txt) and its
+[shorter launches](matrices/refine-count.txt) to refine a working point.
+Retain every tested context in the sensitivity analysis, including cases
+where the sweep stays on one side of the crossing. Repeat the 18 Ki CSA
+case with [more requests](matrices/duration.txt) to test a longer interior
+without changing scheduling depth.
 
 ## Build and run
 
@@ -61,7 +65,7 @@ out=$(mktemp -d)
 export OB4_BUILD="$out/build"
 bash openbpu4/tools/prepare-fpu.sh
 JOBS=6 bash "$st/build-rtl.sh" "$OB4_BUILD" >"$out/build.log" 2>&1
-bash "$st/case.sh" "$OB4_BUILD" "$out/one" csa csa 24576 6 64
+bash "$st/case.sh" "$OB4_BUILD" "$out/one" csa csa 18432 6 16
 python3 -B "$st/reduce.py" --out "$out/one/analysis" "$out/one/evidence"
 python3 -B "$st/ddr.py" capture "$out/one/pages.gz" --case "$out/one"
 python3 -B "$st/ddr.py" inspect "$out/one/pages.gz" --input "$out/one/input/input.bin"
