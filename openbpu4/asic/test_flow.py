@@ -1,8 +1,10 @@
 """Host-side contract checks. No external tools, pricing results or graph files required."""
 import json
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import flow
 import graph
@@ -16,6 +18,37 @@ class Flow(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
+
+    def test_source_export(self):
+        root = self.folder / "export"
+        dest = self.folder / "job"
+        shutil.copytree(flow.ROOT / "openbpu4/rtl", root / "openbpu4/rtl")
+        tools = root / "openbpu4/tools"
+        tools.mkdir()
+        for name in ("prepare-fpu.sh", "vortex-fpu.patch"):
+            shutil.copyfile(flow.ROOT / "openbpu4/tools" / name, tools / name)
+        fpu = self.folder / "prepared.sv"
+        fpu.write_text("// Prebuilt FPU fixture for staging only.\n")
+        with patch("subprocess.run", side_effect=AssertionError("unexpected tool invocation")):
+            flow.stage(dest, "barrier", "shared", fpu, None, "nominal", 3333, True, digest(fpu), root)
+        build = json.loads((dest / "build.json").read_text())
+        inputs = json.loads((dest / "inputs.json").read_text())
+        self.assertIsNone(build["head"])
+        manifest = root / "openbpu4/rtl/files.f"
+        self.assertEqual(build["filelist_sha256"], digest(manifest))
+        for name in manifest.read_text().splitlines():
+            src = root / name
+            if src.stem in flow.SOURCES:
+                record = build["overlays"][src.stem]
+                self.assertEqual(record["original"], digest(src))
+                self.assertEqual(record["bound"], inputs["bound/" + src.name])
+            else:
+                self.assertEqual(inputs[name], digest(src))
+
+    def test_git_unavailable(self):
+        (self.folder / ".git").mkdir()
+        with patch("subprocess.check_output", side_effect=FileNotFoundError):
+            self.assertIsNone(flow.source_head(self.folder))
 
     def test_profiles(self):
         native, folded = [flow.profile("cluster", a) for a in flow.ARMS]

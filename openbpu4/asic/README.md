@@ -5,8 +5,14 @@ Each job uses a new absolute directory outside the source tree. Keep generated
 sources, device models, activity, logs and reports in the local run archive.
 A fresh job consumes the current [RTL manifest](../rtl/files.f), the
 [shared FPU recipe](../tools/prepare-fpu.sh) and the specified technology inputs.
-The checkout may contain local changes. The staged hashes identify the actual
-design, including the seven array bindings.
+
+The source can be a checkout with local edits or a standalone export.
+`build.json` records the source root's own Git commit when available.
+Its `head` is `null` for exports, including copies inside another repository,
+or when Git metadata cannot be read. Use the manifest and original/bound RTL
+hashes in `build.json` together with `inputs.json` to identify the actual
+design. Automatic Vortex FPU preparation uses Git. For a Git-free job use a
+trusted prebuilt FPU and its SHA-256 as described below.
 
 ## Prepare the models and jobs
 

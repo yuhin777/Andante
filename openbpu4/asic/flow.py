@@ -156,6 +156,21 @@ def declarations(out):
     (out / "dual.svh").write_text("  localparam bit DUAL = " + " || ".join(duals) + ";\n")
 
 
+def source_head(root):
+    """Record optional provenance only from the source root's own Git metadata."""
+    if not (root / ".git").exists():
+        return None
+    # A linked worktree uses a .git file. Never search above the export or
+    # borrow the invoking process's repository and object database.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        return subprocess.check_output(
+            ["git", "--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"],
+            cwd=root, env=env, stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=None, root=ROOT):
     release = profile(target, arm)
     if release["banks"] and prices is None:
@@ -210,7 +225,7 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
         (bound / "interface.lib").write_text("\n".join(view(delays, 50, 1, 20)) + "\n")
     release.update(arm=arm, target=target, case=case, period_ps=period, buffered=buffered,
                    sources=sources, overlays=changed, filelist_sha256=digest(manifest),
-                   head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip())
+                   head=source_head(root))
     save(dest / "build.json", release)
     (dest / "map.ys").write_text(mapping(release))
     (dest / "files.f").write_text("+incdir+bound\n"+"\n".join(sources)+"\n")
