@@ -1,9 +1,12 @@
 """Check the shared MXFP4 oracle and Triton packer at exact BF16 scale cutoffs."""
 
+from pathlib import Path
+import sys
 import unittest
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
 from batch import check_index_packing, pack_index
 
 

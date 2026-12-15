@@ -6,10 +6,12 @@ import statistics
 from datetime import datetime, timezone
 import time
 from pathlib import Path
+import sys
 
 import pynvml
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
 from batch import Batch, digest
 import reference
 

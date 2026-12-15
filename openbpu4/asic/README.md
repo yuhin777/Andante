@@ -1,0 +1,167 @@
+# OpenBPU4 ASIC screens
+
+Run the staging commands at the repository root with Python 3.10 or newer.
+Each job uses a new absolute directory outside the source tree. Keep generated
+sources, device models, activity, logs and reports in the local run archive.
+A fresh job consumes the current [RTL manifest](../rtl/files.f), the
+[shared FPU recipe](../tools/prepare-fpu.sh) and the specified technology inputs.
+The checkout may contain local changes. The staged hashes identify the actual
+design, including the seven array bindings.
+
+## Prepare the models and jobs
+
+The [Modified NeuroSim adapter](neurosim/) pins upstream sources by commit and
+SHA-256 in [source.json](neurosim/source.json). Use an offline copy of the
+listed NeuroSIM directory or replace `--source "$NEUROSIM"` with `--download`.
+The adapter verifies every source before patching and compiling a temporary
+copy with a C++17 compiler. Keep the upstream license and notices with the
+materials. Run new PPA studies in the designated ASIC environment.
+
+```sh
+asic="$PWD/openbpu4/asic"
+python3 -B "$asic/test_flow.py" -v
+python3 -B "$asic/memory.py" "$JOBS/models" --source "$NEUROSIM"
+for arm in native andante; do
+    python3 -B "$asic/flow.py" stage "$JOBS/$arm" cluster "$arm" \
+        --banks "$JOBS/models/banks.json" --period-ps 3333
+    (cd "$JOBS/$arm" && python3 -B flow.py verify)
+done
+python3 -B "$asic/flow.py" stage "$JOBS/barrier" barrier shared --period-ps 2000
+```
+
+Set `JOBS` to the parent directory of the run above. Set `VORTEX_SOURCE` to a
+local Vortex clone if available. To reuse a prepared arithmetic unit, pass
+`--fpu PATH --fpu-sha256 EXPECTED` with the digest from the trusted preparation.
+Compare the staged source and FPU hashes across both arms. A change in the
+sampling fragments removed by [bind.py](bind.py) requires a binding review.
+Check the associated enables, collision rules and output hold behavior whenever
+their producer changes. Unrelated edits to the rest of a module are allowed.
+
+| Target | Arm argument | Bank model |
+| --- | --- | --- |
+| cluster, smem, l2 | native or andante | required |
+| router, simt | native or andante | unused |
+| barrier, tracker, vector | shared | unused |
+| tensor, l1d | shared | required |
+| engine, score, slice | andante | required |
+
+The two-core cluster has two native dot positions per core, a 128 KiB L2, the
+attention profile, K32, Direct Fetch and Vector. Only `ENABLE_FOLD` changes.
+Both arms retain the same memory contracts, service policy and numerical
+precision. The Folded score binding preserves key loading independently of the
+Q read, the four-product registers, both D16 partials and activity. A cluster
+contains 110 shared payload banks. Andante adds 16 banks per core. Cache tags,
+SIMT register files and all other unbound state remain mapped logic. The
+functional bank model checks collisions and holds the last word across idle
+cycles. The synthesis view emits the corresponding macro pins. To lint the
+staged functional view, use `-f files.f` with the top and parameters in
+`build.json`. Define `SYNTHESIS` for the black-box view.
+
+## Map and time
+
+Transfer the whole job directory. Run inside it on the ASIC host. Use the
+ORFS image digest in [technology.py](technology.py) or an extracted installation
+selected by the absolute `OB4_ORFS` path. The tool audit checks the five RVT TT
+NLDM libraries and their units and records the executable hashes. Keep one
+cluster job per reservation.
+
+```sh
+python3 -B flow.py verify
+python3 -B flow.py map
+python3 -B flow.py sta
+```
+
+`run` executes both steps. Keep `reports/`, `work/`, `inputs.json` and the
+staged inputs together. Mapping uses Yosys/slang, the full hierarchy,
+`dfflibmap` and `abc -fast`. Two BUFx4 passes cover local and receiver loads
+with a branch limit of eight. Each pass verifies byte-exact source recovery.
+Both buffer populations contribute area. For a matched unbuffered control
+supply `--raw` at staging. The archived C12 P0 graph also used selected
+BUFx6f driver isolation and two hold inverters on each DDR size bit. Those
+sites and their pin loads belong to that mapping. This flow does not apply
+the old driver list. Review residual load and hold violations on the new
+graph before comparing it to P0.
+
+OpenSTA uses picoseconds and femtofarads. Check [constraints.tcl](constraints.tcl)
+for the 100/0 ps max/min I/O delays, 20 ps non-clock input transition,
+3.898 fF output loads and 50 ps setup uncertainty. Reset remains timed.
+The ideal clock has a separate 20 ps transition to match the P0 library
+lookup. STA, power and pre-CTS placement read the same constraints. The
+default 3333 ps period leaves the independent memory service contract unchanged.
+
+Check worst slack, WNS and TNS in `sta.log`, the separate register and I/O
+reports, unconstrained endpoints, timing-table bounds, pulse and recovery
+checks and electrical violations. Each cluster run queries IRAM-to-SMEM
+paths and the DDR size bus for both setup and hold. DDR reports require
+every bit to reach both cores, with matching endpoint sets across rising
+and falling transitions and path modes. Inspect actual slacks separately.
+The uniform stress limits are applied after the library checks. The primary
+timing graph has ideal nets and clock latency. A standalone module cannot
+establish the cluster frequency.
+
+The SRAM proxy uses 7 nm, 0.70 V and 300 K. ASAP7 logic uses RVT TT, 0.70 V
+and 25 °C. The model scenarios `--case low|nominal|high` vary circuit and wire
+assumptions. Each timing-only SRAM cell has a fixed rising-edge read delay
+including modeled delivery, 50 ps setup, 0 ps hold, 1 fF input capacitance and
+20 ps output transition. These scalar assumptions lack slew/load dependence
+and an independent fast hold corner. Review `bank_service_over_period` in
+`reports/summary.json` for independent read and write feasibility. Treat a
+nonempty list as a failed service screen. Keep the model wire partition
+separate from extracted routing. The area summary adds charged cells and each
+censused bank exactly once.
+
+## Activity and physical checks
+
+From the mapped job, `python3 -B flow.py power TRACE.saif SCOPE NETLIST_SHA256`
+requires a gate-level SAIF trace from that exact final netlist. Use the hash
+recorded at activity generation. The command checks graph identity and rejects
+zero annotated pins. Compare `coverage.rpt` and `annotated.rpt` against the
+expected pins, clock period, toggle counts, duty cycles and measured window.
+Inspect unknowns, unannotated activity and per-cell totals. The report covers
+mapped logic only. Unsupported RTL name matching, hidden activity defaults and
+incomplete windows can invalidate a power comparison.
+
+For one physical bank, [memory.energy_pj](memory.py) checks reads, writes,
+written bits and concurrent service. It reports read, write and standby pJ
+over a window of cycles at a period in ps. Standby uses µW × ps / 1e6.
+Event costs include local capture. The query price removes the separately
+accounted key, quad and partial transport estimates from the read event.
+Charge those wires from their own activity or physical evidence once. Keep
+any unmodeled clock, glitch and interconnect costs explicit. The scripts do
+not automatically combine logic and memory into end-to-end energy.
+
+For logic-only targets run `python3 -B flow.py physical` after mapping to
+screen placement, CTS, hold repair and global routing in OpenROAD. Inspect
+pin feasibility, congestion and electrical reports. SRAM-bearing targets
+need reviewed macro LEFs and a wire partition before physical assessment.
+The generated global-route netlist and SPEF belong to a separate graph.
+
+## SRAM circuit tools
+
+Use a separate clean working directory for each experiment. Provide licensed
+ASAP7 160803 HSPICE model cards named `TT.pm`, `SS.pm` and `FF.pm`, ngspice
+with OSDI support at `./ngspice` and BSIM-CMG 107 at `./bsimcmg.osdi`.
+[spice/cards.py](spice/cards.py) verifies the source cards and translates
+model selection without refitting device parameters. Preserve tool hashes,
+model versions, solver options and input vectors. Keep Python assertions on.
+Run the following commands in the corresponding job directories with the
+absolute `asic` path above and the reserved CPU count `N`.
+
+- Run `python3 -B "$asic/spice/cards.py"` for DC and FO4 sanity.
+- Create `reports/` and run `python3 -B "$asic/column/suite.py" "$N"` for
+  differential and full-swing 6T column sweeps. Append `light` for the small
+  load sweep. Review convergence, retention, recovery and sampled voltages.
+- Create `raw/` and a `cases.json` array of keyword arguments to
+  [decoder.design](decoder/decode.py), for example
+  `[{"arch":"mono","old":0,"new":127,"op":"read"}]`. Run
+  `python3 -B "$asic/decoder/decode.py" "$N"`. Other organizations are
+  `twin` and `mirror`. Inspect every record for errors and pulse validity.
+- For paired accesses, supply `controls.json` keyed by organization, then
+  `r` and `w`, then `wl`, `pc`, `en`, `ph` and `pb` as decoder waveform
+  samples in [ps, V] order. Create `reports/`, run
+  `python3 -B "$asic/column/chain.py" "$N"` and summarize with
+  `python3 -B "$asic/column/check_chain.py" reports/data.jsonl`.
+
+These schematic experiments use a 3333 ps stimulus and report circuit energy
+in fJ. Reconcile driver and load boundaries before using circuit prices.
+They provide no statistical yield or foundry sign-off guarantee.

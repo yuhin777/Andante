@@ -8,7 +8,7 @@ The three experiments below characterize a single cached-prefill layer with Deep
 | E2 · Exact Top-K selection | [e2-selection/measure.py](e2-selection/measure.py) |
 | E3 · Query-group pipeline | [e3-pipeline/run.sh](e3-pipeline/run.sh) |
 
-The [shared baseline](shared-baseline/) prepares the CSA fixture and validates outputs for all three experiments.
+The [shared drivers](shared-baseline/) use the [SM120 CSA kernels](../../sm120/kernels/csa/) to prepare inputs and validate all three experiments. The checksum-instrumented FlashInfer launch and patches stay with the scoring experiment.
 
 ## E1. Scoring work grows with the visible history at a fixed attention budget
 

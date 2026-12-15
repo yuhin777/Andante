@@ -1,5 +1,5 @@
 // E7 service policy. Only the scheduler owns admission and request state.
-#include "model/sm120/runtime/prefill.hpp"
+#include "sm120/model/runtime/prefill.hpp"
 
 #include <fstream>
 #include <iostream>

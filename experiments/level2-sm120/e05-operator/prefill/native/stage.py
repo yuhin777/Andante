@@ -16,7 +16,7 @@ E01 = {
 
 def stage(driver, output):
     here = Path(__file__).resolve().parent
-    csa = here.parents[3] / "level1-rtx5090/shared-baseline"
+    csa = here.parents[4] / "sm120/kernels/csa"
     inputs = [driver / name for name in E01]
     inputs.extend(csa / name for name in ("batch.py", "prep.py", "reference.py"))
     inputs.append(here / "capture.py")

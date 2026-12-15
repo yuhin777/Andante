@@ -1,0 +1,12 @@
+openbpu4/rtl/allegro/dot/blackwell_dot_pkg.sv
+openbpu4/rtl/allegro/dot/blackwell_dot_align_fixed_rz.sv
+openbpu4/rtl/allegro/dot/blackwell_dot_emax_tree.sv
+openbpu4/rtl/allegro/dot/blackwell_dot_fp32_pack.sv
+openbpu4/rtl/allegro/dot/blackwell_dot_signed_reduce_tree.sv
+openbpu4/rtl/allegro/dot/blackwell_wide_dot_front.sv
+openbpu4/rtl/allegro/dot/blackwell_low_dot_front.sv
+openbpu4/rtl/allegro/dot/blackwell_fp_dot_control.sv
+openbpu4/rtl/allegro/dot/blackwell_fp_dot_lane.sv
+openbpu4/rtl/allegro/dot/blackwell_f4f6f8_dot.sv
+openbpu4/rtl/core/openbpu4_tensor_pkg.sv
+openbpu4/rtl/tensor/openbpu4_k32.sv

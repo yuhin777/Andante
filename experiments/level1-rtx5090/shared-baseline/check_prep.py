@@ -2,8 +2,12 @@
 
 import json
 import math
+from pathlib import Path
+import sys
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
 from prep import Prepared
 
 

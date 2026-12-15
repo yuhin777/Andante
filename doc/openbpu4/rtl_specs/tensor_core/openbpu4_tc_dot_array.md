@@ -2,11 +2,11 @@
 
 ## Description
 
-The [native dot array](../../../../rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv) accepts K16, K32 and K64 traffic from the MMA engine. The two-core profile has two output lanes per core. The [Folded scorer](../../../andante-openbpu4/proposal.md) has a separate datapath. Both arms use the same native dot array. See the [K32 execution rules](../../v2/execution.md) for the shared return slot and long-to-short issue guard.
+The [native dot array](../../../../openbpu4/rtl/core/openbpu4_tc_dot_array.sv) accepts K16, K32 and K64 traffic from the MMA engine. The two-core profile has two output lanes per core. The [Folded scorer](../../folded/proposal.md) has a separate datapath. Both arms use the same native dot array. See the [K32 execution rules](../../execution.md) for the shared return slot and long-to-short issue guard.
 
 ## Functionality
 
-Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`) and `FOLD_U = 8 / DOT_P` (`u_max = FOLD_U - 1`). All pipeline leaves follow [OpenBPU4 common protocol](../top/openbpu4_cluster_top.md#common-protocol) and [FP32 pack rules](../../../allegro/rtl_specs/dot/blackwell_dot_fp32_pack.md#numeric-contract).
+Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`) and `FOLD_U = 8 / DOT_P` (`u_max = FOLD_U - 1`). All pipeline leaves follow [OpenBPU4 common protocol](../top/openbpu4_cluster_top.md#common-protocol) and [FP32 pack rules](../../allegro/rtl_specs/dot/blackwell_dot_fp32_pack.md#numeric-contract).
 
 <a id="dot-types"></a>
 
@@ -49,7 +49,7 @@ Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`) 
 
 ### Arithmetic primitives
 
-Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../../../rtl/allegro/dot/blackwell_f16tf32_dot.sv)) and one `blackwell_fp4_dot` ([RTL](../../../../rtl/allegro/dot/blackwell_fp4_dot.sv)) using decoders from `blackwell_dot_pkg` ([RTL](../../../../rtl/allegro/dot/blackwell_dot_pkg.sv)).
+Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_f16tf32_dot.sv)) and one `blackwell_fp4_dot` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_fp4_dot.sv)) using decoders from `blackwell_dot_pkg` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_dot_pkg.sv)).
 
 1. **`blackwell_f16tf32_dot` (`wide_req_t`, `740` bits):**
    - `wide_req_t = {a[15:0]:352, b[15:0]:352, c:32, shift:4}` where each `wide_t` (`22` bits) is `{cls:2, sign:1, sig:11, e:8}`.
@@ -75,7 +75,7 @@ Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../
 The `128 B` slice assembler gathers `DOT_P` FP32 outputs returning on `l + 5` from `wide` or CTA `fp4` across the `4 * FOLD_U` beats of an `8 × 4` slice (`8` beats for `DOT_P = 4`; `16` beats for `DOT_P = 2`). Because [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md) issues at most one sub-slice beat per cycle and both pipelines share fixed 5-stage latency, `wide_rsp_valid` and CTA `fp4_rsp_valid` never assert together.
 
 - **Intermediate beats (`rsp_tag.last_beat == 0`):** On rising edge `t_beat + 5`, the assembler captures `DOT_P` FP32 words into `asm_buf_q[DOT_P * rsp_tag.u + p][rsp_tag.j]` (`p = 0..DOT_P - 1`). After `4 * FOLD_U - 1` beats, `asm_buf_q` holds `32 - DOT_P` FP32 cells (`112 B` for `DOT_P = 4`; `120 B` for `DOT_P = 2`).
-- **Combinational final-beat bypass on `e + 5` (`rsp_tag.last_beat == 1`):** Because [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) drives `out_valid = (count_q != 0)` with **no empty push-to-pop bypass**, registering the final `DOT_P` cells into `asm_buf_q` before pushing to D FIFO would delay `d_fifo_out_valid` until `e + 7`. Instead, on rising edge **`e + 5`** (`cta_rsp_valid && rsp_tag.last_beat`), the assembler combinationally merges the `DOT_P` arriving FP32 outputs (`[DOT_P * u_max + p][3]`) with the `32 - DOT_P` buffered words in `asm_buf_q` directly onto `d_fifo_in_payload` (`d_slice_req_t`, `1,036` bits) and asserts **`d_fifo_in_valid = 1'b1`** (`d_slice.valid = 1'b1`) on **`e + 5`**. The `2-entry` D `blackwell_fifo` latches the completed slice on edge `e + 5` (`d_slice.ready == 1` guaranteed by pre-reserved credit) and asserts **`d_fifo_out_valid = 1'b1`** for 8-bank TMEM write grant on **`e + 6`**.
+- **Combinational final-beat bypass on `e + 5` (`rsp_tag.last_beat == 1`):** Because [blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md) drives `out_valid = (count_q != 0)` with **no empty push-to-pop bypass**, registering the final `DOT_P` cells into `asm_buf_q` before pushing to D FIFO would delay `d_fifo_out_valid` until `e + 7`. Instead, on rising edge **`e + 5`** (`cta_rsp_valid && rsp_tag.last_beat`), the assembler combinationally merges the `DOT_P` arriving FP32 outputs (`[DOT_P * u_max + p][3]`) with the `32 - DOT_P` buffered words in `asm_buf_q` directly onto `d_fifo_in_payload` (`d_slice_req_t`, `1,036` bits) and asserts **`d_fifo_in_valid = 1'b1`** (`d_slice.valid = 1'b1`) on **`e + 5`**. The `2-entry` D `blackwell_fifo` latches the completed slice on edge `e + 5` (`d_slice.ready == 1` guaranteed by pre-reserved credit) and asserts **`d_fifo_out_valid = 1'b1`** for 8-bank TMEM write grant on **`e + 6`**.
 
 ### Reset, drain, and SVA rules
 
@@ -87,5 +87,5 @@ The `128 B` slice assembler gathers `DOT_P` FP32 outputs returning on `l + 5` fr
 
 | Submodule | Instances | Connections and control |
 |---|---:|---|
-| [blackwell_f16tf32_dot](../../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` | `K16` `BF16`/`FP16` 5-stage dot leaves (`dtype = {3'd0, ~fmt[0]}`, `shift = 4'd0`, `II = 1`). |
-| [blackwell_fp4_dot](../../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` | `K64` `MXFP4` 5-stage dot leaves (`UE8M0` `factor_decode` replicated 2x across four 16-term groups, `II = 1`). |
+| [blackwell_f16tf32_dot](../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` | `K16` `BF16`/`FP16` 5-stage dot leaves (`dtype = {3'd0, ~fmt[0]}`, `shift = 4'd0`, `II = 1`). |
+| [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` | `K64` `MXFP4` 5-stage dot leaves (`UE8M0` `factor_decode` replicated 2x across four 16-term groups, `II = 1`). |

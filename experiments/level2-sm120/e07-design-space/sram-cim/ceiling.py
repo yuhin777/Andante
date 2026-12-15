@@ -15,10 +15,10 @@ from pathlib import Path
 from statistics import median
 import sys
 
-from model.sm120.frontend.dma import cim_frame_ends
-from model.sm120.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces, visible
-from model.sm120.predict import ensure_engine_binary
-from model.sm120.prefill import Board, Delivery, LENGTHS, ROWS, simulate, tiles
+from sm120.model.frontend.dma import cim_frame_ends
+from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces, visible
+from sm120.model.predict import ensure_engine_binary
+from sm120.model.prefill import Board, Delivery, LENGTHS, ROWS, simulate, tiles
 
 # The original score file covers only the five profiles swept at all lengths.
 REFERENCE_PROFILES = ("csa", "glm", "ernie", "kimi", "mistral")

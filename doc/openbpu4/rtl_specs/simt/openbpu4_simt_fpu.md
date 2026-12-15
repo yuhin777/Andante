@@ -1,7 +1,7 @@
 # Tagged SIMT floating point
 
-One [SIMT core](../../../../rtl/openbpu4/baseline/openbpu4_simt_core.sv) submits
-eight-lane RV64D operations to one [adapter](../../../../rtl/openbpu4/baseline/openbpu4_simt_fpu.sv).
+One [SIMT core](../../../../openbpu4/rtl/core/openbpu4_simt_core.sv) submits
+eight-lane RV64D operations to one [adapter](../../../../openbpu4/rtl/core/openbpu4_simt_fpu.sv).
 Both cluster profiles and both values of `ENABLE_FOLD` use eight tags.
 Issue is in program order within a warp. Independent operations may finish
 in any order, including operations from the same warp. Each tag names exactly
@@ -10,9 +10,9 @@ There is no instruction reordering queue or speculative execution.
 
 ## Basis in Vortex v3.0
 
-[prepare-fpu.sh](../../../../integration/openbpu4/baseline/prepare-fpu.sh)
+[prepare-fpu.sh](../../../../openbpu4/tools/prepare-fpu.sh)
 archives commit `7fe19369587c087f902c3e2bc2add612aa910a95`, applies the
-[numerical, portability and PE configuration patch](../../../../integration/openbpu4/baseline/vortex-fpu.patch)
+[numerical, portability and PE configuration patch](../../../../openbpu4/tools/vortex-fpu.patch)
 and packages the STD arithmetic with XLEN and FLEN 64. DSP inference applies
 to multiplication. The soft FP32 and FP64 paths retain subnormal support.
 The following comparison uses that arithmetic configuration throughout.
@@ -201,7 +201,7 @@ opcode check. The adapter decodes the FP suboperation combinationally.
   During FPGA serialization skip other recorded waiters in the fetch
   rotation until their turn. A new nonwaiting warp can still run.
 - Each file retains **one** masked eight-lane write port. The
-  [arbiter](../../../../rtl/openbpu4/baseline/openbpu4_wb_arbiter.sv) rotates
+  [arbiter](../../../../openbpu4/rtl/core/openbpu4_wb_arbiter.sv) rotates
   a one-hot preference on each grant. If the preferred client is absent,
   take the first requesting client in the order below. A continuous
   requester wins within one rotation of service opportunities.
@@ -257,11 +257,11 @@ mux through port selection, and WBU backpressure into the
 response arbiter. The operand and result registers separate these paths
 from arithmetic. No routed frequency or physical area is inferred here.
 
-Run the [dual-configuration regression](../../../../integration/openbpu4/baseline/README.md#build-and-run).
-The [core bench](../../../../test/openbpu4_baseline/tb_simt_fp.sv) checks
+Run the [dual-configuration regression](../../../../openbpu4/README.md#build-and-run).
+The [core bench](../../../../openbpu4/test/core/tb_simt_fp.sv) checks
 ordering, mask changes, full-pool contention, port conflicts, CSR state
-and CTA transitions. The [differential driver](../../../../test/openbpu4_baseline/fpu_diff.cpp)
+and CTA transitions. The [differential driver](../../../../openbpu4/test/core/fpu_diff.cpp)
 also submits mixed requests on consecutive clocks and checks held and
 out-of-order results by architectural destination against SoftFloat.
-The [cluster driver](../../../../test/openbpu4_baseline/cluster.cpp) forces
+The [cluster driver](../../../../openbpu4/test/core/cluster.cpp) forces
 fault and deadline cancellation and reuses the destination after launch.

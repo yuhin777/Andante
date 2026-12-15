@@ -1,7 +1,7 @@
 # FlashGPU-Sim instruction validation and calibration
 
 The [RTX 5090 toolchain](rtx5090/) runs independent instruction checks.
-The [Andante-SM120 model](../../model/) uses a separate C++17 scheduler.
+The [Andante-SM120 model](../../sm120/) uses a separate C++17 scheduler.
 
 Follow the [Linux prerequisites](rtx5090/README.md#build-the-publication-runtime).
 From the repository root, set `BUILD` to a new absolute path outside the checkout.

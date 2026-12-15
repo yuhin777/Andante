@@ -10,9 +10,9 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
-from model.sm120.frontend.dma import cim_frame_ends
-from model.sm120.frontend.prefill import CIM_PROFILES
-from model.sm120.prefill import Board, _PAYLOAD
+from sm120.model.frontend.dma import cim_frame_ends
+from sm120.model.frontend.prefill import CIM_PROFILES
+from sm120.model.prefill import Board, _PAYLOAD
 
 
 MHZ = 2895
@@ -32,7 +32,7 @@ def forecast(board, attention, skews, owners, frame=576, phase=0):
     groups = 184320 // frame
     latency = ceil(board.dram_cycles * MHZ / board.mhz)
     service = cim_frame_ends(profile, groups, latency, 136)[-1]
-    # Same logical offers as model/sm120/prefill.py::tiles, restricted to
+    # Same logical offers as sm120/model/prefill.py::tiles, restricted to
     # K and 85 rows of Q, output, LSE, KV visits and compressed IDs.
     item, heads, passes = _PAYLOAD["csa"]
     k = CIM_PROFILES["csa"].k

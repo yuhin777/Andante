@@ -1,7 +1,9 @@
 # E14. FPGA prototype
 
+Use the [U250 and XRT guide](../../../openbpu4/fpga/README.md) for the current image, host and preflight. This experiment defines the board acceptance checks and evidence to archive.
+
 Compare Native and Folded with the same two-core RTL, inputs and external
-service under the [physical evidence plan](../../../doc/andante-openbpu4/experiments.md#physical-evidence).
+service under the [physical evidence plan](../../../doc/openbpu4/folded/experiments.md#physical-evidence).
 Record output checks, board cycles, post-route timing, runtime, resources
 and the exact configuration and source revision of each bitstream.
 
@@ -14,21 +16,21 @@ shell assumptions before reusing any constraint with another image.
 
 ## OpenBPU4 bring-up
 
-The [U250 build target](../../../integration/openbpu4/baseline/u250/build.sh)
+The [U250 build target](../../../openbpu4/fpga/u250/build.sh)
 packages the attention profile with `ENABLE_FOLD=0` or `1`. The
-[register map](../../../integration/openbpu4/baseline/u250/registers.h)
+[register map](../../../openbpu4/fpga/u250/registers.h)
 defines the host interface. Check bit 30 of `Engines` before accessing
 `ScanRows`, the fault coordinates and the L2 bank on the Folded image.
 
-Run `test/openbpu4_baseline/run.sh fpga` with each value of `ENABLE_FOLD`.
+Run `openbpu4/test/core/run.sh fpga` with each value of `ENABLE_FOLD`.
 The control bench checks the packaged RTL defaults. The separate cluster
 and XRT pin smoke replays use the broad ISA diagnostic configuration with
 scan disabled. Compare all DDR bytes including unwritten regions. These
 checks establish neither board operation nor attention workload performance.
 
-Run `test/openbpu4_baseline/run.sh pe-count` for each feature setting
+Run `openbpu4/test/core/run.sh pe-count` for each feature setting
 to check the elaborated native instance counts. For a later physical check,
-use the [standalone 20 ns constraints](../../../integration/openbpu4/baseline/u250/ooc_50mhz.xdc)
+use the [standalone 20 ns constraints](../../../openbpu4/fpga/u250/ooc_50mhz.xdc)
 only in the out-of-context XRT run. Report LUT, RAM and DSP usage per core,
 the full kernel including L2 and each SLR separately. Compare the two-core
 baseline with the 380–450 kLUT planning range. In the linked design, record
@@ -105,5 +107,5 @@ flowchart TB
    - Banked SMEM arbitration strictly honoring `TC > TMA > LSU` under concurrent pressure.
    - `MMA_COMMIT` + `ARRIVE_EXPECT_TX` + consumer-only `PHASE_WAIT` parking and wake without polling (`0` `PHASE_TEST` polls).
    - `cta_clear` resetting all `2,048` `(rg, col)` TMEM valid bits (`4` row groups × `512` columns), barrier slots, and TMA descriptors so the fresh 1-warp CTA observes phase `0` and completely unwritten TMEM.
-3. **Attention acceptance.** Use the actual four-warp attention profile and the [paired kernel protocol](../../../doc/andante-openbpu4/experiments.md#paired-replay). Compare selected IDs and complete numerical outputs for Native and Folded. Require `first_err == 0`, idle engines, drained L1D/L2 and acknowledgement of every write before host `done`. Check private Q slice and candidate bank inference against the storage contract.
+3. **Attention acceptance.** Use the actual four-warp attention profile and the [paired kernel protocol](../../../doc/openbpu4/folded/experiments.md#paired-replay). Compare selected IDs and complete numerical outputs for Native and Folded. Require `first_err == 0`, idle engines, drained L1D/L2 and acknowledgement of every write before host `done`. Check private Q slice and candidate bank inference against the storage contract.
 4. **Filing results.** Record source and image hashes, build commands, bitstream identity, per-SLR resource utilization, timing constraints, routed setup and hold slack, requested vs. actual programmed clock, synthesizable counters, and DDR readback checks using the [run record](../../run-record.md) format under the main checkout's local `experiments/level3-rtl/e14-fpga/results/<run-id>/` directory.

@@ -1,7 +1,7 @@
 # RTX 5090 instruction validation and calibration
 
 Use this toolchain for independent instruction and calibration probes. The
-[SRAM-CIM throughput model](../../../model/) runs directly on a CPU.
+[SRAM-CIM throughput model](../../../sm120/) runs directly on a CPU.
 
 ## Concurrent key reads
 

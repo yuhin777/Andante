@@ -11,7 +11,7 @@ except ImportError:
 @unittest.skipIf(np is None, "The optional C++ replay test needs NumPy")
 class TestSelectorTrace(unittest.TestCase):
     def test_causal_replay(self):
-        from model.sm120.frontend.prefill import CIM_PROFILES, group_traces
+        from sm120.model.frontend.prefill import CIM_PROFILES, group_traces
         from selector_trace import reduce_tile
 
         rng = np.random.default_rng(256137)
