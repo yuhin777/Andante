@@ -13,3 +13,7 @@ Use these independent experiments to compare digital logic near an ordinary Q ar
 A seven-wire partial-product interface does not imply a custom bitcell. Ordinary read lines followed by static logic can return the same bits. Compare the custom port with that implementation first, then against the smaller four-wire control using its own mapped backend. Check the footprint and power of all displaced and added hardware once. Neither placement nor K reuse is exclusive to in-memory computing.
 
 Keep every run's original inputs, commands, checksums and reports under the main checkout's ignored E13 results. Use the same base, memory service opportunities, data, key order, scale checks and accumulation rules across controls. Do not infer full-system efficiency from the arithmetic kernel or a switched column.
+
+## Single-key compute macro
+
+The [macro](macro/README.md) assembles a 1RW array, a retained K word and paired exact D16 sums. Use the quad register cut by default. Compare the same arithmetic optimizations on both sides of the physical boundary. The [column](column/README.md) and [row selection](decoder/README.md) tests characterize full-depth read, write, restoration and local controls. The [activity](glitch/README.md) and [physical](physical/README.md) tests check that the power result survives nonzero propagation time, clock distribution and extracted signal routing. These are standalone experiments. Production C12 and its numerical and service contracts are unchanged.
