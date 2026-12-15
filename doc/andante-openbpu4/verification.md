@@ -40,6 +40,22 @@ With a local ORFS Docker image, run [synth.sh](../../test/openbpu4_andante/folde
 
 These checks target a digital SRAM implementation. E12 verifies the bounded eight-head CSA consumer. The broader workload matrix, GPU equivalence beyond the tested arithmetic and target-specific physical signoff remain separate gates.
 
+## Retained-key D32 regression
+
+Run from the repository root with Python 3.11, libm and Icarus Verilog. Use a fresh directory for each invocation. The first command needs no archived measurements. The second repeats the slice test and adds the paired Verilator run with the existing E12 and E13 archives.
+
+```sh
+python3.11 -B test/openbpu4_andante/score/quad.py build/quad-slice
+python3.11 -B test/openbpu4_andante/score/quad.py build/quad-pair --e13 "$E13"
+test/openbpu4_andante/engine/run.sh service
+```
+
+The four-state bench extracts the production slice and drives unknown data on unused input ports. It checks full-word Q retention on reads, all E2M1 pairs, both signed extremes, independent partials and activity after exact cancellation. Its adapter suppresses commands on synthetic clear vectors. The regular engine test separately checks a real abort during the second programming beat of either half-plane and immediate reuse with a different head count and selection budget.
+
+Set `E13` to the main checkout's `experiments/level3-rtl/e13-ppa/results`. Keep the sibling E12 results available. The paired test verifies the pinned scorer and Vortex FPU in `20261214-v2-c12-integration/cluster-c12/design` and the packed input identities in `20261215-v2-cim-d32/workload/inputs.json`. See [the frozen vector generator](../../experiments/level3-rtl/e13-ppa/v2/cim_d32/macro/stimulus.py) for the exact evidence layout. Run the historical macro extraction itself from the frozen research revision.
+
+Both scorers consume the same first and last groups from each core and request of the CSA and dots3 fixtures. H64 ranks are checked against archived streams. H32 uses projected inputs with freshly computed expectations. Check the retained K against the C12 per-issue copy on every live consumption edge. Compare each scorer with the independent masked oracle at the issue, partial, low K64, high K64, fault, rank, release and completion boundaries. Include directed cancellation, masked metadata, fault collisions, abort and restart. This is a bounded scorer replay. Full kernel execution and physical mapping require separate verification.
+
 ## CPU contract checks
 
 From the repository root with Python 3.11 and libm, run the following reference checks.

@@ -16,7 +16,7 @@
 
 using Line = std::array<uint32_t, 16>;
 constexpr uint64_t Q = 0x100000080ull, K = 0x101000040ull, OUT = 0x108000080ull;
-enum class Mode { Normal, Ties, LateFill, ReadAbort, BadScale, LastAbort };
+enum class Mode { Normal, Ties, LateFill, ReadAbort, UnpackAbort, BadScale, LastAbort };
 
 uint32_t bits(float value) {
     uint32_t b;
@@ -193,7 +193,11 @@ struct Test {
             d.eval();
             require(d.busy_o && d.pending == pending, "tile owns every outstanding store");
 
-            if ((mode == Mode::ReadAbort && req && due > tick) ||
+            // Abort on the second 128-bit write of a partially unpacked line.
+            // Block 1 is live at both head counts. Exercise both half-planes.
+            const bool abort_unpack = mode == Mode::UnpackAbort && req && req->writes == 4 &&
+                req->block == 1 && req->line == (h == 32 ? 0u : 15u) && tick == due + 2;
+            if (abort_unpack || (mode == Mode::ReadAbort && req && due > tick) ||
                 (mode == Mode::LastAbort && writes == lines && pending == 1 && d.wr_retire_i) ||
                 (mode == Mode::BadScale && d.fault_o)) {
                 if (mode == Mode::BadScale)
@@ -201,6 +205,15 @@ struct Test {
                 d.clear_i = 1;
                 d.eval();
                 require(bool(d.fault_o) == (mode == Mode::BadScale), "raw fault during flush");
+                if (abort_unpack) {
+                    require(d.q_wr && d.q_slice == 2 * (req->line / 8) + 1 &&
+                            d.q_addr == 64 * req->row + 16 * req->block + 2 * (req->line % 8),
+                            "programming beat on synchronous clear");
+                    for (unsigned j = 0; j < 4; ++j)
+                        require(d.q_data[j] == req->data[4+j], "aborted beat payload");
+                    require(!d.rd_valid_o && !d.rsp_valid_i && !d.group_start && !d.issue &&
+                            !d.wr_valid_o, "exclusive unpack ownership");
+                }
                 rise();
                 d.clear_i = 0;
                 aborted = true;
@@ -315,8 +328,12 @@ struct Test {
         d.wr_retire_i = d.rsp_valid_i = 0;
         d.eval();
         require(!d.busy_o && !d.rd_valid_o && !d.wr_valid_o && !d.pending, "retirement");
-        require(aborted == (mode == Mode::ReadAbort || mode == Mode::BadScale || mode == Mode::LastAbort),
+        require(aborted == (mode == Mode::ReadAbort || mode == Mode::UnpackAbort ||
+                            mode == Mode::BadScale || mode == Mode::LastAbort),
                 "expected abort");
+        if (mode == Mode::UnpackAbort)
+            require(!d.q_wr && !d.scale_wr && !d.weight_wr && !d.full_slots && !d.group_start &&
+                    !d.issue && !d.rank_valid && !d.fault_o, "clear discarded partial image ownership");
         if (!aborted) {
             require(reads == job.reads.size() && completed == job.groups && writes == lines, "line counts");
             require(issued == job.groups * 16 * 2 * h && live == (a+b)*h, "issue counts");
@@ -369,6 +386,12 @@ int main(int argc, char **argv) {
     t.run(32, 512, 1025, 1025, 2, Mode::Ties);
     t.run(64, 2048, 2567, 2299, 2, Mode::Normal);
     t.run(64, 512, 1048, 1050, 2, Mode::Normal);
+    // No idle edge or reset. Reload the same live addresses with a fresh
+    // tile and check every programmed word, rank and ID at the new shape.
+    for (unsigned h : {32u, 64u}) {
+        t.run(h, 512, 17, 0, 2, Mode::UnpackAbort);
+        t.run(h == 32 ? 64 : 32, 2048, 31, 17, 2, Mode::Normal);
+    }
     std::printf("PASS engine tiles=%llu reads=%llu stores=%llu scores=%llu cycles=%llu\n",
                 (unsigned long long)t.tiles, (unsigned long long)t.total_reads,
                 (unsigned long long)t.total_writes, (unsigned long long)t.total_scores,

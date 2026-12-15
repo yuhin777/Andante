@@ -37,7 +37,6 @@ module openbpu4_fold_score (
   logic running_q;
   logic [7:0] step_q;
   logic [3:0] key_q;
-  logic [511:0] key_bits_q;
   logic [31:0] key_scale_q;
   wire [6:0] slot = step_q[6:0] - 7'd4;
   wire [5:0] head = {slot[6:4],slot[2:1],~slot[3]};
@@ -50,8 +49,10 @@ module openbpu4_fold_score (
   assign live_o = issue_o && live(key_q,slot[0]);
   assign release_o = last_issue && (&key_q);
 
-  // At the boundary, the last issue reads the old latch. The first read
-  // of the following key returns two edges later.
+  // Retain each half-plane once, on its return edge. A final issue at
+  // E consumes the old K through E+1. The next low pair loads at E+2.
+  wire [255:0] key_pair = key_q[0] ? key_data_i[511:256] : key_data_i[255:0];
+  wire key_return = running_q && !start_i && !clear;
   always_ff @(posedge clk) begin
     if (clear) begin
       running_q <= 1'b0;
@@ -62,12 +63,7 @@ module openbpu4_fold_score (
       step_q <= 8'd1;
       key_q <= '0;
     end else if (running_q) begin
-      case (step_q)
-        8'd1: key_bits_q[255:0] <= key_data_i[256*key_q[0]+:256];
-        8'd2: key_bits_q[511:256] <= key_data_i[256*key_q[0]+:256];
-        8'd3: key_scale_q <= key_data_i[32*key_q+:32];
-        default: ;
-      endcase
+      if (step_q == 8'd3) key_scale_q <= key_data_i[32*key_q+:32];
       step_q <= last_issue ? 8'd0 : step_q + 8'd1;
       if (last_issue) begin
         key_q <= key_q + 4'd1;
@@ -112,7 +108,9 @@ module openbpu4_fold_score (
     openbpu4_fold_score_slice slice (
       .clk, .write_i(q_wr_i && q_slice_i == 2'(s)), .read_i(live_o),
       .addr_i(live_o ? issue_addr : q_addr_i), .data_i(q_data_i),
-      .key_i(key_bits_q[128*s+:128]), .active_o(active[s]), .partial_o(partial[s])
+      .load_key_i(key_return && step_q == (s < 2 ? 8'd1 : 8'd2)),
+      .key_i(key_pair[128*(s%2)+:128]),
+      .active_o(active[s]), .partial_o(partial[s])
     );
   end
 
@@ -287,10 +285,11 @@ module openbpu4_fold_score (
 `endif
 endmodule
 
-// Local read, product, four-way reduction and sixteen-way reduction.
-// The 128-bit query word has no read port outside this slice.
+// One synchronous 1RW Q array and one retained K word per D32. Parent
+// owner_q[3].live qualifies the output. Clear invalidates ownership and
+// does not require a reset or a second valid pipeline in the slice.
 module openbpu4_fold_score_slice (
-  input logic clk, write_i, read_i,
+  input logic clk, write_i, read_i, load_key_i,
   input logic [6:0] addr_i,
   input logic [127:0] data_i, key_i,
   output logic active_o,
@@ -298,50 +297,60 @@ module openbpu4_fold_score_slice (
 );
   logic [127:0] rows [0:127];
   logic [127:0] resident_q, key_q;
-  logic signed [8:0] term_q [0:31];
+  wire signed [8:0] term [0:31];
+  wire [31:0] nonzero;
   logic signed [10:0] quad_q [0:7];
-  logic [31:0] nonzero;
-  logic active_q;
+  logic [1:0][12:0] sum_q;
+  logic quad_active_q, sum_active_q;
 
-  // Isolate the resident fraction and implicit leading bit. A value of
-  // 12 in half units represents +6. Signed products are in quarter units.
-  function automatic logic signed [8:0] product(input logic [3:0] q,k);
-    logic [3:0] km;
-    logic [5:0] sig;
-    logic [7:0] mag;
-    case (k[2:0])
-      3'd5: km = 4'd6;
-      3'd6: km = 4'd8;
-      3'd7: km = 4'd12;
-      default: km = {1'b0,k[2:0]};
-    endcase
-    sig = (q[0] ? {2'b00,km} : 6'd0) + ((|q[2:1]) ? {1'b0,km,1'b0} : 6'd0);
-    case (q[2:1])
-      2'd2: mag = {1'b0,sig,1'b0};
-      2'd3: mag = {sig,2'b00};
-      default: mag = {2'b00,sig};
-    endcase
-    return q[3]^k[3] ? -$signed({1'b0,mag}) : $signed({1'b0,mag});
+  // E2M1 absolute values in half units are 0, 1, 2, 3, 4, 6, 8, 12.
+  // Both exponent codes 0 and 1 use an unshifted significand.
+  function automatic logic [1:0] offset(input logic [1:0] e);
+    return {&e,e == 2'd2};
   endfunction
 
-  always_ff @(posedge clk) begin
-    if (write_i) rows[addr_i] <= data_i;
-    else if (read_i) begin
-      resident_q <= rows[addr_i];
-      key_q <= key_i;
+  for (genvar i = 0; i < 32; i++) begin : g_lane
+    wire [3:0] q = resident_q[4*i+:4];
+    wire [3:0] k = key_q[4*i+:4];
+    wire [1:0] a = {|q[2:1],q[0]};
+    wire [1:0] b = {|k[2:1],k[0]};
+    wire [2:0] shift = {1'b0,offset(q[2:1])} + {1'b0,offset(k[2:1])};
+    logic [3:0] mag;
+    always_comb begin
+      case (a)
+        2'd1: mag = {2'b00,b};
+        2'd2: mag = {1'b0,b,1'b0};
+        2'd3: mag = {2'b00,b} + {1'b0,b,1'b0};
+        default: mag = 4'd0;
+      endcase
     end
-    for (int i = 0; i < 32; i++)
-      term_q[i] <= product(resident_q[4*i+:4],key_q[4*i+:4]);
-    for (int i = 0; i < 8; i++)
-      quad_q[i] <= (11'(term_q[4*i]) + 11'(term_q[4*i+1])) +
-                   (11'(term_q[4*i+2]) + 11'(term_q[4*i+3]));
-    for (int i = 0; i < 2; i++)
-      partial_o[i] <= (13'(quad_q[4*i]) + 13'(quad_q[4*i+1])) +
-                      (13'(quad_q[4*i+2]) + 13'(quad_q[4*i+3]));
-    active_q <= |nonzero;
-    active_o <= active_q;
+    wire signed [4:0] small_product = (q[3] ^ k[3]) ?
+        -$signed({1'b0,mag}) : $signed({1'b0,mag});
+    assign term[i] = (|b) ? ($signed({{4{small_product[4]}},small_product}) <<< shift) : 9'sd0;
+    // A zero sum can still be active. Ignore the signs of both zeros.
+    assign nonzero[i] = (|a) && (|b);
   end
-  for (genvar i = 0; i < 32; i++) assign nonzero[i] = |term_q[i];
+
+  always_ff @(posedge clk) begin
+    // E. Retain the full Q word across idle and programming cycles.
+    if (write_i) rows[addr_i] <= data_i;
+    else if (read_i) resident_q <= rows[addr_i];
+    if (load_key_i) key_q <= key_i;
+
+    // E+1 and E+2. Exact signed bounds are 576 and 2304 quarter units.
+    for (int i = 0; i < 8; i++)
+      quad_q[i] <= (11'(term[4*i]) + 11'(term[4*i+1])) +
+                   (11'(term[4*i+2]) + 11'(term[4*i+3]));
+    for (int i = 0; i < 2; i++)
+      sum_q[i] <= (13'(quad_q[4*i]) + 13'(quad_q[4*i+1])) +
+                  (13'(quad_q[4*i+2]) + 13'(quad_q[4*i+3]));
+    quad_active_q <= |nonzero;
+    sum_active_q <= quad_active_q;
+
+    // E+3. Keep both D16 truncation inputs aligned for sampling at E+4.
+    partial_o <= sum_q;
+    active_o <= sum_active_q;
+  end
 endmodule
 
 // II=1 grouped UE8M0 K64. Truncate each signed term independently in

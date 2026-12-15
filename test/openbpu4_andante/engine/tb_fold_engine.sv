@@ -47,6 +47,12 @@ module tb_fold_engine import openbpu4_pkg::*; (
   assign q_addr = dut.q_addr;
   assign q_slice = dut.q_slice;
   assign q_data = dut.q_data;
+  // A synchronous abort invalidates ownership but does not mask the
+  // current programming beat between the fetcher and the selected bank.
+  for (genvar s = 0; s < 4; s++) begin : check_write
+    always_ff @(posedge clk) if (rst_n)
+      assert (dut.scorer.g_slice[s].slice.write_i == (q_wr && q_slice == 2'(s)));
+  end
   always_ff @(posedge clk) if (rst_n && !clear_i && rd_valid_o)
     assert (rd.burst_tag == 0);
 endmodule
