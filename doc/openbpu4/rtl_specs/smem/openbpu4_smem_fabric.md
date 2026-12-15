@@ -83,7 +83,7 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
 1. **Strict priority and `1R + 1W` concurrency (`TC > TMA > LSU`):**
    - **Priority 0 (`TC_RD`):** Whenever `tc_smem_rd_req.valid` is asserted (and the `1`-cycle output register `tc_rsp_q` is ready, guaranteed since `tc_smem_rd_rsp_ready == 1'b1`), `TC_RD` unconditionally wins the read ports across all `32` banks at `tc_row = tc_smem_rd_req.line` (`tc_smem_rd_req_ready = 1'b1`).
    - **Priority 1 (`TMA_WR`):** Whenever `tma_smem_wr_valid` is asserted, `TMA_WR` wins the write ports across all `32` banks at `tma_row = tma_smem_wr_row` **unless** `TC_RD` is simultaneously granting on the **exact same row** (`tc_rd_grant && (tc_row == tma_row)`). When `tc_row != tma_row` (normal `TMA(t+1) + MMA(t)` overlap), `TC_RD` (`1R`) and `TMA_WR` (`1W`) execute **concurrently in the same cycle** (`256 B/cycle` aggregate!).
-   - **Optional [revision 1 IDX full-line port](../../../andante-openbpu4/rtl_specs/openbpu4_idx_top.md#smem-lsu-replay-and-atomics):** With `ENABLE_IDX = 1`, one IDX read or write may use the port left free by TC and TMA, ahead of LSU. A TMA offer blocked by TC leaves the write port available to IDX on a different row. IDX returns read data or a write ACK at `g + 1`. The proposed [SRAM-CIM design](../../../andante-openbpu4/proposal.md#what-changes-at-the-core-boundary) needs only the descriptor read here. Its ID stores go to L2.
+   - **Folded descriptor.** A read of row 511 may use the free full-line read port after the Tensor decision. A concurrent TMA write to that row blocks it. The reply returns on the following edge. Only TMA and the LSU issue writes.
    - **LSU:** A granted full-line transfer excludes every LSU lane in the same direction. In the opposite direction it excludes only lanes on its row. An LSU request can be accepted even if no lane grants on that edge.
 
 2. **Same-word `read_addr != write_addr` resolution matrix (per bank `b`):**
@@ -118,14 +118,14 @@ Because [blackwell_banked_sram](../../../allegro/rtl_specs/base/blackwell_banked
 
 ### Reset, drain, and SVA rules
 
-- The cluster cancels this fabric locally on the fault edge. `!rst_n` blocks every SRAM write enable and synchronously clears `lsu_replay_valid_q`, `tc_rsp_valid_q`, `tma_ack_valid_q`, and `lsu_rsp_valid_q` plus both IDX response and ACK valid bits without resetting `blackwell_banked_sram` data.
-- `lsu_rsp_valid_q` covers a fresh or held response. `smem_drained_o` asserts when `!tc_rsp_valid_q && !tma_ack_valid_q && !idx_smem_rd_rsp_valid && !idx_smem_wr_ack_valid && !lsu_replay_valid_q && !lsu_rsp_valid_q`.
+- The cluster cancels this fabric locally on the fault edge. `!rst_n` blocks every SRAM write enable and synchronously clears `lsu_replay_valid_q`, `tc_rsp_valid_q`, `tma_ack_valid_q`, and `lsu_rsp_valid_q` plus the descriptor response valid bit without resetting `blackwell_banked_sram` data.
+- `lsu_rsp_valid_q` covers a fresh or held response. `smem_drained_o` asserts when `!tc_rsp_valid_q && !tma_ack_valid_q && !idx_smem_rd_rsp_valid && !lsu_replay_valid_q && !lsu_rsp_valid_q`.
 - Simulation assertions verify on every rising edge:
   1. `read_enable[b] && write_enable[b] |-> (read_addr[b] != write_addr[b])` for every bank `b = 0..31`.
   2. `tc_smem_rd_req.fire |-> ##1 tc_smem_rd_rsp.valid` and `tma_smem_wr.fire |-> ##1 tma_smem_wr_ack_valid`.
   3. `tc_smem_rd_req.valid |-> tc_smem_rd_req.ready` when `tc_smem_rd_rsp.ready == 1'b1` (`TC` never stalled by `TMA` or `LSU`).
   4. `tma_smem_wr_valid && !(tc_smem_rd_req.valid && (tc_smem_rd_req.line == tma_smem_wr_row)) |-> tma_smem_wr_ready` (`TMA` never stalled by `LSU`).
-  5. When `lsu_smem_req.fire` has zero bank conflicts and no `TC`/`TMA`/`IDX` collision on its active banks, `lsu_smem_req` completes in `1` cycle (`rem_lanes_d == 8'h00`).
+  5. When `lsu_smem_req.fire` has zero bank conflicts and no `TC`/`TMA`/descriptor collision on its active banks, `lsu_smem_req` completes in `1` cycle (`rem_lanes_d == 8'h00`).
 
 ## Submodules
 

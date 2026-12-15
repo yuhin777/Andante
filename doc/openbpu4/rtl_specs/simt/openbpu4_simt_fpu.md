@@ -2,7 +2,7 @@
 
 One [SIMT core](../../../../rtl/openbpu4/baseline/openbpu4_simt_core.sv) submits
 eight-lane RV64D operations to one [adapter](../../../../rtl/openbpu4/baseline/openbpu4_simt_fpu.sv).
-Both cluster profiles and both values of `ENABLE_IDX` use eight tags.
+Both cluster profiles and both values of `ENABLE_FOLD` use eight tags.
 Issue is in program order within a warp. Independent operations may finish
 in any order, including operations from the same warp. Each tag names exactly
 one warp instruction from operand capture through accepted writeback.
@@ -98,13 +98,13 @@ the shared response buffer drives the writeback unit.
 ### Physical lanes on U250
 
 `openbpu4_core_top` sets `SHARE_PES` when `DOT_P=2`. This applies to
-both settings of `ENABLE_IDX`. Neither a narrow mask nor fewer resident
+both settings of `ENABLE_FOLD`. Neither a narrow mask nor fewer resident
 warps change the batch count. Every enabled PE accepts one lane per
 clock. Four FMA PEs therefore match eight lanes per two-clock issue slot.
 A second divider would only benefit sufficiently dense DIV/SQRT streams.
 The FPGA profile chooses one for area, while the full-width profile
 retains the original eight. Neither choice changes S/D precision, rounding,
-exception handling or the separate IDX arithmetic.
+exception handling or the separate Folded arithmetic.
 
 | Class | PEs per core, Sim / FPGA | Batches, FPGA | FPGA writeback | Next dependent slot | Minimum independent gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -148,11 +148,6 @@ multiplexing and wider tags in all four pipelines. Even sixteen falls
 short of the eighteen credits for a full-width DIV stream at II 2.
 For shared DIV the corresponding limit is `min(1/8,T/44)` on this grid.
 The FMA stream still sets the common depth.
-The [capacity sweep](../../../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/)
-overrides `FP_TAG_BITS` on the isolated core. The cluster fixes it at three.
-The independent-rate column assumes enough distinct destinations and no
-RF contention. The single-warp DIV fixture rotates sixteen destinations.
-
 ## Signal and ownership contract
 
 The clock is rising-edge triggered and `rst_n` is synchronous, active low.

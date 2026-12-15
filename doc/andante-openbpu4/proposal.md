@@ -31,7 +31,7 @@ flowchart TB
 
 Use the [two-core configuration](experiments.md#common-build) with two paired K16/K64 units per core. Keep eight-lane warps, SIMT FPU, TMEM, MMA commits, TMA and 16 local barriers. The indexer uses independent arithmetic, no D credits and no phase slot. Schedule native preparation or K16 attention alongside a scan. Keep native K64 work on that core outside the scan by software convention.
 
-Extend the [router](../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#router-types) for a nonblocking [two-row operation](supported_instructions.md#descriptor) through SMEM row 511. Use the optional indexer lookup at [L2](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) for input reads and then ID stores. Inputs drain before export. Share the one SRAM port, 16 MSHRs, 16 write slots and DDR link with native traffic. The [revision 1](rtl_specs/openbpu4_idx_top.md#module-index) K64 mux, SMEM exporter and local phase lock remain exclusive to that image.
+Extend the [router](../openbpu4/rtl_specs/top/openbpu4_cmd_router.md#router-types) for a nonblocking [two-row operation](supported_instructions.md#descriptor) through SMEM row 511. Use the optional indexer lookup at [L2](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) for input reads and then ID stores. Inputs drain before export. Share the one SRAM port, 16 MSHRs, 16 write slots and DDR link with native traffic. The scorer owns its K64 arithmetic and writes selected IDs through L2.
 
 ## Programming Q and streaming K
 

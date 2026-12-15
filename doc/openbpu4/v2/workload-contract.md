@@ -9,8 +9,7 @@ with T4. No new runtime discovery bit is implied.
 
 Use two cores, eight lanes per warp, one CTA per core, `DOT_P=2`, 32 KiB
 instruction memory, 64 KiB each of SMEM and TMEM per core, and 128 KiB
-shared L2. Enable K32, Direct Fetch and Vector together, disable the legacy
-Indexer and enable Folded only for Andante. Link one identical Main section
+shared L2. Enable K32, Direct Fetch and Vector together and enable Folded only for Andante. Link one identical Main section
 for all five consumer images within a case and schedule. Keep both kernels
 on the same instruction, memory and timing interfaces.
 
@@ -86,12 +85,12 @@ for operand fields, failure modes, alignment and status.
   parameters use bits 63–32. A narrower X path would require a new encoding
   and memory ABI. The consumer needs two X sources and FMADD needs three
   F sources, including the addend. Window accesses to f0–f15 overlap
-  scalar work on other registers. In the [producer](../../../experiments/level3-rtl/e12-kernel-performance/folded/producer.S)
+  scalar work on other registers. In the [producer](../../../experiments/level3-rtl/e12-kernel-performance/v2/common/producer.S)
   f16–f19 hold reduction chains, f20–f27 weights and f31 zero.
   [dots3](../../../experiments/level3-rtl/e12-kernel-performance/v2/dots3/main.S)
   saves the row as raw f31 bits across integer selection.
 - Keep one PC per warp. Use uniform control, compute lane predicates as
-  data and restore the mask after [Top-k compaction](../../../experiments/level3-rtl/e12-kernel-performance/csa/topk.S).
+  data and restore the mask after [Top-k compaction](../../../experiments/level3-rtl/e12-kernel-performance/v2/common/topk.S).
   Preserve inactive lanes and the issuing instruction's mask through
   writeback. No dynamic divergence stack or out-of-order instruction
   scheduler is required. Keep operand and destination interlocks for
@@ -232,7 +231,6 @@ revision when reading pre-C3 trace archives.
 v2=experiments/level3-rtl/e12-kernel-performance/v2
 python3 -B "$v2/kernel_contract.py" "$linked"
 python3 -B "$v2/kernel_contract.py" --trace "$evidence"
-python3 -B "$v2/kernel_contract.py" --index-only "$index"
 ```
 
 Repeat after changes to assembly, compiler, profile, operation ownership

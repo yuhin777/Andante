@@ -1,13 +1,6 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
-The [V2 specification](v2/README.md) extends this baseline with native E4M3 K32 and direct operand fetch. This page describes V1.
-
-**OpenBPU4 is the native baseline for [Andante-OpenBPU4](../andante-openbpu4/README.md).** Its Blackwell-style execution model combines asynchronous matrix operations, explicit tensor memory, bulk copies and byte-counted barriers. The [Tensor Memory Accelerator (TMA)](rtl_specs/tma/openbpu4_tma_engine.md) performs asynchronous, contiguous 1D copies from global memory to shared memory (SMEM). Each eight-lane RV64 SIMT core executes the [OpenBPU4 instruction set](supported_instructions.md) with M8 tile shapes. The [SM120 design](../andante-sm120/README.md) supplies the reference indexer architecture for the extension.
-
-The [baseline RTL](../../integration/openbpu4/baseline/README.md) runs with `ENABLE_IDX=0` and `ENABLE_FOLD=0`. Both configurations use the same ISA and binary format. A four-core simulation cluster has four paired dot units per core. The two-core [Alveo U250 cluster](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) has two per core. The [module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) describe the eight-lane implementations. The [32-lane prototype](../../integration/openbpu4/README.md) is historical.
-
-The [RTL review](rtl-review.md) records differences from the original plan, including grouped MXFP4, RF sampling, SMEM eligibility and TMA quiescence. The [two-request CSA programs](../../experiments/level3-rtl/e12-kernel-performance/folded/) share one consumer on both hardware builds.
-
+Use the [V2 core and instruction contracts](v2/README.md) for the current paired design and the [pipeline specification](v2/pipeline.md) for ownership and latency. The common building blocks below also serve wider verification configurations. They share one RTL source list. The evaluation uses the two-core attention profile with four active warps per core and a 128 KiB L2.
 ## Native sparse attention
 
 For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](../andante-openbpu4/experiments.md#common-build).
@@ -98,13 +91,6 @@ chain can issue every 44 clocks. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
 The [SRAM-CIM epilogue](../andante-openbpu4/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
-
-The [revision 1 CSA kernel](../../experiments/level3-rtl/e12-kernel-performance/csa/)
-uses 32 heads in B per command. The [paired E12 kernel](../../experiments/level3-rtl/e12-kernel-performance/folded/)
-uses 16 heads per command in both the single-warp implementation and the producer
-with reduction workers. The latter separates reader release from MMA completion
-and overlaps successive panels. See the [ownership and synchronization review](rtl-review.md#native-row-ownership)
-for the scratch layout, fences and controls.
 
 ### Paired dot units and M8 MMA shapes
 
@@ -287,14 +273,4 @@ Synchronization separates asynchronous engine execution from phase signaling thr
 
 ## 4. Acceptance
 
-Apply the [same correctness gates as offload](../andante-openbpu4/verification.md) to every [native profile](sparse-attention.md) as it is qualified. Follow the [E12 protocol](../andante-openbpu4/experiments.md) for targeted regressions and full evaluation. Keep the revision 1 tests below as hardware regressions. A BF16 CSA replay cannot establish mixed-precision attention or Top-2,048 coverage.
-
-Run RTL lint and simulate the unit, full-core and cluster tests. Follow [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up) for Alveo U250 synthesis and board readback. Report simulated core cycles, post-route FPGA timing/utilization, and board readback separately.
-
-1. **Eight-lane SIMT core and CTA execution.** Verify `SIMT_Width = 8` and `Warp_Max = 8` (`mhartid` `0..3`/`0..1`, `LANE_ID` `0..7`, `THREAD_BASEID` `0..56`), `SIMTMASK = 0x00` zero-active no-ops on ALU/FPU/LSU/`SHFL.*` alongside `UINT32_MAX` rejection on `funct7 = 0, 1` when `SIMTMASK != 0xff`, 1-cycle 8-lane `SHFL.{UP, DOWN, BFLY, IDX}` with inactive-lane preservation, 1-cycle `64 B` LSU coalescing preserving ascending lane order `0..7` on conflicts/uncached/faults, and `START_WARP`/`END_WARP` CTA drain. Check overlapping FP starts, out-of-order returns, held payloads, register and CSR hazards, cancellation and [matched throughput](../../experiments/level3-rtl/e12-kernel-performance/simt-fpu/) in both builds.
-2. **Paired dot units, M8 shapes, and TMEM row-group folding.** Validate `OpenBPU4SimConfig` (`P = 4`) and `OpenBPU4FPGAConfig` (`P = 2`) across `BF16`, `FP16`, and `MXFP4 K64` for `M8N8`, `M8N16`, and `M8N32` (`S = 2/4/8` slices, `8`/`16` beats/slice), confirming zero D-credit bubbles (`e_0 + 14 < e_0 + 16` SIM, `e_0 + 22 < e_0 + 32` U250), single-cycle `128 B` slice writes with zero multi-round partial writes, `valid_q[3:0][511:0]` per-row-group isolation, and bit-exact identical-binary `mhartid`-partitioned `M32N64`.
-3. **Banked SMEM and 64-bit memory hierarchy.** Test `32`-bank `64 KiB` SMEM addressing (`bank = off[6:2]`, `row = off[15:7]`, `group = off[6:4]`), `TC > TMA > LSU` arbitration priority, 1-cycle broadcast/non-conflicting LSU vs bank-conflict replay, `FENCE.ASYNC.SMEM` and `FENCE.GMEM`, full 64-bit addressing across pipelined `8`-burst `TMA` transfers, non-blocking `16`-MSHR Cluster L2 at `64 B/cycle`, and U250 `512-bit AXI4` `DDR[0]` read/write ID pipelining.
-4. **Cross-engine overlap and hazard interlocks.** Exercise concurrent 3-way **`TMA(t+1) + MMA(t) + LD16/ST16(t-1)`** execution under SMEM bank contention, verify `LD16`/`ST16`/`READ` overlapping live `MMA` on disjoint `(rg, col)` ranges, and verify `win_freg_busy[wid][15:0]` stalls only conflicting `f0..f15` instructions in the issuing warp while sibling warps and independent registers run uninterrupted.
-5. **Slice timing, queue backpressure, and dependency tracking.** Confirm the exact `e`, `e+1`, `e+5`, `e+6`, `e+7`, `e+9`, `e+10`, `e+11` progression, back-to-back `e + 1` cross-MMA issue, 4-record MMA queue saturation with `e + 11` fifth-command admission, `(rg, cb)` ACK dependency eligibility at `e_ack + 1` for TMEM A / old C vs full-drain for overlapping scales, and FIFO write order under stalled bank ACKs.
-6. **Commit tracking and 16-slot barriers.** Verify the shared eight-record tracker with per-warp snapshots, parallel delivery and rejection when all arrivals are reserved. Stall one bank and check completion order in the integrated engine. Inject younger-first completions only at the tracker unit boundary. Exercise early `COMPLETE_TX`, reserving the last representable bytes, simultaneous completion and issue, and `BAR_INIT` with a bound command still queued. Test `PHASE_TEST` against `PHASE_WAIT` on a flip edge. Delay the wait response past a wake one edge after parking and check for exactly one retirement.
-7. **Cluster isolation and U250 synthesis.** Run multi-core workloads on both 4-core SIM and 2-core U250 with distinct DDR images and matching local slot IDs, verify independent peer CTA release/relaunch, check U250 XDMA `4_1` `@ 50 MHz` SLR0 `DDR[0]` placement and actual SMEM, TMEM and I-RAM primitive packing per [E14](../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up), and run the [E12 CSA kernel replays](../../experiments/level3-rtl/e12-kernel-performance/README.md#paired-operator-replays) and [E14 XRT validation](../../experiments/level3-rtl/e14-fpga/README.md#synthesizable-instrumentation-acceptance-and-measurement).
+Follow the [verification guide](../andante-openbpu4/verification.md) for both configurations.

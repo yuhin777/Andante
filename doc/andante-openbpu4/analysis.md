@@ -1,6 +1,6 @@
 # Andante-OpenBPU4 storage and service
 
-These are logical sizes and conditional bounds for the [two-row RTL](proposal.md). The [revision 1 model](model.md) describes a different producer. The [SM120 study](../andante-sm120/sram-cim-ppa.md) has its own scheduler, memory system and degree of parallelism.
+These are logical sizes and conditional bounds for the [two-row RTL](proposal.md).
 
 ## Private storage
 
@@ -38,7 +38,7 @@ Use the smallest of these widths that matches the P=2 dot issue floor. Only the 
 
 Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These are registered RTL latencies checked by the [score bench](../../test/openbpu4_andante/score/). Achievable clock frequency requires separate physical timing.
 
-At batch j let `B = 4 + 16j + D + 2A` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, following the [dedicated leaf timing](rtl_specs/openbpu4_idx_reduce.md#dedicated-fp32-pipelines).
+At batch j let `B = 4 + 16j + D + 2A` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, as checked by the [epilogue tests](../../test/openbpu4_andante/score/).
 
 | Event | Issue or transfer edge | Dependency |
 | --- | --- | --- |

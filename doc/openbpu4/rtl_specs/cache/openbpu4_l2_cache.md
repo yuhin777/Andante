@@ -2,7 +2,7 @@
 
 ## Description
 
-The native image has three clients per core. Either Indexer image enables a fourth lookup position. Revision 1 reads through it. The [two-row engine](../../../andante-openbpu4/supported_instructions.md#writer-retirement) first reads, then writes through that same position. The phases are mutually exclusive per core. This preserves the round-robin width and the one-access SRAM service of the enabled cache.
+Native has three clients per core. Folded adds a fourth lookup position for its index traffic. Both use the same banks, MSHRs and external service.
 
 A folded grant selects the entire line, data and byte strobes before both the hit update and write FIFO. Each live write slot records the winning core and one folded-source bit. Native fence counts include only native slots. On successful B, use the saved source and core at BID to send exactly one retirement pulse. During abort the tracker still drains but suppresses local retirements. A newly freed BID can be allocated on the next edge. A folded write grant also invalidates every core's LR reservation. A new consumer starts only after successful cluster publication.
 
@@ -17,7 +17,7 @@ Shared non-blocking Cluster L2 cache parameterized across both OpenBPU4 profiles
 | `data_buffer_i` | Input | `64` bits | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Level (`64 B`-aligned DDR device base address for `axi_addr` translation). |
 | `tma_rd_req[NUM_CORES]` | Input | [tma_l2_rd_req_t](#l2-types) (`61` bits) | [TMA engine](../tma/openbpu4_tma_engine.md#tma-types) (`0..NUM_CORES-1`) | Transfer on `tma_rd_req[c].fire`. Up to `8` outstanding `64 B` bursts per core (`burst_tag = 0..7`). |
 | `tma_rd_rsp[NUM_CORES]` | Output | [tma_l2_rd_rsp_t](#l2-types) (`516` bits) | [TMA engine](../tma/openbpu4_tma_engine.md#tma-types) (`0..NUM_CORES-1`) | Transfer on `tma_rd_rsp[c].fire`. Out-of-order `64 B` return (`burst_tag`, `data`, `err`). |
-| `idx_rd_req`, `idx_rd_rsp` per core | Input, output | Same 61 and 516 bits as TMA | Optional Indexer | Revision 1 can use tags 0..3. Folded DMA reserves tag zero until its reply. |
+| `idx_rd_req`, `idx_rd_rsp` per core | Input, output | Same 61 and 516 bits as TMA | Optional Indexer | Folded DMA reserves tag zero until its reply. |
 | `fold_wr_req`, `fold_wr_valid`, `fold_wr_ready` | Request in, ready out | Same payload as L1D write | Folded writer | One 64 B line with full strobes on handshake. |
 | `fold_wr_retire` | Output | One bit per core | Folded writer | Successful B for that core's active writer. |
 | `l1d_rd_req[NUM_CORES]` | Input | [l1d_l2_rd_req_t](#l2-types) (`58` bits) | [L1D cache](openbpu4_l1d_cache.md#l1d-types) (`0..NUM_CORES-1`) | Transfer on `l1d_rd_req[c].fire`. `64 B` L1D read-miss refill request (`{line_addr:58}`). |

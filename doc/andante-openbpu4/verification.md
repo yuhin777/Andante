@@ -6,7 +6,7 @@ Compare one fresh-index layer on the same input, weights, cache version and cons
 
 ## Executable RTL coverage
 
-Use the [baseline setup](../../integration/openbpu4/baseline/README.md) with an independent build directory. The module scripts use the same source tree as the [paired experiment](../../experiments/level3-rtl/e12-kernel-performance/folded/README.md).
+Use the [baseline setup](../../integration/openbpu4/baseline/README.md) with an independent build directory. The module scripts use the same source tree as the [paired experiment](../../experiments/level3-rtl/e12-kernel-performance/v2/README.md).
 
 ```sh
 test/openbpu4_baseline/run.sh pe-count
@@ -18,27 +18,9 @@ test/openbpu4_andante/control/run.sh all
 test/openbpu4_andante/folded/run.sh
 ```
 
-The [arithmetic harness](../../test/openbpu4_andante/score/) exercises both D128 paths and ordered FP32 ranks. [Engine tests](../../test/openbpu4_andante/engine/) cover every final group occupancy, selector spills within its private banks, masked rows and abort. [Admission and L2 tests](../../test/openbpu4_andante/control/) exercise widened spans, single- and dual-core counts, the last ordinal, write tracking and independent fences. The [folded tests](../../test/openbpu4_andante/folded/) check the elaborated native widths, optional instance counts, busy and held replies. They also run the U250 register suite with the new capability. This checks masked row updates, write rejection across busy-to-idle transitions, fault priority, stalled reads and the counter windows. Run `probes.sh` there against the two E12 simulator builds for XRT fault injection, split traffic, reset, empty tiles, two CTAs, global LR/SC invalidation by ID stores and AMO handoff.
+The [arithmetic harness](../../test/openbpu4_andante/score/) exercises both D128 paths and ordered FP32 ranks. [Engine tests](../../test/openbpu4_andante/engine/) cover every final group occupancy, selector spills within its private banks, masked rows and abort. [Admission and L2 tests](../../test/openbpu4_andante/control/) exercise widened spans, single- and dual-core counts, the last ordinal, write tracking and independent fences. The [folded tests](../../test/openbpu4_andante/folded/) check the elaborated native widths, optional instance counts, busy and held replies. They also run the U250 register suite with the new capability. This checks masked row updates, write rejection across busy-to-idle transitions, fault priority, stalled reads and the counter windows.
 
-For a separate reservation test, bind [observe.sv](../../test/openbpu4_andante/folded/observe.sv) to the enabled test top. It checks the issuing core and its peer on every accepted ID store, including the single-tile cases. Its final coverage check requires the full 1,024-row probe. Keep this extra monitor out of the timing builds. The following commands reuse only the native executable from a completed E12 build.
-
-```bash
-src=experiments/level3-rtl/e12-kernel-performance/folded
-tb=test/openbpu4_andante/folded
-pair=$PWD/build/e12-pair/build
-check=$PWD/build/reservation-probe
-mkdir -p "$check"
-ln -s "$pair/obj0" "$check/obj0"
-verilator --cc --assert --build --build-jobs 6 --top-module tb_folded \
-    --Mdir "$check/obj1" "-GENABLE_FOLD=1'b1" "$pair/VortexFPU.sv" \
-    -f rtl/openbpu4/baseline/files.f "$src/tb_folded.sv" "$tb/observe.sv" \
-    --exe "$PWD/$src/sim.cpp" -CFLAGS "-std=c++17 -DFOLDED=1"
-"$tb/probes.sh" "$check"
-```
-
-With a local ORFS Docker image, run [synth.sh](../../test/openbpu4_andante/folded/synth.sh) for the XRT hierarchy imports and coarse synthesis of admission, the TMEM window, the P=2 native dot array and the complete folded engine. It uses the Slang front end and checks the four synthesized blocks without black boxes. It also optimizes the XRT wrapper and cluster independently and checks the driver of each row-count signal. Both registers must disappear from the native image. In the extended image the wrapper holds the host setting and the cluster snapshots it across all CTAs. The native array uses `synth -noshare` because Yosys 0.64+post can remove a shift driver during SAT sharing and retain a reference to it in the accumulator mux. Both import and final structural checks remain enabled. Set `ORFS_IMAGE` to pin an installed image. The script prints the resolved digest.
-
-These checks target a digital SRAM implementation. E12 verifies the bounded eight-head CSA consumer. The broader workload matrix, GPU equivalence beyond the tested arithmetic and target-specific physical signoff remain separate gates.
+These checks target a digital SRAM implementation. E12 provides bounded CSA and dots3 diagnostics. The broader workload matrix, GPU equivalence beyond the tested arithmetic and target-specific physical signoff remain separate gates.
 
 ## Retained-key D32 regression
 
@@ -52,7 +34,7 @@ test/openbpu4_andante/engine/run.sh service
 
 The four-state bench extracts the production slice and drives unknown data on unused input ports. It checks full-word Q retention on reads, all E2M1 pairs, both signed extremes, independent partials and activity after exact cancellation. Its adapter suppresses commands on synthetic clear vectors. The regular engine test separately checks a real abort during the second programming beat of either half-plane and immediate reuse with a different head count and selection budget.
 
-Set `E13` to the main checkout's `experiments/level3-rtl/e13-ppa/results`. Keep the sibling E12 results available. The paired test verifies the pinned scorer and Vortex FPU in `20261214-v2-c12-integration/cluster-c12/design` and the packed input identities in `20261215-v2-cim-d32/workload/inputs.json`. See [the frozen vector generator](../../experiments/level3-rtl/e13-ppa/v2/cim_d32/macro/stimulus.py) for the exact evidence layout. Run the historical macro extraction itself from the frozen research revision.
+Set `E13` to the main checkout's `experiments/level3-rtl/e13-ppa/results`. Keep the sibling E12 results available. The paired test verifies the pinned scorer and Vortex FPU in `20261214-v2-c12-integration/cluster-c12/design` and the packed input identities in `20261215-v2-cim-d32/workload/inputs.json`. See [the vector generator](../../test/openbpu4_andante/score/quad_vectors.py) for the exact evidence layout. Run the historical macro extraction itself from the frozen research revision.
 
 Both scorers consume the same first and last groups from each core and request of the CSA and dots3 fixtures. H64 ranks are checked against archived streams. H32 uses projected inputs with freshly computed expectations. Check the retained K against the C12 per-issue copy on every live consumption edge. Compare each scorer with the independent masked oracle at the issue, partial, low K64, high K64, fault, rank, release and completion boundaries. Include directed cancellation, masked metadata, fault collisions, abort and restart. This is a bounded scorer replay. Full kernel execution and physical mapping require separate verification.
 
@@ -125,7 +107,7 @@ Compare addresses, masks, page crossings and every gathered value. Verify the [m
 
 ## Implementation gates
 
-1. **Admission.** Check native, revision 1 and folded images for illegal encodings and the full function decode. Try partial masks, changed ordinals, held status, duplicate submits, invalid row counts, unused bounds, short pools, exact aperture ends and wraparound. Busy and unsupported must leave the next ordinal unchanged. Exercise R=0, 1, 2, 3, 16, 1,023 and 1,024. Check tile 511, single-core count 512, two-core counts 256, odd tails and idle cores. Reject an extra submission without wrapping.
+1. **Admission.** Check Native and Folded images for illegal encodings and the full function decode. Try partial masks, changed ordinals, held status, duplicate submits, invalid row counts, unused bounds, short pools, exact aperture ends and wraparound. Busy and unsupported must leave the next ordinal unchanged. Exercise R=0, 1, 2, 3, 16, 1,023 and 1,024. Check tile 511, single-core count 512, two-core counts 256, odd tails and idle cores. Reject an extra submission without wrapping.
 2. **Fetch and compute.** Check the [line counts](analysis.md#l2-and-completion) and Q address mapping for both head counts. Assert one pending indexer read through final unpack. Collide TMA and indexer returns, vary final block occupancy and poison masked rows. Delay the alternate slot through a merge. For one real row with V=33, release slot 0 on the masked final issue of group 0 and permit its refill at e+1 for group 2. Carry all high partials alongside their own low result. Change the K latch at the first legal edge. Check the [two FP32 issue ports](analysis.md#one-key), same-lane recurrence, and old tree sums when new lane results arrive. Require 1,146 or 2,170 clocks per unstalled group. Leave no pending key across the group decision.
 3. **Selection.** Stall export at every line boundary. Check old-mask reads, eight-lane popcounts, tail groups, residual ties and stable copies. Check all 640 addresses per bank. Deny admission when a row lacks 16 free slots. Once admitted, assert continuous append availability through all 32 scheduled slots. Forbid a split, copy, export or second group before drain. With `V=[17,0]` the final key has two masked slots. Require progress without waiting for a rank transfer. Verify the [capacity bound](analysis.md#group-stops-and-merge-service) against the actual pipeline.
 4. **Visibility.** Delay the first B response past the last one, retire a write while admitting another and contend with native stores. Check per-source accounting, global LR invalidation and AMO pause. Early writer reuse must leave the request unpublished. A failed or incomplete launch authorizes no consumer. Relaunch at the same addresses with different data.

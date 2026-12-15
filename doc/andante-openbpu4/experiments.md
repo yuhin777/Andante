@@ -85,7 +85,7 @@ The local E12 calibration record `20261214-openbpu4-sweet-spot` retains the inpu
 
 ## Common build
 
-Use [two cores](../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv), eight lanes, eight warps per core, `DOT_P=2` and 128 KiB shared L2. Within a version use the same base core, Main binary, memory service, instrumentation and timing rules. The Andante build adds one [Folded engine](proposal.md) per core with its own [capability](supported_instructions.md#capability-and-instruction), storage and ports. In the Folded reference harness set `ENABLE_FOLD=1` for Andante and zero for Native. Keep the one-row revision 1 extension disabled. For full CSA use the complete V1 consumer and the same K32 path in both V2 arms. V1 may widen operands for K16 on the bounded fixture only after verifying both K32 feedback values for every ordinary PV reduction on the frozen inputs. Otherwise use [exact emulation](../openbpu4/sparse-attention.md#mixed-precision) and charge its cost. A match on this fixture establishes no general K16 equivalence.
+Use [two cores](../../rtl/openbpu4/baseline/openbpu4_cluster_top.sv), eight lanes, four active warp contexts per core, `DOT_P=2` and 128 KiB shared L2. Keep Main, external memory service, instrumentation and timing fixed. Select `ENABLE_FOLD=1` only for Andante. Both images include native K32, Direct Fetch and Vector.
 
 Keep the RTL manifest, pipeline stages, port counts, memory latency, read-during-write semantics and backpressure identical across ASIC and FPGA for a given build. Requalify both targets after changes to capacity or service.
 
@@ -134,14 +134,6 @@ Archive the following evidence under the main checkout's local E12 run ID.
 - Record per-core stage boundaries and the critical path for score, selection, export, reload, gather, QK, softmax, PV, output and joins. Include startup and last correction in phase utilization. Report useful dot positions, dynamic warp instructions, wait reasons, merges, retries and concurrent activity.
 - Count RF, SMEM, TMEM, L2 and external transactions and bytes, including discarded work and copies. Distinguish logical visits, distinct pages and allocated capacity. Record the build, service parameters, inputs, binaries, counters, simulator cost and hashes. Use 64-bit ticks and totals.
 - For full evaluation report Native over Andante within each version and V1 over V2 for like schedules. Separate predicted cycles, measured RTL cycles, achieved clocks, time, power and energy. Count all launches and charge any frequency loss. Keep idle-enabled, serialized, isolated and alternate Native schedules available to diagnose discrepancies without making them extra default performance runs.
-
-## Short kernels for simulation
-
-Keep [E10 correctness](../../experiments/level3-rtl/e10-verification/README.md) and [E11 timing](../../experiments/level3-rtl/e11-subsystem-timing/README.md) independent of the timing budget. Require the [verification gates](verification.md) on scores, both K64 boundaries, ties, ordered IDs, physical visits, intermediate rounding, every required head and any LSE. Retain odd and empty rows, group tails, capped history, Top-2,048, sink-only inputs, bank and memory stalls, publication faults and first legal reuse. Check H=32 and H=64, including all ties at V=1,024 and 1,025 with k=512. Contrast a terminal merge with a required nonfinal pause. Exercise refill around 64, 68 and 128 clocks per K line with concurrent TMA and blocked ID stores. Use a small multi-tile case such as R=8 to force a second submission per core and delayed writer retirement.
-
-The [short generator](../../experiments/level3-rtl/e12-kernel-performance/short/README.md) used a constant final-row ratio of compressed candidates to active heads. Its 24 Ki / 8, 48 Ki / 16 and 192 Ki / 64 shapes were sizing examples. Archived four-row Folded runs at 24 and 48 Ki used **eight** Main heads at both lengths with paged mixed precision. They can calibrate scan service and launch overhead. For V2, two M8 batches exercise cohort reuse. Partial consumers cannot support completed-row performance claims.
-
-The [revision 1 CSA harness](../../experiments/level3-rtl/e12-kernel-performance/csa/README.md#measure-latency-and-interior-intervals) used a one-row indexer and a 16-head BF16 batch at 48 Ki for [interval diagnostics](model.md#interior-interval-at-48-ki). Its timing model is specific to that implementation.
 
 ## Extended Evaluation
 

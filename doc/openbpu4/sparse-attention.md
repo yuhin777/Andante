@@ -2,7 +2,7 @@
 
 [Workload contracts](../workloads.md) · [Baseline ISA](supported_instructions.md) · [Andante offload](../andante-openbpu4/proposal.md) · [Acceptance](../andante-openbpu4/verification.md)
 
-The [native baseline](proposal.md) computes each row with MMA, SIMT arithmetic and software Top-k. [Andante-OpenBPU4](../andante-openbpu4/README.md) indexes two adjacent rows per core. The [paired CSA implementation](../../experiments/level3-rtl/e12-kernel-performance/folded/) shares prepared bytes and a paged mixed-precision consumer. The general five-profile schedule below also covers software outside that bounded fixture. The [revision 1 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) has a different BF16 consumer.
+[Native](proposal.md) computes scores on grouped K64 lanes and selects exact IDs in software. [Andante](../andante-openbpu4/README.md) computes the same ordered list in the two-row engine. Both execute the same Main for each profile.
 
 ## Jobs and causal bounds
 
@@ -61,7 +61,7 @@ For a matched run qualify each implementation independently against both K64 bou
 
 ## Native row kernel
 
-For the specific CSA pair, see [native execution and storage](rtl-review.md#native-row-ownership). E12 uses a 64-key double buffer, complete group score stores and an in-place resident selector for up to 12,288 keys. The general schedule and addresses below describe a lower-capacity streaming alternative.
+See the [V2 schedule](v2/csa.md) for the active producer and consumer.
 
 Use one owner warp as the minimal schedule. Branch uniformly. Compute lane predicates as data, mask stores as needed and restore `SIMTMASK=0xff` before commands. Check all command statuses. Abort a failed job without parking on any unsatisfied expectation. A multi-warp variant must preserve the same bytes, arithmetic and reader release. All addresses below are core-local SMEM offsets. Add `0x08000000` only for LSU accesses.
 
@@ -104,31 +104,11 @@ Keep the same layer, scaled logits, masks, active head count, cache bytes, quant
 | Mistral | Use the [64-head full layer](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B/blob/9bc535781e2938f0cc827614ba863070ccf44591/config.json) with its configured FP8 latent KV and the same main-attention arithmetic. |
 | CSA | 64 heads, 512 components, local then compressed, one softmax, denominator-only sink once, BF16 output and FP32 base-2 LSE per head. |
 
-### Bounded panel schedule
-
-Eight heads × 2,176 FP32 logits require 69,632 B, exceeding the entire 64 KiB TMEM. Process one eight-head group at a time over its shared KV stream. Split or mask groups with different KV. Stream logical tiles in the consumer's prescribed order, retaining only current logits, running state and output accumulators. Keep the logical reduction boundaries even when staging a tile in smaller pieces. The following working set leaves room for an issuer warp to submit tiles of another request.
-
-| SMEM byte interval | Live contents |
-| --- | --- |
-| `[0xa000,0xc800)` | 40 aligned Q tiles, each 8 heads × 16 BF16. Use `0xa000+256j+32r+2t` for element t of row r in tile j. |
-| `[0xc800,0xe800)` | 64 raw stripes of 128 B each. Stage up to 64 BF16 or 128 FP8 components per entry on each visit. |
-| `[0xe800,0xe900)`, `[0xe900,0xed00)` | One 256 B A tile and up to 1,024 B of B columns for K16. |
-| `[0xed00,0xf000)`, `[0xf000,0xff80)` | Packing scratch, then 3,968 B for 64 addresses, scales, masks and per-head state. Stream page entries. |
-
-Use `rg=0` columns 0..63 for four transient M8N16 QK windows. When staging BF16 K16, pack B column t from the corresponding key stripe, issue increasing reduction slices and accumulate into the same D after the first. Mask invalid logits before max and sum. Use `rg=1` columns 0..511 for PV, `rg=2,3` for weight fragments or partials. Pack A from the tile's weights and B from transposed values, preserving the pinned accumulation order. Reload Q in slices beyond 640 components. For more than 512 result dimensions, replay the same logical tiles from the identical initial softmax state per output slice and write LSE once. Within each pass, staging boundaries cannot reset live state or introduce a new rounding point.
-
-For an online consumer, combine a tile at the prescribed running maximum, rescale the prior denominator and numerator together, add the new weights and weighted values, then apply any sink and normalize once. Preserve the implementation's actual tree and rounding. A consumer requiring a global maximum can instead replay the list for the prescribed passes. A mapping or staging split must never normalize two lists independently.
-
-Use 64 B aligned DDR coordinates and 128 B aligned SMEM destinations for whole TMA lines. Use LSU for exact residuals, scales and unaligned fragments. Only issue copies for live sources. On a fresh panel phase, `ARRIVE_EXPECT_TX` the total TMA bytes once, then issue the disjoint bound copies. With no TMA, omit that phase. Join their last ACKs, complete any LSU staging and execute `FENCE.ASYNC.SMEM` before MMA. Check the issuing warp's `MMA_COMMIT` and join its phase before overwriting operands. A commit covers writes to D. Also finish the last window or helper read before repurposing D. Use different phase slots for panel copies and MMA commits. End with `FENCE.GMEM` for output stores.
-
 ### Mixed precision
 
 For CSA follow the [shared page layout](../workloads.md#csa-page-layout) and [consumer arithmetic](../workloads.md#csa-consumer-arithmetic). For each pool map the logical page and use slot `x=position%64` within it. A page holds `64*576` payload bytes followed by `64*8` footer bytes. Payload `576x` contains 448 E4M3 values and 64 BF16 rotary values. Footer `36864+8x` holds seven UE8M0 scales for groups of 64 and one ignored byte. One legal gather uses three 128 B TMA stripes at offsets 0, 128 and 256, 64 B via LSU at 384, and one 128 B rotary TMA at 448. Read footers via LSU. Revisit stripes for PV after QK. Treat the local and compressed lists as separate sequences of 64-entry tiles. Preserve dequantized BF16 QK, `1/sqrt(512)`, the `−1e30f` running base-2 maximum floor, tile-local FP8 weights and FP8 PV for the first 448 dimensions, and BF16 PV for the rotary 64. If all token weights vanish return zero and the sink logit in base two.
 
-The V1 instruction set has no FP8 K32 command. Keep FP8 cache storage, decode E4M3 and scales in software, and perform the required conversions at their original boundaries. For exact K32 emulation group 32 products, unpack significands and signed exponents, align and reduce in the reference fragment order with incoming C and reproduce the reference pack before the next group. Use integer limbs where the SIMT FPU would introduce an extra rounding. Validate against native fragments, including scale application, saturation, subnormals and feedback. Two rounded K16 calls, or silently widening the whole consumer to BF16, do not establish this equivalence. The same rule applies to FP8 latent consumers and to any divergent K16 or softmax primitive. Charge emulation, replay and conversion to both paths. Until the consumer and its outputs pass differential tests this is a porting specification.
-
-The [V2 CSA kernel](v2/csa.md) specifies the same workload on a proposed K32-capable core. It uses a different local memory map and a two-warp handoff protocol.
-
+Use native E4M3 K32 and direct fetch for the [paged CSA consumer](v2/csa.md). Preserve the byte layout, scales, narrowing and FP32 accumulation order.
 ### BF16 token consumer
 
 For the [dots3 diagnostic](../andante-openbpu4/experiments.md#bf16-diagnostic), use `H=64`, `k=2048` and `V=n`. Keep the [fixture's preparation](../workloads.md#additional-sm120-fixtures) and per-request token mapping. Charge any layout conversion. One 1,152 B record contains 576 BF16 values. V aliases the first 512. A 32-token slab fits the [V2 direct layouts](v2/isa.md#direct-b) with pitch nine, layout 2 for QK and layout 4 for PV. Retain the 32-token numerical boundary even if transfers are split.

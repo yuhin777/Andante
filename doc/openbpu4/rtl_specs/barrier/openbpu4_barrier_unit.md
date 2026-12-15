@@ -23,7 +23,7 @@ Owns the core-local `16`-slot byte/arrival barrier array (`slot = 0..15`) and pe
 | `bar_tx_bytes_o` | Output | `16 × 25` bits (signed per slot) | [Command router](../top/openbpu4_cmd_router.md#admission-order) | Pre-edge `tx_bytes_q` used to bound outstanding TMA deductions. |
 | `warp_waiting_o` | Output | `8` bits (`[7:0]`) | [Command router](../top/openbpu4_cmd_router.md#drain-control) | Registered level (`warp_waiting_q[7:0]`) indicating warps parked in `PHASE_WAIT` (ORed with router drain waits toward `openbpu4_simt_core`). |
 | `warp_woke_o` | Output | `8` bits (`[7:0]`) | [Command router](../top/openbpu4_cmd_router.md#drain-control) | One-cycle pulse on flip edge `e` for previously parked warps. SIMT retains it until the wait retires. |
-| `bar_drained_o` | Output | 1 bit | [Command router](../top/openbpu4_cmd_router.md#drain-control), CTA ctrl | Level asserted when `warp_waiting_q == 8'h00` and no router/commit/TMA update or IDX lock is pending. |
+| `bar_drained_o` | Output | 1 bit | [Command router](../top/openbpu4_cmd_router.md#drain-control), CTA ctrl | Level asserted when `warp_waiting_q == 8'h00` and no router/commit/TMA update is pending. |
 
 ```mermaid
 flowchart LR
@@ -74,13 +74,11 @@ All packed interface types order fields high-to-low:
 
 On every rising edge `t`, `openbpu4_barrier_unit` evaluates pre-admission legality for `bar_router_req` and combines all concurrent update sources into next-state `(valid_d, parity_d, init_arrivals_d, rem_arrivals_d, tx_bytes_d)` within one combinational cycle.
 
-With the [revision 1 producer](../../../andante-openbpu4/revision-1.md#ordering) the barrier also exposes `idx_claimable_o`, `bar_parity_o` and the one-hot-or-zero `idx_locked_o`. Claim requires a valid slot with initial and remaining arrivals both one, zero balance, no live commit, bound TMA, waiter or lock. The router rechecks parity at claim. Latch one lock on `idx_start_valid`. Reject ops 0..2, commit and bound TMA on that slot through the final ACK, even on that ACK edge. Only the last ID write ACK supplies `idx_arrive_valid`. It consumes one arrival, adds zero bytes and releases the lock for use next edge. A waiter alone blocks a claim but still allows native producers. When disabled all locks and IDX events are zero.
-
 1. **Parallel commit arrival count (`commit_arr_cnt[s]`):**
    For each slot `s = 0..15`, count how many of the `8` parallel [commit tracker](../tensor_core/openbpu4_tc_commit_tracker.md#parallel-delivery) lanes target `s` on edge `t`:
    - `commit_arr_cnt[s] = sum_{r=0..7} (commit_deliver_valid[r] && (commit_deliver_slot[r] == 4'(s)))` (`0..8`, `4` bits).
 
-   `commit_slot_count_i[s]` counts **all** pre-edge live records targeting `s`, including those still waiting for MMA completion. Of those records, only the `commit_arr_cnt[s]` deliveries decrement the counter on this edge. Define `bar_can_arrive_o[s] = valid_q[s] && !idx_locked_o[s] && ({1'b0, rem_arrivals_q[s]} >= ({5'd0, commit_slot_count_i[s]} + 9'd1))`. This pre-edge test reserves one arrival for each accepted commit until delivery. A new `MMA_COMMIT` and an `ARRIVE_EXPECT_TX` share the same test and are mutually exclusive because the router selects one command per edge.
+   `commit_slot_count_i[s]` counts **all** pre-edge live records targeting `s`, including those still waiting for MMA completion. Of those records, only the `commit_arr_cnt[s]` deliveries decrement the counter on this edge. Define `bar_can_arrive_o[s] = valid_q[s] && ({1'b0, rem_arrivals_q[s]} >= ({5'd0, commit_slot_count_i[s]} + 9'd1))`. This pre-edge test reserves one arrival for each accepted commit until delivery. A new `MMA_COMMIT` and an `ARRIVE_EXPECT_TX` share the same test and are mutually exclusive because the router selects one command per edge.
 
 2. **Pre-admission legality checks (`req_legal`):**
    `openbpu4_cmd_router` already verifies `SIMTMASK == 0xff`, uniform `rs1`/`rs2`, `rs1[63:4] == 0`, and upper `rs2` zero bits (`rs2[63:24] == 0`, `rs2[63:8] == 0` for `BAR_INIT`, `rs2[63:1] == 0` for `PHASE_TEST`/`PHASE_WAIT`), rejecting static violations before asserting `bar_router_req_valid`. `openbpu4_barrier_unit` enforces the stateful and range guards below on slot `s = bar_router_req.slot` and `arg = bar_router_req.arg`:
@@ -103,8 +101,7 @@ With the [revision 1 producer](../../../andante-openbpu4/revision-1.md#ordering)
      `valid_d[s] = 1'b1`, `parity_d[s] = 1'b0`, `init_arrivals_d[s] = arg[7:0]`, `rem_arrivals_d[s] = arg[7:0]`, `tx_bytes_d[s] = 25'sd0`.
    - Otherwise, for each slot `s = 0..15`:
      - `router_arr_dec = (bar_router_req_valid && req_legal && (op == ARRIVE_EXPECT_TX) && (slot == s)) ? 8'd1 : 8'd0`
-     - `idx_arr_dec = (idx_arrive_valid && idx_arrive_slot == s) ? 8'd1 : 8'd0`
-     - `rem_arrivals_mid[s] = rem_arrivals_q[s] - {4'd0, commit_arr_cnt[s]} - router_arr_dec - idx_arr_dec`
+     - `rem_arrivals_mid[s] = rem_arrivals_q[s] - {4'd0, commit_arr_cnt[s]} - router_arr_dec`
      - `router_tx_add = (bar_router_req_valid && req_legal && (op inside {EXPECT_TX, ARRIVE_EXPECT_TX}) && (slot == s)) ? $signed({2'b00, arg[23:0]}) : 26'sd0`
      - `tma_tx_sub = (tma_complete_tx_valid && (tma_complete_tx.bar_slot == 4'(s))) ? $signed({9'd0, tma_complete_tx.bytes}) : 26'sd0`
      - `tx_bytes_next_s26 = $signed({tx_bytes_q[s][24], tx_bytes_q[s]}) + router_tx_add - tma_tx_sub`
@@ -133,13 +130,11 @@ Because `bar_router_rsp` is evaluated on the same edge `t` as all barrier update
 ### Reset, drain, and SVA rules
 
 - `!rst_n` and `cta_clear` synchronously clear all `16` barrier slots (`valid_q`, `parity_q`, `init_arrivals_q`, `rem_arrivals_q`, `tx_bytes_q`) and all `8` warp waiter entries (`warp_waiting_q` and `wait_slot_q`) to `0`. The verification copy of the requested phase clears on the same edge.
-- `bar_drained_o` asserts whenever `warp_waiting_q == 8'h00`, `idx_locked_o == 0` and no `commit_deliver_valid`, `tma_complete_tx_valid`, or `bar_router_req_valid` transaction is active. Initialized `valid_q` slots do not block `bar_drained_o`.
+- `bar_drained_o` asserts whenever `warp_waiting_q == 8'h00` and no `commit_deliver_valid`, `tma_complete_tx_valid`, or `bar_router_req_valid` transaction is active. Initialized `valid_q` slots do not block `bar_drained_o`.
 - Check these assertions outside reset. Sample the teardown preconditions on `cta_clear` itself.
   1. For every `s`, `commit_arr_cnt[s] <= commit_slot_count_i[s]`, `commit_slot_count_i[s] <= rem_arrivals_q[s]` and `commit_deliver_valid[r] |-> valid_q[commit_deliver_slot[r]]`.
   2. When `tma_complete_tx_valid`, `valid_q[tma_complete_tx.bar_slot] == 1'b1` and `tma_bar_slot_busy_i[tma_complete_tx.bar_slot]` must hold. Check `-26'sd16777216 <= tx_bytes_next_s26` and `tx_bytes_next_s26 <= 26'sd16777215` before narrowing on each update.
   3. For every `s` with `valid_q[s]`, `init_arrivals_q[s] >= 8'd1`, `tx_bytes_q[s]` stays in `[-16,777,216, +16,777,215]`, and `!(rem_arrivals_q[s] == 8'd0 && tx_bytes_q[s] == 25'sd0)`.
   4. `warp_waiting_q[w] |-> valid_q[wait_slot_q[w]] && (parity_q[wait_slot_q[w]] == wait_phase_q[w])`.
   5. `warp_woke_o[w] |-> warp_waiting_o[w]` and `warp_woke_o[w] |=> !warp_waiting_o[w]`.
-  6. `cta_clear |-> (warp_waiting_q == 8'h00) && (commit_slot_count_i == '0) && (tma_bar_slot_busy_i == 16'h0000) && (idx_locked_o == 0) && !(ENABLE_IDX && (idx_start_valid || idx_arrive_valid))`.
-  7. Require `$onehot0(idx_locked_o)`. A start needs no previous lock, a claimable slot and matching parity. A locked slot accepts no simultaneous commit delivery, TMA completion or legal mutating router operation.
-  8. An IDX arrival requires the matching lock and a flip on that edge. The lock must be clear on the next edge.
+  6. `cta_clear |-> (warp_waiting_q == 8'h00) && (commit_slot_count_i == '0) && (tma_bar_slot_busy_i == 16'h0000)`.
