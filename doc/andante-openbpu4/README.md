@@ -13,18 +13,20 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 | Score | Two ordered K64 steps and per-row FP32 reduction | Cascaded low/high K64 stages and separate MUL/FMA and ADD pipelines shared by two rows |
 | Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+512 slots per row, reserve a whole group before issue |
 | Publication | Per-request completion across SMs | Disjoint DDR outputs, one cluster launch join |
-| Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | 16 rows at 8/16/32 Ki tokens |
+| Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | [Targeted V2 diagnostics](experiments.md#fast-iteration), then [full CSA](experiments.md#full-architecture-evaluation) |
 
-The [five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
+The [original five profiles](../openbpu4/sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
-- [Short simulation kernels](experiments.md#short-kernels-for-simulation) use one tile per core to find where scanning and attention take similar time.
+- [E12](experiments.md) defines the workload for each stage. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [historical matrix](experiments.md#workload-matrix) records prior coverage.
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.
-- [Verification](verification.md) includes executable CPU checks and the remaining hardware gates.
+- [Verification](verification.md) covers CPU checks, Verilator tests, XRT probes and synthesis checks.
 
 ## What runs today
 
-The [baseline build](../../integration/openbpu4/baseline/README.md) defaults to `ENABLE_IDX=0`. Setting `ENABLE_IDX=1` instantiates the [revision 1 RTL](../../rtl/openbpu4/andante/). It scores **one CSA row** with the native K64 lanes and publishes up to 512 IDs in SMEM by a local phase flip. Use its [instruction contract](revision-1.md), [module specifications](rtl_specs/openbpu4_idx_top.md#module-index), [cycle model](model.md) and [BF16 E12 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) together.
+The [native build](../../integration/openbpu4/baseline/README.md) defaults both feature parameters to zero. Set `ENABLE_FOLD=1` for [two-row RTL](../../rtl/openbpu4/folded/) and use the [paired E12 replay](../../experiments/level3-rtl/e12-kernel-performance/folded/README.md). Both builds retain the native K16 and corrected K64 paths. The [RTL review](../openbpu4/rtl-review.md) maps each contract to its implementation and tests.
 
-The [superseded revision 2 proposal](https://github.com/yuhin777/Andante/blob/f229cfa36bf5483fc87166c63b4d33ffc11e6034/doc/andante-openbpu4/proposal.md) also borrowed K64 and used SMEM for selection. Its [CPU example](../../test/openbpu4_andante/mxfp4_contract.py) illustrates the input layout and native schedule. The [earlier eight-row port](https://github.com/yuhin777/Andante/blob/7a3e169c5535fdf8aa10e8d3823aa3096fc2a1b1/doc/andante-openbpu4/proposal.md) and this two-row design are proposals. The [E7 behavioral arrays](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) are component references.
+`ENABLE_IDX=1` alone selects the [revision 1 regression](../../rtl/openbpu4/andante/). It scores one CSA row on shared K64 lanes and publishes IDs in SMEM. Keep its [ISA](revision-1.md), [modules](rtl_specs/openbpu4_idx_top.md#module-index), [cycle model](model.md) and [BF16 replay](../../experiments/level3-rtl/e12-kernel-performance/csa/) together.
+
+Revision 2 and the earlier eight-row port are historical proposals. The [E7 behavioral arrays](../../experiments/level2-sm120/e07-design-space/sram-cim/) remain component references. The current design models SRAM with adjacent digital compute. Memory macro characterization, target frequencies and physical resource costs are open.

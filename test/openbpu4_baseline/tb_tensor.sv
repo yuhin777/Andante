@@ -55,7 +55,10 @@ module tb_tensor
   logic idx_fp4_beat_valid, idx_fp4_beat_ready, idx_fp4_rsp_valid, dot_empty_o;
   logic [289+304*DOT_P-1:0] idx_fp4_beat;
   logic [17+32*DOT_P-1:0] idx_fp4_rsp;
-  openbpu4_tensor #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) dut (.*);
+  openbpu4_tensor #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) dut (
+    .vec_cmd_valid(1'b0), .vec_cmd('0), .vec_cmd_ready(), .vec_hazard(), .vec_busy(),
+    .vec_done(), .vec_active(), .vec_flags(), .vec_slot_live(), .vec_slot_wid(), .*
+  );
   // Unit E2M1 inputs and unit UE8M0 factors give exactly 64.0 per lane.
   logic [16:0] idx_tag_q;
   logic [4:0] idx_due_q;
@@ -406,6 +409,28 @@ module tb_tensor
       repeat (5) @(negedge clk);
       if (!dot_empty_o) $fatal(1, "IDX drain");
     end
+    // Publish ST16 with the last ACK even if X cannot accept its status.
+    async_ireg_wr_ready = 1'b0;
+    send_win(2'd1, 2'd3, 9'd493, 5'd31);
+    while (!dut.win_st16_valid_set_en) begin
+      if (async_ireg_wr_valid || (|valid_map_o[3][508:493])) $fatal(1, "early ST16 publish");
+      @(negedge clk);
+    end
+    if ($countones(dut.win_wr_ack_valid) != 8 || !win_active_o.busy ||
+        !async_ireg_wr_valid || async_ireg_wr !== {3'd2, 5'd31, 8'hff, 512'd0} ||
+        (|valid_map_o[3][508:493])) $fatal(1, "final ST16 ACK or status");
+    saved = async_ireg_wr;
+    repeat (4) begin
+      @(negedge clk);
+      if (dut.win_st16_valid_set_en || win_active_o.busy || win_cmd_ready || win_drained_o ||
+          !async_ireg_wr_valid || async_ireg_wr !== saved || !win_ireg_busy_o[2][31] ||
+          valid_map_o[3][508:493] != '1) $fatal(1, "ST16 status hold");
+    end
+    async_ireg_wr_ready = 1'b1;
+    @(negedge clk);
+    if (!win_drained_o || !win_cmd_ready || win_ireg_busy_o[2][31] || async_ireg_wr_valid)
+      $fatal(1, "ST16 first reuse edge");
+
     cta_clear = 1'b1;
     @(negedge clk);
     if (!stalls_done) $fatal(1, "stall tests did not finish");
@@ -469,6 +494,7 @@ module tb_tensor_stalls
   // After direct initialization, let the engine drive writes. Gate both
   // sides of the ACK handshake so the fabric retains every blocked tag.
   openbpu4_tmem_fabric #(.ENABLE_TEST_STALLS(1'b1)) fabric (
+    .vec_done(1'b0), .vec_active('0),
     .tc_d_wr_req_valid(checking_c ? d_req_valid : tc_d_wr_req_valid),
     .tc_d_wr_req(checking_c ? d_req : tc_d_wr_req),
     .tc_d_wr_ack_ready(checking_c ? d_ack_ready & ack_allow : tc_d_wr_ack_ready),
@@ -482,17 +508,20 @@ module tb_tensor_stalls
   tc_smem_rd_req_t smem_req;
   tc_smem_rd_rsp_t smem_rsp;
   logic smem_req_v, smem_rsp_v;
+  logic k32_beat_valid, k32_beat_ready, block_short;
   logic wide_beat_valid, wide_beat_ready, d_slice_valid, d_slice_ready, dot_empty;
   d_slice_req_t d_slice;
   logic [274+288*DOT_P-1:0] wide_beat;
   openbpu4_tc_dot_array #(.DOT_P(DOT_P)) dots (
-    .clk, .rst_n, .cta_clear(1'b0), .wide_beat_valid, .wide_beat_ready, .wide_beat,
+    .clk, .rst_n, .cta_clear(1'b0), .k32_beat_valid, .k32_beat_ready, .block_short,
+    .wide_beat_valid, .wide_beat_ready, .wide_beat,
     .fp4_beat_valid(1'b0), .fp4_beat_ready(), .fp4_beat('0),
     .idx_fp4_beat_valid(1'b0), .idx_fp4_beat('0), .idx_fp4_beat_ready(),
     .idx_fp4_rsp_valid(), .idx_fp4_rsp(),
     .d_slice_valid, .d_slice_ready, .d_slice, .native_empty_o(dot_empty), .empty_o()
   );
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P)) engine (
+    .vec_cmd('0), .vec_hazard(),
     .clk, .rst_n, .cta_clear(1'b0), .mma_cmd_valid, .mma_cmd_ready, .mma_cmd,
     .mma_admit_fire(), .mma_admit_wid(), .mma_admit_rec(), .engine_done_mask, .mma_any_live,
     .win_qry_rg('0), .win_qry_col('0), .win_qry_is_ld16(1'b0),
@@ -510,7 +539,8 @@ module tb_tensor_stalls
     .tc_a_rd_rsp_valid('0), .tc_a_rd_rsp_ready(), .tc_a_rd_rsp('0),
     .tc_d_wr_req_valid(d_req_valid), .tc_d_wr_req_ready, .tc_d_wr_req(d_req),
     .tc_d_wr_ack_valid(tc_d_wr_ack_valid & ack_allow), .tc_d_wr_ack_ready(d_ack_ready),
-    .tc_d_wr_ack, .wide_beat_valid, .wide_beat_ready, .wide_beat,
+    .tc_d_wr_ack, .k32_beat_valid, .k32_beat_ready, .block_short,
+    .wide_beat_valid, .wide_beat_ready, .wide_beat,
     .fp4_beat_valid(), .fp4_beat_ready(1'b1), .fp4_beat(),
     .d_slice_valid, .d_slice_ready, .d_slice, .dot_empty_i(dot_empty),
     .wide_beat_o(), .fp4_beat_o(), .d_ack_count_o()

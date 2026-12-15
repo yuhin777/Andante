@@ -4,6 +4,11 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   parameter int unsigned NUM_CORES = 4,
   parameter int unsigned DOT_P = 4,
   parameter int unsigned L2_BYTES = 262144,
+  parameter bit ATTENTION_ONLY = 1'b0,
+  parameter bit ENABLE_K32 = 1'b0,
+  parameter bit ENABLE_DIRECT = 1'b0,
+  parameter bit ENABLE_VEC = 1'b0,
+  parameter bit ENABLE_FOLD = 1'b0,
   parameter bit ENABLE_IDX = 1'b0,
   localparam int unsigned CoreW = NUM_CORES > 1 ? $clog2(NUM_CORES) : 1
 ) (
@@ -11,6 +16,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   input logic launch_clear_i, core_run_en_i, preload_drained_i, preload_err_valid_i,
   input logic [63:0] preload_err_addr_i, code_buffer_i, data_buffer_i, ddr_bytes_i,
   input logic [31:0] expected_ctas_per_core_i,
+  input logic [10:0] scan_rows_i,
   input logic [63:0] timeout_cycles_i,
   input logic iram_preload_we_i,
   input logic [11:0] iram_preload_addr_i,
@@ -69,11 +75,23 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   idx_l2_rd_req_t [NUM_CORES-1:0] idx_rd_req;
   idx_l2_rd_rsp_t [NUM_CORES-1:0] idx_rd_rsp;
   Cores idx_error, perf_release;
+  Cores fold_wr_valid, fold_wr_ready, fold_wr_retire, fold_complete;
+  l1d_l2_wr_req_t [NUM_CORES-1:0] fold_wr_req;
+  logic [10:0] scan_rows_q;
+  if (ENABLE_FOLD) begin : gen_scan_rows
+    always_ff @(posedge clk) begin
+      if (!rst_n) scan_rows_q <= '0;
+      else if (launch_clear_i) scan_rows_q <= scan_rows_i;
+    end
+  end else begin : gen_no_scan_rows
+    assign scan_rows_q = '0;
+  end
   idx_fault_info_t [NUM_CORES-1:0] idx_detail;
   idx_perf_t [NUM_CORES-1:0] idx_perf;
   logic [NUM_CORES-1:0][4:0] engines_idle, saved_engines_q;
   assign cores_idle_o = cluster_done_o ? saved_idle_q : core_idle;
   assign engines_idle_o = cluster_done_o ? saved_engines_q : engines_idle;
+  Cores fault_now;
   logic [NUM_CORES-1:0][3:0] errors;
   logic [NUM_CORES-1:0][63:0] bad_addr;
   logic [NUM_CORES-1:0] tma_rd_req_valid;
@@ -105,7 +123,11 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     end else begin : gen_no_snapshot
       assign idx_snapshot_o[c] = '0;
     end
-    openbpu4_core_top #(.HART_ID(c), .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) core (
+    openbpu4_core_top #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .HART_ID(c), .NUM_CORES(NUM_CORES), .DOT_P(DOT_P),
+                         .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) core (
+      .scan_rows_i(scan_rows_q), .fold_complete_o(fold_complete[c]),
+      .fold_wr_valid(fold_wr_valid[c]), .fold_wr_ready(fold_wr_ready[c]),
+      .fold_wr_req(fold_wr_req[c]), .fold_wr_retire(fold_wr_retire[c]),
       .platform_rst_n(rst_n), .launch_clear_i, .abort_i(abort_run),
       .idx_rd_req_valid(idx_rd_req_valid[c]), .idx_rd_req_ready(idx_rd_req_ready[c]),
       .idx_rd_req(idx_rd_req[c]), .idx_rd_rsp_valid(idx_rd_rsp_valid[c]),
@@ -121,6 +143,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       .iram_preload_wdata_i,
       .idle_o(core_idle[c]),
       .engines_idle_o(engines_idle[c]),
+      .fault_now_o(fault_now[c]),
       .error_o(errors[c]),
       .bad_addr_o(bad_addr[c]),
       .perf_counters_o(perf_counters_o[c]),
@@ -128,7 +151,8 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       .pause_i(paused),
       .flush_i(flush),
       .grant_i(grant[c]),
-      .foreign_store_i(|(global_store & ~(Cores'(1) << c))),
+      .foreign_store_i(|(global_store & ~(Cores'(1) << c)) ||
+                       (ENABLE_FOLD && |(fold_wr_valid & fold_wr_ready))),
       .lock_req_o(lock_req[c]),
       .lock_ready_o(lock_ready[c]),
       .flush_done_o(flush_done[c]),
@@ -155,8 +179,9 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   end
 
   openbpu4_l2_cache #(
-    .NUM_CORES(NUM_CORES), .L2_BYTES(L2_BYTES), .ENABLE_IDX(ENABLE_IDX)
+    .NUM_CORES(NUM_CORES), .L2_BYTES(L2_BYTES), .ENABLE_IDX(ENABLE_IDX || ENABLE_FOLD), .ENABLE_FOLD(ENABLE_FOLD)
   ) u_l2_cache (
+    .fold_wr_valid, .fold_wr_ready, .fold_wr_req, .fold_wr_retire,
     .idx_rd_req_valid, .idx_rd_req_ready, .idx_rd_req,
     .idx_rd_rsp_valid, .idx_rd_rsp_ready, .idx_rd_rsp, .l2_idx_perf_o,
     .clk,
@@ -224,9 +249,9 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   typedef enum logic [1:0] {Run, Invalidate, Exclusive} lock_state_t;
   lock_state_t lock_q;
   Cores owner_q;
-  assign paused = |lock_req || lock_q != Run;
-  assign flush = lock_q == Run && (|lock_req) && (&lock_ready);
-  assign grant = lock_q == Exclusive ? owner_q : '0;
+  assign paused = !ATTENTION_ONLY && (|lock_req || lock_q != Run);
+  assign flush = !ATTENTION_ONLY && lock_q == Run && (|lock_req) && (&lock_ready);
+  assign grant = !ATTENTION_ONLY && lock_q == Exclusive ? owner_q : '0;
   assign picked = lock_req & (~lock_req + Cores'(1));
   always_ff @(posedge clk) begin
     if (!core_rst_n) begin
@@ -256,7 +281,11 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   end
   assign running = core_run_en_i && !cluster_done_o && first_err_o == 0;
   assign drained = preload_drained_i && (&l1d_drained_o) && l2_drained_o;
-  assign normal = started_q && (&cores_idle_o) && target_met && drained;
+  // A short program is a failed request, even with the timeout disabled.
+  logic at_exit, missing;
+  assign at_exit = started_q && (&cores_idle_o) && drained;
+  assign missing = ENABLE_FOLD && at_exit && !(&fold_complete);
+  assign normal = at_exit && target_met && !missing;
   assign deadline = timeout_cycles_i != 0 && elapsed_cycles_o + 64'd1 >= timeout_cycles_i;
   // Report one error per launch. Errors on the deadline take precedence over
   // success. A timeout only applies to a run that did not finish on that edge.
@@ -272,6 +301,11 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
       end
       for (int c = NUM_CORES - 1; c >= 0; --c) begin
         // Lowest hart wins. A SIMT fault on that hart takes priority.
+        if (missing && !fold_complete[c]) begin
+          fault = 4'd9;
+          fault_core = CoreW'(c);
+          fault_addr = SmemBase + 64'hff80;
+        end
         if (idx_error[c]) begin
           fault = 4'd8;
           fault_core = CoreW'(c);
@@ -294,8 +328,8 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   // registered failure drives the distributed synchronous core resets.
   // Fault classification and hart/address priority are off both paths.
   assign kill_now = preload_err_valid_i ||
-                    (running && ((deadline && !normal) || l2_axi_err_valid_o ||
-                                 (|idx_error) || (|errors)));
+                    (running && (missing || (deadline && !normal) || l2_axi_err_valid_o ||
+                                 (|idx_error) || (|fault_now)));
   assign abort_run = !launch_clear_i && (kill_now || first_err_o != 0);
   assign core_rst_n = rst_n && core_run_en_i && !launch_clear_i && first_err_o == 0;
 
@@ -330,6 +364,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   end
 `ifndef SYNTHESIS
   initial begin
+    assert (!(ENABLE_IDX && ENABLE_FOLD));
     assert (NUM_CORES inside {1, 2, 4});
     assert (DOT_P == 2 || DOT_P == 4);
   end
@@ -340,6 +375,7 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
     if (cluster_done_o && first_err_o != 0) assert (abort_reset_seen_q);
     if (launch_clear_i) assert (drained && !abort_run && !core_run_en_i);
     if (abort_run || !core_run_en_i) begin
+      assert (!(|(fold_wr_valid & fold_wr_ready)));
       assert (!(|(idx_rd_req_valid & idx_rd_req_ready)));
       assert (!(|(tma_rd_req_valid & tma_rd_req_ready)));
       assert (!(|(l1d_rd_req_valid & l1d_rd_req_ready)));

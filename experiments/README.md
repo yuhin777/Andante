@@ -40,7 +40,7 @@ Vary [clock, locality and selector assumptions](level2-sm120/e08-sensitivity/). 
 
 ## Level 3. Compare Blackwell-style architectures in RTL
 
-The [E12 kernel replay](level3-rtl/e12-kernel-performance/README.md) runs on the [OpenBPU4 cluster](../integration/openbpu4/baseline/README.md#andante-option). The native baseline disables the per-core Andante indexer (IDX). The two IDX schedules run indexing and attention serially or overlap them across queries. Use the same cluster configurations for [E13 power, performance, and area](level3-rtl/e13-ppa/README.md).
+The [OpenBPU4 experiment protocol](../doc/andante-openbpu4/experiments.md) defines the [E12](level3-rtl/e12-kernel-performance/README.md) diagnostics and full evaluation. Only the full evaluation supplies the [E13](level3-rtl/e13-ppa/README.md) activity window. Compare each Native cluster with its Folded counterpart on the same complete requests. Keep the one-row IDX studies as historical regressions.
 
 Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
 
@@ -52,11 +52,11 @@ The [single Tensor Core integration](../integration/vortex/README.md) for [Vorte
 | --- | --- |
 | Functional verification | Compare modules with Python or C++ golden models. Exercise barrier phase changes, full queues, read-after-write hazards, backpressure, and concurrent operations in randomized subsystem tests. Check final indices and complete kernel outputs against PyTorch or CUDA. |
 | RTL subsystem timing | Under a specified memory service rate, exercise command acceptance, index publication, barrier release, and slot reuse with an available or stalled consumer. Check event order and cycle counts against the subsystem contract. Record queue occupancy, backpressure, and unit utilization to explain E12 timing. |
-| Kernel performance | Use the three E5 timestamps in each representative Verilator kernel run. Report complete-operator and sparse-path cycles for both RTL designs, with a separate baseline/Andante speedup for each interval. Convert each duration to time using that design's stated clock. Use achieved frequencies for implementation-time comparisons. |
+| Kernel performance | Follow the [finite launch boundaries](../doc/andante-openbpu4/experiments.md#paired-replay). Report cycles and time for the full pair and stage breakdowns with overlap counted once. Use achieved clocks and matched absolute memory service for implementation-time comparisons. |
 | ASIC power, performance, and area | Match the process, target clock, SRAM macros, and activity workload. Report total cluster area and incremental area, critical path and maximum frequency, dynamic and leakage power, energy per kernel, throughput/mm², and throughput/W. An SRAM-CIM variant needs macro area, delay, and access energy in addition to synthesized control logic. |
 | U250 FPGA prototype | Scale the design to fit while preserving the ratios among indexer throughput, Tensor Core throughput, shared-memory bandwidth, and external bandwidth. Verify results, asynchronous overlap, and cycle counts on the board. Report resource use, post-route frequency, and runtime for both designs. |
 
-Compare native and serial IDX execution to measure the combined effect of hardware scoring and selection. Compare serial and overlapped IDX execution on the same hardware to isolate overlap. Report the workload shape, hardware scale, and memory service model alongside each result.
+When needed, compare serial offload with Native to diagnose scoring and selection, then with mixed execution on the same hardware to isolate overlap. Report the workload shape, hardware scale, and memory service model alongside each result.
 
 ## Level 4. Evaluate end-to-end inference serving
 

@@ -1,6 +1,6 @@
 # E10. Functional verification
 
-**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#paired-replay)** — Check both K64 boundaries, exact lists and the joined consumer before timing.
+**Functional suites.** Use the [folded RTL benches](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/folded/README.md) records complete launch and stage intervals separately.
 
 Keep representative workloads, suite selections, and correctness reports here. Add reusable module benches and kernel replay checks to the existing [verification tree](../../../test/README.md).
 

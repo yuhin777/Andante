@@ -1,5 +1,5 @@
 // Standalone router tests with all eight request ports active.
-module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
+module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0, ENABLE_FOLD = 1'b0) ();
   logic clk, rst_n;
   logic [63:0] ddr_bytes_i;
   logic [7:0] req_valid, req_ready, rsp_valid, rsp_ready;
@@ -36,11 +36,16 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
   logic smem_lsu_wr_drained_i, smem_drained_i;
   logic smem_fence_fire_o;
   logic l1d_fence_req_valid, l1d_fence_req_ready, l1d_fence_done_i;
+  logic memory_pending_o;
   logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i;
   logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i;
   logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
   idx_start_t idx_start;
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.*);
+  logic [9:0] fold_next_i;
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) router (
+    .vec_cmd_valid(), .vec_cmd(), .vec_cmd_ready(1'b0), .vec_hazard(1'b0),
+    .vec_busy(1'b0), .vec_done(1'b0), .vec_active('0), .vec_slot_live('0), .vec_slot_wid('0),
+    .*);
 
   logic [2:0] cursor;
 
@@ -140,6 +145,153 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     end
   endtask
 
+  // A live Window probe arbitrates against two TMA issues. The older
+  // valid Issue supplies the speculative payload. With a full FIFO the
+  // younger malformed offset can reject without consuming that payload.
+  task automatic issue_contention();
+    logic [63:0] coord, updated_base;
+    custom2_sync_rsp_t rejected, accepted;
+    req[7] = request(7, 4'h2, 0, 0);
+    offer(8'h80);
+    check_rsp(3'd7, 1'b1);
+    tick();
+    valid_map_i = '1;
+    win_cmd_ready = 1'b1;
+    req[0] = request(0, 4'h3, 64'h2_01ff, 0);
+    offer(8'h01);
+    assert (!rsp_valid[0] && !win_cmd_valid);
+
+    bar_valid_i[12] = 1'b1;
+    tma_desc_valid_i = 8'h84;
+    tma_desc_i[7] = {2'd3,10'd503,32'hffff_ffff,DdrBase};
+    tma_desc_i[2] = {2'd2,10'd1,32'd64,DdrBase + 64'd128};
+    coord = 64'hffff_fc00 << 3;
+    req[1] = request(1, 4'h5, {40'd0,1'b1,4'd12,3'd7,9'd9,7'd0}, coord);
+    req[3] = request(3, 4'h5, {45'd0,3'd2,16'd0}, 64'd1);
+    tma_issue_req_ready = 1'b1;
+    offer(8'h0a);
+    assert (win_cmd_valid && rsp_valid == 8'h01 && !tma_issue_req_valid);
+    mma_live_rd_overlap = 1'b1;
+    #1;
+    assert (!win_cmd_valid && rsp_valid == 8'h02 && tma_issue_req_valid);
+    assert (tma_issue_req == {DdrBase + (coord << 3),9'd9,10'd503,1'b1,4'd12});
+
+    tma_issue_req_ready = 1'b0;
+    rsp_ready[3] = 1'b0;
+    #1;
+    check_rsp(3'd3, 1'b0);
+    assert (!tma_issue_req_valid && !win_cmd_valid);
+    rejected = rsp[3];
+    tick();
+    assert (rsp_valid == 8'h08 && !tma_issue_req_valid && !win_cmd_valid);
+    // The visible descriptor is live until dispatch. Exercise a carry
+    // across the high burst bits and the last legal SMEM line.
+    updated_base = DdrBase + 64'hffff_ffc0;
+    tma_desc_i[7].global_base = updated_base;
+    mma_live_rd_overlap = 1'b0;
+    tma_issue_req_ready = 1'b1;
+    #1;
+    assert (win_cmd_valid && !tma_issue_req_valid && rsp_valid == 8'h09);
+    assert (rsp[0] == {3'd0,5'd1,2'b10,32'd0} && rsp[3] == rejected);
+    cursor = 3'd1;
+    tick();
+    rsp_ready[1] = 1'b0;
+    #1;
+    check_rsp(3'd1, 1'b1, 8'h08);
+    assert (!win_cmd_valid && tma_issue_req_valid && rsp[3] == rejected);
+    assert (tma_issue_req == {updated_base + (coord << 3),9'd9,10'd503,1'b1,4'd12});
+    accepted = rsp[1];
+    repeat (3) begin
+      tick();
+      assert (!tma_issue_req_valid && !win_cmd_valid && rsp_valid == 8'h0a);
+      assert (rsp[1] == accepted && rsp[3] == rejected && !memory_pending_o);
+    end
+    rsp_ready = '1;
+    tick();
+    assert (!tma_issue_req_valid && rsp_valid == 0);
+    bar_valid_i = '0;
+    win_cmd_ready = 1'b0;
+    $display("PASS Window override, TMA full-FIFO reject, dynamic address and held replies");
+  endtask
+
+  // The Window can suppress a waiting scalar in the same cycle. Only
+  // actual winners may capture a response or enter a drain. Exercise
+  // simultaneous retained replies while all of their live sources change.
+  task automatic reply_contention();
+    custom2_sync_rsp_t [7:0] saved;
+    req[7] = request(7, 4'h2, 0, 0);
+    offer(8'h80);
+    check_rsp(3'd7, 1'b1);
+    tick();
+    valid_map_i = '1;
+    win_cmd_ready = 1'b1;
+    mma_live_rd_overlap = 1'b1;
+    mma_any_live_i = 1'b1;
+    tma_drained_i = 1'b0;
+    lsu_smem_store_inflight_i = 1'b1;
+    l1d_fence_req_ready = 1'b1;
+    bar_router_rsp = {2'b11,32'd1};
+    rsp_ready = '0;
+    req[0] = request(0, 4'h3, 64'h1_0010, 0);
+    req[2] = request(2, 4'h2, 0, 0); // WAIT.MMA
+    req[3] = request(3, 4'hc, 0, 0); // phase wait
+    req[4] = request(4, 4'hd, 0, 0); // WAIT.TMA
+    req[5] = request(5, 4'hf, 0, 0); // global fence
+    req[6] = request(6, 4'he, 0, 0); // shared fence
+    req[7] = request(7, 4'h3, 64'h4_0000, 0); // malformed READ
+    offer(8'h01);
+    offer(8'hfc);
+    assert (rsp_valid == 8'h04 && rsp[2].park_warp && !win_cmd_valid);
+    mma_live_rd_overlap = 1'b0;
+    #1;
+    assert (rsp_valid == 8'h01 && rsp[0] == {3'd0,5'd1,2'b10,32'd0} && win_cmd_valid);
+    saved[0] = rsp[0];
+    tick();
+    assert (warp_waiting_o == 0);
+    for (int w = 2; w < 8; ++w) begin
+      assert (rsp_valid == ((8'hff >> (7-w)) & 8'hfd));
+      assert (rsp[w] == {3'(w),5'(w+1),1'b0,w != 7,
+                         w == 3 ? 32'd1 : w == 7 ? 32'hffff_ffff : 32'd0});
+      assert (bar_router_req_valid == (w == 3));
+      assert (l1d_fence_req_valid == (w == 5));
+      assert (smem_fence_fire_o == (w == 6));
+      saved[w] = rsp[w];
+      tick();
+      if (w == 3) bar_router_rsp = '0;
+    end
+    cursor = 3'd0;
+    assert (rsp_valid == 8'hfd && warp_waiting_o == 8'h74);
+    // Without an Indexer the pending slot can accept a different request
+    // even while the older response owns the reply port.
+    if (!ENABLE_IDX && !ENABLE_FOLD) begin
+      req[0] = request(0, 4'h2, 0, 0);
+      req[0].rd = 5'd31;
+      offer(8'h01);
+    end else assert (req_ready == 8'h02);
+    valid_map_i = '0;
+    win_cmd_ready = 1'b0;
+    mma_any_live_i = 1'b0;
+    tma_drained_i = 1'b1;
+    lsu_smem_store_inflight_i = 1'b0;
+    l1d_fence_done_i = 1'b1;
+    #1;
+    assert (warp_woke_o == 8'h74 && !bar_router_req_valid && !l1d_fence_req_valid &&
+            !smem_fence_fire_o && !win_cmd_valid);
+    tick();
+    l1d_fence_done_i = 1'b0;
+    l1d_fence_req_ready = 1'b0;
+    assert (rsp_valid == 8'hfd && warp_waiting_o == '0 && warp_woke_o == '0);
+    for (int w = 0; w < 8; ++w) if (w != 1) assert (saved[w] == rsp[w]);
+    rsp_ready = '1;
+    tick();
+    if (!ENABLE_IDX && !ENABLE_FOLD) begin
+      check_rsp(3'd0, 1'b1);
+      tick();
+    end
+    assert (rsp_valid == 0 && req_ready == '1);
+    $display("PASS late Window selection, local park, simultaneous wakes and held reply reuse");
+  endtask
+
   // Compare the banked reads with a scalar walk of each required column.
   // Rotate row groups and vary every source independently of the RR cursor.
   task automatic sources(input int n, trial);
@@ -200,7 +352,71 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
     end
   endtask
 
+  task automatic submits();
+    custom2_req_t legal;
+    custom2_sync_rsp_t saved;
+    logic [2:0] owner, rival;
+    fold_next_i = 10'd511;
+    legal = {2'd3, 3'd1, 5'd21, 8'hff, 2'b11, SmemBase + 64'hff80, 64'd511};
+    // Malformed requests reject before probing, even when busy.
+    idx_busy_i = 1;
+    for (int i = 0; i < 6; i++) begin
+      req[0] = legal;
+      case (i)
+        0: req[0].rs1[32] = !legal.rs1[32];
+        1: req[0].rs2[9] = 1;
+        2: req[0].rs2_uniform = 0;
+        3: req[0].simt_mask[7] = 0;
+        4: req[0].funct3 = 0;
+        5: fold_next_i = 10'd512;
+        default: ;
+      endcase
+      offer(1);
+      assert (idx_step1_reject_o && !idx_probe_req);
+      check_rsp(0, 0);
+      tick();
+    end
+    fold_next_i = 10'd511;
+    offer(1);
+    assert (rsp_valid == 1 && rsp[0] == {3'd0,5'd21,2'b00,32'd1} && !idx_probe_req);
+    tick();
+    idx_busy_i = 0;
+    for (int good = 0; good <= 1; good++) begin
+      owner = cursor;
+      rival = cursor + 3'd1;
+      req[owner] = legal;
+      req[rival] = legal;
+      rsp_ready[owner] = 0;
+      offer((8'd1 << owner) | (8'd1 << rival));
+      assert (idx_probe_req && rsp_valid == 0);
+      tick();
+      assert (!idx_probe_req && !req_ready[owner] && rsp_valid == (8'd1 << rival) &&
+              rsp[rival] == {rival,5'd21,2'b00,32'd1});
+      tick();
+      assert (rsp_valid == 0 && idx_pending_o);
+      idx_probe_done = 1;
+      idx_probe_ok = good[0];
+      #1;
+      assert (idx_start_valid == good[0] && idx_probe_abort != good[0]);
+      check_rsp(owner,good[0]);
+      saved = rsp[owner];
+      tick();
+      idx_probe_done = 0;
+      repeat (4) begin
+        tick();
+        assert (rsp_valid == (8'd1 << owner) && rsp[owner] == saved && !req_ready[owner] &&
+                idx_pending_o && !idx_probe_abort && !idx_start_valid && !idx_probe_req);
+      end
+      rsp_ready = '1;
+      tick();
+      assert (!idx_pending_o);
+    end
+    $display("PASS folded command, ordinal 511, BUSY, probe collision and held replies");
+  endtask
+
   initial begin
+    logic [2:0] losing;
+    fold_next_i = 10'd512;
     clk = 1'b0;
     rst_n = 1'b0;
     cursor = '0;
@@ -232,10 +448,31 @@ module tb_router_parallel import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1
       assert (tma_issue_req_valid == (k == 0));
       tick();
     end
+    // An older warp wins the grant. A valid TMA is already pending even
+    // though neither the engine nor its launch pulse indicates activity.
+    req[cursor] = request(int'(cursor), 4'h2, 0, 0);
+    losing = cursor + 3'd1;
+    req[losing] = request(int'(losing), 4'h5, 0, 0);
+    req_valid = (8'b1 << cursor) | (8'b1 << losing);
+    #1;
+    assert (memory_pending_o && !tma_issue_req_valid);
+    tick();
+    req_valid = '0;
+    #1;
+    assert (memory_pending_o && !tma_issue_req_valid);
+    check_rsp(cursor, 1);
+    tick();
+    assert (memory_pending_o && tma_issue_req_valid);
+    check_rsp(cursor, 1);
+    tick();
+    assert (!memory_pending_o);
     for (int scale = 0; scale < 4; scale++) issues(scale);
+    issue_contention();
+    reply_contention();
     for (int n = 0; n < 3; n++) begin
       for (int trial = 0; trial < 512; trial++) sources(n, trial);
     end
+    if (ENABLE_FOLD) submits();
     if (rsp_valid != '0 || req_ready != '1) $fatal(1, "router did not drain");
     $display("PASS router parallel arbitration, descriptor checks and MMA source banks");
     $finish;

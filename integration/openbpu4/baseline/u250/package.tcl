@@ -4,6 +4,9 @@ set top openbpu4_xrt
 set enabled 0
 if {[info exists ::env(ENABLE_IDX)]} { set enabled $::env(ENABLE_IDX) }
 if {$enabled ni {0 1}} { error "ENABLE_IDX must be 0 or 1" }
+set folded 0
+if {[info exists ::env(ENABLE_FOLD)]} { set folded $::env(ENABLE_FOLD) }
+if {$folded ni {0 1} || ($folded && $enabled)} { error "Invalid Indexer configuration" }
 set build [file normalize $::env(OB4_BUILD)]
 set out [file join $build u250_ip]
 set ip [file join $out ip]
@@ -19,7 +22,7 @@ add_files -norecurse $files
 add_files -fileset constrs_1 -norecurse integration/openbpu4/baseline/u250/synth.xdc
 set_property used_in_implementation false [get_files -of_objects [get_filesets constrs_1] *synth.xdc]
 set_property top $top [current_fileset]
-set_property generic ENABLE_IDX=$enabled [current_fileset]
+set_property generic [list ENABLE_IDX=$enabled ENABLE_FOLD=$folded] [current_fileset]
 update_compile_order -fileset sources_1
 ipx::package_project -root_dir $ip -vendor andante.org -library rtl \
     -taxonomy /KernelIP -import_files -set_current true
@@ -27,17 +30,19 @@ set core [ipx::current_core]
 set_property name $top $core
 # Vitis instantiates the packaged model. A fileset override alone does
 # not propagate into the kernel IP that v++ links.
-set feature [ipx::get_user_parameters ENABLE_IDX -of_objects $core]
-set model [ipx::get_hdl_parameters ENABLE_IDX -of_objects $core]
-if {[llength $feature] != 1 || [llength $model] != 1} {
-    error "Missing packaged ENABLE_IDX parameter"
-}
-foreach param [list $feature $model] {
-    set value $enabled
-    if {[get_property value_format $param] eq "bitString"} {
-        set value [format {"%d"} $enabled]
+foreach {name setting} [list ENABLE_IDX $enabled ENABLE_FOLD $folded] {
+    set feature [ipx::get_user_parameters $name -of_objects $core]
+    set model [ipx::get_hdl_parameters $name -of_objects $core]
+    if {[llength $feature] != 1 || [llength $model] != 1} {
+        error "Missing packaged $name parameter"
     }
-    set_property value $value $param
+    foreach param [list $feature $model] {
+        set value $setting
+        if {[get_property value_format $param] eq "bitString"} {
+            set value [format {"%d"} $setting]
+        }
+        set_property value $value $param
+    }
 }
 set_property sdx_kernel true $core
 set_property sdx_kernel_type rtl $core
@@ -82,6 +87,14 @@ proc readonly_reg {block name offset bits} {
 if {$enabled} {
     readonly_reg $block idx_cookie 0x68 32
     readonly_reg $block idx_location 0x6c 32
+} elseif {$folded} {
+    set reg [ipx::add_register scan_rows $block]
+    set_property address_offset 0x2c $reg
+    set_property size 32 $reg
+    readonly_reg $block tile_row 0x68 32
+    readonly_reg $block id_head 0x6c 32
+}
+if {$enabled || $folded} {
     set i 0
     foreach field {hit_l1d hit_tma hit_idx miss_l1d miss_tma miss_idx join_l1d join_tma
                    join_idx installs extra_grants read_bytes write_bytes} {

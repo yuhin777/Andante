@@ -1,8 +1,8 @@
 # Revision 1 CSA instruction and programming model
 
-This page documents the existing binary and [E12 replay](model.md). Its five planes, 512-ID selector and `0xe000` result map are incompatible with the proposed [SRAM-CIM tile interface](supported_instructions.md). Keep these software and hardware versions paired.
+This page documents the existing binary and [E12 replay](model.md). Its five planes, 512-ID selector and `0xe000` result map are incompatible with the [SRAM-CIM tile interface](supported_instructions.md). Keep these software and hardware versions paired.
 
-Andante adds one asynchronous operation to the [OpenBPU4 ISA](../openbpu4/supported_instructions.md). The [eight-lane implementation](../../rtl/openbpu4/baseline/files.f) is the reference for native commands. The [integration delta](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) specifies the enabled configuration. Default `ENABLE_IDX=0` preserves the native target. On U250 require bit 30 clear and select the revision 1 binary only when [capability bit 31 at AXI4-Lite byte offset `0x064`](rtl_specs/openbpu4_idx_top.md#csr-map) is set. This is a host register. The kernel uses ordinary RV64 registers for submission.
+Andante adds one asynchronous operation to the [OpenBPU4 ISA](../openbpu4/supported_instructions.md). The [eight-lane implementation](../../rtl/openbpu4/baseline/files.f) is the reference for native commands. The [integration delta](rtl_specs/openbpu4_idx_top.md#enable-idx-delta) specifies the enabled configuration. Default `ENABLE_IDX=0` and `ENABLE_FOLD=0` preserves the native target. On U250 require bit 30 clear and select the revision 1 binary only when [capability bit 31 at AXI4-Lite byte offset `0x064`](rtl_specs/openbpu4_idx_top.md#csr-map) is set. This is a host register. The kernel uses ordinary RV64 registers for submission.
 
 <a id="submit"></a>
 

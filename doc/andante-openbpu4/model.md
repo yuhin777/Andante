@@ -1,6 +1,6 @@
 # Revision 1 CSA cycle estimates
 
-Use this page only with the [revision 1 kernel](revision-1.md). The [new service bounds](analysis.md) and [five-profile acceptance criteria](verification.md) supersede these assumptions for architecture work. The linked historical derivations are pinned to the source revision of this replay.
+This historical model applies only to the [one-row revision 1 kernel](revision-1.md) and its BF16 consumer. Use the [E12 diagnostics](experiments.md#fast-iteration), [full CSA calibration method](experiments.md#choosing-the-point) and [Folded service equations](analysis.md) for new RTL work. The revision 1 commands below reproduce that earlier study.
 
 ## Replay-calibrated CSA model
 

@@ -1,6 +1,6 @@
 # Andante-OpenBPU4 storage and service
 
-These are logical sizes and conditional bounds for the [two-row proposal](proposal.md). The [revision 1 model](model.md) describes a different producer. The [SM120 study](../andante-sm120/sram-cim-ppa.md) has its own scheduler, memory system and degree of parallelism.
+These are logical sizes and conditional bounds for the [two-row RTL](proposal.md). The [revision 1 model](model.md) describes a different producer. The [SM120 study](../andante-sm120/sram-cim-ppa.md) has its own scheduler, memory system and degree of parallelism.
 
 ## Private storage
 
@@ -21,7 +21,7 @@ Compared with the [one-slice proposal](https://github.com/yuhin777/Andante/blob/
 
 ## Score production
 
-At [P=2](../openbpu4/proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../openbpu4/sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The proposed indexer adds 128 products per core per clock. Its opportunity is to pipeline those extra steps and free native resources.
+At [P=2](../openbpu4/proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../openbpu4/sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The folded indexer adds 128 products per core per clock. Its opportunity is to pipeline those extra steps and free native resources.
 
 For W simultaneous products, two complete rows require `2 × 128H / W` compute edges per key. This lower bound excludes loading, pipeline drain, selection and handoff.
 
@@ -36,7 +36,7 @@ Use the smallest of these widths that matches the P=2 dot issue floor. Only the 
 
 ### One key
 
-Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These latencies are timing targets.
+Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These are registered RTL latencies checked by the [score bench](../../test/openbpu4_andante/score/). Achievable clock frequency requires separate physical timing.
 
 At batch j let `B = 4 + 16j + D + 2A` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, following the [dedicated leaf timing](rtl_specs/openbpu4_idx_reduce.md#dedicated-fp32-pipelines).
 
@@ -98,8 +98,8 @@ Two nonempty rows read 72 or 144 Q lines and write 64 or 256 ID lines. Each Q bl
 
 With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ F` on average. This allows up to 67.4 clocks per line at H32 or 127.6 at H64. A long stall can still miss a group deadline. In the [CPU service model](../../test/openbpu4_andante/folded.py), each group occupies the reader for 17L clocks. Its first read waits for both reader availability and release of its slot on a previous edge. Load starts when the fill and all preceding selection work are complete. A group's last scheduled Q issue releases its slot at `start + 16I − 1`. At most one lookup or fill uses the [L2 port](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#mshr-coalescing) per edge. Native reads, TMA and stores compete with both engines. Input serialization leaves the independent write tracker available for multiple outstanding stores.
 
-Measure the [complete layer](experiments.md#paired-replay) from preparation through final attention visibility. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
+Use the [E12 interval](experiments.md#paired-replay) from configuration with resident inputs through final visibility and status. Charge recurring preparation and report one-time history generation separately. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
 
 ## Physical comparison
 
-Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, mapped SRAM plus logic, and characterized custom memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.
+Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, ASAP7 logic and Modified NeuroSim storage estimates from any characterized memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.

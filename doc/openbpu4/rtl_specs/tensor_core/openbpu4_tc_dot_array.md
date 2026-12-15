@@ -2,7 +2,7 @@
 
 ## Description
 
-All IDX ports and arbitration rules here belong to the [revision 1 CSA build](../../../andante-openbpu4/revision-1.md). The baseline ties the IDX input low. The proposed [SRAM-CIM scorer](../../../andante-openbpu4/proposal.md#scoring) has its own datapath.
+All IDX ports and arbitration rules here belong to the [revision 1 CSA build](../../../andante-openbpu4/revision-1.md). The baseline ties the IDX input low. The [SRAM-CIM scorer](../../../andante-openbpu4/proposal.md#scoring) has its own datapath.
 
 One dot array per OpenBPU4 core instantiates `DOT_P` paired floating-point pipelines—each joining a 5-stage `K16` [blackwell_f16tf32_dot](../../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) unit and a 5-stage `K64` [blackwell_fp4_dot](../../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) unit (`DOT_P = 4` on `OpenBPU4SimConfig`, `DOT_P = 2` on `OpenBPU4FPGAConfig`)—together with a `128 B` slice assembler and a clean `K64` input mux boundary. Both pipelines run at initiation interval `II = 1` with fixed 5-stage latency (`l -> l + 5`). On the final beat `(j = 3, u = u_max)` of an `8 × 4` slice (`e + 5`), the slice assembler combinationally bypasses the `DOT_P` arriving FP32 results with the `32 - DOT_P` buffered cells directly onto `d_slice` (`d_fifo_in_valid = 1`) into [openbpu4_tc_mma_engine](openbpu4_tc_mma_engine.md)'s 2-entry D [blackwell_fifo](../../../allegro/rtl_specs/base/blackwell_fifo.md) so the 8-bank TMEM write port grants on `e + 6`.
 
@@ -90,12 +90,13 @@ Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../
 2. **`blackwell_fp4_dot` (`fp4_req_t`, `784` bits):**
    - `fp4_req_t = {a[63:0]:320, b[63:0]:320, c:32, sa[3:0]:56, sb[3:0]:56}` where `nibble_t` is `5` bits (`{sign:1, q:4}`) and `factor_t` is `14` bits (`{nan:1, sig:4, e:9}`).
    - Each 64-term vector decodes via `nibble_decode(raw4, 1'b0)` (`k = 0..63`) when `fp4_mux_valid` is asserted (`'0` otherwise).
-   - Each 32-bit TMEM `MXFP4` scale cell carries two 8-bit `UE8M0` scale exponents in its low 16 bits (`bits[7:0]` for `K = 0..31` and `bits[15:8]` for `K = 32..63`; bits `[31:16]` ignored). Decoding uses `factor_decode(scale_byte, 1'b0)` (`ue4m3 = 1'b0`) with 2x group replication per `16`-term group (`h = 0..3`):
+   - Each 32-bit TMEM `MXFP4` scale cell carries two 8-bit `UE8M0` scale exponents in its low 16 bits (`bits[7:0]` for `K = 0..31` and `bits[15:8]` for `K = 32..63`; bits `[31:16]` ignored). Revision 1 decoding uses `factor_decode(scale_byte, 1'b0)` (`ue4m3 = 1'b0`) with 2x group replication per `16`-term group (`h = 0..3`):
      - `sa[0] = factor_decode(fp4_mux.sa[p][7:0],  1'b0)` (`K0..15`), `sa[1] = factor_decode(fp4_mux.sa[p][7:0],  1'b0)` (`K16..31`)
      - `sa[2] = factor_decode(fp4_mux.sa[p][15:8], 1'b0)` (`K32..47`), `sa[3] = factor_decode(fp4_mux.sa[p][15:8], 1'b0)` (`K48..63`)
      - `sb[0] = factor_decode(fp4_mux.sb[7:0],  1'b0)`, `sb[1] = factor_decode(fp4_mux.sb[7:0],  1'b0)`
      - `sb[2] = factor_decode(fp4_mux.sb[15:8], 1'b0)`, `sb[3] = factor_decode(fp4_mux.sb[15:8], 1'b0)`
      - `fp4_req[p].c = fp4_mux.c[p]`.
+   - Native and folded images use `mx_scale`. Keep the 255 invalid flag, set significand 8 and exponent `code − 130` including code zero. Enable `MX_GROUPED` in each native K64 leaf. Eligibility comes from nonzero product activity before cancellation. Include C even when zero, truncate the four 16-term contributions separately and pack toward zero. The shared leaf parameter defaults off for other Allegro callers.
 3. **Aligned 5-stage metadata pipes:** Parallel 5-stage shift pipelines (`wide_tag_q[4:0]`, `fp4_tag_q[4:0]` + `fp4_is_idx_q[4:0]`) track `S0..S4` in lockstep with both leaf pipelines so a beat accepted on edge `l` presents `rsp_valid == 1` with its exact `dot_tag_t` on **`l + 5`**. Leaf `rsp_ready` stays `1'b1` for CTA beats because D-FIFO credits guarantee output capacity prior to issue.
 4. **`K64` input mux boundary:** Because `K16` and `K64` occupy physically separate pipelines, a clean 2:1 `K64` input mux ahead of `nibble_decode`/`factor_decode` permits the optional autonomous per-core Andante indexer (`idx_fp4_beat`) to claim all `DOT_P` `blackwell_fp4_dot` units at `II = 1` concurrently while the resident CTA executes `K16` attention on `blackwell_f16tf32_dot`. CTA `fp4_beat` holds strict priority (`fp4_beat_ready = &fp4_leaf_req_ready`, `idx_fp4_ready = !fp4_beat_valid && (&fp4_leaf_req_ready)`), and `l + 5` responses tagged `fp4_is_idx_q[4] == 1'b1` route exclusively to `idx_fp4_rsp` without touching `asm_buf_q` or `d_slice`. Baseline cores tie `idx_fp4_beat_valid = 1'b0`.
 

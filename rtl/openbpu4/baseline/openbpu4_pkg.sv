@@ -54,7 +54,22 @@ package openbpu4_pkg;
     logic [8:0] sa_col;
     logic [1:0] sb_rg;
     logic [8:0] sb_col;
+    logic [2:0] layout;
+    logic [5:0] pitch;
+    logic [8:0] footer_line;
+    logic [2:0] scale_idx;
   } mma_cmd_t;
+
+  typedef struct packed {
+    logic [2:0] wid;
+    logic [4:0] rd;
+    logic [2:0] op;
+    logic [10:0] x, y, z;
+    logic [15:0] smem;
+    logic [2:0] scale_idx;
+    logic mode, slot;
+    logic [31:0] floor_bits;
+  } vec_cmd_t;
 
   typedef struct packed {
     logic [2:0] wid;

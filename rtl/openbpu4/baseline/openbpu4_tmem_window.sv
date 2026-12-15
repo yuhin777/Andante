@@ -84,12 +84,17 @@ module openbpu4_tmem_window
   assign replies = win_rd_rsp_valid[7:0] | win_rd_rsp_valid[15:8];
   assign block_sent = &(sent_q | grants);
   assign block_received = &(received_q | replies);
-  assign pending_d = pending_q + 6'($countones(wr_fire)) - 6'($countones(win_wr_ack_valid));
-  assign win_st16_valid_set_en = state_q == ST_ACK && pending_d == '0;
+  wire [5:0] ack_count = 6'($countones(win_wr_ack_valid));
+  assign pending_d = pending_q + 6'($countones(wr_fire)) - ack_count;
+  // Only ST_ISSUE can add writes. Keep grant selection out of ST_ACK publication.
+  assign win_st16_valid_set_en = state_q == ST_ACK && pending_q == ack_count;
   assign win_st16_rg = cmd_q.rg;
   assign win_st16_base = cmd_q.col;
-  assign win_freg_rd_req_valid = state_q == ST_REQ;
-  assign win_freg_rd_req = {cmd_q.wid, freg_q};
+  // Reuse the synchronous RF port every cycle within a four-column
+  // block. Stop requesting at the last occupied cell until all banks grant.
+  wire next_cell = state_q == ST_CAP && cell_q != 2'd3 && freg_q != 4'd15;
+  assign win_freg_rd_req_valid = state_q == ST_REQ || next_cell;
+  assign win_freg_rd_req = {cmd_q.wid, freg_q + 4'(next_cell)};
   assign win_freg_wr_valid = state_q == LD_EMIT;
   assign complete = win_st16_valid_set_en || state_q == READ_DONE || state_q == LD_DONE;
   assign async_ireg_wr_valid = hold_valid_q || (complete && cmd_q.rd != '0);
@@ -172,8 +177,8 @@ module openbpu4_tmem_window
           for (int i = 0; i < 8; i++) stage_q[i][cell_q] <= win_freg_rd_rsp_data[32*i+:32];
           cell_en_q[cell_q] <= 1'b1;
           win_freg_busy_o[cmd_q.wid][freg_q] <= 1'b0;
-          state_q <= (cell_q == 2'd3 || freg_q == 4'd15) ? ST_ISSUE : ST_REQ;
-          if (cell_q != 2'd3 && freg_q != 4'd15) begin
+          if (!next_cell) state_q <= ST_ISSUE;
+          else begin
             cell_q <= cell_q + 2'd1;
             freg_q <= freg_q + 4'd1;
           end
@@ -208,8 +213,11 @@ module openbpu4_tmem_window
     if (state_q == IDLE)
       assert (!win_active_o.busy && !win_active_o.is_st16 && pending_q == '0 &&
               win_rd_rsp_valid == '0 && win_wr_ack_valid == '0);
+    if (win_freg_rd_req_valid) assert (win_freg_busy_o[cmd_q.wid][win_freg_rd_req.freg_idx]);
     if (async_ireg_wr_valid) assert (async_ireg_wr.rd != '0);
     assert (int'(pending_q) >= $countones(win_wr_ack_valid));
+    if (state_q == ST_ACK) assert (wr_fire == '0);
+    assert (win_st16_valid_set_en == (state_q == ST_ACK && pending_d == '0));
     for (int b = 0; b < 16; b++) begin
       if (win_rd_rsp_valid[b])
         assert (state_q == READ_BLOCK && win_rd_rsp[b].tag == {blk_q, b[2:0]} &&
@@ -217,6 +225,9 @@ module openbpu4_tmem_window
       if (win_wr_ack_valid[b]) assert (win_wr_ack[b][2:0] == b[2:0]);
     end
   end
+  assert property (@(posedge clk) disable iff (!rst_n)
+      win_freg_rd_req_valid |=> state_q == ST_CAP &&
+      freg_q == $past(win_freg_rd_req.freg_idx));
   assert property (@(posedge clk) disable iff (!rst_n)
       async_ireg_wr_valid && !async_ireg_wr_ready |=>
       async_ireg_wr_valid && $stable(async_ireg_wr));

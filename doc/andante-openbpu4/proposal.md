@@ -44,12 +44,12 @@ slice s = 2*z + i%2
 address = 64*r + h      for each Q slice and the metadata store
 ```
 
-Each of the four 128 × 128-bit slices holds dimensions `32s..32s+31` of each resident head. Keep the narrow 128-bit programming path. Write one slice per edge, then activate all four at the same address for a dot. H32 leaves the upper half of each row unused. Lines 16 and 17 each take 16 successive 32-bit writes to a single 128 × 64-bit metadata store. Update the four scale bytes and the FP32 weight independently. Capture each Q reply in a 64 B latch, start unpacking on the next edge and initialize every live location before scoring.
+Each of the four 128 × 128-bit slices holds dimensions `32s..32s+31` of each resident head. Keep the narrow 128-bit programming path. Write one slice per edge, then activate all four at the same address for a dot. H32 leaves the upper half of each row unused. Lines 16 and 17 each take 16 successive 32-bit writes to a single 128 × 64-bit metadata store. Update the four scale bytes and the FP32 weight independently. Capture each Q reply in a 64 B latch, start unpacking on the next edge and initialize every live location before scoring. A synchronous clear can coincide with the current unpack write. It invalidates the programming and issue owners. On restart, reload all live addresses before any issue. No owner may rely on preserved contents.
 
 1. Allow **one outstanding 64 B read per core** from the indexer. Reserve the destination and hold the offer stable to grant. Keep tag zero and the line counter occupied through the final internal write, then reuse from the next edge. Require exactly one reply per accepted read during normal operation. On [abort](../openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#launch-abort-and-drain) discard local reservations and allow L2 to drain external work without a core reply. Drain before restart.
 2. Fetch `G = ceil(max(V)/16)` blocks in order, each with 17 consecutive lines. Reserve slot `g mod 2` before the first read of group g. Each slot has a separate single-port 17 × 64 B memory. Commit a K line on receipt. A slot becomes readable the edge after line 16 commits. Fill one slot while the other serves the scorer. A pending fill may finish during selection.
 3. For key t within a block, issue reads of `t//2`, `8+t//2` and 16 on three successive edges. Select half `t mod 2` of each value line and scale word t. Capture the last one-cycle response on the fourth edge. Hold these 68 bytes through the head sweep.
-4. Release the slot on the last scheduled Q issue of key 15, even if that row or key is masked. Each live issue captures the key data and scales locally before the shared latch can change. Release at e permits a new reservation at e+1. A missing next block inserts a bubble. Prefetch never authorizes execution.
+4. Release the slot on the last scheduled Q issue of key 15, even if that row or key is masked. Retain one 128-bit K word per slice. Counting from the first load at step 0, slices 0 and 1 capture the low plane at step 1, slices 2 and 3 capture the high plane at step 2, and the scorer captures all four scale bytes at step 3. Each live issue samples the scales with its metadata. For a final issue at edge e, the arithmetic uses the retained K through e+1. The next low plane can arrive at e+2 at the earliest. Release at e permits a new reservation at e+1. A missing next block inserts a bubble. Prefetch never authorizes execution.
 
 Mask every absent row and every `16g+t >= V[r]` **before** checking numerical values or generating candidates. Reserve their scheduled time even if their reads and arithmetic are gated. Every fetched byte still needs a legal mapping. An entirely empty tile skips Q and K and exports padding.
 
@@ -59,7 +59,17 @@ Launch a 16-key group only when its K slot is complete, the previous group has d
 
 ### One D128 issue
 
-Read the four Q slices and one metadata word together. Each slice forms 32 signed E2M1 products, two signed 13-bit sums of 16 terms in quarter units, an exponent and one activity bit. Any nonzero product sets activity even if the sum cancels. Raw Q values stay in the array.
+Read the four Q slices and one metadata word together. Each [D32 slice](../../rtl/openbpu4/folded/openbpu4_fold_score.sv) uses a synchronous 128 × 128-bit single-port array with a held full-word response. ASIC and FPGA builds use the same inferred storage and arithmetic. The full Q word travels to digital logic local to that slice. No implementation depends on a custom bitcell or a target-specific arithmetic primitive.
+
+| Edge | Action for one live issue |
+| --- | --- |
+| E | Sample the Q address. The registered response supplies all 32 E2M1 values. |
+| E+1 | Multiply each pair of two-bit significands using 0, 1, 2 or 3 times the K significand. Apply the sign and combined exponent shift. Register eight signed 11-bit sums of four products. |
+| E+2 | Combine disjoint groups of four sums into two independent signed 13-bit D16 partials. |
+| E+3 | Register both partials and the slice activity alongside the existing owner and scale pipeline. |
+| E+4 | Sample the low operands for K64 and delay the high operands for the same dot. |
+
+In half units the largest absolute input is 12. The maximum product, four-product sum and D16 sum are 144, 576 and 2304 in quarter units. The signed 9-, 11- and 13-bit representations are exact. Both signs of zero are inactive. Any nonzero product sets the D32 activity bit before cancellation. The scorer forms the UE8M0 exponent for each slice separately. Its existing live tag qualifies both D16 values and activity, so clearing ownership also discards in-flight reductions.
 
 Use two K64 alignment and packing stages, each able to accept a new operation every clock. The low stage consumes the four partials from slices 0 and 1 with C=+0. Delay the other four partials, scales, activity and owner through the low latency. Feed the low FP32 result to the high stage with those delayed operands. Follow the [SM120 arithmetic](../andante-sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue) for the zero-C exponent, separate truncation of each partial and conversion toward zero. Check both boundaries, including the [cancellation and scale-zero witnesses](verification.md#arithmetic).
 

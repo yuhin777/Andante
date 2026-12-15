@@ -11,7 +11,10 @@ constexpr unsigned Start = 1, Done = 2, Idle = 4, Ready = 8, HasIdx = 1u << 31;
 constexpr unsigned native(unsigned core) { return 0x100 + 0x100 * core; }
 constexpr unsigned NativeLast = 0x80, NativeWords = 18;
 
-// Check Engines & HasIdx before accessing any of these registers.
+// Check Engines for the image capability before accessing optional registers.
+constexpr unsigned HasFold = 1u << 30, ScanRows = 0x2c;
+constexpr unsigned FaultTileRow = 0x68, FaultIdHead = 0x6c;  // HasFold only
+// Legacy HasIdx only, except the L2 bank shared by both extensions.
 constexpr unsigned FaultCookie = 0x68, FaultDetail = 0x6c;
 constexpr unsigned idx(unsigned core) { return 0x400 + 0x200 * core; }
 constexpr unsigned IdxLast = 0xc0, IdxCounters = 24, IdxSnapshotFields = 34;

@@ -1,5 +1,5 @@
 // AXI4-Lite launch, instruction preload, error drain and restart without reset.
-module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
+module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'b0);
   localparam logic [63:0] Code = 64'h5_4000_0000;
   logic clk = 1'b0;
   logic rst_n;
@@ -51,7 +51,7 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
   logic [3:0]     m_axi_bid;
   logic [1:0]     m_axi_bresp;
 
-  openbpu4_xrt #(.ENABLE_IDX(ENABLE_IDX)) dut (
+  openbpu4_xrt #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) dut (
     .ap_clk(clk),
     .ap_rst_n(rst_n),
     .m_axi_gmem_arvalid(m_axi_arvalid),
@@ -240,7 +240,7 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
     if (error == 0) begin
       if (value[1:0] != 2'b11) $fatal(1, "Lost final core status");
       csr_read(12'h064, value);
-      if (value != {ENABLE_IDX, 31'h1f1f}) $fatal(1, "Lost engine idle bits");
+      if (value != {ENABLE_IDX, ENABLE_FOLD, 30'h1f1f}) $fatal(1, "Lost engine idle bits");
     end
   endtask
 
@@ -299,6 +299,23 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
     repeat (3) tick();
     rst_n = 1'b1;
     tick();
+    if (ENABLE_FOLD) begin
+      csr_read(12'h02c, value);
+      if (value != '0) $fatal(1, "Expected disabled scan at reset");
+      // Strobes must merge before range validation. Keep the previous
+      // value on error, even for a write to a reserved upper byte.
+      csr_write(12'h02c, 32'hffff_04ff, 0, 4'b0010);
+      csr_write(12'h02c, 32'd1, 2'b10, 4'b0001);
+      csr_write(12'h02c, 32'h0100_0000, 2'b10, 4'b1000);
+      csr_read(12'h02c, value);
+      if (value != 32'd1024) $fatal(1, "Incorrect byte merge or rejected row count");
+      csr_write(12'h02c, 32'd0, 0, 4'b0010);
+    end else begin
+      // Both native and revision 1 reserve the folded row-count address.
+      csr_write(12'h02c, 32'd4, 2'b10);
+      csr_read(12'h02c, value, 2'b10);
+      if (value != '0) $fatal(1, "Unexpected row count in disabled build");
+    end
     csr_write(12'h000, 1, 2'b10); // Zero DDR aperture.
     csr_write(12'h020, 32'h0100_0000);
     csr_write(12'h010, 32'hffff_ffc0);
@@ -314,8 +331,8 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
     for (int i = 0; i <= 12'h868; i += 4) begin
       if (i == 'h68 || i == 'h6c || i >= 'h400) begin
         logic mapped;
-        mapped = ENABLE_IDX && (i < 'h400 || (i < 'h800 && i % 512 < 'h1d0) ||
-                                (i >= 'h800 && i <= 'h864));
+        mapped = ((ENABLE_IDX || ENABLE_FOLD) && (i < 'h400 || (i >= 'h800 && i <= 'h864))) ||
+                 (ENABLE_IDX && i >= 'h400 && i < 'h800 && i % 512 < 'h1d0);
         csr_read(12'(i), value, mapped ? 2'b00 : 2'b10);
         if (value != 0) $fatal(1, "Nonzero initial IDX CSR at %h", i);
       end
@@ -405,9 +422,22 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0);
     if (value[3:1] != 3'b111 || m_axi_arvalid)
       $fatal(1, "Split busy-to-idle W-then-AW launched unintentionally");
     csr_write(12'h014, Code[63:32]);
-    if (ENABLE_IDX) begin
+    if (ENABLE_FOLD) begin
+      csr_write(12'h000, 1);
+      preload(0, 0, 0);
+      csr_send_w(32'd3);
+      preload(1, 1, 0);
+      result(5, Code + 64);
+      csr_send_aw(12'h02c);
+      csr_expect_b(2'b10);
+      csr_read(12'h02c, value);
+      if (value != 0) $fatal(1, "Split write modified scan rows across busy-to-idle");
+    end
+    if (ENABLE_IDX || ENABLE_FOLD) begin
       check_priority(1'b0);
       check_priority(1'b1);
+    end
+    if (ENABLE_IDX) begin
       // Realistic replays do not reach 2^32 events. Exercise each high
       // word decoder with distinct values at the ends of the banks.
       force dut.kernel.idx_totals = {64'h12345678_9abcdef0, 3008'd0};

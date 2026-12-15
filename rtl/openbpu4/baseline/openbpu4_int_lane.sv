@@ -1,6 +1,7 @@
 // Integer execution and the one-beat subwarp shuffle crossbar.
 module openbpu4_int_lane #(
-  parameter int unsigned LANE = 0
+  parameter int unsigned LANE = 0,
+  parameter bit ENABLE_MUL = 1'b1
 ) (
   input logic clk, mul_start_i,
   input logic [31:0] instr_i,
@@ -19,28 +20,32 @@ module openbpu4_int_lane #(
   wire [63:0] shifted_a = !word_op ? a_i :
     {{32{instr_i[30] && a_i[31]}}, a_i[31:0]};
 
-  // Register four independent partial products at issue. The fetch beat
-  // combines their middle words and propagates the two-bit carry into MULH*.
-  // Only the high halves of signed operands require sign extension.
-  wire signed [32:0] al = $signed({1'b0, a_i[31:0]});
-  wire signed [32:0] bl = $signed({1'b0, b_i[31:0]});
-  wire signed [32:0] ah = $signed({fn != 3'd3 && a_i[63], a_i[63:32]});
-  wire signed [32:0] bh = $signed({fn == 3'd1 && b_i[63], b_i[63:32]});
-  (* use_dsp = "yes" *) logic signed [65:0] ll_q, lh_q, hl_q, hh_q;
-  logic word_q, high_q;
-  always_ff @(posedge clk) if (mul_start_i) begin
-    ll_q <= al * bl;
-    lh_q <= al * bh;
-    hl_q <= ah * bl;
-    hh_q <= ah * bh;
-    word_q <= word_op;
-    high_q <= |fn[1:0];
+  if (ENABLE_MUL) begin : gen_mul
+    // Register four independent partial products at issue. The next beat
+    // combines their middle words and propagates the two-bit carry into MULH*.
+    // Only the high halves of signed operands require sign extension.
+    wire signed [32:0] al = $signed({1'b0, a_i[31:0]});
+    wire signed [32:0] bl = $signed({1'b0, b_i[31:0]});
+    wire signed [32:0] ah = $signed({fn != 3'd3 && a_i[63], a_i[63:32]});
+    wire signed [32:0] bh = $signed({fn == 3'd1 && b_i[63], b_i[63:32]});
+    (* use_dsp = "yes" *) logic signed [65:0] ll_q, lh_q, hl_q, hh_q;
+    logic word_q, high_q;
+    always_ff @(posedge clk) if (mul_start_i) begin
+      ll_q <= al * bl;
+      lh_q <= al * bh;
+      hl_q <= ah * bl;
+      hh_q <= ah * bh;
+      word_q <= word_op;
+      high_q <= |fn[1:0];
+    end
+    wire [33:0] middle = {2'b0, ll_q[63:32]} + {2'b0, lh_q[31:0]} + {2'b0, hl_q[31:0]};
+    wire [63:0] upper = hh_q[63:0] + {{30{lh_q[65]}}, lh_q[65:32]} +
+                        {{30{hl_q[65]}}, hl_q[65:32]} + {62'd0, middle[33:32]};
+    assign mul_result_o = word_q ? {{32{ll_q[31]}}, ll_q[31:0]} :
+                            high_q ? upper : {middle[31:0], ll_q[31:0]};
+  end else begin : gen_no_mul
+    assign mul_result_o = '0;
   end
-  wire [33:0] middle = {2'b0, ll_q[63:32]} + {2'b0, lh_q[31:0]} + {2'b0, hl_q[31:0]};
-  wire [63:0] upper = hh_q[63:0] + {{30{lh_q[65]}}, lh_q[65:32]} +
-                      {{30{hl_q[65]}}, hl_q[65:32]} + {62'd0, middle[33:32]};
-  assign mul_result_o = word_q ? {{32{ll_q[31]}}, ll_q[31:0]} :
-                        high_q ? upper : {middle[31:0], ll_q[31:0]};
 
   logic [63:0] value;
   logic [2:0] lo, hi, src;

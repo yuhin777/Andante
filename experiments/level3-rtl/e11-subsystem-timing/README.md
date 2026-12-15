@@ -1,6 +1,6 @@
 # E11. RTL subsystem timing and backpressure
 
-**[Folded Andante-OpenBPU4 plan](../../../doc/andante-openbpu4/experiments.md#paired-replay)** — Trace overlapping key execution, the 16-key drain, selection pauses and writer retirement.
+**Timing and backpressure.** Use the [folded RTL benches](../../../doc/andante-openbpu4/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/folded/README.md) records complete launch and stage intervals separately.
 
 Keep stimulus configurations and timing analysis here. Drive the existing RTL test infrastructure with known memory service and consumer backpressure.
 
@@ -9,7 +9,13 @@ Record command acceptance, final index visibility, barrier release, and slot reu
 > [!NOTE]
 > All cycle targets and crossover expressions below are **analytical/structural contracts**; no measured values from local `results/` directories appear here.
 
-## Hardware configurations
+## Two-row implementation
+
+Run the [engine sweep](../../../test/openbpu4_andante/engine/README.md#fixed-k-line-service) under Verilator for H32 and H64. Check first issue, steady refill, K slot occupancy, delayed lines and blocked stores. Use the [same XRT images as E12](../e12-kernel-performance/folded/README.md) to check contention with concurrent native TMA, K16 and scalar traffic. The [service derivation](../../../doc/andante-openbpu4/analysis.md) distinguishes score service from exposed refill stalls.
+
+## Revision 1 hardware configurations
+
+The following legacy sweeps and counter names belong to `ENABLE_IDX=1`. They do not describe the two-row engine.
 
 | Profile | Cores (`NUM_CORES`) | Paired dot width (`DOT_P`) | Cluster L2 | Arms | Role |
 | --- | ---: | ---: | ---: | --- | --- |

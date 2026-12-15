@@ -69,7 +69,7 @@ module tb_csa import openbpu4_pkg::*; #(
   output logic [9:0] idx_o [NUM_CORES]
 );
   openbpu4_cluster_top #(.NUM_CORES(NUM_CORES), .DOT_P(DOT_P),
-    .L2_BYTES(L2_BYTES), .ENABLE_IDX(ENABLE_IDX)) dut (.*);
+    .L2_BYTES(L2_BYTES), .ENABLE_IDX(ENABLE_IDX)) dut (.scan_rows_i(11'd0), .*);
   for (genvar c=0; c<NUM_CORES; ++c) begin : gen_monitor
     `define CPU dut.gen_core[c].core.u_simt_core
     `define ASYNC dut.gen_core[c].core.u_async_subsystem_top

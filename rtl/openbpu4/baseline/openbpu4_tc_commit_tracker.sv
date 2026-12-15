@@ -26,12 +26,19 @@ module openbpu4_tc_commit_tracker import openbpu4_pkg::*; (
   // Only pre-edge free IDs participate. A delivery cannot bypass allocation.
   always_comb begin
     free_id = '0;
-    commit_slot_count = '0;
     for (int r = 7; r >= 0; r--) begin
       commit_deliver_valid[r] = occupied_q[r] && pending_q[r] == '0;
       if (!occupied_q[r]) free_id = 3'(r);
-      else commit_slot_count[slot_q[r]] = commit_slot_count[slot_q[r]] + 4'd1;
     end
+  end
+
+  // Reserve through the delivery edge. Count each slot's eight pre-edge
+  // matches independently so the records do not form a chain of adders.
+  for (genvar s = 0; s < 16; ++s) begin : gen_count
+    logic [7:0] members;
+    for (genvar r = 0; r < 8; ++r)
+      assign members[r] = occupied_q[r] && slot_q[r] == 4'(s);
+    assign commit_slot_count[s] = 4'($countones(members));
   end
 
   always_comb begin
@@ -66,6 +73,14 @@ module openbpu4_tc_commit_tracker import openbpu4_pkg::*; (
   end
 
 `ifndef SYNTHESIS
+  // Check the parallel reductions against ordered reservation insertion.
+  logic [15:0][3:0] reserved;
+  always_comb begin
+    reserved = '0;
+    for (int r = 0; r < 8; ++r)
+      if (occupied_q[r]) reserved[slot_q[r]] = reserved[slot_q[r]] + 4'd1;
+  end
+  assert property (@(posedge clk) disable iff (!rst_n) reserved == commit_slot_count);
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |-> !commit_any_live);
   assert property (@(posedge clk) disable iff (!rst_n) accept |-> !occupied_q[free_id]);
   assert property (@(posedge clk) disable iff (!rst_n)

@@ -33,12 +33,13 @@ module tb_simt_fp import openbpu4_pkg::*; #(
   always_ff @(posedge clk) instr_i <= rom[fetch_o];
 
   openbpu4_simt_core #(.ENABLE_IDX(ENABLE_IDX), .SHARE_PES(SHARE_PES)) dut (
+    .vec_owners('0), .vec_publish(1'b0), .vec_wid('0), .vec_flags('0),
     .ddr_bytes_i(64'h10000), .req_ready('1), .req(), .rsp_ready(),
     .warp_waiting_i('0), .warp_woke_i('0), .lsu_smem_store_inflight_o(),
     .lsu_gmem_store_inflight_o(), .lsu_smem_req_ready(1'b1), .lsu_gmem_req_ready(1'b1),
     .lsu_gmem_req(), .win_freg_rd_req_valid(1'b0), .win_freg_rd_req('0),
     .win_freg_rd_rsp_data(), .idle_o(), .fence_issue_o(), .amo_global_o(),
-    .amo_wid_o(), .amo_fn_o(), .amo_op_o(), .amo_result_i({8{64'hcafe}}), .lsu_idle_o(), .*
+    .amo_wid_o(), .amo_fn_o(), .amo_op_o(), .amo_result_i({8{64'hcafe}}), .lsu_idle_o(), .fault_now_o(), .*
   );
 
   int pos;
@@ -127,7 +128,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
       inversion = 0;
     end else begin
       if (error_o != 0 && !expect_fault)
-        $fatal(1, "unexpected error %d pc=%h insn=%h", error_o, dut.pc, instr_i);
+        $fatal(1, "unexpected error %d pc=%h insn=%h", error_o, dut.pc, dut.insn);
       // A warp waiting solely for capacity can be passed by each of its
       // seven peers at most once, even if vacancies appear intermittently.
       saw_wait |= dut.fp_wait_q;
@@ -140,6 +141,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
         end
       end
       if (dut.issue) begin
+        assert (dut.insn == rom[dut.pc[14:2]]);
         assert (!(dut.reads_a && px[dut.wid][dut.rs1]));
         assert (!(dut.reads_b && px[dut.wid][dut.rs2]));
         assert (!(dut.reads_fa && pf[dut.wid][dut.rs1]));
@@ -312,9 +314,8 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     while (!(dut.fp_start && dut.rd == 11)) @(negedge clk);
     @(negedge clk);
     pause_i = 1;
-    repeat (latency-2) @(negedge clk);
+    repeat (latency-1) @(negedge clk);
     pause_i = 0;
-    @(negedge clk);
     async_ireg_wr_valid = 1;
     async_ireg_wr = {3'd0, 5'd19, 8'hff, {8{64'h9876}}};
     @(posedge clk);
@@ -331,15 +332,18 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     end
     assert (!async_ireg_wr_valid);
 
-    // A synchronous reply can complete immediately or retire from saved_q.
+    // A live reply is captured while the older FP response wins X.
     while (!req_valid[0]) @(negedge clk);
     while (!dut.fp_x_req) @(negedge clk);
     rsp_valid[0] = 1;
     rsp[0] = {3'd0, 5'd14, 1'b0, 1'b0, 32'd0};
     @(posedge clk);
-    assert (dut.fp_x_req && dut.retire_x_any);
+    assert (dut.fp_x_req && dut.fp_x_grant && !dut.retire_x_any && !dut.retire[0]);
     @(negedge clk);
     rsp_valid = 0;
+    rsp[0] = '1;
+    @(posedge clk);
+    assert (dut.retire_x_grant[0] && dut.x_we && dut.x_waddr == 14 && dut.x_wdata == '0);
     closed();
     check(0, 8, SmemBase);
     check(0, 9, 'hcafe);
@@ -363,9 +367,11 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     emit({7'd1, 5'd0, 5'd0, 3'd4, 5'd9, 7'h33}); // warp 0: div x9,x0,x0
     emit(EndWarp);
     while (!dut.div_start) @(negedge clk);
-    @(negedge clk);
+    // Stop on the actual FMV.X.D slot. The older FMV.D.X is free to
+    // complete while paused. Release exactly one FP latency before DIV.
+    do @(negedge clk); while (!(dut.exec_q && dut.wid == 1 && dut.rd == 16));
     pause_i = 1;
-    while (int'(dut.divider.steps_q) > latency+2) @(negedge clk);
+    while (int'(dut.gen_div.divider.steps_q) > latency+1) @(negedge clk);
     pause_i = 0;
     while (!dut.div_done) @(negedge clk);
     assert (dut.fp_x_req && dut.div_x_req && (dut.fp_accept != dut.div_accept))
@@ -471,7 +477,7 @@ module tb_simt_fp import openbpu4_pkg::*; #(
     while (!dut.mul_valid_q) @(negedge clk);
     amo_done_i = 1;
     @(posedge clk);
-    assert (dut.amo_x_grant && !dut.mul_grant && !dut.available);
+    assert (dut.amo_x_grant && !dut.mul_grant && !dut.issue && !dut.mul_start);
     @(negedge clk);
     amo_done_i = 0;
     @(posedge clk);

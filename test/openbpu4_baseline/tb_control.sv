@@ -59,6 +59,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   lsu_smem_req_t lsu_smem_req;
   lsu_smem_rsp_t lsu_smem_rsp;
 
+  logic memory_pending_o;
   logic idx_probe_done, idx_probe_ok, idx_busy_i, idx_drained_i, dot_empty_i;
   logic [15:0] idx_claimable_i, bar_parity_i, idx_locked_i;
   logic idx_probe_req, idx_probe_abort, idx_start_valid, idx_step1_reject_o, idx_pending_o;
@@ -71,7 +72,10 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
   logic idx_smem_wr_valid, idx_smem_wr_ready, idx_smem_wr_ack_valid, idx_store_o;
   idx_smem_wr_req_t idx_smem_wr;
 
-  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (.*);
+  openbpu4_cmd_router #(.ENABLE_IDX(ENABLE_IDX)) router (
+    .vec_cmd_valid(), .vec_cmd(), .vec_cmd_ready(1'b0), .vec_hazard(1'b0),
+    .vec_busy(1'b0), .vec_done(1'b0), .vec_active('0), .vec_slot_live('0), .vec_slot_wid('0),
+    .fold_next_i(10'd512), .*);
   openbpu4_tc_commit_tracker tracker (
     .cta_clear(cta_clear_o), .commit_any_live(commit_any_live_i), .*
   );
@@ -80,7 +84,7 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     .cta_clear(cta_clear_o), .commit_slot_count_i(commit_slot_count),
     .bar_valid_o(bar_valid_i), .bar_can_arrive_o(bar_can_arrive_i),
     .bar_tx_bytes_o(bar_tx_bytes_i), .warp_waiting_o(bar_warp_waiting_i),
-    .warp_woke_o(bar_warp_woke_i), .bar_drained_o(bar_drained_i), .*
+    .warp_woke_o(bar_warp_woke_i), .bar_quiet_o(), .bar_drained_o(bar_drained_i), .*
   );
   openbpu4_tma_engine tma (
     .cta_clear(cta_clear_o), .tma_desc_valid_o(tma_desc_valid_i), .tma_desc_o(tma_desc_i),
@@ -521,6 +525,8 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     mma_live_rd_overlap = 1;
     tick();
     req_valid = 0;
+    if (router.have_probe || win_cmd_valid || rsp_valid != 0) $fatal(1, "window bypassed query stage");
+    tick();
     if (win_qry_col != 0 || win_cmd_valid) $fatal(1, "wrong first probe");
     tick();
     mma_live_rd_overlap = 0;
@@ -605,6 +611,8 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     // Unblocked window probe losing main arbitration retains probe_rr_q;
     // blocked probe rotates probe_rr_q and yields to peer window warp.
     enqueue(2, 3, 64'd0, 64'd0); // READ(0, 0) -> probe_rr_q=3, rr_q=3.
+    if (rsp_valid[2] || win_cmd_valid) $fatal(1, "READ bypassed query stage");
+    tick();
     check_rsp(2, 0, 0, 1);
     tick();
     execute(0, 11, 1, 0); // PHASE_TEST(1, 0) -> rr_q=1, probe_rr_q stays 3.
@@ -614,7 +622,10 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     req[1] = {1'b0, 4'd11, 5'd9, 8'hff, 2'b11, 64'd1, 64'd0};
     req[3] = {1'b0, 4'd3,  5'd9, 8'hff, 2'b11, 64'd2, 64'd0};
     req[4] = {1'b0, 4'd3,  5'd9, 8'hff, 2'b11, 64'd3, 64'd0};
-    req_valid = 8'b0001_1010;
+    req_valid = 8'b0001_1000;
+    tick();
+    // W1 arrives on the probe capture edge and wins the shared arbiter.
+    req_valid = 8'b0000_0010;
     tick();
     req_valid = '0;
     if (win_qry_col != 9'd2 || win_cmd_valid || !rsp_valid[1])
@@ -636,6 +647,8 @@ module tb_control import openbpu4_pkg::*; #(parameter bit ENABLE_IDX = 1'b0) ();
     mma_live_rd_overlap = 1;
     tick();
     req_valid = '0;
+    if (win_cmd_valid || rsp_valid != 0) $fatal(1, "wrapped read bypassed query stage");
+    tick();
     if (win_qry_col != 9'd2 || win_cmd_valid) $fatal(1, "wrong initial wrapped probe");
     tick();
     if (router.probe_rr_q != 3'd4 || win_qry_col != 9'd3)

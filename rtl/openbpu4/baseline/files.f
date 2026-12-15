@@ -30,10 +30,14 @@ rtl/openbpu4/baseline/openbpu4_barrier_unit.sv
 rtl/openbpu4/baseline/openbpu4_tma_engine.sv
 rtl/openbpu4/baseline/openbpu4_smem_fabric.sv
 rtl/openbpu4/baseline/openbpu4_tc_commit_tracker.sv
+rtl/openbpu4/v2/openbpu4_k32.sv
+rtl/openbpu4/v2/openbpu4_direct_fetch.sv
 rtl/openbpu4/baseline/openbpu4_tc_dot_array.sv
 rtl/openbpu4/baseline/openbpu4_tc_mma_engine.sv
 rtl/openbpu4/baseline/openbpu4_tmem_fabric.sv
 rtl/openbpu4/baseline/openbpu4_tmem_window.sv
+rtl/openbpu4/v2/openbpu4_vec_lane.sv
+rtl/openbpu4/v2/openbpu4_vec.sv
 rtl/openbpu4/baseline/openbpu4_tensor.sv
 rtl/openbpu4/andante/openbpu4_idx_ctrl.sv
 rtl/openbpu4/andante/openbpu4_idx_fetch.sv
@@ -41,6 +45,11 @@ rtl/openbpu4/andante/openbpu4_idx_issue.sv
 rtl/openbpu4/andante/openbpu4_idx_reduce.sv
 rtl/openbpu4/andante/openbpu4_idx_select.sv
 rtl/openbpu4/andante/openbpu4_idx_top.sv
+rtl/openbpu4/folded/openbpu4_fold_ctrl.sv
+rtl/openbpu4/folded/openbpu4_fold_fetch.sv
+rtl/openbpu4/folded/openbpu4_fold_select.sv
+rtl/openbpu4/folded/openbpu4_fold_score.sv
+rtl/openbpu4/folded/openbpu4_fold_engine.sv
 rtl/openbpu4/baseline/openbpu4_async_subsystem_top.sv
 rtl/openbpu4/baseline/openbpu4_l1d_cache.sv
 rtl/openbpu4/baseline/openbpu4_counters.sv
