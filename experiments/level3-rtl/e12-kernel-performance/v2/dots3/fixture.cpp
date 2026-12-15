@@ -1,7 +1,7 @@
 // The host freezes payloads and ordered streams before either RTL launch.
 // The simulator receives input.bin only. IDs, scores and outputs are poisoned.
 #include "layout.h"
-#include "../../csa/attention_ref.h"
+#include "../common/attention_ref.h"
 #include "../../../../../test/openbpu4_andante/score/arithmetic.h"
 #include <cfenv>
 #include <filesystem>

@@ -43,16 +43,6 @@ esac
 flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles
        -DHISTORY="$history" -DHEAD_BATCHES="$batches" -DWORKERS=2 -I"$here"
        -DCSA_OVERLAP="$overlap" -DCSA_AHEAD="$ahead" -DCSA_EXP8="$exp8")
-# Keep the two-helper producer verbatim except for its layout header and
-# post-fence continuation. Fail if the inherited handoff changes.
-awk '
-    /^#include "layout.h"$/ { ++layouts; next }
-    /^[[:space:]]*\.word 0x00e0007b[[:space:]]*$/ {
-        ++exits; print "    j csa_worker_ready"; next
-    }
-    { print }
-    END { if (layouts != 1 || exits != 1) exit 1 }
-' "$here/../folded/producer.S" > "$out/producer.S"
 # Select the resident Top-512 for the diagnostic, the tiled path for 88 Ki.
 if ((history == 24576)); then resident=1; else resident=0; fi
 build_image() {
@@ -60,14 +50,14 @@ build_image() {
     local dir="$out/$name"
     local -a sources=("$here/main.S" "$here/attention.S")
     if ((native)); then
-        sources+=("$out/producer.S" "$here/../csa/topk.S")
+        sources+=("$here/common/producer.S" "$here/common/topk.S")
     fi
     if [[ $name == scan* ]]; then sources=("$here/scan.S"); fi
     mkdir -p "$dir"
     "${cc}gcc" "${flags[@]}" -DREQUEST="$request" -DNATIVE="$native" -DMIXED="$mixed" \
         -DCSA_SMEM_SCORES="$((native * local_scores))" -DCSA_HIST4="$((native * hist4))" \
         -DCSA_TOPK_12K="$resident" -include "$here/layout.h" \
-        -Wl,--build-id=none,--no-relax,-T,"$here/../csa/kernel.ld" \
+        -Wl,--build-id=none,--no-relax,-T,"$here/common/kernel.ld" \
         "${sources[@]}" -o "$dir/kernel.elf"
     "${cc}nm" -n "$dir/kernel.elf" > "$dir/kernel.nm"
     "${cc}objdump" -d "$dir/kernel.elf" > "$dir/kernel.dump"

@@ -5,8 +5,8 @@ This driver compares OpenBPU4 V2 Native with Andante-OpenBPU4 V2 using the
 [finite E12 timing rules](../../../../doc/andante-openbpu4/experiments.md).
 The two Verilator images both use two cores, eight lanes, four physical warp contexts,
 `DOT_P=2`, 128 KiB shared L2 and the production XRT wrapper. Both enable
-K32, Direct Fetch and eight-lane vector operations. Both disable the optional
-legacy Indexer. Only Andante enables one Folded engine per core.
+K32, Direct Fetch and eight-lane vector operations. Only Andante
+enables one Folded engine per core.
 Both set `ATTENTION_ONLY=1`. Use [the workload contract](../../../../doc/openbpu4/v2/workload-contract.md)
 and its linked image audit before adding a kernel. Regenerate earlier
 images containing scalar integer products before using this profile.
@@ -44,6 +44,22 @@ Each profile uses two independent requests, four causal suffix rows per
 request and 64 D128 Indexer heads. Diagnostic profiles execute complete
 selected heads. Only full CSA supports completed original rows per finite
 interval. Prepare and time each requested profile independently.
+
+## Shared sources
+
+The two builds preinclude their own layout header. Both link the
+[Native producer](common/producer.S), [exact selector](common/topk.S)
+and [IRAM layout](common/kernel.ld) directly. The producer fences its
+scores and transfers control to each program's `csa_worker_ready`.
+[scan.S](scan.S) supplies the request stride and suffix length for the
+[Folded submit loop](common/scan.S). Both host fixtures include the
+[shared numerical reference](common/attention_ref.h). Their active
+arena layouts live in [layout.h](layout.h) and [dots3/layout.h](dots3/layout.h).
+
+The paired driver hashes the common sources, RTL, FPU preparation,
+host checks and profile-specific inputs in the evidence directory.
+For each new program, run `python3 -B "$v2/kernel_contract.py" replay/input`
+and use `--trace replay/evidence` to audit the corresponding retained trace.
 
 ## Ownership and arithmetic
 

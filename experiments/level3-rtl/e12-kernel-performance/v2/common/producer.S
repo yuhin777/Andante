@@ -2,7 +2,7 @@
 // planes with embedded scales and weights. K value copies skip the scale
 // line to meet 128-byte alignment, and the LSU reads the scales directly.
 // Score vectors use exactly the MMA window layout of the common TC path.
-#include "layout.h"
+// Both callers preinclude their own request layout.
 .section .text.csa_producer,"ax",@progbits
 .option norvc
 .option norelax
@@ -239,7 +239,7 @@ csa_worker:
 #endif
     li t0, 12
     expect t0, zero
-    .word 0x00e0007b
+    j csa_worker_ready
 #endif
 .Lreject:
     .word 0

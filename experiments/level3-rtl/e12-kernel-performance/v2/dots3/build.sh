@@ -8,27 +8,18 @@ out=$(cd "$out" && pwd)
 cc=${CROSS_COMPILE:-riscv64-unknown-elf-}
 flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles
        -DCSA_K=2048 -DCSA_TOPK_12K=0 -DWORKERS=2 -I"$out" -include "$here/layout.h")
-# Same two-helper producer handoff and scalar polynomials as V2 CSA.
-awk '
-    /^#include "layout.h"$/ { ++layouts; next }
-    /^[[:space:]]*\.word 0x00e0007b[[:space:]]*$/ {
-        ++exits; print "    j csa_worker_ready"; next
-    }
-    { print }
-    END { if (layouts != 1 || exits != 1) exit 1 }
-' "$here/../../folded/producer.S" > "$out/producer.S"
 sed -n '/^\.macro /,/^\.endm/p' "$here/../scalar.inc" > "$out/common.inc"
 build_image() {
     local name=$1 request=$2 native=$3 mixed=$4
     local dir="$out/$name"
     local -a sources=("$here/main.S" "$here/attention.S")
     if ((native)); then
-        sources+=("$out/producer.S" "$here/../../csa/topk.S")
+        sources+=("$here/../common/producer.S" "$here/../common/topk.S")
     fi
     if [[ $name == scan* ]]; then sources=("$here/../scan.S"); fi
     mkdir -p "$dir"
     "${cc}gcc" "${flags[@]}" -DREQUEST="$request" -DNATIVE="$native" -DMIXED="$mixed" \
-        -Wl,--build-id=none,--no-relax,-T,"$here/../../csa/kernel.ld" \
+        -Wl,--build-id=none,--no-relax,-T,"$here/../common/kernel.ld" \
         "${sources[@]}" -o "$dir/kernel.elf"
     "${cc}nm" -n "$dir/kernel.elf" > "$dir/kernel.nm"
     "${cc}objdump" -d "$dir/kernel.elf" > "$dir/kernel.dump"
@@ -55,5 +46,5 @@ if [[ ${2:-} == --assembly-only ]]; then exit 0; fi
 "$out/fixture" prepare "$out"
 (
     cd "$out"
-    sha256sum input.bin expected/* *.S *.inc */code.bin */kernel.nm */main.bin > SHA256SUMS
+    sha256sum input.bin expected/* common.inc */code.bin */kernel.nm */main.bin > SHA256SUMS
 )

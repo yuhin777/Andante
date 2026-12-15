@@ -6,7 +6,7 @@
 #ifndef TIES
 #define TIES 0
 #endif
-#include "../csa/attention_ref.h"
+#include "common/attention_ref.h"
 #include <cfenv>
 #include <fstream>
 #include <iostream>

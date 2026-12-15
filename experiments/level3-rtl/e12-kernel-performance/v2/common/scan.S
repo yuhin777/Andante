@@ -1,10 +1,10 @@
-// Two cores, alternating two-row tiles. Requires the proposed 01 capability.
+// Two cores, alternating two-row tiles. Requires the Folded engine.
 // IMAGE_BASE points to this request's 128-byte descriptors in DDR.
 #ifndef SCAN_ROWS
 #define SCAN_ROWS 4
 #endif
 #ifndef IMAGE_BASE
-#error Define IMAGE_BASE from the chosen request in plan.json
+#error Define IMAGE_BASE from the selected request layout
 #endif
 .option norvc
 .option norelax
