@@ -542,7 +542,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
         x_waddr = {retire_win_w, answer[retire_win_w].rd};
         x_wmask = 8'hff;
         x_wdata = {8{{32'b0, answer[retire_win_w].status}}};
-      end else if (issue && writes_x_1cyc) begin
+      end else if (offer && writes_x_1cyc) begin
         x_we = 1'b1;
         x_waddr = {wid, rd};
         x_wmask = mask;
