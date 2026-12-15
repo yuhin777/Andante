@@ -94,3 +94,12 @@ python3.11 -B "$src/analyze.py" "$RUN/tile" "$RESULTS" "$BANKS" \
   stored state differs from other transactions. Subtraction cannot simulate
   a gated implementation. No delayed glitches, propagated clock tree,
   physical placement or whole-chip energy are implied by settled activity.
+
+## Cluster activity
+
+Use the [event-driven reader and solver](cluster/README.md) to check a
+captured two-core cluster trajectory against an existing buffered map.
+The same tools accept the Folded boundary for a differential check
+against this directory's dense solver. The cluster path produces
+transition, dwell, memory and load counts. It does not calculate total
+power or inherit the isolated projection's annotation coverage.
