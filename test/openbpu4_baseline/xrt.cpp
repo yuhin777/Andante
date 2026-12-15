@@ -157,19 +157,13 @@ class Host {
               !last[7] && last[8] == 1 && !last[9] && !last[10] && last[11] == 1 &&
               !last[12] && !last[13] && last[14] == 1 && !last[15] && !last[16] && !last[17],
               "Smoke native snapshot counter mismatch");
-        if (!TEST_IDX) return;
-        for (unsigned i = 0; i < IdxCounters; ++i)
-            check(read64(idx(c) + 8*i) == (i == 8 ? total[5] : 0),
-                  "Unexpected IDX total in smoke");
-        for (unsigned i = 0; i < IdxSnapshotFields; ++i)
-            check(!read64(idx(c) + IdxLast + 8*i), "Unexpected IDX snapshot in smoke");
     }
 
     void cache() {
         const unsigned hits = read(Hits), misses = read(Misses);
         const unsigned tma = read(TmaHits), l1d = read(L1dHits);
         check(misses == reads && !tma && hits == l1d && misses >= 16, "Smoke L2 counters");
-        if (!TEST_IDX) return;
+        if (!TEST_FOLD) return;
         std::array<uint64_t, L2Counters> p{};
         for (unsigned i = 0; i < p.size(); ++i) p[i] = read64(L2 + 8*i);
         // A single installation can also serve every coalesced client.
@@ -198,8 +192,12 @@ public:
         load(code, dir + "/code.bin");
         load(ddr, dir + "/ddr.bin");
         tick = preload = reads = writes = 0;
-        const unsigned capability = read(Engines) & HasIdx;
-        check(capability == (TEST_IDX ? HasIdx : 0), "IDX capability");
+        const unsigned capability = read(Engines) & 0xc0000000u;
+        check(capability == (TEST_FOLD ? HasFold : 0), "Folded capability");
+        if (TEST_FOLD) {
+            write(ScanRows, 0);
+            check(!read(ScanRows), "Smoke must disable scan");
+        }
         configure(CodeBuffer, Code);
         configure(DataBuffer, Data);
         configure(DdrBytes, ddr.size());
@@ -212,7 +210,7 @@ public:
               "Incomplete preload or outstanding DDR traffic at done");
         check(!read(Error) && !read64(ErrorAddress) && read(Drain) == 0x30303 &&
               read(Engines) == (capability | 0x1f1f) && read(Releases) == 4, "XRT status");
-        if (TEST_IDX) check(!read(FaultCookie) && !read(FaultDetail), "Stale IDX fault");
+        if (TEST_FOLD) check(!read(FaultTileRow) && !read(FaultIdHead), "Stale Folded fault");
         const auto elapsed = read64(Elapsed);
         check(elapsed && elapsed < Limit, "Invalid elapsed cycles");
         check(writes > 0, "No DDR writes observed");

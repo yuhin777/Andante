@@ -41,7 +41,7 @@ module tb_v2_router import openbpu4_pkg::*; #(
                          .COMPACT_STATUS(COMPACT_STATUS)) dut (
     .ddr_bytes_i(64'h4000000), .lsu_smem_store_inflight_i('0), .lsu_gmem_store_inflight_i('0),
     .fold_next_i('0), .idx_probe_done('0), .idx_probe_ok('0), .idx_drained_i(!idx_busy_i),
-    .dot_empty_i(1'b1), .idx_claimable_i('0), .bar_parity_i('0), .idx_locked_i('0), .idx_start(),
+    .dot_empty_i(1'b1),
     .win_qry_rg(), .win_qry_col(), .win_qry_is_ld16(), .mma_live_rd_overlap('0),
     .mma_any_live_i('0), .commit_req_ready(1'b1),
     .commit_req(), .commit_any_live_i('0), .tmem_drained_i(1'b1),

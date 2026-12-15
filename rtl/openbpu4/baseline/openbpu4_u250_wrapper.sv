@@ -1,11 +1,11 @@
 // U250 two-core kernel. The AXI4-Lite register map is documented below.
 module openbpu4_u250_wrapper
   import openbpu4_pkg::*;
-#(parameter bit ATTENTION_ONLY = 1'b0,
-  parameter bit ENABLE_K32 = 1'b0,
-  parameter bit ENABLE_DIRECT = 1'b0,
-  parameter bit ENABLE_VEC = 1'b0,
-  parameter bit ENABLE_FOLD = 1'b0, parameter bit ENABLE_IDX = 1'b0) (
+#(parameter bit ATTENTION_ONLY = 1'b1,
+  parameter bit ENABLE_K32 = 1'b1,
+  parameter bit ENABLE_DIRECT = 1'b1,
+  parameter bit ENABLE_VEC = 1'b1,
+  parameter bit ENABLE_FOLD = 1'b0) (
   input  logic           clk,
   input  logic           rst_n,
   input  logic           s_axi_control_awvalid,
@@ -92,11 +92,9 @@ module openbpu4_u250_wrapper
   logic [1:0] cores_idle, l1d_drained;
   logic l2_drained;
   core_perf_t [1:0] totals, snapshots;
-  idx_totals_t [1:0] idx_totals;
-  idx_snapshot_t [1:0] idx_snapshots;
   idx_fault_info_t idx_fault;
   logic [12:0][63:0] l2_idx_perf;
-  logic [5:0] idx_field;
+  logic [3:0] idx_field;
   logic [63:0] idx_value;
 
   logic l2_arvalid, l2_rready;
@@ -206,8 +204,8 @@ module openbpu4_u250_wrapper
     perf_bank = s_axi_control_araddr[7] ? snapshots[s_axi_control_araddr[9]]
                                         : totals[s_axi_control_araddr[9]];
     // Each 64-bit field is little endian. Field zero is at the MSB
-    // of its packed IDX bank, unlike the native perf_word ordering.
-    idx_field = s_axi_control_araddr[8:3];
+    // of the L2 counter bank, unlike the native perf_word ordering.
+    idx_field = s_axi_control_araddr[6:3];
     idx_value = '0;
     read_ok = 1'b1;
     case (s_axi_control_araddr)
@@ -232,27 +230,21 @@ module openbpu4_u250_wrapper
       12'h058: read_data = tma_hits;
       12'h05c: read_data = l1d_hits;
       12'h060: read_data = totals[0].cta_releases + totals[1].cta_releases;
-      12'h064: read_data = {ENABLE_IDX, ENABLE_FOLD, 17'b0, engines_idle[1], 3'b0, engines_idle[0]};
+      12'h064: read_data = {1'b0, ENABLE_FOLD, 17'b0, engines_idle[1], 3'b0, engines_idle[0]};
       default: begin
         read_ok = perf_sel;
         read_data = perf_sel ? perf_bank[perf_word] : 32'b0;
-        if ((ENABLE_IDX || ENABLE_FOLD) && s_axi_control_araddr[1:0] == 0) begin
-          if (ENABLE_FOLD && s_axi_control_araddr == 12'h02c) begin
+        if (ENABLE_FOLD && s_axi_control_araddr[1:0] == 0) begin
+          if (s_axi_control_araddr == 12'h02c) begin
             read_ok = 1'b1;
             read_data = {21'd0,scan_rows_q};
           end else if (s_axi_control_araddr == 12'h068 || s_axi_control_araddr == 12'h06c) begin
             read_ok = 1'b1;
-            read_data = s_axi_control_araddr[2] ? {7'd0, idx_fault[24:0]} : idx_fault.cookie;
-          end else if (ENABLE_IDX && s_axi_control_araddr[11:10] == 2'b01 && idx_field < 6'd58) begin
+            read_data = s_axi_control_araddr[2] ? {7'd0, idx_fault.key_id, idx_fault.head} :
+                                                {22'd0, idx_fault.tile, idx_fault.row};
+          end else if (s_axi_control_araddr[11:7] == 5'h10 && idx_field < 4'd13) begin
             read_ok = 1'b1;
-            if (idx_field < 6'd24)
-              idx_value = idx_totals[s_axi_control_araddr[9]][23 - int'(idx_field)];
-            else
-              idx_value = idx_snapshots[s_axi_control_araddr[9]][6'd57 - idx_field];
-            read_data = s_axi_control_araddr[2] ? idx_value[63:32] : idx_value[31:0];
-          end else if (s_axi_control_araddr[11:7] == 5'h10 && idx_field[3:0] < 4'd13) begin
-            read_ok = 1'b1;
-            idx_value = l2_idx_perf[12 - int'(idx_field[3:0])];
+            idx_value = l2_idx_perf[12 - int'(idx_field)];
             read_data = s_axi_control_araddr[2] ? idx_value[63:32] : idx_value[31:0];
           end
         end
@@ -316,10 +308,11 @@ module openbpu4_u250_wrapper
     end
   end
 
-  openbpu4_cluster_top #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC),
-    .NUM_CORES(2), .DOT_P(2), .L2_BYTES(131072), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)
+  openbpu4_cluster_top #(
+    .ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT),
+    .ENABLE_VEC(ENABLE_VEC), .ENABLE_FOLD(ENABLE_FOLD),
+    .NUM_CORES(2), .DOT_P(2), .L2_BYTES(131072)
   ) cluster (
-    .idx_totals_o(idx_totals), .idx_snapshot_o(idx_snapshots),
     .l2_idx_perf_o(l2_idx_perf), .idx_fault_info_o(idx_fault),
     .clk, .rst_n, .launch_clear_i(launch), .core_run_en_i(state_q == EXECUTE),
     .preload_drained_i(!preload), .preload_err_valid_i(preload_error),

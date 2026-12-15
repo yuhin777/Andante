@@ -1,6 +1,6 @@
 module tb_tensor
   import openbpu4_pkg::*;
-#(parameter int unsigned DOT_P = 4, parameter bit ENABLE_IDX = 1'b0);
+#(parameter int unsigned DOT_P = 4);
   logic clk;
   logic rst_n;
   logic cta_clear;
@@ -52,40 +52,11 @@ module tb_tensor
   localparam int BEATS = 32 / DOT_P;
   logic stalls_done;
   tb_tensor_stalls #(.DOT_P(DOT_P)) stalls (.clk, .rst_n, .done(stalls_done));
-  logic idx_fp4_beat_valid, idx_fp4_beat_ready, idx_fp4_rsp_valid, dot_empty_o;
-  logic [289+304*DOT_P-1:0] idx_fp4_beat;
-  logic [17+32*DOT_P-1:0] idx_fp4_rsp;
-  openbpu4_tensor #(.DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX)) dut (
+  logic dot_empty_o;
+  openbpu4_tensor #(.DOT_P(DOT_P)) dut (
     .vec_cmd_valid(1'b0), .vec_cmd('0), .vec_cmd_ready(), .vec_hazard(), .vec_busy(),
     .vec_done(), .vec_active(), .vec_flags(), .vec_slot_live(), .vec_slot_wid(), .*
   );
-  // Unit E2M1 inputs and unit UE8M0 factors give exactly 64.0 per lane.
-  logic [16:0] idx_tag_q;
-  logic [4:0] idx_due_q;
-  logic [4:0][16:0] idx_expected_q;
-  logic saw_parallel_q, saw_priority_q, saw_return_q;
-  assign idx_fp4_beat = {idx_tag_q, {(DOT_P*64){4'h2}}, {64{4'h2}},
-                         {DOT_P{16'h7f7f}}, 16'h7f7f, {DOT_P{32'd0}}};
-  always_ff @(posedge clk) begin
-    if (!rst_n) begin
-      idx_tag_q <= '0;
-      idx_due_q <= '0;
-      saw_parallel_q <= 0;
-      saw_priority_q <= 0;
-      saw_return_q <= 0;
-    end else begin
-      idx_due_q <= {idx_due_q[3:0], idx_fp4_beat_valid && idx_fp4_beat_ready};
-      idx_expected_q <= {idx_expected_q[3:0], idx_tag_q};
-      if (idx_fp4_beat_valid && idx_fp4_beat_ready) idx_tag_q <= idx_tag_q + 17'd1;
-      if (idx_fp4_beat_valid && wide_beat_o && idx_fp4_beat_ready) saw_parallel_q <= 1;
-      if (idx_fp4_beat_valid && fp4_beat_o && !idx_fp4_beat_ready) saw_priority_q <= 1;
-      if (idx_fp4_rsp_valid && dut.d_slice_valid) saw_return_q <= 1;
-      if (idx_fp4_beat_ready != !fp4_beat_o) $fatal(1, "native priority");
-      if (idx_fp4_rsp_valid != idx_due_q[4]) $fatal(1, "IDX latency");
-      if (idx_fp4_rsp_valid && idx_fp4_rsp !== {idx_expected_q[4], {DOT_P{32'h4280_0000}}})
-        $fatal(1, "IDX tag or data");
-    end
-  end
 
   assign mma_valid_set_en = mma_admit_fire;
   assign mma_valid_d_rg = mma_cmd.d_rg;
@@ -225,7 +196,6 @@ module tb_tensor
     async_ireg_wr_t saved;
     rst_n = 1'b0;
     cta_clear = 1'b0;
-    idx_fp4_beat_valid = 1'b0;
     mma_cmd_valid = 1'b0;
     mma_cmd = '0;
     win_cmd_valid = 1'b0;
@@ -238,7 +208,6 @@ module tb_tensor
     check_train = 1'b1;
     repeat (3) @(negedge clk);
     rst_n = 1'b1;
-    idx_fp4_beat_valid = ENABLE_IDX;
 
     // Saturate the four entries, then wait with a fifth command held valid.
     for (int i = 0; i < 5; i++) send_mma(0, 0, 0, 9'(8*i), 0, 0);
@@ -402,13 +371,7 @@ module tb_tensor
     read_col(0, 356, 32'h1234_7f7f, 0);
 
     if (!win_drained_o || !tmem_drained_o || admissions != completions) $fatal(1, "drain");
-    if (ENABLE_IDX) begin
-      if (!saw_parallel_q || !saw_priority_q || !saw_return_q || !dut.native_empty || dot_empty_o)
-        $fatal(1, "IDX overlap or independent completion");
-      idx_fp4_beat_valid = 0;
-      repeat (5) @(negedge clk);
-      if (!dot_empty_o) $fatal(1, "IDX drain");
-    end
+    if (!dot_empty_o) $fatal(1, "tensor dot drain");
     // Publish ST16 with the last ACK even if X cannot accept its status.
     async_ireg_wr_ready = 1'b0;
     send_win(2'd1, 2'd3, 9'd493, 5'd31);
@@ -516,9 +479,7 @@ module tb_tensor_stalls
     .clk, .rst_n, .cta_clear(1'b0), .k32_beat_valid, .k32_beat_ready, .block_short,
     .wide_beat_valid, .wide_beat_ready, .wide_beat,
     .fp4_beat_valid(1'b0), .fp4_beat_ready(), .fp4_beat('0),
-    .idx_fp4_beat_valid(1'b0), .idx_fp4_beat('0), .idx_fp4_beat_ready(),
-    .idx_fp4_rsp_valid(), .idx_fp4_rsp(),
-    .d_slice_valid, .d_slice_ready, .d_slice, .native_empty_o(dot_empty), .empty_o()
+    .d_slice_valid, .d_slice_ready, .d_slice, .empty_o(dot_empty)
   );
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P)) engine (
     .vec_cmd('0), .vec_hazard(),

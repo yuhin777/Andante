@@ -1,6 +1,6 @@
 // Exercise the reducer's pair and accumulator leaf configurations in parallel.
 // Lane 0 carries {MADD, Key}. Lane 1 carries the physical accumulator address.
-module tb_idx_fp (
+module tb_score_fp (
   input logic clk, reset,
   input logic [1:0] launch,
   input logic [1:0][5:0] tag,

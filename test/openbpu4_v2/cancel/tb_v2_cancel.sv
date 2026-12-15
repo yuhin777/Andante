@@ -51,12 +51,11 @@ module tb_v2_cancel import openbpu4_pkg::*; ();
     .tma_l2_rd_req_ready(1'b1), .tma_desc_wr_valid(1'b0), .tma_desc_wr('0),
     .tma_desc_valid_o(), .tma_desc_o(), .tma_bar_slot_busy_o(), .*
   );
-  openbpu4_smem_fabric #(.ENABLE_IDX(1'b1)) fabric (
+  openbpu4_smem_fabric #(.ENABLE_FOLD(1'b1)) fabric (
     .rst_n(local_rst_n), .tc_smem_rd_req_valid(tc_smem_rd_intent_o),
     .idx_smem_rd_req_valid(fold_intent), .idx_smem_rd_req(Descriptor),
     .idx_smem_rd_req_ready(fold_ready), .idx_smem_rd_rsp_valid(fold_rsp_valid),
-    .idx_smem_rd_rsp(fold_rsp), .idx_smem_wr_valid(1'b0),
-    .idx_smem_wr('0), .idx_smem_wr_ready(), .idx_smem_wr_ack_valid(), .idx_store_o(),
+    .idx_smem_rd_rsp(fold_rsp),
     .lsu_smem_req_valid(1'b0), .lsu_smem_req('0), .lsu_smem_req_ready(),
     .lsu_smem_rsp_ready(1'b1), .lsu_smem_rsp_valid(), .lsu_smem_rsp(),
     .smem_lsu_wr_drained_o(), .*

@@ -1,14 +1,22 @@
 """Check the production slice alone or compare two scorers on frozen E12 data."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
-import sys
+
+from quad_inputs import require, sha
+from quad_vectors import scorer, slices
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
-sys.path.insert(0, str(REPO / "experiments/level3-rtl/e13-ppa/v2/cim_d32/macro"))
-from prepare import FPU, RTL, SCORE, require, save, sha
-from stimulus import scorer, slices
+RTL = "rtl/openbpu4/folded/openbpu4_fold_score.sv"
+# Pin the reference design only. The candidate is always built from this checkout.
+SCORE = "9e91af06d8f1567ca09ca668344fc1e8719c70711caff573af2a086f372a2dad"
+FPU = "d361da140e43d13ab5a58ab79be93aa14f89909684ef1b3c143a046b3d206cb8"
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n")
 
 
 def check(out, e13, jobs):

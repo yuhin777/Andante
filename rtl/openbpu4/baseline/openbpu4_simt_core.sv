@@ -4,7 +4,6 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   parameter int unsigned HART_ID = 0,
   parameter bit ENABLE_VEC = 1'b0,
   parameter bit ENABLE_FOLD = 1'b0,
-  parameter bit ENABLE_IDX = 1'b0,
   parameter bit ATTENTION_ONLY = 1'b0,
   parameter bit SHARE_PES = 1'b0,
   // Only the isolated capacity sweep overrides the production eight slots.
@@ -397,8 +396,7 @@ module openbpu4_simt_core import openbpu4_pkg::*; #(
   end
 
   assign is_cmd = opcode == 7'h5b &&
-                  (funct7 <= 7'd1 || (ENABLE_IDX && funct7 == 7'd3 && fn == 3'd0) ||
-                   (ENABLE_FOLD && funct7 == 7'd3 && fn == 3'd1) ||
+                  (funct7 <= 7'd1 || (ENABLE_FOLD && funct7 == 7'd3 && fn == 3'd1) ||
                    (ENABLE_VEC && funct7 == 7'd3 && fn inside {3'd2,3'd3,3'd4}));
   assign start_warp = opcode == 7'h7b && csr == 12'h00c && fn == 0 && rd == 0;
   assign end_warp = insn == 32'h00e0007b;

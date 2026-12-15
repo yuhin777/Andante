@@ -189,97 +189,20 @@ package openbpu4_pkg;
   } lsu_smem_rsp_t;
   typedef lsu_smem_rsp_t lsu_gmem_rsp_t;
 
-  // IDX keeps the TMA line format, with an independent source and tag space.
+  // Folded reads share the TMA line format with a distinct L2 source.
   typedef tma_l2_rd_req_t idx_l2_rd_req_t;
   typedef tma_l2_rd_rsp_t idx_l2_rd_rsp_t;
   typedef struct packed {
     logic [2:0] wid;
     logic [4:0] rd;
-    logic [3:0] slot;
-    logic dest, parity;
   } idx_probe_ctx_t;
   typedef struct packed {
-    logic [2:0] wid;
-    logic [3:0] slot;
-    logic dest, parity;
-  } idx_start_t;
-  typedef struct packed {
-    logic [8:0] row;
-    logic [1023:0] data;
-  } idx_smem_wr_req_t;
-  typedef struct packed {
-    logic [5:0] zero;
-    logic key_slot;
-    logic [4:0] chunk;
-    logic high;
-    logic [3:0] t;
-  } idx_dot_tag_t;
-  typedef struct packed {
-    logic [31:0] cookie;
-    logic [15:0] group;
-    logic [5:0] lane;
-    logic [2:0] field;
+    logic [21:0] reserved;
+    logic [8:0] tile;
+    logic row;
+    logic [18:0] key_id;
+    logic [5:0] head;
   } idx_fault_info_t;
-  typedef struct packed {
-    logic [15:0] total_groups;
-    logic [19:0] live_keys_j;
-    logic [57:0] qval_line, qscale_line, weight_line, kval_line, kscale_line;
-  } idx_job_cfg_t;
-  typedef struct packed {
-    logic [15:0] group;
-    logic slot;
-    logic [4:0] live;
-  } idx_grp_req_t;
-  typedef struct packed {
-    logic valid;
-    logic [15:0] group;
-    logic [5:0] lane;
-    logic [2:0] field;
-  } idx_num_fault_t;
-  typedef struct packed {
-    logic [31:0] base_id;
-    logic [4:0] count;
-  } idx_csa_rsv_t;
-
-  typedef struct packed {
-    logic [63:0] idx_accept_cnt, idx_reject_cnt, idx_groups_cnt;
-    logic [63:0] idx_smem_rd_cnt, idx_smem_wr_cnt, idx_smem_ack_cnt, idx_arrive_cnt;
-    logic [63:0] stall_setup_fetch_cycles, stall_sink_cycles, stall_smem_grant_cycles;
-  } idx_ctrl_perf_t;
-  typedef struct packed {
-    logic [63:0] l2_rd_req_bytes, l2_rd_rsp_bytes;
-    logic [63:0] stall_tag_busy_cycles, stall_l2_req_cycles, stall_miss_wait_cycles;
-  } idx_fetch_perf_t;
-  typedef struct packed {
-    logic [63:0] k64_fires, useful_lanes, stall_missing_operand_cycles;
-    logic [63:0] stall_native_prio_cycles, stall_hi_bank_credit_cycles;
-  } idx_issue_perf_t;
-  typedef struct packed {
-    logic [63:0] csa_regions_done, winner_count;
-    logic [63:0] select_busy_cycles, rsv_backpressure_cycles;
-  } idx_select_perf_t;
-
-  // The first named field of each bank maps to its lowest CSR address.
-  typedef logic [23:0][63:0] idx_totals_t;
-  typedef logic [33:0][63:0] idx_snapshot_t;
-  typedef struct packed {
-    logic [63:0] ts_idx_admit, ts_first_key_rsp, ts_last_key_rsp;
-    logic [63:0] ts_first_dot_issue, ts_last_dot_issue, ts_last_sel_close;
-    logic [63:0] ts_last_sel_merge, ts_last_smem_grant, ts_last_smem_ack, ts_barrier_wake;
-  } idx_time_t;
-  typedef struct packed {
-    logic [63:0] idx_submit_accept_cnt, idx_submit_reject_cnt;
-    logic [63:0] idx_rd_req_cnt, idx_rd_rsp_cnt, idx_rd_req_bytes, idx_rd_bytes;
-    logic [63:0] idx_k64_beat_cnt, idx_k64_useful_lane_cnt;
-    logic [63:0] native_k16_beat_cnt, native_k64_beat_cnt, simul_k16_idx_k64_cnt;
-    logic [63:0] idx_groups_cnt, idx_csa_regions_cnt, idx_winners_cnt;
-    logic [63:0] idx_smem_wr_cnt, idx_smem_wr_ack_cnt, idx_arrive_cnt;
-    logic [63:0] stall_no_tag_cnt, stall_l2_wait_cnt, stall_missing_op_cnt;
-    logic [63:0] stall_native_prio_cnt, stall_reduce_select_cnt;
-    logic [63:0] stall_smem_grant_cnt, stall_no_slot_cnt;
-    idx_time_t timestamps;
-    logic [6:0] stall_reason_mask;
-  } idx_perf_t;
 
   // The lowest word in each CSR bank holds the CTA release count.
   typedef struct packed {

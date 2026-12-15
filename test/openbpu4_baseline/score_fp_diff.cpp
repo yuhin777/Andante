@@ -1,5 +1,5 @@
-// Compare both seven-stage CSA leaf streams with RISC-V Berkeley SoftFloat.
-#include "Vtb_idx_fp.h"
+// Compare both seven-stage scorer leaf streams with RISC-V Berkeley SoftFloat.
+#include "Vtb_score_fp.h"
 #include "verilated.h"
 #include <array>
 #include <cstdio>
@@ -23,7 +23,7 @@ uint64_t pack(uint32_t lo, uint32_t hi) {
 }
 
 struct Test {
-    Vtb_idx_fp dut;
+    Vtb_score_fp dut;
     unsigned edge = 0;
     std::array<Expected, 7> pending{};
     Expected registered{};
@@ -123,6 +123,6 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 9; ++i) test.step();
     }
     test.dut.final();
-    std::printf("PASS IDX FP32 RNE latency=7 II=1 MUL=%u MADD=%u ADD=%u\n",
+    std::printf("PASS scorer FP32 RNE latency=7 II=1 MUL=%u MADD=%u ADD=%u\n",
                 test.checked[0], test.checked[1], test.checked[2]);
 }

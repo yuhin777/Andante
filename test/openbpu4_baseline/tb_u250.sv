@@ -1,5 +1,5 @@
 // AXI4-Lite launch, instruction preload, error drain and restart without reset.
-module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'b0);
+module tb_u250 #(parameter bit ENABLE_FOLD = 1'b0);
   localparam logic [63:0] Code = 64'h5_4000_0000;
   logic clk = 1'b0;
   logic rst_n;
@@ -51,7 +51,7 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'
   logic [3:0]     m_axi_bid;
   logic [1:0]     m_axi_bresp;
 
-  openbpu4_xrt #(.ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD)) dut (
+  openbpu4_xrt #(.ENABLE_FOLD(ENABLE_FOLD)) dut (
     .ap_clk(clk),
     .ap_rst_n(rst_n),
     .m_axi_gmem_arvalid(m_axi_arvalid),
@@ -240,20 +240,20 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'
     if (error == 0) begin
       if (value[1:0] != 2'b11) $fatal(1, "Lost final core status");
       csr_read(12'h064, value);
-      if (value != {ENABLE_IDX, ENABLE_FOLD, 30'h1f1f}) $fatal(1, "Lost engine idle bits");
+      if (value != {1'b0, ENABLE_FOLD, 30'h1f1f}) $fatal(1, "Lost engine idle bits");
     end
   endtask
 
   // Inject simultaneous fault indications at the cluster arbiter. The
-  // real numeric detector is exercised separately by the RV64 job suite.
+  // scorer regression exercises the numeric detector separately.
   task automatic check_priority(input logic same_hart);
     logic [31:0] value;
     csr_write(12'h000, 1);
     csr_read(12'h068, value);
-    if (value != 0) $fatal(1, "Launch retained an old IDX cookie");
+    if (value != 0) $fatal(1, "Launch retained old Folded fault information");
     for (int n = 0; n < 512; n++) preload(n, 0, 1);
     force dut.kernel.cluster.idx_error = 2'b01;
-    force dut.kernel.cluster.idx_detail = {57'd0, 32'hfeca_1234, 16'h1a2b, 6'd59, 3'd2};
+    force dut.kernel.cluster.idx_detail = {57'd0, 22'd0, 9'h11a, 1'b1, 19'h51a2b, 6'd59};
     force dut.kernel.cluster.errors = same_hart ? 8'h04 : 8'h40;
     force dut.kernel.cluster.bad_addr = {64'd0, 64'h8000_0030};
     force dut.kernel.cluster.l2_axi_err_valid_o = 1'b1;
@@ -265,9 +265,9 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'
     release dut.kernel.cluster.l2_axi_err_valid_o;
     result(same_hart ? 4'd4 : 4'd8, same_hart ? 64'h8000_0030 : 64'h0800_ff80);
     csr_read(12'h068, value);
-    if (value != (same_hart ? 32'd0 : 32'hfeca_1234)) $fatal(1, "Winning cookie");
+    if (value != (same_hart ? 32'd0 : {22'd0, 9'h11a, 1'b1})) $fatal(1, "Winning fault tile/row");
     csr_read(12'h06c, value);
-    if (value != (same_hart ? 32'd0 : {7'd0, 16'h1a2b, 6'd59, 3'd2}))
+    if (value != (same_hart ? 32'd0 : {7'd0, 19'h51a2b, 6'd59}))
       $fatal(1, "Winning fault location");
   endtask
 
@@ -311,7 +311,7 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'
       if (value != 32'd1024) $fatal(1, "Incorrect byte merge or rejected row count");
       csr_write(12'h02c, 32'd0, 0, 4'b0010);
     end else begin
-      // Both native and revision 1 reserve the folded row-count address.
+      // Native reserves the folded row-count address.
       csr_write(12'h02c, 32'd4, 2'b10);
       csr_read(12'h02c, value, 2'b10);
       if (value != '0) $fatal(1, "Unexpected row count in disabled build");
@@ -331,10 +331,9 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'
     for (int i = 0; i <= 12'h868; i += 4) begin
       if (i == 'h68 || i == 'h6c || i >= 'h400) begin
         logic mapped;
-        mapped = ((ENABLE_IDX || ENABLE_FOLD) && (i < 'h400 || (i >= 'h800 && i <= 'h864))) ||
-                 (ENABLE_IDX && i >= 'h400 && i < 'h800 && i % 512 < 'h1d0);
+        mapped = ENABLE_FOLD && (i < 'h400 || (i >= 'h800 && i <= 'h864));
         csr_read(12'(i), value, mapped ? 2'b00 : 2'b10);
-        if (value != 0) $fatal(1, "Nonzero initial IDX CSR at %h", i);
+        if (value != 0) $fatal(1, "Nonzero initial optional CSR at %h", i);
       end
     end
     csr_read(12'h401, value, 2'b10);
@@ -432,27 +431,14 @@ module tb_u250 #(parameter bit ENABLE_IDX = 1'b0, parameter bit ENABLE_FOLD = 1'
       csr_expect_b(2'b10);
       csr_read(12'h02c, value);
       if (value != 0) $fatal(1, "Split write modified scan rows across busy-to-idle");
-    end
-    if (ENABLE_IDX || ENABLE_FOLD) begin
       check_priority(1'b0);
       check_priority(1'b1);
-    end
-    if (ENABLE_IDX) begin
-      // Realistic replays do not reach 2^32 events. Exercise each high
-      // word decoder with distinct values at the ends of the banks.
-      force dut.kernel.idx_totals = {64'h12345678_9abcdef0, 3008'd0};
-      force dut.kernel.idx_snapshots = {4288'd0, 64'hfedcba98_76543210};
+      // Exercise both words of the final L2 counter across the 32-bit boundary.
       force dut.kernel.l2_idx_perf = {768'd0, 64'h5a5a5a5a_a5a5a5a5};
-      csr_read(12'h600, value);
-      if (value != 32'h9abcdef0) $fatal(1, "Run low");
-      csr_read(12'h604, value);
-      if (value != 32'h12345678) $fatal(1, "Run high");
-      csr_read(12'h5cc, value);
-      if (value != 32'hfedcba98) $fatal(1, "Snapshot high");
+      csr_read(12'h860, value);
+      if (value != 32'ha5a5a5a5) $fatal(1, "L2 low");
       csr_read(12'h864, value);
       if (value != 32'h5a5a5a5a) $fatal(1, "L2 high");
-      release dut.kernel.idx_totals;
-      release dut.kernel.idx_snapshots;
       release dut.kernel.l2_idx_perf;
     end
     $display("PASS tb_u250");

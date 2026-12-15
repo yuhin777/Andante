@@ -27,8 +27,7 @@ module tb_vec_cancel import openbpu4_pkg::*; ();
     .same_word_defer_o(), .vec_hazard(), .vec_active(), .vec_slot_wid(),
     .win_active_o(), .win_freg_wr_valid(), .win_freg_wr_ready(1'b1), .win_freg_wr(),
     .async_ireg_wr_valid(), .async_ireg_wr_ready(1'b1), .async_ireg_wr(),
-    .win_freg_busy_o(), .win_ireg_busy_o(), .idx_fp4_beat_valid(1'b0),
-    .idx_fp4_beat_ready(), .idx_fp4_beat('0), .idx_fp4_rsp_valid(), .idx_fp4_rsp(),
+    .win_freg_busy_o(), .win_ireg_busy_o(),
     .dot_empty_o(), .wide_beat_o(), .fp4_beat_o(), .d_ack_count_o(), .*
   );
 

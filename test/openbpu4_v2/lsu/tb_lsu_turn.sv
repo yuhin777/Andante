@@ -81,8 +81,6 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
     .tma_smem_wr_data('0), .tma_smem_wr_tag('0), .tma_smem_wr_ack_valid(), .tma_smem_wr_ack_tag(),
     .idx_smem_rd_req_valid(1'b0), .idx_smem_rd_req_ready(), .idx_smem_rd_req('0),
     .idx_smem_rd_rsp_valid(), .idx_smem_rd_rsp(),
-    .idx_smem_wr_valid(1'b0), .idx_smem_wr_ready(), .idx_smem_wr('0),
-    .idx_smem_wr_ack_valid(), .idx_store_o(),
     .lsu_smem_req_valid, .lsu_smem_req_ready, .lsu_smem_req,
     .lsu_smem_rsp_valid, .lsu_smem_rsp_ready, .lsu_smem_rsp,
     .smem_lsu_wr_drained_o(), .smem_drained_o()

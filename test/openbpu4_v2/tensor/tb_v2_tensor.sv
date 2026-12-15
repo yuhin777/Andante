@@ -6,7 +6,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   always #5 clk = ~clk;
   int cycles, admitted, completed, issued, slices, writes, acks, arrivals, guards;
   int expected_beats, expected_slices;
-  logic exhausted, parallel_idx, free_service;
+  logic exhausted, free_service;
   logic mma_cmd_valid, mma_cmd_ready, mma_admit_fire, mma_any_live;
   mma_cmd_t mma_cmd;
   logic [2:0] mma_admit_wid;
@@ -38,10 +38,6 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   logic [289+304*DOT_P-1:0] fp4_beat;
   d_slice_req_t d_slice;
   logic [4:0] d_ack_count_o;
-  logic idx_fp4_beat_valid, idx_fp4_beat_ready, idx_fp4_rsp_valid, empty_o;
-  logic [17+32*DOT_P-1:0] idx_fp4_rsp;
-  wire [289+304*DOT_P-1:0] idx_fp4_beat =
-      {17'd42, {192{4'h2}}, {6{8'h7f}}, 64'd0};
   openbpu4_tc_commit_tracker commits (.*);
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(1'b1)) engine (
     .vec_cmd('0), .vec_hazard(),
@@ -50,8 +46,8 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     .win_dep_col_lo_i('0), .win_dep_col_hi_i('0), .win_dep_is_st16_i(1'b0),
     .win_dep_ok_o(), .*
   );
-  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(1'b1), .ENABLE_IDX(1'b1)) dots (
-    .native_empty_o(dot_empty_i), .*
+  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(1'b1)) dots (
+    .empty_o(dot_empty_i), .*
   );
   assign tc_smem_rd_req_ready = free_service || cycles % 7 != 4;
   assign tc_d_wr_req_ready = free_service ? '1 :
@@ -163,10 +159,6 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     if (block_short && engine.operands_ready && engine.cmd.fmt != 3) begin
       guards <= guards + 1;
       assert (!wide_beat_valid && !fp4_beat_valid && !engine.issue);
-    end
-    if (idx_fp4_rsp_valid) begin
-      assert (idx_fp4_rsp == {17'd42,{2{32'h42800000}}});
-      if (dots.k32_rsp) parallel_idx <= 1;
     end
     long_tail <= {long_tail[4:0],engine.end_slice && k32_beat_valid};
     short_tail <= {short_tail[3:0],engine.end_slice && !k32_beat_valid};
@@ -300,7 +292,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
               !engine.rec_terminal_q[f[1:0]] && engine.slice_ack_q[f[1:0]] == '0);
       commit();
       while (mma_any_live || commit_any_live || !dot_empty_i) @(negedge clk);
-      assert (empty_o && engine.credits_q == 2 && arrivals == 2*(f+1));
+      assert (dot_empty_i && engine.credits_q == 2 && arrivals == 2*(f+1));
     end
     assert (admitted == 20 && completed == 20 && issued == 768 && slices == 48);
     assert (writes == 384 && acks == writes && !exhausted);
@@ -311,7 +303,6 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   endtask
 
   task automatic contention;
-    idx_fp4_beat_valid = 1;
     commit();
     // Alternate N and A locations and read every result back as C.
     for (int n = 0; n < 3; ++n) begin
@@ -330,9 +321,8 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     send(3, 0, 0, 0);
     commit();
     while (mma_any_live || commit_any_live || !dot_empty_i) @(negedge clk);
-    idx_fp4_beat_valid = 0;
     repeat (6) @(negedge clk);
-    assert (empty_o && exhausted && parallel_idx && guards >= 6);
+    assert (dot_empty_i && exhausted && guards >= 6);
     assert (admitted == 24 && completed == 24 && arrivals == 8 && issued == expected_beats);
     assert (slices == expected_slices && writes == 8*slices && acks == writes);
     cta_clear = 1;
@@ -347,7 +337,6 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     commit_req_valid = 0;
     mma_cmd_valid = 0;
     mma_cmd = '0;
-    idx_fp4_beat_valid = 0;
     repeat (3) @(negedge clk);
     rst_n = 1;
     if (free_service) free_timing();

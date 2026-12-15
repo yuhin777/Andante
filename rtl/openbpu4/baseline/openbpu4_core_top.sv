@@ -6,8 +6,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_VEC = 1'b0,
-  parameter bit ENABLE_FOLD = 1'b0,
-  parameter bit ENABLE_IDX = 1'b0
+  parameter bit ENABLE_FOLD = 1'b0
 ) (
   input logic clk, rst_n,
   input logic platform_rst_n, launch_clear_i, abort_i,
@@ -24,8 +23,6 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   input idx_l2_rd_rsp_t idx_rd_rsp,
   output logic idx_err_valid_o,
   output idx_fault_info_t idx_fault_info_o,
-  output idx_perf_t idx_perf_o,
-  output idx_totals_t idx_totals_o,
   output logic perf_release_o,
   input logic counter_reset_i,
   input logic [63:0] ddr_bytes_i,
@@ -122,7 +119,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   lsu_smem_rsp_t lsu_smem_rsp;
   logic async_idle, exit_idle;
   logic memory_idle;
-  logic tma_store, idx_store;
+  logic tma_store;
   assign perf_release_o = cta_close_ack && !abort_i;
 
   // The launch aperture is static before the first instruction fetch.
@@ -150,7 +147,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
   );
 
   openbpu4_simt_core #(.ATTENTION_ONLY(ATTENTION_ONLY), .ENABLE_VEC(ENABLE_VEC),
-    .HART_ID(HART_ID), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD), .SHARE_PES(DOT_P == 2)
+    .HART_ID(HART_ID), .ENABLE_FOLD(ENABLE_FOLD), .SHARE_PES(DOT_P == 2)
   ) u_simt_core (
     .clk,
     .rst_n,
@@ -212,14 +209,14 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
 
   openbpu4_async_subsystem_top #(.ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC),
     .ATTENTION_ONLY(ATTENTION_ONLY),
-    .DOT_P(DOT_P), .ENABLE_IDX(ENABLE_IDX), .ENABLE_FOLD(ENABLE_FOLD),
+    .DOT_P(DOT_P), .ENABLE_FOLD(ENABLE_FOLD),
     .NUM_CORES(NUM_CORES), .HART_ID(HART_ID)
   ) u_async_subsystem_top (
     .scan_rows_i, .fold_complete_o, .fold_wr_valid, .fold_wr_ready, .fold_wr_req, .fold_wr_retire,
     .platform_rst_n, .launch_clear_i, .abort_i, .cta_active_i(cta_active),
     .idx_rd_req_valid, .idx_rd_req_ready, .idx_rd_req,
-    .idx_rd_rsp_valid, .idx_rd_rsp_ready, .idx_rd_rsp, .idx_store_o(idx_store),
-    .idx_err_valid_o, .idx_fault_info_o, .idx_perf_o, .idx_totals_o,
+    .idx_rd_rsp_valid, .idx_rd_rsp_ready, .idx_rd_rsp,
+    .idx_err_valid_o, .idx_fault_info_o,
     .clk,
     .rst_n,
     .ddr_bytes_i(async_bytes_q),
@@ -395,7 +392,7 @@ module openbpu4_core_top import openbpu4_pkg::*; #(
     logic invalidate_global_q, invalidate_local_q;
     always_ff @(posedge clk) begin
       invalidate_global_q <= rst_n && (foreign_store_i || normal_global_write);
-      invalidate_local_q <= rst_n && (normal_local_write || tma_store || idx_store);
+      invalidate_local_q <= rst_n && (normal_local_write || tma_store);
     end
     openbpu4_amo u_amo (
       .clk, .rst_n, .cta_clear(cta_close_ack), .start_i(run_amo), .global_i(global_q),
