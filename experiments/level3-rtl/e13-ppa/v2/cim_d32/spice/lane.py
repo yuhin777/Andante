@@ -19,11 +19,11 @@ RAW_FF = (1.13827, 1.07750, 2.68742, .97203)
 
 
 def outputs(mode):
-    return RAW if mode == "raw" else NAMES
+    return RAW if mode in ("raw", "raw6") else NAMES
 
 
 def expected(q, b, mode):
-    if mode == "raw":
+    if mode in ("raw", "raw6"):
         return tuple((q >> i) & 1 if b else 0 for i in range(4))
     f, h = q & 1, int(bool(q & 6))
     side = q >> 1 if mode in ("ordinary", "six") or b else 0
@@ -34,8 +34,8 @@ def expected(q, b, mode):
 def deck(mode, q, b, corner="TT", temp=25, rows=16, cap=.04, pin=False,
          full=False, prior=False, step=3, idle=10, length=20, solver="gear",
          midcap=.01, repeat=False, old=None):
-    assert mode in MODES + ("raw", "sense") and rows >= 2 and 0 <= q < 16 and 0 <= b < 4
-    six = mode in ("six", "sixnear")
+    assert mode in MODES + ("raw", "raw6", "sense") and rows >= 2 and 0 <= q < 16 and 0 <= b < 4
+    six = mode in ("six", "sixnear", "raw6")
     assert solver in ("gear", "trap")
     lines = ["E2M1 read and partial products", cards(corner),
              f".temp {temp}", f".options reltol=.001 abstol=1e-10 method={solver} itl4=60 vntol=1e-5"]
@@ -168,7 +168,7 @@ def deck(mode, q, b, corner="TT", temp=25, rows=16, cap=.04, pin=False,
                 fet(out, f"kb{j}", out + "p", "logic", True, 2)
                 fet(out + "p", "ble0", "logic", "logic", True, 2)
                 fet(out + "p", "ble1", "logic", "logic", True, 2)
-        elif mode == "raw":
+        elif mode in ("raw", "raw6"):
             inv("frac", fbl)
         elif mode in ("ordinary", "six"):
             inv("frac", fbl)
@@ -211,7 +211,7 @@ def deck(mode, q, b, corner="TT", temp=25, rows=16, cap=.04, pin=False,
             lines.append(f".ic v({inp})={v} v({out})={v} v({back})={VDD-v}")
         probes.extend(["phi", "phib", *terms])
         terms = tuple("y"+t for t in terms)
-    loads = RAW_FF if mode == "raw" else PIN_FF
+    loads = RAW_FF if mode in ("raw", "raw6") else PIN_FF
     for j, out in enumerate(terms):
         lines.append(f"Cout{j} {out} 0 {loads[j] if pin else .5}f")
     stop = 5133 if repeat else 1800
