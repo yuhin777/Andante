@@ -18,15 +18,16 @@ done
 run="$PWD/experiments/level3-rtl/e14-fpga/autoplace/run.sh"
 "$run" link "$work/native" native 40 "$OB4_BUILD/u250_ip/openbpu4_xrt.xo"
 "$run" link "$work/andante" andante 40 "$OB4_BUILD/folded/u250_ip/openbpu4_xrt.xo"
-for arm in native andante; do
-    "$run" implement "$work/$arm" spread
-    "$run" compare "$work/$arm" spread
-done
+"$run" implement "$work/native" spread
+"$run" compare "$work/native" spread
+"$run" implement "$work/andante" balance
+"$run" compare "$work/andante" balance
 ```
 
-Reuse the matching XO for each additional link. Use separate link
-directories for 25 MHz. Each arm can reuse its own optimized DCP for
-another recipe. Pass `balance` instead of `spread` to both later stages.
+The paired example uses the Native G and Andante K recipes. Reuse
+the matching XO for each additional link. Use separate link directories
+for 25 MHz. Each arm can reuse its own optimized DCP for another recipe.
+Pass the same recipe to both `implement` and `compare` for that arm.
 Preserve the entire link directory. Each invocation requires a new output
 directory for the requested stage. The generated clock and board
 assumptions are specific to this platform.
