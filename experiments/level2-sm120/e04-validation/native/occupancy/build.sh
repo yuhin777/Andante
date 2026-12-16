@@ -2,10 +2,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CUDA_HOME="${CUDA_HOME:-/data/andante-capture/cuda-13.0}"
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.0}"
 NVCC="${NVCC:-$CUDA_HOME/bin/nvcc}"
 ARCH="${ARCH:-sm_120a}"
-OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/build}"
+OUT_DIR="${OUT_DIR:?Set OUT_DIR to a scratch build directory}"
 OUT_BIN="${OUT_BIN:-$OUT_DIR/probe}"
 
 mkdir -p "$OUT_DIR"

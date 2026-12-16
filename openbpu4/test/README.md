@@ -4,19 +4,20 @@ Start with the [shared core tests](core/run.sh), [Folded arithmetic](folded/scor
 
 ```sh
 python3.11 -B -m unittest discover -s openbpu4/test/folded
-python3.11 -B openbpu4/test/folded/score/quad.py build/quad
+python3.11 -B openbpu4/test/folded/score/quad.py "$(mktemp -d)/quad"
 ```
 
 ## Processor checks
 
 These tests exercise the [V2 contract](../../doc/openbpu4/README.md).
-Run from the checkout root on a little-endian Linux host with Python 3,
-Verilator, a C++17 compiler and Make. Set `VORTEX_SOURCE` to the checkout
-expected by [prepare-fpu.sh](../tools/prepare-fpu.sh).
-Use a fresh directory for `OB4_BUILD`. Each test builds only its target.
+Run from the checkout root on a little-endian Linux host with Python 3.11,
+Verilator, a C++17 compiler and Make. Tests that need the [Vortex FPU](../tools/README.md)
+prepare it on demand. The processor tests share `build/openbpu4` by default.
+Set `OB4_BUILD` to an absolute directory for an isolated run. Use separate
+directories for concurrent jobs.
 
 ```sh
-export JOBS=4 OB4_BUILD="$PWD/build/v2-check"
+export JOBS=4 OB4_BUILD="$(mktemp -d)"
 openbpu4/test/k32/run.sh
 openbpu4/test/k32/native.sh "$OB4_BUILD/k32.txt"
 openbpu4/test/direct/run.sh
@@ -103,10 +104,7 @@ Run `bash openbpu4/test/lsu/turn.sh attention` and repeat with
 load five rows of one SMEM bank in a loop. It also checks four GMEM
 contenders, independent service across apertures and preservation of
 unissued waiters as accepted requests drain during a pause. GMEM uses a
-port model. The SMEM case uses the fabric and banked RAM. For a historical
-comparison set `RTL_ROOT` to an archived source tree and `VORTEX_FPU`
-to the same prepared file. Use `t4` for the old interface. Only the
-pre-fix reproducer should run with `EXPECT_STARVATION=1`.
+port model. The SMEM case uses the fabric and banked RAM.
 
 For paired runs also check the [linked image inventory](../../doc/openbpu4/workload-contract.md)
 and [absolute external service](../../experiments/level3-rtl/e12-kernel-performance/absolute-service.md).

@@ -1,6 +1,6 @@
 # OpenBPU4 shared instructions
 
-[Native five-profile kernels](sparse-attention.md) · [Baseline datapath](proposal.md) · [Optional SRAM-CIM submission](folded/supported_instructions.md)
+[Native sparse attention](sparse-attention.md) · [Baseline datapath](proposal.md) · [Optional SRAM-CIM submission](folded/supported_instructions.md)
 
 The [attention profile](workload-contract.md) uses four warp contexts and eight lanes. Use the tables below for shared fields and general diagnostic builds. The [V2 instructions](isa.md) define the additional K32 format, direct layouts and vector commands. Their format and validity rules take precedence.
 
@@ -8,19 +8,27 @@ Native scoring uses two grouped K64 steps with the same D address, first with `a
 
 ## 1. Eight-lane warp interface and CTA control
 
-Each core in the [OpenBPU4 cluster](proposal.md) executes a single active CTA of `1..8` warps (`wid = 0..W-1`), with `8` lanes (`0..7`) per warp and up to `64` threads per CTA per core. Both `OpenBPU4SimConfig` (`P = 4` K16 dot units per core, 4 cores per cluster) and `OpenBPU4FPGAConfig` (`P = 2` K16 dot units per core, 2 cores per cluster) expose the exact same ISA, descriptor encodings, and programmer-visible semantics; see the [RTL module specifications](rtl_specs/top/openbpu4_cluster_top.md#module-index) for hardware interfaces and cycle timing.
+Each [core](proposal.md) executes one CTA with eight lanes per warp.
+The production profile has four warp contexts (32 threads per CTA).
+The generic diagnostic configuration supports eight (64 threads).
+The assembler targets `rv64imafd_zicsr` with `lp64d` for both builds.
+The [attention decoder](../../openbpu4/rtl/core/openbpu4_simt_core.sv)
+rejects integer multiply/divide, RV atomics, standard FENCE and FP64.
+Use the custom asynchronous and global fences listed below. Check
+[linked instructions](../../openbpu4/test/kernel/kernel_contract.py)
+before running an image.
 
-All execution and synchronization namespaces are strictly core-local: warp IDs (`0..7`), integer and floating-point register files (`x0..x31`, `f0..f31`), `SIMTMASK`, Banked SMEM (`64 KiB`), TMEM (`4` row groups × `8` rows × `512` columns × `32` bits = `64 KiB`), TMA descriptors (`0..7`), barrier slots (`0..15`), the 4-record MMA command queue, the 8-entry MMA commit tracker, the 8-entry TMA FIFO, and all wait and fence operations. Any wait, barrier, or fence observes only the issuing core's work. Kernels target RV64IMAFD_Zicsr (`LP64D`): integer operands `rs1` and `rs2` are 64-bit, and 32-bit CUSTOM-2 status or scalar results returned in `rd` are zero-extended to 64 bits (for example, `UINT32_MAX` returns `0x0000_0000_ffff_ffff`).
+All execution and synchronization namespaces are strictly core-local: warp IDs (`0..3` in the paired profile, `0..7` in the generic profile), integer and floating-point register files (`x0..x31`, `f0..f31`), `SIMTMASK`, Banked SMEM (`64 KiB`), TMEM (`4` row groups × `8` rows × `512` columns × `32` bits = `64 KiB`), TMA descriptors (`0..7`), barrier slots (`0..15`), the 4-record MMA command queue, the 8-entry MMA commit tracker, the 8-entry TMA FIFO, and all wait and fence operations. Any wait, barrier, or fence observes only the issuing core's work. Integer operands `rs1` and `rs2` are 64-bit, and 32-bit CUSTOM-2 status or scalar results returned in `rd` are zero-extended to 64 bits (for example, `UINT32_MAX` returns `0x0000_0000_ffff_ffff`).
 
 ### Identification, SIMT mask, and CTA control
 
 | Mechanism | Encoding / CSR | Semantics |
 | --- | --- | --- |
-| `mhartid` | CSR `0xf14` (read-only) | Returns the core ID (`0..3` in `OpenBPU4SimConfig`, `0..1` in `OpenBPU4FPGAConfig`). |
+| `mhartid` | CSR `0xf14` (read-only) | Returns the core ID (`0..1` in the paired profile, `0..3` in the four-core diagnostic). |
 | `LANE_ID` | `.insn r 0x33, 0, 0x60, rd, x0, x0` | Writes the zero-extended lane index `0..7` into `rd` for each active lane (`SIMTMASK[i] == 1`). |
 | `THREAD_BASEID` | CSR `0x00e` (read-only) | Returns `8 * wid` in `0..56` (`0, 8, …, 56`). Adding `LANE_ID` yields the CTA-local thread ID `0..63`. |
 | `SIMTMASK` | CSR `0x00a` | 8-bit active-lane mask `[7:0]`, hardware-initialized to `0xff` on reset and `START_WARP` allocation. `0x00` means zero active lanes uniformly everywhere: ALU, FPU, LSU, and `SHFL.*` execute as masked no-ops writing zero destinations, while `CUSTOM-2` `funct7 = 0, 1` instructions reject any `SIMTMASK != 0xff` (including `0x00`) by writing `UINT32_MAX` into `rd` across all 8 lanes with zero architectural state mutation. |
-| `START_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00c`, `rs1`, `rd = x0` | With no active CTA on the core, a uniform `rs1` value of `0` or `1` allocates `1` warp, and `2..8` allocates `2..8` warps (`wid = 0..W-1`) with `SIMTMASK` initialized to `0xff`. A uniform `rs1 > 8` or a nested `START_WARP` (when a CTA is already active) advances the PC without allocating a CTA. |
+| `START_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00c`, `rs1`, `rd = x0` | With no active CTA, a uniform `rs1` of 0 or 1 allocates one warp. Larger counts allocate that many warps with `SIMTMASK = 0xff` up to the profile limit. In the paired build a nonuniform count or a count above four traps. In the generic build a count above eight advances without allocating. A nested `START_WARP` advances without allocating. |
 | `END_WARP` | `opcode = 0x7b`, `funct3 = 0`, `bits[31:20] = 0x00e`, `rs1 = x0`, `rd = x0` | Each warp waits for its own FP results and accrued flags before retiring. On the final active warp of the CTA, `END_WARP` drains all core async queues (4-record MMA command queue, 8-entry MMA commit tracker, 8-entry TMA FIFO and four active transfers), TMEM register windows (`LD16`/`ST16`/`READ`), and parked barrier waits, then fires `cta_clear` to release the CTA and reset descriptor validity, barrier slots, commit state, and TMEM `valid_q` bits. |
 | Legacy `MAT4X4` | `opcode = 0x2b` | Unmapped; traps as an illegal instruction (`mcause = 2`). |
 
@@ -151,7 +159,7 @@ Each core implements a `4`-record ordered `MMA` command queue.
 
 ## 3. Banked SMEM and 64-bit 1D TMA
 
-Each core owns `64 KiB` of Banked SMEM directly mapped into the core LSU address space over `[0x0800_0000, 0x0801_0000)` (`SMEM_BASE = 0x0800_0000`), organized as `32` banks × `32` bits (word at SMEM byte offset `off` maps to bank `(off >> 2) & 31`; each aligned `128 B` line spans all 32 banks once). Warps read and write SMEM directly using ordinary RV64 LSU loads and stores (honoring `SIMTMASK`). Before a Tensor Core `MMA` reads SMEM bytes written by prior LSU stores, software must execute `FENCE.ASYNC.SMEM` (`funct7 = 1, funct3 = 6`). See the [U250 memory map](../../experiments/level3-rtl/e14-fpga/README.md#kernel-wrapper-memory-map-and-cluster-l2) for the physical DRAM aperture and cluster L2 organization.
+Each core owns `64 KiB` of Banked SMEM directly mapped into the core LSU address space over `[0x0800_0000, 0x0801_0000)` (`SMEM_BASE = 0x0800_0000`), organized as `32` banks × `32` bits (word at SMEM byte offset `off` maps to bank `(off >> 2) & 31`; each aligned `128 B` line spans all 32 banks once). Warps read and write SMEM directly using ordinary RV64 LSU loads and stores (honoring `SIMTMASK`). Before a Tensor Core `MMA` reads SMEM bytes written by prior LSU stores, software must execute `FENCE.ASYNC.SMEM` (`funct7 = 1, funct3 = 6`). See the [U250 memory map](proposal.md#cluster-memory-hierarchy-and-u250-physical-planning) for the physical DRAM aperture and cluster L2 organization.
 
 ### `TMA_DESC` (`funct7 = 0, funct3 = 4`) and `TMA_ISSUE_1D` (`funct7 = 0, funct3 = 5`)
 
@@ -172,7 +180,7 @@ Each core owns `64 KiB` of Banked SMEM directly mapped into the core LSU address
 | `TMA_ISSUE_1D` | `rs2` | `[63:0]` | `elem_coord` | Unsigned 64-bit starting element coordinate. |
 
 **64-bit bounds and admission semantics:**
-- `TMA_DESC` evaluates `[global_base, global_base + 64*T)` in full 64-bit unsigned arithmetic with no 32-bit truncation and no 64-bit address wrap, verifying that the entire range lies within the platform DRAM aperture ([U250 memory map](../../experiments/level3-rtl/e14-fpga/README.md#kernel-wrapper-memory-map-and-cluster-l2)). A rejected `TMA_DESC` returns `UINT32_MAX` and leaves the target descriptor slot unmodified.
+- `TMA_DESC` evaluates `[global_base, global_base + 64*T)` in full 64-bit unsigned arithmetic with no 32-bit truncation and no 64-bit address wrap, verifying that the entire range lies within the platform DRAM aperture ([U250 memory map](proposal.md#cluster-memory-hierarchy-and-u250-physical-planning)). A rejected `TMA_DESC` returns `UINT32_MAX` and leaves the target descriptor slot unmodified.
 - `TMA_ISSUE_1D` computes `off = elem_coord << elem_log2` without 64-bit overflow (`elem_coord >> (64 - elem_log2) == 0` for `elem_log2 > 0`), requiring `off[5:0] == 0` and `(off >> 6) + 2*L <= T` (checked without overflow).
 - A bound issue of `L` lines to slot `s` requires `tx_bytes[s] - 128*(pending_lines[s] + L) >= -2^24` in widened signed arithmetic. Count every line of each accepted bound transfer until its final ACK, including commands still in the FIFO. This reserves room for completions that precede `EXPECT_TX`. An invalid issue returns `UINT32_MAX` without allocating a transfer or changing reservations.
 - A valid issue waits for space in the **8-entry TMA FIFO**, including space from a simultaneous pop. Admission snapshots `(global_base + off, smem_offset, L, bar_en, bar_slot)`. Reprogramming the descriptor cannot change a queued or active transfer. Moving to one of four active entries preserves its reservation.

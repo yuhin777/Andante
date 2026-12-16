@@ -1,6 +1,7 @@
 """Audit a sealed operator sweep. Freeze native candidates before confirmation."""
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -279,16 +280,44 @@ def campaign(root, here, phase, selection=None):
     return report
 
 
+def export_services(root, report):
+    """Publish the E7 service inputs only from a validated target confirmation."""
+    require(report["phase"] == "confirm" and not report["check"], "Target confirmation required")
+    rows = []
+    for offset in OFFSETS:
+        for n in LENGTHS:
+            for model in MODELS:
+                cell = report["held_out"][f"{offset}/{n}/{model}"]
+                require(cell["batch"] > 1, "E7 requires a common batch above one")
+                record = report["records"][f"{offset}/{n}"][model]
+                rows.append(dict(offset=offset, profile=model, length=n, B=cell["batch"],
+                                 steady_policy=cell["policy"]["steady"],
+                                 steady_rows_s=cell["steady"]["rows_s"],
+                                 steady_rows_s_high=cell["steady"]["median_95"][1],
+                                 conversion_us=record["conversion_us"],
+                                 raw=f"confirm/{offset}/{n}/{n}/{model}"))
+    path = root / "scored/by-input.csv"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("x", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path, required=True, help="Campaign output folder")
     cli.add_argument("--phase", choices=("pilot", "confirm"), required=True)
     cli.add_argument("--selection", type=Path)
     cli.add_argument("--out", type=Path, required=True)
+    cli.add_argument("--export-services", action="store_true",
+                     help="Write the E7 service table under ROOT/scored after a target confirmation")
     args = cli.parse_args()
     report = campaign(args.root, Path(__file__).resolve().parent, args.phase, args.selection)
     with args.out.open("xb") as f:
         f.write(encode(report))
+    if args.export_services:
+        export_services(args.root, report)
 
 
 if __name__ == "__main__":

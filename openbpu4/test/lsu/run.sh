@@ -2,7 +2,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-out=${OB4_BUILD:-"$PWD/build/openbpu4-v2"}/lsu
+out=${OB4_BUILD:-"$PWD/build/openbpu4"}/lsu
 for source in openbpu4/test/core/tb_lsu_decode.sv "$here/tb_v2_lsu.sv"; do
     top=${source##*/}
     top=${top%.sv}

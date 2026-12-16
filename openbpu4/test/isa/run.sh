@@ -2,7 +2,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4-v2"}
+export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4"}
 out="$OB4_BUILD/isa"
 mkdir -p "$out"
 common=(--binary --timing --assert --output-split 18000 --output-split-cfuncs 300 --build-jobs "${JOBS:-4}")

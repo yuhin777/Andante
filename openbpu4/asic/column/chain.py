@@ -7,10 +7,9 @@ import json
 import math
 import re
 import shutil
-import sys
 
 from column import deck, VDD, RAILS
-from cards import simulate
+from cards import campaign, simulate
 
 CLOCK = 3333
 PINS = ("wl","pc","en","ph","pb")
@@ -158,9 +157,10 @@ def run(case):
 
 
 if __name__=="__main__":
+    args = campaign()
     traces=json.loads(Path("controls.json").read_bytes())
     jobs=[(a,m,q) for a in traces for m in ("rr","flip","wr") for q in (0,1)]
-    with ProcessPoolExecutor(int(sys.argv[1])) as pool, Path("reports/data.jsonl").open("w") as f:
+    with ProcessPoolExecutor(args.workers) as pool, Path("reports/data.jsonl").open("x") as f:
         for r in pool.map(run,jobs):
             print(json.dumps(r,allow_nan=False),file=f,flush=True)
             print(r["tag"],r["valid"],r["attempt"],flush=True)

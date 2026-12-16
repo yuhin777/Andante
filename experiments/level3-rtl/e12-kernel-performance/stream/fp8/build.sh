@@ -18,7 +18,7 @@ cxx=${CXX:-c++}
 python3 -B "$here/../index/selector.py" "$root/openbpu4/kernels/common/topk.S" "$out/topk.S"
 cc=${CROSS_COMPILE:-riscv64-unknown-elf-}
 common=$root/openbpu4/kernels/common
-flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles
+flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles -fno-pie -no-pie -static
        -DWORKERS=2 -I"$out" -I"$here" -include "$out/layout.h")
 build_image() {
     local name=$1 request=$2 native=$3 mixed=$4

@@ -1,6 +1,15 @@
 # E12. Paired OpenBPU4 kernel replay
 
-This driver compares OpenBPU4 V2 Native with Andante-OpenBPU4 V2 using the
+Use the [continuous replay](stream/README.md) for all seven profiles,
+Index-only pairs and independent request streams. It models exactly
+300 MHz with a 5000 ps service slot. [U250 runs](../e14-fpga/stream/README.md)
+reuse its workload generators and report board observations separately.
+
+The finite `run.sh` driver below is for paired diagnostics and schedule
+controls. Its default `OB4_CORE_PS` is 5000. The 3333 ps setting is an
+integer-period timing point, distinct from exact 300 MHz.
+
+This driver compares Native with Andante using the
 [same Main kernel](../../../doc/openbpu4/csa.md). It follows the
 [finite E12 timing rules](../../../doc/openbpu4/folded/experiments.md).
 The two Verilator images both use two cores, eight lanes, four physical warp contexts,
@@ -192,10 +201,11 @@ It cannot establish dynamic progress or arithmetic equivalence.
 python3 -B "$e12/check_replay.py" combined/evidence
 python3 -B "$e12/schedule_sample.py" combined/evidence
 python3 -B "$e12/schedule_compare.py" reference/evidence combined/evidence
-python3 -B "$e12/schedule_baseline.py" "$absolute_e12_results_root"
 ```
 
-`schedule_baseline.py` checks the archived CSA pairs and nominal model.
+The three archived CSA pairs and their fixed nominal model can be
+reconciled with `schedule_baseline.py` at `6502902`.
+
 `schedule_compare.py` rejects differing simulators, inputs and raw stream
 hashes within each arm. A single-option diagnostic may supply only
 the Andante arm. Use elapsed ticks and disjoint tile cuts to measure gains.

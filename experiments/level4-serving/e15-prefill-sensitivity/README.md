@@ -27,13 +27,13 @@ set -eu
 export OPENBLAS_NUM_THREADS=1
 python3 "$E15/verify_mixed.py" "$OUT/projection-check"
 for stream in bursts paws; do
-    extra=()
-    if [[ "$stream" == paws ]]; then extra=(--paws-arrivals); fi
-    python3 "$E15/replay.py" 131072 stock "$OUT/mixed/$stream/pure/stock" "${extra[@]}"
+    set --
+    if [[ "$stream" == paws ]]; then set -- --paws-arrivals; fi
+    python3 "$E15/replay.py" 131072 stock "$OUT/mixed/$stream/pure/stock" "$@"
     for method in pure marginal proportional; do
         for factor in 100 105 111 118 125; do
             python3 "$E15/replay.py" 131072 "$factor" "$OUT/mixed/$stream/$method/$factor" \
-                --method "$method" "${extra[@]}"
+                --method "$method" "$@"
         done
     done
 done

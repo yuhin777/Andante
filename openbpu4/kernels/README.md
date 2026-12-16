@@ -3,7 +3,11 @@
 Build from the repository root with Bash and GNU RISC-V bare-metal tools.
 `CROSS_COMPILE` defaults to `riscv64-unknown-elf-`. The assembly and linker
 inputs are self-contained under this directory. No Git metadata, simulator,
-input fixture or experiment archive is required.
+input fixture or experiment archive is required. The freestanding build
+disables PIE for both assembly and linking and requests static linking.
+This prevents toolchains with default PIE from inserting dynamic sections
+in the padded IRAM image. Compare `code.bin` and `main.bin` when checking
+identity. GCC may record random temporary object names in ELF symbols.
 
 ```sh
 out=$(mktemp -d)
@@ -17,7 +21,8 @@ Use `24576 2` or `24576 4` for the H16 and H32 diagnostics and
 Top-2,048 and one M8 batch. Each workload has its own layout,
 [CSA](csa/layout.h) or [dots3](dots3/layout.h), shared with its host.
 
-Both scripts link seven 32 KiB images with [kernel.ld](common/kernel.ld).
+Both scripts use the [shared builder](common/build-images.sh) to link
+seven 32 KiB images with [kernel.ld](common/kernel.ld).
 The two Native images use the [producer](common/producer.S) and
 [selector](common/topk.S). The two scan images issue Folded descriptors
 from [scan.S](common/scan.S). Two attention images and one mixed image

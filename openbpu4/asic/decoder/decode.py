@@ -8,7 +8,7 @@ import math
 import shutil
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent/"spice"))
-from cards import cards, device, simulate
+from cards import campaign, cards, device, simulate
 
 V = .7
 RAILS = ("address","pre","row","drive","qual","periph")
@@ -198,6 +198,8 @@ def run(arg):
                             values=line.split()
                             print(*[values[k] for k in keep],file=out)
                 loc.unlink()
+    except FileExistsError:
+        raise
     except Exception as e:
         result["error"] = str(e)[:1400]
     if (p/"samples").exists():
@@ -206,7 +208,8 @@ def run(arg):
 
 
 if __name__=="__main__":
-    with ProcessPoolExecutor(int(sys.argv[1])) as pool,Path("raw/rows.jsonl").open("w") as f:
+    args = campaign()
+    with ProcessPoolExecutor(args.workers) as pool,Path("raw/rows.jsonl").open("x") as f:
         for r in pool.map(run,enumerate(json.loads(Path("cases.json").read_text()))):
             print(json.dumps(r,allow_nan=False),file=f,flush=True)
             print(r["i"],r.get("valid"),r.get("total_fj"),r.get("error","")[-140:],flush=True)

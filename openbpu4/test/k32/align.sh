@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4-align"}
+export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4/align"}
 mkdir -p "$OB4_BUILD"
 "$here/native.sh"
 out=$OB4_BUILD/inputs

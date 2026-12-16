@@ -29,33 +29,26 @@ This directory contains the native CUDA probes, build script, frozen calibration
 
 ## Commands
 
-Build and collect on the physical RTX 5090 (`ssh 5090`, CUDA 13.0 toolkit):
+Use a reserved physical RTX 5090 with CUDA 13.0. From the repository root set
+`RUN` to a fresh absolute scratch directory and `CUDA_HOME` to the toolkit.
 
 ```bash
-CUDA_HOME=/path/to/cuda-13.0 OUT_DIR=/data/andante-stage1/<run-id>/build \
-  bash experiments/level2-sm120/e04-validation/native/probes/build.sh
-python3 experiments/level2-sm120/e04-validation/native/probes/sample_clock.py \
-  /data/andante-stage1/<run-id>/build/probe_clock <raw-dir>
-/data/andante-stage1/<run-id>/build/probe_units  > <raw-dir>/units_probe.csv  2> <raw-dir>/units_probe.log
-/data/andante-stage1/<run-id>/build/probe_launch > <raw-dir>/launch_probe.csv 2> <raw-dir>/launch_probe.log
-/data/andante-stage1/<run-id>/build/probe_memory > <raw-dir>/memory_probe.csv 2> <raw-dir>/memory_probe.log
+set -euo pipefail
+probes=experiments/level2-sm120/e04-validation/native/probes
+CUDA_HOME="$CUDA_HOME" OUT_DIR="$RUN/build" bash "$probes/build.sh"
+python3 -B "$probes/sample_clock.py" "$RUN/build/probe_clock" "$RUN/raw"
+for part in units launch memory; do
+  "$RUN/build/probe_$part" > "$RUN/raw/${part}_probe.csv" 2> "$RUN/raw/${part}_probe.log"
+done
+python3 -B "$probes/summarize.py" "$probes/roster.json" "$RUN/raw" --out-dir "$RUN/summary"
 ```
 
-Summarize fetched CSVs anywhere (Python 3.10+ stdlib only, failing if outputs exist unless `--overwrite` is passed):
+The last command runs on any host with Python 3.10+ and the raw CSVs.
+Use a separate output directory for the Stage 2b build, SASS audit,
+probe sweep and summary. Run with `--help` to see individual probe modes.
 
 ```bash
-python3 -B experiments/level2-sm120/e04-validation/native/probes/summarize.py \
-  experiments/level2-sm120/e04-validation/native/probes/roster.json \
-  <raw-dir> [--out-dir <results-dir>] [--overwrite]
-```
-
-Run the Stage 2b compile, SASS audit, probe sweep, and summary generation in one command (Python 3.10+ stdlib only):
-
-```bash
-python3 -B experiments/level2-sm120/e04-validation/native/probes/run_stage2_probes.py \
-  --out-dir <results-dir> --cuda-home /usr/local/cuda \
-  [--only all|clock|smem|shuffle|alu|mixed|l1d|tma] \
-  [--build-only | --skip-build | --skip-run] [--overwrite]
+python3 -B "$probes/run_stage2_probes.py" --out-dir "$RUN/stage2" --cuda-home "$CUDA_HOME"
 ```
 
 ## Outputs

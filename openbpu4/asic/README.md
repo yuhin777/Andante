@@ -18,13 +18,15 @@ trusted prebuilt FPU and its SHA-256 as described below.
 
 The [Modified NeuroSim adapter](neurosim/) pins upstream sources by commit and
 SHA-256 in [source.json](neurosim/source.json). Use an offline copy of the
-listed NeuroSIM directory or replace `--source "$NEUROSIM"` with `--download`.
+listed NeuroSIM directory as `NEUROSIM` or replace `--source "$NEUROSIM"`
+with `--download`. Set `VORTEX_SOURCE` to a local Vortex clone if available.
 The adapter verifies every source before patching and compiling a temporary
 copy with a C++17 compiler. Keep the upstream license and notices with the
 materials. Run new PPA studies in the designated ASIC environment.
 
 ```sh
 asic="$PWD/openbpu4/asic"
+JOBS=$(mktemp -d)
 python3 -B -m unittest discover -s "$asic" -v
 python3 -B "$asic/memory.py" "$JOBS/models" --source "$NEUROSIM"
 for arm in native andante; do
@@ -35,8 +37,8 @@ done
 python3 -B "$asic/flow.py" stage "$JOBS/barrier" barrier shared --period-ps 2000
 ```
 
-Set `JOBS` to the parent directory of the run above. Set `VORTEX_SOURCE` to a
-local Vortex clone if available. To reuse a prepared arithmetic unit, pass
+For a retained campaign replace the scratch `JOBS` directory with a fresh
+absolute archive path. To reuse a prepared arithmetic unit, pass
 `--fpu PATH --fpu-sha256 EXPECTED` with the digest from the trusted preparation.
 Compare the staged source and FPU hashes across both arms. A change in the
 sampling fragments removed by [bind.py](bind.py) requires a binding review.
@@ -91,15 +93,15 @@ directory. Use a fresh destination for each trial. The command keeps the
 baseline intact and runs STA again at the **same staged period**.
 
 ```sh
-python3 -B flow.py close ../selected
+python3 -B flow.py close "$PWD-closed"
 ```
 
 To schedule graph work and memory-intensive STA separately, use these two
 commands in place of the command above.
 
 ```sh
-python3 -B flow.py close ../selected --prepare-only
-(cd ../selected && python3 -B flow.py check-closure)
+python3 -B flow.py close "$PWD-closed" --prepare-only
+(cd "$PWD-closed" && python3 -B flow.py check-closure)
 ```
 
 - `sta` seals the mapping summary and timing evidence in `reports/sta.json`.
@@ -209,7 +211,8 @@ with OSDI support at `./ngspice` and BSIM-CMG 107 at `./bsimcmg.osdi`.
 model selection without refitting device parameters. Preserve tool hashes,
 model versions, solver options and input vectors. Keep Python assertions on.
 Run the following commands in the corresponding job directories with the
-absolute `asic` path above and the reserved CPU count `N`.
+absolute `asic` path above and the reserved CPU count `N`. The drivers reject
+existing campaign ledgers and case directories to protect earlier evidence.
 
 - Run `python3 -B "$asic/spice/cards.py"` for DC and FO4 sanity.
 - Create `reports/` and run `python3 -B "$asic/column/suite.py" "$N"` for

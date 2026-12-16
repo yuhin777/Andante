@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-out=${OB4_BUILD:-"$PWD/build/openbpu4-k32"}
+out=${OB4_BUILD:-"$PWD/build/openbpu4"}
 if (( $# > 1 )); then
     echo "Usage: native.sh [K32_VECTORS.txt]" >&2
     exit 2

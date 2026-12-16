@@ -5,6 +5,7 @@ import hashlib
 import json
 import platform
 from pathlib import Path
+import subprocess
 import sys
 
 import pynvml
@@ -69,17 +70,28 @@ def measure(graph, marks, device, summarize, warm_graph):
 @torch.inference_mode()
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--e1", type=Path, required=True, help="Pinned E1 e01-full-batch driver directory")
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--profile", action="store_true", help="Profile one plain sparse replay against saved hashes")
     args = p.parse_args()
-    sys.path.insert(0, str(args.e1.resolve()))
+    root = Path(__file__).resolve().parents[5]
+    sys.path[:0] = [str(root / "sm120/kernels/csa"),
+                    str(root / "experiments/level1-rtx5090/shared-baseline")]
     from batch import Batch, digest, map_batch
-    from reference import count_ids, metadata
+    from reference import count_ids, metadata, nvml_device
     from run import summarize, warm_graph
 
-    env = metadata()
+    # Preserve the registered 5080 manifest schema and driver query.
+    full = metadata()
+    if "5080" not in full["gpu"]:
+        raise ValueError(f"expected RTX 5080 SM120, found {full['gpu']}")
+    fields = ("flashinfer_revision", "verified_sources", "flashinfer_path", "gpu",
+              "sms", "sm", "torch", "cuda", "triton", "python")
+    env = {key: full[key] for key in fields}
+    env["driver"] = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+        text=True,
+    ).strip()
     torch.backends.cuda.matmul.allow_tf32 = False
     if sys.byteorder != "little":
         raise ValueError("The capture ABI uses little-endian tensors")
@@ -161,7 +173,7 @@ def main():
 
     pynvml.nvmlInit()
     try:
-        device = pynvml.nvmlDeviceGetHandleByIndex(0)
+        _, _, device = nvml_device(0)
         plain = measure(graph, [], device, summarize, warm_graph)
         marked, events = capture_graph(True)
         marked_timing = measure(marked, events, device, summarize, warm_graph)

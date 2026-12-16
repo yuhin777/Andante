@@ -132,16 +132,15 @@ crossing 1 as unresolved. Label SRAM-CIM performance as a projection.
 ## Assemble and verify
 
 Run in the task checkout. Use an absolute scratch path `RUN` outside
-the source tree. `MAIN` contains the local main-checkout archives.
+the source tree. [Download the pinned SGLang module](README.md#prepare-the-sources) into `RUN`.
 Use the [pinned GPU environment](README.md#gpu-environment). Keep
 Python assertions enabled and use `-B` to avoid writing into the bundle.
 
 ```sh
 e=experiments/level2-sm120/e05-operator/prefill
 native="$e/native"
-driver="$MAIN/experiments/level1-rtx5090/e01-full-batch/results/20261210-rtx5090-prefill-index-sweep/driver"
 python3 -B -E -S -m unittest discover -s "$native"
-python3 -B "$native/suite.py" stage --driver "$driver" --bundle "$RUN/bundle"
+python3 -B "$native/suite.py" stage --sglang "$RUN/triton_sparse_mla_prefill.py" --bundle "$RUN/bundle"
 b="$RUN/bundle"
 python3 -B "$b/suite.py" run --output "$RUN/plan" --phase pilot --plan --uuid PLAN
 ```
@@ -229,9 +228,15 @@ python -u -B "$b/suite.py" run --output "$o" --phase confirm --uuid "$EXPECTED_U
   --selection "$o/selection.json"
 (cd "$o" && sha256sum -c pilot.sha256)
 python -B "$b/evaluate.py" --root "$o" --phase confirm --selection "$o/selection.json" \
-  --out "$o/confirmation.json"
+  --out "$o/confirmation.json" --export-services
 nvidia-smi -i "$EXPECTED_UUID" -q > "$o/board-end.txt"
 ```
+
+For E7, `--export-services` writes `scored/by-input.csv` inside `o` after
+revalidating the pilot and all 45 held-out cells. This option requires a
+common batch above one at every length. For a B=1 selection retain the
+confirmation report alone. Keep the table, `confirm/` tree and
+[board calibration](../README.md) together when relocating the run.
 
 Stop on the first invalid phase. Preserve partial artifacts and the reason.
 Verify the retrieved archive and its SHA-256 inventory before release.

@@ -26,11 +26,14 @@ src="$PWD/experiments/level3-rtl/e13-ppa/replay"
 mkdir -p "$RUN"
 git rev-parse 'openbpu4/c12^{commit}'
 python3.11 -B "$src/prepare_maps.py" "$RUN/maps" "$FPU" "$FPU_SHA" "$BANKS"
+(cd "$RUN/maps" && python3.11 -B map_pair.py --verify)
 ```
 
 The adapter reads only the tagged scorer, uses the current synchronous SRAM
 interfaces and keeps the two original K stages. Staging checks that only
 the bound scorer and provenance differ. It leaves the checkout untouched.
+The paired verifier selects the Folded projection in each staged job.
+A direct `flow.py verify` expects the production engine profile instead.
 Submit `maps/` as the working directory and execute `python3 -B map_pair.py`,
 retaining `evidence/`. Alternatively use the already mapped pair with exactly
 these projections and matching RTL, technology and buffer policy. Set `MAPS`
@@ -39,17 +42,24 @@ to that evidence directory. Each arm must provide `netlist.v.gz` and its
 
 ## Generate inputs and run
 
-Follow the [trace recipe](trace/README.md) for prerequisites. Omit the E13
-argument and the three archived-input cases if only the deterministic
-smoke and idle controls are needed. Price long cases in individual jobs
-to bound scratch space. Use `--seeds 0 1` on a short control to test sensitivity
-to initial flop and bank values. The reset sequence is unchanged.
+Follow the [trace recipe](trace/README.md) for prerequisites. The deterministic
+smoke and idle controls run without historical E12 or E13 captures.
+Use `--seeds 0 1` on a short control to test sensitivity to initial flop and
+bank values. The reset sequence is unchanged.
 
 ```sh
-"$src/trace/run.sh" "$FPU" "$RUN/traces" "$E13_RESULTS"
+"$src/trace/run.sh" "$FPU" "$RUN/traces"
 python3.11 -B "$src/idle.py" "$RUN/traces"
 python3.11 -B "$src/stage.py" "$MAPS" "$RUN/traces" "$RUN/replay" \
     --cases tiny merge idle --seeds 0 1
+```
+
+For a run with the archived input panel, set `E13_RESULTS` to the local
+E13 results directory containing the D32 manifest. Add `"$E13_RESULTS"`
+as the third argument to `trace/run.sh` in the command above before
+generating traces. Price long cases in individual jobs to bound scratch space.
+
+```sh
 python3.11 -B "$src/stage.py" "$MAPS" "$RUN/traces" "$RUN/tile" \
     --cases full-csa
 ```

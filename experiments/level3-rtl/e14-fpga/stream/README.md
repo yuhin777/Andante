@@ -2,7 +2,7 @@
 
 This experiment reuses the [E12 stream generators and numerical contracts](../../e12-kernel-performance/stream/)
 and the [production XRT transport](../../../../openbpu4/fpga/host/host.cpp).
-The host overlay runs the same IRAM images on two qualified builds of the
+The production stream mode runs the same IRAM images on two qualified builds of the
 dual-core processor. It changes no RTL. Test the three initial shapes for
 correctness and use only six independent requests for the long streams.
 
@@ -44,7 +44,7 @@ OB4_BOARD=1 OB4_BOARD_JOBS=4 bash "$st/$family/build.sh" \
 python3 -B "$st/audit.py" "$out/input" "$n" full >"$out/images.json"
 (cd "$out/input" && find . -type f -print0 | sort -z | xargs -0 sha256sum) >"$out/inputs.sha256"
 python3 -B "$u/fixtures.py" "$out/input" "$profile" >"$out/fixture.json"
-bash "$u/build.sh" "$family" "$out/input" "$out/xrt"
+openbpu4/fpga/host/build.sh "$out/xrt" --stream "$family" "$out/input"
 python3 -B "$u/check.py"
 ```
 
@@ -58,38 +58,25 @@ expected full DDR image for both modes without opening a device during
 
 ## Run and qualify
 
-Follow the [E14 board admission checks](../README.md). Require a compatible
-shell, passing post-route and DFX checks, readback of the generated CU
-clock, calibrated DDR, explicit reservation checks and an idle board before
-each load. Use the same device, bank, platform and real clock on both arms.
-The advisory lock and XRT checks cannot establish authorization or exclude
-all other users. Do not reset a shared board. Run one arm at a time.
-
-For each qualified XCLBIN prepare an `image.json` from the verified reports
-and metadata with `verified` true, `arm` equal to `native` or `andante`,
-integer `mhz` (40 or 25), `interface` (platform UUID), `bank` (0) and
-`uuid` (loaded image UUID). Use an existing shared lock file and a trusted SHA-256 manifest for the XCLBIN.
-Retain the route, bitstream and image hashes
-and the checks behind this record. Verify the XCLBIN hash immediately
-before each run. The reducer checks the binding but cannot certify a bitstream.
+Follow the [production reservation and platform checks](../../../../openbpu4/fpga/README.md#run-on-a-reserved-board).
+Set `BDF`, export `SHARED_LOCK` and point `OB4_BUILD` to the qualified
+build root. Keep the build-generated image records, route reports,
+CDC review and trusted hashes. Run one arm at a time on the same device.
+The reducer checks the binding but cannot certify a bitstream.
 
 ```bash
-# Set MODE to native on Native or mixed on Andante. Use the same out directory.
-# Use one mutually agreed lock file and the site admission checks on this device.
-r="$out/$MODE"
-mkdir "$r"
-exec 8<"$SHARED_LOCK"
-flock -n 8
-cp "$IMAGE_RECORD" "$r/image.json"
-cp "$out/inputs.sha256" "$out/images.json" "$r/"
-sha256sum "$out/xrt/board" "$out/xrt/host.cpp" >"$r/host.sha256"
-sha256sum --check "$IMAGE_HASH_FILE"
-(cd "$out/input" && sha256sum --quiet -c ../inputs.sha256)
-"$out/xrt/board" "$MODE" "$out/input" "$r/raw" "$BDF" "$XCLBIN" | tee "$r/board.log"
-(cd "$out/input" && sha256sum --quiet -c ../inputs.sha256)
-sha256sum "$r/raw/output.bin" >"$r/output.sha256"
-sha256sum --check "$r/host.sha256"
-flock -u 8
+for mode in native mixed; do
+    arm=native
+    if [[ $mode == mixed ]]; then arm=andante; fi
+    r="$out/$mode"
+    sha256sum "$out/xrt/board" openbpu4/fpga/host/host.cpp >"$out/$mode.host"
+    (cd "$out/input" && sha256sum --quiet -c ../inputs.sha256)
+    openbpu4/fpga/host/run.sh "$mode" "$out/xrt/board" "$out/input" "$r" "$BDF" "$OB4_BUILD/u250/$arm"
+    cp "$out/inputs.sha256" "$out/images.json" "$r/"
+    mv "$out/$mode.host" "$r/host.sha256"
+    sha256sum --check "$r/host.sha256"
+    (cd "$out/input" && sha256sum --quiet -c ../inputs.sha256)
+done
 ```
 
 The input data stays resident in a single address window between requests.

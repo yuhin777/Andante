@@ -128,7 +128,7 @@ def assemble(out, requests, slabs, smem):
     src = out / 'src'
     labels = ascii_uppercase[:requests]
     flags = ['-march=rv64imafd_zicsr', '-mabi=lp64d', '-mcmodel=medany', '-mno-relax',
-             '-nostdlib', '-nostartfiles', '-no-pie', '-static',
+             '-nostdlib', '-nostartfiles', '-fno-pie', '-no-pie', '-static',
              '-DCSA_K=2048', '-DWORKERS=2', '-I', out,
              '-include', out / 'layout.h', f'-DCSA_TOPK_12K={int(smem)}',
              f'-DCSA_SMEM_SCORES={int(smem)}', f'-DCSA_HIST4={int(smem)}',

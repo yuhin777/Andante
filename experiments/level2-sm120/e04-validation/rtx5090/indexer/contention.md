@@ -125,12 +125,11 @@ read and merge or forward. The replay records the uncompressed trace digest.
 Pass `--board FILE` to the same study command for [absolute forecasts](window.py).
 Use the `board` object in an archived E7 `services.json` or extract the same
 input from the frozen E4 calibration using the [E5 reader](../../../e05-operator/prefill/board.py).
-The latter needs the calibration directory and its referenced probe summary
-under `EXPERIMENTS`, the main checkout's experiments directory.
+Set `CALIBRATION` to the [frozen run directory](../../../e05-operator/prefill/README.md) with the referenced probe run beside it.
 
 ```bash
 python3 -B "$e4/../../../e05-operator/prefill/board.py" \
-    --experiments "$EXPERIMENTS" --out "$OUT/calibration.json"
+    --calibration "$CALIBRATION" --out "$OUT/calibration.json"
 python3 -B "$e4/study.py" "$OUT/contention" "$NATIVE" \
     --board "$OUT/calibration.json" uniform private > "$OUT/windows.json"
 ```

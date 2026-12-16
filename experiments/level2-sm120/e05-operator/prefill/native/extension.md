@@ -27,18 +27,16 @@ dynamic clock policy for all cells. Keep the raw files outside the checkout.
 If a second board or driver is involved, preserve its separate identity and
 record any matched control independently of the two new denominators.
 
-From the repository root, set `MAIN` to the checkout containing the E01
-driver, `RUN` to a fresh absolute directory and `EXPECTED_UUID` to the
-designated GPU UUID. Stage locally, then transfer the bundle and auditor
+From the repository root, set `RUN` to a fresh absolute directory and
+`EXPECTED_UUID` to the designated GPU UUID. [Download the pinned SGLang module](README.md#prepare-the-sources) into `RUN`. Stage locally, then transfer the bundle and auditor
 unchanged to the target. Use a fresh development directory on a changed
 board or bundle. Keep the pilot and its frozen report for later rechecking.
 
 ```bash
 set -euo pipefail
 native=experiments/level2-sm120/e05-operator/prefill/native
-driver="$MAIN/experiments/level1-rtx5090/e01-full-batch/results/20261210-rtx5090-prefill-index-sweep/driver"
 PYTHONPATH=. python3 -B -m unittest discover -s "$native" -v
-python3 -B "$native/suite.py" stage --driver "$driver" --bundle "$RUN/bundle"
+python3 -B "$native/suite.py" stage --sglang "$RUN/triton_sparse_mla_prefill.py" --bundle "$RUN/bundle"
 cp "$native/extension.py" "$RUN/"
 ```
 

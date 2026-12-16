@@ -34,7 +34,7 @@ sha256sum "$OB4_BUILD/VortexFPU.sv" >"$out/fpu.sha256"
 mapfile -t rtl <openbpu4/rtl/files.f
 sha256sum "${rtl[@]}" openbpu4/rtl/files.f \
     openbpu4/tools/{prepare-fpu.sh,vortex-fpu.patch} \
-    openbpu4/kernels/common/{*.S,*.inc,kernel.ld} openbpu4/kernels/csa/{*.S,*.h,*.sh} \
+    openbpu4/kernels/common/{*.S,*.inc,*.sh,kernel.ld} openbpu4/kernels/csa/{*.S,*.h,*.sh} \
     openbpu4/sim/{*.h,*.cpp,*.sh,*.sv,*.svh,*.py} \
     openbpu4/test/kernel/{*.py,reference/*.h} "$here"/{*.py,*.sh} \
     >"$out/source.sha256"

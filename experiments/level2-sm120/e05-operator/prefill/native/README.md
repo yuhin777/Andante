@@ -17,18 +17,21 @@ two-pool fixture and requests sink-inclusive base-2 LSE from FlashInfer.
 
 ## Prepare the sources
 
-Use a new scratch directory outside the checkout. Set `MAIN` to the local
-main checkout and `RUN` to that scratch directory. Run from the repository
-root. The five E01 driver files are an explicit local input. They are also
-available as the matching `pr56/e01_driver` source bundle when it includes
-`dsa_native.py`. Staging rejects incomplete or altered inputs. Preserve the
-staged directory with the run for reproduction without the original archive.
+From the repository root, set `RUN` to a new absolute scratch directory
+outside the checkout. The [DSA](../../../../../sm120/kernels/dsa/) and
+[CSA](../../../../../sm120/kernels/csa/) kernels ship in this tree. Retrieve
+the upstream SGLang module once. The staging tool checks its SHA-256 before
+writing the package and records all source hashes. Keep that package with
+the run. The campaign protocol uses the same download with `suite.py stage`.
 
 ```sh
+mkdir -p "$RUN"
+revision=371db3c1e15260ebc39ac9b74c71bf67fc28300d
+curl -fLsS "https://raw.githubusercontent.com/sgl-project/sglang/$revision/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_prefill.py" \
+  -o "$RUN/triton_sparse_mla_prefill.py"
 native=experiments/level2-sm120/e05-operator/prefill/native
-driver="$MAIN/experiments/level1-rtx5090/e01-full-batch/results/20261210-rtx5090-prefill-index-sweep/driver"
 python3 -B "$native/test_capture.py"
-python3 -B "$native/stage.py" --driver "$driver" --output "$RUN/package"
+python3 -B "$native/stage.py" --sglang "$RUN/triton_sparse_mla_prefill.py" --output "$RUN/package"
 ```
 
 ## GPU environment
