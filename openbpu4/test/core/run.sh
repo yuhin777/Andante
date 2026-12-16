@@ -77,7 +77,7 @@ unit() {
     bench "$tb/tb_router_parallel.sv" router-parallel "$feature"
     bench "$tb/tb_control.sv" control "$feature"
     bench "$tb/tb_cache.sv" cache "$feature"
-    if [[ $fold == 1 ]]; then bench "$tb/tb_l2_shared.sv" l2-shared; fi
+    bench "$tb/tb_l2_shared.sv" l2-shared "-GFold=1'b$fold"
     bench "$tb/tb_amo.sv" amo
     bench "$tb/tb_tensor.sv" tensor4 -GDOT_P=4
     bench "$tb/tb_tensor.sv" tensor2 -GDOT_P=2

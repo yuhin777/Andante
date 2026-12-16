@@ -1,6 +1,6 @@
-// Two-core differential test. Source credits are per core, not pooled.
+// Two-core differential test. Each core owns its source credits.
 // Requests stay asserted through their acceptance edge. Every reader drains.
-module tb_l2_shared;
+module tb_l2_shared #(parameter bit Fold = 1'b1);
   import openbpu4_pkg::*;
   localparam logic [57:0] Base = DdrBase[63:6];
   localparam logic [63:0] Device = 64'h2_4000_0000;
@@ -40,10 +40,10 @@ module tb_l2_shared;
   result_t o [2];
   for (genvar a = 0; a < 2; a++) begin : gen_arm
     openbpu4_l2_cache #(
-      .NUM_CORES(2), .L2_BYTES(131072), .ENABLE_FOLD(1'b1), .SHARE_LOOKUPS(a == 1)
+      .NUM_CORES(2), .L2_BYTES(131072), .ENABLE_FOLD(Fold), .SHARE_LOOKUPS(a == 1)
     ) dut (
       .abort_i(1'b0), .data_buffer_i(Device),
-      .tma_rd_rsp_ready('1), .l1d_rd_rsp_ready('1), .idx_rd_rsp_ready('1),
+      .tma_rd_rsp_ready('1), .l1d_rd_rsp_ready('1), .idx_rd_rsp_ready({2{Fold}}),
       .tma_rd_req_ready(o[a].s.t_ready), .tma_rd_rsp_valid(o[a].s.t_valid), .tma_rd_rsp(o[a].t),
       .l1d_rd_req_ready(o[a].s.l_ready), .l1d_rd_rsp_valid(o[a].s.l_valid), .l1d_rd_rsp(o[a].l),
       .idx_rd_req_ready(o[a].s.i_ready), .idx_rd_rsp_valid(o[a].s.i_valid), .idx_rd_rsp(o[a].i),
@@ -62,6 +62,12 @@ module tb_l2_shared;
       .m_axi_wlast(o[a].last), .m_axi_bready(o[a].s.b), .m_axi_bresp(2'b00), .*
     );
   end
+
+  // A functional comparison alone cannot detect a lost idle hold.
+  assert property (@(posedge clk) disable iff (!rst_n)
+      $past(rst_n) && !(|{tma_rd_req_valid, l1d_rd_req_valid, idx_rd_req_valid,
+                          l1d_wr_req_valid, fold_wr_valid})
+      |-> $stable(gen_arm[1].dut.probe_set)) else $fatal(1, "idle tag set changed");
 
   logic [1:0][7:0] t_busy;
   logic [1:0] l_busy, i_busy;
@@ -172,7 +178,6 @@ module tb_l2_shared;
     $fatal(1, "shared lookup test timeout");
   end
   initial begin
-    logic [3:0] first, second;
     rst_n = 0;
     launch_clear_i = 0;
     tma_rd_req_valid = 0;
@@ -195,7 +200,65 @@ module tb_l2_shared;
     m_axi_rdata = '0;
     repeat (2) tick();
     rst_n = 1;
+    if (Fold) check_folded();
+    else check_native();
+    $finish;
+  end
 
+  task automatic check_native;
+    // An idle input can change even when no read is offered.
+    tma(0, 513, 0);
+    drain();
+    l1d(0, 1);
+    drain();
+    l1d(1, 2);
+    drain();
+    tma_rd_req[0].line_addr = Base + 58'd20;
+    l1d_rd_req[1].line_addr = Base + 58'd30;
+    tick();
+
+    // All TMA tags are live. Both independent L1D hits can bypass
+    // the full miss table on consecutive edges.
+    for (int n = 0; n < 16; n++) begin
+      tma(n%2, 32+n, n/2);
+      tick();
+    end
+    tick();
+    assert (&pending);
+    l1d(0, 1);
+    l1d(1, 2);
+    repeat (2) begin
+      tick();
+      assert ($onehot(sampled.l_ready) && sampled.l_ready == o[0].s.l_valid);
+    end
+    drain();
+
+    // Wake the late write lookup on each core. Reuse the line on the
+    // first legal edge after the B response and check the byte strobes.
+    for (int c = 0; c < 2; c++) begin
+      l1d_wr_req[c] = {Base + 58'(c) + 58'd1, {64{8'h5a}}, 64'hff};
+      l1d_wr_req_valid[c] = 1;
+      tick();
+      assert (sampled.w_ready[c]);
+      m_axi_bid = o[0].awid;
+      m_axi_awready = 1;
+      m_axi_wready = 1;
+      tick();
+      assert (sampled.aw && sampled.w);
+      tma(c, c+1, 7);
+      m_axi_bvalid = 1;
+      tick();
+      assert (!sampled.t_ready[c]);
+      tick();
+      assert (sampled.t_ready[c] && o[0].s.t_valid[c]);
+      assert (o[0].t[c].data == {{7{Device + (64'(c) + 64'd1)*64'd64}}, {8{8'h5a}}});
+      drain();
+    end
+    $display("PASS tb_l2_shared Native idle reuse, full miss table and masked write hits");
+  endtask
+
+  task automatic check_folded;
+    logic [3:0] first, second;
     for (int c = 0; c < 2; c++) begin
       restart();
       // Install a different tag first. The next two lines have equal
@@ -363,6 +426,5 @@ module tb_l2_shared;
     assert (o[0].i[0].data == {{7{Device + 64'd4480}}, {8{8'h5a}}});
     drain();
     $display("PASS tb_l2_shared: idle reuse, 3+0, 3+1, 3+2, 3+3, 16 IDs, fill retries, split writes");
-    $finish;
-  end
+  endtask
 endmodule

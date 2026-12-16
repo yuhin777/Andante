@@ -192,7 +192,8 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
             addresses.append(row)
     tags = [b for b in banks if b["role"] == "l2_tag"]
     # Archived captures use one physical lookup per logical port.
-    require(len(tags) == 4, "L2 tag way coverage")
+    require(len(tags) == 4 and {(b["core"], b["bank"], b["word_bits"]) for b in tags}
+            == {(-1, way, 49) for way in range(4)}, "L2 tag way coverage")
     tag_ports = tags[0]["async_ports"]
     require(tag_ports in (5, 8 if enabled else 6) and all(b["async_ports"] == tag_ports for b in tags),
             "L2 tag probe coverage")
