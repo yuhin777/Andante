@@ -198,6 +198,47 @@ module tb_l2_shared;
 
     for (int c = 0; c < 2; c++) begin
       restart();
+      // Install a different tag first. The next two lines have equal
+      // upper tags, but occupy different ways in sets one and two.
+      idx(c, 513);
+      drain();
+      idx(c, 1);
+      drain();
+      // Keep the same tag and change only the set. Unqualified payloads
+      // can change during idle. On the next edge a lookup must use the
+      // new request even if the previous address also hits.
+      idx(c, 2);
+      drain();
+      for (int idle = 0; idle < 4; idle++) begin
+        tma_rd_req[c] = {Base + 58'd40 + 58'(idle), 3'd0};
+        l1d_rd_req[c] = {Base + 58'd50 + 58'(idle)};
+        idx_rd_req[c] = {Base + 58'd60 + 58'(idle), 3'd0};
+        tick();
+      end
+      assert (!(|{sampled.t_ready, sampled.l_ready, sampled.i_ready}));
+      idx(c, 1);
+      expect_idx(c, 1);
+      drain();
+
+      // Prime the rotation with an L1D hit. Reuse first the borrowed
+      // probe (3+0), then the fifth probe (3+2), in either direction.
+      for (int peer = 0; peer < 2; peer++) begin
+        for (int line = 2; line >= 1; line--) begin
+          l1d(c, 3-line);
+          drain();
+          tma(c, 31, 0);
+          l1d(c, 32);
+          idx(c, line);
+          if (peer == 1) begin
+            tma(1-c, 33, 0);
+            l1d(1-c, 34);
+          end
+          expect_idx(c, line);
+          drain();
+        end
+      end
+
+      restart();
       idx(c, 1);
       drain();
       // Seven outstanding TMA reads here, eight on the peer, plus its
@@ -321,7 +362,7 @@ module tb_l2_shared;
     assert (sampled.i_ready == 1 && o[0].s.i_valid[0]);
     assert (o[0].i[0].data == {{7{Device + 64'd4480}}, {8{8'h5a}}});
     drain();
-    $display("PASS tb_l2_shared: both 3+1 directions, 5/6 offers, 16 IDs, fill retries, split writes");
+    $display("PASS tb_l2_shared: idle reuse, 3+0, 3+1, 3+2, 3+3, 16 IDs, fill retries, split writes");
     $finish;
   end
 endmodule

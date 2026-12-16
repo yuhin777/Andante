@@ -155,6 +155,8 @@ module openbpu4_l2_cache
   } req_t;
   req_t requests [Ports];
   logic [Probes-1:0][57:0] probe_line;
+  set_t [Probes-1:0] probe_set;
+  logic [Probes-1:0][3:0] probe_valid;
   req_t grant;
   port_t arb_rr_q, grant_port;
   logic [Ports-1:0] eligible, has_miss, unblocked, can_join, late, late_eligible;
@@ -296,6 +298,7 @@ module openbpu4_l2_cache
   // readers can therefore test for hits even when the miss table is full.
   if (Shared) begin : gen_shared
     logic [1:0] two_reads;
+    logic [4:0] probe_used;
     for (genvar c = 0; c < 2; c++) begin : gen_pair
       localparam int Base = c * Stride;
       localparam int A = 2*c, B = A+1;
@@ -307,6 +310,10 @@ module openbpu4_l2_cache
         wire i = idx_rd_req_valid[c];
         wire pair = (t && l) || (i && (t || l));
         assign two_reads[c] = pair;
+        assign probe_used[A] = t || l || i;
+        // The second probe also serves a third reader on the other core.
+        assign probe_used[B] = pair || (tma_rd_req_valid[1-c] &&
+            l1d_rd_req_valid[1-c] && idx_rd_req_valid[1-c]);
         assign probe_line[A] = t ? tma_rd_req[c].line_addr :
                                l ? l1d_rd_req[c].line_addr : idx_rd_req[c].line_addr;
         assign probe_line[B] = t && l ? l1d_rd_req[c].line_addr :
@@ -317,6 +324,8 @@ module openbpu4_l2_cache
                                    t || l ? probe_hit[B] : probe_hit[A];
         assign late[Base+3] = fold_wr_valid[c] || (t && l && i && two_reads[1-c]);
       end else begin : gen_native
+        assign probe_used[A] = tma_rd_req_valid[c];
+        assign probe_used[B] = l1d_rd_req_valid[c];
         assign probe_line[A] = tma_rd_req[c].line_addr;
         assign probe_line[B] = l1d_rd_req[c].line_addr;
         assign early_hit[Base] = probe_hit[A];
@@ -324,17 +333,31 @@ module openbpu4_l2_cache
       end
     end
     assign probe_line[4] = requests[late_port].line;
+
+    // A live lookup always sees the current set, including the first use
+    // after reset or an idle interval. This path never drives eligibility
+    // for a late offer.
+    assign probe_used[4] = |late_eligible;
+    for (genvar p = 0; p < 5; p++) begin : gen_isolate
+      set_t saved_set_q;
+      always_ff @(posedge clk) begin
+        if (!rst_n) saved_set_q <= '0;
+        else if (probe_used[p]) saved_set_q <= set_t'(probe_line[p]);
+      end
+      assign probe_set[p] = probe_used[p] ? set_t'(probe_line[p]) : saved_set_q;
+    end
   end else begin : gen_independent
     assign late = '0;
     for (genvar p = 0; p < Ports; p++) begin : gen_read
       assign probe_line[p] = requests[p].line;
+      assign probe_set[p] = set_t'(requests[p].line);
       assign early_hit[p] = probe_hit[p];
     end
   end
 
   for (genvar p = 0; p < Probes; p++) begin : gen_probe
     for (genvar w = 0; w < 4; w++) begin : gen_match
-      assign probe_hit[p][w] = valid_q[set_t'(probe_line[p])][w] &&
+      assign probe_hit[p][w] = probe_valid[p][w] &&
         way_tag_rd[w][p] == probe_line[p][57:SetW];
     end
   end
@@ -482,28 +505,23 @@ module openbpu4_l2_cache
   assign retire_fold = ENABLE_FOLD && wr_fold_q[m_axi_bid];
   assign write_request = grant_fold ? fold_wr_req[grant.core] : l1d_wr_req[grant.core];
 
+  logic [3:0] tag_write;
+  openbpu4_l2_tags #(.Sets(Sets), .Probes(Probes)) tags (
+    .clk, .write_i(tag_write), .set_i(fill_set), .tag_i(miss_q[fill_id].line[57:SetW]),
+    .read_set_i(probe_set), .valid_i(valid_q), .valid_o(probe_valid), .tag_o(way_tag_rd)
+  );
+
   for (genvar w = 0; w < 4; w++) begin : gen_way
-    (* ram_style = "distributed" *) logic [57:SetW] tag_mem [0:Sets-1];
     (* ram_style = "block" *) logic [511:0] data_mem [0:Sets-1];
-    logic [Probes-1:0][57:SetW] tag_rd;
     logic [511:0] data_rdata_q;
     logic tag_we, way_install, way_wr_hit, data_re, data_we;
     set_t data_addr;
     logic [511:0] data_wdata;
     logic [63:0] data_wstrb;
 
-    always_comb begin
-      for (int p = 0; p < Probes; p++) begin
-        tag_rd[p] = tag_mem[set_t'(probe_line[p])];
-      end
-    end
-    assign way_tag_rd[w] = tag_rd;
-    assign way_rdata[w] = data_rdata_q;
-
     assign tag_we = install && (miss_q[fill_id].way == 2'(w));
-    always_ff @(posedge clk) begin
-      if (tag_we) tag_mem[fill_set] <= miss_q[fill_id].line[57:SetW];
-    end
+    assign tag_write[w] = tag_we;
+    assign way_rdata[w] = data_rdata_q;
 
     assign way_install = install && (miss_q[fill_id].way == 2'(w));
     assign way_wr_hit = wr_accept && hit_vec[grant_port][w];
@@ -800,4 +818,39 @@ module openbpu4_l2_cache
     end
   end
 `endif
+endmodule
+
+// Keep all tag and validity reads on a common address bus. Each way
+// still uses an independent distributed memory with one write port.
+module openbpu4_l2_tags #(
+  parameter int Sets = 512,
+  parameter int Probes = 5,
+  localparam int SetW = $clog2(Sets)
+) (
+  input  logic                              clk,
+  input  logic [3:0]                        write_i,
+  input  logic [SetW-1:0]                   set_i,
+  input  logic [57:SetW]                    tag_i,
+  input  logic [Probes-1:0][SetW-1:0]       read_set_i,
+  input  logic [Sets-1:0][3:0]              valid_i,
+  output logic [Probes-1:0][3:0]            valid_o,
+  output logic [3:0][Probes-1:0][57:SetW]   tag_o
+);
+  always_comb begin
+    for (int p = 0; p < Probes; p++) begin
+      valid_o[p] = valid_i[read_set_i[p]];
+    end
+  end
+  for (genvar w = 0; w < 4; w++) begin : gen_way
+    (* ram_style = "distributed" *) logic [57:SetW] tag_mem [0:Sets-1];
+
+    always_comb begin
+      for (int p = 0; p < Probes; p++) begin
+        tag_o[w][p] = tag_mem[read_set_i[p]];
+      end
+    end
+    always_ff @(posedge clk) begin
+      if (write_i[w]) tag_mem[set_i] <= tag_i;
+    end
+  end
 endmodule

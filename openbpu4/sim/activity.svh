@@ -118,7 +118,7 @@
   `ACT_ADDR(l2_payload, -1, 0, 4, `ACT_L2.wr_id)
   localparam int ActivityL2Ports = 5;
   for (genvar p = 0; p < ActivityL2Ports; ++p) begin : activity_ports
-    `ACT_ADDR(l2_tag, -1, p, 9, `ACT_L2.probe_line[p][8:0])
+    `ACT_ADDR(l2_tag, -1, p, 9, `ACT_L2.probe_set[p])
   end
   for (genvar w = 0; w < 4; ++w) begin : activity_l2_way
     `define ACT_WAY `ACT_L2.gen_way[w]
