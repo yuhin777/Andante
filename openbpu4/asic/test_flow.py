@@ -60,6 +60,11 @@ class Flow(unittest.TestCase):
             script = flow.mapping(dict(d, sources=["top.sv"]))
             self.assertIn("-G ATTENTION_ONLY=1", script)
             self.assertIn("abc -fast", script)
+        for arm in flow.ARMS:
+            params = flow.profile("l2", arm)["parameters"]
+            self.assertEqual(params["NUM_CORES"], 2)
+            self.assertEqual(params["SHARE_LOOKUPS"], 1)
+            self.assertEqual(params["ENABLE_FOLD"], flow.ARMS[arm])
         with self.assertRaises(ValueError):
             flow.profile("slice", "native")
 

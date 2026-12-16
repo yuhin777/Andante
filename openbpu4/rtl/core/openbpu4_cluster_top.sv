@@ -170,7 +170,8 @@ module openbpu4_cluster_top import openbpu4_pkg::*; #(
   end
 
   openbpu4_l2_cache #(
-    .NUM_CORES(NUM_CORES), .L2_BYTES(L2_BYTES), .ENABLE_FOLD(ENABLE_FOLD)
+    .NUM_CORES(NUM_CORES), .L2_BYTES(L2_BYTES), .ENABLE_FOLD(ENABLE_FOLD),
+    .SHARE_LOOKUPS(NUM_CORES == 2)
   ) u_l2_cache (
     .fold_wr_valid, .fold_wr_ready, .fold_wr_req, .fold_wr_retire,
     .idx_rd_req_valid, .idx_rd_req_ready, .idx_rd_req,

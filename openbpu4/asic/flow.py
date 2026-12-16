@@ -117,7 +117,7 @@ TARGETS = {
     "tensor": ("tensor", dict(**COMMON, DOT_P=2), dict(tmem=16)),
     "smem": ("smem_fabric", {}, dict(smem=32)),
     "l1d": ("l1d_cache", {}, dict(l1d=4)),
-    "l2": ("l2_cache", CACHE, dict(l2=4)),
+    "l2": ("l2_cache", dict(**CACHE, SHARE_LOOKUPS=1), dict(l2=4)),
     "engine": ("fold_engine", {}, PRIVATE),
     "score": ("fold_score", {}, dict(query=4, metadata=1)),
     "slice": ("fold_score_slice", {}, dict(query=1)),

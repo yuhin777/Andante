@@ -190,8 +190,14 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
             require(0 <= changes < total and changes <= toggles <= changes*int(row["bits"]),
                     "asynchronous address changes")
             addresses.append(row)
+    tags = [b for b in banks if b["role"] == "l2_tag"]
+    # Archived captures use one physical lookup per logical port.
+    require(len(tags) == 4, "L2 tag way coverage")
+    tag_ports = tags[0]["async_ports"]
+    require(tag_ports in (5, 8 if enabled else 6) and all(b["async_ports"] == tag_ports for b in tags),
+            "L2 tag probe coverage")
     expected_ports = {(-1, "l2_return", 0, 4), (-1, "l2_payload", 0, 4)}
-    expected_ports.update((-1, "l2_tag", p, 9) for p in range(8 if enabled else 6))
+    expected_ports.update((-1, "l2_tag", p, 9) for p in range(tag_ports))
     for c in (0, 1):
         expected_ports.update([(c, "xf_rs1", 0, rf[0]), (c, "xf_rs2", 1, rf[0]),
                                (c, "f_rs3", 2, rf[0]), (c, "l1_tag", 0, 6)])

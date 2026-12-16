@@ -88,8 +88,8 @@
                    CORE, `"ROLE`", PORT, WIDTH, changes, toggles); \
   end
 
-  // XRT uses four ways, 512 sets, and six native or eight Folded lookups.
-  // Every L2 tag way sees each logical read address. The write-payload RAM
+  // XRT uses four ways, 512 sets, and five shared tag probes.
+  // Every L2 tag way sees each probe address. The write-payload RAM
   // stores the full 512-bit data plus the 64-bit strobe at every allocation.
   `ACT_EVENT(samples, -1, 1'b1)
   `ACT_EVENT(run_cycles, -1, run_o)
@@ -116,9 +116,9 @@
   `ACT_BANK(l2_payload, -1, 0, 576, 1, 1'b0, `ACT_L2.wr_payload_we, 576)
   `ACT_ADDR(l2_return, -1, 0, 4, `ACT_L2.fill_id)
   `ACT_ADDR(l2_payload, -1, 0, 4, `ACT_L2.wr_id)
-  localparam int ActivityL2Ports = ENABLE_FOLD ? 8 : 6;
+  localparam int ActivityL2Ports = 5;
   for (genvar p = 0; p < ActivityL2Ports; ++p) begin : activity_ports
-    `ACT_ADDR(l2_tag, -1, p, 9, `ACT_L2.port_idx[p])
+    `ACT_ADDR(l2_tag, -1, p, 9, `ACT_L2.probe_line[p][8:0])
   end
   for (genvar w = 0; w < 4; ++w) begin : activity_l2_way
     `define ACT_WAY `ACT_L2.gen_way[w]

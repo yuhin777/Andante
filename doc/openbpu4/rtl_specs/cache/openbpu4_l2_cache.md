@@ -2,7 +2,7 @@
 
 ## Description
 
-Native has three clients per core. Folded adds a fourth lookup position for its index traffic. Both use the same banks, MSHRs and external service.
+Native has three request positions per core. Folded adds a fourth position for index traffic. Both use the same banks, MSHRs and external service. In the two-core cluster, Native and Folded each use five physical tag probes. The general L2 interface retains independent probes by default.
 
 A folded grant selects the entire line, data and byte strobes before both the hit update and write FIFO. Each live write slot records the winning core and one folded-source bit. Native fence counts include only native slots. On successful B, use the saved source and core at BID to send exactly one retirement pulse. During abort the tracker still drains but suppresses local retirements. A newly freed BID can be allocated on the next edge. A folded write grant also invalidates every core's LR reservation. A new consumer starts only after successful cluster publication.
 
@@ -74,6 +74,20 @@ All packed bus types order fields high-to-low:
 | `l1d_l2_rd_req_t` | `line_addr` | `58` | `58` |
 | `l1d_l2_rd_rsp_t` | `data`, `err` | `512`, `1` | `513` |
 | `l1d_l2_wr_req_t` | `line_addr`, `wdata`, `wstrb` | `58`, `512`, `64` | `634` |
+
+### Shared tag probes in the two-core cluster
+
+The cluster sets `SHARE_LOOKUPS` for two cores. Each request retains its round-robin position, its own line hazard checks and the original source and tag. Sharing the asynchronous tag array leaves the response queues and data SRAM ports unchanged.
+
+- Per core, two probes look up the first two reads offered in TMA, L1D, IDX order. This order assigns probes only. When one core offers three reads and the other offers at most one, the third read uses the spare probe on the other core.
+- The fifth probe serves writes and any IDX reads left over. Writes can qualify before checking for a hit because both write hits and write misses need the same free tracker slot and hazard checks. A write hit updates the data bank on the grant edge.
+- A preliminary arbitration among the fifth probe's candidates uses the same rotation as the final arbitration. If an early read wins instead, discard that probe's result. Advance the cursor only after a real grant. The preliminary result never blocks an unrelated eligible request.
+
+Each core has eight TMA burst tags, one L1D refill and one outstanding Folded fetch. An offered read needs an unused credit. Each live MSHR still owns at least one outstanding credit, even for pending fanout. Five or more read offers therefore imply at most fifteen live misses across both cores. With sixteen live misses, every read offer has an early probe and a hit can still bypass a blocked miss.
+
+An overflow read can qualify without its tag because responses are always accepted in this cluster. A returned live miss takes fill priority. On request edges a matching live miss has yet to install, so it cannot also hit. Check the per-core secondary slot in that case. With no match, either a hit can enqueue or a primary miss can allocate. All reads still check for pending writes. The fifth probe determines the actual hit, way and operation for the winning request.
+
+Use independent probes for clients with arbitrary response backpressure or a higher read credit bound. Maintain the run and drain contract during reset and abort. The [differential bench](../../../../openbpu4/test/core/tb_l2_shared.sv) compares shared and independent arbitration at full occupancy and across fill and retirement edges.
 
 <a id="mshr-coalescing"></a>
 

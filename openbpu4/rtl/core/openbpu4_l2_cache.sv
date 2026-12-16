@@ -4,7 +4,9 @@ module openbpu4_l2_cache
 #(
   parameter int NUM_CORES = 4,
   parameter int L2_BYTES  = 262144,
-  parameter bit ENABLE_FOLD = 1'b0
+  parameter bit ENABLE_FOLD = 1'b0,
+  // Only for the two-core cluster with its bounded, always-ready readers.
+  parameter bit SHARE_LOOKUPS = 1'b0
 ) (
   input  logic                          clk,
   input  logic                          rst_n,
@@ -82,6 +84,8 @@ module openbpu4_l2_cache
   localparam int Stride = ENABLE_FOLD ? 4 : 3;
   localparam int Ports = NUM_CORES * Stride;
   localparam logic [1:0] SrcL1d = 2'd0, SrcTma = 2'd1, SrcIdx = 2'd2;
+  localparam bit Shared = SHARE_LOOKUPS && NUM_CORES == 2;
+  localparam int Probes = Shared ? 5 : Ports;
   localparam int PortW = $clog2(Ports);
   typedef logic [SetW-1:0] set_t;
   typedef logic [CoreW-1:0] core_t;
@@ -102,7 +106,7 @@ module openbpu4_l2_cache
 
   logic [Sets-1:0][3:0] valid_q;
   logic [Sets-1:0][2:0] plru_q;
-  logic [3:0][Ports-1:0][57:SetW] way_tag_rd;
+  logic [3:0][Probes-1:0][57:SetW] way_tag_rd;
   logic [3:0][511:0] way_rdata;
 
   // Separate control from the unreset payload memories. An installed line
@@ -150,10 +154,13 @@ module openbpu4_l2_cache
     logic [57:0] line;
   } req_t;
   req_t requests [Ports];
-  set_t [Ports-1:0] port_idx;
+  logic [Probes-1:0][57:0] probe_line;
   req_t grant;
   port_t arb_rr_q, grant_port;
-  logic [Ports-1:0] eligible, has_miss;
+  logic [Ports-1:0] eligible, has_miss, unblocked, can_join, late, late_eligible;
+  logic [Probes-1:0][3:0] probe_hit;
+  logic [Ports-1:0][3:0] early_hit;
+  port_t late_port;
   logic [Ports-1:0][3:0] hit_vec;
   id_t [Ports-1:0] match_id;
   logic enabled, accept, wr_accept, read_hit, alloc, join_miss;
@@ -254,23 +261,12 @@ module openbpu4_l2_cache
       assign fold_wr_ready[c] = 1'b0;
     end
   end
-  for (genvar p = 0; p < Ports; p++) begin : gen_index
-    assign port_idx[p] = set_t'(requests[p].line);
-  end
-
   always_comb begin
     for (int p = 0; p < Ports; p++) begin
       logic hazard;
-      set_t idx;
-      core_t core;
-      idx = port_idx[p];
-      core = requests[p].core;
       hazard = 1'b0;
       has_miss[p] = 1'b0;
       match_id[p] = '0;
-      for (int w = 0; w < 4; w++) begin
-        hit_vec[p][w] = valid_q[idx][w] && way_tag_rd[w][p] == requests[p].line[57:SetW];
-      end
       for (int i = 0; i < 16; i++) begin
         if (wr_live_q[i] && wr_line_q[i] == requests[p].line) hazard = 1'b1;
         if (live_q[i] && miss_q[i].line == requests[p].line) begin
@@ -278,27 +274,105 @@ module openbpu4_l2_cache
           match_id[p] = id_t'(i);
         end
       end
-      eligible[p] = requests[p].present && !hazard;
-      if (requests[p].write) begin
-        eligible[p] &= !has_miss[p] && !(&wr_live_q);
-      end else if (|hit_vec[p]) begin
-        eligible[p] &= has_space(requests[p].dest, core);
-      end else if (has_miss[p]) begin
-        eligible[p] &= !returned_q[match_id[p]] && !secondary_q[match_id[p]][core];
-      end else begin
-        eligible[p] &= !(&live_q);
-      end
+      unblocked[p] = requests[p].present && !hazard;
+      can_join[p] = !returned_q[match_id[p]] && !secondary_q[match_id[p]][requests[p].core];
     end
   end
 
-  always_comb begin
-    grant_port = '0;
+  function automatic port_t first_port(input logic [Ports-1:0] candidates);
+    port_t choice;
+    choice = '0;
     for (int i = Ports - 1; i >= 0; i--) begin
       int p;
       p = int'(arb_rr_q) + i;
       if (p >= Ports) p = p - Ports;
-      if (eligible[p]) grant_port = port_t'(p);
+      if (candidates[p]) choice = port_t'(p);
     end
+    return choice;
+  endfunction
+
+  // Give each core two early read probes. The second also covers the
+  // other core's third read when it would otherwise be idle. All four
+  // readers can therefore test for hits even when the miss table is full.
+  if (Shared) begin : gen_shared
+    logic [1:0] two_reads;
+    for (genvar c = 0; c < 2; c++) begin : gen_pair
+      localparam int Base = c * Stride;
+      localparam int A = 2*c, B = A+1;
+      assign late[Base+:3] = 3'b100;
+      assign early_hit[Base+2] = '0;
+      if (ENABLE_FOLD) begin : gen_read
+        wire t = tma_rd_req_valid[c];
+        wire l = l1d_rd_req_valid[c];
+        wire i = idx_rd_req_valid[c];
+        wire pair = (t && l) || (i && (t || l));
+        assign two_reads[c] = pair;
+        assign probe_line[A] = t ? tma_rd_req[c].line_addr :
+                               l ? l1d_rd_req[c].line_addr : idx_rd_req[c].line_addr;
+        assign probe_line[B] = t && l ? l1d_rd_req[c].line_addr :
+                               pair ? idx_rd_req[c].line_addr : idx_rd_req[1-c].line_addr;
+        assign early_hit[Base] = probe_hit[A];
+        assign early_hit[Base+1] = t ? probe_hit[B] : probe_hit[A];
+        assign early_hit[Base+3] = t && l ? probe_hit[2*(1-c)+1] :
+                                   t || l ? probe_hit[B] : probe_hit[A];
+        assign late[Base+3] = fold_wr_valid[c] || (t && l && i && two_reads[1-c]);
+      end else begin : gen_native
+        assign probe_line[A] = tma_rd_req[c].line_addr;
+        assign probe_line[B] = l1d_rd_req[c].line_addr;
+        assign early_hit[Base] = probe_hit[A];
+        assign early_hit[Base+1] = probe_hit[B];
+      end
+    end
+    assign probe_line[4] = requests[late_port].line;
+  end else begin : gen_independent
+    assign late = '0;
+    for (genvar p = 0; p < Ports; p++) begin : gen_read
+      assign probe_line[p] = requests[p].line;
+      assign early_hit[p] = probe_hit[p];
+    end
+  end
+
+  for (genvar p = 0; p < Probes; p++) begin : gen_probe
+    for (genvar w = 0; w < 4; w++) begin : gen_match
+      assign probe_hit[p][w] = valid_q[set_t'(probe_line[p])][w] &&
+        way_tag_rd[w][p] == probe_line[p][57:SetW];
+    end
+  end
+
+  // Writes qualify without a hit test. An overflow read implies at least
+  // five read offers out of twenty credits, leaving at most 15 live MSHRs.
+  // With ready consumers, a returned miss forces fill, so on request edges
+  // a matching miss is uninstalled and only its secondary slot matters.
+  // Use the same rotation twice. Only the earliest eligible late request
+  // can win against the early reads, and only it needs the fifth lookup.
+  always_comb begin
+    for (int p = 0; p < Ports; p++) begin
+      eligible[p] = unblocked[p];
+      if (late[p]) begin
+        eligible[p] = late_eligible[p];
+      end else if (requests[p].write) begin
+        eligible[p] &= !has_miss[p] && !(&wr_live_q);
+      end else if (|early_hit[p]) begin
+        eligible[p] &= has_space(requests[p].dest, requests[p].core);
+      end else begin
+        eligible[p] &= has_miss[p] ? can_join[p] : !(&live_q);
+      end
+    end
+  end
+  always_comb begin
+    for (int p = 0; p < Ports; p++) begin
+      late_eligible[p] = late[p] && unblocked[p] &&
+        (requests[p].write ? (!has_miss[p] && !(&wr_live_q)) : (!has_miss[p] || can_join[p]));
+    end
+  end
+  assign late_port = first_port(late_eligible);
+  for (genvar p = 0; p < Ports; p++) begin : gen_hits
+    if (Shared) assign hit_vec[p] = late[p] ? probe_hit[4] : early_hit[p];
+    else assign hit_vec[p] = early_hit[p];
+  end
+
+  always_comb begin
+    grant_port = first_port(eligible);
     grant = requests[grant_port];
     index = set_t'(grant.line);
     way = victim(valid_q[index], plru_q[index]);
@@ -411,7 +485,7 @@ module openbpu4_l2_cache
   for (genvar w = 0; w < 4; w++) begin : gen_way
     (* ram_style = "distributed" *) logic [57:SetW] tag_mem [0:Sets-1];
     (* ram_style = "block" *) logic [511:0] data_mem [0:Sets-1];
-    logic [Ports-1:0][57:SetW] tag_rd;
+    logic [Probes-1:0][57:SetW] tag_rd;
     logic [511:0] data_rdata_q;
     logic tag_we, way_install, way_wr_hit, data_re, data_we;
     set_t data_addr;
@@ -419,8 +493,8 @@ module openbpu4_l2_cache
     logic [63:0] data_wstrb;
 
     always_comb begin
-      for (int p = 0; p < Ports; p++) begin
-        tag_rd[p] = tag_mem[port_idx[p]];
+      for (int p = 0; p < Probes; p++) begin
+        tag_rd[p] = tag_mem[set_t'(probe_line[p])];
       end
     end
     assign way_tag_rd[w] = tag_rd;
@@ -692,6 +766,14 @@ module openbpu4_l2_cache
       launch_clear_i |=> valid_q == '0 && l2_hit_cnt_o == 0 && l2_miss_cnt_o == 0);
   always_ff @(posedge clk) begin
     if (rst_n) begin
+      if (Shared && enabled && !fill) begin
+        if (accept && late[grant_port]) assert (grant_port == late_port);
+        if (ENABLE_FOLD) begin
+          assert (&tma_rd_rsp_ready && &idx_rd_rsp_ready && &l1d_rd_rsp_ready);
+          assert ($countones({live_q, tma_rd_req_valid, idx_rd_req_valid, l1d_rd_req_valid}) <= 20);
+          assert (!(|(live_q & returned_q)));
+        end
+      end
       if (accept) assert ($onehot0(hit_vec[grant_port]));
       if (m_axi_rvalid) assert (live_q[m_axi_rid] && ar_sent_q[m_axi_rid] &&
                                !returned_q[m_axi_rid] && m_axi_rlast);
