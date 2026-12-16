@@ -1,22 +1,21 @@
 # OpenBPU4 V2 attention build
 
 The [selected workloads](../workloads.md) define the arithmetic. The
-[E12 protocol](folded/experiments.md) selects which cases have
-complete RTL kernels. This document binds those kernels to a smaller shared
-core. A build with `ATTENTION_ONLY=1` changes the eight-warp reference
-configuration on **both** arms. Keep that distinction in every comparison
-with T4. No new runtime discovery bit is implied.
+[E12 protocol](folded/experiments.md) distinguishes two-request diagnostics
+from independent request streams. Both arms use `ATTENTION_ONLY=1` with
+four physical warp contexts. The wider eight-warp configuration exercises
+the generic ISA in directed tests.
 
 Use two cores, eight lanes per warp, one CTA per core, `DOT_P=2`, 32 KiB
 instruction memory, 64 KiB each of SMEM and TMEM per core, and 128 KiB
 shared L2. Enable K32, Direct Fetch and Vector together and enable Folded only for Andante. Link one identical Main section
-for all five consumer images within a case and schedule. Keep both kernels
+across the consumer images within a case and schedule. Keep both kernels
 on the same instruction, memory and timing interfaces.
 
 ## Work and coverage
 
 For suffix row r of R, let n = L − R + r + 1. H is the number of D128
-index heads. The attention head count is separate. Every E12 pair has two
+index heads. The attention head count is separate. The paired fixtures below use two
 independent requests with R=4. No shortened list, supplied winner or
 precomputed physical address replaces charged work.
 
@@ -32,28 +31,30 @@ offers reference, exp8, map, overlap and combined schedules. The
 [dots3 build](../../openbpu4/kernels/dots3/assemble.sh)
 uses its own reference schedule.
 
-Preserve the following algorithmic cases independently of the E12 fast
-fixtures. The [historical matrix](folded/experiments.md#workload-matrix)
-covers all five shared indexers at R=16 and L of 8, 16 and 32 Ki. Its
-consumer replay covers CSA. The other full consumers still require ports
-and independent qualification. A.X-K2 and full dots3 remain SM120
-extensions. Neither a decoded instruction inventory nor a CPU screen
-qualifies those consumers for V2.
+The [E12 stream drivers](../../experiments/level3-rtl/e12-kernel-performance/stream/)
+and [E14 board fixtures](../../experiments/level3-rtl/e14-fpga/stream/)
+exercise seven prepared-input profiles. Each request keeps R=4 and
+all Indexer heads. Report the actual number of active Main heads separately.
+A partial-head replay covers only those outputs. The fixtures start after
+projection and input preparation. Use the family-specific arithmetic for
+[FP8](../../experiments/level3-rtl/e12-kernel-performance/stream/fp8/) and
+[BF16](../../experiments/level3-rtl/e12-kernel-performance/stream/token/).
 
-| Profile | H, k, valid index prefix length V | Required downstream behavior |
-| --- | --- | --- |
-| GLM | 32, 512, floor(n/4) | Expand each group to four tokens. Append n mod 4 tail tokens even at V=0. Keep FP8 latent KV and BF16 output |
-| ERNIE | 64, 2,048, max(0,n−128) | Append the last min(128,n) tokens once, include the sink and use BF16 attention |
-| Kimi | 32, 2,048, n | Include the current token among candidates. Share one list across 96 BF16 attention heads |
-| Mistral | 32, 2,048, n | Keep full-index preparation, query scaling, RoPE and FP8 latent KV |
-| DeepSeek CSA | 64, 512, min(prepared entries,floor(n/4)) | Separate local and compressed address spaces, one vector per selected ID, sink and LSE |
-| A.X-K2 and dots3 | 64, 2,048, n | Keep their distinct preparation and FP8 versus BF16 KV. Only the dots3 diagnostic above has a V2 Main |
+| Profile | Index H | Full Main heads | k | Valid prefix V | Consumer |
+| --- | ---: | ---: | ---: | --- | --- |
+| DeepSeek CSA | 64 | 64 | 512 | `min(prepared entries, floor(n/4))` | Separate local and compressed pools, one vector per selected ID, sink and LSE |
+| GLM | 32 | 64 | 512 | `floor(n/4)` | Expand each group to four tokens. Append `n mod 4` tail tokens even at V=0. Use FP8 latent KV |
+| ERNIE | 64 | 64 | 2,048 | `max(0,n−128)` | Append the last `min(128,n)` tokens once, include the sink and use BF16 attention |
+| Kimi | 32 | 96 | 2,048 | `n` | Include the current token among candidates. Share one list across all BF16 attention heads |
+| Mistral | 32 | 64 | 2,048 | `n` | Full-index layer with FP8 latent KV |
+| dots3 | 64 | 128 | 2,048 | `n` | Non-sliding layer with BF16 latent KV |
+| A.X-K2 | 64 | 64 | 2,048 | `n` | Full token list with FP8 latent KV |
 
 Do not hardwire one head count, k, page permutation, input range or tile
 count into the shared scorer. Preserve the [Folded interface](folded/supported_instructions.md)
 including one to 1,024 rows, odd last tiles and zero bounds. A live V can
 reach 131,072 for k=512 or 524,288 for k=2,048. Preserve partial groups and
-aligned, padded storage. The finite E12 Main loops consume complete tiles.
+aligned, padded storage. The paired CSA and dots3 diagnostics consume complete tiles.
 A wider domain with partial tiles must skip invalid visits before mapping,
 zero invalid masses and bind only actual transfer bytes as specified in
 [CSA](csa.md). Full-tile instructions alone cannot establish this behavior.
@@ -116,8 +117,7 @@ for operand fields, failure modes, alignment and status.
 
 ### Constant integer products
 
-C3 removes scalar integer multiplication from the paired profile. The
-generic core can still run earlier binaries. Apply the same expansion
+The paired profile omits scalar integer multiply and divide. Apply the same expansion
 to both arms of a comparison and reassemble all images from one revision.
 The constants below describe storage layouts or software ownership.
 Input IDs, page numbers, row ordinals and helper IDs remain runtime values.

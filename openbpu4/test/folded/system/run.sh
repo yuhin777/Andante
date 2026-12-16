@@ -2,7 +2,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../../.."
-export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4-folded"}
+export OB4_BUILD=${OB4_BUILD:-"$PWD/build/openbpu4"}
 mkdir -p "$OB4_BUILD"
 OB4_BUILD=$(cd "$OB4_BUILD" && pwd)
 openbpu4/tools/prepare-fpu.sh --if-needed

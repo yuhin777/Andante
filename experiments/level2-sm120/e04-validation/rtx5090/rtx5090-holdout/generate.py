@@ -16,7 +16,7 @@ import triton
 FIRST = 131072 - 1024
 
 
-def load_e1(directory):
+def load_e1():
     # E1 imports FlashInfer for full-path methods. Trap those methods so this
     # generator can run with just PyTorch/Triton and cannot launch a full graph.
     def unavailable(*args, **kwargs):
@@ -27,7 +27,7 @@ def load_e1(directory):
         sys.modules[name] = module
     sys.modules["flashinfer.dsa_indexer"].dsa_indexer_det_topk = unavailable
     sys.modules["flashinfer.mla"].trtllm_batch_decode_sparse_mla_dsv4 = unavailable
-    sys.path.insert(0, str(directory.resolve()))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "sm120/kernels/csa"))
     import batch
     return batch
 
@@ -61,7 +61,6 @@ def write_tensor(directory, name, value):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("e1", type=Path)
     parser.add_argument("untimed_app", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=92741)
@@ -71,7 +70,7 @@ def main():
     if not 1 <= low < rows <= 1024:
         parser.error("Expected 1 <= LOW < HIGH <= 1024")
     prep_rows = ((rows + 3) // 4) * 4
-    batch = load_e1(args.e1)
+    batch = load_e1()
     ref = batch.ref
     torch.backends.cuda.matmul.allow_tf32 = False
     assert torch.cuda.get_device_name() == "NVIDIA GeForce RTX 5090"

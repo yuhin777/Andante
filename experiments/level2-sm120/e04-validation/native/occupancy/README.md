@@ -6,7 +6,7 @@ sweeps register caps alongside launch bounds and static shared memory.
 Set `RUN` to a fresh scratch directory and `CUDA_HOME` to the toolkit root.
 
 ```sh
-OUT_DIR="$RUN/build" bash experiments/level2-sm120/e04-validation/native/occupancy/build.sh
+CUDA_HOME="$CUDA_HOME" OUT_DIR="$RUN/build" bash experiments/level2-sm120/e04-validation/native/occupancy/build.sh
 "$RUN/build/probe" > "$RUN/probe.json"
 ```
 

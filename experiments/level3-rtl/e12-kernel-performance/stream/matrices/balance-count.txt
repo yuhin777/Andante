@@ -1,8 +1,0 @@
-# Independently reset comparisons at the same active heads and absolute service.
-csa csa 18432 4 16
-token dots3 15360 4 8
-token ernie 16384 4 8
-token kimi 24576 4 8
-fp8 mistral 27648 4 8
-fp8 axk2 16384 4 8
-fp8 glm 131072 4 8

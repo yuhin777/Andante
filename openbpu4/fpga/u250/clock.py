@@ -10,8 +10,8 @@ def require(ok, label):
         raise ValueError(label)
 
 
-def check(root, mhz):
-    require(mhz in (25, 40), "unsupported CU frequency")
+def check(root):
+    mhz = 40
     text = (root / "int/automation_summary_pre_synthesis.txt").read_text()
     rows = [list(map(str.strip, line.strip().strip("|").split("|"))) for line in text.splitlines()]
     require(sum(row[:5] == ["openbpu4_xrt_1", "openbpu4_xrt", "ap_clk", "N/A", f"{mhz}.00"]
@@ -63,4 +63,4 @@ def check(root, mhz):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]), int(sys.argv[2]))
+    check(Path(sys.argv[1]))

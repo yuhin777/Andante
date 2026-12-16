@@ -1,10 +1,9 @@
 # Keep the placed and optimized design in the same Vivado process for routing.
 source [file join [file dirname [info script]] platform.tcl]
 source [file join [file dirname [info script]] coverage.tcl]
-lassign $argv dcp platform arm mhz recipe
-if {$argc != 5 || $arm ni {native andante} || $mhz ni {25 40} ||
-    $recipe ni {spread balance}} {error "Unexpected implementation arguments"}
-set divisor [expr {800 / $mhz}]
+lassign $argv dcp platform arm
+if {$argc != 3 || $arm ni {native andante}} {error "Expected DCP, platform and arm"}
+set spread [expr {$arm eq "native"}]
 
 proc boundary {name} {
     set rule [one [get_drc_checks HDPR-5] rule]
@@ -71,11 +70,11 @@ proc reports {name} {
 }
 
 load_checkpoint $dcp $arm
-set_param general.maxThreads [expr {$recipe eq "spread" && $mhz == 40 ? 8 : 4}]
+set_param general.maxThreads [expr {$spread ? 8 : 4}]
 restore_children
 guide_pipeline
 automatic_partition
-if {$recipe eq "spread"} {
+if {$spread} {
     place_design -directive AltSpreadLogic_high
 } else {
     place_design -directive SSI_BalanceSLRs
@@ -87,7 +86,7 @@ phys_opt_design -directive RuntimeOptimized
 write_checkpoint optimized.dcp
 report_timing_summary -delay_type min_max -report_unconstrained -file optimized-timing.rpt
 boundary optimized
-set directive [expr {$recipe eq "spread" ? "AlternateCLBRouting" : "MoreGlobalIterations"}]
+set directive [expr {$spread ? "AlternateCLBRouting" : "MoreGlobalIterations"}]
 set failed [catch {route_design -directive $directive} why]
 write_checkpoint routed.dcp
 report_route_status -ignore_cache -file routed-status.rpt
@@ -106,10 +105,27 @@ if {[::linked_clock::main routed.dcp clocks.tsv]} {error "Incomplete clock cover
 if {$arm eq "andante"} {
     set query [get_cells -quiet -hier -filter {NAME =~ *g_slice* && REF_NAME =~ RAMB* && NAME =~ *scorer*}]
     if {[llength $query] != 16} {error "Unexpected scorer memory count"}
-    foreach dt {max min} {
-        report_timing -delay_type $dt -from $query -to $clk -max_paths 8 -input_pins -file query-out-$dt.rpt
-        report_timing -delay_type $dt -to $query -from $clk -max_paths 8 -input_pins -file query-in-$dt.rpt
+    set f [open query.tsv w]
+    puts $f "ram\tref\tdirection\tdelay\tslack\tsource_clock\ttarget_clock\tstart\tend"
+    foreach ram $query {
+        if {[get_property REF_NAME $ram] ne "RAMB36E2"} {error "Wrong Query primitive $ram"}
+        foreach dt {max min} {
+            foreach {dir src dst} [list in $clk $ram out $ram $clk] {
+                set path [one [get_timing_paths -from $src -to $dst -delay_type $dt \
+                    -max_paths 1 -sort_by slack -no_report_unconstrained] $ram]
+                set slack [get_property SLACK $path]
+                set row [list [get_property NAME $ram] [get_property REF_NAME $ram] $dir $dt $slack]
+                foreach prop {STARTPOINT_CLOCK ENDPOINT_CLOCK STARTPOINT_PIN ENDPOINT_PIN} {
+                    lappend row [get_property $prop $path]
+                }
+                puts $f [join $row "\t"]
+                if {![::linked_clock::finite $slack] || $slack < 0 ||
+                    [get_property STARTPOINT_CLOCK $path] ne $clk ||
+                    [get_property ENDPOINT_CLOCK $path] ne $clk} {error "Query timing $ram"}
+            }
+        }
     }
+    close $f
 }
 report_drc -ruledecks bitstream_checks -file bitchecks.rpt
 close_design

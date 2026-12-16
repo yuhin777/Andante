@@ -31,8 +31,8 @@ execute even when Main is restricted.
 
 ## Stage balance
 
-Use the [balance matrix](matrices/balance.txt) and the independent
-[count control](matrices/balance-count.txt) to study stage overlap with
+Use the [balance matrix](matrices/balance.txt) and an independent
+`--requests 4` control to study stage overlap with
 the minimum complete group in each Main schedule. CSA processes two M8
 batches per gathered cohort. The other profiles process one M8 batch.
 Keep all four rows and all Indexer heads. This changes the number of
@@ -46,12 +46,12 @@ Quad engine envelope to the concurrent Main issue window, and separately
 the Native score and selection share. Near unity indicates a balanced
 pair of stages. Busy-time balance and simultaneous useful issue measure
 different effects. The tested contexts need not maximize speedup over all
-possible schedules and lengths. Use the [second sweep](matrices/refine.txt) and its
-[shorter launches](matrices/refine-count.txt) to refine a working point.
+possible schedules and lengths. Repeat the [second sweep](matrices/refine.txt)
+with the same request counts to refine a working point.
 Retain every tested context in the sensitivity analysis, including cases
-where the sweep stays on one side of the crossing. Repeat the 18 Ki CSA
-case with [more requests](matrices/duration.txt) to test a longer interior
-without changing scheduling depth.
+where the sweep stays on one side of the crossing. The archived 18 Ki CSA
+duration control used `case.sh` arguments `csa csa 18432 12 16`. These
+simulation controls are separate from the [U250 protocol](../../e14-fpga/stream/README.md).
 
 ## Build and run
 
@@ -79,22 +79,23 @@ protocol always charges code, selection and memory service. Default cases
 run the two binaries consecutively. Set `PARALLEL=1` on two reserved CPUs.
 Simulation wall time never enters the measured cycle ratios.
 
-A matrix starts with a fresh working directory containing the repository
-paths used above. Reserve two CPU slots per simultaneous pair. The build
-directory can be shared read-only. Run separate matrices in separate
-working directories. Retain the raw `cases/` tree or its hashes, DDR
-changes, sources and checks along with `evidence/`.
+Start matrices from the repository root. Reserve two CPUs per simultaneous
+pair and use a new `--out` path for every run. The build directory can be
+shared read-only. Keep the raw `cases/` tree or its hashes, DDR changes,
+sources and checks along with `evidence/`. Its `matrix.txt` records the
+effective cases including any request-count override.
 
 ```sh
-python3 -B "$st/matrix.py" "$OB4_BUILD" "$st/matrices/smoke.txt" --pairs 2
-python3 -B "$st/reduce.py" --out "$out/index" evidence/index-*
+python3 -B "$st/matrix.py" "$OB4_BUILD" "$st/matrices/smoke.txt" --pairs 2 --out "$out/smoke"
+python3 -B "$st/reduce.py" --out "$out/index" "$out/smoke"/evidence/index-*
 ```
 
 [Smoke](matrices/smoke.txt) and [contexts](matrices/contexts.txt) cover the
 index. [Consumers](matrices/consumers.txt), [partial](matrices/partial.txt)
 and [full](matrices/full.txt) separate the two non-CSA families by scope.
-[Streams](matrices/streams.txt), [reuse](matrices/reuse.txt),
-[count](matrices/count.txt) and [long](matrices/long.txt) specify CSA controls.
+[Streams](matrices/streams.txt) and [reuse](matrices/reuse.txt) specify CSA
+controls. Use `--requests 4` on the reuse matrix for the shorter comparison.
+Use `case.sh` arguments `csa csa 90112 6 64` for the 88 Ki full-head case.
 A matrix entry is a plan. Only a successful archived pair qualifies as evidence.
 
 ## Physical and software controls

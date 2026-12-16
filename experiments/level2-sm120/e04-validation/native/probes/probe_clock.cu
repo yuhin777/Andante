@@ -3,7 +3,7 @@
 // full-SM compute, and full-SM memory workloads, paired with external nvidia-smi sampling.
 // Reused dependent IMAD loop and clock sampling structure from:
 //   - experiments/level2-sm120/e04-validation/rtx5090/rtx5090-clock/clock-probe.cu (rev c4e36a7)
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/independent.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/independent.cu (rev cfe35f5)
 
 #include "common.cuh"
 

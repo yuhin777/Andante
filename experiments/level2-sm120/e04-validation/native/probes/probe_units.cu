@@ -1,7 +1,7 @@
 // Compute unit latency, issue throughput (1..12 warps/partition), mixed-pair
 // interference, and intra/multi-CTA partition arbitration probes for RTX 5090 (SM120).
 // Reused PTX instruction encodings and validation idioms from:
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/independent.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/independent.cu (rev cfe35f5)
 //   - experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/timing/bf16-straight.cu (rev c4e36a7)
 //   - experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/timing/k64-mixed.cu (rev c4e36a7)
 //   - experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/mma-e4m3.cu (rev c4e36a7)

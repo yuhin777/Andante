@@ -6,7 +6,7 @@ case ${1:-all} in
 esac
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../../.."
-out=${OB4_BUILD:-"$PWD/build/openbpu4-folded"}
+out=${OB4_BUILD:-"$PWD/build/openbpu4"}
 mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)
 rtl=openbpu4/rtl/folded

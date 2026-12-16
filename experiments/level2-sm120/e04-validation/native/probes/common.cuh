@@ -1,7 +1,7 @@
 // Shared helpers for Stage 1 RTX 5090 (SM120) service and memory probes.
 // Reused device-guard, %globaltimer, %smid, and clock-ratio idioms from:
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/independent.cu (rev cfe35f5)
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/dependency.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/independent.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/dependency.cu (rev cfe35f5)
 //   - experiments/level2-sm120/hybrid/copy/probe.cu (rev c4e36a7)
 
 #pragma once

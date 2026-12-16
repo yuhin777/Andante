@@ -28,7 +28,7 @@ cd "$here/../../.."
     (cd "$pair/input"; sha256sum -c "$ev/inputs.sha256")
     for file in openbpu4/sim/{sim.cpp,local_scores.h,toggles.h,fixture.cpp,absolute_service.h} \
                 openbpu4/kernels/csa/{assemble.sh,main.S,layout.h} \
-                openbpu4/kernels/common/{topk.S,producer.S,kernel.ld} \
+                openbpu4/kernels/common/{topk.S,producer.S,build-images.sh,kernel.ld} \
                 openbpu4/test/kernel/{check_issuer,check_schedule}.py; do
         grep -q "^$(sha256sum "$file" | cut -d' ' -f1) " "$ev/source.sha256"
     done

@@ -4,7 +4,7 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
   parameter bit ATTENTION_ONLY = 1'b1
 ) ();
   localparam logic [31:0] Load = 32'h0001_2003;
-  localparam int Warmup = 64, Period = 13, Limit = Warmup + 64*Period;
+  localparam int Warmup = 64, Limit = 896;
   logic clk = 0, rst_n = 0;
   logic [12:0] fetch_o;
   logic [31:0] instr_i;
@@ -51,9 +51,7 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
   end
 
   openbpu4_simt_core #(
-`ifndef TURN_T4
     .ATTENTION_ONLY(ATTENTION_ONLY),
-`endif
     .SHARE_PES(1'b1)
   ) dut (
     .clk, .rst_n, .cancel_i(1'b0), .ddr_bytes_i(64'h4000000),
@@ -86,30 +84,11 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
     .smem_lsu_wr_drained_o(), .smem_drained_o()
   );
 
-  // A periodic witness checks the fetch, execute and replay states.
-  // Cycle counters and unused SRAM payload never feed this X0-only loop.
-`ifndef TURN_T4
-  typedef struct packed {
-    logic [7:0][63:0] pc;
-    logic [2:0] rr, wid, returning, owner;
-    logic [12:0] slot_pc, return_pc;
-    logic [31:0] slot_word, return_word;
-    logic slot_valid, return_valid, request, ready, issue;
-    logic [7:0] pending, remaining, returning_lanes;
-  } observation_t;
-  observation_t observation, samples [Period];
-  assign observation = {dut.pc_q, dut.rr_q, dut.wid, dut.return_wid_q, dut.sm_dst.wid,
-                        dut.slot_pc_q, dut.return_pc_q, dut.insn, instr_i,
-                        dut.slot_valid_q, dut.return_valid_q, lsu_smem_req_valid, dut.sm_ready,
-                        dut.mem_issue, dut.smem_port.pending_q, fabric.remaining_q, fabric.load_mask_q};
-`endif
-
   task automatic tick;
     #4 clk = 1;
     #4 clk = 0;
     #1;
   endtask
-`ifdef TURN_WAIT
   // The DDR peer exercises the real GMEM port with five disjoint lane
   // responses. It is a port fixture, without L1 or AXI timing assumptions.
   task automatic port_turns(input bit global_only);
@@ -172,16 +151,10 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
     for (int i = 0; i < 4; i++)
       assert (accepted[i] >= 8) else $fatal(1, "No repeated service for W%0d", i);
   endtask
-`endif
 
   int attempts [3], grants [3], previous [3], longest [3];
   int last_issue, age, owner, w;
-  bit witness;
   initial begin
-    witness = $test$plusargs("expect-starvation");
-`ifdef TURN_T4
-    assert (!witness);
-`endif
     for (int i = 0; i < 3; i++) begin
       attempts[i] = 0;
       grants[i] = 0;
@@ -224,12 +197,6 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
       end
       if (t >= Warmup) begin
         assert (dut.active_q == 7 && !dut.x_we && !dut.f_we && !dut.fp_start);
-`ifndef TURN_T4
-        if (witness) begin
-          if (t < Warmup + Period) samples[t-Warmup] = observation;
-          else assert (observation == samples[(t-Warmup)%Period]);
-        end
-`endif
       end
       tick();
     end
@@ -237,20 +204,13 @@ module tb_lsu_turn import openbpu4_pkg::*; #(
       if (Limit-previous[i] > longest[i]) longest[i] = Limit-previous[i];
       $display("W%0d attempts=%0d grants=%0d max_gap=%0d", i, attempts[i], grants[i], longest[i]);
     end
-    if (witness) begin
-      assert (grants[0] >= 64 && grants[1] >= 64 && grants[2] == 0 && attempts[2] >= 64);
-      $display("REPRODUCED W2 starvation, 64 repeated 13-cycle windows with fair SMEM service");
-    end else begin
-      // This is a regression bound on the short loop, not an ISA guarantee.
-      for (int i = 0; i < 3; i++)
-        assert (longest[i] <= 128) else $fatal(1, "W%0d made no bounded progress", i);
-      $display("PASS bounded SMEM progress for all three warps");
-`ifdef TURN_WAIT
-      port_turns(1'b1);
-      port_turns(1'b0);
-      $display("PASS GMEM and independent SMEM turns, pause and drain");
-`endif
-    end
+    // This is a regression bound on the short loop, not an ISA guarantee.
+    for (int i = 0; i < 3; i++)
+      assert (longest[i] <= 128) else $fatal(1, "W%0d made no bounded progress", i);
+    $display("PASS bounded SMEM progress for all three warps");
+    port_turns(1'b1);
+    port_turns(1'b0);
+    $display("PASS GMEM and independent SMEM turns, pause and drain");
     $finish;
   end
 endmodule

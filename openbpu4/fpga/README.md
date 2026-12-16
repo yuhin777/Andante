@@ -1,10 +1,73 @@
 # OpenBPU4 on Alveo U250
 
-The [U250 build](u250/build.sh) packages the production XRT wrapper.
-The [host](host/host.cpp) uses `xrt::ip` and the [shell register map](u250/registers.h).
-Its transport derives from the E14 host at `e89ae26`. It accepts newly
-prepared [OpenBPU4 inputs](../sim/README.md) and checks the full DDR image
-without an experiment checkout or historical result bundle.
+The [device build](u250/build.sh) produces two dual-core images from the
+[shared manifest](../rtl/files.f). The [XRT host](host/host.cpp) drives
+the [CSR interface](../README.md#u250-host-interface) with `xrt::ip`.
+Build from the repository root on 64-bit Linux. Use fresh output paths
+without spaces. The FPGA engineering flow runs independently of the
+paper experiment tree.
+
+## Build both devices
+
+Use Vivado and Vitis 2023.2, the `xilinx_u250_gen3x16_xdma_4_1_202210_1`
+platform, XRT 2.16 (including `xclbinutil`), Bash, GNU coreutils,
+`flock`, `zip`, `unzip`, Tcl, Python 3.11 and the
+[pinned Vortex source](../tools/README.md). Enable the Xilinx tool and
+XRT environments. For a CPU check without vendor tools, run only the
+first command. It tests the orchestration with stand-ins, the MMCM
+checks and rejection of unrelated DFX verdicts.
+
+```bash
+openbpu4/fpga/u250/test.sh
+export OB4_BUILD="$PWD/build/device"
+openbpu4/fpga/u250/build.sh
+```
+
+The default runs Native followed by Andante. Set `ENABLE_FOLD=0` or `1`
+to build just that arm. Both use one `openbpu4_xrt_1` and DDR[0].
+Placement inside the compute unit is automatic. Keep the platform
+partition and PCIe pipeline constraints. There are no per-core, L2 or
+execution-unit SLR assignments.
+
+| Arm | Placement | Physical optimization | Route |
+| --- | --- | --- | --- |
+| Native (G, spread) | `AltSpreadLogic_high` | `RuntimeOptimized` | `AlternateCLBRouting` |
+| Andante (K, balance) | `SSI_BalanceSLRs` | `RuntimeOptimized` | `MoreGlobalIterations` |
+
+**Clock domains.** The actual CU uses the Clocking Wizard MMCM (100 MHz
+reference × 8 / 20 = 40 MHz, 25 ns). The [link check](u250/clock.py)
+inspects reset, wiring and generated IP. The [checkpoint checks](u250/platform.tcl)
+confirm the propagated CU clock, the 20 ns shell control clock, the
+4 ns PCIe clock and the platform clocks. XCLBIN topology entries for
+300 and 500 MHz describe scalable platform clocks. The [standalone
+50 MHz OOC constraint](u250/ooc_50mhz.xdc) only estimates isolated
+synthesis timing. It is excluded from the linked build. The
+[synthesis XDC](u250/synth.xdc) selects Block RAM.
+
+Each optional flag runs **one stage** in the same absolute output
+directory under `$OB4_BUILD/u250/{native,andante}`. Use the same source
+revision, tools and platform throughout. The two arms in one build root must match on the
+RTL manifest, every listed source, generated FPU, FPU recipe and build
+scripts. Preserve `sources.sha256` and `scripts.sha256` with each arm.
+Start a fresh build root after
+a failure or input change. A stale file, missing verdict or incompatible
+platform must be investigated before continuing.
+
+| Flag | Output and checks |
+| --- | --- |
+| `--package-only` | Package a user-managed XO and XML with the corresponding hardware parameters. |
+| `--link` | Configure Vitis, validate the CU clock and produce the optimized DCP and locked platform. |
+| `--route` | Place, optimize and route. Record partition pins, clock coverage on both cores, routed timing, Query RAM paths on Andante, DRC, bus skew and CDC. |
+| `--verify` | Run full `pr_verify` against the locked shell, require a positive verdict for this exact pair and [check reports](u250/audit.py). |
+| `--image` | Reuse the verified routed DCP. Match the imported DCP, partial bitstream, kernel arguments, interface UUID, connectivity and clock metadata. |
+
+Only use `openbpu4.xclbin` with its completed `image.json` and
+`image.sha256` from the same trusted build. Keep the logs and manifests.
+Review `route/routed-cdc.rpt` and timing exceptions for each new build.
+The checker rejects critical CU and unclassified critical crossings.
+Recognized platform shell, throttling and calibration paths still require
+engineering review. Passing these checks does not establish board
+correctness. Building never programs a device.
 
 ## Prepare the host and input
 
@@ -43,34 +106,38 @@ launches, incomplete drain, stale inputs and corrupted readback.
 openbpu4/fpga/host/test.sh "$profile" "$work/input" "$work/check"
 ```
 
-## Package and link
-
-On the build machine, enable Vivado and Vitis with the
-`xilinx_u250_gen3x16_xdma_4_1_202210_1` platform installed.
-
-```sh
-export OB4_BUILD="$work/device"
-ENABLE_FOLD=0 openbpu4/fpga/u250/build.sh
-ENABLE_FOLD=1 openbpu4/fpga/u250/build.sh
-```
-
-Use `--package-only` to stop after generating the XO. The two link jobs
-target a single `openbpu4_xrt_1` unit connected to DDR[0]. The requested
-50 MHz board clock is a build setting. Check timing reports before making
-a frequency claim.
+The paired diagnostic above uses two independent requests. For full-head
+streams use `openbpu4/fpga/host/build.sh OUT --stream FAMILY INPUT`
+with `FAMILY` set to `csa`, `token` or `fp8` and the generated `layout.h`
+in `INPUT`. This builds the same host and runs `--check` for both modes.
+The stream path accepts one, two or six requests within a single 4 GiB
+address window. It transfers bounded chunks and allows two billion
+cycles per launch. The [E14 procedure](../../experiments/level3-rtl/e14-fpga/stream/)
+defines the fixtures and matched measurement boundaries.
 
 ## Run on a reserved board
 
-The following commands program the selected device. Set `BDF` to the
-canonical PCI address of the reserved U250 user function. The host expects
-the XRT 2.16 user PF, the U250 shell and an idle `kdsstat`. These checks
-cannot establish a reservation. Use a distinct output directory per arm.
+These commands **program the selected U250**. Confirm exclusive access
+and idle status with the site operator or scheduler first. Set `BDF` to
+the canonical user-function PCI address and `SHARED_LOCK` to the existing
+shared lock path for that board. The [launcher](host/run.sh) checks the
+fixture, takes the advisory lock, checks the shell and DDR calibration
+with `xbutil`, and validates the image record. The host also checks the
+interface UUID, memory bank and idle `kdsstat`. These checks cannot
+detect every other user. Do not reset a shared card.
 
-```sh
+```bash
+set -euo pipefail
+export SHARED_LOCK
 board="$work/host/board"
-"$board" native "$work/input" "$work/native" "$BDF" "$OB4_BUILD/u250_ip/openbpu4.xclbin"
-"$board" mixed "$work/input" "$work/mixed" "$BDF" "$OB4_BUILD/folded/u250_ip/openbpu4.xclbin"
+device="$OB4_BUILD/u250"
+openbpu4/fpga/host/run.sh native "$board" "$work/input" "$work/native" "$BDF" "$device/native"
+openbpu4/fpga/host/run.sh mixed "$board" "$work/input" "$work/mixed" "$BDF" "$device/andante"
 ```
+
+The output directory must be new. Keep `board.log`, `platform.txt`,
+`image.json`, `raw/output.bin` and `output.sha256`. The launch table and
+watchdog below apply to the paired diagnostic only.
 
 | Mode | Hardware | Ordered launches | CTAs per core |
 | --- | --- | --- | --- |
@@ -86,7 +153,7 @@ per launch. The host waits for done and idle before reusing buffers,
 including after faults. A stalled AXI drain can therefore block polling.
 
 The host checks error state, drain, CTA releases and engine status before
-reading DDR. It writes `output.bin` in the new output directory and
+reading DDR. It writes `raw/output.bin` under the launch directory and
 compares every byte against an independently assembled image. CSA uses
 per-request expected output, LSE and dense source rows for scores or IDs.
 The dots3 fixture supplies a combined attention image and compact scores

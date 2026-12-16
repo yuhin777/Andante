@@ -2,7 +2,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-out=${OB4_BUILD:-"$PWD/build/openbpu4-v2"}/tensor
+out=${OB4_BUILD:-"$PWD/build/openbpu4"}/tensor
 mkdir -p "$out"
 grep -E '^openbpu4/rtl/(allegro/|(tensor/openbpu4_(direct_fetch|k32)|core/openbpu4_(pkg|tensor_pkg|tc_)))' \
     openbpu4/rtl/files.f > "$out/files.f"

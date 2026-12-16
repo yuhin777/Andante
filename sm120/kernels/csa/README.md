@@ -1,6 +1,6 @@
 # SM120 cached-prefill CSA kernels
 
-The [preparation path](prep.py), [batched operator](batch.py) and [reference checks](reference.py) form one flat Python source set for native GPU runs. Put this directory on the Python import path or stage all three files together. The [Level 1 drivers](../../../experiments/level1-rtx5090/) import them directly. The [E5 staging tool](../../../experiments/level2-sm120/e05-operator/prefill/native/stage.py) combines them with a hash-checked E01 driver. The CPU model has no CUDA imports.
+The [preparation path](prep.py), [batched operator](batch.py) and [reference checks](reference.py) form one flat Python source set for native GPU runs. Put this directory on the Python import path or stage all three files together. The [Level 1 drivers](../../../experiments/level1-rtx5090/) import them directly. The [E5 staging tool](../../../experiments/level2-sm120/e05-operator/prefill/native/stage.py) combines them with the [DSA kernels](../dsa/) and a hash-checked upstream SGLang module. The CPU model has no CUDA imports.
 
 The CUDA launchers use FlashInfer at `4f3c43cf9029a5028fb0b8e039e91f75b44d6fee` with its submodules. Build on Linux with CUDA 13.2 and GNU coreutils. The [builder](build.sh) checks the two pinned headers. It needs no GPU or experiment archive.
 

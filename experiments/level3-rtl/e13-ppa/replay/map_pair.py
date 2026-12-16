@@ -1,13 +1,14 @@
 """Map the two complete projections on the ASIC host."""
 
 from pathlib import Path
+import argparse
 import gzip
 import shutil
 import subprocess
 import sys
 
 
-def worker(arm):
+def worker(arm, verify_only):
     sys.path.insert(0, str(Path(arm).resolve()))
     import flow
     import os
@@ -17,19 +18,30 @@ def worker(arm):
     job = flow.verify()
     if job["top"] != "openbpu4_fold_boundary":
         raise ValueError("Unexpected top")
-    flow.synthesize(job)
+    if verify_only:
+        print(f"{arm} Folded boundary inputs verified")
+    else:
+        flow.synthesize(job)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] in ("c12", "quad"):
-        worker(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("arm", choices=("c12", "quad"), nargs="?")
+    parser.add_argument("--verify", action="store_true", help="check staged inputs without synthesis")
+    args = parser.parse_args()
+    if args.arm:
+        worker(args.arm, args.verify)
     else:
         for arm in ("c12", "quad"):
+            cmd = [sys.executable, "-B", __file__, arm]
+            if args.verify:
+                subprocess.run([*cmd, "--verify"], check=True)
+                continue
             dest = Path("evidence") / arm
             dest.mkdir(parents=True)
             with (dest / "job.log").open("w") as log:
                 subprocess.run(
-                    [sys.executable, "-B", __file__, arm],
+                    cmd,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     check=True,

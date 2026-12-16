@@ -25,8 +25,9 @@ SMEM, 64 KiB TMEM, barriers, TMA, commit tracker and MMA engine.
 | Build | Entry point | Cores | `DOT_P` | L2 |
 | --- | --- | ---: | ---: | ---: |
 | Single-core verification | `openbpu4_cluster_top` | 1 | 4 | 256 KiB |
-| `OpenBPU4SimConfig` | `openbpu4_cluster_top` | 4 | 4 | 256 KiB |
-| `OpenBPU4FPGAConfig` | `openbpu4_xrt` → `openbpu4_u250_wrapper` | 2 | 2 | 128 KiB |
+| `OpenBPU4SimConfig` (diagnostic) | `openbpu4_cluster_top` | 4 | 4 | 256 KiB |
+| Production ASIC | `openbpu4_cluster_top` | 2 | 2 | 128 KiB |
+| Production simulation and U250 | `openbpu4_xrt` → `openbpu4_u250_wrapper` | 2 | 2 | 128 KiB |
 
 ## Build and run
 
@@ -43,18 +44,16 @@ openbpu4/test/folded/engine/run.sh
 openbpu4/test/isa/run.sh all
 ```
 
-See the [attention checks](test/README.md), [Folded contract](../doc/openbpu4/folded/supported_instructions.md) and [V2 pipeline](../doc/openbpu4/pipeline.md). The optional full smoke suite requires a RISC-V compiler. For historical baselines use [the releases](../doc/openbpu4/releases.md).
+See the [attention checks](test/README.md), [Folded contract](../doc/openbpu4/folded/supported_instructions.md) and [pipeline](../doc/openbpu4/pipeline.md). The optional full smoke suite requires a RISC-V compiler. For historical baselines use [the releases](../doc/openbpu4/releases.md).
 
 ## U250 host interface
 
-Use `ENABLE_FOLD=0` for Native or `ENABLE_FOLD=1` for Andante with [build.sh](fpga/u250/build.sh).
-parameters. Pass `--package-only` to stop at the Vivado `.xo` and kernel XML.
-Use Vivado and Vitis for
-`xilinx_u250_gen3x16_xdma_4_1_202210_1`. The [IP packaging script](fpga/u250/package.tcl)
-uses the [user-managed kernel protocol](https://docs.amd.com/r/en-US/ug1702-vitis-accelerated-reference/package_xo-Command)
-and associates both [buffer pointers with the memory master](https://docs.amd.com/r/2024.2-English/Vitis-Tutorials-Vitis-Hardware-Acceleration/4-Associate-AXI-Master-Port-to-Pointer-Argument-and-Set-Data-Width).
-The link requests 50 MHz, connects the master to `DDR[0]` and places L2 in
-SLR0. Verify timing and utilization in the linked design before board use.
+The [U250 build](fpga/u250/build.sh) produces Native and Andante by
+default. Both link one CU at 40 MHz to `DDR[0]`. The [FPGA guide](fpga/README.md)
+covers selection of one arm, placement, clock and platform checks,
+bitstream packaging and XRT launch. It separates the linked design from
+standalone OOC constraints. The [packager](fpga/u250/package.tcl)
+uses the user-managed kernel protocol.
 
 Use `xrt::ip` to access the 32-bit AXI4-Lite registers. For 64-bit registers,
 write the low word at the listed byte offset and the high word at offset + 4.
@@ -77,7 +76,7 @@ response handshake, allowing one read every two cycles with no stalls.
 | `0x3c` | Core idle [1:0], L1D drained [9:8], L2 drained [16], preload drained [17] |
 | `0x48` | Execution cycles through drain, 64 bits |
 | `0x50..0x5c` | L2 hits, primary misses, TMA hits and L1D hits |
-| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, TMA, barrier, window. Bits 31 and 30 of `0x64` report `ENABLE_IDX` and `ENABLE_FOLD`. |
+| `0x60`, `0x64` | Total CTA releases and five idle bits per core at [4:0] and [12:8]. Low to high order is scheduler, MMA and commits, TMA, barrier, window. Bit 31 of `0x64` is zero. Bit 30 reports `ENABLE_FOLD`. |
 | `0x68`, `0x6c` | Folded numerical fault. Tile and row in the first word, ID and head in the second. |
 | `0x100`, `0x200` | Run counters for cores 0 and 1. Add `0x80` for the last released CTA. |
 

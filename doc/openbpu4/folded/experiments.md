@@ -1,12 +1,15 @@
 # OpenBPU4 RTL performance experiments
 
-This page defines the E12 workloads, timing rules and E13 activity window for OpenBPU4 and Andante-OpenBPU4. The [V2 specification](../README.md) defines the proposed machine. The [workload contracts](../../workloads.md) define the arithmetic. [Andante-SM120](../../sm120/README.md), RTX 5090 alignment and FPGA bring-up retain their own protocols.
+Use the [same two-core design](../README.md) for Native and Andante.
+The [workload contract](../workload-contract.md) defines the inputs, active
+heads, arithmetic and publication rules. Choose the comparison boundary
+before collecting cycles or activity.
 
-| Stage | When to use it | What it establishes |
+| Stage | Entry | What it establishes |
 | --- | --- | --- |
-| [Fast Iteration](#fast-iteration) | During V2 development, select the case that exercises the change | Correctness, stage costs and resource balance for the active heads |
-| [Full Architecture Evaluation](#full-architecture-evaluation) | After V2 stabilizes, run the same complete CSA pair on four builds | Finite end-to-end performance and the matching E13 activity window |
-| [Extended Evaluation](#extended-evaluation) | Later, with qualified consumers | Model coverage, context sensitivity and sustained throughput |
+| [Fast Iteration](#fast-iteration) | [Paired simulator](../../../openbpu4/sim/README.md) | Correctness, stage costs and resource balance for active heads |
+| [Full Architecture Evaluation](#full-architecture-evaluation) | [E12 paired replay](../../../experiments/level3-rtl/e12-kernel-performance/README.md) | Finite two-request CSA performance with full Main |
+| [Extended Evaluation](#extended-evaluation) | [E12 streams](../../../experiments/level3-rtl/e12-kernel-performance/stream/) and [E14 board fixtures](../../../experiments/level3-rtl/e14-fpga/stream/) | Seven prepared-input profiles, context sensitivity and interior completion intervals |
 
 ## Shared request shape
 
@@ -16,14 +19,14 @@ Four rows are the minimum to give both cores one complete two-row Folded tile ea
 
 ## Fast Iteration
 
-Choose the smallest relevant regression. Running both cases on both arms for every change would consume most of the full V2 replay budget. Qualify the fixture and consumer before timing either case. The existing drivers do not implement these V2 replays.
+Choose the smallest relevant regression. Build both sets of [launch images](../../../openbpu4/kernels/README.md) from the same frozen inputs. Check the linked Main and the numerical oracle before comparing costs.
 
 | Case | L | V | Selection | Active Main heads | Use for |
 | --- | ---: | --- | --- | --- | --- |
 | DeepSeek-V4-Flash CSA | 24 Ki | `floor(n/4)` | Top-512 compressed entries | 0–15 of 64 | Default for core scheduling, paged reuse, FP8 K32, correction and joins |
 | dots3-note-prev BF16 | 14 Ki | `n` | Top-2048 tokens | 0–7 of 128 | Long lists, full-token selection, BF16 operand supply and storage changes |
 
-For changes affecting both paths, check both. A V2 Andante mixed replay against a host oracle can serve as a smoke test without a Native denominator. To compare costs, use V2 Native and V2 Andante with the same inputs and active heads under the [paired timing rules](#paired-replay). Use isolated stages as needed to check balance. Record the active head count and simulator wall time. **Partial heads cannot establish completed-row throughput, full-layer speedup or E13 power.** Keep every visit, conversion, wait and output for each active head. Check inactive output guards.
+For changes affecting both paths, check both. An Andante mixed replay against a host oracle can serve as a smoke test without a Native denominator. To compare costs, use Native and Andante with the same inputs and active heads under the [paired timing rules](#paired-replay). Use isolated stages as needed to check balance. Record the active head count and simulator wall time. **Partial heads cannot establish completed-row throughput, full-layer speedup or E13 power.** Keep every visit, conversion, wait and output for each active head. Check inactive output guards.
 
 ### CSA diagnostic
 
@@ -35,25 +38,23 @@ Generate the full query and sink inputs in the original order and execute the fi
 
 ### BF16 diagnostic
 
-Port the [dots3 fixture semantics](../../workloads.md#additional-sm120-fixtures) to OpenBPU4. Preserve the non-sliding layer. Rescale the projected Q latent by `sqrt(5120/1024)` before its use in the fixture and RMS-normalize the 64-channel K tail before applying rotary embedding. Include the current token. Use ordered token IDs without expansion, a local window or a sink. Do not substitute the unqualified FP8 consumer or import SM120 concurrency, GPU head partitions or timing.
+Use the [dots3 fixture semantics](../../workloads.md#additional-sm120-fixtures). Preserve the non-sliding layer. Rescale the projected Q latent by `sqrt(5120/1024)` before its use in the fixture and RMS-normalize the 64-channel K tail before applying rotary embedding. Include the current token. Use ordered token IDs without expansion, a local window or a sink. Keep the BF16 consumer and the OpenBPU4 scheduling and service model.
 
 - Each M8 processes 2,048 selected records in 32-token tiles. Carry FP32 QK feedback across 32 latent and four rotary BF16 K16 steps. Apply `1/sqrt(192)` to the resulting logit. Start the online maximum and denominator at `(−∞,0)`. Use unrounded FP32 masses for the denominator and round to BF16 for PV. V aliases the first 512 KV components. Start each tile PV from +0, apply two K16 steps and combine with the rescaled FP32 numerator. Multiply by the reciprocal of the safe denominator before BF16 output. Check 16,384 IDs and 32,768 BF16 outputs across the pair. There is no LSE output.
 - Freeze the generated operands, maps and oracle before replay. Verify exact score bits, ordered IDs, support and gathers, then every active output against the BF16 fixture's FP32 reference with `atol=0.0015` and `rtol=0.015`. Check the exponential, reduction tree, MMA feedback and fused versus separately rounded updates independently. A prepared-input CPU sample alone cannot qualify the port.
-- Allocate disjoint 32 MiB request arenas. Raw BF16 KV alone needs 15.75 MiB per request. Include index data, maps, padded scores, outputs and guards. Use the tiled Native Top-2048 selector. A row of IDs occupies 8 KiB. Reserve it outside live control and submission storage. Folded writes 32 KiB of IDs per request and Main reloads them. Charge all list moves, fences, layout copies and real KV reads. Check [storage and operand lifetimes](../sparse-attention.md#bf16-token-consumer) before enabling this case.
+- Allocate disjoint 32 MiB request arenas. Raw BF16 KV alone needs 15.75 MiB per request. Include index data, maps, padded scores, outputs and guards. Use the tiled Native Top-2048 selector. A row of IDs occupies 8 KiB. Reserve it outside live control and submission storage. Folded writes 32 KiB of IDs per request and Main reloads them. Charge all list moves, fences, layout copies and real KV reads. Check [storage and operand lifetimes](../sparse-attention.md#bf16-token-consumer).
 
 ### Selecting fast cases
 
-The [balance targets](#choosing-the-point) guided the context search at fixed work per active head. The selected cases trade proximity to the crossing for short replay time, coverage and margin under slower Main service. Keep the chosen lengths fixed across arms. The CSA case reuses a four-row RTL calibration point and retains the smallest complete V2 cohort. The BF16 case exercises a longer list and a different precision without a new scaled FP8 dot. Keep H=32 in directed regression. Kimi largely duplicates the BF16 consumer. A.X-K2 and Mistral need independent scaled K32 feedback and PV scaling checks. GLM also requires group expansion and arbitrary scales.
-
-Local E12 record `20261214-openbpu4-quick-seven` retains the seven-model CPU screen, selection traces, host checks and cost estimates. These predictions guide regression choice. They are not V2 RTL measurements.
+The [balance targets](#choosing-the-point) guided the context search at fixed work per active head. Use CSA H32 to check handoff between cohorts and the dots3 case for BF16 arithmetic and longer lists. Check model-specific logic such as group expansion, tail handling and scaled K32 feedback with the corresponding [stream profile](#workload-matrix).
 
 <a id="current-performance-workload"></a>
 
 ## Full Architecture Evaluation
 
-Freeze the following point across all [four arms](#paired-replay). The sweet spot tests how closely a Folded scan overlaps the complete V2 consumer of another request. Its result cannot establish average speedup over contexts, models or arrival patterns.
+Use the same point on [both arms](#paired-replay). The sweet spot tests how closely a Folded scan overlaps the complete V2 consumer of another request. Its result cannot establish average speedup over contexts, models or arrival patterns.
 
-| Parameter | Shared by all four runs |
+| Parameter | Shared by both runs |
 | --- | --- |
 | Layer | One fresh-index DeepSeek-V4-Flash CSA layer with fully prepared, resident history |
 | Request shape | A and B each append R = 4 original suffix rows at final length L = 88 Ki = 90,112 original tokens |
@@ -65,23 +66,14 @@ Use `V = min(L/4, floor(n/4))`. The four exclusive bounds are 22,527, 22,527, 22
 
 ## Choosing the point
 
-The full CSA length was selected using the CPU model of the optimized [V2 two-batch kernel](../csa.md#work-and-launch-boundaries) with fixed inputs and seeds. Use the same balance targets to diagnose fast cases. The nearest-crossing rule and projection below apply only to full CSA. If later counters miss a target, report the miss with its cause. Do not pick a different length for a slower arm, drop heads or tune the point to observed speedup.
+The fixed 88 Ki point probes overlap between an isolated Folded scan
+and another request's Main. The context search used an analytical model of
+the [two-batch kernel](../csa.md#work-and-launch-boundaries). Treat these
+as selection criteria. Never tune the history length to a measured speedup.
 
-- Let `N_q` be Native score production plus exact selection through local list readiness, on the critical core of request q. Target `(N_A + N_B) / T_native >= 0.50`. The denominator is the complete two-request Native interval, including launch costs.
-- Let `I_q` include the isolated Folded launch through the successful writer join. Let `C_q` include the isolated consumer launch, ID reload D, attention and completion. Target `0.8 <= I_B / C_A <= 1.25`. For full CSA minimize `abs(log(I_B / C_A))` among eligible neighbours of the crossing on the whole-Ki grid. Break a tie toward the smaller context. D is already inside C.
-- For H = 64 the [group service](analysis.md) is 2,170 clocks for each 16-key group including drain. Use `G_c = ceil(max(V[2c], V[2c+1])/16)`. Price `I` from the maximum over cores of `2170 * G_c + merge clocks` plus exposed setup, input stalls and retirement. Use [actual score ranks and merge sizes](../../../openbpu4/test/folded/folded.py). The full CSA shape has 1,408 groups per core. For an initial crossing extrapolate the mean critical merge cost linearly in log context from the two archived four-row lengths, then replace it with the CPU merge sequence at each neighbouring length. A product count alone misses selection and B retirement.
-- Estimate C from the V2 K32 schedule with two resident M8 batches per cohort. There are four cohorts, ten tiles per cohort, 40 gathers and 80 batch computations per row. Increasing L changes index service and page locality. It leaves the 640 visits per head unchanged. Scale per-row work separately from per-launch work, vary only the gather term with locality and subtract hidden preparation and softmax once.
-- Fit score and selection separately against original tokens using the archived two-helper Native tiled runs at 24 and 48 Ki. Check the histogram passes using the candidate inputs. Recheck against an ideal dot floor and a faster Native selector. Use isolated serial stages to estimate balance, then price contention in the joint launch. Neither the earlier head-count heuristic nor revision 1 BF16 timing enters this calculation.
-
-For a reproducible estimate let x be L in Ki and use the isolated serial V2 projection at R=16, with `P32` the total paired consumer work and `g16`, `g32` the corresponding gather spans at 16 and 32 Ki. The projected per-request consumer time is
-
-```text
-C(x) = consumer launch overhead + (P32 + (g32 - g16) * log2(x/32)) / 8
-```
-
-The divisor converts the work for 32 original rows across two consumer launches into the work for four rows. Use the mean four-row residuals for launch overhead after removing the priced work. Round the overhead estimates to whole clocks. Treat the locality slope as an assumption. Check flat gather cost and slower V2 service at the same chosen length. For the Native share use the Native projection with its own gather term and local list.
-
-The local E12 calibration record `20261214-openbpu4-sweet-spot` retains the input hashes, CPU checks, neighbour comparison, stage estimates, sensitivity and simulation budget. These are planning estimates. No V2 RTL timing or physical result is implied.
+- Measure Native score production through exact selection and local list readiness on the critical core of request q as `N_q`. The target was `(N_A + N_B) / T_native >= 0.50` including launches in the denominator.
+- Measure the isolated Folded launch through successful writer join as `I_q`. Measure ID reload, attention and completion in the isolated consumer launch as `C_q`. The target was `0.8 <= I_B / C_A <= 1.25`. Include the reload once.
+- At H=64 the [score pipeline](analysis.md) processes 16 keys per group. The 88 Ki point needs 1,408 groups per core. Account for drain, exposed stalls and [actual merge sizes](../../../openbpu4/test/folded/folded.py). Main processes four cohorts and ten tiles per cohort, with 40 gathers and 80 batch computations per row.
 
 ## Common build
 
@@ -89,30 +81,37 @@ Use [two cores](../../../openbpu4/rtl/core/openbpu4_cluster_top.sv), eight lanes
 
 Keep the RTL manifest, pipeline stages, port counts, memory latency, read-during-write semantics and backpressure identical across ASIC and FPGA for a given build. Requalify both targets after changes to capacity or service.
 
-At the common reference clock use the same cold start and continuous 64 B AXI service. In the normal harness AR, AW and W are blocked at `t mod 5 = 0`, `t mod 7 = 1` and `t mod 3 = 2` respectively. Read responses become eligible after `3 + (7*RID mod 11)` ticks. B becomes eligible `5 + (11*BID mod 23)` ticks after pairing AW and W. Keep response ordering, arbitration and outstanding limits identical. At different achieved clocks preserve external latency and bandwidth in absolute time or label the comparison as common-clock only.
+Use the [absolute service model](../../../openbpu4/sim/absolute_service.h)
+for the 64 B AXI interface. The service calendar advances in 5,000 ps
+slots independently of the core period. AR, AW and W are sampled at the
+first eligible core edge of slot `s` and blocked at `s mod 5 = 0`,
+`s mod 7 = 1` and `s mod 3 = 2` respectively. Read responses become
+eligible `3 + (7*RID mod 11)` slots after acceptance. B becomes eligible
+`5 + (11*BID mod 23)` slots after pairing AW and W. Preserve arbitration,
+ordering and backpressure across launches. Record the core period.
+The [stream specialization](../../../experiments/level3-rtl/e12-kernel-performance/stream/service.py)
+uses thirds of a picosecond for exactly 300 MHz. Keep this separate from
+the paired simulator's integer 3,333 ps setting and the U250 memory system.
 
 ### CSA fixtures
 
-Use the [Folded E12 harness at cb82ece](https://github.com/yuhin777/Andante/blob/cb82eced14d7f658d8d74329e48268a676628ce3/experiments/level3-rtl/e12-kernel-performance/folded/README.md) as a reference. **Full evaluation needs a larger fixture.** Its historical four-row image defaults to one M8 batch. Its full-head profile has different row and length limits.
+See the [paired generator](../../../openbpu4/sim/fixture.cpp) and
+[device layout](../../../openbpu4/kernels/csa/layout.h).
 
 For both CSA cases keep the four-row generator order. For request index j in {0,1}, keep 32-bit index seed `0x56b362ed ^ (0x97531caf*j)` and consumer seed `0x82c57b97 ^ (0x31415926*j)`. Freeze hashes of both input arenas, maps, expected ordered IDs and reference outputs before timing. Use disjoint descriptors and histories. Each page contains 64 entries. Map absolute local page p to `(5*p+3+j) & 7`. Folded exports 8 KiB of IDs per request and the consumer reloads them. Native keeps its local list.
 
-For full CSA only, make the following changes.
+The full CSA fixture uses these bounds.
 
 1. Enable all eight M8 batches with the four-row generator. Map compressed page p to `p ^ (p >> 1) ^ (257*j)`.
-2. Reserve two nonoverlapping 32 MiB arenas. Widen the host image, request stride, code constants, descriptor checks, address probes and timeout together. Reserve 512 physical compressed page slots at 37,376 B each for 352 live logical pages. The permutation can reach page 511. Allow 1,408 local map entries and eight physical local pages. Guard every region. Report allocation separately from transferred bytes.
+2. Reserve two nonoverlapping 32 MiB arenas. Check the request stride, descriptor bounds and address probes together. Reserve 512 physical compressed page slots at 37,376 B each for 352 live logical pages. The permutation can reach page 511. Allow 1,408 local map entries and eight physical local pages. Guard every region. Report allocation separately from transferred bytes.
 3. A padded Native score row needs 90,112 B. Reserve a 128 KiB stride. The resident 12,288-key selector cannot cover this case. Start from the tiled exact histogram path, charge the padded score stores, every histogram and compaction read, spills and scratch, and retain the fastest qualified Native schedule. Count physical transactions in addition to useful payload.
 
 ## Paired replay
 
-Once the fixture, correctness gates and RTL are ready, run **one finite pair per arm** for full evaluation. Fast diagnostics use the corresponding V2 schedules on their active heads.
-
-| Arm | Request order | Main consumer |
-| --- | --- | --- |
-| V1 Native | Native A, then Native B | V1 |
-| V1 Andante | Scan A, then consume A alongside scan B, then consume B | V1 |
-| V2 Native | Native A, then Native B | V2 |
-| V2 Andante | Scan A, then consume A alongside scan B, then consume B | V2 |
+Use one finite pair per arm. Native runs request A followed by B.
+Andante scans A, consumes A alongside scan B, then consumes B.
+The linked Main must be byte-identical across consumer images.
+Use the [release tags](../releases.md) to reproduce earlier architectures.
 
 Start the clock at common configuration with prepared operands resident. Include every launch and its 32 KiB instruction preload. Join the entire A writer before reloading A. Join **both** jobs of the middle launch before consuming B. Stop after the last output, any required LSE, write responses, completion and status readback. Preserve a continuous clock and the same reset and cache policy across launches. Charge any extra preprocessing, format copies, scratch traffic, synchronization, retries and drain to the arm that needs them. Record any common preparation outside the interval and all additional storage. Do not give either arm a preselected list or a pretransposed cache.
 
@@ -133,28 +132,47 @@ Archive the following evidence under the main checkout's local E12 run ID.
 
 - Record per-core stage boundaries and the critical path for score, selection, export, reload, gather, QK, softmax, PV, output and joins. Include startup and last correction in phase utilization. Report useful dot positions, dynamic warp instructions, wait reasons, merges, retries and concurrent activity.
 - Count RF, SMEM, TMEM, L2 and external transactions and bytes, including discarded work and copies. Distinguish logical visits, distinct pages and allocated capacity. Record the build, service parameters, inputs, binaries, counters, simulator cost and hashes. Use 64-bit ticks and totals.
-- For full evaluation report Native over Andante within each version and V1 over V2 for like schedules. Separate predicted cycles, measured RTL cycles, achieved clocks, time, power and energy. Count all launches and charge any frequency loss. Keep idle-enabled, serialized, isolated and alternate Native schedules available to diagnose discrepancies without making them extra default performance runs.
+- Report Native over Andante for the matched scope. Separate predicted cycles, measured RTL cycles, achieved clocks, time, power and energy. Count all launches and charge any frequency loss. Keep idle-enabled, serialized, isolated and alternate Native schedules available to diagnose discrepancies without making them extra default performance runs.
 
 ## Extended Evaluation
 
-Defer complete non-CSA consumers, longer histories, context and sensitivity sweeps and sustained-throughput studies until the base architecture stabilizes. The [additional SM120 fixtures](../../workloads.md#additional-sm120-fixtures) have their own protocol. Neither the dots3 diagnostic nor the A.X-K2 feasibility study expands the historical RTL matrix.
+The [E12 stream protocol](../../../experiments/level3-rtl/e12-kernel-performance/stream/)
+uses independent requests and continuous service. The [board protocol](../../../experiments/level3-rtl/e14-fpga/stream/)
+uses XRT. Keep simulated intervals, observed completions, board counters
+and end-to-end host time in separate columns. For a six-request board
+stream, record all six completion times. Report `4 / (C5 − C1)` for
+the four interior intervals in seconds, together with each interval,
+fill, drain and total elapsed time. A finite sample alone cannot
+establish stationary throughput.
 
 ### Workload matrix
 
-Retain the historical R=16 matrix at final lengths 8, 16 and 32 Ki as regression evidence and a **deferred extension**. It gives each core four Folded submissions, exercising repeated ownership, polling and startup amortization. The archived 15 combinations cover single-request **index-only** replay. Full two-request, 64-head Main replay covered CSA at those three lengths with Native, enabled-idle, serial and mixed schedules. Do not infer five full consumer implementations from the index coverage.
+Use the [seven profiles](../workload-contract.md#work-and-coverage)
+at R=4. Record actual Main and Indexer head counts, context length in
+original tokens, request count, preparation boundary and device arithmetic.
+Separate diagnostic partial-head runs, full-head runs and Index-only runs.
+Index-only publishes complete lists to DDR on both arms. It excludes Main.
 
-| Profile | D128 index heads | k | Exclusive bound V | Consumer when qualified |
-| --- | ---: | ---: | --- | --- |
-| GLM | 32 | 512 | `n//4` | Expand four-token groups and append the tail |
-| DeepSeek CSA | 64 | 512 | `min(prepared_entries,n//4)` | Distinct local and compressed pools, sink and LSE |
-| ERNIE | 64 | 2,048 | `max(0,n−128)` | Append the local window exactly once |
-| Kimi | 32 | 2,048 | `n` | Share IDs across 96 attention heads |
-| Mistral | 32 | 2,048 | `n` | Full-index layer with original latent KV precision |
-
-The [CPU shape enumerator](../../../openbpu4/test/folded/folded.py) retains this coverage. For a throughput claim demonstrate a plateau at matched active counts with warm-up, interior samples, residency and final drain recorded separately. Keep capacity-limited runs labeled.
+The [CPU shape enumerator](../../../openbpu4/test/folded/folded.py)
+also retains the historical five-profile R=16 matrix at 8, 16 and 32 Ki.
+Its 15 shapes exercise index coverage only.
 
 ## Physical evidence
 
-**[E13 ASIC PPA](../../../experiments/level3-rtl/e13-ppa/README.md)** uses only the [full evaluation](#full-architecture-evaluation) for four-arm activity and performance. Exclude Fast Iteration traces from this comparison. Use the [ASAP7 and Modified NeuroSim flow](https://github.com/yuhin777/Andante/blob/e89ae26357a822a410c1cf9952110e4e87002d2c/experiments/level3-rtl/e13-ppa/asap7/README.md) to compare matched logic and memory estimates with explicit PVT, clocks, activity coverage and macro assumptions. Count the [private arrays](analysis.md#private-storage), ports, copies, register stages, routing, clock trees, L2 changes and leakage. Avoid double counting replaced memories. Report area once per netlist, achieved timing, common-clock cycles, power, energy per completed row, throughput per area and throughput per watt. Separate off-chip energy and missing views. A previous activity window cannot qualify V2.
+**[E13 ASIC PPA](../../../experiments/level3-rtl/e13-ppa/README.md)**
+uses the [ASIC flow](../../../openbpu4/asic/README.md). Record the
+workload and observation window for each estimate. Compare Native and
+Andante over matched dual-core intervals, including idle logic. Separate
+Index-only, paired end-to-end and local macro results. Report activity
+coverage, clock, process corner, [private arrays](analysis.md#private-storage),
+ports, gates, routing assumptions and leakage. Count each memory once.
+Report off-chip energy and missing views separately. Claim energy per
+completed request only for a complete window with the stated active heads.
 
-**[E14 FPGA](../../../experiments/level3-rtl/e14-fpga/README.md)** checks the same functional RTL, storage contracts and protocol with technology-specific mapping. Verify the Native control and one engine before both engines. Check four Q slices at the same head address, candidate bank inference, mask read-before-overwrite and first reuse. Record post-route setup and hold, clock, resources, counters, errors and readback. Treat 50 MHz as a target. Directed board checks do not establish E12 performance or SRAM-CIM cost.
+**[E14 FPGA](../../../experiments/level3-rtl/e14-fpga/README.md)** checks
+the same functional RTL with technology-specific mapping. Use the
+[U250 guide](../../../openbpu4/fpga/README.md) for both 40 MHz compute
+units. The 50 MHz out-of-context check does not set their runtime clocks.
+Check Q slice addresses, candidate bank inference, mask read-before-overwrite
+and first reuse. Record routed setup and hold, clock, resources, counters,
+errors and readback. Board checks alone cannot establish ASIC energy.

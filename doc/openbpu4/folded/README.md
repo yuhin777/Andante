@@ -13,18 +13,17 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 | Score | Two ordered K64 steps and per-row FP32 reduction | Cascaded low/high K64 stages and separate MUL/FMA and ADD pipelines shared by two rows |
 | Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+512 slots per row, reserve a whole group before issue |
 | Publication | Per-request completion across SMs | Disjoint DDR outputs, one cluster launch join |
-| Default cached prefill | 1,024 rows at 128/256/512 Ki tokens | [Targeted V2 diagnostics](experiments.md#fast-iteration), then [full CSA](experiments.md#full-architecture-evaluation) |
+| Evaluation scope | 1,024 rows at 128/256/512 Ki tokens | [Paired diagnostics](experiments.md#fast-iteration), [full CSA](experiments.md#full-architecture-evaluation) and [seven stream profiles](experiments.md#extended-evaluation) |
 
-The [original five profiles](../sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
+The [seven profiles](../sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
-- [E12](experiments.md) defines the workload for each stage. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [historical matrix](experiments.md#workload-matrix) records prior coverage.
+- [E12](experiments.md) defines the workload for each stage. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [workload matrix](experiments.md#workload-matrix) separates full-head streams from historical index-only coverage.
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.
 - [Verification](verification.md) covers CPU checks, Verilator tests, XRT interfaces and synthesis checks.
 
 ## What runs today
-
 
 Both images use [the same V2 sources](../../../openbpu4/rtl/files.f) and [attention profile](../workload-contract.md). Native sets `ENABLE_FOLD=0`. Andante sets `ENABLE_FOLD=1` and adds one [two-row engine](../../../openbpu4/rtl/folded/) to each core. The XRT capability is bit 30 at `0x064`. A launch with zero scan rows leaves the engine idle.
 

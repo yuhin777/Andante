@@ -39,7 +39,7 @@ def timeline(completions):
 
 
 def measure(lines, profile, mhz):
-    require(profile in PROFILES and mhz in (25, 40), "unsupported profile or CU clock")
+    require(profile in PROFILES and mhz == 40, "unsupported profile or CU clock")
 
     def single(tag):
         row, = [s for s in lines if s.startswith(tag + " ")]
@@ -124,7 +124,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("profile", choices=PROFILES)
-    parser.add_argument("mhz", type=int, choices=(25, 40))
+    parser.add_argument("mhz", type=int, choices=(40,))
     args = parser.parse_args()
     print(json.dumps(measure(args.log.read_text().splitlines(), args.profile, args.mhz),
                      indent=2, allow_nan=False))

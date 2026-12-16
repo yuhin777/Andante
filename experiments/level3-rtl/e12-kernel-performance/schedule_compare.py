@@ -9,7 +9,11 @@ import balance
 import phases
 from phases import require
 import report
-from schedule_baseline import PV, QK
+
+
+# Useful issue beats for a pair of M8 batches.
+QK = 2 * 128 * 64
+PV = 2 * 8 * 128 + 2 * 7 * 4 * 128
 
 
 def metrics(t):

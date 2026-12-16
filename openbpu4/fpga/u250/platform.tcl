@@ -19,10 +19,10 @@ proc check_ucs_reference {clk} {
     # on clk_in1. Keep this constraint and also report the upstream shell.
     set t [get_property PERIOD $master]
     if {$master ne "$::rp/clk_wiz/inst/clk_in1" || abs($t-10.0)>0.0001 ||
-        abs($t0-9.999)>0.0001 || abs($u-$t*$::divisor/8.0)>0.0001} {
+        abs($t0-9.999)>0.0001 || abs($u-$t*20/8.0)>0.0001} {
         error "Inconsistent derived clock $src $master $t $u"
     }
-    foreach {param nominal} [list CLKFBOUT_MULT_F 8 DIVCLK_DIVIDE 1 CLKOUT0_DIVIDE_F $::divisor] {
+    foreach {param nominal} [list CLKFBOUT_MULT_F 8 DIVCLK_DIVIDE 1 CLKOUT0_DIVIDE_F 20] {
         set v [get_property $param $mmcm]
         if {abs(double($v)-$nominal)>0.00001} {error "Unexpected $param value $v"}
     }

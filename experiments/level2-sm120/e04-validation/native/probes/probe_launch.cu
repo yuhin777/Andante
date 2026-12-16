@@ -1,9 +1,9 @@
 // Grid launch interval, CTA dispatch/launch rate, and __syncthreads() barrier release
 // probes for RTX 5090 (SM120).
 // Reused empty graph chain, CTA marker validation, and peer-checked __syncthreads() loop from:
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/independent.cu (rev cfe35f5)
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/dispatch.cu (rev cfe35f5)
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/cta_barrier.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/independent.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/dispatch.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/cta_barrier.cu (rev cfe35f5)
 
 #include "common.cuh"
 

@@ -2,7 +2,7 @@
 
 Use one simulator binary and one set of architecture parameters for all launches. Choose the clock tuple from the hardware measurement protocol before scoring. The paper metric is the original whole-process cycle count. Andante's metric is elapsed kernel cycles divided by the selected core frequency. Each result has its own acceptance gate. The [publication runtime protocol](release-forward.md) specifies the model, inputs and numerical criteria. The commands below reproduce the historical integrated simulator control.
 
-Run commands from the Andante checkout on Linux with the CUDA toolkit used for the executable. Use fresh output directories under the main checkout's `experiments/level2-sm120/e04-validation/results/<run-id>/`. Set `V=$PWD/experiments/level2-sm120/e04-validation/rtx5090`, `J=$V/rtx5090-joint`, `SHARED=$V/sparse`, `E1=$V/sparse/e1`, and `OUT` to an absolute results directory. Preserve each resolved library, companion file, complete configuration, launcher, device image, input manifest, output check, timer and simulator wall time. [Simulator build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) · [Published FlashGPU-Sim archive](https://zenodo.org/records/21537301)
+Run commands from the Andante checkout on Linux with the CUDA toolkit used for the executable. Use fresh output directories under the main checkout's `experiments/level2-sm120/e04-validation/results/<run-id>/`. Set `V=$PWD/experiments/level2-sm120/e04-validation/rtx5090`, `J=$V/rtx5090-joint`, `SHARED=$V/sparse`, and `OUT` to an absolute results directory. Preserve each resolved library, companion file, complete configuration, launcher, device image, input manifest, output check, timer and simulator wall time. [Simulator build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) · [Published FlashGPU-Sim archive](https://zenodo.org/records/21537301)
 
 ## Paper regressions and cycle boundaries
 
@@ -40,7 +40,7 @@ Use the [prefix build and native profiling procedure](../rtx5090-holdout/). Buil
 H="$V/rtx5090-holdout"
 D="$OUT/sparse"
 mkdir "$D"
-python3 "$H/generate.py" "$E1" "$REF" "$D/input" --seed 384619 --rows 83 86
+python3 "$H/generate.py" "$REF" "$D/input" --seed 384619 --rows 83 86
 fixture=ee8eefa60d4824ff1b868df9a37f5788da12b16fbb08eef14313f3b42d29153f
 cfg=24f61b8273942066c6a5a99fb7ea0111b65a196b7a786d05683a338ac2980c51
 bash "$PWD/tools/flashgpu-sim/rtx5090/stage.sh" matpool "$D/board"

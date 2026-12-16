@@ -14,5 +14,6 @@ bash tools/flashgpu-sim/build.sh rtx5090 "$BUILD"
 | Target | Scope |
 | --- | --- |
 | `rtx5090` | [Instruction timing and calibration](../../experiments/level2-sm120/e04-validation/rtx5090/) |
+| `rtx5090-indexer` | [Delivery and contention controls](../../experiments/level2-sm120/e04-validation/rtx5090/indexer/) |
 | `rtx5090-csa` | [CSA prefix checks](../../experiments/level2-sm120/e04-validation/rtx5090/csa/) |
 | `release-forward` | [Functional replay](../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md) |

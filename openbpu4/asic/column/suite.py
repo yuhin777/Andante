@@ -5,11 +5,10 @@ import gzip
 import hashlib
 import json
 import shutil
-import sys
 import time
 
 from column import deck
-from cards import simulate
+from cards import campaign, simulate
 from measure import measure
 
 
@@ -71,13 +70,14 @@ def run(job):
 
 
 if __name__=="__main__":
-    if sys.argv[2:]==["light"]:
+    args = campaign(load_sweep=True)
+    if args.scope == "light":
         jobs=[(f"sa-light{cap}-{q}",dict(style="sa",q=q,old=1-q,full=True,wledge=30,cap=cap))
               for q in (0,1) for cap in (.25,.5,1,1.5)]
     else:
         jobs = list(experiments())
     assert len(jobs)==len(set(n for n,c in jobs))
-    with ProcessPoolExecutor(int(sys.argv[1])) as pool, Path("reports/data.jsonl").open("w") as f:
+    with ProcessPoolExecutor(args.workers) as pool, Path("reports/data.jsonl").open("x") as f:
         for measures in pool.map(run,jobs):
             for record in measures:
                 print(json.dumps(record,allow_nan=False),file=f,flush=True)

@@ -14,7 +14,7 @@ elif [[ ${1:-} == --csa ]]; then
     series+=("$here/csa.series" "$here/timing.series" "$here/csa-timing.series")
     timing=true
     shift
-elif [[ ${1:-} == --timing || ${1:-} == --experimental-timing ]]; then
+elif [[ ${1:-} == --timing ]]; then
     series+=("$here/timing.series")
     timing=true
     shift

@@ -11,4 +11,4 @@ Record command acceptance, final index visibility, barrier release, and slot reu
 
 ## Two-row implementation
 
-Run the [engine sweep](../../../openbpu4/test/folded/engine/README.md#fixed-k-line-service) under Verilator for H32 and H64. Check first issue, steady refill, K slot occupancy, delayed lines and blocked stores. Use the [same XRT images as E12](../e12-kernel-performance/README.md) to check contention with concurrent native TMA, K16 and scalar traffic. The [service derivation](../../../doc/openbpu4/folded/analysis.md) distinguishes score service from exposed refill stalls.
+Run the [engine sweep](../../../openbpu4/test/folded/engine/README.md#fixed-k-line-service) under Verilator for H32 and H64. Check first issue, steady refill, K slot occupancy, delayed lines and blocked stores. Use the [E12 XRT-wrapper simulations](../e12-kernel-performance/README.md) to check contention with concurrent native TMA, tensor and scalar traffic. Report [board measurements](../e14-fpga/stream/README.md) separately. The [service derivation](../../../doc/openbpu4/folded/analysis.md) distinguishes score service from exposed refill stalls.

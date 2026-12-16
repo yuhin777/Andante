@@ -25,15 +25,14 @@ proc get_property {key obj} {
         default {error "Unknown property $key"}
     }
 }
-foreach {period divisor} {25 20 40 32} {
-    set divider $divisor
-    check_ucs_reference CU
-    incr divider
-    if {![catch {check_ucs_reference CU}]} {error "Accepted wrong MMCM divider"}
-    set divider $divisor
-    set period 20
-    if {![catch {check_ucs_reference CU}]} {error "Accepted a platform clock"}
-}
+set period 25
+set divider 20
+check_ucs_reference CU
+incr divider
+if {![catch {check_ucs_reference CU}]} {error "Accepted wrong MMCM divider"}
+set divider 20
+set period 20
+if {![catch {check_ucs_reference CU}]} {error "Accepted a platform clock"}
 puts "PASS offline MMCM checks"
 proc set_param {args} {}
 proc pr_verify {args} {
