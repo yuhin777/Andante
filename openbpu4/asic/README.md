@@ -25,7 +25,7 @@ materials. Run new PPA studies in the designated ASIC environment.
 
 ```sh
 asic="$PWD/openbpu4/asic"
-python3 -B "$asic/test_flow.py" -v
+python3 -B -m unittest discover -s "$asic" -v
 python3 -B "$asic/memory.py" "$JOBS/models" --source "$NEUROSIM"
 for arm in native andante; do
     python3 -B "$asic/flow.py" stage "$JOBS/$arm" cluster "$arm" \
@@ -82,11 +82,69 @@ staged inputs together. Mapping uses Yosys/slang, the full hierarchy,
 `dfflibmap` and `abc -fast`. Two BUFx4 passes cover local and receiver loads
 with a branch limit of eight. Each pass verifies byte-exact source recovery.
 Both buffer populations contribute area. For a matched unbuffered control
-supply `--raw` at staging. The archived C12 P0 graph also used selected
-BUFx6f driver isolation and two hold inverters on each DDR size bit. Those
-sites and their pin loads belong to that mapping. This flow does not apply
-the old driver list. Review residual load and hold violations on the new
-graph before comparing it to P0.
+supply `--raw` at staging.
+
+### Complete a buffered cluster screen
+
+After `sta` or `run`, run the following command inside the original job
+directory. Use a fresh destination for each trial. The command keeps the
+baseline intact and runs STA again at the **same staged period**.
+
+```sh
+python3 -B flow.py close ../selected
+```
+
+To schedule graph work and memory-intensive STA separately, use these two
+commands in place of the command above.
+
+```sh
+python3 -B flow.py close ../selected --prepare-only
+(cd ../selected && python3 -B flow.py check-closure)
+```
+
+- `sta` seals the mapping summary and timing evidence in `reports/sta.json`.
+  Both the summary and the build bind the netlist, bank views, technology
+  files and constraints. Keep the whole job, including `inputs.json`.
+- [Discovery](repair_checks.py) uses library violations and above-grid
+  data arcs in the detailed reports. The separate uniform stress screen
+  cannot trigger a repair. [Trace](repair_graph.py) joins bit aliases and
+  hierarchical ports, then identifies the actual driver and every sink.
+  A fresh mapping may have different names and loads.
+- [Selection](repair.py) considers a single combinational Y output with a
+  characterized BUFx6f load. Exclude clocks, top ports, constants, SRAM and
+  ambiguous drivers. Bound both stages over rise/fall minimum and maximum
+  loads and adjacent table knots, using every input slew row. A rejected
+  site stays visible in the plan. Review any remaining violations.
+- For a falling or rising hold failure on `ddr_bytes_i`, require matching
+  endpoint sets in all four queries and prove both direct DFF D connections
+  on the graph. Insert one INVxp67 and one INVx1 ahead of the two branches
+  only for each failing bit. Other bits remain aliases. The flow rejects
+  unexpected topology and already patched inputs.
+- The destination has its own `work/netlist.v` and `reports/summary.json`.
+  `reports/repair.json` records the observations, exclusions, selected sites,
+  cell types, hold evidence and byte-exact reversal proof. `repair_um2` is
+  separate from the initial two buffer passes and included once in
+  `combined_um2`. `check-closure` compares the four endpoint sets to the
+  baseline and writes `reports/closure.json`. Residual setup, hold, pulse,
+  electrical, bank service or printed upper-range failures fail the screen.
+  Inspect zero margins, lower-grid extrapolation and stress separately.
+  Printed paths sample only part of the graph. Use routed clocks and nets
+  for physical closure.
+- Do not relabel a baseline SAIF with the new hash. Generate a new trace or
+  independently prove graph contraction, map every counter and verify a
+  direct replay before reusing activity. Account for the inverted high time,
+  the extra input pins, and changes in slew, loads, internal and static power.
+
+For an existing pre-receipt archive, restore the exact build, unmodified
+mapping and original STA reports in a scratch directory. Independently
+verify the mapping archive hash against the STA job inputs and check all
+report hashes against the trusted run manifests. Use the **current**
+`flow.py` by absolute path for both commands. Supply `--receipt-sha256`
+to `close` only for this case. Its value is SHA-256 of UTF-8
+`json.dumps(repair.receipt(reports), sort_keys=True)` from the independently
+verified report set, including the mapping summary. If provenance is
+incomplete, repeat `sta` on the verified baseline map instead. Successful
+preparation alone establishes no timing or power result.
 
 OpenSTA uses picoseconds and femtofarads. Check [constraints.tcl](constraints.tcl)
 for the 100/0 ps max/min I/O delays, 20 ps non-clock input transition,

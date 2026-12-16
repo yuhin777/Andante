@@ -17,6 +17,14 @@ shell assumptions before reusing any constraint with another image.
 See [full-head request streams](stream/) for the E12-derived board fixtures,
 XRT host overlay, readback checks and paired completion measurements.
 
+## Automatic placement experiment
+
+Use the [U250 automatic placement flow](autoplace/README.md) to compare
+routing strategies and fixed CU clocks without steering the cores, L2
+or internal engines. It reuses the production XO for each arm and keeps
+the PCIe and platform constraints. The default build below remains the
+initial reference.
+
 ## OpenBPU4 bring-up
 
 The [U250 build target](../../../openbpu4/fpga/u250/build.sh)
