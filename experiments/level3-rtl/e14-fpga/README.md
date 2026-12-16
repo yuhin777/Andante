@@ -14,6 +14,14 @@ Use its `physical.sh`, `binding.sh`, `inference/map.sh`, `host/build.sh`,
 Tcl hooks, constraints and matching RTL together. Recheck clock source and
 shell assumptions before reusing any constraint with another image.
 
+## Automatic placement experiment
+
+Use the [U250 automatic placement flow](autoplace/README.md) to compare
+routing strategies and fixed CU clocks without steering the cores, L2
+or internal engines. It reuses the production XO for each arm and keeps
+the PCIe and platform constraints. The default build below remains the
+initial reference.
+
 ## OpenBPU4 bring-up
 
 The [U250 build target](../../../openbpu4/fpga/u250/build.sh)
