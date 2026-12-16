@@ -7,7 +7,9 @@ mkdir -p "$1"; out=$(cd "$1" && pwd)
 [[ $2 == csa ]]
 history=$3 requests=$4 heads=$5
 ((requests >= 1 && requests <= 26 && (heads == 16 || heads == 32 || heads == 64)))
-((history == 90112 || (history >= 2304 && history <= 32768 && history%256 == 0)))
+((history == 90112 || (history >= 2304 && history <= 32768 && history%256 == 0) || history >= 131072))
+board=${OB4_BOARD:-0}
+[[ $board == 0 || $board == 1 ]]
 k=$PWD/openbpu4/kernels
 s=$PWD/openbpu4/sim
 ref=$PWD/openbpu4/test/kernel/reference
@@ -20,16 +22,26 @@ local_scores=$((history<=32768))
     echo "#define HISTORY $history"
     echo "#define HEAD_BATCHES $((heads/8))"
     if ((use_rb)); then echo '#define STREAM_RB 1'; fi
-    sed -e "s/^#define REQUEST_COUNT .*/#define REQUEST_COUNT $requests/" \
-        -e 's/HISTORY == 24576/HISTORY <= 32768/' "$k/csa/layout.h"
+    if ((history >= 131072)); then
+        python3 -B "$here/long.py" "$k/csa/layout.h" "$history" "$requests"
+    else
+        cat "$k/csa/layout.h"
+    fi | sed -e "s/^#define REQUEST_COUNT .*/#define REQUEST_COUNT $requests/" \
+        -e 's/HISTORY == 24576/HISTORY <= 32768/'
 } >layout.h
 cp "$ref"/{consumer_ref,k32_ref,attention_ref}.h .
 if ((use_rb)); then patch -p1 < "$here/reuse.patch"; fi
+# Board verification consumes input.bin and the compact per-request oracles.
+# Skip only simulation traces and duplicate request image files in this mode.
 sed -e 's@#include "../kernels/csa/layout.h"@#include "layout.h"@' \
     -e 's@../test/kernel/reference/@@g' \
     -e 's/requests == 2/requests >= 1 \&\& requests <= 26/' \
     -e 's/length == 24576 \&\& HEAD_BATCHES != 8/length <= 32768/' \
     -e 's/(req\*(GLOBAL_PAGES\/2 + 1))/((req*(GLOBAL_PAGES\/2 + 1)) \& (GLOBAL_PAGES-1))/' \
+    -e 's/size = REQUEST_COUNT \* REQUEST_BYTES/size = size_t(REQUEST_COUNT) * REQUEST_BYTES/' \
+    -e "s/core.main.open(dir, \"main_expected\"/if (!$board) &/" \
+    -e "s/core.masses.open(dir, \"masses_expected\"/if (!$board) &/" \
+    -e "s|save(dir+\"/input\"+suffix|if (!$board) &|" \
     -e 's/ A+B rows=/ rows=/' "$s/fixture.cpp" > fixture.cpp
 "${CXX:-c++}" -std=c++17 -O3 -ffp-contract=off -I"$ref" fixture.cpp -o oracle
 cat >fixture <<'WRAP'
@@ -37,9 +49,9 @@ cat >fixture <<'WRAP'
 set -euo pipefail
 [[ $1 == check && $4 =~ ^(native|mixed)$ ]]
 mode=$4
-if [[ $mode == native ]] && grep -q '^#define HISTORY [0-9]' "$2/layout.h" &&
-        ! grep -q '^#define HISTORY 90112$' "$2/layout.h"; then mode=resident; fi
-exec "$2/oracle" check "$3" "$(awk '$2=="HISTORY" {print $3}' "$2/layout.h")" "$mode"
+history=$(awk '$1=="#define" && $2=="HISTORY" {print $3}' "$2/layout.h")
+if [[ $mode == native ]] && ((history <= 32768)); then mode=resident; fi
+exec "$2/oracle" check "$3" "$history" "$mode"
 WRAP
 chmod +x fixture
 ./oracle prepare . "$history"

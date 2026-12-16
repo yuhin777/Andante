@@ -15,9 +15,9 @@ transformer and checkpoint equivalence are outside that boundary.
 
 Run from the repository root with a new output directory. The arguments
 are output directory, profile, context length, number of requests and
-active Main heads. Lengths start at 2,304 tokens in steps of 256 and
-extend through 163,840 for GLM, 40,960 for Mistral and 32,768 for A.X-K2.
-Use 1 through 26 requests and 8 through 64 active heads in steps of eight.
+active Main heads. Lengths range from 2,304 to 524,288 original tokens
+in steps of 256. Use 1 through 26 requests within the 4 GiB DDR window
+and 8 through 64 active heads in steps of eight.
 All four suffix rows have more candidates than the selection budget.
 Shorter all-qualifying and padded lists belong in the index-only tests.
 Only 64 active heads can count a completed original row.
@@ -31,6 +31,38 @@ bash "$fp8/build.sh" "$OUT" glm 2304 2 8
 "$OUT/fixture" check "$OUT" "$MIXED_RAW" mixed
 ```
 
+## U250 readback
+
+Use a separate output directory for board preparation. Both arms share
+one input and oracle. The board fixture omits the simulator's internal
+trace files and check command. It retains both K64 rounding boundaries,
+exact index selection, all active Main outputs and the dense FP32 gate.
+`OB4_BOARD_JOBS` selects 1 through 6 host workers for independent
+requests and defaults to 1. Shared projection weights retain their serial
+generation order.
+
+```sh
+OB4_BOARD=1 OB4_BOARD_JOBS=4 bash "$fp8/build.sh" "$OUT" glm 131072 6 64
+(cd "$OUT" && sha256sum -c SHA256SUMS)
+```
+
+Load `input.bin` into DDR. To check the full readback, start from the
+complete poisoned `expected/attention.bin` image with BF16 Main outputs
+already populated. Apply only the relevant scratch writes below. Each
+compact file contains little-endian 32-bit words in request, suffix row,
+then element order. All offsets are relative to the corresponding
+request's base at `j * REQUEST_BYTES`.
+
+* Native with DDR scores writes `INDEX_KEYS(HISTORY)` FP32 scores per
+  row from `expected/scores.bin` at `SCORES + (r << SCORE_LOG2)`, including
+  the masked tail. Native with local scores leaves DDR scratch untouched.
+* Folded writes `INDEX_TOPK` ordered IDs per row from `expected/ids.bin`
+  at `INDEX_IDS + r * INDEX_TOPK * 4`.
+
+Compare the entire image including guards. Use unsigned or 64-bit byte
+counts for the combined image and 64-bit device addresses. Board checks
+do not observe internal traces.
+
 ## Inputs and device mapping
 
 [CPU preparation](prepare.h) follows the
@@ -39,9 +71,14 @@ and the E12 host rounding convention. The CPU random-number implementation
 depends on the C++ standard library. Retain the toolchain and input hashes
 with each pair. The model seed is 1000713. Request j uses seed 713 + 97j
 in a disjoint arena. Each request uses 32 MiB through 32,768 tokens.
-GLM uses 72 MiB from 33,024 through 131,072 tokens and 88 MiB beyond.
-Mistral continues to use 32 MiB. Both profiles above 32,768 index keys
-use a 256 KiB score row pitch and an expanded map region.
+GLM uses 72 MiB from 33,024 through 131,072 tokens and 88 MiB through
+163,840 tokens. Mistral uses 32 MiB through 40,960 tokens. Beyond those
+ranges, [the generator](generate.py) places four power-of-two score
+rows after packed index K, followed by ID space, the full token map
+and compact KV. It rounds the resulting span up to a MiB, adds a MiB
+for Main queries and output, and rejects combined images at or above
+4 GiB. These offsets are shared by both arms through the generated
+`layout.h`.
 The Mistral profile normalizes the input for
 its direct index Q projection, applies learned per-head affine log-position
 scales and uses interleaved rotation. A.X-K2 projects the concatenated
@@ -91,7 +128,7 @@ OpenBPU4 profile. Avoid cross-platform bit-equivalence claims.
   `fma(tile_pv, sigma, old_numerator * alpha)`. Divide by the safe
   denominator through its reciprocal and narrow to BF16.
 * The [issuer interpreter](check_issuer_fp8.py) checks linked commands and
-  parity with ideal successful admissions. The [CPU reference](reference.h)
+  parity with ideal successful admissions. In simulation the [CPU reference](reference.h)
   generates every K16 and K32 feedback word, mass, mapped access, copy
   and active output. It also compares each output to a dense FP32 softmax
   and value product on decoded cache bytes, using

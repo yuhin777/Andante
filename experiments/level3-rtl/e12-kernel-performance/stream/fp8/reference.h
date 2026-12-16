@@ -80,6 +80,7 @@ struct Tile {
 struct Reference {
     float worst = 0.f;
     unsigned misses = 0, elements = 0;
+    template<bool trace = true>
     void attention(Core& core, uint8_t* m, const Row& row, unsigned r) {
         const auto ids = support(row, r);
         std::vector<Token> kv(TILES*64);
@@ -169,9 +170,11 @@ struct Reference {
                     stream.resize(at+sizeof tensor/4);
                     std::memcpy(stream.data()+at,&tensor,sizeof tensor);
                 };
-                record(core.main,tr.qk);
-                record(core.main,tr.pv);
-                record(core.masses,tr.masses);
+                if constexpr (trace) {
+                    record(core.main,tr.qk);
+                    record(core.main,tr.pv);
+                    record(core.masses,tr.masses);
+                }
             }
             for (unsigned h = 0; h < lanes; ++h) {
                 std::vector<float> logits(ids.size());

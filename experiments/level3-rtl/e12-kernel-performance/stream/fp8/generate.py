@@ -1,5 +1,6 @@
 """Specialize the fixed E12 launch shell, arithmetic macros and ordered index oracle."""
 import math
+import os
 from pathlib import Path
 import struct
 import sys
@@ -50,7 +51,7 @@ def program(out):
     (out / "output.inc").write_text(output)
 
 
-def fixture(out):
+def fixture(out, board=False):
     src = (ob4 / "sim/dots3/fixture.cpp").read_text()
     src = src.replace("../../kernels/dots3/", "").replace("../../test/", "test/")
     src = edit(src, '#include "prepare.h"', '''#include <random>
@@ -82,6 +83,16 @@ static void check(bool ok, const char* reason) {
         if (native) trace("scores", false);
 #endif''')
     src = src.replace("dots3", "FP8-KV").replace("all K16 boundaries", "all K16 and K32 boundaries")
+    if board:
+        # Consume the same exact arithmetic but omit invisible per-dot streams.
+        src = edit(src, "#include <random>", "#include <random>\n#include <future>\n#define FP8_BOARD 1")
+        src = edit(src, "std::vector<Fragments> dots = std::vector<Fragments>(n);", "")
+        src = edit(src, "out.dots[t][h] = {lo, hi};", "")
+        src = src[:src.index("void index_traces(")] + src[src.index("float exponential("):]
+        src = src[:src.index("void prepare(")] + '#include "board.h"\n' + src[src.index("} // namespace\n\nint main"):]
+        src = src[:src.index("        else if (argc == 5")] + (
+            '        else throw std::invalid_argument("board fixture selftest | prepare INPUT");\n'
+            + src[src.index("    } catch (const std::exception"):])
     (out / "fixture.cpp").write_text(src)
     prep = (ob4 / "sim/dots3/prepare.h").read_text()
     prep = prep[prep.index("namespace prep {"):prep.index("constexpr unsigned q_offset")]
@@ -92,6 +103,27 @@ static void check(bool ok, const char* reason) {
     (out / "prep.inc").write_text(prep + "} // namespace prep\n")
 
 
+def extended_layout(profile, length, requests):
+    """Return one independent arena with four power-of-two score rows."""
+    # Keep existing input, program and oracle digests for replayed shapes.
+    if length <= {"glm": 163840, "mistral": 40960, "axk2": 32768}[profile]:
+        return {}
+    groups = length // 4 if profile == "glm" else length
+    shift = (4 * groups - 1).bit_length()
+    scores = 0x10000 + groups * 68
+    ids = scores + (4 << shift)
+    token_map = ids + 0x10000
+    kv = token_map + 4 * length
+    end = kv + length * (528 if profile == "glm" else 656)
+    mib = 1 << 20
+    arena = ((end + mib - 1) // mib + 1) * mib
+    if requests * arena >= 1 << 32:
+        raise ValueError("independent request images exceed the DDR aperture")
+    return dict(FP8_EXTENDED_LAYOUT=1, SCORES=hex(scores), SCORE_LOG2=shift,
+                INDEX_IDS=hex(ids), GLOBAL_MAP=hex(token_map), GLOBAL_KV=hex(kv),
+                REQUEST_BYTES=hex(arena), QUERY=hex(arena - mib), OUTPUT=hex(arena - mib // 2))
+
+
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     profile = sys.argv[2]
@@ -100,7 +132,7 @@ if __name__ == "__main__":
         raise ValueError("unknown FP8 profile")
     if not (1 <= requests <= 26 and 8 <= active <= 64 and active % 8 == 0):
         raise ValueError("need 1..26 requests and 1..8 M8 batches")
-    limit = dict(glm=163840, mistral=40960, axk2=32768)[profile]
+    limit = 524288
     if not (2304 <= length <= limit and length % 256 == 0):
         raise ValueError(f"need 2304..{limit} tokens, multiple of 256")
     scaled = 1 / math.sqrt(dict(glm=256, mistral=128, axk2=192)[profile])
@@ -108,11 +140,14 @@ if __name__ == "__main__":
     values = dict(HISTORY=length, REQUEST_COUNT=requests, HEAD_BATCHES=active // 8,
                   INDEX_HEADS=64 if profile == "axk2" else 32, SCALE_BITS=hex(scale),
                   GLM=int(profile == "glm"), MISTRAL=int(profile == "mistral"))
-    if length > 131072:
-        # The C++ simulator multiplies two macros to get the aperture size.
-        # At 88 MiB per request, 24 or more requests exceed signed int.
+    values.update(extended_layout(profile, length, requests))
+    if length > 131072 or "FP8_EXTENDED_LAYOUT" in values:
+        # Keep the combined C++ aperture unsigned for products above 2 GiB.
         values["REQUEST_COUNT"] = f"{requests}u"
     defs = "".join(f"#define {k} {v}\n" for k, v in values.items())
     (out / "layout.h").write_text("#pragma once\n" + defs + (here / "layout.h").read_text())
     program(out)
-    fixture(out)
+    board = os.environ.get("OB4_BOARD", "0")
+    if board not in ("0", "1"):
+        raise ValueError("OB4_BOARD must be 0 or 1")
+    fixture(out, board == "1")

@@ -11,7 +11,7 @@ mkdir -p "$1"
 out=$(cd "$1" && pwd)
 python3 -B "$here/generate.py" "$out" "$2" "$3" "$4" "$5"
 cxx=${CXX:-c++}
-"$cxx" -O3 -ffp-contract=off -std=c++17 -I"$out" -I"$here" -I"$root/openbpu4" \
+"$cxx" -O3 -ffp-contract=off -pthread -std=c++17 -I"$out" -I"$here" -I"$root/openbpu4" \
     "$out/fixture.cpp" -o "$out/fixture"
 "$out/fixture" selftest
 "$out/fixture" prepare "$out"

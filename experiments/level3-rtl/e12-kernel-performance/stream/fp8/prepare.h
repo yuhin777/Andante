@@ -20,9 +20,33 @@ void encode(uint8_t* dst, const float* x) {
         for (unsigned d = 0; d < rope; ++d) store(dst + 528 + 2*d, bf16(x[512+d]));
 }
 
+// Scope parallelism to independent requests. The shared model is generated
+// once, in its original serial order. Propagate exceptions from each worker.
+template<class F> void for_requests(F fn) {
+#ifdef FP8_BOARD
+    if (const char* raw = std::getenv("OB4_BOARD_JOBS")) {
+        const std::string arg(raw);
+        if (arg.empty() || arg.size() > 2 || arg.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("OB4_BOARD_JOBS must be 1..6");
+        unsigned jobs = std::stoul(arg);
+        if (!jobs || jobs > 6) throw std::invalid_argument("OB4_BOARD_JOBS must be 1..6");
+        if (jobs > 1) {
+            vector<std::future<void>> workers;
+            for (unsigned i = 0; i < std::min(jobs, unsigned(REQUEST_COUNT)); ++i)
+                workers.emplace_back(std::async(std::launch::async, [&, i] {
+                    for (unsigned j = i; j < REQUEST_COUNT; j += jobs) fn(j);
+                }));
+            for (auto& worker : workers) worker.get();
+            return;
+        }
+    }
+#endif
+    for (unsigned j = 0; j < REQUEST_COUNT; ++j) fn(j);
+}
+
 void generate(vector<uint8_t>& mem) {
     Rows inputs;
-    for (unsigned j = 0; j < REQUEST_COUNT; ++j) {
+    for_requests([&](unsigned j) {
         auto* m = mem.data() + j*REQUEST_BYTES;
         Random init(713 + 97*j);
         for (unsigned r = 0; r < SUFFIX_ROWS; ++r) {
@@ -54,7 +78,7 @@ void generate(vector<uint8_t>& mem) {
             store<uint32_t>(p + 32, INDEX_KEYS(old + 2*tile + 1));
             store<uint32_t>(p + 36, INDEX_KEYS(old + 2*tile + 2));
         }
-    }
+    });
 
     Random model(1000713);
     Rows latent = MISTRAL ? inputs : project(model, inputs, rank, 1.f);

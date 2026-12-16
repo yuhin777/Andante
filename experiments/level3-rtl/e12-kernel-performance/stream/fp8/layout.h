@@ -5,7 +5,9 @@
 #define MAIN_HEADS    64
 #define INDEX_Q       0x001000
 #define INDEX_K       0x010000
-#if (GLM && HISTORY > 131072) || (MISTRAL && HISTORY > 32768)
+#if defined(FP8_EXTENDED_LAYOUT)
+// Larger arenas are resolved by generate.py before this template.
+#elif (GLM && HISTORY > 131072) || (MISTRAL && HISTORY > 32768)
 // Up to 40,960 index keys. Keep four non-overlapping 256 KiB score rows.
 #define SCORES        0x2c0000
 #define SCORE_LOG2    18

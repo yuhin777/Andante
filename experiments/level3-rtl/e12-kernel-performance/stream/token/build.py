@@ -24,16 +24,44 @@ SHAPES = {
 }
 
 
+def regions(history, requests):
+    # Keep the established addresses through 32 Ki. Longer histories use
+    # dense, disjoint allocations in one XRT aperture for all requests.
+    if history <= 32768:
+        wide = int(history > 16384)
+        return (0x2000000 << wide, 0x120000 << wide, 16 + wide, 0x160000 << wide,
+                0x180000 << wide, 0x200000 << wide, 0x1500000 << wide, 0x1600000 << wide)
+
+    def align(n, size=65536):
+        return (n + size - 1) // size * size
+
+    scores = align(0x10000 + history * 68)
+    log2 = (history * 4 - 1).bit_length()
+    ids = scores + (4 << log2)
+    mapping = ids + 4 * 2048 * 4
+    kv = align(mapping + history * 4 + 128 * 4)
+    query = align(kv + history * 1152)
+    output = query + 0x100000
+    arena = align(output + 4 * 128 * 1024, 2 << 20)
+    if requests * arena > 1 << 32:
+        raise ValueError('Independent requests exceed one 4 GiB DDR aperture')
+    return arena, scores, log2, ids, mapping, kv, query, output
+
+
 def setup(out, profile, history, requests, heads, scores='auto'):
     hidden, rank, nope, index, total, window = SHAPES[profile]
-    if not (2048 + window < history <= 32768 and history % 64 == 0):
-        raise ValueError('Expected a multiple of 64 with a genuine Top-2048 cutoff, at most 32768')
+    if not (2048 + window < history <= 524288 and history % 64 == 0):
+        raise ValueError('Expected a multiple of 64 with a genuine Top-2048 cutoff, at most 512 Ki')
+    board = environ.get('OB4_BOARD', '0')
+    if board not in ('0', '1'):
+        raise ValueError('OB4_BOARD must be 0 or 1')
     if not (0 < heads <= total and heads % 8 == 0 and 1 <= requests <= 26):
         raise ValueError('Expected complete M8 groups and 1 through 26 requests')
     if scores == 'auto':
         scores = 'smem' if history - window <= 8192 else 'ddr'
     if scores not in ('ddr', 'smem') or (scores == 'smem' and history - window > 8192):
         raise ValueError('TOKEN_SCORES must be auto, ddr or a fitting smem profile')
+    arena, score_base, log2, ids, mapping, kv, query, output = regions(history, requests)
     out.mkdir(parents=True, exist_ok=True)
     src = out / 'src'
     src.mkdir()
@@ -42,15 +70,12 @@ def setup(out, profile, history, requests, heads, scores='auto'):
     for name in ('prepare.h', 'fixture.cpp'):
         copyfile(BASE / name, src / name)
     run(['patch', '-F', '0', '-p1', '-i', HERE / 'stream.patch'], cwd=src, check=True)
-    # Keep the previous header and addresses through 16 Ki. Longer histories
-    # double each region after the index K base and the DDR score row pitch.
-    wide = int(history > 16384)
     # Padding all Q/O rows to 128 slots retains the checked shift-add
     # expansions. Only live M8 groups are transferred. Guard the rest.
     layout = f"""#pragma once
 #define HISTORY {history}
 #define REQUEST_COUNT {requests}
-#define REQUEST_BYTES {0x2000000 << wide:#x}
+#define REQUEST_BYTES {arena:#x}
 #define SUFFIX_ROWS 4
 #define HIDDEN_WIDTH {hidden}
 #define Q_RANK {rank}
@@ -65,16 +90,16 @@ def setup(out, profile, history, requests, heads, scores='auto'):
 #define DDR_BASE 0x100000000
 #define INDEX_Q 0x001000
 #define INDEX_K 0x010000
-#define SCORES {0x120000 << wide:#x}
-#define SCORE_LOG2 {16 + wide}
-#define INDEX_IDS {0x160000 << wide:#x}
-#define GLOBAL_MAP {0x180000 << wide:#x}
+#define SCORES {score_base:#x}
+#define SCORE_LOG2 {log2}
+#define INDEX_IDS {ids:#x}
+#define GLOBAL_MAP {mapping:#x}
 #define SINK (GLOBAL_MAP + 4*HISTORY)
-#define GLOBAL_KV {0x200000 << wide:#x}
+#define GLOBAL_KV {kv:#x}
 #define KV_STRIDE 1152
 #define GLOBAL_BYTES (HISTORY * KV_STRIDE)
-#define QUERY {0x1500000 << wide:#x}
-#define OUTPUT {0x1600000 << wide:#x}
+#define QUERY {query:#x}
+#define OUTPUT {output:#x}
 #define QUERY_STRIDE (128 * KV_STRIDE)
 #define ROW_STRIDE (128 * 1024)
 #define LIST 0x0800e000
@@ -92,8 +117,8 @@ def setup(out, profile, history, requests, heads, scores='auto'):
     with (out / 'common.inc').open('w') as include:
         run(['sed', '-n', '/^\\.macro /,/^\\.endm/p', COMMON / 'scalar.inc'],
             stdout=include, check=True)
-    run([environ.get('CXX', 'c++'), '-std=c++17', '-ffp-contract=off', '-O3',
-         '-Wall', '-Wextra', '-Werror', '-I', out, '-I', BASE,
+    run([environ.get('CXX', 'c++'), '-std=c++17', '-ffp-contract=off', '-O3', '-pthread',
+         f'-DOB4_BOARD={board}', '-Wall', '-Wextra', '-Werror', '-I', out, '-I', BASE,
          src / 'fixture.cpp', '-o', out / 'fixture'], check=True)
     return scores == 'smem'
 

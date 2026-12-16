@@ -167,11 +167,12 @@
 
 --- a/prepare.h
 +++ b/prepare.h
-@@ -1,14 +1,13 @@
+@@ -1,14 +1,14 @@
  #pragma once
 -// CPU version of the dots_bf preparation in E5 operator_input.py. Parameters
 -// and request histories are synthetic. Host RNG streams are distinct from
 -// CUDA. All eight hidden rows share one set of projection matrices.
++#include <future>
 +// Synthetic E5 hidden-to-MLA preparation. Parameters are shared, RNG
 +// streams for histories are private, and no bitwise CUDA match is assumed.
  namespace prep {
@@ -185,7 +186,7 @@
  constexpr unsigned width = 512 + rope;
  constexpr unsigned index_span = 128;
  constexpr unsigned old = HISTORY - SUFFIX_ROWS;
-@@ -50,7 +49,7 @@
+@@ -50,7 +50,7 @@
      }
      float s = 0.f;
      for (unsigned i = 0; i < n; ++i) s += (x[i]-mean) * (x[i]-mean);
@@ -194,7 +195,7 @@
      for (unsigned i = 0; i < n; ++i) x[i] = rounded(((x[i]-mean) * inv) * rounded(gain));
  }
 
-@@ -66,6 +65,7 @@
+@@ -66,6 +66,7 @@
  }
 
  void mix_index(float* x, unsigned position) {
@@ -202,8 +203,27 @@
      rotate(x, position);
      float y[index_span];
      const float gain = rounded(1.f / std::sqrt(float(index_span)));
-@@ -108,6 +108,12 @@
+@@ -106,10 +107,33 @@
+     return QUERY + r*QUERY_STRIDE + (h/8)*9216 + (d/16)*256 + (h%8)*32 + (d%16)*2;
+ }
 
++// Keep shared model generation serial. Only independent histories and
++// disjoint request outputs may be processed concurrently on the host.
++template<class F> void for_requests(F fn) {
++    const char* arg = OB4_BOARD ? std::getenv("OB4_BOARD_JOBS") : nullptr;
++    if (arg && (arg[0] < '1' || arg[0] > '6' || arg[1]))
++        throw std::invalid_argument("OB4_BOARD_JOBS must be 1..6");
++    const unsigned jobs = arg ? std::min(unsigned(REQUEST_COUNT), unsigned(arg[0]-'0')) : 1;
++    auto run = [&](unsigned first) {
++        for (unsigned j = first; j < REQUEST_COUNT; j += jobs) fn(j);
++    };
++    vector<std::future<void>> workers;
++    for (unsigned i = 1; i < jobs; ++i)
++        workers.emplace_back(std::async(std::launch::async, run, i));
++    run(0);
++    for (auto& worker : workers) worker.get();
++}
++
  void generate(std::vector<uint8_t>& mem) {
      Random model(1000713);
 +#if WINDOW
@@ -213,9 +233,12 @@
 +    for (auto& x : sink) x = dist(rng);
 +#endif
      Rows inputs;
-     for (unsigned j = 0; j < REQUEST_COUNT; ++j) {
+-    for (unsigned j = 0; j < REQUEST_COUNT; ++j) {
++    for_requests([&](unsigned j) {
          Random init(713 + 97*j);
-@@ -117,6 +123,9 @@
+         auto* m = mem.data() + REQUEST_BYTES*j;
+         for (unsigned r = 0; r < SUFFIX_ROWS; ++r) {
+@@ -117,6 +141,9 @@
              row.resize(hidden);
              for (auto& x : row) x = init.next();
          }
@@ -225,7 +248,7 @@
          for (unsigned t = 0; t < HISTORY; ++t) {
              store(m + GLOBAL_MAP + 4*t, t);
              if (t >= old) continue;
-@@ -134,16 +143,17 @@
+@@ -134,16 +161,17 @@
              store(p, base + INDEX_Q + 2*tile*INDEX_HEADS*72);
              store(p + 8, base + INDEX_K);
              store(p + 16, base + INDEX_IDS + 2*tile*INDEX_TOPK*4);
@@ -233,12 +256,14 @@
 -            store<uint32_t>(p + 28, 11);   // H64, Top-2048, two rows
 -            store<uint32_t>(p + 32, old + 2*tile + 1);
 -            store<uint32_t>(p + 36, old + 2*tile + 2);
+-        }
+-    }
 +            store<uint32_t>(p + 24, INDEX_KEYS(HISTORY)/16);
 +            store<uint32_t>(p + 28, INDEX_HEADS == 64 ? 11 : 9);
 +            store<uint32_t>(p + 32, old - WINDOW + 2*tile + 1);
 +            store<uint32_t>(p + 36, old - WINDOW + 2*tile + 2);
-         }
-     }
++        }
++    });
      Rows latent = project(model, inputs, rank, 1.f);
      for (auto& row : latent) {
          norm(row.data(), rank, 1.f);
@@ -248,7 +273,7 @@
      }
      Rows iq = project(model, latent, INDEX_HEADS*index_span, 1.f);
      Rows ik = project(model, inputs, index_span + INDEX_HEADS, 1.f);
-@@ -162,12 +172,12 @@
+@@ -162,12 +190,12 @@
              pack(m + INDEX_Q, r*INDEX_HEADS+h, q, &weight);
          }
          norm(kv[i].data(), 512, .6f);
@@ -273,16 +298,18 @@
  #include "../../test/kernel/reference/attention_ref.h"
  #include "../../test/folded/score/arithmetic.h"
  #include <cfenv>
-@@ -22,15 +22,15 @@
+@@ -22,15 +22,16 @@
  using Bytes = std::vector<uint8_t>;
  using Stream = std::vector<uint32_t>;
  constexpr unsigned stride = 1u << SCORE_LOG2;
 -constexpr unsigned lanes = 8, k = INDEX_TOPK, n = HISTORY, rows = SUFFIX_ROWS;
 +constexpr unsigned lanes = 8, k = INDEX_TOPK, n = INDEX_KEYS(HISTORY), rows = SUFFIX_ROWS;
  constexpr unsigned heads = INDEX_HEADS, requests = REQUEST_COUNT;
- constexpr unsigned mem_bytes = requests * REQUEST_BYTES;
+-constexpr unsigned mem_bytes = requests * REQUEST_BYTES;
 -static_assert(rows == 4 && lanes == 8 && heads == 64 && k == 2048 && requests == 2);
 -static_assert(n == 14*1024 && n%64 == 0 && HEAD_BATCHES == 1);
++constexpr size_t mem_bytes = size_t(requests) * REQUEST_BYTES;
++static_assert(mem_bytes <= (1ULL << 32));
 +static_assert(rows == 4 && lanes == 8 && (heads == 64 || heads == 32) && k == 2048);
 +static_assert(n > k + rows && n%64 == 0 && HEAD_BATCHES * lanes <= MAIN_HEADS);
  static_assert(rows/2*128 <= INDEX_Q && INDEX_Q + rows*heads*72 <= INDEX_K);
@@ -294,7 +321,25 @@
  static_assert(GLOBAL_KV + GLOBAL_BYTES <= QUERY && QUERY + QUERY_STRIDE*rows <= OUTPUT);
  static_assert(OUTPUT + ROW_STRIDE*rows <= REQUEST_BYTES);
  static_assert(0x4800 + 32*KV_STRIDE == LIVE_LIST - 0x08000000);
-@@ -178,25 +178,30 @@
+@@ -111,7 +112,7 @@
+ using Pair = std::array<uint32_t, 2>;
+ using Fragments = std::array<Pair, heads>;
+ struct Row {
+-    std::vector<Fragments> dots = std::vector<Fragments>(n);
++    std::vector<Fragments> dots = std::vector<Fragments>(OB4_BOARD ? 0 : n);
+     std::vector<float> score = std::vector<float>(n);
+     Stream ids;
+     unsigned passes = 0;
+@@ -126,7 +127,7 @@
+             const Terms terms(q[h], keys[t]);
+             const auto lo = terms.half(0, 0);
+             const auto hi = terms.half(1, lo);
+-            out.dots[t][h] = {lo, hi};
++            if (!OB4_BOARD) out.dots[t][h] = {lo, hi};
+             relu[h] = std::max(fp32(hi), 0.f);
+         }
+         for (unsigned i = 0; i < heads; i += 2)
+@@ -178,25 +179,30 @@
          dst.push_back(base + src);
          dst.push_back(((dest/128) << 10) | lines);
      };
@@ -336,7 +381,7 @@
      }
  }
 
-@@ -227,18 +232,26 @@
+@@ -227,18 +233,26 @@
      unsigned misses = 0;
      unsigned elements = 0;
 
@@ -371,7 +416,15 @@
              Tile trace;
              for (unsigned h = 0; h < lanes; ++h) {
                  float logits[32], mass[32];
-@@ -283,24 +296,25 @@
+@@ -271,6 +285,7 @@
+                     num[h][d] = num[h][d]*alpha + pv;
+                 }
+             }
++            if (OB4_BOARD) continue;
+             for (const auto& panel : trace.qk)
+                 for (const auto& step : panel)
+                     for (const auto& col : step) core.main.insert(core.main.end(), col, col+lanes);
+@@ -283,24 +298,25 @@
          // Independent full-support FP32 softmax and V product. This path
          // has no K16 boundaries, tile quantization or polynomial exponent.
          for (unsigned h = 0; h < lanes; ++h) {
@@ -401,7 +454,7 @@
                  const auto diff = std::abs(expand(value) - ref[d]);
                  require(std::isfinite(diff), "nonfinite attention output");
                  misses += diff > .0015f + .015f * std::abs(ref[d]);
-@@ -312,7 +326,7 @@
+@@ -312,7 +328,7 @@
  };
 
  void selftest() {
@@ -410,15 +463,46 @@
      std::fill_n(scores.begin(), k-1, 1.f);
      scores[k-1] = -1.f;
      std::fill_n(scores.begin()+k, 1025, -1.1f);
-@@ -357,13 +371,15 @@
-             selected.insert(selected.end(), row[r].ids.begin(), row[r].ids.end());
-             for (float score : row[r].score) scores.push_back(bits(score));
-             addresses(core[r%2], m, row[r], req, r);
+@@ -345,31 +361,44 @@
+     prep::generate(mem);
+     save(path/"input.bin", mem.data(), mem.size());
+     Core core[2];
+-    Reference ref;
+-    Stream selected, scores;
+-    for (unsigned req = 0; req < requests; ++req) {
+-        auto* m = mem.data() + req*REQUEST_BYTES;
++    Reference refs[requests];
++    Stream selected(requests*rows*k), scores(requests*rows*n);
++    prep::for_requests([&](unsigned req) {
++        auto* m = mem.data() + size_t(req)*REQUEST_BYTES;
++        Core local[2];
++        Core* traces = OB4_BOARD ? local : core;
+         std::vector<Vector> keys(n);
+         for (unsigned i = 0; i < n; ++i) keys[i] = unpack(m + INDEX_K, i, false);
+         Row row[rows];
+         for (unsigned r = 0; r < rows; ++r) {
+             produce(m, keys, r, row[r]);
+-            selected.insert(selected.end(), row[r].ids.begin(), row[r].ids.end());
+-            for (float score : row[r].score) scores.push_back(bits(score));
+-            addresses(core[r%2], m, row[r], req, r);
 -            ref.attention(core[r%2], m, row[r], r);
+-        }
+-        index_traces(core, row);
++            const unsigned offset = req*rows+r;
++            require(row[r].ids.size() == k && row[r].score.size() == n, "index row coverage");
++            std::copy_n(row[r].ids.begin(), k, selected.begin()+offset*k);
++            std::transform(row[r].score.begin(), row[r].score.end(), scores.begin()+offset*n, bits);
++            if (!OB4_BOARD) addresses(traces[r%2], m, row[r], req, r);
 +            for (unsigned batch = 0; batch < HEAD_BATCHES; ++batch)
-+                ref.attention(core[r%2], m, row[r], r, batch);
-         }
-         index_traces(core, row);
++                refs[req].attention(traces[r%2], m, row[r], r, batch);
++        }
++        if (!OB4_BOARD) index_traces(traces, row);
++    });
++    Reference ref;
++    for (const auto& result : refs) {
++        ref.worst = std::max(ref.worst, result.worst);
++        ref.misses += result.misses;
++        ref.elements += result.elements;
      }
      std::cout << "Dense FP32 comparison across " << ref.elements << " active outputs, max error "
                << ref.worst << ", tolerance misses " << ref.misses << '\n';
@@ -428,7 +512,15 @@
      require(!ref.misses, "BF16 result exceeds FP32 fixture tolerance");
      const auto expected = path / "expected";
      save(expected/"attention.bin", mem.data(), mem.size());
-@@ -386,10 +402,25 @@
+     save(expected/"ids.bin", selected.data(), selected.size()*4);
+     save(expected/"scores.bin", scores.data(), scores.size()*4);
+-    for (unsigned c = 0; c < 2; ++c) core[c].save_all(expected, c);
++    if (!OB4_BOARD)
++        for (unsigned c = 0; c < 2; ++c) core[c].save_all(expected, c);
+ }
+
+ void compare(const Bytes& a, const Bytes& b, const std::string& label) {
+@@ -386,10 +415,31 @@
      Bytes mem = read(dir/"attention.bin");
      const size_t count = native ? n : k;
      require(index.size() == rows*requests*count*4 && mem.size() == mem_bytes, "oracle extent");
@@ -437,7 +529,7 @@
 -            std::memcpy(mem.data() + j*REQUEST_BYTES + (native ? SCORES+r*stride : INDEX_IDS+r*4*k),
 -                        index.data() + (j*rows+r)*4*count, 4*count);
 +#ifdef LOCAL_SCORE_OFFSET
-+    if (native) {
++    if (native && !OB4_BOARD) {
 +        for (unsigned c = 0; c < 2; ++c) {
 +            Bytes words;
 +            for (unsigned j = 0; j < requests; ++j)
@@ -447,7 +539,8 @@
 +                }
 +            compare(words, read(out/("scores"+std::to_string(c)+".bin")), "SMEM scores");
 +        }
-+    } else
++    }
++    if (!native)
 +#endif
 +    {
 +        for (unsigned j = 0; j < requests; ++j)
@@ -455,19 +548,25 @@
 +                std::memcpy(mem.data() + j*REQUEST_BYTES + (native ? SCORES+r*stride : INDEX_IDS+r*4*k),
 +                            index.data() + (j*rows+r)*4*count, 4*count);
 +    }
++    compare(mem, read(out/"output.bin"), "DDR, inactive heads and guards");
++    if (OB4_BOARD) {
++        std::cout << "PASS token board BF16 " << mode << " complete DDR image and guards\n";
++        return;
++    }
      for (unsigned c = 0; c < 2; ++c) {
          auto trace = [&](std::string file, bool per_arm) {
              file += std::to_string(c) + ".bin";
-@@ -405,7 +436,7 @@
+@@ -404,8 +454,7 @@
+         trace("main", false);
          trace("masses", false);
      }
-     compare(mem, read(out/"output.bin"), "DDR, inactive heads and guards");
+-    compare(mem, read(out/"output.bin"), "DDR, inactive heads and guards");
 -    std::cout << "PASS paired dots3 BF16 " << mode << " scores, IDs, mappings, all K16 boundaries, masses and output\n";
 +    std::cout << "PASS token stream BF16 " << mode << " scores, IDs, mappings, all K16 boundaries, masses and output\n";
  }
  } // namespace
 
-@@ -414,7 +445,7 @@
+@@ -414,7 +463,7 @@
          require(std::fegetround() == FE_TONEAREST, "binary32 RNE required");
          selftest();
          if (argc == 2 && std::string(argv[1]) == "selftest") {
