@@ -14,6 +14,9 @@ Use its `physical.sh`, `binding.sh`, `inference/map.sh`, `host/build.sh`,
 Tcl hooks, constraints and matching RTL together. Recheck clock source and
 shell assumptions before reusing any constraint with another image.
 
+See [full-head request streams](stream/) for the E12-derived board fixtures,
+XRT host overlay, readback checks and paired completion measurements.
+
 ## OpenBPU4 bring-up
 
 The [U250 build target](../../../openbpu4/fpga/u250/build.sh)

@@ -1,0 +1,77 @@
+"""Small offline checks for measured completion boundaries. No hardware access."""
+import unittest
+
+from compare import compare
+from reduce import measure, timeline
+
+
+def example(mode):
+    # Artificial times, giving deliberately different scan and drain durations.
+    seq = [("native"+c, 0) for c in "ABCDEF"]
+    if mode == "mixed":
+        seq = [("scanA", 4)] + [("mixed"+c, 4) for c in "ABCDE"] + [("attendF", 0)]
+    lines = ["CASE requests=6 history=131072 heads=64 index=64 k=512 rows=4 "
+             "bytes=138412032 watchdog=2000000000",
+             "TRANSPORT XRT device=slot shell=xilinx_u250_gen3x16_xdma_shell_4_1 "
+             f"image={mode} bank=0",
+             "SETUP seconds=1", "H2D bytes=138412032 seconds=1"]
+    t = 1
+    for name, rows in seq:
+        t += 7 if name == "scanA" else 9 if name.endswith("F") else 2
+        lines.append(f"LAUNCH {name} rows={rows} error=0 addr=0 drain=197379 cycles=100 "
+                     f"code_h2d_s=0.001 start_to_idle_s=0.5 completed_s={t} tile_row=0 id_head=0")
+    return lines + ["D2H bytes=138412032 seconds=1",
+                    f"WALL commands_s={t-1} data_to_data_s={t+2}",
+                    f"PASS {mode} complete stream DDR image"]
+
+
+def image(mode):
+    return dict(verified=True, arm="andante" if mode == "mixed" else mode,
+                mhz=40, bank=0, uuid=mode, interface="common")
+
+
+class Checks(unittest.TestCase):
+    def test_interior(self):
+        for mode in ("native", "mixed"):
+            r = measure(example(mode), "csa", 40)
+            self.assertEqual(r["requests_per_s"], 0.5)
+            self.assertEqual(r["observed_seconds"]["fill"], 2 if mode == "native" else 9)
+            self.assertEqual(r["observed_seconds"]["drain"], 9)
+            self.assertEqual(r["execution_cycles"]["span"], 400)
+        t = timeline([1, 3, 7, 12, 15, 99])
+        self.assertEqual(t["interior"], [2, 4, 5, 3])
+        self.assertEqual(t["span"], 14)
+        self.assertEqual(t["drain"], 84)
+
+    def test_refuse(self):
+        original = "\n".join(example("mixed"))
+        for old, new in [("scanA", "scanB"), ("mixedD", "mixedC"), ("addr=0", "addr=4"),
+                         ("completed_s=8 ", "completed_s=0 "), ("heads=64", "heads=16"),
+                         ("PASS", "FAIL"), ("rows=4", "rows=3"), ("bank=0", "bank=1"),
+                         ("cycles=100 ", "cycles=0 "), ("requests=6", "requests=2")]:
+            with self.subTest(old=old):
+                self.assertIn(old, original)
+                with self.assertRaises(ValueError):
+                    measure(original.replace(old, new, 1).splitlines(), "csa", 40)
+
+    def test_initial_delay(self):
+        lines = example("native")
+        # One second between upload and command start affects fill only.
+        lines[-2] = lines[-2].replace("commands_s=19", "commands_s=18")
+        self.assertEqual(measure(lines, "csa", 40)["requests_per_s"], 0.5)
+
+    def test_pair(self):
+        runs = {m: (example(m), image(m)) for m in ("native", "mixed")}
+        meta = dict(profile="csa", requests=6, history=131072, request_bytes=23068672,
+                    input_sha256="example")
+        self.assertEqual(compare(meta, runs)["speedup"]["observed"], 1)
+        for key, value in (("mhz", 25), ("uuid", "native"), ("arm", "native"),
+                           ("verified", False), ("interface", "other")):
+            with self.subTest(key=key):
+                runs["mixed"] = (example("mixed"), dict(image("mixed"), **{key: value}))
+                with self.assertRaises(ValueError):
+                    compare(meta, runs)
+
+
+if __name__ == "__main__":
+    unittest.main()
