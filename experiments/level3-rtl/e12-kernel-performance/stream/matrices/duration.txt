@@ -1,0 +1,2 @@
+# Extended duration check for the same R-B shape and absolute service.
+csa csa 18432 12 16

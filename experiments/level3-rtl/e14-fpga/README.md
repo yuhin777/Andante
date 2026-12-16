@@ -14,6 +14,9 @@ Use its `physical.sh`, `binding.sh`, `inference/map.sh`, `host/build.sh`,
 Tcl hooks, constraints and matching RTL together. Recheck clock source and
 shell assumptions before reusing any constraint with another image.
 
+See [full-head request streams](stream/) for the E12-derived board fixtures,
+XRT host overlay, readback checks and paired completion measurements.
+
 ## Automatic placement experiment
 
 Use the [U250 automatic placement flow](autoplace/README.md) to compare

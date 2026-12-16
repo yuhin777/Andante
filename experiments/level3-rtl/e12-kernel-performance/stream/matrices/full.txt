@@ -1,0 +1,6 @@
+token dots3 8192 1 128
+token kimi 8192 1 96
+fp8 axk2 8192 1 64
+token ernie 8192 1 64
+fp8 mistral 8192 1 64
+fp8 glm 8192 1 64
