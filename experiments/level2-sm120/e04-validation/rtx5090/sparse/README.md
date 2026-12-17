@@ -8,7 +8,7 @@ Use Linux, GCC 13, the CUDA 13.2 toolkit and the FlashInfer checkout at `4f3c43c
 
 ```bash
 export V="$PWD/experiments/level2-sm120/e04-validation/rtx5090"
-export SHARED="$V/sparse" E1="$V/sparse/e1"
+export SHARED="$V/sparse"
 git clone --no-checkout https://github.com/flashinfer-ai/flashinfer.git "$FI"
 git -C "$FI" checkout --detach 4f3c43cf9029a5028fb0b8e039e91f75b44d6fee
 git -C "$FI" submodule update --init --recursive
@@ -26,11 +26,11 @@ If host link details change a rebuilt executable hash, use a copy of the registe
 
 ## Prepare seed 713
 
-Point `CAP` at the full archived capture. The E1 reference requires an RTX 5080 for regeneration. Use the pinned FlashInfer package and recorded environment (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, NumPy and pynvml). The E1 fixture modules here reproduce Andante revision `aef7b257104152779fae76744c79b978e355568f`. The capture driver and its verifier come from `4230d2ca61f1d476fab88b23cf770926b6cbdb37`. Save fixture files, including the native timing outputs, under the main checkout's E4 results directory.
+Point `CAP` at the full archived capture. The E1 reference requires an RTX 5080 for regeneration. Use the pinned FlashInfer package and recorded environment (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, NumPy and pynvml). The capture and holdout generator use the [shared CSA kernels](../../../../../sm120/kernels/csa/) directly. Their preparation, device kernels and [timing helpers](../../../../level1-rtx5090/shared-baseline/run.py) match the original E1 fixture. The post-run packing oracle now uses an exact binary threshold instead of rounded log2. Capture retains the original RTX 5080 gate and manifest fields. Use revision `6502902` for the historical driver and oracle. Save fixture files, including the native timing outputs, under the main checkout's E4 results directory.
 
 ```bash
 # Run only when generating a new capture. CAP must not exist yet.
-python3 "$SHARED/capture.py" --e1 "$E1" --seed 713 --output "$CAP"
+python3 "$SHARED/capture.py" --seed 713 --output "$CAP"
 ```
 
 Verify the full capture, including the Triton image hashes. Manifests can vary across installations, so use the registered capture for exact comparisons.

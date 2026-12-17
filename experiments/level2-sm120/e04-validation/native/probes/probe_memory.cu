@@ -7,9 +7,9 @@
 //   M6: Co-running compute + memory grids (concurrent streams & intra-CTA split)
 //
 // Reused pointer-chase, copy verification, and co-run idioms from:
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/latency.cu (rev cfe35f5)
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/burst.cu (rev cfe35f5)
-//   - workspace/sm120-analytical/model/sm120-analytical/probes/corun.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/latency.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/burst.cu (rev cfe35f5)
+//   - model/sm120-analytical/probes/corun.cu (rev cfe35f5)
 //   - experiments/level2-sm120/hybrid/copy/probe.cu (rev c4e36a7)
 
 #include "common.cuh"

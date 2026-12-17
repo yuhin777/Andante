@@ -3,6 +3,12 @@ from pathlib import Path
 import sys
 
 
+def replace(text, before, after, count=1):
+    if text.count(before) != count:
+        raise ValueError(f"Review the 300 MHz service specialization at {before!r}")
+    return text.replace(before, after)
+
+
 def prepare(out):
     # Use thirds of a picosecond for *all* calculations, including response ages.
     root = Path("openbpu4")
@@ -14,14 +20,15 @@ def prepare(out):
         throw std::invalid_argument("Expected 300MHz");
     }
 ''' + src[end:]
-    src = src.replace("SlotPs = 5000", "SlotPs = 15000")
+    src = replace(src, "SlotPs = 5000", "SlotPs = 15000")
     (out / "stream_service.h").write_text(src)
     test = (root / "test/kernel/check_absolute_service.cpp").read_text()
     test = test[:test.index("void fractional()")] + "}\n"
-    test = test.replace("bus.core_ps < 5000", "bus.core_ps < AxiService::SlotPs")
-    test = test.replace("../../sim/absolute_service.h", "stream_service.h")
-    test = test.replace("(period ? std::stoull(period) : 5000)", "10000")
-    test = test.replace("slot * 5000", "slot * 15000").replace("delay * 5000", "delay * 15000")
+    test = replace(test, "bus.core_ps < 5000", "bus.core_ps < AxiService::SlotPs")
+    test = replace(test, "../../sim/absolute_service.h", "stream_service.h")
+    test = replace(test, "(period ? std::stoull(period) : 5000)", "10000")
+    test = replace(test, "slot * 5000", "slot * 15000", count=2)
+    test = replace(test, "delay * 5000", "delay * 15000")
     (out / "check.cpp").write_text(test + '''int main() {
     calendar("300MHz");
     differential("300MHz");

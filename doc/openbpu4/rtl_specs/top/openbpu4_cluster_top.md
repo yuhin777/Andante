@@ -2,11 +2,17 @@
 
 ## Description
 
-Top-level cluster RTL specification parameterizing both OpenBPU4 cluster profiles—**`OpenBPU4SimConfig` (`NUM_CORES = 4, DOT_P = 4, L2_BYTES = 262144`)** and **`OpenBPU4FPGAConfig` (`NUM_CORES = 2, DOT_P = 2, L2_BYTES = 131072`)**—from one unified SystemVerilog module hierarchy with **zero `#ifdef` forks**. Instantiates `NUM_CORES` independent `8`-lane RV64 SIMT cores (`openbpu4_core_top #(HART_ID, DOT_P)`), a shared non-blocking `64 B/cycle` Cluster L2 cache (`openbpu4_l2_cache #(NUM_CORES, L2_BYTES)`), reset-phase I-RAM preload logic, pre-translation 64-bit fault capture, synthesizable E14 counter latches, and the `openbpu4_u250_wrapper` XRT AXI4-Lite/AXI4 integration boundary. See [OpenBPU4 microarchitecture](../../proposal.md) and [E14](../../../../experiments/level3-rtl/e14-fpga/README.md#openbpu4-bring-up).
+The [paired profile](../../workload-contract.md) uses `NUM_CORES=2`,
+`DOT_P=2` and `L2_BYTES=131072` for simulation, ASIC and FPGA. Wider
+verification also exercises four cores with `DOT_P=4` and `L2_BYTES=262144`.
+Each core has eight RV64 SIMT lanes. The cluster shares one non-blocking
+64 B/cycle L2. The U250 wrapper adds I-RAM preload, fault capture, launch
+counters and the XRT AXI4-Lite/AXI4 boundary. See the
+[microarchitecture](../../proposal.md) and [U250 guide](../../../../openbpu4/fpga/README.md).
 
 | Signal / channel | Direction | Type / width | Peer | Sampling condition |
 | --- | --- | --- | --- | --- |
-| `clk` | Input | `1` bit | Platform clock (`50 MHz` on U250) | Rising edge samples all synchronous cluster, core, L2, and AXI4 state. |
+| `clk` | Input | `1` bit | CU clock (`40 MHz` on U250) | Rising edge samples all synchronous cluster, core, L2, and AXI4 state. |
 | `rst_n` | Input | `1` bit | Platform reset | Active-low synchronous reset; resets control state without clearing bulk SRAM payloads. |
 | `launch_clear_i` | Input | `1` bit | Wrapper or SIM driver | Single pulse on an accepted, drained launch before preload. Forward to L2 and clear run state. |
 | `core_run_en_i` | Input | `1` bit | Wrapper or SIM driver | Low through preload. High starting on the first execution edge. Local abort overrides execution. |
@@ -32,7 +38,7 @@ flowchart TB
     TOP --> C1["openbpu4_core_top #(HART_ID=1, DOT_P)"]
     TOP -.->|"NUM_CORES=4 only"| CN["openbpu4_core_top #(HART_ID=2..3, DOT_P)"]
     C0 & C1 & CN <-->|"l1d_l2_rd / wr, tma_l2_rd, optional idx_rd"| L2["openbpu4_l2_cache #(NUM_CORES, L2_BYTES)"]
-    L2 <-->|"512-bit AXI4 (16 R/W IDs)"| DDR["DDR[0] (SLR0)"]
+    L2 <-->|"512-bit AXI4 (16 R/W IDs)"| DDR["DDR[0]"]
 ```
 
 ## Functionality
@@ -44,7 +50,7 @@ flowchart TB
 The OpenBPU4 modules follow one uniform clocking, handshake, and packing contract:
 
 1. **Clock, reset, and `fire` semantics:**
-   - Single synchronous clock `clk` sampled on the rising edge (`50 MHz` / `20 ns` target on U250 `OpenBPU4FPGAConfig`).
+   - Single synchronous clock `clk` sampled on the rising edge (`40 MHz` / `25 ns` on the linked U250 compute unit).
    - `rst_n` is an active-low **synchronous** reset clearing control valid bits, queues, credits, scoreboards, barrier slots, and `valid_q` bitmaps without requiring array-wide resets on bulk data SRAMs.
    - Logical channel `x : T` expands to `x_valid`, `x_ready` and `x_payload : T`. Both peers sample `fire = valid && ready` immediately before the rising edge. A stalled sender holds `valid` and its payload through transfer. Local reset cancels internal channels. [Abort](#u250-wrapper) preserves external AXI4 obligations.
    - A sender offers a transaction independently of downstream acceptance. For command dispatch the router chooses among buffered requests using capacity signals independent of the new dispatch's `valid`. These signals may include a scheduled FIFO pop based on the existing head. No combinational path may feed dispatch back into its own eligibility.
@@ -104,11 +110,11 @@ Every core operates on a unified 64-bit physical address space across instructio
 Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parameter int HART_ID = 0, parameter int DOT_P = 4)` contains four core-local subsystems (`56 RAMB36` primary SRAM equivalents per core under the [all-BRAM assumption](../../proposal.md#1-two-core-and-four-core-clusters)):
 
 1. **`openbpu4_iram` (`32 KiB`, `4,096 × 64b`, `8 RAMB36` or `1 URAM`):** Synchronous instruction memory preloaded from `code_buffer` during `!core_run_en_i`, read-only during execution at `[0x8000_0000, 0x8000_8000)`.
-2. **`openbpu4_simt_core` (RV64IMAFD_Zicsr, `SIMT_Width = 8`, `Warp_Max = 8`):**
+2. **`openbpu4_simt_core` (8 lanes, four warp contexts in the paired build and eight in the generic build):**
    - The [SIMT FPU](../simt/openbpu4_simt_fpu.md) shares eight tagged slots across warps. The [tagged front end](../../pipeline.md) overlaps fetch and execution. Sample all operands, mask and rounding on issue. Check X and F destinations through accepted writeback, which updates the originating warp's flags and FS. Rotate admission among capacity waiters and arbitrate one write per file. The optional IDX reducer and native tensor dot units consume no SIMT FP slots.
    - `DOT_P=2` sets `SHARE_PES=1` for both feature settings. Four FMA PEs serve two batches without losing an independent issue opportunity. DIV/SQRT uses one PE and holds the sole operand slot through eight enabled batches. `DOT_P=4` retains eight PEs per class.
-   - `MUL`, `MULH`, `MULHSU`, `MULHU` and `MULW` capture four signed 33-bit by 33-bit partial products per lane on execute edge `e`. Extend low halves with zero and high halves according to the operation. Combine the cross terms and two-bit carry in the following fetch beat. Sign-extend the low 32 bits for `MULW`. A nonempty mask and nonzero destination reserve the X port on `e+1`, behind a non-retryable AMO pulse and ahead of retryable responses. Hold the product and delay fetch on a loss. The fetch on the winning edge makes the result visible to execute one edge later. A prior X writer can still retire at `e`. Only one multiply result can be pending, with no extra RF port or per-warp scoreboard. Reset drops its valid bit.
-   - Exposes `mhartid` (`0xf14`) = `HART_ID` (`0..3` SIM / `0..1` FPGA), `THREAD_BASEID` (`0x00e`) = `8 * wid`, `LANE_ID`, and `SIMTMASK` (`0x00a`, reset/entry `8'hFF`; `8'h00` executes ALU/FPU/LSU/`SHFL.*` as zero-mutation no-ops while `funct7 = 0, 1` rejects `SIMTMASK != 0xFF`).
+   - In the generic build only, `MUL`, `MULH`, `MULHSU`, `MULHU` and `MULW` capture four signed 33-bit by 33-bit partial products per lane on execute edge `e`. Extend low halves with zero and high halves according to the operation. Combine the cross terms and two-bit carry in the following fetch beat. Sign-extend the low 32 bits for `MULW`. A nonempty mask and nonzero destination reserve the X port on `e+1`, behind a non-retryable AMO pulse and ahead of retryable responses. Hold the product and delay fetch on a loss. The fetch on the winning edge makes the result visible to execute one edge later. A prior X writer can still retire at `e`. Only one multiply result can be pending, with no extra RF port or per-warp scoreboard. Reset drops its valid bit.
+   - Exposes `mhartid` (`0xf14`) = `HART_ID` (`0..3` for four cores / `0..1` for the paired builds), `THREAD_BASEID` (`0x00e`) = `8 * wid`, `LANE_ID`, and `SIMTMASK` (`0x00a`, reset/entry `8'hFF`; `8'h00` executes ALU/FPU/LSU/`SHFL.*` as zero-mutation no-ops while `funct7 = 0, 1` rejects `SIMTMASK != 0xFF`).
    - Executes `SHFL.{UP, DOWN, BFLY, IDX}` (`funct7 = 2`) in `1` cycle across the `8`-lane crossbar in `ALU_SIMT`.
    - Implements `1`-cycle `64 B` coalescing in `LSU` (up to `8 × 8 B` contiguous line beat), preserving strict ascending lane order (`0..7`) on bank conflicts, uncached serialization, and faults. Routes SMEM `[0x0800_0000, 0x0801_0000)` to `openbpu4_smem_fabric` and DDR `[0x1_0000_0000, ...)` to `openbpu4_l1d_cache`.
    - Each core samples the stable launch aperture in separate registers for SIMT and async commands. Preload and the first synchronous fetch precede all consumers. Compare all lane addresses in parallel with the shared last legal DDR start, `DdrBase + ddr_bytes_i − (1 << size)`, retaining the carry above bit 63. Natural alignment guarantees an in-range SMEM start fits. Compare each active aperture with earlier active lanes. A one-hot lowest-fault selection determines the error class and address before any memory request.
@@ -129,7 +135,11 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
 
 ### `openbpu4_u250_wrapper` integration, faults, counters, and drain gate
 
-`openbpu4_u250_wrapper` packages `openbpu4_cluster_top #(.NUM_CORES(2), .DOT_P(2), .L2_BYTES(131072))` (`ENABLE_TEST_STALLS = 0`) as a clean XRT RTL kernel targeting `xilinx_u250_gen3x16_xdma_4_1_202210_1` at a requested **`50 MHz` (`20 ns`)** kernel clock, with `openbpu4_l2_cache` and the `512`-bit AXI4 master floorplanned in **SLR0** adjacent to `DDR[0]` (`112 RAMB36` equivalents for primary SMEM/TMEM/I-RAM, or `96 RAMB36` equivalents and `2 URAM` if I-RAM uses UltraRAM).
+`openbpu4_u250_wrapper` packages the two-core cluster for XRT.
+The linked design uses a fixed 40 MHz CU clock. The 50 MHz constraint
+belongs only to out-of-context timing. Both images connect to `DDR[0]`
+and allow Vivado to place the cores and L2. Keep platform, PCIe and CU
+clock checks separate.
 
 1. **Launch and preload.**
    - Accept `ap_start` only while idle and drained, with no pending preload or AXI4 traffic. Reject a busy restart or invalid configuration without disturbing the current run or pulsing `launch_clear_i`. Require `64 B` alignment of both buffers and the DDR size, and verify that both device ranges (`32 KiB` of code and `ddr_bytes` of data) fit the 64-bit address space without wrap. Hold the accepted configuration stable through drain.
@@ -148,7 +158,7 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
      - Per-core `cta_release_cnt[c]`, engine idle bits, and L1D/L2/AXI drain flags
      - Cluster L2 `l2_hit_cnt`, `l2_miss_cnt`, `l2_tma_hit_cnt`, `l2_l1d_hit_cnt`
      - TMA commands, `64 B` bursts, and `128 B` SMEM line writes
-     - Accepted dot-pair beats (`K64` vs `K16`) and acknowledged `128`-bit TMEM D words
+     - Accepted K64 and K16 beats and acknowledged `128`-bit TMEM D words. K32 issues have a separate handshake and do not increment either beat counter
      - Barrier flips, `MMA_COMMIT`, `ARRIVE_EXPECT_TX` bytes, `PHASE_WAIT`, `PHASE_TEST` polls and SMEM and GMEM fences
      - Concurrent `TMA+MMA` and `MMA+Window` overlap cycles, first-`MMA`-to-last-store elapsed cycles, and reset-release-to-DDR-drain cycle count.
 4. **Completion and restart.**
@@ -193,6 +203,7 @@ All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` docume
 | `base` | [blackwell_fifo](../../allegro/rtl_specs/base/blackwell_fifo.md) | `8`-entry TMA snapshot FIFO (`88b`) and depth-2 D writeback FIFO (`1,036b`). C uses directly writable bank slots. |
 | `base` | [blackwell_pipeline_reg](../../allegro/rtl_specs/base/blackwell_pipeline_reg.md) | Elastic pipeline stages across `F16`/`FP4` dot datapaths and fabric skid stages. |
 | `dot` | [blackwell_f16tf32_dot](../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` per-core `5`-stage wide `K16` (`BF16`/`FP16`) pipelines. |
+| `dot` | [openbpu4_k32](../../../../openbpu4/rtl/tensor/openbpu4_k32.sv) | One array per paired core with `DOT_P` unscaled E4M3 K32 dots. |
 | `dot` | [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` per-core `5`-stage `MXFP4 K64` pipelines (`2x` `UE8M0` scale replication). |
 | `dot` | [blackwell_dot_align_fixed_rz](../../allegro/rtl_specs/dot/blackwell_dot_align_fixed_rz.md) | Fixed-point RZ magnitude alignment leaf inside `f16tf32_dot` and `fp4_dot`. |
 | `dot` | [blackwell_dot_emax_tree](../../allegro/rtl_specs/dot/blackwell_dot_emax_tree.md) | Signed exponent maximum reduction tree inside `f16tf32_dot` and `fp4_dot`. |

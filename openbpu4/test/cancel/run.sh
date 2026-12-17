@@ -2,7 +2,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-out=${OB4_BUILD:-"$PWD/build/openbpu4-v2"}/cancel
+out=${OB4_BUILD:-"$PWD/build/openbpu4"}/cancel
 mkdir -p "$out"
 verilator --binary --timing --assert --build-jobs "${JOBS:-1}" --Mdir "$out" \
     --top-module tb_v2_cancel \

@@ -1,5 +1,6 @@
 """Translate the original ASAP7 level-72 cards to ngspice OSDI. No refit."""
 from pathlib import Path
+import argparse
 import hashlib
 import re
 import subprocess
@@ -43,8 +44,19 @@ def cards(corner):
     return "\n".join(out)
 
 
+def campaign(*, load_sweep=False):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("workers", type=int, help="number of reserved CPUs")
+    if load_sweep:
+        parser.add_argument("scope", choices=("light", "full"), nargs="?", default="full")
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("Reserve at least one CPU")
+    return args
+
+
 def simulate(path, deck):
-    path.mkdir(exist_ok=True, parents=True)
+    path.mkdir(parents=True)
     (path / "deck.sp").write_text(deck)
     root = Path.cwd()
     with (path / "log").open("w") as f:

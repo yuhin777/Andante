@@ -1,9 +1,10 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
 Use the [V2 core and instruction contracts](README.md) for the current paired design and the [pipeline specification](pipeline.md) for ownership and latency. The common building blocks below also serve wider verification configurations. They share one RTL source list. The evaluation uses the two-core attention profile with four active warps per core and a 128 KiB L2.
+
 ## Native sparse attention
 
-For all [five cached-prefill workloads](../workloads.md), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](folded/experiments.md#common-build).
+For all [seven stream profiles](workload-contract.md#work-and-coverage), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](folded/experiments.md#common-build).
 
 ```mermaid
 flowchart TB
@@ -22,26 +23,31 @@ flowchart TB
 | Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
 | Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
-| Mapping and attention | Native K16, SIMT, LSU and TMA | Identical consumer after loading a joined row |
+| Mapping and attention | Native K16 or K32, SIMT, Vector, LSU and TMA | Identical consumer after loading a joined row |
 
-Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. The [existing CSA-only extension](folded/README.md#what-runs-today) uses a different data path.
+Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. See the [current Folded datapath](folded/README.md#what-runs-today) for local four-product reduction.
 
 ## 1. Two-core and four-core clusters
 
-Each core hosts one active Cooperative Thread Array (CTA) of 1–8 warps (`8 × 8 = 64` threads per core), private tensor state, and private paired dot arithmetic. Cores execute independently without inter-core tensor arbitration and share a Cluster L2 backing global DDR. Private L1D caches require explicit synchronization and local invalidation.
+One cooperative thread array (CTA) runs per core. Each core owns its
+tensor state and dot arithmetic. The cores share L2 and must synchronize
+before another core can consume data from global memory. In the table,
+`OpenBPU4SimConfig` denotes a wider diagnostic configuration.
+`OpenBPU4FPGAConfig` denotes the two-core geometry. RTL replay, ASIC and
+U250 all use this geometry with `ATTENTION_ONLY=1`.
 
-| Resource | `OpenBPU4SimConfig` | `OpenBPU4FPGAConfig` (Alveo U250 target of 50 MHz / 20 ns) |
+| Resource | `OpenBPU4SimConfig` | `OpenBPU4FPGAConfig` with the attention profile |
 | --- | --- | --- |
 | SIMT cores per cluster | `4` | `2` |
-| Warps per core × logical threads per warp | `8 × 8` (`64` threads/core; `256` cluster threads; `1` CTA of `1..8` warps/core) | `8 × 8` (`64` threads/core; `128` cluster threads; `1` CTA of `1..8` warps/core) |
+| Warps per core × logical threads per warp | `8 × 8` (64 threads/core, 256 per cluster) | `4 × 8` (32 threads/core, 64 per cluster) |
 | Physical SIMT lanes per core / cluster | `8 / 32` | `8 / 16` |
-| Native RV64D FPU per core | 8 lanes, 8 live tags, one warp instruction every 2 clocks at peak | Same |
+| SIMT FPU per core | 8 lanes, 8 tags, FP32 and FP64 | 8 lanes, 8 tags, FP32, four FMA PEs |
 | Native FP tag capacity per cluster | 32, private groups of 8 | 16, private groups of 8 |
-| Paired dot units per core (`P`) | `4` wide `K16` + `4` `MXFP4 K64` | `2` wide `K16` + `2` `MXFP4 K64` |
-| Paired dot units per cluster | `16` wide `K16` + `16` `MXFP4 K64` | `4` wide `K16` + `4` `MXFP4 K64` |
+| Paired dot units per core (`P`) | `4` wide `K16` + `4` `MXFP4 K64` | `2` each of `K16`, `K32` and `MXFP4 K64` |
+| Paired dot units per cluster | `16` wide `K16` + `16` `MXFP4 K64` | `4` each of `K16`, `K32` and `MXFP4 K64` |
 | BF16 or FP16 products/cycle, core / cluster | `64 / 256` | `32 / 64` |
 | MXFP4 products/cycle, core / cluster | `256 / 1,024` | `128 / 256` |
-| Architectural MMA shapes (identical ISA & binary) | `M8N8`, `M8N16` (primary), `M8N32` (`K16` BF16/FP16, `K64` MXFP4) | `M8N8`, `M8N16` (primary), `M8N32` (`K16` BF16/FP16, `K64` MXFP4) |
+| Architectural MMA shapes | `M8N8`, `M8N16` (primary), `M8N32` (`K16` BF16/FP16, `K64` MXFP4) | `M8N8`, `M8N16` (primary), `M8N32` (`K16` BF16/FP16, `K32` E4M3, `K64` MXFP4) |
 | Ideal issue cycles per `M8N8` / `M8N16` / `M8N32` | `16 / 32 / 64` | `32 / 64 / 128` |
 | Ideal issue cycles for tiled `M32N64` (1 core / cluster via `mhartid`) | `512 / 128` | `1,024 / 512` |
 | Banked SMEM + TMEM per core | `64 KiB + 64 KiB` | `64 KiB + 64 KiB` |
@@ -49,15 +55,21 @@ Each core hosts one active Cooperative Thread Array (CTA) of 1–8 warps (`8 × 
 | Preloaded I-RAM + private L1D per core | `32 KiB + 16 KiB` | `32 KiB + 16 KiB` |
 | Shared non-blocking Cluster L2 | `256 KiB` (`64 B/cycle`, `16` MSHRs, `WT-WNA`) | `128 KiB` (`64 B/cycle`, `16` MSHRs, `WT-WNA`, 512-bit AXI4 master to `DDR[0]`) |
 
-These cluster sizes align directly with two reference points in the [Virgo artifact](https://zenodo.org/records/14835069): in Chipyard `aeb45170`, `VirgoHopperConfig` selects 4 cores with an `8 × 8` warp geometry and a `16 × 16` FP16 array (`256` MACs/cycle), while at `ef9c9a1a` the FireSim `d314c785` VCS metasim script selects `FireSimRadianceClusterSynConfig` with 2 cores and an `8 × 8` FP32 array (`64` MACs/cycle), matching the U250 functional verification point in [paper §5.3](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11). OpenBPU4 preserves Virgo's cluster core counts (`4` and `2`), `8 × 8` warp capacity, 8 physical lanes per core, and cluster-wide wide MAC rates (`256` and `64` products/cycle) while moving dot arithmetic inside each core.
-
-Each pair contains physically distinct K16 and K64 pipelines. The native issuer selects one format per beat. One assembler and one D FIFO serve both formats. The baseline has no independent indexer issue stream.
+The two geometries follow the core counts and wide MAC rates in the
+[Virgo artifact](https://zenodo.org/records/14835069). The current
+attention profile specializes warp storage, scalar arithmetic and the
+[direct operand paths](execution.md). Each core has distinct dot pipelines.
+The native issuer selects one format per beat. All formats share one
+assembler and D FIFO. Andante also has independent Indexer issue.
 
 ### Eight-lane SIMT cores
 
-Each core sets `SIMT_Width = 8` and `Warp_Max = 8` (`64` resident threads per core), establishing a **1:1 correspondence between physical SIMT lanes `0..7` and logical threads `0..7`** within every warp. A warp issues one instruction for its active lanes. The U250 FPU can process a single issue in multiple batches.
+Each warp maps logical lanes 0–7 directly to hardware lanes 0–7.
+The [CTA contract](supported_instructions.md#identification-simt-mask-and-cta-control)
+defines warp count, lane IDs and the handling of invalid launches.
+Each warp drains its own FP tags before exit. The last warp also drains
+decoupled core engines before the next CTA can launch.
 
-- **Core and thread identification.** Reading `mhartid` (`0xf14`) returns the zero-based core ID (`0..3` on `OpenBPU4SimConfig`, `0..1` on `OpenBPU4FPGAConfig`), allowing identical instruction images to partition work across cores in software. `LANE_ID` returns physical/logical lane index `0..7`. `START_WARP` accepts a uniform count in `rs1` (`0..1` launches `1` warp; `2..8` launches `2..8` warps) when no CTA is active and assigns CSR `THREAD_BASEID` (`0x00e`) to `8 * wid` (`0, 8, ..., 56`), yielding CTA thread IDs `0..63` via `THREAD_BASEID + LANE_ID`. Nested `START_WARP` instructions advance without allocating a new CTA. Each warp drains its own FP tags and retires via `END_WARP`; intermediate warps exit independently while the final exiting warp drains all decoupled core engines (`MMA`, `TMA`, `TMEM` windows, and commit barriers) and asserts `cta_clear`, resetting CTA validity and barrier state before a successor CTA can launch.
 - **Active lane mask (`SIMTMASK`).** CSR `SIMTMASK` (`0x00a`) holds an 8-bit lane mask `[7:0]`, hardware-initialized to `0xff` on reset and upon `START_WARP` allocation. A value of `0x00` uniformly means zero active lanes across all instructions: scalar/SIMT ALU, FPU, LSU, and `SHFL.*` operations execute as a clean no-op preserving all architectural registers and memory state, whereas `funct7 = 0, 1` commands require `SIMTMASK == 0xff` and reject any `SIMTMASK != 0xff` (including `0x00`) by writing `UINT32_MAX` into `rd` across all 8 lanes while leaving all architectural state (`SMEM`, `TMEM`, `f0..f15`, descriptors, queues, and barriers) untouched.
 - **One-cycle shuffle crossbar.** `SHFL.UP`, `SHFL.DOWN`, `SHFL.BFLY`, and `SHFL.IDX` traverse an 8-lane crossbar over lanes `0..7` in a single cycle, reading pre-instruction source registers across all 8 lanes before writing active destinations and falling back to the issuing lane's own word when the computed source lane is out of bounds or inactive in `SIMTMASK`.
 - **One-cycle LSU coalescing.** The 8-lane LSU coalesces aligned per-lane memory accesses up to an `8 × 8 B = 64 B` contiguous span (matching one `64 B` cache/bus line beat) in a single cycle, while strictly preserving ascending lane order `0..7` when serializing bank conflicts, uncached MMIO operations, or traps/faults.
@@ -65,19 +77,19 @@ Each core sets `SIMT_Width = 8` and `Warp_Max = 8` (`64` resident threads per co
 ### Native floating-point execution
 
 The [SIMT FPU](rtl_specs/simt/openbpu4_simt_fpu.md) uses the existing
-eight-lane Vortex STD arithmetic in all feature configurations. The core
-alternates synchronous fetch and execute. A warp can issue independent
+eight-lane Vortex STD arithmetic in all feature configurations. The [tagged front end](pipeline.md)
+overlaps fetch, return and execution. A warp can issue independent
 FP instructions on consecutive execute opportunities, interleave other
 instructions or yield to other warps. Eight shared tags retain destinations,
 masks and flag policy until writeback. The same warp may own all eight.
 
 For an unstalled FMA, issue at 0 captures the operands. The full-width
-profile consumes all lanes at 1. U250 consumes four lanes at 1 and four
-at 2, matching the shared front end. Both write at 15 and permit the
+profile consumes all lanes at 1. The paired profile consumes four lanes at 1
+and four at 2 through the PE serializer. Both write at 15 and permit the
 first dependent issue at 16.
 Independent instructions can issue at 2, 4, …, 14. This is why eight tags
 cover the FMA stream even though its arithmetic alone has twelve stages.
-The shared issue limit is four active lane FMAs or eight FLOPs per clock
+The paired FMA issue limit is four active lane FMAs or eight FLOPs per clock
 per core at full mask. Division, dependencies, return contention and
 non-FP instructions can lower it. The [sizing comparison](rtl_specs/simt/openbpu4_simt_fpu.md#latency-and-sizing)
 and [scan service calculation](folded/analysis.md#score-production)
@@ -87,7 +99,7 @@ For [U250](rtl_specs/simt/openbpu4_simt_fpu.md#physical-lanes-on-u250)
 use 4 FMA, 1 DIV/SQRT, 4 conversion and 4 miscellaneous PEs per core.
 The eight-batch divider holds the common request slot for eight enabled
 clocks. Its unstalled writeback moves to 42, and an isolated dependent
-chain can issue every 44 clocks. Both arms use the same [tag and buffer
+chain on a two-clock issue grid can retry at 44. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
 The [SRAM-CIM epilogue](folded/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
@@ -154,11 +166,14 @@ All cores use full 64-bit physical addresses across `LSU`/`L1D`, `TMA` descripto
 
 Both buffer bases and `ddr_bytes` are multiples of `64 B` so a legal final-byte access has a full cache line of backing storage. On each accepted launch, invalidate the shared L2 before preload, even when the host reuses the same buffer address. Preserve L2 across CTAs in one launch. On faults, [cluster run control](rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) cancels core work and finishes outstanding AXI4 transfers before reporting failure.
 
-Each core's pipelined TMA sustains up to **`8` outstanding `64 B` bursts**, feeding the shared non-blocking Cluster L2 (`256 KiB` on SIM, `128 KiB` on U250, `64 B/cycle`, `16` MSHRs, **`WT-WNA`** with a `16`-ID AXI4 write tracker and zero dirty-line writebacks) alongside per-core `16 KiB` `WT-WNA` L1D caches (`4`-entry coalescing write buffer). On U250, the Cluster L2 connects to `DDR[0]` through one **`512-bit` AXI4 master** supporting **`16` outstanding AXI read and write IDs**. At `50 MHz` (`20 ns`), peak AXI bandwidth is `64 B/cycle × 50 MHz = 3.20 GB/s`. Sixteen in-flight `64 B` bursts (`8` bursts/core × `2` cores = `1,024 B` total) cover **`1,024 B / 3.20 GB/s = 320 ns`** by Little's Law, as a necessary concurrency budget at peak. Lookups and fills share one L2 port. Distinct cold reads alone therefore cap useful service at 32 B/clock before arbitration, write traffic and latency. No latency-hiding guarantee follows from the ID count.
+Each core's pipelined TMA sustains up to **`8` outstanding `64 B` bursts**, feeding the shared non-blocking Cluster L2 (`256 KiB` for the four-core diagnostic, `128 KiB` for both paired builds, `64 B/cycle`, `16` MSHRs, **`WT-WNA`** with a `16`-ID AXI4 write tracker and zero dirty-line writebacks) alongside per-core `16 KiB` `WT-WNA` L1D caches (`4`-entry coalescing write buffer). On U250, the Cluster L2 connects to `DDR[0]` through one **`512-bit` AXI4 master** supporting **`16` outstanding AXI read and write IDs**. At the `40 MHz` CU clock, a 64 B beat per cycle gives `2.56 GB/s` at the kernel interface. Sixteen in-flight `64 B` bursts (`8` bursts/core × `2` cores = `1,024 B` total) cover **`1,024 B / 2.56 GB/s = 400 ns`** by Little's Law, as a necessary concurrency budget at peak. Lookups and fills share one L2 port. Distinct cold reads alone therefore cap useful service at 32 B/clock before arbitration, write traffic and latency. No latency-hiding guarantee follows from the ID count.
 
-For FPGA implementation, target `xilinx_u250_gen3x16_xdma_4_1_202210_1` ([U250 XDMA 4_1 platform](https://docs.amd.com/r/en-US/ug1120-alveo-platforms/U250-Gen3x16-XDMA-4_1-Platform)), whose dynamic region provides **`1,456K` LUTs, `2,915K` FFs, `2,384` BRAMs, `1,068` URAMs, and `10,634` DSPs**. Request a **`50 MHz` kernel clock** independently of the platform's 300 MHz default ([requested kernel clock](https://docs.amd.com/r/2023.2-English/ug1393-vitis-application-acceleration/Identifying-Platform-Clocks)), and place Cluster L2 and the 512-bit AXI4 bridge in **SLR0** adjacent to `DDR[0]` so cross-SLR wiring remains narrow.
-
-For a two-core baseline including L2, use 380–450 kLUT as a placement planning range. Check each core against 40–50% of one physical SLR and report the available sites after the shell separately. Check the SLL load at each boundary, setup and hold after routing, and local congestion. A count of elaborated arithmetic units alone cannot predict any of these results.
+The [U250 flow](../../openbpu4/fpga/README.md) targets
+`xilinx_u250_gen3x16_xdma_4_1_202210_1`. The linked compute unit uses
+40 MHz (25 ns). The separate 50 MHz out-of-context constraint checks
+the unlinked RTL. Keep the PCIe and platform clocks separate. Vivado
+places the cores and L2 without SLR assignments. Check shell occupancy,
+routing congestion, SLL use and routed setup and hold for each image.
 
 Under an all-BRAM packing assumption, the primary per-core SRAMs map as follows.
 - **Banked SMEM (`64 KiB`, `32 × 512 × 32b`)**: `32` independent `512 × 36` `RAMB18E2` primitives = **`16` `RAMB36`** per core (with native 4-bit byte-write enables).

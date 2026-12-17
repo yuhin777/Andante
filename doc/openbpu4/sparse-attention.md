@@ -6,7 +6,7 @@
 
 ## Jobs and causal bounds
 
-Take R, final length L and the active profile from the [RTL performance protocol](folded/experiments.md). The table below describes the original five profiles. The [BF16 token diagnostic](#bf16-token-consumer) uses the same interface. Suffix row `r` sees `n = L − R + r + 1` original tokens. Use absolute positions from zero. `H` counts index heads, `k` counts **logical** winners and `V` is an exclusive prefix bound. All key vectors are shared across the row's H index heads. Every head has dimension 128. The host chooses the profile, layer and numerical implementation. The scan needs H, k and one V per row, independent of model identity.
+Take R, final length L and the active profile from the [RTL performance protocol](folded/experiments.md). The [seven stream profiles](workload-contract.md#work-and-coverage) use the bounds below. The [BF16 token diagnostic](#bf16-token-consumer) uses the same interface. Suffix row `r` sees `n = L − R + r + 1` original tokens. Use absolute positions from zero. `H` counts index heads, `k` counts **logical** winners and `V` is an exclusive prefix bound. All key vectors are shared across the row's H index heads. Every head has dimension 128. The host chooses the profile, layer and numerical implementation. The scan needs H, k and one V per row, independent of model identity.
 
 | Row | H | k | V | Ordered main KV visits after selection | Maximum visits |
 | --- | ---: | ---: | --- | --- | ---: |
@@ -15,8 +15,10 @@ Take R, final length L and the active profile from the [RTL performance protocol
 | [Kimi K3.1 Pro](../workloads.md#individual-tokens) | 32 | 2,048 | `n` | Tokens in the list, shared by all 96 attention heads | 2,048 |
 | [Mistral Large 4](../workloads.md#individual-tokens) | 32 | 2,048 | `n` | Tokens selected by this same full-index layer | 2,048 |
 | [DeepSeek-V4-Flash CSA](../workloads.md#compressed-kv) | 64 | 512 | `min(prepared_entries,n//4)` | Local `[max(0,n−128),n)` first, then **one** compressed vector per ID | 640 |
+| [dots3](../workloads.md#additional-sm120-fixtures) | 64 | 2,048 | `n` | Selected tokens shared by 128 BF16 attention heads | 2,048 |
+| [A.X-K2](../workloads.md#additional-sm120-fixtures) | 64 | 2,048 | `n` | Selected tokens shared by 64 attention heads with FP8 latent KV | 2,048 |
 
-For Kimi and Mistral, token `n−1` competes normally. For GLM, the 513th complete group at `n=2052` competes with its predecessors. For CSA, a local position and compressed ID with equal integers are separate reads in different pools. At `V=0` run the remaining tail, window or sink logic. Never translate a padding word. Generate each visit as a (pool, logical position) pair while filling a panel. Apply the request's own page table and per-head KV sharing rule only then.
+For Kimi, Mistral, dots3 and A.X-K2, token `n−1` competes normally. For GLM, the 513th complete group at `n=2052` competes with its predecessors. For CSA, a local position and compressed ID with equal integers are separate reads in different pools. At `V=0` run the remaining tail, window or sink logic. Never translate a padding word. Generate each visit as a (pool, logical position) pair while filling a panel. Apply the request's own page table and per-head KV sharing rule only then.
 
 On the native path assign suffix row r to `mhartid = r mod core_count`. Its owner can consume the list locally as soon as selection finishes. On the offloaded path assign [tiles](folded/supported_instructions.md#request-completion) the same way, with one tile covering suffix rows `2t` and `2t+1` if present. Use each row's own bound. A Kimi tile at n=2,049 and 2,050 reads 129 key blocks once. In the last block the first row sees only ID 2,048 and the second sees IDs 2,048 and 2,049.
 

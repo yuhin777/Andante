@@ -21,7 +21,7 @@ assemble() {
     shift 2
     mkdir -p "$dst"
     "${cc}gcc" -march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib \
-        -nostartfiles -no-pie -static -DREQUEST="$request" -include "$out/layout.h" \
+        -nostartfiles -fno-pie -no-pie -static -DREQUEST="$request" -include "$out/layout.h" \
         -Wl,--build-id=none,--no-relax,-T,"$common/kernel.ld" "$@" -o "$dst/kernel.elf"
     "${cc}nm" -n "$dst/kernel.elf" > "$dst/kernel.nm"
     "${cc}objdump" -d "$dst/kernel.elf" > "$dst/kernel.dump"

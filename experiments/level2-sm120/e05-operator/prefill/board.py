@@ -7,8 +7,6 @@ import json
 import math
 from pathlib import Path
 
-BOARD = Path("level2-sm120/e04-validation/results/20261210-stage1-calibration")
-
 
 def require(ok, context):
     if not ok:
@@ -35,11 +33,12 @@ def rows(path):
         return list(csv.DictReader(file))
 
 
-def board(root):
-    folder = root / BOARD
+def board(folder):
     freeze = json.loads((folder / "freeze.json").read_text())
     profile = verified(folder / "profile-rtx5090.json", freeze["profile_file_sha256"])
-    probe = folder.parent / freeze["run_id"] / "summary.json"
+    run_id = freeze["run_id"]
+    require(run_id not in ("", ".", "..") and Path(run_id).name == run_id, "probe run ID")
+    probe = folder.parent / run_id / "summary.json"
     raw = verified(probe, freeze["probe_summary_sha256"])
     residuals = folder / "memory_calibration_residuals.csv"
     speeds = {}
@@ -61,7 +60,7 @@ def board(root):
                   credits=value("sm_queue_sectors"),
                   l2_cycles=l2, dram_cycles=round(l2 + value("dram_latency_q16") / 65536), **speeds)
     files = (folder / "freeze.json", folder / "profile-rtx5090.json", residuals, probe)
-    return params, {str(p.relative_to(root)): sha(p) for p in files}
+    return params, {str(p.relative_to(folder.parent)): sha(p) for p in files}
 
 
 def write(path, doc):
@@ -72,8 +71,8 @@ def write(path, doc):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiments", type=Path, required=True, help="Main checkout experiments directory")
+    parser.add_argument("--calibration", type=Path, required=True, help="Frozen E4 run with freeze.json")
     parser.add_argument("--out", type=Path, required=True, help="New calibration.json path")
     args = parser.parse_args()
-    params, sources = board(args.experiments)
+    params, sources = board(args.calibration.resolve())
     write(args.out, dict(board=params, sources=sources))

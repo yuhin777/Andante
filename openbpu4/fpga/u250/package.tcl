@@ -1,4 +1,4 @@
-# Run in batch mode from the repository root. The AXI-Lite controller owns
+# Run in a private Vivado scratch directory. The AXI-Lite controller owns
 # launch and completion, so software accesses this kernel through xrt::ip.
 set top openbpu4_xrt
 set folded 0
@@ -11,13 +11,14 @@ set ip [file join $out ip]
 file mkdir $out
 create_project -force $top [file join $out project] -part xcu250-figd2104-2L-e
 set files [list [file join $build VortexFPU.sv]]
-set src [open openbpu4/rtl/files.f r]
+set repo [file normalize [file join [file dirname [info script]] ../../..]]
+set src [open [file join $repo openbpu4/rtl/files.f] r]
 while {[gets $src line] >= 0} {
-    if {[string trim $line] ne ""} { lappend files [string trim $line] }
+    if {[string trim $line] ne ""} { lappend files [file join $repo [string trim $line]] }
 }
 close $src
 add_files -norecurse $files
-add_files -fileset constrs_1 -norecurse openbpu4/fpga/u250/synth.xdc
+add_files -fileset constrs_1 -norecurse [file join $repo openbpu4/fpga/u250/synth.xdc]
 set_property used_in_implementation false [get_files -of_objects [get_filesets constrs_1] *synth.xdc]
 set_property top $top [current_fileset]
 set generics {}

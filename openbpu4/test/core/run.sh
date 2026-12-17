@@ -8,7 +8,7 @@ kit=openbpu4/tools
 fold=${ENABLE_FOLD:-0}
 [[ $fold == 0 || $fold == 1 ]] || { echo "ENABLE_FOLD must be 0 or 1" >&2; exit 2; }
 feature="-GENABLE_FOLD=1'b$fold"
-out=${OB4_BUILD:-"$repo/build/openbpu4-baseline"}
+out=${OB4_BUILD:-"$repo/build/openbpu4"}
 if [[ $fold == 1 ]]; then out="$out/folded"; fi
 mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)

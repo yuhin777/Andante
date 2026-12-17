@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-out=${OB4_BUILD:-$repo/build/openbpu4-baseline}
+out=${OB4_BUILD:-$repo/build/openbpu4}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 fpu="$out/VortexFPU.sv"

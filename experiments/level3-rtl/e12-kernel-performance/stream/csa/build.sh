@@ -30,7 +30,7 @@ local_scores=$((history<=32768))
         -e 's/HISTORY == 24576/HISTORY <= 32768/'
 } >layout.h
 cp "$ref"/{consumer_ref,k32_ref,attention_ref}.h .
-if ((use_rb)); then patch -p1 < "$here/reuse.patch"; fi
+if ((use_rb)); then patch -F0 -p1 < "$here/reuse.patch"; fi
 # Board verification consumes input.bin and the compact per-request oracles.
 # Skip only simulation traces and duplicate request image files in this mode.
 sed -e 's@#include "../kernels/csa/layout.h"@#include "layout.h"@' \
@@ -59,7 +59,7 @@ if [[ ${FIXTURE_ONLY:-0} == 1 ]]; then exit 0; fi
 cc=${CROSS_COMPILE:-riscv64-unknown-elf-}
 python3 "$here/../index/selector.py" "$k/common/topk.S" topk.S
 sed 's/(DDR_BASE + REQUEST_BYTES)/(DDR_BASE + (REQUEST+1)*REQUEST_BYTES)/' "$k/csa/main.S" > boot.S
-flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles -no-pie -static
+flags=(-march=rv64imafd_zicsr -mabi=lp64d -mcmodel=medany -mno-relax -nostdlib -nostartfiles -fno-pie -no-pie -static
        -DWORKERS=2 -I"$k/csa" -DCSA_OVERLAP=1 -DCSA_AHEAD=1 -DCSA_EXP8=1 -include "$out/layout.h")
 image() {
     local dir=$1 req=$2 native=$3 mixed=$4

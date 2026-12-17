@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 root=$PWD
-out=${OB4_BUILD:-"$root/build/openbpu4-baseline"}
+out=${OB4_BUILD:-"$root/build/openbpu4"}
 mkdir -p "$out"
 export OB4_BUILD=$(cd "$out" && pwd)
 out=$OB4_BUILD

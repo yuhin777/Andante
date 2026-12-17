@@ -2,13 +2,10 @@
 import argparse
 import json
 from pathlib import Path
-import sys
-from unittest.mock import patch
 
 import torch
 import tvm_ffi
-from flashinfer.experimental.sm120_dsa_indexer import _api
-from measure import Arguments, EXACT, FINALIZE, ROWS, SAMPLE, SCAN, TAU, measure
+from measure import EXACT, FINALIZE, ROWS, SAMPLE, SCAN, TAU, digest, measure, prepare_selection
 
 
 @torch.inference_mode()
@@ -17,24 +14,8 @@ def main():
     parser.add_argument("point", type=Path)
     parser.add_argument("build", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--e1", type=Path, default=Path(__file__).resolve().parents[1] / "shared-baseline")
     opt = parser.parse_args()
-    sys.path.insert(0, str(opt.e1.resolve()))
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
-    from batch import Batch, digest
-    from sweep import SEED
-
-    point = json.loads(opt.point.read_text())
-    assert (point["batch"], point["length"]) == (1, 512 * 1024)
-    case = Batch(1, 512 * 1024, SEED, 1024, compact=True)
-    _, weights = case.prepare()
-    case.select(weights)
-    expected = case.ids.clone()
-    assert digest(expected) == point["correctness"][0]["ids_sha256"]
-    capture = Arguments()
-    with patch.object(_api, "_module", return_value=capture):
-        case.select(weights)
-    a = capture.args
+    _, case, weights, expected, a = prepare_selection(opt.point, single_long=True)
     mods = {role: tvm_ffi.load_module(str((opt.build / role / "sm120_dsa_indexer.so").resolve()))
             for role in ("stock", "dump", "paced_read", "paced_selector")}
     dense = torch.empty((case.nr, case.nkeys), device="cuda")

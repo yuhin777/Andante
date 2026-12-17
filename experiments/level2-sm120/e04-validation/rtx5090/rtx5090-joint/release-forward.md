@@ -7,7 +7,7 @@ export BUILD="$PWD/flashgpu-release"
 export CUDA_INSTALL_PATH=${CUDA_INSTALL_PATH:-/usr/local/cuda-13.2}
 export PATH="$CUDA_INSTALL_PATH/bin:$PATH"
 export V="$PWD/experiments/level2-sm120/e04-validation/rtx5090" J="$PWD/experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint"
-export SHARED="$V/sparse" E1="$V/sparse/e1"
+export SHARED="$V/sparse"
 bash tools/flashgpu-sim/build.sh rtx5090 "$BUILD"
 export SIM="$BUILD/simulator" E3="$BUILD/paper-e3" E5="$BUILD/paper-e5" BOARD="$BUILD/sparse-5090"
 (cd "$SIM" && sha256sum -c "$BUILD/runtime.sha256" "$BUILD/runtime-tools.sha256")
@@ -177,10 +177,10 @@ python3 "$J/non-sparse-score.py" "$OUT/decode" \
     --candidate-profile release
 ```
 
-For seed 92741 use 84/86 queries, for seed 384619 use 83/86, and for the independently registered seed 642807 use 84/86. The [generator and native environment](../rtx5090-holdout/) produce the input manifest, tensors and untimed native references at both requested prefixes. For each seed, set `CAP` to a new directory, and use its `SEED`, `LOW`, the E1 source under `E1`, and its untimed native executable `REF` as in the [fixture build commands](README.md#independent-sparse-pair-and-decode-launch).
+For seed 92741 use 84/86 queries, for seed 384619 use 83/86, and for the independently registered seed 642807 use 84/86. The [generator and native environment](../rtx5090-holdout/) produce the input manifest, tensors and untimed native references at both requested prefixes. For each seed, set `CAP` to a new directory, and use its `SEED`, `LOW`, the untimed native executable `REF` as in the [fixture build commands](README.md#independent-sparse-pair-and-decode-launch).
 
 ```bash
-python3 "$V/rtx5090-holdout/generate.py" "$E1" "$REF" "$CAP" --seed "$SEED" --rows "$LOW" 86
+python3 "$V/rtx5090-holdout/generate.py" "$REF" "$CAP" --seed "$SEED" --rows "$LOW" 86
 ```
 
 Repeat the wave commands with the applicable pair and a fresh results directory. The launcher uses full 1,024-row device capacities. For each retired prefix use the registered manifest and its native arrays for scoring.

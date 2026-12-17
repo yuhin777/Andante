@@ -156,6 +156,6 @@ def plot(root, rows, sweep):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
-    parser.add_argument("--scoring-results", "--p1", dest="scoring_results", type=Path, default=Path(__file__).resolve().parents[1] / "e1-scoring/results")
+    parser.add_argument("--scoring-results", type=Path, required=True)
     args = parser.parse_args()
     plot(args.results, *summarize(args.results, args.scoring_results))

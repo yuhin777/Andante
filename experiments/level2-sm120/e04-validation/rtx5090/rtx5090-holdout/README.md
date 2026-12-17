@@ -2,15 +2,14 @@
 
 ## Reproduction
 
-Build and verify the three prefix executables using the shared sparse harness. Set `APPS` to the resulting directory and `BUILD` to a separate absolute run directory. The untimed reference executable writes BF16 and LSE for each prefix. The generator requires RTX 5090, PyTorch 2.13.0+cu130, NumPy and Triton 3.7.1. Use CUDA toolkit 13.2 to build the prefix applications and extract the images. [Prefix build](../sparse/)
+Build and verify the three prefix executables using the shared sparse harness. Set `APPS` to the resulting directory and `BUILD` to a separate absolute run directory. The untimed reference executable writes BF16 and LSE for each prefix. The generator requires RTX 5090, PyTorch 2.13.0+cu130, NumPy, nvidia-ml-py and Triton 3.7.1. Use CUDA toolkit 13.2 to build the prefix applications and extract the images. [Prefix build](../sparse/)
 
 Run the generator in a new directory. It uses only the first 88 input positions for projection, 86 rows for selecting winners and 168 or 172 attention CTAs for its untimed references.
 
 ```bash
 v="$PWD/experiments/level2-sm120/e04-validation/rtx5090"
 h="$v/rtx5090-holdout"
-SHARED="$v/sparse" E1="$v/sparse/e1"
-python "$h/generate.py" "$E1" "$APPS/attention_reference" "$BUILD/seed-92741"
+python "$h/generate.py" "$APPS/attention_reference" "$BUILD/seed-92741"
 echo "1525ea46e4ad7d1b5c319a2e9a68ad80ff228c6c704580cd3cd0e521e4e0eef6  $BUILD/seed-92741/manifest.json" | sha256sum -c -
 ```
 

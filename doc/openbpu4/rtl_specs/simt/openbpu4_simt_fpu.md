@@ -1,8 +1,10 @@
 # Tagged SIMT floating point
 
 One [SIMT core](../../../../openbpu4/rtl/core/openbpu4_simt_core.sv) submits
-eight-lane RV64D operations to one [adapter](../../../../openbpu4/rtl/core/openbpu4_simt_fpu.sv).
-Both cluster profiles and both values of `ENABLE_FOLD` use eight tags.
+eight-lane floating-point operations to one [adapter](../../../../openbpu4/rtl/core/openbpu4_simt_fpu.sv).
+Both values of `ENABLE_FOLD` use eight tags. The paired attention
+configuration accepts FP32 operations. FP64 is available in the generic
+verification configuration.
 Issue is in program order within a warp. Independent operations may finish
 in any order, including operations from the same warp. Each tag names exactly
 one warp instruction from operand capture through accepted writeback.
@@ -20,7 +22,7 @@ The Vortex core control files are reference designs outside the package.
 
 | Boundary | Pinned Vortex RTL | OpenBPU4 at `0cdb125` | Tagged OpenBPU4 |
 | --- | --- | --- | --- |
-| Issue | [Issue slice](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/core/VX_issue_slice.sv) buffers each warp, selects a ready head, collects operands and dispatches. One issue opportunity per slice per clock. | Round-robin synchronous fetch then execute. A live FP instruction excludes its owner from fetch and denies all other FP starts. | Same two-clock shared front end. The selected warp can issue independent FP, integer, memory and command instructions. |
+| Issue | [Issue slice](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/core/VX_issue_slice.sv) buffers each warp, selects a ready head, collects operands and dispatches. One issue opportunity per slice per clock. | Round-robin synchronous fetch then execute. A live FP instruction excludes its owner from fetch and denies all other FP starts. | The [tagged front end](../../pipeline.md) overlaps fetch, return and execution. The selected warp can issue independent FP, integer, memory and command instructions. |
 | Dependencies | [Decode](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/core/VX_decode.sv) marks most FP operations as writers of the flags special register. The [scoreboard](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/core/VX_scoreboard.sv) tests used sources and destination plus read/write special registers. This serializes same-warp flag writers. It computes registered readiness after EOP release and any staging reservation. At eight warps its arbiter is sticky round robin. | A single destination record and whole-warp hold cover FP dependencies. Windows have separate busy maps. | Live destinations form X and F maps. Commutative flag updates overlap until a same-warp CSR boundary. |
 | Capacity | [Configuration](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/VX_config.toml) sets queue size to twice SIMD width divided by FPU lanes. With equal widths that gives **two** records per block. [VX_fpu_unit](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/fpu/VX_fpu_unit.sv) acquires the [index buffer](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/libs/VX_index_buffer.sv) on execute fire and releases on response fire. | One, with constant tag zero. Request acceptance and waiting for a return are mutually exclusive states. | Eight shared records including queued requests and blocked writebacks. No per-warp partition. |
 | Return and writeback | With one full-width block, STD uses `OUT_BUF=3`. A response retrieves the header including decoded write enable and drives gather. The priority [commit arbiter](https://github.com/vortexgpgpu/vortex/blob/7fe19369587c087f902c3e2bc2add612aa910a95/hw/rtl/core/VX_commit.sv) registers its winner per slice. EOP writeback releases scoreboard ownership separately from the FPU tag. | Consume STD directly, using the first operand register to hold a stalled result. | Register the STD winner with its tag. Keep the tag through the actual X or F port grant, including stalls. |
@@ -63,7 +65,11 @@ for a homogeneous class. This bound excludes dispatch, scoreboard and
 operand collection delays. It does not predict whole-core Vortex IPC.
 The original OpenBPU4 single-warp FMA stream was limited to 1/16.
 
-The first table describes the full-width `P=4` configuration.
+The first table models the full-width `P=4` diagnostic on an assumed
+two-clock issue grid. The paired design uses the serialized PE counts
+[below](#physical-lanes-on-u250). Its tagged front end can issue eligible
+integer instructions on consecutive edges. The grid here describes the
+arithmetic example only.
 
 | Class | L | Prior issue to writeback | New issue to writeback | Earliest new dependent issue | Long independent stream, warp instructions/clock |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -102,11 +108,11 @@ both settings of `ENABLE_FOLD`. Neither a narrow mask nor fewer resident
 warps change the batch count. Every enabled PE accepts one lane per
 clock. Four FMA PEs therefore match eight lanes per two-clock issue slot.
 A second divider would only benefit sufficiently dense DIV/SQRT streams.
-The FPGA profile chooses one for area, while the full-width profile
+The paired profile chooses one for area, while the full-width profile
 retains the original eight. Neither choice changes S/D precision, rounding,
 exception handling or the separate Folded arithmetic.
 
-| Class | PEs per core, Sim / FPGA | Batches, FPGA | FPGA writeback | Next dependent slot | Minimum independent gap |
+| Class | PEs per core, wide / paired | Batches, paired | Paired writeback | Next dependent slot on the two-clock grid | Minimum independent gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | ADD, SUB, MUL, fused | 8 / 4 | 2 | 15 | 16 | 2 |
 | DIV, SQRT | 8 / 1 | 8 | 42 | 44 | 8 |
@@ -129,10 +135,10 @@ a blocked final batch and simultaneous returns can extend these intervals.
 For a homogeneous stream with tag count `T`, issue interval `I` and
 writeback latency `W`, a tag can serve again on the first issue edge
 strictly after `W`. Sustaining the front end needs
-`ceil((W+1)/I)` tags. FMA needs eight at `I=2`. A front end issuing once per
-clock would need sixteen for this complete path. With this
-scheduler even four fully active cores still issue at most two warp FMAs
-per clock in total. These are structural limits under the stated service.
+`ceil((W+1)/I)` tags. FMA needs eight at `I=2`. One FMA per clock would require
+sixteen tags and enough arithmetic to accept all eight lanes every clock.
+The two-core paired build can sustain at most one warp FMA per clock
+across both cores.
 
 | T | Tag bits | Records with valid, bits/core | Independent FMA rate | Full-width DIV rate |
 | ---: | ---: | ---: | ---: | ---: |
@@ -141,13 +147,13 @@ per clock in total. These are structural limits under the stated service.
 | **8** | **3** | **152** | **8/16** | **8/36** |
 | 16 | 4 | 304 | 8/16 | 16/36 |
 
-Eight is the smallest depth covering both the full FMA issue stream and
-eight resident warps with one outstanding operation each. A deeper table
+Eight tags cover the paired FMA stream even if all instructions belong to one warp. A deeper table
 helps division-heavy mixtures, at the cost of more comparisons, return
 multiplexing and wider tags in all four pipelines. Even sixteen falls
 short of the eighteen credits for a full-width DIV stream at II 2.
 For shared DIV the corresponding limit is `min(1/8,T/44)` on this grid.
 The FMA stream still sets the common depth.
+
 ## Signal and ownership contract
 
 The clock is rising-edge triggered and `rst_n` is synchronous, active low.
@@ -212,8 +218,8 @@ opcode check. The adapter decodes the FP suboperation combinationally.
 | F | Rotate among FP, SMEM, GMEM and window. X and F can transfer together. The FP response head supplies at most one of them. |
 
 A paused scheduler lets writebacks drain, including the X port during a
-pending retry. The retry cannot claim consecutive service edges after a
-successful issue because fetch takes an edge. AMO stops new issue while
+pending retry. The retry reservation ends on successful issue.
+A younger instruction must arbitrate its own writeback. AMO stops new issue while
 it drains. The bounds assume the normal AMO pulse contract, eventual
 memory service, finite scheduler pauses and acceptance of held commands.
 Unbounded external stalls have no latency guarantee.

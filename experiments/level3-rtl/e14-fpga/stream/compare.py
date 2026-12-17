@@ -1,6 +1,7 @@
 """Check paired E14 evidence and report distinct device, command and transfer ratios."""
 import argparse
 import json
+import re
 from pathlib import Path
 
 from reduce import measure, require
@@ -41,6 +42,9 @@ def collect(fixture, native, mixed):
                       json.loads((root/"image.json").read_text()))
     for file in ("inputs.sha256", "images.json", "host.sha256"):
         require((native/file).read_bytes() == (mixed/file).read_bytes(), "different "+file)
+    host = (native/"host.sha256").read_text().splitlines()
+    require(len(host) == 2 and all(re.fullmatch(r"[0-9a-f]{64}  .+", line) for line in host) and
+            {Path(line[66:]).name for line in host} == {"board", "host.cpp"}, "invalid host manifest")
     audit = json.loads((native/"images.json").read_text())
     lines = (native/"inputs.sha256").read_text().splitlines()
     files = {str(Path(x[66:])): x[:64] for x in lines}

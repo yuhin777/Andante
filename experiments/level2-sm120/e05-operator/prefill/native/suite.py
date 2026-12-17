@@ -32,10 +32,11 @@ def inventory(root):
             if p.is_file() and "__pycache__" not in p.parts and p.name != "manifest.json"}
 
 
-def bundle(driver, directory):
+def bundle(sglang, directory):
     import stage
-    directory.mkdir(parents=True)
-    stage.stage(driver, directory / "package4")
+    if directory.exists():
+        raise FileExistsError(directory)
+    stage.stage(sglang, directory / "package4")
     for name in FILES:
         shutil.copy2(ROOT / name, directory / name)
     (directory / "manifest.json").write_text(json.dumps(inventory(directory), indent=2) + "\n")
@@ -160,7 +161,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cmds = cli.add_subparsers(dest="action", required=True)
     stage = cmds.add_parser("stage")
-    stage.add_argument("--driver", type=Path, required=True)
+    stage.add_argument("--sglang", type=Path, required=True)
     stage.add_argument("--bundle", type=Path, required=True)
     execute = cmds.add_parser("run")
     execute.add_argument("--output", type=Path, required=True)
@@ -173,7 +174,7 @@ def main():
     execute.add_argument("--plan", action="store_true", help="Show the exact jobs without device access")
     args = cli.parse_args()
     if args.action == "stage":
-        bundle(args.driver, args.bundle)
+        bundle(args.sglang, args.bundle)
         print("Staged", validate(args.bundle))
     else:
         run(args)

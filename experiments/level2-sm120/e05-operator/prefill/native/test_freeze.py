@@ -1,5 +1,6 @@
 """Synthetic full-roster regression cases for the pilot and confirmation boundary."""
 
+import csv
 from hashlib import sha256
 from pathlib import Path
 import tempfile
@@ -133,6 +134,27 @@ class FreezeTests(unittest.TestCase):
             self.assertEqual(value["batch"], 2)
             self.assertEqual(value["b1_arm"], "serial")
             self.assertEqual(value["policy"], dict(steady="pipeline", finite="serial"))
+
+    def test_service_export(self):
+        report = self.score()
+        with self.assertRaises(ValueError):
+            evaluate.export_services(self.root, evaluate.read(self.selection))
+        with self.assertRaises(ValueError):
+            evaluate.export_services(self.root, dict(report, check=True))
+        evaluate.export_services(self.root, report)
+        with (self.root / "scored/by-input.csv").open(newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 45)
+        for row in rows:
+            raw = evaluate.read(self.root / row["raw"] / "run.json")
+            self.assertEqual((raw["workload"], raw["context"], raw["seed_offset"]),
+                             (row["profile"], int(row["length"]), int(row["offset"])))
+            self.assertEqual(row["steady_policy"], "pipeline")
+            self.assertEqual(float(row["steady_rows_s"]), 128000000)
+            self.assertEqual(float(row["steady_rows_s_high"]), 128000000)
+            self.assertEqual(float(row["conversion_us"]), 1)
+        with self.assertRaises(FileExistsError):
+            evaluate.export_services(self.root, report)
 
     def test_rehashed_selection_rejected_at_both_gates(self):
         original = self.selection.read_bytes()

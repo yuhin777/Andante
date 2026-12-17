@@ -1,12 +1,12 @@
 # Native controls with independent resident requests
 
 Run [active.py](active.py) with the immutable source bundle produced by
-[stage.py](stage.py). Follow the [native environment](README.md) setup.
+[stage.py](stage.py). Follow the [source download](README.md#prepare-the-sources) and [native environment](README.md#gpu-environment) setup.
 Keep the runner beside the bundle so the source inventory remains unchanged.
 
 ```sh
 native=experiments/level2-sm120/e05-operator/prefill/native
-python3 -B "$native/stage.py" --driver "$driver" --output "$RUN/package4"
+python3 -B "$native/stage.py" --sglang "$RUN/triton_sparse_mla_prefill.py" --output "$RUN/package4"
 cp "$native/active.py" "$RUN/"
 python -u -B "$RUN/active.py" --mode check --output "$RUN/check" \
   --context 131072 262144 524288 --max-b 2 --repeats 2

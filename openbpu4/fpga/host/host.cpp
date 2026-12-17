@@ -1,6 +1,6 @@
-// XRT 2.16 U250 transport and CSR handshake adapted from the E14 host
-// at e89ae26. The image sequence and DDR oracle use the current V2 fixtures.
+// One XRT transport for paired diagnostics and generated stream layouts.
 #include "../u250/registers.h"
+#include <iomanip>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -22,12 +22,24 @@
 using Bytes = std::vector<uint8_t>;
 using Clock = std::chrono::steady_clock;
 namespace fs = std::filesystem;
+#ifdef OB4_STREAM
+#include "layout.h"
+constexpr bool Stream = true;
+#else
+#define CSA (!DOTS3)
 #if DOTS3
 #include "../../kernels/dots3/layout.h"
 #else
 #include "../../kernels/csa/layout.h"
 #endif
-constexpr unsigned Program = 32768, Aperture = REQUEST_COUNT * REQUEST_BYTES;
+constexpr bool Stream = false;
+static_assert(REQUEST_COUNT == 2);
+#endif
+constexpr unsigned Program = 32768;
+constexpr size_t Aperture = size_t(REQUEST_COUNT) * REQUEST_BYTES;
+static_assert(Aperture >= (1ull << 24) && Aperture <= (1ull << 32));
+static_assert(REQUEST_COUNT == 1 || REQUEST_COUNT == 2 || REQUEST_COUNT == 6);
+constexpr uint64_t Watchdog = Stream ? 2000000000ull : 80000000ull;
 void check(bool ok, const std::string& reason) {
     if (!ok) throw std::runtime_error(reason);
 }
@@ -54,6 +66,7 @@ void check_kds(std::istream& input) {
 }
 
 class Transport {
+    static constexpr size_t chunk = 256ull << 20;
     xrt::device device;
     xrt::ip ip;
     xrt::bo code, data;
@@ -93,10 +106,12 @@ public:
     void upload(const Bytes& bytes, bool program) {
         auto& bo = program ? code : data;
         bo.write(bytes.data(), bytes.size(), 0);
-        bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        for (size_t off = 0; off < bytes.size(); off += chunk)
+            bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, std::min(chunk, bytes.size()-off), off);
     }
     void download(Bytes& bytes) {
-        data.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        for (size_t off = 0; off < bytes.size(); off += chunk)
+            data.sync(XCL_BO_SYNC_BO_FROM_DEVICE, std::min(chunk, bytes.size()-off), off);
         data.read(bytes.data(), bytes.size(), 0);
     }
 };
@@ -115,6 +130,7 @@ Bytes load(const fs::path& path, size_t size) {
 template<class Bus> class Driver {
     Bus& bus;
     bool folded;
+    Clock::time_point stream_begin;
     uint64_t read64(unsigned off) {
         const auto lo = bus.read(off);
         return lo | (uint64_t(bus.read(off+4)) << 32);
@@ -137,16 +153,18 @@ public:
         set64(DdrBytes, Aperture);
     }
     void init(const Bytes& bytes) {
+        stream_begin = Clock::now();
         check(bytes.size() == Aperture && (bus.read(Control) & Idle), "unsafe data transfer");
         const auto start = Clock::now();
         bus.upload(bytes, false);
         std::cout << "H2D bytes=" << bytes.size() << " seconds=" << since(start) << '\n';
     }
-    void compare(const Bytes& expected, const fs::path& path = {}) {
+    double compare(const Bytes& expected, const fs::path& path = {}) {
         check(expected.size() == Aperture && (bus.read(Control) & Idle), "unsafe readback");
         Bytes actual(Aperture);
         const auto start = Clock::now();
         bus.download(actual);
+        const double last_transfer_end = since(stream_begin);
         std::cout << "D2H bytes=" << actual.size() << " seconds=" << since(start) << '\n';
         if (!path.empty()) {
             std::ofstream file(path, std::ios::binary);
@@ -157,6 +175,7 @@ public:
         const auto bad = std::mismatch(actual.begin(), actual.end(), expected.begin(), expected.end());
         check(bad.first == actual.end(), "DDR mismatch at byte " +
               std::to_string(bad.first-actual.begin()));
+        return last_transfer_end;
     }
     void run(const std::string& name, const Bytes& code, unsigned rows, unsigned ctas) {
         check(bus.read(Control) & Idle, "busy at launch");
@@ -164,7 +183,7 @@ public:
         const auto start = Clock::now();
         bus.upload(code, true);
         const auto transfer = since(start);
-        set64(Timeout, 80000000);
+        set64(Timeout, Watchdog);
         bus.write(ExpectedCtas, ctas);
         check(bus.read(ExpectedCtas) == ctas, "CTA readback");
         if (folded) {
@@ -176,21 +195,23 @@ public:
         // Hardware handles execution timeouts. Do not free either BO until
         // the controller retires all pending AXI traffic, including on error.
         while ((bus.read(Control) & (Done | Idle)) != (Done | Idle)) {}
-        const double wall = since(launch);
+        const auto observed = Clock::now();
+        const double wall = std::chrono::duration<double>(observed-launch).count();
+        const double done = std::chrono::duration<double>(observed-stream_begin).count();
         const auto err = bus.read(Error), drain = bus.read(Drain);
         const auto cycles = read64(Elapsed);
         const auto address = read64(ErrorAddress);
         std::cout << "LAUNCH " << name << " rows=" << rows << " error=" << err
                   << " addr=" << address << " drain=" << drain << " cycles=" << cycles
                   << " code_h2d_s=" << transfer << " start_to_idle_s=" << wall
-                  << " misses=" << bus.read(Misses) << " hits=" << bus.read(Hits);
+                  << " completed_s=" << done << " misses=" << bus.read(Misses) << " hits=" << bus.read(Hits);
         if (folded)
             std::cout << " tile_row=" << bus.read(FaultTileRow) << " id_head=" << bus.read(FaultIdHead)
                       << " read_bytes=" << read64(L2+11*8) << " write_bytes=" << read64(L2+12*8);
         std::cout << std::endl;
         const unsigned required = err ? 0x30300 : 0x30303;
         check((drain & required) == required, "undrained launch");
-        check(!err && cycles, "device error or missing elapsed count");
+        check(!err && cycles && cycles < Watchdog, "device error or missing elapsed count");
         check(!address && bus.read(Releases) == 2*ctas &&
               (bus.read(Engines) & 0x1f1f) == 0x1f1f, "incomplete launch");
         for (unsigned core : {0u, 1u})
@@ -206,7 +227,7 @@ Bytes expected_ddr(const fs::path& dir, const Bytes& input, bool native_arm) {
     constexpr unsigned rows = SUFFIX_ROWS, output = HEAD_BATCHES * 8192;
     constexpr unsigned elements = INDEX_KEYS(HISTORY);
     constexpr unsigned score_row = 4*elements, ids_row = 4*INDEX_TOPK;
-    static_assert(REQUEST_COUNT == 2 && rows == 4 && output <= ROW_STRIDE);
+    static_assert(rows == 4 && output <= ROW_STRIDE);
     check(input.size() == Aperture, "wrong input size");
     Bytes expected = input;
     auto patch = [&](size_t offset, const uint8_t* bytes, size_t count) {
@@ -216,34 +237,36 @@ Bytes expected_ddr(const fs::path& dir, const Bytes& input, bool native_arm) {
         check(!std::equal(bytes, bytes+count, input.begin()+offset), "empty oracle row");
         std::copy_n(bytes, count, expected.begin()+offset);
     };
-#if DOTS3
+#if !CSA
     const auto reference = dir/"expected";
     const auto attention = load(reference/"attention.bin", Aperture);
     for (unsigned q = 0; q < REQUEST_COUNT; ++q)
         for (unsigned r = 0; r < rows; ++r) {
-            const auto off = q*REQUEST_BYTES + OUTPUT + r*ROW_STRIDE;
+            const auto off = size_t(q)*REQUEST_BYTES + OUTPUT + r*ROW_STRIDE;
             patch(off, attention.data()+off, output);
         }
-    check(expected == attention, "dots3 oracle changed input or inactive bytes");
+    check(expected == attention, "attention oracle changed input or inactive bytes");
     const auto index = load(reference/(native_arm ? "scores.bin" : "ids.bin"),
                             REQUEST_COUNT*rows*(native_arm ? score_row : ids_row));
 #else
     static_assert(HEAD_BATCHES * 32 <= 256);
 #endif
     for (unsigned q = 0; q < REQUEST_COUNT; ++q) {
-        const size_t base = q*REQUEST_BYTES;
-#if !DOTS3
+        const size_t base = size_t(q)*REQUEST_BYTES;
+#if CSA
         const auto suffix = std::to_string(q)+".bin";
-        const auto arena = load(dir/("input"+suffix), REQUEST_BYTES);
-        check(std::equal(arena.begin(), arena.end(), input.begin()+base), "CSA request mismatch");
+        if (!Stream || fs::exists(dir/("input"+suffix))) {
+            const auto request = load(dir/("input"+suffix), REQUEST_BYTES);
+            check(std::equal(request.begin(), request.end(), input.begin()+base), "CSA request mismatch");
+        }
         const auto attention = load(dir/("expected_output"+suffix), rows*ROW_STRIDE);
         const auto logsum = load(dir/("expected_lse"+suffix), rows*256);
         const auto index = load(dir/((native_arm ? "scores" : "expected_ids")+suffix),
                                 rows*(native_arm ? score_row : ids_row));
 #endif
         for (unsigned r = 0; r < rows; ++r) {
-#if DOTS3
-            const unsigned row = q*rows+r;
+#if !CSA
+            const size_t row = q*rows+r;
 #else
             const unsigned row = r;
             for (unsigned b = 0; b < HEAD_BATCHES; ++b) {
@@ -253,12 +276,15 @@ Bytes expected_ddr(const fs::path& dir, const Bytes& input, bool native_arm) {
                 patch(base+LSE+lse, logsum.data()+lse, 32);
             }
 #endif
+#if defined(OB4_STREAM) && defined(LOCAL_SCORE_OFFSET)
+            if (native_arm) continue;  // The score row never leaves SMEM.
+#endif
             if (native_arm)
                 patch(base+SCORES+(r << SCORE_LOG2), index.data()+row*score_row, score_row);
             else
                 patch(base+INDEX_IDS+r*ids_row, index.data()+row*ids_row, ids_row);
         }
-#if !DOTS3
+#if CSA
         check(std::equal(attention.begin(), attention.end(), expected.begin()+base+OUTPUT) &&
               std::equal(logsum.begin(), logsum.end(), expected.begin()+base+LSE),
               "CSA inactive-head oracle mismatch");
@@ -274,7 +300,7 @@ struct Launch {
 };
 
 std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
-    check(mode == "native" || mode == "mixed" || mode == "serial", "unknown mode");
+    check(mode == "native" || mode == "mixed" || (!Stream && mode == "serial"), "unknown mode");
     // Inspect both arms before opening a device. Keep the validated bytes
     // in memory so launch selection never reopens a potentially changed file.
     constexpr unsigned main_offset = 0x4004;  // The .done word precedes .attention.
@@ -283,31 +309,44 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
     const auto main = load(dir/"nativeA/main.bin", size);
     check(std::any_of(main.begin(),main.end(),[](uint8_t x){ return x != 0; }), "missing Main");
     std::map<std::string, Bytes> programs;
-    for (const std::string name : {"nativeA", "nativeB", "attendA", "attendB", "mixed", "scanA", "scanB"}) {
+    const auto label = [](unsigned j) { return std::string(1, char('A'+j)); };
+    const auto validate = [&](const std::string& name) {
         auto& code = programs[name];
         code = load(dir/name/"code.bin", Program);
-        if (name == "scanA" || name == "scanB") continue;
+        if (name == "scanA" || name == "scanB") return;
         const auto start = code.begin()+main_offset;
         check(load(dir/name/"main.bin", size) == main &&
               std::equal(main.begin(), main.end(), start) &&
               std::all_of(start+size, code.end(), [](uint8_t x){ return x == 0; }),
               "inconsistent linked Main in " + name);
+    };
+    const auto mixed = [&](unsigned j) {
+        return Stream ? "mixed"+label(j) : std::string("mixed");
+    };
+    validate("scanA");
+    if (!Stream) {
+        validate("attendA");
+        validate("scanB");
+    }
+    for (unsigned j=0; j<REQUEST_COUNT; ++j) {
+        validate("native"+label(j));
+        validate(j+1 == REQUEST_COUNT ? "attend"+label(j) : mixed(j));
     }
     std::vector<Launch> result;
     auto add = [&](const std::string& name, unsigned rows, unsigned ctas = 1) {
         result.push_back({name, std::move(programs.at(name)), rows, ctas});
     };
     if (mode == "native") {
-        add("nativeA", 0, SUFFIX_ROWS/2);
-        add("nativeB", 0, SUFFIX_ROWS/2);
+        for (unsigned j=0; j<REQUEST_COUNT; ++j) add("native"+label(j), 0, SUFFIX_ROWS/2);
     } else {
         add("scanA", SUFFIX_ROWS);
-        if (mode == "mixed") add("mixed", SUFFIX_ROWS);
-        else {
+        if (mode == "serial") {
             add("attendA", 0);
             add("scanB", SUFFIX_ROWS);
+        } else {
+            for (unsigned j=0; j+1<REQUEST_COUNT; ++j) add(mixed(j), SUFFIX_ROWS);
         }
-        add("attendB", 0);
+        add("attend"+label(REQUEST_COUNT-1), 0);
     }
     return result;
 }
@@ -317,24 +356,38 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") {
-            std::cout << "Usage: board {native|mixed|serial} INPUT NEW_OUTPUT_DIR BDF XCLBIN\n"
-                      << "Profile: " << HISTORY << " tokens, " << HEAD_BATCHES*8
-                      << " Main heads, Top-" << INDEX_TOPK << ". Use build-inputs.sh with DDR scores.\n";
+            std::cout << "Usage: board MODE INPUT {--check | NEW_OUTPUT_DIR BDF XCLBIN}\n"
+                      << "Modes: native, mixed" << (Stream ? "" : ", serial") << "\n";
             return 0;
         }
-        check(argc == 6, "run board --help for usage");
+        std::cout << std::setprecision(12);
+        check(argc == 4 || argc == 6, "MODE INPUT --check | MODE INPUT NEW_OUTPUT BDF XCLBIN");
         const std::string mode = argv[1];
         const fs::path input = argv[2], output = argv[3];
         const auto launches = images(input, mode);
         const auto arena = load(input/"input.bin", Aperture);
         const auto expected = expected_ddr(input, arena, mode == "native");
+        std::cout << "CASE requests=" << REQUEST_COUNT << " history=" << HISTORY
+                  << " heads=" << HEAD_BATCHES*8 << " index=" << INDEX_HEADS
+                  << " k=" << INDEX_TOPK << " rows=" << SUFFIX_ROWS
+                  << " bytes=" << Aperture << " watchdog=" << Watchdog << std::endl;
+        if (argc == 4) {
+            check(output == "--check", "unknown check option");
+            std::cout << "CHECK " << mode << " programs and DDR oracle" << std::endl;
+            return 0;
+        }
         check(fs::create_directory(output), "output directory must be new");
+        const auto setup = Clock::now();
         Transport bus(argv[4],argv[5]);
         Driver<Transport> driver(bus,mode != "native");
+        std::cout << "SETUP seconds=" << since(setup) << std::endl;
         driver.init(arena);
+        const auto before = Clock::now();
         for (const auto& l : launches) driver.run(l.name,l.code,l.rows,l.ctas);
-        driver.compare(expected,output/"output.bin");
-        std::cout << "PASS " << mode << " complete paired DDR image\n";
+        const double commands = since(before);
+        const auto last_transfer_end = driver.compare(expected,output/"output.bin");
+        std::cout << "WALL commands_s=" << commands << " data_to_data_s=" << last_transfer_end << '\n';
+        std::cout << "PASS " << mode << (Stream ? " complete stream" : " complete paired") << " DDR image\n";
     } catch (const std::exception& ex) {
         std::cerr << "OpenBPU4: " << ex.what() << '\n';
         return 1;

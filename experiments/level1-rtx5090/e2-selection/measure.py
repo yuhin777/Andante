@@ -11,6 +11,11 @@ import torch
 import tvm_ffi
 from flashinfer.experimental.sm120_dsa_indexer import _api
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared-baseline"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
+from batch import Batch, digest
+from sweep import SEED
+
 SAMPLE, SCAN, EXACT, RESIDENT, TAU, FINALIZE, ROWS = (1 << i for i in range(7))
 NAMES = {SAMPLE: "sample", SCAN: "scan", EXACT: "exact", RESIDENT: "resident"}
 
@@ -60,24 +65,13 @@ class Arguments:
         self.args = list(args)
 
 
-@torch.inference_mode()
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("point", type=Path)
-    parser.add_argument("build", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--e1", type=Path, default=Path(__file__).resolve().parents[1] / "shared-baseline")
-    parser.add_argument("--pairs", type=int, default=13)
-    opt = parser.parse_args()
-    sys.path.insert(0, str(opt.e1.resolve()))
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sm120/kernels/csa"))
-    from batch import Batch, digest
-    from sweep import SEED
-
-    started = datetime.now(timezone.utc).isoformat()
-    point = json.loads(opt.point.read_text())
-    stem = opt.point.stem
-    opt.output.mkdir(parents=True, exist_ok=True)
+def prepare_selection(path, *, single_long=False):
+    """Capture identical validated inputs for the scan, forced and pacing runs."""
+    point = json.loads(path.read_text())
+    if (point["status"], point["rows_per_request"], point["seed"]) != ("ok", 1024, SEED):
+        raise ValueError("Expected a validated E1 fixture with 1024 fresh rows")
+    if single_long and (point["batch"], point["length"]) != (1, 512 * 1024):
+        raise ValueError("This control requires a B1, 512 Ki-token fixture")
     case = Batch(point["batch"], point["length"], SEED, 1024, compact=True)
     assert case.fixture_fingerprints() == point["fixture_sha256"]
     _, weights = case.prepare()
@@ -87,7 +81,21 @@ def main():
     captured = Arguments()
     with patch.object(_api, "_module", return_value=captured):
         case.select(weights)
-    a = captured.args
+    return point, case, weights, expected, captured.args
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("point", type=Path)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--pairs", type=int, default=13)
+    opt = parser.parse_args()
+    started = datetime.now(timezone.utc).isoformat()
+    stem = opt.point.stem
+    opt.output.mkdir(parents=True, exist_ok=True)
+    point, case, weights, expected, a = prepare_selection(opt.point)
     starts, ends, tau, counts = a[11:15]
     fb_rows, fb_counts, ids = a[18:21]
     prefix, xs, slots = a[22:25]

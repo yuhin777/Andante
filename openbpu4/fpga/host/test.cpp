@@ -20,6 +20,8 @@ void check_bundle(const fs::path& input, const fs::path& copy) {
             fs::copy_file(input/name/"main.bin", copy/name/"main.bin");
     }
     auto flip = [](const fs::path& path, unsigned offset) {
+        // Archived program images may be read-only. Only mutate the private copy.
+        fs::permissions(path, fs::perms::owner_write, fs::perm_options::add);
         std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
         file.seekg(offset);
         const int value = file.get();

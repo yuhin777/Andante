@@ -31,7 +31,8 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror "$out/check.cpp" -o "$out/check"
 "$out/check"
 cp openbpu4/sim/sim.cpp "$out/"
 patch -F0 -d "$out" -p1 < "$here/host.patch"
-inc=${VERILATOR_ROOT:-/usr/share/verilator}/include
+inc=${VERILATOR_ROOT:-$(verilator --getenv VERILATOR_ROOT)}/include
+test -f "$inc/verilated.h"
 link() {
     local arm=$1 obj="$build/obj$1"
     test -f "$obj/Vtb_v2__ALL.a"
