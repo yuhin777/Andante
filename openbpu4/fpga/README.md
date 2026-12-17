@@ -31,8 +31,8 @@ execution-unit SLR assignments.
 
 | Arm | Placement | Physical optimization | Route |
 | --- | --- | --- | --- |
-| Native (G, spread) | `AltSpreadLogic_high` | `RuntimeOptimized` | `AlternateCLBRouting` |
-| Andante (K, balance) | `SSI_BalanceSLRs` | `RuntimeOptimized` | `MoreGlobalIterations` |
+| Native (G) | `AltSpreadLogic_high` | `RuntimeOptimized` | `AlternateCLBRouting` |
+| Andante (B) | `SSI_SpreadSLLs` | `RuntimeOptimized` | `AlternateCLBRouting` |
 
 **Clock domains.** The actual CU uses the Clocking Wizard MMCM (100 MHz
 reference × 8 / 20 = 40 MHz, 25 ns). The [link check](u250/clock.py)

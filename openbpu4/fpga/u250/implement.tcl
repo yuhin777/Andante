@@ -3,7 +3,6 @@ source [file join [file dirname [info script]] platform.tcl]
 source [file join [file dirname [info script]] coverage.tcl]
 lassign $argv dcp platform arm
 if {$argc != 3 || $arm ni {native andante}} {error "Expected DCP, platform and arm"}
-set spread [expr {$arm eq "native"}]
 
 proc boundary {name} {
     set rule [one [get_drc_checks HDPR-5] rule]
@@ -70,14 +69,14 @@ proc reports {name} {
 }
 
 load_checkpoint $dcp $arm
-set_param general.maxThreads [expr {$spread ? 8 : 4}]
+set_param general.maxThreads 8
 restore_children
 guide_pipeline
 automatic_partition
-if {$spread} {
+if {$arm eq "native"} {
     place_design -directive AltSpreadLogic_high
 } else {
-    place_design -directive SSI_BalanceSLRs
+    place_design -directive SSI_SpreadSLLs
 }
 write_checkpoint placed.dcp
 reports placed
@@ -86,8 +85,7 @@ phys_opt_design -directive RuntimeOptimized
 write_checkpoint optimized.dcp
 report_timing_summary -delay_type min_max -report_unconstrained -file optimized-timing.rpt
 boundary optimized
-set directive [expr {$spread ? "AlternateCLBRouting" : "MoreGlobalIterations"}]
-set failed [catch {route_design -directive $directive} why]
+set failed [catch {route_design -directive AlternateCLBRouting} why]
 write_checkpoint routed.dcp
 report_route_status -ignore_cache -file routed-status.rpt
 reports routed

@@ -31,7 +31,7 @@ Next, [assemble the RV64 programs](openbpu4/kernels/README.md) and [build the Ve
 | Do the same programs and numerical results match? | [RTL checks](openbpu4/rtl/README.md) and [paired replay](openbpu4/sim/README.md) | Use the dual-core attention profile, a shared Main and identical prepared inputs. |
 | How fast are independent requests? | [E12 streams](experiments/level3-rtl/e12-kernel-performance/stream/) | Record simulated memory service, fill, drain and completion intervals. |
 | What does the hardware cost? | [ASIC flow](openbpu4/asic/README.md) and [E13](experiments/level3-rtl/e13-ppa/README.md) | Separate synthesis, timing screens, activity models and physical evidence. |
-| How does it run on U250? | [Device and XRT](openbpu4/fpga/README.md) and [E14](experiments/level3-rtl/e14-fpga/) | `openbpu4/fpga/u250/build.sh` builds Native G and Andante K at 40 MHz. Board execution is separate. |
+| How does it run on U250? | [Device and XRT](openbpu4/fpga/README.md) and [E14](experiments/level3-rtl/e14-fpga/) | `openbpu4/fpga/u250/build.sh` builds Native G and Andante B at 40 MHz. Board execution is separate. |
 | How does SM120 compare? | [Operator calibration](experiments/level2-sm120/e05-operator/) and [request model](experiments/level2-sm120/e07-design-space/) | Distinguish measured GPU service from projections. |
 
 ## Experiments and source history

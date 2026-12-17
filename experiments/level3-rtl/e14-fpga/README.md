@@ -1,7 +1,7 @@
 # E14. U250 board comparison
 
 Build and qualify both images with the [production U250 flow](../../../openbpu4/fpga/README.md).
-Use Native G (spread) and Andante K (balance) on the same reserved card
+Use Native G and Andante B on the same reserved card
 with a 40 MHz CU, two cores, one memory port and the same DDR bank. Retain
 the locked-shell comparison, actual propagated clocks, setup and hold,
 routing, CDC review, resource reports, XCLBIN identity and XRT versions.
