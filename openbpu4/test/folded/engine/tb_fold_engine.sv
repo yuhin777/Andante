@@ -84,6 +84,38 @@ module tb_fold_engine import openbpu4_pkg::*; (
     always_ff @(posedge clk) if (rst_n)
       assert (dut.scorer.g_lane[s/2].unit.g_slice[s%2].slice.write_i == (q_wr && q_slice == 2'(s)));
   end
+  // A split reads every lane. Copy and live export read one lane.
+  // Each synchronous read and write transfers the complete {rank, ID}.
+  for (genvar b = 0; b < 8; ++b) begin : check_candidate
+    wire selected = dut.selector.bank_index[2:0] == 3'(b);
+    wire rd = dut.selector.read_bank && (dut.selector.split || selected);
+    wire wr = dut.selector.write_bank && selected;
+    wire [9:0] addr = dut.selector.bank_addr;
+    wire [50:0] payload = dut.selector.append ? {rank_value,rank_id} : dut.selector.src_record;
+    wire used = !dut.selector.split || {dut.selector.bank_index[11:3],3'(b)} < dut.selector.n;
+    logic [50:0] records [640];
+    logic [50:0] read_q;
+    logic check_read_q;
+    always_ff @(posedge clk) begin
+      if (!rst_n || clear_i || start_i) begin
+        check_read_q <= 1'b0;
+      end else begin
+        assert (!(rd && wr));
+        assert (dut.selector.g_bank[b].unit.read_i == rd);
+        assert (dut.selector.g_bank[b].unit.write_i == wr);
+        if (rd || wr) assert (dut.selector.g_bank[b].unit.addr_i == addr);
+        if (wr) assert (dut.selector.g_bank[b].unit.data_i == payload);
+        if (check_read_q) assert (dut.selector.bank_data[b] == read_q);
+        // Ignore unused lanes in the last split line. Otherwise keep
+        // checking the previous read through writes and export stalls.
+        if (rd) begin
+          check_read_q <= used;
+          if (used) read_q <= records[addr];
+        end
+        if (wr) records[addr] <= payload;
+      end
+    end
+  end
   always_ff @(posedge clk) if (rst_n && !clear_i && rd_valid_o)
     assert (rd.burst_tag == 0);
 endmodule

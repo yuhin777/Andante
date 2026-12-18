@@ -268,11 +268,9 @@
         `ACT_BANK(fold_k, c, s, 512, 0, key_re, key_we, 512)
       end
       for (genvar b = 0; b < 8; ++b) begin : candidate_bank
-        wire wr = `ACT_SELECT.g_bank[b].wr;
-        wire rank_re = `ACT_SELECT.g_bank[b].rank_re;
-        wire id_re = `ACT_SELECT.g_bank[b].id_re;
-        `ACT_BANK(fold_candidate_rank, c, b, 32, 0, rank_re, wr, 32)
-        `ACT_BANK(fold_candidate_id, c, b, 19, 0, id_re, wr, 19)
+        wire rd = `ACT_SELECT.g_bank[b].unit.read_i;
+        wire wr = `ACT_SELECT.g_bank[b].unit.write_i;
+        `ACT_BANK(fold_candidate, c, b, 51, 0, rd, wr, 51)
       end
       `ACT_EVENT(fold_mask_same_row, c, `ACT_SELECT.split && `ACT_SELECT.split_valid_q[0] &&
                  `ACT_SELECT.split_q == `ACT_SELECT.split_addr_q)
@@ -292,7 +290,7 @@
       `ACT_EVENT(fold_append, c, `ACT_SELECT.append)
       `ACT_EVENT(fold_merge_start, c, `ACT_SELECT.begin_merge)
       `ACT_EVENT(fold_split, c, `ACT_SELECT.split)
-      `ACT_SUM(fold_split_active, c, `ACT_SELECT.split_valid_q[0], $countones(`ACT_SELECT.active))
+      `ACT_SUM(fold_split_active, c, `ACT_SELECT.split_valid_q[0], $countones(`ACT_SELECT.high | `ACT_SELECT.low))
       `ACT_SUM(fold_split_high, c, `ACT_SELECT.split_valid_q[0], $countones(`ACT_SELECT.high))
       `ACT_EVENT(fold_mask_feedback, c, `ACT_SELECT.split_valid_q[0])
       `ACT_EVENT(fold_copy_read, c, `ACT_SELECT.read_bank && !`ACT_SELECT.split && !`ACT_SELECT.export_issue)

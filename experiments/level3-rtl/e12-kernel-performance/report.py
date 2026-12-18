@@ -202,7 +202,7 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
                         for b in lanes), f"{role} physical width")
     ports = {(int(a["core"]), a["role"], int(a["port"]), int(a["bits"])) for a in addresses}
     require(ports == expected_ports and len(ports) == len(addresses), "address port coverage")
-    require(len(banks) == (204 if enabled else 156), "missing bank")
+    require(len(banks) == (188 if enabled else 156), "missing bank")
     require(len({(x["core"], x["role"], x["bank"]) for x in banks}) == len(banks), "duplicate bank")
     e = events[-1]
     require(e["samples"] == total, "window length")
@@ -234,13 +234,16 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
                     f"core {c} publication")
             require(x["fold_k_fill"] == x["fold_k_release"] and
                     x["fold_split"] == x["fold_mask_feedback"], "Folded release")
-            require(access("fold_candidate_rank", "read") ==
-                    8*x["fold_split"]+x["fold_copy_read"], "candidate rank reads")
-            require(access("fold_candidate_id", "read") ==
-                    x["fold_copy_read"]+x["fold_export_live"], "candidate ID reads")
-            for role in ("fold_candidate_rank", "fold_candidate_id"):
-                require(access(role, "write") == x["fold_append"]+x["fold_copy_write"],
-                        f"{role} writes")
+            candidates = [b for b in banks if b["core"] == c and b["role"] == "fold_candidate"]
+            require({b["bank"] for b in candidates} == set(range(8)) and
+                    all(b["word_bits"] == 51 and b["write_bits"] == 51*b["write"] and
+                        b["async_ports"] == 0 and b["simultaneous"] == 0 and
+                        b["read"] >= x["fold_split"] for b in candidates),
+                    f"core {c} single-port candidate records")
+            require(access("fold_candidate", "read") ==
+                    8*x["fold_split"]+x["fold_copy_read"]+x["fold_export_live"], "candidate reads")
+            require(access("fold_candidate", "write") ==
+                    x["fold_append"]+x["fold_copy_write"], "candidate writes")
         for role in ("smem", "tmem"):
             for field in ("read", "write"):
                 actual = {b["bank"]: b[field] for b in banks if b["core"] == c and b["role"] == role}

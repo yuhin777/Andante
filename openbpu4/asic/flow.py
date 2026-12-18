@@ -102,7 +102,7 @@ def run(cmd, log, env=None):
 ARMS = {"native": 0, "andante": 1}
 COMMON = dict(ENABLE_K32=1, ENABLE_DIRECT=1, ENABLE_VEC=1)
 CACHE = dict(NUM_CORES=2, L2_BYTES=131072)
-PRIVATE = dict(query=4, metadata=1, key=2, candidate_rank=8, candidate_id=8, masks=1)
+PRIVATE = dict(query=4, metadata=1, key=2, candidate=8, masks=1)
 # Only expose parameters actually owned by each top. The shared units
 # use one identical measurement for both arms.
 TARGETS = {

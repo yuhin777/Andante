@@ -7,7 +7,7 @@ Andante studies sparse-attention indexing on a programmable processor and a GPU.
 | [OpenBPU4](openbpu4/README.md) | [RTL](openbpu4/rtl/README.md) · [RV64 kernels](openbpu4/kernels/README.md) · [Simulation](openbpu4/sim/README.md) · [ASIC](openbpu4/asic/README.md) · [FPGA](openbpu4/fpga/README.md) · [Tests](openbpu4/test/README.md) | [Processor](doc/openbpu4/README.md) · [Folded Indexer](doc/openbpu4/folded/README.md) |
 | [SM120](sm120/README.md) | [Performance model](sm120/model/README.md) · [CUDA kernels](sm120/kernels/csa/README.md) · [Tests](sm120/test/) | [Model and programming interface](doc/sm120/README.md) |
 
-OpenBPU4 uses the same base processor and Main Attention program for both configurations. Native selects in software. Andante enables one two-row Folded Indexer per core with `ENABLE_FOLD=1`. At `DOT_P=2` both modes use the same two K64 lanes. Each D32 bank selects native operands or a resident Q and retained K. The selector reads only ranks during split and only IDs during export. Simulation, ASIC and FPGA use a common functional RTL manifest.
+OpenBPU4 uses the same base processor and Main Attention program for both configurations. Native selects in software. Andante enables one two-row Folded Indexer per core with `ENABLE_FOLD=1`. At `DOT_P=2` both modes use the same two K64 lanes. Each D32 bank selects native operands or a resident Q and retained K. The [Digital SRAM-CIM Top-K Selector](doc/openbpu4/folded/proposal.md#digital-sram-cim-top-k-selector) keeps each rank and ID in one 51-bit word and filters candidates at the bank outputs. Simulation, ASIC and FPGA use a common functional RTL manifest.
 
 ## First CPU checks
 

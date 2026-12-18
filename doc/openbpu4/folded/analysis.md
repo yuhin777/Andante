@@ -9,12 +9,11 @@ These are logical sizes and conditional bounds for the [two-row RTL](proposal.md
 | Q SRAM-CIM | 4 × 128 words × 128 bits | 8,192 |
 | Scales and weights | 128 words × 64 bits | 1,024 |
 | Key slots | 2 × 17 lines × 64 B | 2,176 |
-| Candidate ranks | 8 × 640 words × 32 bits | 20,480 |
-| Candidate IDs | 8 × 640 words × 19 bits | 12,160 |
+| Top-K candidate SRAM-CIM | 8 × 640 words × 51 bits | 32,640 |
 | Shared branch masks | 2 × 320 groups × 8 bits | 640 |
 | **Total** | **43.625 KiB per core** | **44,672** |
 
-Both budgets use the same arrays. Two engines add **87.25 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, delayed results and metadata, accumulators, tree registers, copy latch, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
+Both budgets use the same arrays. Two engines add **87.25 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, delayed results and metadata, accumulators, tree registers, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
 
 The [eight-row port](https://github.com/yuhin777/Andante/blob/7a3e169c5535fdf8aa10e8d3823aa3096fc2a1b1/doc/andante-openbpu4/analysis.md#private-storage) needed 172,416 B per core. Two rows retain one shared scan per pair, at the cost of up to four scans for eight adjacent queries. With a fixed product width, more rows improve K reuse but leave the total dot issue count unchanged for identical prefixes.
 
@@ -103,4 +102,6 @@ Use the [E12 interval](experiments.md#paired-replay) from configuration with res
 
 ## Physical comparison
 
-Splitting a 51-bit record preserves logical capacity. It adds bank periphery and can change physical packing. A split reads 256 rank bits per group and leaves the 152 ID bits idle. Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, ASAP7 logic and Modified NeuroSim storage estimates from any characterized memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.
+Each [Top-K selector](proposal.md#digital-sram-cim-top-k-selector) has eight 1RW candidate banks. One radix issue reads eight complete 51-bit words (408 bits) even for a partially occupied group. The digital logic uses one rank bit per eligible lane. A merge of N records therefore reads `8 × 32 × ceil(N/8) + N` words, including the compaction scan, and writes k survivors. The bank read register holds the source between copy edges. Count one additional 51-bit read per live ID issued for export. Padding and blocked cycles issue no reads.
+
+Include the SRAM interfaces, local products and reduction trees, metadata routing, eight rank-bit selectors, branch masks, shared popcount and stable copy logic. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, ASAP7 logic and Modified NeuroSim storage estimates from any characterized memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.

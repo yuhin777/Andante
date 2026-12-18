@@ -41,6 +41,7 @@ openbpu4/rtl/tensor/openbpu4_vec.sv
 openbpu4/rtl/core/openbpu4_tensor.sv
 openbpu4/rtl/folded/openbpu4_fold_ctrl.sv
 openbpu4/rtl/folded/openbpu4_fold_fetch.sv
+openbpu4/rtl/folded/openbpu4_cim_topk_bank.sv
 openbpu4/rtl/folded/openbpu4_fold_select.sv
 openbpu4/rtl/folded/openbpu4_cim_d32.sv
 openbpu4/rtl/folded/openbpu4_cim_k64.sv

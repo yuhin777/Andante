@@ -11,7 +11,8 @@ SOURCES = {
     "openbpu4_fold_fetch": "da1f6aef31437995d23f1649d428d2e0d55b7906b00c2b3985cb39ba293c58ea",
     "openbpu4_fold_score": "6e8fa27fba803abd3a1cd3377951f62df78968841857f2f7b1ca794ade5c9f12",
     "openbpu4_cim_d32": "6abfa5b155c33c2d05892eed843d3d72784e51961ee2ac5f11b0e2c6baa22a9b",
-    "openbpu4_fold_select": "af2ecfa645fb8e5ef746bd91d93dcbd8444aa89217998ff64ff7c9e85348dd9f",
+    "openbpu4_cim_topk_bank": "9e2d623356a0caa123db4de2c43de31a176cbc9e1bd0b05b248ced460976171f",
+    "openbpu4_fold_select": "e6153b0ae0b3d43612d396fcdc459e4a143355de42f8248f932166f58a8cfe64",
 }
 
 
@@ -80,21 +81,18 @@ def overlay(path):
 """)
         # Keep the independent key load and both quad stages on their original edges.
         replace("    // E. Retain the full Q", "    if (load_key_i) key_q <=", "")
+    elif name == "openbpu4_cim_topk_bank":
+        # Keep the local rank and mask logic on the registered read output.
+        replace('  (* ram_style = "block" *) logic [50:0] records', "\n\n", """  ob4_logical_bank #(.WORDS(640), .WIDTH(51)) ram (
+    .clk, .re(!write_i && read_i), .ra(addr_i), .rd(data_o),
+    .we(write_i), .wa(addr_i), .wd(data_i), .mask('1)
+  );""")
     elif name == "openbpu4_fold_select":
-        replace('    (* ram_style = "block" *) logic [31:0] ranks', "    assign high[lane]", """    ob4_logical_bank #(.WORDS(640), .WIDTH(32)) rank_ram (
-      .clk, .re(rank_re), .ra(bank_addr), .rd(rank_data[lane]),
-      .we(wr), .wa(bank_addr), .wd(write_data[50:19]), .mask('1)
-    );
-    ob4_logical_bank #(.WORDS(640), .WIDTH(19)) id_ram (
-      .clk, .re(id_re), .ra(bank_addr), .rd(id_data[lane]),
-      .we(wr), .wa(bank_addr), .wd(write_data[18:0]), .mask('1)
-    );
-""")
-        replace("  logic [15:0] masks [320];", "  always_comb begin", """  logic [15:0] masks_q;
-  logic [7:0] active, high, high_q;
+        replace("  logic [15:0] masks [320];", "  for (genvar lane", """  logic [15:0] masks_q;
+  logic [7:0] high, low, high_q;
   ob4_logical_bank #(.WORDS(320), .WIDTH(16)) mask_ram (
     .clk, .re(split), .ra(split_q), .rd(masks_q),
-    .we(split_valid_q[0]), .wa(split_addr_q), .wd({high, active ^ high}), .mask('1)
+    .we(split_valid_q[0]), .wa(split_addr_q), .wd({high, low}), .mask('1)
   );
 """)
         replace("      masks_q <= masks[split_q];", "      split_addr_q <=", "")

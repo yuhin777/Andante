@@ -62,16 +62,20 @@ contains two `slice` instances. Each slice binds one 128 × 128-bit Q bank
 and retains the independent K load, four-product registers, D16 sums and
 activity logic. Use `cluster` for the complete cost and cross-module paths.
 
-The cluster has 110 shared payload banks. Andante adds 24 banks per core.
-They comprise four Q banks, metadata, two K slots, eight pairs of 640 × 32-bit
-rank and 640 × 19-bit ID banks, and one 320 × 16-bit mask bank. Each rank and
-ID bank is 1RW. Both banks in a pair share a write enable. Count rank reads
-for splits, ID reads for export and both reads for copy. Masks retain 1R1W
-service to read the next row while updating the previous one.
+Both arms have 110 shared payload banks. Andante adds 16 banks per core
+for a cluster total of 142. Each engine has four Q banks, one metadata bank,
+two K slots, eight 640 × 51-bit candidate banks and one 320 × 16-bit mask
+bank. Each 1RW candidate bank stores the 32-bit rank and 19-bit ID in a
+single word. A split reads all eight banks. Copy and live export read the
+selected bank. Charge the full 51-bit access in each case. The 1R1W mask
+bank reads group j while updating group j−1. Query rows merge serially.
 
-Regenerate `banks.json` with this checkout. The old 640 × 51-bit prices cannot
-represent the two independent read enables or the duplicated periphery. Use
-the original source revision to reproduce earlier maps and activity.
+The [Top-K bank](../rtl/folded/openbpu4_cim_topk_bank.sv) keeps the same
+compute interface in both ASIC views. The binding replaces only the array
+and its synchronous read register. Synthesis uses one `OB4RAM_candidate`
+macro per instance and maps the local rank-bit selection and branch masks
+to standard cells. The selector owns the mask SRAM. Use the generated
+`reports/banks.tcl` for macro paths through the bank instances.
 
 Cache tags, SIMT register files and all other unbound state remain mapped
 logic. The functional bank model checks collisions and holds the last word

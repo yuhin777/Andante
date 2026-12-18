@@ -2,29 +2,37 @@
 
 [Status](README.md#what-runs-today) · [Tile submission](supported_instructions.md) · [Service conditions](analysis.md) · [Verification](verification.md)
 
-Give each [OpenBPU4 core](../proposal.md) one private digital SRAM-CIM indexer. A tile holds **two adjacent query rows** with signed weights and independent causal bounds. Read each 16-key block once per tile. Issue one D128 dot per compute clock across four parallel 32-term slices. Both rows share a pair of cascaded K64 stages, one MUL/FMA pipeline, one ADD pipeline and one selector. Software handles packing, page tables, windows, sinks and attention.
+Each [OpenBPU4 core](../proposal.md) has a **Digital SRAM-CIM FP4 Scorer** and a **Digital SRAM-CIM Top-K Selector**. Here Digital SRAM-CIM includes bank-local digital near-memory computing. The SRAM arrays store and return complete words. Digital logic at each bank output computes partial sums or branch masks. Cross-bank reduction and control sit outside the banks. This boundary specifies logical ownership, with no arithmetic in bitcells or on bitlines and no assumption about final placement.
+
+Two adjacent query rows share each 16-key block. They have signed weights, independent causal bounds and separate candidate lists. The FP32 reducer forwards a rank and logical ID for each live row and key. Software handles packing, page tables, windows, sinks and attention.
 
 ```mermaid
 flowchart TB
     W["RV64 warp"] -->|"Fenced descriptor in SMEM"| C["One active tile"]
     C --> F["One outstanding line read"]
     L["Shared L2 and DDR"] -->|"64 B replies"| F
-    F -->|"Program once"| Q["Four Q slices with staggered pair reads"]
     F --> R["Two alternating key slots"]
-    R -->|"One held key for two rows"| Q
-    Q -->|"Low pair at E"| D["Low K64"]
-    Q -->|"High pair at E+5"| H["High K64"]
-    N["Native FP4 operands"] -->|"Row 0"| D
-    N -->|"Row 1"| H
-    D -->|"Scan feedback at E+6"| H
-    H -->|"Native row 1"| O1["Native D assembly"]
-    D -->|"Native row 0"| O1
-    H -->|"Scan"| M["Odd MUL and even FMA"]
-    M --> A1["Lane and tree ADD"]
-    A1 -->|"One rank per live slot"| S["Eight rank and ID bank pairs"]
-    S -->|"Check after 16 keys"| C
-    S -->|"16 IDs per line"| O["ID writer"]
-    O -->|"Write through L2"| L
+    subgraph SC["Digital SRAM-CIM FP4 Scorer"]
+      Q["4 Scoring SRAM-CIM Banks · Q and local D32 products"]
+      Q -->|"Low pair at E"| D["Shared low K64"]
+      Q -->|"High pair at E+5"| H["Shared high K64"]
+      D -->|"Scan feedback at E+6"| H
+    end
+    F -->|"Program Q"| Q
+    R -->|"Retained K"| Q
+    N["Native FP4 operands"] -->|"Native mode"| Q
+    D -->|"Native row 0"| O1["Native D assembly"]
+    H -->|"Native row 1"| O1
+    H -->|"Scan"| M["Ordered FP32 MUL, FMA and ADD"]
+    subgraph TK["Digital SRAM-CIM Top-K Selector"]
+      B["8 Top-K SRAM-CIM Banks · records and local rank tests"]
+      B -->|"High and low masks"| P["Shared popcount and cutoff"]
+      P -->|"Branch choice and stable compaction"| B
+    end
+    M -->|"Rank and ID"| B
+    P -->|"Group boundary"| C
+    B -->|"Ordered IDs"| O["ID writer"]
+    O -->|"16 IDs per line"| L
     L -->|"All write responses"| T["Retire tile"]
     T --> J["One successful request join"]
     J --> A["Native mapping and attention"]
@@ -59,7 +67,9 @@ Each of the four 128 × 128-bit slices holds dimensions `32s..32s+31` of each re
 
 Mask every absent row and every `16g+t >= V[r]` **before** checking numerical values or generating candidates. Reserve their scheduled time even if their reads and arithmetic are gated. Every fetched byte still needs a legal mapping. An entirely empty tile skips Q and K and exports padding.
 
-## Scoring
+## Digital SRAM-CIM FP4 Scorer
+
+Each [Scoring SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_d32.sv) owns one Q array, a retained K word and its D32 product and reduction logic. Two banks feed each [K64 lane](../../../openbpu4/rtl/folded/openbpu4_cim_k64.sv). In scan mode the low and high lanes cascade to sustain one D128 dot per issue clock. In native mode the same banks use the incoming MMA operands and the two lanes return independent FP32 results.
 
 Launch a 16-key group only when its K slot is complete, the previous group has drained, and the selector can dedicate its port and 16 free records per row to this group. Each key takes four setup edges and 2H dot issues. Start the next key immediately after the last issue. Arithmetic from the previous key keeps advancing during the loads. Carry the row, key ID, pair, live bit and faults with the data. Never infer the owner from the current issue counter.
 
@@ -96,16 +106,57 @@ Apply ReLU after checking each live dot. Delay its signed weight to match. With 
 
 Compute `(lane0+lane1)+(lane2+lane3)` in the ADD pipeline's unused slots. Keep the four running lanes and two partial tree sums per row in registers, 48 bytes across both rows. Stream weights from the Q metadata array. This lets the next key update its lanes while the old tree finishes. Normalize signed zeros before ranking. No mid-group stall is permitted. A masked slot completes locally without a candidate. The selector must accept each live rank on its scheduled edge, including both consecutive row slots. A fatal error cancels local valids and enters [failed drain](supported_instructions.md#faults-and-restart).
 
-## Exact Top-k and group stops
+## Digital SRAM-CIM Top-K Selector
 
-Store each 32-bit unsigned rank and its 19-bit ID at matching addresses in separate 1RW arrays. Append and copy writes update both arrays. Only ranks are read during split, only IDs during export and both during copy. Each bank selects one eligible rank bit locally. The mask array supports one read and one write per clock at different addresses. Each row has 2,560 locations and uses at most k+512. For record i in row r use bank `i mod 8` and address `320*r + i//8`. The bank mapping stays fixed for both budgets. Use one logical port across append, split, compaction and export. Once a group is admitted, only append can use that port through the last rank slot. Refill and output backpressure cannot interrupt the group.
+The [Top-K SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_topk_bank.sv) contains one synchronous 640 × 51-bit 1RW SRAM and digital logic that tests one rank bit and produces two branch bits. Each record packs the unsigned rank in bits 50–19 and the ID in bits 18–0. The [selector](../../../openbpu4/rtl/folded/openbpu4_fold_select.sv) instantiates eight banks per core. It owns the shared mask SRAM, popcount, cutoff, row scheduling, copy cursors and export handshake.
+
+```mermaid
+flowchart TB
+    subgraph Lane["Top-K SRAM-CIM Bank · one of eight"]
+      S["640 × 51-bit 1RW SRAM"] -->|"Synchronous read"| R["Held rank and ID"]
+      R -->|"Rank"| B["Select bit 31 down to 0"]
+      V["Occupied lane or previous branch mask"] --> G["Qualify high and low bits"]
+      B --> G
+    end
+    subgraph Shared["Shared selector logic"]
+      MS["320 × 16-bit mask SRAM · 1R1W"]
+      PC["8-way popcount and 12-bit total"] --> D["Choose branch and update cutoff"]
+      D -->|"Cutoff and tie count"| CP["Stable in-place compaction"]
+    end
+    A["Append or copy a full record"] --> S
+    G -->|"Two bits per bank"| MS
+    G -->|"Eight high bits"| PC
+    MS -->|"Previous masks"| V
+    D -->|"Selected branch"| V
+    R -->|"Full record"| CP
+    CP -->|"Kept record"| A
+    R -->|"ID only on output"| W["Ordered ID writer"]
+```
+
+Record i in row r uses bank `i mod 8` and address `320*r + i//8`. Each row has 2,560 locations and uses at most k+512. Append and compaction write one complete record to one bank. A radix split reads all eight words, including unused lanes in the last group. Copy and live export read one complete word from the selected bank. The port is shared across these phases. During a scan group only append can use it.
+
+### One radix split
+
+| Edge | Bank-local work | Shared work |
+| --- | --- | --- |
+| e | Read one 51-bit record per bank. | Read both old masks at the same group index and register that index. |
+| e+1 | Test the selected rank bit in the held word. On bit 31, qualify the lane by `8 × group + lane < N`. On later bits, use the saved mask for the chosen branch. Inactive lanes produce two zeros. | Store both eight-bit masks and register the high mask. The next group can read a different mask address on this edge. |
+| e+2 | | Count the eight registered high bits into four bits. |
+| e+3 | | Add that count to the 12-bit total. |
+| Last issue +4 | | Decide the branch using the complete total. Start the next bit or copy on the following edge. |
+
+Bank logic uses the existing SRAM output register. No extra pipeline stage or candidate copy is needed. The two query rows merge serially and reuse the same mask SRAM.
+
+### Exact Top-k and group stops
 
 1. Append the first k eligible candidates and save their minimum rank. Thereafter reject only strictly smaller ranks. Each reject already has k better predecessors. Larger IDs win ties, so later equal ranks must enter.
 2. Drain both rows through the last scheduled slot of key 15, including masked slots. On the **next** edge check the updated counts. With more groups left, merge each row with `N > k+496` in row order. Leave the other row and its cutoff intact. At end, merge every row with `N > k` instead. Wait for all required merges before resuming. The [capacity proof](analysis.md#group-stops-and-merge-service) depends on this barrier.
-3. Follow the [in-memory selection algorithm](../../sm120/sram-cim.md#append-and-stop) with eight lanes per split. For each bit from 31 to 0, read one group from all eight banks, count the high branch locally and accumulate four-bit popcounts into a 12-bit total. Reuse two 320 × 8-bit masks across rows. Seed bit 31 from the occupied prefix on every merge. Mask the tail and read the previously selected branch before overwriting both masks at that group address.
+3. For each bit from 31 down to 0, visit `ceil(N/8)` groups in order. The first bit ignores stale masks. For every later bit, read the selected old branch before replacing both masks. The eight banks share one popcount and make one decision per bit.
 4. Start with `need=k` and `skip=N−k`. If `ones >= need`, choose high and set `skip=ones−need`. Otherwise choose low and subtract ones from need. After 32 decisions the chosen rank is the cutoff and skip counts the earliest equal ranks to discard. Read each record, then conditionally copy it in place on the next edge. Keep greater ranks and remaining equals. The destination never passes the source, so survivors stay in ascending ID order. Save the new cutoff and set N to k.
 
-Export k signed words per **real** row, padding with −1. Never store an absent row. Hold an offered word through stalls. The [writer](supported_instructions.md#writer-retirement) owns the tile until all stores retire.
+For example, with k=512 and equal ranks for IDs 0 through 512, the selector discards ID 0 and exports IDs 1 through 512 in ascending order.
+
+Export k signed words per **real** row. Zero-extend live 19-bit IDs and pad with −1. Never store an absent row. A blocked output holds the selected bank’s read register and the word metadata. Padding and blocked cycles issue no candidate read. The [writer](supported_instructions.md#writer-retirement) owns the tile until all stores retire.
 
 ## Drain and failure
 

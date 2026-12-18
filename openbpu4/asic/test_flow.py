@@ -53,7 +53,7 @@ class Flow(unittest.TestCase):
     def test_profiles(self):
         native, folded = [flow.profile("cluster", a) for a in flow.ARMS]
         self.assertEqual(sum(native["banks"].values()), 110)
-        self.assertEqual(sum(folded["banks"].values()), 158)
+        self.assertEqual(sum(folded["banks"].values()), 142)
         self.assertEqual(dict(native["parameters"], ENABLE_FOLD=1), folded["parameters"])
         self.assertEqual(set(folded["banks"]), set(memory.specs()))
         self.assertEqual(folded["banks"], {role: n if role in native["banks"] else 2*n
@@ -78,14 +78,13 @@ class Flow(unittest.TestCase):
     def test_private_banks(self):
         banks = flow.profile("engine", "andante")["banks"]
         specs = memory.specs()
-        self.assertEqual(sum(banks.values()), 24)
-        self.assertNotIn("candidate", specs)
+        self.assertEqual(sum(banks.values()), 16)
         self.assertEqual(specs["masks"]["ports"], "1R1W")
-        for role, width in (("candidate_rank", 32), ("candidate_id", 19)):
-            self.assertEqual(banks[role], 8)
-            spec = specs[role]
-            self.assertEqual((spec["words"], spec["width"], spec["ports"], spec["mask_bits"]),
-                             (640, width, "1RW", 0))
+        self.assertEqual(banks["candidate"], 8)
+        spec = specs["candidate"]
+        self.assertEqual((spec["words"], spec["width"], spec["ports"], spec["mask_bits"]),
+                         (640, 51, "1RW", 0))
+        self.assertEqual((spec["mat_rows"], spec["mat_cols"]), (128, 51))
         bits = sum(n * specs[k]["words"] * specs[k]["width"] for k, n in banks.items())
         self.assertEqual(bits, 44672 * 8)
 
@@ -141,22 +140,47 @@ class Flow(unittest.TestCase):
         self.assertIn(".re(!write_i && read_i)", cim)
         self.assertNotIn("rows[addr_i]", cim)
         selector = changes["openbpu4_fold_select"]
-        for role, width, bits in (("rank", 32, "50:19"), ("id", 19, "18:0")):
-            self.assertIn(f".WORDS(640), .WIDTH({width})) {role}_ram", selector)
-            self.assertIn(f".re({role}_re), .ra(bank_addr), .rd({role}_data[lane])", selector)
-            self.assertIn(f".we(wr), .wa(bank_addr), .wd(write_data[{bits}])", selector)
-        self.assertIn(".we(split_valid_q[0])", selector)
+        self.assertIn("assign fp4_owned_o = state_q == APPEND;", selector)
+        self.assertIn("openbpu4_cim_topk_bank unit", selector)
+        self.assertNotIn(".WORDS(640)", selector)
+        self.assertIn(".we(split_valid_q[0]), .wa(split_addr_q), .wd({high, low})", selector)
+        self.assertNotIn("masks[split_addr_q]", selector)
+        topk = changes["openbpu4_cim_topk_bank"]
+        self.assertIn(".WORDS(640), .WIDTH(51)) ram", topk)
+        self.assertIn(".re(!write_i && read_i), .ra(addr_i), .rd(data_o)", topk)
+        self.assertIn(".we(write_i), .wa(addr_i), .wd(data_i)", topk)
+        self.assertNotIn("records[addr_i]", topk)
+        self.assertIn("rank = data_o[50:19]", topk)
+        self.assertIn("high_o = active && rank[bit_i]", topk)
+        self.assertIn("low_o = active && !rank[bit_i]", topk)
         for level in ("l1d", "l2"):
             bank = changes[f"openbpu4_{level}_cache"]
             self.assertIn(".ra(data_addr)", bank)
             self.assertIn(".wa(data_addr)", bank)
         for name, before, after in (("cim_d32", "if (write_i) rows", "if (!write_i) rows"),
-                                    ("fold_select", "if (rank_re) rank_data", "if (id_re) rank_data")):
+                                    ("cim_topk_bank", "if (read_i) data_o", "if (!read_i) data_o"),
+                                    ("fold_select", "{high, low}", "{low, high}")):
             original = folder / f"folded/openbpu4_{name}.sv"
             modified = self.folder / original.name
             modified.write_text(original.read_text().replace(before, after))
             with self.assertRaisesRegex(ValueError, "SRAM contract"):
                 flow.overlay(modified)
+
+    def test_topk_macro_paths(self):
+        top = "openbpu4_fold_select"
+        lanes = {}
+        modules = {top: {"num_cells_by_type": lanes}}
+        for i in range(8):
+            path = f"{top}.g_bank[{i}].unit"
+            bank = "openbpu4_cim_topk_bank$" + path
+            ram = "ob4_logical_bank$" + path + ".ram"
+            lanes[bank] = 1
+            modules[bank] = {"num_cells_by_type": {ram: 1}}
+            modules[ram] = {"num_cells_by_type": {"OB4RAM_candidate": 1}}
+        stats = dict(modules=modules, design={"num_cells_by_type": {"OB4RAM_candidate": 8}})
+        group, = flow.paths(stats, top)
+        for i in range(8):
+            self.assertIn(f"{{g_bank[{i}].unit/ram/g_candidate.u_mem}}", group)
 
     def test_liberty(self):
         flow.declarations(self.folder)
@@ -169,9 +193,8 @@ class Flow(unittest.TestCase):
         for role in names:
             self.assertIn("OB4RAM_" + role, (self.folder / "macros.v").read_text())
         ports = (self.folder / "ports.svh").read_text()
-        self.assertNotIn("WORDS == 640 && WIDTH == 51", ports)
-        for role, width in (("rank", 32), ("id", 19)):
-            self.assertIn(f"WORDS == 640 && WIDTH == {width}) begin : g_candidate_{role}", ports)
+        self.assertEqual(ports.count("WORDS == 640"), 1)
+        self.assertIn("WORDS == 640 && WIDTH == 51) begin : g_candidate", ports)
         self.assertEqual(view.count("hold_rising"), view.count("setup_rising"))
 
     def test_bank_energy(self):

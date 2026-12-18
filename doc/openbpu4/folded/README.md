@@ -1,6 +1,21 @@
 # Andante-OpenBPU4
 
-**Two queries share a key stream. Four 32-term SRAM slices issue one complete D128 dot per compute clock.** The indexer starts the next key while the previous key finishes reduction. It drains once per 16 keys and selects exact Top-k in private SRAM. Native software prepares the inputs, translates IDs, gathers KV and runs attention.
+**Each core has two Digital SRAM-CIM blocks.** The [FP4 scorer](proposal.md#digital-sram-cim-fp4-scorer) reuses a streamed key across two queries. The [Top-K selector](proposal.md#digital-sram-cim-top-k-selector) keeps each row’s candidates in private SRAM and exports only the selected IDs. An ordered FP32 reduction connects the two blocks.
+
+```mermaid
+flowchart LR
+    Q["Resident Q and streamed K"] --> D["Digital SRAM-CIM FP4 Scorer"]
+    D -->|"D128 dots"| R["FP32 reduction"]
+    R -->|"Rank and ID"| S["Digital SRAM-CIM Top-K Selector"]
+    S -->|"IDs in ascending order"| W["DDR writer"]
+```
+
+Here Digital SRAM-CIM includes bank-local digital near-memory computing. Both blocks use ordinary SRAM arrays with synchronous full-word reads. Per-bank digital logic operates on the read data. Neither block performs arithmetic in bitcells or on bitlines. Native software prepares inputs, translates IDs, gathers KV and runs attention.
+
+| Digital SRAM-CIM block | Resident state per core | Local computation per bank | Shared computation across banks |
+| --- | --- | --- | --- |
+| [Scoring SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_d32.sv) × 4 | Each bank holds 128 × 128-bit Q words | 32 FP4 products, four-product sums, two D16 reductions | Two K64 lanes align and accumulate. The ordered FP32 reducer combines heads into ranks. |
+| [Top-K SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_topk_bank.sv) × 8 | Each bank holds 640 × 51-bit rank and ID records | Select a rank bit, qualify the lane and form high and low mask bits | One eight-input popcount, cutoff decision and stable compaction controller serve both rows. |
 
 At the [Blackwell-style OpenBPU4 hardware point](../proposal.md), the two native K64 lanes already supply 128 MXFP4 products per core per clock. The indexer and native FP4 MMA share those lanes in the two-core attention profile. Native K16 and K32 can overlap a scan. The hardware reserves the K64 inputs from the edge after group launch through the last rank slot.
 
@@ -11,7 +26,7 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 | Reuse of a streamed key | Eight adjacent queries | Two adjacent queries |
 | Q-resident products | 64 parallel 32-term slices | Two pairs of 32-term slices with staggered Q reads |
 | Score | Two ordered K64 steps and per-row FP32 reduction | Cascaded low/high K64 stages and separate MUL/FMA and ADD pipelines shared by two rows |
-| Exact selection | 32-way split, k+512 slots per row | Eight-way split, k+512 slots per row, reserve a whole group before issue |
+| Exact selection | 32-way split, k+512 slots per row | Eight 640 × 51-bit 1RW banks, k+512 slots per row and eight-way radix filtering |
 | Publication | Per-request completion across SMs | Disjoint DDR outputs, one cluster launch join |
 | Evaluation scope | 1,024 rows at 128/256/512 Ki tokens | [Paired diagnostics](experiments.md#fast-iteration), [full CSA](experiments.md#full-architecture-evaluation) and [seven stream profiles](experiments.md#extended-evaluation) |
 
@@ -27,6 +42,6 @@ The [seven profiles](../sparse-attention.md#jobs-and-causal-bounds) keep their o
 
 Both images use [the same V2 sources](../../../openbpu4/rtl/files.f) and [attention profile](../workload-contract.md). Native sets `ENABLE_FOLD=0`. Andante sets `ENABLE_FOLD=1` and adds one [two-row engine](../../../openbpu4/rtl/folded/) to each core. The XRT capability is bit 30 at `0x064`. A launch with zero scan rows leaves the engine idle.
 
-The shared design changes the hardware relative to the archived measurements. Use each run’s own revision for any measured result.
+Use each run’s own revision for measured results. Changes to candidate word organization affect memory accesses, physical mapping and timing.
 
-Each D32 slice retains its K word and registers four-product sums before independent D16 reductions. Full Q words feed digital logic. The model assumes no arithmetic inside a bitcell. Distinguish the architectural comparison with Native from a circuit comparison with equally optimized nearby digital logic.
+Each D32 slice retains its K word and registers four-product sums before independent D16 reductions. Distinguish the architectural comparison with Native from a circuit comparison with equally optimized nearby digital logic.
