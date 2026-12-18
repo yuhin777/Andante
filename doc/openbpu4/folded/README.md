@@ -40,7 +40,7 @@ The [seven profiles](../sparse-attention.md#jobs-and-causal-bounds) keep their o
 
 ## What runs today
 
-Both images use [the same V2 sources](../../../openbpu4/rtl/files.f) and [attention profile](../workload-contract.md). Native sets `ENABLE_FOLD=0`. Andante sets `ENABLE_FOLD=1` and adds one [two-row engine](../../../openbpu4/rtl/folded/) to each core. The XRT capability is bit 30 at `0x064`. A launch with zero scan rows leaves the engine idle.
+Both images use [the same V2 sources](../../../openbpu4/rtl/files.f) and [attention profile](../workload-contract.md). Native sets `ENABLE_FOLD=0`. Andante sets `ENABLE_FOLD=1` and adds one [two-row engine](../../../openbpu4/rtl/folded/) to each core. The XRT capability is bit 30 at `0x064`. A launch with zero scan rows leaves scanning and selection idle. Native FP4 MMA can still use the shared K64 lanes.
 
 Use each run’s own revision for measured results. Changes to candidate word organization affect memory accesses, physical mapping and timing.
 

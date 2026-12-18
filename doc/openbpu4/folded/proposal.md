@@ -14,8 +14,8 @@ flowchart TB
     F --> R["Two alternating key slots"]
     subgraph SC["Digital SRAM-CIM FP4 Scorer"]
       Q["4 Scoring SRAM-CIM Banks · Q and local D32 products"]
-      Q -->|"Low pair at E"| D["Shared low K64"]
-      Q -->|"High pair at E+5"| H["Shared high K64"]
+      Q -->|"Low pair reads Q at E"| D["Shared low K64"]
+      Q -->|"High pair reads Q at E+5"| H["Shared high K64"]
       D -->|"Scan feedback at E+6"| H
     end
     F -->|"Program Q"| Q
@@ -43,7 +43,7 @@ flowchart TB
 
 Use the [two-core configuration](experiments.md#common-build) with two paired K16/K64 units per core. Keep eight-lane warps, SIMT FPU, TMEM, MMA commits, TMA and 16 local barriers. At `ENABLE_FOLD=1` and `DOT_P=2`, both native FP4 lanes use the [shared units](../../../openbpu4/rtl/folded/openbpu4_cim_k64.sv) inside the scorer. Other profiles retain the original native leaves. Native mode uses two independent rows of A, a common B, per-block scales and two C words. Keep the tag in the native dot array. A beat accepted at T returns both FP32 words at T+5.
 
-On group launch G, a final native beat may issue. The selector reserves the inputs from G+1 through the last rank slot D. The first scan capture at G+5 coincides with the last possible native return. On D+1 a stalled native beat can issue even if that edge launches another group. Only native accepts allocate D credits and shift valid tags into the assembler. Scanning uses no phase slot. Native K16 and K32 traffic can overlap scoring. An older blocked native K64 command can delay later commands in the same issue queue.
+On group launch G, a final native beat may issue. The selector reserves the inputs from G+1 through the last rank slot D. The earliest live low S0 capture is at G+5, the last possible native return edge. Masked slots can delay the first live capture without changing the reservation. On D+1 a stalled native beat can issue even if that edge launches another group. Only native accepts allocate D credits and shift valid tags into the assembler. Scanning uses no phase slot. Native K16 and K32 traffic can overlap scoring. An older blocked native K64 command can delay later commands in the same issue queue.
 
 Extend the [router](../rtl_specs/top/openbpu4_cmd_router.md#router-types) for a nonblocking [two-row operation](supported_instructions.md#descriptor) through SMEM row 511. Use the optional indexer lookup at [L2](../rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) for input reads and then ID stores. Inputs drain before export. Share the one SRAM port, 16 MSHRs, 16 write slots and DDR link with native traffic. The indexer writes selected IDs through L2.
 
