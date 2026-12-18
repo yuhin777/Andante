@@ -15,6 +15,8 @@ The shared core decouples matrix multiply-accumulate (MMA), bulk transfers and S
 
 Both builds use the same compute core and Main Attention binary. The optional [Folded Indexer](folded/proposal.md) changes who produces the logical IDs and how a request publishes them. It gets no private attention engine, extra operand copy or preferential memory service.
 
+Both images use the same [L2 pipeline](rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup). The arbiter admits one client and reads all four tags for its set. An uncontended hit resolves on the next edge and supplies data two edges after admission. A blocked lookup holds its slot and can delay unrelated clients.
+
 Andante uses **Digital SRAM-CIM** in the broad sense of bank-local digital near-memory computing. The [FP4 scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) keeps Q in SRAM and shares the two native K64 lanes. A separate FP32 reducer produces ranks. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) keeps candidates in SRAM and filters eight records per radix step. Both use synchronous full-word reads and digital logic at the bank outputs. The bitcells and bitlines perform ordinary storage operations.
 
 ```mermaid
@@ -45,15 +47,25 @@ flowchart LR
     W0 <--> H
     W1 <--> H
     subgraph Indexer["Optional Folded Indexer"]
-      Q["Digital SRAM-CIM FP4 Scorer"] --> E["Ordered FP32 reduction"]
-      E -->|Rank and ID| K["Digital SRAM-CIM Top-K Selector"]
+      Q["Digital SRAM-CIM FP4 Scorer · 4 D32 banks"] --> E["Ordered FP32 reduction"]
+      E -->|Rank and ID| K["Digital SRAM-CIM Top-K Selector · 8 banks"]
       K -->|Ordered IDs| O["ID writer"]
     end
     M <-->|Shared K64 lanes| Q
   end
-  G <--> L["Shared 128 KiB L2"]
-  L -->|Q, keys and metadata| Q
-  O --> L
+  subgraph L2["Shared 128 KiB L2"]
+    L["Arbitrate and save one owner"] --> Z["512 × 196-bit synchronous Tag SRAM"]
+    Z --> Y["Resolve, forward and access data"]
+    L -->|Admitted write| U["Write FIFO and 16 write IDs"]
+  end
+  G --> L
+  Y --> G
+  Q -->|Input reads| L
+  Y -->|Q, keys and metadata| Q
+  O -->|ID stores| L
+  U -->|Successful B by BID| O
+  U <--> DDR["DDR via AXI4"]
+  Y <--> DDR
 ```
 
 | Per core unless stated | Shared profile |

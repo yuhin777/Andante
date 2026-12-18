@@ -64,7 +64,9 @@ For a nonnegative 25-bit transaction balance, the unsigned complement of its low
 
 ### Cache data ports
 
-Select one row per physical 1RW bank before resolving final access permission. In L1D, a refill owns only its destination way. Loads wait for refill completion. A simultaneous store to a different way retains its own lookup row. In L2, a new installation excludes any lookup, so all ways can share the fill or request row, data and mask. A later response to an already installed miss does not rewrite the line. Reset, launch clear and abort still qualify L2 access. An inactive row carries no authorization to write. Tag memories retain their independent read ports.
+Select one row per physical 1RW bank before resolving final access permission. In L1D, a refill owns only its destination way. Loads wait for refill completion. A simultaneous store to a different way retains its own lookup row. In [L2](rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup), arbitrate before reading one Tag row. The registered owner resolves on a later edge. A fill blocks resolution but can coincide with admission into an empty slot. A new installation then updates the data way and defers its Tag write. Forward that installation and retain per-way comparison updates across stalls. A later response to an already installed miss does not rewrite the line.
+
+The single Tag port retains all 196 output bits during idle cycles and writes. The four data ways share the fill or resident request address. Reset, launch clear and abort still qualify access. An inactive address carries no authorization to write.
 
 ## Cancellation and drain
 

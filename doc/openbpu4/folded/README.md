@@ -7,7 +7,9 @@ flowchart LR
     Q["Resident Q and streamed K"] --> D["Digital SRAM-CIM FP4 Scorer"]
     D -->|"D128 dots"| R["FP32 reduction"]
     R -->|"Rank and ID"| S["Digital SRAM-CIM Top-K Selector"]
-    S -->|"IDs in ascending order"| W["DDR writer"]
+    S -->|"IDs in ascending order"| W["ID writer"]
+    W --> L["Shared L2 · arbitration before one Tag read"]
+    L -->|"Q, keys and metadata"| Q
 ```
 
 Here Digital SRAM-CIM includes bank-local digital near-memory computing. Both blocks use ordinary SRAM arrays with synchronous full-word reads. Per-bank digital logic operates on the read data. Neither block performs arithmetic in bitcells or on bitlines. Native software prepares inputs, translates IDs, gathers KV and runs attention.
@@ -18,6 +20,8 @@ Here Digital SRAM-CIM includes bank-local digital near-memory computing. Both bl
 | [Top-K SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_topk_bank.sv) × 8 | Each bank holds 640 × 51-bit rank and ID records | Select a rank bit, qualify the lane and form high and low mask bits | One eight-input popcount, cutoff decision and stable compaction controller serve both rows. |
 
 At the [Blackwell-style OpenBPU4 hardware point](../proposal.md), the two native K64 lanes already supply 128 MXFP4 products per core per clock. The indexer and native FP4 MMA share those lanes in the two-core attention profile. Native K16 and K32 can overlap a scan. The hardware reserves the K64 inputs from the edge after group launch through the last rank slot.
+
+The [L2 client](../rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup) uses one request position per core. Input fetch and ID export use that position in disjoint phases. The writer waits for every B response. A subsequent launch may consume the IDs after the cluster drains and publishes success.
 
 Use **one two-core implementation** for [ASIC PPA and FPGA validation](experiments.md). [Andante-SM120](../../sm120/README.md) supplies the simulation reference for the algorithm. The hardware port changes the schedule, tile size, descriptor and memory interface.
 

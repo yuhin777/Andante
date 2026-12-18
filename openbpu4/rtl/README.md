@@ -13,6 +13,8 @@ K16, K32 and K64 datapaths, Direct Fetch, Vector and SIMT arithmetic.
 Only Andante may instantiate the per-core Folded engines. Instance counts
 check elaboration before synthesis or technology mapping.
 
+Both two-core images use the [single-port Tag pipeline](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md). The Andante XRT hierarchy contains four shared K64 lanes, eight D32 banks and sixteen Top-K banks across the two cores. Native instantiates four original FP4 dots. Check the [ASIC binding](../asic/README.md) separately for macro count and port shape.
+
 - [core](core/) contains the SIMT datapath, memory hierarchy, command and barrier logic, cluster and XRT wrapper.
 - [tensor](tensor/) contains K32, Direct Fetch and Vector hardware. [folded](folded/) contains the per-core Indexer selected by `ENABLE_FOLD`. Its [Scoring SRAM-CIM Banks](folded/openbpu4_cim_d32.sv) and [Top-K SRAM-CIM Banks](folded/openbpu4_cim_topk_bank.sv) implement the two [digital near-memory datapaths](../../doc/openbpu4/folded/proposal.md).
 - [allegro](allegro/) supplies shared arithmetic and memory components. [vortex_blackwell](vortex_blackwell/) is a separately tested Vortex interface for the component suite. Its wrapper is outside the processor manifest.

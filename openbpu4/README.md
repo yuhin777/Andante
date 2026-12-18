@@ -29,6 +29,8 @@ SMEM, 64 KiB TMEM, barriers, TMA, commit tracker and MMA engine.
 | Production ASIC | `openbpu4_cluster_top` | 2 | 2 | 128 KiB |
 | Production simulation and U250 | `openbpu4_xrt` → `openbpu4_u250_wrapper` | 2 | 2 | 128 KiB |
 
+In the two-core profile, [L2](../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) selects one client before a 512 × 196-bit synchronous Tag read. In Andante, [four Scoring and eight Top-K SRAM-CIM Banks](../doc/openbpu4/folded/README.md) serve each core. Native FP4 MMA and scoring use the same pair of K64 lanes. The selector filters 51-bit records and returns ordered IDs through L2.
+
 ## Build and run
 
 The production image enables K32, Direct Fetch, Vector and the four-warp attention profile. Only `ENABLE_FOLD` changes between arms. The one- and four-core configurations test the wider diagnostic ISA. Broad smoke tests explicitly override the attention settings.

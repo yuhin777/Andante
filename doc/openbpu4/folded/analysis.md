@@ -10,7 +10,7 @@ These are logical sizes and conditional bounds for the [two-row RTL](proposal.md
 | Scales and weights | 128 words × 64 bits | 1,024 |
 | Key slots | 2 × 17 lines × 64 B | 2,176 |
 | Top-K candidate SRAM-CIM | 8 × 640 words × 51 bits | 32,640 |
-| Shared branch masks | 2 × 320 groups × 8 bits | 640 |
+| Shared branch masks | 1 × 320 words × 16 bits (two 8-bit masks) | 640 |
 | **Total** | **43.625 KiB per core** | **44,672** |
 
 Both budgets use the same arrays. Two engines add **87.25 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, delayed results and metadata, accumulators, tree registers, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
@@ -96,7 +96,9 @@ Let a count real rows, u count rows with positive bounds and `G = ceil(max(V)/16
 
 Two nonempty rows read 72 or 144 Q lines and write 64 or 256 ID lines. Each Q block takes 64 value writes and 32 metadata writes, plus 18 capture edges and exposed read latency. A native row requests at least `17 × ceil(V[r]/16)` key lines for a full scan. Report L2 requests, coalescing, misses and actual DDR bytes separately.
 
-With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ F` on average. This allows up to 67.4 clocks per line at H32 or 127.6 at H64. A long stall can still miss a group deadline. In the [CPU service model](../../../openbpu4/test/folded/folded.py), each group occupies the reader for 17L clocks. Its first read waits for both reader availability and release of its slot on a previous edge. Load starts when the fill and all preceding selection work are complete. A group's last scheduled Q issue releases its slot at `start + 16I − 1`. At most one lookup or fill uses the [L2 port](../rtl_specs/cache/openbpu4_l2_cache.md#mshr-coalescing) per edge. Native reads, TMA and stores compete with both engines. Input serialization leaves the independent write tracker available for multiple outstanding stores.
+With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ F` on average. This allows up to 67.4 clocks per line at H32 or 127.6 at H64. A long stall can still miss a group deadline. In the [CPU service model](../../../openbpu4/test/folded/folded.py), each group occupies the reader for 17L clocks. Its first read waits for both reader availability and release of its slot on a previous edge. Load starts when the fill and all preceding selection work are complete. A group's last scheduled Q issue releases its slot at `start + 16I − 1`. Native reads, TMA and stores compete with both engines.
+
+The [L2 controller](../rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) can admit one request per clock and resolve a previous one on the same edge. A fill occupies the resolution slot. If a fill installs as an empty slot admits a new request, the Tag port reads the admitted set and defers the installation write. Count the read once at admission and the masked write when the port performs it. The 512 × 196-bit directory contributes 100,352 logical bits once per cluster, outside the two engines. The write tracker supports multiple outstanding ID stores.
 
 Use the [E12 interval](experiments.md#paired-replay) from configuration with resident inputs through final visibility and status. Charge recurring preparation and report one-time history generation separately. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
 

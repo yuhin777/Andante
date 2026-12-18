@@ -7,6 +7,31 @@ parsing, resolve aliases and assign a compact index to each driver.
 Folded boundary. The event solver visits affected logic in topological
 order and applies register and memory changes on the next sample.
 
+## Shared FP4 configuration
+
+Build a fresh graph and capture for each arm. With synchronous L2 tags,
+the Native and Andante clusters contain 111 and 143 SRAMs respectively.
+The [E12 report](../../../e12-kernel-performance/report.py) includes
+42 additional records for arrays with asynchronous read ports. Match
+rows with `async_ports == 0` to `banks.tsv` as a multiset over the same measured interval.
+Use the E12 conservation checks on complete, drained launches.
+
+| E12 role | Mapped SRAM role |
+| --- | --- |
+| `l1_data`, `l2_data`, `l2tag` | `l1d`, `l2`, `l2tag` |
+| `fold_q`, `fold_meta`, `fold_k` | `query`, `metadata`, `key` |
+| `fold_candidate`, `fold_mask` | `candidate`, `masks` |
+| `iram`, `smem`, `tmem` | Same names |
+
+Each enabled hart has two shared K64 lanes under
+`gen_fold.engine.scorer.g_lane`. Each lane contains two D32 query
+banks. A live D128 scan reads the low pair at issue and the high pair
+five ticks later. Native beats use the arithmetic without reading query
+or metadata SRAM. The scorer's physical energy therefore includes both
+owners. Count each mapped gate once and keep the combined Tensor and
+scorer cost when comparing arms. A breakdown by operation needs
+owner-qualified activity.
+
 ## Inputs
 
 * Use the unmodified `work/netlist.v` and `bound/banks.json` of a
@@ -21,6 +46,12 @@ order and applies register and memory changes on the next sample.
   `OB4RAM_l2tag` to either arm. Its 512 rows each hold four 49-bit
   ways. The four mask pins select those ways from least to most
   significant. All other macros keep their byte-mask pin layout.
+  Each enabled hart has four 128-bit query banks, two 512-bit key
+  banks, eight 51-bit candidate banks and one 16-bit mask bank, all
+  written as complete words. The last candidate mask pin covers three
+  bits. One 64-bit metadata bank accepts mask `0x0f` or `0xf0` per
+  write. IRAM writes full words. TMEM enables whole 32-bit cells.
+  L1D, L2 data and SMEM support byte writes.
 * Provide a JSON manifest with `inputs` and `outputs`. Each is an
   ordered array of `[name, bit_width]` pairs, with the clock omitted.
   The first named field occupies the most significant bits. The cluster
@@ -37,7 +68,9 @@ order and applies register and memory changes on the next sample.
   during reset. For AXI transactions qualify addresses and data by VALID
   even under stall, and qualify write data by byte strobe. Preserve the
   raw trace, model images, initial state, line count, comparison bit
-  count, pin order and trace digest independently.
+  count, pin order and trace digest independently. Archived sparse
+  XOR traces require their recorded decoder and Tag command checks.
+  The `event.cpp` here reads per-edge hex records.
 * The interval `[BEGIN, END)` excludes only the intended warm-up.
   Always start the solver at sample zero. It includes the transition
   into BEGIN. Require `0 < BEGIN < END <= SAMPLES`. The seed is zero

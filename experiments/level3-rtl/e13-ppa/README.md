@@ -1,11 +1,13 @@
 # E13. Power, performance, and area
 
+The two-core [cluster profile](../../../openbpu4/asic/README.md) binds 111 Native SRAMs and 143 Andante SRAMs. Both include one 512 × 196-bit Tag bank. Each Andante core adds four Q banks, one metadata bank, two K slots, eight 640 × 51-bit Top-K banks and one shared mask store. The scorer contains the shared K64 datapath. Charge it once in the whole-cluster map, including cycles spent on native MMA. Submodule estimates overlap the cluster totals.
+
 Choose the boundary for the claim before replaying any activity.
 
 - Use [cluster replay](replay/cluster/README.md) for matched Native and
   Andante mappings. Keep Index-only and complete attention windows separate.
   Use the documented transfer proof when reusing activity after timing repair.
-- Use [Folded Indexer replay](replay/README.md) to compare C12 and Quad
+- Use [Folded Indexer replay](replay/README.md) for the historical C12 and independent Quad comparison
   through selection and write retirement. This comparison excludes Native
   software and shared cluster resources.
 

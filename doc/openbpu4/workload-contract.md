@@ -12,6 +12,8 @@ shared L2. Enable K32, Direct Fetch and Vector together and enable Folded only f
 across the consumer images within a case and schedule. Keep both kernels
 on the same instruction, memory and timing interfaces.
 
+Use [one synchronous L2 directory](rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) in both arms. In Andante, native FP4 and the [scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) share K64. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) exports the same ordered IDs. The access schedule can change completion times without changing the operand or output formats.
+
 ## Work and coverage
 
 For suffix row r of R, let n = L − R + r + 1. H is the number of D128

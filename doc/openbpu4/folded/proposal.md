@@ -10,7 +10,7 @@ Two adjacent query rows share each 16-key block. They have signed weights, indep
 flowchart TB
     W["RV64 warp"] -->|"Fenced descriptor in SMEM"| C["One active tile"]
     C --> F["One outstanding line read"]
-    L["Shared L2 and DDR"] -->|"64 B replies"| F
+    L["Shared L2 · one synchronous Tag lookup per admission"] -->|"64 B replies"| F
     F --> R["Two alternating key slots"]
     subgraph SC["Digital SRAM-CIM FP4 Scorer"]
       Q["4 Scoring SRAM-CIM Banks · Q and local D32 products"]
@@ -45,7 +45,7 @@ Use the [two-core configuration](experiments.md#common-build) with two paired K1
 
 On group launch G, a final native beat may issue. The selector reserves the inputs from G+1 through the last rank slot D. The earliest live low S0 capture is at G+5, the last possible native return edge. Masked slots can delay the first live capture without changing the reservation. On D+1 a stalled native beat can issue even if that edge launches another group. Only native accepts allocate D credits and shift valid tags into the assembler. Scanning uses no phase slot. Native K16 and K32 traffic can overlap scoring. An older blocked native K64 command can delay later commands in the same issue queue.
 
-Extend the [router](../rtl_specs/top/openbpu4_cmd_router.md#router-types) for a nonblocking [two-row operation](supported_instructions.md#descriptor) through SMEM row 511. Use the optional indexer lookup at [L2](../rtl_specs/cache/openbpu4_l2_cache.md#axi-ordering) for input reads and then ID stores. Inputs drain before export. Share the one SRAM port, 16 MSHRs, 16 write slots and DDR link with native traffic. The indexer writes selected IDs through L2.
+Extend the [router](../rtl_specs/top/openbpu4_cmd_router.md#router-types) for a nonblocking [two-row operation](supported_instructions.md#descriptor) through SMEM row 511. Share one [L2 request position](../rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup) between input reads and ID stores per core. Inputs drain before export. TMA, L1D and Indexer traffic share one arbiter, the 512 × 196-bit synchronous Tag SRAM, four data ways, 16 MSHRs, 16 write IDs and the DDR link. The arbiter selects one request before the Tag read. The controller saves its identity and resolves it no earlier than the following edge. A stalled lookup can delay either engine.
 
 ## Programming Q and streaming K
 
