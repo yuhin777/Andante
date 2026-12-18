@@ -42,6 +42,8 @@ openbpu4/rtl/core/openbpu4_tensor.sv
 openbpu4/rtl/folded/openbpu4_fold_ctrl.sv
 openbpu4/rtl/folded/openbpu4_fold_fetch.sv
 openbpu4/rtl/folded/openbpu4_fold_select.sv
+openbpu4/rtl/folded/openbpu4_cim_d32.sv
+openbpu4/rtl/folded/openbpu4_cim_k64.sv
 openbpu4/rtl/folded/openbpu4_fold_score.sv
 openbpu4/rtl/folded/openbpu4_fold_engine.sv
 openbpu4/rtl/core/openbpu4_async_subsystem_top.sv

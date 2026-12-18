@@ -3,6 +3,7 @@ module openbpu4_tensor
   import openbpu4_tensor_pkg::*;
 #(
   parameter int unsigned DOT_P = 4,
+  parameter bit SHARE_FP4 = 1'b0,
   parameter bit ENABLE_K32 = 1'b0,
   parameter bit ENABLE_DIRECT = 1'b0,
   parameter bit ENABLE_VEC = 1'b0
@@ -59,6 +60,9 @@ module openbpu4_tensor
   output logic [7:0][31:1] win_ireg_busy_o,
   output logic dot_empty_o,
   output logic wide_beat_o,
+  input logic fp4_owned_i,
+  output cim_beat_t cim_beat_o,
+  input logic [1:0][31:0] cim_data_i,
   output logic fp4_beat_o,
   output logic [4:0] d_ack_count_o,
   output logic tmem_drained_o,
@@ -182,6 +186,7 @@ module openbpu4_tensor
   end
 
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(ENABLE_DIRECT)) engine (
+    .fp4_owned_i(SHARE_FP4 && fp4_owned_i),
     .tc_smem_rd_req_valid(mma_rd_valid), .tc_smem_rd_req_ready(mma_rd_ready),
     .tc_smem_rd_req(mma_rd), .tc_smem_rd_rsp_valid(tc_smem_rd_rsp_valid && !return_vec_q),
     .tc_smem_rd_rsp_ready(), .dot_empty_i(dot_empty_o),
@@ -192,7 +197,9 @@ module openbpu4_tensor
     .win_dep_ok_o(win_dep_ok_i),
     .*
   );
-  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(ENABLE_K32)) dots (
+  // The ordering below the tag is identical to cim_beat_t for DOT_P=2.
+  assign cim_beat_o = SHARE_FP4 ? cim_beat_t'(fp4_beat) : '0;
+  openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(ENABLE_K32), .SHARE_FP4(SHARE_FP4)) dots (
     .empty_o(dot_empty_o), .*
   );
   openbpu4_tmem_window window (

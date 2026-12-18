@@ -21,7 +21,38 @@ module tb_fold_engine import openbpu4_pkg::*; (
   output logic [4:0] pending
 );
   idx_l2_rd_req_t rd;
+  // Saturate every available native slot, including group start and
+  // the first edge after done. Tag both rows with distinct exact C values.
+  wire owned;
+  wire fire = rst_n && !clear_i && !owned;
+  wire [1:0][31:0] data;
+  logic [4:0] valid_q;
+  logic [4:0][1:0][31:0] expect_q;
+  logic [7:0] sequence_q;
+  cim_beat_t beat;
+  assign beat.a = {{64{4'ha}},{64{4'h2}}};
+  assign beat.b = {64{4'h2}};
+  assign beat.sa = {4{8'd127}};
+  assign beat.sb = {2{8'd127}};
+  // +/-[64,128) + (+/-64) = +/-[128,192).
+  assign beat.c = {{16'hc280,sequence_q,8'd0},{16'h4280,sequence_q,8'd0}};
+  always_ff @(posedge clk) begin
+    if (!rst_n || clear_i) begin
+      valid_q <= '0;
+      sequence_q <= '0;
+    end else begin
+      assert (!group_start || fire);
+      assert (!group_done || owned);
+      if (valid_q[4]) assert (data == expect_q[4]);
+      valid_q <= {valid_q[3:0],fire};
+      if (fire) sequence_q <= sequence_q + 8'd1;
+      expect_q <= {expect_q[3:0],16'hc300,1'b0,sequence_q,7'd0,
+                   16'h4300,1'b0,sequence_q,7'd0};
+    end
+  end
+
   openbpu4_fold_engine dut (
+    .native_i(fire), .native_beat_i(beat), .native_data_o(data), .fp4_owned_o(owned),
     .clk, .rst_n, .clear_i, .start_i, .desc_i,
     .rd_valid_o, .rd_ready_i, .rd_o(rd),
     .rsp_valid_i, .rsp_ready_o, .rsp_i({3'b0, rsp_data, 1'b0}),
@@ -51,7 +82,7 @@ module tb_fold_engine import openbpu4_pkg::*; (
   // current programming beat between the fetcher and the selected bank.
   for (genvar s = 0; s < 4; s++) begin : check_write
     always_ff @(posedge clk) if (rst_n)
-      assert (dut.scorer.g_slice[s].slice.write_i == (q_wr && q_slice == 2'(s)));
+      assert (dut.scorer.g_lane[s/2].unit.g_slice[s%2].slice.write_i == (q_wr && q_slice == 2'(s)));
   end
   always_ff @(posedge clk) if (rst_n && !clear_i && rd_valid_o)
     assert (rd.burst_tag == 0);

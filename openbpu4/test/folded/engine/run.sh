@@ -22,7 +22,8 @@ if [[ ${1:-all} != select ]]; then
     openbpu4/tools/prepare-fpu.sh --if-needed
     verilator "${common[@]}" --top-module tb_fold_engine --Mdir "$OB4_BUILD/engine" \
         "$OB4_BUILD/VortexFPU.sv" openbpu4/rtl/core/openbpu4_pkg.sv \
-        "$rtl"/openbpu4_fold_{score,select,fetch,engine}.sv \
+        openbpu4/rtl/allegro/dot/blackwell_dot_{signed_reduce_tree,fp32_pack}.sv \
+        "$rtl"/openbpu4_cim_{d32,k64}.sv "$rtl"/openbpu4_fold_{score,select,fetch,engine}.sv \
         "$here/tb_fold_engine.sv" "$here/engine.cpp"
     if [[ ${1:-all} == service ]]; then
         "$OB4_BUILD/engine/Vtb_fold_engine" --service

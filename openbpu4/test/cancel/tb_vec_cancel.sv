@@ -17,6 +17,7 @@ module tb_vec_cancel import openbpu4_pkg::*; ();
   openbpu4_tensor #(
     .DOT_P(2), .ENABLE_K32(1'b1), .ENABLE_DIRECT(1'b1), .ENABLE_VEC(1'b1)
   ) dut (
+    .fp4_owned_i(1'b0), .cim_beat_o(), .cim_data_i('0),
     .mma_cmd_valid(1'b0), .mma_cmd_ready(), .mma_cmd('0), .mma_admit_fire(),
     .mma_admit_wid(), .mma_admit_rec(), .engine_done_mask(), .mma_any_live(),
     .win_qry_rg('0), .win_qry_col('0), .win_qry_is_ld16(1'b0),

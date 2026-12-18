@@ -79,7 +79,7 @@ unit() {
     bench "$tb/tb_cache.sv" cache "$feature"
     bench "$tb/tb_amo.sv" amo
     bench "$tb/tb_tensor.sv" tensor4 -GDOT_P=4
-    bench "$tb/tb_tensor.sv" tensor2 -GDOT_P=2
+    bench "$tb/tb_tensor.sv" tensor2 -GDOT_P=2 "-GSHARE_FP4=1'b$fold"
 }
 
 fp_diff() {

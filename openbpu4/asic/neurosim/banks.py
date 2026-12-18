@@ -45,7 +45,8 @@ ENGINE = {
     "query": Bank(128, 128, 128, (128,), role="query", count=4),
     "metadata": Bank(128, 64, 128, (64,), mask=32, role="metadata"),
     "key": Bank(17, 512, 32, (128,)*4, count=2),
-    "candidate": Bank(640, 51, 128, (51,), role="candidate", count=8),
+    "candidate_rank": Bank(640, 32, 128, (32,), count=8),
+    "candidate_id": Bank(640, 19, 128, (19,), count=8),
     "masks": Bank(320, 16, 64, (16,), dual=True),
 }
 

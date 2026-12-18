@@ -9,11 +9,12 @@ These are logical sizes and conditional bounds for the [two-row RTL](proposal.md
 | Q SRAM-CIM | 4 × 128 words × 128 bits | 8,192 |
 | Scales and weights | 128 words × 64 bits | 1,024 |
 | Key slots | 2 × 17 lines × 64 B | 2,176 |
-| Candidate SRAM-CIM | 8 banks × 640 records × 51 bits | 32,640 |
+| Candidate ranks | 8 × 640 words × 32 bits | 20,480 |
+| Candidate IDs | 8 × 640 words × 19 bits | 12,160 |
 | Shared branch masks | 2 × 320 groups × 8 bits | 640 |
 | **Total** | **43.625 KiB per core** | **44,672** |
 
-Both budgets use the same arrays. Two engines add **87.25 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, delayed upper partials and metadata, accumulators, tree registers, copy latch, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
+Both budgets use the same arrays. Two engines add **87.25 KiB** before physical rounding. Count the descriptor snapshot, reply and key latches, delayed results and metadata, accumulators, tree registers, copy latch, pipelines, counters, 64 B store assembler, L2 ownership and routing separately. Reserve SMEM row 511 (128 B) during submission. A separate request ID array occupies `4 × R × k` bytes in DDR.
 
 The [eight-row port](https://github.com/yuhin777/Andante/blob/7a3e169c5535fdf8aa10e8d3823aa3096fc2a1b1/doc/andante-openbpu4/analysis.md#private-storage) needed 172,416 B per core. Two rows retain one shared scan per pair, at the cost of up to four scans for eight adjacent queries. With a fixed product width, more rows improve K reuse but leave the total dot issue count unchanged for identical prefixes.
 
@@ -21,7 +22,7 @@ Compared with the [one-slice proposal](https://github.com/yuhin777/Andante/blob/
 
 ## Score production
 
-At [P=2](../proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The folded indexer adds 128 products per core per clock. Its opportunity is to pipeline those extra steps and free native resources.
+At [P=2](../proposal.md), each native core issues up to 128 MXFP4 products per clock. For two nonempty rows over 16 keys the [native kernel](../sparse-attention.md#direct-score-windows) needs at least `2 × (H/4) × 64 = 32H` dot issue edges. It also pays for staging, dependencies, TMEM reads, FP32 reduction and software selection. The indexer reuses the same 128 products per core per clock. It pipelines reduction and selection independently and leaves the native D path available. A waiting K64 command can hold up younger MMA commands in issue order.
 
 For W simultaneous products, two complete rows require `2 × 128H / W` compute edges per key. This lower bound excludes loading, pipeline drain, selection and handoff.
 
@@ -36,9 +37,9 @@ Use the smallest of these widths that matches the P=2 dot issue floor. Only the 
 
 ### One key
 
-Let the first K load be edge 0. Load for four clocks, then issue 2H heads. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) deliver partials in D=4 clocks. Each K64 stage has latency A=8 clocks and initiation interval one. The upper partials wait A clocks alongside the low computation. These are registered RTL latencies checked by the [score bench](../../../openbpu4/test/folded/score/). Achievable clock frequency requires separate physical timing.
+Let the first K load be edge 0. Begin issuing 2H heads at step 4. The high key read overlaps the first issues. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) use a one-clock Q read and two consecutive five-clock K64 operations. Nine more clocks align the high result with the original epilogue. These are registered RTL latencies checked by the [score bench](../../../openbpu4/test/folded/score/). Achievable clock frequency requires separate physical timing.
 
-At batch j let `B = 4 + 16j + D + 2A` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, as checked by the [epilogue tests](../../../openbpu4/test/folded/score/).
+At batch j let `B = 4 + 16j + 1 + 2×5 + 9` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, as checked by the [epilogue tests](../../../openbpu4/test/folded/score/).
 
 | Event | Issue or transfer edge | Dependency |
 | --- | --- | --- |
@@ -102,4 +103,4 @@ Use the [E12 interval](experiments.md#paired-replay) from configuration with res
 
 ## Physical comparison
 
-Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, ASAP7 logic and Modified NeuroSim storage estimates from any characterized memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.
+Splitting a 51-bit record preserves logical capacity. It adds bank periphery and can change physical packing. A split reads 256 rank bits per group and leaves the 152 ID bits idle. Include isolated read paths, local products and reduction trees, metadata routing, eight simultaneous bit senses, branch masks, population count and stable copy. The [ASIC and FPGA plan](experiments.md#physical-evidence) separates logical capacity, ASAP7 logic and Modified NeuroSim storage estimates from any characterized memory. Report the frequency and area impact of all four slices and both K64 stages alongside measured speedup.

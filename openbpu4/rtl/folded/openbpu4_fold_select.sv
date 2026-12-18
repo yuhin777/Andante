@@ -1,10 +1,10 @@
-// The two rows share one port across append, radix split, stable compaction
-// and ordered export. All records of a group retire before the boundary check.
+// Each bank holds two rows of ranks and IDs in separate 1RW arrays.
+// All records of a group retire before the boundary check.
 module openbpu4_fold_select (
   input  logic clk, rst_n, clear_i, start_i,
   input  logic k2048_i, two_rows_i, empty_i,
   input  logic more_i, slot_ready_i,
-  output logic group_start_o, input_wait_o, merge_o,
+  output logic group_start_o, input_wait_o, merge_o, fp4_owned_o,
   input  logic group_done_i, rank_valid_i, rank_row_i,
   input  logic [18:0] rank_id_i,
   input  logic [31:0] rank_i,
@@ -36,6 +36,8 @@ module openbpu4_fold_select (
 
   // The no-merge boundary can launch the next group on this very edge.
   assign group_start_o = state_q == BOUNDARY && more_i && !(|needs_merge) && slot_ready_i;
+  // Claim FP4 after the launch edge through the last rank, including masked slots.
+  assign fp4_owned_o = state_q == APPEND;
   assign input_wait_o = state_q == BOUNDARY && more_i && !(|needs_merge) && !slot_ready_i;
   assign merge_o = state_q == SPLIT || state_q == DECIDE ||
                    state_q == COPY_RD || state_q == COPY_WR;
@@ -77,7 +79,8 @@ module openbpu4_fold_select (
   logic [11:0] bank_index;
   logic [9:0] bank_addr;
   logic [50:0] write_data;
-  logic [7:0][50:0] bank_data;
+  logic [7:0][31:0] rank_data, copy_rank;
+  logic [7:0][18:0] id_data;
   assign read_bank = split || state_q == COPY_RD || (export_issue && export_live);
   assign write_bank = append || (state_q == COPY_WR && keep);
   assign bank_row = append ? rank_row_i : row_q;
@@ -89,29 +92,48 @@ module openbpu4_fold_select (
   end
   assign bank_addr = (bank_row ? 10'd320 : 10'd0) + {1'b0, bank_index[11:3]};
   assign write_data = append ? {rank_i, rank_id_i} : src_record;
-  for (genvar lane = 0; lane < 8; lane++) begin : g_bank
-    (* ram_style = "block" *) logic [50:0] records [640];
-    always_ff @(posedge clk) begin
-      if (write_bank && bank_index[2:0] == lane) records[bank_addr] <= write_data;
-      else if (read_bank && (split || bank_index[2:0] == lane))
-        bank_data[lane] <= records[bank_addr];
-    end
-  end
-  assign src_record = bank_data[src_q[2:0]];
-  assign word_o = word_live_q ? {13'b0, bank_data[word_bank_q][18:0]} : 32'hffff_ffff;
 
-  // Split at e. At e+1 save both masks and register the high branch.
-  // At e+2 count its bits, at e+3 add that count, at last e+4 decide.
+  // A split reads eight ranks, each selecting its bit locally. Seed bit 31
+  // from the occupied prefix so stale masks and unused tail cells cannot vote.
   logic [15:0] masks [320];
   logic [15:0] masks_q;
   logic [7:0] active, high, high_q;
   always_comb begin
     active = branch_q ? masks_q[15:8] : masks_q[7:0];
-    for (int i = 0; i < 8; i++) begin
-      if (bit_q == 5'd31) active[i] = {split_addr_q, 3'(i)} < n;
-      high[i] = active[i] && bank_data[i][6'd19 + {1'b0, bit_q}];
-    end
+    if (bit_q == 5'd31)
+      for (int i = 0; i < 8; i++) active[i] = {split_addr_q, 3'(i)} < n;
   end
+  for (genvar lane = 0; lane < 8; lane++) begin : g_bank
+    wire selected = bank_index[2:0] == 3'(lane);
+    wire wr = write_bank && selected;
+    wire rank_re = split || (state_q == COPY_RD && selected);
+    wire id_re = read_bank && !split && selected;
+    (* ram_style = "block" *) logic [31:0] ranks [640];
+    (* ram_style = "block" *) logic [18:0] ids [640];
+    always_ff @(posedge clk) begin
+      if (wr) ranks[bank_addr] <= write_data[50:19];
+      else if (rank_re) rank_data[lane] <= ranks[bank_addr];
+      if (wr) ids[bank_addr] <= write_data[18:0];
+      else if (id_re) id_data[lane] <= ids[bank_addr];
+    end
+    assign high[lane] = active[lane] && rank_data[lane][bit_q];
+    // Keep the wide copy path quiet during the 32 rank-only passes.
+    assign copy_rank[lane] = state_q == COPY_WR ? rank_data[lane] : 32'd0;
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) if (rst_n && !clear_i) begin
+      assert (!(wr && (rank_re || id_re)));
+      if (split) assert (rank_re && !id_re);
+      if (state_q == EXPORT_IDS)
+        assert (!rank_re && id_re == (export_issue && export_live && selected));
+      if (state_q == COPY_RD) assert (rank_re == selected && id_re == selected);
+    end
+`endif
+  end
+  assign src_record = {copy_rank[src_q[2:0]], id_data[src_q[2:0]]};
+  assign word_o = word_live_q ? {13'b0, id_data[word_bank_q]} : 32'hffff_ffff;
+
+  // Split at e. At e+1 save both masks and register the high branch.
+  // At e+2 count its bits, at e+3 add that count, at last e+4 decide.
   always_ff @(posedge clk) begin
     if (split) begin
       masks_q <= masks[split_q];

@@ -13,8 +13,8 @@
 #include <vector>
 
 using Record = std::pair<uint32_t, uint32_t>;
-enum class Pattern { Ties, Descend, Ascend, Threshold, Random, SparseTies, MaxId };
-enum class Abort { None, Split, Compact, Export };
+enum class Pattern { Ties, Descend, Ascend, Threshold, Random, SparseTies, MaxId, BitWalk };
+enum class Abort { None, Append, Split, Compact, Export };
 
 struct Check {
     Vopenbpu4_fold_select d;
@@ -30,8 +30,13 @@ struct Check {
     void tick() {
         d.clk = 0;
         d.eval();
+        // Launch itself is free for Native. Keep ownership through the
+        // final slot even if the row is masked and emits no rank.
+        const bool owned = d.rst_n && !d.clear_i && !d.start_i &&
+                           (d.group_start_o || (d.fp4_owned_o && !d.group_done_i));
         d.clk = 1;
         d.eval();
+        require(d.fp4_owned_o == owned, "FP4 group handoff");
         ++edge;
         d.clk = 0;
     }
@@ -51,6 +56,7 @@ struct Check {
         case Pattern::Random: return random();
         case Pattern::SparseTies: return (random() % 11) << 28;
         case Pattern::MaxId: return id + 1 == v ? 0xf1000000u : 0xf0000000u - id;
+        case Pattern::BitWalk: return (r ? 0xffffffffu : 0u) ^ (1u << (id % 32));
         }
         std::abort();
     }
@@ -94,7 +100,9 @@ struct Check {
                         cutoff[r] = std::min_element(oracle[r].begin(), oracle[r].end())->first;
                 }
                 d.eval();
-                require(!d.group_start_o && !d.merge_o && !d.word_valid_o, "exclusive append");
+                require(d.fp4_owned_o && !d.group_start_o && !d.merge_o && !d.word_valid_o,
+                        "exclusive append");
+                if (stop == Abort::Append && slot == 11) return clear();
                 tick();
             }
             d.group_done_i = d.rank_valid_i = 0;
@@ -167,12 +175,15 @@ int main(int argc, char **argv) {
         for (unsigned tail = 0; tail < 16; ++tail)
             c.run(k, 2, k + 32 + tail, k + 31 - tail, Pattern::Random);
         c.run(k, 2, k+528, k+528, Pattern::Threshold);
+        // Opposite bit votes, tied scores, multiple compactions and a
+        // different final partial bank for each row.
+        c.run(k, 2, k+1051, k+1054, Pattern::BitWalk);
         c.run(k, 2, k+513, 0, Pattern::Descend);
         c.run(k, 2, 0, k+2049, Pattern::Ascend);
         c.run(k, 2, 16383, 7312, Pattern::SparseTies);
         c.run(k, 2, 19342, 16383, Pattern::Random);
         c.run(k, 1, k == 512 ? 131072 : 524288, 0, Pattern::MaxId);
-        for (Abort when : {Abort::Split, Abort::Compact, Abort::Export}) {
+        for (Abort when : {Abort::Append, Abort::Split, Abort::Compact, Abort::Export}) {
             c.run(k, 2, k+512, k+512, Pattern::Ties, when);
             c.run(k, 1, k+11, 0, Pattern::Random);
         }

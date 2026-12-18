@@ -256,7 +256,7 @@
       // Match each single-port RAM's write-before-read condition. The
       // 64-bit metadata array accepts independent low or high 32-bit writes.
       for (genvar s = 0; s < 4; ++s) begin : q_slice
-        `define ACT_Q `ACT_FOLD.scorer.g_slice[s].slice
+        `define ACT_Q `ACT_FOLD.scorer.g_lane[s/2].unit.g_slice[s%2].slice
         `ACT_BANK(fold_q, c, s, 128, 0, `ACT_Q.read_i && !`ACT_Q.write_i, `ACT_Q.write_i, 128)
         `undef ACT_Q
       end
@@ -268,10 +268,11 @@
         `ACT_BANK(fold_k, c, s, 512, 0, key_re, key_we, 512)
       end
       for (genvar b = 0; b < 8; ++b) begin : candidate_bank
-        wire sel = `ACT_SELECT.bank_index[2:0] == 3'(b);
-        wire wr = `ACT_SELECT.write_bank && sel;
-        wire rd = `ACT_SELECT.read_bank && (`ACT_SELECT.split || sel) && !wr;
-        `ACT_BANK(fold_candidate, c, b, 51, 0, rd, wr, 51)
+        wire wr = `ACT_SELECT.g_bank[b].wr;
+        wire rank_re = `ACT_SELECT.g_bank[b].rank_re;
+        wire id_re = `ACT_SELECT.g_bank[b].id_re;
+        `ACT_BANK(fold_candidate_rank, c, b, 32, 0, rank_re, wr, 32)
+        `ACT_BANK(fold_candidate_id, c, b, 19, 0, id_re, wr, 19)
       end
       `ACT_EVENT(fold_mask_same_row, c, `ACT_SELECT.split && `ACT_SELECT.split_valid_q[0] &&
                  `ACT_SELECT.split_q == `ACT_SELECT.split_addr_q)

@@ -56,7 +56,7 @@ flowchart LR
 | Vector execution | Eight FP32 lanes with one operation per lane per clock at peak, two retained scale vectors, one live vector command. Reuse the window port and SIMT divider |
 | Kernel | Two active consumer warps. Share one raw tile between two groups of eight heads. A third warp may submit the next independent request in the mixed launch |
 
-Peak products per core per active clock are 32 for K16, 64 for K32 or 128 for K64. Only one format issues on an edge. Widening K to 32 at one byte per element preserves the 256-bit operand width. Dedicated K32 leaves add area but keep the K16 and K64 pipelines intact. Additional warps still compete for one SIMT issue path.
+Peak products per core per active clock are 32 for K16, 64 for K32 or 128 for K64. Only one native format issues on an edge. With `ENABLE_FOLD=1` the [indexer](folded/proposal.md) shares both K64 lanes at `DOT_P=2`. Native K16 and K32 remain available during scoring. Widening K to 32 at one byte per element preserves the 256-bit operand width. Dedicated K32 leaves add area but keep the K16 and K64 pipelines intact. Additional warps still compete for one SIMT issue path.
 
 ## Implementation and acceptance
 

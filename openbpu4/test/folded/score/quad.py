@@ -9,7 +9,8 @@ from quad_vectors import scorer, slices
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[3]
-RTL = "openbpu4/rtl/folded/openbpu4_fold_score.sv"
+RTL = REPO / "openbpu4/rtl"
+D32 = RTL / "folded/openbpu4_cim_d32.sv"
 # Pin the reference design only. The candidate is always built from this checkout.
 SCORE = "9e91af06d8f1567ca09ca668344fc1e8719c70711caff573af2a086f372a2dad"
 FPU = "d361da140e43d13ab5a58ab79be93aa14f89909684ef1b3c143a046b3d206cb8"
@@ -30,16 +31,10 @@ def check(out, e13, jobs):
             require(expect in lines, name + " missing complete result")
             print(expect, flush=True)
 
-    source = REPO / RTL
-    text = source.read_text()
-    # Icarus can compile the real slice without parsing the Vortex packages.
-    start = text.index("module openbpu4_fold_score_slice ")
-    end = text.index("endmodule", start) + len("endmodule")
-    (out / "slice.sv").write_text(text[start:end] + "\n")
     counts = slices(out)
-    save(out / "slice.json", dict(rtl=sha(source), counts=counts))
+    save(out / "slice.json", dict(rtl=sha(D32), counts=counts))
     run("compile_slice", ["iverilog", "-g2012", "-s", "tb_quad", "-o", "quad.vvp",
-                          "slice.sv", HERE / "tb_quad.sv"])
+                          D32, HERE / "tb_quad.sv"])
     run("slice", ["vvp", "quad.vvp"],
         f"PASS quad cycles={counts['cycles']} live={counts['observed']}")
     if e13 is None:
@@ -53,9 +48,15 @@ def check(out, e13, jobs):
     old = frozen.read_text().replace("openbpu4_fold_score", "frozen_fold_score")
     (out / "reference.sv").write_text(old)
     stats = scorer(e13, out)
-    save(out / "pair.json", dict(rtl=sha(source), frozen=SCORE, fpu=FPU, counts=stats))
+    source = RTL / "folded/openbpu4_fold_score.sv"
+    deps = [RTL / "core/openbpu4_pkg.sv", RTL / "allegro/dot/blackwell_dot_fp32_pack.sv",
+            RTL / "allegro/dot/blackwell_dot_signed_reduce_tree.sv", D32,
+            RTL / "folded/openbpu4_cim_k64.sv"]
+    save(out / "pair.json", dict(rtl=sha(source), frozen=SCORE, fpu=FPU, counts=stats,
+                                 dependencies={p.name: sha(p) for p in deps}))
     run("compile_pair", ["verilator", "--binary", "--assert", "--timing", "-j", str(jobs),
-                         "--top-module", "tb_pair", fpu, "reference.sv", source, HERE / "tb_pair.sv"])
+                         "--top-module", "tb_pair", fpu, "reference.sv", *deps,
+                         source, HERE / "tb_pair.sv"])
     run("pair", ["./obj_dir/Vtb_pair"], f"PASS paired score cycles={stats['cycles']}")
 
 

@@ -47,23 +47,37 @@ their producer changes. Unrelated edits to the rest of a module are allowed.
 
 | Target | Arm argument | Bank model |
 | --- | --- | --- |
-| cluster, smem, l2 | native or andante | required |
+| cluster, smem, l2, tensor | native or andante | required |
 | router, simt | native or andante | unused |
 | barrier, tracker, vector | shared | unused |
-| tensor, l1d | shared | required |
-| engine, score, slice | andante | required |
+| l1d | shared | required |
+| engine, score, k64, slice | andante | required |
 
 The two-core cluster has two native dot positions per core, a 128 KiB L2, the
-attention profile, K32, Direct Fetch and Vector. Only `ENABLE_FOLD` changes.
-Both arms retain the same memory contracts, service policy and numerical
-precision. The Folded score binding preserves key loading independently of the
-Q read, the four-product registers, both D16 partials and activity. A cluster
-contains 110 shared payload banks. Andante adds 16 banks per core. Cache tags,
-SIMT register files and all other unbound state remain mapped logic. The
-functional bank model checks collisions and holds the last word across idle
-cycles. The synthesis view emits the corresponding macro pins. To lint the
-staged functional view, use `-f files.f` with the top and parameters in
-`build.json`. Define `SYNTHESIS` for the black-box view.
+attention profile, K32, Direct Fetch and Vector. Its `ENABLE_FOLD` parameter
+selects the arm. For standalone `tensor`, use `native` for the original K64
+lanes or `andante` for the interface to the shared lanes (`SHARE_FP4=1`).
+In Andante the two K64 lanes belong to `score`, inside `engine`. Each `k64`
+contains two `slice` instances. Each slice binds one 128 × 128-bit Q bank
+and retains the independent K load, four-product registers, D16 sums and
+activity logic. Use `cluster` for the complete cost and cross-module paths.
+
+The cluster has 110 shared payload banks. Andante adds 24 banks per core.
+They comprise four Q banks, metadata, two K slots, eight pairs of 640 × 32-bit
+rank and 640 × 19-bit ID banks, and one 320 × 16-bit mask bank. Each rank and
+ID bank is 1RW. Both banks in a pair share a write enable. Count rank reads
+for splits, ID reads for export and both reads for copy. Masks retain 1R1W
+service to read the next row while updating the previous one.
+
+Regenerate `banks.json` with this checkout. The old 640 × 51-bit prices cannot
+represent the two independent read enables or the duplicated periphery. Use
+the original source revision to reproduce earlier maps and activity.
+
+Cache tags, SIMT register files and all other unbound state remain mapped
+logic. The functional bank model checks collisions and holds the last word
+across idle cycles. The synthesis view emits the corresponding macro pins.
+To lint the staged functional view, use `-f files.f` with the top and
+parameters in `build.json`. Define `SYNTHESIS` for the black-box view.
 
 ## Map and time
 
