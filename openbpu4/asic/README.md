@@ -57,13 +57,24 @@ The two-core cluster has two native dot positions per core, a 128 KiB L2, the
 attention profile, K32, Direct Fetch and Vector. Only `ENABLE_FOLD` changes.
 Both arms retain the same memory contracts, service policy and numerical
 precision. The Folded score binding preserves key loading independently of the
-Q read, the four-product registers, both D16 partials and activity. A cluster
-contains 110 shared payload banks. Andante adds 16 banks per core. Cache tags,
-SIMT register files and all other unbound state remain mapped logic. The
-functional bank model checks collisions and holds the last word across idle
-cycles. The synthesis view emits the corresponding macro pins. To lint the
-staged functional view, use `-f files.f` with the top and parameters in
-`build.json`. Define `SYNTHESIS` for the black-box view.
+Q read, the four-product registers, both D16 partials and activity. Both arms
+use 110 shared payload banks and one L2 Tag bank. Andante adds 16 banks
+per core. L1D tags, valid bits, replacement state, SIMT register files and
+all unbound storage remain mapped logic.
+
+The two-core L2 uses a single 512 × 196 synchronous Tag bank. A read
+returns four 49-bit tags. Each write mask bit selects one entire way.
+The port accepts either a read or a write on a rising edge. Its output
+must retain the last row during **both writes and idle cycles**, including
+while a request waits for a response slot or a free MSHR. Verify this
+[contract](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation)
+before substituting a macro. Regenerate the bank model with the `l2tag`
+entry for current cluster and L2 jobs.
+
+The functional bank model checks port collisions. The synthesis view emits
+the corresponding macro pins. To lint the staged functional view, use
+`-f files.f` with the top and parameters in `build.json`. Define
+`SYNTHESIS` for the black-box view.
 
 ## Map and time
 

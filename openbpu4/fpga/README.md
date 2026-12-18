@@ -34,6 +34,11 @@ execution-unit SLR assignments.
 | Native (G) | `AltSpreadLogic_high` | `RuntimeOptimized` | `AlternateCLBRouting` |
 | Andante (B) | `SSI_SpreadSLLs` | `RuntimeOptimized` | `AlternateCLBRouting` |
 
+For the [synchronous L2 Tag bank](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation),
+check that memory inference preserves the registered output on writes and
+idle cycles. Qualify timing and board behavior for the actual RTL in each
+image. Results from earlier Tag implementations apply only to those images.
+
 **Clock domains.** The actual CU uses the Clocking Wizard MMCM (100 MHz
 reference × 8 / 20 = 40 MHz, 25 ns). The [link check](u250/clock.py)
 inspects reset, wiring and generated IP. The [checkpoint checks](u250/platform.tcl)
