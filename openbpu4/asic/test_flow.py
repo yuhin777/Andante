@@ -52,8 +52,11 @@ class Flow(unittest.TestCase):
 
     def test_profiles(self):
         native, folded = [flow.profile("cluster", a) for a in flow.ARMS]
-        self.assertEqual(sum(native["banks"].values()), 110)
-        self.assertEqual(sum(folded["banks"].values()), 142)
+        self.assertEqual(sum(native["banks"].values()), 111)
+        self.assertEqual(sum(folded["banks"].values()), 143)
+        for build in (native, folded):
+            self.assertEqual(build["banks"]["l2tag"], 1)
+            self.assertEqual(build["banks"]["l2"], 4)
         self.assertEqual(dict(native["parameters"], ENABLE_FOLD=1), folded["parameters"])
         self.assertEqual(set(folded["banks"]), set(memory.specs()))
         for d in native, folded:
@@ -147,6 +150,41 @@ class Flow(unittest.TestCase):
             memory.energy_pj(m, price, accesses, 1, 2000)
         with self.assertRaises(ValueError):
             memory.energy_pj(m, price, dict(accesses, written_bits=64), 2, 2000)
+
+    def test_tag_mask(self):
+        spec = memory.specs()["l2tag"]
+        self.assertEqual((spec["words"], spec["width"], spec["mask_bits"], spec["ports"]),
+                         (512, 196, 49, "1RW"))
+        price = dict(role="l2tag", read_pj=2, write_fixed_pj=1, write_per_bit_pj=0.25, leakage_uw=5)
+        events = dict(reads=1, writes=1, concurrent_rw=0, written_bits=49, same_row_rw=0,
+                      max_reads_per_tick=1, max_writes_per_tick=1)
+        self.assertEqual(memory.energy_pj(spec, price, events, 2, 2000), dict(read=2, write=13.25, standby=0.02))
+        for bad in (0, 48, 98, 196):
+            with self.assertRaises(ValueError):
+                memory.energy_pj(spec, price, dict(events, written_bits=bad), 2, 2000)
+
+    def test_catalog_compatibility(self):
+        specs = memory.specs()
+        cases = ("low", "nominal", "high")
+        prices = {}
+        for name, s in specs.items():
+            rows = s["mat_rows"]
+            installed = (s["words"] + rows - 1) // rows * rows * s["width"]
+            prices[name] = {case: dict(installed_bits=installed, read_ps=2, write_ps=3, read_pj=1,
+                                       write_pj=1, area_um2=1, leakage_uw=1) for case in cases}
+        model = dict(mode="bank-model", commit=memory.MODEL, adapter=memory.ADAPTER,
+                     specs=specs, costs=prices, cases=cases)
+        memory.validate(model)
+        del prices["l2tag"]
+        with self.assertRaises(ValueError):
+            memory.validate(model, allow_legacy=True)
+        del specs["l2tag"]
+        with self.assertRaises(ValueError):
+            memory.validate(model)
+        memory.validate(model, allow_legacy=True)
+        del prices["l2"], specs["l2"]
+        with self.assertRaises(ValueError):
+            memory.validate(model, allow_legacy=True)
 
     def test_buffer_recovery(self):
         cell = graph.CELL.decode()

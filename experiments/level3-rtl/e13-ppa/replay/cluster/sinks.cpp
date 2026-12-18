@@ -83,7 +83,7 @@ class PinAudit {
             bool dual=kind.role=="masks" || kind.role=="smem" || kind.role=="tmem";
             auto& slots=by_kind[macro.kind];
             const auto& bits=macro.bits;
-            const Id wm=(kind.width+7)/8;
+            const Id wm=kind.mask_pins();
             check(bits.size()==3+2*kind.aw+wm+2*kind.width,"bad SRAM pin geometry");
             expected+=3+(dual?2:1)*kind.aw+wm+kind.width;
             // The compiler validated bits[0] as CLK and left it in raw wire space.

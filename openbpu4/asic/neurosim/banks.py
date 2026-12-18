@@ -35,6 +35,7 @@ class Bank:
 
 
 SHARED = {
+    "l2tag": Bank(512, 196, 256, (196,), mask=49),
     "iram": Bank(4096, 64, 256, (64,), count=2),
     "smem": Bank(512, 32, 256, (32,), dual=True, mask=8, count=64),
     "tmem": Bank(256, 128, 256, (128,), dual=True, mask=8, count=32),

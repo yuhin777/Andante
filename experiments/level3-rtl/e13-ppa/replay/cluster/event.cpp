@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -42,7 +43,7 @@ struct Bank {
     std::string role;
     int depth, width;
     Id re, we;
-    bool dual;
+    bool dual, tag;
     Bus ra, wa, mask, wd, rd;
     std::vector<Bit> mem;
     std::uint64_t reads = 0, writes = 0, written = 0, concurrent = 0;
@@ -71,11 +72,12 @@ struct Bank {
         if (w) {
             Bit *row = mem.data() + b*width;
             for (int j = 0; j < width; ++j) {
-                if (!cells[mask[j/8]].value) continue;
+                if (!cells[mask[tag ? j/49 : j/8]].value) continue;
                 row[j] = cells[wd[j]].value;
-                ++bits;  // Count only installed bits in the final partial byte.
+                ++bits;  // Count only installed bits in each enabled group.
             }
-            if (!bits || (!cluster && bits != unsigned(role == "metadata" ? 32 : width)))
+            if (!bits || (tag && bits != 49) ||
+                (!cluster && bits != unsigned(role == "metadata" ? 32 : width)))
                 throw std::runtime_error(role + " invalid write mask on sample " + std::to_string(edge));
         }
         if (count) {
@@ -166,7 +168,8 @@ public:
     void build(std::istream& g, std::istream& trace, int seed, int intervals) {
         int nn, ni, no, nf, ng, nb;
         require(bool(g >> nn >> ni >> no >> nf >> ng >> nb), "missing graph header");
-        cluster = ni == 975 && no == 4214 && (nb == 110 || nb == 142);
+        const bool sync_tag = nb == 111 || nb == 143;
+        cluster = ni == 975 && no == 4214 && (nb == 110 || nb == 142 || sync_tag);
         const bool folded = ni == 1626 && no == 691 && nb == 16;
         require((cluster || folded) && nn > 2 && nn <= (1<<29) && nf > 0 && ng > 0 &&
                 std::int64_t(ni) + nf + ng + 2 <= nn, "invalid graph geometry");
@@ -223,6 +226,15 @@ public:
             max_level = std::max(max_level, n.level);
         }
         queue.resize(max_level+1);
+        // Both cluster arms share the physical L2. Only the synchronous
+        // variant adds a tag bank. Folded unit fixtures have their own layout.
+        std::map<std::string, int> inventory;
+        if (cluster) {
+            inventory = {{"iram",2}, {"l1d",8}, {"l2",4}, {"tmem",32}, {"smem",64}};
+            if (sync_tag) inventory["l2tag"] = 1;
+            if (nb >= 142)
+                inventory.insert({{"key",4}, {"candidate",16}, {"metadata",2}, {"masks",2}, {"query",8}});
+        }
         banks.resize(nb);
         for (auto& ram : banks) {
             int aw;
@@ -231,14 +243,18 @@ public:
                     "invalid bank geometry");
             const auto& k = ram.role;
             ram.dual = k == "masks" || k == "smem" || k == "tmem";
-            require(k == "masks" || k == "key" || k == "candidate" || k == "metadata" ||
-                    k == "query" || (cluster && (k == "smem" || k == "tmem" || k == "iram" ||
-                    k == "l1d" || k == "l2")), "unexpected bank role");
+            ram.tag = k == "l2tag";
+            if (cluster) require(--inventory[k] >= 0, "unexpected bank role or count");
+            else require(k == "masks" || k == "key" || k == "candidate" || k == "metadata" ||
+                         k == "query", "unexpected bank role");
+            if (ram.tag) require(ram.depth == 512 && ram.width == 196 && aw == 9,
+                                 "bad l2tag geometry");
             ram.re = pin();
             ram.we = pin();
             ram.ra = bus(aw);
             ram.wa = bus(aw);
-            ram.mask = bus((ram.width+7)/8);
+            if (!ram.dual) require(ram.ra == ram.wa, "different addresses on 1RW SRAM");
+            ram.mask = bus(ram.tag ? 4 : (ram.width+7)/8);
             ram.wd = bus(ram.width);
             ram.rd = bus(ram.width);
             ram.mem.assign(ram.depth * ram.width, Bit(seed));

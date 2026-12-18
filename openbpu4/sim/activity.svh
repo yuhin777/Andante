@@ -88,8 +88,7 @@
                    CORE, `"ROLE`", PORT, WIDTH, changes, toggles); \
   end
 
-  // XRT uses four ways, 512 sets, and five shared tag probes.
-  // Every L2 tag way sees each probe address. The write-payload RAM
+  // XRT uses one synchronous 512 by 196 tag bank. The write-payload RAM
   // stores the full 512-bit data plus the 64-bit strobe at every allocation.
   `ACT_EVENT(samples, -1, 1'b1)
   `ACT_EVENT(run_cycles, -1, run_o)
@@ -105,7 +104,7 @@
   `ACT_EVENT(axi_aw_wait, -1, m_axi_gmem_awvalid && !m_axi_gmem_awready)
   `ACT_EVENT(axi_w_wait,  -1, m_axi_gmem_wvalid && !m_axi_gmem_wready)
   `ACT_EVENT(axi_b_wait,  -1, m_axi_gmem_bvalid && !m_axi_gmem_bready)
-  `ACT_EVENT(l2_accept, -1, `ACT_L2.accept)
+  `ACT_EVENT(l2_accept, -1, `ACT_L2.issue)
   `ACT_EVENT(l2_read_hit, -1, `ACT_L2.read_hit)
   `ACT_EVENT(l2_join, -1, `ACT_L2.join_miss)
   `ACT_EVENT(l2_alloc, -1, `ACT_L2.alloc)
@@ -116,13 +115,63 @@
   `ACT_BANK(l2_payload, -1, 0, 576, 1, 1'b0, `ACT_L2.wr_payload_we, 576)
   `ACT_ADDR(l2_return, -1, 0, 4, `ACT_L2.fill_id)
   `ACT_ADDR(l2_payload, -1, 0, 4, `ACT_L2.wr_id)
-  localparam int ActivityL2Ports = 5;
-  for (genvar p = 0; p < ActivityL2Ports; ++p) begin : activity_ports
-    `ACT_ADDR(l2_tag, -1, p, 9, `ACT_L2.probe_set[p])
+  // Sample the physical 1RW address, not the registered lookup index.
+  // The four active-high mask bits enable independent 49-bit tag slices.
+  `ACT_BANK(l2tag, -1, 0, 196, 0, `ACT_L2.tag_re, `ACT_L2.tag_we_any,
+            64'd49 * 64'($countones(`ACT_L2.tag_mask)))
+  `ACT_ADDR(l2tag, -1, 0, 9, `ACT_L2.tag_addr)
+  `ACT_EVENT(l2_tag_issue_install, -1, `ACT_L2.issue && `ACT_L2.install)
+  `ACT_EVENT(l2_tag_deferred_install, -1, `ACT_L2.tag_deferred_q && `ACT_L2.install)
+  `ACT_EVENT(l2_tag_deferred, -1, `ACT_L2.tag_deferred_q)
+  `ACT_EVENT(l2_tag_deferred_read, -1, `ACT_L2.tag_deferred_q && `ACT_L2.tag_re)
+  `ACT_EVENT(l2_tag_issue_read, -1, `ACT_L2.issue && `ACT_L2.tag_re)
+  `ACT_EVENT(l2_tag_read, -1, `ACT_L2.tag_re)
+  `ACT_EVENT(l2_tag_write, -1, `ACT_L2.tag_we_any)
+  `ACT_EVENT(l2_tag_patch_live, -1, `ACT_L2.pending_q && (|`ACT_L2.tag_patch_q))
+  `ACT_EVENT(l2_tag_patch_commit, -1, `ACT_L2.accept && (|`ACT_L2.tag_patch_q))
+  `ACT_EVENT(l2_tag_deferred_write, -1, `ACT_L2.tag_deferred_q && `ACT_L2.tag_we_any)
+  `ACT_EVENT(l2_tag_direct_write, -1, !`ACT_L2.tag_deferred_q && `ACT_L2.tag_we_any)
+  // Track the unserved logical installation independently. A new installation
+  // may replace it on the very edge that writes the previous one to SRAM.
+  if (1) begin : activity_tag_owner
+    logic pending, aborted_update;
+    logic [3:0] mask;
+    logic [57:0] line;
+    wire [3:0] way_enable = {`ACT_L2.gen_way[3].tag_we, `ACT_L2.gen_way[2].tag_we,
+                             `ACT_L2.gen_way[1].tag_we, `ACT_L2.gen_way[0].tag_we};
+    wire [57:0] fill_line = `ACT_L2.miss_q[`ACT_L2.fill_id].line;
+    wire [57:0] selected = pending ? line : fill_line;
+    always_ff @(posedge ap_clk) begin
+      // Abort freezes the pending update until clear invalidates the cache.
+      // Only an abort seen with this update permits clear to discard it.
+      aborted_update <= `ACT_L2.rst_n && `ACT_L2.abort_i && pending;
+      if (`ACT_L2.rst_n) assert (pending == `ACT_L2.tag_deferred_q);
+      if (!`ACT_L2.rst_n || `ACT_L2.launch_clear_i) begin
+        if (`ACT_L2.rst_n) assert (!pending || aborted_update);
+        pending <= 1'b0;
+      end else if (!`ACT_L2.abort_i) begin
+        assert (`ACT_L2.tag_re == `ACT_L2.issue);
+        assert (`ACT_L2.tag_we_any == (!`ACT_L2.issue && (pending || `ACT_L2.install)));
+        if (`ACT_L2.tag_re) assert (`ACT_L2.tag_addr == `ACT_L2.incoming.line[8:0]);
+        if (`ACT_L2.tag_we_any) begin
+          assert ($onehot(`ACT_L2.tag_mask));
+          assert (`ACT_L2.tag_mask == (pending ? mask : way_enable));
+          assert (`ACT_L2.tag_addr == selected[8:0]);
+          assert (`ACT_L2.tag_wdata == {4{selected[57:9]}});
+        end
+        if (`ACT_L2.install) begin
+          assert ($onehot(way_enable) && !(pending && `ACT_L2.issue));
+          mask <= way_enable;
+          line <= fill_line;
+          pending <= pending || `ACT_L2.issue;
+        end else if (`ACT_L2.tag_we_any) begin
+          pending <= 1'b0;
+        end
+      end
+    end
   end
   for (genvar w = 0; w < 4; ++w) begin : activity_l2_way
     `define ACT_WAY `ACT_L2.gen_way[w]
-    `ACT_BANK(l2_tag, -1, w, 49, ActivityL2Ports, 1'b0, `ACT_WAY.tag_we, 49)
     `ACT_BANK(l2_data, -1, w, 512, 0, `ACT_WAY.data_re, `ACT_WAY.data_we,
               8 * $countones(`ACT_WAY.data_wstrb))
     `undef ACT_WAY

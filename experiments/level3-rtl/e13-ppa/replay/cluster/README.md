@@ -16,6 +16,11 @@ order and applies register and memory changes on the next sample.
   dialect and single-output mapped cells are supported. Unsupported
   syntax, unknowns driving a live input, clock rewiring, orphan inputs,
   multiple drivers and combinational cycles must fail.
+* Use the bank catalog from the matching map. Register-based L2 tags
+  leave 110 Native or 142 Andante SRAMs. A synchronous Tag adds one
+  `OB4RAM_l2tag` to either arm. Its 512 rows each hold four 49-bit
+  ways. The four mask pins select those ways from least to most
+  significant. All other macros keep their byte-mask pin layout.
 * Provide a JSON manifest with `inputs` and `outputs`. Each is an
   ordered array of `[name, bit_width]` pairs, with the clock omitted.
   The first named field occupies the most significant bits. The cluster
@@ -88,6 +93,11 @@ external inputs to these tools.
    mask banks may read and write distinct rows together. Check all
    available role counts against independent observers. Keep partial
    writes when billing per-bit cost.
+   In the synchronous Tag design each installation writes exactly one
+   way. Read data holds on writes and idle edges. The graph repeats the
+   nine address bits for the common read/write address, which receives
+   one physical load per bit. Require one `l2tag` event row, 49 enabled
+   bits per write and zero simultaneous accesses.
 3. `receivers.tsv` records receiver kind, receiver, pin, driver class,
    pin count, summed transitions and summed high samples. Count clocks
    separately at two transitions per interval, with high time marked

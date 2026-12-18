@@ -107,7 +107,7 @@ PRIVATE = dict(query=4, metadata=1, key=2, candidate=8, masks=1)
 # use one identical measurement for both arms.
 TARGETS = {
     "cluster": ("cluster_top", dict(**CACHE, **COMMON, DOT_P=2, ATTENTION_ONLY=1),
-                dict(iram=2, smem=64, tmem=32, l1d=8, l2=4)),
+                dict(iram=2, smem=64, tmem=32, l1d=8, l2=4, l2tag=1)),
     "router": ("cmd_router", dict(**COMMON, COMPACT_STATUS=1, ATTENTION_ONLY=1), {}),
     "simt": ("simt_core", dict(HART_ID=1, ENABLE_VEC=1, ATTENTION_ONLY=1,
                                SHARE_PES=1, FP_TAG_BITS=3), {}),
@@ -117,7 +117,7 @@ TARGETS = {
     "tensor": ("tensor", dict(**COMMON, DOT_P=2), dict(tmem=16)),
     "smem": ("smem_fabric", {}, dict(smem=32)),
     "l1d": ("l1d_cache", {}, dict(l1d=4)),
-    "l2": ("l2_cache", dict(**CACHE, SHARE_LOOKUPS=1), dict(l2=4)),
+    "l2": ("l2_cache", dict(**CACHE, SHARE_LOOKUPS=1), dict(l2=4, l2tag=1)),
     "engine": ("fold_engine", {}, PRIVATE),
     "score": ("fold_score", {}, dict(query=4, metadata=1)),
     "slice": ("fold_score_slice", {}, dict(query=1)),

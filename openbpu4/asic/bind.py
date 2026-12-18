@@ -97,4 +97,17 @@ def overlay(path):
         replace("      masks[split_addr_q] <=", "      high_q <=", "")
     if signature.hexdigest() != SOURCES[name]:
         raise ValueError(f"Changed {name} SRAM contract: review {signature.hexdigest()}")
+    if name == "openbpu4_l2_cache":
+        start = '  (* ram_style = "block" *) logic [3:0][57:SetW] tag_mem'
+        end = "  for (genvar w = 0; w < 4; w++) begin : gen_way"
+        left = source.index(start)
+        right = source.index(end, left)
+        if sha256(source[left:right].encode()).hexdigest() != "8f23fdded2e5b8df2370906fc426d3b01c42512a7b749f39961e55abc90f57f4":
+            raise ValueError("Changed synchronous Tag contract")
+        source = source[:left] + """  ob4_logical_bank #(.WORDS(Sets), .WIDTH(196)) tags (
+    .clk, .re(tag_re), .we(tag_we_any), .ra(tag_addr), .wa(tag_addr),
+    .wd(tag_wdata), .mask(tag_mask), .rd(tag_data_q)
+  );
+
+""" + source[right:]
     return source

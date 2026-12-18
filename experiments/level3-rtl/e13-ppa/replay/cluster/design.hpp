@@ -160,6 +160,7 @@ struct RamType {
     string role;
     Id depth,width,aw;
     uint64_t count=0;
+    Id mask_pins() const { return role=="l2tag" ? 4 : (width+7)/8; }
 };
 struct Gate { Id y,kind,a[6]; };
 struct Flop { Id d,q,clk; };
@@ -272,6 +273,8 @@ struct Design {
             ram.role=key;
             check(bool(s>>ram.depth>>ram.width) && ram.depth>=2 && ram.depth<=65536 &&
                   ram.width>=1 && ram.width<=65536,"bad SRAM dimensions");
+            if (key=="l2tag")
+                check(ram.depth==512 && ram.width==196,"bad l2tag geometry");
             while ((1u<<ram.aw)<ram.depth) ++ram.aw;
             kinds.push_back(ram);
             ram_names.emplace_back("OB4RAM_"+key);
@@ -605,7 +608,7 @@ void Design::place_ram(Id kind,const Pins& bound) {
     add("we",1);
     add(dual?"ra":"addr",k.aw);
     add(dual?"wa":"addr",k.aw);
-    add("mask",(k.width+7)/8);
+    add("mask",k.mask_pins());
     add("wd",k.width);
     for (Id raw:get("rd",k.width)) b.push_back(driver(raw));
     rams.emplace_back(std::move(bank));

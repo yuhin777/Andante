@@ -97,6 +97,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     #1;
   endtask
 
+  // Each helper advances only through the external acceptance edge.
+  // The owner can retire on the next edge, even if the source is gone.
   task automatic tma(input logic core, input logic [57:0] line, input logic [2:0] tag);
     tma_rd_req_valid[core] = 1'b1;
     tma_rd_req[core] = {line, tag};
@@ -104,6 +106,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     check(tma_rd_req_ready[core], "expected TMA admission");
     tick();
     tma_rd_req_valid[core] = 1'b0;
+    check(l2.pending_q && !l2.grant.write && l2.grant.line == line &&
+          l2.grant.core == core && l2.grant.dest.tag == tag && !l2_drained_o, "TMA slot owner");
   endtask
 
   task automatic idx(input logic [57:0] line, input logic [2:0] tag);
@@ -113,6 +117,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     check(idx_rd_req_ready[0], "expected Folded admission");
     tick();
     idx_rd_req_valid[0] = 1'b0;
+    check(l2.pending_q && !l2.grant.write && l2.grant.line == line &&
+          l2.grant.core == 0 && l2.grant.dest.tag == tag && !l2_drained_o, "Folded slot owner");
   endtask
 
   task automatic write_line(input logic core, input logic [57:0] line, input logic [7:0] value);
@@ -122,6 +128,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     check(l1d_wr_req_ready[core], "expected L2 write admission");
     tick();
     l1d_wr_req_valid[core] = 1'b0;
+    check(l2.pending_q && l2.grant.write && l2.grant.line == line && l2.grant.core == core &&
+          !l2_core_wr_drained_o[core] && !l2_drained_o, "write slot owner");
   endtask
 
   task automatic fresh_run;
@@ -210,6 +218,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
 
   task automatic return_miss(input logic [57:0] line, input logic [511:0] value);
     tma(0,line,1);
+    check(l2.alloc && !m_axi_arvalid, "allocation follows read admission");
+    tick();
     check(m_axi_arvalid && m_axi_araddr == Device + ({line,6'd0} - DdrBase), "shared miss");
     m_axi_rid = m_axi_arid;
     tick();
@@ -219,6 +229,48 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     m_axi_rvalid = 0;
     #1;
     check(l2.install && l2.fill_set == line[8:0], "pending shared installation");
+  endtask
+
+  // A RAW dependency delays retirement. Keep the write alive across W then AW.
+  task automatic l2_raw;
+    localparam logic [57:0] Line = Base + 12;
+    localparam logic [511:0] Data = {8{64'h89ab_cdef_4567_0123}};
+    fresh_run();
+    return_miss(Line,Data);
+    tick();
+    check(tma_rd_rsp_valid[0] && tma_rd_rsp[0].data == Data, "RAW seed");
+    tick();
+    m_axi_awready = 0;
+    m_axi_wready = 1;
+    write_line(1,Line,8'hd1);
+    l1d_rd_req[0].line_addr = Line;
+    l1d_rd_req_valid[0] = 1;
+    #1;
+    check(l1d_rd_req_ready[0] && m_axi_awvalid && m_axi_wvalid && m_axi_wstrb == 1 &&
+          m_axi_wdata[7:0] == 8'hd1 && l2.gen_way[0].way_wr_hit, "read admission with W");
+    m_axi_bid = m_axi_awid;
+    tick();
+    l1d_rd_req_valid = '0;
+    l1d_rd_req = '0;
+    #1;
+    check(m_axi_awvalid && !m_axi_wvalid && l2.pending_q && l2.hazard && !l2.accept &&
+          l1d_rd_rsp_valid == 0 && l2_core_wr_drained_o == 1, "RAW held for AW");
+    m_axi_awready = 1;
+    tick();
+    m_axi_bvalid = 1;
+    #1;
+    check(l2.pending_q && l2.hazard && !l2.accept && !l1d_rd_rsp_valid[0] &&
+          l2_core_wr_drained_o == 1 && !l2_drained_o, "RAW blocked through B edge");
+    tick();
+    m_axi_bvalid = 0;
+    #1;
+    check(l2.read_hit && l2_core_wr_drained_o == 3 && !l2_drained_o && !l1d_rd_rsp_valid[0],
+          "first legal RAW commit after B");
+    tick();
+    check(l1d_rd_rsp_valid == 1 && l1d_rd_rsp[0] == {Data[511:8],8'hd1,1'b0} &&
+          l2_hit_cnt_o == 1 && l2_miss_cnt_o == 1, "single masked RAW reply");
+    tick();
+    check(l2_drained_o && !m_axi_arvalid, "RAW drained");
   endtask
 
   task automatic l2_collision;
@@ -236,8 +288,10 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
       l1d_wr_req_valid[1] = 1;
       abort_i = 1'(kill);
       #1;
-      check(!l1d_wr_req_ready[1] && !l2.accept && l2.gen_way[0].data_we == !abort_i &&
-            l2.gen_way[0].tag_we == !abort_i, "fill priority and kill");
+      // An empty slot can accept during installation. The fill still owns the SRAM.
+      check(l1d_wr_req_ready[1] == !abort_i && !l2.accept && !l2.gen_way[0].way_wr_hit &&
+            l2.gen_way[0].data_we == !abort_i && l2.gen_way[0].tag_we == !abort_i,
+            "fill priority and kill");
       tick();
       if (abort_i) begin
         l1d_wr_req_valid = 0;
@@ -246,10 +300,11 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
         fresh_run();
         check(!l2.install && !m_axi_awvalid && !m_axi_wvalid, "no stale retry on relaunch");
       end else begin
-        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == B && l1d_wr_req_ready[1] &&
-              l2.gen_way[0].way_wr_hit, "held hit wins after installation");
-        tick();
         l1d_wr_req_valid = 0;
+        l1d_wr_req[1] = '0;
+        #1;
+        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == B && l2.pending_q &&
+              l2.gen_way[0].way_wr_hit && !l2.gen_way[0].tag_we, "held hit wins after installation");
         check(m_axi_awvalid && m_axi_wvalid && m_axi_awaddr == Device + 9*64 &&
               m_axi_wdata == ~A && (&m_axi_wstrb), "whole shared write-through");
         m_axi_bid = m_axi_awid;
@@ -258,9 +313,11 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
         tick();
         m_axi_bvalid = 0;
         tma(0,Old,2);
-        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == ~A, "updated shared row");
+        check(l2.read_hit && !tma_rd_rsp_valid[0], "hit returns after retirement");
         tma(0,New,3);
-        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0].data == B, "filled shared row");
+        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0] == {3'd2,~A,1'b0}, "updated shared row");
+        tick();
+        check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0] == {3'd3,B,1'b0}, "filled shared row");
         tick();
         check(l2_hit_cnt_o == 2 && l2_drained_o, "both shared rows hit");
       end
@@ -439,12 +496,17 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     // One primary and two secondaries. A same-edge R still joins, and
     // independent destinations transfer together despite a stalled primary.
     tma(0, Base, 0);
+    check(l2.alloc && !m_axi_arvalid, "first read is in the lookup slot");
+    tma(1, Base, 3);
     check(m_axi_arvalid && m_axi_araddr == Device && m_axi_arid == 0 &&
           m_axi_arlen == 0 && m_axi_arsize == 6 && m_axi_arburst == 1, "translated AR");
-    tma(1, Base, 3);
+    check(l2.join_miss, "secondary retires with AR");
+    tma(0, Base, 2);
     m_axi_rvalid = 1'b1;
     m_axi_rdata = 512'h12345678;
-    tma(0, Base, 2);
+    #1;
+    check(l2.join_miss && m_axi_rready, "secondary retires with R");
+    tick();
     m_axi_rvalid = 1'b0;
     tick();
     check(tma_rd_rsp_valid == 3 && tma_rd_rsp[0].burst_tag == 0 &&
@@ -464,23 +526,26 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     check(m_axi_awvalid && m_axi_wvalid && m_axi_awaddr == Device && m_axi_awid == 0 &&
           m_axi_awlen == 0 && m_axi_awsize == 6 && m_axi_awburst == 1 &&
           m_axi_wdata == 512'hbe && m_axi_wstrb == 1 && m_axi_wlast, "write-through hit");
-    l1d_rd_req[0].line_addr = Base;
-    l1d_rd_req_valid[0] = 1'b1;
+    // Keep the original split-channel and same-core simultaneous B + write case.
+    // A separate case exercises a same-line read held inside the slot through B.
     m_axi_wready = 1'b1;
     tick();
-    check(!l1d_rd_req_ready[0] && !m_axi_wvalid && m_axi_awvalid, "W before AW");
+    check(!m_axi_wvalid && m_axi_awvalid, "W before AW");
     m_axi_awready = 1'b1;
     tick();
     m_axi_bvalid = 1'b1;
     #1;
-    check(!l1d_rd_req_ready[0] && l2_core_wr_drained_o == 1, "RAW blocked through B edge");
-    // New admission and retirement on the same core preserve one live write.
+    check(l2_core_wr_drained_o == 1 && m_axi_bready, "lower write pending through B");
     write_line(1, Base + 4, 8'hab);
     m_axi_bvalid = 1'b0;
+    l1d_rd_req[0].line_addr = Base;
+    l1d_rd_req_valid[0] = 1'b1;
     #1;
     check(l2_core_wr_drained_o == 1 && l1d_rd_req_ready[0], "balanced pending count");
     tick();
     l1d_rd_req_valid = '0;
+    check(!l1d_rd_rsp_valid[0] && l2.read_hit, "L1D hit in lookup slot");
+    tick();
     check(l1d_rd_rsp_valid == 1 && l1d_rd_rsp[0].data == 512'h123456be &&
           l2_hit_cnt_o == 1 && l2_l1d_hit_cnt_o == 1, "masked L2 update");
     m_axi_bid = 1;
@@ -495,10 +560,10 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     tma(0, Base, 0);
     tma(0, Base, 1);
     tma(1, Base + 512, 0);
-    tma_rd_req[0] = {Base, 3'd2};
-    tma_rd_req_valid[0] = 1'b1;
+    tma(0, Base, 2);
     #1;
-    check(!tma_rd_req_ready[0], "full secondary slot");
+    check(l2.pending_q && !l2.accept && l2.has_miss && !l2.can_join &&
+          m_axi_arvalid && m_axi_arid == 1, "full secondary slot");
     tick();
     m_axi_rid = 0;
     m_axi_rvalid = 1'b1;
@@ -513,9 +578,9 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     check(tma_rd_rsp_valid[1] && tma_rd_rsp[1].data == 512'h22, "second fill");
     tick();
     check(tma_rd_rsp_valid[0] && tma_rd_rsp[0].burst_tag == 1 &&
-          tma_rd_rsp[0].data == 512'h11 && tma_rd_req_ready[0], "evicted secondary");
+          tma_rd_rsp[0].data == 512'h11 && l2.alloc && !l2.read_hit &&
+          l2.grant.dest.tag == 2, "evicted secondary");
     tick();
-    tma_rd_req_valid[0] = 1'b0;
     check(m_axi_arvalid && m_axi_araddr == Device && l2_miss_cnt_o == 3, "retry becomes miss");
     tick();
     m_axi_rid = 0;
@@ -532,8 +597,11 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     fresh_run();
     for (int i = 0; i < 16; i++) begin
       tma(i[3], Base + 58'(i), i[2:0]);
-      check(m_axi_arvalid && m_axi_arid == i[3:0], "lowest available read ID");
+      if (i == 0) check(!m_axi_arvalid, "no AR before first allocation");
+      else check(m_axi_arvalid && m_axi_arid == 4'(i-1), "lowest available read ID");
     end
+    tick();
+    check(m_axi_arvalid && m_axi_arid == 15, "last pipelined read ID");
     tick();
     for (int i = 15; i >= 0; i--) begin
       m_axi_rvalid = 1'b1;
@@ -593,10 +661,14 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
       idx_rd_rsp_ready = '1;
       tma(0, Base, 6);
       tick();
+      check(m_axi_arvalid && m_axi_arid == 0, "shared TMA miss AR");
+      idx(Base, 1);
       m_axi_rvalid = 1;
       m_axi_rid = 0;
       m_axi_rdata = 512'h1100;
-      idx(Base, 1);
+      #1;
+      check(l2.join_miss && m_axi_rready, "Folded join retires with R");
+      tick();
       m_axi_rvalid = 0;
       tick();
       check(tma_rd_rsp_valid == 1 && tma_rd_rsp[0] == {3'd6, 512'h1100, 1'b0} &&
@@ -608,6 +680,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
       // A primary and secondary on one Folded port take separate grants.
       idx(Base + 1, 2);
       idx(Base + 1, 3);
+      check(m_axi_arvalid && l2.join_miss, "Folded secondary on AR");
+      tick();
       m_axi_rvalid = 1;
       m_axi_rdata = 512'h2200;
       tick();
@@ -626,6 +700,8 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
       idx(Base, 0);
       idx_rd_rsp_ready[0] = 0;
       tma(1, Base + 1, 5);
+      check(idx_rd_rsp_valid[0] && !tma_rd_rsp_valid[1], "first Folded hit precedes TMA");
+      tick();
       check(tma_rd_rsp_valid[1] && tma_rd_rsp[1].data == 512'h2200 &&
             idx_rd_rsp_valid[0] && idx_rd_rsp[0] == {3'd0, 512'h1100, 1'b0},
             "stalled Folded hit survives a later hit");
@@ -691,6 +767,7 @@ module tb_cache #(parameter bit ENABLE_FOLD = 1'b0);
     end
     fresh_run();
     l1_collision();
+    l2_raw();
     l2_collision();
     $display("PASS tb_cache Fold=%b, independent refill rows, fill priority and abort",
              ENABLE_FOLD);

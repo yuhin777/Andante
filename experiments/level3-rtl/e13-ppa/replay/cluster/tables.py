@@ -15,7 +15,7 @@ import technology
 
 
 def make(metadata, model, out):
-    memory.validate(model)
+    memory.validate(model, allow_legacy=True)
     widths = {}
     seen = {"clk"}
     rows = []
