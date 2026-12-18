@@ -49,6 +49,21 @@ the sampled value column and compares both K32 steps with the E12 feedback
 stream. The C++ verifier and CUDA kernel consume those same transactions.
 The register count includes lane replicas. No RTL build is required here.
 
+### Shared L2 and FP4 regressions
+
+Run the following from the checkout root. The two core suites exercise the lookup slot and cache forwarding with the Indexer disabled and enabled. The separate client test covers saved ownership, write retirement and abort. The engine suite also checks the 51-bit candidate SRAM in isolation.
+
+```sh
+for fold in 0 1; do
+    ENABLE_FOLD=$fold openbpu4/test/core/run.sh lint
+    ENABLE_FOLD=$fold openbpu4/test/core/run.sh unit
+done
+openbpu4/test/folded/control/run.sh all
+openbpu4/test/folded/score/run.sh
+openbpu4/test/folded/engine/run.sh all
+openbpu4/test/folded/system/run.sh hierarchy
+```
+
 ## Checks by layer
 
 | Layer | Evidence and boundary |

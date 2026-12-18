@@ -6,12 +6,27 @@ module tb_quad;
   logic [6:0] addr;
   logic [127:0] data, key, row;
   logic [26:0] expected;
-  wire [26:0] result;
-  openbpu4_fold_score_slice dut (
+  logic [26:0] result;
+  logic read_q, active_q;
+  wire active;
+  wire [1:0][12:0] sign_mag;
+  openbpu4_cim_d32 dut (
+    .scan_i(1'b1), .fire_i(read_q && !clear), .a_i(128'd0), .b_i(128'd0),
     .clk, .write_i(wr && !clear), .read_i(rd && !clear), .load_key_i(load_k && !clear),
     .addr_i(addr), .data_i(data), .key_i(key),
-    .active_o(result[26]), .partial_o(result[25:0])
+    .active_o(active), .sign_mag_o(sign_mag)
   );
+
+  // Keep the frozen observation edge. S0 receives the held Q word one
+  // edge after the read. S1 emits sign and magnitude one edge later.
+  function automatic logic [12:0] signed_sum(input logic [12:0] x);
+    return x[12] ? -{1'b0,x[11:0]} : {1'b0,x[11:0]};
+  endfunction
+  always_ff @(posedge clk) begin
+    read_q <= rd && !clear;
+    active_q <= active;
+    result <= {active_q,signed_sum(sign_mag[1]),signed_sum(sign_mag[0])};
+  end
 
   integer f, rc, cycles, live;
   initial begin

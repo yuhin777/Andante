@@ -83,6 +83,8 @@ def energy_pj(spec, model, events, cycles, period_ps):
     grain = spec["mask_bits"] or spec["width"]
     if spec.get("role") == "metadata" and bits != 32 * w:
         raise ValueError("Expected one metadata half word per write")
+    if spec.get("role") == "l2tag" and bits != 49 * w:
+        raise ValueError("Expected one L2 tag way per write")
     if spec.get("role") == "tmem":
         grain = 32
     if bits % grain or not w * grain <= bits <= w * spec["width"]:
@@ -92,9 +94,13 @@ def energy_pj(spec, model, events, cycles, period_ps):
                 standby=model["leakage_uw"] * cycles * period_ps / 1e6)
 
 
-def validate(model):
+def validate(model, *, allow_legacy=False):
+    expected = specs()
+    # A replay of a register-based Tag design uses the original bank catalog.
+    if allow_legacy and "l2tag" not in model["specs"]:
+        del expected["l2tag"]
     if (model["mode"] != "bank-model" or model["commit"] != MODEL or model["adapter"] != ADAPTER
-            or model["specs"] != specs() or set(model["costs"]) != set(specs())
+            or model["specs"] != expected or set(model["costs"]) != set(expected)
             or set(model["cases"]) != {"low", "nominal", "high"}):
         raise ValueError("Unexpected model, geometry or price coverage")
     for role, rows in model["costs"].items():

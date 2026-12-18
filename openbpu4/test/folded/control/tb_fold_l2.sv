@@ -49,7 +49,7 @@ module tb_fold_l2;
       .fence_done_o(fence_done[c]), .l1d_drained_o(drained[c])
     );
   end
-  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_FOLD(1)) l2 (
+  openbpu4_l2_cache #(.NUM_CORES(2), .L2_BYTES(131072), .ENABLE_FOLD(1), .SHARE_LOOKUPS(1'b1)) l2 (
     .data_buffer_i(Device), .abort_i(cancel || l2_axi_err_valid_o),
     .m_axi_rlast(1'b1), .tma_rd_rsp_ready(2'b11), .*
   );
@@ -79,19 +79,27 @@ module tb_fold_l2;
     check(l2_drained_o && l2_idx_perf_o == 0 && l2_hit_cnt_o == 0 &&
           l2_miss_cnt_o == 0, "new launch state");
   endtask
-  task automatic request(input int line);
-    idx_rd_req[1] = {Base + 58'(line), 3'd0};
-    idx_rd_req_valid = 2;
+  // Admission reads the Tag set. Let the client change its payload while
+  // the registered owner resolves the hit or allocates a miss at N+1.
+  task automatic request(input logic core, input int line);
+    idx_rd_req[core] = {Base + 58'(line), 3'd0};
+    idx_rd_req_valid = 2'd1 << core;
     #1;
-    check(idx_rd_req_ready == 2, "IDX read admission");
+    check(idx_rd_req_ready == idx_rd_req_valid, "IDX read admission");
     tick();
     idx_rd_req_valid = 0;
+    idx_rd_req[core] = '1;
+    check(!l2_drained_o && idx_rd_rsp_valid == 0 && !m_axi_arvalid, "IDX lookup pending");
+  endtask
+  task automatic miss(input int line);
+    tick();
     check(m_axi_arvalid && m_axi_araddr == Device + 64'(line)*64 &&
           m_axi_arlen == 0 && m_axi_arsize == 6 && m_axi_arburst == 1, "IDX miss");
     m_axi_rid = m_axi_arid;
   endtask
   task automatic fill(input int line);
-    request(line);
+    request(1,line);
+    miss(line);
     tick();
     m_axi_rvalid = 1;
     tick();
@@ -184,8 +192,8 @@ module tb_fold_l2;
     rst_n = 1;
     fresh();
 
-    // Index reads populate L2. Both L1Ds miss locally. The last lookup
-    // used core 1's IDX port, so RR starts at core 0 on the next grant.
+    // Index reads populate L2. Both L1Ds miss locally. The independent
+    // write cursor still starts at core 0.
     for (int i = 0; i < 4; ++i) fill(i);
     for (int c = 0; c < 2; ++c) begin
       store[c].is_write = 1;
@@ -219,30 +227,32 @@ module tb_fold_l2;
     tick();
     check(fence_done == 1 && !l2_drained_o, "native fence waited for an IDX or peer B");
 
-    // An earlier list store blocks a TMA read through B. Admit another
-    // line for core 1 on the same edge as one of that writer's B replies.
+    // After four writes the reader has priority. A RAW hazard holds the
+    // admitted TMA request in the slot through B, blocking the next writer.
     tma_rd_req[1] = {Base + 58'd1, 3'd5};
     tma_rd_req_valid = 2;
     fold_wr_req[1] = full_write(4);
     fold_wr_valid = 2;
     #1;
-    check(fold_wr_ready == 2 && tma_rd_req_ready == 0, "RAW and concurrent write");
-    respond(ids[3],2,2);
-    fold_wr_valid = 0;
-    send(4,0,ids[4]);
+    check(tma_rd_req_ready == 2 && fold_wr_ready == 0, "RAW read admission");
+    tick();
+    tma_rd_req_valid = 0;
+    tma_rd_req[1] = '1;
     respond(ids[2],0);
+    check(fold_wr_ready == 0 && tma_rd_rsp_valid == 0 && !m_axi_arvalid, "RAW slot held");
     tick();
     check(fence_done == 2 && l2_core_wr_drained_o == 3 && !l2_drained_o,
           "native fence accounting independent of fold writers");
-    respond(ids[4],2);
-    check(tma_rd_req_ready == 0, "oldest writer still pending");
+    check(tma_rd_rsp_valid == 0 && !m_axi_arvalid, "oldest writer still pending");
     respond(ids[1],1);
-    check(tma_rd_req_ready == 2 && !m_axi_arvalid, "RAW release edge");
-    tick();
-    tma_rd_req_valid = 0;
+    check(tma_rd_rsp_valid == 0 && !m_axi_arvalid, "RAW blocked through B");
+    // Resolve the read, admit line 4 and retire core 1's line 3 together.
+    respond(ids[3],2,2);
+    fold_wr_valid = 0;
     check(tma_rd_rsp_valid == 2 && tma_rd_rsp[1] == {3'd5,pattern(1),1'b0},
           "read updated IDX hit");
-    tick();
+    send(4,0,ids[4]);
+    respond(ids[4],2);
     // Check both partial stores and a second full-line hit through a
     // different read port, including a stalled hit response.
     for (int i = 0; i < 4; ++i) begin
@@ -250,13 +260,9 @@ module tb_fold_l2;
       value = pattern(i);
       if (i == 0) value[511:64] = Original[511:64];
       if (i == 2) value[447:0] = Original[447:0];
-      idx_rd_req[0] = {Base + 58'(i), 3'd0};
-      idx_rd_req_valid = 1;
       idx_rd_rsp_ready = 0;
-      #1;
-      check(idx_rd_req_ready == 1, "hit admission");
+      request(0,i);
       tick();
-      idx_rd_req_valid = 0;
       repeat (2) begin
         check(idx_rd_rsp_valid == 1 && idx_rd_rsp[0] == {3'b0,value,1'b0}, "cached hit data");
         tick();
@@ -270,13 +276,15 @@ module tb_fold_l2;
     fill(4); // The write miss did not allocate.
     m_axi_rdata = Original;
 
-    // A held writer cannot overtake a primary miss. The reply owns a
-    // snapshot after enqueue, even if the writer updates that same line.
-    request(5);
+    // A held writer cannot overtake a resolving read or its primary miss.
+    // The enqueued reply keeps its snapshot through a later write.
+    request(1,5);
     fold_wr_req[0] = full_write(5);
     fold_wr_valid = 1;
     idx_rd_rsp_ready = 0;
     #1;
+    check(fold_wr_ready == 0, "writer bypassed resolving read");
+    miss(5);
     check(fold_wr_ready == 0, "writer bypassed MSHR");
     tick();
     m_axi_rvalid = 1;
@@ -322,7 +330,8 @@ module tb_fold_l2;
     for (int mode = 0; mode < 4; ++mode) begin
       fresh();
       m_axi_arready = 0;
-      request(0);
+      request(1,0);
+      miss(0);
       admit(0,1);
       m_axi_bid = m_axi_awid;
       m_axi_awready = mode[0];

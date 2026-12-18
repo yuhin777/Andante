@@ -165,6 +165,70 @@ def inspect_toggle_file(path, total, folded, boundary):
     return dict(signals=len(count), bits=sum(count.values()), ones=ones, transitions=transitions)
 
 
+def check_tag_sram(bank, events, total):
+    """Reconcile the single 1RW port over a drained E12 window."""
+    require((bank["core"], bank["bank"], bank["word_bits"], bank["async_ports"]) == (-1, 0, 196, 0),
+            "L2 tag SRAM geometry")
+    require(not bank["simultaneous"] and bank["write_bits"] == 49 * bank["write"],
+            "L2 tag 1RW port or mask")
+    tag = {k.removeprefix("l2_tag_"): v for k, v in events.items() if k.startswith("l2_tag_")}
+    names = """read write issue_read issue_install deferred_install deferred deferred_read
+               direct_write deferred_write patch_live patch_commit"""
+    require(set(tag) == set(names.split()) and all(0 <= v <= total for v in tag.values()),
+            "L2 tag event coverage")
+    require(bank["read"] == tag["read"] == tag["issue_read"] == events["l2_accept"] ==
+            sum(events[k] for k in ("l2_read_hit", "l2_alloc", "l2_join", "l2_write")),
+            "L2 tag admission or retirement")
+    # An installation can coincide with a new lookup or replace a pending
+    # update on the same edge the older update reaches the SRAM.
+    require(bank["write"] == tag["write"] == events["l2_install"] ==
+            tag["direct_write"] + tag["deferred_write"], "L2 tag installation")
+    require(tag["deferred_write"] == tag["issue_install"] + tag["deferred_install"] and
+            tag["deferred"] == tag["deferred_read"] + tag["deferred_write"] and
+            tag["deferred_read"] + tag["issue_install"] <= tag["read"], "L2 tag deferral")
+    require(tag["patch_commit"] <= min(tag["patch_live"], tag["read"]), "L2 tag patch")
+
+
+def check_folded_banks(core, banks, x):
+    """Reconcile physical transactions over a complete, drained E12 window."""
+    def lanes(role, count, width, grain):
+        rows = [b for b in banks if b["core"] == core and b["role"] == role]
+        require({b["bank"] for b in rows} == set(range(count)) and
+                all(b["word_bits"] == width and b["write_bits"] == grain*b["write"] and
+                    b["async_ports"] == 0 and (role == "fold_mask" or not b["simultaneous"])
+                    for b in rows), f"core {core} {role} bank geometry or access")
+        return rows
+
+    # A live D128 owns both pairs of Q reads, even when the high pair
+    # follows five clocks later. Native K64 beats do not read Q or metadata.
+    live, programmed = x["fold_score_live"], x["fold_q_scale"]
+    require(live == x["fold_mul"] + x["fold_fma"] and
+            programmed == x["fold_q_weight"] and 18*programmed == 16*x["fold_q_lines"],
+            "Folded score or Q programming")
+    q = lanes("fold_q", 4, 128, 128)
+    meta, = lanes("fold_meta", 1, 64, 32)
+    require(all(b["read"] == live and b["write"] == programmed for b in q) and
+            meta["read"] == live and meta["write"] == 2*programmed, "Folded Q or metadata access")
+    keys = lanes("fold_k", 2, 512, 512)
+    groups = x["fold_k_fill"]
+    require(groups == x["fold_k_release"] and
+            sum(b["write"] for b in keys) == 17*groups and
+            sum(b["read"] for b in keys) == 3*16*groups, "Folded K slot access")
+
+    candidates = lanes("fold_candidate", 8, 51, 51)
+    splits = x["fold_split"]
+    require(all(b["read"] >= splits for b in candidates) and
+            sum(b["read"] for b in candidates) ==
+            8*splits + x["fold_copy_read"] + x["fold_export_live"], "candidate reads")
+    require(sum(b["write"] for b in candidates) == x["fold_append"] + x["fold_copy_write"],
+            "candidate writes")
+    # Each of the 32 split passes per merge has one read without feedback.
+    mask, = lanes("fold_mask", 1, 16, 16)
+    require(mask["read"] == mask["write"] == splits == x["fold_mask_feedback"] and
+            mask["simultaneous"] + 32*x["fold_merge_start"] == splits and
+            0 <= x["fold_split_high"] <= x["fold_split_active"] <= 8*splits, "Folded split masks")
+
+
 def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *, idle=False):
     events, banks, addresses = defaultdict(dict), [], []
     for row in active:
@@ -188,10 +252,25 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
             require(row["type"] == "address", "unknown activity record")
             changes, toggles = int(row["changes"]), int(row["toggles"])
             require(0 <= changes < total and changes <= toggles <= changes*int(row["bits"]),
-                    "asynchronous address changes")
+                    "address changes")
             addresses.append(row)
     expected_ports = {(-1, "l2_return", 0, 4), (-1, "l2_payload", 0, 4)}
-    expected_ports.update((-1, "l2_tag", p, 9) for p in range(8 if enabled else 6))
+    tags = [b for b in banks if b["role"] in ("l2tag", "l2_tag")]
+    sync = any(b["role"] == "l2tag" for b in tags)
+    if sync:
+        require(len(tags) == 1, "L2 tag SRAM count")
+        check_tag_sram(tags[0], events[-1], total)
+        expected_ports.add((-1, "l2tag", 0, 9))
+    else:
+        # Earlier captures used four asynchronous ways with a common probe count.
+        require(len(tags) == 4 and {(b["core"], b["bank"], b["word_bits"]) for b in tags}
+                == {(-1, way, 49) for way in range(4)}, "L2 tag way coverage")
+        require(all(b["read"] == 0 and b["write_bits"] == 49*b["write"] for b in tags),
+                "L2 tag access counts")
+        tag_ports = tags[0]["async_ports"]
+        require(tag_ports in ((1, 5, 8) if enabled else (1, 3, 5, 6)) and
+                all(b["async_ports"] == tag_ports for b in tags), "L2 tag probe coverage")
+        expected_ports.update((-1, "l2_tag", p, 9) for p in range(tag_ports))
     for c in (0, 1):
         expected_ports.update([(c, "xf_rs1", 0, rf[0]), (c, "xf_rs2", 1, rf[0]),
                                (c, "f_rs3", 2, rf[0]), (c, "l1_tag", 0, 6)])
@@ -202,12 +281,16 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
                         for b in lanes), f"{role} physical width")
     ports = {(int(a["core"]), a["role"], int(a["port"]), int(a["bits"])) for a in addresses}
     require(ports == expected_ports and len(ports) == len(addresses), "address port coverage")
-    require(len(banks) == (188 if enabled else 156), "missing bank")
+    require(len(banks) == (184 if enabled else 152) + len(tags), "missing bank")
     require(len({(x["core"], x["role"], x["bank"]) for x in banks}) == len(banks), "duplicate bank")
     e = events[-1]
     require(e["samples"] == total, "window length")
     def charge(what):
         return sum(l["join"][what] for l in launches.values())
+    if sync:
+        require(e["l2_accept"] == sum(charge(port+str(c)) for c in (0, 1)
+                                      for port in ("tma", "l1r", "l1w", "idx", "fold")) and
+                e["l2_install"] == charge("l2_install"), "L2 tag request or fill totals")
     require(e["axi_ar"] == e["axi_r"] == (charge("read_bytes")+charge("preload_bytes"))//64,
             "AXI read closure")
     require(e["axi_aw"] == e["axi_w"] == e["axi_b"] == charge("write_bytes")//64,
@@ -232,12 +315,11 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
                     x["fold_writer_lines"] == x["fold_writer_retires"] ==
                     sum(l["cores"][c]["HART"]["fold_retire"] for l in launches.values()),
                     f"core {c} publication")
-            require(x["fold_k_fill"] == x["fold_k_release"] and
-                    x["fold_split"] == x["fold_mask_feedback"], "Folded release")
-            require(access("fold_candidate", "read") ==
-                    8*x["fold_split"]+x["fold_copy_read"]+x["fold_export_live"], "candidate reads")
-            require(access("fold_candidate", "write") ==
-                    x["fold_append"]+x["fold_copy_write"], "candidate writes")
+            for event, field in (("fold_score_issue", "fold_issue"), ("fold_score_live", "fold_live"),
+                                 ("fold_k_fill", "groups")):
+                require(x[event] == sum(l["cores"][c]["HART"][field] for l in launches.values()),
+                        f"core {c} {event} launch total")
+            check_folded_banks(c, banks, x)
         for role in ("smem", "tmem"):
             for field in ("read", "write"):
                 actual = {b["bank"]: b[field] for b in banks if b["core"] == c and b["role"] == role}
@@ -249,7 +331,7 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
     boundary = "smem_same_row" in events[0]
     require(boundary or not full, "missing cluster activity probes")
     per_core = (80 if enabled else 53) + int(boundary)*(3 if enabled else 2)
-    require({k: len(v) for k, v in events.items()} == {-1: 20, 0: per_core, 1: per_core},
+    require({k: len(v) for k, v in events.items()} == {-1: 31 if sync else 20, 0: per_core, 1: per_core},
             "event coverage")
     if boundary:
         for c in (0, 1):
@@ -258,7 +340,11 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
             if enabled:
                 require(events[c]["fold_mask_same_row"] == 0, "Folded mask conflict")
     bits = inspect_toggle_file(files/"activity.tsv.gz", total, enabled, boundary)
-    return dict(events=events, banks=banks, async_addresses=addresses, toggles=bits)
+    result = dict(events=events, banks=banks, async_addresses=addresses, toggles=bits)
+    if sync:
+        result["sync_addresses"] = [a for a in addresses if a["role"] == "l2tag"]
+        result["async_addresses"] = [a for a in addresses if a["role"] != "l2tag"]
+    return result
 
 
 def check_schedule(main, table, schedule):

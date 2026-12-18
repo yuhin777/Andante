@@ -22,12 +22,14 @@ module tb_score (
   output logic [3:0] active,
   output logic [31:0] low_dot, high_dot, mf, add
 );
-  openbpu4_fold_score dut (.*);
+  openbpu4_fold_score dut (
+    .native_i(1'b0), .native_beat_i('0), .native_data_o(), .scan_i(1'b1), .*
+  );
   assign addr = dut.issue_addr;
-  assign partial_live = dut.owner_q[3].live;
+  assign partial_live = dut.owner_q[7].live;
   assign active = dut.active;
   for (genvar i = 0; i < 8; i++)
-    assign partial[i] = 16'($signed(dut.partial[i/2][i%2]));
+    assign partial[i] = 16'($signed(dut.partial[i]));
   assign low_live = dut.owner_q[11].live;
   assign high_live = dut.owner_q[19].live;
   assign low_dot = dut.low_dot;

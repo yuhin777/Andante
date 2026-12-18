@@ -1,6 +1,6 @@
 module tb_tensor
   import openbpu4_pkg::*;
-#(parameter int unsigned DOT_P = 4);
+#(parameter int unsigned DOT_P = 4, parameter bit SHARE_FP4 = 1'b0);
   logic clk;
   logic rst_n;
   logic cta_clear;
@@ -53,7 +53,28 @@ module tb_tensor
   logic stalls_done;
   tb_tensor_stalls #(.DOT_P(DOT_P)) stalls (.clk, .rst_n, .done(stalls_done));
   logic dot_empty_o;
-  openbpu4_tensor #(.DOT_P(DOT_P)) dut (
+  // Exercise native MMA through the production scorer with an idle
+  // indexer. The engine bench separately drives scans across the handoff.
+  cim_beat_t native_beat;
+  logic [1:0][31:0] native_data;
+  logic owned;
+  if (SHARE_FP4) begin : g_shared
+    openbpu4_fold_engine indexer (
+      .clk, .rst_n, .clear_i(1'b0), .start_i(1'b0), .desc_i('0),
+      .native_i(fp4_beat_o), .native_beat_i(native_beat),
+      .native_data_o(native_data), .fp4_owned_o(owned),
+      .busy_o(), .rd_valid_o(), .rd_ready_i(1'b0), .rd_o(),
+      .rsp_valid_i(1'b0), .rsp_ready_o(), .rsp_i('0),
+      .wr_valid_o(), .wr_ready_i(1'b0), .wr_retire_i(1'b0),
+      .wr_addr_o(), .wr_data_o(), .fault_o(), .fault_row_o(),
+      .fault_id_o(), .fault_head_o()
+    );
+  end else begin : g_native
+    assign native_data = '0;
+    assign owned = 1'b0;
+  end
+  openbpu4_tensor #(.DOT_P(DOT_P), .SHARE_FP4(SHARE_FP4)) dut (
+    .fp4_owned_i(owned), .cim_beat_o(native_beat), .cim_data_i(native_data),
     .vec_cmd_valid(1'b0), .vec_cmd('0), .vec_cmd_ready(), .vec_hazard(), .vec_busy(),
     .vec_done(), .vec_active(), .vec_flags(), .vec_slot_live(), .vec_slot_wid(), .*
   );
@@ -476,12 +497,14 @@ module tb_tensor_stalls
   d_slice_req_t d_slice;
   logic [274+288*DOT_P-1:0] wide_beat;
   openbpu4_tc_dot_array #(.DOT_P(DOT_P)) dots (
+    .cim_data_i('0),
     .clk, .rst_n, .cta_clear(1'b0), .k32_beat_valid, .k32_beat_ready, .block_short,
     .wide_beat_valid, .wide_beat_ready, .wide_beat,
     .fp4_beat_valid(1'b0), .fp4_beat_ready(), .fp4_beat('0),
     .d_slice_valid, .d_slice_ready, .d_slice, .empty_o(dot_empty)
   );
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P)) engine (
+    .fp4_owned_i(1'b0),
     .vec_cmd('0), .vec_hazard(),
     .clk, .rst_n, .cta_clear(1'b0), .mma_cmd_valid, .mma_cmd_ready, .mma_cmd,
     .mma_admit_fire(), .mma_admit_wid(), .mma_admit_rec(), .engine_done_mask, .mma_any_live,

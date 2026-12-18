@@ -2,7 +2,11 @@
 
 ## Description
 
-The [native dot array](../../../../openbpu4/rtl/core/openbpu4_tc_dot_array.sv) accepts K16, K32 and K64 traffic from the MMA engine. The two-core profile has two output lanes per core. The [Folded scorer](../../folded/proposal.md) has a separate datapath. Both arms use the same native dot array. See the [K32 execution rules](../../execution.md) for the shared return slot and long-to-short issue guard.
+The [native dot array](../../../../openbpu4/rtl/core/openbpu4_tc_dot_array.sv) accepts K16, K32 and K64 traffic from the MMA engine. The two-core profile has two output lanes per core. The [Folded scorer](../../folded/proposal.md) shares the K64 datapath and keeps a separate issue schedule and reducer. See the [K32 execution rules](../../execution.md) for the shared return slot and long-to-short issue guard.
+
+## Shared K64 return
+
+When `ENABLE_FOLD=1` and `DOT_P=2`, the tensor sends the 880 operand bits below the tag to the [two shared K64 lanes](../../folded/proposal.md#one-d128-issue). With `SHARE_FP4=1` the array takes both FP32 results from `cim_data_i`. The existing five-stage tag and valid history qualifies the return. Scan results have no native tag and consume no D credits. Other configurations instantiate the original FP4 leaves.
 
 ## Functionality
 
@@ -49,7 +53,7 @@ Parameters: `DOT_P` (`4` for `OpenBPU4SimConfig`, `2` for `OpenBPU4FPGAConfig`) 
 
 ### Arithmetic primitives
 
-Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_f16tf32_dot.sv)) and one `blackwell_fp4_dot` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_fp4_dot.sv)) using decoders from `blackwell_dot_pkg` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_dot_pkg.sv)).
+Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_f16tf32_dot.sv)). With `SHARE_FP4=0` it also instantiates one `blackwell_fp4_dot` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_fp4_dot.sv)) using decoders from `blackwell_dot_pkg` ([RTL](../../../../openbpu4/rtl/allegro/dot/blackwell_dot_pkg.sv)).
 
 1. **`blackwell_f16tf32_dot` (`wide_req_t`, `740` bits):**
    - `wide_req_t = {a[15:0]:352, b[15:0]:352, c:32, shift:4}` where each `wide_t` (`22` bits) is `{cls:2, sign:1, sig:11, e:8}`.
@@ -66,7 +70,7 @@ Each of the `DOT_P` lanes instantiates one `blackwell_f16tf32_dot` ([RTL](../../
      - `sb[0] = factor_decode(fp4_beat.sb[7:0],  1'b0)`, `sb[1] = factor_decode(fp4_beat.sb[7:0],  1'b0)`
      - `sb[2] = factor_decode(fp4_beat.sb[15:8], 1'b0)`, `sb[3] = factor_decode(fp4_beat.sb[15:8], 1'b0)`
      - `fp4_req[p].c = fp4_beat.c[p]`.
-   - Native and folded images use `mx_scale`. Keep the 255 invalid flag, set significand 8 and exponent `code − 130` including code zero. Enable `MX_GROUPED` in each native K64 leaf. Eligibility comes from nonzero product activity before cancellation. Include C even when zero, truncate the four 16-term contributions separately and pack toward zero. The shared leaf parameter defaults off for other Allegro callers.
+   - The original leaf uses `mx_scale` with `MX_GROUPED`, significand 8 and exponent `code − 130` including code zero. The shared lanes add unsigned scale codes directly. Both implementations treat 255 as invalid. Eligibility comes from nonzero product activity before cancellation. Include C even when zero, truncate the four 16-term contributions separately and pack toward zero. The shared leaf parameter defaults off for other Allegro callers.
 
 <a id="slice-assembler"></a>
 
@@ -88,4 +92,4 @@ The `128 B` slice assembler gathers `DOT_P` FP32 outputs returning on `l + 5` fr
 | Submodule | Instances | Connections and control |
 |---|---:|---|
 | [blackwell_f16tf32_dot](../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` | `K16` `BF16`/`FP16` 5-stage dot leaves (`dtype = {3'd0, ~fmt[0]}`, `shift = 4'd0`, `II = 1`). |
-| [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` | `K64` `MXFP4` 5-stage dot leaves (`UE8M0` `factor_decode` replicated 2x across four 16-term groups, `II = 1`). |
+| [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `SHARE_FP4 ? 0 : DOT_P` | `K64` `MXFP4` 5-stage dot leaves (`UE8M0` `factor_decode` replicated 2x across four 16-term groups, `II = 1`). |

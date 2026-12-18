@@ -79,6 +79,8 @@ as selection criteria. Never tune the history length to a measured speedup.
 
 Use [two cores](../../../openbpu4/rtl/core/openbpu4_cluster_top.sv), eight lanes, four active warp contexts per core, `DOT_P=2` and 128 KiB shared L2. Keep Main, external memory service, instrumentation and timing fixed. Select `ENABLE_FOLD=1` only for Andante. Both images include native K32, Direct Fetch and Vector.
 
+Use the same [single-read synchronous Tag pipeline](../rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup) in both arms. In Andante the [Scoring and Top-K banks](README.md) reside in the Folded engine. Count the two shared K64 lanes once per core. Distinguish native K64 accepts from live Indexer issues, and report overlap with Main K16/K32 separately from time spent waiting for input or selecting IDs.
+
 Keep the RTL manifest, pipeline stages, port counts, memory latency, read-during-write semantics and backpressure identical across ASIC and FPGA for a given build. Requalify both targets after changes to capacity or service.
 
 Use the [absolute service model](../../../openbpu4/sim/absolute_service.h)

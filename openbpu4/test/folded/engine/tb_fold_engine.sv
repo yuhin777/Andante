@@ -21,7 +21,38 @@ module tb_fold_engine import openbpu4_pkg::*; (
   output logic [4:0] pending
 );
   idx_l2_rd_req_t rd;
+  // Saturate every available native slot, including group start and
+  // the first edge after done. Tag both rows with distinct exact C values.
+  wire owned;
+  wire fire = rst_n && !clear_i && !owned;
+  wire [1:0][31:0] data;
+  logic [4:0] valid_q;
+  logic [4:0][1:0][31:0] expect_q;
+  logic [7:0] sequence_q;
+  cim_beat_t beat;
+  assign beat.a = {{64{4'ha}},{64{4'h2}}};
+  assign beat.b = {64{4'h2}};
+  assign beat.sa = {4{8'd127}};
+  assign beat.sb = {2{8'd127}};
+  // +/-[64,128) + (+/-64) = +/-[128,192).
+  assign beat.c = {{16'hc280,sequence_q,8'd0},{16'h4280,sequence_q,8'd0}};
+  always_ff @(posedge clk) begin
+    if (!rst_n || clear_i) begin
+      valid_q <= '0;
+      sequence_q <= '0;
+    end else begin
+      assert (!group_start || fire);
+      assert (!group_done || owned);
+      if (valid_q[4]) assert (data == expect_q[4]);
+      valid_q <= {valid_q[3:0],fire};
+      if (fire) sequence_q <= sequence_q + 8'd1;
+      expect_q <= {expect_q[3:0],16'hc300,1'b0,sequence_q,7'd0,
+                   16'h4300,1'b0,sequence_q,7'd0};
+    end
+  end
+
   openbpu4_fold_engine dut (
+    .native_i(fire), .native_beat_i(beat), .native_data_o(data), .fp4_owned_o(owned),
     .clk, .rst_n, .clear_i, .start_i, .desc_i,
     .rd_valid_o, .rd_ready_i, .rd_o(rd),
     .rsp_valid_i, .rsp_ready_o, .rsp_i({3'b0, rsp_data, 1'b0}),
@@ -51,7 +82,39 @@ module tb_fold_engine import openbpu4_pkg::*; (
   // current programming beat between the fetcher and the selected bank.
   for (genvar s = 0; s < 4; s++) begin : check_write
     always_ff @(posedge clk) if (rst_n)
-      assert (dut.scorer.g_slice[s].slice.write_i == (q_wr && q_slice == 2'(s)));
+      assert (dut.scorer.g_lane[s/2].unit.g_slice[s%2].slice.write_i == (q_wr && q_slice == 2'(s)));
+  end
+  // A split reads every lane. Copy and live export read one lane.
+  // Each synchronous read and write transfers the complete {rank, ID}.
+  for (genvar b = 0; b < 8; ++b) begin : check_candidate
+    wire selected = dut.selector.bank_index[2:0] == 3'(b);
+    wire rd = dut.selector.read_bank && (dut.selector.split || selected);
+    wire wr = dut.selector.write_bank && selected;
+    wire [9:0] addr = dut.selector.bank_addr;
+    wire [50:0] payload = dut.selector.append ? {rank_value,rank_id} : dut.selector.src_record;
+    wire used = !dut.selector.split || {dut.selector.bank_index[11:3],3'(b)} < dut.selector.n;
+    logic [50:0] records [640];
+    logic [50:0] read_q;
+    logic check_read_q;
+    always_ff @(posedge clk) begin
+      if (!rst_n || clear_i || start_i) begin
+        check_read_q <= 1'b0;
+      end else begin
+        assert (!(rd && wr));
+        assert (dut.selector.g_bank[b].unit.read_i == rd);
+        assert (dut.selector.g_bank[b].unit.write_i == wr);
+        if (rd || wr) assert (dut.selector.g_bank[b].unit.addr_i == addr);
+        if (wr) assert (dut.selector.g_bank[b].unit.data_i == payload);
+        if (check_read_q) assert (dut.selector.bank_data[b] == read_q);
+        // Ignore unused lanes in the last split line. Otherwise keep
+        // checking the previous read through writes and export stalls.
+        if (rd) begin
+          check_read_q <= used;
+          if (used) read_q <= records[addr];
+        end
+        if (wr) records[addr] <= payload;
+      end
+    end
   end
   always_ff @(posedge clk) if (rst_n && !clear_i && rd_valid_o)
     assert (rd.burst_tag == 0);

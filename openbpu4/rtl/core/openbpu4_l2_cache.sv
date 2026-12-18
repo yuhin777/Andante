@@ -1,10 +1,13 @@
-// Cluster L2. One lookup or fanout grant per cycle, independently draining AXI IDs.
+// Single-query cluster L2. The input arbitration and the registered
+// lookup can advance together. Fills and AXI drains progress independently.
 module openbpu4_l2_cache
   import openbpu4_pkg::*;
 #(
   parameter int NUM_CORES = 4,
   parameter int L2_BYTES  = 262144,
-  parameter bit ENABLE_FOLD = 1'b0
+  parameter bit ENABLE_FOLD = 1'b0,
+  // Retain the cluster interface. The prototype always uses one address.
+  parameter bit SHARE_LOOKUPS = 1'b0
 ) (
   input  logic                          clk,
   input  logic                          rst_n,
@@ -82,6 +85,7 @@ module openbpu4_l2_cache
   localparam int Stride = ENABLE_FOLD ? 4 : 3;
   localparam int Ports = NUM_CORES * Stride;
   localparam logic [1:0] SrcL1d = 2'd0, SrcTma = 2'd1, SrcIdx = 2'd2;
+  localparam int Probes = 1;
   localparam int PortW = $clog2(Ports);
   typedef logic [SetW-1:0] set_t;
   typedef logic [CoreW-1:0] core_t;
@@ -102,7 +106,7 @@ module openbpu4_l2_cache
 
   logic [Sets-1:0][3:0] valid_q;
   logic [Sets-1:0][2:0] plru_q;
-  logic [3:0][Ports-1:0][57:SetW] way_tag_rd;
+  logic [3:0][57:SetW] tag_data_q;
   logic [3:0][511:0] way_rdata;
 
   // Separate control from the unreset payload memories. An installed line
@@ -132,7 +136,7 @@ module openbpu4_l2_cache
   logic [15:0][57:0] wr_line_q;
   core_t [15:0] wr_core_q;
   logic [15:0] wr_fold_q;
-  logic grant_fold, retire_fold;
+  logic incoming_fold, retire_fold;
   l1d_l2_wr_req_t write_request;
   (* ram_style = "distributed" *) logic [575:0] wr_payload_mem [0:15];
   logic [575:0] wr_payload_rd;
@@ -150,13 +154,19 @@ module openbpu4_l2_cache
     logic [57:0] line;
   } req_t;
   req_t requests [Ports];
-  set_t [Ports-1:0] port_idx;
-  req_t grant;
-  port_t arb_rr_q, grant_port;
-  logic [Ports-1:0] eligible, has_miss;
-  logic [Ports-1:0][3:0] hit_vec;
-  id_t [Ports-1:0] match_id;
-  logic enabled, accept, wr_accept, read_hit, alloc, join_miss;
+  set_t [Probes-1:0] probe_set;
+  logic [Probes-1:0][3:0] probe_valid;
+  req_t incoming, grant;
+  port_t read_rr_q, write_rr_q, picked, read_pick, write_pick;
+  logic [Ports-1:0] readers, writers;
+  req_t writer_req;
+  logic prefer_write_q, pick_writer, collision;
+  logic [3:0] hit;
+  logic pending_q, hazard, has_miss, can_join, can_write;
+  logic enabled, attempt, issue, accept, wr_accept, read_hit, alloc, join_miss;
+  logic [511:0] cache_data_q;
+  logic [63:0] cache_mask_q;
+  id_t match_id;
   logic [1:0] way;
   set_t index;
 
@@ -227,8 +237,8 @@ module openbpu4_l2_cache
   assign fill_set = set_t'(miss_q[fill_id].line);
   assign fill_rdata = returned_data[fill_id];
 
-  // Evaluate eligibility before arbitration. A blocked write, a full
-  // destination or an exhausted miss table must not stall unrelated ports.
+  // Ready transfers ownership to the registered slot. No live input
+  // is needed for the older operation on the replacement edge.
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_ports
     localparam int Base = Stride*c;
     assign requests[Base] = {tma_rd_req_valid[c], 1'b0, SrcTma, tma_rd_req[c].burst_tag,
@@ -237,13 +247,13 @@ module openbpu4_l2_cache
                                core_t'(c), l1d_rd_req[c].line_addr};
     assign requests[Base+2] = {l1d_wr_req_valid[c], 1'b1, SrcL1d, 3'd0,
                                core_t'(c), l1d_wr_req[c].line_addr};
-    assign tma_rd_req_ready[c] = accept && grant_port == port_t'(Base);
-    assign l1d_rd_req_ready[c] = accept && grant_port == port_t'(Base+1);
-    assign l1d_wr_req_ready[c] = accept && grant_port == port_t'(Base+2);
+    assign tma_rd_req_ready[c] = issue && picked == port_t'(Base);
+    assign l1d_rd_req_ready[c] = issue && picked == port_t'(Base+1);
+    assign l1d_wr_req_ready[c] = issue && picked == port_t'(Base+2);
     if (ENABLE_FOLD) begin : gen_idx_port
       // Inputs drain before export. One lookup position serves both phases.
       wire writer = fold_wr_valid[c];
-      wire win = accept && grant_port == port_t'(Base+3);
+      wire win = issue && picked == port_t'(Base+3);
       assign requests[Base+3] = {idx_rd_req_valid[c] || writer, writer, SrcIdx,
                                  idx_rd_req[c].burst_tag, core_t'(c),
                                  writer ? fold_wr_req[c].line_addr : idx_rd_req[c].line_addr};
@@ -254,62 +264,151 @@ module openbpu4_l2_cache
       assign fold_wr_ready[c] = 1'b0;
     end
   end
-  for (genvar p = 0; p < Ports; p++) begin : gen_index
-    assign port_idx[p] = set_t'(requests[p].line);
+  for (genvar p = 0; p < Ports; p++) begin : gen_offer
+    assign readers[p] = requests[p].present && !requests[p].write;
+    assign writers[p] = requests[p].present && requests[p].write;
   end
 
-  always_comb begin
-    for (int p = 0; p < Ports; p++) begin
-      logic hazard;
-      set_t idx;
-      core_t core;
-      idx = port_idx[p];
-      core = requests[p].core;
-      hazard = 1'b0;
-      has_miss[p] = 1'b0;
-      match_id[p] = '0;
-      for (int w = 0; w < 4; w++) begin
-        hit_vec[p][w] = valid_q[idx][w] && way_tag_rd[w][p] == requests[p].line[57:SetW];
-      end
-      for (int i = 0; i < 16; i++) begin
-        if (wr_live_q[i] && wr_line_q[i] == requests[p].line) hazard = 1'b1;
-        if (live_q[i] && miss_q[i].line == requests[p].line) begin
-          has_miss[p] = 1'b1;
-          match_id[p] = id_t'(i);
-        end
-      end
-      eligible[p] = requests[p].present && !hazard;
-      if (requests[p].write) begin
-        eligible[p] &= !has_miss[p] && !(&wr_live_q);
-      end else if (|hit_vec[p]) begin
-        eligible[p] &= has_space(requests[p].dest, core);
-      end else if (has_miss[p]) begin
-        eligible[p] &= !returned_q[match_id[p]] && !secondary_q[match_id[p]][core];
-      end else begin
-        eligible[p] &= !(&live_q);
-      end
-    end
-  end
-
-  always_comb begin
-    grant_port = '0;
+  // A denied request retains its priority within its own class. Reads
+  // can still run when every write ID is in use or a line is outstanding.
+  function automatic port_t first_port(input logic [Ports-1:0] mask, input port_t start);
+    port_t result;
+    result = '0;
     for (int i = Ports - 1; i >= 0; i--) begin
       int p;
-      p = int'(arb_rr_q) + i;
+      p = int'(start) + i;
       if (p >= Ports) p = p - Ports;
-      if (eligible[p]) grant_port = port_t'(p);
+      if (mask[p]) result = port_t'(p);
     end
-    grant = requests[grant_port];
-    index = set_t'(grant.line);
+    return result;
+  endfunction
+  assign read_pick = first_port(readers, read_rr_q);
+  assign write_pick = first_port(writers, write_rr_q);
+  assign writer_req = requests[write_pick];
+
+  always_comb begin
+    can_write = !(&wr_live_q);
+    for (int m = 0; m < 16; m++) begin
+      if ((wr_live_q[m] && wr_line_q[m] == writer_req.line) ||
+          (live_q[m] && miss_q[m].line == writer_req.line)) can_write = 1'b0;
+    end
+  end
+
+  // Reserve the write ID on admission. A matching retiring read may
+  // create a miss on this edge. Leave the slot empty once, then check
+  // the updated table. A stream of hot reads cannot take that turn.
+  assign pick_writer = (|writers) && can_write && (prefer_write_q || !(|readers));
+  assign collision = pick_writer && pending_q && !grant.write && grant.line == writer_req.line;
+  assign picked = pick_writer ? write_pick : read_pick;
+  assign incoming = requests[picked];
+  // Once a writer has priority, a younger read cannot allocate to
+  // its line again while the older miss or write drains. Never skip
+  // over the selected reader or advance its cursor on such a stall.
+  wire wait_for_write = prefer_write_q && (|writers) && requests[read_pick].line == writer_req.line;
+  assign attempt = enabled && (!pending_q || accept) &&
+                   (pick_writer || ((|readers) && !wait_for_write));
+  assign issue = attempt && !collision;
+  assign wr_accept = issue && incoming.write;
+  assign incoming_fold = ENABLE_FOLD && incoming.dest.src == SrcIdx;
+  assign write_request = incoming_fold ? fold_wr_req[incoming.core] : l1d_wr_req[incoming.core];
+
+  // The FIFO owns externally visible writes immediately, even on abort.
+  // This copy is exclusively for the following cache update. A fill can
+  // occupy the bank for several cycles, so keep the entire masked payload.
+  always_ff @(posedge clk) begin
+    if (!enabled) begin
+      pending_q <= 1'b0;
+    end else if (!pending_q || accept) begin
+      pending_q <= issue;
+    end
+    if (issue) grant <= incoming;
+    if (wr_accept) begin
+      cache_data_q <= write_request.wdata;
+      cache_mask_q <= write_request.wstrb;
+    end
+  end
+
+  // One synchronous row holds the four tags. The enabled read captures
+  // the new owner's set on the same edge that the owner enters the slot.
+  logic tag_re, tag_we_any, tag_deferred_q;
+  logic [3:0] tag_write, tag_mask, tag_saved_mask_q, tag_patch_q, tag_patch_hit_q;
+  logic [57:0] tag_saved_line_q, tag_update_line;
+  logic [3:0][57:SetW] tag_wdata;
+  set_t tag_addr;
+  assign index = set_t'(grant.line);
+  assign probe_set[0] = index;
+  assign probe_valid[0] = valid_q[index];
+  assign tag_re = issue;
+  assign tag_we_any = enabled && !issue && (tag_deferred_q || install);
+  assign tag_update_line = tag_deferred_q ? tag_saved_line_q : miss_q[fill_id].line;
+  assign tag_addr = issue ? set_t'(incoming.line) : set_t'(tag_update_line);
+  assign tag_mask = tag_deferred_q ? tag_saved_mask_q : tag_write;
+  assign tag_wdata = {4{tag_update_line[57:SetW]}};
+
+  // A fill can overlap admission only into an empty slot. Its tag is
+  // immediately visible through this entry. With an occupied slot, the
+  // next fill prevents admission and gives the port to the older update.
+  // Abort freezes the cache image, including this entry, until clear.
+  always_ff @(posedge clk) begin
+    if (!rst_n || launch_clear_i) begin
+      tag_deferred_q <= 1'b0;
+    end else if (enabled) begin
+      if (issue) tag_deferred_q <= tag_deferred_q || install;
+      else tag_deferred_q <= tag_deferred_q && install;
+    end
+    if (install) begin
+      tag_saved_line_q <= miss_q[fill_id].line;
+      tag_saved_mask_q <= tag_write;
+    end
+  end
+
+  // A disabled read retains the previous row. Track the most recent
+  // write to each way of that row while the owner waits. A newer buffered
+  // installation supersedes both the held row and these comparisons.
+  for (genvar w = 0; w < 4; w++) begin : gen_compare
+    wire update = tag_mask[w] && set_t'(tag_update_line) == index;
+    wire same_tag = tag_update_line[57:SetW] == grant.line[57:SetW];
+    wire row_hit = tag_patch_q[w] ? tag_patch_hit_q[w] :
+                   tag_data_q[w] == grant.line[57:SetW];
+    assign hit[w] = probe_valid[0][w] &&
+                    (tag_deferred_q && update ? same_tag : row_hit);
+    always_ff @(posedge clk) begin
+      if (!enabled || issue) begin
+        tag_patch_q[w] <= 1'b0;
+      end else if (tag_we_any && update) begin
+        tag_patch_q[w] <= 1'b1;
+        tag_patch_hit_q[w] <= same_tag;
+      end
+    end
+  end
+
+  always_comb begin
+    hazard = 1'b0;
+    has_miss = 1'b0;
+    match_id = '0;
+    for (int m = 0; m < 16; m++) begin
+      if (wr_live_q[m] && wr_line_q[m] == grant.line) hazard = 1'b1;
+      if (live_q[m] && miss_q[m].line == grant.line) begin
+        has_miss = 1'b1;
+        match_id = id_t'(m);
+      end
+    end
+    can_join = !returned_q[match_id] && !secondary_q[match_id][grant.core];
     way = victim(valid_q[index], plru_q[index]);
     for (int w = 0; w < 4; w++) begin
-      if (hit_vec[grant_port][w]) way = 2'(w);
+      if (hit[w]) way = 2'(w);
     end
-    accept = enabled && !fill && eligible[grant_port] && grant.present;
-    wr_accept = accept && grant.write;
-    read_hit = accept && !grant.write && |hit_vec[grant_port];
-    alloc = accept && !grant.write && !read_hit && !has_miss[grant_port];
-    join_miss = accept && !grant.write && !read_hit && has_miss[grant_port];
+    accept = pending_q && enabled && !fill;
+    // A resident write has already claimed an ID. Its own write-table
+    // entry cannot block the cache update. A younger read waits for B.
+    if (!grant.write) begin
+      accept &= !hazard;
+      if (|hit) accept &= has_space(grant.dest, grant.core);
+      else accept &= has_miss ? can_join : !(&live_q);
+    end
+    read_hit = accept && !grant.write && (|hit);
+    alloc = accept && !grant.write && !read_hit && !has_miss;
+    join_miss = accept && !grant.write && !read_hit && has_miss;
   end
 
   // Every reply is enqueued once. A stopped consumer can only pin its
@@ -403,41 +502,39 @@ module openbpu4_l2_cache
     end
   end
 
-  // Select once for both the cache hit update and the write-through FIFO.
-  assign grant_fold = ENABLE_FOLD && grant.dest.src == SrcIdx;
   assign retire_fold = ENABLE_FOLD && wr_fold_q[m_axi_bid];
-  assign write_request = grant_fold ? fold_wr_req[grant.core] : l1d_wr_req[grant.core];
+
+  // This array has a single address and four independent way enables.
+  // Only validity is reset. No data initialization or payload reset.
+  (* ram_style = "block" *) logic [3:0][57:SetW] tag_mem [0:Sets-1];
+  always_ff @(posedge clk) begin
+    if (tag_re) tag_data_q <= tag_mem[tag_addr];
+    if (tag_we_any) begin
+      for (int w = 0; w < 4; w++) begin
+        if (tag_mask[w]) tag_mem[tag_addr][w] <= tag_wdata[w];
+      end
+    end
+  end
 
   for (genvar w = 0; w < 4; w++) begin : gen_way
-    (* ram_style = "distributed" *) logic [57:SetW] tag_mem [0:Sets-1];
     (* ram_style = "block" *) logic [511:0] data_mem [0:Sets-1];
-    logic [Ports-1:0][57:SetW] tag_rd;
     logic [511:0] data_rdata_q;
     logic tag_we, way_install, way_wr_hit, data_re, data_we;
     set_t data_addr;
     logic [511:0] data_wdata;
     logic [63:0] data_wstrb;
 
-    always_comb begin
-      for (int p = 0; p < Ports; p++) begin
-        tag_rd[p] = tag_mem[port_idx[p]];
-      end
-    end
-    assign way_tag_rd[w] = tag_rd;
+    assign tag_we = install && (miss_q[fill_id].way == 2'(w));
+    assign tag_write[w] = tag_we;
     assign way_rdata[w] = data_rdata_q;
 
-    assign tag_we = install && (miss_q[fill_id].way == 2'(w));
-    always_ff @(posedge clk) begin
-      if (tag_we) tag_mem[fill_set] <= miss_q[fill_id].line[57:SetW];
-    end
-
     assign way_install = install && (miss_q[fill_id].way == 2'(w));
-    assign way_wr_hit = wr_accept && hit_vec[grant_port][w];
-    assign data_re = read_hit && hit_vec[grant_port][w];
+    assign way_wr_hit = accept && grant.write && hit[w];
+    assign data_re = read_hit && hit[w];
     assign data_we = way_install || way_wr_hit;
     assign data_addr = fill_payload ? fill_set : index;
-    assign data_wdata = fill_payload ? fill_rdata : write_request.wdata;
-    assign data_wstrb = fill_payload ? 64'hFFFF_FFFF_FFFF_FFFF : write_request.wstrb;
+    assign data_wdata = fill_payload ? fill_rdata : cache_data_q;
+    assign data_wstrb = fill_payload ? 64'hFFFF_FFFF_FFFF_FFFF : cache_mask_q;
 
 `ifndef SYNTHESIS
     always_ff @(posedge clk) if (rst_n) begin
@@ -462,7 +559,9 @@ module openbpu4_l2_cache
     if (!rst_n || launch_clear_i) begin
       valid_q <= '0;
       plru_q <= '0;
-      arb_rr_q <= '0;
+      read_rr_q <= '0;
+      write_rr_q <= '0;
+      prefer_write_q <= 1'b0;
       fill_rr_q <= '0;
       l2_hit_cnt_o <= '0;
       l2_miss_cnt_o <= '0;
@@ -470,7 +569,13 @@ module openbpu4_l2_cache
       l2_l1d_hit_cnt_o <= '0;
     end else begin
       if (fill) fill_rr_q <= fill_id + 4'd1;
-      if (accept) arb_rr_q <= grant_port == port_t'(Ports-1) ? '0 : grant_port + 1'b1;
+      if (issue) begin
+        prefer_write_q <= !incoming.write;
+        if (incoming.write)
+          write_rr_q <= picked == port_t'(Ports-1) ? '0 : picked + 1'b1;
+        else
+          read_rr_q <= picked == port_t'(Ports-1) ? '0 : picked + 1'b1;
+      end
       if (install) begin
         valid_q[set_t'(miss_q[fill_id].line)][miss_q[fill_id].way] <= 1'b1;
         plru_q[set_t'(miss_q[fill_id].line)] <=
@@ -576,8 +681,8 @@ module openbpu4_l2_cache
           miss_q[free_id].primary <= grant.dest;
         end
         if (join_miss) begin
-          secondary_q[match_id[grant_port]][grant.core] <= 1'b1;
-          miss_q[match_id[grant_port]].secondary[grant.core] <= grant.dest;
+          secondary_q[match_id][grant.core] <= 1'b1;
+          miss_q[match_id].secondary[grant.core] <= grant.dest;
         end
         if (m_axi_rvalid) begin
           returned_q[m_axi_rid] <= 1'b1;
@@ -635,9 +740,9 @@ module openbpu4_l2_cache
       next_q <= '0;
     end else begin
       if (wr_accept) begin
-        wr_line_q[free_wr] <= grant.line;
-        wr_core_q[free_wr] <= grant.core;
-        wr_fold_q[free_wr] <= grant_fold;
+        wr_line_q[free_wr] <= incoming.line;
+        wr_core_q[free_wr] <= incoming.core;
+        wr_fold_q[free_wr] <= incoming_fold;
         wr_live_q[free_wr] <= 1'b1;
         aw_sent_q[free_wr] <= 1'b0;
         w_sent_q[free_wr] <= 1'b0;
@@ -650,7 +755,7 @@ module openbpu4_l2_cache
       queued_q <= queued_q + 5'(wr_accept) - 5'(pop);
       if (m_axi_bvalid) wr_live_q[m_axi_bid] <= 1'b0;
       for (int c = 0; c < NUM_CORES; c++) begin
-        wr_pending_q[c] <= wr_pending_q[c] + 5'(wr_accept && !grant_fold && grant.core == core_t'(c))
+        wr_pending_q[c] <= wr_pending_q[c] + 5'(wr_accept && !incoming_fold && incoming.core == core_t'(c))
                            - 5'(m_axi_bvalid && !retire_fold && wr_core_q[m_axi_bid] == core_t'(c));
       end
     end
@@ -659,9 +764,10 @@ module openbpu4_l2_cache
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_drain
     assign fold_wr_retire[c] = enabled && m_axi_bvalid && !write_err && retire_fold &&
                                wr_core_q[m_axi_bid] == core_t'(c);
-    assign l2_core_wr_drained_o[c] = wr_pending_q[c] == 0;
+    wire updating = pending_q && grant.write && grant.dest.src == SrcL1d && grant.core == core_t'(c);
+    assign l2_core_wr_drained_o[c] = wr_pending_q[c] == 0 && !updating;
   end
-  assign l2_drained_o = !(|live_q) && !(|wr_live_q) && !ar_held_q && queued_q == 0 &&
+  assign l2_drained_o = !pending_q && !(|live_q) && !(|wr_live_q) && !ar_held_q && queued_q == 0 &&
                         !(|tma_q) && !(|l1d_q) && !(|idx_q) && (&l2_core_wr_drained_o);
   assign read_err = m_axi_rvalid && m_axi_rresp != 2'b00;
   assign write_err = m_axi_bvalid && m_axi_bresp != 2'b00;
@@ -671,6 +777,12 @@ module openbpu4_l2_cache
                                       : {wr_line_q[m_axi_bid], 6'b0};
 
 `ifndef SYNTHESIS
+  assert property (@(posedge clk) disable iff (!enabled)
+      pending_q && !accept |=> pending_q && $stable(grant));
+  assert property (@(posedge clk) disable iff (!enabled)
+      pending_q && grant.write && !accept |=> $stable({cache_data_q, cache_mask_q}));
+  assert property (@(posedge clk) disable iff (!enabled)
+      issue |=> pending_q && grant == $past(incoming));
   initial assert ($bits(dest_t) == 5 && Ports == (ENABLE_FOLD ? 4 : 3) * NUM_CORES);
   for (genvar c = 0; c < NUM_CORES; c++) begin : gen_idx_checks
     assert property (@(posedge clk) disable iff (!enabled)
@@ -692,11 +804,20 @@ module openbpu4_l2_cache
       launch_clear_i |=> valid_q == '0 && l2_hit_cnt_o == 0 && l2_miss_cnt_o == 0);
   always_ff @(posedge clk) begin
     if (rst_n) begin
-      if (accept) assert ($onehot0(hit_vec[grant_port]));
+      assert (!(tag_re && tag_we_any));
+      assert (!(issue && install && tag_deferred_q));
+      if (tag_deferred_q && !pending_q) assert (!(|(live_q & returned_q)));
+      if (tag_we_any) assert ($onehot(tag_mask));
+      if (!enabled) assert (!tag_re && !tag_we_any);
+      if (pending_q) assert (grant.present);
+      if (accept) assert (!fill && $onehot0(hit));
+      if (issue) assert ((!pending_q || accept) && incoming.present);
+      if (wr_accept) assert (can_write && wr_payload_we);
+      if (alloc && wr_accept) assert (grant.line != incoming.line);
       if (m_axi_rvalid) assert (live_q[m_axi_rid] && ar_sent_q[m_axi_rid] &&
                                !returned_q[m_axi_rid] && m_axi_rlast);
       if (m_axi_bvalid) assert (wr_live_q[m_axi_bid] && aw_sent_q[m_axi_bid] && w_sent_q[m_axi_bid]);
-      if (abort_i) assert (!accept && !fill && !(|l1d_rd_rsp_valid) && !(|tma_rd_rsp_valid) &&
+      if (abort_i) assert (!issue && !accept && !fill && !(|l1d_rd_rsp_valid) && !(|tma_rd_rsp_valid) &&
                            !(|idx_rd_rsp_valid) && !(|idx_rd_req_ready));
       if (launch_clear_i) assert (l2_drained_o && !abort_i);
       for (int c = 0; c < NUM_CORES; c++) begin
@@ -708,8 +829,14 @@ module openbpu4_l2_cache
         assert (pending == wr_pending_q[c]);
         if (ENABLE_FOLD) assert (!(idx_rd_req_valid[c] && fold_wr_valid[c]));
       end
-      // The only way to create a duplicate is to admit a conflicting line.
-      if (alloc || wr_accept) begin
+      // Check the retiring read and the incoming write independently.
+      if (wr_accept) begin
+        for (int i = 0; i < 16; i++) begin
+          assert (!live_q[i] || miss_q[i].line != incoming.line);
+          assert (!wr_live_q[i] || wr_line_q[i] != incoming.line);
+        end
+      end
+      if (alloc) begin
         for (int i = 0; i < 16; i++) begin
           assert (!live_q[i] || miss_q[i].line != grant.line);
           assert (!wr_live_q[i] || wr_line_q[i] != grant.line);

@@ -16,7 +16,7 @@ def ports(words, width, dual):
     if dual:
         yield "wa", aw
     yield "wd", width
-    yield "mask", (width + 7) // 8
+    yield "mask", 4 if (words, width) == (512, 196) else (width + 7) // 8
     yield "rd", width
 
 

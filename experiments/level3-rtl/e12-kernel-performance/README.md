@@ -20,6 +20,8 @@ Both set `ATTENTION_ONLY=1`. Use [the workload contract](../../../doc/openbpu4/w
 and its linked image audit before adding a kernel. Regenerate earlier
 images containing scalar integer products before using this profile.
 
+Both use [one synchronous Tag lookup](../../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) per admission. The [activity checker](report.py) expects 153 Native or 185 Andante bank records for this profile. These include 42 records for the register files, L1D tags and L2 return and write payloads implemented in logic. The [ASIC profile](../../../openbpu4/asic/README.md) binds 111 or 143 SRAMs. Keep these counts separate. Each directory write changes one 49-bit way. Scoring reads four Q banks per live D128 dot. A radix split reads eight full 51-bit records, while copy and live export each read one.
+
 Start with the 24 Ki two-batch CSA diagnostic for schedule and score
 controls. Use the 14 Ki BF16 diagnostic for the alternate layout. The
 [device kernels](../../../openbpu4/kernels/README.md) and

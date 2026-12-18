@@ -2,6 +2,10 @@
 // start. L2 owns external drain after clear, including outstanding writes.
 module openbpu4_fold_engine import openbpu4_pkg::*; (
   input  logic clk, rst_n, clear_i, start_i,
+  input  logic native_i,
+  input  cim_beat_t native_beat_i,
+  output logic [1:0][31:0] native_data_o,
+  output logic fp4_owned_o,
   input  logic [511:0] desc_i,
   output logic busy_o,
   output logic rd_valid_o,
@@ -61,6 +65,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   );
 
   openbpu4_fold_score scorer (
+    .native_i, .native_beat_i, .native_data_o, .scan_i(fp4_owned_o),
     .clk, .rst_n, .clear_i,
     .q_wr_i(q_wr), .q_addr_i(q_addr), .q_slice_i(q_slice), .q_data_i(q_data),
     .scale_wr_i(scale_wr), .weight_wr_i(weight_wr),
@@ -75,6 +80,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   logic word_valid, word_last, word_ready;
   logic [31:0] word_data;
   openbpu4_fold_select selector (
+    .fp4_owned_o,
     .clk, .rst_n, .clear_i, .start_i,
     .k2048_i(desc_i[224]), .two_rows_i(desc_i[227]), .empty_i(max_bound == 0),
     .more_i(group_q < groups_q), .slot_ready_i(slot_ready),

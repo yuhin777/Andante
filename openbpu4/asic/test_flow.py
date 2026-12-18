@@ -52,16 +52,49 @@ class Flow(unittest.TestCase):
 
     def test_profiles(self):
         native, folded = [flow.profile("cluster", a) for a in flow.ARMS]
-        self.assertEqual(sum(native["banks"].values()), 110)
-        self.assertEqual(sum(folded["banks"].values()), 142)
+        self.assertEqual(sum(native["banks"].values()), 111)
+        self.assertEqual(sum(folded["banks"].values()), 143)
+        for build in (native, folded):
+            self.assertEqual(build["banks"]["l2tag"], 1)
+            self.assertEqual(build["banks"]["l2"], 4)
         self.assertEqual(dict(native["parameters"], ENABLE_FOLD=1), folded["parameters"])
         self.assertEqual(set(folded["banks"]), set(memory.specs()))
+        self.assertEqual(folded["banks"], {role: n if role in native["banks"] else 2*n
+                                           for role, n, *_ in flow.shapes()})
         for d in native, folded:
             script = flow.mapping(dict(d, sources=["top.sv"]))
             self.assertIn("-G ATTENTION_ONLY=1", script)
             self.assertIn("abc -fast", script)
+        for arm in flow.ARMS:
+            params = flow.profile("l2", arm)["parameters"]
+            self.assertEqual(params["NUM_CORES"], 2)
+            self.assertEqual(params["SHARE_LOOKUPS"], 1)
+            self.assertEqual(params["ENABLE_FOLD"], flow.ARMS[arm])
         with self.assertRaises(ValueError):
             flow.profile("slice", "native")
+        with self.assertRaises(ValueError):
+            flow.profile("tensor", "shared")
+        for arm, share in flow.ARMS.items():
+            profile = flow.profile("tensor", arm)
+            self.assertEqual(profile["parameters"]["SHARE_FP4"], share)
+            self.assertEqual(profile["banks"], {"tmem": 16})
+        for target, name, count in (("slice", "cim_d32", 1), ("k64", "cim_k64", 2)):
+            profile = flow.profile(target, "andante")
+            self.assertEqual(profile["top"], "openbpu4_" + name)
+            self.assertEqual(profile["banks"], {"query": count})
+
+    def test_private_banks(self):
+        banks = flow.profile("engine", "andante")["banks"]
+        specs = memory.specs()
+        self.assertEqual(sum(banks.values()), 16)
+        self.assertEqual(specs["masks"]["ports"], "1R1W")
+        self.assertEqual(banks["candidate"], 8)
+        spec = specs["candidate"]
+        self.assertEqual((spec["words"], spec["width"], spec["ports"], spec["mask_bits"]),
+                         (640, 51, "1RW", 0))
+        self.assertEqual((spec["mat_rows"], spec["mat_cols"]), (128, 51))
+        bits = sum(n * specs[k]["words"] * specs[k]["width"] for k, n in banks.items())
+        self.assertEqual(bits, 44672 * 8)
 
     def test_constraints(self):
         lines = (flow.HERE / "constraints.tcl").read_text().splitlines()
@@ -104,19 +137,107 @@ class Flow(unittest.TestCase):
                 changes[path.stem] = flow.overlay(path)
         self.assertEqual(set(changes), set(flow.SOURCES))
         score = changes["openbpu4_fold_score"]
-        self.assertIn("if (load_key_i) key_q <= key_i;", score)
-        self.assertIn("quad_q[i] <=", score)
-        self.assertIn(".re(!write_i && read_i)", score)
-        self.assertNotIn("rows[addr_i]", score)
+        self.assertIn(".re(!meta_wr && live_o)", score)
+        self.assertIn("ks_q <= key_scale_q;", score)
+        self.assertIn("high_qs_q <= {high_qs_q[3:0],meta_q[31:16]};", score)
+        self.assertIn("high_ks_q <= key_scale_q[31:16];", score)
+        self.assertNotIn("metadata[", score)
+        cim = changes["openbpu4_cim_d32"]
+        self.assertIn(".WORDS(128), .WIDTH(128)) query_ram", cim)
+        self.assertIn("if (load_key_i) key_q <= key_i;", cim)
+        self.assertIn("quad_q[i] <=", cim)
+        self.assertIn(".re(!write_i && read_i)", cim)
+        self.assertNotIn("rows[addr_i]", cim)
+        selector = changes["openbpu4_fold_select"]
+        self.assertIn("assign fp4_owned_o = state_q == APPEND;", selector)
+        self.assertIn("openbpu4_cim_topk_bank unit", selector)
+        self.assertNotIn(".WORDS(640)", selector)
+        self.assertIn(".we(split_valid_q[0]), .wa(split_addr_q), .wd({high, low})", selector)
+        self.assertNotIn("masks[split_addr_q]", selector)
+        topk = changes["openbpu4_cim_topk_bank"]
+        self.assertIn(".WORDS(640), .WIDTH(51)) ram", topk)
+        self.assertIn(".re(!write_i && read_i), .ra(addr_i), .rd(data_o)", topk)
+        self.assertIn(".we(write_i), .wa(addr_i), .wd(data_i)", topk)
+        self.assertNotIn("records[addr_i]", topk)
+        self.assertIn("rank = data_o[50:19]", topk)
+        self.assertIn("high_o = active && rank[bit_i]", topk)
+        self.assertIn("low_o = active && !rank[bit_i]", topk)
         for level in ("l1d", "l2"):
             bank = changes[f"openbpu4_{level}_cache"]
             self.assertIn(".ra(data_addr)", bank)
             self.assertIn(".wa(data_addr)", bank)
-        original = folder / "folded/openbpu4_fold_score.sv"
+        l2 = changes["openbpu4_l2_cache"]
+        self.assertIn(".WORDS(Sets), .WIDTH(196)) tags", l2)
+        self.assertIn(".re(tag_re), .we(tag_we_any), .ra(tag_addr), .wa(tag_addr)", l2)
+        self.assertIn(".wd(tag_wdata), .mask(tag_mask), .rd(tag_data_q)", l2)
+        self.assertNotIn("tag_mem[", l2)
+        original = folder / "core/openbpu4_l2_cache.sv"
         modified = self.folder / original.name
-        modified.write_text(original.read_text().replace("if (write_i) rows", "if (!write_i) rows"))
-        with self.assertRaisesRegex(ValueError, "SRAM contract"):
+        modified.write_text(original.read_text().replace("if (tag_mask[w])", "if (!tag_mask[w])"))
+        with self.assertRaisesRegex(ValueError, "Changed synchronous Tag contract"):
             flow.overlay(modified)
+        for name, before, after in (("cim_d32", "if (write_i) rows", "if (!write_i) rows"),
+                                    ("cim_topk_bank", "if (read_i) data_o", "if (!read_i) data_o"),
+                                    ("fold_select", "{high, low}", "{low, high}")):
+            original = folder / f"folded/openbpu4_{name}.sv"
+            modified = self.folder / original.name
+            modified.write_text(original.read_text().replace(before, after))
+            with self.assertRaisesRegex(ValueError, "SRAM contract"):
+                flow.overlay(modified)
+
+    def test_cluster_macro_paths_and_prices(self):
+        # Mimic read_slang's unique per-instance hierarchy for the three bank types.
+        # Other banks only need a unique name for the inventory check.
+        def location(role, i):
+            if role == "l2tag":
+                return "u_l2_cache", "tags"
+            if role in ("candidate", "query"):
+                core = i // (8 if role == "candidate" else 4)
+                engine = (f"gen_core[{core}].core", "u_async_subsystem_top", "gen_fold.engine")
+                if role == "candidate":
+                    return (*engine, "selector", f"g_bank[{i%8}].unit", "ram")
+                return (*engine, "scorer", f"g_lane[{i//2%2}].unit", f"g_slice[{i%2}].slice", "query_ram")
+            return (f"{role}_{i}",)
+
+        model = self.catalog()
+        for role, weight in (("l2tag", 2), ("query", 3), ("candidate", 5)):
+            model["costs"][role]["nominal"]["area_um2"] = weight
+        for arm, bits in (("native", 4032512), ("andante", 4747264)):
+            profile = dict(flow.profile("cluster", arm), case="nominal", period_ps=3333)
+            counts = dict(iram=2, smem=64, tmem=32, l1d=8, l2=4, l2tag=1)
+            if arm == "andante":
+                counts.update(query=8, metadata=2, key=4, candidate=16, masks=2)
+            top = profile["top"]
+            modules = {top: dict(area=1, num_cells_by_type={"DFF": 1})}
+            leaves = {"DFF": 1}
+            expected = []
+            for role, count in counts.items():
+                leaf = "OB4RAM_" + role
+                leaves[leaf] = count
+                for i in range(count):
+                    parts = location(role, i)
+                    parent = path = top
+                    for j, part in enumerate(parts):
+                        path += "." + part
+                        kind = "ob4_logical_bank" if j == len(parts)-1 else "scope"
+                        child = kind + "$" + path
+                        modules[parent]["num_cells_by_type"][child] = 1
+                        modules.setdefault(child, dict(num_cells_by_type={}))
+                        parent = child
+                    modules[parent]["num_cells_by_type"][leaf] = 1
+                    expected.append("{" + "/".join(parts) + "/g_" + role + ".u_mem}")
+            design = dict(area=1, num_cells=sum(leaves.values()), num_cells_by_type=leaves)
+            with patch.object(flow, "OUT", self.folder), patch("flow.shutil.copyfile"), \
+                    patch.object(Path, "read_text", return_value=json.dumps(model)):
+                result = flow.summarize(dict(design=design, modules=modules), {"area_um2": {"DFF": 1}}, profile)
+            self.assertEqual(result["banks"], counts)
+            self.assertEqual(result["logical_bits"], bits)
+            self.assertEqual(result["bank_um2"], 110 + 2 + (8*3 + 16*5 + 8 if arm == "andante" else 0))
+            self.assertEqual(result["bank_leakage_uw"], sum(counts.values()))
+            paths = (self.folder / "banks.tcl").read_text()
+            self.assertEqual(paths.count(".u_mem}"), len(expected))
+            for path in expected:
+                self.assertIn(path, paths)
 
     def test_liberty(self):
         flow.declarations(self.folder)
@@ -128,6 +249,13 @@ class Flow(unittest.TestCase):
         self.assertIn('capacitive_load_unit (1, ff)', view)
         for role in names:
             self.assertIn("OB4RAM_" + role, (self.folder / "macros.v").read_text())
+        ports = (self.folder / "ports.svh").read_text()
+        self.assertIn("WORDS == 512 && WIDTH == 196) begin : g_l2tag", ports)
+        self.assertEqual(dict(flow.ports(512, 196, False)),
+                         dict(clk=1, re=1, we=1, addr=9, wd=196, mask=4, rd=196))
+        self.assertIn("WORDS == 128 && WIDTH == 128) begin : g_query", ports)
+        self.assertEqual(ports.count("WORDS == 640"), 1)
+        self.assertIn("WORDS == 640 && WIDTH == 51) begin : g_candidate", ports)
         self.assertEqual(view.count("hold_rising"), view.count("setup_rising"))
 
     def test_bank_energy(self):
@@ -142,6 +270,47 @@ class Flow(unittest.TestCase):
             memory.energy_pj(m, price, accesses, 1, 2000)
         with self.assertRaises(ValueError):
             memory.energy_pj(m, price, dict(accesses, written_bits=64), 2, 2000)
+
+    def test_tag_mask(self):
+        spec = memory.specs()["l2tag"]
+        self.assertEqual((spec["words"], spec["width"], spec["mask_bits"], spec["ports"]),
+                         (512, 196, 49, "1RW"))
+        price = dict(role="l2tag", read_pj=2, write_fixed_pj=1, write_per_bit_pj=0.25, leakage_uw=5)
+        events = dict(reads=1, writes=1, concurrent_rw=0, written_bits=49, same_row_rw=0,
+                      max_reads_per_tick=1, max_writes_per_tick=1)
+        self.assertEqual(memory.energy_pj(spec, price, events, 2, 2000), dict(read=2, write=13.25, standby=0.02))
+        for bad in (0, 48, 98, 196):
+            with self.assertRaises(ValueError):
+                memory.energy_pj(spec, price, dict(events, written_bits=bad), 2, 2000)
+
+    @staticmethod
+    def catalog():
+        specs = memory.specs()
+        cases = ("low", "nominal", "high")
+        prices = {}
+        for name, s in specs.items():
+            rows = s["mat_rows"]
+            installed = (s["words"] + rows - 1) // rows * rows * s["width"]
+            prices[name] = {case: dict(words=s["words"], width=s["width"], installed_bits=installed,
+                                       read_ps=2, write_ps=3, read_pj=1,
+                                       write_pj=1, area_um2=1, leakage_uw=1) for case in cases}
+        return dict(mode="bank-model", commit=memory.MODEL, adapter=memory.ADAPTER,
+                    specs=specs, costs=prices, cases=cases)
+
+    def test_catalog_compatibility(self):
+        model = self.catalog()
+        specs, prices = model["specs"], model["costs"]
+        memory.validate(model)
+        del prices["l2tag"]
+        with self.assertRaises(ValueError):
+            memory.validate(model, allow_legacy=True)
+        del specs["l2tag"]
+        with self.assertRaises(ValueError):
+            memory.validate(model)
+        memory.validate(model, allow_legacy=True)
+        del prices["l2"], specs["l2"]
+        with self.assertRaises(ValueError):
+            memory.validate(model, allow_legacy=True)
 
     def test_buffer_recovery(self):
         cell = graph.CELL.decode()

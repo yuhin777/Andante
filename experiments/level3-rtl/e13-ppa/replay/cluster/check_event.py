@@ -26,7 +26,10 @@ DIMS = {
     "metadata": (128, 64),
     "masks": (320, 16),
     "query": (128, 128),
+    "l2tag": (512, 196),
 }
+# Independent enable fields above the data bus avoid aliasing tag and metadata.
+TAG_BASE, TAG_MASK, META_MASK = 912, 944, 948
 FOLD = Counter(key=2, candidate=8, metadata=1, masks=1, query=4)
 BASE = Counter(iram=2, l1d=8, l2=4, tmem=32, smem=64)
 DUAL = {"smem", "tmem", "masks"}
@@ -49,7 +52,11 @@ def fixture(mode):
     rng = Random(39713)
     cluster = mode != "fold"
     ni, no = (975, 4214) if cluster else (1626, 691)
-    inv = {"fold": FOLD, "native": BASE, "andante": BASE + FOLD + FOLD}[mode]
+    inv = {"fold": FOLD, "native": BASE, "andante": BASE + FOLD + FOLD}[
+        mode.removesuffix("-sync")
+    ]
+    if mode.endswith("-sync"):
+        inv = inv + Counter(l2tag=1)
     pi = list(range(3, ni + 3))
     q = list(range(pi[-1] + 1, pi[-1] + 49))
     nn = q[-1] + 1
@@ -62,15 +69,20 @@ def fixture(mode):
         for i in range(n):
             rd = list(range(nn, nn + width))
             nn += width
-            j = 32 * list(DIMS).index(k)
+            j = TAG_BASE if k == "l2tag" else 32 * list(DIMS).index(k)
             re, we = pi[j : j + 2] if not i else (0, 0)
             ra = pi[j + 2 : j + 2 + aw]
             wa = pi[j + 15 : j + 15 + aw] if k in DUAL else ra
-            mask = (
-                pi[321 : 321 + (width + 7) // 8]
-                if cluster
-                else [int(k != "metadata" or t < 4) for t in range((width + 7) // 8)]
-            )
+            if k == "l2tag":
+                mask = pi[TAG_MASK : TAG_MASK + 4]
+            elif cluster and k == "metadata":
+                mask = pi[META_MASK : META_MASK + 8]
+            elif k == "tmem":
+                mask = [pi[321 + i // 4] for i in range(16)]
+            elif k in ("l1d", "l2", "smem"):
+                mask = pi[321 : 321 + width // 8]
+            else:
+                mask = [int(k != "metadata" or t < 4) for t in range((width + 7) // 8)]
             wd = pi[400 : 400 + width]
             banks.append((k, rd))
             if not i:
@@ -122,6 +134,15 @@ def fixture(mode):
         x[321] = 1
         for k, (j, rd) in active.items():
             depth, width = DIMS[k]
+            if k == "l2tag":
+                # Keep the previous read response through a write and an idle
+                # edge. Fill all four ways, then alternate the two end rows.
+                cmd = (0, 1, "r", 2, 0, "r", 4, 8, "r", "r", 1, "r")[e % 12]
+                lane = 0 if cmd == "r" else cmd
+                x[j : j + 2] = [int(cmd == "r"), int(lane != 0)]
+                x[j + 2 : j + 14] = bits(depth - 1 if e % 12 < 9 else 0, 12)
+                x[TAG_MASK : TAG_MASK + 4] = bits(lane, 4)
+                continue
             # Include reset sample zero with both controls asserted.
             r, w = {
                 0: (int(e == 0), int(e == 0)),
@@ -138,9 +159,11 @@ def fixture(mode):
             x[j + 15 : j + 27] = bits(
                 0 if e % 12 == 3 or e % 12 >= 5 else depth - 1, 12
             )
-        if cluster and e == 7:
-            # Write only the low byte and the last (partial) candidate byte.
-            x[321:385] = bits(1 | (1 << 6), 64)
+        if cluster:
+            x[META_MASK : META_MASK + 8] = bits(0xf0 if e % 2 else 0x0f, 8)
+            if e == 7:
+                # The byte-masked cache data banks may write disjoint bytes.
+                x[321:385] = bits(1 | (1 << 6), 64)
         drives.append(x)
 
     def golden(seed):
@@ -176,14 +199,23 @@ def fixture(mode):
                     if r:
                         v[rd[0] : rd[-1] + 1] = data.get(ra, [seed] * width)
                     enabled = 0
-                    if w:
+                    if w and k == "l2tag":
+                        row = data.setdefault(wa, [seed] * width)
+                        lanes = x[TAG_MASK : TAG_MASK + 4]
+                        assert sum(lanes) == 1
+                        start = 49 * lanes.index(1)
+                        row[start : start + 49] = x[400 + start : 449 + start]
+                        enabled = 49
+                    elif w:
                         row = data.setdefault(wa, [seed] * width)
                         for b in range(width):
-                            if (
-                                x[321 + b // 8]
-                                if cluster
-                                else k != "metadata" or b < 32
-                            ):
+                            if k == "metadata":
+                                enable = x[META_MASK + b // 8] if cluster else b < 32
+                            elif k in ("l1d", "l2", "smem", "tmem"):
+                                enable = x[321 + b // (32 if k == "tmem" else 8)]
+                            else:
+                                enable = True
+                            if enable:
                                 row[b] = x[400 + b]
                                 enabled += 1
                     events[k] = (r, w, enabled, r * w)
@@ -229,7 +261,7 @@ def run(tmp):
 
     passed = 0
     rejected = 0
-    for mode in ["fold", "native", "andante"]:
+    for mode in ["fold", "native", "andante", "native-sync", "andante-sync"]:
         graph, banks, active, golden = fixture(mode)
         for seed in range(2):
             trace, history, counts = golden(seed)
@@ -320,6 +352,36 @@ def run(tmp):
             reject("key illegal bank", t=change(1, active["key"][0] + 2, 5, 31))
         if mode != "fold":
             reject("invalid write mask", t=change(1, 321, 64, 0))
+        if mode.startswith("andante"):
+            for m in (0, 0x33, 0xff):
+                reject("metadata invalid write mask", t=change(1, META_MASK, 8, m))
+        # Drop the final mask pin, including the three-bit end of a 51-bit
+        # candidate and a partial 32-bit TMEM cell. Other masks remain valid.
+        for k in active.keys() & {"candidate", "query", "key", "masks", "tmem", "iram"}:
+            pos = next(i for i, row in enumerate(graph) if row.startswith(k + " "))
+            ram = graph[pos].split()
+            last = 6 + 2*int(ram[3]) + (int(ram[2])-1)//8
+            ram[last] = "0"
+            # All write groups must be enabled before corrupting one pin.
+            reject(k + " invalid write mask", g=graph[:pos] + [text(*ram)] + graph[pos+1:],
+                   t=change(1, 321, 64, (1 << 64)-1))
+        if "l2tag" in active:
+            reject("l2tag illegal bank", t=change(1, TAG_BASE, 2, 3))
+            for m in (0, 3, 15):
+                reject("l2tag invalid write mask", t=change(1, TAG_MASK, 4, m))
+            # l2tag is the last bank and carries two copies of one address.
+            reject("unexpected bank role or count", g=graph[:-2] + [graph[-1]] * 2)
+            for index, val, reason in [
+                (0, "l2", "unexpected bank role or count"),
+                (1, 511, "bad l2tag geometry"),
+                (2, 195, "bad l2tag geometry"),
+                (3, 10, "bad l2tag geometry"),
+                (6 + 9, 0, "different addresses on 1RW SRAM"),
+            ]:
+                ram = graph[-1].split()
+                assert ram[0] == "l2tag"
+                ram[index] = val
+                reject(reason, g=graph[:-1] + [text(*ram)])
         print("PASS", mode, graph[0], "two seeds, four windows, all nets and banks")
     print(
         "PASS",

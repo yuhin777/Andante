@@ -1,6 +1,15 @@
 # Folded Indexer gate replay
 
-Compare the current four-product scorer and the [C12 scorer](../../../../doc/openbpu4/releases.md)
+For the shared FP4 Tensor Core, use [cluster replay](cluster/README.md)
+with a fresh cluster map and trace from the same configuration. Both
+Native instructions and Indexer scans can drive the shared lanes.
+
+The isolated C12 and Quad comparison below uses the engine ports at
+`140585b`. Run `prepare_maps.py`, `trace/run.sh` and the dense solver
+with the corresponding RTL checkout. Use each historical run’s recorded
+sources for its measurements.
+
+Compare the independent four-product scorer and the [C12 scorer](../../../../doc/openbpu4/releases.md)
 inside one hart-zero controller and engine. The paired projection includes
 descriptor handling, fetch, two K banks, Q and metadata, both K64 paths,
 ordered FP32 scoring, selection, compaction, mask and candidate banks, and

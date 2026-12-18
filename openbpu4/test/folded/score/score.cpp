@@ -28,7 +28,7 @@ struct Group {
         for (int t = 0; t < 16; ++t) {
             int base = t*interval();
             events[base].line = t/2;
-            events[base+1].line = 8+t/2;
+            events[base+5].line = 8+t/2;
             events[base+2].line = 16;
             for (int r = 0; r < 2; ++r) {
                 bool live = group*16 + t < bounds[r];
@@ -44,7 +44,7 @@ struct Group {
                         if (!live) continue;
                         auto &v = q[r][h+j];
                         Terms a(v,k[t]);
-                        auto &p = events[edge+4];
+                        auto &p = events[edge+8];
                         p.partial = true;
                         for (int i = 0; i < 8; ++i) p.sums[i] = a.sum[i];
                         for (int i = 0; i < 4; ++i) p.active |= int(a.active[i]) << i;

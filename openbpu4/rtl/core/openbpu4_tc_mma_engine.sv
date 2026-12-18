@@ -55,6 +55,7 @@ module openbpu4_tc_mma_engine
   output logic [274+288*DOT_P-1:0] wide_beat,
   output logic k32_beat_valid,
   input logic k32_beat_ready, block_short,
+  input logic fp4_owned_i,
   output logic fp4_beat_valid,
   input logic fp4_beat_ready,
   output logic [289+304*DOT_P-1:0] fp4_beat,
@@ -662,7 +663,7 @@ module openbpu4_tc_mma_engine
   // Suppress the request itself, so the held cursor cannot feed a short
   // leaf on the one edge reserved by an older six-cycle K32 return.
   assign wide_beat_valid = operands_ready && !block_short && !cmd.fmt[1];
-  assign fp4_beat_valid = operands_ready && !block_short && cmd.fmt == 2'd2;
+  assign fp4_beat_valid = operands_ready && !block_short && !fp4_owned_i && cmd.fmt == 2'd2;
   assign k32_beat_valid = operands_ready && cmd.fmt == 2'd3;
   assign wide_beat_o = wide_beat_valid && wide_beat_ready;
   assign fp4_beat_o = fp4_beat_valid && fp4_beat_ready;

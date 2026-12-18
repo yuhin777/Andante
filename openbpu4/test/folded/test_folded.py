@@ -91,7 +91,7 @@ class ScoreSchedule(unittest.TestCase):
 
     def test_group_dependencies_and_ports(self):
         for heads in (32, 64):
-            # One high result every occupied issue edge after D + two K64 latencies.
+            # Epilogue input stays at E+20 including the high result delay.
             dots = {e + 20: (t, r, h) for e, t, r, h in folded.q_issues(heads)}
             occupied = set()
             due = {}

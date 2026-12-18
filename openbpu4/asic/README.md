@@ -47,23 +47,53 @@ their producer changes. Unrelated edits to the rest of a module are allowed.
 
 | Target | Arm argument | Bank model |
 | --- | --- | --- |
-| cluster, smem, l2 | native or andante | required |
+| cluster, smem, l2, tensor | native or andante | required |
 | router, simt | native or andante | unused |
 | barrier, tracker, vector | shared | unused |
-| tensor, l1d | shared | required |
-| engine, score, slice | andante | required |
+| l1d | shared | required |
+| engine, score, k64, slice | andante | required |
 
 The two-core cluster has two native dot positions per core, a 128 KiB L2, the
-attention profile, K32, Direct Fetch and Vector. Only `ENABLE_FOLD` changes.
-Both arms retain the same memory contracts, service policy and numerical
-precision. The Folded score binding preserves key loading independently of the
-Q read, the four-product registers, both D16 partials and activity. A cluster
-contains 110 shared payload banks. Andante adds 16 banks per core. Cache tags,
-SIMT register files and all other unbound state remain mapped logic. The
-functional bank model checks collisions and holds the last word across idle
-cycles. The synthesis view emits the corresponding macro pins. To lint the
-staged functional view, use `-f files.f` with the top and parameters in
-`build.json`. Define `SYNTHESIS` for the black-box view.
+attention profile, K32, Direct Fetch and Vector. Its `ENABLE_FOLD` parameter
+selects the arm. For standalone `tensor`, use `native` for the original K64
+lanes or `andante` for the interface to the shared lanes (`SHARE_FP4=1`).
+In Andante the two K64 lanes belong to `score`, inside `engine`. Each `k64`
+contains two `slice` instances. Each slice binds one 128 × 128-bit Q bank
+and retains the independent K load, four-product registers, D16 sums and
+activity logic. Use `cluster` for the complete cost and cross-module paths.
+
+Both arms have 110 shared payload banks and one L2 Tag bank. Native uses
+111 banks. Andante adds 16 per core for a cluster total of 143. L1D tags,
+valid bits, replacement state, SIMT register files and all unbound storage
+remain mapped logic.
+
+The two-core L2 uses a single 512 × 196 synchronous Tag bank. A read
+returns four 49-bit tags. Each write mask bit selects one entire way.
+The port accepts either a read or a write on a rising edge. Its output
+must retain the last row during **both writes and idle cycles**, including
+while a request waits for a response slot or a free MSHR. Verify this
+[contract](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation)
+before substituting a macro. Regenerate the bank model with the `l2tag`
+entry for current cluster and L2 jobs.
+
+Each engine has four Q banks, one metadata bank,
+two K slots, eight 640 × 51-bit candidate banks and one 320 × 16-bit mask
+bank. Each 1RW candidate bank stores the 32-bit rank and 19-bit ID in a
+single word. A split reads all eight banks. Copy and live export read the
+selected bank. Charge the full 51-bit access in each case. The 1R1W mask
+bank reads group j while updating group j−1. Query rows merge serially.
+
+The [Top-K bank](../rtl/folded/openbpu4_cim_topk_bank.sv) keeps the same
+compute interface in both ASIC views. The binding replaces only the array
+and its synchronous read register. Synthesis uses one `OB4RAM_candidate`
+macro per instance and maps the local rank-bit selection and branch masks
+to standard cells. The selector owns the mask SRAM. Use the generated
+`reports/banks.tcl` for macro paths through the bank instances.
+
+The functional bank model checks port collisions. The synthesis view emits
+the corresponding macro pins. To lint the staged functional view, use
+`-f files.f` with the top and parameters in `build.json`. Define
+`SYNTHESIS` for the black-box view.
 
 ## Map and time
 

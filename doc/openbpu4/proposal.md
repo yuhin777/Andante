@@ -19,9 +19,9 @@ flowchart TB
 
 | Stage | OpenBPU4 baseline | [Andante-OpenBPU4](folded/proposal.md) |
 | --- | --- | --- |
-| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
+| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | [Digital SRAM-CIM FP4 Scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) with resident Q and two shared K64 lanes |
 | Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
-| Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
+| Exact Top-k | Software byte histograms and stable compaction in SMEM | [Digital SRAM-CIM Top-K Selector](folded/proposal.md#digital-sram-cim-top-k-selector) with eight banks of 51-bit records and stable compaction |
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
 | Mapping and attention | Native K16 or K32, SIMT, Vector, LSU and TMA | Identical consumer after loading a joined row |
 
@@ -60,7 +60,7 @@ The two geometries follow the core counts and wide MAC rates in the
 attention profile specializes warp storage, scalar arithmetic and the
 [direct operand paths](execution.md). Each core has distinct dot pipelines.
 The native issuer selects one format per beat. All formats share one
-assembler and D FIFO. Andante also has independent Indexer issue.
+assembler and D FIFO. Andante issues Indexer work independently. A scan group reserves the K64 inputs while K16 and K32 remain available.
 
 ### Eight-lane SIMT cores
 
@@ -166,7 +166,13 @@ All cores use full 64-bit physical addresses across `LSU`/`L1D`, `TMA` descripto
 
 Both buffer bases and `ddr_bytes` are multiples of `64 B` so a legal final-byte access has a full cache line of backing storage. On each accepted launch, invalidate the shared L2 before preload, even when the host reuses the same buffer address. Preserve L2 across CTAs in one launch. On faults, [cluster run control](rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) cancels core work and finishes outstanding AXI4 transfers before reporting failure.
 
-Each core's pipelined TMA sustains up to **`8` outstanding `64 B` bursts**, feeding the shared non-blocking Cluster L2 (`256 KiB` for the four-core diagnostic, `128 KiB` for both paired builds, `64 B/cycle`, `16` MSHRs, **`WT-WNA`** with a `16`-ID AXI4 write tracker and zero dirty-line writebacks) alongside per-core `16 KiB` `WT-WNA` L1D caches (`4`-entry coalescing write buffer). On U250, the Cluster L2 connects to `DDR[0]` through one **`512-bit` AXI4 master** supporting **`16` outstanding AXI read and write IDs**. At the `40 MHz` CU clock, a 64 B beat per cycle gives `2.56 GB/s` at the kernel interface. Sixteen in-flight `64 B` bursts (`8` bursts/core × `2` cores = `1,024 B` total) cover **`1,024 B / 2.56 GB/s = 400 ns`** by Little's Law, as a necessary concurrency budget at peak. Lookups and fills share one L2 port. Distinct cold reads alone therefore cap useful service at 32 B/clock before arbitration, write traffic and latency. No latency-hiding guarantee follows from the ID count.
+Each core's pipelined TMA sustains up to **`8` outstanding `64 B` bursts**, feeding the shared non-blocking Cluster L2 (`256 KiB` for the four-core diagnostic, `128 KiB` for both paired builds, `64 B/cycle`, `16` MSHRs, **`WT-WNA`** with a `16`-ID AXI4 write tracker and zero dirty-line writebacks) alongside per-core `16 KiB` `WT-WNA` L1D caches (`4`-entry coalescing write buffer). On U250, the Cluster L2 connects to `DDR[0]` through one **`512-bit` AXI4 master** supporting **`16` outstanding AXI read and write IDs**. At the `40 MHz` CU clock, a 64 B beat per cycle gives `2.56 GB/s` at the kernel interface. Sixteen in-flight `64 B` bursts (`8` bursts/core × `2` cores = `1,024 B` total) cover **`1,024 B / 2.56 GB/s = 400 ns`** by Little's Law, as a necessary concurrency budget at peak. Resolution and fill share the data service slot. Each distinct cold read requires both steps, limiting useful service to 32 B/clock before arbitration, writes and latency. No latency-hiding guarantee follows from the ID count.
+
+### Shared L2 pipeline
+
+In both paired images, the [L2 arbiter](rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup) selects one TMA, L1D or enabled Indexer request. At admission N the controller records its owner and reads the 512 × 196-bit 1RW Tag SRAM. At N+1 it compares four 49-bit tags, accounts for newer installations and can admit another request as the first resolves. An uncontended read hit reaches its client at N+2. Fills, same-line writes, a full reply slot or miss resources can stall resolution. The owner remains stable until resolution or abort.
+
+An installation that coincides with admission defers its masked Tag write. The controller forwards the new comparison and preserves it across stalls. A write claims its external ID at admission. Cache-hit updates use the saved payload and strobes. A native fence waits for both the native write responses and any pending native cache update. The [Indexer writer](folded/supported_instructions.md#writer-retirement) retires its own stores by BID. The cluster drains the lookup slot and all external work before successful completion.
 
 The [U250 flow](../../openbpu4/fpga/README.md) targets
 `xilinx_u250_gen3x16_xdma_4_1_202210_1`. The linked compute unit uses
@@ -188,9 +194,17 @@ Within each core, a non-blocking router ([RTL module specifications](rtl_specs/t
 
 ```mermaid
 flowchart TB
-    DDR["512-bit AXI4 DDR[0]"] <-->|"16 read IDs, 64 B/cyc"| L2["Cluster L2 (16 MSHRs, 64 B/cyc)"]
-    L2 <--> L1D["16 KiB L1D"]
-    L2 <--> TMA["8-entry TMA FIFO"]
+    subgraph L2["Shared L2 · two-core profile"]
+      ARB["One admitted client"] --> TAG["512 × 196-bit synchronous Tag SRAM"]
+      TAG --> RES["Resolve with forwarding · 16 MSHRs"]
+      ARB -->|"Admitted write"| WF["Write FIFO and 16 write IDs"]
+    end
+    DDR["512-bit AXI4 DDR[0]"] <--> RES
+    DDR <--> WF
+    L1D["16 KiB L1D"] --> ARB
+    TMA["8-entry TMA FIFO"] --> ARB
+    RES --> L1D
+    RES --> TMA
     EXU["8-lane Warp EXU & non-blocking router"] <-->|"LSU global"| L1D
     EXU <-->|"LSU SMEM"| SMEM["64 KiB 32-bank SMEM"]
     EXU -->|"MMA"| MMAQ["4-record MMA queue"]
@@ -201,7 +215,21 @@ flowchart TB
     TMA -->|"128 B line"| SMEM
     SMEM -->|"128 B/cyc"| BUF["Right-sized A/B/C buffers"]
     MMAQ --> BUF
-    BUF --> DOT["P paired K16+K64 lanes + 128 B assembler"]
+    BUF --> DOT["Native dot issue and 128 B assembler"]
+    subgraph IDX["Optional Folded Indexer per core"]
+      FE["Q and K fetch"] --> SC["Digital SRAM-CIM FP4 Scorer · four D32 banks"]
+      SC --> FP["Ordered FP32 reduction"]
+      FP --> TK["Digital SRAM-CIM Top-K Selector · eight 51-bit banks"]
+      TK --> PUB["ID writer"]
+    end
+    EXU -->|"Submit"| DESC["Read and check descriptor"]
+    SMEM -->|"Row 511"| DESC
+    DESC --> FE
+    FE --> ARB
+    RES --> FE
+    PUB --> ARB
+    WF -.->|"Successful B by BID"| PUB
+    DOT <-->|"Shared K64 lanes"| SC
     DOT --> DFIFO["2-entry D FIFO"]
     DFIFO -->|"128 B/cyc"| TMEM["64 KiB 4-row-group TMEM"]
     TMEM -->|"TMEM A, scales, old C"| BUF

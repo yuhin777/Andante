@@ -29,6 +29,10 @@ execute even when Main is restricted.
   model or checkpoint inference is inferred. The FP8 profiles document
   the paired OpenBPU4 arithmetic, including its differences from GPU kernels.
 
+## Matched hardware
+
+Build both images from the same RTL revision. Both use the [synchronous L2](../../../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) with one Tag read per admission. The Andante image shares its two K64 lanes per core with the [FP4 scorer](../../../../doc/openbpu4/folded/proposal.md#digital-sram-cim-fp4-scorer) and filters complete 51-bit candidates in eight Top-K banks per core. Keep the historical `quad` key in the reducer for the enabled arm. Record the actual implementation and revision alongside each result. Compare live score issues with concurrent K16/K32 beats. Check native K64 traffic separately before drawing conclusions about contention.
+
 ## Stage balance
 
 Use the [balance matrix](matrices/balance.txt) and an independent

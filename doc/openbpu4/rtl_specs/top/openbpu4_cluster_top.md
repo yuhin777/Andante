@@ -6,7 +6,7 @@ The [paired profile](../../workload-contract.md) uses `NUM_CORES=2`,
 `DOT_P=2` and `L2_BYTES=131072` for simulation, ASIC and FPGA. Wider
 verification also exercises four cores with `DOT_P=4` and `L2_BYTES=262144`.
 Each core has eight RV64 SIMT lanes. The cluster shares one non-blocking
-64 B/cycle L2. The U250 wrapper adds I-RAM preload, fault capture, launch
+64 B/cycle L2. [One owner slot](../cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup) separates admission and the Tag read from hit resolution. The two-core directory uses one 512 × 196-bit 1RW SRAM. The U250 wrapper adds I-RAM preload, fault capture, launch
 counters and the XRT AXI4-Lite/AXI4 boundary. See the
 [microarchitecture](../../proposal.md) and [U250 guide](../../../../openbpu4/fpga/README.md).
 
@@ -37,7 +37,7 @@ flowchart TB
     TOP --> C0["openbpu4_core_top #(HART_ID=0, DOT_P)"]
     TOP --> C1["openbpu4_core_top #(HART_ID=1, DOT_P)"]
     TOP -.->|"NUM_CORES=4 only"| CN["openbpu4_core_top #(HART_ID=2..3, DOT_P)"]
-    C0 & C1 & CN <-->|"l1d_l2_rd / wr, tma_l2_rd, optional idx_rd"| L2["openbpu4_l2_cache #(NUM_CORES, L2_BYTES)"]
+    C0 & C1 & CN <-->|"L1D, TMA, optional Indexer reads and ID stores"| L2["L2 · arbitrate, read one Tag row, resolve"]
     L2 <-->|"512-bit AXI4 (16 R/W IDs)"| DDR["DDR[0]"]
 ```
 
@@ -127,7 +127,7 @@ Each of the `NUM_CORES` parameterized core instances `openbpu4_core_top #(parame
 3. **`openbpu4_l1d_cache` (`16 KiB` `WT-WNA`):** Connects `simt_core`'s DDR `LSU` port to `openbpu4_l2_cache` (`l1d_l2_rd_*`, `l1d_l2_wr_*`) and accepts `FENCE.GMEM` triggers from `openbpu4_cmd_router`.
 4. **`openbpu4_async_subsystem_top` (core-local async subsystem grouping):** Instantiates and interconnects the core-local asynchronous engines and fabrics:
    - [openbpu4_cmd_router](openbpu4_cmd_router.md) <-> `simt_core`, [openbpu4_tc_mma_engine](../tensor_core/openbpu4_tc_mma_engine.md), [openbpu4_tc_commit_tracker](../tensor_core/openbpu4_tc_commit_tracker.md), [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md), [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md), [openbpu4_tma_engine](../tma/openbpu4_tma_engine.md), [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md), [openbpu4_smem_fabric](../smem/openbpu4_smem_fabric.md), and [openbpu4_l1d_cache](../cache/openbpu4_l1d_cache.md).
-   - Connect [openbpu4_tc_dot_array](../tensor_core/openbpu4_tc_dot_array.md) directly to the native MMA engine. Each Folded engine has a separate scorer.
+   - The [dot array](../tensor_core/openbpu4_tc_dot_array.md#shared-k64-return) owns native return tags. With Folded enabled at `DOT_P=2`, its K64 operands and results cross the [scorer](../../folded/proposal.md#digital-sram-cim-fp4-scorer) boundary. Four D32 banks implement both lanes. The [selector](../../folded/proposal.md#digital-sram-cim-top-k-selector) drives `fp4_owned_o` through the last rank slot and uses eight independent 640 × 51-bit candidate banks.
    - Maintains the sole authoritative `2,048`-bit `valid_q` bitmap inside [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md#valid-bitmap) (`valid_map_o`), updated synchronously on `mma_cmd.fire` (`mma_valid_set_en` from `openbpu4_cmd_router`) and `e_st_ack` (`win_st16_valid_set_en` from `openbpu4_tmem_window`), and distributes `cta_clear` across all CTA-scoped state.
    - For each of the 16 barrier slots, route the TMA engine's unsigned 13-bit `tma_pending_lines_o` and the barrier's signed 25-bit `bar_tx_bytes_o` to the router. Connect TMA's nonzero reservation bits to the barrier. The tracker supplies 4-bit `commit_slot_count` per slot to the barrier, which exports `bar_can_arrive_o` to the router. These admission checks use pre-edge state.
 
@@ -176,13 +176,13 @@ clock checks separate.
 | Submodule | Instances | Connections and parent control |
 | --- | ---: | --- |
 | `openbpu4_core_top` | `NUM_CORES` | Encapsulates `openbpu4_iram`, `openbpu4_simt_core`, [openbpu4_l1d_cache](../cache/openbpu4_l1d_cache.md), and `openbpu4_async_subsystem_top` (`HART_ID = 0..NUM_CORES-1`, `DOT_P`). |
-| [openbpu4_l2_cache](../cache/openbpu4_l2_cache.md) | `1` | Shared non-blocking Cluster L2 (`L2_BYTES = 262144` SIM / `131072` U250, `16` MSHRs, `512`-bit AXI4 master to `DDR[0]`). |
+| [openbpu4_l2_cache](../cache/openbpu4_l2_cache.md) | `1` | Shared non-blocking Cluster L2 (`L2_BYTES = 262144` for the four-core diagnostic and `131072` for the paired profile, `16` MSHRs, `512`-bit AXI4 master to `DDR[0]`). |
 
 <a id="module-index"></a>
 
 ### Module index
 
-All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` documented in [core boundary](#core-boundary)) and `9` reused Allegro primitive specifications are listed below:
+The [core boundary](#core-boundary) covers `openbpu4_async_subsystem_top`. The following tables link the OpenBPU4 modules and reused Allegro primitives.
 
 | Subsystem | OpenBPU4 RTL specification |
 | --- | --- |
@@ -193,6 +193,7 @@ All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` docume
 | `tma` | [openbpu4_tma_engine](../tma/openbpu4_tma_engine.md) |
 | `tmem` | [openbpu4_tmem_fabric](../tmem/openbpu4_tmem_fabric.md), [openbpu4_tmem_window](../tmem/openbpu4_tmem_window.md) |
 | `tensor_core` | [openbpu4_tc_mma_engine](../tensor_core/openbpu4_tc_mma_engine.md), [openbpu4_tc_dot_array](../tensor_core/openbpu4_tc_dot_array.md), [openbpu4_tc_commit_tracker](../tensor_core/openbpu4_tc_commit_tracker.md) |
+| `folded` | [Scoring and Top-K banks](../../folded/proposal.md), [submission and writer retirement](../../folded/supported_instructions.md) |
 | `barrier` | [openbpu4_barrier_unit](../barrier/openbpu4_barrier_unit.md) |
 
 #### Reused Allegro primitives
@@ -204,7 +205,7 @@ All `13` OpenBPU4 RTL specifications (with `openbpu4_async_subsystem_top` docume
 | `base` | [blackwell_pipeline_reg](../../allegro/rtl_specs/base/blackwell_pipeline_reg.md) | Elastic pipeline stages across `F16`/`FP4` dot datapaths and fabric skid stages. |
 | `dot` | [blackwell_f16tf32_dot](../../allegro/rtl_specs/dot/blackwell_f16tf32_dot.md) | `DOT_P` per-core `5`-stage wide `K16` (`BF16`/`FP16`) pipelines. |
 | `dot` | [openbpu4_k32](../../../../openbpu4/rtl/tensor/openbpu4_k32.sv) | One array per paired core with `DOT_P` unscaled E4M3 K32 dots. |
-| `dot` | [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | `DOT_P` per-core `5`-stage `MXFP4 K64` pipelines (`2x` `UE8M0` scale replication). |
+| `dot` | [blackwell_fp4_dot](../../allegro/rtl_specs/dot/blackwell_fp4_dot.md) | Five-stage MXFP4 K64 lanes in Native and non-sharing profiles. The two-core Andante profile uses the shared scorer lanes in their place. |
 | `dot` | [blackwell_dot_align_fixed_rz](../../allegro/rtl_specs/dot/blackwell_dot_align_fixed_rz.md) | Fixed-point RZ magnitude alignment leaf inside `f16tf32_dot` and `fp4_dot`. |
 | `dot` | [blackwell_dot_emax_tree](../../allegro/rtl_specs/dot/blackwell_dot_emax_tree.md) | Signed exponent maximum reduction tree inside `f16tf32_dot` and `fp4_dot`. |
 | `dot` | [blackwell_dot_fp32_pack](../../allegro/rtl_specs/dot/blackwell_dot_fp32_pack.md) | Combinational FP32 special-value resolution and RZ pack leaf. |

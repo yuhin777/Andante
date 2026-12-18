@@ -155,7 +155,10 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   assign vec_wid = vec_active.wid;
   logic [15:0] same_word_defer;
   logic wide_beat;
-  logic fp4_beat;
+  localparam bit SHARE_FP4 = ENABLE_FOLD && DOT_P == 2;
+  logic fp4_beat, fp4_owned;
+  cim_beat_t cim_beat;
+  logic [1:0][31:0] cim_data;
   logic [4:0] d_ack_count;
 
   logic idx_probe_req, idx_probe_done, idx_probe_ok, idx_probe_abort;
@@ -168,6 +171,8 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
 
   logic [9:0] fold_next;
   if (!ENABLE_FOLD) begin : gen_no_fold
+    assign fp4_owned = 1'b0;
+    assign cim_data = '0;
     assign fold_complete_o = 1'b1;
     assign fold_next = 10'd512;
     assign fold_wr_valid = 1'b0;
@@ -193,6 +198,8 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
       .desc_o(descriptor), .active_tile_o(active_tile)
     );
     openbpu4_fold_engine engine (
+      .native_i(SHARE_FP4 && fp4_beat), .native_beat_i(cim_beat),
+      .native_data_o(cim_data), .fp4_owned_o(fp4_owned),
       .clk, .rst_n, .clear_i(abort_i), .start_i(idx_start_valid), .desc_i(descriptor),
       .busy_o(idx_busy), .rd_valid_o(idx_rd_req_valid), .rd_ready_i(idx_rd_req_ready),
       .rd_o(idx_rd_req), .rsp_valid_i(idx_rd_rsp_valid), .rsp_ready_o(idx_rd_rsp_ready),
@@ -400,6 +407,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
   );
 
   openbpu4_tensor #(
+    .SHARE_FP4(SHARE_FP4),
     .ENABLE_K32(ENABLE_K32), .ENABLE_DIRECT(ENABLE_DIRECT), .ENABLE_VEC(ENABLE_VEC), .DOT_P(DOT_P)
   ) u_tensor (
     .dot_empty_o(dot_empty), .vec_flags,
@@ -449,6 +457,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     .win_freg_busy_o,
     .win_ireg_busy_o,
     .wide_beat_o(wide_beat),
+    .fp4_owned_i(fp4_owned), .cim_beat_o(cim_beat), .cim_data_i(cim_data),
     .fp4_beat_o(fp4_beat),
     .d_ack_count_o(d_ack_count),
     .tmem_drained_o(tmem_drained),

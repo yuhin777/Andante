@@ -132,10 +132,10 @@ def main():
         print(
             "nested names, two dynamic instances, pin order, reverse declarations, forward aliases, omitted outputs and topological order PASS"
         )
-        # Exercise all ten physical SRAM port shapes including three independent ra/wa forms.
+        # Include all three independent ra/wa forms.
         for role, (depth, width) in dims.items():
             aw = (depth - 1).bit_length()
-            nmask = (width + 7) // 8
+            nmask = 4 if role == "l2tag" else (width + 7) // 8
             dual = role in ["smem", "tmem", "masks"]
             addr = ".ra(a),.wa(b)" if dual else ".addr(a)"
             src = f"""module top(clk,a,b,d,mask,q);
@@ -163,6 +163,33 @@ def main():
             )
             assert list(map(int, lines[1].split())) == mask + d + b + a
             assert list(map(int, lines[2].split())) == q
+            # The two addresses encoded for 1RW must contribute one set
+            # of receiver pins. Include all masks and exclude data outputs.
+            nn = int(lines[0].split()[0])
+            (tmp / "tc").write_text("0 0\n0 12\n" + "0 0\n" * (nn - 2))
+            result = subprocess.run(
+                args, cwd=tmp, check=True, capture_output=True, text=True
+            )
+            assert (tmp / "repeat").read_bytes() == (tmp / "data").read_bytes()
+            rows = csv.DictReader(result.stdout.splitlines(), delimiter="\t")
+            observed = {t["pin"]: int(t["pins"]) for t in rows if t["kind"] == "RAM"}
+            address = {"ra": aw, "wa": aw} if dual else {"addr": aw}
+            assert observed == dict(clk=1, re=1, we=1, mask=nmask, wd=width, **address)
+            if role == "l2tag":
+                run(
+                    src.replace(".mask(mask)", ".mask(25'b" + "1" * 25 + ")"),
+                    spec,
+                    err="bad SRAM port mask",
+                )
+                run(
+                    src.replace(".addr(a)", ".ra(a),.wa(b)"),
+                    spec,
+                    err="unexpected bank interface",
+                )
+                model = banks.read_text()
+                banks.write_text(model.replace("l2tag 512 196", "l2tag 511 196"))
+                run(src, spec, err="bad l2tag geometry")
+                banks.write_text(model)
             run(src.replace(".clk(clk)", ".clk(1'b0)"), spec, err="unexpected clock")
             run(
                 src.replace(".mask(mask)", ".mask(1'b0)"),
@@ -174,9 +201,7 @@ def main():
                 spec,
                 err="invalid destination",
             )
-        print(
-            "all ten SRAM shapes and rejection of incorrect clocks, masks and constant data outputs PASS"
-        )
+        print("all SRAM shapes, receiver counts and rejection of malformed SRAMs PASS")
         cases = [
             ("AND fin", "BAD fin", "unsupported module"),
             ("AND fin", "AND mix", "duplicate instance"),
@@ -215,7 +240,10 @@ def main():
         run(example, spec=unit_pins.replace("i e 1", "o e 1"), err="top pin mismatch")
         run(example, library=lib.replace("Y 8 2", "Y 16 2"), err="LUT overflow")
         run(example, library=lib.replace("DFF QN", "DFF Q"), err="DFF must expose")
-        print("synthetic fixtures", runs, "positive", 12, "negative", runs - 12, "PASS")
+        positive = 2 + len(dims)
+        print(
+            f"synthetic fixtures {runs} positive {positive} negative {runs-positive} PASS"
+        )
 
 
 if __name__ == "__main__":

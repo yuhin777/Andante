@@ -222,11 +222,15 @@ def keyline(keys, line):
 
 
 def group(f, fma, q, k, h, group_id, bounds, archived=None,
-          fault=None, interrupt=None, program=True):
+          fault=None, interrupt=None, program=True, shared=False):
     require(len(q) == 128 and len(k) == 16 and len(bounds) == 2, "group")
     base = 16*group_id
     length = 4+2*h
     end = 16*length+58
+    # Both traces use the same oracle. The staggered high half requests
+    # its K line later and the complete D128 partial probe moves to E+8.
+    high_read = 5 if shared else 1
+    partial_delay = 8 if shared else 4
     slots = order(h)
     out = [dict(rd=0, issue=0, live=0, release=0, done=0, rank_valid=0, fault=0,
               partial_valid=0, low_valid=0, high_valid=0) for _ in range(end)]
@@ -251,7 +255,7 @@ def group(f, fma, q, k, h, group_id, bounds, archived=None,
                 stats["program_edges"] += 1
     for index in range(16):
         t = index*length
-        for i, line in enumerate((index // 2, 8+index // 2, 16)):
+        for i, line in ((0, index // 2), (high_read, 8+index // 2), (2, 16)):
             out[t+i].update(rd=1, line=line)
         computed = {}
         for r in range(2):
@@ -268,7 +272,7 @@ def group(f, fma, q, k, h, group_id, bounds, archived=None,
             out[e].update(issue=1, live=live)
             if live and not fault:
                 part, flag, low, high = computed[row][head]
-                out[e+4].update(partial_valid=1, partial=part, active=flag)
+                out[e+partial_delay].update(partial_valid=1, partial=part, active=flag)
                 out[e+12].update(low_valid=1, low=low)
                 out[e+20].update(high_valid=1, high=high)
     out[end-59]["release"] = 1
@@ -281,7 +285,7 @@ def group(f, fma, q, k, h, group_id, bounds, archived=None,
             # Oldest low overflows as a younger invalid metadata owner arrives.
             # First issue has one +1 product = 4 in quarter units.
             for t in range(4, 13):
-                out[t+4].update(partial_valid=1, partial=int(t == 4)*4, active=int(t == 4))
+                out[t+partial_delay].update(partial_valid=1, partial=int(t == 4)*4, active=int(t == 4))
             out[16].update(low_valid=1, low=0x7f800000)
         out[interrupt].update(fault=1, fault_row=0, fault_id=base, fault_head=1)
     hold = 0
@@ -330,18 +334,24 @@ def scorer(e13, dest):
     fma.argtypes = [ctypes.c_float] * 3
     fma.restype = ctypes.c_float
     path = dest/"score.hex"
+    candidate = dest/"shared.hex"
     stats = Counter()
     groups = {}
 
     def add(label, *args, **kwargs):
         d = group(f, fma, *args, **kwargs)
+        shared = group(candidate_file, fma, *args, **kwargs, shared=True)
+        # A cancellation can kill more partials in the later probe.
+        d["shared_partial_valid"] = shared.pop("partial_valid")
+        require(all(d[k] == v for k, v in shared.items()), "schedule mismatch " + label)
         groups[label] = dict(d, first_cycle=stats["cycles"])
         stats.update(d)
 
     proof = json.loads((e13/"20261215-v2-cim-d32/workload/inputs.json").read_text())
     e12 = e13.parent.parent/"e12-kernel-performance/results"
-    with path.open("w") as f:
+    with path.open("w") as f, candidate.open("w") as candidate_file:
         edge(f, dict(reset_n=0), {})
+        edge(candidate_file, dict(reset_n=0), {})
         stats["cycles"] += 1
         for name in PROFILES:
             ev = Evidence(e12, name, proof[name])
@@ -386,4 +396,4 @@ def scorer(e13, dest):
         for stop in (1, 6, 15, 25, 40, 1090):
             add(f"abort-{stop}", q, keys[:16], 32, 0, (16, 16), interrupt=stop, program=stop == 1)
         add("restart", q, keys[:16], 32, 0, (16, 16), program=False)
-    return dict(stats, groups=groups, sha256=sha(path))
+    return dict(stats, groups=groups, sha256=sha(path), shared_sha256=sha(candidate))
