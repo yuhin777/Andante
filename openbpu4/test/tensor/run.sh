@@ -10,6 +10,7 @@ verilator --binary -j "${JOBS:-4}" --assert --timing --top-module tb_v2_tensor \
     --Mdir "$out/obj" -f "$out/files.f" "$here/tb_v2_tensor.sv"
 case ${1:-all} in
     all) "$out/obj/Vtb_v2_tensor"
+         "$out/obj/Vtb_v2_tensor" +reserve
          "$out/obj/Vtb_v2_tensor" +free_service ;;
     free) "$out/obj/Vtb_v2_tensor" +free_service ;;
     contention) "$out/obj/Vtb_v2_tensor" ;;

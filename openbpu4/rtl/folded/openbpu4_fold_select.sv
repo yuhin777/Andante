@@ -4,7 +4,7 @@ module openbpu4_fold_select (
   input  logic clk, rst_n, clear_i, start_i,
   input  logic k2048_i, two_rows_i, empty_i,
   input  logic more_i, slot_ready_i,
-  output logic group_start_o, input_wait_o, merge_o,
+  output logic group_start_o, input_wait_o, merge_o, fp4_owned_o,
   input  logic group_done_i, rank_valid_i, rank_row_i,
   input  logic [18:0] rank_id_i,
   input  logic [31:0] rank_i,
@@ -36,6 +36,8 @@ module openbpu4_fold_select (
 
   // The no-merge boundary can launch the next group on this very edge.
   assign group_start_o = state_q == BOUNDARY && more_i && !(|needs_merge) && slot_ready_i;
+  // Claim FP4 after the launch edge through the last rank, including masked slots.
+  assign fp4_owned_o = state_q == APPEND;
   assign input_wait_o = state_q == BOUNDARY && more_i && !(|needs_merge) && !slot_ready_i;
   assign merge_o = state_q == SPLIT || state_q == DECIDE ||
                    state_q == COPY_RD || state_q == COPY_WR;
@@ -89,36 +91,31 @@ module openbpu4_fold_select (
   end
   assign bank_addr = (bank_row ? 10'd320 : 10'd0) + {1'b0, bank_index[11:3]};
   assign write_data = append ? {rank_i, rank_id_i} : src_record;
+  logic [15:0] masks [320];
+  logic [15:0] masks_q;
+  logic [7:0] high, low, high_q;
   for (genvar lane = 0; lane < 8; lane++) begin : g_bank
-    (* ram_style = "block" *) logic [50:0] records [640];
-    always_ff @(posedge clk) begin
-      if (write_bank && bank_index[2:0] == lane) records[bank_addr] <= write_data;
-      else if (read_bank && (split || bank_index[2:0] == lane))
-        bank_data[lane] <= records[bank_addr];
-    end
+    wire selected = bank_index[2:0] == 3'(lane);
+    openbpu4_cim_topk_bank unit (
+      .clk, .read_i(read_bank && (split || selected)), .write_i(write_bank && selected),
+      .addr_i(bank_addr), .data_i(write_data), .data_o(bank_data[lane]),
+      .index_i({split_addr_q, 3'(lane)}), .count_i(n), .bit_i(bit_q),
+      .branch_i(branch_q), .masks_i({masks_q[8+lane], masks_q[lane]}),
+      .high_o(high[lane]), .low_o(low[lane])
+    );
   end
   assign src_record = bank_data[src_q[2:0]];
   assign word_o = word_live_q ? {13'b0, bank_data[word_bank_q][18:0]} : 32'hffff_ffff;
 
   // Split at e. At e+1 save both masks and register the high branch.
   // At e+2 count its bits, at e+3 add that count, at last e+4 decide.
-  logic [15:0] masks [320];
-  logic [15:0] masks_q;
-  logic [7:0] active, high, high_q;
-  always_comb begin
-    active = branch_q ? masks_q[15:8] : masks_q[7:0];
-    for (int i = 0; i < 8; i++) begin
-      if (bit_q == 5'd31) active[i] = {split_addr_q, 3'(i)} < n;
-      high[i] = active[i] && bank_data[i][6'd19 + {1'b0, bit_q}];
-    end
-  end
   always_ff @(posedge clk) begin
     if (split) begin
       masks_q <= masks[split_q];
       split_addr_q <= split_q;
     end
     if (split_valid_q[0]) begin
-      masks[split_addr_q] <= {high, active ^ high};
+      masks[split_addr_q] <= {high, low};
       high_q <= high;
     end
     if (split_valid_q[1]) pop_q <= 4'($countones(high_q));

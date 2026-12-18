@@ -19,9 +19,9 @@ flowchart TB
 
 | Stage | OpenBPU4 baseline | [Andante-OpenBPU4](folded/proposal.md) |
 | --- | --- | --- |
-| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | Dedicated query SRAM-CIM and two ordered K64 alignment steps |
+| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | [Digital SRAM-CIM FP4 Scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) with resident Q and two shared K64 lanes |
 | Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
-| Exact Top-k | Software byte histograms and stable compaction in SMEM | Cutoff filtering, bit counts and stable copy in candidate SRAM-CIM |
+| Exact Top-k | Software byte histograms and stable compaction in SMEM | [Digital SRAM-CIM Top-K Selector](folded/proposal.md#digital-sram-cim-top-k-selector) with eight banks of 51-bit records and stable compaction |
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
 | Mapping and attention | Native K16 or K32, SIMT, Vector, LSU and TMA | Identical consumer after loading a joined row |
 
@@ -60,7 +60,7 @@ The two geometries follow the core counts and wide MAC rates in the
 attention profile specializes warp storage, scalar arithmetic and the
 [direct operand paths](execution.md). Each core has distinct dot pipelines.
 The native issuer selects one format per beat. All formats share one
-assembler and D FIFO. Andante also has independent Indexer issue.
+assembler and D FIFO. Andante issues Indexer work independently. A scan group reserves the K64 inputs while K16 and K32 remain available.
 
 ### Eight-lane SIMT cores
 

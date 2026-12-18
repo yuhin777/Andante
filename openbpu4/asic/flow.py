@@ -120,18 +120,22 @@ TARGETS = {
     "l2": ("l2_cache", dict(**CACHE, SHARE_LOOKUPS=1), dict(l2=4, l2tag=1)),
     "engine": ("fold_engine", {}, PRIVATE),
     "score": ("fold_score", {}, dict(query=4, metadata=1)),
-    "slice": ("fold_score_slice", {}, dict(query=1)),
+    "k64": ("cim_k64", {}, dict(query=2)),
+    "slice": ("cim_d32", {}, dict(query=1)),
 }
-PAIR = {"cluster", "router", "simt", "smem", "l2"}
+PAIR = {"cluster", "router", "simt", "smem", "l2", "tensor"}
 
 
 def profile(target, arm):
     name, params, counts = TARGETS[target]
     if target in PAIR:
-        params = dict(params, ENABLE_FOLD=ARMS[arm])
+        if arm not in ARMS:
+            raise ValueError(f"Use native or andante for {target}")
+        switch = "SHARE_FP4" if target == "tensor" else "ENABLE_FOLD"
+        params = dict(params, **{switch: ARMS[arm]})
         if target == "cluster" and arm == "andante":
             counts = dict(counts, **{r: 2*n for r, n in PRIVATE.items()})
-    elif arm != ("andante" if target in {"engine", "score", "slice"} else "shared"):
+    elif arm != ("andante" if target in {"engine", "score", "k64", "slice"} else "shared"):
         raise ValueError("Use shared for common blocks, andante for Folded blocks")
     return dict(top="openbpu4_" + name, parameters=params, banks=counts)
 

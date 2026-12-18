@@ -1,6 +1,8 @@
 # Folded Indexer gate replay
 
-Compare the current four-product scorer and the [C12 scorer](../../../../doc/openbpu4/releases.md)
+This replay targets the independent Quad hardware and engine ports at `140585b`. Use each historical run’s recorded sources for its measurements. The shared FP4 design requires a new mapping and trace binding.
+
+Compare the independent four-product scorer and the [C12 scorer](../../../../doc/openbpu4/releases.md)
 inside one hart-zero controller and engine. The paired projection includes
 descriptor handling, fetch, two K banks, Q and metadata, both K64 paths,
 ordered FP32 scoring, selection, compaction, mask and candidate banks, and

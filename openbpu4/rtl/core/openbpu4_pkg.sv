@@ -1,6 +1,15 @@
 // Packed transactions share a single definition across the SIM and FPGA profiles.
 // Lane zero and byte zero occupy the least significant slices of packed arrays.
 package openbpu4_pkg;
+  // Native payload for the two shared K64 lanes. The tag stays in the TC.
+  typedef struct packed {
+    logic [1:0][255:0] a;
+    logic [255:0] b;
+    logic [1:0][15:0] sa;
+    logic [15:0] sb;
+    logic [1:0][31:0] c;
+  } cim_beat_t;
+
   localparam logic [63:0] IramBase = 64'h8000_0000;
   localparam logic [63:0] SmemBase = 64'h0800_0000;
   localparam logic [63:0] DdrBase  = 64'h1_0000_0000;

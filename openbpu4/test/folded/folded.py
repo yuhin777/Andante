@@ -8,8 +8,9 @@ from typing import NamedTuple
 import mxfp4_contract as ref
 
 # Fixed timing of the proposed common ASIC and FPGA build.
-PARTIAL = 4
-K64 = 8
+Q_READ = 1
+K64 = 5
+HIGH_DELAY = 9
 FP = 8
 RESERVE = 512
 BANK_STRIDE = (2048 + RESERVE) // 8
@@ -92,7 +93,7 @@ def q_word(row, block, line, quarter):
 
 
 def q_issues(heads):
-    """Yield (edge, key, row, head) for one group. Each issue reads all four slices."""
+    """Yield (edge, key, row, head) for one group. High slices read the same address K64 edges later."""
     interval = key_interval(heads)
     for key in range(16):
         for batch in range(heads // 8):
@@ -109,7 +110,7 @@ def fp_issues(heads):
     events = []
     for key in range(16):
         for batch in range(heads // 8):
-            b = key * interval + 4 + PARTIAL + 2 * K64 + 16 * batch
+            b = key * interval + 4 + Q_READ + 2 * K64 + HIGH_DELAY + 16 * batch
             for x in range(8):
                 lane, row = divmod(x, 2)
                 pair = 4 * batch + lane

@@ -15,6 +15,8 @@ The shared core decouples matrix multiply-accumulate (MMA), bulk transfers and S
 
 Both builds use the same compute core and Main Attention binary. The optional [Folded Indexer](folded/proposal.md) changes who produces the logical IDs and how a request publishes them. It gets no private attention engine, extra operand copy or preferential memory service.
 
+Andante uses **Digital SRAM-CIM** in the broad sense of bank-local digital near-memory computing. The [FP4 scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) keeps Q in SRAM and shares the two native K64 lanes. A separate FP32 reducer produces ranks. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) keeps candidates in SRAM and filters eight records per radix step. Both use synchronous full-word reads and digital logic at the bank outputs. The bitcells and bitlines perform ordinary storage operations.
+
 ```mermaid
 flowchart LR
   subgraph Core["One of two cores"]
@@ -42,9 +44,16 @@ flowchart LR
     G --> H
     W0 <--> H
     W1 <--> H
+    subgraph Indexer["Optional Folded Indexer"]
+      Q["Digital SRAM-CIM FP4 Scorer"] --> E["Ordered FP32 reduction"]
+      E -->|Rank and ID| K["Digital SRAM-CIM Top-K Selector"]
+      K -->|Ordered IDs| O["ID writer"]
+    end
+    M <-->|Shared K64 lanes| Q
   end
   G <--> L["Shared 128 KiB L2"]
-  I["Optional Folded Indexer per core"] <--> L
+  L -->|Q, keys and metadata| Q
+  O --> L
 ```
 
 | Per core unless stated | Shared profile |
@@ -52,11 +61,12 @@ flowchart LR
 | SIMT and memory | Eight RV64 lanes, four physical warp contexts in the paired profile, one CTA, tagged fetch and in-order issue, 64 KiB each of SMEM and TMEM, shared 128 KiB cluster L2 |
 | Asynchronous execution | Four MMA records, eight commits, eight TMA FIFO entries, four active transfers, sixteen barriers. Use 1D TMA, phase waits and memory fences |
 | Tensor Core | `DOT_P=2`. BF16/FP16 K16 and MXFP4 K64 plus two [Allegro low-precision dots](allegro/rtl_specs/dot/blackwell_f4f6f8_dot.md) for unscaled E4M3 K32. Share issue, operand slots and D assembly |
+| Folded Indexer | Four Scoring SRAM-CIM Banks share the FP4 lanes. Eight Top-K SRAM-CIM Banks hold 640 × 51-bit records each. One 320 × 16-bit mask SRAM serves both rows |
 | Operand supply | Two 32 × 16 B stripe buffers, one row selection path, eight BF16 conversion lanes, one 128 B copy to a B slot per clock |
 | Vector execution | Eight FP32 lanes with one operation per lane per clock at peak, two retained scale vectors, one live vector command. Reuse the window port and SIMT divider |
 | Kernel | Two active consumer warps. Share one raw tile between two groups of eight heads. A third warp may submit the next independent request in the mixed launch |
 
-Peak products per core per active clock are 32 for K16, 64 for K32 or 128 for K64. Only one format issues on an edge. Widening K to 32 at one byte per element preserves the 256-bit operand width. Dedicated K32 leaves add area but keep the K16 and K64 pipelines intact. Additional warps still compete for one SIMT issue path.
+Peak products per core per active clock are 32 for K16, 64 for K32 or 128 for K64. Only one native format issues on an edge. With `ENABLE_FOLD=1` the [indexer](folded/proposal.md) shares both K64 lanes at `DOT_P=2`. Native K16 and K32 remain available during scoring. Widening K to 32 at one byte per element preserves the 256-bit operand width. Dedicated K32 leaves add area but keep the K16 and K64 pipelines intact. Additional warps still compete for one SIMT issue path.
 
 ## Implementation and acceptance
 

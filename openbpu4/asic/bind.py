@@ -1,4 +1,4 @@
-"""Exchange seven payload arrays for the reviewed synchronous ASIC interfaces."""
+"""Exchange payload arrays for the reviewed synchronous ASIC interfaces."""
 from hashlib import sha256
 
 # Fingerprint the actual fragments removed by the binding. Unrelated logic
@@ -9,8 +9,10 @@ SOURCES = {
     "openbpu4_l1d_cache": "d8a0c51327805b8575825e84e25439817a96d86ab692106656736857657e7507",
     "openbpu4_l2_cache": "23900fab267f84ad670a31e325be62fa927e6cff498389b357dfbec0f59569af",
     "openbpu4_fold_fetch": "da1f6aef31437995d23f1649d428d2e0d55b7906b00c2b3985cb39ba293c58ea",
-    "openbpu4_fold_score": "d4f3c7920b664d467da200a75258c83556d79647628f6fc45ded6a88f2cd3b33",
-    "openbpu4_fold_select": "705a0d7dd1b3ff2e7eb96f6b15c25c819c6f4c90b5da911de680781f0c5a94e1",
+    "openbpu4_fold_score": "6e8fa27fba803abd3a1cd3377951f62df78968841857f2f7b1ca794ade5c9f12",
+    "openbpu4_cim_d32": "6abfa5b155c33c2d05892eed843d3d72784e51961ee2ac5f11b0e2c6baa22a9b",
+    "openbpu4_cim_topk_bank": "9e2d623356a0caa123db4de2c43de31a176cbc9e1bd0b05b248ced460976171f",
+    "openbpu4_fold_select": "e6153b0ae0b3d43612d396fcdc459e4a143355de42f8248f932166f58a8cfe64",
 }
 
 
@@ -68,8 +70,9 @@ def overlay(path):
     .mask(scale_wr_i ? 8'h0f : 8'hf0)
   );
 """)
-        replace("    if (scale_wr_i) metadata", "    weight_q <=", """    if (!meta_wr && live_o) ks_q <= key_scale_q;
+        replace("    if (scale_wr_i) metadata", "      ks_q <=", """    if (!meta_wr && live_o) begin
 """)
+    elif name == "openbpu4_cim_d32":
         replace("  logic [127:0] rows", "  wire signed [8:0] term", """  logic [127:0] resident_q, key_q;
   ob4_logical_bank #(.WORDS(128), .WIDTH(128)) query_ram (
     .clk, .re(!write_i && read_i), .ra(addr_i), .rd(resident_q),
@@ -78,19 +81,18 @@ def overlay(path):
 """)
         # Keep the independent key load and both quad stages on their original edges.
         replace("    // E. Retain the full Q", "    if (load_key_i) key_q <=", "")
+    elif name == "openbpu4_cim_topk_bank":
+        # Keep the local rank and mask logic on the registered read output.
+        replace('  (* ram_style = "block" *) logic [50:0] records', "\n\n", """  ob4_logical_bank #(.WORDS(640), .WIDTH(51)) ram (
+    .clk, .re(!write_i && read_i), .ra(addr_i), .rd(data_o),
+    .we(write_i), .wa(addr_i), .wd(data_i), .mask('1)
+  );""")
     elif name == "openbpu4_fold_select":
-        replace('    (* ram_style = "block" *) logic [50:0] records', "  end\n  assign src_record", """    wire wr = write_bank && bank_index[2:0] == lane;
-    ob4_logical_bank #(.WORDS(640), .WIDTH(51)) ram (
-      .clk, .re(!wr && read_bank && (split || bank_index[2:0] == lane)),
-      .ra(bank_addr), .rd(bank_data[lane]),
-      .we(wr), .wa(bank_addr), .wd(write_data), .mask('1)
-    );
-""")
-        replace("  logic [15:0] masks [320];", "  always_comb begin", """  logic [15:0] masks_q;
-  logic [7:0] active, high, high_q;
+        replace("  logic [15:0] masks [320];", "  for (genvar lane", """  logic [15:0] masks_q;
+  logic [7:0] high, low, high_q;
   ob4_logical_bank #(.WORDS(320), .WIDTH(16)) mask_ram (
     .clk, .re(split), .ra(split_q), .rd(masks_q),
-    .we(split_valid_q[0]), .wa(split_addr_q), .wd({high, active ^ high}), .mask('1)
+    .we(split_valid_q[0]), .wa(split_addr_q), .wd({high, low}), .mask('1)
   );
 """)
         replace("      masks_q <= masks[split_q];", "      split_addr_q <=", "")

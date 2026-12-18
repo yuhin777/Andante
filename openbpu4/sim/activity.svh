@@ -305,7 +305,7 @@
       // Match each single-port RAM's write-before-read condition. The
       // 64-bit metadata array accepts independent low or high 32-bit writes.
       for (genvar s = 0; s < 4; ++s) begin : q_slice
-        `define ACT_Q `ACT_FOLD.scorer.g_slice[s].slice
+        `define ACT_Q `ACT_FOLD.scorer.g_lane[s/2].unit.g_slice[s%2].slice
         `ACT_BANK(fold_q, c, s, 128, 0, `ACT_Q.read_i && !`ACT_Q.write_i, `ACT_Q.write_i, 128)
         `undef ACT_Q
       end
@@ -317,9 +317,8 @@
         `ACT_BANK(fold_k, c, s, 512, 0, key_re, key_we, 512)
       end
       for (genvar b = 0; b < 8; ++b) begin : candidate_bank
-        wire sel = `ACT_SELECT.bank_index[2:0] == 3'(b);
-        wire wr = `ACT_SELECT.write_bank && sel;
-        wire rd = `ACT_SELECT.read_bank && (`ACT_SELECT.split || sel) && !wr;
+        wire rd = `ACT_SELECT.g_bank[b].unit.read_i;
+        wire wr = `ACT_SELECT.g_bank[b].unit.write_i;
         `ACT_BANK(fold_candidate, c, b, 51, 0, rd, wr, 51)
       end
       `ACT_EVENT(fold_mask_same_row, c, `ACT_SELECT.split && `ACT_SELECT.split_valid_q[0] &&
@@ -340,7 +339,7 @@
       `ACT_EVENT(fold_append, c, `ACT_SELECT.append)
       `ACT_EVENT(fold_merge_start, c, `ACT_SELECT.begin_merge)
       `ACT_EVENT(fold_split, c, `ACT_SELECT.split)
-      `ACT_SUM(fold_split_active, c, `ACT_SELECT.split_valid_q[0], $countones(`ACT_SELECT.active))
+      `ACT_SUM(fold_split_active, c, `ACT_SELECT.split_valid_q[0], $countones(`ACT_SELECT.high | `ACT_SELECT.low))
       `ACT_SUM(fold_split_high, c, `ACT_SELECT.split_valid_q[0], $countones(`ACT_SELECT.high))
       `ACT_EVENT(fold_mask_feedback, c, `ACT_SELECT.split_valid_q[0])
       `ACT_EVENT(fold_copy_read, c, `ACT_SELECT.read_bank && !`ACT_SELECT.split && !`ACT_SELECT.export_issue)

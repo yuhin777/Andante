@@ -53,6 +53,21 @@ int main(int argc, char **argv) {
         }
         step();
     }
+    // Differential check against the original leaf for bubbles, arbitrary
+    // C bit patterns, non-finite operands and every pair of UE8M0 codes.
+    for (unsigned i = 0; i < 65536 + 5; ++i) {
+        dut.fire_i = i < 65536;
+        dut.sa_i = (i & 255u) * 0x01010101u;
+        dut.sb_i = (i >> 8) * 0x0101u;
+        dut.c_i = (uint64_t(rng()) << 32) | rng();
+        if ((i & 15) == 0) dut.c_i = 0xff8000007f800000ull;
+        if ((i & 15) == 1) dut.c_i = 0xff8000017fc00000ull;
+        step();
+        if ((i & 31) == 0) {
+            dut.fire_i = 0;
+            step();
+        }
+    }
     dut.final();
     std::printf("PASS native P2: %u D128 dots, %u continuous two-lane K64 issues, latency 5\n",
                 2*count,2*count);

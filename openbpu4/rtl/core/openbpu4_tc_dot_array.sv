@@ -3,6 +3,7 @@ module openbpu4_tc_dot_array
   import openbpu4_tensor_pkg::*;
 #(
   parameter int unsigned DOT_P = 4,
+  parameter bit SHARE_FP4 = 1'b0,
   parameter bit ENABLE_K32 = 1'b0
 ) (
   input logic clk,
@@ -13,6 +14,7 @@ module openbpu4_tc_dot_array
   input logic [274+288*DOT_P-1:0] wide_beat,
   input logic k32_beat_valid,
   output logic k32_beat_ready, block_short,
+  input logic [1:0][31:0] cim_data_i,
   input logic fp4_beat_valid,
   output logic fp4_beat_ready,
   input logic [289+304*DOT_P-1:0] fp4_beat,
@@ -41,6 +43,7 @@ module openbpu4_tc_dot_array
 
   dot_wide_beat_t w;
   dot_fp4_beat_t f;
+  logic [4:0] w_valid_q, f_valid_q;
   logic [DOT_P-1:0] w_ready, f_ready, w_rsp, f_rsp;
   logic [DOT_P-1:0][31:0] w_data, f_data;
   wide_t [15:0] w_b;
@@ -113,15 +116,21 @@ module openbpu4_tc_dot_array
       .req_ready(w_ready[p]), .req_payload(wide_req),
       .rsp_valid(w_rsp[p]), .rsp_ready(1'b1), .rsp_payload(w_data[p])
     );
-    blackwell_fp4_dot #(.MX_GROUPED(1'b1)) fp4 (
-      .clk, .rst_n, .req_valid(fp4_beat_valid),
-      .req_ready(f_ready[p]), .req_payload(fp4_req),
-      .rsp_valid(f_rsp[p]), .rsp_ready(1'b1), .rsp_payload(f_data[p])
-    );
+    if (SHARE_FP4) begin : g_shared
+      // Scan words have no native tag, credit or D assembly side effect.
+      assign f_ready[p] = 1'b1;
+      assign f_rsp[p] = f_valid_q[4];
+      assign f_data[p] = cim_data_i[p];
+    end else begin : g_native
+      blackwell_fp4_dot #(.MX_GROUPED(1'b1)) fp4 (
+        .clk, .rst_n, .req_valid(fp4_beat_valid),
+        .req_ready(f_ready[p]), .req_payload(fp4_req),
+        .rsp_valid(f_rsp[p]), .rsp_ready(1'b1), .rsp_payload(f_data[p])
+      );
+    end
   end
 
   dot_tag_t [4:0] w_tag_q, f_tag_q;
-  logic [4:0] w_valid_q, f_valid_q;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       w_valid_q <= '0;
@@ -159,6 +168,7 @@ module openbpu4_tc_dot_array
   end
 `ifndef SYNTHESIS
   initial assert (DOT_P == 2 || DOT_P == 4);
+  initial assert (!SHARE_FP4 || DOT_P == 2);
   assert property (@(posedge clk) disable iff (!rst_n) cta_clear |-> empty_o);
   always_ff @(posedge clk) if (rst_n) begin
     assert ($onehot0({wide_beat_valid, fp4_beat_valid, k32_beat_valid}));

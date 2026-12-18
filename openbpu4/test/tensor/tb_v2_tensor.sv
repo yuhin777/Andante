@@ -38,8 +38,14 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   logic [289+304*DOT_P-1:0] fp4_beat;
   d_slice_req_t d_slice;
   logic [4:0] d_ack_count_o;
+  // Emulate scans taking the K64 input mid-slice. K16/K32 can still
+  // issue and all outstanding requests must drain at the original latency.
+  logic reserve;
+  wire owned = reserve && cycles[3];
+  int held, wide_overlap, k32_overlap;
   openbpu4_tc_commit_tracker commits (.*);
   openbpu4_tc_mma_engine #(.DOT_P(DOT_P), .ENABLE_DIRECT(1'b1)) engine (
+    .fp4_owned_i(owned),
     .vec_cmd('0), .vec_hazard(),
     .win_qry_rg('0), .win_qry_col('0), .win_qry_is_ld16(1'b0),
     .mma_live_rd_overlap(), .mma_live_wr_overlap(), .win_dep_rg_i('0),
@@ -47,6 +53,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     .win_dep_ok_o(), .*
   );
   openbpu4_tc_dot_array #(.DOT_P(DOT_P), .ENABLE_K32(1'b1)) dots (
+    .cim_data_i('0),
     .empty_o(dot_empty_i), .*
   );
   assign tc_smem_rd_req_ready = free_service || cycles % 7 != 4;
@@ -141,6 +148,12 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   end
   always_ff @(posedge clk) if (rst_n) begin
     cycles <= cycles + 1;
+    if (owned) begin
+      assert (!fp4_beat_valid);
+      if (engine.operands_ready && engine.cmd.fmt == 2 && !block_short) held <= held + 1;
+      if (wide_beat_o) wide_overlap <= wide_overlap + 1;
+      if (k32_beat_valid && k32_beat_ready) k32_overlap <= k32_overlap + 1;
+    end
     if (cycles > 10000) $fatal(1, "Tensor watchdog");
     if (mma_admit_fire) begin
       assert (mma_admit_rec == admitted[1:0] && !last_done[mma_admit_rec]);
@@ -332,6 +345,7 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
   endtask
 
   initial begin
+    reserve = $test$plusargs("reserve");
     free_service = $test$plusargs("free_service");
     commit_req = {3'd1,4'd9};
     commit_req_valid = 0;
@@ -341,6 +355,10 @@ module tb_v2_tensor import openbpu4_pkg::*; import openbpu4_tensor_pkg::*; ();
     rst_n = 1;
     if (free_service) free_timing();
     else contention();
+    if (reserve) begin
+      assert (held > 0 && wide_overlap > 0 && k32_overlap > 0);
+      $display("K64 blocked=%0d K16 overlap=%0d K32 overlap=%0d",held,wide_overlap,k32_overlap);
+    end
     $finish;
   end
 endmodule

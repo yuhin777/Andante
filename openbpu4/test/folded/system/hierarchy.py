@@ -13,18 +13,20 @@ expected = Counter(
     openbpu4_vec=2, openbpu4_vec_lane=16,
     openbpu4_k32=2, blackwell_f4f6f8_dot=4,
     blackwell_f16tf32_dot=4,
-    blackwell_fp4_dot=4,
 )
 folded = int(sys.argv[2])
 if folded:
     expected.update(
         openbpu4_fold_ctrl=2, openbpu4_fold_engine=2,
-        openbpu4_fold_score=2, openbpu4_fold_score_slice=8,
-        openbpu4_fold_score_k64=4, openbpu4_fold_select=2, openbpu4_fold_fetch=2,
+        openbpu4_fold_score=2, openbpu4_cim_d32=8,
+        openbpu4_cim_k64=4, openbpu4_fold_select=2, openbpu4_cim_topk_bank=16,
+        openbpu4_fold_fetch=2,
     )
+else:
+    expected["blackwell_fp4_dot"] = 4
 actual = Counter()
 for _, name in cells(sys.argv[1]):
-    if name in expected or name.startswith(("openbpu4_idx_", "openbpu4_fold_")):
+    if name == "blackwell_fp4_dot" or name in expected or name.startswith(("openbpu4_idx_", "openbpu4_fold_", "openbpu4_cim_")):
         actual[name] += 1
 if actual != expected:
     raise ValueError(f"missing {expected - actual}, excess {actual - expected}")
