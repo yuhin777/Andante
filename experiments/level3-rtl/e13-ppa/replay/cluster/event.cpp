@@ -48,7 +48,7 @@ struct Bank {
     std::vector<Bit> mem;
     std::uint64_t reads = 0, writes = 0, written = 0, concurrent = 0;
 
-    void sample(const std::vector<Node>& cells, int edge, bool count, bool cluster, Bus& pending) {
+    void sample(const std::vector<Node>& cells, int edge, bool count, Bus& pending) {
         const bool r = cells[re].value, w = cells[we].value;
         if (!r && !w) return;
         auto address = [&](const Bus& bus) {
@@ -76,8 +76,19 @@ struct Bank {
                 row[j] = cells[wd[j]].value;
                 ++bits;  // Count only installed bits in each enabled group.
             }
-            if (!bits || (tag && bits != 49) ||
-                (!cluster && bits != unsigned(role == "metadata" ? 32 : width)))
+            // Byte pins do not imply arbitrary byte writes. Each metadata
+            // transaction selects one aligned half, and TMEM uses 32-bit cells.
+            bool legal = bits != 0;
+            if (tag) legal = bits == 49;
+            else if (role == "metadata") {
+                const int select = address(mask);
+                legal = select == 0x0f || select == 0xf0;
+            } else if (role == "tmem") {
+                for (unsigned i = 0; i < mask.size(); ++i)
+                    legal &= cells[mask[i]].value == cells[mask[i - i%4]].value;
+            } else if (role != "l1d" && role != "l2" && role != "smem")
+                legal = bits == unsigned(width);
+            if (!legal)
                 throw std::runtime_error(role + " invalid write mask on sample " + std::to_string(edge));
         }
         if (count) {
@@ -110,7 +121,6 @@ class Engine {
     Bus pending, arriving;
     std::vector<Bus> queue;
     std::vector<Bank> banks;
-    bool cluster;
     Id last = 0;
     std::uint32_t remaining = 0, charge = 0;
     std::uint64_t checked = 0;
@@ -169,7 +179,7 @@ public:
         int nn, ni, no, nf, ng, nb;
         require(bool(g >> nn >> ni >> no >> nf >> ng >> nb), "missing graph header");
         const bool sync_tag = nb == 111 || nb == 143;
-        cluster = ni == 975 && no == 4214 && (nb == 110 || nb == 142 || sync_tag);
+        const bool cluster = ni == 975 && no == 4214 && (nb == 110 || nb == 142 || sync_tag);
         const bool folded = ni == 1626 && no == 691 && nb == 16;
         require((cluster || folded) && nn > 2 && nn <= (1<<29) && nf > 0 && ng > 0 &&
                 std::int64_t(ni) + nf + ng + 2 <= nn, "invalid graph geometry");
@@ -249,6 +259,7 @@ public:
                          k == "query", "unexpected bank role");
             if (ram.tag) require(ram.depth == 512 && ram.width == 196 && aw == 9,
                                  "bad l2tag geometry");
+            if (k == "metadata") require(ram.width == 64, "bad metadata geometry");
             ram.re = pin();
             ram.we = pin();
             ram.ra = bus(aw);
@@ -322,7 +333,7 @@ public:
                 }
                 checked += mask[i];
             }
-            if (e) for (Bank& ram : banks) ram.sample(cells, e, charge, cluster, pending);
+            if (e) for (Bank& ram : banks) ram.sample(cells, e, charge, pending);
         }
         require(!(trace >> x) && checked, "extra samples or no observations");
         return true;

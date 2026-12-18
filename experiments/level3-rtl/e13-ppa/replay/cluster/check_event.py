@@ -28,8 +28,8 @@ DIMS = {
     "query": (128, 128),
     "l2tag": (512, 196),
 }
-# The legacy cluster drives use PI bits [0, 912). Keep their streams unchanged.
-TAG_BASE, TAG_MASK = 912, 944
+# Independent enable fields above the data bus avoid aliasing tag and metadata.
+TAG_BASE, TAG_MASK, META_MASK = 912, 944, 948
 FOLD = Counter(key=2, candidate=8, metadata=1, masks=1, query=4)
 BASE = Counter(iram=2, l1d=8, l2=4, tmem=32, smem=64)
 DUAL = {"smem", "tmem", "masks"}
@@ -75,8 +75,12 @@ def fixture(mode):
             wa = pi[j + 15 : j + 15 + aw] if k in DUAL else ra
             if k == "l2tag":
                 mask = pi[TAG_MASK : TAG_MASK + 4]
-            elif cluster:
-                mask = pi[321 : 321 + (width + 7) // 8]
+            elif cluster and k == "metadata":
+                mask = pi[META_MASK : META_MASK + 8]
+            elif k == "tmem":
+                mask = [pi[321 + i // 4] for i in range(16)]
+            elif k in ("l1d", "l2", "smem"):
+                mask = pi[321 : 321 + width // 8]
             else:
                 mask = [int(k != "metadata" or t < 4) for t in range((width + 7) // 8)]
             wd = pi[400 : 400 + width]
@@ -155,9 +159,11 @@ def fixture(mode):
             x[j + 15 : j + 27] = bits(
                 0 if e % 12 == 3 or e % 12 >= 5 else depth - 1, 12
             )
-        if cluster and e == 7:
-            # Write only the low byte and the last (partial) candidate byte.
-            x[321:385] = bits(1 | (1 << 6), 64)
+        if cluster:
+            x[META_MASK : META_MASK + 8] = bits(0xf0 if e % 2 else 0x0f, 8)
+            if e == 7:
+                # The byte-masked cache data banks may write disjoint bytes.
+                x[321:385] = bits(1 | (1 << 6), 64)
         drives.append(x)
 
     def golden(seed):
@@ -203,11 +209,13 @@ def fixture(mode):
                     elif w:
                         row = data.setdefault(wa, [seed] * width)
                         for b in range(width):
-                            if (
-                                x[321 + b // 8]
-                                if cluster
-                                else k != "metadata" or b < 32
-                            ):
+                            if k == "metadata":
+                                enable = x[META_MASK + b // 8] if cluster else b < 32
+                            elif k in ("l1d", "l2", "smem", "tmem"):
+                                enable = x[321 + b // (32 if k == "tmem" else 8)]
+                            else:
+                                enable = True
+                            if enable:
                                 row[b] = x[400 + b]
                                 enabled += 1
                     events[k] = (r, w, enabled, r * w)
@@ -344,6 +352,19 @@ def run(tmp):
             reject("key illegal bank", t=change(1, active["key"][0] + 2, 5, 31))
         if mode != "fold":
             reject("invalid write mask", t=change(1, 321, 64, 0))
+        if mode.startswith("andante"):
+            for m in (0, 0x33, 0xff):
+                reject("metadata invalid write mask", t=change(1, META_MASK, 8, m))
+        # Drop the final mask pin, including the three-bit end of a 51-bit
+        # candidate and a partial 32-bit TMEM cell. Other masks remain valid.
+        for k in active.keys() & {"candidate", "query", "key", "masks", "tmem", "iram"}:
+            pos = next(i for i, row in enumerate(graph) if row.startswith(k + " "))
+            ram = graph[pos].split()
+            last = 6 + 2*int(ram[3]) + (int(ram[2])-1)//8
+            ram[last] = "0"
+            # All write groups must be enabled before corrupting one pin.
+            reject(k + " invalid write mask", g=graph[:pos] + [text(*ram)] + graph[pos+1:],
+                   t=change(1, 321, 64, (1 << 64)-1))
         if "l2tag" in active:
             reject("l2tag illegal bank", t=change(1, TAG_BASE, 2, 3))
             for m in (0, 3, 15):

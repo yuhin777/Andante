@@ -189,6 +189,46 @@ def check_tag_sram(bank, events, total):
     require(tag["patch_commit"] <= min(tag["patch_live"], tag["read"]), "L2 tag patch")
 
 
+def check_folded_banks(core, banks, x):
+    """Reconcile physical transactions over a complete, drained E12 window."""
+    def lanes(role, count, width, grain):
+        rows = [b for b in banks if b["core"] == core and b["role"] == role]
+        require({b["bank"] for b in rows} == set(range(count)) and
+                all(b["word_bits"] == width and b["write_bits"] == grain*b["write"] and
+                    b["async_ports"] == 0 and (role == "fold_mask" or not b["simultaneous"])
+                    for b in rows), f"core {core} {role} bank geometry or access")
+        return rows
+
+    # A live D128 owns both pairs of Q reads, even when the high pair
+    # follows five clocks later. Native K64 beats do not read Q or metadata.
+    live, programmed = x["fold_score_live"], x["fold_q_scale"]
+    require(live == x["fold_mul"] + x["fold_fma"] and
+            programmed == x["fold_q_weight"] and 18*programmed == 16*x["fold_q_lines"],
+            "Folded score or Q programming")
+    q = lanes("fold_q", 4, 128, 128)
+    meta, = lanes("fold_meta", 1, 64, 32)
+    require(all(b["read"] == live and b["write"] == programmed for b in q) and
+            meta["read"] == live and meta["write"] == 2*programmed, "Folded Q or metadata access")
+    keys = lanes("fold_k", 2, 512, 512)
+    groups = x["fold_k_fill"]
+    require(groups == x["fold_k_release"] and
+            sum(b["write"] for b in keys) == 17*groups and
+            sum(b["read"] for b in keys) == 3*16*groups, "Folded K slot access")
+
+    candidates = lanes("fold_candidate", 8, 51, 51)
+    splits = x["fold_split"]
+    require(all(b["read"] >= splits for b in candidates) and
+            sum(b["read"] for b in candidates) ==
+            8*splits + x["fold_copy_read"] + x["fold_export_live"], "candidate reads")
+    require(sum(b["write"] for b in candidates) == x["fold_append"] + x["fold_copy_write"],
+            "candidate writes")
+    # Each of the 32 split passes per merge has one read without feedback.
+    mask, = lanes("fold_mask", 1, 16, 16)
+    require(mask["read"] == mask["write"] == splits == x["fold_mask_feedback"] and
+            mask["simultaneous"] + 32*x["fold_merge_start"] == splits and
+            0 <= x["fold_split_high"] <= x["fold_split_active"] <= 8*splits, "Folded split masks")
+
+
 def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *, idle=False):
     events, banks, addresses = defaultdict(dict), [], []
     for row in active:
@@ -275,18 +315,11 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
                     x["fold_writer_lines"] == x["fold_writer_retires"] ==
                     sum(l["cores"][c]["HART"]["fold_retire"] for l in launches.values()),
                     f"core {c} publication")
-            require(x["fold_k_fill"] == x["fold_k_release"] and
-                    x["fold_split"] == x["fold_mask_feedback"], "Folded release")
-            candidates = [b for b in banks if b["core"] == c and b["role"] == "fold_candidate"]
-            require({b["bank"] for b in candidates} == set(range(8)) and
-                    all(b["word_bits"] == 51 and b["write_bits"] == 51*b["write"] and
-                        b["async_ports"] == 0 and b["simultaneous"] == 0 and
-                        b["read"] >= x["fold_split"] for b in candidates),
-                    f"core {c} single-port candidate records")
-            require(access("fold_candidate", "read") ==
-                    8*x["fold_split"]+x["fold_copy_read"]+x["fold_export_live"], "candidate reads")
-            require(access("fold_candidate", "write") ==
-                    x["fold_append"]+x["fold_copy_write"], "candidate writes")
+            for event, field in (("fold_score_issue", "fold_issue"), ("fold_score_live", "fold_live"),
+                                 ("fold_k_fill", "groups")):
+                require(x[event] == sum(l["cores"][c]["HART"][field] for l in launches.values()),
+                        f"core {c} {event} launch total")
+            check_folded_banks(c, banks, x)
         for role in ("smem", "tmem"):
             for field in ("read", "write"):
                 actual = {b["bank"]: b[field] for b in banks if b["core"] == c and b["role"] == role}
