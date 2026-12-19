@@ -87,7 +87,7 @@ def archived_arm(actb, active, arm, tag):
         r["bank_model_sha256"] = files["banks.json"]
 
     data = reduce_arm(arm, w, event / "summary.json", event / "pins.json", event / "caps.txt",
-                      model, events, prices, receipts)
+                      model, events, prices, receipts, saif_only=True)
     refs = [actb / "analysis" / arm / filename for filename in ("ledger.json", "stage-ledger.json")]
     refs.append(active / "analysis" / arm / "idle.json")
     for k, path in zip(PHASES, refs, strict=True):

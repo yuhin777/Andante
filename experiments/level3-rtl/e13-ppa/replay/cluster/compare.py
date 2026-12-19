@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 from actb import PHASES, check, check_idle, load, technology
+from ff_power import MODEL
 from ledger import reduce_window
 from windows import ARMS, RESET
 
@@ -37,7 +38,29 @@ def check_windows(arm, w, receipts):
                                                   "comb", "banks")), "mixed captures or maps")
 
 
-def reduce_arm(arm, window, summary, pins, caps, model, events, prices, receipts):
+def check_ff(price, path, phase):
+    """Bind the edge correction to the exact activity and priced FF scopes."""
+    check(price.get("ff_model") == MODEL and technology.digest(path) == price["ff_sha256"],
+          "missing or invalid FF correction, run ff_power.py")
+    audit = load(path)
+    check(audit["model"] == MODEL and audit["window"] == phase
+          and all(price[k] == audit[k] for k in ("graph", "steps", "tc_sha256")),
+          "FF correction from another window")
+    expected = {r["scope"]: (r["cells"], r["internal_uJ"])
+                for r in price["scopes"] if r["kind"] == "ff"}
+    for r in audit["scopes"]:
+        check(expected.pop(r["scope"]) == (r["cells"], r["internal_uJ"]),
+              "unmatched FF charges")
+        n = [r["N" + k] for k in ("00", "01", "10", "11")]
+        check(min(n) >= 0 and sum(n) == r["cells"] * price["steps"]
+              and n[0] + n[3] == r["D_tc"] and n[1] + n[3] == r["QN_high"]
+              and n[2] + n[3] == r["D_high"], "FF joint histogram")
+        close(r["internal_uJ"], math.fsum(r[k + "_fJ"] for k in ("rise", "fall", "d", "qn")) * 1e-9)
+    check(not expected, "missing FF charges")
+    return audit["timing_sha256"]
+
+
+def reduce_arm(arm, window, summary, pins, caps, model, events, prices, receipts, *, saif_only=False):
     """Bind activity, receiver and pricing inputs before accepting any subtractions."""
     check_windows(arm, window, receipts)
     parked = receipts["idle"]
@@ -45,10 +68,16 @@ def reduce_arm(arm, window, summary, pins, caps, model, events, prices, receipts
     check(technology.digest(proof) == parked["stability_sha256"], "idle proof digest")
     check_idle(proof, parked["parent_steps"], parked["warmup"], parked["steps"], parked["state_nets"])
     ledgers = {}
+    timing = set()
     for phase in PHASES:
         record = receipts[phase]
         energy = prices[phase] / "energy.json"
         price = load(energy)
+        if saif_only:
+            check("ff_model" not in price and "ff_sha256" not in price, "expected raw SAIF control")
+        else:
+            timing.add(check_ff(price, energy.with_name("ff.json"), phase))
+            check(len(timing) == 1, "inconsistent FF timing across windows")
         folder = events[phase]
         files = dict(bank=folder / "banks.tsv", sinks=folder / "receivers.tsv",
                      pins=pins, bank_model=model)
@@ -62,11 +91,12 @@ def reduce_arm(arm, window, summary, pins, caps, model, events, prices, receipts
         )
         ledgers[phase]["pricing"] = {k: price[k] for k in
                                      ("sta_sha256", "table_sha256", "liberty_sha256", "voltage_v")}
+        ledgers[phase]["pricing"]["ff_model"] = price.get("ff_model", "saif")
         ledgers[phase]["energy_sha256"] = technology.digest(energy)
     return dict(windows=window, receipts=receipts, ledgers=ledgers)
 
 
-def read_arm(arm, root, priced, model):
+def read_arm(arm, root, priced, model, *, saif_only=False):
     events = {k: root / k for k in PHASES}
     prices = {k: priced / k for k in PHASES}
     receipts = {k: load(path / "measure.json") for k, path in events.items()}
@@ -74,7 +104,7 @@ def read_arm(arm, root, priced, model):
         check(technology.digest(path / "activity.tc") == receipts[k]["tc_sha256"],
               f"wrong {k} activity")
     return reduce_arm(arm, load(root / "windows.json"), root / "summary.json", root / "pins.json",
-                      root / "tables/caps.txt", model, events, prices, receipts)
+                      root / "tables/caps.txt", model, events, prices, receipts, saif_only=saif_only)
 
 
 def close(a, b):
@@ -168,8 +198,20 @@ def compare(arms):
     return dict(systems=systems, modules=modules, savings=differences)
 
 
+def idle_rows(arms):
+    for arm, data in arms.items():
+        ledger = data["ledgers"]["idle"]
+        ms = ledger["time_ms"]
+        for unit in [*sorted(ledger["owners_uJ"]), "cluster"]:
+            total, leakage = powers(ledger, unit)
+            yield dict(arm=arm, unit=unit, ticks=ledger["steps"], ms=ms,
+                       dynamic_mW=total-leakage, leakage_mW=leakage, idle_mW=total,
+                       dynamic_uJ=(total-leakage)*ms, leakage_uJ=leakage*ms, sample_uJ=total*ms)
+
+
 def write(output, arms):
     tables = compare(arms)
+    tables["idle"] = list(idle_rows(arms))
     output.mkdir()
     for name, rows in tables.items():
         with (output / f"{name}.csv").open("w", newline="") as stream:
@@ -185,5 +227,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, nargs=2, required=True, metavar=("EVENTS", "PRICES"))
     parser.add_argument("--banks", type=Path, required=True, help="Shared authenticated bank model")
     parser.add_argument("--output", type=Path, required=True, help="New comparison directory")
+    parser.add_argument("--saif-only", action="store_true", help="Reproduce the historical control")
     args = parser.parse_args()
-    write(args.output, {name: read_arm(name, *getattr(args, name), args.banks) for name in ARMS_BY_NAME})
+    write(args.output, {name: read_arm(name, *getattr(args, name), args.banks,
+                                      saif_only=args.saif_only) for name in ARMS_BY_NAME})
