@@ -232,7 +232,7 @@ class Batch:
         self.count_and_map()
         self.attend(q)
 
-    def validate(self):
+    def validate(self, *, collector=None):
         self.full()
         q, local, extra, ixq, ixk, weights = self.prep.run()
         check_index_packing(ixq, self.q_index, self.qs)
@@ -252,7 +252,8 @@ class Batch:
             x = dict(q=self.q_index[r], q_scales=self.qs[r], k=self.k[k], k_scales=self.ks[k],
                      weights=weights[r])
             arithmetic = {}
-            ref.check_index(x, self.ids[r], self.counts[r], scores[r], self.first, arithmetic)
+            ref.check_index(x, self.ids[r], self.counts[r], scores[r], self.first, arithmetic,
+                            collector=collector if b == 0 else None)
             trace = ref.verify_map(self.ids[r], self.counts[r], self.tables[0][b], self.tables[1][b],
                                    self.local[r], self.extra[r], self.lens[r], self.first)
             for logical, raw, first, start, table, pool in zip(
@@ -277,6 +278,7 @@ class Batch:
                 q[r], self.history[0][b].to(q.device), self.history[1][b].to(q.device),
                 trace, actual[r], self.prep.sink, fp8_weight_check=True, main_start=self.main_start)
             results.append(dict(rows=self.rows, ids_sha256=digest(self.ids[r]),
+                                selected_score_bits_sha256=digest(scores[r]),
                                 slots_sha256=digest(self.extra[r]), output_sha256=digest(actual[r]),
                                 unique_winner_lists=len({tuple(t["global_ids"]) for t in trace}),
                                 selected_incoming=int((self.ids[r] >= self.first // 4).sum()),

@@ -1,5 +1,5 @@
-// Untimed replay of an eight-row, 64-head token tile. Keep the score and
-// token together so the larger ID wins ties even across successive merges.
+// Untimed replay of an eight-row tile. Keep the score and logical ID
+// together so the larger ID wins ties even across successive merges.
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -7,11 +7,16 @@
 #include <vector>
 
 using Item = std::pair<float, int>;
-constexpr int k = 2048, rows = 8, watermark = 480, pending = 2;
+constexpr int rows = 8, watermark = 480;
 
-extern "C" int trace(int stride, int end, const float *scores, const int *ids,
+extern "C" int trace(int stride, int end, int heads, int k, const float *scores, const int *ids,
                      int *out, int capacity) {
-    if (stride < end || end <= k + 16 || end % rows || capacity < rows) return -1;
+    const int ratio = k == 512 ? 4 : 1;
+    if ((heads != 32 && heads != 64) || (k != 512 && k != 2048) ||
+        stride < end || end <= k + 16 || end % (rows / ratio) || capacity < rows) return -1;
+    const int spacing = 4 + heads / 2;
+    const int pending = (48 + spacing - 1) / spacing;
+    const auto budget = static_cast<std::size_t>(k);
     std::vector<Item> live[rows];
     float cutoff[rows] = {};
     for (int r = 0; r < rows; ++r) {
@@ -24,23 +29,26 @@ extern "C" int trace(int stride, int end, const float *scores, const int *ids,
         bool stop = false;
         for (int r = 0; r < rows; ++r) {
             auto &v = live[r];
-            for (int i = cursor; i < std::min(to, end - 7 + r); ++i) {
+            // Tile ends align to a complete pool. Earlier rows see only
+            // floor(visible_tokens / ratio) complete keys, even at drain.
+            const int bound = end - (rows - 1 - r + ratio - 1) / ratio;
+            for (int i = cursor; i < std::min(to, bound); ++i) {
                 float value = scores[r * stride + i];
                 if (value >= cutoff[r]) v.emplace_back(value, i);
             }
-            stop |= v.size() >= k + watermark;
+            stop |= v.size() >= budget + watermark;
         }
         cursor = to;
         return stop;
     };
     auto compact = [&](int r) {
         auto &v = live[r];
-        if (v.size() <= k) return;
+        if (v.size() <= budget) return;
         std::nth_element(v.begin(), v.begin() + k - 1, v.end(), std::greater<Item>());
         v.resize(k);
         cutoff[r] = v.back().first;
     };
-    // ceil(48 / (4 + 64 / 2)) keys remain in flight at launch.
+    // The watermark excludes two unfinished H64 keys or three H32 keys.
     for (int issued = k + 16; issued < end; issued += 16) {
         if (!advance(issued - pending)) continue;
         advance(issued);
@@ -49,8 +57,8 @@ extern "C" int trace(int stride, int end, const float *scores, const int *ids,
         int count = next++;
         out[count] = 0;
         for (int r = 0; r < rows; ++r) {
-            if (live[r].size() < k + watermark) continue;
-            if (live[r].size() > k + 512) return -3;
+            if (live[r].size() < budget + watermark) continue;
+            if (live[r].size() > budget + 512) return -3;
             ++out[count];
             out[next++] = static_cast<int>(live[r].size()) - k;
             compact(r);
@@ -58,7 +66,7 @@ extern "C" int trace(int stride, int end, const float *scores, const int *ids,
     }
     advance(end);
     for (int r = 0; r < rows; ++r) {
-        if (live[r].size() > k + 512) return -3;
+        if (live[r].size() > budget + 512) return -3;
         out[next++] = static_cast<int>(live[r].size()) - k;
         compact(r);
         std::sort(live[r].begin(), live[r].end(),

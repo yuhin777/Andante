@@ -106,3 +106,37 @@ python3 -B "$e7/sram-cim/expanded.py" \
   above 5% is flagged and retained. The original 128 Ki B=4 controls have no
   B=8 contention result. Keep GPU observations, native agreement checks,
   architectural projections and sensitivities separate when reporting.
+
+## Full matrix
+
+The four-length protocol preserves the original 17 workload and context
+pairs. Use the [E5 matrix launcher](../../e05-operator/prefill/native/extension.md#four-length-campaign)
+for the remaining 11. The same 170 SMs, 2,730 MHz, 136 sector credits, 32 µs
+dispatch and ten scenarios apply to every input. The 1 Mi point uses B=8
+like 256 and 512 Ki. All 128 Ki pairs use B=4. This is a fixed-concurrency
+projection for synthetic single-layer cached prefill.
+
+Use the reproduction command above with a new output directory and both
+additional arguments below. Set `MATRIX` to the complete returned E5 tree
+including its bundle. Set `PREVIOUS` to the original 17-shape study directory.
+
+```bash
+--matrix "$MATRIX" --expanded-reference "$PREVIOUS/schedule.csv"
+```
+
+The reader verifies the original 450 schedules, then checks all 510 archived
+schedules byte for byte before adding the new shapes. It verifies the E5
+plan, frozen inputs, raw ID hashes, audit, dispatch, timing windows and
+three offsets per shape. New cases use request zero's own 128 tile traces
+for each offset. The previous shared score samples and six per-offset traces
+stay unchanged. The 20-bit ID keeps the same issue schedule under an assumed
+unchanged array service time. No clock, bandwidth or locality parameter is
+refitted for long contexts.
+
+A complete study has 84 paired rows in `rates.csv`, 840 schedules and 28
+rows in `medians.csv`. The 33 added native services include the source UUID
+and raw file digest in `new-services.csv`. Report nominal and all-external
+ratios together. Preserve native alignment misses. E4 contention transfers
+apply only at B=8. Their extrapolation to 1 Mi provides no measured delay
+bound. A B=1 stage split or an RTX 5080 functional check cannot supply a
+missing steady RTX 5090 rate.

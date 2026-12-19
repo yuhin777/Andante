@@ -8,10 +8,10 @@ from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 
-from .frontend.prefill import GroupTrace, Profile, TAIL, service, visible
+from .frontend.prefill import MAX_PREFIX, GroupTrace, Profile, TAIL, service, visible
 
 ROWS = 1024
-LENGTHS = (131072, 262144, 524288)
+LENGTHS = (131072, 262144, 524288, MAX_PREFIX)
 
 
 def compare_throughput(*, prepare_us: float, index_us: float, consumer_us: float,
@@ -71,7 +71,9 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
           split_ii: int | None = 1) -> tuple[list[tuple], dict]:
     """Charge each tile through writer retirement. The scheduler joins the request once."""
     r = profile.rows
-    if length not in LENGTHS or len(visits) != ROWS // r or len(traces) != len(visits):
+    if type(length) is not int or length not in LENGTHS:
+        raise ValueError(f"Unsupported prefill length {length!r}")
+    if len(visits) != ROWS // r or len(traces) != len(visits):
         raise ValueError("Expected one visit count and group trace for every tile")
     if board.credits != 136:
         raise ValueError("Direct fill reserves four complete groups")
@@ -89,6 +91,8 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
         bounds = [visible(profile, x, x // 4 if profile.name == "csa" else None)
                   for x in range(n, n + r)]
         s = service(profile, bounds, trace=trace, split_ii=split_ii)
+        if len(ends) <= s.groups:
+            raise ValueError("Direct-fill schedule does not cover the requested prefix")
         # A gap can move a watermark crossing ahead of the next launch.
         if ends[s.groups] - ends[1] != (s.groups - 1) * s.frame_cycles:
             raise ValueError("Group trace assumes consecutive key groups between pauses")

@@ -18,10 +18,11 @@ import sys
 from sm120.model.frontend.dma import cim_frame_ends
 from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces, visible
 from sm120.model.predict import ensure_engine_binary
-from sm120.model.prefill import Board, Delivery, LENGTHS, ROWS, simulate, tiles
+from sm120.model.prefill import Board, Delivery, ROWS, simulate, tiles
 
 # The original score file covers only the five profiles swept at all lengths.
 REFERENCE_PROFILES = ("csa", "glm", "ernie", "kimi", "mistral")
+LENGTHS = (131072, 262144, 524288)
 OFFSETS = (200000, 300000, 400000)
 DISPATCH_US = 32
 

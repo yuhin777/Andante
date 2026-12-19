@@ -1,6 +1,6 @@
 # SRAM-CIM cached prefill
 
-The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [cached-prefill workload contracts](../../doc/workloads.md). Each request appends 1,024 rows. All seven profiles use eight-row tiles, four direct-fill slots and one request join.
+The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [cached-prefill workload contracts](../../doc/workloads.md). Each request appends 1,024 rows to reach 128 Ki, 256 Ki, 512 Ki or 1 Mi tokens. All seven profiles use eight-row tiles, four direct-fill slots and one request join.
 
 | Component | Responsibility |
 | --- | --- |
@@ -13,9 +13,13 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 The [selected comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)
 runs nine nominal cases. The [full E7 study](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput)
 varies clock, link service, traffic and selector timing on the same implementation.
-The [seven-profile replay](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md)
+The [original seven-profile replay](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md)
 adds A.X-K2 at 256 Ki and dots3-note-prev with BF16 KV at 512 Ki. Each added
 input offset uses its own E5 selector trace and measured native pipeline.
+The [full matrix](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix)
+extends the same comparison to all four lengths. A 1 Mi scan can use all
+65,536 key groups. The wider IDs leave the output format, number of rank
+passes and modeled issue rates unchanged.
 The native error check applies only to the RTX 5090 estimate. Projected speedups
 depend on the [shared clock and locality assumptions](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions).
 

@@ -10,7 +10,7 @@ flowchart LR
     DMA -->|"One held key"| Q
     Q -->|"16-term partial sums"| FP["Scale, K64 feedback and weighted reduction"]
     FP -->|"One candidate at a time"| F["Cutoff filter"]
-    F -->|"51-bit record"| RAM["Candidate SRAM-CIM: partition, count and copy"]
+    F -->|"52-bit record"| RAM["Candidate SRAM-CIM: partition, count and copy"]
     RAM -->|"6-bit count per group"| RAD["Choose one cutoff bit"]
     RAD -->|"Selected branch"| RAM
     RAD -->|"Resume with new cutoff"| F
@@ -25,7 +25,7 @@ The second compute array stores candidates. When a row reaches k+480, stop launc
 
 ## Workload boundary
 
-The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows per request through 512 Ki original tokens. At visible length n the runtime computes the exclusive bound V separately for each row.
+The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows per request. The model accepts final contexts of 128 Ki, 256 Ki, 512 Ki and 1 Mi original tokens. These synthetic lengths describe operator inputs. They do not establish a checkpoint's supported context or quality. At visible length n the runtime computes the exclusive bound V separately for each row.
 
 | Accelerated layer | Heads | k | V | Native consumer |
 | --- | ---: | ---: | --- | --- |
@@ -34,8 +34,8 @@ The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows
 | ERNIE-5.5-Flash-Preview DSA | 64 | 2,048 | max(0, n−128) | Gather remote tokens and append the excluded window |
 | Kimi K3.1 Pro DSA | 32 | 2,048 | n | Share one token list across 96 BF16 attention heads |
 | Mistral Large 4 DSA | 32 | 2,048 | n | Gather FP8 latent KV for a full-index layer |
-| A.X-K2 at 256 Ki | 64 | 2,048 | n | Share one token list across 64 FP8-KV attention heads |
-| dots3-note-prev at 512 Ki | 64 | 2,048 | n | Read BF16 latent KV in four passes of 32 heads |
+| A.X-K2 | 64 | 2,048 | n | Share one token list across 64 FP8-KV attention heads |
+| dots3-note-prev | 64 | 2,048 | n | Read BF16 latent KV in four passes of 32 heads |
 
 All seven use the same submission, scoring, in-memory selection and request completion path. Hardware sees two head counts, two budgets and a bound per row. Software owns all model-specific packing, mappings, local windows, sink handling and output semantics. Every row returns exactly min(k,V) distinct winners in ascending logical ID order, with larger IDs winning ties and −1 for padding.
 
@@ -46,9 +46,11 @@ All seven use the same submission, scoring, in-memory selection and request comp
 | Q SRAM-CIM | 32 KiB | 16 columns × four slices × 32 addresses × 128 bits |
 | Q scales and weights | 4 KiB | 512 heads × 8 bytes |
 | Key ring | 4.25 KiB | Four independently enabled slots of 34 sectors |
-| Candidate SRAM-CIM | 127.5 KiB | Eight rows × 2,560 records × 51 bits |
+| Candidate SRAM-CIM | 130 KiB | Eight rows × 2,560 records × 52 bits |
 | Shared branch masks | 0.625 KiB | Two 80 × 32-bit local masks for one merging row |
-| **Total** | **168.375 KiB** | **172,416 bytes per SM** |
+| **Total** | **170.875 KiB** | **174,976 bytes per SM** |
+
+Extending the logical ID from 19 to 20 bits costs 2,560 additional bytes per SM. The rank width, number of records, [merge schedule](sram-cim.md#selector-service-bound) and 32-bit output words stay fixed. The model assumes unchanged issue rates and clock for the wider storage. Physical timing requires a separate check.
 
 The same circuit serves both budgets. It uses one record port, one 12-bit running sum, a local population counter and a scalar copy cursor. The last 32 of the 512 extra records per row absorb in-flight candidates. There are no staggered runs, rotating spare, separate winner-ID store, wide packer or cross-SM multicast. Storage counts exclude registers, arithmetic, DMA state, peripheral circuits and physical macro rounding.
 
@@ -63,4 +65,4 @@ The design targets prepared cached prefill with contiguous index history. Paged 
 - [Programming model](programming-model.md) covers the descriptor and visibility.
 - [Evaluation](sram-cim-ppa.md) defines the ideal interval and physical controls.
 
-The [throughput model](../../sm120/) uses `CIM_PROFILES` throughout. The [512 Ki comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) pairs each simulated interval with the measured RTX 5090 pipeline at the same concurrency.
+The [throughput model](../../sm120/) uses `CIM_PROFILES` throughout. Both the [512 Ki comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) and the [four-length matrix](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) pair each simulated interval with the measured RTX 5090 pipeline at the same concurrency.

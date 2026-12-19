@@ -6,6 +6,8 @@ struct Profile {
     int heads, k, pool, window;
 };
 
+// Freeze the CUDA score file layout for the historical replay. New measurements
+// use the E5 request's selector trace, including the 1 Mi contexts.
 constexpr int max_visible = 524288;
 constexpr Profile profiles[] = {
     {"GLM", 32, 512, 4, 0},

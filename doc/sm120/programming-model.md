@@ -15,11 +15,11 @@ A submitting warp passes one 64 B descriptor by value. One elected lane observes
 | 16 | u64 | `output_base` | 128 B aligned, one contiguous `k × 4 B` row per valid query |
 | 24 | u32 | `pool_blocks` | Number of physical key blocks starting at `K_base` |
 | 28 | u32 | `control` | Bit 0 selects k=2,048. Bit 1 selects H=64. Bits 5:2 give `valid_rows`. Bits 31:6 must be zero. |
-| 32 | u32[8] | `V` | Exclusive bound per row, up to 131,072 for Top-512 or 524,288 for Top-2048. Unused entries zero. |
+| 32 | u32[8] | `V` | Exclusive bound per row, up to 262,144 for Top-512 or 1,048,576 for Top-2048. Unused entries zero. |
 
 The launch identifies one request. Each tile writes a distinct output slice. The runtime must repack [earlier 96 B descriptors](https://github.com/yuhin777/Andante/blob/0f5c6577b4da86de5f9c7dba948d63d2b246acff/doc/andante-sm120/programming-model.md) for this interface. It has no per-tile status pointer, generation or map pointer.
 
-Fix R=8 for both budgets. Clearing bits 0 and 1 selects k=512 and H=32 respectively. Require `1 ≤ valid_rows ≤ R`. For row `r` the eligible range is `[0,V[r])`. Scan `G = ceil(max_r V[r] / 16)` blocks. Use 20-bit bounds and 16-bit group counts to include 524,288 and 32,768 respectively. The known result count is `min(k,V[r])`. The operation exports only IDs. Split ranges, score export, decode-specific scheduling and alternative arithmetic profiles stay on the native path.
+Fix R=8 for both budgets. Clearing bits 0 and 1 selects k=512 and H=32 respectively. Require `1 ≤ valid_rows ≤ R`. For row `r` the eligible range is `[0,V[r])`. Scan `G = ceil(max_r V[r] / 16)` blocks. At 1 Mi the maximum valid ID is 1,048,575 and the final group index is 65,535. Use 20-bit IDs and 16-bit group tags. Use 21-bit exclusive bounds and 17-bit group counts to represent 1,048,576 and 65,536 respectively. The known result count is `min(k,V[r])`. The operation exports only IDs. Split ranges, score export, decode-specific scheduling and alternative arithmetic profiles stay on the native path.
 
 ### Admission
 

@@ -1,4 +1,4 @@
-"""Replay the five-profile reference and the two per-offset E5 confirmations."""
+"""Replay the historical E7 study and optionally complete the four-length matrix."""
 
 import argparse
 import hashlib
@@ -13,32 +13,33 @@ from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces
 from sm120.model.prefill import Board, ROWS, tiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contention"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "e05-operator/prefill/native"))
+from extension import BATCHES, FIXTURES, NEW_SHAPES, ORIGINAL, check_geometry, check_trace, numeric_request
 
 # Packed FP8 KV is stored as bytes. The BF16 consumer has four 32-head passes.
-ADDITIONS = {"ax": (262144, 64, "torch.uint8"), "dots_bf": (524288, 128, "torch.bfloat16")}
+ADDITIONS = {m: (n, FIXTURES[m].heads, FIXTURES[m].kv) for m, n in ORIGINAL.items()}
 NOMINAL_MHZ = 2730
 
 
-def check_fixture(data):
+def check_fixture(data, *, new=False):
     name, length, offset = data["workload"], data["context"], data["seed_offset"]
     key = name, length, offset
-    g, device = data["geometry"], data["device"]
-    if (name not in ADDITIONS or offset not in ceiling.OFFSETS
-            or (length, g["heads"], data["main_kv"]) != ADDITIONS[name]
-            or (g["model"], g["index_heads"], g["k"], g["local"], g["ratio"], g["rope"])
-            != (name, 64, 2048, 0, 1, 64) or g["fp4"] is not True):
-        raise ValueError(f"Unexpected geometry or KV format for {key}")
+    device = data["device"]
+    f = check_geometry(data)
+    allowed = NEW_SHAPES if new else ORIGINAL.items()
+    if offset not in ceiling.OFFSETS or (name, length) not in allowed:
+        raise ValueError(f"Unexpected E5 workload or context for {key}")
+    batch = BATCHES[length]
+    seed = 713 if name == "csa" else 20261210
     if (device["gpu"] != "NVIDIA GeForce RTX 5090" or device["sms"] != 170
             or device["sm"] != [12, 0] or data["tier"] != "confirm" or data["rows"] != ROWS
-            or data["counts"] != [1, BATCH] or data["spare"] != "one"
-            or len(data["requests"]) != BATCH + 1 or data.get("capacity_stop")
+            or data["counts"] != [1, batch] or data["spare"] != "one"
+            or len(data["requests"]) != batch + 1 or data.get("capacity_stop")
             or data["request_pool"] != "cyclic_private_prefixes"):
         raise ValueError(f"Unexpected E5 confirmation or device for {key}")
     for i, q in enumerate(data["requests"]):
-        v = q["validation"]
-        if ((q["workload"], q["context"], q["seed"]) != (name, length, 20261210 + offset + i * 97)
-                or q["checked_sha256"] != q["results_sha256"] or not v["ids_exact"]
-                or not v["mapped_support_exact"] or (v["rows"], v["heads"]) != (ROWS, g["heads"])):
+        if ((q["workload"], q["context"], q["seed"]) != (name, length, seed + offset + i * 97)
+                or q["checked_sha256"] != q["results_sha256"] or not numeric_request(q, f)):
             raise ValueError(f"Unverified request {i} for {key}")
     if data["ids"]["sha256"] != data["requests"][0]["ids_sha256"]:
         raise ValueError(f"Request-zero ID mismatch for {key}")
@@ -74,13 +75,15 @@ def audit_inputs(paths):
     return audits
 
 
-def audited_service(raw, audits):
+def audited_service(raw, audits, *, new=False):
     """Recompute E5 stages, rates and intervals. Bind the replay to the exact same file."""
     from dispatch import dispatch
     from evaluate import norm, summarize
 
     data = json.loads(raw)
-    name, length, offset = key = check_fixture(data)
+    name, length, offset = key = check_fixture(data, new=new)
+    batch = BATCHES[length]
+    check_trace(data, check_geometry(data))
     report = audits[name]
     sealed = report["records"][f"{offset}/{length}"][name]
     uuid = data["device"]["uuid"]
@@ -88,18 +91,18 @@ def audited_service(raw, audits):
             or dispatch(data) != sealed["dispatch"]):
         raise ValueError(f"E5 digest, device or dispatch mismatch for {key}")
     one, full = data["cases"]
-    for b, case in ((1, one), (BATCH, full)):
+    for b, case in ((1, one), (batch, full)):
         if (case["batch"] != b or not case["steady"] or case["pool"] != b + 1
                 or any(norm(case[s]["uuid"]) != norm(uuid) for s in ("before", "after"))
                 or summarize(case, "confirm") != sealed["cells"][str(b)]):
             raise ValueError(f"Pool, telemetry or paired measurements changed for {key}")
     serial = sealed["cells"]["1"]["serial"]
-    pipeline = sealed["cells"][str(BATCH)]["pipeline"]
+    pipeline = sealed["cells"][str(batch)]["pipeline"]
     conversion = data["conversion"]
     if (not conversion["verified"] or conversion["history_bytes"] != 0
             or ceiling.duration_median(conversion["samples_us"]) != sealed["conversion_us"]):
         raise ValueError(f"Invalid recurring conversion for {key}")
-    record = dict(name=name, length=length, offset=offset, batch=BATCH,
+    record = dict(name=name, length=length, offset=offset, batch=batch,
                   sm_mhz=ceiling.post_run_sm_mhz(full, uuid), steady_policy="pipeline",
                   native_rows_s=pipeline["rows_s"], high=pipeline["median_95"][1],
                   convert=sealed["conversion_us"], prepare=serial["first_qk_us"],
@@ -119,6 +122,46 @@ def additions(paths, reports):
     expected = {(name, n, o) for name, (n, _, _) in ADDITIONS.items() for o in ceiling.OFFSETS}
     if cells.keys() != expected:
         raise ValueError("Require all six E5 confirmations")
+    return cells
+
+
+def matrix_inputs(root):
+    """Use only complete, frozen E5 check/pilot/confirmation records for all new shapes."""
+    from extension import audit
+    from evaluate import norm
+
+    config = json.loads((root / "plan.json").read_bytes())
+    expected_shapes = [dict(name=m, context=n, batch=BATCHES[n]) for m, n in NEW_SHAPES]
+    if (config["shapes"] != expected_shapes or tuple(config["offsets"]) != ceiling.OFFSETS
+            or (config["steady"], config["stages"], config["spare"]) != ("pipeline", "serial", "one")):
+        raise ValueError("E5 plan does not cover the fixed-concurrency matrix")
+    cells = {}
+    for name, length in NEW_SHAPES:
+        directory = root / f"{name}-{length}"
+        raw_report = (directory / "400000-audit.json").read_bytes()
+        report = json.loads(raw_report)
+        uuid = report["uuid"]
+        if (not norm(uuid) or norm(uuid) != norm(config["uuid"]) or report["model"] != name
+                or report["manifest"] != config["manifest"] or
+                (report["steady"], report["stages"], report["batch"]) !=
+                ("pipeline", "serial", BATCHES[length])):
+            raise ValueError(f"Invalid measurement policy for {name}, {length}")
+        seal = json.loads((directory / "freeze.json").read_bytes())
+        for path in (root / "plan.json", root / "bundle/manifest.json", root / "extension.py",
+                     directory / "frozen.json"):
+            if hashlib.sha256(path.read_bytes()).hexdigest() != seal[str(path.relative_to(root))]:
+                raise ValueError(f"Changed E5 input {path}")
+        expected = audit(root / "bundle", uuid, name, directory, directory / "frozen.json",
+                         directory / "confirm", context=length)
+        if expected != raw_report:
+            raise ValueError(f"E5 archive differs from the final audit for {name}, {length}")
+        for offset in ceiling.OFFSETS:
+            path = directory / "confirm" / str(offset) / str(length) / name / "run.json"
+            key, record, replay = audited_service(path.read_bytes(), {name: report}, new=True)
+            if key != (name, length, offset):
+                raise ValueError(f"Unexpected E5 confirmation at {path}")
+            record["uuid"] = uuid
+            cells[key] = record, replay
     return cells
 
 
@@ -171,7 +214,8 @@ def medians(rates, paired):
         row = dict(profile=name, length=length, batch=batch,
                    max_abs_error_pct=max(r["absolute_error_pct"] for r in group))
         row["within_5pct"] = row["max_abs_error_pct"] <= 5
-        row["trace"] = "request zero per offset" if name in ADDITIONS else "shared by shape"
+        traced = name in ADDITIONS or (name, length) in NEW_SHAPES
+        row["trace"] = "request zero per offset" if traced else "shared by shape"
         for field in ("native_rows_s", "estimate_rows_s", "andante_rows_s", *ceiling.CASES, "serialized"):
             row[field] = median(r[field] for r in group)
         for label in (*ceiling.CASES, "serialized"):
@@ -195,7 +239,11 @@ def main():
         parser.add_argument("--" + arg, required=True, type=Path)
     parser.add_argument("--audits", nargs=2, required=True, type=Path, help="Final E5 extension reports")
     parser.add_argument("--runs", nargs=6, required=True, type=Path, help="Six audited E5 run.json files")
+    parser.add_argument("--matrix", type=Path, help="Verified E5 tree for the eleven additional shapes")
+    parser.add_argument("--expanded-reference", type=Path, help="Archived 510-row schedule.csv")
     args = parser.parse_args()
+    if args.matrix and not args.expanded_reference:
+        parser.error("--matrix requires --expanded-reference")
     inputs = json.loads(args.inputs.read_text())
     base = Board(**inputs["board"])
     if base.sms != 170 or ceiling.validate(inputs["records"]) != NOMINAL_MHZ:
@@ -207,7 +255,7 @@ def main():
     cells = {}
     for r in inputs["records"]:
         key = r["name"], r["length"], r["offset"]
-        if r["batch"] != (4 if r["length"] == 131072 else BATCH):
+        if r["batch"] != BATCHES[r["length"]]:
             raise ValueError(f"Unexpected historical batch for {key}")
         cells[key] = r, old[key[:2]]
     args.out.mkdir()
@@ -217,10 +265,27 @@ def main():
     if prior.read_bytes() != args.reference.read_bytes():
         raise ValueError("Original v4 schedule changed")
     print(f"Reproduced {len(schedule)} original schedules byte for byte.", flush=True)
-    for key, (record, (traces, _)) in sorted(extra.items()):
-        schedule.extend(ceiling.schedule(base, NOMINAL_MHZ, [record], {key[:2]: traces},
-                                         profiles=[key[0]], lengths=[key[1]]))
-    cells.update(sorted(extra.items()))
+
+    def append(records):
+        for key, (record, replay) in sorted(records.items()):
+            schedule.extend(ceiling.schedule(base, NOMINAL_MHZ, [record], {key[:2]: replay[0]},
+                                             profiles=[key[0]], lengths=[key[1]]))
+            cells[key] = record, replay
+
+    append(extra)
+    if args.expanded_reference:
+        prior = args.out / "expanded-reference.csv"
+        ceiling.write_schedule(prior, schedule)
+        if prior.read_bytes() != args.expanded_reference.read_bytes():
+            raise ValueError("Original seven-profile schedule changed")
+        print(f"Reproduced {len(schedule)} expanded schedules byte for byte.", flush=True)
+    if args.matrix:
+        new = matrix_inputs(args.matrix)
+        append(new)
+        expected = {(p, n, o) for p in CIM_PROFILES for n in BATCHES for o in ceiling.OFFSETS}
+        if cells.keys() != expected:
+            raise ValueError("Incomplete four-length study")
+        ceiling.write_schedule(args.out / "new-services.csv", [record for record, _ in new.values()])
     schedules = {k: {} for k in cells}
     for row in schedule:
         schedules[row["profile"], row["length"], row["offset"]][row["scenario"]] = row

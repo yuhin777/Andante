@@ -4,6 +4,7 @@ from dataclasses import replace
 import unittest
 
 from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, mapped_ids, service, shortlist, visible
+from sm120.model.prefill import LENGTHS
 
 
 class TestPrefillMapping(unittest.TestCase):
@@ -54,12 +55,22 @@ class TestPrefillMapping(unittest.TestCase):
             visible(profile, 3, 0)
         with self.assertRaises(ValueError):
             visible(replace(profile, heads=64), 3)
-        for bounds in ([], [0] * 9, [1, -1], [True], [1.5], [524289]):
+        for bounds in ([], [0] * 9, [1, -1], [True], [1.5], [1048577]):
             with self.subTest(bounds=bounds), self.assertRaises(ValueError):
                 service(profile, bounds, trace=GroupTrace(0, (), (0,) * len(bounds)))
 
 
 class TestShortlist(unittest.TestCase):
+    def test_cutoff_ties_across_id_bit_19(self):
+        p = CIM_PROFILES["ax"]
+        # Only three candidates tie the seed, on each side of the old
+        # maximum and at the final legal ID. All three must survive export.
+        high = (524287, 524288, 1048575)
+        scores = (0 if i < p.k or i in high else -1 for i in range(1048576))
+        ids, writes = shortlist(p, scores)
+        self.assertEqual(writes, 3)
+        self.assertEqual(ids, tuple(range(3, p.k)) + high)
+
     def test_fp32_boundary_and_faults(self):
         profile = CIM_PROFILES["csa"]
         k = profile.k
@@ -83,10 +94,11 @@ class TestTileService(unittest.TestCase):
             self.assertEqual((work.regular_merges, work.final_merges, work.drain_cycles), (0, 0, 0))
 
     def test_all_profiles_and_frontiers(self):
+        self.assertEqual(LENGTHS, (131072, 262144, 524288, 1048576))
         total = 0
         for p in CIM_PROFILES.values():
             trace = GroupTrace(0, (), (0,) * p.rows)
-            for length in (131072, 262144, 524288):
+            for length in LENGTHS:
                 for start in range(length - 1024 + 1, length + 1, p.rows):
                     tokens = range(start, start + p.rows)
                     prepared = length // 4 if p.name == "csa" else None
@@ -98,4 +110,4 @@ class TestTileService(unittest.TestCase):
                     self.assertEqual(work.output_bytes, p.rows * p.k * 4)
                     self.assertEqual(work.stall_cycles + work.drain_cycles, 0)
                     total += p.rows
-        self.assertEqual(total, 7 * 3 * 1024)
+        self.assertEqual(total, 7 * 4 * 1024)

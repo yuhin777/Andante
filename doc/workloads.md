@@ -8,7 +8,7 @@ The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan 
 
 ## Cached prefill
 
-Each request appends C causal queries to its own resident prefix of `L − C` tokens. SM120 simulation uses C=1,024 at L=128, 256 and 512 Ki tokens. For OpenBPU4, C is the suffix length R in the RTL protocol. Keep its finite pair separate from the large-batch series. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. At each `L`, the large-batch steady-state scenario uses one active-request count at which all compared execution paths in that series have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.
+Each request appends C causal queries to its own resident prefix of `L − C` tokens. SM120 simulation uses C=1,024 at L=128, 256, 512 Ki and 1 Mi tokens. The [SM120 matrix](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) fixes B at 4, 8, 8 and 8 respectively. This is a fixed-concurrency comparison with no saturation claim. For OpenBPU4, C is the suffix length R in the RTL protocol. Keep its finite pair separate from the large-batch series. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. A separate saturation study requires a common active-request count at which all compared paths have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.
 
 For each workload, measure one sparse-attention layer that computes fresh indices. Include recurring layout conversion, submission, index scoring, Top-K selection, publication, mapping, KV gathers and that layer's attention. Report one-time history preparation separately. Count each original query row once, when all its attention heads and any required log-sum-exp output are ready. At each context length and matched request count, speedup is the offloaded path's steady-state throughput in completed rows per second divided by the native path's throughput.
 
@@ -22,14 +22,14 @@ For each workload, measure one sparse-attention layer that computes fresh indice
 
 ### Additional SM120 fixtures
 
-The [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and compares sustained throughput at B=8 with 1,024 new causal rows. This comparison fixes concurrency in advance and makes no throughput plateau claim. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
+The [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and uses the common B for sustained throughput. The original two fixtures ran at B=8. The four-length sweep uses the same layer geometry throughout. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
 
-| Workload | Final length | Hidden width / Q rank | Main heads | Main KV and consumer |
+| Workload | Original E5 length | Hidden width / Q rank | Main heads | Main KV and consumer |
 | --- | ---: | ---: | ---: | --- |
 | A.X-K2 | 256 Ki | 7,168 / 1,536 | 64 | FP8 latent records, one FlashInfer prefill call |
 | dots3-note-prev | 512 Ki | 5,120 / 1,024 | 128 | BF16 latent records, four SGLang passes of 32 heads with layout copies |
 
-The [A.X-K2 fixture](https://huggingface.co/skt/A.X-K2/blob/main/config.json) charges a fused Q and gate projection and uses the synthetic E5 rotary convention. The [dots3-note-prev fixture](https://huggingface.co/dots-studio/dots3-note-prev/blob/main/config.json) rescales Q and normalizes the rotary part of K. Its scope excludes sliding-window layers. Both use generated parameters and histories. The fixtures support operator comparisons without establishing checkpoint equivalence.
+The [A.X-K2 fixture](https://huggingface.co/skt/A.X-K2/blob/main/config.json) charges a fused Q and gate projection and uses the synthetic E5 rotary convention. The [dots3-note-prev fixture](https://huggingface.co/dots-studio/dots3-note-prev/blob/main/config.json) rescales Q and normalizes the rotary part of K. Its scope excludes sliding-window layers. Both use generated parameters and histories. Long synthetic contexts, including A.X-K2 beyond its default 256 Ki, test the operator and make no statement about supported checkpoint lengths. The fixtures support operator comparisons without establishing checkpoint equivalence.
 
 ## Four-token groups
 

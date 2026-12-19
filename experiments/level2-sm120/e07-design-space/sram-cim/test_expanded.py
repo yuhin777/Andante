@@ -8,6 +8,8 @@ import unittest
 
 import ceiling
 from expanded import ADDITIONS, CIM_PROFILES, audited_service, captured, check_fixture, medians
+from extension import BATCHES, FIXTURES, NEW_SHAPES
+from sm120.model.prefill import LENGTHS
 
 
 def fixture(name):
@@ -36,6 +38,42 @@ class TestExpanded(unittest.TestCase):
             self.assertEqual(ceiling.traffic_shares(p, "cold"), (1., 1.))
             with self.assertRaisesRegex(ValueError, "per-offset"):
                 ceiling.group_counts(Path("scores.bin"), profiles=(name,))
+
+    def test_new_shapes(self):
+        self.assertEqual(tuple(BATCHES), LENGTHS)
+        self.assertEqual(set(FIXTURES), set(CIM_PROFILES))
+        for name, length in NEW_SHAPES:
+            f = FIXTURES[name]
+            p = CIM_PROFILES[name]
+            self.assertEqual((f.index_heads, f.k), (p.heads, p.k))
+            last = ceiling.frontiers(p, length)[-1]
+            self.assertEqual(last, [(n - f.local) // f.ratio for n in range(length - 7, length + 1)])
+            d = fixture("ax")
+            b = BATCHES[length]
+            d.update(workload=name, context=length, main_kv=f.kv, counts=[1, b],
+                     geometry=dict(model=name, fp4=True, window=128, **f._asdict()))
+            d["requests"] = d["requests"][:b + 1]
+            for i, q in enumerate(d["requests"]):
+                q.update(workload=name, context=length)
+                q["validation"]["heads"] = f.heads
+                if name == "csa":
+                    q.update(seed=200713 + 97 * i, maps_sha256={"compressed": "slots"},
+                             output_sha256="out", lse_sha256="f" * 64)
+                    q["validation"] = dict(
+                        rows=1024, ids_sha256="ids", slots_sha256="slots", output_sha256="out",
+                        lse=dict(base=2, max_abs=0, atol=1e-5),
+                        attention=dict(elements=1024 * 64 * 512, fp8_weight_bound_violations=0,
+                                       relative_rms=0, relative_rms_limit=.05,
+                                       archive_tolerance_misses=0, archive_miss_fraction_limit=.0001))
+            self.assertEqual(check_fixture(d, new=True), (name, length, 200000))
+            with self.assertRaises(ValueError):
+                check_fixture(d)
+            with self.assertRaises(ValueError):
+                check_fixture(dict(d, counts=[1]), new=True)
+            if name == "csa":
+                d["requests"][0]["validation"]["lse"]["max_abs"] = 1e-4
+                with self.assertRaises(ValueError):
+                    check_fixture(d, new=True)
 
     def test_wrong_inputs(self):
         d = fixture("dots_bf")

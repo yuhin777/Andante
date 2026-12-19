@@ -15,7 +15,8 @@ import struct
 
 from ._common import require_nonneg_int
 
-_MAX_PREFIX = 524288
+# Original tokens. The last legal token ID fits in 20 bits, the bound needs 21.
+MAX_PREFIX = 1 << 20
 WATERMARK = 480
 TAIL = 48
 
@@ -30,7 +31,7 @@ class Profile:
 
     @property
     def max_entries(self) -> int:
-        return _MAX_PREFIX // 4 if self.k == 512 else _MAX_PREFIX
+        return MAX_PREFIX // 4 if self.k == 512 else MAX_PREFIX
 
     @property
     def frame_cycles(self) -> int:
@@ -57,8 +58,8 @@ def _check_profile(profile: Profile) -> None:
 
 
 def _check_prefix(n: int) -> None:
-    if require_nonneg_int(n, "prefix") > _MAX_PREFIX:
-        raise ValueError(f"Prefix exceeds {_MAX_PREFIX} entries")
+    if require_nonneg_int(n, "prefix") > MAX_PREFIX:
+        raise ValueError(f"Prefix exceeds {MAX_PREFIX} entries")
 
 
 def visible(profile: Profile, n: int, prepared_entries: int | None = None) -> int:
