@@ -15,6 +15,7 @@ struct Projection {
     std::vector<unsigned> ram,po;
     std::vector<std::array<double,6>> caps;
     uint64_t steps;
+    bool ff_only = false;
     Projection(const char *v,const char *ports,const char* top,const char *tc,uint64_t intervals):
         steps(intervals) {
         check(steps>0 && steps<=UINT32_MAX,"unsupported interval count");
@@ -64,12 +65,22 @@ struct Projection {
         }
         // The source string_views are no longer needed after the scope ledger.
     }
+    void target_flops() {
+        ff_only = true;
+        std::ofstream pins("flops.tsv");
+        for (const auto& b : d.ff)
+            pins << b.q << '\t' << b.d << '\t' << r.at(b.q).scope << '\n';
+        check(bool(pins.flush()), "flop inventory");
+    }
     size_t emit(Id lo,Id hi,const string& folder) {
         enum { None, Listener, Cone, Target };
         std::vector<unsigned char> included(r.size());
         Bus todo;
         size_t targets=0;
-        for(Id i=lo;i<hi;++i)if(r[i].k!=Open) {included[i]=Target;todo.push_back(i);++targets;}
+        for(Id i=lo;i<hi;++i) {
+            if(r[i].k==Open || (ff_only && d.cells[r[i].k].d<0))continue;
+            included[i]=Target;todo.push_back(i);++targets;
+        }
         if(!targets)return 0;
         // Bring in the full fanin to a flip-flop Q, a top input, or a RAM output.
         while(!todo.empty()) {
@@ -178,9 +189,11 @@ struct Projection {
 };
 }
 int main(int argc,char** argv)try{
-    check(argc==7,"project NETLIST PORTS TOP TC STEPS WIDTH_OR_@BUDGET");
+    check(argc==7 || (argc==8 && Str(argv[7])=="--ff-only"),
+          "project NETLIST PORTS TOP TC STEPS WIDTH_OR_@BUDGET [--ff-only]");
     std::ios::sync_with_stdio(false);
     Projection view(argv[1],argv[2],argv[3],argv[4],decimal(argv[5]));
+    if(argc==8)view.target_flops();
     string arg=argv[6];
     check(!arg.empty(),"empty budget");
     bool adaptive=arg[0]=='@';

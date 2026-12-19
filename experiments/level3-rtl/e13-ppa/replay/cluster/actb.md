@@ -46,13 +46,21 @@ cmp "$MAP_N/bound/banks.json" "$MAP_A/bound/banks.json"
 replay_arm() {
     local arm="$1" capture="$2" map="$3"
     local events="$OUT/$arm-events" prices="$OUT/$arm-prices"
+    local raw="$OUT/$arm-saif" timing="$OUT/$arm-timing"
     python3 -B actb.py "$capture" "$map" "$events"
-    mkdir "$prices"
+    mkdir "$prices" "$raw"
     for window in pair stage idle; do
         python3 -B price.py "$events/pins.json" "$map/bound/banks.json" \
             "$map/work/netlist.v" "$events/$window/activity.tc" \
-            "$events/$window/measure.json" "$prices/$window" \
+            "$events/$window/measure.json" "$raw/$window" \
             --sta-sha256 "$STA_SHA" --width @3520000
+    done
+    python3 -B ff_timing.py "$map/work/netlist.v" "$events/tables" \
+        "$events/pair/activity.tc" "$raw/pair/energy.json" "$timing"
+    for window in pair stage idle; do
+        python3 -B ff_power.py "$raw/$window/energy.json" \
+            "$events/$window/activity.tc" "$timing" "$raw/pair/work/SEQ.lib" \
+            "$prices/$window" --window "$window" --detail
     done
 }
 replay_arm native "$CAP_N" "$MAP_N"
@@ -68,8 +76,13 @@ python3 -B compare.py \
 succeed. Each window has separate `activity.tc`, `banks.tsv`,
 `receivers.tsv` and `measure.json`. Reuse completed event directories
 when rerunning pricing or comparison. Use a new destination for each
-attempt. The three independent OpenSTA jobs per arm consume the settled
-counts and dwell probabilities for their own windows.
+attempt. Each arm uses three independent OpenSTA controls, one shared extraction
+of FF electrical context, and three [edge-based reductions](ff-power.md).
+The correction uses the original activity order and uncompressed counts.
+Keep each raw price immutable. A matched campaign with those inputs needs
+only the last two commands per arm, followed by the comparison.
+Use `compare.py --saif-only` with both raw price directories only to
+reproduce the original control. A mixed comparison fails.
 
 ## Window definitions
 
@@ -134,6 +147,7 @@ remain present during idle.
   energy measures the increment above parked operation. It cannot
   predict the energy of hardware with clock gating inserted.
 
+`idle.csv` gives clock-running power and energy for one verified idle block.
 `systems.csv` and `modules.csv` give both conventions, idle shares and
 per-request costs. `ledgers.json` retains window provenance and the
 physical terms per owner. The SIMT owner includes its register file.
@@ -157,7 +171,8 @@ total difference.
 python3 -B check_graph.py
 python3 -B check_event.py
 python3 -B check_windows.py
-python3 -B -m unittest check_markers check_ledger check_power
+SEQ_LIB="$OUT/native-saif/pair/work/SEQ.lib" \
+    python3 -B -m unittest check_markers check_ledger check_power check_ff
 ```
 
 With both verified campaign directories available, run
@@ -166,6 +181,6 @@ check expects a complete ACT-B archive and its linked idle extension,
 each with `SHA256SUMS`, job evidence under `results/` and reference
 ledgers under `analysis/`. It verifies the manifests, reconstructs cuts,
 checks activity digests and repeated idle blocks, rebuilds the six
-ledgers and compares the signed CSV fields. It runs neither gate
+historical SAIF ledgers and compares the signed CSV fields. It runs neither gate
 simulation nor OpenSTA. Keep all measured outputs, traces, priced
 files, logs and reports in the local [E13 archive](../../README.md).
