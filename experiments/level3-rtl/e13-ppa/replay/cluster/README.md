@@ -7,6 +7,10 @@ parsing, resolve aliases and assign a compact index to each driver.
 Folded boundary. The event solver visits affected logic in topological
 order and applies register and memory changes on the next sample.
 
+For a full Native and Andante comparison, follow the
+[ACT-B replay and idle subtraction recipe](actb.md). It uses the same
+graph, event solver, receiver census and OpenSTA pricing path below.
+
 ## Shared FP4 configuration
 
 Build a fresh graph and capture for each arm. With synchronous L2 tags,
@@ -61,16 +65,16 @@ owner-qualified activity.
   snapshot from the original service harness. Capture both harts,
   reset edges, program preload, host waits and every launch without
   stitching together independent programs.
-* Supply ASCII hex records, one per edge, with three space-separated
+* By default supply ASCII hex records, one per edge, with three space-separated
   unsigned fields in the order `drive`, `expected & mask` and `mask`.
   Observe the low phase immediately before rising-edge evaluation.
   Keep all driven bits, including invalid payloads. Suppress comparison
   during reset. For AXI transactions qualify addresses and data by VALID
   even under stall, and qualify write data by byte strobe. Preserve the
   raw trace, model images, initial state, line count, comparison bit
-  count, pin order and trace digest independently. Archived sparse
-  XOR traces require their recorded decoder and Tag command checks.
-  The `event.cpp` here reads per-edge hex records.
+  count, pin order and trace digest independently. For a verified
+  ACT-B sparse XOR capture use `--xor` with the uncompressed trace.
+  Preserve the original capture and Tag command checks.
 * The interval `[BEGIN, END)` excludes only the intended warm-up.
   Always start the solver at sample zero. It includes the transition
   into BEGIN. Require `0 < BEGIN < END <= SAMPLES`. The seed is zero
