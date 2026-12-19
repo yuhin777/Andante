@@ -6,8 +6,8 @@ import math
 from pathlib import Path
 
 from actb import PHASES, check, check_idle, load, technology
-from ff_power import MODEL
-from ledger import reduce_window
+from ff_power import MODEL, check_d_charge
+from ledger import DFF, reduce_window, standard_caps
 from windows import ARMS, RESET
 
 ARMS_BY_NAME = {name: labels for name, _, labels in ARMS.values()}
@@ -38,7 +38,7 @@ def check_windows(arm, w, receipts):
                                                   "comb", "banks")), "mixed captures or maps")
 
 
-def check_ff(price, path, phase):
+def check_ff(price, path, phase, caps):
     """Bind the edge correction to the exact activity and priced FF scopes."""
     check(price.get("ff_model") == MODEL and technology.digest(path) == price["ff_sha256"],
           "missing or invalid FF correction, run ff_power.py")
@@ -46,11 +46,15 @@ def check_ff(price, path, phase):
     check(audit["model"] == MODEL and audit["window"] == phase
           and all(price[k] == audit[k] for k in ("graph", "steps", "tc_sha256")),
           "FF correction from another window")
-    expected = {r["scope"]: (r["cells"], r["internal_uJ"])
-                for r in price["scopes"] if r["kind"] == "ff"}
+    # The ledger verifies the caps digest and the whole-cluster receiver sum.
+    # An equal and opposite shift between FF owners also needs a local check.
+    d_cap, = (cap for _, pin, cap in standard_caps(caps, {DFF}) if pin == "D")
+    expected = {r["scope"]: r for r in price["scopes"] if r["kind"] == "ff"}
     for r in audit["scopes"]:
-        check(expected.pop(r["scope"]) == (r["cells"], r["internal_uJ"]),
+        row = expected.pop(r["scope"])
+        check(row["cells"] == r["cells"] and row["internal_uJ"] == r["internal_uJ"],
               "unmatched FF charges")
+        check_d_charge(row, r["D_tc"], d_cap)
         n = [r["N" + k] for k in ("00", "01", "10", "11")]
         check(min(n) >= 0 and sum(n) == r["cells"] * price["steps"]
               and n[0] + n[3] == r["D_tc"] and n[1] + n[3] == r["QN_high"]
@@ -76,7 +80,7 @@ def reduce_arm(arm, window, summary, pins, caps, model, events, prices, receipts
         if saif_only:
             check("ff_model" not in price and "ff_sha256" not in price, "expected raw SAIF control")
         else:
-            timing.add(check_ff(price, energy.with_name("ff.json"), phase))
+            timing.add(check_ff(price, energy.with_name("ff.json"), phase, caps))
             check(len(timing) == 1, "inconsistent FF timing across windows")
         folder = events[phase]
         files = dict(bank=folder / "banks.tsv", sinks=folder / "receivers.tsv",

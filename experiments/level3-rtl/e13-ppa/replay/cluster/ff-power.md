@@ -74,9 +74,11 @@ For the control, reproduce the pinned OpenSTA result using each FF's
 individual product duties, both clock edges, average direction costs
 and delivered QN transitions. For instance the control counts
 `H*J/C` occurrences of state 11. Multiplying module averages would lose
-spatial information as well. Check this control against **each original
-FF scope** before accepting a replacement. Also verify D pin switching
-against the actual capacitance and D transitions. The corrected bill
+spatial information as well. Reconcile the raw internal total with all
+scope charges before replacing it. Check this control against **each
+original FF scope**. Verify D pin switching against the actual capacitance
+and D transitions at pricing and again per scope at comparison. A cluster
+sum alone cannot detect a transfer between owners. The corrected bill
 replaces the entire FF internal term exactly once. The original FF
 leakage, other cells, clock pins, receiver switching and SRAM accounting
 remain unchanged. Internal QN energy excludes receiver switching.

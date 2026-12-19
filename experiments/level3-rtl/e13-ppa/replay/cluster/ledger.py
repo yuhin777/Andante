@@ -81,6 +81,17 @@ def owner(scope: str) -> str:
             }[unit]
 
 
+def standard_caps(caps: Path, cells):
+    """Yield input capacitances in fF for the selected cell types."""
+    for line in caps.read_text().splitlines():
+        name, *fields = line.split()
+        if name in cells:
+            for pin, value in zip(fields[::2], fields[1::2], strict=True):
+                cap = float(value)
+                assert 0 < cap < math.inf
+                yield name, pin, cap
+
+
 def _inventory(price: dict, trace: dict, model: dict, counts: dict,
                caps: Path) -> dict[Pin, tuple[int, float]]:
     """Rebuild the priced tables and physical receiver multiplicities."""
@@ -100,13 +111,10 @@ def _inventory(price: dict, trace: dict, model: dict, counts: dict,
 
     cells = price["counts"]
     inventory = {}
-    for line in caps.read_text().splitlines():
-        name, *fields = line.split()
-        if name in cells:
-            for pin, value in zip(fields[::2], fields[1::2], strict=True):
-                key = ("STD", name, pin)
-                assert key not in inventory and 0 < float(value) < math.inf
-                inventory[key] = cells[name], float(value)
+    for name, pin, cap in standard_caps(caps, cells):
+        key = ("STD", name, pin)
+        assert key not in inventory
+        inventory[key] = cells[name], cap
     assert {name for _, name, _ in inventory} == cells.keys()
     for role, count in counts.items():
         spec = model["specs"][role]

@@ -163,11 +163,22 @@ def activity(path, digest, size, steps):
     return tc, high
 
 
+def check_d_charge(row, transitions, capacitance):
+    """The single D input is the only non-clock receiver in this FF."""
+    pin = transitions * capacitance * 0.5 * VOLTS**2 * 1e-9
+    check(math.isclose(pin, row["input_switch_uJ"], rel_tol=2e-9, abs_tol=1e-13),
+          f"D pin charge mismatch in {row['scope']}")
+
+
 def reprice(energy, tc_path, timing, lib, window, dest, detail=False):
     """Rebuild just FF internal energy, retaining a checked legacy control."""
     price = load(energy)
     meta = load(timing / "timing.json")
     check("ff_model" not in price, "input is already repriced")
+    # Replacing the total below must never hide a corrupt raw control.
+    raw = math.fsum(row["internal_uJ"] for row in price["scopes"])
+    check(math.isclose(raw, price["totals"]["internal_uJ"], rel_tol=2e-9, abs_tol=1e-12),
+          "raw internal energy does not match scope sum")
     for key in ("netlist", "graph", "sta_sha256", "table_sha256", "liberty_sha256",
                 "period_ps", "voltage_v"):
         check(price[key] == meta[key], f"electrical context mismatch: {key}")
@@ -217,8 +228,7 @@ def reprice(energy, tc_path, timing, lib, window, dest, detail=False):
         name = item["scope"]
         r = dict(zip(FIELDS, sums.pop(name), strict=True))
         check(r["cells"] == item["cells"], "FF ownership")
-        pin = r["D_tc"] * lib.d_cap * 0.5 * VOLTS**2 * 1e-9
-        check(math.isclose(pin, item["input_switch_uJ"], rel_tol=2e-9, abs_tol=1e-13), "D load")
+        check_d_charge(item, r["D_tc"], lib.d_cap)
         estimate = math.fsum(r[f"marginal_{k}_fJ"] for k in ("clk", "d", "qn")) * 1e-9
         legacy = item["internal_uJ"]
         check(math.isclose(legacy, estimate, rel_tol=2e-6),

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from compare import check_ff
-from ff_power import DFF, Liberty, activity, interpolate, joint, load, reprice, sha, technology
+from ff_power import DFF, MODEL, Liberty, activity, interpolate, joint, load, reprice, sha, technology
 
 
 def observe(history):
@@ -72,6 +72,40 @@ class TestEdges(unittest.TestCase):
         down = Liberty.evaluate(Model(), 1, 1, 0, 0, 0, 20, 20, 1)
         self.assertEqual((down.d_fJ, down.qn_fJ, down.marginal_qn_fJ), (-1, 8, 0))
 
+    def test_reject_unbalanced_control_before_repricing(self):
+        with TemporaryDirectory() as td:
+            tmp = Path(td)
+            raw = tmp / "raw.json"
+            technology.save(tmp / "timing.json", {})
+            technology.save(raw, dict(totals=dict(internal_uJ=3), scopes=[
+                dict(kind="ff", internal_uJ=2), dict(kind="logic", internal_uJ=11)]))
+            with self.assertRaisesRegex(ValueError, "raw internal energy"):
+                reprice(raw, tmp / "unused", tmp, None, "pair", tmp / "out")
+            self.assertFalse((tmp / "out").exists())
+
+    def test_swapped_d_charges_preserve_cluster_total(self):
+        with TemporaryDirectory() as td:
+            tmp = Path(td)
+            caps, audit = tmp / "caps.txt", tmp / "ff.json"
+            caps.write_text(f"{DFF} CLK 2 D 1\n")
+            meta = dict(graph="graph", steps=1, tc_sha256="counts")
+            scopes, rows = [], []
+            for name, k in (("held", 0), ("update", 1)):
+                scopes.append(dict(scope=name, cells=1, internal_uJ=2e-9,
+                                   N00=0, N01=1-k, N10=0, N11=k, D_tc=k, D_high=k, QN_high=1,
+                                   rise_fJ=1-k, fall_fJ=1, d_fJ=0, qn_fJ=k))
+                rows.append(dict(scope=name, kind="ff", cells=1, internal_uJ=2e-9,
+                                 input_switch_uJ=k*0.245e-9))
+            technology.save(audit, dict(**meta, model=MODEL, window="pair",
+                                        scopes=scopes, timing_sha256="timing"))
+            price = dict(**meta, ff_model=MODEL, ff_sha256=sha(audit), scopes=rows)
+            self.assertEqual(check_ff(price, audit, "pair", caps), "timing")
+            a, b = rows
+            key = "input_switch_uJ"
+            a[key], b[key] = b[key], a[key]
+            with self.assertRaisesRegex(ValueError, "D pin charge mismatch"):
+                check_ff(price, audit, "pair", caps)
+
     @unittest.skipUnless(os.environ.get("SEQ_LIB"), "supply the pinned SEQ_LIB for end-to-end pricing")
     def test_pinned_cell(self):
         lib = Liberty(Path(os.environ["SEQ_LIB"]))
@@ -94,6 +128,8 @@ class TestEdges(unittest.TestCase):
             paths["scopes.tsv"] = None
             tc = tmp / "activity.tc"
             tc.write_text("0 0\n0 64\n0 0\n2 32\n2 32\n")
+            caps = tmp / "caps.txt"
+            caps.write_text(f"{DFF} D {lib.d_cap} CLK 1\n")
             meta = dict(netlist="v", graph="g", sta_sha256="sta", table_sha256={},
                         liberty_sha256=technology.LIBRARIES, period_ps=3333, voltage_v=.7)
             technology.save(tmp / "timing.json", dict(**meta, nets=5, flops=1,
@@ -103,21 +139,21 @@ class TestEdges(unittest.TestCase):
                        input_switch_uJ=lib.d_cap*.7**2*1e-9, leakage_uJ=1)
             ref = tmp / "legacy.json"
             technology.save(ref, dict(**meta, steps=64, tc_sha256=sha(tc),
-                                       scopes=[row], totals={}, counts={DFF: 1}))
+                                       scopes=[row], totals=dict(internal_uJ=old), counts={DFF: 1}))
             dest = tmp / "pair"
             reprice(ref, tc, tmp, lib, "pair", dest)
             new = load(dest / "energy.json")
             self.assertEqual(new["scopes"][0]["leakage_uJ"], row["leakage_uJ"])
             self.assertGreater(new["totals"]["internal_uJ"], old)
-            check_ff(new, dest / "ff.json", "pair")
+            check_ff(new, dest / "ff.json", "pair", caps)
             with self.assertRaisesRegex(ValueError, "another window"):
-                check_ff(new, dest / "ff.json", "stage")
+                check_ff(new, dest / "ff.json", "stage", caps)
             with self.assertRaisesRegex(ValueError, "already repriced"):
                 reprice(dest / "energy.json", tc, tmp, lib, "pair", tmp / "twice")
             with self.assertRaisesRegex(ValueError, "not parked"):
                 reprice(ref, tc, tmp, lib, "idle", tmp / "idle")
             with self.assertRaisesRegex(ValueError, "invalid FF correction"):
-                check_ff(load(ref), dest / "ff.json", "pair")
+                check_ff(load(ref), dest / "ff.json", "pair", caps)
             (tmp / "scopes.tsv").write_text("0 wrong\n")
             with self.assertRaisesRegex(ValueError, "changed FF inventory"):
                 reprice(ref, tc, tmp, lib, "pair", tmp / "wrong")
