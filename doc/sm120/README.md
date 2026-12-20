@@ -1,10 +1,10 @@
 # Andante-SM120
 
-**Every SM has one asynchronous indexer.** It programs eight queries into a digital SRAM compute array once, then streams keys through them. Every MXFP4 score uses the resident query bits to form products and signed partial sums inside the array. Only those partials and a flag per 32 dimensions reach the alignment logic. The SM can do native preparation or attention for another request during a scan.
+**The model adds one asynchronous indexer per SM.** Native RTX 5090 measurements supply the GPU baseline and service times. The projected extension programs eight queries into a digital SRAM compute array once, then streams keys through them. Every MXFP4 score uses the resident query bits to form products and signed partial sums inside the array. Only those partials and a flag per 32 dimensions reach the alignment logic. Finish preparation for the entire batch first. During a scan the SM can execute native mapping and attention for another request. The [OpenBPU4 RTL](../openbpu4/folded/README.md) implements a separate two-row organization.
 
 ```mermaid
 flowchart LR
-    SW["Native preparation"] -->|"Program once"| Q["32 KiB Q SRAM-CIM"]
+    SW["All requests prepared"] -->|"Program once"| Q["32 KiB Q SRAM-CIM"]
     SW -->|"Append"| K["Contiguous index keys"]
     K --> DMA["Four direct-fill slots"]
     DMA -->|"One held key"| Q
@@ -56,7 +56,7 @@ The same circuit serves both budgets. It uses one record port, one 12-bit runnin
 
 ## Scheduling for throughput
 
-A prepared request supplies 128 tiles. Issue neighboring tiles first. As soon as the last tile is assigned, any idle engine can start another prepared request. All 170 sites are eligible throughout. Each request has one ID array and one [launch completion event](programming-model.md#output-and-completion). Release each SM after its stores retire. Launch one native attention grid after the entire request succeeds. Preparation and attention share the native device serially and can each overlap other scans.
+A prepared request supplies 128 tiles. Issue neighboring tiles first. As soon as the last tile is assigned, any idle engine can start another prepared request. All 170 sites are eligible throughout. Each request has one ID array and one [launch completion event](programming-model.md#output-and-completion). Release each SM after its stores retire. Launch one native attention grid after the entire request succeeds. Complete the batch after the final output and all readers retire. No new inputs enter that batch.
 
 The design targets prepared cached prefill with contiguous index history. Paged histories need software packing or native execution. Selection work depends on the actual scores. Use the [request experiment](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput) for the sampled, full-admission and memory-stress cases. Charge any required conversion.
 
@@ -65,4 +65,8 @@ The design targets prepared cached prefill with contiguous index history. Paged 
 - [Programming model](programming-model.md) covers the descriptor and visibility.
 - [Evaluation](sram-cim-ppa.md) defines the ideal interval and physical controls.
 
-The [throughput model](../../sm120/) uses `CIM_PROFILES` throughout. Both the [512 Ki comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) and the [four-length matrix](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) pair each simulated interval with the measured RTX 5090 pipeline at the same concurrency.
+The [finite batch study](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+uses `CONTINUOUS_PROFILES` with eight logical half groups in four banks and [these service assumptions](datapath.md#continuous-issue-model).
+Compare total time across Native, Andante Serial and Andante Async. The
+[historical four-length matrix](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix)
+uses a replenished population and a different measurement window.

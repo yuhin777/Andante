@@ -7,7 +7,32 @@ make -C sm120/model/runtime -j2 test
 sm120/model/runtime/build/sm120-engine prefill < request.txt
 ```
 
-## Prefill v4 input
+## Finite batch v6
+
+Use version 6 in the header below and set `warm = 0`, `epochs = 1`.
+The [batch study](../../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+sets `batch_barrier=True` in the [driver](../prefill.py). All requests
+are resident at entry. Preparation and any recurring conversion run once
+per request before the first index scan. Each writer's visibility return
+releases its SM. Only a request-wide successful join enables native mapping
+and attention. One grid owns the device through its final partial wave.
+
+* Serial finishes the previous grid before starting another request.
+* Async fills idle sites from subsequent prepared requests. Mapping and
+  attention can overlap their scans. Requests never recycle within a batch.
+
+The timeline gives preparation, scan, last ID write, join, grid launch and
+final reader in model cycles. With prepacked inputs preparation takes zero
+cycles. The maximum completion is the complete core time. The driver adds
+a submission and synchronization allowance once per request outside this
+window. Pressure counters integrate lost cycles while each client runs.
+Scan and native losses can overlap. See [tests](../../test/test_dispatch.py)
+for idle sites, writer visibility, the batch barrier and final drain.
+
+## Historical prefill v4 input
+
+The default v4 interface preserves earlier studies. Only v4 supports
+replenishment or preparation overlapping a scan.
 
 Use a whitespace-separated header followed by one row per tile in request order.
 

@@ -7,8 +7,13 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Score selection](frontend/prefill.py) | Compute causal limits, replay ordered scores and count group stops and final merges for each tile. |
 | [Direct fill and completion](frontend/dma.py) | Model sector delivery and slot reuse. Check writer retirement, visibility, cancellation and failure. |
 | [Request service](prefill.py) | Charge tile bodies and retirement, compute traffic and compare the three-stage native estimate and simulated rate with measured throughput. |
-| [v4 scheduler](runtime/) | Overlap scans with native work across requests and account for shared bandwidth, writer visibility and the last reader. |
+| [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
+
+Use the [finite batch](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+for complete-operator timing. It selects continuous issue, models the
+whole interval through the final output and uses the archived finite
+Native graph as the comparator. The following throughput controls use v4.
 
 The [selected comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)
 runs nine nominal cases. The [full E7 study](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput)

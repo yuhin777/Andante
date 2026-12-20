@@ -76,8 +76,11 @@ in this document still apply to the default profile.
   launch decisions using the [new arrival schedule](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#continuous-issue).
 
 The request model assumes fixed, ordered ingress service between pauses.
-It rejects a DMA gap in a reduced trace. Variable response times would
-require live replay of arrivals. Timing closure, independent plane enables
+It rejects a DMA gap in a reduced trace. The [live edge test](../../sm120/test/test_live_issue.py) independently
+couples reordered sector returns and single-port retries to score arrivals,
+registered stops, exact eligible winners and first legal reuse. It charges
+the actual drain when a late half moves a watermark check. Its injected
+latencies are diagnostics outside the fixed-service throughput model. Timing closure, independent plane enables
 and preservation of the clock under retiming are assumptions.
 
 ## Tandem FP4 dot and ordered epilogue

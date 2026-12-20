@@ -6,6 +6,60 @@ The [E7 experiment](../../experiments/level2-sm120/e07-design-space/README.md#di
 
 The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E7](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
 
+### Finite batch
+
+Compare the [complete operator](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+from preparation through the final output. Use the faster of the two
+21-sample median Native graph durations per input offset. Native can order
+its work independently. Its serial graph runs each request through all
+stages. Its pipeline overlaps preparation and indexing with earlier native
+consumers. Both timings include fill, synchronization on the device and
+drain. Neither measures the Andante preparation barrier. Keep the separate
+Native estimate from isolated stage times as a sensitivity check.
+
+Both Andante arms start with all requests present. Finish the entire batch
+of preparations and layout conversions. Then use [continuous issue](datapath.md#continuous-issue-model)
+and one join per request for the same private ID arrays. Serial waits for
+each mapping and attention grid to finish before the next scan. Async can
+fill idle indexers from another request and run its scans alongside a
+native grid. All times below use microseconds.
+
+```text
+B = number of requests
+P = preparation plus conversion per request
+D = submission and synchronization allowance per request
+R = total tile residency through writer retirement in local clocks
+f = local cycles per microsecond
+A = total native mapping and attention time without contention
+M = max(sparse L2 bytes / L2 rate, sparse external bytes / DRAM rate)
+
+batch time = B × (P + D) + simulated sparse time through final drain
+lower bound = B × (P + D) + max(R / (170 f), A, M)
+```
+
+Compute residency, native work and sparse traffic over the full batch.
+The lower bound omits dependency gaps, fill, joins and terminal imbalance.
+The simulator checks this bound. It includes contention, writer visibility
+and the last consumer wave once. The per-request allowance is added outside
+the core timestamps. It includes the assumed control cost of entering and
+leaving the batch. There is no extra timestamp for host delivery.
+
+Divide Native time by Serial time for the dedicated indexer comparison,
+Serial by Async for the scheduling effect and Native by Async for the
+complete result. Compute ratios before taking medians across offsets.
+Scheduling includes recovery of idle indexers as well as overlap with
+native consumers. Native's own internal ordering can affect the first
+comparison. Keep each unaggregated ratio and every slowdown.
+
+Within one modeled batch all requests repeat one tile trace and the same
+isolated native service costs. Per-offset traces represent request zero.
+Shapes using shared scores repeat that score set at each exact causal
+frontier. The replay tests bandwidth competition and scheduling under these
+conditions. It does not capture the distribution of per-request selector
+costs, mixed lengths or real cache residency.
+
+### Historical replenished window
+
 One request appends 1,024 original rows. Let T be the native steady interval, P the native preparation plus recurring conversion service, A the native mapping and attention service, and f the assumed indexer clock in cycles per microsecond. Use the exact visible prefixes V of the matched profile. The compute ideal allows every SM to issue 16 D128 dots each clock. It keeps native preparation and attention mutually exclusive, allows perfect overlap of independent requests and omits selector, refill and dispatch costs.
 
 ```text
@@ -19,7 +73,7 @@ attainment = I / E
 
 Let M be the larger of the total L2 and external bytes divided by their respective service rates. Include preparation, queries, keys, ID traffic, main I/O and every consumer head pass. A second ceiling is `T / max(I,M)`. Both bounds depend on the assumed clock and services. Always report absolute speedup and frequency alongside attainment. A slower clock can lower the ideal itself.
 
-## Charging the implemented schedule
+## Charging the historical schedule
 
 Per tile, pay for submission, Q programming and one selector start. Use the [four-slot recurrence](datapath.md#key-delivery) for fixed-latency contiguous reads. Include all four load clocks per key and every padded position. Charge each [nonfinal stop](sram-cim.md#selector-service-bound) once, including all merges in that stop. Pay the final tail, end command, row checks, residual selection, two clocks per ID and one store visibility delay L. The SM is available after its own writes retire. For a request, charge one completion event of L+1 clocks after the last writer releases its engine. This event uses reserved launch service. Its latency is an assumption. Give no speedup credit for the smaller descriptor.
 
@@ -29,7 +83,7 @@ The original five-profile trace repeats eight synthetic queries per profile at e
 
 ## Group stops and request completion
 
-Every case uses 16-key group stops and the [request join](programming-model.md#output-and-completion). Replay thresholds and admissions from binary32 scores. Preserve the data acknowledgement latency and charge the completion event once. Check the first eligible reuse edge, request isolation and overlap with preparation and the next request.
+Every case uses 16-key group stops and the [request join](programming-model.md#output-and-completion). Replay thresholds and admissions from binary32 scores. Preserve the data acknowledgement latency and charge the completion event once. Check the first eligible reuse edge, request isolation and overlap with the next request. Only the historical throughput control permits preparation during an earlier scan.
 
 ## Top-k controls
 

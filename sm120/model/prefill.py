@@ -152,15 +152,18 @@ def service_waves(profile: Profile, sms: int) -> int:
 def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
              rest_us: float, *, batch: int, overlap: bool, warm: int, epochs: int,
              delivery: Delivery, consumer_scale: float = 1,
-             engine_args: tuple[str, ...] = ()) -> dict:
-    """Submit one request shape to the v4 scheduler with one producer per SM."""
+             engine_args: tuple[str, ...] = (), batch_barrier: bool = False) -> dict:
+    """V6 prepares the complete finite batch before any indexer starts."""
     mhz = board.mhz
-    if len(records) * profile.rows != ROWS:
+    ntiles = ROWS // profile.rows
+    if batch_barrier and (warm != 0 or epochs != 1):
+        raise ValueError("A batch barrier requires one finite batch")
+    if len(records) != ntiles:
         raise ValueError("A prefill request must contain exactly 1024 rows")
     service_cycles = rest_us * mhz * consumer_scale / service_waves(profile, board.sms)
-    header = (4, board.sms, batch, len(records), profile.rows, _parts(profile), int(overlap),
+    header = (6 if batch_barrier else 4, board.sms, batch, ntiles, profile.rows, _parts(profile), int(overlap),
               warm, epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
-              delivery.scan, delivery.gather, len(records), delivery.prepare_us * mhz,
+              delivery.scan, delivery.gather, ntiles, delivery.prepare_us * mhz,
               delivery.prepare_bytes, board.sms, delivery.join_cycles)
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(engine), "prefill", *engine_args], input=data,
@@ -171,7 +174,7 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
     if (result["completed_rows"] < batch * ROWS * epochs or result["cycles"] <= 0
             or (not overlap and result["concurrent_cycles"] != 0)
             or result["joins"] < batch * (warm + epochs)
-            or result["peak_slots"] > batch * len(records)):
+            or result["peak_slots"] > batch * ntiles or result["peak_scans"] > board.sms):
         raise RuntimeError("Invalid scheduling result")
     result["rows_per_s"] = result["completed_rows"] * mhz * 1e6 / result["cycles"]
     return result

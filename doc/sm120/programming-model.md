@@ -78,10 +78,10 @@ An unsupported command after partial admission invalidates that request. A faile
 
 One request owns a contiguous 1,024 × k signed 32-bit ID array (2 MiB or 8 MiB) in the native attention layout. Reserve a distinct array for each live request. The producer keeps no second on-chip command or output context.
 
-1. Prepare hidden rows, new keys and KV appends. Pack canonical operands and publish them at device scope. Another request's autonomous scans may run throughout preparation.
+1. Prepare hidden rows, new keys and KV appends. Pack canonical operands and publish them at device scope. Wait until every request in the batch is prepared and published before starting a scan.
 2. Let any free SM take a [ready tile](README.md#scheduling-for-throughput). Dispatch neighboring tiles in increasing row order. Fill remaining sites from the next prepared request once all tiles of this one have been assigned. No reader waits for another SM to reach the same block.
-3. Acquire the request event and main inputs before launching the original 1,024-row attention grid. A later ready request may pass an incomplete one. Run one native preparation or one attention grid at a time. Give newly admitted preparation priority at grid boundaries. Reserve submission capacity so a pending launch or native grid cannot block the only issuer.
-4. Release the request after all output heads, LSE and readers finish. No batch-wide barrier or per-tile consumer acknowledgement is needed.
+3. Acquire the request event and main inputs before launching the original 1,024-row attention grid. A later ready request may pass an incomplete one. Run one attention grid at a time, through its final partial wave. Reserve submission capacity so a pending launch or native grid cannot block the only issuer.
+4. Publish batch completion after all output heads, required LSE and readers finish. Never recycle a request inside this batch.
 
 Let n be the visible original-token count from the [workload definition](../workloads.md#cached-prefill). Software supplies each V and maps only valid IDs.
 
@@ -98,3 +98,41 @@ Let n be the visible original-token count from the [workload definition](../work
 Skip padding before any lookup. For ERNIE, place the four 16-head CTAs of a row next to each other in issue order. For Kimi, group its three 32-head CTAs in the same way. They may reuse recent KV lines. Preserve arithmetic, output order and strides. Apply consumer changes to both execution paths and keep the previous native dispatch as a control.
 
 Native FP4 K64 work and indexing serialize on the same SM. A runtime can choose native execution when service is unfavorable. The offload study always schedules all profiles through the indexer, including cases where that choice loses.
+
+## Finite batch dispatch
+
+The [batch scheduler](../../sm120/model/runtime/README.md#finite-batch-v6)
+uses the existing launch event as an internal dependency. A separate
+per-request host completion path would add ownership and fault handling
+without advancing the final output. The host waits for one batch outcome.
+A failed join blocks that consumer. Drain outstanding users before
+returning failure and discard any partial batch output.
+
+```mermaid
+flowchart LR
+  P["Prepare and publish all inputs"] --> B["Batch barrier"]
+  B --> IA["Index A"]
+  B --> IB["Index B on free sites"]
+  IA --> JA["A writes visible and joined"]
+  IB --> JB["B writes visible and joined"]
+  JA --> MA["Map and attend A"]
+  JB --> MB["Map and attend B"]
+  MA --> MB
+  MB --> F["Final reader and batch output"]
+```
+
+The diagram assumes A joins first. In Async any idle engine can begin B
+after all A tiles have been assigned. A later request that joins first can
+run its consumer first. Serial waits for all A readers before indexing B.
+Both use the same full device, ID layout, consumer work and bounded number
+of requests. FIFO admission and finite service guarantee progress without
+a consumer-priority policy. For B=1 the two schedules coincide.
+
+A cache hit is usable only after the packed K and all dependent KV bytes
+are published. Keep shared prefixes read-only through the last dependent
+reader. Dependent chunks belong to later batches after the predecessor has
+published. Independent chunks may share one batch.
+An acquire authorizes reading ID storage only. Consumer success and final
+output visibility are still required for delivery. A timeout closes new
+admission and follows the abort and drain rules above. Quarantine the slot
+if forward progress is lost. A partially written prefix is never retry input.
