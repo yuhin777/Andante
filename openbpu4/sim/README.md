@@ -1,5 +1,9 @@
 # OpenBPU4 simulation host
 
+Use [E6](../../experiments/level3-rtl/e6-verilator/README.md)
+for the six-request Baseline and Andante comparison. This reference covers
+the simulation host and finite diagnostics.
+
 Run from the repository root. Input generation needs Bash, Python 3,
 GNU coreutils, a little-endian C++17 host and the
 [device toolchain](../kernels/README.md).

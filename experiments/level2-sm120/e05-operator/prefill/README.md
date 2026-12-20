@@ -4,16 +4,16 @@ Use the [native protocol](native/protocol.md) for the synthetic hidden-to-latent
 operator, conversion charge and measured pipeline. The [layout test](native/layout.md)
 and [resident graph checks](native/active.md) cover separate functional controls.
 
-Set `E5` to the audited confirmation archive. The [E7 collector](../../e07-design-space/sram-cim/ceiling.py)
+Set `OPERATOR` to the audited confirmation archive. The [model collector](../../e07-design-space/sram-cim/ceiling.py)
 reads the following local inputs. Reuse an intact archive or run `evaluate.py`
-with `--export-services` as in the protocol. Set `E5` to that campaign's output
-directory. The export contains the columns needed for E7 and uses relative paths.
+with `--export-services` as in the protocol. Set `OPERATOR` to that campaign's output
+directory. The export contains the columns needed for E5 and uses relative paths.
 
 - `calibration.json` supplies the reference board, cycle delays and link rates.
 - `scored/by-input.csv` identifies each profile, length, input offset, common batch, selected policy, throughput and conversion check.
 - Each referenced `run.json` supplies verified single-request stages, steady completion windows, conversion samples and the post-run SM clock.
 
-To reconstruct the board section from the frozen [E4 archive](../../e04-validation/),
+To reconstruct the board section from the frozen [calibration archive](../../e04-validation/),
 set `CALIBRATION` to the directory containing `freeze.json`, `profile-rtx5090.json`
 and `memory_calibration_residuals.csv`. Keep the probe run named by `freeze.json`
 beside that directory with its `summary.json`. The historical run is
@@ -26,9 +26,9 @@ fitter with its matching engine and record a separate calibration identity.
 
 ```sh
 e=experiments/level2-sm120/e05-operator/prefill
-python3 -B "$e/board.py" --calibration "$CALIBRATION" --out "$E5/calibration.json"
+python3 -B "$e/board.py" --calibration "$CALIBRATION" --out "$OPERATOR/calibration.json"
 python3 -B "$e/test_board.py"
 ```
 
-Use the [E7 commands](../../e07-design-space/README.md#selected-512-ki-comparison)
+Use the [E5 commands](../../e5-projection/README.md)
 for simulation and comparison. The native measurements remain the denominator for speedup.

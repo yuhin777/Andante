@@ -1,5 +1,7 @@
 # Joint RTX 5090 validation
 
+The E3 and E5 labels below identify external FlashGPU-Sim workloads. E4 refers to the historical calibration archive. See the [Andante ID map](../../../../archive-ids.md).
+
 Use one simulator binary and one set of architecture parameters for all launches. Choose the clock tuple from the hardware measurement protocol before scoring. The paper metric is the original whole-process cycle count. Andante's metric is elapsed kernel cycles divided by the selected core frequency. Each result has its own acceptance gate. The [publication runtime protocol](release-forward.md) specifies the model, inputs and numerical criteria. The commands below reproduce the historical integrated simulator control.
 
 Run commands from the Andante checkout on Linux with the CUDA toolkit used for the executable. Use fresh output directories under the main checkout's `experiments/level2-sm120/e04-validation/results/<run-id>/`. Set `V=$PWD/experiments/level2-sm120/e04-validation/rtx5090`, `J=$V/rtx5090-joint`, `SHARED=$V/sparse`, and `OUT` to an absolute results directory. Preserve each resolved library, companion file, complete configuration, launcher, device image, input manifest, output check, timer and simulator wall time. [Simulator build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) · [Published FlashGPU-Sim archive](https://zenodo.org/records/21537301)

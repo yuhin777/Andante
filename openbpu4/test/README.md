@@ -43,9 +43,9 @@ To align against the full CSA operand distribution, run
 `openbpu4/test/k32/align.sh` on the designated SM120 host with a fresh
 `OB4_BUILD`. This runs the public vectors first, then regenerates the 88 Ki
 CPU fixture. Check the printed input, map, ID, mass and Main hashes against
-E12. [check_csa.py](k32/check_csa.py) reads the frozen token addresses,
+E6. [check_csa.py](k32/check_csa.py) reads the frozen token addresses,
 scale bytes and masses. For every head pair, tile and scale group it rotates
-the sampled value column and compares both K32 steps with the E12 feedback
+the sampled value column and compares both K32 steps with the E6 feedback
 stream. The C++ verifier and CUDA kernel consume those same transactions.
 The register count includes lane replicas. No RTL build is required here.
 
@@ -72,7 +72,7 @@ openbpu4/test/folded/system/run.sh hierarchy
 | [Tensor](tensor/tb_v2_tensor.sv) | Drive the real issue engine, dot array and commit queue against a bank model. Exercise both A locations, all three N sizes, clear, accumulate, Direct Fetch, partial writes, credit exhaustion, queue wrap and an independent Indexer return. |
 | [Vector](vector/README.md) | Check exact arithmetic, flags, ordered dependencies, partial bank grants, both slots and bounded synthetic contention. |
 | [ISA](isa/README.md) | Check full instruction decode, descriptor legality, asynchronous status, hazard ordering, parked warps, error exits and simultaneous exception flag publication. |
-| [Paired kernel](../../experiments/level3-rtl/e12-kernel-performance/README.md) | Check common linked bytes, indices, physical visits, every Main feedback result, completion, masks, counters and activity at the XRT boundary. |
+| [Paired kernel](../../experiments/level3-rtl/e6-verilator/README.md) | Check common linked bytes, indices, physical visits, every Main feedback result, completion, masks, counters and activity at the XRT boundary. |
 
 The tensor driver also accepts `free` or `contention` to run one pattern.
 In the free case it fills the four records and holds a fifth request through

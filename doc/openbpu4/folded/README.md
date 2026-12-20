@@ -36,7 +36,7 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 
 The [seven profiles](../sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
-- [E12](experiments.md) defines the workload for each stage. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [workload matrix](experiments.md#workload-matrix) separates full-head streams from historical index-only coverage.
+- [E6–E8](experiments.md) define the paired kernel, ASIC and board comparisons. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [workload matrix](experiments.md#workload-matrix) separates full-head streams from historical index-only coverage.
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.

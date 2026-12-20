@@ -1,14 +1,18 @@
-# E10. Functional verification
+# Internal check · Functional verification
 
-**Functional suites.** Use the [folded RTL benches](../../../doc/openbpu4/folded/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e12-kernel-performance/README.md) records complete launch and stage intervals separately.
+Archive ID **E10** belongs to the earlier numbering. See the [ID map](../../archive-ids.md).
+
+Part of the [implementation and verification workflow](../../../doc/openbpu4/folded/verification.md#internal-implementation-checks).
+
+**Functional suites.** Use the [folded RTL benches](../../../doc/openbpu4/folded/verification.md#executable-rtl-coverage) for native K64, grouped score service, exact selection, DMA, admission, L2 and XRT. The [paired CSA replay](../e6-verilator/README.md) records complete launch and stage intervals separately.
 
 Keep representative workloads, suite selections, and correctness reports here. Add reusable module benches and kernel replay checks to the existing [verification tree](../../../openbpu4/test/components.md).
 
-Record input and reference revisions, selection rules, output tolerances, and the first failing event or the checks passed. Identify which design/shape pairs are ready for E12 timing.
+Record input and reference revisions, selection rules, output tolerances, and the first failing event or the checks passed. Identify which design/shape pairs are ready for E6 timing.
 
 ## CSA selection and mapping oracle
 
-Run the following host check with Python 3 and NumPy on the archived `csa-sm120-20261129T082233Z` fixture. Keep `h128k.inputs/` beside its `h128k.jsonl`. The checker reads the raw Q, Keys, scales and weights, recomputes causal Top-512 with the larger logical ID winning ties, and checks the ascending IDs, compressed physical slots and separate local-window slots for all 128 rows. This checks fixture values and mappings. E12 separately validates final BF16 attention outputs on the timed implementation. [Reference checker](check_csa_capture.py)
+Run the following host check with Python 3 and NumPy on the archived `csa-sm120-20261129T082233Z` fixture. Keep `h128k.inputs/` beside its `h128k.jsonl`. The checker reads the raw Q, Keys, scales and weights, recomputes causal Top-512 with the larger logical ID winning ties, and checks the ascending IDs, compressed physical slots and separate local-window slots for all 128 rows. This checks fixture values and mappings. E6 separately validates final BF16 attention outputs on the timed implementation. [Reference checker](check_csa_capture.py)
 
 ```sh
 python3 experiments/level3-rtl/e10-verification/check_csa_capture.py /path/to/h128k.jsonl

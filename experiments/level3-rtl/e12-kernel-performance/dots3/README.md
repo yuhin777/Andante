@@ -1,10 +1,10 @@
 # V2 dots3 BF16 diagnostic
 
-This [E12 diagnostic](../../../../doc/openbpu4/folded/experiments.md#bf16-diagnostic) runs two independent 14 Ki requests. Each appends four causal rows. The Indexer uses 64 D128 MXFP4 heads and selects 2,048 logical token IDs per row. Main consumes heads 0–7 of 128. This partial-head run cannot establish completed-row throughput or power.
+This [E6 diagnostic](../../../../doc/openbpu4/folded/experiments.md#bf16-diagnostic) runs two independent 14 Ki requests. Each appends four causal rows. The Indexer uses 64 D128 MXFP4 heads and selects 2,048 logical token IDs per row. Main consumes heads 0–7 of 128. This partial-head run cannot establish completed-row throughput or power.
 
 ## Preparation and control
 
-[prepare.h](../../../../openbpu4/sim/dots3/prepare.h) ports the synthetic non-sliding [E5 dots3 fixture](../../../level2-sm120/e05-operator/prefill/native/operator_input.py) to the CPU. It shares generated model matrices across requests and uses private histories and identity maps. The normalized 1,024-component Q latent receives the factor sqrt(5). The 64-channel K tail receives RMS normalization before rotation. Each incoming key and all 64 index heads use the rotary and Hadamard transforms before E2M1 packing. The host uses its own random streams, matrix reduction order and BF16 rounding. It makes no bitwise comparison to CUDA-generated inputs or claim about a trained checkpoint.
+[prepare.h](../../../../openbpu4/sim/dots3/prepare.h) ports the synthetic non-sliding [E4 dots3 fixture](../../../level2-sm120/e05-operator/prefill/native/operator_input.py) to the CPU. It shares generated model matrices across requests and uses private histories and identity maps. The normalized 1,024-component Q latent receives the factor sqrt(5). The 64-channel K tail receives RMS normalization before rotation. Each incoming key and all 64 index heads use the rotary and Hadamard transforms before E2M1 packing. The host uses its own random streams, matrix reduction order and BF16 rounding. It makes no bitwise comparison to CUDA-generated inputs or claim about a trained checkpoint.
 
 [layout.h](../../../../openbpu4/kernels/dots3/layout.h) reserves 32 MiB per request, including all 128 query heads, per-token maps, poisoned outputs, pitched scores and ID lists. A logical visit loads the corresponding identity-map word and issues one 1,152-byte transfer. The list includes eligible current tokens and has no expansion, local-window pass, or sink. The low 512 components of each BF16 record supply V.
 

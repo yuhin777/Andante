@@ -7,7 +7,7 @@ the layout policy together. The target program runs on one explicitly
 designated physical RTX 5090. Run one phase at a time with exclusive
 device access. A portable archive consists of the bundle, runner source,
 environment inventory, phase JSON files, raw observations, checks and
-analysis outputs. Keep it under the main E05 results directory.
+analysis outputs. Keep it under the original `e05-operator/results` directory.
 
 ## Quantities and candidates
 
@@ -213,7 +213,7 @@ read and write bytes on each path. The consumer-only graph excludes
 mapping. Never charge the joint counter on top of the solo counter.
 
 Retrieve the pilot and diagnostic files for offline review. Keep the measured
-pipeline and the [E7 projection](../../../e07-design-space/README.md#selected-512-ki-comparison)
+pipeline and the [E5 projection](../../../e5-projection/README.md)
 separate when reporting results.
 
 Before confirmation, archive the pilot decisions, input and source hashes,
@@ -232,7 +232,7 @@ python -B "$b/evaluate.py" --root "$o" --phase confirm --selection "$o/selection
 nvidia-smi -i "$EXPECTED_UUID" -q > "$o/board-end.txt"
 ```
 
-For E7, `--export-services` writes `scored/by-input.csv` inside `o` after
+For the base model, `--export-services` writes `scored/by-input.csv` inside `o` after
 revalidating the pilot and all 45 held-out cells. This option requires a
 common batch above one at every length. For a B=1 selection retain the
 confirmation report alone. Keep the table, `confirm/` tree and

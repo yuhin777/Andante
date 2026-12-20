@@ -11,4 +11,4 @@ CUDA_HOME="$CUDA_HOME" OUT_DIR="$RUN/build" bash experiments/level2-sm120/e04-va
 ```
 
 Archive the device, toolkit, clocks, build log and JSON under the main checkout’s
-[E4 results](../../README.md) with a [run record](../../../../run-record.md).
+[calibration results](../../README.md) with a [run record](../../../../run-record.md).

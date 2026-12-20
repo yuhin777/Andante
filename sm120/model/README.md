@@ -13,7 +13,9 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 Use the [finite batch](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
 for complete-operator timing. It selects continuous issue, models the
 whole interval through the final output and uses the archived finite
-Native graph as the comparator. The following throughput controls use v4.
+Native graph as the comparator. [E5](../../experiments/level2-sm120/e5-projection/README.md)
+pairs finite runs with [E4 measurements](../../experiments/level2-sm120/e4-operator/README.md).
+The following throughput controls use v4.
 
 The [selected comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)
 runs nine nominal cases. The [full E7 study](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput)

@@ -1,6 +1,6 @@
 # Andante on SM120
 
-The [DSA sources](kernels/dsa/) provide index operands and sparse MLA consumers. The [CSA kernels](kernels/csa/) cover operand preparation, packed scoring, slot mapping and sparse attention. The [SRAM-CIM prefill model](model/) combines measured native preparation and attention times, ordered score replay and one completion event per request. Its [C++17 scheduler](model/runtime/) models an indexer on every SM. See the [architecture](../doc/sm120/) and [workload contracts](../doc/workloads.md).
+The [DSA sources](kernels/dsa/) provide index operands and sparse MLA consumers. The [CSA kernels](kernels/csa/) cover operand preparation, packed scoring, slot mapping and sparse attention. The [SRAM-CIM prefill model](model/) combines measured native preparation and attention times, ordered score replay and a batch-wide preparation barrier. The dedicated indexer publishes ordered IDs to native mapping and attention. Its [C++17 scheduler](model/runtime/) models an indexer on every SM. See the [architecture](../doc/sm120/) and [workload contracts](../doc/workloads.md).
 
 ## Standalone checks
 
@@ -13,7 +13,12 @@ python3 -B -m unittest discover -s sm120/test -t .
 
 ## Replaying experiments
 
-The [E5 operator experiment](../experiments/level2-sm120/e05-operator/) supplies native measurements. The [full matrix](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) pairs all seven workloads with 128 Ki, 256 Ki, 512 Ki and 1 Mi contexts. The same scheduler supports the [512 Ki comparison](../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison), [five-profile study](../experiments/level2-sm120/e07-design-space/README.md#request-throughput) and [original seven-profile extension](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md).
+[E4](../experiments/level2-sm120/e4-operator/README.md) measures RTX 5090
+whole-operator batch time and separate service probes. [E5](../experiments/level2-sm120/e5-projection/README.md)
+checks Native model error and compares Serial and Async from the start of
+Preparation to the final output.
+
+The following commands check the earlier model tools.
 
 ```sh
 sel=experiments/level2-sm120/e07-design-space/sram-cim

@@ -1,6 +1,7 @@
-# E8. SRAM-CIM sensitivity
+# Internal sensitivity controls
 
-Use the [E7 cases](../e07-design-space/README.md#scheduling-and-traffic-assumptions)
-to vary the SM clock, external traffic fractions, link rates and score order.
-Keep workload, offset and concurrency paired. Record the assumed operating point,
-resource limits, any change of bottleneck and every case below parity.
+The [E5 projection](../e5-projection/README.md) reports nominal locality
+and all-external traffic at matching workload, length, batch and offset.
+This directory retains archive ID **E8** and has no separate executable.
+The [same replay](../e07-design-space/README.md#scheduling-and-traffic-assumptions)
+also records clock, service and score-order controls.

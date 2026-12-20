@@ -1,11 +1,12 @@
-# E4. RTX 5090 inputs and validation
+# Internal RTX 5090 calibration and instruction validation
 
-Use the [native probes](native/) for device, occupancy, service and memory measurements.
-The [board reader](../e05-operator/prefill/board.py) extracts the frozen calibration used by E7.
-Keep the [instruction validation tools](rtx5090/) separate from the throughput calculation.
+This directory retains archive ID **E4**. Current [E4](../e4-operator/README.md)
+uses the calibration inputs for operator measurements. Current
+[E5](../e5-projection/README.md) checks native-model error against that
+measured pipeline.
 
-Check the [three-stage estimate](../../../sm120/model/prefill.py) against the measured
-[E5 pipeline](../e05-operator/) using the [nine-case comparison](../e07-design-space/README.md#selected-512-ki-comparison).
-Record the offsets, batch, timing boundaries, absolute errors and tested revision.
-Store measurements and logs under `experiments/level2-sm120/e04-validation/results/<run-id>/`
-in the main checkout.
+The [hardware probes](native/) collect device, occupancy, service and
+memory records. The [board reader](../e05-operator/prefill/board.py)
+checks the frozen calibration. Keep [instruction validation](rtx5090/)
+and external benchmark IDs separate from the [current inventory](../../README.md#experiment-inventory).
+Keep archived measurements under `e04-validation/results/<run-id>/`.

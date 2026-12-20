@@ -1,6 +1,6 @@
 # Contention impact at 512 Ki
 
-Compare the same nine [selected E7 requests](../README.md#selected-512-ki-comparison)
+Compare the same nine [selected E5 requests](../README.md#selected-512-ki-comparison)
 under four contention assumptions. Use a measured RTX 5090 pipeline denominator
 at B=8. The predictions cover one synthetic cached-prefill layer, from recurring
 preparation through the last latent output and any required LSE. Keep conversion,
@@ -15,7 +15,7 @@ parameters across workloads. Their attention penalties remain assumptions.
 
 Use the archived service JSON and checked score stream from the
 [selected comparison](../README.md#selected-512-ki-comparison). Supply the two
-scored JSON files from the [E4 paired study](../../e04-validation/rtx5090/indexer/contention.md#paired-replays)
+scored JSON files from the [calibration paired study](../../e04-validation/rtx5090/indexer/contention.md#paired-replays)
 with the publication network. H64 needs `random` and `sync`. H32 needs `random`
 and `private`. Each needs its own matched solo, joint and Q85 controls in the
 format emitted by `study.py`. Keep the capture, observer and timing reference
@@ -28,7 +28,7 @@ moving bytes between clients can preserve the aggregate bandwidth floor.
 
 Run from the checkout root on the RTX 5080 host with Python 3.10+, Make and a
 C++17 compiler. Set `RUN` to a new output directory, `INPUTS` to the service JSON,
-`REPLAY` to the directory with `scores.bin`, `H64` and `H32` to the E4 JSON files
+`REPLAY` to the directory with `scores.bin`, `H64` and `H32` to the calibration JSON files
 and `REF` to the earlier directory with `selected.csv` and `by-offset.csv`.
 
 ```bash
@@ -73,15 +73,15 @@ may overlap another request's grid. Its own grid must wait for every writer.
 | C · Evidence-based sensitivity | Use shared keys with random skew inside one frame for each index head count. This is a proxy for decorrelated issue phases, with matched solo service and no router change. |
 | D · Adverse sensitivity | Stress H64 with synchronized shared starts and H32 with disjoint streams. Each uses a single paired condition. Keep the long-context traffic fractions unchanged. |
 
-Only E4's simulated CSA consumer has a measured paired effect in these windows.
+Only the simulated CSA consumer in the calibration study has a measured paired effect in these windows.
 Both head counts use that consumer. Applying H64 to ERNIE and H32 to Kimi is
 a transfer assumption. Simultaneous tile admission does not establish simultaneous
 packet injection. The study neither assigns probabilities to phases nor fits
-the E7 predictions. D supplies no bound on performance.
+the E5 predictions. D supplies no bound on performance.
 
 ### Service calculations
 
-[E4 inputs](evidence.py) must have simultaneous release and a scan fully
+[calibration inputs](evidence.py) must have simultaneous release and a scan fully
 contained in one Q85 wave. Define `p` as the attention time increase over
 the matched solo wave divided by joint overlap. This assigns the increase to
 the intersection and leaves the remaining tail at solo speed. Define `q` as
@@ -108,12 +108,12 @@ Advance fixed work, K and consumer by wall time divided by `r`, `r × k` and
 redistribute service on a saturated link. Elsewhere retain common v4 pressure
 including preparation, subject to A's separate budgets. Linear occupancy
 scaling and saturation at the observed producer count are assumptions.
-The native service combines mapping and attention. E7 has no finer boundary.
+The native service combines mapping and attention. E5 has no finer boundary.
 Short waits may be transient, and other phases, multiple owners and skewed
 tails may behave differently. No claim separates fabric costs by component.
 
 The CTA waves in v4 are an equivalent distribution of the measured service.
-The [E5 Kimi path](../../e05-operator/prefill/native/dispatch.py) runs three
+The [E4 Kimi path](../../e05-operator/prefill/native/dispatch.py) runs three
 sequential 32-head calls with layout copies. At one CTA per SM, three separate
 grids would have three partial waves. The equivalent grid has only one.
 Keep the measured aggregate duration, including those copies, exactly once.

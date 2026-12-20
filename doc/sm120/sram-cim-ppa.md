@@ -1,10 +1,10 @@
 # Throughput, area and timing checks
 
-The [E7 experiment](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) joins an archived operator reference with an asynchronous indexer using SRAM-CIM in both scoring and selection. Only the native path runs on stock GPU hardware. The stage model charges every stop and uses an explicit local clock. The asynchronous speedup includes overlap and dedicated hardware. The comparison gives no timing credit for the location of a multiplier.
+The [E5 projection](../../experiments/level2-sm120/e5-projection/README.md) joins an archived operator reference with an asynchronous indexer using SRAM-CIM in both scoring and selection. Only the native path runs on stock GPU hardware. The stage model charges every stop and uses an explicit local clock. The asynchronous speedup includes overlap and dedicated hardware. The comparison gives no timing credit for the location of a multiplier.
 
 ## Throughput ceiling
 
-The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E7](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
+The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E5](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
 
 ### Finite batch
 

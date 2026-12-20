@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="840" height="700" viewBox="0 0 840 700" role="img" aria-labelledby="title desc">
   <title id="title">Andante evaluation methodology</title>
-  <desc id="desc">RTX 5090 measurements supply the baseline for SRAM-CIM prefill projections. RTL compares Blackwell-style designs. E15 measures the prefill sparse attention share and sweeps its assumed speedup to estimate TTFT and TPOT.</desc>
+  <desc id="desc">RTX 5090 measurements supply the baseline for SRAM-CIM prefill projections. OpenBPU4 compares prepared-input sparse schedules. E9 projects how faster prefill affects serving latency.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     .card { fill: #20262d; stroke: #48535f; }
@@ -18,35 +18,38 @@
   <rect width="840" height="700" rx="14" fill="#14191f"/>
 
   <rect class="card" x="16" y="16" width="808" height="100" rx="10"/>
-  <text class="level" x="36" y="43">Level 1 · Motivation and characterization</text>
-  <text class="heading" x="36" y="72">Sparse attention workloads</text>
-  <text class="body" x="36" y="98">Isolate scoring, selection and overlap. Collect calibration inputs for E4.</text>
+  <text class="level" x="36" y="43">Level 1 · E1–E3 · Workload measurements</text>
+  <text class="heading" x="36" y="72">Sparse attention workloads on RTX 5090</text>
+  <text class="body" x="36" y="98">E1 · FP4 scoring</text>
+  <text class="body" x="220" y="98">E2 · Exact Top-K selection</text>
+  <text class="body" x="485" y="98">E3 · Asynchronous query groups</text>
   <path class="line" d="M72 116v42" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="145">Native workloads and calibration inputs</text>
+  <text class="handoff" x="89" y="145">Cached-prefill workloads and measured GPU inputs</text>
 
   <rect class="card" x="16" y="163" width="808" height="143" rx="10"/>
-  <text class="level" x="36" y="190">Level 2 · SM120 architecture evaluation</text>
-  <text class="heading" x="36" y="219">Andante-SM120 SRAM-CIM throughput</text>
+  <text class="level" x="36" y="190">Level 2 · E4–E5 · GPU measurements and projections</text>
+  <text class="heading" x="36" y="219">RTX 5090 and Andante on SM120</text>
   <path class="line" d="M410 234v53" opacity=".45"/>
-  <text class="level" x="36" y="253">E4–E5 · Check the native baseline</text>
-  <text class="body" x="36" y="280">Measure the RTX 5090 pipeline.</text>
-  <text class="level" x="432" y="253">E6–E8 · Evaluate request throughput</text>
-  <text class="body" x="432" y="280">Replay scores and vary service times.</text>
+  <text class="level" x="36" y="253">E4 · RTX 5090 operator performance</text>
+  <text class="body" x="36" y="280">Measure full batches and stage costs.</text>
+  <text class="level" x="432" y="253">E5 · Projected Andante performance</text>
+  <text class="body" x="432" y="280">Compare Serial and Async batch times.</text>
 
   <path class="line" d="M72 311v53" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="342">Representative designs and workloads for the Blackwell-style RTL comparison</text>
+  <text class="handoff" x="89" y="342">Shared arithmetic and workload definitions, separate platform timings</text>
 
   <rect class="card" x="16" y="370" width="808" height="127" rx="10"/>
-  <text class="level" x="36" y="397">Level 3 · Blackwell-style RTL architecture comparison</text>
-  <text class="heading" x="36" y="426">OpenBPU4 with and without the Andante indexer</text>
-  <text class="body" x="36" y="455">Compare baseline and Andante cycles, stalls, and utilization on matched RTL workloads.</text>
-  <text class="body" x="36" y="479">ASIC synthesis estimates cost. A scaled Xilinx U250 prototype tests execution on hardware.</text>
+  <text class="level" x="36" y="397">Level 3 · E6–E8 · OpenBPU4 implementation</text>
+  <text class="heading" x="36" y="426">Native, Andante Serial and Andante Async</text>
+  <text class="body" x="36" y="455">E6 · Verilator kernel performance</text>
+  <text class="body" x="432" y="455">E7 · Two-core ASIC PPA</text>
+  <text class="body" x="36" y="479">E8 · U250 resources, routed timing and board performance</text>
   <path class="line" d="M72 497v49" marker-end="url(#arrow)"/>
-  <text class="handoff" x="89" y="528">Optional curve markers from E5 or E12 at matching shapes, scope, and scale</text>
+  <text class="handoff" x="89" y="528">Apply a speedup only to matching prefill work and timing boundaries</text>
 
   <rect class="card" x="16" y="552" width="808" height="132" rx="10"/>
-  <text class="level" x="36" y="580">Level 4 · End-to-end serving evaluation</text>
+  <text class="level" x="36" y="580">Level 4 · E9 · Serving latency sensitivity</text>
   <text class="heading" x="36" y="609">LLMServingSim 2.0</text>
-  <text class="body" x="36" y="639">Measure sparse attention time as a share of total prefill GPU time.</text>
-  <text class="body" x="36" y="663">Sweep prefill sparse attention speedup and plot mean/P99 TTFT and mean TPOT.</text>
+  <text class="body" x="36" y="639">Estimate the share of prefill time spent on sparse attention.</text>
+  <text class="body" x="36" y="663">Project TTFT and TPOT under assumed sparse attention speedups.</text>
 </svg>

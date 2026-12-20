@@ -1,6 +1,6 @@
 # OpenBPU4 ASIC screens
 
-Use [cluster replay](../../experiments/level3-rtl/e13-ppa/replay/cluster/README.md) for the two-core ASIC comparison.
+Use [E7](../../experiments/level3-rtl/e7-asic/README.md) for the two-core ASIC comparison.
 This reference describes the individual engineering steps.
 
 Run the staging commands at the repository root with Python 3.10 or newer.

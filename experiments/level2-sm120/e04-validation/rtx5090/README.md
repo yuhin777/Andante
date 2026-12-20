@@ -1,6 +1,6 @@
 # RTX 5090 experiments
 
-For cached-prefill throughput, use the [E7 comparison](../../e07-design-space/README.md#selected-512-ki-comparison).
+For cached-prefill throughput, use the [E5 comparison](../../e5-projection/README.md).
 
 For instruction validation and calibration, build FlashGPU-Sim on Linux and select the protocol below. The joint protocol runs the published GEMM, prefill and decode captures and Andante sparse-attention prefixes using one runtime. It checks numerical output, launch geometry and timing for each workload. [Model build and clock profiles](../../../../tools/flashgpu-sim/rtx5090/) · [Joint replay commands](rtx5090-joint/release-forward.md)
 

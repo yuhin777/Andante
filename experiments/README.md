@@ -1,107 +1,130 @@
-# Andante evaluation methodology
+# Andante evaluation
 
-The [SRAM-CIM throughput model](../sm120/model/) uses native RTX 5090 preparation and attention times. An asynchronous indexer on each SM scores candidates, selects exact Top-k IDs and joins the other writers before the request enters attention. The [512 Ki comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) measures baseline agreement and projects throughput. The [E15 replay driver](level4-serving/e15-prefill-sensitivity/) evaluates serving sensitivity.
+[Experiment inventory](#experiment-inventory) · [Workloads](../doc/workloads.md) · [Run record](run-record.md) · [Archive IDs](archive-ids.md)
 
-![GPU workload checks, SRAM-CIM throughput projections, RTL comparisons and serving sensitivity.](evaluation-framework.svg)
+![Four levels of evidence from workload measurements to serving sensitivity.](evaluation-framework.svg)
 
-## Level 1. Establish the motivations for scoring, selection and overlap
+Use experiment IDs to find a method and the run record to identify its
+revision, inputs and measurement boundary. The [archive ID map](archive-ids.md)
+retains earlier numbering and control paths.
 
-The [CSA experiments](level1-rtx5090/README.md) use the same cached-prefill fixture for all three paired comparisons.
+## Level 1. What makes indexing expensive?
 
-| Architecture change | Measurement |
-| --- | --- |
-| E1 · Dedicated FP4 scoring | Score every visible key once through the final head reduction. Compare fetching and reusing identical key tiles. |
-| E2 · Streaming exact Top-K | Preserve scoring work and bypass selection. Measure repeated scoring, selector acceptance rate and the delay to readable winner IDs. |
-| E3 · Asynchronous query-group pipeline | Compare whole-batch, serial-group and overlapped-group execution with attention consuming its own group's IDs. |
+The [RTX 5090 experiments](level1-rtx5090/README.md) use the same cached-prefill
+fixtures. E1 measures how key reuse affects scoring time. E2 measures the cost
+of exact Top-K selection through publication of the ordered IDs. E3 compares
+a full batch with serial and overlapped query groups, including the impact
+on time to the last attention output.
 
-The [RTX 5080 controls](level1-rtx5080/) are archive-only. Their three descriptions identify full-batch, contention and microarchitecture measurements. Replaying them requires the separately archived data and manifests.
+## Level 2. How does projected Andante performance compare with RTX 5090?
 
-## Level 2. Compare SRAM-CIM prefill with the RTX 5090 pipeline
+[E4](level2-sm120/e4-operator/README.md) selects the faster of two
+unmarked whole-batch Native measurements per input offset. Keep the
+separate stage probes for calibration. [E5](level2-sm120/e5-projection/README.md)
+compares this measured time with Andante Serial and Andante Async
+projections. Both finish Preparation for every request before any scan.
+The Native graph retains its optimized per-request preparation order.
+Time through the last output, including indexing, ID mapping, Attention,
+synchronization, fill and drain. Pair before aggregating. Report Native /
+Serial, Native / Async and Serial / Async across seven profiles at 128,
+256 and 512 Ki and 1 Mi. Keep the nominal and all-external scenarios
+separate. Retain errors above 5% and slowdowns.
 
-### E4. Check the baseline
+## Level 3. How do Baseline and Andante compare on OpenBPU4?
 
-Use [native service probes](level2-sm120/e04-validation/native/) to characterize launch and memory behavior. Check the three-stage native estimate against measured RTX 5090 throughput. Record per-input errors and the timing boundaries. Independent [instruction probes](level2-sm120/e04-validation/rtx5090/) supply functional and calibration checks.
+The [Vortex comparison](../openbpu4/tools/vortex/README.md) and
+[Allegro subsystem](../doc/openbpu4/allegro/proposals/microarch_brief.md)
+provide independent engineering controls. The paired denominator runs on
+OpenBPU4.
 
-### E5. Measure the operator
+Both implementations run one [sparse attention layer](../doc/openbpu4/workload-contract.md)
+from identical prepared operands. Each uses a kernel optimized for its
+architecture. Within a pair, match the workload, precision, active heads,
+clock and memory service. Both kernels link the same Main Attention binary.
 
-Use the [native protocol](level2-sm120/e05-operator/prefill/native/protocol.md). Record the start of preparation, first index entry and final output in the same execution. The complete operator starts with preparation. The sparse path starts at index entry. Both end at the last required output. Preserve both intervals for E5 and E12. Use the steady completion rate at the selected concurrency for the E7 denominator.
+### Hardware configuration
 
-### E6. Isolate selection and overlap
+| Parameter | Baseline | Andante |
+| --- | --- | --- |
+| OpenBPU4 cores | 2 | 2 |
+| SIMT lanes / warp contexts per core | 8 / 4 | 8 / 4 |
+| Tensor Core per core | 2 dot lanes, K16/K32/K64 | 2 dot lanes, K16/K32/K64 |
+| Peak MXFP4 products per core per cycle | 128 | 128 |
+| SMEM / TMEM per core | 64 / 64 KiB | 64 / 64 KiB |
+| Shared L2 / AXI data width | 128 KiB / 512 bits | 128 KiB / 512 bits |
+| Digital SRAM-CIM Indexer per core | — | 1 two-row engine sharing both K64 lanes |
+| Query banks per core | — | 4 × 128 × 128 bits |
+| Metadata / key slots per core | — | 1 KiB / 2 × 17 × 64 B |
+| Top-K banks / mask storage per core | — | 8 × 640 × 51 bits / 640 B |
+| [Additional logical storage per core](../doc/openbpu4/folded/analysis.md#private-storage) | — | 43.625 KiB |
 
-Use the [matched controls](level2-sm120/e06-ablations/) with the same scores, offsets and native work. Compare serial execution with overlapping independent requests. Vary the cost of each merge while holding admissions fixed.
+### Kernel implementations
 
-### E7. Model complete requests
+- **Baseline** computes scores on the Tensor Core and selects exact Top-K
+  IDs in software. For the 18 and 24 Ki CSA cases, the R-B kernel interleaves
+  two query rows, reuses keys and keeps scores and IDs on chip. Longer
+  contexts use tiled selection when the scores exceed local capacity.
+- **Andante** reuses each query read across two adjacent keys and streams
+  scores into exact Top-K selection. Main waits for its own IDs to reach
+  memory. It can then run while the Indexer scans the next independent request.
 
-The [v4 scheduler](../sm120/model/runtime/) models scan, writer retirement, one join per request and contention with native work. Report median paired speedups over the three offsets. The [selected comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) uses 512 Ki contexts at B=8. The [original study](level2-sm120/e07-design-space/README.md#request-throughput) covers five workloads at 128, 256 and 512 Ki. The [four-length protocol](level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) covers seven workloads through 1 Mi at fixed concurrency.
+For E6 and E7, both [CSA kernels](../doc/openbpu4/csa.md) process four causal rows per request
+with 64 D128 MXFP4 index heads, signed FP32 weights, exact Top-512 selection
+and a 128-token local window. They use the same BF16 queries and FP8/BF16
+KV layout for Main. Check ordered IDs, BF16 outputs and FP32 log-sum-exp
+values against the reference. Include launch costs, transfers, waits and
+drain. Count overlapping work once.
 
-### E8. Test sensitivity to timing assumptions
+Both E7 maps use a continuously running clock without dedicated gates.
+For each cluster subtract its own clock-running Idle Power from Total Power
+and multiply by its pair duration to obtain Active Energy. Keep both
+the raw and idle-subtracted pair energies and divide each by two for
+per-request reporting.
 
-Vary [clock, locality and selector assumptions](level2-sm120/e08-sensitivity/). Keep adverse cases and report where the bottleneck changes. Use the resulting operating points to select representative RTL workloads.
+### Evaluation
 
-## Level 3. Compare Blackwell-style architectures in RTL
+| Experiment | Matched workload | Report |
+| --- | --- | --- |
+| [E6 · Kernel performance](level3-rtl/e6-verilator/README.md) | CSA, 18 Ki, 6 requests, 16 of 64 Main heads | Verilator cycles and complete sparse batch speedup |
+| [E7 · ASIC PPA](level3-rtl/e7-asic/README.md) | CSA, 24 Ki, 2 requests, 16 of 64 Main heads | Two-core cluster area, pre-layout timing, active and total energy per request, active, idle and total power |
+| [E8 · FPGA evaluation](level3-rtl/e8-fpga/README.md) | 7 profiles, 128/256/512 Ki, 6 requests, all heads | U250 resources, routed timing and observed board performance |
 
-The [OpenBPU4 experiment protocol](../doc/openbpu4/folded/experiments.md) defines the [E12](level3-rtl/e12-kernel-performance/README.md) diagnostics and full evaluation. For [E13](level3-rtl/e13-ppa/README.md), match the activity window to the claim. Keep index-only, macro and end-to-end costs separate. Compare each Native cluster with its Folded counterpart on the same complete requests. Earlier one-row studies are available from the [release archive](../doc/openbpu4/releases.md).
+E6 and E8 compare Native, Andante Serial and Andante Async using
+complete sparse-path batches. Count program loading, synchronization,
+fill and drain. Compare Serial and Async on identical hardware. Use
+first completion and interior throughput only for diagnosis. No RTL
+result includes Preparation. Keep representative timing and power
+windows separate from full-head measurements. Tie each result to its
+actual RTL, kernel and image. Report FPGA power only with matching
+board measurements.
 
-Measure Indexer QK latency and initiation interval, banked SRAM read/write bandwidth, TopK input rate, and time until the final indices are readable. Exercise dispatch queues and arbitration between indexer transfers and KV gathers with a stalled consumer. Report implementation timing and hardware cost together. [Better Call SoL, Fig. 5](https://lca.ece.utexas.edu/pubs/nag_micro26.pdf)
+## Level 4. How sensitive is serving latency to prefill speed?
 
-The [single Tensor Core integration](../openbpu4/tools/vortex/README.md) for [Vortex](https://github.com/vortexgpgpu/vortex) provides an independent baseline for [E9](level3-rtl/e09-integration/README.md). RTL measurements of common units can refine the corresponding Level 2 assumptions when precision, throughput, and memory interfaces match. [Virgo RTL methodology](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf)
-
-### RTL verification and implementation cost
-
-| Experiment | Procedure and evidence |
-| --- | --- |
-| Functional verification | Compare modules with Python or C++ golden models. Exercise barrier phase changes, full queues, read-after-write hazards, backpressure, and concurrent operations in randomized subsystem tests. Check final indices and complete kernel outputs against PyTorch or CUDA. |
-| RTL subsystem timing | Under a specified memory service rate, exercise command acceptance, index publication, barrier release, and slot reuse with an available or stalled consumer. Check event order and cycle counts against the subsystem contract. Record queue occupancy, backpressure, and unit utilization to explain E12 timing. |
-| Kernel performance | Follow the [finite launch boundaries](../doc/openbpu4/folded/experiments.md#paired-replay). Report cycles and time for the full pair and stage breakdowns with overlap counted once. Use achieved clocks and matched absolute memory service for implementation-time comparisons. |
-| ASIC power, performance, and area | Match the process, target clock, SRAM macros, and activity workload. Report total cluster area and incremental area, critical path and maximum frequency, dynamic and leakage power, energy per kernel, throughput/mm², and throughput/W. An SRAM-CIM variant needs macro area, delay, and access energy in addition to synthesized control logic. |
-| U250 FPGA prototype | Build both [production images](../openbpu4/fpga/README.md) with the same clock and resource profile. Follow the [board protocol](level3-rtl/e14-fpga/stream/) for matched readback, cycles, interior completion rate and finite time. Keep board measurements separate from simulation. |
-
-When needed, compare serial offload with Native to diagnose scoring and selection, then with mixed execution on the same hardware to isolate overlap. Report the workload shape, hardware scale, and memory service model alongside each result.
-
-## Level 4. Evaluate end-to-end inference serving
-
-### E15. How does faster prefill sparse attention affect TTFT and TPOT?
-
-Target prompts of 128K tokens (131,072) and longer. Use LLMServingSim 2.0 to replay a fixed DeepSeek-style workload with continuous batching and chunked prefill. Use shorter prompts as controls. For each longer point, verify both the model context limit including output tokens and the measured indexer history range. Record the model, request lengths and arrival times, parallel layout, and token budget per iteration. Check that the target profile supports scheduled serving and identifies the prefill work in mixed iterations. Follow the phase breakdown and speedup sweep in PAWS. [LLMServingSim profile contract](https://llmservingsim.ai/docs/profiler/output-bundle) · [PAWS §VI-F, Tables V–VI](https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf#page=12)
-
-1. **Measure the baseline prefill share.** At 1.00×, sum GPU time attributable to prefill across prefill-only iterations and the prefill portion of mixed iterations. Within that time, measure the sparse attention interval from Indexer QK through TopK and KV gather to attention output. Count overlap within the interval once. Report sparse attention time, total prefill GPU time, and their ratio for each prompt length. Query/KV preparation and compression contribute to the prefill denominator. Report mixed work that the profile cannot attribute separately.
-2. **Sweep the prefill sparse attention speedup.** Use the PAWS factors of 1.00×, 1.05×, 1.11×, 1.18×, and 1.25×. For factor *s*, divide the baseline duration of the prefill sparse attention interval by *s*, including its contribution in mixed iterations. Keep decode and all other component timings at baseline. Replay the same requests under the same scheduling policy at each point, allowing batch composition and queueing to respond to the shorter durations.
-
-Plot mean and P99 time to first token (TTFT) and mean time per output token (TPOT) against the assumed speedup. Report absolute latency and percentage change from 1.00×. The curve shows serving sensitivity at the selected load. For a matching workload shape and hardware scale, mark the E5 or E12 sparse-path elapsed-time speedup on the curve and label its source as SM120 simulation or RTL. Check that the measured interval matches the prefill work scaled in the replay, including how overlap with preparation is accounted for.
-
-## Repository layout
-
-Each experiment ID in the inventory links to its experiment directory. Keep workload-specific drivers, configurations, and analysis beside that experiment's README. Reuse an earlier experiment's implementation by linking to it from the consuming run.
-
-| Directory | Contents |
-| --- | --- |
-| [level1-rtx5090/](level1-rtx5090/) | E1–E3 motivation experiments on scoring, selection and overlap |
-| [level1-rtx5080/](level1-rtx5080/) | E1–E3 archive descriptions for GPU control measurements |
-| [level2-sm120/](level2-sm120/) | E4–E8 calibration, replay drivers, experiment-specific configurations, sweeps, and analysis |
-| [level3-rtl/](level3-rtl/) | E9–E14 integration experiments, verification runs, timing, synthesis, and board comparisons |
-| [level4-serving/](level4-serving/) | E15 request scenarios, prefill attribution, and latency curves |
-
-Reusable code belongs to the [SM120](../sm120/README.md) or [OpenBPU4](../openbpu4/README.md) platform. Keep campaign configuration, calibration probes, ablations and analysis here. Preserve the original `<level>/<experiment-id>/results/<run-id>/` path for every local archive. Experiments reference those implementations by revision. Shared [test suites](../openbpu4/test/components.md) and [workload descriptions](../doc/workloads.md) provide verification and workload definitions. For a completed experiment, place a [run record](run-record.md) in its `results/<run-id>/` directory and link the inputs and outputs used. The existing ignored `build/` tree at the repository root can hold local traces, generated RTL, and tool build products.
+[E9](level4-serving/e9-serving/README.md) varies the assumed
+speedup of the eligible prefill work under a fixed scheduling policy.
+Report time to first token and time per output token as conditional
+projections. A device speedup applies only to the same work and interval.
 
 ## Experiment inventory
 
-P0 covers the core architecture and implementation claims. P1 extends the study to sensitivity and serving. The archive-only controls document calibration history.
+| ID | Experiment | Platform |
+| --- | --- | --- |
+| [E1](level1-rtx5090/README.md#e1) | FP4 Scoring | RTX 5090 |
+| [E2](level1-rtx5090/README.md#e2) | Exact Top-K Selection | RTX 5090 |
+| [E3](level1-rtx5090/README.md#e3) | Asynchronous Query-Group Pipeline | RTX 5090 |
+| [E4](level2-sm120/e4-operator/README.md) | RTX 5090 Operator Performance | RTX 5090 |
+| [E5](level2-sm120/e5-projection/README.md) | Projected Andante Performance on SM120 | SM120 model |
+| [E6](level3-rtl/e6-verilator/README.md) | Verilator Kernel Performance | OpenBPU4 |
+| [E7](level3-rtl/e7-asic/README.md) | ASIC Power, Performance and Area | Two-core OpenBPU4 cluster |
+| [E8](level3-rtl/e8-fpga/README.md) | FPGA Implementation and Performance | Alveo U250 |
+| [E9](level4-serving/e9-serving/README.md) | Serving Latency Sensitivity | LLMServingSim 2.0 |
 
-| ID | Experiment | Platform | Priority |
-| --- | --- | --- | --- |
-| [CSA E1–E3](level1-rtx5090/README.md) | Scoring, exact selection and asynchronous delivery | SM120 | P0 |
-| [Control E1](level1-rtx5080/e01-full-batch/README.md) | Full-batch software baseline profiling | SM120 | P0 |
-| [Control E2](level1-rtx5080/e02-contention/README.md) | Resource contention | SM120 | P0 |
-| [Control E3](level1-rtx5080/e03-microarchitecture/README.md) | Microarchitecture measurements | SM120 | P0 |
-| [E4](level2-sm120/e04-validation/README.md) | Native baseline and hardware probes | RTX 5090 | P0 |
-| [E5](level2-sm120/e05-operator/README.md) | Cached-prefill operator measurements | RTX 5090 | P0 |
-| [E6](level2-sm120/e06-ablations/README.md) | SM120 model ablations | SRAM-CIM model | P0 |
-| [E7](level2-sm120/e07-design-space/README.md) | SM120 design-space exploration | SRAM-CIM model | P0 |
-| [E8](level2-sm120/e08-sensitivity/README.md) | SM120 timing sensitivity | SRAM-CIM model | P1 |
-| [E9](level3-rtl/e09-integration/README.md) | Baseline and Andante RTL integration | Vortex, Allegro and OpenBPU4 | P0 |
-| [E10](level3-rtl/e10-verification/README.md) | Functional verification | Verilator | P0 |
-| [E11](level3-rtl/e11-subsystem-timing/README.md) | RTL subsystem timing and backpressure | Verilator | P0 |
-| [E12](level3-rtl/e12-kernel-performance/README.md) | RTL kernel performance | Verilator | P0 |
-| [E13](level3-rtl/e13-ppa/README.md) | Power, performance, and area | ASIC synthesis and macro models | P0 |
-| [E14](level3-rtl/e14-fpga/README.md) | FPGA prototype | Xilinx U250 | P0 |
-| [E15](level4-serving/e15-prefill-sensitivity/README.md) | Prefill sparse attention share and TTFT/TPOT sensitivity | LLMServingSim 2.0 | P1 |
+## Repository layout
+
+Use each experiment directory for its driver and protocol. Shared implementations
+live under [SM120](../sm120/README.md) and [OpenBPU4](../openbpu4/README.md).
+Keep each local archive at `<level>/<experiment-id>/results/<run-id>/` in
+the main checkout, including its [run record](run-record.md), input hashes,
+commands and raw outputs. Use the [archive ID map](archive-ids.md) and the recorded revision for older runs.
+[Engineering checks](../doc/openbpu4/folded/verification.md) and
+[archived GPU controls](level1-rtx5080/) retain their original paths.

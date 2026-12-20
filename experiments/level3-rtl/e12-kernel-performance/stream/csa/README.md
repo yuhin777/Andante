@@ -1,6 +1,6 @@
 # CSA stream inputs
 
-Use the [E12 stream protocol](../README.md) for simulation. For U250, build
+Use the [E6 stream protocol](../README.md) for simulation. For U250, build
 both arms from the repository root into a fresh directory per case with
 the C++17 and RV64 toolchains described there.
 

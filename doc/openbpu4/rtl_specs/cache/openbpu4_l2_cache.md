@@ -30,7 +30,7 @@ See the [RTL](../../../../openbpu4/rtl/core/openbpu4_l2_cache.sv), [cache test](
 | `m_axi_aw*` | Output / Input | `AWID[3:0]`, `AWADDR[63:0]`, `AWLEN=0`, `AWSIZE=6`, `AWBURST=1` | External `512`-bit AXI4 `DDR[0]` | `AWID = wr_slot` (`0..15`), single `64 B` beat per write-through. |
 | `m_axi_w*` | Output / Input | `WDATA[511:0]`, `WSTRB[63:0]`, `WLAST=1`, `WVALID`/`WREADY` | External `512`-bit AXI4 `DDR[0]` | One beat per write in `AW` order, with an independent handshake. |
 | `m_axi_b*` | Input / Output | `BID[3:0]`, `BRESP[1:0]`, `BVALID`/`BREADY` | External `512`-bit AXI4 `DDR[0]` | Retire the slot indexed by BID. Only a native write decrements its core's pending count. |
-| `l2_hit_cnt_o`, `l2_miss_cnt_o` | Output | `32` bits each | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Synthesizable E14 Cluster L2 hit and primary miss counters (`tma` / `l1d` disaggregated subcounters also exported). |
+| `l2_hit_cnt_o`, `l2_miss_cnt_o` | Output | `32` bits each | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Synthesizable E8 Cluster L2 hit and primary miss counters (`tma` / `l1d` disaggregated subcounters also exported). |
 | `l2_axi_err_valid_o`, `l2_axi_err_is_wr_o`, `l2_axi_err_addr_o` | Output | `1` bit, `1` bit, `64` bits | [Cluster top](../top/openbpu4_cluster_top.md#u250-wrapper) | Report the aligned physical address on a failing handshake. Select `R` (`is_wr = 0`) before `B` (`is_wr = 1`) if both fail. |
 
 ```mermaid
@@ -161,7 +161,7 @@ Each admitted write reserves one of 16 tracker entries and appends its four-bit 
 
 ### Launch, abort and drain
 
-- On `!rst_n` or `launch_clear_i`, synchronously clear all tag valid bits, PLRU, arbitration and issue state, MSHRs, write slots, pending counts, return queues and all E14 hit/miss counters. Keep tag and data SRAM payloads unreset. Only an accepted launch while drained pulses `launch_clear_i`. Block core transfers on this edge. Even a reused host buffer starts with an empty cache. Within a run, `cta_clear` preserves L2 contents and cumulative counters.
+- On `!rst_n` or `launch_clear_i`, synchronously clear all tag valid bits, PLRU, arbitration and issue state, MSHRs, write slots, pending counts, return queues and all E8 hit/miss counters. Keep tag and data SRAM payloads unreset. Only an accepted launch while drained pulses `launch_clear_i`. Block core transfers on this edge. Even a reused host buffer starts with an empty cache. Within a run, `cta_clear` preserves L2 contents and cumulative counters.
 - Report `RRESP != 2'b00` or `BRESP != 2'b00` directly on the corresponding handshake, independently of `abort_i`. Use `{line_addr, 6'd0}` from `miss_q[RID]` or `wr_line_q[BID]` before retirement. If both fail, report the read and consume both responses.
 - From the first edge with `abort_i`, drive all core request `ready` and response `valid` signals low. Discard buffered replies, pending fills and all waiter state without waiting for a core. Abort takes priority over normal lookup, fill and fanout. Release MSHRs with `returned_q` already set on this edge.
 - Keep the AXI4 master live. Issue each remaining unsent `AR` once, preserve stalled `AR`, `AW` and `W` payloads and finish each queued write using its existing sent bits. Keep `data_buffer_i` stable and `RREADY = BREADY = 1`. Starting on the fault edge, discard returning data and free each remaining MSHR on `m_axi_r.fire`. Retire writes and update counts on `m_axi_b.fire` as usual, including failures.
@@ -178,4 +178,4 @@ Each admitted write reserves one of 16 tracker entries and appends its four-bit 
 
 ## Submodules
 
-None. `openbpu4_l2_cache` encapsulates its parameterized `4`-way tag/data SRAM banks, `16`-MSHR table, `16`-slot AXI4 write tracker, `512`-bit AXI4 master interface, and E14 counters directly.
+None. `openbpu4_l2_cache` encapsulates its parameterized `4`-way tag/data SRAM banks, `16`-MSHR table, `16`-slot AXI4 write tracker, `512`-bit AXI4 master interface, and E8 counters directly.

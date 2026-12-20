@@ -7,20 +7,21 @@ parsing, resolve aliases and assign a compact index to each driver.
 Folded boundary. The event solver visits affected logic in topological
 order and applies register and memory changes on the next sample.
 
-For a full Native and Andante comparison, follow the
-[ACT-B replay and idle subtraction recipe](actb.md). It uses the same
-graph, event solver, receiver census and OpenSTA pricing path below.
+Use the [E7 driver](../../../e7-asic/README.md) to compare Baseline and Andante.
+It combines the [ACT-B windows](actb.md#window-definitions) with the
+physical clock loads. The manual procedures below describe the underlying
+replay. Keep historical traces bound to their original configuration.
 
 ## Shared FP4 configuration
 
 Build a fresh graph and capture for each arm. With synchronous L2 tags,
 the Native and Andante clusters contain 111 and 143 SRAMs respectively.
-The [E12 report](../../../e12-kernel-performance/report.py) includes
+The [E6 report](../../../e12-kernel-performance/report.py) includes
 42 additional records for arrays with asynchronous read ports. Match
 rows with `async_ports == 0` to `banks.tsv` as a multiset over the same measured interval.
-Use the E12 conservation checks on complete, drained launches.
+Use the E6 conservation checks on complete, drained launches.
 
-| E12 role | Mapped SRAM role |
+| E6 role | Mapped SRAM role |
 | --- | --- |
 | `l1_data`, `l2_data`, `l2tag` | `l1d`, `l2`, `l2tag` |
 | `fold_q`, `fold_meta`, `fold_k` | `query`, `metadata`, `key` |
@@ -29,8 +30,9 @@ Use the E12 conservation checks on complete, drained launches.
 
 Each enabled hart has two shared K64 lanes under
 `gen_fold.engine.scorer.g_lane`. Each lane contains two D32 query
-banks. A live D128 scan reads the low pair at issue and the high pair
-five ticks later. Native beats use the arithmetic without reading query
+banks. Andante reads each query half once per pair of adjacent keys.
+The earlier single-key implementation read the low pair at issue and the
+high pair five ticks later. Native beats use the arithmetic without reading query
 or metadata SRAM. The scorer's physical energy therefore includes both
 owners. Count each mapped gate once and keep the combined Tensor and
 scorer cost when comparing arms. A breakdown by operation needs

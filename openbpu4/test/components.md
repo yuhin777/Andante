@@ -58,7 +58,7 @@ For larger environments, OpenTitan SPI_HOST illustrates separate stimulus, monit
 
 ## Writing and interpreting tests
 
-- Start with a rule in the owning specification. Give the legal starting state, stimulus and observable pass condition. Use an SV bench for a module's signal or edge contract and cocotb for cross-module transactions, memory contents and kernel replay. The tables identify the executable checks. A **planned** item names a check that still needs a dedicated executable case. [OpenTitan verification methodology](https://opentitan.org/book/doc/contributing/dv/methodology/index.html)
+- Start with a rule in the owning specification. Give the legal starting state, stimulus and observable pass condition. Use an SV bench for a module's signal or edge contract and cocotb for cross-module transactions, memory contents and kernel replay. The tables identify the executable checks. The last column lists optional coverage extensions. Only the linked benches define executable coverage, and a run record establishes which checks passed. [OpenTitan verification methodology](https://opentitan.org/book/doc/contributing/dv/methodology/index.html)
 - Sample ready/valid transfers on the rising edge with both asserted. During a stall, check that valid and payload hold. Track the original transaction ID through completion and check exactly-once delivery. Observe request acceptance, actual write, ACK, notification and record reuse separately when their edges differ. [Common protocol](../../doc/openbpu4/allegro/rtl_specs/top/blackwell_async_subsystem_top.md#common-protocol)
 - Derive expected values from logical coordinates or an independent arithmetic reference. Compare the specified bits or bytes, including unselected bytes when testing masks. State the rounding and tolerance for an approximate software reference.
 - For a cycle assertion, specify the starting handshake, warmup, input readiness and sink service. Bound waits for an expected event. On failure report the case, cycle, transaction or coordinate, expected and observed values, and any seed or parameters needed to reproduce it.
@@ -68,7 +68,7 @@ For larger environments, OpenTitan SPI_HOST illustrates separate stimulus, monit
 
 ### Storage and arithmetic
 
-| Specification | Executable check and pass condition | Planned checks |
+| Specification | Executable check and pass condition | Optional extensions |
 | --- | --- | --- |
 | [Banked SRAM](../../doc/openbpu4/allegro/rtl_specs/base/blackwell_banked_sram.md) | [base_tb](base/base_tb.sv) writes two banks, masks one byte and holds one read enable low. The unselected byte and disabled Q retain their values. | Exercise address DEPTH and concurrent different-word access within one bank. |
 | [FIFO](../../doc/openbpu4/allegro/rtl_specs/base/blackwell_fifo.md) and [pipeline register](../../doc/openbpu4/allegro/rtl_specs/base/blackwell_pipeline_reg.md) | [base_tb](base/base_tb.sv) holds each stalled input until acceptance. It fills each queue, stalls the next input, then accepts it as the full queue delivers its head. It checks ready, valid, ordered payload and FIFO occupancy through randomized traffic and final drain for depths 1 and 3 and a one-entry pipeline stage. | Reset an occupied stage during output backpressure. |
@@ -80,7 +80,7 @@ For larger environments, OpenTitan SPI_HOST illustrates separate stimulus, monit
 
 ### Tensor Core and TMEM
 
-| Specification | Executable check and pass condition | Planned checks |
+| Specification | Executable check and pass condition | Optional extensions |
 | --- | --- | --- |
 | [TC tracker](../../doc/openbpu4/allegro/rtl_specs/tensor_core/blackwell_tc_completion_tracker.md) and [commit bridge](../../doc/openbpu4/allegro/rtl_specs/tensor_core/blackwell_tc_async_completion.md) | [completion_tb](tensor_core/completion_tb.sv) checks snapshot membership on coincident register/done/commit, held completion, retirement, stop and the assertions on duplicate completion and unsolicited barrier response. The [commit-order tests](workloads/commit_order.py) exercise independent issuers. | Empty snapshot after consuming more than 32 consecutive TC results. |
 | [B loader](../../doc/openbpu4/allegro/rtl_specs/tensor_core/blackwell_tc_b_loader.md) | [b_loader_tb](tensor_core/b_loader_tb.sv) compares per-piece addresses and masks and the delivered bytes at all four cores with [independent vectors](tensor_core/b_loader_vectors.py), including major orders, nonzero swizzle phase, N64/128/256 and packed formats. The ordinary run checks ideal edges and delivery under stalls. A separate `+bad_return` run requires the return-tag assertion. | Isolate source-credit return and next-slot acquisition on the same edge. |
@@ -95,7 +95,7 @@ For larger environments, OpenTitan SPI_HOST illustrates separate stimulus, monit
 
 The [SMEM subsystem scenarios](tma/smem_subsystem_tests.py) exercise tensor addressing, copy throughput, store groups and barrier waits. Their [fabric driver](tma/smem_fabric_driver.py) drives the clock and ports, serves GMEM and ordering responses, and records handshakes. `fifo_ticket_holds_until_command_transfer` fills the ingress FIFO and releases a preferred ticket while the next command is stalled. `service_driver_samples_only_transferred_lanes` stalls an ordering request and one of two SMEM read-return groups, then checks when each transaction is recorded. The bound setup product checker runs in the same model. Seven [negative cases](tma/run_assertions.sh) run in separate simulations and require the designated assertion for each illegal opcode, map alignment, unsolicited return, malformed descriptor or expanded address overflow.
 
-| Specification | Executable check and pass condition | Planned checks |
+| Specification | Executable check and pass condition | Optional extensions |
 | --- | --- | --- |
 | [SMEM fabric](../../doc/openbpu4/allegro/rtl_specs/smem/blackwell_smem_fabric.md) | [smem_group_tb](tma/smem_group_tb.sv) checks no repeat broadcast delivery, three credits, same-edge reuse, read/write conflict and masked bytes. `ready_ack_bypasses_blocked_store_return` requires a ready write ACK to win a fresh contention while GMEM fills block the read return. | Hold one TMA group stalled while all seven others issue and retire. |
 | [TMA setup](../../doc/openbpu4/allegro/rtl_specs/tma/blackwell_tma_setup.md) | `panel_first_oob_roundtrip`, `signed_origin_and_outer_carries` and `clipped_stores_at_end_of_smem` check physical bytes from independent coordinates, OOB clipping, panel pitches and the last addressable sector. [setup_product_check](tma/setup_product_check.sv) compares each issued multiply's tag and 76-bit result after four advancing edges. | Isolate late results across setup-slot reuse, misaligned stride and overflowing address addition. |
@@ -125,7 +125,7 @@ The [subsystem specification](../../doc/openbpu4/allegro/rtl_specs/top/blackwell
 
 For complete grid traversal, set `FA4_BATCH=all FA4_HEAD=all`. For a failing replay case, select `FA4_CASE`, `FA4_ROW`, `FA4_PATTERN`, `FA4_HEAD` and `FA4_BATCH`. For an isolated published window select `FA4_CASE`, `FA4_TIMING_STAGE` and `FA4_TIMING_PRODUCT`.
 
-**Planned timing isolation.** Delay the final K/V complete-tx, P arrival and relevant prior D ACK separately. Record work tile, Q stage, KV index, barrier address/phase and MMA ID. Compare the first consumer edge that moves, including op_load/dot_fire on each core, to the last outstanding dependency. [Cross-MMA schedule](../../doc/openbpu4/allegro/proposals/mma_inter_instruction_pipeline.md)
+**Optional timing isolation.** Delay the final K/V complete-tx, P arrival and relevant prior D ACK separately. Record work tile, Q stage, KV index, barrier address/phase and MMA ID. Compare the first consumer edge that moves, including op_load/dot_fire on each core, to the last outstanding dependency. [Cross-MMA schedule](../../doc/openbpu4/allegro/proposals/mma_inter_instruction_pipeline.md)
 
 ## Vortex Blackwell standalone acceptance suite (`test/vortex_blackwell/`)
 

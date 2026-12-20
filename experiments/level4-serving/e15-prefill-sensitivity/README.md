@@ -1,4 +1,8 @@
-# E15. Serving sensitivity to faster DSA prefill
+# Serving replay and attribution details
+
+Use [E9 · Serving Latency Sensitivity](../e9-serving/README.md) for current
+commands. This reference preserves archive ID **E15**, the original scripts
+and the historical `E15` shell variable.
 
 The 128K experiment asks how first-token and output-token latency change if the prefill sparse path runs faster, including when prefill and decode share an iteration. It compares three attribution rules on the same DeepSeek-V3.2-Exp-16L64E profile and scheduler. The original pure-prefill study supplies the shorter 4K and 16K controls.
 

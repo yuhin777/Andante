@@ -1,0 +1,58 @@
+# E6. Verilator Kernel Performance
+
+[Baseline and Andante](../README.md#hardware-configuration) process six
+independent CSA requests at 18 Ki. Each request has four causal rows, all
+64 index heads, exact Top-512 and 16 of 64 Main heads. The simulated core
+clock is 300 MHz. Both builds use the same 5 ns service slots for 64 B transfers.
+
+## Run the comparison
+
+Use 64-bit Linux, Bash, Python 3.11+, GNU coreutils, Make, patch, Git,
+G++ with C++17, Verilator 5 and a bare-metal RV64 toolchain.
+Set `CROSS_COMPILE` if the prefix differs from `riscv64-unknown-elf-`.
+The [FPU builder](../../../openbpu4/tools/prepare-fpu.sh) uses a local
+`VORTEX_SOURCE` checkout or fetches its pinned version. Run from the
+repository root with a new output directory on a reserved host.
+
+```bash
+set -euo pipefail
+e6=experiments/level3-rtl/e6-verilator
+out="$PWD/build/e6"
+JOBS=1 python3 -B "$e6/run.py" run "$out"
+cat "$out/summary.csv"
+```
+
+The [driver](run.py) builds both images, generates one fixture, audits
+the linked programs and executes all three schedules from configuration to final
+status. Baseline uses the R-B kernel for two-row key reuse and local
+selection. Serial completes each scan and Main before starting the next scan.
+Async overlaps Main with indexing the next request. The
+[stream checks](../e12-kernel-performance/stream/README.md#interpreting-the-evidence) validate
+launch order, ID publication, arithmetic and outputs. The driver also
+reconstructs both final DDR images from the captured page changes.
+
+## Read the results
+
+`summary.csv` reports complete sparse-path cycles from prepared inputs,
+including setup, program loads, global waits, fill and final drain.
+Divide Native by each Andante time. Divide Serial by Async on the same
+hardware to isolate scheduling, including fewer launches. Compare the
+two complete Andante readbacks byte for byte. Native scratch differs, so
+reconstruct Native and Async independently. Keep first completion and
+interior rates in the diagnostic log. Exclude simulation wall time.
+
+Retain `source.json`, the build log, `case/`, `pages.gz`, `ddr.json`,
+`metrics.json` and the [run record](../../run-record.md). To recheck
+an existing six-request evidence directory without rebuilding, run
+
+```bash
+python3 -B "$e6/run.py" report "$out/case/evidence" "$out/rechecked" --pages "$out/pages.gz"
+```
+
+For an archive with just the logs, linked images and hashes, omit
+`--pages`. This checks the evidence without reconstructing DDR.
+
+<a id="experimental-csa-schedules"></a>
+
+[Finite diagnostics and earlier schedules](../e12-kernel-performance/README.md) use the original
+`run.sh` and retain their own clocks, launch boundaries and kernel options.
