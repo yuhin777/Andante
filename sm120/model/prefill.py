@@ -8,7 +8,8 @@ from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 
-from .frontend.prefill import MAX_PREFIX, GroupTrace, Profile, TAIL, service, visible
+from .frontend.dma import cim_frame_ends
+from .frontend.prefill import MAX_PREFIX, GroupTrace, Profile, service, visible
 
 ROWS = 1024
 LENGTHS = (131072, 262144, 524288, MAX_PREFIX)
@@ -82,6 +83,8 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
     qdim = 512 if profile.name in ("csa", "glm") else 576
     main_io = r * heads * (2 * (qdim + 512) + 4 * (profile.name == "csa"))
     latency = board.dram_cycles
+    if profile.continuous and ends[:2] != cim_frame_ends(profile, 1, latency, board.credits):
+        raise ValueError("Direct-fill startup does not match the continuous service")
     records = []
     groups = merges = kv_bytes = stops = drain = 0
     for i, (count, trace) in enumerate(zip(visits, traces, strict=True)):
@@ -94,6 +97,9 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
         if len(ends) <= s.groups:
             raise ValueError("Direct-fill schedule does not cover the requested prefix")
         # A gap can move a watermark crossing ahead of the next launch.
+        # With uninterrupted service, selector stops shift all later dots
+        # by exactly their duration. The burst timer freezes on the stop
+        # edge and the prefetched first key survives (continuous_halves).
         if ends[s.groups] - ends[1] != (s.groups - 1) * s.frame_cycles:
             raise ValueError("Group trace assumes consecutive key groups between pauses")
         groups += s.groups
@@ -103,7 +109,7 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
         q = preload(s.query_bytes // 32, latency, board.credits)
         body = board.launch + q + ends[s.groups] + 1 + s.stall_cycles
         # Pipeline tail, end command, row checks, scalar read/send for each ID.
-        export = TAIL + 1 + r + 2 * r * profile.k
+        export = profile.tail_cycles + 1 + r + 2 * r * profile.k
         retirement = export + s.drain_cycles + latency
         producer = s.query_bytes + 1088 * s.groups + s.output_bytes
         payload = count * passes * item

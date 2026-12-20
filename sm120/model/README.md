@@ -23,4 +23,11 @@ passes and modeled issue rates unchanged.
 The native error check applies only to the RTX 5090 estimate. Projected speedups
 depend on the [shared clock and locality assumptions](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions).
 
+The default `CIM_PROFILES` retain the historical four setup clocks per key.
+For [continuous issue](../../doc/sm120/datapath.md#continuous-issue-model),
+pass the corresponding `CONTINUOUS_PROFILES` entry to the DMA, selector and
+tile models. Recompute stops before comparing request rates. The
+[paired replay](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#continuous-issue)
+checks the original schedules and reuses the same E5 measurements.
+
 See the [model entry point](../README.md) for build and test commands.

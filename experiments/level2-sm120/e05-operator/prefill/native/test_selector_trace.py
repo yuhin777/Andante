@@ -52,6 +52,28 @@ class TestSelectorTrace(unittest.TestCase):
             _, stops = reduce_tile(data, ids, end, heads=heads)
             self.assertEqual(stops[0][0] * 16, crossing)
 
+    def test_continuous_crossing(self):
+        from selector_trace import reduce_tile
+        from sm120.model.frontend.prefill import CONTINUOUS_PROFILES, group_traces
+
+        for p in CONTINUOUS_PROFILES.values():
+            k = p.k
+            stride = 8192
+            ratio = 4 if k == 512 else 1
+            bounds = [(stride * ratio - 7 + i) // ratio for i in range(8)]
+            ids = np.array([np.arange(v-k, v) for v in bounds], dtype=np.int32)
+            scores = np.ones((8, stride), dtype=np.float32)
+            rejects = 13 if p.heads == 32 else 14
+            scores[:, k:k+rejects] = 0
+            _, old = reduce_tile(scores, ids, stride, heads=p.heads)
+            trace, stops = reduce_tile(scores, ids, stride, heads=p.heads, continuous=True)
+            self.assertEqual(old[0], [(k+496)//16, [496-rejects]*8])
+            self.assertEqual(stops[0], [(k+512)//16, [512-rejects]*8])
+            events = []
+            ref, = group_traces(p, scores, [bounds], pauses_at=events)
+            self.assertEqual(trace, [ref.pauses, list(ref.merged), list(ref.tails)])
+            self.assertEqual(stops, [[g, list(v)] for g, v in events])
+
     def test_one_mi_last_tile(self):
         from selector_trace import reduce_tile
         from sm120.model.frontend.prefill import CIM_PROFILES, group_traces

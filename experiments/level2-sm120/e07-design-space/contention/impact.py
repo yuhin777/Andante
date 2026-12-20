@@ -45,7 +45,7 @@ def segmented(profile, bounds, traces, stops_by_tile, records, counts):
     """Use one sequence of actual stop locations per tile."""
     phases = [spans(profile, b, t, stops, r[0])
               for b, t, stops, r in zip(bounds, traces, stops_by_tile, records, strict=True)]
-    return records, counts, "\n".join(phases)
+    return records, counts, "\n".join(phases), profile
 
 
 def shapes(board, scores):
@@ -79,8 +79,9 @@ def check_traffic(counts, reference):
 
 def run_case(engine, board, shape, service_row, reference, scenario, params):
     name, offset = service_row["name"], service_row["offset"]
-    profile = CIM_PROFILES[name]
-    records, counts, phases = shape
+    records, counts, phases, profile = shape
+    if profile.name != name:
+        raise ValueError("Mismatched segmented service and native workload")
     scan, gather = counts["scan_offer_bytes"], counts["consumer_offer_bytes"]
     setup, attention = reference["prep_us"], reference["consumer_us"]
     delivery = Delivery(reference["scan_ext"] / scan, reference["gather_ext"] / gather,
@@ -183,7 +184,7 @@ def parameters(h64, h32):
 def sensitivities(engine, board, shape, service_row, reference, settings):
     """Transfer E4 parameters by index head count, holding the measured rate fixed."""
     check_traffic(shape[1], reference)
-    heads = CIM_PROFILES[service_row["name"]].heads
+    heads = shape[3].heads
     cases = {}
     for scenario in ("nominal", "ideal", "evidence", "evidence_no_k", "adverse", "adverse_no_k"):
         params = {} if scenario in ("nominal", "ideal") else settings[

@@ -1,6 +1,7 @@
 """Replay the historical E7 study and optionally complete the four-length matrix."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 
 import ceiling
 from compare import BATCH, compare_cell
-from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces
+from sm120.model.frontend.prefill import CIM_PROFILES, CONTINUOUS_PROFILES, GroupTrace, group_traces
 from sm120.model.prefill import Board, ROWS, tiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "contention"))
@@ -172,11 +173,68 @@ def shared(profile, scores, bounds):
     return traces, [stops] * len(traces)
 
 
-def contention(engine, board, record, replay, reference, settings):
+def continuous_replay(data, raw, record):
+    """Join a fresh reduction to its audited request-zero fixture and old trace."""
+    name, length, offset = key = record["name"], record["length"], record["offset"]
+    run = json.loads(raw)
+    req = run["requests"][0]
+    expected = dict(workload=name, context=length, seed_offset=offset,
+                    run_sha256=hashlib.sha256(raw).hexdigest(),
+                    pending=CONTINUOUS_PROFILES[name].pending,
+                    weights_sha256=req["weights_sha256"], hidden_sha256=req["hidden_sha256"],
+                    archived_inputs_sha256=req["inputs_sha256"], ids_sha256=req["ids_sha256"],
+                    selected_score_bits_sha256=req["validation"]["selected_score_bits_sha256"])
+    prior = json.dumps([run["trace"], run["stops"]], separators=(",", ":")).encode()
+    if (expected["run_sha256"] != record["run_sha256"]
+            or data.get("continuous") is not True
+            or data.get("original_trace_verified") is not True
+            or data.get("original_stops_verified") is not True
+            or data.get("old_trace_sha256") != hashlib.sha256(prior).hexdigest()
+            or any(data.get(field) != value for field, value in expected.items())
+            or data.get("inputs_match") is not True
+            or data.get("replay_inputs_sha256") != req["inputs_sha256"]):
+        raise ValueError(f"Continuous trace does not match the E5 confirmation for {key}")
+    check_trace(data, FIXTURES[name])
+    return captured(data)
+
+
+def continuous_cells(args, cells):
+    """Recompute all shared scores and replace each of the 39 per-offset traces."""
+    dense = ceiling.group_counts(args.scores, replay=shared, models=CONTINUOUS_PROFILES)
+    paths = {}
+    for path in args.runs:
+        data = json.loads(path.read_bytes())
+        paths[data["workload"], data["context"], data["seed_offset"]] = path
+    for name, n in NEW_SHAPES:
+        for o in ceiling.OFFSETS:
+            paths[name, n, o] = args.matrix / f"{name}-{n}/confirm/{o}/{n}/{name}/run.json"
+    updated = {}
+    checks = []
+    for key, (record, _) in cells.items():
+        name, length, offset = key
+        if key in paths:
+            path = args.continuous_traces / f"{name}-{length}-{offset}.json"
+            raw = path.read_bytes()
+            data = json.loads(raw)
+            replay = continuous_replay(data, paths[key].read_bytes(), record)
+            checks.append(dict(profile=name, length=length, offset=offset,
+                               trace_sha256=hashlib.sha256(raw).hexdigest(),
+                               **{k: v for k, v in data.items() if k not in
+                                  ("workload", "context", "seed_offset", "trace", "stops")}))
+        else:
+            replay = dense[key[:2]]
+        updated[key] = record, replay
+    if len(checks) != len(paths):
+        raise ValueError("Incomplete per-offset score replay")
+    ceiling.write_schedule(args.out / "trace-checks.csv", checks)
+    return updated
+
+
+def contention(engine, board, record, replay, reference, settings, *, models=CIM_PROFILES):
     import impact
 
     name, length = record["name"], record["length"]
-    profile = CIM_PROFILES[name]
+    profile = models[name]
     _, visits = ceiling.geometry(profile, length)
     ends = ceiling.scan_ends(profile, board.dram_cycles, board.credits)
     traces, stops = replay
@@ -241,9 +299,17 @@ def main():
     parser.add_argument("--runs", nargs=6, required=True, type=Path, help="Six audited E5 run.json files")
     parser.add_argument("--matrix", type=Path, help="Verified E5 tree for the eleven additional shapes")
     parser.add_argument("--expanded-reference", type=Path, help="Archived 510-row schedule.csv")
+    parser.add_argument("--continuous-traces", type=Path, help="New per-offset traces from replay_scores.py")
+    parser.add_argument("--baseline-schedule", type=Path, help="Original full matrix schedule.csv")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel independent B=8 replays")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.matrix and not args.expanded_reference:
         parser.error("--matrix requires --expanded-reference")
+    if (bool(args.continuous_traces) != bool(args.baseline_schedule)
+            or (args.continuous_traces and not args.matrix)):
+        parser.error("Continuous issue requires --matrix, --continuous-traces and --baseline-schedule")
     inputs = json.loads(args.inputs.read_text())
     base = Board(**inputs["board"])
     if base.sms != 170 or ceiling.validate(inputs["records"]) != NOMINAL_MHZ:
@@ -286,6 +352,24 @@ def main():
         if cells.keys() != expected:
             raise ValueError("Incomplete four-length study")
         ceiling.write_schedule(args.out / "new-services.csv", [record for record, _ in new.values()])
+    models = CIM_PROFILES
+    if args.continuous_traces:
+        baseline = args.out / "baseline-schedule.csv"
+        ceiling.write_schedule(baseline, schedule)
+        if baseline.read_bytes() != args.baseline_schedule.read_bytes():
+            raise ValueError("Full four-length baseline changed")
+        print(f"Reproduced all {len(schedule)} baseline schedules byte for byte.", flush=True)
+        models = CONTINUOUS_PROFILES
+        cells = continuous_cells(args, cells)
+        # Preserve historical row order and share the same score streams
+        # only for the original five-profile, three-length sweep.
+        samples = {key[:2]: replay[0] for key, (_, replay) in cells.items()
+                   if key[0] in ceiling.REFERENCE_PROFILES and key[1] in ceiling.LENGTHS}
+        schedule = list(ceiling.study(inputs, samples, models=models))
+        for key, (record, replay) in cells.items():
+            if key[:2] not in samples:
+                schedule.extend(ceiling.schedule(base, NOMINAL_MHZ, [record], {key[:2]: replay[0]},
+                                                 profiles=[key[0]], lengths=[key[1]], models=models))
     schedules = {k: {} for k in cells}
     for row in schedule:
         schedules[row["profile"], row["length"], row["offset"]][row["scenario"]] = row
@@ -295,14 +379,19 @@ def main():
     ceiling.write_schedule(args.out / "schedule.csv", schedule)
     ceiling.write_schedule(args.out / "rates.csv", rates)
 
+    def run_one(key):
+        record, replay = cells[key]
+        return key, contention(args.engine.resolve(), board, record, replay, schedules[key]["nominal"],
+                               settings, models=models)
+
     paired, details = {}, []
-    for key, (record, replay) in cells.items():
-        if record["batch"] != BATCH:
-            continue
-        cases = contention(args.engine.resolve(), board, record, replay, schedules[key]["nominal"], settings)
-        paired[key] = dict(length=key[1], **impact.paired(cases))
-        details.extend(dict(length=key[1], **case) for case in cases.values())
-        print(f"Checked contention for {key}", flush=True)
+    keys = [key for key, (record, _) in cells.items() if record["batch"] == BATCH]
+    # Each engine has a private plan and statistics file. Keep the archive order.
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for key, cases in pool.map(run_one, keys):
+            paired[key] = dict(length=key[1], **impact.paired(cases))
+            details.extend(dict(length=key[1], **case) for case in cases.values())
+            print(f"Checked contention for {key}", flush=True)
     for label, rows in (("parameters", list(settings.values())), ("service", details),
                         ("by-offset", list(paired.values())), ("medians", medians(rates, paired))):
         ceiling.write_schedule(args.out / f"{label}.csv", rows)

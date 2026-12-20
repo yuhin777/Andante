@@ -36,6 +36,50 @@ G = ceil(max(V) / 16)        number of groups
 
 For the fixed-latency reference let B[g] be the first free edge after g groups, B[0]=0, and let I be the next free request edge, initially zero. With latency L from sector issue to SRAM commit, iterate from g=0. Set `I = max(I, B[max(0,g+1−4)]) + 34` and `B[g+1] = max(B[g], I+L) + F`. The [DMA model](../../sm120/model/frontend/dma.py) adds selection stops separately and conservatively keeps all of this no-stop wait. Out-of-order service must still wait for every receipt. Timings use contiguous addresses and fixed reply latency.
 
+## Continuous issue model
+
+The optional [continuous profile](../../sm120/model/frontend/prefill.py)
+models one pair per enabled clock across key boundaries. With P = H/2, a
+16-key group takes 16P issue clocks. The reference scheduling rules elsewhere
+in this document still apply to the default profile.
+
+* Read scale, low and high sectors on B−3 through B−1 for a first low dot
+  at B. Stage the four scales in one 32-bit register. Use the outgoing low
+  half before replacing it on B−1 and the outgoing high half before replacing
+  it on B. A stop at B suppresses the new low dot while the previous high
+  dot completes. Keep the staged key until launch. Delay the high Q address,
+  valid, metadata and ID by one enabled clock and shorten upper alignment
+  accordingly. The dependent FP32 K64 boundaries and rounding order stay fixed.
+* For half h, let g = h >> 1 and b = h & 1. Fetch value sectors 34g + 16b
+  through 34g + 16b + 15, then scale sector 34g + 32 + b. These two ranges
+  preserve the [external layout](programming-model.md). Use bank h mod 4,
+  subslot (h >> 2) mod 2. Keep 136 sector credits. Start one 17-sector burst
+  every 8P clocks. With fixed latency L the first scale read is at L+17 and
+  the first low dot at L+20. Release after capturing the eighth high half,
+  7P clocks after the first low. Reuse starts on the following edge.
+  Continuous service requires L+20+7P+1 ≤ 64P. Freeze burst starts at a
+  registered stop and let accepted bursts and replies finish.
+* Let s follow the final lane ADD, 30 clocks after the last low issue.
+  Save old lane 0 at s and lane 2 at s+2 before direct initialization.
+  Use the single ADD at s+1 and s+3 for the pair sums. Reuse the saved
+  operand register for the first sum and capture the second separately.
+  Allow the final ADD from s+8, using the first slot free of normal
+  updates. With g missing issue clocks before the next key, its offset
+  from s is P+g for g ≤ 4 and 8 otherwise, including drain. Keep the
+  pending reduction ID through this grant. Emit rows 0–7 at grant+4
+  through grant+11. Sample the old last row before replacing its vector.
+* The uninterrupted last-row tail is P+41 clocks and the drain tail is
+  49. At the first low issue of a group, count only earlier appends.
+  H32 and H64 have four and three outstanding scores per row. With a
+  watermark of k+480, occupancy is bounded by k+499 and k+498 respectively.
+  A half boundary never starts a selector transaction. Recompute all
+  launch decisions using the [new arrival schedule](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#continuous-issue).
+
+The request model assumes fixed, ordered ingress service between pauses.
+It rejects a DMA gap in a reduced trace. Variable response times would
+require live replay of arrivals. Timing closure, independent plane enables
+and preservation of the clock under retiming are assumptions.
+
 ## Tandem FP4 dot and ordered epilogue
 
 Each D128 result uses two dependent K64 sums. The first starts at +0 and consumes dimensions 0–63. Feed its FP32 result into the second for dimensions 64–127. Both slice pairs compute together. Delay the upper partials and their scales for the low result. Only the alignment, accumulation, conversion and subsequent head reduction sit outside the product macros. Native K16 and K32 remain available. The runtime serializes competing native K64 on the same SM.

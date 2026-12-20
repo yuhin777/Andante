@@ -23,6 +23,7 @@ std::mt19937 rng(2026);
 unsigned long long cycles = 0;
 int completed = 0;
 bool stopping = false;
+bool continuous = false;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -203,7 +204,7 @@ Service tile(const Rows& rows, int k, bool stress, int heads = 32, bool reserve_
         feed(k + 512);
         drain(false);
     } else {
-        const int pending = heads == 32 ? 3 : 2;
+        const int pending = (heads == 32 ? 3 : 2) + int(continuous);
         for (size_t g = 16; g < max_n; g += 16) {
             feed(g - pending);
             if (stopping) {
@@ -329,7 +330,8 @@ void replay(const char* path) {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    check(argc <= 2, "usage: Vshortlist [scores.bin]");
+    continuous = argc == 3 && std::strcmp(argv[2], "--continuous") == 0;
+    check(argc <= 2 || continuous, "usage: Vshortlist [scores.bin [--continuous]]");
     reset();
     interruptions();
     for (int k : {512, 2048}) {
@@ -377,10 +379,10 @@ int main(int argc, char** argv) {
         }
         tile({}, k, true);
     }
-    if (argc == 2) replay(argv[1]);
+    if (argc >= 2) replay(argv[1]);
     auto boundaries = [&](const Profile& p) {
         suffix(p);
-        if (argc == 2) full_prefix(p);
+        if (argc >= 2) full_prefix(p);
     };
     for (const auto& p : profiles) boundaries(p);
     boundaries({"ax", 64, 2048, 1, 0});

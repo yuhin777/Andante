@@ -9,13 +9,16 @@
 using Item = std::pair<float, int>;
 constexpr int rows = 8, watermark = 480;
 
-extern "C" int trace(int stride, int end, int heads, int k, const float *scores, const int *ids,
+extern "C" int trace(int stride, int end, int heads, int k, int continuous,
+                     const float *scores, const int *ids,
                      int *out, int capacity) {
     const int ratio = k == 512 ? 4 : 1;
     if ((heads != 32 && heads != 64) || (k != 512 && k != 2048) ||
         stride < end || end <= k + 16 || end % (rows / ratio) || capacity < rows) return -1;
-    const int spacing = 4 + heads / 2;
-    const int pending = (48 + spacing - 1) / spacing;
+    // Only steady arrivals affect the decision. The final drain can be shorter.
+    const int spacing = heads / 2 + (continuous ? 0 : 4);
+    const int tail = continuous ? heads / 2 + 41 : 48;
+    const int pending = (tail + spacing - 1) / spacing;
     const auto budget = static_cast<std::size_t>(k);
     std::vector<Item> live[rows];
     float cutoff[rows] = {};
@@ -48,7 +51,7 @@ extern "C" int trace(int stride, int end, int heads, int k, const float *scores,
         v.resize(k);
         cutoff[r] = v.back().first;
     };
-    // The watermark excludes two unfinished H64 keys or three H32 keys.
+    // A same-edge arrival is invisible to the registered launch decision.
     for (int issued = k + 16; issued < end; issued += 16) {
         if (!advance(issued - pending)) continue;
         advance(issued);

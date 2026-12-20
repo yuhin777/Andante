@@ -7,7 +7,8 @@ from pathlib import Path
 import unittest
 
 import ceiling
-from expanded import ADDITIONS, CIM_PROFILES, audited_service, captured, check_fixture, medians
+from expanded import (ADDITIONS, CIM_PROFILES, audited_service, captured, check_fixture,
+                      continuous_replay, medians)
 from extension import BATCHES, FIXTURES, NEW_SHAPES
 from sm120.model.prefill import LENGTHS
 
@@ -142,6 +143,34 @@ class TestExpanded(unittest.TestCase):
         d["trace"].pop()
         with self.assertRaises(ValueError):
             captured(d)
+
+    def test_continuous_join(self):
+        d = fixture("ax")
+        req = d["requests"][0]
+        req.update(weights_sha256="w", hidden_sha256="h", inputs_sha256="inputs")
+        req["validation"]["selected_score_bits_sha256"] = "bits"
+        d.update(trace=[[0, [], [0] * 8]] * 128, stops=[[]] * 128)
+        raw = json.dumps(d).encode()
+        source = hashlib.sha256(raw).hexdigest()
+        record = dict(name="ax", length=262144, offset=200000, run_sha256=source)
+        prior = json.dumps([d["trace"], d["stops"]], separators=(",", ":")).encode()
+        replay = dict(d, run_sha256=source, continuous=True, pending=3,
+                      weights_sha256="w", hidden_sha256="h", archived_inputs_sha256="inputs",
+                      replay_inputs_sha256="inputs", inputs_match=True,
+                      ids_sha256="ids", selected_score_bits_sha256="bits",
+                      original_trace_verified=True, original_stops_verified=True,
+                      old_trace_sha256=hashlib.sha256(prior).hexdigest())
+        traces, _ = continuous_replay(replay, raw, record)
+        self.assertEqual(len(traces), 128)
+        for field, bad in (("seed_offset", 300000), ("pending", 2), ("continuous", False),
+                           ("original_stops_verified", False), ("old_trace_sha256", "other"),
+                           ("selected_score_bits_sha256", "other"), ("inputs_match", False),
+                           ("replay_inputs_sha256", "other"), ("ids_sha256", "other"),
+                           ("trace", d["trace"][:-1])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                continuous_replay(dict(replay, **{field: bad}), raw, record)
+        with self.assertRaises(ValueError):
+            continuous_replay(replay, raw + b" ", record)
 
     def test_median_of_paired_ratios_and_maximum_error(self):
         rows, pairs = [], {}

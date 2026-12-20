@@ -140,3 +140,51 @@ ratios together. Preserve native alignment misses. E4 contention transfers
 apply only at B=8. Their extrapolation to 1 Mi provides no measured delay
 bound. A B=1 stage split or an RTX 5080 functional check cannot supply a
 missing steady RTX 5090 rate.
+
+## Continuous issue
+
+The [alternative service](../../../../doc/sm120/datapath.md#continuous-issue-model)
+changes the group interval, startup, score arrival and drain clocks together.
+An earlier run's reduced stops cannot be reused at a different launch cadence.
+Keep the native service, offsets, batches, link budgets, scenario parameters
+and E4 transfer coefficients fixed. The latter remain per-cycle sensitivity
+assumptions for the new cadence.
+
+Use the full matrix inputs above and set `BASE` to the original 28-shape
+study. In the matching E5 Python and CUDA environment with PyTorch 2.11,
+NumPy, Triton, the pinned FlashInfer checkout, nvcc and a C++17 compiler,
+regenerate request zero for the 13 shapes that use per-offset scores.
+Use a new trace directory.
+
+```bash
+python3 -B "$e7/sram-cim/replay_scores.py" --matrix "$MATRIX" \
+    --runs "$AX"/confirm/*/262144/ax/run.json "$DOTS"/confirm/*/524288/dots_bf/run.json \
+    --out "$RUN/traces"
+```
+
+The replay checks the frozen E5 bundle. It recreates the private normal draws
+with the original 170-SM grid. On an 84-SM replay host, GEMM output tiling
+and zero padding recover the archived reductions without partitioning the
+inner dimension. These adjustments run only during input generation. The
+replay requires exact weights, hidden states and full prepared input hashes,
+selected IDs and FP32 score bits, and all original tile events and stops.
+It reduces the same ordered scores with both pending counts. No new native
+timings enter this path. `--check-only` inspects the input records without
+CUDA. `--probe --case csa:1048576:200000` checks one tile without exporting.
+
+Run the full matrix command with these additional arguments.
+
+```bash
+--continuous-traces "$RUN/traces" --baseline-schedule "$BASE/schedule.csv" --jobs 4
+```
+
+The driver checks every original schedule byte for byte before switching
+profiles. It reduces the original five shared score streams over three
+lengths and joins the 39 other traces by workload, length, offset and
+confirmation digest. Inspect `trace-checks.csv` for the join. The optional
+worker count applies only to independent contention runs. Compare paired
+ratios per offset and the median of those ratios per shape, including
+the all-external scenario. The Verilator harness accepts
+`Vshortlist scores.bin --continuous` paired with `check.py DIR --continuous`
+for the shared scores. This checks selector behavior under the new arrivals.
+It supplies no timing validation for the proposed product or DMA hardware.
