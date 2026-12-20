@@ -78,11 +78,11 @@ def validate(data, rows, t, ddr_bytes=ref.DDR):
     return tile
 
 
-def key_interval(heads):
-    """Spacing of successive key loads inside a group, including both row slots."""
+def phase_interval(heads):
+    """Duration of one row against two adjacent keys, excluding the two-edge group prologue."""
     if heads not in (32, 64):
         raise ValueError("index heads")
-    return 4 + 2 * heads
+    return 2 * heads
 
 
 def q_word(row, block, line, quarter):
@@ -93,40 +93,45 @@ def q_word(row, block, line, quarter):
 
 
 def q_issues(heads):
-    """Yield (edge, key, row, head) for one group. High slices read the same address K64 edges later."""
-    interval = key_interval(heads)
-    for key in range(16):
+    """Yield (edge, key, row, head) for each dot slot. Adjacent slots share one Q read."""
+    interval = phase_interval(heads)
+    for phase in range(16):
+        row = phase % 2
         for batch in range(heads // 8):
-            first = key * interval + 4 + 16 * batch
+            first = phase * interval + 2 + 16 * batch
             for slot in range(16):
-                lane, row = divmod(slot % 8, 2)
+                lane, position = divmod(slot % 8, 2)
+                key = (phase & ~1) + (position ^ (lane % 2))
                 head = 8 * batch + 2 * lane + (slot < 8)
                 yield first + slot, key, row, head
 
 
 def fp_issues(heads):
     """Issue edges for the MUL/FMA port, ADD port and rank path of an entire group."""
-    interval = key_interval(heads)
+    interval = phase_interval(heads)
     events = []
-    for key in range(16):
+    for phase in range(16):
+        row = phase % 2
         for batch in range(heads // 8):
-            b = key * interval + 4 + Q_READ + 2 * K64 + HIGH_DELAY + 16 * batch
+            b = phase * interval + 2 + Q_READ + 2 * K64 + HIGH_DELAY + 16 * batch
             for x in range(8):
-                lane, row = divmod(x, 2)
+                lane, position = divmod(x, 2)
+                key = (phase & ~1) + (position ^ (lane % 2))
                 pair = 4 * batch + lane
                 events.append((b + x, key, row, "mul", pair))
                 events.append((b + x + FP, key, row, "fma", pair))
                 events.append((b + x + 2 * FP, key, row, "add", pair))
-        # Relative to the last batch. Tree operands live outside the next key's lanes.
-        for op, offset in (("sum01", 32), ("sum23", 34), ("final", 44), ("rank", 52)):
-            for row in range(2):
-                events.append((b + offset + row, key, row, op, None))
+        # Relative to the last batch. Retire the even key before the odd key.
+        for op, offset in (("sum01", 26), ("sum23", 30), ("final", 40), ("rank", 48)):
+            for parity in range(2):
+                position = 1 - parity if op in ("sum01", "sum23") else parity
+                events.append((b + offset + position, (phase & ~1) + parity, row, op, None))
     return sorted(events)
 
 
 def group_clocks(heads):
     """First load to first legal group decision, with one drain for all 16 keys."""
-    return 16 * key_interval(heads) + 58
+    return 16 * phase_interval(heads) + 56
 
 
 def record_location(row, index):
@@ -159,7 +164,7 @@ def group_service(tile, merges, line_clocks):
         offer = max(reader_free, slot_free[slot])
         reader_free = offer + 17 * line_clocks
         start = max(engine_free, reader_free)
-        slot_free[slot] = start + 16 * key_interval(tile.heads)
+        slot_free[slot] = start + 14 * phase_interval(tile.heads) + 8
         decision = start + group_clocks(tile.heads)
         check = int(bool(merge) or g + 1 == tile.groups)
         engine_free = decision + check + merge

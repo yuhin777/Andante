@@ -49,10 +49,12 @@
                  require(t.field == (meta & 15), "Unexpected ST16 column");
                  for (unsigned l = 0; l < 8; ++l) t.mass[l][t.field] = d.mass_o[c][l];
                  if (++t.field == 16) {
-@@ -206,10 +214,37 @@
+@@ -204,12 +212,39 @@
+                 if (local_scores && warp == 0) {
+                     if (sym == "csa_native") scores[c].begin();
                      if (sym == "csa_scores_ready") scores[c].publish();
-                 }
- #endif
++                }
++#endif
 +#ifdef STREAM_RB
 +                // These asynchronous testbench probes never drive a dut input.
 +                if (native && warp == 0 && (sym == "csa_attention" || sym == "csa_handoff")) {
@@ -74,8 +76,8 @@
 +                            require(d.list_o[c][j]==t.ids[(n/2*2+slot)*k+(i%(k/32))*32+j],
 +                                    "Native Main list handoff");
 +                    }
-+                }
-+#endif
+                 }
+ #endif
                  // Cycle-free observation after the native list fence. No SMEM port request.
                  if (warp == 0 && sym == "csa_selected") {
                      for (unsigned i = 0; i < k/32; ++i) {
@@ -116,7 +118,7 @@
          if (FOLDED && !native) write_reg(0x2c,rows);
          write_reg(0,1);
          while (!d.done_o) cycle();
-@@ -332,40 +370,26 @@
+@@ -332,40 +370,27 @@
          const unsigned required = err ? 0x30300 : 0x30303;
          require((status & 6) == 6 && (drain & required) == required, "Publication before drain");
          require(axi.counts.preload == Program, "Incomplete IRAM preload");
@@ -140,20 +142,20 @@
 -        // A fresh reset leaves scan_rows at zero. The enabled-idle controls
 -        // execute both Native launches with exactly the same register writes.
 -        native = !FOLDED && mode == "native";
--#ifdef LOCAL_SCORE_OFFSET
++        native = !FOLDED;
++        require(mode == (native ? "native" : "mixed") ||
++                (!native && !scan_only && mode == "serial"), "Wrong hardware arm");
++        require(requests >= 1 && requests <= 26 && rows == 4, "Bad stream size");
++        index_only = scan_only;
+ #ifdef LOCAL_SCORE_OFFSET
 -        local_scores = mode == (FOLDED ? "resident_idle" : "resident");
 -        native |= !scan_only && (HEAD_BATCHES == 2 || HEAD_BATCHES == 4)
 -               && (local_scores || (FOLDED && mode == "idle"));
--#endif
-+        native = !FOLDED;
-+        require(mode == (native ? "native" : "mixed"), "Wrong hardware arm");
-+        require(requests >= 1 && requests <= 26 && rows == 4, "Bad stream size");
-         index_only = scan_only;
++        local_scores = native;
+ #endif
+-        index_only = scan_only;
 -        require(!index_only || mode != "mixed", "Mixed replay requires both consumers");
 -        require(native || (FOLDED && (mode == "serial" || mode == "mixed")), "Wrong configuration");
-+#ifdef LOCAL_SCORE_OFFSET
-+        local_scores = native;
-+#endif
          if (std::getenv("OB4_SCHEDULE_TRACE")) {
              sample.open(output/"schedule.txt");
              require(sample.good(), "Opening schedule trace");
@@ -166,7 +168,7 @@
          mem = read_image(input/"input.bin",Memory);
          auto wall = Clock::now();
          limit = 10000;
-@@ -389,22 +413,36 @@
+@@ -389,22 +414,41 @@
          configure(0x18,AxiService::Data);
          configure(0x20,Memory);
          configure(0x30,deadline);
@@ -178,6 +180,11 @@
 +        if (native || index_only) {
 +            for (unsigned j=0; j<requests; ++j)
 +                launch((native ? "native" : "scan")+label(j),native ? 0 : rows);
++        } else if (mode == "serial") {
++            for (unsigned j=0; j<requests; ++j) {
++                launch("scan"+label(j),rows);
++                launch("attend"+label(j),0);
++            }
          } else {
              launch("scanA",rows);
 -            if (mode == "mixed" && !index_only) {
@@ -214,7 +221,7 @@
          save(output/"output.bin",mem);
          for (int c=0; c<2; ++c) trace[c].finish(output,c);
  #ifdef LOCAL_SCORE_OFFSET
-@@ -412,7 +450,6 @@
+@@ -412,7 +456,6 @@
              for (unsigned c = 0; c < 2; ++c)
                  save(output/("scores"+std::to_string(c)+".bin"), scores[c].result());
  #endif

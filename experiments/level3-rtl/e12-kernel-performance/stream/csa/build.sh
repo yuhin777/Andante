@@ -47,7 +47,7 @@ sed -e 's@#include "../kernels/csa/layout.h"@#include "layout.h"@' \
 cat >fixture <<'WRAP'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $1 == check && $4 =~ ^(native|mixed)$ ]]
+[[ $1 == check && $4 =~ ^(native|mixed|serial)$ ]]
 mode=$4
 history=$(awk '$1=="#define" && $2=="HISTORY" {print $3}' "$2/layout.h")
 if [[ $mode == native ]] && ((history <= 32768)); then mode=resident; fi
@@ -87,9 +87,10 @@ image() {
     fi
 }
 alphabet=ABCDEFGHIJKLMNOPQRSTUVWXYZ
-image scanA 0 0 0
 for ((j=0; j<requests; ++j)); do
     label=${alphabet:j:1}
     image native"$label" "$j" 1 0
-    if ((j+1 < requests)); then image mixed"$label" "$j" 0 1; else image attend"$label" "$j" 0 0; fi
+    image scan"$label" "$j" 0 0
+    image attend"$label" "$j" 0 0
+    if ((j+1 < requests)); then image mixed"$label" "$j" 0 1; fi
 done

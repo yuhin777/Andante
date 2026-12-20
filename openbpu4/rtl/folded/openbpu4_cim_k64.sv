@@ -15,7 +15,8 @@ module openbpu4_cim_k64 (
   input logic q_rd_i,
   input logic [6:0] read_addr_i,
   input logic load_key_i,
-  input logic [255:0] key_i,
+  input logic [255:0] key_i, key_odd_i,
+  input logic key_sel_i,
   output logic [31:0] dot_o,
   output logic [3:0][12:0] partial_o,
   output logic [1:0] active_o
@@ -34,7 +35,7 @@ module openbpu4_cim_k64 (
       .a_i(a_i[128*s+:128]), .b_i(b_i[128*s+:128]),
       .write_i(q_wr_i && q_slice_i == 1'(s)), .read_i(q_rd_i),
       .addr_i(q_rd_i ? read_addr_i : q_addr_i), .data_i(q_data_i),
-      .load_key_i, .key_i(key_i[128*s+:128]),
+      .load_key_i, .key_i(key_i[128*s+:128]), .key_odd_i(key_odd_i[128*s+:128]), .key_sel_i,
       .active_o(active[s]), .sign_mag_o(sign_mag[2*s+:2])
     );
     wire [7:0] qa = sa[8*s+:8];

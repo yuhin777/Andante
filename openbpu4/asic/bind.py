@@ -9,7 +9,7 @@ SOURCES = {
     "openbpu4_l1d_cache": "d8a0c51327805b8575825e84e25439817a96d86ab692106656736857657e7507",
     "openbpu4_l2_cache": "23900fab267f84ad670a31e325be62fa927e6cff498389b357dfbec0f59569af",
     "openbpu4_fold_fetch": "da1f6aef31437995d23f1649d428d2e0d55b7906b00c2b3985cb39ba293c58ea",
-    "openbpu4_fold_score": "6e8fa27fba803abd3a1cd3377951f62df78968841857f2f7b1ca794ade5c9f12",
+    "openbpu4_fold_score": "3708b9d63e98d1ea6b5bcf732b54b7e206c44746f5169576ffed55b13758adf8",
     "openbpu4_cim_d32": "6abfa5b155c33c2d05892eed843d3d72784e51961ee2ac5f11b0e2c6baa22a9b",
     "openbpu4_cim_topk_bank": "9e2d623356a0caa123db4de2c43de31a176cbc9e1bd0b05b248ced460976171f",
     "openbpu4_fold_select": "e6153b0ae0b3d43612d396fcdc459e4a143355de42f8248f932166f58a8cfe64",
@@ -65,13 +65,12 @@ def overlay(path):
         replace("  logic [63:0] metadata", "  logic [31:0] ks_q", """  logic [63:0] meta_q;
   wire meta_wr = scale_wr_i || weight_wr_i;
   ob4_logical_bank #(.WORDS(128), .WIDTH(64)) meta_ram (
-    .clk, .re(!meta_wr && live_o), .ra(issue_addr), .rd(meta_q),
+    .clk, .re(!meta_wr && meta_rd), .ra(issue_addr), .rd(meta_q),
     .we(meta_wr), .wa(q_addr_i), .wd({2{q_data_i[31:0]}}),
     .mask(scale_wr_i ? 8'h0f : 8'hf0)
   );
 """)
-        replace("    if (scale_wr_i) metadata", "      ks_q <=", """    if (!meta_wr && live_o) begin
-""")
+        replace("    if (scale_wr_i) metadata", "    if (live_o) ks_q", "")
     elif name == "openbpu4_cim_d32":
         replace("  logic [127:0] rows", "  wire signed [8:0] term", """  logic [127:0] resident_q, key_q;
   ob4_logical_bank #(.WORDS(128), .WIDTH(128)) query_ram (

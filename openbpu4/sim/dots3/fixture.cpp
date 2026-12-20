@@ -158,17 +158,19 @@ void index_traces(Core* cores, const Row* row) {
     }
     for (unsigned c = 0; c < 2; ++c) {
         auto& core = cores[c];
-        for (unsigned i = 0; i < n; ++i) {
-            for (unsigned h = 0; h < heads; h += 8)
-                for (unsigned x = 0; x < 16; ++x) {
-                    const unsigned r = 2*c + x%2;
-                    if (i >= n-rows+r+1) continue;
-                    const auto& pair = row[r].dots[i][h+(x&6)+(x<8)];
-                    core.folded_dots.insert(core.folded_dots.end(), pair.begin(), pair.end());
-                }
-            for (unsigned r = 2*c; r < 2*c+2; ++r)
-                if (i < n-rows+r+1) core.ranks.push_back(rank_code(row[r].score[i]));
-        }
+        for (unsigned base = 0; base < n; base += 2)
+            for (unsigned r = 2*c; r < 2*c+2; ++r) {
+                const unsigned live = n-rows+r+1;
+                for (unsigned h = 0; h < heads; h += 8)
+                    for (unsigned x = 0; x < 16; ++x) {
+                        const unsigned i = base + ((x ^ (x >> 1)) & 1);
+                        if (i >= live) continue;
+                        const auto& pair = row[r].dots[i][h+(x&6)+(x<8)];
+                        core.folded_dots.insert(core.folded_dots.end(), pair.begin(), pair.end());
+                    }
+                for (unsigned i = base; i < base+2 && i < live; ++i)
+                    core.ranks.push_back(rank_code(row[r].score[i]));
+            }
     }
 }
 

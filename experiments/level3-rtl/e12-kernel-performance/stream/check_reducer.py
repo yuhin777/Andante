@@ -51,6 +51,9 @@ def check(directory):
                 words[pos] = str(int(words[pos]) + diff)
             return " ".join(words)
 
+        if "serial" in good:
+            reject("serial.sha256",r"^[a-f0-9]{64}  output.bin$","0"*64+"  output.bin","payload mismatch")
+            reject("serial.log",r"^JOIN scanB ", "JOIN scanA ", "duplicate join")
         reject("mixed.log",r"^V2 mixedA 0 .*",change_mix,"vector operation mix")
         reject("commands.log",r"^(CASE \w+ \w+ \d+ \d+ )\d+$",
                r"\g<1>"+str(16 if good["heads"] == 8 else 8),"incorrect Main head")
