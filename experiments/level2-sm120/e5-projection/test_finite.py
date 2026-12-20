@@ -1,12 +1,13 @@
 """CPU-only handoff checks using synthetic times and no archived measurements."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from confirmed import native_reference
-from finite import point
+from finite import point, stage_operator
 
 
 class BatchTest(unittest.TestCase):
@@ -34,6 +35,19 @@ class BatchTest(unittest.TestCase):
 
     def evaluate(self):
         return point(self.batch, self.timeline, self.sample, self.key, "nominal")
+
+    def test_distinct_replay_tables(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            out = src / "replay"
+            out.mkdir()
+            (src / "calibration.json").write_text("{}")
+            (src / "by-offset.csv").write_text("native")
+            stage_operator(src, out)
+            with (out / "by-offset.csv").open("x") as report:
+                report.write("projection")
+            self.assertEqual((out / "e4/by-offset.csv").read_text(), "native")
+            self.assertEqual((out / "e4/calibration.json").read_text(), "{}")
 
     def test_common_reference(self):
         self.assertEqual(native_reference(1, 1)["native_arm"], "serial")

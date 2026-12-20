@@ -70,7 +70,8 @@ that charge and the final completion against each batch time.
 
 To run with a separate CPU host, stage the verified source, score file
 and fixtures in a new directory. Copy the entire directory to the
-reserved host and set `staged` to its new path.
+reserved host and set `staged` to its new path. The `e4/` subdirectory
+keeps the measured input table separate from the E5 output table.
 
 ```bash
 staged="$PWD/build/e5-input"

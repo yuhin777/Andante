@@ -142,15 +142,22 @@ def report(study, services, out):
         write(out, prefix + "summary.csv", summary)
 
 
+def stage_operator(operator, out):
+    # E4 and E5 both produce by-offset.csv. Preserve the E4 reader's input.
+    dest = out / "e4"
+    dest.mkdir()
+    for name in ("calibration.json", "by-offset.csv"):
+        shutil.copyfile(operator / name, dest / name)
+
+
 def stage(archive, operator, out):
     out.mkdir(parents=True)
     for name in (*INPUTS, "revision.txt"):
         shutil.copyfile(archive / BATCH_STUDY / "input" / name, out / name)
-    for name in ("calibration.json", "by-offset.csv"):
-        shutil.copyfile(operator / name, out / name)
+    stage_operator(operator, out)
     shutil.copyfile(archive / SCORES, out / "scores.bin")
     check(out / "scores.bin", SCORE_SHA256)
-    verify(out, out)
+    verify(out, out / "e4")
     shutil.copyfile(__file__, out / "finite.py")
     shutil.copyfile(Path(__file__).resolve().parents[1] / "confirmed.py", out / "confirmed.py")
     print("Staged verified E4 records, model and score inputs in", out)
@@ -160,7 +167,7 @@ def launch(out, jobs):
     require(jobs >= 1 and __debug__ and not os.environ.get("PYTHONOPTIMIZE"),
             "Use positive worker count and enable assertions")
     check(out / "scores.bin", SCORE_SHA256)
-    services = verify(out, out)
+    services = verify(out, out / "e4")
     source = out / "source"
     source.mkdir()
     with tarfile.open(out / "source.tar.gz") as bundle:
