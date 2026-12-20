@@ -328,16 +328,19 @@ def analyze(ev, archives=None):
                 [s["counters"][key] for s in b["launches"][-n:]], "unequal Main work")
     raw = [hashes(ev/(mode+".sha256")) for mode in ("native","mixed")]
     reference(inputs, raw, family)
-    extra = {}
-    if triplet:
-        serial = arm(ev, "serial", False, profile, length, n, heads)
-        require(hashes(ev/"serial.sha256") == raw[1], "serial/async payload mismatch")
-        extra = dict(serial=serial, hardware_speedup=a["ticks"]/serial["ticks"],
-                     scheduling_speedup=serial["ticks"]/b["ticks"])
     for name in ("main","masses","loads","maploads"):
         for c in range(2):
             file = f"{name}{c}.bin"
             require(raw[0][file] == raw[1][file], file+" mismatch")
+    extra = {}
+    if triplet:
+        serial = arm(ev, "serial", False, profile, length, n, heads)
+        for key in ("k16", "k32"):
+            require([s["counters"][key] for s in a["launches"]] ==
+                    [s["counters"][key] for s in serial["launches"][1::2]], "unequal serial Main work")
+        require(hashes(ev/"serial.sha256") == raw[1], "serial/async payload mismatch")
+        extra = dict(serial=serial, hardware_speedup=a["ticks"]/serial["ticks"],
+                     scheduling_speedup=serial["ticks"]/b["ticks"])
     if index and "scores0.bin" in raw[0]:
         require(raw[0]["output.bin"] == raw[1]["output.bin"], "DDR list mismatch")
     scope = "index" if index else "full" if heads == HEADS[profile] else "partial"
