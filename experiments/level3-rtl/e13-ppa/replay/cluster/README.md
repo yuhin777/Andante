@@ -226,7 +226,9 @@ when grouped by name.
 
 The model uses 3333 ps, 0.70 V, 20 ps ideal clock and input slew, 1 fF
 per SRAM input and 3.898 fF per external output. Treat the results as
-an ideal-net scenario. Use internal and leakage energy from `energy.json`.
+an ideal-net scenario. For ACT-B, `price.py` produces the raw SAIF control.
+Complete the [FF edge correction](ff-power.md) on every window before
+using internal and leakage energy from the corrected `energy.json`.
 Charge switching once from the complete receiver inventory including
 clock pins at two transitions per tick. Cross-check its non-clock standard
 inputs against `input_switch_uJ`. Do not also add `sta_output_switch_uJ`
