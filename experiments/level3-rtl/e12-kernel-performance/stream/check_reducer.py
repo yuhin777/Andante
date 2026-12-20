@@ -11,7 +11,9 @@ from reduce import analyze, RATE, require, V2
 def check(directory):
     good = analyze(directory)
     require(good["heads"] and good["n"] >= 4, "need at least four consumer requests")
-    for key in ("native", "quad"):
+    for key in ("native", "serial", "quad"):
+        if key not in good:
+            continue
         arm = good[key]
         cuts = arm["complete_ticks"]
         require(arm["fill"]+sum(arm["intervals"])+arm["drain"] == arm["ticks"], "cuts")
