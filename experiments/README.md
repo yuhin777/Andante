@@ -77,17 +77,19 @@ on time to the last attention output.
 directly. Retain Native Pipeline (two streams), Native Barrier (all
 single-request producers before all consumers) and Native Batched
 (segmented cross-request kernels) as additional controls. Take the
-minimum of the four unmarked medians at each offset and B for the
+minimum of the four unmarked medians at each matched anchor for the
 competitive comparison. Preserve the earlier two-policy minimum with
 its original run. [E5](level2-sm120/e5-projection/README.md) uses separate
 consumer and layout probes on the same card to project Andante Serial
 and Andante Async. Pair seven profiles at 128, 256 and 512 Ki and 1 Mi.
 Use only nominal traffic in the [V7 replay](level2-sm120/e5-projection/README.md#v7-replay). Preserve slowdowns,
 the assumed clock and bandwidth limits, and the trace origin.
-The [E5 batch-size sweep](level2-sm120/e5-projection/README.md#v7-replay)
-reports nominal Native Serial / Andante Async separately for each
-profile, length and batch size from 1 to 16. Only the two Native
-anchors per curve are direct measurements.
+The [E5 batch-size sweep](level2-sm120/e5-projection/measured-sweep.md)
+pairs measured Native Serial with the two V7 predictions separately
+for every profile, length and batch size from 1 to 16. Preserve missing
+offsets, preparation and execution memory failures, and the prior
+interpolation and extrapolation records. Restrict the four-policy
+minimum to the original paired sizes.
 
 ## Level 3. How do Baseline and Andante compare on OpenBPU4?
 

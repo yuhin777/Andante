@@ -20,7 +20,8 @@ outside every measured interval.
 
 The primary Native arm uses **one stream and one complete graph per request**.
 It matches the request order of Andante Serial in [E5](../e5-projection/README.md).
-All four arms use the same prepared requests in the same acquisition.
+The four anchor arms share one acquisition. For the other B values, use
+the [Serial-only capture](serial-sweep.md) and its own result checks.
 
 | Arm | Work before the next request can start |
 | --- | --- |

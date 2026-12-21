@@ -10,7 +10,7 @@ and cache writes, and output projection.
 
 | Arm | Source and schedule |
 | --- | --- |
-| Native | [E4](../e4-operator/README.md) RTX 5090 measurement. Use the single-stream request graph median in the four-arm acquisition. Complete one request before starting the next. |
+| Native | [E4](../e4-operator/README.md) RTX 5090 measurement. Use the single-stream request graph median. Complete one request before starting the next. Keep the original four-arm acquisition at both anchor sizes. |
 | Andante Serial | Projection. Finish each request through the dedicated Indexer, ID visibility, join, mapping, gather and Attention before indexing another request. |
 | Andante Async | Projection. Use the same hardware and service costs. Admit another request when Indexer resources permit. Each consumer waits for its own ordered IDs. |
 
@@ -25,17 +25,24 @@ The three primary ratios all use the same offset and batch.
 - `native_over_async` reports the combined effect. It equals the product
   of the other two ratios at each offset.
 
-For the competitive control, `best_native_over_async` uses the minimum
-of the same run's Serial, Pipeline, Barrier and Batched medians. Report
+At the measured anchors, `best_native_over_async` uses the minimum of
+the same run's Serial, Pipeline, Barrier and Batched medians. Report
 this separately from the primary result. Retain each supplemental
 Native arm and its ratio to Async. The old two-arm campaign contributes
 independent `prior_native_serial_us`, `prior_native_pipeline_us` and
 `prior_native_us` (the faster old median), with their own ratios.
 
+## Measured Native Serial sweep
+
+Use the [measured sweep](measured-sweep.md) for the three primary
+comparisons at B=1…16. It pairs verified Serial measurements with the
+frozen V7 model at the same offset. Only groups with all three measured
+offsets report a Native ratio. Gaps remain visible in the charts.
+
 ## V7 replay
 
 Use [grid.py](grid.py) and the [V7 service contract](../../../doc/sm120/grid-service.md)
-for the primary comparison and all 448 batch-size points. The V6 commands
+to reproduce the original projection of all 448 batch-size points. The V6 commands
 below reproduce the earlier sweep. Keep both trees and all signed-off
 inputs at their original paths. Results are local.
 
