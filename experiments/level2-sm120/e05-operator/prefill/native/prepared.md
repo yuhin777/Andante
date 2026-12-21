@@ -1,6 +1,9 @@
 # Native prepared-input batches
 
-Use this protocol for **Prepared-input Sparse Attention Batch Speedup**.
+This capture provides matched single-stream and pipeline timings plus the
+per-request calibration probes for **Prepared-input Sparse Attention Batch
+Speedup**. The core Native schedule is the single-stream serial graph.
+Keep the pipeline time and the original two-policy minimum separate.
 A request owns its 1,024 causal rows and its prefix. Finish all projections,
 normalization, RoPE, compression, quantization and cache updates before
 submitting the first index graph. Input hashes cover the packed operands
@@ -52,9 +55,11 @@ Use one idle 170-SM RTX 5090 for all confirmations. The matrix fixes
 seven profiles, four lengths and three seed offsets before execution.
 Use B=4 at 128 Ki and B=8 at 256 Ki, 512 Ki and 1 Mi. Also run B=1 on
 request zero. Check ten warm replays per arm before collecting 21
-alternating pairs. Take the lower of the two unmarked medians at each
-offset and B as Native. Pair with the two projections before pooling
-offsets. Report the single-request results separately.
+alternating pairs. Use the unmarked serial median at each offset and B
+for the matched-schedule comparison. The earlier comparison selected
+the lower of the two medians. Preserve that selection under its original
+label and record. Pair elapsed times before pooling offsets and report
+the single-request results separately.
 
 The separate marked B=1 replay calibrates mapping and attention. Charge
 the measured adapter for contiguous index operands to both projections
