@@ -10,6 +10,40 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
+The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
+uses the frozen selector traces and fresh, matched B=1 service measurements. It directly schedules all score tiles from
+ready inputs, with zero preparation traffic. The [timing definition](../../doc/sm120/sram-cim-ppa.md#prepared-sparse-batch)
+accounts for the required packed layout conversion and submission costs.
+
+From the repository root, set `RESULTS` to the local
+`experiments/level2-sm120/e07-design-space/results` directory and `OUT`
+to a new output directory on the CPU replay host. Set `NATIVE` to the
+prepared measurement root with a complete set of
+`confirmed/<offset>/<context>/<workload>/run.json` captures.
+
+```sh
+sel=experiments/level2-sm120/e07-design-space/sram-cim
+PYTHONPATH=. python3 -B "$sel/prepared_batch.py" \
+  "$RESULTS/20261220-batch-final/input/fixture.json" \
+  "$RESULTS/20261213-sm120-v4-only/verified/artifacts/out/scores.bin" \
+  "$OUT" --jobs 2 --native-root "$NATIVE"
+```
+
+The driver writes `batches.csv` and `timelines.csv` for each offset at B=1
+and the original batch size under nominal and all-external traffic.
+For the prepared matrix, the driver checks the B=1 serial mapping and
+attention markers and the recurring layout-copy samples on one RTX 5090.
+It requires the original prepared input and winner digests for request zero
+at all 84 offsets. The board and SHA-256 identify the fresh service source.
+The separate `trace_board` and `trace_sha256` columns identify the earlier
+confirmation paired with the selector inputs. Shared synthetic score streams
+remain unchanged. The native batch durations never supply simulated service.
+
+Omit `--native-root` only for the historical calibration control using stage
+and conversion times from the older full-operator confirmations. The driver
+reports Serial and Async independently. Pair a measured Native duration only
+with the corresponding prepared-input case.
+
 Use the [finite batch](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
 for complete-operator timing. It selects continuous issue, models the
 whole interval through the final output and uses the archived finite

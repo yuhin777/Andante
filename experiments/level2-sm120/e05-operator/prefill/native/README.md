@@ -1,6 +1,7 @@
 # Native SM120 prepared prefill
 
-Start with the [campaign protocol](protocol.md) for the synthetic complete
+Use [prepared batches](prepared.md) for finite sparse-path comparisons.
+See the earlier [campaign protocol](protocol.md) for the synthetic complete
 operator and the matched native throughput and traffic measurements.
 This page describes the earlier prepared-input control and shared setup.
 

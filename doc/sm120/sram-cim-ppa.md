@@ -6,7 +6,54 @@ The [E7 experiment](../../experiments/level2-sm120/e07-design-space/README.md#di
 
 The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E7](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
 
-### Finite batch
+### Prepared sparse batch
+
+The [primary replay](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
+starts with every request's Main and Indexer inputs ready, including the
+published KV cache. End after the final consumer has produced every head
+and required LSE and all readers have retired. Exclude input projections,
+normalization, RoPE, compression, quantization, Main KV preparation and
+appends, and output projection. Include launches, synchronization, handoff,
+contention, pipeline fill and drain.
+
+The measured [layout adapter](../../experiments/level2-sm120/e05-operator/prefill/native/convert.py)
+copies packed query bytes, scales and FP32 weights into query blocks and
+reorders the already quantized index-key suffix. The contiguous index
+history must already be in canonical order. The five byte copies neither
+requantize inputs nor write the Main KV cache. They execute before any scan.
+Each request reads and writes its query and index suffix once. The recorded
+copy duration includes both transfers. Do not add a second bandwidth
+delay for those bytes. The separate no-copy diagnostic assumes the input
+producer can supply the canonical layout directly.
+
+Run the finite scheduler with zero preparation time and bytes. Charge Q
+programming, key delivery, scoring and Top-k, one write and one consumer
+read of each ID, writer retirement and the request join. The native service
+covers mapping, KV gather and sparse attention. Its measured isolated time
+already includes memory service. As combined scan and consumer offers exceed
+the L2 or DRAM budget, the scheduler slows their shared service clock.
+The per-client losses overlap and cannot be added to the resulting time.
+
+```text
+B = number of requests
+C = recurring layout conversion per request
+D = submission and synchronization allowance per request
+T = time from first scan through final drain in the finite scheduler
+
+Andante time = B × (C + D) + T
+```
+
+Serial drains every request before indexing the next. Async fills idle
+indexers and overlaps them with one native consumer grid. At B=1 the arms
+coincide. Report Serial / Async for identical inputs. Use only directly
+measured Native batches with the same prepared boundary, work, batch and
+offset to compute Native / Serial and Native / Async. Preserve model input
+provenance separately from the Native measurement. A marked interval
+beginning after only the first preparation can include the other requests'
+preparation. Neither that interval nor a steady throughput supplies the
+finite prepared Native time.
+
+### Historical complete operator
 
 Compare the [complete operator](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
 from preparation through the final output. Use the faster of the two
