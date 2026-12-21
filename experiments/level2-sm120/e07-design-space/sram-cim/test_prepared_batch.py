@@ -20,12 +20,26 @@ class PreparedBatch(unittest.TestCase):
         cls.base = Board(170, 2981, 128, 1071, 256, 354, 930, 6246, 1670)
         cls.traces = [GroupTrace(0, (), (0,) * 8)] * 128
 
-    def replay(self, name="glm", scenario="nominal", **changes):
+    def replay(self, name="glm", scenario="nominal", sweep=False, **changes):
         # Supply no projection, native batch or throughput timings.
         sample = dict(profile=name, length=131072, offset=200000, batch=4,
                       consumer_us=800, conversion_us=15, sha256="test", board="synthetic")
         sample.update(changes)
-        return study(self.engine, self.base, sample, self.traces, scenario)
+        return study(self.engine, self.base, sample, self.traces, scenario, sweep=sweep)
+
+    def test_nominal_sweep_replays_each_complete_batch(self):
+        original, events = self.replay()
+        rows, timeline = self.replay(sweep=True)
+        self.assertEqual([r["batch"] for r in rows], list(range(1, 17)))
+        self.assertEqual([r for r in rows if r["batch"] in (1, 4)], original)
+        self.assertEqual([e for e in timeline if e["batch"] in (1, 4)], events)
+        self.assertEqual(len(timeline), 2 * sum(range(1, 17)))
+        for row in rows:
+            b = row["batch"]
+            self.assertEqual(row["conversion_us"], 15 * b)
+            self.assertEqual(row["dispatch_us"], 32 * b)
+            drain = max(e["complete_us"] for e in timeline if e["batch"] == b and e["arm"] == "async")
+            self.assertAlmostEqual(row["async_us"], drain + 47 * b)
 
     def test_real_joins_and_final_output(self):
         (one, full), events = self.replay()

@@ -262,7 +262,7 @@ def stage(archive, operator, out):
     print("Staged verified replay inputs in", out)
 
 
-def launch(out, jobs):
+def run_engine(out, jobs, *, sweep_driver=None):
     require(jobs >= 1 and __debug__ and not os.environ.get("PYTHONOPTIMIZE"),
             "Use positive worker count and enable assertions")
     check(out / "scores.bin", SCORE_SHA256)
@@ -281,12 +281,24 @@ def launch(out, jobs):
     with tarfile.open(out / "source.tar.gz") as bundle:
         bundle.extractall(source, filter="data")
     env = dict(os.environ, PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1")
-    driver = source / "experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py"
+    module = source / "experiments/level2-sm120/e07-design-space/sram-cim"
+    driver = module / "prepared_batch.py"
+    if sweep_driver is not None:
+        # Only the experiment driver changes. Use the pinned engine and
+        # service libraries from the archive for every batch size.
+        driver = sweep_driver
+        env["PYTHONPATH"] = os.pathsep.join((str(source), str(module)))
     subprocess.run(["make", "-C", "sm120/model/runtime", "-j1", "test"],
                    cwd=source, env=env, check=True)
     subprocess.run([sys.executable, "-B", driver, out / "fixture.json", out / "scores.bin",
                     out / "study", "--jobs", str(jobs),
-                    *(["--native-root", operator] if operator else [])], cwd=source, env=env, check=True)
+                    *(["--native-root", operator] if operator else []),
+                    *(["--batch-sweep"] if sweep_driver is not None else [])], cwd=source, env=env, check=True)
+    return services, native
+
+
+def launch(out, jobs):
+    services, native = run_engine(out, jobs)
     report(out / "study", services, native, out)
 
 

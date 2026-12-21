@@ -99,7 +99,7 @@ def load_services(root, samples):
     return services
 
 
-def study(engine, base, sample, traces, scenario):
+def study(engine, base, sample, traces, scenario, *, sweep=False):
     name, n, offset = key(sample)
     profile = CONTINUOUS_PROFILES[name]
     attention, conversion = sample["consumer_us"], sample["conversion_us"]
@@ -124,7 +124,10 @@ def study(engine, base, sample, traces, scenario):
                  (read + kv) / (board.dram_gbps * 1000))
     index = sum(t[0] + t[1] for t in records) / (board.sms * mhz)
     batches, events = [], []
-    for b in (1, sample["batch"]):
+    # Keep the acquisition batch on the original fixture. Each trial
+    # restarts V6 so later work cannot affect a shorter batch's drain.
+    sizes = range(1, 17) if sweep else (1, sample["batch"])
+    for b in sizes:
         identity = dict(profile=name, length=n, batch=b, offset=offset, scenario=scenario)
         row = dict(**identity, board=sample["board"], sha256=sample["sha256"],
                    prepare_us=0, conversion_us=b * conversion, dispatch_us=b * ceiling.DISPATCH_US,
@@ -175,7 +178,11 @@ def main():
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--native-root", type=Path,
                         help="Use the complete prepared confirmation collection under ROOT/confirmed")
+    parser.add_argument("--batch-sweep", action="store_true",
+                        help="Replay each B from 1 to 16 under nominal traffic")
     args = parser.parse_args()
+    if args.batch_sweep and args.native_root is None:
+        parser.error("--batch-sweep requires the original prepared calibration")
     payload = args.fixture.read_bytes()
     if (args.jobs < 1 or hashlib.sha256(payload).hexdigest() != FIXTURE
             or hashlib.sha256(args.scores.read_bytes()).hexdigest() != SCORES):
@@ -199,11 +206,12 @@ def main():
         else:
             raw = data["traces"][f"{p}-{n}-{o}"]
             traces = [GroupTrace(q, tuple(m), tuple(t)) for q, m, t in raw]
-        return study(engine, board, sample, traces, scenario)
+        return study(engine, board, sample, traces, scenario, sweep=args.batch_sweep)
 
+    scenarios = ("nominal",) if args.batch_sweep else ("nominal", "cold")
     batches, timelines = [], []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for rows, events in pool.map(one, ((x, s) for x in samples for s in ("nominal", "cold"))):
+        for rows, events in pool.map(one, ((x, s) for x in samples for s in scenarios)):
             batches.extend(rows)
             timelines.extend(events)
     args.out.mkdir()
