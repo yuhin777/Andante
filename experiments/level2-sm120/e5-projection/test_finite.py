@@ -6,8 +6,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from confirmed import digest, native_reference
-from finite import point, stage_operator
+from confirmed import GROUPS, PREPARED, digest, native_reference
+from finite import aggregate, point, stage_operator
 
 
 class BatchTest(unittest.TestCase):
@@ -63,6 +63,69 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(row["native_us"], 400)
         self.assertEqual(row["native_status"], "measured")
         self.assertAlmostEqual(row["native_over_async"], row["native_over_serial"] * row["serial_over_async"])
+
+    def test_current_numerator_and_frozen_projection(self):
+        prior = self.evaluate()
+        self.native.update(native_us=520, native_serial_us=520, native_pipeline_us=410,
+                           native_barrier_us=430, native_batched_us=390, native_arm="serial",
+                           native_sha256="newer", calibration_board="new", calibration_sha256="new",
+                           prior_native_serial_us=500, prior_native_pipeline_us=400,
+                           prior_native_us=400, prior_native_arm="pipeline",
+                           best_native_us=390, best_native_arm="batched")
+        result = self.evaluate()
+        self.assertEqual((result["native_us"], result["best_native_us"]), (520, 390))
+        self.assertEqual(result["best_native_over_async"], 390 / result["async_us"])
+        self.assertEqual(result["prior_native_over_async"], prior["native_over_async"])
+        self.assertEqual(result["serial_over_async"], prior["serial_over_async"])
+        self.assertEqual(result["native_pipeline_over_async"], 410 / result["async_us"])
+        for field in ("native_arm", "native_us", "best_native_arm", "best_native_us", "prior_native_us",
+                      "prior_native_arm", "calibration_sha256", "calibration_board", "native_board"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                point(self.batch, self.timeline, self.sample, self.key, "nominal", {**self.native, field: 0})
+
+    def test_staging_keeps_calibration_and_comparison_separate(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / PREPARED
+            new = old.with_name("20261221-native-batched")
+            raw = Path("confirmed/1/run.json")
+            compared = Path("fetch-matrixa/artifacts") / raw
+            for path, label in ((old / raw, "calibration"), (new / compared, "comparison")):
+                path.parent.mkdir(parents=True)
+                path.write_text(label)
+            (root / "by-offset.csv").write_text(
+                "profile,length,offset,batch,raw,native_sha256,calibration_raw,calibration_sha256\n"
+                f"csa,131072,200000,1,{compared},{digest(new/compared)},{raw},{digest(old/raw)}\n")
+            stage_operator(old, root, root)
+            self.assertEqual((root / "e4" / raw).read_text(), "calibration")
+            self.assertEqual((root / "e4" / compared).read_text(), "comparison")
+
+    def test_b1_cannot_benefit_from_overlap(self):
+        key = (*self.key[:3], 1)
+        timeline = {(*key, "nominal", arm, 0): self.timeline[*self.key, "nominal", arm, 0]
+                    for arm in ("serial", "async")}
+        case = dict(self.batch, conversion_us=1, dispatch_us=32, main_floor_us=10, scheduling=1)
+        for arm in ("serial", "async"):
+            end = timeline[*key, "nominal", arm, 0]["complete_us"]
+            case.update({arm + "_core_us": end, arm + "_overlap_us": 0,
+                         arm + "_us": end + 33, arm + "_no_copy_us": end + 32})
+        self.assertEqual(point(case, timeline, self.sample, key, "nominal")["serial_over_async"], 1)
+        with self.assertRaises(ValueError):
+            point({**case, "async_overlap_us": 1}, timeline, self.sample, key, "nominal")
+
+    def test_separate_b1_and_target_geometric_means(self):
+        rows = []
+        for p, n, b in GROUPS:
+            value = 1 if b == 1 else (8 if n == 131072 else 0.5)
+            rows.append(dict(scenario="nominal", batch=b, length=n,
+                             native_over_async=value, best_native_over_async=value / 2))
+        pooled = {(x["mode"], x["length"]): x for x in aggregate(rows)}
+        self.assertEqual(len(pooled), 10)
+        target = pooled["target", "all"]
+        self.assertEqual((target["shapes"], target["wins"]), (28, 7))
+        self.assertAlmostEqual(target["native_over_async"], 1)
+        self.assertAlmostEqual(target["best_native_over_async"], .5)
+        self.assertEqual(pooled["b1", "all"]["wins"], 0)
 
     def test_model_only(self):
         self.native = None

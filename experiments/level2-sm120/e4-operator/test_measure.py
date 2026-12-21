@@ -6,6 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from matched import BUNDLE, pair
 from measure import ARMS, ENVIRONMENT, IDENTITY, MARKS, PAIRS, check_inputs, conversion, summarize
 
 
@@ -74,6 +75,26 @@ class PreparedTest(unittest.TestCase):
                       dict(device={**log["device"], "sms": 84})):
             with self.assertRaises(ValueError):
                 check_inputs({**log, **delta}, log, ("csa", 131072, 200000))
+
+    def test_fixed_reference_even_when_another_schedule_wins(self):
+        key = "csa", 131072, 200000, 1
+        prior = dict(summarize(self.case(1), 1), raw="confirmed/200000/131072/csa/run.json",
+                     native_board="gpu", native_sha256="previous", conversion_us=2,
+                     trace_board="gpu0", trace_sha256="trace")
+        row = dict(bundle=BUNDLE, native_board="gpu", prior_board="gpu", prior_sha256="previous",
+                   same_environment="True", raw="200000/131072/csa/run.json", native_sha256="current",
+                   prior_serial_us=21, prior_pipeline_us=20, prior_optimized_us=20,
+                   prior_optimized_arm="pipeline", serial_us=22, pipeline_us=19, barrier_us=18,
+                   batched_us=17, best_arm="batched", best_us=17)
+        result = pair(key, row, prior)
+        self.assertEqual((result["native_us"], result["best_native_us"]), (22, 17))
+        self.assertEqual((result["prior_native_serial_us"], result["prior_native_us"]), (21, 20))
+        self.assertEqual((result["native_sha256"], result["calibration_sha256"]), ("current", "previous"))
+        self.assertEqual(result["map_attention_us"], 13)
+        for field in ("bundle", "native_board", "prior_sha256", "same_environment",
+                      "best_arm", "best_us", "prior_serial_us", "prior_optimized_us"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                pair(key, {**row, field: 0}, prior)
 
     def test_conversion(self):
         info = dict(verified=True, history_bytes=0, map_bytes=0, requantize=False,

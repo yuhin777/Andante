@@ -10,17 +10,27 @@ and cache writes, and output projection.
 
 | Arm | Source and schedule |
 | --- | --- |
-| Native | [E4](../e4-operator/README.md) RTX 5090 measurement. Use the faster median of the two finite Native schedules at each offset. |
+| Native | [E4](../e4-operator/README.md) RTX 5090 measurement. Use the single-stream request graph median in the four-arm acquisition. Complete one request before starting the next. |
 | Andante Serial | Projection. Finish each request through the dedicated Indexer, ID visibility, join, mapping, gather and Attention before indexing another request. |
 | Andante Async | Projection. Use the same hardware and service costs. Admit another request when Indexer resources permit. Each consumer waits for its own ordered IDs. |
 
-`native_over_serial` compares the selected Native schedule to the
-serialized dedicated design. This includes any scheduling change from
-a pipelined Native reference. `serial_over_async` isolates the benefit
-of overlap on Andante. `native_over_async` measures the combined effect.
-The first two ratios multiply to the third at each offset. Compute
-ratios before the median across three offsets and retain slowdowns.
-A median ratio can differ from a ratio of medians.
+The three primary ratios all use the same offset and batch.
+
+- `native_over_serial` compares two request-serial schedules. It includes
+  the dedicated Indexer, its interface and layout costs and the difference
+  between a GPU measurement and a calibrated model.
+- `serial_over_async` keeps the Andante model fixed and changes its
+  scheduling. It includes both cross-request Indexer utilization and
+  overlap with a native consumer. For B=1 the times must be equal.
+- `native_over_async` reports the combined effect. It equals the product
+  of the other two ratios at each offset.
+
+For the competitive control, `best_native_over_async` uses the minimum
+of the same run's Serial, Pipeline, Barrier and Batched medians. Report
+this separately from the primary result. Retain each supplemental
+Native arm and its ratio to Async. The old two-arm campaign contributes
+independent `prior_native_serial_us`, `prior_native_pipeline_us` and
+`prior_native_us` (the faster old median), with their own ratios.
 
 ## Recompute the comparison
 
@@ -40,17 +50,24 @@ cat "$PWD/build/e5/summary.csv"
 The [reader](run.py) rechecks E4 against the raw confirmations.
 It verifies the model source, fixture and table digests under
 `e07-design-space/results/20261221-prepared-batch/model-current`.
-The [checks](finite.py) bind Native, Main and conversion to the
-same GPU and raw capture. They verify the separate historical trace
-source, empty Preparation interval, ID join, consumer order, serialization,
-single-request equivalence and final drain.
+The [checks](finite.py) bind the four-arm Native and earlier model
+calibration to distinct captures on the same GPU. Main and adapter
+costs stay at their original values from the earlier two-arm capture.
+The new batch-wide marked probes do not replace those B=1 measurements.
+The reader verifies the historical trace source, empty Preparation
+interval, ID join, consumer order, serialization, single-request
+equivalence and final drain.
 
 - `by-offset.csv` has 168 nominal points. `summary.csv` has 56 medians.
   Report the 28 target rows with `batch > 1` separately from B=1.
   B=4 at 128 Ki and B=8 at 256 Ki, 512 Ki and 1 Mi.
-- `external-by-offset.csv` and `external-summary.csv` apply an
-  all-external index-key and Main KV traffic sensitivity. Keep these
-  separate from nominal results.
+- `geomean.csv` takes geometric means of the shape medians for each
+  length and across all 28 shapes, separately for B=1 and target B.
+  Compute each ratio before the offset median. Independently reduced
+  ratios need not multiply exactly. Keep slowdowns in the aggregation.
+- The same three filenames with the `external-` prefix apply the
+  all-external index-key and Main KV traffic sensitivity. Both memory
+  scenarios use the same measured Native observations.
 - To inspect the two Andante schedules with the earlier calibration
   under `model/`, omit the E4 directory deliberately. The reader marks
   Native as pending and leaves Native time and both associated ratios
@@ -99,6 +116,16 @@ Both paths retain `study/batches.csv` and `study/timelines.csv`.
 Keep the commands, tests and digests with the [run record](../../run-record.md).
 
 ## Earlier studies
+
+To regenerate the original prepared two-arm tables, use fresh paths and
+the same explicit mode at both stages. The archived Native selection
+uses the faster of the earlier single-stream and two-stream medians.
+The Andante times and timeline checks are identical to the primary run.
+
+```bash
+python3 -B "$level/e4-operator/run.py" "$archive" "$PWD/build/e4-paired" --legacy-paired
+python3 -B "$e5/run.py" "$archive" "$PWD/build/e4-paired" "$PWD/build/e5-paired" --legacy-paired
+```
 
 Use the [E4 and E5 readers at 712e0cc](https://github.com/yuhin777/Andante/tree/712e0ccbd2d4483645c2a48622c86205eebeda65/experiments/level2-sm120)
 with their own instructions and archives for the supplementary

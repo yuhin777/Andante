@@ -9,6 +9,7 @@ sys.path[:0] = [str(LEVEL), str(LEVEL / "e4-operator")]
 from confirmed import check
 from finite import CURRENT, HISTORICAL, launch, report, stage, verify
 from measure import validate_table
+from matched import validate
 
 
 def main():
@@ -20,13 +21,17 @@ def main():
     mode.add_argument("--replay", action="store_true", help="Recompute the projection on a CPU")
     mode.add_argument("--stage-only", action="store_true", help="Stage the replay for a separate CPU host")
     p.add_argument("--jobs", type=int, help="Replay workers (default one)")
+    p.add_argument("--legacy-paired", action="store_true",
+                   help="Use the earlier prepared two-arm E4 table and selection")
     args = p.parse_args()
+    if args.legacy_paired and args.operator is None:
+        p.error("--legacy-paired requires the earlier E4 table")
     if args.jobs is not None and (args.jobs < 1 or not args.replay):
         p.error("--jobs requires --replay and a positive worker count")
     if args.operator is None:
         print("Model only. Prepared Native measurements pending. Native ratios will be blank.")
     else:
-        validate_table(args.archive, args.operator)
+        (validate_table if args.legacy_paired else validate)(args.archive, args.operator)
     model = CURRENT if args.operator else HISTORICAL
     base = args.archive / model["directory"]
     out = args.output.resolve()

@@ -7,7 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
-from statistics import median
+from statistics import geometric_mean, median
 import subprocess
 import sys
 import tarfile
@@ -34,6 +34,36 @@ SCORES = STUDY.parent / "20261213-sm120-v4-only/verified/artifacts/out/scores.bi
 SCORE_SHA256 = "08917de26296f3206b1bb562514138896892d19e1a47f5c089c0aebc2a85f3d9"
 SCENARIOS = ("nominal", "cold")
 ARMS = ("serial", "async")
+NATIVE_ARMS = ("serial", "pipeline", "barrier", "batched")
+CONTROL_TIMES = ("native_pipeline", "native_barrier", "native_batched", "best_native",
+                 "prior_native_serial", "prior_native_pipeline", "prior_native")
+
+
+def calibration(row):
+    # Only this acquisition supplied the original B=1 Main and adapter probes.
+    source = "calibration" if "calibration_sha256" in row else "native"
+    return row[source + "_board"], row[source + "_sha256"]
+
+
+def references(measured, sample, key):
+    """Validate primary and supplementary Native choices before division."""
+    if "calibration_sha256" not in measured:
+        legacy = native_reference(float(measured["native_serial_us"]), float(measured["native_pipeline_us"]))
+        require(legacy["native_arm"] == measured["native_arm"], f"Wrong paired E4 policy {key}")
+        return legacy["native_us"], {}
+    require(measured["native_arm"] == "serial" and measured["native_board"] == sample["board"]
+            and measured["native_sha256"] != measured["calibration_sha256"],
+            f"Wrong single-stream E4 reference {key}")
+    times = {a: float(measured[f"native_{a}_us"]) for a in NATIVE_ARMS}
+    require(all(math.isfinite(t) and t > 0 for t in times.values()), f"Invalid Native time {key}")
+    best = min(times, key=times.get)
+    prior = native_reference(float(measured["prior_native_serial_us"]),
+                             float(measured["prior_native_pipeline_us"]))
+    require(measured["best_native_arm"] == best and measured["prior_native_arm"] == prior["native_arm"],
+            f"Wrong Native control selection {key}")
+    close(measured["best_native_us"], times[best], key)
+    close(measured["prior_native_us"], prior["native_us"], key)
+    return times["serial"], {name: float(measured[name + "_us"]) for name in CONTROL_TIMES}
 
 
 def verify(bundle, operator):
@@ -54,8 +84,12 @@ def verify(bundle, operator):
             b1 = native[*key, 1]
             require(sample["board"] == b1["trace_board"] and sample["sha256"] == b1["trace_sha256"],
                     f"Different request source {key}")
+            board, sha = calibration(b1)
+            target = native[*key, BATCHES[key[1]]]
+            require(calibration(target) == (board, sha) and target["native_sha256"] == b1["native_sha256"],
+                    f"Unpaired B=1 and target batch {key}")
             sample.update(trace_board=sample["board"], trace_sha256=sample["sha256"],
-                          board=b1["native_board"], sha256=b1["native_sha256"],
+                          board=board, sha256=sha,
                           consumer_us=float(b1["map_attention_us"]), conversion_us=float(b1["conversion_us"]))
     return services, native
 
@@ -119,17 +153,35 @@ def point(row, timeline, sample, key, scenario, measured=None):
                   native_us="", serial_us=times["serial"], async_us=times["async"],
                   native_over_serial="", serial_over_async=ratio, native_over_async="")
     if measured is not None:
-        require(measured["native_sha256"] == sample["sha256"] and
-                measured["native_board"] == sample["board"] and
+        require(calibration(measured) == (sample["board"], sample["sha256"]) and
                 all(measured[k] == row[k] == sample[k] for k in ("trace_board", "trace_sha256")),
                 f"Wrong E4 pairing {key}")
-        native = native_reference(float(measured["native_serial_us"]), float(measured["native_pipeline_us"]))
-        require(native["native_arm"] == measured["native_arm"], f"Wrong E4 policy {key}")
-        elapsed = native["native_us"]
+        elapsed, controls = references(measured, sample, key)
         close(measured["native_us"], elapsed, key)
         result.update(native_status="measured", native_board=measured["native_board"], native_us=elapsed,
                       native_over_serial=elapsed / times["serial"], native_over_async=elapsed / times["async"])
+        if controls:
+            result.update({k: measured[k] for k in ("native_arm", "best_native_arm", "prior_native_arm",
+                                                     "native_sha256", "calibration_sha256", "trace_sha256")})
+            for name, value in controls.items():
+                result[name + "_us"] = value
+                result[name + "_over_async"] = value / times["async"]
     return result
+
+
+def aggregate(summary):
+    """Pool shape medians for target batches and B=1 separately."""
+    rows = []
+    for mode in ("target", "b1"):
+        for n in ("all", *BATCHES):
+            group = [r for r in summary if (r["batch"] == 1) == (mode == "b1")
+                     and n in ("all", r["length"])]
+            metrics = [k for k in group[0] if "_over_" in k or k.endswith("_us")]
+            rows.append(dict(scenario=group[0]["scenario"], mode=mode, length=n, shapes=len(group),
+                             **{k: geometric_mean(r[k] for r in group) for k in metrics},
+                             wins=sum(r["native_over_async"] > 1 for r in group),
+                             wins_vs_best=sum(r["best_native_over_async"] > 1 for r in group)))
+    return rows
 
 
 def report(study, services, native, out):
@@ -147,17 +199,34 @@ def report(study, services, native, out):
                 close(r["serial_us"], batch * one["serial_us"], (profile, length, r["offset"]))
             row = dict(profile=profile, length=length, batch=batch)
             for field, value in group[0].items():
-                if field in row or field == "offset":
+                if field in row or field == "offset" or field.endswith("_sha256"):
+                    continue
+                if field in ("best_native_arm", "prior_native_arm"):
                     continue
                 if isinstance(value, str):
                     require(all(r[field] == value for r in group), f"Mixed {field} for {row}")
                     row[field] = value
                 else:
                     row[field] = median(r[field] for r in group)
+            if "best_native_arm" in group[0]:
+                row.update({a + "_selections": sum(r["best_native_arm"] == a for r in group)
+                            for a in NATIVE_ARMS})
             summary.append(row)
         prefix = "" if scenario == "nominal" else "external-"
         write(out, prefix + "by-offset.csv", list(points.values()))
         write(out, prefix + "summary.csv", summary)
+        if "best_native_us" in summary[0]:
+            write(out, prefix + "geomean.csv", aggregate(summary))
+
+
+def raw_files(r):
+    # Keep the original --native-root layout under confirmed/. The new
+    # comparison is stored separately and never calibrates the frozen model.
+    if "calibration_sha256" in r:
+        yield PREPARED, r["calibration_raw"], r["calibration_sha256"]
+        yield PREPARED.with_name("20261221-native-batched"), r["raw"], r["native_sha256"]
+    else:
+        yield PREPARED, r["raw"], r["native_sha256"]
 
 
 def stage_operator(root, operator, out):
@@ -170,10 +239,12 @@ def stage_operator(root, operator, out):
         stamp = digest(dest / "by-offset.csv")
         for r in records(dest / "by-offset.csv").values():
             if int(r["batch"]) == 1:
-                path = dest / r["raw"]
-                path.parent.mkdir(parents=True)
-                shutil.copyfile(root / r["raw"], path)
-                check(path, r["native_sha256"])
+                for source, raw, sha in raw_files(r):
+                    path = dest / raw
+                    path.parent.mkdir(parents=True)
+                    origin = root if source == PREPARED else root.with_name(source.name)
+                    shutil.copyfile(origin / raw, path)
+                    check(path, sha)
     (out / "native.txt").write_text(stamp + "\n")
 
 
@@ -203,7 +274,8 @@ def launch(out, jobs):
     if native is not None:
         for key in KEYS:
             row = native[*key, 1]
-            check(operator / row["raw"], row["native_sha256"])
+            for _, raw, sha in raw_files(row):
+                check(operator / raw, sha)
     source = out / "source"
     source.mkdir()
     with tarfile.open(out / "source.tar.gz") as bundle:

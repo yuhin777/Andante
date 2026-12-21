@@ -8,9 +8,10 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from confirmed import CASES, GROUPS, OFFSETS, write
 from measure import measurements
+from matched import report
 
 
-def report(archive, output):
+def legacy_report(archive, output):
     rows = measurements(archive)
     summary = []
     for profile, length, batch in GROUPS:
@@ -31,5 +32,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="Main checkout's experiments/level2-sm120 directory")
     parser.add_argument("output", type=Path, help="New output directory")
+    parser.add_argument("--legacy-paired", action="store_true",
+                        help="Reproduce the earlier prepared two-arm Native selection")
     args = parser.parse_args()
-    report(args.archive, args.output)
+    (legacy_report if args.legacy_paired else report)(args.archive, args.output)
