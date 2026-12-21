@@ -32,7 +32,77 @@ Native arm and its ratio to Async. The old two-arm campaign contributes
 independent `prior_native_serial_us`, `prior_native_pipeline_us` and
 `prior_native_us` (the faster old median), with their own ratios.
 
-## Recompute the comparison
+## V7 replay
+
+Use [grid.py](grid.py) and the [V7 service contract](../../../doc/sm120/grid-service.md)
+for the primary comparison and all 448 batch-size points. The V6 commands
+below reproduce the earlier sweep. Keep both trees and all signed-off
+inputs at their original paths. Results are local.
+
+From the checkout root, set `MAIN` to the archival checkout. Use Python
+3.11.4 or later, a C++17 compiler, Make and Matplotlib. Stage from the
+reviewed source tree and use a new path on the CPU replay host.
+
+```bash
+set -euo pipefail
+e5=experiments/level2-sm120/e5-projection
+archive="$MAIN/experiments/level2-sm120"
+dir="$PWD/build/grid-replay"
+python3 -B "$e5/grid.py" stage "$archive" "$dir"
+python3 -B "$dir/grid.py" run "$dir" --jobs 2
+python3 -B "$e5/grid.py" report "$dir" "$dir/study" "$dir/verified"
+diff -r "$dir/tables" "$dir/verified"
+python3 -B "$e5/tile_audit.py" "$dir/study" "$dir/tiles"
+python3 -B "$e5/plot_sweep.py" "$dir/verified/summary.csv" "$dir/figures"
+```
+
+Staging validates the frozen prepared E4 captures and both measured
+anchors, the continuous traces, the old sweep, the [direct producer](../e05-operator/prefill/native/direct.md),
+the three descriptor-graph repetitions, same-card bandwidth probes,
+the archived aligned scan controls and the independent application
+ranges. The `20261221-model-audit` inputs under the E05 and E07 archive
+IDs retain their original environment and source identities. Keep
+`v7-inputs.json` with its staged sources. Copy the complete staged
+directory to a CPU host if needed. For a later report, return the two
+directories `study` and `tables` and point `report` at the staged inputs
+and the returned study.
+
+* The acquisition supplies measured Native Serial, Pipeline, Barrier
+  and Batched at B=1 and B*=4 (128 Ki) or 8 (longer). At other B,
+  independently extend each policy's two matched anchors by
+  `T(1)+(B−1)(T(B*)−T(1))/(B*−1)`. Label the minimum of these four
+  curves as an estimated policy envelope. Cross-request graph behavior
+  and memory capacity at an unmeasured B remain unverified. Use only
+  `tables/anchors/by-offset.csv` for claims about the fastest measured
+  policy or [E9](../../level4-serving/e9-serving/README.md).
+* The two Andante arms are separate complete predictions at every B.
+  Use only nominal traffic. Each row in `tables/by-offset.csv` contains
+  that offset's three ratios, the competitive control, original V6 stages,
+  V7 charge changes and diagnostic sensitivities. `tables/summary.csv`
+  takes the three paired ratios' median per profile, length and B. Time
+  medians are separate. Never multiply medians or pool shapes.
+* `tables/solo.csv` compares B=1 directly with the calibration and a
+  separate GPU follow-on probe. `tables/losses.csv`, when present, gives
+  the time budget for each Async loss by offset. The optional
+  `tables/below-parity.csv` decomposes every below-parity median for all
+  four reported ratios at its actual middle offset. `study/batches.csv`
+  contains served bytes, capacities, reader and writer counts, scan
+  utilization and busy time. Scan and Main loss fields ending in `_us`
+  are microseconds. The per-client `alone`, `joint`, port `busy` and
+  `scan_cycles` counters use cycles. Port peaks are capacity fractions.
+  The first-output and visibility times are core-relative. The one
+  software control charge is outside `study/timelines.csv`.
+* The sensitivity file tests priority and locality on the same inputs
+  separately from the nominal tables. The unadjusted proxy diagnostic
+  allows a different device's traffic to violate the target solo rate.
+  Review discrepancies before interpreting the calibrated result.
+  The [tile analysis](tile_audit.py) uses 128 individual service spans,
+  waits at the Main queue and split-tile resource bounds. It supplies
+  no timing result for a redesigned physical engine.
+
+## Archived V6 comparison
+
+### Recompute the comparison
 
 Run E4 first. Set `MAIN` to the checkout containing local archives.
 From the repository root use Python 3.11.4+ and a fresh output path.
@@ -78,7 +148,7 @@ equivalence and final drain.
 python3 -B "$e5/run.py" "$archive" "$PWD/build/e5-model-only"
 ```
 
-## Replay the model
+### Replay the model
 
 The [driver](../e07-design-space/sram-cim/prepared_batch.py)
 targets 170 SMs at 2,730 MHz. Main uses the serial B=1 mapping and
@@ -137,7 +207,7 @@ full-operator deployment sensitivity separate from prepared-input ratios.
 
 ## Batch-size sweep
 
-Use the [nominal E5 sweep](sweep.py) to plot prepared-input speedup
+For the historical V6 protocol use the [nominal E5 sweep](sweep.py) to plot prepared-input speedup
 as local batch size varies. Keep the original E5 comparison intact.
 For each of seven profiles, replay 1,024 causal rows per request at
 128 Ki, 256 Ki, 512 Ki and 1 Mi, with every integer B from 1 to 16.

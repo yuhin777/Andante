@@ -23,16 +23,25 @@ LENGTHS = {
 INK, GRAY = "#192d3f", "#435a6b"
 
 
+class Sweep(dict):
+    """Keep the model version with the plotted ratios, including archived V6."""
+
+    def __init__(self, values, version):
+        super().__init__(values)
+        self.version = version
+
+
 def load(path):
-    values = {}
+    values, sources = {}, set()
     with path.open(newline="") as f:
         for row in csv.DictReader(f):
             p, n, b = row["profile"], int(row["length"]), int(row["batch"])
             k = p, n, b
             v = float(row["native_over_async"])
+            sources.add(row["async_source"])
             require(p in MODELS and n in LENGTHS and b in SIZES and k not in values
                     and row["model"] == MODELS[p] and row["scenario"] == "nominal"
-                    and row["native_arm"] == "serial" and row["async_source"] == "V6 model"
+                    and row["native_arm"] == "serial"
                     and int(row["offsets"]) == 3 and int(row["rows_per_request"]) == 1024
                     and int(row["anchor_batch"]) == BATCHES[n]
                     and row["native_source"] == native_time(b, BATCHES[n], 1, BATCHES[n])[1]
@@ -40,7 +49,8 @@ def load(path):
                     f"Invalid sweep value or provenance {k}")
             values[k] = v
     require(len(values) == len(MODELS) * len(LENGTHS) * len(SIZES), "Incomplete sweep")
-    return values
+    require(sources in ({"V6 model"}, {"V7 model"}), "Expected one V6 or V7 model per sweep")
+    return Sweep(values, sources.pop().split()[0])
 
 
 def figure(name, values):
@@ -55,7 +65,7 @@ def figure(name, values):
 
     data = [v for (p, _, _), v in values.items() if p == name]
     lower = math.floor(min(.95, min(data) - .045) * 10) / 10
-    upper = math.ceil((max(data) + .05) * 10) / 10
+    upper = math.ceil(max(1.05, max(data) + .05) * 10) / 10
     ax.set(xlim=(.76, 16.24), ylim=(lower, upper), xticks=list(SIZES))
     ax.yaxis.set_major_locator(MultipleLocator(.1 if upper - lower < .95 else .2))
     ax.yaxis.set_major_formatter(FormatStrFormatter("%.1f"))
@@ -87,7 +97,8 @@ def figure(name, values):
     fig.text(.035, .104, "Native Serial time", fontsize=10.5, weight="bold", va="center", color=INK)
     fig.legend(handles=markers, ncol=3, loc="center left", bbox_to_anchor=(.247, .104),
                handlelength=2.4, columnspacing=1.9, frameon=False, fontsize=10.3, labelcolor=INK)
-    fig.text(.035, .043, "Andante Async is modeled at every batch size. Each point is the median of three paired ratios.",
+    fig.text(.035, .043, f"Andante Async uses the {values.version} finite-batch model. "
+             "Each point is the median of three paired ratios.",
              color=GRAY, va="center", fontsize=10.1)
     return fig
 
@@ -98,10 +109,11 @@ def render(table, output):
     with mpl.rc_context({"font.family": "DejaVu Sans", "pdf.fonttype": 42, "svg.fonttype": "none",
                          "svg.hashsalt": "andante-sm120", "axes.unicode_minus": False}), \
             PdfPages(output / "sm120-batch-sweep.pdf",
-                     metadata={"Title": "SM120 prepared-input batch scaling", "CreationDate": None}) as pdf:
+                     metadata={"Title": f"SM120 prepared-input batch scaling · {values.version}",
+                               "CreationDate": None}) as pdf:
         for p in MODELS:
             fig = figure(p, values)
-            title = MODELS[p] + " · Native Serial / Andante Async"
+            title = f"{MODELS[p]} · Native Serial / Andante Async · {values.version}"
             fig.savefig(output / f"{p}.pdf", metadata={"Title": title, "CreationDate": None})
             fig.savefig(output / f"{p}.svg", metadata={"Title": title, "Date": None})
             fig.savefig(output / f"{p}.png", dpi=210, metadata={"Title": title})

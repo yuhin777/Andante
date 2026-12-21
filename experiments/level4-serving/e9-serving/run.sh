@@ -5,6 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 src="$here/../e15-prefill-sensitivity"
 if [[ $# == 1 && $1 == --help ]]; then
     echo "Usage: bash run.sh audit E15_RESULTS"
+    echo "       bash run.sh project-v7 NEW_OUTPUT E15_RESULTS VERIFIED_E5_ROOT"
     echo "       bash run.sh project NEW_OUTPUT E15_RESULTS VERIFIED_E5"
     echo "Usage: bash run.sh {mixed|pure|report} NEW_OUTPUT [ARCHIVED_MIXED_REPORT]"
     exit 0
@@ -14,6 +15,9 @@ if [[ $# == 2 && $1 == audit ]]; then
 fi
 if [[ $# == 4 && $1 == project ]]; then
     exec python3 -B "$here/project.py" "$3" "$4" "$2"
+fi
+if [[ $# == 4 && $1 == project-v7 ]]; then
+    exec python3 -B "$here/project.py" --v7 "$3" "$4" "$2"
 fi
 if [[ $# == 3 && $1 == report ]]; then
     mkdir "$2"

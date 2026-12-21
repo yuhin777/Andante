@@ -20,6 +20,7 @@ FIELDS = "model context_tokens within_config mode tp local_b microbatch clients"
 FAMILIES = {"ax": "ax", "mistral": "mistral", "v32": "ax", "glm": "mistral"}
 CONTROLS = ("native_pipeline", "native_barrier", "native_batched", "best_native")
 SCENARIOS = {"nominal": "by-offset.csv", "cold": "external-by-offset.csv"}
+V7_ANCHORS = {"nominal": "anchors/by-offset.csv"}
 
 
 def clock(stages, clients, microbatch):
@@ -100,7 +101,18 @@ def archived(root):
     return [(meta, costs, counts, b1[group]) for meta, group, costs, counts in stock]
 
 
-def times(row, scenario, key):
+def times(row, scenario, key, *, v7=False):
+    if v7:
+        require(scenario == "nominal" and row.get("model_version") == "V7"
+                and row.get("async_source") == "V7 model"
+                and row.get("native_source") == row.get("best_native_source") == "measured"
+                and int(row["rows_per_request"]) == 1024 and int(row["anchor_batch"]) == BATCHES[key[1]],
+                f"Expected a nominal V7 anchor {key}")
+        close(row["native_us"], row["native_b1_us" if key[-1] == 1 else "native_target_us"], key)
+    else:
+        require(row.get("model_version", "V6") == "V6"
+                and row.get("async_source", "V6 model") == "V6 model",
+                f"Expected an archived V6 pair {key}")
     require(row.get("native_arm") == "serial" and row["native_status"] == "measured"
             and row["scenario"] == scenario and row["native_board"] == row["service_board"],
             f"Expected verified single-stream E5 data for {scenario} {key}")
@@ -116,11 +128,13 @@ def times(row, scenario, key):
     return t
 
 
-def project(meta, costs, counts, one, t):
+def project(meta, costs, counts, one, t, *, v7=False):
     baseline = one * int(meta["local_b"])
     clients, m = int(meta["clients"]), int(meta["microbatch"])
     elapsed = {"stock": clock(costs, clients, m)}
     for arm, value in t.items():
+        if v7 and arm in CONTROLS[:-1]:
+            continue
         delta = round(baseline * value / t["native"]) - meta["stock_sparse_ns"]
         stages = [service + layers * delta for service, layers in zip(costs, counts, strict=True)]
         require(min(stages) > 0, "Nonpositive stage time")
@@ -133,30 +147,35 @@ def project(meta, costs, counts, one, t):
 
     core = report(("native", "serial", "async"))
     core["native_over_serial"] = elapsed["native"] / elapsed["serial"]
+    if v7:
+        return core, report(("best_native", "stock"))
     elapsed["fastest_available"] = min(elapsed["best_native"], elapsed["stock"])
     return core, report((*CONTROLS, "stock", "fastest_available"))
 
 
-def run(results, e5, out):
+def run(results, e5, out, *, v7=False):
     stock = archived(results)
     if e5 is None:
         return
     primary, controls, paired = [], [], []
     native = {}
-    for scenario, filename in SCENARIOS.items():
+    scenarios = V7_ANCHORS if v7 else SCENARIOS
+    for scenario, filename in scenarios.items():
         rows = records(e5 / filename)
         require(set(rows) == set(CASES), f"Incomplete E5 {scenario}")
-        timings = {key: times(row, scenario, key) for key, row in rows.items()}
+        timings = {key: times(row, scenario, key, v7=v7) for key, row in rows.items()}
         for key, row in rows.items():
             source = tuple(row[k] for k in ("native_sha256", "calibration_sha256", "trace_sha256",
                                             "native_us", *(a + "_us" for a in CONTROLS)))
             require(source == native.setdefault(key, source), f"Different cold Native input {key}")
         for meta, costs, counts, one in stock:
             base = dict(meta, scenario=scenario, b1_sparse_ns=one)
+            if v7:
+                base.update(model_version="V7", async_source="V7 model")
             group, checks = [], []
             for offset in OFFSETS:
                 key = (meta["profile"], int(meta["context_tokens"]), offset, int(meta["local_b"]))
-                core, control = project(meta, costs, counts, one, timings[key])
+                core, control = project(meta, costs, counts, one, timings[key], v7=v7)
                 paired.append(dict(**base, offset=offset, best_native_arm=rows[key]["best_native_arm"],
                                    **core, **control))
                 group.append(core)
@@ -167,8 +186,9 @@ def run(results, e5, out):
     for r, extra in zip(primary, controls, strict=True):
         if (not r["proxy"] and r["scenario"] == "nominal" and r["within_config"] == "True"
                 and r["context_tokens"] == "131072" and r["local_b"] == "4"):
-            headline.append(dict(r, **{k: extra[k] for k in ("best_native_over_async",
-                                 "stock_over_async", "fastest_available_over_async")}))
+            fields = ("best_native_over_async",) if v7 else (
+                "best_native_over_async", "stock_over_async", "fastest_available_over_async")
+            headline.append(dict(r, **{k: extra[k] for k in fields}))
     require(len(headline) == 6, "Expected two matching families under each load/placement policy")
     out.mkdir(parents=True)
     write(out, "headline.csv", headline)
@@ -176,7 +196,7 @@ def run(results, e5, out):
     write(out, "controls.csv", controls)
     write(out, "by-offset.csv", paired)
     with (out / "inputs.json").open("x") as stream:
-        json.dump({name: digest(e5 / name) for name in SCENARIOS.values()}, stream, indent=2)
+        json.dump({name: digest(e5 / name) for name in scenarios.values()}, stream, indent=2)
 
 
 if __name__ == "__main__":
@@ -184,7 +204,10 @@ if __name__ == "__main__":
     parser.add_argument("results", type=Path, help="E15 results root")
     parser.add_argument("e5", type=Path, nargs="?", help="Verified four-arm E5 output")
     parser.add_argument("out", type=Path, nargs="?", help="Fresh output directory")
+    parser.add_argument("--v7", action="store_true", help="Use only measured Native anchors from E5 V7")
     args = parser.parse_args()
     if (args.e5 is None) != (args.out is None):
         parser.error("Supply E5 and output together, or omit both for a stock audit")
-    run(args.results, args.e5, args.out)
+    if args.v7 and args.e5 is None:
+        parser.error("--v7 requires the E5 root and a new output directory")
+    run(args.results, args.e5, args.out, v7=args.v7)

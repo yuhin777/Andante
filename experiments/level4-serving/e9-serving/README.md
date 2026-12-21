@@ -27,8 +27,9 @@ explicit proxies following the H200 archive.
 ### Reproduce
 
 Use Python 3.11.4+ from the repository root. Set `MAIN` to the checkout
-containing the local archives. Generate the current four-arm E4 and E5
-tables first. The stock audit can run independently.
+containing the local archives. Generate the verified E4 and V7 E5 tables
+first. Set `E5` to the directory containing `anchors/by-offset.csv`. The
+stock audit can run independently.
 
 ```bash
 set -euo pipefail
@@ -36,8 +37,15 @@ driver=experiments/level4-serving/e9-serving
 results="${MAIN:?Set MAIN}/experiments/level4-serving/e15-prefill-sensitivity/results"
 python3 -B "$driver/test_project.py" -v
 bash "$driver/run.sh" audit "$results"
-bash "$driver/run.sh" project "$PWD/build/e9" "$results" "$PWD/build/e5"
+bash "$driver/run.sh" project-v7 "$PWD/build/e9-v7" "$results" "${E5:?Set E5 to the V7 output root}"
 ```
+
+The V7 entry requires all 168 nominal anchor rows with measured Native
+Serial times for B=1 and the original B=4 or B=8, depending on length.
+It rejects mixed model versions. Interpolated and extrapolated Native
+times from the batch sweep do not enter serving projections. Keep the
+three primary ratios and the matched four-policy Native minimum separate
+for each placement and model. No geometric mean combines these results.
 
 The [driver](project.py) checks the manifest for
 `20261221-four-model-h200-sxm-b16` and the fixed sweep in
@@ -68,22 +76,34 @@ or event simulation run.
   `x_over_y` is the paired TTFT ratio, equal to the reciprocal request
   rate ratio. Read the three primary ratios separately. Medians of
   ratios need not multiply exactly.
-- `controls.csv` reports projected Native Pipeline, Barrier and Batched,
-  the fastest of the four E5 Native medians at each offset, and the
-  original H200 stock clock. The latter stays independent of E5 selection.
-  The additional `fastest_available_over_async` control takes the faster
-  modeled TTFT between the four-policy minimum and the H200 stock case at
-  each offset. This is an optimistic Native envelope. Keep the three
-  comparisons with Async side by side in the headline table.
+- `controls.csv` reports the projected time for the fastest of the four
+  measured E5 Native medians at each offset. It also preserves the
+  independent H200 stock clock for checking the serving event replay.
+  Only the four-policy minimum joins the three ratios in the V7 headline.
 - `by-offset.csv` keeps every pairing. `inputs.json` records the E5
-  table hashes. Keep `nominal` and `cold` traffic separate. Cold charges
-  external memory traffic while prefixes remain resident.
+  table hashes.
 
 Only exact local B and length matches enter. B=1 is a scheduling check.
 Multi-request points exist at 128 Ki B=4 and 256 Ki B=8. Keep
 `within_config=False` stress shapes and `proxy=True` transfers separate
 from in-range matching families. H200 index timing beyond the calibration
 range is extrapolated even for supported 256 Ki contexts.
+
+### Archived V6 comparison
+
+Use the original paired `by-offset.csv` and `external-by-offset.csv` in a
+separate `E5_V6` directory. Keep the variables from the V7 example.
+
+```bash
+bash "$driver/run.sh" project "$PWD/build/e9-v6" "$results" "${E5_V6:?Set E5_V6}"
+```
+
+V6 keeps nominal and external-memory traffic separate. The external case
+charges cold memory traffic while prefixes remain resident. Its controls
+include Pipeline, Barrier and Batched individually. The historical
+`fastest_available_over_async` takes the faster projected TTFT of the
+four-policy minimum and the H200 stock clock at each offset. It is an
+optimistic envelope distinct from the four-policy Native minimum.
 
 ### Fixed-factor control
 

@@ -5,6 +5,10 @@ for the complete four-length comparison. This directory retains archive
 ID **E7** and the original model tools. The command-line option `--e5`
 accepts the archived GPU measurements now reported under E4.
 
+For the current prepared-input study use the [V7 grid replay](sram-cim/grid_batch.py)
+and [service protocol](../../../doc/sm120/grid-service.md). Historical cases
+below retain their original traffic and dispatch assumptions.
+
 The [512 Ki subset](#selected-512-ki-comparison), [base replay](#request-throughput)
 and [seven-profile extension](sram-cim/expanded.md) retain their original
 input sets. The subset enforces its own error tolerance. Use the full

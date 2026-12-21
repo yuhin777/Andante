@@ -10,6 +10,13 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
+Use the [V7 scheduler](runtime/README.md#prepared-grid-v7) and
+[paired E5 protocol](../../experiments/level2-sm120/e5-projection/README.md#v7-replay)
+for the current comparison. Check the [service assumptions](../../doc/sm120/grid-service.md)
+before interpreting a predicted speedup.
+
+## Archived V6 replay
+
 The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
 uses the frozen selector traces and fresh, matched B=1 service measurements. It directly schedules all score tiles from
 ready inputs, with zero preparation traffic. The [timing definition](../../doc/sm120/sram-cim-ppa.md#prepared-sparse-batch)

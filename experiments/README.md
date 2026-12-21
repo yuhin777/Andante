@@ -82,9 +82,9 @@ competitive comparison. Preserve the earlier two-policy minimum with
 its original run. [E5](level2-sm120/e5-projection/README.md) uses separate
 consumer and layout probes on the same card to project Andante Serial
 and Andante Async. Pair seven profiles at 128, 256 and 512 Ki and 1 Mi.
-Keep nominal and all-external scenarios separate. Preserve slowdowns,
+Use only nominal traffic in the [V7 replay](level2-sm120/e5-projection/README.md#v7-replay). Preserve slowdowns,
 the assumed clock and bandwidth limits, and the trace origin.
-The [E5 batch-size sweep](level2-sm120/e5-projection/README.md#batch-size-sweep)
+The [E5 batch-size sweep](level2-sm120/e5-projection/README.md#v7-replay)
 reports nominal Native Serial / Andante Async separately for each
 profile, length and batch size from 1 to 16. Only the two Native
 anchors per curve are direct measurements.

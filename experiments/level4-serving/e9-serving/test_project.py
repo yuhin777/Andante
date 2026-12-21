@@ -12,8 +12,44 @@ def sample(scenario="nominal"):
                 best_native_over_async=1.3)
 
 
+def anchor():
+    return dict(sample(), model_version="V7", async_source="V7 model", native_source="measured",
+                best_native_source="measured", rows_per_request=1024, anchor_batch=4,
+                native_b1_us=10, native_target_us=40)
+
+
 class Projection(unittest.TestCase):
     key = ("ax", 131072, 200000, 4)
+
+    def test_v7_anchor_gate(self):
+        row = anchor()
+        self.assertEqual(project.V7_ANCHORS, {"nominal": "anchors/by-offset.csv"})
+        self.assertEqual(project.times(row, "nominal", self.key, v7=True),
+                         project.times(sample(), "nominal", self.key))
+        for change in (dict(model_version="V6"), dict(async_source="V6 model"),
+                       dict(native_source="interpolated"), dict(best_native_source="estimated policy envelope"),
+                       dict(native_target_us=41), dict(rows_per_request=512), dict(anchor_batch=8),
+                       dict(native_status="interpolated"), dict(scenario="cold"),
+                       dict(best_native_us=31), dict(native_arm="batched")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                project.times(dict(row, **change), "nominal", self.key, v7=True)
+        with self.assertRaises(ValueError):
+            project.times(row, "nominal", self.key)
+        with self.assertRaises(ValueError):
+            project.times(sample(), "nominal", self.key, v7=True)
+        with self.assertRaises(ValueError):
+            project.times(dict(row, scenario="cold"), "cold", self.key, v7=True)
+
+    def test_v7_best_keeps_stock_separate(self):
+        row = anchor()
+        t = project.times(row, "nominal", self.key, v7=True)
+        meta = dict(local_b=4, clients=64, microbatch=16, stock_sparse_ns=24)
+        core, controls = project.project(meta, [124]*4, [1]*4, 10, t, v7=True)
+        self.assertAlmostEqual(core["native_over_async"], 140 / 120)
+        self.assertAlmostEqual(controls["best_native_over_async"], 126 / 120)
+        self.assertAlmostEqual(controls["stock_over_async"], 124 / 120)
+        self.assertEqual(set(controls), {arm + suffix for arm in ("best_native", "stock")
+                                         for suffix in ("_over_async", "_ttft_ms", "_req_s")})
 
     def test_ledger(self):
         pair = [["index", 4, "NONE"], ["mla", 6, "NONE"]]

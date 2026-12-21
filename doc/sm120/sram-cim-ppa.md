@@ -64,12 +64,11 @@ prepared operands and winners before reuse. The acquisition's legacy
 stop counters provide a regression check only. Equal winners alone do
 not imply equal stop timing. Request-specific stalls can differ.
 
-The 2,730 MHz assumption, 136 sector credits and 32 µs per request for
-submission and synchronization stay fixed across projections. Main
-service includes internal copies and mapping. The shared bandwidth model
-uses logical traffic and does not independently replay every map,
-scratch or copy transaction. Treat the all-external case as a sensitivity
-test. Stock hardware measures only Native and the calibration probes.
+V7 preserves the 2,730 MHz assumption and 136 sector credits. Its
+[service accounting](grid-service.md) separates software orchestration,
+local issue, writer retirement and request release. V6 retains the old
+logical offers, single service clock and assumed 32 µs per request for
+historical reproduction. The old all-external cases are stress tests.
 
 ### Historical complete operator
 
