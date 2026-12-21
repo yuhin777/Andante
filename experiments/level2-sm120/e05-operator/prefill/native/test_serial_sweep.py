@@ -74,9 +74,11 @@ class Sweep(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.args = Obj(out=Path(folder.name)/"out", workload="csa", context=1048576, offset=200000,
-                        counts=[1, 3], pool_size=4, verify_each=False, workers=2, bundle="frozen")
+                        counts=[1, 3], pool_size=4, verify_each=False, workers=2, bundle="frozen",
+                        defer_capture=False)
         self.cuda = Cuda()
-        self.made, self.checks = [], []
+        self.made, self.checks, self.captures = [], [], []
+        self.capture_limit = None
         self.fault = self.limit = self.bad_output = None
 
     def make(self, torch, name, length, seed):
@@ -111,6 +113,14 @@ class Sweep(unittest.TestCase):
 
     def capture(self, torch, stages, marked, timing):
         self.assertEqual((len(stages), marked, timing), (3, False, False))
+        if self.capture_limit == len(self.captures):
+            try:
+                raise self.cuda.OutOfMemoryError("CUDA out of memory")
+            except self.cuda.OutOfMemoryError as cause:
+                raise RuntimeError("Previous error during capture") from cause
+        self.captures.append(len(self.made))
+        if self.args.defer_capture:
+            self.cuda.allocated += 4096
         return Obj(replay=lambda: [fn() for fn in stages]), []
 
     def digest(self, *tensors):
@@ -134,6 +144,9 @@ class Sweep(unittest.TestCase):
 
     def test_prefix_order_events_and_verification(self):
         run = self.run_sweep()
+        self.assertEqual(self.captures, [1, 2, 3, 4])
+        self.assertNotIn("captures", run)
+        self.assertNotIn("defer_capture", run)
         self.assertEqual(self.made, [200713 + 97*i for i in range(4)])
         self.assertEqual(run["completed"], [1, 3])
         self.assertEqual(run["status"], "ok")
@@ -157,6 +170,76 @@ class Sweep(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.run_sweep()
 
+    def test_deferred_graphs_preserve_requests_replays_and_checks(self):
+        original = self.run_sweep()
+        original_log, original_checks = self.cuda.log, self.checks
+        self.args.out = self.args.out.with_name("deferred")
+        self.args.defer_capture = True
+        self.cuda = Cuda()
+        self.made, self.checks, self.captures = [], [], []
+        run = self.run_sweep()
+        self.assertTrue(json.loads((self.args.out / "start.json").read_bytes())["defer_capture"])
+        self.assertTrue(run["defer_capture"])
+        self.assertEqual(self.captures, [4]*4)
+        self.assertEqual(self.cuda.log, original_log)
+        self.assertEqual(self.checks, original_checks)
+        self.assertEqual(run["requests"], original["requests"])
+        self.assertEqual(run["completed"], original["completed"])
+        self.assertEqual([c["samples"] for c in run["cases"]], [c["samples"] for c in original["cases"]])
+        self.assertEqual(run["memory"][-1]["allocated_bytes"], 4*24576)
+        self.assertEqual(run["cases"][0]["peak_bytes"], 4*(24576+4096))
+        self.assertEqual([info["seed"] for info in run["captures"]], self.made)
+        for i, info in enumerate(run["captures"]):
+            self.assertEqual((info["request"], info["added_bytes"]), (i, 4096))
+            for folder in (self.args.out, self.args.out / "group"):
+                self.assertEqual(info, json.loads((folder / f"capture{i}.json").read_bytes()))
+
+    def test_deferred_capture_oom_rejects_all_prefixes(self):
+        self.args.defer_capture = True
+        self.args.counts = [1, 3, 4]
+        self.capture_limit = 2
+        run = self.run_sweep()
+        self.assertEqual(run["status"], "oom")
+        self.assertEqual(run["completed"], [])
+        self.assertEqual(run["not_run"], [1, 3])
+        self.assertFalse(run["inputs_verified"])
+        self.assertEqual((len(run["requests"]), len(run["captures"])), (4, 2))
+        failure = run["oom"]
+        self.assertEqual(failure["phase"], "capture")
+        self.assertEqual((failure["batch"], failure["request"], failure["resident_requests"]), (4, 2, 4))
+        self.assertEqual(failure["message"], "CUDA out of memory")
+        self.assertEqual(failure["capture_error"], "Previous error during capture")
+        self.assertEqual(self.cuda.log, [])
+        for folder in (self.args.out, self.args.out / "group"):
+            self.assertFalse(list(folder.glob("b*.json")))
+            self.assertEqual(failure, json.loads((folder / "oom.json").read_bytes()))
+        self.args.out = self.args.out.with_name("smaller")
+        self.args.counts, self.args.pool_size = [1, 3], 3
+        self.cuda = Cuda()
+        self.made, self.captures, self.capture_limit = [], [], None
+        self.assertEqual(self.run_sweep()["completed"], [1, 3])
+        self.assertEqual(self.captures, [3]*3)
+
+    def test_deferred_prepare_oom_never_captures(self):
+        self.args.defer_capture = True
+        self.limit = 2
+        run = self.run_sweep()
+        self.assertEqual((run["oom"]["phase"], run["oom"]["batch"]), ("prepare", 3))
+        self.assertEqual(run["not_run"], [1])
+        self.assertEqual((run["captures"], self.captures, self.cuda.log, run["completed"]), ([], [], [], []))
+
+    def test_deferred_fallback_captures_fresh_pool(self):
+        self.args.defer_capture = True
+        self.fault = 0
+        run = self.run_sweep()
+        self.assertTrue(run["fallback"] and run["verify_each"])
+        self.assertEqual(self.captures, [4]*4+[8]*4)
+        self.assertEqual(run["completed"], [1, 3])
+        for i, info in enumerate(run["captures"]):
+            name = f"capture{i}.json"
+            self.assertEqual(info, json.loads((self.args.out / "fallback" / name).read_bytes()))
+            self.assertEqual(info, json.loads((self.args.out / name).read_bytes()))
+
     def test_verify_each(self):
         self.args.workload = "ax"
         self.args.workers = 1
@@ -165,6 +248,14 @@ class Sweep(unittest.TestCase):
         self.assertEqual(self.made[0], 20261210+200000)
         self.assertTrue(run["verify_each"])
         self.assertEqual(self.checks.count(("q", "kv")), 2*(1+3))
+
+    def test_deferred_verify_each(self):
+        self.args.defer_capture = self.args.verify_each = True
+        self.args.counts = [1, 2]
+        run = self.run_sweep()
+        self.assertTrue(run["verify_each"])
+        self.assertEqual(self.captures, [4]*4)
+        self.assertEqual(self.checks.count(("q", "kv")), 2*(1+2))
 
     def test_input_change_quarantines_and_rebuilds(self):
         self.fault = 0

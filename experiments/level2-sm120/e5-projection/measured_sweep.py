@@ -156,6 +156,78 @@ def reduce_offsets(old, rows):
     return row
 
 
+def deficit(row, metric):
+    """Account for the denominator's excess time on one matched offset."""
+    key = identity(row)
+    numerator, denominator = metric.split("_over_")
+    if numerator == "serial":
+        source, arm = "V7 model", "andante_serial"
+    else:
+        require(row["native_source"] == row["native_status"] == "measured",
+                f"Unmeasured reference {key}")
+        if numerator == "best_native":
+            require(key in CASES and row["native_origin"] == "anchor"
+                    and row["best_native_source"] == "measured", f"Unavailable control {key}")
+        source, arm = "measured", row[numerator + "_arm"]
+
+    ref, total = float(row[numerator + "_us"]), float(row[denominator + "_us"])
+    ratio = float(row[metric])
+    require(0 < ref < total and 0 < ratio < 1, f"Expected a deficit {metric} {key}")
+    close(ref / total, ratio, key)
+    main, control = float(row["main_floor_us"]), float(row["dispatch_us"])
+    wait = float(row["async_main_loss_us"]) if denominator == "async" else 0.
+    core = float(row[denominator + "_core_us"])
+    exposed = core - main - wait
+    budget, delta = ref - main, total - ref
+    require(main > 0 and min(wait, control, exposed) >= 0 and float(row["conversion_us"]) == 0,
+            f"Invalid V7 service partition {key}")
+    if denominator == "async":
+        close(main + wait, row["async_main_busy_us"], key)
+    close(core + control, total, key)
+    close(exposed + wait + control - budget, delta, key)
+    if numerator == "serial":
+        # The same dispatch cost appears on both sides of S/A.
+        close(core - float(row["serial_core_us"]), delta, key)
+
+    if ref < main:
+        reason = "The reference takes less time than isolated Main alone"
+    elif denominator == "serial":
+        reason = "Serial execution exposes the full scan and handoff"
+    elif key[-1] == 1:
+        reason = "The single request exposes the full scan and handoff"
+    elif wait >= delta:
+        reason = "Main's shared-port wait covers the deficit"
+    else:
+        reason = "Scan and join time remains exposed outside Main"
+    if numerator == "serial":
+        reason += ". Both arms pay the same dispatch charge, which cancels"
+    elif control >= delta:
+        reason += ". The deficit is within the dispatch charge"
+    if numerator == "best_native":
+        reason += f". The competing policy is {arm}"
+    return dict(**{k: row[k] for k in ("profile", "length", "batch", "offset", "model_version",
+                                      "native_source", "native_origin", "native_status")},
+                metric=metric, ratio=ratio, reference=numerator, reference_source=source, arm=arm,
+                denominator=denominator, reason=reason, deficit_us=delta, ref_us=ref, total_us=total,
+                solo_main_us=main, ref_above_solo_main_us=budget, exposed_us=exposed,
+                main_wait_us=wait, control_us=control, common_control_us=control if numerator == "serial" else 0.)
+
+
+def shortfalls(rows, point):
+    """A group can have individual losses even when its Native median is missing."""
+    individual, middle = [], []
+    for metric in (*RATIOS, "best_native_over_async"):
+        available = [r for r in rows if r[metric] != ""]
+        require((len(available) == len(OFFSETS)) == (point[metric] != ""),
+                f"Inconsistent coverage for {metric}")
+        individual.extend(deficit(r, metric) for r in available if float(r[metric]) < 1)
+        if point[metric] != "" and float(point[metric]) < 1:
+            row = sorted(available, key=lambda r: (float(r[metric]), int(r["offset"])))[1]
+            close(row[metric], point[metric], identity(row))
+            middle.append(deficit(row, metric))
+    return individual, middle
+
+
 def report(frozen, supplemental, out):
     for name, sha in FROZEN.items():
         check(frozen / name, sha)
@@ -163,23 +235,33 @@ def report(frozen, supplemental, out):
     shapes = {(p, n, b) for p, n in SHAPES for b in SIZES}
     summary = keyed(frozen / "summary.csv", shapes, lambda r: (r["profile"], int(r["length"]), int(r["batch"])))
     captures = keyed(supplemental, SUPPLEMENT)
-    paired, reduced = [], []
+    paired, reduced, losses, below = [], [], [], []
     for (p, n, b), base in summary.items():
         rows = []
         for offset in OFFSETS:
             key = p, n, offset, b
             rows.append(pair(old[key], captures.get(key)))
         paired.extend(rows)
-        reduced.append(reduce_offsets(base, rows))
+        point = reduce_offsets(base, rows)
+        reduced.append(point)
+        individual, middle = shortfalls(rows, point)
+        losses.extend(individual)
+        below.extend(middle)
     out.mkdir(parents=True)
     write(out, "by-offset.csv", paired)
     write(out, "summary.csv", reduced)
+    if losses:
+        write(out, "losses.csv", losses)
+    if below:
+        write(out, "below-parity.csv", below)
     gaps = [r for r in paired if r["native_status"] != "measured"]
     if gaps:
         write(out, "gaps.csv", gaps)
     record = dict(revision=REVISION, frozen=FROZEN, supplemental_sha256=digest(supplemental),
                   offsets=Counter(r["native_status"] for r in paired),
                   sources=Counter(r["native_origin"] for r in paired),
+                  losses=Counter(r["metric"] for r in losses),
+                  below_parity=Counter(r["metric"] for r in below),
                   shapes=Counter(r["native_status"] for r in reduced))
     (out / "inputs.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
 

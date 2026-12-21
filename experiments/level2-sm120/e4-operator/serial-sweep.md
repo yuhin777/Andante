@@ -41,6 +41,25 @@ original request contract.
    later succeeds, use its direct evidence and revisit any intervening
    gap. No missing time can be inferred from an OOM.
 
+### Retry a construction OOM
+
+If temporary eager buffers compete with already captured graphs, use
+`--defer-capture` in a fresh process. Finish the same eager preparation
+and oracle checks on all private requests before capturing any graphs.
+Each request still owns its buffers and an independent Serial graph.
+The allocator may choose different addresses. The tensor layout, IDs,
+mapping, sparse kernels and stream order are unchanged. Check each
+completed graph's allocation separately. No preparation or capture
+work enters the timed event interval.
+
+A failed deferred build supplies no timed prefix. A failure while
+capturing graph i with a complete pool is evidence about that pool
+size only. Retain the failure, then use a fresh process and a smaller
+pool for any shorter unresolved prefixes. A later successful timing
+takes precedence. The reader retains each failed trial, allocation
+phase, zero-based request index and any replacement digest in
+`oom-history.csv`.
+
 ## Timing and verification
 
 Capture one graph per request with Indexer, mapping and attention.

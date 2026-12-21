@@ -88,3 +88,46 @@ and diamonds identify groups containing a held-out measurement. Incomplete
 groups break the curve. A strip at the corresponding length and B shows
 the completed fraction and reason codes O, N or U for the three gap
 types above. No historical interpolation or extrapolation fills a gap.
+
+## Explain ratios below 1×
+
+The merge also checks where an arm takes longer than its reference. It
+writes each table only when that table has at least one deficit. The
+`losses` and `below_parity` counts in `inputs.json` are grouped by metric.
+
+- `losses.csv` contains one row for each available offset and metric below
+  1×, including successful measurements in a group with a missing offset.
+- `below-parity.csv` contains one row for each reported median below 1×.
+  Sort the three offset ratios independently for each metric and take
+  the middle observation. Break ties in increasing offset order. The
+  recorded offset supplies every time in that row.
+
+The four eligible metrics are Native / Serial, Serial / Async,
+Native / Async and Best Native / Async. The last requires a measured
+four-policy anchor. Native comparisons use only measured times from the
+current merge. Neither the historical predictions nor the estimated
+policy minimum can supply a reference. Serial / Async remains defined
+when Native data are missing. In this case `reference_source` is
+`V7 model` and `native_status` still records the acquisition outcome.
+
+Both tables use the same timing ledger in microseconds. `ref_us` is the
+numerator and `total_us` is the denominator. The reported ratio uses that
+offset's times. The program checks both identities before emitting a row.
+
+```text
+total_us = solo_main_us + exposed_us + main_wait_us + control_us
+deficit_us = total_us − ref_us
+           = exposed_us + main_wait_us + control_us − ref_above_solo_main_us
+```
+
+`solo_main_us` is B times isolated Main service. `exposed_us` includes
+the scan, ID publication, join and any idle time outside Main. Serial
+has no concurrent Main penalty. Async charges its incremental shared-port
+wait in `main_wait_us`. The dispatch proxy is `control_us`. For Serial /
+Async, `common_control_us` identifies that same charge on both sides.
+It cancels exactly, so the time deficit also equals Async core time
+minus Serial core time. Do not add this field to the ledger again.
+
+Read `reason` as a diagnosis of the timing budget. For example, a wait
+large enough to cover a deficit need not be removable in isolation.
+The exact partition does not establish a hardware counterfactual.

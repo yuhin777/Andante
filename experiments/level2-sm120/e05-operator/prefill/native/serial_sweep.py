@@ -40,13 +40,18 @@ def memory(cuda):
 def request_type(prepared, capture):
     class SerialRequest(prepared.Request):
         """Keep the frozen oracle and output poisoning, capturing only the timed graph."""
-        def __init__(self, torch, name, length, seed):
+        def __init__(self, torch, name, length, seed, defer_capture=False):
             self.op = op = prepared.make_request(torch, name, length, seed)
             self.record = dict(op.record, checked_sha256=op.record["results_sha256"])
             if name == "csa":
                 self.record["validation"]["backend"] = prepared.benchmark.kernels.BACKENDS["csa"]
             if self.record["seed"] != seed or len(op.results[0]) != capture.ROWS:
                 raise ValueError("Invalid private request")
+            if not defer_capture:
+                self.capture_serial(torch)
+
+        def capture_serial(self, torch):
+            op = self.op
             self.serial, _ = capture.graph_for(torch, [op.index, op.mapping, op.attention], False, False)
 
     return SerialRequest
@@ -151,12 +156,21 @@ def measure(cuda, prepared, capture, pool, device, progress, verifier):
                 serial_us=median(s["unmarked_us"] for s in samples))
 
 
+def is_oom(cuda, exc):
+    return isinstance(exc, cuda.OutOfMemoryError) or any(x in str(exc).lower() for x in (
+        "cuda out of memory", "cuda error: out of memory", "cudaerrormemoryallocation"))
+
+
 def oom(cuda, exc, progress, resident):
-    text = str(exc)
-    if not isinstance(exc, cuda.OutOfMemoryError) and not any(x in text.lower() for x in (
-            "cuda out of memory", "cuda error: out of memory", "cudaerrormemoryallocation")):
-        raise exc
-    failure = dict(**progress, resident_requests=resident, error=type(exc).__name__, message=text)
+    cause = exc
+    # Ending an invalidated capture can raise a second exception over the allocation error.
+    while not is_oom(cuda, cause):
+        cause = cause.__cause__ or cause.__context__
+        if progress.get("phase") != "capture" or cause is None:
+            raise exc
+    failure = dict(**progress, resident_requests=resident, error=type(cause).__name__, message=str(cause))
+    if cause is not exc:
+        failure["capture_error"] = str(exc)
     try:
         failure["memory"] = memory(cuda)
     except RuntimeError as secondary:
@@ -171,6 +185,7 @@ def group(torch, prepared, capture, args, device, verifier, directory):
     request = request_type(prepared, capture)
     base = (713 if args.workload == "csa" else 20261210) + args.offset
     pool, records, stats, cases = [], [], [], []
+    captures = []
     directory.mkdir()
     failure = None
     started = perf_counter()
@@ -179,7 +194,7 @@ def group(torch, prepared, capture, args, device, verifier, directory):
         cuda.reset_peak_memory_stats()
         prior = cuda.memory_allocated()
         try:
-            req = request(torch, args.workload, args.context, base + 97*i)
+            req = request(torch, args.workload, args.context, base + 97*i, args.defer_capture)
             cuda.synchronize()
         except RuntimeError as exc:
             failure = oom(cuda, exc, dict(phase="prepare", request=i, batch=i+1), i)
@@ -196,12 +211,30 @@ def group(torch, prepared, capture, args, device, verifier, directory):
         save(directory / f"request{i}.json", dict(record=req.record, memory=info))
         print(f"Resident {len(pool)} requests", info, flush=True)
         del req
-    if failure:
+    if args.defer_capture and not failure:
+        # Every private request stays resident. Each graph still gets its own allocator pool.
+        for i, req in enumerate(pool):
+            cuda.reset_peak_memory_stats()
+            prior = cuda.memory_allocated()
+            try:
+                req.capture_serial(torch)
+                cuda.synchronize()
+            except RuntimeError as exc:
+                failure = oom(cuda, exc, dict(phase="capture", request=i, batch=len(pool)), len(pool))
+                save(directory / "oom.json", failure)
+                break
+            info = memory(cuda)
+            info.update(request=i, seed=req.record["seed"], added_bytes=info["allocated_bytes"]-prior)
+            captures.append(info)
+            save(directory / f"capture{i}.json", info)
+            print(f"Captured {i+1} graphs", info, flush=True)
+    elif failure and not args.defer_capture:
         # Release the failed constructor's traceback and scratch before timing any smaller prefixes.
         gc.collect()
         cuda.empty_cache()
     build_s = perf_counter() - started
-    if pool:
+    # Retry a failed deferred build in a fresh process with a smaller resident pool.
+    if pool and (not args.defer_capture or not failure):
         if not verifier.each:
             verifier.check(pool, True)
         for b in args.counts:
@@ -224,8 +257,11 @@ def group(torch, prepared, capture, args, device, verifier, directory):
             verifier.check(pool, True)
     completed = [case["batch"] for case in cases]
     not_run = [b for b in args.counts if b not in completed and b != (failure or {}).get("batch")]
-    return dict(completed=completed, requests=records, memory=stats, cases=cases,
-                status="oom" if failure else "ok", oom=failure, not_run=not_run, build_s=build_s)
+    result = dict(completed=completed, requests=records, memory=stats, cases=cases,
+                  status="oom" if failure else "ok", oom=failure, not_run=not_run, build_s=build_s)
+    if args.defer_capture:
+        result["captures"] = captures
+    return result
 
 
 def acquire(torch, prepared, capture, args, device, manifest, digest):
@@ -236,6 +272,8 @@ def acquire(torch, prepared, capture, args, device, manifest, digest):
                bundle=manifest, source_sha256=sha256(Path(__file__).read_bytes()).hexdigest(),
                device=device, counts=args.counts, pool_size=args.pool_size, workers=args.workers,
                verify_each=args.verify_each, fallback=False)
+    if args.defer_capture:
+        run["defer_capture"] = True
     args.out.mkdir(parents=True)
     save(args.out / "start.json", run)
     verifier = Verifier(torch.cuda, digest, args.workers, args.verify_each)
@@ -259,6 +297,8 @@ def acquire(torch, prepared, capture, args, device, manifest, digest):
         raise ValueError("Capture bundle changed during the run")
     for i, (record, info) in enumerate(zip(result["requests"], result["memory"], strict=True)):
         save(args.out / f"request{i}.json", dict(record=record, memory=info))
+    for i, info in enumerate(result.get("captures", [])):
+        save(args.out / f"capture{i}.json", info)
     for case in result["cases"]:
         case["inputs_verified"] = True
         save(args.out / f"b{case['batch']}.json", case)
@@ -282,6 +322,8 @@ def main():
     parser.add_argument("--batches", type=int, nargs="+", default=SIZES)
     parser.add_argument("--skip", type=int, nargs="+", default=())
     parser.add_argument("--pool-size", type=int, choices=SIZES, help="Resident requests, default max selected B")
+    parser.add_argument("--defer-capture", action="store_true",
+                        help="Prepare all private requests before capturing their independent graphs")
     parser.add_argument("--verify-each", action="store_true", help="Check inputs per prefix instead of per group")
     parser.add_argument("--workers", type=int, choices=range(1, 7), default=4, help="Read-only digest workers")
     args = parser.parse_args()

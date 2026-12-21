@@ -51,12 +51,15 @@ class PrefixTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def fragment(self, fallback=False, grouped=True):
+    def fragment(self, fallback=False, grouped=True, deferred=False):
         root = self.root
         driver = audit.GROUP_DRIVER if grouped else audit.CAPACITY_DRIVER
         start = dict(schema="sm120.native_serial.v1", boundary="prepared_sparse", tier="confirm",
                      rows=1024, counts=[2], bundle=audit.BUNDLE, device=self.reference["device"],
                      workload=self.key[0], context=self.key[1], seed_offset=self.key[2], source_sha256=driver)
+        if deferred:
+            driver = audit.DEFERRED_DRIVER
+            start.update(defer_capture=True, source_sha256=driver)
         record = case()
         accepted = root
         if grouped:
@@ -82,6 +85,13 @@ class PrefixTest(unittest.TestCase):
             run["memory"].append(info)
             for parent in {accepted, root}:
                 save(parent/f"request{i}.json", dict(record=req, memory=info))
+        if deferred:
+            run["captures"] = []
+            for i, req in enumerate(run["requests"]):
+                capture = dict(memory(), request=i, seed=req["seed"], added_bytes=10)
+                run["captures"].append(capture)
+                save(root/f"capture{i}.json", capture)
+                save(accepted/f"capture{i}.json", capture)
         save(root/"b2.json", record)
         save(root/"run.json", run)
         return lambda: audit.verify_fragment(root, self.key, self.reference, audit.BUNDLE, driver, {})
@@ -121,10 +131,62 @@ class PrefixTest(unittest.TestCase):
         line = "mistral 131072 200000 --pool-size 16 --workers 4 --batches 2 3 5 6\n"
         path = self.root/"matrix.txt"
         path.write_text(line)
-        self.assertEqual(audit.plan(path), {self.key: ([2, 3, 5, 6], 16, 4, False)})
+        self.assertEqual(audit.plan(path), {self.key: ([2, 3, 5, 6], 16, 4, False, False)})
+        path.write_text(line.rstrip()+" --defer-capture")
+        self.assertEqual(audit.plan(path)[self.key][-1], True)
         path.write_text(line+line)
         with self.assertRaisesRegex(ValueError, "Unexpected command"):
             audit.plan(path)
+
+    def test_deferred_capture_integrity(self):
+        verify = self.fragment(deferred=True)
+        self.assertEqual(verify()[1], {2: 11})
+        source = self.root/"group/capture1.json"
+        save(source, dict(audit.read(source), seed=999))
+        with self.assertRaisesRegex(ValueError, "Invalid graph allocation"):
+            verify()
+        (self.root/"capture1.json").unlink()
+        with self.assertRaisesRegex(ValueError, "Missing or unexpected capture"):
+            verify()
+
+    def test_deferred_capture_oom_names_full_pool(self):
+        failure = dict(phase="capture", request=3, batch=16, resident_requests=16,
+                       error="OutOfMemoryError", message="CUDA out of memory")
+        log = dict(counts=[2, 3, 16], completed=[], cases=[], requests=[None]*16, status="oom",
+                   pool_size=16, defer_capture=True, oom=failure, not_run=[2, 3])
+        self.assertEqual(audit.outcome(log), 16)
+        with self.assertRaisesRegex(ValueError, "full-pool"):
+            audit.outcome(dict(log, oom=dict(failure, batch=4), not_run=[2, 3, 16]))
+        failure.update(phase="prepare", request=14, batch=15, resident_requests=14)
+        log.update(requests=[None]*14, not_run=[2, 3, 16])
+        self.assertEqual(audit.outcome(log), 15)
+        self.assertEqual(audit.classify(14, {}, [(15, "prepare", self.root)], 8)[0], "missing")
+
+    def test_recovered_measurement_retains_failure(self):
+        first = self.root/"fetch-capacity"/"run.json"
+        second = self.root/"fetch-fill-recheck"/"run.json"
+        first.parent.mkdir()
+        second.parent.mkdir()
+        failure = dict(phase="prepare", request=15, batch=16, resident_requests=15)
+        initial = dict(oom=failure, counts=[16])
+        save(first, initial)
+        save(second, {"defer_capture": True})
+        save(second.with_name("b16.json"), {"serial_us": 256})
+        runs = [(self.key, first, initial, {}, 16), (self.key, second, {}, {16: 256}, None)]
+        history = []
+        with patch.object(audit, "fragments", return_value=runs), patch.object(audit, "KEYS", [self.key]), \
+                patch.object(audit, "controls", return_value=[]), \
+                patch.object(audit, "anchors", return_value={self.key: (None, sha(7))}):
+            rows, _ = audit.collect(self.root, history)
+            self.assertEqual(rows[-1]["status"], "measured")
+            self.assertEqual(rows[-1]["native_serial_us"], 256)
+            self.assertEqual(len(history), 1)
+            self.assertTrue(history[0]["recovered"])
+            self.assertEqual(history[0]["sha256"], audit.digest(first))
+            self.assertEqual(history[0]["timing_sha256"], rows[-1]["native_sha256"])
+            runs.append(runs[-1])
+            with self.assertRaisesRegex(ValueError, "Two eligible"):
+                audit.collect(self.root)
 
     def test_isolated_capacity(self):
         verify = self.fragment(grouped=False)

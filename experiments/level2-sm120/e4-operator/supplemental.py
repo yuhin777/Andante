@@ -5,7 +5,8 @@ From experiments/level2-sm120, run
 
 ARCHIVE is the main checkout's experiments/level2-sm120 directory. Only
 fetch-capacity and fetch-fill* are eligible new measurements. Diagnostic
-timing trials and provisional group data never supply a timing. Use
+timing trials and provisional group data never supply a timing. The optional
+oom-history.csv preserves every observed failure even after a successful retry. Use
 --partial to enumerate remaining work before the final acquisition.
 """
 
@@ -31,6 +32,7 @@ HOLD_RECEIPT = "6bfefde046f1712a420086f768feb6c9112f49b1edc8ca06fc4a755b426b9255
 HOLD_DRIVER = "05919aaad12fcd189fa87c826979582732c0c1d257a7960721122230c7caed4f"
 CAPACITY_DRIVER = "c3d02f3745f00c4e4abe7335312e9ef215b97d840c6cbeb7ddbc3199dbe8e621"
 GROUP_DRIVER = "aa7555f2843281e6518a48c9d505688d96492139374ae5a36ce08825ec741ed7"
+DEFERRED_DRIVER = "5f68bc8ae11361fabfd25b8262b8fb0b6aeadf130dff4e5d07455faa032ccc43"
 SIZES = range(1, 17)
 
 
@@ -70,8 +72,8 @@ def acquisition(root, held=False):
     if held:
         require(driver == HOLD_DRIVER and bundle == BUNDLE, "Wrong holdout driver")
     else:
-        expected = CAPACITY_DRIVER if root.name == "fetch-capacity" else GROUP_DRIVER
-        require(driver == expected, f"Unknown driver {root}")
+        expected = (CAPACITY_DRIVER,) if root.name == "fetch-capacity" else (GROUP_DRIVER, DEFERRED_DRIVER)
+        require(driver in expected, f"Unknown driver {root}")
     # Check individual source files against the original immutable manifest.
     stage = root.parent / root.name.removeprefix("fetch-")
     check(stage / ("validate_curve.py" if held else "serial_sweep.py"), driver)
@@ -185,7 +187,18 @@ def outcome(log):
                  for term in ("cuda out of memory", "cuda error: out of memory", "cudaerrormemoryallocation"))),
             "Missing direct CUDA OOM evidence")
     batch = failure["batch"]
-    require(type(batch) is int and batch in SIZES and done == [b for b in counts if b < batch]
+    require(type(batch) is int and batch in SIZES, "Invalid OOM size")
+    if log.get("defer_capture") and failure["phase"] in ("prepare", "capture"):
+        require(not done and log["not_run"] == [b for b in counts if b != batch],
+                "Deferred pool failed before measurement")
+        if failure["phase"] == "capture":
+            require(size == batch == log["pool_size"] and type(failure["request"]) is int
+                    and 0 <= failure["request"] < size, "Invalid full-pool capture OOM")
+            return batch
+        require(failure["request"] == size and batch == size+1 <= log["pool_size"],
+                "Wrong deferred preparation frontier")
+        return batch
+    require(done == [b for b in counts if b < batch]
             and log["not_run"] == [b for b in counts if b > batch], "Wrong OOM completion frontier")
     if failure["phase"] == "prepare":
         require(failure["request"] == size < batch and (batch == size+1 or batch in counts),
@@ -194,6 +207,29 @@ def outcome(log):
     require(failure["phase"] in ("precheck", "warmup", "measure", "postcheck")
             and failure["request"] is None and batch in counts and batch <= size, "Wrong OOM phase")
     return batch
+
+
+def check_captures(folder, start, log, driver):
+    """Only a complete pool may supply timed prefixes after deferred capture."""
+    defer = log.get("defer_capture", False)
+    require(type(defer) is bool and start.get("defer_capture", False) is defer
+            and (not defer or driver == DEFERRED_DRIVER), f"Invalid deferred mode {folder}")
+    captures = log.get("captures", [])
+    count = len(log["requests"]) if defer else 0
+    failure = log["oom"] or {}
+    if defer and failure.get("phase") == "prepare":
+        count = 0
+    elif defer and failure.get("phase") == "capture":
+        count = failure["request"]
+    require(len(captures) == count and {p.name for p in folder.glob("capture*.json")} ==
+            {f"capture{i}.json" for i in range(count)}, f"Missing or unexpected capture evidence {folder}")
+    accepted = folder / ("fallback" if log.get("fallback") else "group")
+    for i, info in enumerate(captures):
+        memory(info)
+        name = f"capture{i}.json"
+        require(info["request"] == i and info["seed"] == log["requests"][i]["seed"]
+                and type(info["added_bytes"]) is int and info["added_bytes"] >= 0
+                and read(folder / name) == info == read(accepted / name), f"Invalid graph allocation {i}")
 
 
 def verify_fragment(folder, key, ref, bundle, driver, seen):
@@ -208,6 +244,7 @@ def verify_fragment(folder, key, ref, bundle, driver, seen):
     failed = outcome(log)
     grouped = driver != CAPACITY_DRIVER
     start = read(folder / "start.json")
+    check_captures(folder, start, log, driver)
     common = ("schema", "tier", "boundary", "workload", "context", "seed_offset", "rows",
               "bundle", "source_sha256", "device", "counts")
     require(all(start[k] == log[k] for k in common), f"Different acquisition plan {folder}")
@@ -287,6 +324,7 @@ def plan(path):
     cli.add_argument("--workers", type=int, default=4)
     cli.add_argument("--pool-size", type=int)
     cli.add_argument("--verify-each", action="store_true")
+    cli.add_argument("--defer-capture", action="store_true")
     groups = {}
     for line in path.read_text().splitlines():
         p, n, off, *options = line.split()
@@ -295,7 +333,7 @@ def plan(path):
         counts = sorted(set(args.batches) - set(args.skip))
         require(key in KEYS and key not in groups and counts and set(counts) <= set(SIZES)
                 and len(set(args.batches)) == len(args.batches), f"Unexpected command {line}")
-        groups[key] = counts, args.pool_size or max(counts), args.workers, args.verify_each
+        groups[key] = counts, args.pool_size or max(counts), args.workers, args.verify_each, args.defer_capture
     return groups
 
 
@@ -314,10 +352,11 @@ def fragments(archive, refs, seen):
             require(key in refs and key not in HELD, f"Ineligible or repeated holdout {key}")
             ref, _ = refs[key]
             log, values, failed = verify_fragment(raw.parent, key, ref, bundle, driver, seen)
-            counts, size, workers, verify_each = expected.pop(key)
+            counts, size, workers, verify_each, deferred = expected.pop(key)
             require(log["counts"] == counts and set(counts).isdisjoint({1, BATCHES[key[1]]}),
                     f"Different prefix plan or repeated anchor {key}")
-            if driver == GROUP_DRIVER:
+            require(log.get("defer_capture", False) is deferred, f"Different capture schedule {key}")
+            if driver != CAPACITY_DRIVER:
                 require(log["pool_size"] == size and log["workers"] == workers
                         and verify_each is (log["verify_each"] and not log["fallback"]),
                         f"Different group settings {key}")
@@ -333,15 +372,15 @@ def classify(b, successes, failures, anchor):
         time, case, raw = successes[b]
         return "measured", time, case, raw, ""
     for direct in (True, False):
-        for size, phase, path in sorted(failures, reverse=True):
+        for size, phase, path in reversed(failures):
             if direct and b == size:
                 return "oom", "", path, path, f"Observed CUDA OOM during {phase} at prefix {size}"
-            if not direct and max([anchor, *successes]) < size < b and phase == "prepare":
-                return "not_run", "", path, path, f"Inferred from preparation OOM at smaller prefix {size}"
+            if not direct and max([anchor, *successes]) < size < b and phase in ("prepare", "capture"):
+                return "not_run", "", path, path, f"Inferred from {phase} OOM at smaller pool size {size}"
     return "missing", "", None, None, "No eligible timing or capacity evidence"
 
 
-def collect(archive):
+def collect(archive, history=None):
     refs = anchors(archive)
     seen, successes, failures = {}, defaultdict(dict), defaultdict(list)
     for (p, n, off, b), entry in controls(archive, refs, seen):
@@ -363,6 +402,21 @@ def collect(archive):
         p, n, off = key
         source = "heldout" if key in HELD else "supplemental"
         groups = defaultdict(list)
+        if history is not None:
+            for size, phase, raw in failures[key]:
+                log = read(raw)
+                failure = log["oom"]
+                if phase != failure["phase"]:
+                    failure = failure["prepare_oom"]
+                retry = successes[key].get(size)
+                history.append(dict(profile=p, length=n, offset=off, failed_prefix=size, phase=phase,
+                                    request_index=failure["request"], resident_requests=failure["resident_requests"],
+                                    planned=" ".join(map(str, log["counts"])),
+                                    defer_capture=log.get("defer_capture", False),
+                                    raw=str(raw.relative_to(archive)), sha256=digest(raw),
+                                    recovered=bool(retry),
+                                    timing_raw=str(retry[1].relative_to(archive)) if retry else "",
+                                    timing_sha256=digest(retry[1]) if retry else ""))
         for b in SIZES:
             if b in (1, BATCHES[n]):
                 continue
@@ -384,12 +438,15 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--partial", action="store_true", help="Report cases still missing during collection")
     args = parser.parse_args()
-    rows, coverage = collect(args.archive)
+    history = []
+    rows, coverage = collect(args.archive, history)
     missing = sum(r["status"] == "missing" for r in rows)
     require(args.partial or not missing, f"{missing} cases still need evidence. Use --partial for the work list")
     args.output.mkdir(parents=True)
     write(args.output, "supplemental.csv", rows)
     write(args.output, "coverage.csv", coverage)
+    if history:
+        write(args.output, "oom-history.csv", history)
 
 
 if __name__ == "__main__":

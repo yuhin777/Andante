@@ -1,5 +1,6 @@
 """CPU regression tests for replacing only non-anchor Serial times."""
 
+import csv
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ def frozen(k):
     p, n, o, b = k
     anchor = k in m.CASES
     serial = 4. if b == 1 else 8.
+    wait = 0. if b == 1 else .25
     kind = "measured" if anchor else "interpolated" if b < m.BATCHES[n] else "extrapolated"
     return dict(profile=p, length=n, offset=o, batch=b, scenario="nominal",
                 model_version="V7", async_source="V7 model", model=m.MODELS[p],
@@ -20,6 +22,8 @@ def frozen(k):
                 native_status=kind, native_arm="serial", native_board="gpu", service_board="gpu",
                 native_sha256="a" * 64, native_b1_us=6., native_target_us=6.,
                 native_us=6., serial_us=serial, async_us=4., native_over_serial=6 / serial,
+                dispatch_us=.2, conversion_us=0., main_floor_us=2., async_main_loss_us=wait,
+                async_main_busy_us=2. + wait, serial_core_us=serial - .2, async_core_us=3.8,
                 serial_over_async=serial / 4, native_over_async=1.5,
                 best_native_source="measured" if anchor else "estimated policy envelope",
                 best_native_arm="pipeline", best_native_us=5., best_native_over_async=1.25,
@@ -112,6 +116,65 @@ class MeasuredSweep(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.reduce_offsets(base, [rows[0], rows[1], rows[1]])
 
+    def test_deficits_follow_each_median_offset(self):
+        rows = []
+        for offset, t, elapsed in zip(m.OFFSETS, (3., 5., 4.), (6., 7., 5.), strict=True):
+            key = ("ax", 131072, offset, 5)
+            old = dict(frozen(key), async_us=elapsed, async_core_us=elapsed - .2,
+                       serial_over_async=8 / elapsed)
+            rows.append(m.pair(old, dict(capture(key), native_serial_us=t)))
+        base = dict(rolled(frozen(self.key)), async_median_us=6., serial_over_async=8 / 6)
+        losses, below = m.shortfalls(rows, m.reduce_offsets(base, rows))
+        self.assertEqual(len(losses), 6)
+        self.assertEqual([(r["metric"], r["offset"], r["ref_us"]) for r in below],
+                         [("native_over_serial", 400000, 4.), ("native_over_async", 300000, 5.)])
+        for r in losses + below:
+            self.assertEqual(r["reference_source"], "measured")
+            self.assertAlmostEqual(r["ref_us"] / r["total_us"], r["ratio"])
+            self.assertAlmostEqual(r["total_us"] - r["ref_us"], r["deficit_us"])
+            self.assertAlmostEqual(r["solo_main_us"] + r["exposed_us"] + r["main_wait_us"]
+                                   + r["control_us"], r["total_us"])
+            self.assertAlmostEqual(r["exposed_us"] + r["main_wait_us"] + r["control_us"]
+                                   - r["ref_above_solo_main_us"], r["deficit_us"])
+
+    def test_missing_offset_and_shared_control(self):
+        rows = []
+        for off in m.OFFSETS:
+            k = ("ax", 131072, off, 5)
+            old = dict(frozen(k), async_us=8.125, async_core_us=7.925, serial_over_async=8 / 8.125)
+            data = capture(k, "oom") if off == 300000 else dict(capture(k), native_serial_us=6.)
+            rows.append(m.pair(old, data))
+        base = dict(rolled(old), async_median_us=8.125)
+        losses, below = m.shortfalls(rows, m.reduce_offsets(base, rows))
+        self.assertEqual(len(losses), 7)
+        self.assertEqual([r["metric"] for r in below], ["serial_over_async"])
+        self.assertEqual(below[0]["offset"], 300000)
+        self.assertEqual(below[0]["reference_source"], "V7 model")
+        self.assertEqual(below[0]["native_source"], "unavailable")
+        self.assertEqual(below[0]["common_control_us"], .2)
+        self.assertAlmostEqual(below[0]["deficit_us"], .125)
+        self.assertIn("cancels", below[0]["reason"])
+        self.assertNotIn("within the dispatch", below[0]["reason"])
+        self.assertFalse(any(r["reference"] != "serial" and r["offset"] == 300000 for r in losses))
+
+    def test_anchor_best_and_invalid_charges(self):
+        rows = []
+        for o in m.OFFSETS:
+            old = dict(frozen(("ax", 131072, o, 1)), best_native_us=3.9, native_pipeline_us=3.9,
+                       best_native_over_async=3.9/4, native_pipeline_over_async=3.9/4)
+            rows.append(m.pair(old, None))
+        losses, below = m.shortfalls(rows, m.reduce_offsets(rolled(old), rows))
+        self.assertEqual(len(losses), 3)
+        self.assertEqual(len(below), 1)
+        self.assertEqual(below[0]["arm"], "pipeline")
+        self.assertEqual(below[0]["metric"], "best_native_over_async")
+        self.assertIn("within the dispatch", below[0]["reason"])
+        for change in (dict(dispatch_us=3.), dict(async_main_busy_us=1.),
+                       dict(native_source="interpolated"), dict(best_native_source="estimated policy envelope"),
+                       dict(native_origin="supplemental"), dict(conversion_us=1.)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                m.deficit(dict(rows[0], **change), "best_native_over_async")
+
     def test_empty_or_duplicate_input(self):
         with TemporaryDirectory() as root:
             p = Path(root)
@@ -137,6 +200,12 @@ class MeasuredSweep(unittest.TestCase):
             data = m.keyed(p / "out/by-offset.csv", m.GRID)
             self.assertEqual(sum(x["native_origin"] == "anchor" for x in data.values()), 168)
             self.assertEqual(len(m.keyed(p / "out/gaps.csv", {self.key})), 1)
+            for name, count in (("losses.csv", 84), ("below-parity.csv", 28)):
+                with (p / "out" / name).open(newline="") as f:
+                    records = list(csv.DictReader(f))
+                self.assertEqual(len(records), count)
+                self.assertTrue(all(r["metric"] == "native_over_serial" and r["native_origin"] == "anchor"
+                                    for r in records))
 
 
 if __name__ == "__main__":
