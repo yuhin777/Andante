@@ -134,3 +134,79 @@ restores the four-length source at `9ac480b`. Use `b34b9d8` for the
 earlier steady-state and v5 policy scripts. The v5 study pins its
 simulator at `440cbdd`. Keep replenished throughput windows and
 full-operator deployment sensitivity separate from prepared-input ratios.
+
+## Batch-size sweep
+
+Use the [nominal E5 sweep](sweep.py) to plot prepared-input speedup
+as local batch size varies. Keep the original E5 comparison intact.
+For each of seven profiles, replay 1,024 causal rows per request at
+128 Ki, 256 Ki, 512 Ki and 1 Mi, with every integer B from 1 to 16.
+The numerator is **request-serial Native**. The denominator is always
+the **modeled Andante Async** batch duration.
+
+### Two measured Native batch sizes
+
+Use `e07-design-space/results/20261221-request-serial/e5/by-offset.csv`
+with its matched E4 records. Recheck all input identities and the
+single-stream selections. Each offset uses the RTX 5090 median at B=1
+and at B=T, where T=4 at 128 Ki and T=8 elsewhere. Return these two
+observations unchanged. For the remaining B use
+
+```text
+N(B) = N(1) + (B - 1) × (N(T) - N(1)) / (T - 1)
+```
+
+The schedule repeats one full graph per request. Estimate the cost of
+each additional request from the measured difference within that offset.
+The line interpolates for 1 < B < T and extrapolates for B > T. The
+intercept at zero has no physical interpretation. This model cannot
+establish the size of cache, capacity or launch effects at unmeasured
+loads. B=16 is extrapolated for every profile and length. Avoid treating
+a crossing near 1× as a measured threshold.
+
+### Replay and aggregation
+
+Stage the same V6 source, prepared services, continuous-issue traces,
+and four-policy reference used by E5. The [sweep driver](../e07-design-space/sram-cim/prepared_batch.py)
+expands only the batch loop and selects nominal traffic. The replay
+starts each batch from an empty execution window after all Preparation.
+It reuses an existing representative trace and calibrated Main service
+for each request. Retain ID joins and visibility, conversion, dispatch,
+contention, fill, and the final drain. The hardware resources and clock
+remain fixed. Additional requests can affect the timing of earlier work,
+so always simulate each B independently. The replay also checks Andante
+Serial against B times its single-request model cost.
+
+For each offset compute N(B) divided by that offset's Async time. Plot
+the median of three paired ratios. Do not divide separately reduced
+times. Report each model and length separately, keeping points below
+1×. The interval from `ratio_min` to `ratio_max` is the spread across
+offsets. It does not measure extrapolation uncertainty.
+
+### Reproduce the sweep
+
+Use Python 3.11.4+ and a C++17 toolchain for replay. Use a Python
+environment with Matplotlib for the charts. From the repository root,
+set `MAIN` to the local archive checkout and `RUN` to a fresh path.
+
+```bash
+set -euo pipefail
+e5=experiments/level2-sm120/e5-projection
+archive="${MAIN:?Set MAIN}/experiments/level2-sm120"
+dir="${RUN:?Set RUN}"
+python3 -B "$e5/test_sweep.py" -v
+python3 -B "$e5/sweep.py" stage "$archive" "$dir"
+python3 -B "$dir/sweep.py" run "$dir" --jobs 2
+python3 -B "$e5/sweep.py" report "$dir" "$dir/study" "$dir/verified"
+cmp "$dir/sweep/by-offset.csv" "$dir/verified/by-offset.csv"
+cmp "$dir/sweep/summary.csv" "$dir/verified/summary.csv"
+python3 -B "$e5/plot_sweep.py" "$dir/verified/summary.csv" "$dir/figures"
+```
+
+To execute remotely, copy the staged directory to the reserved CPU
+host, run its `sweep.py run` there and return `study` and `sweep`
+before the local check. The report verifies the original E5 anchors
+and the complete nominal timeline. Expect 1,344 paired rows and 448
+summary rows, with 56 measured, 140 interpolated and 252 extrapolated
+Native numerators. Keep all outputs local. The [renderer](plot_sweep.py)
+creates seven individual PDF, SVG and PNG figures and one seven-page PDF.
