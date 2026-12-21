@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-    SW["All inputs and KV ready"] -->|"Convert packed index layout"| C["Canonical queries and key suffix"]
+    SW["All inputs and KV ready"] -->|"Direct packing or charged conversion"| C["Canonical queries and key suffix"]
     C -->|"Program once"| Q["32 KiB Q SRAM-CIM"]
     C --> K["Contiguous index keys"]
     K --> DMA["Four direct-fill slots"]
@@ -68,7 +68,7 @@ The design targets prepared cached prefill with contiguous index history. Paged 
 - [Programming model](programming-model.md) covers the descriptor and visibility.
 - [Evaluation](sram-cim-ppa.md) defines the ideal interval and physical controls.
 
-The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
+The [V7 grid model](grid-service.md) for the [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/grid_batch.py)
 uses `CONTINUOUS_PROFILES` with eight logical half groups in four banks and [these service assumptions](datapath.md#continuous-issue-model).
 Compare finite times across Native, Andante Serial and Andante Async at
 the [prepared input boundary](sram-cim-ppa.md#prepared-sparse-batch).

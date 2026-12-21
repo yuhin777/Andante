@@ -7,6 +7,22 @@ make -C sm120/model/runtime -j2 test
 sm120/model/runtime/build/sm120-engine prefill < request.txt
 ```
 
+## Prepared grid v7
+
+Use the v6 header with version 7, no preparation, a finite batch and
+the entire measured Mapping + Attention interval in cycles as consumer
+service. Append the ID bytes per tile, final acknowledgement cycles and
+arbitration selector (0 for dominant share, 1 for scan first, 2 for Main
+first). The tile fields are body, publication, scan **read** bytes and
+the tile's accounting share of grid L2 bytes. External fractions apply
+to scan reads and the whole grid. Writers are scheduled explicitly.
+
+See the [port and time accounting](../../../doc/sm120/grid-service.md),
+[driver](../../../experiments/level2-sm120/e07-design-space/sram-cim/grid_batch.py)
+and [tests](../../test/test_grid.py). All returned times are core-relative.
+The driver adds the measured batch control proxy. Use the earlier
+versions only to reproduce their respective service assumptions.
+
 ## Finite batch v6
 
 Use version 6 in the header below and set `warm = 0`, `epochs = 1`.
