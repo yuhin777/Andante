@@ -12,6 +12,7 @@ import batched_report as audit
 CAMPAIGN = PREPARED.with_name("20261221-native-batched")
 FETCH = Path("fetch-matrixa/artifacts")
 BUNDLE = "9ee3d14566be5f5c7b8b86696d3586a0ebf8535a7aa4eafc9c9ee094f0c2db4d"
+RECORDS_SHA = "8b75ae00e8af48839957705f70b775dd57d1daa430557728326158a69db96f79"
 TIMES = ("native_us", "native_serial_us", "native_pipeline_us", "native_barrier_us",
          "native_batched_us", "best_native_us", "prior_native_serial_us",
          "prior_native_pipeline_us", "prior_native_us")
@@ -45,6 +46,13 @@ def pair(key, row, prior):
         trace_sha256=prior["trace_sha256"])
 
 
+def check_observations(signed):
+    """Bind the complete timing campaign independently of the transport receipt."""
+    lines = "".join(f"{signed[k]}  {k}\n" for k in sorted(signed))
+    require(len(signed) == len(KEYS) and audit.digest(lines.encode()) == RECORDS_SHA,
+            "Four-arm observations differ from the archived campaign")
+
+
 def matched(archive, directory):
     root = archive / CAMPAIGN
     manifest = root / "frozen/manifest.json"
@@ -53,10 +61,14 @@ def matched(archive, directory):
         check(manifest.parent / name, sha)
     receipt = json.loads((root / FETCH.parent / "artifact-manifest.json").read_bytes())
     require(receipt["status"] == "verified", "Unverified four-arm acquisition")
+    signed = {}
     for p, n, off in KEYS:
         for filename in ("b1.json", f"b{BATCHES[n]}.json", "run.json"):
             rel = f"confirmed/{off}/{n}/{p}/{filename}"
             check(root / FETCH / rel, receipt["files"][rel]["sha256"])
+            if filename == "run.json":
+                signed[rel] = receipt["files"][rel]["sha256"]
+    check_observations(signed)
     previous = measurements(archive)
     audit.report(root / FETCH / "confirmed", archive / PREPARED / "confirmed", directory)
     current = records(directory / "by-offset.csv")

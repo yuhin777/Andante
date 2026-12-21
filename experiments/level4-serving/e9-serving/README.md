@@ -85,6 +85,17 @@ Multi-request points exist at 128 Ki B=4 and 256 Ki B=8. Keep
 from in-range matching families. H200 index timing beyond the calibration
 range is extrapolated even for supported 256 Ki contexts.
 
+### Fixed-factor control
+
+[The separate fixed-factor runner](https://github.com/yuhin777/Andante/pull/97)
+can rerun full event simulations for selected factors. It scales the
+eligible index and MLA work, including MLA that reuses selected IDs.
+The prepared-input comparison above changes fresh pairs only. It reads
+the original event archive and its fixed sweep, which includes both
+event records and stage projections. Only event rows enter the clock
+audit. Retain the original source manifests and keep new runner outputs
+in separate directories.
+
 ## Historical prefill sensitivity
 
 Estimate how faster sparse attention in prefill changes time to first

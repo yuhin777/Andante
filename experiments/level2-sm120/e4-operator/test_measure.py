@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from matched import BUNDLE, pair
+from matched import BUNDLE, check_observations, pair
 from measure import ARMS, ENVIRONMENT, IDENTITY, MARKS, PAIRS, check_inputs, conversion, summarize
 
 
@@ -22,6 +22,10 @@ class PreparedTest(unittest.TestCase):
                 samples.append(x)
         return dict(batch=batch, finite_rows=batch * 1024, pairs=PAIRS, samples=samples,
                     verified=True, inputs_verified=True)
+
+    def test_reject_replaced_campaign(self):
+        with self.assertRaisesRegex(ValueError, "Four-arm observations"):
+            check_observations({f"confirmed/{i}/run.json": "0" * 64 for i in range(84)})
 
     def test_unmarked_medians(self):
         for b in (1, 4, 8):

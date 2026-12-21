@@ -47,7 +47,10 @@ two archives under `e05-operator/results/`.
   `fetch-matrixa/artifacts/confirmed`, the fetch receipt and the pinned
   `frozen` bundle. The [four-arm audit](../e05-operator/prefill/native/batched_report.py)
   checks the sample order, kernel launch multiplicities, score bits and
-  private request identities at B=1 and the target B.
+  private request identities at B=1 and the target B. The reader also
+  pins the digest of all 84 confirmed run records independently of
+  the transfer receipt. A fresh measurement needs its own run ID and
+  a separately reviewed digest before it can replace this reference.
 - `20261221-prepared-batch` supplies the earlier [two-arm measurements](../e05-operator/prefill/native/prepared.md)
   under `confirmed`, their pinned `ready/bundle` and the B=1 Main and adapter
   timings used by the frozen Andante model. The [original checks](measure.py)
