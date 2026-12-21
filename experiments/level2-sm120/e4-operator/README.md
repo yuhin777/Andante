@@ -8,7 +8,13 @@ request has 1,024 causal rows, its own history and all heads under the
 requests at 128 Ki and eight at the longer contexts. B=1 uses the first
 request of the same batch as a control.
 
-## Timing
+The [four-schedule comparison](../e05-operator/prefill/native/batched.md)
+separately tests a phase barrier and segmented, cross-request kernels while
+remeasuring both original schedules. Its reader checks all four physical
+launch profiles. The following two-schedule protocol remains the pinned
+reference for the original E5 projections.
+
+## Timing of the original pair
 
 Prepare every input and populate each KV cache before the first CUDA
 event. Exclude input projections, normalization, RoPE, compression,
