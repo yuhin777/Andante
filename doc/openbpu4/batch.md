@@ -22,11 +22,22 @@ final host readback in a separate transfer-inclusive interval.
 
 ## Three schedules, two implementations
 
-| Schedule | Execution |
-| --- | --- |
-| Native | For each request, score and select in software with the original tensor paths, then run the common Main kernel. |
-| Andante Serial | For each request, launch the Indexer, wait for completion, launch Main and wait again. |
-| Andante Async | Fill with the first scan. Mix Main of the previous request with the next independent scan. Drain with the last Main. |
+Let I be indexing through Top-K and A be Main, including mapping, gather
+and attention. **Native and Andante Serial both finish one request before
+starting the next** (`I1 A1 I2 A2 …`). This order applies across requests.
+Within a request both cores, helper warps, tensor operations and memory
+transfers can work in parallel. Each Native core fences its local lists
+before Main. The R-B kernel selects both rows assigned to a core before
+starting its first Main. Other kernels can process one row at a time.
+Neither requires a global launch boundary between selection and Main.
+
+| Schedule | Execution | Launches for B requests |
+| --- | --- | ---: |
+| Native | One Baseline launch per request. Score on the original tensor paths, select in software and pass local IDs to the common Main. | B |
+| Andante Serial | Launch the dedicated Indexer, wait for global completion, then launch Main and wait again. | 2B |
+| Andante Async | Scan the first request. Pair each Main with the next request's independent scan. Drain with the last Main. | B+1 |
+
+For two requests the Async schedule runs as follows.
 
 ```mermaid
 flowchart LR
@@ -44,9 +55,8 @@ flowchart LR
   C --> E[Final write responses and status]
 ```
 
-One request executes scan then Main in both Andante schedules. For a
-batch of B independent requests, Serial takes 2B launches and Async takes
-B+1. Neither can dispatch a fresh CTA while the current pair holds SMEM,
+Both Andante schedules reduce to scan then Main for a single request.
+Neither can dispatch a fresh CTA while the current pair holds SMEM,
 TMEM, SIMT state and a shared instruction image. The two-core join waits
 for all expected submissions, local work, cache queues and accepted AXI
 responses. It publishes one success or failure. A failed launch authorizes
@@ -74,6 +84,21 @@ identical final DDR contents across both Andante schedules.
 | Andante Serial / Andante Async | Scheduling effect on the same hardware, including fewer launches and contention. |
 | Native / Andante Async | Overall Prepared-input Sparse Attention Batch Speedup. |
 
-The first two ratios multiply to the third for the same batch. Keep
-first completion and interior throughput as diagnostics. Complete-operator
-time includes additional stages and answers a separate question.
+The first two ratios multiply to the third for the same batch. E6 and E8
+cover all three schedules. E7 prices only Native and Andante Async.
+
+Report **Fastest Native / Andante Async** separately. Take the shortest
+verified Native batch time for the same work, implementation revision,
+platform, service and timing boundary. Each current OpenBPU4 comparison
+includes one eligible Native schedule, so this ratio equals the primary
+Native / Andante Async ratio. That equality describes the available
+controls and does not establish a global optimum.
+
+The [24 Ki CSA controls](../../experiments/level3-rtl/e12-kernel-performance/diagnostics.md#native-controls-for-24-ki-csa)
+vary score placement and histogram code within the same request order.
+The [stream kernels](../../experiments/level3-rtl/e12-kernel-performance/stream/README.md#physical-and-software-controls)
+also support alternative key reuse. Native Pipeline, Native Barrier and
+Native Batched are supplementary SM120 schedules only. Keep earlier
+first-completion and interior throughput results as diagnostics. Their
+windows cannot replace a complete finite batch. Complete-operator time
+includes additional stages and answers a separate question.
