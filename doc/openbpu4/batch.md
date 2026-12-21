@@ -94,7 +94,7 @@ includes one eligible Native schedule, so this ratio equals the primary
 Native / Andante Async ratio. That equality describes the available
 controls and does not establish a global optimum.
 
-The [24 Ki CSA controls](../../experiments/level3-rtl/e12-kernel-performance/diagnostics.md#native-controls-for-24-ki-csa)
+The [24 Ki CSA controls](../../experiments/level3-rtl/e12-kernel-performance/README.md#native-controls-for-24-ki-csa)
 vary score placement and histogram code within the same request order.
 The [stream kernels](../../experiments/level3-rtl/e12-kernel-performance/stream/README.md#physical-and-software-controls)
 also support alternative key reuse. Native Pipeline, Native Barrier and
