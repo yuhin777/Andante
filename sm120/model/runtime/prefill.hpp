@@ -14,6 +14,8 @@
 #include <queue>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace andante::sm120::prefill {
@@ -109,6 +111,8 @@ struct CommonService : ServiceClock {
   }
 };
 
+#include "grid.hpp"
+
 // Finite batches record the first legal edge of each handoff. Completion
 // includes every native reader. The ID event covers only producer stores.
 struct Timeline {
@@ -127,7 +131,9 @@ void run(std::istream& in, std::ostream& out, Service& work) {
                   >> warm >> epochs >> consumer >> ingress_cap >> external_cap >> spill
                   >> consumer_spill >> pack >> preparation >> prepare_bytes >> producers
                   >> join_cycles));
-  const bool finite = version == 6;
+  constexpr bool grid = std::is_same_v<Service, GridService>;
+  require((version == 7) == grid);
+  const bool finite = version == 6 || grid;
   require((version == 4 || (finite && warm == 0)) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
           parts >= 1 && parts <= 8 && (overlap == 0 || overlap == 1) &&
@@ -139,6 +145,10 @@ void run(std::istream& in, std::ostream& out, Service& work) {
           preparation >= 0 && preparation <= 1e9 && prepare_bytes >= 0 &&
           prepare_bytes <= 1e11 && (preparation >= 1 || (!preparation && !prepare_bytes)) &&
           pack == ntiles && producers == sms && join_cycles > 0);
+  if constexpr (grid) {
+    require(!preparation);
+    work.configure(in, ingress_cap, external_cap, sms);
+  }
   std::vector<Timeline> trace(batch);
   std::vector<Tile> tiles(ntiles);
   for (auto& t : tiles) {
@@ -151,7 +161,10 @@ void run(std::istream& in, std::ostream& out, Service& work) {
   require(in.eof());
 
   work.setup(tiles, batch);
-  const int ctas = rows * parts;
+  // V7's one accounting token per tile is not a resident CTA. All tokens
+  // of a single measured grid run and finish together, including its tail.
+  const int ctas = grid ? 1 : rows * parts;
+  const int native_limit = grid ? ntiles : sms;
   const int64_t population = int64_t{batch} * ntiles * rows;
   // Each tile writes a private slice of its request's native ID array.
   // The request cursor cannot wrap until its final consumer has retired.
@@ -179,6 +192,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
   for (;;) {
     // Complete all returns before allocating anything. Event times denote
     // the first legal reuse edge, one edge after acknowledgement or last use.
+    if constexpr (grid) work.now = tw;
     work.retire(events);
     for (const auto& e : events) {
       if (e.slot == -1) {
@@ -195,6 +209,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
         require(!s.published && scanning[s.producer]);
         reads -= t.ingress_bytes / t.body;
         if (--active == 0) reads = 0;
+        if constexpr (grid) work.publish(e, t.publication);
         publish.push({tw + t.publication, e.slot, s.generation, 0});
       } else {
         require(s.published && s.left >= e.count);
@@ -304,11 +319,11 @@ void run(std::istream& in, std::ostream& out, Service& work) {
         eligible = ntiles;
       }
       require(static_cast<int>(ready.size()) >= eligible);
-      while (eligible && computing < sms) {
+      while (eligible && computing < native_limit) {
         const int id = ready.front();
         auto& s = slots[id];
         require(s.published && s.issued < ctas);
-        const int count = std::min(sms - computing, ctas - s.issued);
+        const int count = std::min(native_limit - computing, ctas - s.issued);
         computing += count;
         s.issued += count;
         gathers += tiles[s.tile].consumer_bytes * count / (ctas * consumer);
@@ -322,7 +337,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
     }
 
     require(!work.empty() || !publish.empty() || !pending_joins.empty());
-    require(live <= static_cast<int>(slots.size()) && active <= producers && computing <= sms);
+    require(live <= static_cast<int>(slots.size()) && active <= producers && computing <= native_limit);
     // Private output slices leave no producer blocked on slot availability.
     require(active + static_cast<int>(publish.size() + idle.size()) == producers);
     // A stress case can exceed the observed solo rate even in isolation.
@@ -342,8 +357,13 @@ void run(std::istream& in, std::ostream& out, Service& work) {
     }
     pressure += dt - dt / scale;
     if (preparing) prep_pressure += dt - dt / scale;
-    if (computing) consumer_pressure += dt - dt / scale;
-    if (active) scan_pressure += dt - dt / scale;
+    if constexpr (grid) {
+      if (computing) consumer_pressure += dt - dt / work.main_scale;
+      if (active) scan_pressure += dt - dt / work.scan_scale;
+    } else {
+      if (computing) consumer_pressure += dt - dt / scale;
+      if (active) scan_pressure += dt - dt / scale;
+    }
     tw = to_ack <= dt ? next_ack : std::min(next_ack, tw + dt);
   }
 
@@ -357,6 +377,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       << ",\"joins\":" << joins << ",\"admissions\":" << admissions << ",\"reused\":" << reused
       << ",\"concurrent_cycles\":" << concurrent << ",\"pressure_cycles\":" << pressure
       << ",\"slot_blocked_sm_cycles\":0";
+  if constexpr (grid) work.report(out);
   if (finite) {
     out << ",\"prep_pressure\":" << prep_pressure
         << ",\"consumer_pressure\":" << consumer_pressure
@@ -381,8 +402,14 @@ void run(std::istream& in, std::ostream& out, Service& work) {
 }
 
 inline void run(std::istream& in, std::ostream& out) {
-  CommonService work;
-  run(in, out, work);
+  in >> std::ws;
+  if (in.peek() == '7') {
+    GridService work;
+    run(in, out, work);
+  } else {
+    CommonService work;
+    run(in, out, work);
+  }
 }
 
 }  // namespace andante::sm120::prefill
