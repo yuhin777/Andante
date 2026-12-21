@@ -55,20 +55,36 @@ cat "$out/summary.csv"
 - `implementation.csv` reports shell-inclusive LUTs, registers, BRAM
   tiles, URAM and DSPs, plus routed compute-unit setup and hold slack.
   Match the image UUID to the board run.
-- `summary.csv` compares Native, Andante Serial and Andante Async.
-  Use `command_s` from immediately before the first launch through
-  status checks on the last drained command. It includes program uploads,
-  launch and polling, synchronization, fill and drain. Prepared inputs are
-  already resident. Initial bulk upload, final readback and setup are
-  excluded. Report the transfer-inclusive interval separately.
-- Both Andante modes run the same image. Serial alternates scan and
-  attention for each request. Async pairs the preceding attention with
-  the next scan. Divide Native time by each Andante time, and Serial by
-  Async for the scheduling contribution. Include changes in launch count
-  and cache resets. Never substitute an interior rate for a batch ratio.
+- [Prepared-input Sparse Attention Batch Speedup](../../../doc/openbpu4/batch.md)
+  uses `command_s` from immediately before the first launch through
+  status checks on the final drained command. This covers the Indexer,
+  Top-K, ID writeback and visibility waits, Mapping, KV Gather, Sparse
+  Attention, program loads, runtime movement and conversion, polling,
+  synchronization, contention, fill and drain. Exclude Preparation, Output
+  Projection, device initialization, bulk input upload and final readback.
+- In `summary.csv`, `batch_ms` converts command seconds to milliseconds.
+  Each `batch_speedup` divides Native command time by that row's time.
+  The Serial row reports `native_over_serial` for the dedicated path.
+  The Async row reports `serial_over_async` for scheduling on the same
+  image, including changes in launch count and cache resets, and
+  `native_over_async` for the overall gain. Keep CU cycles, interior
+  rates and transfer-inclusive times as separate diagnostics.
 - Keep all three logs, readbacks, manifests and `comparison.json` with the
   [run record](../../run-record.md). Use the [offline checks](../e14-fpga/stream/README.md#compare)
-  to recheck each case. This experiment covers only the sparse path.
+  to recheck each case. Validate each complete readback against its oracle.
+  Serial and Async must agree byte for byte. Native uses different scratch.
+
+Recompute one case without opening the board, using a new output directory.
+
+```bash
+python3 -B "$e8/run.py" report "$out/csa-128" "$PWD/build/e8-rechecked"
+```
+
+For a historical Native/Async pair, pass the directory containing
+`native/` and `mixed/` and append `--pair-fixture path/to/fixture.json`.
+This checks logs and manifests without rereading full DDR images and
+leaves both Serial ratios empty. Verify the original archive hashes and
+readback checks before citing such a pair.
 
 Report board power only with a measurement tied to the same images,
 workload and interval. This driver collects no power samples. Keep

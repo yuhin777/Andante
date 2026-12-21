@@ -121,16 +121,36 @@ def prepare(output, names, jobs):
 
 
 def metrics(result):
+    """Use complete command times for all three prepared-input batch ratios."""
     rows = []
+    ratios = result["speedup"]
     for mode, schedule in SCHEDULES.items():
+        if mode == "serial" and mode not in result:
+            continue
         row = result[mode]
         rows.append(dict(architecture=schedule, profile=row["profile"], history=row["history"],
                          requests=row["requests"], image_uuid=row["transport"]["image"],
                          device_cycles=row["device_cycles"], command_s=row["commands_seconds"],
                          with_transfers_s=row["data_seconds"],
                          batch_speedup=result["native"]["commands_seconds"]/row["commands_seconds"],
-                         serial_over_async=result["speedup"]["scheduling"] if mode == "mixed" else None))
+                         serial_over_async=ratios.get("scheduling") if mode == "mixed" else None,
+                         native_over_serial=ratios["hardware"] if mode == "serial" else None,
+                         native_over_async=ratios["commands_seconds"] if mode == "mixed" else None,
+                         batch_ms=row["commands_seconds"] * 1000))
     return rows
+
+
+def report(case, output, pair_fixture):
+    """Recheck a board case offline. Only historical pairs may omit Serial."""
+    if pair_fixture is None:
+        fixture, serial = case / "fixture.json", case / "serial"
+    else:
+        require(not (case / "serial").exists(), "Use all three schedules when Serial is present")
+        fixture, serial = pair_fixture, None
+    result = collect(load(fixture), case / "native", case / "mixed", serial)
+    out = fresh(output)
+    save(out / "comparison.json", result)
+    table(out / "summary.csv", metrics(result))
 
 
 def check_case(case, expected):
@@ -199,10 +219,16 @@ if __name__ == "__main__":
     launch = sub.add_parser("board", help="PROGRAM the reserved device and run both images")
     for key in ("device", "prepared", "output"):
         launch.add_argument(key, type=Path)
+    check = sub.add_parser("report", help="Recheck one board case without device access")
+    check.add_argument("case", type=Path)
+    check.add_argument("output", type=Path)
+    check.add_argument("--pair-fixture", type=Path, help="Fixture JSON for a historical Native/Async pair")
     args = parser.parse_args()
     if args.action == "build":
         build(args.output)
     elif args.action == "prepare":
         prepare(args.output, [args.case] if args.case else CASES, args.jobs)
+    elif args.action == "report":
+        report(args.case, args.output, args.pair_fixture)
     else:
         board(args.device.resolve(), args.prepared.resolve(), args.output)

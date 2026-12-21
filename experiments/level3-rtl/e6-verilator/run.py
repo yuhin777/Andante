@@ -1,4 +1,4 @@
-"""Time the complete six-request sparse path with prepared inputs."""
+"""Report Prepared-input Sparse Attention Batch Speedup for six CSA requests."""
 
 import argparse
 import gzip
@@ -11,7 +11,7 @@ STREAM = HERE.parent / "e12-kernel-performance/stream"
 sys.path[:0] = [str(HERE.parent), str(STREAM)]
 from paired import ROOT, fresh, provenance, require, run, save, table, tools
 from ddr import MODES, capture, inspect
-from reduce import analyze
+from reduce import RATE, analyze
 from report import hashes
 
 
@@ -41,7 +41,10 @@ def report(evidence, out, pages=None):
         arm = result[key]
         rows.append(dict(architecture=name, batch_cycles=arm["ticks"],
                          batch_speedup=result["native"]["ticks"] / arm["ticks"],
-                         serial_over_async=result.get("scheduling_speedup") if key == "quad" else None))
+                         serial_over_async=result.get("scheduling_speedup") if key == "quad" else None,
+                         native_over_serial=result.get("hardware_speedup") if key == "serial" else None,
+                         native_over_async=result["finite_speedup"] if key == "quad" else None,
+                         batch_ms=arm["ticks"] * 1000 / RATE))
     table(out / "summary.csv", rows)
 
 

@@ -33,13 +33,25 @@ reconstructs both final DDR images from the captured page changes.
 
 ## Read the results
 
-`summary.csv` reports complete sparse-path cycles from prepared inputs,
-including setup, program loads, global waits, fill and final drain.
-Divide Native by each Andante time. Divide Serial by Async on the same
-hardware to isolate scheduling, including fewer launches. Compare the
-two complete Andante readbacks byte for byte. Native scratch differs, so
-reconstruct Native and Async independently. Keep first completion and
-interior rates in the diagnostic log. Exclude simulation wall time.
+Use [Prepared-input Sparse Attention Batch Speedup](../../../doc/openbpu4/batch.md)
+for the six requests together. The clock starts at tick zero, includes
+configuration and every launch, and stops after the last global status
+read. Count the Indexer, Top-K, ID writes, handoff and visibility waits,
+Mapping, KV Gather and Sparse Attention. Include program loads, runtime
+transfers and conversions, synchronization, contention, fill and drain.
+Exclude Preparation, Output Projection and simulator wall time.
+
+`summary.csv` gives `batch_cycles` and `batch_ms` at 300 MHz. Each
+`batch_speedup` divides Native time by that row's batch time. The Serial
+row gives `native_over_serial` for the dedicated path. The Async row gives
+`serial_over_async` for scheduling on the same hardware and
+`native_over_async` for the overall gain. Historical pairs leave the
+Serial comparisons empty. Preserve first completion and interior rates in
+`metrics.json` as diagnostics.
+
+Check the same linked Main and numerical oracle for all schedules.
+Compare the two Andante readbacks byte for byte. Native scratch differs,
+so reconstruct Native and Async independently.
 
 Retain `source.json`, the build log, `case/`, `pages.gz`, `ddr.json`,
 `metrics.json` and the [run record](../../run-record.md). To recheck

@@ -6,10 +6,13 @@ exact Top-512 and 16 of 64 Main heads. Baseline uses the R-B kernel. Andante
 overlaps indexing the second request with Main on the first. Both link the
 same Main binary and use a 3333 ps core period and 5000 ps memory slots.
 
-This energy comparison uses the Native and Andante Async schedules.
-Serial is a timing control on the same Andante hardware in E6. Do not
-infer Serial energy from Async power. All inputs are prepared before the
-timed sparse path. Use only the versioned capsules below with this RTL.
+The [Prepared-input Sparse Attention Batch Speedup](../../../doc/openbpu4/batch.md)
+here is Native pair time divided by Andante Async pair time. Price the
+same two complete intervals, including runtime transfers, conversions and
+ID visibility waits. Preparation and Output Projection are outside both.
+Serial is a timing control on the same Andante hardware in E6. The E7
+activity records support no Serial energy estimate. Keep the 3333 ps
+period for E7 pricing. Use only the versioned capsules below with this RTL.
 
 ## Prepare the inputs
 

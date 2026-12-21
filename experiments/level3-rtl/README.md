@@ -1,10 +1,23 @@
 # Paired RTL evaluation
 
-Two physical configurations support three schedules on prepared inputs.
-Native uses the baseline cluster. Andante Serial and Andante Async share
-the same accelerator. E6 and E8 time entire sparse batches. E7 prices
-the two hardware implementations using Native and Async activity.
-These controls exclude Preparation. See the [batch contract](../../doc/openbpu4/batch.md).
+**Prepared-input Sparse Attention Batch Speedup** compares the elapsed
+times of the same finite batch from resident inputs through the final
+drained status. E6 uses simulated cycles and E8 uses host command time.
+E7 prices the full Native and Async activity windows on the two clusters.
+Compare schedules only within the same workload and platform.
+
+| Time ratio | What changes |
+| --- | --- |
+| Native / Andante Serial | Dedicated Indexer and Top-K path, including kernel and handoff costs |
+| Andante Serial / Andante Async | Scheduling on the same Andante image, including launch count and overlap |
+| Native / Andante Async | Overall batch speedup, the product of both contributions |
+
+Include ID writeback, transfer and visibility waits, Mapping, KV Gather,
+Sparse Attention, runtime conversions and movement, launch, synchronization,
+contention, fill and drain. The [batch contract](../../doc/openbpu4/batch.md)
+excludes Preparation and Output Projection. Preserve interior rates and
+complete-operator timings under their own boundaries.
+
 E1–E3 cover workload measurements, E4–E5 cover operator timing and model
 projection, and E9 covers serving sensitivity. Older IDs remain part of
 the original archive paths and scripts.
@@ -26,8 +39,8 @@ asynchronous issue and completion mechanisms. Each core can issue
   and 24 Ki cases. Long contexts use the profile's tiled selection.
 * **Andante** uses C2 with continuous issue within each group. Each local query read serves two resident keys.
   The optimized selector drives the same physical FP4 lanes used for
-  Native MMA. Hardware Top-K publishes the ordered IDs before the request's
-  Main launch. The next request's scan can overlap Main.
+  Native MMA. The global join makes the ordered IDs visible before the
+  request's Main launch. The next request's scan can overlap Main.
 
 Both ASIC implementations use a continuously running clock. Retain
 the B2, B8, C4, C8 and clock-gating studies in their original archives
