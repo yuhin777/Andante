@@ -12,7 +12,11 @@ toolchain. Set `CROSS_COMPILE` for a different prefix. Enable Vivado and
 Vitis 2023.2, XRT 2.16 including `xclbinutil` and the
 `xilinx_u250_gen3x16_xdma_4_1_202210_1` platform. The [device build](../../../openbpu4/fpga/README.md#build-both-devices)
 accepts a local `VORTEX_SOURCE` checkout. Use new output paths without
-spaces and run from the repository root.
+spaces and run from the repository root. When exporting only part of the
+tree, include [the integer reference](../../../openbpu4/test/folded/score/arithmetic.h)
+alongside the kernel references. The token fixture compiles the dots3
+oracle even for a one-request Kimi check. Verify the header against the
+source revision before preparing inputs.
 
 ```bash
 set -euo pipefail

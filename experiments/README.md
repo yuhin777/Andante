@@ -17,12 +17,24 @@ are visible and the batch has retired. Include startup, device launches,
 data movement and conversion required at execution, contention, waits,
 fill and drain. Count overlapping work once.
 
-```text
-Before timing         Timed for every request                   After timing
-Ready inputs and KV   Indexer → ID visibility → Mapping         Output projection
-                                  → KV Gather → Attention
-Batch ready ───────── first launch ────────── last safe output and final join
+```mermaid
+flowchart TB
+    P["Preparation complete for all requests<br/>Inputs and KV resident"] --> S
+    subgraph T["Timed sparse batch · Async example"]
+      S["Launch and required layout conversion"] --> IA["Score and select A"]
+      IA --> WA["Write IDs and wait for visibility A"] --> MA["Map and gather A"] --> AA["Attention A"]
+      S --> IB["Score and select B"]
+      IB --> WB["Write IDs and wait for visibility B"] --> MB["Map and gather B"] --> AB["Attention B"]
+      AA --> D["Final drain and completion"]
+      AB --> D
+    end
+    D --> O["Output Projection"]
 ```
+
+Edges show data dependencies. Hardware capacity and scheduling still
+constrain concurrency. OpenBPU4 pairs Attention A with indexing B and
+waits for both at the shared launch boundary. SM120 overlaps scanning
+with one native consumer grid. Each consumer waits for its own list.
 
 Input projections, normalization, RoPE, compression, quantization and
 preparing and writing new KV entries precede the timer. Only independent
