@@ -27,8 +27,8 @@ CURRENT = dict(
     directory=MODEL_STUDY.with_name("model-current"),
     revision="4dc5b03093d0d92878f3b7efd96fbf322bcbde16",
     source="447d9f1c4fda112c7348d254492c7728133e31c91219e2f6b75370a6f86a1c7b",
-    batches="PENDING",
-    timelines="PENDING",
+    batches="ef3b7bd4a4bf654a7c928a00b29c8180ea91d89806f2e3b097876bd6b8cf58fb",
+    timelines="57d60e8ca401d4a105fd577ffbc33ef076dda18aa1fac95896cadce03d32dd8f",
 )
 SCORES = STUDY.parent / "20261213-sm120-v4-only/verified/artifacts/out/scores.bin"
 SCORE_SHA256 = "08917de26296f3206b1bb562514138896892d19e1a47f5c089c0aebc2a85f3d9"

@@ -1,5 +1,6 @@
 """Validate measured prepared-input batches against the historical request identities."""
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -15,6 +16,7 @@ sys.path.insert(0, str(NATIVE))
 from dispatch import dispatch
 
 BUNDLE_SHA = "4a9914e53c97c4245018bfa5dba0a9873ea232c2dc7955563e035d5ccf5c19c0"
+RECORDS_SHA = "cc9d0a54cd957620972025998fefcdd0e48add1e2b8a3905afe034d2e852884e"
 PAIRS = 21
 ARMS = ("serial", "pipeline")
 MARKS = ("marked_us", "index_us", "map_attention_us")
@@ -133,6 +135,11 @@ def measurements(archive):
                                      native_sha256=digest(path), trace_sha256=record["sha256"])
     require(set(rows) == set(CASES), f"Expected {len(KEYS)} paired confirmations")
     require(len({r["native_board"] for r in rows.values()}) == 1, "Mixed GPU targets")
+    # Bind the timing observations themselves as well as the acquisition code.
+    signed = {r["raw"]: r["native_sha256"] for r in rows.values()}
+    lines = "".join(f"{signed[k]}  {k}\n" for k in sorted(signed))
+    require(len(signed) == len(KEYS) and hashlib.sha256(lines.encode()).hexdigest() == RECORDS_SHA,
+            "Prepared observations differ from the archived campaign")
     return rows
 
 

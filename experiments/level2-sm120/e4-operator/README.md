@@ -52,7 +52,8 @@ python3 -B "$level/e4-operator/run.py" "$archive" "$PWD/build/e4"
 cat "$PWD/build/e4/summary.csv"
 ```
 
-The [checks](measure.py) verify the source manifest, target, dispatch,
+The [checks](measure.py) verify the source manifest, the digest of all 84 raw records,
+target, dispatch,
 case files, paired order, conversion payload and ordered winners.
 Match each requested seed, weight, hidden state, prepared input, ID
 and map digest to its historical confirmation. Compare request-zero
