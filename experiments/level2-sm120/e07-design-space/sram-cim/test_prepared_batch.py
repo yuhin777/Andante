@@ -1,8 +1,13 @@
 """Direct prepared replay checks with synthetic descending score streams."""
 
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from prepared_batch import adapter_bytes, study
+from prepared_batch import adapter_bytes, calibrated, load_services, study
 from sm120.model.frontend.prefill import CONTINUOUS_PROFILES, GroupTrace
 from sm120.model.predict import ensure_engine_binary
 from sm120.model.prefill import Board
@@ -71,3 +76,55 @@ class PreparedBatch(unittest.TestCase):
             self.assertEqual(x["id_read_bytes"], x["id_write_bytes"])
             self.assertEqual(x["index_external_bytes"], x["index_bytes"])
             self.assertEqual(x["main_external_bytes"], x["main_bytes"])
+
+class Calibration(unittest.TestCase):
+    def setUp(self):
+        self.sample = dict(profile="glm", length=131072, batch=4, offset=200000,
+                           sha256="original", board="prior", conversion_us=10, consumer_us=20)
+        q, suffix = adapter_bytes(CONTINUOUS_PROFILES["glm"])
+        self.record = dict(
+            schema="sm120.prepared.v1", boundary="prepared_sparse", tier="confirm",
+            workload="glm", context=131072, seed_offset=200000, rows=1024, counts=[1, 4],
+            device=dict(uuid="fresh", gpu="NVIDIA GeForce RTX 5090", sms=170),
+            requests=[dict(inputs_sha256=str(i), ids_sha256=str(i)) for i in range(4)],
+            conversion=dict(verified=True, rows=1024, heads=32, appended_keys=256, requantize=False,
+                            query_bytes=q, append_bytes=suffix, history_bytes=0, map_bytes=0,
+                            implementation="five preallocated byte copies", logical_read_bytes=q + suffix,
+                            logical_write_bytes=q + suffix, samples_us=list(range(9, 30))),
+            cases=[])
+        for b in (1, 4):
+            rows = [dict(arm=arm, pair=i, unmarked_us=2500*b)
+                    for i in range(21) for arm in ("serial", "pipeline")]
+            if b == 1:
+                for r in rows[::2]:
+                    r.update(index_us=100, map_attention_us=800 + r["pair"], marked_us=900 + r["pair"])
+            self.record["cases"].append(dict(batch=b, inputs_verified=True, verified=True,
+                                             pairs=21, samples=rows, finite_rows=1024*b))
+
+    def test_source_and_trace_bindings(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "confirmed/200000/131072/glm/run.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(self.record))
+            with self.assertRaisesRegex(ValueError, "winners"):
+                load_services(root, [self.sample])
+            digest = hashlib.sha256(b'[["glm",131072,200000,"0","0"]]').hexdigest()
+            with patch("prepared_batch.REQUEST_ZERO", digest):
+                x, = load_services(root, [self.sample])
+            self.assertEqual((x["board"], x["sha256"]), ("fresh", hashlib.sha256(path.read_bytes()).hexdigest()))
+            self.assertEqual((x["trace_board"], x["trace_sha256"]), ("prior", "original"))
+            self.assertEqual((x["consumer_us"], x["conversion_us"]), (810, 19))
+
+    def test_reject_foreign_or_incomplete_measurements(self):
+        record = self.record
+        case = record["cases"][0]
+        for obj, key, bad in ((record, "boundary", "complete"), (record, "seed_offset", 400000),
+                              (record["device"], "sms", 84), (case, "inputs_verified", False),
+                              (case["samples"][0], "pair", 1), (case["samples"][0], "marked_us", 890),
+                              (record["conversion"], "history_bytes", 32),
+                              (record["conversion"], "samples_us", [float("nan")] * 21)):
+            original, obj[key] = obj[key], bad
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                calibrated(self.sample, record)
+            obj[key] = original
