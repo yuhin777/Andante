@@ -1,11 +1,12 @@
 # Andante-SM120
 
-**The model adds one asynchronous indexer per SM.** Native RTX 5090 measurements supply the GPU baseline and service times. The projected extension programs eight queries into a digital SRAM compute array once, then streams keys through them. Every MXFP4 score uses the resident query bits to form products and signed partial sums inside the array. Only those partials and a flag per 32 dimensions reach the alignment logic. Finish preparation for the entire batch first. During a scan the SM can execute native mapping and attention for another request. The [OpenBPU4 RTL](../openbpu4/folded/README.md) implements a separate two-row organization.
+**The model adds one asynchronous indexer per SM.** RTX 5090 measurements supply native service times. Use matched finite sparse measurements for Native speedups. The projected extension programs eight queries into a digital SRAM compute array once, then streams keys through them. Every MXFP4 score uses the resident query bits to form products and signed partial sums inside the array. Only those partials and a flag per 32 dimensions reach the alignment logic. Finish preparation for the entire batch first. During a scan the SM can execute native mapping and attention for another request. The [OpenBPU4 RTL](../openbpu4/folded/README.md) implements a separate two-row organization.
 
 ```mermaid
 flowchart LR
-    SW["All requests prepared"] -->|"Program once"| Q["32 KiB Q SRAM-CIM"]
-    SW -->|"Append"| K["Contiguous index keys"]
+    SW["All inputs and KV ready"] -->|"Convert packed index layout"| C["Canonical queries and key suffix"]
+    C -->|"Program once"| Q["32 KiB Q SRAM-CIM"]
+    C --> K["Contiguous index keys"]
     K --> DMA["Four direct-fill slots"]
     DMA -->|"One held key"| Q
     Q -->|"16-term partial sums"| FP["Scale, K64 feedback and weighted reduction"]
@@ -16,7 +17,9 @@ flowchart LR
     RAD -->|"Resume with new cutoff"| F
     RAM -->|"Ordered IDs"| OUT["Request ID array"]
     OUT -->|"All writers retired"| JOIN["One launch completion event"]
-    JOIN -->|"Acquire success"| ATTN["Native mapping and attention"]
+    JOIN -->|"Acquire success"| ATTN["Native mapping, KV gather and attention"]
+    SW -->|"Published KV"| ATTN
+    ATTN --> DONE["All final outputs and readers retired"]
 ```
 
 One key serves all eight rows. A beat addresses one pair of heads in each row, giving 16 D128 dots. The array replaces the separate query store and digital dot columns. There is no second scorer or prefix CAM. The arithmetic after the in-array reductions stays digital and preserves the two native K64 rounding boundaries.
@@ -25,7 +28,7 @@ The second compute array stores candidates. When a row reaches k+480, stop launc
 
 ## Workload boundary
 
-The [matched cached-prefill workloads](../workloads.md) append 1,024 causal rows per request. The model accepts final contexts of 128 Ki, 256 Ki, 512 Ki and 1 Mi original tokens. These synthetic lengths describe operator inputs. They do not establish a checkpoint's supported context or quality. At visible length n the runtime computes the exclusive bound V separately for each row.
+The [matched cached-prefill workloads](../workloads.md) use 1,024 prepared causal rows per request. The model accepts final contexts of 128 Ki, 256 Ki, 512 Ki and 1 Mi original tokens. These synthetic lengths describe operator inputs. They do not establish a checkpoint's supported context or quality. At visible length n the runtime computes the exclusive bound V separately for each row.
 
 | Accelerated layer | Heads | k | V | Native consumer |
 | --- | ---: | ---: | --- | --- |
@@ -65,8 +68,11 @@ The design targets prepared cached prefill with contiguous index history. Paged 
 - [Programming model](programming-model.md) covers the descriptor and visibility.
 - [Evaluation](sram-cim-ppa.md) defines the ideal interval and physical controls.
 
-The [finite batch study](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
 uses `CONTINUOUS_PROFILES` with eight logical half groups in four banks and [these service assumptions](datapath.md#continuous-issue-model).
-Compare total time across Native, Andante Serial and Andante Async. The
+Compare finite times across Native, Andante Serial and Andante Async at
+the [prepared input boundary](sram-cim-ppa.md#prepared-sparse-batch).
+The [full operator](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+includes preparation and has its own comparator. The
 [historical four-length matrix](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix)
 uses a replenished population and a different measurement window.

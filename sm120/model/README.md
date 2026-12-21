@@ -10,6 +10,30 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
+The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
+uses the same frozen selector traces and isolated mapping plus attention
+service as the full operator. It directly schedules all score tiles from
+ready inputs, with zero preparation traffic. The [timing definition](../../doc/sm120/sram-cim-ppa.md#prepared-sparse-batch)
+accounts for the required packed layout conversion and submission costs.
+
+From the repository root, set `RESULTS` to the local
+`experiments/level2-sm120/e07-design-space/results` directory and `OUT`
+to a new output directory on the CPU replay host.
+
+```sh
+sel=experiments/level2-sm120/e07-design-space/sram-cim
+PYTHONPATH=. python3 -B "$sel/prepared_batch.py" \
+  "$RESULTS/20261220-batch-final/input/fixture.json" \
+  "$RESULTS/20261213-sm120-v4-only/verified/artifacts/out/scores.bin" \
+  "$OUT" --jobs 2
+```
+
+The driver writes `batches.csv` and `timelines.csv` for each offset at B=1
+and the original batch size under nominal and all-external traffic.
+The recorded board and digest identify the service inputs. The driver
+reports modeled Serial and Async times without borrowing any earlier Native
+denominator. Keep the timing boundary explicit when pairing measurements.
+
 Use the [finite batch](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
 for complete-operator timing. It selects continuous issue, models the
 whole interval through the final output and uses the archived finite
