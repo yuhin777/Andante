@@ -101,7 +101,7 @@ Native FP4 K64 work and indexing serialize on the same SM. A runtime can choose 
 
 ## Finite batch dispatch
 
-The [batch scheduler](../../sm120/model/runtime/README.md#finite-batch-v6)
+The [batch scheduler](../../sm120/model/runtime/README.md#prepared-grid-v7)
 uses the existing launch event as an internal dependency. A separate
 per-request host completion path would add ownership and fault handling
 without advancing the final output. The host waits for one batch outcome.

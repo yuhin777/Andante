@@ -149,10 +149,29 @@ def service_waves(profile: Profile, sms: int) -> int:
     return ceil(ROWS * _parts(profile) / sms)
 
 
+@dataclass(frozen=True)
+class Grid:
+    """Measured grid service, retiring ID stores and optional arbitration bounds.
+
+    The caller supplies physical Main L2 bytes and scan *read* bytes per tile.
+    External fractions in Delivery exclude the separately retired ID stores.
+    """
+    id_bytes: int
+    ack_cycles: int
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        if (any(type(v) is not int for v in vars(self).values())
+                or self.id_bytes <= 0 or self.id_bytes % 4 or self.ack_cycles < 1
+                or self.priority not in range(3)):
+            raise ValueError("Invalid export or grid arbitration")
+
+
 def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
              rest_us: float, *, batch: int, overlap: bool, warm: int, epochs: int,
              delivery: Delivery, consumer_scale: float = 1,
-             engine_args: tuple[str, ...] = (), batch_barrier: bool = False) -> dict:
+             engine_args: tuple[str, ...] = (), batch_barrier: bool = False,
+             grid: Grid | None = None) -> dict:
     """V6 prepares the complete finite batch before any indexer starts."""
     mhz = board.mhz
     ntiles = ROWS // profile.rows
@@ -160,11 +179,20 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
         raise ValueError("A batch barrier requires one finite batch")
     if len(records) != ntiles:
         raise ValueError("A prefill request must contain exactly 1024 rows")
-    service_cycles = rest_us * mhz * consumer_scale / service_waves(profile, board.sms)
-    header = (6 if batch_barrier else 4, board.sms, batch, ntiles, profile.rows, _parts(profile), int(overlap),
+    if grid and (not batch_barrier or delivery.prepare_us or consumer_scale != 1
+                 or grid.id_bytes != profile.rows * profile.k * 4
+                 or grid.ack_cycles != board.dram_cycles):
+        raise ValueError("V7 needs a prepared batch, exact ID export and an unscaled measured grid")
+    service_cycles = rest_us * mhz * consumer_scale
+    if not grid:
+        service_cycles /= service_waves(profile, board.sms)
+    version = 7 if grid else (6 if batch_barrier else 4)
+    header = (version, board.sms, batch, ntiles, profile.rows, _parts(profile), int(overlap),
               warm, epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
               delivery.scan, delivery.gather, ntiles, delivery.prepare_us * mhz,
               delivery.prepare_bytes, board.sms, delivery.join_cycles)
+    if grid:
+        header += (grid.id_bytes, grid.ack_cycles, grid.priority)
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(engine), "prefill", *engine_args], input=data,
                           text=True, capture_output=True, timeout=120)

@@ -30,10 +30,10 @@ all: $(ENGINE_BIN)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(ENGINE_BIN): main.cpp prefill.hpp Makefile | $(BUILD_DIR)
+$(ENGINE_BIN): main.cpp prefill.hpp grid.hpp Makefile | $(BUILD_DIR)
 	$(CXX) $(ALL_CXXFLAGS) main.cpp -o $@
 
-$(TEST_BIN): ../../test/test_main.cpp prefill.hpp Makefile | $(BUILD_DIR)
+$(TEST_BIN): ../../test/test_main.cpp prefill.hpp grid.hpp Makefile | $(BUILD_DIR)
 	$(CXX) $(ALL_CXXFLAGS) ../../test/test_main.cpp -o $@
 
 test: $(ENGINE_BIN) $(TEST_BIN)
