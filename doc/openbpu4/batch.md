@@ -1,14 +1,26 @@
-# Finite batches with prepared inputs
+# Prepared-input Sparse Attention Batch Speedup
 
 [Cluster drain](rtl_specs/top/openbpu4_cluster_top.md) · [C2 pipeline](folded/proposal.md) · [Submission](folded/supported_instructions.md)
 
-All request operands, descriptors, mappings and immutable prefix pages are
-ready before timing begins. OpenBPU4 implements the sparse path. It does
-not implement the model's Preparation stage. The result is elapsed time
-for one finite batch, from common setup through the last output and status
-read. Include every program upload, tile submission, ID reload, barrier,
-launch, pipeline fill and drain inside that boundary. Keep initial input
-upload and final host readback in a separate transfer-inclusive record.
+Time a finite batch of independent requests for one sparse attention layer.
+All query and KV operands, descriptors and page tables are resident when
+timing begins. Stop after every attention output is visible and the final
+global status has been checked. A scan that produces IDs alone completes
+no request.
+
+**Include** the Indexer and Top-K, ID writeback, handoff and visibility
+waits, Mapping of the selected IDs, KV Gather and Sparse Attention.
+Charge all required data movement and format conversion during execution,
+program loads, launches, synchronization, contention, pipeline fill and
+drain. Measure the elapsed interval once, including concurrent work.
+
+**Exclude** Preparation (input projections, normalization, RoPE, compression,
+quantization and preparing and writing new KV cache entries) and Output
+Projection. OpenBPU4 consumes prepared operands. Attention still performs
+its own softmax and output writes. Record initial bulk input upload and
+final host readback in a separate transfer-inclusive interval.
+
+## Three schedules, two implementations
 
 | Schedule | Execution |
 | --- | --- |
@@ -48,8 +60,20 @@ A local fence cannot transfer ownership between harts. Separate dependent
 chunks until the preceding KV updates are visible. When no successor is
 ready, drain the current Main without inventing another request.
 
-The hardware comparison divides Native time by Serial time. This includes
-the required kernel and list-movement differences. The scheduling comparison
-divides Serial time by Async time on the same Folded image. Their product
-is the complete sparse-path batch speedup. Interior rate and first output
-are diagnostics only.
+## Compare elapsed batch times
+
+Hold input bytes, request order, heads, causal masks, Top-K, arithmetic,
+Main code and service conditions fixed within a comparison. Verify the
+ordered IDs where visible and the attention outputs against the same
+reference. Native can keep IDs local and use different scratch. Require
+identical final DDR contents across both Andante schedules.
+
+| Ratio of elapsed times | Interpretation |
+| --- | --- |
+| Native / Andante Serial | Effect of the dedicated path including different kernel, launch and ID handoff costs. |
+| Andante Serial / Andante Async | Scheduling effect on the same hardware, including fewer launches and contention. |
+| Native / Andante Async | Overall Prepared-input Sparse Attention Batch Speedup. |
+
+The first two ratios multiply to the third for the same batch. Keep
+first completion and interior throughput as diagnostics. Complete-operator
+time includes additional stages and answers a separate question.
