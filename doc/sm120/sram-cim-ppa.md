@@ -1,6 +1,6 @@
 # Throughput, area and timing checks
 
-The [E5 projection](../../experiments/level2-sm120/e5-projection/README.md) joins an archived operator reference with an asynchronous indexer using SRAM-CIM in both scoring and selection. Only the native path runs on stock GPU hardware. The stage model charges every stop and uses an explicit local clock. The asynchronous speedup includes overlap and dedicated hardware. The comparison gives no timing credit for the location of a multiplier.
+The [E5 projection](../../experiments/level2-sm120/e5-projection/README.md) pairs direct [E4 Native measurements](../../experiments/level2-sm120/e4-operator/README.md) with an asynchronous indexer using SRAM-CIM in both scoring and selection. Only the native path runs on stock GPU hardware. The stage model charges every stop and uses an explicit local clock. The asynchronous speedup includes overlap and dedicated hardware. The comparison gives no timing credit for the location of a multiplier.
 
 ## Throughput ceiling
 
@@ -52,6 +52,30 @@ provenance separately from the Native measurement. A marked interval
 beginning after only the first preparation can include the other requests'
 preparation. Neither that interval nor a steady throughput supplies the
 finite prepared Native time.
+
+### Calibration and scope
+
+Calibrate mapping plus attention and the adapter from independent B=1
+probes on the same GPU as the finite Native measurement. The Native
+schedule with the shorter median can already overlap requests. Native /
+Serial therefore includes differences in schedule, kernel and layout.
+Serial / Async keeps the two hardware configurations and workloads fixed
+and changes only the Andante schedule.
+
+The model repeats a representative tile trace and consumer time across
+the batch. Five profiles through 512 Ki use the same eight-row score
+template for each offset of a shape. A.X, dots3 and all 1 Mi shapes use
+the archived continuous request-zero traces for each offset. Match the
+prepared operands and winners before reuse. The acquisition's legacy
+stop counters provide a regression check only. Equal winners alone do
+not imply equal stop timing. Request-specific stalls can differ.
+
+The 2,730 MHz assumption, 136 sector credits and 32 µs per request for
+submission and synchronization stay fixed across projections. Main
+service includes internal copies and mapping. The shared bandwidth model
+uses logical traffic and does not independently replay every map,
+scratch or copy transaction. Treat the all-external case as a sensitivity
+test. Stock hardware measures only Native and the calibration probes.
 
 ### Historical complete operator
 

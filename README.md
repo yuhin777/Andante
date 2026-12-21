@@ -11,11 +11,17 @@ Andante studies sparse-attention indexing on a programmable processor and a GPU.
 
 ## Reproduce a comparison
 
+Use [Prepared-input Sparse Attention Batch Speedup](experiments/README.md#prepared-input-sparse-attention-batch-speedup)
+for both platforms. Time from all requests ready through the last safe
+attention output. Compare Native, Andante Serial and Andante Async at
+matched work. Keep preparation-inclusive deployment and steady-state
+experiments separate.
+
 | Question | Start here | Evidence boundary |
 | --- | --- | --- |
 | Where does indexing time go? | [E1–E3 · RTX 5090](experiments/level1-rtx5090/README.md) | Measure scoring, exact selection and asynchronous query groups. |
 | How does SM120 compare? | [E4 · RTX 5090](experiments/level2-sm120/e4-operator/README.md) and [E5 · SM120](experiments/level2-sm120/e5-projection/README.md) | Distinguish measured GPU service from projections. |
-| How fast is the sparse attention kernel? | [E6 · Verilator](experiments/level3-rtl/e6-verilator/README.md) | Compare complete stream cycles and interior throughput with matched memory service. |
+| How fast is the sparse attention kernel? | [E6 · Verilator](experiments/level3-rtl/e6-verilator/README.md) | Compare finite batch cycles at matched memory service. Diagnose interior throughput separately. |
 | What does the hardware cost? | [E7 · ASIC PPA](experiments/level3-rtl/e7-asic/README.md) | Estimate two-core cluster area, timing, power and energy per request. |
 | How does it run on U250? | [E8 · FPGA](experiments/level3-rtl/e8-fpga/README.md) | Check routed resources and timing, then measure the same images on a reserved card. |
 | How sensitive is serving latency? | [E9 · Serving](experiments/level4-serving/e9-serving/README.md) | Vary the eligible prefill time under a fixed scheduling policy. |

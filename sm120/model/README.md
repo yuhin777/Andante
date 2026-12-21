@@ -44,11 +44,10 @@ and conversion times from the older full-operator confirmations. The driver
 reports Serial and Async independently. Pair a measured Native duration only
 with the corresponding prepared-input case.
 
-Use the [finite batch](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
-for complete-operator timing. It selects continuous issue, models the
-whole interval through the final output and uses the archived finite
-Native graph as the comparator. [E5](../../experiments/level2-sm120/e5-projection/README.md)
-pairs finite runs with [E4 measurements](../../experiments/level2-sm120/e4-operator/README.md).
+The [historical complete operator](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+includes the preparation interval. Replay its archived Native graph and
+its own calibrated timing inputs together. The current [E5](../../experiments/level2-sm120/e5-projection/README.md)
+pairs prepared-input projections with [E4 measurements](../../experiments/level2-sm120/e4-operator/README.md).
 The following throughput controls use v4.
 
 The [selected comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)

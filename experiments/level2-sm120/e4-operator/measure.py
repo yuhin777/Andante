@@ -29,8 +29,9 @@ def interval(x):
 
 
 def summarize(case, batch):
-    require(case["batch"] == batch and case["finite_rows"] == 1024 * batch and case["pairs"] == PAIRS and case["verified"] is True
-            and case["inputs_verified"] is True, "Unverified or incomplete prepared case")
+    require(case["batch"] == batch and case["finite_rows"] == 1024 * batch and case["pairs"] == PAIRS
+            and case["verified"] is True and case["inputs_verified"] is True,
+            "Unverified or incomplete prepared case")
     samples = case["samples"]
     expected = [(i, arm) for i in range(PAIRS) for arm in (ARMS if i % 2 == 0 else ARMS[::-1])]
     require([(x["pair"], x["arm"]) for x in samples] == expected,
