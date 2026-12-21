@@ -14,7 +14,10 @@ KEYS = [(*shape, offset) for shape in SHAPES for offset in OFFSETS]
 STUDY = Path("e07-design-space/results/20261219-sm120-1mi-5090")
 MATRIX = Path("e05-operator/results/20261219-sm120-1mi-5090")
 PRIOR = Path("e07-design-space/results/20261214-sm120-expanded")
-BATCH_STUDY = STUDY.parent / "20261220-batch-final"
+PREPARED = MATRIX.parent / "20261221-prepared-batch"
+MODEL_STUDY = STUDY.parent / "20261221-prepared-batch/model"
+CASES = [(*key, b) for key in KEYS for b in (1, BATCHES[key[1]])]
+GROUPS = [(*shape, b) for shape in SHAPES for b in (1, BATCHES[shape[1]])]
 
 SOURCES = {
     PRIOR: "54e45528c6999a1e3fb31debf3d08b688fb28e5948d7f710727a922e01e84b05",
@@ -43,18 +46,22 @@ def close(x, y, key):
 
 
 def native_reference(serial, pipeline):
-    """Choose one complete-operator policy per confirmation before aggregation."""
+    """Choose one measured policy per finite batch before aggregating offsets."""
     require(all(math.isfinite(x) and x > 0 for x in (serial, pipeline)), "Invalid Native batch time")
     return dict(native_us=min(serial, pipeline), native_arm="serial" if serial <= pipeline else "pipeline",
                 native_serial_us=serial, native_pipeline_us=pipeline)
+
+
+def identity(row):
+    return row["profile"], int(row["length"]), int(row["offset"]), int(row["batch"])
 
 
 def records(path, scenarios=False):
     rows = {}
     with path.open(newline="") as stream:
         for row in csv.DictReader(stream):
-            key = row["profile"], int(row["length"]), int(row["offset"])
-            require(key in KEYS and int(row["batch"]) == BATCHES[key[1]], f"Unexpected case {key}")
+            key = identity(row)
+            require(key in CASES, f"Unexpected case {key}")
             if scenarios:
                 key += (row["scenario"],)
             require(key not in rows, f"Duplicate {key} in {path}")

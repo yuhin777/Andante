@@ -8,6 +8,38 @@ Use experiment IDs to find a method and the run record to identify its
 revision, inputs and measurement boundary. The [archive ID map](archive-ids.md)
 retains earlier numbering and control paths.
 
+## Prepared-input Sparse Attention Batch Speedup
+
+Compare elapsed time for one **finite batch** on each platform. At entry
+all requests have ready Indexer and Main operands, page tables and KV
+caches. At exit all attention outputs and any required log-sum-exp values
+are visible and the batch has retired. Include startup, device launches,
+data movement and conversion required at execution, contention, waits,
+fill and drain. Count overlapping work once.
+
+```text
+Before timing         Timed for every request                   After timing
+Ready inputs and KV   Indexer → ID visibility → Mapping         Output projection
+                                  → KV Gather → Attention
+Batch ready ───────── first launch ────────── last safe output and final join
+```
+
+Input projections, normalization, RoPE, compression, quantization and
+preparing and writing new KV entries precede the timer. Only independent
+requests may overlap. No arm overlaps Preparation with timed work.
+
+| Ratio of matched batch times | Interpretation |
+| --- | --- |
+| Native / Andante Serial | Dedicated hardware with its kernel, layout and handoff costs |
+| Andante Serial / Andante Async | Cross-request overlap and any launch savings on identical hardware |
+| Native / Andante Async | Combined effect |
+
+Compute all three from the same triple before aggregation. Values below
+one are slowdowns. Retain first completion, steady throughput and stage
+timings as diagnostics. Keep the original preparation-inclusive operator
+runs as deployment sensitivity. A replenished window or a duration
+obtained by subtracting Preparation cannot supply a finite Native time.
+
 ## Level 1. What makes indexing expensive?
 
 The [RTX 5090 experiments](level1-rtx5090/README.md) use the same cached-prefill
@@ -18,17 +50,13 @@ on time to the last attention output.
 
 ## Level 2. How does projected Andante performance compare with RTX 5090?
 
-[E4](level2-sm120/e4-operator/README.md) selects the faster of two
-unmarked whole-batch Native measurements per input offset. Keep the
-separate stage probes for calibration. [E5](level2-sm120/e5-projection/README.md)
-compares this measured time with Andante Serial and Andante Async
-projections. Both finish Preparation for every request before any scan.
-The Native graph retains its optimized per-request preparation order.
-Time through the last output, including indexing, ID mapping, Attention,
-synchronization, fill and drain. Pair before aggregating. Report Native /
-Serial, Native / Async and Serial / Async across seven profiles at 128,
-256 and 512 Ki and 1 Mi. Keep the nominal and all-external scenarios
-separate. Retain errors above 5% and slowdowns.
+[E4](level2-sm120/e4-operator/README.md) measures Native directly. Select
+the shorter unmarked median of serial and two-stream execution at each
+offset and B. [E5](level2-sm120/e5-projection/README.md) uses separate
+consumer and layout probes on the same card to project Andante Serial
+and Andante Async. Pair seven profiles at 128, 256 and 512 Ki and 1 Mi.
+Keep nominal and all-external scenarios separate. Preserve slowdowns,
+the assumed clock and bandwidth limits, and the trace origin.
 
 ## Level 3. How do Baseline and Andante compare on OpenBPU4?
 
@@ -112,7 +140,7 @@ projections. A device speedup applies only to the same work and interval.
 | [E1](level1-rtx5090/README.md#e1) | FP4 Scoring | RTX 5090 |
 | [E2](level1-rtx5090/README.md#e2) | Exact Top-K Selection | RTX 5090 |
 | [E3](level1-rtx5090/README.md#e3) | Asynchronous Query-Group Pipeline | RTX 5090 |
-| [E4](level2-sm120/e4-operator/README.md) | RTX 5090 Operator Performance | RTX 5090 |
+| [E4](level2-sm120/e4-operator/README.md) | RTX 5090 Prepared Sparse Batches | RTX 5090 |
 | [E5](level2-sm120/e5-projection/README.md) | Projected Andante Performance on SM120 | SM120 model |
 | [E6](level3-rtl/e6-verilator/README.md) | Verilator Kernel Performance | OpenBPU4 |
 | [E7](level3-rtl/e7-asic/README.md) | ASIC Power, Performance and Area | Two-core OpenBPU4 cluster |

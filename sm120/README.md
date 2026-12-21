@@ -1,6 +1,6 @@
 # Andante on SM120
 
-The [DSA sources](kernels/dsa/) provide index operands and sparse MLA consumers. The [CSA kernels](kernels/csa/) cover operand preparation, packed scoring, slot mapping and sparse attention. The [SRAM-CIM prefill model](model/) combines measured native preparation and attention times, ordered score replay and a batch-wide preparation barrier. The dedicated indexer publishes ordered IDs to native mapping and attention. Its [C++17 scheduler](model/runtime/) models an indexer on every SM. See the [architecture](../doc/sm120/) and [workload contracts](../doc/workloads.md).
+The [DSA sources](kernels/dsa/) provide index operands and sparse MLA consumers. The [CSA kernels](kernels/csa/) cover operand preparation, packed scoring, slot mapping and sparse attention. The [SRAM-CIM prefill model](model/) combines prepared-input layout and attention service times, ordered score replay and a batch-wide readiness barrier. The dedicated indexer publishes ordered IDs to native mapping and attention. Its [C++17 scheduler](model/runtime/) models an indexer on every SM. See the [architecture](../doc/sm120/) and [workload contracts](../doc/workloads.md).
 
 ## Standalone checks
 
@@ -13,10 +13,12 @@ python3 -B -m unittest discover -s sm120/test -t .
 
 ## Replaying experiments
 
-[E4](../experiments/level2-sm120/e4-operator/README.md) measures RTX 5090
-whole-operator batch time and separate service probes. [E5](../experiments/level2-sm120/e5-projection/README.md)
-checks Native model error and compares Serial and Async from the start of
-Preparation to the final output.
+[E4](../experiments/level2-sm120/e4-operator/README.md) measures the
+ready-input Native batch and separate service probes on the RTX 5090.
+[E5](../experiments/level2-sm120/e5-projection/README.md) compares
+projected Andante Serial and Andante Async against the same prepared
+sparse interval through the last output. Preparation-inclusive records
+and steady throughput remain separate controls.
 
 The following commands check the earlier model tools.
 

@@ -1,89 +1,84 @@
-# E4. RTX 5090 Operator Performance
+# E4. Native prepared-input sparse attention
 
-Measure **Native whole-batch elapsed time** for one synthetic cached-prefill
-layer. The interval includes Preparation, Index, ID mapping, Attention,
-synchronization, fill and drain through the final output. Each request
-appends 1,024 causal BF16 rows to a private prefix with MXFP4 index
-operands and all heads under the [workload contracts](../../../doc/workloads.md).
-The batch contains four requests at 128 Ki and eight at 256 Ki, 512 Ki and 1 Mi.
+Measure the Native elapsed time for **Prepared-input Sparse Attention
+Batch Speedup** on a 170-SM RTX 5090. Each synthetic cached-prefill
+request has 1,024 causal rows, its own history and all heads under the
+[workload contracts](../../../doc/workloads.md). Use seven profiles at
+128 Ki, 256 Ki, 512 Ki and 1 Mi. The primary batch contains four
+requests at 128 Ki and eight at the longer contexts. B=1 uses the first
+request of the same batch as a control.
 
-## Recompute the measurements
+## Timing
 
-Use Python 3.11.4+ from the repository root with a new output path.
-Set `MAIN` to the checkout containing the local archives. The CPU reader
-checks the raw RTX 5090 confirmations and the calibration inputs.
+Prepare every input and populate each KV cache before the first CUDA
+event. Exclude input projections, normalization, RoPE, compression,
+quantization, new cache preparation and writes, and output projection.
+Capture and warm up the graphs outside the interval. Reuse the same
+private requests for both Native schedules.
+
+| Native schedule | Timed work |
+| --- | --- |
+| Serial | For each request, run Indexer dot products, scoring, Top-K and ID writeback, then mapping, KV gather and Sparse Attention before starting the next request. |
+| Pipeline | Run the Indexer on one stream and signal ID availability. A second stream waits for that request and runs mapping, gather and Attention. The first stream joins the second before the end event. |
+
+Measure elapsed CUDA time from immediately before submission through
+the last output. Include exposed launch gaps, data movement, layout work,
+resource contention, synchronization, fill and drain. Exclude host
+return after the end event. Use the lower of the two 21-sample
+`unmarked_us` medians at each profile, context, B and offset. Break
+ties in favor of serial. This selection gives one Native reference
+for both Andante arms in [E5](../e5-projection/README.md).
+
+## Acquire and verify
+
+Use the [prepared acquisition procedure](../e05-operator/prefill/native/prepared.md)
+to stage sources, run functional checks and collect confirmations on
+one reserved RTX 5090. Preserve the bundle, environment, raw files
+and [run record](../../run-record.md) under the acquisition revision.
+
+Run the [CPU reader](run.py) from the repository root with Python
+3.11.4+ and a new output directory. Set `MAIN` to the checkout
+containing local archives. The reader expects the pinned acquisition in
+`e05-operator/results/20261221-prepared-batch`, with the source bundle
+under `ready/bundle` and raw files under
+`confirmed/<offset>/<context>/<profile>/`.
 
 ```bash
 set -euo pipefail
 level=experiments/level2-sm120
 archive="${MAIN:?Set MAIN}/$level"
+python3 -B "$level/e4-operator/test_measure.py" -v
 python3 -B "$level/e4-operator/run.py" "$archive" "$PWD/build/e4"
 cat "$PWD/build/e4/summary.csv"
 ```
 
-The [reader](run.py) checks GPU identity, profile, request pool, batch,
-offset and raw digest across 17 original shapes and 11 additional shapes.
-It uses `unmarked_us` from the full batch. CUDA events surround submission
-of exactly B requests and completion of the last required output on the
-completion stream. Each policy has 21 finite repetitions per offset.
-Take the median within each policy and select the faster median at that
-offset. Ties use serial. Retain both times and the policy in
-`by-offset.csv`. The summary reports the median of the selected times
-across three offsets, along with selection counts.
+The [checks](measure.py) verify the source manifest, target, dispatch,
+case files, paired order, conversion payload and ordered winners.
+Match each requested seed, weight, hidden state, prepared input, ID
+and map digest to its historical confirmation. Compare request-zero
+selector events where the historical run recorded them. Require
+bitwise output agreement on the same GPU and software environment.
+On different environments, retain in-run numerical validation and
+the count of requests with changed result hashes. A missing or
+inconsistent confirmation stops the comparison.
 
-The two measured schedules implement the **same Native operator**.
+- `by-offset.csv` retains 168 records covering the target batch and
+  B=1 for each of 84 confirmations. It includes both measured medians,
+  the selected policy, GPU identifiers, raw digests and result checks.
+  `trace_board` and `trace_sha256` identify the historical confirmation
+  used to check the inputs.
+- `summary.csv` reports 56 medians across three offsets with policy
+  counts. Use only the 28 rows with `batch > 1` for the primary result.
+- The serial B=1 `marked_us`, `index_us` and `map_attention_us` fields
+  summarize a separate instrumented execution. E5 uses the last field
+  for Main and the independent `conversion_us` copy probe for its two
+  projections. Neither probe replaces the unmarked Native time.
 
-| Native policy | Ordering |
-| --- | --- |
-| Serial | One graph per request runs Preparation, Index, mapping and Attention in sequence. |
-| Pipeline | One stream executes Preparation and Index per request. A second stream waits for the request and runs mapping and Attention. |
+## Earlier measurements
 
-Both schedules prepare each request as it enters the graph. Neither
-imposes a barrier after preparing the entire batch. In the marked replay
-`first_qk_us` ends at the first request's prepared operands. Subsequent
-preparations remain inside that replay's index-to-output interval.
-The finite comparison uses the unmarked whole operator. It excludes the
-separate warmed throughput windows and includes the final drain.
-
-Use `calibration.json` and `by-offset.csv` for [E5](../e5-projection/README.md).
-The latter also holds batch-one diagnostic intervals and per-request
-service estimates in microseconds. `prepare_us`, `index_us` and
-`consumer_us` come from the marked serial execution, with mapping
-included in the consumer. The conversion probe supplies the Andante
-input conversion charge. It adds no work to the measured Native time.
-
-## Acquire new measurements
-
-Use the [pinned GPU environment](../e05-operator/prefill/native/README.md#gpu-environment)
-and a reserved RTX 5090. The [base protocol](../e05-operator/prefill/native/protocol.md)
-covers five workloads at three lengths. The [fixed-batch protocol](../e05-operator/prefill/native/extension.md)
-adds A.X-K2 at 256 Ki and dots3-note-prev at 512 Ki. The original
-[calibration inputs](../e05-operator/prefill/README.md) supply the board
-model. Keep hardware probes, calibration and instruction checks with the
-[engineering records](../e04-validation/README.md).
-
-The additional eleven shapes require the [four-length source](../e5-projection/README.md#replay-the-model).
-The staged source keeps the [original directory names](../../archive-ids.md).
-The following preparation verifies the local archive and prints the plan
-without opening a GPU. Start in the repository root with the variables above.
-
-```bash
-work="$PWD/build/e4-source"
-python3 -B "$level/e5-projection/replay.py" stage "$archive" "$work"
-native="$work/source/$level/e05-operator/prefill/native"
-python3 -B "$native/matrix.py" --plan
-```
-
-On the designated GPU host, use the staged source, the pinned SGLang
-module and a new output directory. Set `EXPECTED_UUID` to the reserved
-device and record driver, toolkit, packages and board state before and after.
-
-```bash
-python3 -B "$native/suite.py" stage --sglang "${SGLANG:?Set SGLANG}" --bundle "$work/bundle"
-python3 -B "$native/matrix.py" --bundle "$work/bundle" \
-    --uuid "${EXPECTED_UUID:?Set EXPECTED_UUID}" --output "$work/matrix"
-```
-
-Keep new confirmations, checks, pilots and audit files together under
-their own run ID. The archive reader above is pinned to the recorded
-study. New measurements require a matching audit and input manifest.
+The [full-operator reader at 712e0cc](https://github.com/yuhin777/Andante/tree/712e0ccbd2d4483645c2a48622c86205eebeda65/experiments/level2-sm120/e4-operator)
+retains the complete window including Preparation. Later requests can
+prepare during earlier attention in those runs. Subtracting Preparation
+or starting at the first request's index event cannot recover this
+prepared-batch interval. See [E5](../e5-projection/README.md#earlier-studies)
+for historical steady-state readers.
