@@ -10,7 +10,13 @@ sm120/model/runtime/build/sm120-engine prefill < request.txt
 ## Finite batch v6
 
 Use version 6 in the header below and set `warm = 0`, `epochs = 1`.
-The [batch study](../../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+The [prepared sparse replay](../../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
+sets `batch_barrier=True` and both preparation fields to zero. Every scan
+can start immediately after conversion. The timeline starts at that boundary.
+Its last completion plus the measured layout conversion and dispatch allowance
+gives the batch time. Keep host transfer and polling separate.
+
+The historical [full operator study](../../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
 sets `batch_barrier=True` in the [driver](../prefill.py). All requests
 are resident at entry. Preparation and any recurring conversion run once
 per request before the first index scan. Each writer's visibility return
