@@ -4,6 +4,20 @@ Use one [Baseline and Andante](../README.md#hardware-configuration) image
 pair on the same U250. Both use two cores, a 40 MHz compute unit, one AXI
 port and DDR bank 0. Each profile uses all index and Main heads.
 
+For six independent requests, the [XRT host](../../../openbpu4/fpga/host/host.cpp)
+uses the following launch sequences. It waits for completion and checks
+drain and status after every launch.
+
+| Schedule | Host mode | Launches | Request order |
+| --- | --- | ---: | --- |
+| Native | `native` | 6 | Complete indexing and Main for one request before starting the next. |
+| Andante Serial | `serial` | 12 | Alternate a scan and a separate Main for each request. |
+| Andante Async | `mixed` | 7 | Scan A, run five mixed launches, then finish Main F. |
+
+Native keeps each selected list on chip for Main. Both cores and the
+helper warps work within a request. Only Andante Async overlaps different
+requests. The short correctness cases use their own request counts.
+
 ## Build and prepare without a board
 
 Use 64-bit Linux, Bash, Python 3.11+, GNU coreutils, patch, Git, tar,
@@ -71,8 +85,12 @@ cat "$out/summary.csv"
   The Serial row reports `native_over_serial` for the dedicated path.
   The Async row reports `serial_over_async` for scheduling on the same
   image, including changes in launch count and cache resets, and
-  `native_over_async` for the overall gain. Keep CU cycles, interior
-  rates and transfer-inclusive times as separate diagnostics.
+  `native_over_async` for the overall gain. The same ratio also gives
+  **Fastest Native / Andante Async** because each case runs one Native
+  schedule. Match the profile, length, request count, inputs and images.
+  Keep CU cycles, historical interior rates and transfer-inclusive times
+  as separate diagnostics. The interval from first through fifth
+  completion omits fill and drain.
 - Keep all three logs, readbacks, manifests and `comparison.json` with the
   [run record](../../run-record.md). Use the [offline checks](../e14-fpga/stream/README.md#compare)
   to recheck each case. Validate each complete readback against its oracle.

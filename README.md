@@ -13,9 +13,10 @@ Andante studies sparse-attention indexing on a programmable processor and a GPU.
 
 Use [Prepared-input Sparse Attention Batch Speedup](experiments/README.md#prepared-input-sparse-attention-batch-speedup)
 for both platforms. Time from all requests ready through the last safe
-attention output. Compare Native, Andante Serial and Andante Async at
-matched work. Keep preparation-inclusive deployment and steady-state
-experiments separate.
+attention output. Native and Andante Serial each finish a request
+before indexing the next. Andante Async overlaps independent requests.
+Also compare Async with the fastest eligible Native schedule. Keep
+preparation-inclusive deployment and steady-state experiments separate.
 
 | Question | Start here | Evidence boundary |
 | --- | --- | --- |
@@ -24,7 +25,7 @@ experiments separate.
 | How fast is the sparse attention kernel? | [E6 · Verilator](experiments/level3-rtl/e6-verilator/README.md) | Compare finite batch cycles at matched memory service. Diagnose interior throughput separately. |
 | What does the hardware cost? | [E7 · ASIC PPA](experiments/level3-rtl/e7-asic/README.md) | Estimate two-core cluster area, timing, power and energy per request. |
 | How does it run on U250? | [E8 · FPGA](experiments/level3-rtl/e8-fpga/README.md) | Check routed resources and timing, then measure the same images on a reserved card. |
-| How sensitive is serving latency? | [E9 · Serving](experiments/level4-serving/e9-serving/README.md) | Vary the eligible prefill time under a fixed scheduling policy. |
+| How sensitive is serving latency? | [E9 · Serving](experiments/level4-serving/e9-serving/README.md) | Replay matched sparse schedules under fixed placement. Keep the earlier multiplier sensitivity separate. |
 
 ## First CPU checks
 

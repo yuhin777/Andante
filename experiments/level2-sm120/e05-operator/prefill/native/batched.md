@@ -3,7 +3,9 @@
 Use these controls to compare an all-Indexer phase followed by all
 consumers with a segmented implementation over the same resident
 private requests. Retain the [original paired measurement](prepared.md)
-and its projection unchanged.
+and its projection unchanged. Use the new single-stream `serial` median
+as Native in the core three-arm comparison. Treat the other three Native
+policies and the four-policy minimum as separate controls.
 
 | Capture key | Execution |
 | --- | --- |

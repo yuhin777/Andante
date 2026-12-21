@@ -21,9 +21,13 @@ fresh indices and time through the final visible attention output and
 batch completion. Include recurring layout conversion, submission,
 scoring, Top-K selection, ID writeback, visibility, Mapping, KV Gather,
 Attention, synchronization, fill and drain. Exclude Preparation, cache
-updates and Output Projection. Compare Native / Serial, Serial / Async
-and Native / Async at matched work and batch size. Do not replenish the
-batch. The earlier fixed-concurrency series replenishes completed requests
+updates and Output Projection. In the core comparison, Native uses the
+original units and Andante Serial uses dedicated indexing. Both finish
+indexing, mapping and attention for request 1 before starting request 2.
+Andante Async may overlap the next independent scan with the previous
+consumer. Compare Native / Serial, Serial / Async and Native / Async
+at matched work and batch size. Separately report the minimum eligible
+Native time divided by Async. Do not replenish the batch. The earlier fixed-concurrency series replenishes completed requests
 to estimate steady throughput separately.
 
 | Workload | Index Q/K and D128 heads | Selected unit and budget | Attention reads |

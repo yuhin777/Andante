@@ -56,11 +56,15 @@ finite prepared Native time.
 ### Calibration and scope
 
 Calibrate mapping plus attention and the adapter from independent B=1
-probes on the same GPU as the finite Native measurement. The Native
-schedule with the shorter median can already overlap requests. Native /
-Serial therefore includes differences in schedule, kernel and layout.
-Serial / Async keeps the two hardware configurations and workloads fixed
-and changes only the Andante schedule.
+probes on the same GPU as the finite Native measurement. The core Native
+arm runs each request through indexing, mapping and attention on one
+stream. The dedicated Serial arm follows the same order. Their ratio
+includes differences in kernel implementation, layout and list handoff.
+Serial / Async holds the Andante configuration and workload fixed. It
+captures producer refill, overlap, resource contention and synchronization.
+For a separate competitiveness check take the lowest directly measured
+median over Native Serial, Pipeline, Barrier and Batched at each offset.
+The retired two-policy rule selected between Serial and Pipeline only.
 
 The model repeats a representative tile trace and consumer time across
 the batch. Five profiles through 512 Ki use the same eight-row score

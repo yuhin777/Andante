@@ -23,11 +23,16 @@ cat "$out/summary.csv"
 ```
 
 The [driver](run.py) builds both images, generates one fixture, audits
-the linked programs and executes all three schedules from configuration to final
-status. Baseline uses the R-B kernel for two-row key reuse and local
-selection. Serial completes each scan and Main before starting the next scan.
-Async overlaps Main with indexing the next request. The
-[stream checks](../e12-kernel-performance/stream/README.md#interpreting-the-evidence) validate
+the linked programs and executes all three schedules from configuration
+to final status. Native runs one Baseline launch per request and waits for its
+Main to finish before starting the next request. Its R-B kernel reuses K
+across two rows of the same request on each core and keeps scores and
+IDs local. Andante Serial uses the same request order with separate scan
+and Main launches. Andante Async overlaps Main with indexing the next
+request. The three schedules take six, twelve and seven launches,
+respectively.
+
+The [stream checks](../e12-kernel-performance/stream/README.md#interpreting-the-evidence) validate
 launch order, ID publication, arithmetic and outputs. The driver also
 reconstructs both final DDR images from the captured page changes.
 
@@ -42,12 +47,20 @@ transfers and conversions, synchronization, contention, fill and drain.
 Exclude Preparation, Output Projection and simulator wall time.
 
 `summary.csv` gives `batch_cycles` and `batch_ms` at 300 MHz. Each
-`batch_speedup` divides Native time by that row's batch time. The Serial
-row gives `native_over_serial` for the dedicated path. The Async row gives
+`batch_speedup` divides the complete Native batch time by that row's
+batch time. The Andante Serial row gives `native_over_serial` for the
+dedicated path. The Async row gives
 `serial_over_async` for scheduling on the same hardware and
 `native_over_async` for the overall gain. Historical pairs leave the
 Serial comparisons empty. Preserve first completion and interior rates in
-`metrics.json` as diagnostics.
+`metrics.json` as diagnostics. Use the full six-request interval for all ratios.
+
+For **Fastest Native / Andante Async**, the same `native_over_async`
+applies here. The driver requires R-B and runs one Native schedule.
+The [alternative U kernel](../e12-kernel-performance/stream/README.md#physical-and-software-controls)
+and [24 Ki controls](../e12-kernel-performance/diagnostics.md#native-controls-for-24-ki-csa)
+test software choices. They supply no additional Native timing in this
+18 Ki comparison.
 
 Check the same linked Main and numerical oracle for all schedules.
 Compare the two Andante readbacks byte for byte. Native scratch differs,

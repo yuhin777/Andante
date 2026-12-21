@@ -40,13 +40,24 @@ Input projections, normalization, RoPE, compression, quantization and
 preparing and writing new KV entries precede the timer. Only independent
 requests may overlap. No arm overlaps Preparation with timed work.
 
+Use the same three schedules for the device studies and the eligible
+sparse window in the serving projection. Here I includes exact selection
+and ID visibility. A includes mapping, gathering and attention. Both
+serial arms follow I1, A1, I2, A2 through the last request. Only the
+Indexer implementation and its required handoff change. Within-request
+parallelism is allowed. Async can admit indexing for another independent
+request before the previous A finishes.
+
 | Ratio of matched batch times | Interpretation |
 | --- | --- |
 | Native / Andante Serial | Dedicated hardware with its kernel, layout and handoff costs |
 | Andante Serial / Andante Async | Cross-request overlap and any launch savings on identical hardware |
 | Native / Andante Async | Combined effect |
 
-Compute all three from the same triple before aggregation. Values below
+Compute all three from the same triple before aggregation. Separately
+divide the minimum complete time over eligible Native policies by the
+Async time. Identify the winning policy and the candidate set. Never
+substitute this minimum for the request-serial Native baseline. Values below
 one are slowdowns. Retain first completion, steady throughput and stage
 timings as diagnostics. Keep the original preparation-inclusive operator
 runs as deployment sensitivity. A replenished window or a duration
@@ -62,9 +73,13 @@ on time to the last attention output.
 
 ## Level 2. How does projected Andante performance compare with RTX 5090?
 
-[E4](level2-sm120/e4-operator/README.md) measures Native directly. Select
-the shorter unmarked median of serial and two-stream execution at each
-offset and B. [E5](level2-sm120/e5-projection/README.md) uses separate
+[E4](level2-sm120/e4-operator/README.md) measures request-serial Native
+directly. Retain Native Pipeline (two streams), Native Barrier (all
+single-request producers before all consumers) and Native Batched
+(segmented cross-request kernels) as additional controls. Take the
+minimum of the four unmarked medians at each offset and B for the
+competitive comparison. Preserve the earlier two-policy minimum with
+its original run. [E5](level2-sm120/e5-projection/README.md) uses separate
 consumer and layout probes on the same card to project Andante Serial
 and Andante Async. Pair seven profiles at 128, 256 and 512 Ki and 1 Mi.
 Keep nominal and all-external scenarios separate. Preserve slowdowns,
@@ -140,10 +155,12 @@ board measurements.
 
 ## Level 4. How sensitive is serving latency to prefill speed?
 
-[E9](level4-serving/e9-serving/README.md) varies the assumed
-speedup of the eligible prefill work under a fixed scheduling policy.
-Report time to first token and time per output token as conditional
-projections. A device speedup applies only to the same work and interval.
+[E9](level4-serving/e9-serving/README.md) applies the matched schedules
+to fresh sparse work for compatible local batches. Keep the original
+system service model and hypothetical factor sweep as separate controls.
+Include queueing and the remaining layer and communication costs in time
+to first token. Report time per output token only for runs with decode.
+These are conditional projections.
 
 ## Experiment inventory
 

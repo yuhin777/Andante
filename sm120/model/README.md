@@ -48,6 +48,10 @@ The [historical complete operator](../../experiments/level2-sm120/e07-design-spa
 includes the preparation interval. Replay its archived Native graph and
 its own calibrated timing inputs together. The current [E5](../../experiments/level2-sm120/e5-projection/README.md)
 pairs prepared-input projections with [E4 measurements](../../experiments/level2-sm120/e4-operator/README.md).
+Use the measured single-stream request-serial time in the core ratios.
+Report the fastest of the four measured Native policies separately.
+Keep the original two-policy minimum with its own acquisition and retain
+the original single-request probes for the calibrated consumer.
 The following throughput controls use v4.
 
 The [selected comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)
