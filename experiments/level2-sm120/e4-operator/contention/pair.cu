@@ -102,7 +102,10 @@ __global__ void pair(const uint4 *p, int split, Work i, Work a, int mode,
   p += page * slab;
   // Condition the small working set in every launch, outside the window.
   if (active && !arithmetic && w.layout == 'H') {
-    for (int j = tid; j < hot / int(sizeof(uint4)); j += threads) read4(p + j);
+    unsigned warm = 0;
+    for (int j = tid; j < hot / int(sizeof(uint4)); j += threads) warm += read4(p + j);
+    // A discarded non-volatile load can vanish during assembly.
+    static_cast<volatile unsigned*>(partial)[tid] = warm;
   }
   auto grid = cooperative_groups::this_grid();
   grid.sync();
