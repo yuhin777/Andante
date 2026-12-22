@@ -20,7 +20,7 @@ void check(bool ok, const char *why) {
 }
 
 using Tick = unsigned long long;
-#ifdef PROFILE
+#if defined(PROFILE) || defined(WINNERS)
 constexpr int sms = 84;
 #else
 constexpr int sms = 170;
@@ -54,6 +54,10 @@ __device__ __forceinline__ unsigned read4(const uint4 *p) {
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
   return (v.x ^ v.y) + (v.z ^ v.w);
 }
+
+#ifdef WINNERS
+#include "winners.cuh"
+#endif
 
 // Each warp reads a full 512-byte record. An odd multiplier permutes all
 // records of a power-of-two extent once per lap on the gather side.
@@ -116,7 +120,12 @@ __global__ void pair(const uint4 *p, int split, Work i, Work a, int mode,
   while (timer() < start) __nanosleep(32);
   __syncthreads();
   Tick begin = timer();
-  unsigned v = arithmetic ? compute(start + peer_ns) : stream(p, main, w);
+  unsigned v;
+  if (arithmetic) v = compute(start + peer_ns);
+#ifdef WINNERS
+  else if (main) v = gather_winners(split);
+#endif
+  else v = stream(p, main, w);
   // Force completion of every issued vector before recording the end.
   partial[tid] = v;
   __syncthreads();
@@ -236,7 +245,12 @@ int main(int argc, char **argv) {
   CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, pair, threads, reserve));
   fprintf(stderr, "name=%s sms=%d l2=%d coop=%d blocks_per_sm=%d shared=%d\n",
           prop.name, prop.multiProcessorCount, prop.l2CacheSize, prop.cooperativeLaunch, resident, reserve);
-  check(resident == 1 && prop.multiProcessorCount == sms && prop.cooperativeLaunch, "require disjoint SMs");
+  check(resident == 1 && prop.multiProcessorCount >= sms && prop.cooperativeLaunch, "require disjoint SMs");
+#ifdef WINNERS
+  Winners winners;
+#else
+  check(prop.multiProcessorCount == sms, "use the entire device");
+#endif
   CHECK(cudaMalloc(&data, sms * cold));
   CHECK(cudaMalloc(&clock_base, sizeof(Tick)));
   CHECK(cudaMalloc(&traces, sizeof(Trace)*sms));
@@ -251,7 +265,16 @@ int main(int argc, char **argv) {
     check(bool(s >> e.name >> e.split >> e.i.layout >> e.i.math >> e.i.passes
                  >> e.a.layout >> e.a.math >> e.a.passes >> reps >> controls), "bad case");
     std::vector<int> fractions;
+#ifdef WINNERS
+    check(e.split == 42, "expected 42 sources per client");
+    for (int j = 0; j < 4; ++j) {
+      check(bool(s >> f), "missing release");
+      fractions.push_back(f);
+    }
+    winners.load(s);
+#else
     while (s >> f) fractions.push_back(f);
+#endif
     for (auto w : {e.i, e.a})
       check((w.layout == 'P' || w.layout == 'H' || w.layout == 'C') &&
             w.math >= 0 && w.math <= 2048 && w.passes > 0 && w.passes <= 8, "bad work");
