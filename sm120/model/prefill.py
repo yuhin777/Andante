@@ -176,7 +176,7 @@ class Grid:
                 or type(self.private_ports) is not bool or type(self.persist) is not bool
                 or type(self.extra_main_reads) not in (int, float)
                 or not isfinite(self.extra_main_reads) or self.extra_main_reads < 0
-                or (self.private_ports and self.extra_main_reads)
+                or ((self.private_ports or self.priority) and self.extra_main_reads)
                 or ((self.per_source or self.private_ports or self.extra_main_reads) and not self.query_bytes)
                 or self.id_bytes <= 0 or self.id_bytes % 4 or self.ack_cycles < 1
                 or self.priority not in range(3)):

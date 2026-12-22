@@ -14,10 +14,10 @@ class CacheSensitivity(unittest.TestCase):
         cls.engine = ensure_engine_binary()
 
     def case(self, *, batch=2, overlap=1, sms=1, l2=100, dram=100, main=400, miss=.4,
-             service=40, scan=64, launch=2, extra=0, persist=0, private=0, version=9):
+             service=40, scan=64, launch=2, extra=0, persist=0, private=0, version=9, priority=0):
         # One tile per request. Four cycles of Q, ten of K and three of publication.
         header = (version, sms, batch, 1, 4, 1, overlap, 0, 1, service, l2, dram, 1, miss,
-                  1, 0, 0, sms, 2, 4, 1, 0, launch, 4, 32, 1)
+                  1, 0, 0, sms, 2, 4, 1, priority, launch, 4, 32, 1)
         if version == 9:
             header += (private, extra, persist)
         tiles = [(launch + 14, 3, scan, main)]
@@ -78,6 +78,15 @@ class CacheSensitivity(unittest.TestCase):
             self.assertAlmostEqual(r["cycles"], 31 + 3 * main / 16)
             self.assertAlmostEqual(r["main_joint"] + r["scan_joint"], 0)
             self.assertAlmostEqual(r["main_alone"], 3 * (main / 16 - 20))
+
+    def test_blocked_scanner_cannot_trigger_a_read_loss(self):
+        # At main priority, Main alone saturates L2. A queued scanner
+        # cannot displace a line without receiving any service.
+        for priority in (1, 2):
+            with self.assertRaises(ValueError):
+                Grid(2, 1, query_bytes=32, priority=priority, extra_main_reads=200)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.case(priority=priority, l2=10, dram=6, extra=200)
 
     def test_invalid_controls(self):
         for kwargs in (dict(extra_main_reads=-1), dict(extra_main_reads=float("nan")),

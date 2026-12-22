@@ -34,7 +34,9 @@ struct GridService {
     }
     if (version == 9) {
       require(bool(in >> private_ports >> extra_reads >> persist));
-      require(extra_reads >= 0 && !(private_ports && extra_reads));
+      // Exposure requires concurrent service. Under strict priority a positive
+      // offer can receive a zero grant. Keep these counterfactuals separate.
+      require(extra_reads >= 0 && !((private_ports || priority) && extra_reads));
     }
   }
   void setup(const std::vector<Tile>& tiles, int) {
