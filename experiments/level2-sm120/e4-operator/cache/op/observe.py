@@ -49,11 +49,18 @@ def activity(root):
             graph = [x for x in group if x["stream"] != i["stream"]
                      and not x["name"].startswith(("delay(", "Memcpy DtoH"))]
             check(graph and len({x["stream"] for x in graph}) == 1, str(graph))
-            check(all(x["end"] <= y["begin"] for x, y in zip(graph, graph[1:])), "graph order")
-            ov = sum(max(0, min(i["end"], x["end"]) - max(i["begin"], x["begin"])) for x in graph)
+            # CUPTI can report overlapping tails for adjacent same-stream activities.
+            # Use the union even for sub-microsecond timestamp inversions.
+            intervals = []
+            for x in graph:
+                if intervals and x["begin"] <= intervals[-1][1]:
+                    intervals[-1][1] = max(intervals[-1][1], x["end"])
+                else:
+                    intervals.append([x["begin"],x["end"]])
+            ov = sum(max(0, min(i["end"], hi)-max(i["begin"], lo)) for lo,hi in intervals)
             check(m != "IA" or ov == 0, "serial kernel overlap")
             yield dict(key=item["key"], mode=m, ops=len(graph), scan_us=i["end"]-i["begin"],
-                       main_us=sum(x["end"]-x["begin"] for x in graph), joint_us=ov)
+                       main_us=sum(hi-lo for lo,hi in intervals), joint_us=ov)
 
 
 def captures(root):

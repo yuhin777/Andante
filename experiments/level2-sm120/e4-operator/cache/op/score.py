@@ -111,11 +111,13 @@ def screen(deltas, rows):
     return decision
 
 
-def main(base, board, cohort, exe, out):
+def main(base, board, cohort, exe, out, initial=False):
     tags = load(base/"inputs/design.json")[cohort]
     ref = load(base/"inputs/reference.json")
-    source = base/("5080-"+cohort+"-c")/"job/artifacts/output"
-    target = base/(board+"-"+cohort+"-c")/"job/artifacts/output"
+    variant = "train-c" if cohort == "train" else "test-d"
+    counters = "confirm-confirm" if cohort == "train" and not initial else variant
+    source = base/("5080-"+counters)/"job/artifacts/output"
+    target = base/(board+"-"+variant)/"job/artifacts/output"
     ports = load(base/"ports-5090.json")
     if board == "5080":
         probe = read(base/"ports-5080.csv")[0]
@@ -182,5 +184,6 @@ if __name__ == "__main__":
     p.add_argument("cohort", choices=["train","test"])
     p.add_argument("predictor", type=Path)
     p.add_argument("out", type=Path)
+    p.add_argument("--initial", action="store_true", help="Report the original training capture")
     args = p.parse_args()
-    main(args.root, args.board, args.cohort, args.predictor, args.out)
+    main(args.root, args.board, args.cohort, args.predictor, args.out, args.initial)
