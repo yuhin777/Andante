@@ -28,7 +28,7 @@ PY
 else
   images=/data/andante-cache-1222
   ln -s "$images/addresses" addresses
-  export PYTHONPATH="$images:$images/deps" LD_LIBRARY_PATH="$images:${LD_LIBRARY_PATH:-}"
+  export PYTHONPATH="$images" LD_LIBRARY_PATH="$images:${LD_LIBRARY_PATH:-}"
 fi
 python -V > output/python.txt
 python -m pip freeze >output/installed.txt
@@ -42,5 +42,7 @@ if [[ "$board" = 5080 ]]; then
   "$ncu" --replay-mode app-range --cache-control none --clock-control none \
    --metrics lts__t_sectors_op_read.sum,lts__t_sectors_op_write.sum,dram__bytes_op_read.sum,dram__bytes_op_write.sum \
    --csv --page raw --log-file output/counters.csv "$(command -v python)" -u -B measure.py "$board" "$cohort" counter "$images"
+  gzip -n output/counters.csv
 fi
+python -B -u measure.py "$board" "$cohort" trace "$images"
 nvidia-smi -q >output/after.txt

@@ -31,7 +31,7 @@ __device__ __forceinline__ unsigned walk(const uint4* p, int vectors, tick start
     unsigned a[16];
     #pragma unroll
     for (int k=0;k<16;++k) {
-      int u=j+k*32+threadIdx.x;
+      int u=j+k*32+threadIdx.x%32;
       a[k]=(u<vectors)?vector_read(p+u):0;
     }
     #pragma unroll
@@ -42,22 +42,28 @@ __device__ __forceinline__ unsigned walk(const uint4* p, int vectors, tick start
 }
 
 __global__ void scan(const uint4* q, const uint4* keys, int stride, int pair, int nq,
-                     int id_words, int qns, const int2* spec, unsigned* ids, tick* trace,
+                     int id_words, int qns, const int4* spec, unsigned* ids, tick* trace,
                      int math_ns) {
-  int t=blockIdx.x;
-  int2 meta=spec[t];
-  tick begin=time_ns(), middle=begin;
+  int t=blockIdx.x*16+threadIdx.x/32;
+  int4 meta=spec[t];
+  unsigned sm;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+  tick begin=time_ns(), middle=begin, last=begin;
   unsigned sum=0;
   if (!math_ns) {
-    sum=walk(q+t*nq,nq,begin,qns);
+    until(begin+43);
+    sum=walk(q+t*nq,nq,time_ns(),qns);
     middle=time_ns();
     sum+=walk(keys+size_t(pair?t/2:0)*stride,meta.x,middle,meta.y);
+    last=time_ns();
+    until(last+meta.z);
     tick stamp=time_ns();
-    for (int j=threadIdx.x;j<id_words;j+=32) {
+    for (int j=threadIdx.x%32;j<id_words;j+=32) {
       ids[t*id_words+j]=sum+j;
-      if ((j&255)>=224) until(stamp+tick(j+1)*2000/2730);
+      if ((j&255)>=224) until(stamp+tick((j|31)+1)*2000/2730);
     }
     __threadfence();
+    until(time_ns()+312);
   } else {
     float v=float(threadIdx.x)*.001f;
     do {
@@ -68,8 +74,9 @@ __global__ void scan(const uint4* q, const uint4* keys, int stride, int pair, in
   }
   __syncwarp();
   tick end=time_ns();
-  if (!threadIdx.x) {
-    trace[4*t]=begin; trace[4*t+1]=middle; trace[4*t+2]=end; trace[4*t+3]=sum;
+  if (!(threadIdx.x%32)) {
+    trace[6*t]=begin; trace[6*t+1]=middle; trace[6*t+2]=end; trace[6*t+3]=sum;
+    trace[6*t+4]=sm; trace[6*t+5]=last;
   }
 }
 
@@ -82,7 +89,7 @@ extern "C" int touch(cudaStream_t stream, const uint4* p, int n, unsigned* out) 
   return cudaGetLastError();
 }
 extern "C" int reader(cudaStream_t stream, const uint4* q, const uint4* k, int stride, int pair,
-                      int nq, int words, int qns, const int2* spec, unsigned* ids, tick* trace, int math) {
-  scan<<<128,32,0,stream>>>(q,k,stride,pair,nq,words,qns,spec,ids,trace,math);
+                      int nq, int words, int qns, const int4* spec, unsigned* ids, tick* trace, int math) {
+  scan<<<8,512,0,stream>>>(q,k,stride,pair,nq,words,qns,spec,ids,trace,math);
   return cudaGetLastError();
 }
