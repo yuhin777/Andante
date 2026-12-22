@@ -239,6 +239,15 @@ class Case:
                 print(json.dumps(item),file=f)
             self.verify()
             return
+        if profile:
+            # Following CPU preparation, the first ranges in pilot profiles can
+            # run far below steady state. Warm up outside every measured range.
+            # The following launch still resets the cache for each arm.
+            for _ in range(64):
+                self.graph.replay()
+            for _ in range(512):
+                call(lib.touch,primary,flush,flush.numel()//16,trash)
+            cuda.synchronize()
         for setup in scenarios:
             tag=self.key+"/"+setup
             if not profile:

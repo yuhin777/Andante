@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 board=$1 cohort=$2
+if [[ "$2" = confirm ]]; then
+  test "$board" = 5080
+  cohort=train
+fi
 mkdir output
 cp *.sh *.py *.cu *.json *.md *.txt output/
 tar xzf inputs.tar.gz
@@ -32,9 +36,11 @@ else
 fi
 python -V > output/python.txt
 python -m pip freeze >output/installed.txt
-python -B -u measure.py "$board" "$cohort" time "$images"
-if [[ "$cohort" != pilot ]]; then
-  python -B -u measure.py "$board" "$cohort" repeat "$images"
+if [[ "$2" != confirm ]]; then
+  python -B -u measure.py "$board" "$cohort" time "$images"
+  if [[ "$cohort" != pilot ]]; then
+    python -B -u measure.py "$board" "$cohort" repeat "$images"
+  fi
 fi
 if [[ "$board" = 5080 ]]; then
   ncu=/opt/nvidia/nsight-compute/2026.2.1/ncu
@@ -44,5 +50,7 @@ if [[ "$board" = 5080 ]]; then
    --csv --page raw --log-file output/counters.csv "$(command -v python)" -u -B measure.py "$board" "$cohort" counter "$images"
   gzip -n output/counters.csv
 fi
-python -B -u measure.py "$board" "$cohort" trace "$images"
+if [[ "$2" != confirm ]]; then
+  python -B -u measure.py "$board" "$cohort" trace "$images"
+fi
 nvidia-smi -q >output/after.txt
