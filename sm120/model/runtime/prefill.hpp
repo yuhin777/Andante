@@ -242,6 +242,11 @@ void run(std::istream& in, std::ostream& out, Service& work) {
         }
       }
     }
+    // An admitted tile can be launching or loading Q without a K offer.
+    // Remove accumulated floating residue as soon as the last K reader exits.
+    if constexpr (grid) {
+      if (active == work.pending + work.loading) reads = 0;
+    }
     collect(publish, tw, events);
     for (const auto& e : events) {
       auto& s = slots[e.slot];
