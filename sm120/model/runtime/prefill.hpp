@@ -132,7 +132,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
                   >> consumer_spill >> pack >> preparation >> prepare_bytes >> producers
                   >> join_cycles));
   constexpr bool grid = std::is_same_v<Service, GridService>;
-  require((version == 7 || version == 8) == grid);
+  require((version == 7 || version == 8 || version == 9) == grid);
   const bool finite = version == 6 || grid;
   require((version == 4 || (finite && warm == 0)) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
@@ -420,7 +420,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
 
 inline void run(std::istream& in, std::ostream& out) {
   in >> std::ws;
-  if (in.peek() == '7' || in.peek() == '8') {
+  if (in.peek() == '7' || in.peek() == '8' || in.peek() == '9') {
     GridService work;
     run(in, out, work);
   } else {

@@ -17,21 +17,36 @@ struct GridService {
   double scan_l2 = 0, scan_dram = 0, main_l2 = 0, main_dram = 0, stores = 0;
   double peak_l2 = 0, peak_dram = 0, l2_busy = 0, dram_busy = 0;
   double scan_alone = 0, scan_joint = 0, main_alone = 0, main_joint = 0;
+  // Controls for sensitivity experiments. A grid may inherit pressure from
+  // its own earlier overlap, never from a previous grid.
+  bool private_ports = false, persist = false, exposed = false;
+  double extra_reads = 0, extra_per_l2 = 0;
+  double concurrent_main_l2 = 0, residual_main_l2 = 0, extra_dram = 0;
 
   void configure(std::istream& in, double l2, double dram, int sms, int version) {
     require(bool(in >> id_bytes >> ack >> priority));
     require(id_bytes > 0 && id_bytes <= 1e7 && std::fmod(id_bytes, 4.) == 0 && ack >= 1 && ack <= 1e8 &&
             priority >= 0 && priority <= 2 && 2 * sms < std::min(l2, dram));
-    if (version == 8) {
+    if (version >= 8) {
       require(bool(in >> launch >> preload >> query >> per_source));
       require(launch >= 1 && preload >= 1 && query >= 32 && std::fmod(query, 32.) == 0 &&
               (per_source == 0 || per_source == 1));
+    }
+    if (version == 9) {
+      require(bool(in >> private_ports >> extra_reads >> persist));
+      require(extra_reads >= 0 && !(private_ports && extra_reads));
     }
   }
   void setup(const std::vector<Tile>& tiles, int) {
     for (const auto& t : tiles)
       require(t.publication >= ack + id_bytes / 2 && t.body > launch + preload &&
               t.ingress_bytes >= query);
+    if (extra_reads) {
+      double bytes = 0;
+      for (const auto& t : tiles) bytes += t.consumer_bytes;
+      require(extra_reads <= bytes);
+      extra_per_l2 = extra_reads / bytes;
+    }
   }
   bool empty() const {
     return scan.empty() && main.empty() && writers.empty() && launches.empty() && !pending && !loading;
@@ -71,6 +86,7 @@ struct GridService {
     }
     scan.retire(events);
     main.retire(scratch);
+    if (!scratch.empty()) exposed = false;
     events.insert(events.end(), scratch.begin(), scratch.end());
   }
 
@@ -110,10 +126,16 @@ struct GridService {
     const double q = loading ? loading * query / preload : 0;
     const double k = std::max(0., load.reads);
     const double x = k + q, y = k * load.spill + q;
-    const double a = std::max(0., load.gathers), b = a * load.consumer_spill;
-    const auto [f, g] = grants(x / (load.l2 - w), y / (load.dram - w),
-                                a / (load.l2 - w), b / (load.dram - w), priority,
-                                per_source ? load.active - pending : 0, load.sms);
+    const double a = std::max(0., load.gathers), base = a * load.consumer_spill;
+    const bool overlap = x > 0 && a > 0;
+    const double extra = (overlap || exposed) ? a * extra_per_l2 : 0;
+    const double b = base + extra;
+    const double solo = 1 / std::max({1., x / (load.l2 - w), y / (load.dram - w)});
+    // Interference-induced reads count as joint delay, even on a persistent tail.
+    const double alone = 1 / std::max({1., a / load.l2, base / load.dram});
+    const auto [f, g] = private_ports ? std::make_pair(solo, alone) :
+        grants(x / (load.l2 - w), y / (load.dram - w), a / (load.l2 - w), b / (load.dram - w),
+               priority, per_source ? load.active - pending : 0, load.sms);
     require(f >= 0 && g >= 0 && f <= 1 && g <= 1);
     scan_scale = f ? 1 / f : INFINITY;
     main_scale = g ? 1 / g : INFINITY;
@@ -122,8 +144,9 @@ struct GridService {
     const double dt = std::min({to_ack, next - now, issued - now,
                                scan.remaining(scan_scale), main.remaining(main_scale)});
     require(std::isfinite(dt) && dt >= 0);
-    const double l = (w + x * f + a * g) / load.l2;
-    const double d = (w + y * f + b * g) / load.dram;
+    // M0 has two independent copies of each link. Report the busier copy.
+    const double l = (private_ports ? std::max(w + x * f, a * g) : w + x * f + a * g) / load.l2;
+    const double d = (private_ports ? std::max(w + y * f, b * g) : w + y * f + b * g) / load.dram;
     require(l <= 1 + 1e-10 && d <= 1 + 1e-10);
     peak_l2 = std::max(peak_l2, l);
     peak_dram = std::max(peak_dram, d);
@@ -133,13 +156,15 @@ struct GridService {
     scan_dram += dt * y * f;
     main_l2 += dt * a * g;
     main_dram += dt * b * g;
+    if (overlap) concurrent_main_l2 += dt * a * g;
+    else if (exposed) residual_main_l2 += dt * a * g;
+    extra_dram += dt * extra * g;
+    if (persist && overlap && dt > 0) exposed = true;
     stores += dt * w;
-    const double solo = 1 / std::max({1., x / (load.l2 - w), y / (load.dram - w)});
     // Compare the actual progress in this interval with the time needed
     // for that much work at the solo rate (including reserved ID writes).
     scan_alone += dt * f * (1 / solo - 1);
     scan_joint += dt * (1 - f / solo);
-    const double alone = 1 / std::max({1., a / load.l2, b / load.dram});
     main_alone += dt * g * (1 / alone - 1);
     main_joint += dt * (1 - g / alone);
     scan.advance(dt, scan_scale);
@@ -148,7 +173,10 @@ struct GridService {
   }
 
   void report(std::ostream& out) const {
-    require(!writing && empty());
+    require(!writing && !exposed && empty());
+    if (private_ports || extra_reads)
+      out << ",\"concurrent_main_l2\":" << concurrent_main_l2
+          << ",\"residual_main_l2\":" << residual_main_l2 << ",\"extra_dram\":" << extra_dram;
     out << ",\"scan_l2\":" << scan_l2 << ",\"scan_dram\":" << scan_dram
         << ",\"main_l2\":" << main_l2 << ",\"main_dram\":" << main_dram
         << ",\"stores\":" << stores << ",\"peak_l2\":" << peak_l2
