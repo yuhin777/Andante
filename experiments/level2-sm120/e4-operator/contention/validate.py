@@ -46,11 +46,14 @@ def overlap(r):
 
 
 def groups(root, cohort):
-    seed = dict(train=1222, test=1223, repeat=1224)[cohort]
-    lines = list(manifest(cohort, seed))
-    require((root / (cohort + ".txt")).read_text().splitlines() == lines, "design drift")
+    ordered = cohort == "winners"
+    sms = 84 if ordered else 170
+    lines = (root / (cohort + ".txt")).read_text().splitlines()
+    if not ordered:
+        seed = dict(train=1222, test=1223, repeat=1224)[cohort]
+        require(lines == list(manifest(cohort, seed)), "design drift")
     data = defaultdict(lambda: defaultdict(list))
-    with (root / (cohort + ".csv")).open() as stream:
+    with (root / ("order.csv" if ordered else cohort + ".csv")).open() as stream:
         for r in csv.DictReader(stream):
             name = r.pop("case")
             v = {k: int(x) for k, x in r.items()}
@@ -58,7 +61,10 @@ def groups(root, cohort):
     require(set(data) == {s.split()[0] for s in lines}, "cohort coverage")
     for line in lines:
         name, n, i, im, ip, a, am, ap, reps, control, *lags = line.split()
-        ni, na, reps = int(n), 170 - int(n), int(reps)
+        ni, na, reps = int(n), sms - int(n), int(reps)
+        if ordered:
+            words = int(lags.pop())
+            require(ni == na == 42 and words in (524288, 2097152), "trace geometry")
         group = data[name]
         arms = [(1, "i"), (2, "a")] if na else [(1, "i")]
         expected, digests, base = {}, {}, []
@@ -78,7 +84,7 @@ def groups(root, cohort):
         for (mode, lag), rows in group.items():
             require(sorted(r["rep"] for r in rows) == list(range(expected[mode, lag], reps)), name)
             for r in rows:
-                require(r["unique_sm"] == {1: ni, 2: na}.get(mode, 170), "SM count")
+                require(r["unique_sm"] == {1: ni, 2: na}.get(mode, sms), "SM count")
                 require(r["control_ns"] == {4: base[-1], 5: base[0]}.get(mode, 0), "arithmetic duration")
                 for j, side in arms:
                     if mode in (1, 2) and mode != j:
@@ -90,6 +96,8 @@ def groups(root, cohort):
             group[mode, lag] = [r for r in rows if r["rep"] >= 0]
         meta = dict(case=name, split=ni, layout=i+a, i_math=int(im), a_math=int(am),
                     i_bytes=SLAB*ni*int(ip), a_bytes=SLAB*na*int(ap))
+        if ordered:
+            meta.update(a_bytes=words*512, layout="P_ID", num_sources=sms)
         yield meta, group, lagmap
 
 
@@ -124,11 +132,15 @@ def observations(root, cohort):
 def requests(case, caps, sources):
     # Inputs are solo measurements, the requested start offset and the manifest only.
     si, sa = case["solo_i_ns"], case["solo_a_ns"]
-    ni, na = case["split"], 170-case["split"]
+    ni, na = case["split"], case.get("num_sources", 170)-case["split"]
     rates = []
-    for k, t, loc in zip("ia", (si, sa), case["layout"], strict=True):
-        l2 = case[k+"_bytes"]/t
-        rates.extend([l2/caps[0], l2*FRACTION[loc]/caps[1]])
+    for k, t, loc in zip("ia", (si, sa), case["layout"][:2], strict=True):
+        if case["layout"] == "P_ID":
+            l2, dram = (case[k+"_proxy_"+r]/t for r in ("l2", "dram"))
+        else:
+            l2 = case[k+"_bytes"]/t
+            dram = l2*FRACTION[loc]
+        rates.extend([l2/caps[0], dram/caps[1]])
     return (si, sa, case["lag_ns"], *(min(r, 1.) for r in rates),
             ni if sources else 0, na if sources else 0), rates
 

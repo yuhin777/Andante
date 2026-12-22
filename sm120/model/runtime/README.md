@@ -7,6 +7,13 @@ make -C sm120/model/runtime -j2 test
 sm120/model/runtime/build/sm120-engine prefill < request.txt
 ```
 
+## Prepared grid v8
+
+Use the v7 fields with version 8 and append local launch cycles, Q preload
+cycles, Q read bytes per tile and a source-weighting flag (0 or 1). The
+tile body and bytes already include the launch and Q work. The external
+scan fraction now applies to K only. See [the phase and service definitions](../../../doc/sm120/contention.md).
+
 ## Prepared grid v7
 
 Use the v6 header with version 7, no preparation, a finite batch and

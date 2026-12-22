@@ -16,5 +16,9 @@ else
     nvcc "${flags[@]}" pair.cu -o pair
     ./pair 1225 < winners.txt > output/order.csv
 fi
-cuobjdump -sass pair > output/pair.sass
+if [[ $1 == 5080 ]] && ! command -v nvdisasm >/dev/null; then
+    cuobjdump -res-usage pair > output/resources.txt
+else
+    cuobjdump -sass pair > output/pair.sass
+fi
 nvidia-smi -q > output/after.txt
