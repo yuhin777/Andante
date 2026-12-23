@@ -18,10 +18,11 @@ import sys
 from sm120.model.frontend.dma import cim_frame_ends
 from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace, group_traces, visible
 from sm120.model.predict import ensure_engine_binary
-from sm120.model.prefill import Board, Delivery, LENGTHS, ROWS, simulate, tiles
+from sm120.model.prefill import Board, Delivery, ROWS, simulate, tiles
 
 # The original score file covers only the five profiles swept at all lengths.
 REFERENCE_PROFILES = ("csa", "glm", "ernie", "kimi", "mistral")
+LENGTHS = (131072, 262144, 524288)
 OFFSETS = (200000, 300000, 400000)
 DISPATCH_US = 32
 
@@ -154,14 +155,15 @@ def frontiers(p, length):
     return [bounds[i:i+p.rows] for i in range(0, ROWS, p.rows)]
 
 
-def group_counts(path, *, profiles=REFERENCE_PROFILES, lengths=LENGTHS, replay=group_traces):
+def group_counts(path, *, profiles=REFERENCE_PROFILES, lengths=LENGTHS, replay=group_traces,
+                 models=CIM_PROFILES):
     """Use the exact native score file, in profiles.h order."""
     if set(profiles) - set(REFERENCE_PROFILES):
         raise ValueError("This profile requires per-offset E5 score replay")
     samples = {}
     with path.open("rb") as stream:
         for name in ("glm", "csa", "ernie", "kimi", "mistral"):
-            p = CIM_PROFILES[name]
+            p = models[name]
             scores = []
             for _ in range(p.rows):
                 row = array("f")
@@ -206,20 +208,22 @@ def preparation_bytes(board, setup_us):
     return setup_us * .50 * board.dram_gbps * 1000
 
 
-def study(inputs, samples, *, profiles=REFERENCE_PROFILES, lengths=LENGTHS, cases=CASES):
+def study(inputs, samples, *, profiles=REFERENCE_PROFILES, lengths=LENGTHS, cases=CASES,
+          models=CIM_PROFILES):
     nominal_mhz = validate(inputs["records"])
     base = Board(**inputs["board"])
     yield from schedule(base, nominal_mhz, inputs["records"], samples,
-                        profiles=profiles, lengths=lengths, cases=cases)
+                        profiles=profiles, lengths=lengths, cases=cases, models=models)
 
 
-def schedule(base, nominal_mhz, services, samples, *, profiles, lengths, cases=CASES):
+def schedule(base, nominal_mhz, services, samples, *, profiles, lengths, cases=CASES,
+             models=CIM_PROFILES):
     """Schedule a validated service set sharing one score trace per shape."""
     if base.sms != 170:
         raise ValueError("Expected the 170-SM reference board")
     engine = ensure_engine_binary()
     for name in profiles:
-        profile = CIM_PROFILES[name]
+        profile = models[name]
         for label in cases:
             # Keep scoring, input data, native service and traffic fixed.
             split_ii = {"scalar": None, "split2": 2}.get(label, 1)

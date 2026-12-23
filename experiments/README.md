@@ -32,7 +32,7 @@ Use the [matched controls](level2-sm120/e06-ablations/) with the same scores, of
 
 ### E7. Model complete requests
 
-The [v4 scheduler](../sm120/model/runtime/) models scan, writer retirement, one join per request and contention with native work. Report median paired speedups over the three offsets. The [selected comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) uses 512 Ki contexts at B=8. The [full study](level2-sm120/e07-design-space/README.md#request-throughput) covers five workloads at 128, 256 and 512 Ki.
+The [v4 scheduler](../sm120/model/runtime/) models scan, writer retirement, one join per request and contention with native work. Report median paired speedups over the three offsets. The [selected comparison](level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) uses 512 Ki contexts at B=8. The [original study](level2-sm120/e07-design-space/README.md#request-throughput) covers five workloads at 128, 256 and 512 Ki. The [four-length protocol](level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) covers seven workloads through 1 Mi at fixed concurrency.
 
 ### E8. Test sensitivity to timing assumptions
 

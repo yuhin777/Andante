@@ -146,7 +146,7 @@ def ordered_head_scores(dots, weights):
     return (partial[:, 0] + partial[:, 1]) + (partial[:, 2] + partial[:, 3])
 
 
-def check_index(x, ids, counts, scores, offset, arithmetic=None):
+def check_index(x, ids, counts, scores, offset, arithmetic=None, *, collector=None):
     rows, nkeys = ids.shape[0], x["k"].shape[0]
     keys = dequant_index(x["k"], x["k_scales"])
     expected = torch.full_like(ids, -1)
@@ -159,6 +159,9 @@ def check_index(x, ids, counts, scores, offset, arithmetic=None):
         dots = (query @ keys.T).clamp_min_(0)
         exact = (dots * x["weights"][sl, :, None].double()).sum(dim=1)
         value = exact if arithmetic is None else ordered_head_scores(dots, x["weights"][sl])
+        if collector is not None:
+            # Replay the full ordered FP32 stream before applying the causal mask.
+            collector.add(lo, value, ids, heads=HEADS, ratio=4)
         if arithmetic is not None:
             assert torch.equal(dots, dots.float().double())
             arithmetic["max_score_difference_vs_fp64"] = max(

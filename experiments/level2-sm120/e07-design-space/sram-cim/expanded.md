@@ -106,3 +106,85 @@ python3 -B "$e7/sram-cim/expanded.py" \
   above 5% is flagged and retained. The original 128 Ki B=4 controls have no
   B=8 contention result. Keep GPU observations, native agreement checks,
   architectural projections and sensitivities separate when reporting.
+
+## Full matrix
+
+The four-length protocol preserves the original 17 workload and context
+pairs. Use the [E5 matrix launcher](../../e05-operator/prefill/native/extension.md#four-length-campaign)
+for the remaining 11. The same 170 SMs, 2,730 MHz, 136 sector credits, 32 µs
+dispatch and ten scenarios apply to every input. The 1 Mi point uses B=8
+like 256 and 512 Ki. All 128 Ki pairs use B=4. This is a fixed-concurrency
+projection for synthetic single-layer cached prefill.
+
+Use the reproduction command above with a new output directory and both
+additional arguments below. Set `MATRIX` to the complete returned E5 tree
+including its bundle. Set `PREVIOUS` to the original 17-shape study directory.
+
+```bash
+--matrix "$MATRIX" --expanded-reference "$PREVIOUS/schedule.csv"
+```
+
+The reader verifies the original 450 schedules, then checks all 510 archived
+schedules byte for byte before adding the new shapes. It verifies the E5
+plan, frozen inputs, raw ID hashes, audit, dispatch, timing windows and
+three offsets per shape. New cases use request zero's own 128 tile traces
+for each offset. The previous shared score samples and six per-offset traces
+stay unchanged. The 20-bit ID keeps the same issue schedule under an assumed
+unchanged array service time. No clock, bandwidth or locality parameter is
+refitted for long contexts.
+
+A complete study has 84 paired rows in `rates.csv`, 840 schedules and 28
+rows in `medians.csv`. The 33 added native services include the source UUID
+and raw file digest in `new-services.csv`. Report nominal and all-external
+ratios together. Preserve native alignment misses. E4 contention transfers
+apply only at B=8. Their extrapolation to 1 Mi provides no measured delay
+bound. A B=1 stage split or an RTX 5080 functional check cannot supply a
+missing steady RTX 5090 rate.
+
+## Continuous issue
+
+The [alternative service](../../../../doc/sm120/datapath.md#continuous-issue-model)
+changes the group interval, startup, score arrival and drain clocks together.
+An earlier run's reduced stops cannot be reused at a different launch cadence.
+Keep the native service, offsets, batches, link budgets, scenario parameters
+and E4 transfer coefficients fixed. The latter remain per-cycle sensitivity
+assumptions for the new cadence.
+
+Use the full matrix inputs above and set `BASE` to the original 28-shape
+study. In the matching E5 Python and CUDA environment with PyTorch 2.11,
+NumPy, Triton, the pinned FlashInfer checkout, nvcc and a C++17 compiler,
+regenerate request zero for the 13 shapes that use per-offset scores.
+Use a new trace directory.
+
+```bash
+python3 -B "$e7/sram-cim/replay_scores.py" --matrix "$MATRIX" \
+    --runs "$AX"/confirm/*/262144/ax/run.json "$DOTS"/confirm/*/524288/dots_bf/run.json \
+    --out "$RUN/traces"
+```
+
+The replay checks the frozen E5 bundle. It recreates the private normal draws
+with the original 170-SM grid. On an 84-SM replay host, GEMM output tiling
+and zero padding recover the archived reductions without partitioning the
+inner dimension. These adjustments run only during input generation. The
+replay requires exact weights, hidden states and full prepared input hashes,
+selected IDs and FP32 score bits, and all original tile events and stops.
+It reduces the same ordered scores with both pending counts. No new native
+timings enter this path. `--check-only` inspects the input records without
+CUDA. `--probe --case csa:1048576:200000` checks one tile without exporting.
+
+Run the full matrix command with these additional arguments.
+
+```bash
+--continuous-traces "$RUN/traces" --baseline-schedule "$BASE/schedule.csv" --jobs 4
+```
+
+The driver checks every original schedule byte for byte before switching
+profiles. It reduces the original five shared score streams over three
+lengths and joins the 39 other traces by workload, length, offset and
+confirmation digest. Inspect `trace-checks.csv` for the join. The optional
+worker count applies only to independent contention runs. Compare paired
+ratios per offset and the median of those ratios per shape, including
+the all-external scenario. The Verilator harness accepts
+`Vshortlist scores.bin --continuous` paired with `check.py DIR --continuous`
+for the shared scores. This checks selector behavior under the new arrivals.
+It supplies no timing validation for the proposed product or DMA hardware.

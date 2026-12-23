@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 ROWS = 1024
+LENGTHS = (131072, 262144, 524288, 1048576)
 # Hidden width, query adapter rank (zero means direct Q), nonrotary Q width.
 SHAPES = {"glm": (4096, 1536, 256), "ernie": (4096, 1024, 192),
           "kimi": (7168, 1536, 128), "mistral": (6144, 0, 64),
@@ -88,7 +89,11 @@ class _Request:
 
 
 class _CSA(_Request):
-    def __init__(self, torch, length, seed):
+    # The separate local window does not reduce the compressed index bound.
+    geometry = dict(model="csa", index_heads=64, heads=64, k=512, ratio=4, local=0,
+                    window=128, rope=64, fp4=True)
+
+    def __init__(self, torch, length, seed, collector):
         from batch import Batch, digest
         from flashinfer.mla import SparseMLASm120Wrapper
         p, signature = _parameters(torch, "csa", None)
@@ -103,7 +108,8 @@ class _CSA(_Request):
             matrix = p[f"compress{width}"]
             previous = torch.mm(prep.request0_previous_hidden, matrix.T, out_dtype=torch.float32)
             prep.compressors[width] = matrix, previous, p[f"bias{width}"]
-        validation = case.validate()[0]
+        validation = case.validate(collector=collector)[0]
+        self.kv = case.pools[1]
         self.runner = SparseMLASm120Wrapper(max_num_tokens=ROWS, max_num_heads=64,
                                            device=case.ids.device, backend="sparse")
         self.ids, self.output = case.ids, case.out
@@ -180,6 +186,7 @@ class _DSA(_Request):
         else:
             c = dsa.CONTRACTS["glm_mxfp4" if name == "glm" else name]
         self.c = c
+        self.geometry = dict(vars(c), model=name)
         self.p, signature = _parameters(torch, name, c)
         rng = torch.Generator(device="cuda").manual_seed(seed)
 
@@ -346,7 +353,8 @@ class _DSA(_Request):
         positions = t.arange(len(keys), device="cuda")
         visible = t.arange(self.length - ROWS + 1, self.length + 1, device="cuda")
         bound = (visible - c.local) // c.ratio
-        step = min(8, 524288 // len(keys))
+        # Above 512 Ki even one query exceeds the usual oracle tile budget.
+        step = max(1, min(8, 524288 // len(keys)))
         for first in range(0, ROWS, step):
             sl = slice(first, first + step)
             dots = (queries[sl].flatten(0, 1) @ keys.T).view(step, c.index_heads, -1).relu_()
@@ -358,7 +366,7 @@ class _DSA(_Request):
                 w = t.nn.functional.pad(w, (0, 32))
             dense = ordered_head_scores(dots, w)
             if collector is not None:
-                collector.add(first, dense, self.ids)
+                collector.add(first, dense, self.ids, heads=c.index_heads, ratio=c.ratio, local=c.local)
             dense.masked_fill_(positions[None] >= bound[sl, None], -t.inf)
             cutoff = dense.topk(c.k, sorted=False).values.amin(1, keepdim=True)
             ties = dense == cutoff
@@ -398,11 +406,13 @@ class _DSA(_Request):
 
 
 def make_request(torch, name, length, seed, *, collector=None):
-    if (not __debug__ or name not in (*SHAPES, "csa") or length not in (131072, 262144, 524288)
+    if (not __debug__ or name not in (*SHAPES, "csa") or length not in LENGTHS
             or type(seed) is not int or not 0 <= seed < 2**31):
         raise ValueError("Expected a supported 1024-row fixture and integer seed with assertions enabled")
     package = Path(__file__).resolve().with_name("package4")
     if package.is_dir() and str(package) not in sys.path:
         sys.path.insert(0, str(package))
     torch.backends.cuda.matmul.allow_tf32 = False
-    return _CSA(torch, length, seed) if name == "csa" else _DSA(torch, name, length, seed, collector)
+    if name == "csa":
+        return _CSA(torch, length, seed, collector)
+    return _DSA(torch, name, length, seed, collector)

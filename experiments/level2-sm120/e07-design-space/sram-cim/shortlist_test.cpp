@@ -23,6 +23,7 @@ std::mt19937 rng(2026);
 unsigned long long cycles = 0;
 int completed = 0;
 bool stopping = false;
+bool continuous = false;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -130,7 +131,8 @@ struct Service {
 
 // Compress idle scorer clocks. Each boundary sees only the already committed
 // prefix. Drain the rest of the launched group before handing off the RAM.
-Service tile(const Rows& rows, int k, bool stress, int heads = 32, bool reserve_test = false) {
+Service tile(const Rows& rows, int k, bool stress, int heads = 32, bool reserve_test = false,
+             Word first_id = 0) {
     const auto before = cycles;
     Service s;
     History history[8];
@@ -138,7 +140,8 @@ Service tile(const Rows& rows, int k, bool stress, int heads = 32, bool reserve_
     size_t max_n = 0, pos = 0, candidates = 0;
     for (int r = 0; r < 8; ++r) {
         max_n = std::max(max_n, rows[r].size());
-        base[r] = stress ? Word(max_visible - rows[r].size()) : 0u;
+        const Word limit = k == 512 ? 1u << 18 : 1u << 20;
+        base[r] = stress ? Word(limit - rows[r].size()) : first_id;
         candidates += rows[r].size();
     }
     start(k);
@@ -201,7 +204,7 @@ Service tile(const Rows& rows, int k, bool stress, int heads = 32, bool reserve_
         feed(k + 512);
         drain(false);
     } else {
-        const int pending = heads == 32 ? 3 : 2;
+        const int pending = (heads == 32 ? 3 : 2) + int(continuous);
         for (size_t g = 16; g < max_n; g += 16) {
             feed(g - pending);
             if (stopping) {
@@ -261,6 +264,41 @@ void interruptions() {
     reset();
 }
 
+int frontier(const Profile& p, int n, int row) {
+    return (n - 7 + row - p.window) / p.pool;
+}
+
+// Drive only the last aligned suffix of a 1 Mi context. Ties keep the largest
+// legal IDs through a nonterminal merge, a final merge and ordered export.
+void suffix(const Profile& p) {
+    constexpr int n = 1 << 20;
+    const int first = frontier(p, n, 7) - (p.k + 512);
+    Rows rows;
+    for (int r = 0; r < 8; ++r)
+        rows[r].assign(frontier(p, n, r) - first, 1.f);
+    auto s = tile(rows, p.k, false, p.heads, false, first);
+    check(s.pauses == 1 && s.merges == 8 && s.final == 8, "1 Mi suffix merges");
+    // Cross bit 19 inside the winning list as well as testing its maximum.
+    if (p.k == 2048) tile(rows, p.k, false, p.heads, false, (1u << 19) - p.k);
+}
+
+// Feed the entire last eight-row tile through the selector. Keep the archived
+// five-profile score file independent of these deterministic boundary tests.
+void full_prefix(const Profile& p) {
+    constexpr int n = 1 << 20;
+    Rows rows;
+    std::mt19937 stream(713 + p.heads);
+    for (int r = 0; r < 8; ++r) {
+        rows[r].resize(frontier(p, n, r));
+        for (auto& score : rows[r]) score = float(int(stream() % 65536) - 32768);
+        rows[r].back() = 65536.f;
+    }
+    auto s = tile(rows, p.k, false, p.heads);
+    check(s.merges > 0, "missing 1 Mi merges");
+    std::printf("full_prefix profile=%s n=%d max_id=%zu pauses=%d merges=%d\n",
+                p.name, n, rows.back().size() - 1, s.pauses, s.merges);
+}
+
 void replay(const char* path) {
     std::ifstream file(path, std::ios::binary);
     for (const auto& p : profiles) {
@@ -274,7 +312,7 @@ void replay(const char* path) {
             Rows rows;
             int v = 0;
             for (int r = 0; r < 8; ++r) {
-                int bound = (n - 7 + r - p.window) / p.pool;
+                int bound = frontier(p, n, r);
                 rows[r].assign(scores[r].begin(), scores[r].begin() + bound);
                 v += bound;
             }
@@ -292,7 +330,8 @@ void replay(const char* path) {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    check(argc <= 2, "usage: Vshortlist [scores.bin]");
+    continuous = argc == 3 && std::strcmp(argv[2], "--continuous") == 0;
+    check(argc <= 2 || continuous, "usage: Vshortlist [scores.bin [--continuous]]");
     reset();
     interruptions();
     for (int k : {512, 2048}) {
@@ -340,7 +379,14 @@ int main(int argc, char** argv) {
         }
         tile({}, k, true);
     }
-    if (argc == 2) replay(argv[1]);
+    if (argc >= 2) replay(argv[1]);
+    auto boundaries = [&](const Profile& p) {
+        suffix(p);
+        if (argc >= 2) full_prefix(p);
+    };
+    for (const auto& p : profiles) boundaries(p);
+    boundaries({"ax", 64, 2048, 1, 0});
+    boundaries({"dots_bf", 64, 2048, 1, 0});
     dut.final();
     std::printf("PASS tiles=%d cycles=%llu\n", completed, cycles);
 }

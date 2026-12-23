@@ -13,7 +13,7 @@ python3 -B -m unittest discover -s sm120/test -t .
 
 ## Replaying experiments
 
-The [E5 operator experiment](../experiments/level2-sm120/e05-operator/) supplies native measurements. Start with the [512 Ki comparison](../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison) for DeepSeek CSA, ERNIE and Kimi at B=8. The same scheduler supports the [five-profile study](../experiments/level2-sm120/e07-design-space/README.md#request-throughput) and the [seven-profile extension](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md).
+The [E5 operator experiment](../experiments/level2-sm120/e05-operator/) supplies native measurements. The [full matrix](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) pairs all seven workloads with 128 Ki, 256 Ki, 512 Ki and 1 Mi contexts. The same scheduler supports the [512 Ki comparison](../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison), [five-profile study](../experiments/level2-sm120/e07-design-space/README.md#request-throughput) and [original seven-profile extension](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md).
 
 ```sh
 sel=experiments/level2-sm120/e07-design-space/sram-cim

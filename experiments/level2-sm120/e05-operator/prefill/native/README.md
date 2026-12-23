@@ -1,6 +1,8 @@
 # Native SM120 prepared prefill
 
-Start with the [campaign protocol](protocol.md) for the synthetic complete
+Use [prepared batches](prepared.md) for finite sparse-path comparisons.
+See [V7 service probes](service.md) and [direct preparation](direct.md) for the calibrated grid replay.
+See the earlier [campaign protocol](protocol.md) for the synthetic complete
 operator and the matched native throughput and traffic measurements.
 This page describes the earlier prepared-input control and shared setup.
 

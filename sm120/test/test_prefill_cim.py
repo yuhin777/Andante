@@ -12,6 +12,29 @@ from sm120.model.prefill import Board, service_waves, tiles
 
 
 class TestCim(unittest.TestCase):
+    def test_final_tile_at_1mi(self):
+        n = 1048576
+        for name, p in CIM_PROFILES.items():
+            prepared = 262144 if name == "csa" else None
+            bounds = [visible(p, row, prepared) for row in range(n - 7, n + 1)]
+            v = {"glm": 262144, "csa": 262144, "ernie": 1048448}.get(name, n)
+            self.assertEqual(bounds[-1], v)
+            ids = tuple(range(v - p.k, v))
+            selected, local = mapped_ids(p, n, ids, prepared)
+            self.assertEqual(selected, tuple(range(n - 2048, n)) if name == "glm" else ids)
+            self.assertEqual(local, tuple(range(n - 128, n)) if name in ("csa", "ernie") else ())
+            with self.assertRaises(ValueError):
+                visible(p, n + 1, prepared)
+            with self.assertRaises(ValueError):
+                mapped_ids(p, n, ids[:-1] + (v,), prepared)
+
+            # All candidates pass. Group counts can reach 2**16 exactly.
+            trace, = group_traces(p, None, [bounds])
+            self.assertEqual(trace.appends, sum(bounds) - 8 * p.k)
+            work = service(p, bounds, trace=trace)
+            self.assertEqual(work.groups, v // 16)
+            self.assertGreater(work.stall_cycles, 0)
+
     def test_all_profiles_and_id_limits(self):
         expected = {"csa": 131072, "glm": 131072, "ernie": 524160,
                     "kimi": 524288, "mistral": 524288, "ax": 524288, "dots_bf": 524288}
@@ -141,7 +164,12 @@ class TestCim(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     service(p, [p.k + 1], trace=GroupTrace(0, (), (1,)), split_ii=ii)
 
-    def test_full_traffic_at_512ki(self):
+    def test_full_traffic(self):
+        for length in (524288, 1048576):
+            with self.subTest(length=length):
+                self.check_full_traffic(length)
+
+    def check_full_traffic(self, length):
         board = Board(170, 3000, 1, 1, 136, 100, 500, 6000, 1600)
         # Visits per eight rows, payload bytes, passes and CTA parts.
         checks = {"glm": (16396, 528, 1, 1), "csa": (5120, 584, 2, 2),
@@ -152,7 +180,7 @@ class TestCim(unittest.TestCase):
             visits, payload, passes, parts = checks[name]
             ends = cim_frame_ends(p, p.max_entries // 16, 500, 136)
             traces = [GroupTrace(0, (), (0,) * 8)] * 128
-            records, counts = tiles(p, 524288, [visits] * 128, board, ends, traces=traces)
+            records, counts = tiles(p, length, [visits] * 128, board, ends, traces=traces)
             self.assertEqual(service_waves(p, 170), (1024 * parts + 169) // 170)
             self.assertEqual(len(records), 128)
             self.assertEqual(counts["kv_bytes"], visits * 128 * payload * passes)
@@ -161,9 +189,11 @@ class TestCim(unittest.TestCase):
                 other = 1024 * (heads * 2 * (576 + 512) + 4 * 2048)
                 self.assertEqual(counts["consumer_offer_bytes"], counts["kv_bytes"] + other)
             # Each 16-key boundary is shared by at least two adjacent tiles.
-            last = 8192 if p.k == 512 else (32760 if name == "ernie" else 32768)
+            last = length // 64 if p.k == 512 else (length - (128 if name == "ernie" else 0)) // 16
             groups = last * 128 - (8 * sum(range(16)) if p.k == 512 else 2 * sum(range(64)))
             self.assertEqual(counts["key_bytes"], 1088 * groups)
+            with self.assertRaisesRegex(ValueError, "Direct-fill schedule"):
+                tiles(p, length, [visits] * 128, board, ends[:last], traces=traces)
             # Writers retire after export and visibility. The scheduler charges the join.
             self.assertEqual(records[0][1], 48 + 9 + 2 * 8 * p.k + board.dram_cycles)
             query = 8 * (p.heads // 16) * 1152
@@ -171,11 +201,11 @@ class TestCim(unittest.TestCase):
             self.assertEqual(counts["scan_offer_bytes"], 1088 * groups + 128 * (query + output))
             delayed = 3 * p.frame_cycles - 34 + 1
             with self.assertRaisesRegex(ValueError, "consecutive key groups"):
-                tiles(p, 524288, [visits] * 128, replace(board, dram_cycles=delayed),
+                tiles(p, length, [visits] * 128, replace(board, dram_cycles=delayed),
                       cim_frame_ends(p, last, delayed, 136), traces=traces)
 
             traces[0] = GroupTrace(1, (496,), (1,) + (0,) * 7)
-            slower, totals = tiles(p, 524288, [visits] * 128, board, ends, traces=traces)
+            slower, totals = tiles(p, length, [visits] * 128, board, ends, traces=traces)
             self.assertEqual(slower[0][0] - records[0][0], 48 + 9 + 3 * p.k + 1600)
             self.assertEqual(slower[0][1] - records[0][1], 3 * p.k + 130)
             self.assertEqual(totals["merges"], 2)
