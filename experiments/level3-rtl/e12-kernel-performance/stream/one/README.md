@@ -39,7 +39,7 @@ lines. Polling can still consume L2 and command time. Only a single device
 Done/Idle with both harts and memory drained completes the batch. A fault
 or timeout rejects the entire batch.
 
-Use the command wall from the first code upload through the final driver
+Use the command wall from the first idle check through the final driver
 status checks. Input residency precedes that interval. Complete DDR download
 and CPU verification follow it. Report CU cycles and the separate transfer
 wall alongside this result. For RTL, use tick zero after reset to the last

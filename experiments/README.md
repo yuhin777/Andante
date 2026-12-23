@@ -151,9 +151,12 @@ per-request reporting.
 | [E8 · FPGA evaluation](level3-rtl/e8-fpga/README.md) | 7 profiles, 128/256/512 Ki, 6 requests, all heads | U250 resources, routed timing and observed board performance |
 
 E6 and E8 compare Native, Andante Serial and Andante Async using
-complete sparse-path batches. Count program loading, synchronization,
+complete sparse-path batches. E6 uses multiple host commands. For E8 use
+[one command per arm](level3-rtl/e8-fpga/README.md), with a single final
+status. Keep the multi-command board protocol as a separate control.
+Count program loading, synchronization,
 fill and drain. Compare Serial and Async on identical hardware. Use
-first completion and interior throughput only for diagnosis. No RTL
+per-request timestamps only where the host sees them. No RTL
 result includes Preparation. Keep representative timing and power
 windows separate from full-head measurements. Tie each result to its
 actual RTL, kernel and image. Report FPGA power only with matching

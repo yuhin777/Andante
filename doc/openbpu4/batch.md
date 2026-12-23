@@ -31,6 +31,21 @@ before Main. The R-B kernel selects both rows assigned to a core before
 starting its first Main. Other kernels can process one row at a time.
 Neither requires a global launch boundary between selection and Main.
 
+### One command per batch
+
+[E8](../../experiments/level3-rtl/e8-fpga/README.md) uses one program
+upload, launch and final completion for every schedule. The two serial
+programs use a two-core rendezvous between requests. Async fills, overlaps
+the next scan with Main and drains within one program. Each Andante core
+publishes its own ordered lists to DDR and reloads them after the scan CTA
+retires its writes. Native keeps IDs local. See [CTA ownership and
+visibility](../../experiments/level3-rtl/e12-kernel-performance/stream/one/README.md).
+The final status gives no per-request host timestamps.
+
+### Multi-command control
+
+E6 and the original board software use these launch sequences.
+
 | Schedule | Execution | Launches for B requests |
 | --- | --- | ---: |
 | Native | One Baseline launch per request. Score on the original tensor paths, select in software and pass local IDs to the common Main. | B |

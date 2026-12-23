@@ -4,9 +4,14 @@ Use one [Baseline and Andante](../README.md#hardware-configuration) image
 pair on the same U250. Both use two cores, a 40 MHz compute unit, one AXI
 port and DDR bank 0. Each profile uses all index and Main heads.
 
-The [single-command experiment](../e12-kernel-performance/stream/one/README.md)
+For the three-way comparison, use the [single-command experiment](../e12-kernel-performance/stream/one/README.md)
 uses the same two hardware images and a separate software preparation and
 report. It exposes a single final completion for each of the three arms.
+Native and Andante Serial synchronize the two cores between requests.
+Andante Async overlaps the next scan with Main on each core. Native
+passes ordered IDs locally. Both Andante paths publish them through DDR.
+
+### Multi-command control
 
 By default, for six independent requests, the [XRT host](../../../openbpu4/fpga/host/host.cpp)
 uses the following launch sequences. It waits for completion and checks
@@ -44,6 +49,8 @@ inputs="$PWD/build/e8-inputs"
 python3 -B "$e8/run.py" build "$device"
 cat "$device/implementation.csv"
 python3 -B "$e8/run.py" prepare "$inputs" --jobs 1
+one="$PWD/build/e8-one"
+python3 -B "$e8/one.py" "$inputs" "$one" --jobs 1
 ```
 
 The [driver](run.py) prepares three short correctness cases, then seven
@@ -52,7 +59,10 @@ requests each. It builds one checked input and XRT host per case for both
 images. Allow at least 24 GiB of host RAM for large cases and space for
 the fixtures, three full readbacks per case and build products. To prepare
 only one case, append `--case csa-128` to the preparation command.
-Use `prepare --help` for all case names.
+Pass the same `--case` to [one.py](one.py). Use `prepare --help` for all
+case names. Keep the original fixtures immutable. The new directory must
+be on the same filesystem because the single-command programs reuse the
+fixture files via hard links.
 
 ## Run on a reserved board
 
@@ -68,9 +78,13 @@ for each image and stops on a failed check.
 ```bash
 export BDF SHARED_LOCK
 out="$PWD/build/e8-board"
-python3 -B "$e8/run.py" board "$device" "$inputs" "$out"
+OB4_ONE=1 python3 -B "$e8/run.py" board "$device" "$one" "$out"
 cat "$out/summary.csv"
 ```
+
+To reproduce the multi-command control separately, unset `OB4_ONE`, pass
+`"$inputs"` instead of `"$one"` and use a fresh output directory. Keep
+the launch policies separate when comparing the three arms.
 
 ## Read the results
 
@@ -78,7 +92,7 @@ cat "$out/summary.csv"
   tiles, URAM and DSPs, plus routed compute-unit setup and hold slack.
   Match the image UUID to the board run.
 - [Prepared-input Sparse Attention Batch Speedup](../../../doc/openbpu4/batch.md)
-  uses `command_s` from immediately before the first launch through
+  uses `command_s` from the initial idle check through program upload and
   status checks on the final drained command. This covers the Indexer,
   Top-K, ID writeback and visibility waits, Mapping, KV Gather, Sparse
   Attention, program loads, runtime movement and conversion, polling,
@@ -88,13 +102,13 @@ cat "$out/summary.csv"
   Each `batch_speedup` divides Native command time by that row's time.
   The Serial row reports `native_over_serial` for the dedicated path.
   The Async row reports `serial_over_async` for scheduling on the same
-  image, including changes in launch count and cache resets, and
+  image, including changes in CTA count and synchronization, and
   `native_over_async` for the overall gain. The same ratio also gives
   **Fastest Native / Andante Async** because each case runs one Native
   schedule. Match the profile, length, request count, inputs and images.
   Keep CU cycles, historical interior rates and transfer-inclusive times
-  as separate diagnostics. The interval from first through fifth
-  completion omits fill and drain.
+  as separate diagnostics. One external completion provides no
+  per-request rate. Historical interior rates omit fill and drain.
 - Keep all three logs, readbacks, manifests and `comparison.json` with the
   [run record](../../run-record.md). Use the [offline checks](../e14-fpga/stream/README.md#compare)
   to recheck each case. Validate each complete readback against its oracle.
