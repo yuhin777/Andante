@@ -35,7 +35,11 @@ def compare(fixture, runs):
                 serial["meta"] == b["meta"], "serial control requires the same device, image and work")
         ratios.update(hardware=a["commands_seconds"]/serial["commands_seconds"],
                       scheduling=serial["commands_seconds"]/b["commands_seconds"])
-    if a["requests"] == 6:
+    one = a.get("single_command", False)
+    require(all(row.get("single_command", False) == one for row in rows.values()),
+            "different launch policies")
+    require(not one or "serial" in rows, "incomplete single-command comparison")
+    if a["requests"] == 6 and not one:
         ratios.update(observed=b["requests_per_s"]/a["requests_per_s"],
                       active=b["active_requests_per_s"]/a["active_requests_per_s"])
     return dict(profile=profile, history=fixture["history"], requests=fixture["requests"],
@@ -76,6 +80,12 @@ def collect(fixture, native, mixed, serial=None):
             require(name in audit["images"] and
                     files[name+"/code.bin"] == audit["images"][name]["sha256"],
                     "unknown or changed program")
+            if result[mode].get("single_command"):
+                image = audit["images"][name]
+                require(audit["input_sha256"] == files["input.bin"] and
+                        audit["layout_sha256"] == files["layout.h"] and
+                        image["expected_ctas_per_hart"] == int(launch["ctas"]) and
+                        image["scan_rows"] == int(launch["rows"]), "batch plan mismatch")
             if not name.startswith("scan"):
                 require(files[name+"/main.bin"] == audit["main"], "different Main code")
     result["main_sha256"] = audit["main"]
