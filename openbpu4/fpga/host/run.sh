@@ -12,7 +12,15 @@ case "$mode" in
     *) echo "Invalid board mode" >&2; exit 2;;
 esac
 test ! -e "$out"
-"$board" "$mode" "$input" --check
+if [[ ${OB4_ONE:-0} == 1 ]]; then
+    # An older host silently ignores OB4_ONE. Check the selected program
+    # before touching the reserved device or trusting its timing evidence.
+    plan=$("$board" "$mode" "$input" --check)
+    printf '%s\n' "$plan"
+    grep -Eq "^PLAN one_$mode rows=[0-9]+ ctas=[1-9][0-9]*$" <<<"$plan"
+else
+    "$board" "$mode" "$input" --check
+fi
 mkdir "$out"
 exec 8<"${SHARED_LOCK:?Set the site lock for the reserved device}"
 flock -n 8

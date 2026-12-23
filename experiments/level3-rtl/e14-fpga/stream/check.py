@@ -33,6 +33,31 @@ def image(mode):
 
 
 class Checks(unittest.TestCase):
+    def test_one(self):
+        fixture = dict(profile="csa", history=131072, requests=6,
+                       request_bytes=23068672, input_sha256="fixture")
+        runs = {}
+        for mode, rows, ctas in (("native", 0, 17), ("serial", 24, 17), ("mixed", 24, 7)):
+            arm = "native" if mode == "native" else "mixed"
+            lines = example(arm)[:4]
+            lines[0] = lines[0].replace("2000000000", "24000000000")
+            lines += [f"PLAN one_{mode} rows={rows} ctas={ctas}",
+                      f"LAUNCH one_{mode} rows={rows} error=0 addr=0 drain=197379 cycles=100 "
+                      f"code_h2d_s=0.001 start_to_idle_s=0.5 completed_s=2 tile_row=0 id_head=0 "
+                      f"ctas={ctas} releases={2*ctas} cta0={ctas} cta1={ctas}",
+                      "D2H bytes=138412032 seconds=1", "WALL commands_s=1 data_to_data_s=3",
+                      f"PASS {mode} complete stream DDR image"]
+            runs[mode] = (lines, image(arm))
+        result = compare(fixture, runs)
+        self.assertNotIn("observed", result["speedup"])
+        self.assertNotIn("requests_per_s", result["mixed"])
+        self.assertEqual(result["mixed"]["device_cycles"], 100)
+        for field in ("cta1=7", "releases=14", "rows=24", "ctas=7", "watchdog=24000000000"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                measure([s.replace(field, field+"0") for s in lines], "csa", 40)
+        with self.assertRaises(ValueError):
+            compare(fixture, {k: v for k, v in runs.items() if k != "serial"})
+
     def test_serial(self):
         fixture = dict(profile="csa", history=131072, requests=6,
                        request_bytes=23068672, input_sha256="fixture")

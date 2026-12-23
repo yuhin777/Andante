@@ -4,7 +4,11 @@ Use one [Baseline and Andante](../README.md#hardware-configuration) image
 pair on the same U250. Both use two cores, a 40 MHz compute unit, one AXI
 port and DDR bank 0. Each profile uses all index and Main heads.
 
-For six independent requests, the [XRT host](../../../openbpu4/fpga/host/host.cpp)
+The [single-command experiment](../e12-kernel-performance/stream/one/README.md)
+uses the same two hardware images and a separate software preparation and
+report. It exposes a single final completion for each of the three arms.
+
+By default, for six independent requests, the [XRT host](../../../openbpu4/fpga/host/host.cpp)
 uses the following launch sequences. It waits for completion and checks
 drain and status after every launch.
 

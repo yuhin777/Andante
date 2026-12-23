@@ -172,6 +172,12 @@ def board(device, prepared, output):
             "Set SHARED_LOCK to the existing site lock file or directory")
     tools("bash", "python3", "sha256sum", "flock", "xbutil")
     plan = load(prepared / "cases.json")
+    one = (prepared / "base.json").is_file()
+    require(os.environ.get("OB4_ONE", "0") == str(int(one)), "Mismatched single-command host policy")
+    if one:
+        for name in plan:
+            images = load(prepared / name / "images.json")["images"]
+            require(set(images) == {"one_"+mode for mode in MODES}, "Wrong single-command plan")
     require(list(plan) == list(CASES) or (len(plan) == 1 and set(plan) <= CASES.keys()),
             "Expected a complete matrix or one named case")
     require(load(device / "source.json")["rtl"] == load(prepared / "source.json")["rtl"],
