@@ -107,7 +107,7 @@ optimistic envelope distinct from the four-policy Native minimum.
 
 ### Fixed-factor control
 
-[The separate fixed-factor runner](https://github.com/yuhin777/Andante/pull/97)
+[The separate fixed-factor runner](../e15-prefill-sensitivity/fixed/sweep.py)
 can rerun full event simulations for selected factors. It scales the
 eligible index and MLA work, including MLA that reuses selected IDs.
 The prepared-input comparison above changes fresh pairs only. It reads
