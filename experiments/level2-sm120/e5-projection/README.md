@@ -32,6 +32,16 @@ Native arm and its ratio to Async. The old two-arm campaign contributes
 independent `prior_native_serial_us`, `prior_native_pipeline_us` and
 `prior_native_us` (the faster old median), with their own ratios.
 
+## Model selection
+
+For the [V10 shared heap](../../../sm120/model/heap.md#request-scheduling)
+generate a fresh tile set with `heap.tiles` and use its returned grid for
+both schedules. For the separate [V8 memory replay](../../../doc/sm120/contention.md)
+run [contention_sweep.py](contention_sweep.py) with `--per-source` and
+select `scenario=nominal` for the primary rows. The [cache study](../../../doc/sm120/cache.md)
+varies overlap traffic. Keep those scenarios separate from the frozen V7
+tables and the serving transfer that reads them.
+
 ## Measured Native Serial sweep
 
 Use the [measured sweep](measured-sweep.md) for the three primary

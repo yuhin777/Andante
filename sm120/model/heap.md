@@ -1,6 +1,6 @@
 # Experimental shared heap for prepared prefill
 
-This branch models a query-resident D128 scorer and eight logical heaps
+V10 models a query-resident D128 scorer and eight logical heaps
 served by one replace-min pipeline. The APIs in [heap.py](heap.py) are
 independent of the default watermark selector. All tile costs use cycles.
 The model assumes prepared operands, fixed scorer issue capacity and the
