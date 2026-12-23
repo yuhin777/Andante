@@ -54,6 +54,12 @@ internal state. Profile arguments to `sim.sh` select the host layout.
 Without one, `HISTORY`, `HEAD_BATCHES` and `DOTS3` select it and default to
 the 24 Ki H16 CSA diagnostic.
 
+The [streaming Indexer](../../doc/openbpu4/streaming.md) can start a
+group before its predecessor retires. The `HART` service field sums
+individual group latencies and can exceed elapsed busy time. Merge stays
+zero. Activity now tracks heap updates, ordering and scratch accesses.
+Replay historical C2 activity with the source revision of the run.
+
 ## CPU checks
 
 ```sh

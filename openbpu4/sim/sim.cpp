@@ -77,7 +77,8 @@ struct Trace {
 };
 struct Counters {
     Tick start = 0, last = 0, busy = 0, issue = 0, useful = 0, wait = 0, merge = 0;
-    Tick group_start = 0, groups = 0, service = 0, simultaneous = 0, concurrent = 0;
+    std::deque<Tick> starts;
+    Tick groups = 0, service = 0, simultaneous = 0, concurrent = 0;
     Tick event[32]{}, state[12]{}, warp[8]{}, v2[32]{}, bytes[5]{};
     Tick banks[5][32]{};
 };
@@ -181,12 +182,16 @@ class Host {
             h.issue += (dot >> 5) & 1;
             h.merge += (dot >> 4) & 1;
             h.wait += (dot >> 3) & 1;
-            if (dot & 4) h.group_start = tick;
+            if (dot & 4) h.starts.push_back(tick);
             if (dot & 2) {
-                Tick service = tick + 1 - h.group_start;
-                require(service == 2104 || service == 1080, "Group timing");
+                require(!h.starts.empty(), "Missing group start");
+                Tick latency = tick + 1 - h.starts.front();
+                require(latency == 2104 || latency == 1080, "Group timing");
+                // Preserve the HART field as a sum of latencies. Chained
+                // groups overlap, so this can exceed elapsed busy time.
+                h.service += latency;
+                h.starts.pop_front();
                 ++h.groups;
-                h.service += service;
             }
             if ((event >> 9) & 1) {
                 const unsigned warp = (event >> 6) & 7;

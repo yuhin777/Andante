@@ -33,6 +33,9 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   logic [4:0] key_line;
   logic [511:0] key_data;
   logic group_start, group_done, rank_valid, rank_row;
+  logic chain, clearing, advance;
+  logic word_valid, word_last, word_ready;
+  logic [31:0] word_data;
   logic [18:0] rank_id;
   logic [31:0] rank;
   // Passive E12 probes. Hardware does not depend on the observation path.
@@ -49,22 +52,34 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
       h64_q <= desc_i[225];
       groups_q <= max_bound[19:4] + 16'(|max_bound[3:0]);
       group_q <= '0;
-    end else if (group_done) group_q <= group_q + 16'd1;
+    end else if (advance) group_q <= group_q + 16'd1;
   end
 
+`ifdef OB4_FROZEN_C2
+  // The legacy test and ASIC overlays price only the original selector.
+  localparam bit Streaming = 1'b0;
+  assign advance = group_done;
+  assign clearing = 1'b0;
   openbpu4_fold_fetch fetch (
+    .slot_i(group_q[0]),
+`else
+  localparam bit Streaming = 1'b1;
+  assign advance = release_key;
+  openbpu4_stream_fetch fetch (
+    .group_i(group_q),
+`endif
     .clk, .rst_n, .clear_i, .start_i,
     .q_base_i(desc_i[63:6]), .k_base_i(desc_i[127:70]),
     .q_live_i(start_i ? {|bounds[1], |bounds[0]} : {|bounds_q[1], |bounds_q[0]}),
-    .h64_i(start_i ? desc_i[225] : h64_q), .groups_i(groups_q),
+    .h64_i(start_i ? desc_i[225] : h64_q), .groups_i(clearing ? 16'd0 : groups_q),
     .rd_valid_o, .rd_ready_i, .rd_o, .rsp_valid_i, .rsp_ready_o, .rsp_i,
     .q_wr_o(q_wr), .scale_wr_o(scale_wr), .weight_wr_o(weight_wr),
     .q_addr_o(q_addr), .q_slice_o(q_slice), .q_data_o(q_data),
-    .slot_i(group_q[0]), .key_rd_i(key_rd), .key_line_i(key_line),
+    .key_rd_i(key_rd), .key_line_i(key_line),
     .key_data_o(key_data), .slot_ready_o(slot_ready), .release_i(release_key)
   );
 
-  openbpu4_fold_score scorer (
+  openbpu4_fold_score #(.STREAMING(Streaming)) scorer (
     .native_i, .native_beat_i, .native_data_o, .scan_i(fp4_owned_o),
     .clk, .rst_n, .clear_i,
     .q_wr_i(q_wr), .q_addr_i(q_addr), .q_slice_i(q_slice), .q_data_i(q_data),
@@ -74,18 +89,46 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .release_o(release_key), .rank_valid_o(rank_valid), .rank_row_o(rank_row),
     .rank_id_o(rank_id), .rank_o(rank), .done_o(group_done),
     .fault_o, .fault_row_o, .fault_id_o, .fault_head_o,
-    .issue_o(issue), .live_o(live)
+    .issue_o(issue), .live_o(live), .chain_o(chain)
   );
 
-  logic word_valid, word_last, word_ready;
-  logic [31:0] word_data;
+`ifdef OB4_FROZEN_C2
   openbpu4_fold_select selector (
     .fp4_owned_o,
     .clk, .rst_n, .clear_i, .start_i,
     .k2048_i(desc_i[224]), .two_rows_i(desc_i[227]), .empty_i(max_bound == 0),
     .more_i(group_q < groups_q), .slot_ready_i(slot_ready),
     .group_start_o(group_start), .input_wait_o(input_wait), .merge_o(select_merge),
-    .group_done_i(group_done), .rank_valid_i(rank_valid), .rank_row_i(rank_row),
+    .group_done_i(group_done),
+`else
+  // After the last K capture group_q points at the next bank. Consume
+  // it in the last pair's ordinary scale slot, or restart after drain.
+  // At most one previous reduction can still own a rank slot.
+  logic overlap_q;
+  wire opportunity = group_q < groups_q && (!fp4_owned_o || chain);
+  wire finish = start_i ? max_bound == 0 : group_done && !overlap_q && group_q == groups_q;
+  assign group_start = opportunity && slot_ready;
+  assign input_wait = opportunity && !slot_ready;
+  assign select_merge = 1'b0;
+  always_ff @(posedge clk) begin
+    if (!rst_n || clear_i || start_i) begin
+      fp4_owned_o <= 1'b0;
+      overlap_q <= 1'b0;
+    end else if (group_start) begin
+      fp4_owned_o <= 1'b1;
+      overlap_q <= fp4_owned_o;
+    end else if (group_done) begin
+      fp4_owned_o <= overlap_q;
+      overlap_q <= 1'b0;
+    end
+  end
+
+  openbpu4_stream_select selector (
+    .clk, .rst_n, .clear_i, .start_i,
+    .k2048_i(desc_i[224]), .two_rows_i(desc_i[227]),
+    .finish_i(finish), .clearing_o(clearing),
+`endif
+    .rank_valid_i(rank_valid), .rank_row_i(rank_row),
     .rank_id_i(rank_id), .rank_i(rank), .word_valid_o(word_valid),
     .word_last_o(word_last), .word_o(word_data), .word_ready_i(word_ready)
   );
@@ -141,8 +184,10 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     if (word_valid && word_last) assert (word_pos_q == 4'd15);
     if (wr_valid_o) assert (busy_o && !rd_valid_o && group_q == groups_q);
     if (group_start) assert (group_q < groups_q && !group_done && slot_ready);
-    if (rank_valid) assert (rank_id[18:4] == group_q[14:0] &&
-                            {1'b0, rank_id} < bounds_q[rank_row]);
+    if (rank_valid) assert (fp4_owned_o && {1'b0,rank_id} < bounds_q[rank_row]);
+    if (group_done || release_key) assert (fp4_owned_o);
+    if (group_start && fp4_owned_o) assert (chain);
+    if (advance) assert (group_q < groups_q);
     assert (wr_pending_q <= 5'd16);
   end
 `endif

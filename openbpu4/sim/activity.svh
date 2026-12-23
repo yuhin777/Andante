@@ -311,6 +311,7 @@
       end
       wire meta_wr = `ACT_FOLD.scale_wr || `ACT_FOLD.weight_wr;
       `ACT_BANK(fold_meta, c, 0, 64, 0, `ACT_FOLD.scorer.meta_rd && !meta_wr, meta_wr, 32)
+`ifdef OB4_FROZEN_C2
       for (genvar s = 0; s < 2; ++s) begin : key_slot
         wire key_we = `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.fill_q[0] == 1'(s);
         wire key_re = `ACT_FOLD.key_rd && `ACT_FOLD.fetch.slot_i == 1'(s) && !key_we;
@@ -324,11 +325,29 @@
       `ACT_EVENT(fold_mask_same_row, c, `ACT_SELECT.split && `ACT_SELECT.split_valid_q[0] &&
                  `ACT_SELECT.split_q == `ACT_SELECT.split_addr_q)
       `ACT_BANK(fold_mask, c, 0, 16, 0, `ACT_SELECT.split, `ACT_SELECT.split_valid_q[0], 16)
+      `ACT_EVENT(fold_k_fill, c, `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.line_q == 5'd16)
+`else
+      wire [1:0] complete_slot;
+      for (genvar s = 0; s < 2; ++s) begin : key_slot
+        wire key_we = `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.k_slot == 1'(s);
+        wire key_re = `ACT_FOLD.key_rd && `ACT_FOLD.group_q[0] == 1'(s);
+        assign complete_slot[s] = key_we && `ACT_FOLD.fetch.g_key[s].received_q == 5'd16;
+        `ACT_BANK(fold_k, c, s, 512, 0, key_re, key_we, 512)
+      end
+      `ACT_EVENT(fold_k_fill, c, |complete_slot)
+      for (genvar i = 1; i <= 11; ++i) begin : heap_level
+        `define LEVEL `ACT_SELECT.heap.g_level[i]
+        `ACT_BANK(fold_heap, c, i, i == 1 ? 51 : 102, 0, `LEVEL.rd, |`LEVEL.wr,
+                  51*$countones(`LEVEL.wr))
+        `undef LEVEL
+      end
+      `ACT_BANK(fold_scratch, c, 0, 19, 0, `ACT_SELECT.order_ids.scratch_rd,
+                `ACT_SELECT.order_ids.scratch_wr, 19)
+`endif
       `ACT_EVENT(fold_start, c, `ACT_FOLD.start_i)
       `ACT_EVENT(fold_q_lines, c, `ACT_FOLD.rd_valid_o && `ACT_FOLD.rd_ready_i && `ACT_FOLD.fetch.query_q)
       `ACT_EVENT(fold_q_scale, c, `ACT_FOLD.scale_wr)
       `ACT_EVENT(fold_q_weight, c, `ACT_FOLD.weight_wr)
-      `ACT_EVENT(fold_k_fill, c, `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.line_q == 5'd16)
       `ACT_EVENT(fold_k_release, c, `ACT_FOLD.release_key)
       `ACT_EVENT(fold_score_issue, c, `ACT_FOLD.issue)
       `ACT_EVENT(fold_score_live, c, `ACT_FOLD.live)
@@ -337,6 +356,7 @@
       `ACT_EVENT(fold_fma, c, `ACT_FOLD.scorer.hi.live && !`ACT_FOLD.scorer.hi.head[0])
       `ACT_EVENT(fold_add, c, `ACT_FOLD.scorer.add_tag.owner.live)
       `ACT_EVENT(fold_rank, c, `ACT_FOLD.rank_valid)
+`ifdef OB4_FROZEN_C2
       `ACT_EVENT(fold_append, c, `ACT_SELECT.append)
       `ACT_EVENT(fold_merge_start, c, `ACT_SELECT.begin_merge)
       `ACT_EVENT(fold_split, c, `ACT_SELECT.split)
@@ -347,6 +367,11 @@
       `ACT_EVENT(fold_copy_write, c, `ACT_SELECT.write_bank && !`ACT_SELECT.append)
       `ACT_EVENT(fold_export_live, c, `ACT_SELECT.export_issue && `ACT_SELECT.export_live)
       `ACT_EVENT(fold_export_pad, c, `ACT_SELECT.export_issue && !`ACT_SELECT.export_live)
+`else
+      `ACT_EVENT(fold_heap_pop, c, `ACT_SELECT.pop)
+      `ACT_EVENT(fold_heap_accepted, c, `ACT_SELECT.accepted)
+      `ACT_EVENT(fold_order_start, c, `ACT_SELECT.order_start)
+`endif
       `ACT_EVENT(fold_words, c, `ACT_FOLD.word_valid && `ACT_FOLD.word_ready)
       `ACT_EVENT(fold_writer_lines, c, `ACT_FOLD.wr_fire)
       `ACT_EVENT(fold_writer_retires, c, `ACT_FOLD.wr_retire_i)

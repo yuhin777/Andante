@@ -34,6 +34,9 @@ class Flow(unittest.TestCase):
         build = json.loads((dest / "build.json").read_text())
         inputs = json.loads((dest / "inputs.json").read_text())
         self.assertIsNone(build["head"])
+        self.assertEqual(build["selector"], "frozen-c2")
+        self.assertIn("-DOB4_FROZEN_C2", (dest / "map.ys").read_text())
+        self.assertIn("+define+OB4_FROZEN_C2", (dest / "files.f").read_text().splitlines())
         manifest = root / "openbpu4/rtl/files.f"
         self.assertEqual(build["filelist_sha256"], digest(manifest))
         for name in manifest.read_text().splitlines():

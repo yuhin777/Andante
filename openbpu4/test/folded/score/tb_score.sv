@@ -25,7 +25,7 @@ module tb_score (
   output logic [31:0] low_dot, high_dot, mf, add
 );
   openbpu4_fold_score dut (
-    .native_i(1'b0), .native_beat_i('0), .native_data_o(), .scan_i(1'b1), .*
+    .native_i(1'b0), .native_beat_i('0), .native_data_o(), .chain_o(), .scan_i(1'b1), .*
   );
   assign addr = dut.issue_addr;
   assign meta_rd = dut.meta_rd;

@@ -51,7 +51,7 @@ The register count includes lane replicas. No RTL build is required here.
 
 ### Shared L2 and FP4 regressions
 
-Run the following from the checkout root. The two core suites exercise the lookup slot and cache forwarding with the Indexer disabled and enabled. The separate client test covers saved ownership, write retirement and abort. The engine suite also checks the 51-bit candidate SRAM in isolation.
+Run the following from the checkout root. The two core suites exercise the lookup slot and cache forwarding with the Indexer disabled and enabled. The separate client test covers saved ownership, write retirement and abort. The [streaming suite](streaming/README.md) checks the active Indexer against the V10 model in the same checkout. The folded engine suite retains the C2 regression and its candidate SRAM checks.
 
 ```sh
 for fold in 0 1; do
@@ -60,6 +60,7 @@ for fold in 0 1; do
 done
 openbpu4/test/folded/control/run.sh all
 openbpu4/test/folded/score/run.sh
+openbpu4/test/streaming/run.sh all
 openbpu4/test/folded/engine/run.sh all
 openbpu4/test/folded/system/run.sh hierarchy
 ```
