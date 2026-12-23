@@ -4,8 +4,10 @@ import json
 import subprocess
 import unittest
 
-from sm120.model.frontend.dma import RequestJoin
+from sm120.model.frontend.dma import RequestJoin, cim_frame_ends
+from sm120.model.frontend.prefill import CIM_PROFILES, GroupTrace
 from sm120.model.predict import ensure_engine_binary
+from sm120.model.prefill import Board, Delivery, simulate, tiles
 
 
 class TestLaunchLifetime(unittest.TestCase):
@@ -99,6 +101,18 @@ class TestRequestJoin(unittest.TestCase):
         for r in (parallel, serial):
             self.assertEqual((r["first_consume"], r["scan_cycles"]), (14, 2560))
             self.assertEqual((r["joins"], r["completed_rows"]), (2, 2048))
+
+    def test_full_1mi_window_uses_wide_totals(self):
+        p = CIM_PROFILES["dots_bf"]
+        board = Board(170, 2730, 1, 1, 136, 100, 500, 6000, 1600)
+        ends = cim_frame_ends(p, 65536, board.dram_cycles, board.credits)
+        traces = [GroupTrace(0, (), (0,) * 8)] * 128
+        records, counts = tiles(p, 1048576, [8 * 2048] * 128, board, ends, traces=traces)
+        self.assertGreater(counts["key_bytes"], 1 << 33)
+        result = simulate(self.engine, board, p, records, 5000, batch=8, overlap=True,
+                          warm=4, epochs=32, delivery=Delivery(1, 1, 501, 1000, 1000000))
+        self.assertEqual(result["completed_rows"], 8 * 32 * 1024)
+        self.assertGreater(result["cycles"], 1 << 32)
 
     def test_requires_whole_request_all_sms_and_positive_integer_delay(self):
         for change in (dict(pack=1), dict(producers=1), dict(join=0),

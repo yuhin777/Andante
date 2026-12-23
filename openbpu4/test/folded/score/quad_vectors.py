@@ -1,7 +1,7 @@
 """Drive tb_quad and tb_pair from the arithmetic and ownership contracts.
 
-Preserve the vector order and packed field layout from openbpu4/d32-macro.
-The reference never reads simulated RTL outputs to form expectations.
+The frozen and paired-key schedules share one numerical oracle. The candidate
+trace also supplies the complete key expected at each live issue.
 """
 from collections import Counter
 import ctypes
@@ -17,7 +17,7 @@ HALF = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 
 
 def order(heads):
-    # Each eight-head group visits odd heads then even heads, alternating rows.
+    # Each eight-head group visits odd heads then even heads, two slots per head.
     return [(slot & 1, (slot // 16) * 8 + (slot & 6) + int(not slot & 8))
             for slot in range(2 * heads)]
 
@@ -206,11 +206,13 @@ def exact(q, k, heads, fma):
     return products, code
 
 
-def edge(f, x, expected):
+def edge(f, x, expected, key=None):
     require(x.keys() <= DRIVE.keys() and expected.keys() <= OBS.keys(), "bench signal")
     mask = {k: (1 << OBS[k])-1 for k in expected}
-    print(*(f"{encode(t, layout):x}" for t, layout in
-            ((x, DRIVE), (expected, OBS), (mask, OBS))), file=f)
+    fields = [encode(x, DRIVE), encode(expected, OBS), encode(mask, OBS)]
+    if key is not None:
+        fields.append(key)
+    print(*(f"{v:x}" for v in fields), file=f)
 
 
 def keyline(keys, line):
@@ -225,17 +227,18 @@ def group(f, fma, q, k, h, group_id, bounds, archived=None,
           fault=None, interrupt=None, program=True, shared=False):
     require(len(q) == 128 and len(k) == 16 and len(bounds) == 2, "group")
     base = 16*group_id
-    length = 4+2*h
-    end = 16*length+58
+    setup = 2 if shared else 4
+    length = 2*h if shared else 4+2*h
+    end = 16*length + (56 if shared else 58)
     # Both traces use the same oracle. The staggered high half requests
     # its K line later and the complete D128 partial probe moves to E+8.
-    high_read = 5 if shared else 1
     partial_delay = 8 if shared else 4
     slots = order(h)
     out = [dict(rd=0, issue=0, live=0, release=0, done=0, rank_valid=0, fault=0,
               partial_valid=0, low_valid=0, high_valid=0) for _ in range(end)]
     stats = Counter()
-    ranks = []
+    ranks = {}
+    issue_keys = {}
     common = dict(reset_n=1, h64=int(h == 64), group=group_id, bounds=bounds[0]+(bounds[1] << 20))
     idle = out[0].copy()
     # Program one whole slice per edge, followed by both metadata writes.
@@ -250,48 +253,64 @@ def group(f, fma, q, k, h, group_id, bounds, archived=None,
                 payload = integer(a[j*16:j*16+16] if j < 4 else a[64+(j-4)*4:68+(j-4)*4])
                 x = dict(common, addr=addr, slice=j % 4, payload=payload, q_wr=int(j < 4),
                        s_wr=int(j == 4), w_wr=int(j == 5))
-                edge(f, x, idle)
+                edge(f, x, idle, 0 if shared else None)
                 stats["cycles"] += 1
                 stats["program_edges"] += 1
-    for index in range(16):
-        t = index*length
-        for i, line in ((0, index // 2), (high_read, 8+index // 2), (2, 16)):
-            out[t+i].update(rd=1, line=line)
+    for phase in range(16):
+        t = phase*length
+        if not shared or phase % 2 == 0:
+            pair = phase // 2
+            reads = (((0, 16), (1, pair), (6, 8+pair)) if shared else
+                     ((0, pair), (1, 8+pair), (2, 16)))
+            for i, line in reads:
+                out[t+i].update(rd=1, line=line)
+        # C12 scores a single key on both rows. The candidate scores an
+        # adjacent pair on one row and then reuses that pair on the other.
+        owners = ([(phase & ~1, phase & 1), (phase | 1, phase & 1)] if shared else
+                  [(phase, 0), (phase, 1)])
         computed = {}
-        for r in range(2):
-            if base+index < bounds[r] and not fault:
-                computed[r], rank = exact(q[64*r:64*r+h], k[index], h, fma)
-                # Last odd/even octet launches ADD at last-even start +28.
-                # Pair/final slots and ADD pipeline give +57 from next key.
-                at = t+length+56+r
-                out[at].update(rank_valid=1, rank_row=r, rank_id=base+index, rank=rank)
-                ranks.append(rank)
-        for j, (row, head) in enumerate(slots):
-            e = t+4+j
-            live = int(index+base < bounds[row])
+        for lane, (key, row) in enumerate(owners):
+            if base+key < bounds[row] and not fault:
+                computed[lane], rank = exact(q[64*row:64*row+h], k[key], h, fma)
+                at = t+length+(54 if shared else 56)+lane
+                out[at].update(rank_valid=1, rank_row=row, rank_id=base+key, rank=rank)
+                require((key, row) not in ranks, "duplicate rank")
+                ranks[key, row] = rank
+        for j, (position, head) in enumerate(slots):
+            e = t+setup+j
+            # Traverse each pair in opposite directions on successive heads.
+            lane = (0, 1, 1, 0)[j % 4] if shared else position
+            key, row = owners[lane]
+            live = int(key+base < bounds[row])
             out[e].update(issue=1, live=live)
+            if shared and live:
+                issue_keys[e] = integer(k[key][:64])
             if live and not fault:
-                part, flag, low, high = computed[row][head]
+                part, flag, low, high = computed[lane][head]
                 out[e+partial_delay].update(partial_valid=1, partial=part, active=flag)
                 out[e+12].update(low_valid=1, low=low)
                 out[e+20].update(high_valid=1, high=high)
-    out[end-59]["release"] = 1
+    out[14*length+7 if shared else end-59]["release"] = 1
     out[end-1]["done"] = 1
     if archived is not None:
-        require(ranks == archived, "H64 archived rank words")
+        # The archived words are in key-major, then row-major order.
+        require([ranks[owner] for owner in sorted(ranks)] == archived, "H64 archived rank words")
     if fault:
-        require(interrupt == (16 if fault == "collision" else 5), "abort edge")
+        interrupt = setup + (13 if fault == "collision" else 1)
+        fault_row, fault_key = 0, base
         if fault == "collision":
-            # Oldest low overflows as a younger invalid metadata owner arrives.
-            # First issue has one +1 product = 4 in quarter units.
-            for t in range(4, 13):
-                out[t+partial_delay].update(partial_valid=1, partial=int(t == 4)*4, active=int(t == 4))
-            out[16].update(low_valid=1, low=0x7f800000)
-        out[interrupt].update(fault=1, fault_row=0, fault_id=base, fault_head=1)
+            # Both first issues have a +1 product. Only the second overflows.
+            # Its low result wins over the bad scale issued twelve edges after the first.
+            for t in range(setup, interrupt-partial_delay+1):
+                out[t+partial_delay].update(partial_valid=1, partial=int(t < setup+2)*4, active=int(t < setup+2))
+            out[setup+12].update(low_valid=1, low=bits(2.**126))
+            out[setup+13].update(low_valid=1, low=0x7f800000)
+            fault_row, fault_key = (0, base+1) if shared else (1, base)
+        out[interrupt].update(fault=1, fault_row=fault_row, fault_id=fault_key, fault_head=1)
     hold = 0
     for t, y in enumerate(out):
         x = dict(common, start=int(t == 0), key_data=hold, clear=int(t == interrupt))
-        edge(f, x, y)
+        edge(f, x, y, issue_keys.get(t, 0) if shared else None)
         stats["cycles"] += 1
         for s in ("issue", "live", "rank_valid", "release", "done", "fault",
                   "partial_valid", "low_valid", "high_valid"):
@@ -341,9 +360,17 @@ def scorer(e13, dest):
     def add(label, *args, **kwargs):
         d = group(f, fma, *args, **kwargs)
         shared = group(candidate_file, fma, *args, **kwargs, shared=True)
-        # A cancellation can kill more partials in the later probe.
-        d["shared_partial_valid"] = shared.pop("partial_valid")
-        require(all(d[k] == v for k, v in shared.items()), "schedule mismatch " + label)
+        # Keep each pair of traces aligned at launch. The old scorer
+        # takes longer. Check the candidate remains idle in the gap.
+        gap = d["cycles"] - shared["cycles"]
+        require(gap >= 0, "negative pad " + label)
+        for _ in range(gap):
+            edge(candidate_file, dict(reset_n=1), dict(rd=0, issue=0, live=0, release=0,
+                 done=0, rank_valid=0, fault=0, partial_valid=0, low_valid=0, high_valid=0), 0)
+        if not d["aborts"]:
+            require(all(d[k] == v for k, v in shared.items() if k != "cycles"),
+                    "logical work mismatch " + label)
+        d.update({"shared_" + k: v for k, v in shared.items()})
         groups[label] = dict(d, first_cycle=stats["cycles"])
         stats.update(d)
 
@@ -351,7 +378,7 @@ def scorer(e13, dest):
     e12 = e13.parent.parent/"e12-kernel-performance/results"
     with path.open("w") as f, candidate.open("w") as candidate_file:
         edge(f, dict(reset_n=0), {})
-        edge(candidate_file, dict(reset_n=0), {})
+        edge(candidate_file, dict(reset_n=0), {}, 0)
         stats["cycles"] += 1
         for name in PROFILES:
             ev = Evidence(e12, name, proof[name])
@@ -381,19 +408,20 @@ def scorer(e13, dest):
         poison = bytes(64)+bytes([255]*4)+struct.pack("<f", 1)
         add("all-masked", [poison]*128, [poison]*16, 32, 0, (0, 0))
         add("invalid-masked", [z]*64+[poison]*64, [z]+[poison]*15, 32, 0, (1, 0))
-        add("invalid-live", [z]*128, [poison]*16, 32, 0, (16, 16), fault="scale", interrupt=5)
+        add("invalid-live", [z]*128, [poison]*16, 32, 0, (16, 16), fault="scale")
         bad_weight = z[:68]+struct.pack("<I", 0x7f800000)
-        add("invalid-weight", [bad_weight]*128, [z]*16, 32, 0, (16, 16), fault="weight", interrupt=5)
+        add("invalid-weight", [bad_weight]*128, [z]*16, 32, 0, (16, 16), fault="weight")
+        finite = vec({0: 2}, {0: 190})
         overflow = vec({0: 2}, {0: 254})
         clash = [z]*128
-        clash[1] = overflow
-        clash[66] = poison
-        require(order(32)[11] == (1, 2), "younger fault address")
-        add("collision", clash, [overflow]*16, 32, 0, (16, 16), fault="collision", interrupt=16)
+        clash[1], clash[65], clash[4] = finite, overflow, poison
+        require(order(32)[12] == (0, 4), "younger fault address")
+        add("collision", clash, [finite, overflow]+[z]*14, 32, 0, (16, 16),
+            fault="collision")
         for i, (a, b, lo, hi) in enumerate(witnesses()):
             require(arithmetic(a, b)[2:] == (lo, hi), "independent K64 witness "+str(i))
             add(f"witness-{i}", [a]*128, [b]*16, 32, 0, (1, 0))
-        for stop in (1, 6, 15, 25, 40, 1090):
+        for stop in (1, 6, 15, 25, 40, 1060):
             add(f"abort-{stop}", q, keys[:16], 32, 0, (16, 16), interrupt=stop, program=stop == 1)
         add("restart", q, keys[:16], 32, 0, (16, 16), program=False)
     return dict(stats, groups=groups, sha256=sha(path), shared_sha256=sha(candidate))

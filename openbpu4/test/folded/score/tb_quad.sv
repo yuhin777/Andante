@@ -8,12 +8,17 @@ module tb_quad;
   logic [26:0] expected;
   logic [26:0] result;
   logic read_q, active_q;
+  // Alternate the loaded half, leaving its neighbor unknown. A simultaneous
+  // capture still uses the old key and the old selection on the load edge.
+  logic select_q = 1'b0;
+  always_ff @(posedge clk) if (load_k && !clear) select_q <= !select_q;
   wire active;
   wire [1:0][12:0] sign_mag;
   openbpu4_cim_d32 dut (
     .scan_i(1'b1), .fire_i(read_q && !clear), .a_i(128'd0), .b_i(128'd0),
     .clk, .write_i(wr && !clear), .read_i(rd && !clear), .load_key_i(load_k && !clear),
-    .addr_i(addr), .data_i(data), .key_i(key),
+    .addr_i(addr), .data_i(data), .key_sel_i(select_q),
+    .key_i(select_q ? key : 128'bx), .key_odd_i(select_q ? 128'bx : key),
     .active_o(active), .sign_mag_o(sign_mag)
   );
 

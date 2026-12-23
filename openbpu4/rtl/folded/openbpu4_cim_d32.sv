@@ -1,4 +1,4 @@
-// Each 1RW Q bank and its retained K share a local multiplier array with
+// Each 1RW Q bank and its retained K pair share a local multiplier array with
 // the native operand port. Only the two reduced D16 words leave the bank
 // along with the activity used to select the alignment exponent.
 module openbpu4_cim_d32 (
@@ -6,10 +6,12 @@ module openbpu4_cim_d32 (
   input logic [127:0] a_i, b_i,
   input logic write_i, read_i, load_key_i,
   input logic [6:0] addr_i,
-  input logic [127:0] data_i, key_i,
+  input logic [127:0] data_i, key_i, key_odd_i,
+  input logic key_sel_i,
   output logic active_o,
   output logic [1:0][12:0] sign_mag_o
 );
+  logic [127:0] key_odd_q;
   logic [127:0] rows [0:127];
   logic [127:0] resident_q, key_q;
   wire signed [8:0] term [0:31];
@@ -23,7 +25,10 @@ module openbpu4_cim_d32 (
   endfunction
 
   wire [127:0] lhs = scan_i ? resident_q : a_i;
-  wire [127:0] rhs = scan_i ? key_q : b_i;
+  // Select one source at a time, including the native port.
+  wire [127:0] rhs = ({128{scan_i && !key_sel_i}} & key_q) |
+                     ({128{scan_i &&  key_sel_i}} & key_odd_q) |
+                     ({128{!scan_i}} & b_i);
   for (genvar i = 0; i < 32; i++) begin : g_lane
     wire [3:0] q = lhs[4*i+:4];
     wire [3:0] k = rhs[4*i+:4];
@@ -41,7 +46,8 @@ module openbpu4_cim_d32 (
     end
     wire signed [4:0] small_product = (q[3] ^ k[3]) ?
         -$signed({1'b0,mag}) : $signed({1'b0,mag});
-    assign term[i] = (|b) ? ($signed({{4{small_product[4]}},small_product}) <<< shift) : 9'sd0;
+    // A zero K mantissa already gives zero for every choice of a.
+    assign term[i] = $signed({{4{small_product[4]}},small_product}) <<< shift;
     assign nonzero[i] = (|a) && (|b);
   end
 
@@ -50,6 +56,7 @@ module openbpu4_cim_d32 (
     if (write_i) rows[addr_i] <= data_i;
     else if (read_i) resident_q <= rows[addr_i];
     if (load_key_i) key_q <= key_i;
+    if (load_key_i) key_odd_q <= key_odd_i;
 
     // S0 captures the old operands on an edge shared with a new read.
     if (fire_i) begin

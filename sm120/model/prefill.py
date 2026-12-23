@@ -8,10 +8,11 @@ from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 
-from .frontend.prefill import GroupTrace, Profile, TAIL, service, visible
+from .frontend.dma import cim_frame_ends
+from .frontend.prefill import MAX_PREFIX, GroupTrace, Profile, service, visible
 
 ROWS = 1024
-LENGTHS = (131072, 262144, 524288)
+LENGTHS = (131072, 262144, 524288, MAX_PREFIX)
 
 
 def compare_throughput(*, prepare_us: float, index_us: float, consumer_us: float,
@@ -71,7 +72,9 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
           split_ii: int | None = 1) -> tuple[list[tuple], dict]:
     """Charge each tile through writer retirement. The scheduler joins the request once."""
     r = profile.rows
-    if length not in LENGTHS or len(visits) != ROWS // r or len(traces) != len(visits):
+    if type(length) is not int or length not in LENGTHS:
+        raise ValueError(f"Unsupported prefill length {length!r}")
+    if len(visits) != ROWS // r or len(traces) != len(visits):
         raise ValueError("Expected one visit count and group trace for every tile")
     if board.credits != 136:
         raise ValueError("Direct fill reserves four complete groups")
@@ -80,6 +83,8 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
     qdim = 512 if profile.name in ("csa", "glm") else 576
     main_io = r * heads * (2 * (qdim + 512) + 4 * (profile.name == "csa"))
     latency = board.dram_cycles
+    if profile.continuous and ends[:2] != cim_frame_ends(profile, 1, latency, board.credits):
+        raise ValueError("Direct-fill startup does not match the continuous service")
     records = []
     groups = merges = kv_bytes = stops = drain = 0
     for i, (count, trace) in enumerate(zip(visits, traces, strict=True)):
@@ -89,7 +94,12 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
         bounds = [visible(profile, x, x // 4 if profile.name == "csa" else None)
                   for x in range(n, n + r)]
         s = service(profile, bounds, trace=trace, split_ii=split_ii)
+        if len(ends) <= s.groups:
+            raise ValueError("Direct-fill schedule does not cover the requested prefix")
         # A gap can move a watermark crossing ahead of the next launch.
+        # With uninterrupted service, selector stops shift all later dots
+        # by exactly their duration. The burst timer freezes on the stop
+        # edge and the prefetched first key survives (continuous_halves).
         if ends[s.groups] - ends[1] != (s.groups - 1) * s.frame_cycles:
             raise ValueError("Group trace assumes consecutive key groups between pauses")
         groups += s.groups
@@ -99,7 +109,7 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
         q = preload(s.query_bytes // 32, latency, board.credits)
         body = board.launch + q + ends[s.groups] + 1 + s.stall_cycles
         # Pipeline tail, end command, row checks, scalar read/send for each ID.
-        export = TAIL + 1 + r + 2 * r * profile.k
+        export = profile.tail_cycles + 1 + r + 2 * r * profile.k
         retirement = export + s.drain_cycles + latency
         producer = s.query_bytes + 1088 * s.groups + s.output_bytes
         payload = count * passes * item
@@ -139,19 +149,89 @@ def service_waves(profile: Profile, sms: int) -> int:
     return ceil(ROWS * _parts(profile) / sms)
 
 
+@dataclass(frozen=True)
+class Grid:
+    """Measured grid service, retiring ID stores and optional arbitration bounds.
+
+    The caller supplies physical Main L2 bytes and scan *read* bytes per tile.
+    External fractions in Delivery exclude the separately retired ID stores.
+    Nonzero query_bytes selects V8. The scan fraction then applies to K only.
+    The per_source switch weights aggregate L2 grants by active source counts.
+    private_ports gives each client its own links for an ideal overlap control.
+    extra_main_reads is a sensitivity in bytes per fully exposed Main grid.
+    Exposure starts with concurrent scan reads and can persist until grid exit.
+    A heap grid uses V10 with parallel clear and eight separate write windows.
+    """
+    id_bytes: int
+    ack_cycles: int
+    priority: int = 0
+    query_bytes: int = 0
+    per_source: bool = False
+    private_ports: bool = False
+    extra_main_reads: float = 0.
+    persist: bool = False
+    heap: bool = False
+
+    def __post_init__(self) -> None:
+        if (any(type(v) is not int for v in (self.id_bytes, self.ack_cycles, self.priority, self.query_bytes))
+                or type(self.per_source) is not bool or self.query_bytes < 0 or self.query_bytes % 32
+                or type(self.private_ports) is not bool or type(self.persist) is not bool
+                or type(self.extra_main_reads) not in (int, float)
+                or not isfinite(self.extra_main_reads) or self.extra_main_reads < 0
+                or ((self.private_ports or self.priority) and self.extra_main_reads)
+                or ((self.per_source or self.private_ports or self.extra_main_reads) and not self.query_bytes)
+                or type(self.heap) is not bool or (self.heap and not self.query_bytes)
+                or self.id_bytes <= 0 or self.id_bytes % 4 or self.ack_cycles < 1
+                or self.priority not in range(3)):
+            raise ValueError("Invalid export or grid arbitration")
+
+
 def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
              rest_us: float, *, batch: int, overlap: bool, warm: int, epochs: int,
              delivery: Delivery, consumer_scale: float = 1,
-             engine_args: tuple[str, ...] = ()) -> dict:
-    """Submit one request shape to the v4 scheduler with one producer per SM."""
+             engine_args: tuple[str, ...] = (), batch_barrier: bool = False,
+             grid: Grid | None = None) -> dict:
+    """V6 prepares the complete finite batch before any indexer starts.
+
+    With grid.heap enabled the V10 grid expects eight full rows per tile. The
+    frontend must check the causal bounds and charge all eight sorts in
+    publication. Only the ID export intervals reserve write bandwidth.
+    The tile body includes launch + max(Q preload, 2K clear) before K.
+    The header keeps Q service separate so clear advances during Q stalls.
+    """
     mhz = board.mhz
-    if len(records) * profile.rows != ROWS:
+    ntiles = ROWS // profile.rows
+    if batch_barrier and (warm != 0 or epochs != 1):
+        raise ValueError("A batch barrier requires one finite batch")
+    if len(records) != ntiles:
         raise ValueError("A prefill request must contain exactly 1024 rows")
-    service_cycles = rest_us * mhz * consumer_scale / service_waves(profile, board.sms)
-    header = (4, board.sms, batch, len(records), profile.rows, _parts(profile), int(overlap),
+    if grid and (not batch_barrier or delivery.prepare_us or consumer_scale != 1
+                 or grid.id_bytes != profile.rows * profile.k * 4
+                 or grid.ack_cycles != board.dram_cycles):
+        raise ValueError("Grid service needs a prepared batch, exact ID export and an unscaled measured grid")
+    service_cycles = rest_us * mhz * consumer_scale
+    if not grid:
+        service_cycles /= service_waves(profile, board.sms)
+    version = (8 if grid.query_bytes else 7) if grid else (6 if batch_barrier else 4)
+    if grid and (grid.private_ports or grid.extra_main_reads):
+        version = 9  # Sensitivity record. Leave the V7 and V8 input streams intact.
+    if grid and grid.heap:
+        if (profile.rows != 8 or profile.k not in (512, 2048)
+                or profile.heads not in (8, 16, 32, 64)
+                or grid.query_bytes != 8 * max(32, profile.heads) * 72):
+            raise ValueError("Heap publication needs an eight-row prepared grid with Q reads")
+        version = 10
+    header = (version, board.sms, batch, ntiles, profile.rows, _parts(profile), int(overlap),
               warm, epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
-              delivery.scan, delivery.gather, len(records), delivery.prepare_us * mhz,
+              delivery.scan, delivery.gather, ntiles, delivery.prepare_us * mhz,
               delivery.prepare_bytes, board.sms, delivery.join_cycles)
+    if grid:
+        header += (grid.id_bytes, grid.ack_cycles, grid.priority)
+        if grid.query_bytes:
+            q = preload(grid.query_bytes // 32, board.dram_cycles, board.credits)
+            header += (board.launch, q, grid.query_bytes, int(grid.per_source))
+            if version >= 9:
+                header += (int(grid.private_ports), grid.extra_main_reads, int(grid.persist))
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(engine), "prefill", *engine_args], input=data,
                           text=True, capture_output=True, timeout=120)
@@ -161,7 +241,7 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
     if (result["completed_rows"] < batch * ROWS * epochs or result["cycles"] <= 0
             or (not overlap and result["concurrent_cycles"] != 0)
             or result["joins"] < batch * (warm + epochs)
-            or result["peak_slots"] > batch * len(records)):
+            or result["peak_slots"] > batch * ntiles or result["peak_scans"] > board.sms):
         raise RuntimeError("Invalid scheduling result")
     result["rows_per_s"] = result["completed_rows"] * mhz * 1e6 / result["cycles"]
     return result

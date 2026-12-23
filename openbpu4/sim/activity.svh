@@ -310,7 +310,7 @@
         `undef ACT_Q
       end
       wire meta_wr = `ACT_FOLD.scale_wr || `ACT_FOLD.weight_wr;
-      `ACT_BANK(fold_meta, c, 0, 64, 0, `ACT_FOLD.live && !meta_wr, meta_wr, 32)
+      `ACT_BANK(fold_meta, c, 0, 64, 0, `ACT_FOLD.scorer.meta_rd && !meta_wr, meta_wr, 32)
       for (genvar s = 0; s < 2; ++s) begin : key_slot
         wire key_we = `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.fill_q[0] == 1'(s);
         wire key_re = `ACT_FOLD.key_rd && `ACT_FOLD.fetch.slot_i == 1'(s) && !key_we;
@@ -332,6 +332,7 @@
       `ACT_EVENT(fold_k_release, c, `ACT_FOLD.release_key)
       `ACT_EVENT(fold_score_issue, c, `ACT_FOLD.issue)
       `ACT_EVENT(fold_score_live, c, `ACT_FOLD.live)
+      `ACT_EVENT(fold_even_live, c, `ACT_FOLD.live && !`ACT_FOLD.scorer.issue_key[0])
       `ACT_EVENT(fold_mul, c, `ACT_FOLD.scorer.hi.live && `ACT_FOLD.scorer.hi.head[0])
       `ACT_EVENT(fold_fma, c, `ACT_FOLD.scorer.hi.live && !`ACT_FOLD.scorer.hi.head[0])
       `ACT_EVENT(fold_add, c, `ACT_FOLD.scorer.add_tag.owner.live)

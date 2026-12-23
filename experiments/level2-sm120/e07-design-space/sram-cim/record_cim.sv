@@ -6,20 +6,20 @@ module record_cim (
     input  logic        append, split, fetch, copy_en, export_id,
     input  logic        compare_en, send_id,
     input  logic [14:0] addr,
-    input  logic [50:0] data,
+    input  logic [51:0] data,
     input  logic [6:0]  group_idx,
     input  logic [4:0]  rank_bit, tail,
     input  logic [31:0] threshold,
     output logic [5:0]  ones,
     output logic        higher, equal,
-    output logic [18:0] id
+    output logic [19:0] id
 );
     // 640 physical groups. The 80 scratch entries belong to the merging
     // query only. Bit 31 reseeds every addressed group, even after reset.
-    logic [50:0] records [0:639][0:31];
+    logic [51:0] records [0:639][0:31];
     logic [31:0] zeros_mask [0:79], ones_mask [0:79];
     logic [31:0] lo, hi, active, sensed, hits_q;
-    logic [50:0] source;
+    logic [51:0] source;
     wire [9:0] group_addr = addr[14:5];
     wire [4:0] lane = addr[4:0];
 
@@ -34,7 +34,7 @@ module record_cim (
                 active = threshold[0] ? ones_mask[group_idx] : zeros_mask[group_idx];
             end
             for (int i = 0; i < 32; i++)
-                sensed[i] = records[group_addr][i][6'd19 + {1'b0,rank_bit}];
+                sensed[i] = records[group_addr][i][6'd20 + {1'b0,rank_bit}];
         end
         hi = active & sensed;
         lo = active & ~sensed;
@@ -66,7 +66,7 @@ module record_cim (
 
     // During compaction the rank and ID stay in the local source latch.
     // Only the ID is used by the export handshake.
-    assign higher = compare_en && source[50:19] > threshold;
-    assign equal = compare_en && source[50:19] == threshold;
-    assign id = send_id ? source[18:0] : 19'd0;
+    assign higher = compare_en && source[51:20] > threshold;
+    assign equal = compare_en && source[51:20] == threshold;
+    assign id = send_id ? source[19:0] : 20'd0;
 endmodule

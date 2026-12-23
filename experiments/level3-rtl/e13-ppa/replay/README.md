@@ -52,7 +52,7 @@ to that evidence directory. Each arm must provide `netlist.v.gz` and its
 ## Generate inputs and run
 
 Follow the [trace recipe](trace/README.md) for prerequisites. The deterministic
-smoke and idle controls run without historical E12 or E13 captures.
+smoke and idle controls run without archive E12 or E13 captures.
 Use `--seeds 0 1` on a short control to test sensitivity to initial flop and
 bank values. The reset sequence is unchanged.
 
@@ -64,7 +64,7 @@ python3.11 -B "$src/stage.py" "$MAPS" "$RUN/traces" "$RUN/replay" \
 ```
 
 For a run with the archived input panel, set `E13_RESULTS` to the local
-E13 results directory containing the D32 manifest. Add `"$E13_RESULTS"`
+archive directory `e13-ppa/results` containing the D32 manifest. Add `"$E13_RESULTS"`
 as the third argument to `trace/run.sh` in the command above before
 generating traces. Price long cases in individual jobs to bound scratch space.
 

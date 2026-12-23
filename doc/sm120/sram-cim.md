@@ -4,7 +4,7 @@ The [Q array](datapath.md) computes dot products. A second [digital SRAM-CIM mac
 
 ## Append and stop
 
-One record holds a 32-bit unsigned rank and a 19-bit logical ID. Query row r owns addresses `2560r .. 2560r+2559`. The active capacity is k+512 for either k=512 or k=2,048. Use a 15-bit scalar address, a 12-bit count and a 32-bit cutoff per row.
+One record holds a 32-bit unsigned rank and a 20-bit logical ID. Query row r owns addresses `2560r .. 2560r+2559`. The active capacity is k+512 for either k=512 or k=2,048. Use a 15-bit scalar address, a 12-bit count and a 32-bit cutoff per row.
 
 1. Seed the first k eligible candidates in increasing ID order, tracking their minimum rank. A short row keeps all its records.
 2. Discard later ranks strictly below the saved cutoff. Append an equal rank because its ID is larger. Hold the cutoff until the next merge.
@@ -45,7 +45,7 @@ Start with `need = k` and `skip = N − k` for N records. Read N during the row 
 
 When the high branch contains exactly need records, select it. When taking the low branch all high ranks are already retained, so live count and need decrease equally. After 32 decisions the threshold is the exact kth rank. Skip is the number of earliest equal ranks to discard. For 513 equal scores with k=512 the result is IDs 1 through 512.
 
-Read each source into the macro's 51-bit latch on one edge. On the next edge the macro exposes greater-than and equal flags. Copy the latch to the next destination if greater, or if equal and skip is zero. Decrement a positive skip on equality. The destination never passes the source. Stable copying preserves ascending IDs and grants larger IDs priority at the threshold. Exactly k records survive.
+Read each source into the macro's 52-bit latch on one edge. On the next edge the macro exposes greater-than and equal flags. Copy the latch to the next destination if greater, or if equal and skip is zero. Decrement a positive skip on equality. The destination never passes the source. Stable copying preserves ascending IDs and grants larger IDs priority at the threshold. Exactly k records survive.
 
 ## Selector service bound
 
@@ -64,4 +64,4 @@ A request's total post-seed writes no longer determine selection time. A stop ca
 
 The exporter emits eight rows of k words, with a read and send per word. Hold the ID throughout output stalls and synthesize −1 beyond the valid count. Each blocked send adds one clock. The selector becomes locally idle after its last transfer. The SM still owes [store visibility and writer retirement](programming-model.md#output-and-completion). Reset inhibits array commands and invalidates pending results. Restart reinitializes counts and cutoffs. Accepted external traffic must still drain.
 
-Descending scores can avoid all post-seed writes. Nondecreasing scores, including all ties, admit every candidate. [E7](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) checks both cases, native score samples, slower group issue and scalar selection timing.
+Descending scores can avoid all post-seed writes. Nondecreasing scores, including all ties, admit every candidate. [E5](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) checks both cases, native score samples, slower group issue and scalar selection timing.

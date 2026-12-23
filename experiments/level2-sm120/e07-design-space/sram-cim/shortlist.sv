@@ -10,7 +10,7 @@ module shortlist (
     output logic in_ready,
     input  logic [2:0] in_row,
     input  logic [31:0] in_rank,
-    input  logic [18:0] in_id,
+    input  logic [19:0] in_id,
     output logic stop_request,
     input  logic pause_valid,
     output logic pause_ready,
@@ -42,7 +42,7 @@ module shortlist (
     // A split addresses 32 records with an aligned base. Other operations
     // select one lane. No candidate rank leaves this memory during a merge.
     logic [5:0] group_ones;
-    logic [18:0] id;
+    logic [19:0] id;
     logic higher, equal;
     // Scan and compaction never overlap. Share one read and update path
     // for the selected row's occupancy and cutoff.
@@ -59,7 +59,7 @@ module shortlist (
     wire [4:0] tail = (pos[11:5] == used[11:5]) ? used[4:0] : 5'd0;
     wire [11:0] index = state == SCAN ? used : (state == PACK ? dst : pos);
     wire [14:0] addr = {1'b0,bank_row,11'b0} + {3'b0,bank_row,9'b0} + {3'b0,index};
-    assign out_id = pos < used ? {13'b0,id} : 32'hffff_ffff;
+    assign out_id = pos < used ? {12'b0,id} : 32'hffff_ffff;
 
     record_cim store (
         .clk(clk), .rst(rst), .addr(addr), .data({in_rank,in_id}),

@@ -66,8 +66,8 @@ do not observe internal traces.
 ## Inputs and device mapping
 
 [CPU preparation](prepare.h) follows the
-[E5 synthetic dimensions and preprocessing](../../../../level2-sm120/e05-operator/prefill/native/operator_input.py)
-and the E12 host rounding convention. The CPU random-number implementation
+[E4 synthetic dimensions and preprocessing](../../../../level2-sm120/e05-operator/prefill/native/operator_input.py)
+and the E6 host rounding convention. The CPU random-number implementation
 depends on the C++ standard library. Retain the toolchain and input hashes
 with each pair. The model seed is 1000713. Request j uses seed 713 + 97j
 in a disjoint arena. Each request uses 32 MiB through 32,768 tokens.
@@ -117,7 +117,7 @@ OpenBPU4 profile. Avoid cross-platform bit-equivalence claims.
   each 128-channel subtotal by its FP32 token scale before adding it to
   the running dot, rounding multiply and add separately. The rotary
   contribution uses four separate BF16 K16 steps from zero.
-* Apply the profile multiplier and the E12 online FP32 exponential and
+* Apply the profile multiplier and the E6 online FP32 exponential and
   maximum. Padding has negative-infinity logits. Sum unrounded masses by
   adjacent pairs within each group of 16 and add the four sums in order.
 * For each latent group use a bound of

@@ -2,17 +2,26 @@
 
 | Run context | Value |
 | --- | --- |
-| Question and design pair | Experiment, configurations, and quantity being compared |
-| Source and tools | Andante commit, external tool or simulator revision, and build configuration |
+| Current experiment | [E1–E9](README.md#experiment-inventory), question and compared implementations |
+| Source and tools | Commit, local changes, external tools and configuration |
 | Platform | Device or model, resource counts, clock and units |
-| Workload | Kernel revision, batch, cached history, query length, TopK, precision, input or seed |
-| Inputs from earlier runs | Run record links and selected data or configuration |
-| Reproduction | Working directory, commands, and configuration paths |
+| Workload | Kernel revision, batch, cached history, query length, Top-K, precision and input identity |
+| Reused evidence | [Archive ID](archive-ids.md), original path, source revision, hashes and run record |
+| Reproduction | Working directory, commands, configuration and output paths |
 
 ## Results
 
-Record the measured or predicted quantities, units, timing boundaries, correctness checks, and workload coverage. Identify the baseline for each ratio. For E5 and E12, include both the complete-operator and sparse-path timings.
+State the timing boundary, denominator, correctness checks and units. Label
+measurements, simulations and projections separately.
+
+- E4 records both measured Native schedules, batch and request fingerprints, the unmarked selection and separate calibration probes. Keep preparation-inclusive and steady runs separate.
+- E5 pairs offsets before aggregation. Report Native / Serial, Serial / Async and Native / Async for the prepared sparse batch. Identify the issue cadence, grid policy and traffic assumptions. Keep model errors and slowdowns.
+- E6 reports the same three ratios and separates total cycles from the interior interval at the prepared operand boundary. Identify the first safe output, each commit and final drain.
+- E7 identifies the complete mapped clusters, activity window and energy per request.
+- E8 binds resources, timing and board observations to the same images. Report only ratios with observed arms. Separate device cycles, host completion times and transfers. Cite matching evidence for power.
+- E9 records the assumed speedup, eligible work and scheduler.
 
 ## Artifacts
 
-Link the input configuration, raw outputs and analysis files for each reported value. Include the full location of remote artifacts in the local record.
+Link the raw inputs, outputs, failures and analyses behind every value.
+Include the full remote artifact location in the local record where applicable.

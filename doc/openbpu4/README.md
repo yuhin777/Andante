@@ -1,8 +1,10 @@
 # OpenBPU4 architecture
 
+[Finite batches with prepared inputs](batch.md) defines the Native, Andante Serial and Andante Async schedules.
+
 [Build guide](../../openbpu4/README.md) · [Workload contract](workload-contract.md) · [Folded Indexer](folded/README.md) · [Shared instruction set](supported_instructions.md) · [Historical releases](releases.md)
 
-**Use the common two-core attention profile.** Both [XRT](../../openbpu4/rtl/core/openbpu4_xrt.v) builds enable `ATTENTION_ONLY`, `ENABLE_K32`, `ENABLE_DIRECT` and `ENABLE_VEC` by default. Select Native with `ENABLE_FOLD=0` and Andante with `ENABLE_FOLD=1`. They share the [source list](../../openbpu4/rtl/files.f)
+**Use the common two-core attention profile.** Both [XRT](../../openbpu4/rtl/core/openbpu4_xrt.v) builds enable `ATTENTION_ONLY`, `ENABLE_K32`, `ENABLE_DIRECT` and `ENABLE_VEC` by default. Select Baseline with `ENABLE_FOLD=0` and Andante with `ENABLE_FOLD=1`. They share the [source list](../../openbpu4/rtl/files.f)
 and [Main kernel](../../openbpu4/kernels/README.md).
 See [verification](../../openbpu4/test/README.md) for directed checks
 and native fragment alignment.
@@ -11,13 +13,15 @@ and native fragment alignment.
 
 ## Design boundary
 
+The [Allegro subsystem](allegro/proposals/microarch_brief.md) describes the single-CTA predecessor and its reusable arithmetic. The [Vortex integration](vortex_blackwell/proposal.md) is an internal integration check. Use the paired profile above for OpenBPU4, including its core count, instruction encodings and memory service. The [release archive](releases.md) identifies the retired shared-dot Indexer and earlier Folded versions.
+
 The shared core decouples matrix multiply-accumulate (MMA), bulk transfers and SIMT execution. Direct operand fetch converts and transposes data. A programmable TMEM vector unit handles scaling and correction. A warp can submit the next ready panel while the previous panel writes its result. Software selects the operation, addresses, dependencies, softmax and output format.
 
 Both builds use the same compute core and Main Attention binary. The optional [Folded Indexer](folded/proposal.md) changes who produces the logical IDs and how a request publishes them. It gets no private attention engine, extra operand copy or preferential memory service.
 
 Both images use the same [L2 pipeline](rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup). The arbiter admits one client and reads all four tags for its set. An uncontended hit resolves on the next edge and supplies data two edges after admission. A blocked lookup holds its slot and can delay unrelated clients.
 
-Andante uses **Digital SRAM-CIM** in the broad sense of bank-local digital near-memory computing. The [FP4 scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) keeps Q in SRAM and shares the two native K64 lanes. A separate FP32 reducer produces ranks. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) keeps candidates in SRAM and filters eight records per radix step. Both use synchronous full-word reads and digital logic at the bank outputs. The bitcells and bitlines perform ordinary storage operations.
+Andante uses **Digital SRAM-CIM** in the broad sense of bank-local digital near-memory computing. The [FP4 scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) shares the two native K64 lanes and reuses each SRAM query read across two adjacent keys. A separate FP32 reducer produces ranks. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) keeps candidates in SRAM and filters eight records per radix step. Both use synchronous full-word reads and digital logic at the bank outputs. The bitcells and bitlines perform ordinary storage operations.
 
 ```mermaid
 flowchart LR
@@ -88,6 +92,6 @@ Use the [test guide](../../openbpu4/test/README.md) to choose checks for the aff
 2. **Data supply.** Compare each direct layout to an explicitly packed tile. Exhaust all E4M3 and scale byte combinations. Randomize grants, queue wrap, stale responses and mixed-format returns. Assert conservation of accepted beats, D credits and acknowledgements. Verify the first safe reuse edge for each resource.
 3. **Vector unit.** Compare each operation, intermediate rounding and accrued flags to an independent scalar implementation. Cover partial bank grants, 64 consecutive clocks of write denial, disjoint writes on the same edge, aliased ranges, stale validity, both scale slots and a divide completing while its warp is parked. Test reset, faults, progress under fair service and final drain.
 4. **Paired kernel.** Match scores and sorted IDs before checking physical addresses, per-tile logits, masses, both K32 feedback values, rotary updates, BF16 output and FP32 LSE. Check against an independent dense reference as well. Preserve the [ranking and sink witnesses](../workloads.md#numerical-checks). Qualify each additional workload separately.
-5. **Comparison.** Use [Fast Iteration](folded/experiments.md#fast-iteration) to check affected paths. Distinguish the [finite pair](folded/experiments.md#paired-replay) from [continuous requests](folded/experiments.md#extended-evaluation). Match precision, inputs, external service in absolute time and end-to-end boundaries. Retain the fastest correct Native schedule. Charge preprocessing, spills, copies, joins, reloads and interference. Separate model estimates, RTL counters and physical estimates. Include new registers, arithmetic, wiring and gating in matched ASAP7 logic and Modified NeuroSim memory estimates. Report clock qualification and power coverage before claiming time, throughput per area or throughput per watt.
+5. **Comparison.** Use [Fast Iteration](folded/experiments.md#fast-iteration) to check affected paths. Distinguish the [finite pair](folded/experiments.md#paired-replay) from [continuous requests](folded/experiments.md#extended-evaluation). Match precision, inputs, external service in absolute time and end-to-end boundaries. Use the validated Baseline kernel for each workload. Charge preprocessing, spills, copies, joins, reloads and interference. Separate model estimates, RTL counters and physical estimates. Include new registers, arithmetic, wiring and gating in matched ASAP7 logic and Modified NeuroSim memory estimates. Report clock qualification and power coverage before claiming time, throughput per area or throughput per watt.
 
 Count useful accepted dot positions by format, queue pressure, blocked A/B/C, conversion and bank stalls, D acknowledgements, warp issues, waits and bytes at each memory boundary. Report PV utilization over the complete phase including first preparation and last correction. Attribute overlapped intervals once in elapsed time. Compare identical work even when the two arms overlap different requests.

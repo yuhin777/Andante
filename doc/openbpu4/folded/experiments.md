@@ -1,15 +1,22 @@
-# OpenBPU4 RTL performance experiments
+# Compare Baseline and Andante on OpenBPU4
 
-Use the [same two-core design](../README.md) for Native and Andante.
-The [workload contract](../workload-contract.md) defines the inputs, active
-heads, arithmetic and publication rules. Choose the comparison boundary
-before collecting cycles or activity.
+Use the [hardware and kernel comparison](../../../experiments/README.md#hardware-configuration)
+and [workload contract](../workload-contract.md) for both implementations.
+Each entry below includes its own run commands and output checks.
 
-| Stage | Entry | What it establishes |
-| --- | --- | --- |
-| [Fast Iteration](#fast-iteration) | [Paired simulator](../../../openbpu4/sim/README.md) | Correctness, stage costs and resource balance for active heads |
-| [Full Architecture Evaluation](#full-architecture-evaluation) | [E12 paired replay](../../../experiments/level3-rtl/e12-kernel-performance/README.md) | Finite two-request CSA performance with full Main |
-| [Extended Evaluation](#extended-evaluation) | [E12 streams](../../../experiments/level3-rtl/e12-kernel-performance/stream/) and [E14 board fixtures](../../../experiments/level3-rtl/e14-fpga/stream/) | Seven prepared-input profiles, context sensitivity and interior completion intervals |
+| Experiment | Scope |
+| --- | --- |
+| [E6 · Kernel performance](../../../experiments/level3-rtl/e6-verilator/README.md) | Six CSA requests at 18 Ki with 16 Main heads. Report total cycles and interior throughput. |
+| [E7 · ASIC PPA](../../../experiments/level3-rtl/e7-asic/README.md) | Both complete clusters. Estimate energy over two CSA requests at 24 Ki with 16 Main heads. |
+| [E8 · U250](../../../experiments/level3-rtl/e8-fpga/README.md) | Resources and timing for each image. Full-head, six-request streams on the same card. |
+
+Both representative runs keep all 64 index heads. Compare ratios within
+one workload and measurement window. Record the actual revision, input,
+Main binary, service and head counts. Report only results from matched
+runs. A gate replay and a board run have different clocks and memory service.
+
+<details>
+<summary>Engineering reference for finite diagnostics, workload selection and earlier runs</summary>
 
 ## Shared request shape
 
@@ -26,7 +33,9 @@ Choose the smallest relevant regression. Build both sets of [launch images](../.
 | DeepSeek-V4-Flash CSA | 24 Ki | `floor(n/4)` | Top-512 compressed entries | 0–15 of 64 | Default for core scheduling, paged reuse, FP8 K32, correction and joins |
 | dots3-note-prev BF16 | 14 Ki | `n` | Top-2048 tokens | 0–7 of 128 | Long lists, full-token selection, BF16 operand supply and storage changes |
 
-For changes affecting both paths, check both. An Andante mixed replay against a host oracle can serve as a smoke test without a Native denominator. To compare costs, use Native and Andante with the same inputs and active heads under the [paired timing rules](#paired-replay). Use isolated stages as needed to check balance. Record the active head count and simulator wall time. **Partial heads cannot establish completed-row throughput, full-layer speedup or E13 power.** Keep every visit, conversion, wait and output for each active head. Check inactive output guards.
+For changes affecting both paths, check both. An Andante mixed replay against a host oracle can serve as a smoke test without a Native denominator. To compare costs, use Native and Andante with the same inputs and active heads under the [paired timing rules](#paired-replay). Keep every visit, conversion, wait and output for each active head. Check inactive output guards.
+
+Keeping the full Indexer and reducing Main to 16 heads in CSA lowers RTL simulation and gate replay cost. It also brings the scan and Main windows close at a shorter context. Use those runs for scheduling, stage balance and [matched E7 activity](#physical-evidence). Report the active heads, window and simulator cost. Full Main shifts the balance toward longer contexts. Use full-head runs for complete-row performance and never scale energy or throughput by the head-count ratio.
 
 ### CSA diagnostic
 
@@ -130,7 +139,7 @@ T_ideal  = F + I_A + max(C_A, I_B) + C_B
 
 Use observed elapsed time for the middle interval. The ideal model assumes unchanged isolated service and complete overlap of the shorter stage. Report deviations, even if negative. Do not count concurrent intervals twice. Report pair makespan, time to A and B completion and, for full evaluation only, completed original rows per finite interval. A replenished stream would have an ideal interval of `max(I,C)` per request under identical service. Neither that bound nor half the pair time measures steady state.
 
-Archive the following evidence under the main checkout's local E12 run ID.
+Archive the following evidence under the main checkout's local E6 run ID.
 
 - Record per-core stage boundaries and the critical path for score, selection, export, reload, gather, QK, softmax, PV, output and joins. Include startup and last correction in phase utilization. Report useful dot positions, dynamic warp instructions, wait reasons, merges, retries and concurrent activity.
 - Count RF, SMEM, TMEM, L2 and external transactions and bytes, including discarded work and copies. Distinguish logical visits, distinct pages and allocated capacity. Record the build, service parameters, inputs, binaries, counters, simulator cost and hashes. Use 64-bit ticks and totals.
@@ -138,7 +147,7 @@ Archive the following evidence under the main checkout's local E12 run ID.
 
 ## Extended Evaluation
 
-The [E12 stream protocol](../../../experiments/level3-rtl/e12-kernel-performance/stream/)
+The [E6 stream protocol](../../../experiments/level3-rtl/e12-kernel-performance/stream/)
 uses independent requests and continuous service. The [board protocol](../../../experiments/level3-rtl/e14-fpga/stream/)
 uses XRT. Keep simulated intervals, observed completions, board counters
 and end-to-end host time in separate columns. For a six-request board
@@ -161,7 +170,7 @@ Its 15 shapes exercise index coverage only.
 
 ## Physical evidence
 
-**[E13 ASIC PPA](../../../experiments/level3-rtl/e13-ppa/README.md)**
+**[E7 ASIC PPA](../../../experiments/level3-rtl/e7-asic/README.md)**
 uses the [ASIC flow](../../../openbpu4/asic/README.md). Record the
 workload and observation window for each estimate. Compare Native and
 Andante over matched dual-core intervals, including idle logic. Separate
@@ -171,10 +180,12 @@ ports, gates, routing assumptions and leakage. Count each memory once.
 Report off-chip energy and missing views separately. Claim energy per
 completed request only for a complete window with the stated active heads.
 
-**[E14 FPGA](../../../experiments/level3-rtl/e14-fpga/README.md)** checks
+**[E8 FPGA](../../../experiments/level3-rtl/e8-fpga/README.md)** checks
 the same functional RTL with technology-specific mapping. Use the
 [U250 guide](../../../openbpu4/fpga/README.md) for both 40 MHz compute
 units. The 50 MHz out-of-context check does not set their runtime clocks.
 Check Q slice addresses, candidate bank inference, mask read-before-overwrite
 and first reuse. Record routed setup and hold, clock, resources, counters,
 errors and readback. Board checks alone cannot establish ASIC energy.
+
+</details>

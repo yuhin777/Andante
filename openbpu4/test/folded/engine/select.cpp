@@ -13,7 +13,10 @@
 #include <vector>
 
 using Record = std::pair<uint32_t, uint32_t>;
-enum class Pattern { Ties, Descend, Ascend, Threshold, Random, SparseTies, MaxId, BitWalk };
+enum class Pattern {
+    Ties, Descend, Ascend, Threshold, Random, SparseTies, MaxId, BitWalk,
+    PendingFits, PendingOneOver, PendingTwoOver
+};
 enum class Abort { None, Append, Split, Compact, Export };
 
 struct Check {
@@ -53,6 +56,17 @@ struct Check {
         case Pattern::Descend: return 0xf0000000u - id;
         case Pattern::Ascend: return 0x10000000u + id;
         case Pattern::Threshold: return id < k + 497 - r ? 0x80000000u : 0x407fffffu;
+        case Pattern::PendingFits:
+        case Pattern::PendingOneOver:
+        case Pattern::PendingTwoOver: {
+            // Row 0 admits k+496 by slot 29. Row 1 is still waiting
+            // for both final keys and may already hold k+495 or k+496.
+            const unsigned extra = p == Pattern::PendingFits ? 494 :
+                                   p == Pattern::PendingOneOver ? 495 : 496;
+            const bool hit = r ? (id < k + extra || id >= k+510)
+                               : (id < k+496 || id >= k+512);
+            return hit ? 0x80000000u : 0x407fffffu;
+        }
         case Pattern::Random: return random();
         case Pattern::SparseTies: return (random() % 11) << 28;
         case Pattern::MaxId: return id + 1 == v ? 0xf1000000u : 0xf0000000u - id;
@@ -87,7 +101,17 @@ struct Check {
                 tick();
             }
             for (unsigned slot = 0; slot < 32; ++slot) {
-                const unsigned id = 16 * g + slot / 2, r = slot % 2;
+                // C2 retires even, odd for one row, then the other.
+                const unsigned id = 16 * g + 2 * (slot / 4) + slot % 2, r = (slot / 2) % 2;
+                if (slot == 30 && 16 * g == k+496 &&
+                    (pattern == Pattern::PendingFits || pattern == Pattern::PendingOneOver ||
+                     pattern == Pattern::PendingTwoOver)) {
+                    require(admitted[0].size() == k+496, "row 0 has no pending keys");
+                    const unsigned reserved = admitted[1].size() + 2 + 16;
+                    const unsigned overflow = pattern == Pattern::PendingFits ? 0 :
+                                              pattern == Pattern::PendingOneOver ? 1 : 2;
+                    require(reserved == k+512+overflow, "row 1 two-key reservation witness");
+                }
                 d.group_done_i = slot == 31;
                 d.rank_valid_i = id < v[r];
                 d.rank_id_i = id;
@@ -175,6 +199,8 @@ int main(int argc, char **argv) {
         for (unsigned tail = 0; tail < 16; ++tail)
             c.run(k, 2, k + 32 + tail, k + 31 - tail, Pattern::Random);
         c.run(k, 2, k+528, k+528, Pattern::Threshold);
+        for (auto p : {Pattern::PendingFits, Pattern::PendingOneOver, Pattern::PendingTwoOver})
+            c.run(k, 2, k+528, k+528, p);
         // Opposite bit votes, tied scores, multiple compactions and a
         // different final partial bank for each row.
         c.run(k, 2, k+1051, k+1054, Pattern::BitWalk);

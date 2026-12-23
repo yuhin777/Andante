@@ -8,14 +8,15 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from heapq import heappush, heapreplace
 from math import isfinite
 import struct
 
 from ._common import require_nonneg_int
 
-_MAX_PREFIX = 524288
+# Original tokens. The last legal token ID fits in 20 bits, the bound needs 21.
+MAX_PREFIX = 1 << 20
 WATERMARK = 480
 TAIL = 48
 
@@ -27,15 +28,41 @@ class Profile:
     k: int
     rows: int = 8
     slots: int = 4
+    continuous: bool = False
 
     @property
     def max_entries(self) -> int:
-        return _MAX_PREFIX // 4 if self.k == 512 else _MAX_PREFIX
+        return MAX_PREFIX // 4 if self.k == 512 else MAX_PREFIX
 
     @property
     def frame_cycles(self) -> int:
-        # Four serial key-load edges precede each sweep over head pairs.
-        return 16 * (4 + self.heads // 2)
+        # The staggered planes hide the three K reads under the preceding key.
+        return 16 * (self.heads // 2 + (0 if self.continuous else 4))
+
+    def score_tail(self, gap: int | None = None) -> int:
+        """Clocks from last low issue to row 7. No follower means a drain.
+
+        The last lane ADD issues at +29. Relative to the following edge s,
+        the next key occupies ADD slots [gap + 4, gap + P). The final sum
+        takes the first free slot from s+8. Its rows transfer 4..11 later.
+        """
+        if gap is not None:
+            require_nonneg_int(gap, "gap")
+        if not self.continuous:
+            return TAIL
+        total = 8 if gap is None or gap >= 5 else self.heads // 2 + gap
+        return 30 + total + 11
+
+    @property
+    def tail_cycles(self) -> int:
+        return self.score_tail()
+
+    @property
+    def pending(self) -> int:
+        # The registered stop samples only earlier appends. All eight rows
+        # have the same count at a consecutive 16-key launch boundary.
+        spacing = self.frame_cycles // 16
+        return (self.score_tail(0) + spacing - 1) // spacing
 
 
 CIM_PROFILES = {
@@ -49,16 +76,20 @@ CIM_PROFILES = {
         Profile("dots_bf", 64, 2048),
     )
 }
+CONTINUOUS_PROFILES = {name: replace(p, continuous=True) for name, p in CIM_PROFILES.items()}
 
 
 def _check_profile(profile: Profile) -> None:
-    if not isinstance(profile, Profile) or CIM_PROFILES.get(profile.name) != profile:
-        raise ValueError(f"Unsupported prefill profile {profile!r}")
+    if isinstance(profile, Profile) and type(profile.continuous) is bool:
+        profiles = CONTINUOUS_PROFILES if profile.continuous else CIM_PROFILES
+        if profiles.get(profile.name) == profile:
+            return
+    raise ValueError(f"Unsupported prefill profile {profile!r}")
 
 
 def _check_prefix(n: int) -> None:
-    if require_nonneg_int(n, "prefix") > _MAX_PREFIX:
-        raise ValueError(f"Prefix exceeds {_MAX_PREFIX} entries")
+    if require_nonneg_int(n, "prefix") > MAX_PREFIX:
+        raise ValueError(f"Prefix exceeds {MAX_PREFIX} entries")
 
 
 def visible(profile: Profile, n: int, prepared_entries: int | None = None) -> int:
@@ -141,13 +172,6 @@ def _merge(pairs: list[tuple[int, int]], k: int) -> list[tuple[int, int]]:
     return [pair for pair in pairs if pair >= cutoff]
 
 
-def _pending(profile: Profile) -> int:
-    # Last pair to row 0..7 is 41..48 edges. The stop decision uses only
-    # appends strictly before this edge, including no same-edge bypass.
-    spacing = profile.frame_cycles // 16
-    return (TAIL + spacing - 1) // spacing
-
-
 def shortlist(profile: Profile, scores: Iterable[float]) -> tuple[tuple[int, ...], int]:
     """Exact single live row. Other rows can change merge timing but never the winners."""
     _check_profile(profile)
@@ -155,7 +179,7 @@ def shortlist(profile: Profile, scores: Iterable[float]) -> tuple[tuple[int, ...
     records: list[tuple[int, int]] = []
     cutoff = 0xFFFFFFFF
     extra = 0
-    pending = _pending(profile)
+    pending = profile.pending
     stop = False
     for i, score in enumerate(scores):
         if i >= profile.max_entries:
@@ -217,7 +241,7 @@ def group_traces(profile: Profile, scores: Sequence[Sequence[float]] | None,
                   for s in scores]
         if any(not all(map(isfinite, row)) for row in scores):
             raise ValueError("Nonfinite replay")
-    pending = 0 if drain_before_launch else _pending(profile)
+    pending = 0 if drain_before_launch else profile.pending
     best = [[] for _ in range(rows)]
     cutoff = [float("-inf")] * rows
     excess = [0] * rows
@@ -310,7 +334,7 @@ def _shortlist_cycles(size: int, split_ii: int | None) -> int:
 def pause_cycles(profile: Profile, merged: Sequence[int], *, pauses: int = 1,
                  split_ii: int | None = 1) -> int:
     """One tail, handshake and row check sequence per pause, plus all merges."""
-    return pauses * (TAIL + 1 + profile.rows) + sum(
+    return pauses * (profile.tail_cycles + 1 + profile.rows) + sum(
         _shortlist_cycles(profile.k + n, split_ii) for n in merged)
 
 
@@ -332,7 +356,7 @@ def service(profile: Profile, bounds: Sequence[int], *, trace: GroupTrace,
         if bound > profile.max_entries:
             raise ValueError("Index bound exceeds the hardware ID space")
     groups = (max(bounds) + 15) // 16
-    limit = WATERMARK - 1 + 16 + _pending(profile)
+    limit = WATERMARK - 1 + 16 + profile.pending
     available = [max(0, v - profile.k) for v in bounds]
     if (not isinstance(trace, GroupTrace)
             or require_nonneg_int(trace.pauses, "pauses") >= max(groups, 1)

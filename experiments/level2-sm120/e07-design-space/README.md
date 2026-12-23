@@ -1,17 +1,23 @@
-# E7. SM120 design-space exploration
+# Internal SM120 replay and controls
 
-Use the [SRAM-CIM model](../../../sm120/) for all E7 runs. Start with the
-[selected 512 Ki comparison](#selected-512-ki-comparison) to reproduce the
-three-profile comparison, or use the [full study](#request-throughput) for
-the original five profiles. The [seven-profile comparison](sram-cim/expanded.md)
-adds A.X-K2 and dots3-note-prev with separate E5 runs and per-offset score
-replay. The [contention experiment](contention/) compares the
-selected schedules with overlap-only sensitivities from E4. Record the
-source revision and assumptions with the [local run](../../run-record.md).
+Use [E5 · Projected Andante Performance on SM120](../e5-projection/README.md)
+for the complete four-length comparison. This directory retains archive
+ID **E7** and the original model tools. The command-line option `--e5`
+accepts the archived GPU measurements now reported under E4.
+
+For the current prepared-input study use the [V7 grid replay](sram-cim/grid_batch.py)
+and [service protocol](../../../doc/sm120/grid-service.md). Historical cases
+below retain their original traffic and dispatch assumptions.
+
+The [512 Ki subset](#selected-512-ki-comparison), [base replay](#request-throughput)
+and [seven-profile extension](sram-cim/expanded.md) retain their original
+input sets. The subset enforces its own error tolerance. Use the full
+comparison to retain all model errors and slowdowns. The [contention
+checks](contention/) use additional instruction-level evidence.
 
 ## Digital SRAM-CIM
 
-[Andante-SM120](../../../doc/sm120/README.md) computes MXFP4 products and signed group sums in query SRAM on every SM. A second SRAM-CIM partitions 32 candidates per access and counts live rank bits for exact Top-k on all cached-prefill workloads. A row reaching k+480 stops new launches of 16-key groups. In-flight results continue through the scorer. The amount of work depends on the stream of scores. This study connects the [arithmetic and selection contracts](../../../doc/sm120/datapath.md) to the [throughput model](../../../doc/sm120/sram-cim-ppa.md) using exact merge lengths at group boundaries.
+Generate the checked score traces once for the comparisons below.
 
 Run from the checkout root with Python 3.10+, Verilator 5, Make and a C++17 compiler. Use a fresh local result directory in `RUN`. The native arithmetic check requires a CUDA toolkit and an SM120a GPU.
 
@@ -21,27 +27,34 @@ bash "$sel/run.sh" "$RUN/replay" --native
 PYTHONPATH=. python3 -B "$sel/check.py" "$RUN/replay"
 ```
 
+<details>
+<summary>Arithmetic, score replay and logic checks</summary>
+
+[Andante-SM120](../../../doc/sm120/README.md) computes MXFP4 products and signed group sums in query SRAM on every SM. A second SRAM-CIM partitions 32 candidates per access and counts live rank bits for exact Top-k on all cached-prefill workloads. A row reaching k+480 stops new launches of 16-key groups. In-flight results continue through the scorer. The amount of work depends on the stream of scores. This study connects the [arithmetic and selection contracts](../../../doc/sm120/datapath.md) to the [throughput model](../../../doc/sm120/sram-cim-ppa.md) using exact merge lengths at group boundaries.
+
 - [run.sh](sram-cim/run.sh) lints and simulates the [Q macro slice](sram-cim/q_slice.sv) and [controller](sram-cim/shortlist.sv) with its [candidate SRAM-CIM](sram-cim/record_cim.sv) separately. Omit `--native` for standalone RTL tests. The slice covers every nibble pair, individual positions, stalls, resets, cancelled sums and address reuse. The selector covers both budgets, crossing the stop threshold on a launch edge, accepting in-flight results through the full reserve, simultaneous row merges, end priority, each final-group length after poisoning unused lanes, long common prefixes, signed zeros, large IDs, ties, interleaved rows, backpressure and resets during split, decision, copy and export.
 - [native.cu](sram-cim/native.cu) uses two dependent native MXFP4 K64 instructions as the reference. Compare both FP32 boundaries against a grouped integer implementation, then compare the ordered weighted scores. Include cancellation and disjoint operands. The file contains synthetic finite data with distinct signed head weights. Eight query rows per [profile](sram-cim/profiles.h) share 524,288 keys. The CUDA model represents the numerical operations. It has no physical array timing.
-- The replay file contains eight arrays of 524,288 binary32 scores per profile. [shortlist_test.cpp](sram-cim/shortlist_test.cpp) drives the last eight rows at each frontier. A full sort checks IDs. A heap predicts the lengths at each pause and at end. The RTL driver compresses the idle scorer clocks and takes the stop decision before the last three H32 or two H64 results per row. The [Python check](sram-cim/check.py) matches actual merge counts, pause counts, cycle totals and tails against RTL. The scheduler and checker both read the ordered scores directly from `scores.bin`.
+- The replay file contains eight arrays of 524,288 binary32 scores per profile. [shortlist_test.cpp](sram-cim/shortlist_test.cpp) drives the last eight rows at each frontier. A full sort checks IDs. A heap predicts the lengths at each pause and at end. The RTL driver compresses the idle scorer clocks and takes the stop decision before the last three H32 or two H64 results per row. The [Python check](sram-cim/check.py) matches actual merge counts, pause counts, cycle totals and tails against RTL. For this historical comparison the scheduler and checker read the ordered scores from `scores.bin`. The RTL test also sends a complete final eight-row tile through the selector at 1 Mi for each profile. Those deterministic test vectors exercise the high ID bit and the last valid key. They are separate from the E5 measurement traces.
 - For the [logic screen](sram-cim/map.sh) run `bash "$sel/map.sh" "$RUN/map"` in an OpenROAD-flow-scripts environment. The script uses Yosys, ABC and OpenSTA with Nangate45 typical cells and an ideal 2 ns clock. Override `LIBERTY`, `DRIVER` and `STA` for another setup. Check that one [record macro](sram-cim/record_cim.sv) remains as a black box. Only controller register paths are timed. The array, masks, population counter, latch and local comparison are excluded.
+
+</details>
 
 ## Selected 512 Ki comparison
 
-Use [compare.py](sram-cim/compare.py) to run the nominal [Andante-SM120 schedule](#request-throughput) for DeepSeek CSA, ERNIE and Kimi at eight active requests. These examples were selected after inspecting an earlier sweep. Each request appends 1,024 causal BF16 rows to a private 523,264-token prefix. Count work through the final latent output and required CSA LSE. Exclude initial prefix construction and output projection.
+Use [compare.py](sram-cim/compare.py) to run the nominal [Andante-SM120 schedule](#request-throughput) for DeepSeek CSA, ERNIE and Kimi at eight active requests. The three profiles form a retrospective subset of the original workload measurements. Each request appends 1,024 causal BF16 rows to a private 523,264-token prefix. Count work through the final latent output and required CSA LSE. Exclude initial prefix construction and output projection.
 
-From the checkout root, set `E5` to the corrected, audited [RTX 5090 confirmation](../e05-operator/prefill/native/protocol.md) directory. Use a fresh `RUN` for outputs and the [checked replay](#digital-sram-cim) in `$RUN/replay`. The selected simulation needs only `scores.bin` from that replay. It uses the existing C++17 runtime and Python 3.10+ standard library.
+From the checkout root, set `OPERATOR` to the corrected, audited [RTX 5090 confirmation](../e05-operator/prefill/native/protocol.md) directory. Use a fresh `RUN` for outputs and the [checked replay](#digital-sram-cim) in `$RUN/replay`. The selected simulation needs only `scores.bin` from that replay. It uses the existing C++17 runtime and Python 3.10+ standard library.
 
 ```sh
 sel=experiments/level2-sm120/e07-design-space/sram-cim
 export PYTHONPATH=.
 python3 -B "$sel/test_compare.py"
-python3 -B "$sel/compare.py" --e5 "$E5" --replay "$RUN/replay" \
+python3 -B "$sel/compare.py" --e5 "$OPERATOR" --replay "$RUN/replay" \
     --save-schedule "$RUN/selected.csv"
-python3 -B "$sel/compare.py" --e5 "$E5" --schedule "$RUN/selected.csv" --csv
+python3 -B "$sel/compare.py" --e5 "$OPERATOR" --schedule "$RUN/selected.csv" --csv
 ```
 
-For a separate simulation host, run `ceiling.py --collect` as shown [below](#request-throughput). Transfer the resulting services and replay and replace `--e5 "$E5"` with `--inputs "$RUN/services.json"`. Regenerate older services to include the native index median and steady policy. The representative clock still uses all 45 confirmation records. Only the nine nominal cases are scheduled.
+For a separate simulation host, run `ceiling.py --collect` as shown [below](#request-throughput). Transfer the resulting services and replay and replace `--e5 "$OPERATOR"` with `--inputs "$RUN/services.json"`. Regenerate older services to include the native index median and steady policy. The representative clock still uses all 45 confirmation records. Only the nine nominal cases are scheduled.
 
 For each profile and offset (200000, 300000, 400000), use the separate medians of 21 marked B=1 serial samples. Let P, I and A denote `first_qk_us`, `index_us` and `map_attention_us`. Use the measured B=8 pipeline rate over the 32-epoch completion window as the denominator for both comparisons.
 
@@ -54,22 +67,22 @@ speedup                  = Andante rate / measured rate
 
 The indexer replaces I. Charge recurring conversion once alongside P and reuse A from the same offset. The simulator includes the resource limits and dispatch allowance in `estimated_us`. The command rejects missing or duplicate cases and any absolute native error above 5%. This retrospective check applies only to the native estimate.
 
-The table reports median rates in thousands of completed rows/s, maximum absolute native error and the median of the three **paired speedups**. Use `--csv` for rates in rows/s, stage times in µs and signed and absolute errors per offset. The `--schedule` option also accepts a full E7 schedule. It checks inputs, clock, traffic and resource limits without replaying scores. Rerun `--replay` after a change to timing, calibration or score data. All three offsets use the same synthetic score streams per profile. These projections assume the [shared clock and traffic fractions](#scheduling-and-traffic-assumptions).
+The table reports median rates in thousands of completed rows/s, maximum absolute native error and the median of the three **paired speedups**. Use `--csv` for rates in rows/s, stage times in µs and signed and absolute errors per offset. The `--schedule` option also accepts a full base schedule. It checks inputs, clock, traffic and resource limits without replaying scores. Rerun `--replay` after a change to timing, calibration or score data. All three offsets use the same synthetic score streams per profile. These projections assume the [shared clock and traffic fractions](#scheduling-and-traffic-assumptions).
 
 ## Request throughput
 
-Set `E5` to the audited [operator confirmation](../e05-operator/prefill/native/protocol.md) directory containing `calibration.json`, `scored/by-input.csv` and its referenced raw runs. Stage the resulting service file and the replay directory with the source for remote simulation.
+Set `OPERATOR` to the audited [operator confirmation](../e05-operator/prefill/native/protocol.md) directory containing `calibration.json`, `scored/by-input.csv` and its referenced raw runs. Stage the resulting service file and the replay directory with the source for remote simulation.
 
 ```sh
 PYTHONPATH=. python3 -B "$sel/test_ceiling.py"
-PYTHONPATH=. python3 -B "$sel/ceiling.py" --collect "$E5" --out "$RUN/services.json"
+PYTHONPATH=. python3 -B "$sel/ceiling.py" --collect "$OPERATOR" --out "$RUN/services.json"
 make -C sm120/model/runtime -j2 test
 python3 -B -m unittest discover -s sm120/test -t . -v
 PYTHONPATH=. python3 -B "$sel/ceiling.py" --inputs "$RUN/services.json" \
     --replay "$RUN/replay" --out "$RUN/schedule.csv"
 ```
 
-The full schedule contains 450 rows across five profiles, three lengths, three offsets and ten cases. Use the measured steady native policy at the recorded batch. Use single-request medians for preparation, conversion and the attention consumer. Keep all three input offsets at each length. The [driver](sram-cim/ceiling.py) repeats one native-checked set of eight synthetic queries across 128 tiles, applying the exact per-row bound at each position. The three native offsets share the same selector trace. The score sample is independent of the E5 hidden rows. Compare paired ratios before aggregating offsets.
+The full schedule contains 450 rows across five profiles, three lengths, three offsets and ten cases. Use the measured steady native policy at the recorded batch. Use single-request medians for preparation, conversion and the attention consumer. Keep all three input offsets at each length. The [driver](sram-cim/ceiling.py) repeats one native-checked set of eight synthetic queries across 128 tiles, applying the exact per-row bound at each position. The three native offsets share the same selector trace. The score sample is independent of the E4 hidden rows. Compare paired ratios before aggregating offsets.
 
 The [v4 scheduler](../../../sm120/model/runtime/) requires a positive `join_cycles` delay for every request. Use 170 producers and one pack of 128 tiles per request. Each producer becomes free after its own ID writes retire. The last writer starts a single request completion event. A native grid begins only after that event and main inputs are ready. Permit refill from a second prepared request during the first request's scans and join. Native preparation and attention serialize with each other. Recycle a request after its final consumer retires. The [functional reference](../../../sm120/model/frontend/dma.py) covers cancellation and failure while the throughput model assumes success.
 
@@ -77,7 +90,7 @@ The [group replay](../../../sm120/model/frontend/prefill.py) samples one continu
 
 ### Scheduling and traffic assumptions
 
-The nominal indexer runs at the representative RTX 5090 SM clock. For each E5 confirmation record, `--collect` takes `after["clocks.sm"]` from the measured common-batch case and saves it as `sm_mhz`. Use the median of all 45 snapshots for every workload and matched comparison. Regenerate older service files with `--collect` to include these snapshots. The model assumes that the added hardware can sustain this clock without reducing native throughput. The snapshots sample a dynamic clock and provide no timing guarantee for the SRAM-CIM arrays.
+The nominal indexer runs at the representative RTX 5090 SM clock. For each E4 confirmation record, `--collect` takes `after["clocks.sm"]` from the measured common-batch case and saves it as `sm_mhz`. Use the median of all 45 snapshots for every workload and matched comparison. Regenerate older service files with `--collect` to include these snapshots. The model assumes that the added hardware can sustain this clock without reducing native throughput. The snapshots sample a dynamic clock and provide no timing guarantee for the SRAM-CIM arrays.
 
 Keep `board.mhz` as the time base for calibrated delays. Convert launch, L2 and DRAM latency to indexer cycles with `ceil(reference_cycles × indexer_mhz / board.mhz)`. Keep the measured native times and link rates in µs and GB/s unless a scenario explicitly changes them.
 

@@ -1,5 +1,10 @@
 # Compare complete cluster requests and recurring launches
 
+Use the [E7 driver](../../../e7-asic/README.md) for the complete two-core comparison.
+It applies the physical clock loads to the activity ledger before reporting
+power. The manual commands below document the underlying replay and its
+original clock assumptions.
+
 Use this recipe for the synchronous L2, shared FP4 two-core cluster.
 It takes a verified ACT-B request pair for each design, prices two
 overlapping windows and continues the same gate state into idle. Use
@@ -17,7 +22,7 @@ Keep absolute paths to the following inputs.
   matching `active_revision`, `input` and `service` digests in the two
   capture references. Verify the workload, inputs, output oracle
   (`oracle.log`), RTL revision and capture manifests before reuse. For the
-  E13 comparison match CSA 24 Ki, D128, H16, R4, both requests and the
+  E7 comparison match CSA 24 Ki, D128, H16, R4, both requests and the
   absolute service schedule. Timing markers alone cannot prove numerical
   correctness or input identity.
 - `MAP_N` and `MAP_A` hold the corresponding STA-qualified repaired maps.
@@ -128,7 +133,7 @@ one verified block. Exclude platform reset and partially idle launches.
 
 Following [Virgo, ASPLOS 2025, p. 11 and Sections 6.1.2 and 6.2](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11),
 subtract each design's own fully idle power over the exact duration of
-each running window. The boundary here is the complete E13 cluster.
+each running window. The boundary here is the complete E7 cluster.
 The ideal-net model excludes off-chip energy, clock distribution,
 wire RC and glitches. The clock-pin charge and enabled SRAM accesses
 remain present during idle.
@@ -183,4 +188,4 @@ ledgers under `analysis/`. It verifies the manifests, reconstructs cuts,
 checks activity digests and repeated idle blocks, rebuilds the six
 historical SAIF ledgers and compares the signed CSV fields. It runs neither gate
 simulation nor OpenSTA. Keep all measured outputs, traces, priced
-files, logs and reports in the local [E13 archive](../../README.md).
+files, logs and reports in the local [E7 archive](../../../e7-asic/README.md).

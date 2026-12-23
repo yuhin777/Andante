@@ -16,6 +16,7 @@ import sys
 import time
 
 import dispatch as kernels
+from operator_input import LENGTHS, make_request
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "package4"))
@@ -64,13 +65,12 @@ def interval(start, end):
 
 
 class Request:
-    def __init__(self, torch, name, length, seed, first):
+    def __init__(self, torch, name, length, seed, first, trace):
         import capture
         from batch import digest
-        from operator_input import make_request
 
         collector = None
-        if first and name in EXTRA:
+        if first and trace:
             from selector_trace import Collector
             collector = Collector(length)
         self.op = op = make_request(torch, name, length, seed, collector=collector)
@@ -258,6 +258,11 @@ def dispatch(torch, r):
 
 def sweep(torch, args, name, length, directory, device, sources):
     import capture
+    trace = args.selector_trace or name in EXTRA or length == 1048576
+    if trace:
+        sources = sources.copy()
+        for filename in ("selector_trace.py", "selector_trace.cpp"):
+            sources[filename] = sha(ROOT / filename)
     cuda = torch.cuda
     gc.collect()
     cuda.empty_cache()
@@ -285,7 +290,7 @@ def sweep(torch, args, name, length, directory, device, sources):
             cuda.reset_peak_memory_stats()
             stamp = time.monotonic()
             seed = (713 if name == "csa" else 20261210) + args.offset + 97 * len(pool)
-            req = Request(torch, name, length, seed, not pool)
+            req = Request(torch, name, length, seed, not pool, trace)
             cuda.synchronize()
             req.record["setup_wall_s"] = time.monotonic() - stamp
             peak = max(peak, cuda.max_memory_allocated() - before)
@@ -297,8 +302,8 @@ def sweep(torch, args, name, length, directory, device, sources):
             pool.append(req)
             record["requests"].append(req.record)
             if len(pool) == 1:
-                if name in EXTRA:
-                    record.update(trace=req.trace, stops=req.stops, geometry=vars(req.op.c),
+                if trace:
+                    record.update(trace=req.trace, stops=req.stops, geometry=req.op.geometry,
                                   main_kv=str(req.op.kv.dtype))
                 record["ids"] = capture.save_ids(directory, "first", req.op.results[0])
         if len(pool) >= b:
@@ -330,18 +335,14 @@ def main():
     cli.add_argument("--offset", type=int, default=0)
     cli.add_argument("--workload", nargs="+", choices=(*capture.PROFILES, *EXTRA),
                      default=capture.PROFILES)
-    cli.add_argument("--context", nargs="+", choices=capture.LENGTHS, type=int, default=capture.LENGTHS)
+    cli.add_argument("--context", nargs="+", choices=LENGTHS, type=int, default=capture.LENGTHS)
+    cli.add_argument("--selector-trace", action="store_true",
+                     help="Also collect request-zero selector events for the original 15 shapes")
     cli.add_argument("--counts", nargs="+", choices=COUNTS, type=int, default=[1, 2])
     cli.add_argument("--spare", choices=("one", "double"), default="one")
     args = cli.parse_args()
     check_args(args)
-    for name in args.workload:
-        if name in EXTRA and list(args.context) != [EXTRA[name]]:
-            cli.error(f"{name} requires --context {EXTRA[name]}")
     sources = capture.sources()
-    if set(args.workload).intersection(EXTRA):
-        for name in ("selector_trace.py", "selector_trace.cpp"):
-            sources[name] = sha(ROOT / name)
     for name in ("benchmark.py", "operator_input.py", "convert.py", "dispatch.py"):
         sources[name] = sha(ROOT / name)
     import torch

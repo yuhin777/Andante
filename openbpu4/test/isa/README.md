@@ -39,4 +39,4 @@ request to verify that ordinary returns still advance without credit.
 
 The peers model the opposite side of each interface. Use the tensor,
 direct and vector tests for real data movement, bank acknowledgements
-and arithmetic. Paired E12 replay exercises the connected kernel path.
+and arithmetic. Paired E6 replay exercises the connected kernel path.

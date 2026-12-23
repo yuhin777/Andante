@@ -14,6 +14,8 @@
 #include <queue>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace andante::sm120::prefill {
@@ -29,7 +31,8 @@ struct Event {
   double due;
   int slot;  // -1 reserves the full native device for one request's preparation.
   int generation;  // Request index for preparation, slot generation otherwise.
-  int count;  // Zero marks a scan completion. Positive counts retire native CTAs.
+  int count;  // -2 ends a clear wait, -1 ends Q, zero ends K, positive counts retire native CTAs.
+  double clear_due = 0;  // Wall-clock bound on a Q event carried by the virtual scan clock.
   bool operator>(const Event& other) const {
     return std::tie(due, slot, generation, count) >
            std::tie(other.due, other.slot, other.generation, other.count);
@@ -109,18 +112,33 @@ struct CommonService : ServiceClock {
   }
 };
 
+#include "grid.hpp"
+
+// Finite batches record the first legal edge of each handoff. Completion
+// includes every native reader. The ID event covers only producer stores.
+struct Timeline {
+  double prepare = 0, prepared = 0, scan = 0;
+  double visible = 0, joined = 0, consume = 0, complete = 0;
+};
+
+inline bool grid_version(int version) { return version >= 7 && version <= 10; }
+
 // An experiment may supply another service policy. Admission, dependencies,
 // wall-clock events, the measurement window and the v4 record stay common.
 template <class Service>
-void run(std::istream& in, std::ostream& out, Service& work) {
-  int version, sms, batch, ntiles, rows, parts, overlap, warm, epochs;
+void run(std::istream& in, std::ostream& out, Service& work, int version) {
+  int sms, batch, ntiles, rows, parts, overlap, warm, epochs;
   int pack, producers, join_cycles;
   double consumer, ingress_cap, external_cap, spill, consumer_spill, preparation, prepare_bytes;
-  require(bool(in >> version >> sms >> batch >> ntiles >> rows >> parts >> overlap
+  require(bool(in >> sms >> batch >> ntiles >> rows >> parts >> overlap
                   >> warm >> epochs >> consumer >> ingress_cap >> external_cap >> spill
                   >> consumer_spill >> pack >> preparation >> prepare_bytes >> producers
                   >> join_cycles));
-  require(version == 4 && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
+  constexpr bool grid = std::is_same_v<Service, GridService>;
+  require(grid_version(version) == grid);
+  if (version == 10) require(rows == 8 && ntiles == 128);
+  const bool finite = version == 6 || grid;
+  require((version == 4 || (finite && warm == 0)) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
           parts >= 1 && parts <= 8 && (overlap == 0 || overlap == 1) &&
           warm >= 0 && warm <= 16 && epochs >= 1 && epochs <= 64 &&
@@ -131,6 +149,11 @@ void run(std::istream& in, std::ostream& out, Service& work) {
           preparation >= 0 && preparation <= 1e9 && prepare_bytes >= 0 &&
           prepare_bytes <= 1e11 && (preparation >= 1 || (!preparation && !prepare_bytes)) &&
           pack == ntiles && producers == sms && join_cycles > 0);
+  if constexpr (grid) {
+    require(!preparation);
+    work.configure(in, ingress_cap, external_cap, sms, version);
+  }
+  std::vector<Timeline> trace(batch);
   std::vector<Tile> tiles(ntiles);
   for (auto& t : tiles) {
     require(bool(in >> t.body >> t.publication >> t.ingress_bytes >> t.consumer_bytes));
@@ -142,21 +165,24 @@ void run(std::istream& in, std::ostream& out, Service& work) {
   require(in.eof());
 
   work.setup(tiles, batch);
-  const int ctas = rows * parts;
+  // V7's one accounting token per tile is not a resident CTA. All tokens
+  // of a single measured grid run and finish together, including its tail.
+  const int ctas = grid ? 1 : rows * parts;
+  const int native_limit = grid ? ntiles : sms;
   const int64_t population = int64_t{batch} * ntiles * rows;
   // Each tile writes a private slice of its request's native ID array.
   // The request cursor cannot wrap until its final consumer has retired.
   std::vector<Slot> slots(batch * ntiles);
   std::vector<int> cursor(batch), retired(batch), received(batch);
   std::deque<int> requests, idle, ready;
-  std::vector<bool> scanning(sms);
+  std::vector<bool> scanning(producers);
   std::deque<int> unprepared;
   auto replenish = [&](int r) {
     (preparation > 0 ? unprepared : requests).push_back(r);
   };
   bool preparing = false;
   for (int i = 0; i < batch; ++i) replenish(i);
-  for (int i = 0; i < sms; ++i) idle.push_back(i);
+  for (int i = 0; i < producers; ++i) idle.push_back(i);
   Queue publish, pending_joins;
   std::vector<Event> events;
   int live = 0, high = 0, active = 0, computing = 0;
@@ -164,26 +190,38 @@ void run(std::istream& in, std::ostream& out, Service& work) {
   int64_t done = 0, start_rows = 0, admissions = 0, reused = 0, joins = 0;
   double tw = 0, tap = 0, reads = 0, gathers = 0;
   double concurrent = 0, pressure = 0, scan_cycles = 0;
+  double prep_pressure = 0, consumer_pressure = 0, scan_pressure = 0;
   double first_ready = -1, first_consume = -1, last_ready = -1;
 
   for (;;) {
     // Complete all returns before allocating anything. Event times denote
     // the first legal reuse edge, one edge after acknowledgement or last use.
+    if constexpr (grid) work.now = tw;
     work.retire(events);
     for (const auto& e : events) {
       if (e.slot == -1) {
-        require(preparing && !computing);
+        require(preparing && !computing && (!finite || !live));
         preparing = false;
+        trace[e.generation].prepared = tw;
         requests.push_back(e.generation);
         continue;
       }
       auto& s = slots[e.slot];
       require(s.request >= 0 && s.generation == e.generation);
       const auto& t = tiles[s.tile];
+      if constexpr (grid) {
+        if (e.count < 0) {
+          require(!s.published && scanning[s.producer]);
+          work.begin_keys(t, e, reads);
+          continue;
+        }
+      }
       if (e.count == 0) {
         require(!s.published && scanning[s.producer]);
-        reads -= t.ingress_bytes / t.body;
+        if constexpr (grid) reads -= work.key_rate(t);
+        else reads -= t.ingress_bytes / t.body;
         if (--active == 0) reads = 0;
+        if constexpr (grid) work.publish(e, t.publication);
         publish.push({tw + t.publication, e.slot, s.generation, 0});
       } else {
         require(s.published && s.left >= e.count);
@@ -198,6 +236,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
           --live;
           if (++retired[r] == ntiles) {
             require(cursor[r] == ntiles);
+            trace[r].complete = tw;
             done += ntiles * rows;
             if (warm > 0) {
               cursor[r] = retired[r] = 0;
@@ -206,6 +245,11 @@ void run(std::istream& in, std::ostream& out, Service& work) {
           }
         }
       }
+    }
+    // Launch, Q loading and waiting for heap clear have no K offer.
+    // Remove accumulated floating residue as soon as the last K reader exits.
+    if constexpr (grid) {
+      if (active == work.pending + work.loading) reads = 0;
     }
     collect(publish, tw, events);
     for (const auto& e : events) {
@@ -216,8 +260,10 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       // Only the final writer starts the request-wide completion event.
       scanning[s.producer] = false;
       idle.push_back(s.producer);
-      if (++received[s.request] == ntiles)
+      if (++received[s.request] == ntiles) {
+        trace[s.request].visible = tw;
         pending_joins.push({tw + join_cycles, s.request * ntiles, s.generation, 0});
+      }
     }
     collect(pending_joins, tw, events);
     for (const auto& e : events) {
@@ -228,6 +274,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
                 slots[i].generation == e.generation);
         ready.push_back(i);
       }
+      trace[request].joined = tw;
       received[request] = 0;
       ++joins;
       if (first_ready < 0) first_ready = tw;
@@ -237,6 +284,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       tap = tw;
       start_rows = done;
       concurrent = pressure = scan_cycles = 0;
+      prep_pressure = consumer_pressure = scan_pressure = 0;
       peak_scans = 0;
     }
     if (done >= start_rows + epochs * population && (warm == 0 || tap > 0)) {
@@ -246,18 +294,20 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       break;
     }
 
-    // Preparation takes priority at native grid boundaries. Finish the
-    // current grid and its outstanding CTAs before dispatching another.
+    // V6 drains the entire preparation queue before the first index.
+    // V4 retains the original ordering for archived throughput studies.
     const bool drain = !unprepared.empty() && !eligible && (overlap || live == 0);
     if (drain && !preparing && !computing) {
       const int request = unprepared.front();
       unprepared.pop_front();
       preparing = true;
+      trace[request].prepare = tw;
       work.push({preparation, -1, request, 0});
     }
     // The serial control fills a single request over as many producer
     // waves as needed. Overlap can refill from the next prepared request.
-    if (overlap || (!preparing && !computing && !eligible && ready.empty())) {
+    const bool prepared = !finite || (!preparing && unprepared.empty());
+    if (prepared && (overlap || (!preparing && !computing && !eligible && ready.empty()))) {
       while (!idle.empty() && !requests.empty() && (overlap || live < ntiles)) {
         const int sm = idle.front(), r = requests.front();
         idle.pop_front();
@@ -266,12 +316,17 @@ void run(std::istream& in, std::ostream& out, Service& work) {
         auto& s = slots[id];
         require(s.request < 0);
         if (s.generation) ++reused;
+        if (cursor[r] == 0) trace[r].scan = tw;
         s = {r, cursor[r]++, s.generation + 1, 0, ctas, false, sm};
         if (cursor[r] == ntiles) requests.pop_front();
         scanning[sm] = true;
         const auto& t = tiles[s.tile];
-        work.push({t.body, id, s.generation, 0});
-        reads += t.ingress_bytes / t.body;
+        if constexpr (grid) {
+          work.begin(t, id, s.generation, reads);
+        } else {
+          work.push({t.body, id, s.generation, 0});
+          reads += t.ingress_bytes / t.body;
+        }
         ++active;
         ++admissions;
         high = std::max(high, ++live);
@@ -280,13 +335,16 @@ void run(std::istream& in, std::ostream& out, Service& work) {
     if (!preparing && !drain && (overlap || (active == 0 && publish.empty() && pending_joins.empty()))) {
       // Admit one whole request at a time. The last partial CTA wave
       // still owns the native device after its final tile has issued.
-      if (!computing && !eligible && !ready.empty()) eligible = ntiles;
+      if (!computing && !eligible && !ready.empty()) {
+        trace[slots[ready.front()].request].consume = tw;
+        eligible = ntiles;
+      }
       require(static_cast<int>(ready.size()) >= eligible);
-      while (eligible && computing < sms) {
+      while (eligible && computing < native_limit) {
         const int id = ready.front();
         auto& s = slots[id];
         require(s.published && s.issued < ctas);
-        const int count = std::min(sms - computing, ctas - s.issued);
+        const int count = std::min(native_limit - computing, ctas - s.issued);
         computing += count;
         s.issued += count;
         gathers += tiles[s.tile].consumer_bytes * count / (ctas * consumer);
@@ -300,9 +358,9 @@ void run(std::istream& in, std::ostream& out, Service& work) {
     }
 
     require(!work.empty() || !publish.empty() || !pending_joins.empty());
-    require(live <= static_cast<int>(slots.size()) && active <= sms && computing <= sms);
+    require(live <= static_cast<int>(slots.size()) && active <= producers && computing <= native_limit);
     // Private output slices leave no producer blocked on slot availability.
-    require(active + static_cast<int>(publish.size() + idle.size()) == sms);
+    require(active + static_cast<int>(publish.size() + idle.size()) == producers);
     // A stress case can exceed the observed solo rate even in isolation.
     // Charge that excess once and retain every byte of the requested payload.
     const double prep_rate = preparing ? prepare_bytes / preparation : 0;
@@ -319,6 +377,14 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       scan_cycles += active * dt;
     }
     pressure += dt - dt / scale;
+    if (preparing) prep_pressure += dt - dt / scale;
+    if constexpr (grid) {
+      if (computing) consumer_pressure += dt - dt / work.main_scale;
+      if (active) scan_pressure += dt - dt / work.scan_scale;
+    } else {
+      if (computing) consumer_pressure += dt - dt / scale;
+      if (active) scan_pressure += dt - dt / scale;
+    }
     tw = to_ack <= dt ? next_ack : std::min(next_ack, tw + dt);
   }
 
@@ -331,12 +397,51 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       << ",\"peak_scans\":" << peak_scans << ",\"scan_cycles\":" << scan_cycles
       << ",\"joins\":" << joins << ",\"admissions\":" << admissions << ",\"reused\":" << reused
       << ",\"concurrent_cycles\":" << concurrent << ",\"pressure_cycles\":" << pressure
-      << ",\"slot_blocked_sm_cycles\":0}\n";
+      << ",\"slot_blocked_sm_cycles\":0";
+  if constexpr (grid) work.report(out);
+  if (finite) {
+    out << ",\"prep_pressure\":" << prep_pressure
+        << ",\"consumer_pressure\":" << consumer_pressure
+        << ",\"scan_pressure\":" << scan_pressure;
+
+    out << ",\"timeline\":[";
+    for (int i = 0; i < batch; ++i) {
+      const auto& r = trace[i];
+      require(r.prepare <= r.prepared && r.prepared <= trace.back().prepared &&
+              trace.back().prepared <= r.scan && (overlap || i == 0 || trace[i - 1].complete <= r.scan) &&
+              r.scan < r.visible && r.visible < r.joined && r.joined <= r.consume &&
+              r.consume < r.complete && r.complete <= tw);
+      if (i) out << ',';
+      out << "{\"prepare\":" << r.prepare
+          << ",\"prepared\":" << r.prepared << ",\"scan\":" << r.scan
+          << ",\"visible\":" << r.visible << ",\"joined\":" << r.joined
+          << ",\"consume\":" << r.consume << ",\"complete\":" << r.complete << '}';
+    }
+    out << ']';
+  }
+  out << "}\n";
+}
+
+inline int read_version(std::istream& in) {
+  int version;
+  require(bool(in >> version));
+  return version;
+}
+
+template <class Service>
+void run(std::istream& in, std::ostream& out, Service& work) {
+  run(in, out, work, read_version(in));
 }
 
 inline void run(std::istream& in, std::ostream& out) {
-  CommonService work;
-  run(in, out, work);
+  const int version = read_version(in);
+  if (grid_version(version)) {
+    GridService work;
+    run(in, out, work, version);
+  } else {
+    CommonService work;
+    run(in, out, work, version);
+  }
 }
 
 }  // namespace andante::sm120::prefill

@@ -184,7 +184,7 @@ class Host {
             if (dot & 4) h.group_start = tick;
             if (dot & 2) {
                 Tick service = tick + 1 - h.group_start;
-                require(service == 2170 || service == 1146, "Group timing");
+                require(service == 2104 || service == 1080, "Group timing");
                 ++h.groups;
                 h.service += service;
             }

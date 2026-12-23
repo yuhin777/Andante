@@ -22,7 +22,12 @@ if [[ $family == index ]]; then
 else
     bash "$here/$family/build.sh" "$input" "$profile" "$length" "$requests" "$heads" > "$ev/prepare.log" 2>&1
 fi
-python3 "$here/audit.py" "$input" "$requests" "$scope" > "$ev/images.json"
+audit=$scope
+if [[ ${OB4_SERIAL:-0} == 1 ]]; then
+    [[ $family == csa && $scope == full ]]
+    audit=triple
+fi
+python3 "$here/audit.py" "$input" "$requests" "$audit" > "$ev/images.json"
 cp "$input/layout.h" "$ev/"
 (cd "$input"; find . -type f -print0 | sort -z | xargs -0 sha256sum > "$ev/inputs.sha256"
     tar czf "$ev/programs.tgz" */code.bin */kernel.nm)
@@ -70,6 +75,10 @@ else
     replay 0 native
     link 1
     replay 1 mixed
+fi
+if [[ $audit == triple ]]; then
+    replay 1 serial
+    cmp "$out/serial/output.bin" "$out/mixed/output.bin"
 fi
 (cd "$input"; sha256sum -c --quiet "$ev/inputs.sha256")
 echo VERIFIED_PAIR

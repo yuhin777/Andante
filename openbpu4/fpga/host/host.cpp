@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -38,10 +39,21 @@ static_assert(REQUEST_COUNT == 2);
 constexpr unsigned Program = 32768;
 constexpr size_t Aperture = size_t(REQUEST_COUNT) * REQUEST_BYTES;
 static_assert(Aperture >= (1ull << 24) && Aperture <= (1ull << 32));
-static_assert(REQUEST_COUNT == 1 || REQUEST_COUNT == 2 || REQUEST_COUNT == 6);
+static_assert(REQUEST_COUNT >= 1 && REQUEST_COUNT <= 26);
 constexpr uint64_t Watchdog = Stream ? 2000000000ull : 80000000ull;
+// Bound the single command by the previous longest schedule's aggregate
+// timeout (two launches per request). Both hardware CSRs are 64-bit.
+constexpr uint64_t watchdog(bool one) {
+    return one ? Watchdog * 2 * REQUEST_COUNT : Watchdog;
+}
 void check(bool ok, const std::string& reason) {
     if (!ok) throw std::runtime_error(reason);
+}
+bool one_enabled() {
+    const char* value = std::getenv("OB4_ONE");
+    if (!value || std::string(value) == "0") return false;
+    check(std::string(value) == "1" && Stream, "OB4_ONE=1 requires a stream host, otherwise use 0");
+    return true;
 }
 double since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now()-start).count();
@@ -129,7 +141,7 @@ Bytes load(const fs::path& path, size_t size) {
 
 template<class Bus> class Driver {
     Bus& bus;
-    bool folded;
+    bool folded, one;
     Clock::time_point stream_begin;
     uint64_t read64(unsigned off) {
         const auto lo = bus.read(off);
@@ -141,7 +153,7 @@ template<class Bus> class Driver {
         check(read64(off) == value, "64-bit register readback");
     }
 public:
-    Driver(Bus& bus, bool folded) : bus(bus), folded(folded) {
+    Driver(Bus& bus, bool folded, bool one = false) : bus(bus), folded(folded), one(one) {
         check((bus.read(Engines) & 0xc0000000u) == (folded ? HasFold : 0),
               "wrong capability");
         check(bus.read(Control) & Idle, "device busy");
@@ -164,8 +176,9 @@ public:
         Bytes actual(Aperture);
         const auto start = Clock::now();
         bus.download(actual);
-        const double last_transfer_end = since(stream_begin);
-        std::cout << "D2H bytes=" << actual.size() << " seconds=" << since(start) << '\n';
+        const auto end = Clock::now();
+        const double last_transfer_end = std::chrono::duration<double>(end-stream_begin).count();
+        std::cout << "D2H bytes=" << actual.size() << " seconds=" << std::chrono::duration<double>(end-start).count() << '\n';
         if (!path.empty()) {
             std::ofstream file(path, std::ios::binary);
             file.write(reinterpret_cast<const char*>(actual.data()), actual.size());
@@ -183,7 +196,7 @@ public:
         const auto start = Clock::now();
         bus.upload(code, true);
         const auto transfer = since(start);
-        set64(Timeout, Watchdog);
+        set64(Timeout, watchdog(one));
         bus.write(ExpectedCtas, ctas);
         check(bus.read(ExpectedCtas) == ctas, "CTA readback");
         if (folded) {
@@ -201,6 +214,8 @@ public:
         const auto err = bus.read(Error), drain = bus.read(Drain);
         const auto cycles = read64(Elapsed);
         const auto address = read64(ErrorAddress);
+        const auto releases = bus.read(Releases);
+        const auto cta0 = bus.read(native(0)), cta1 = bus.read(native(1));
         std::cout << "LAUNCH " << name << " rows=" << rows << " error=" << err
                   << " addr=" << address << " drain=" << drain << " cycles=" << cycles
                   << " code_h2d_s=" << transfer << " start_to_idle_s=" << wall
@@ -208,14 +223,16 @@ public:
         if (folded)
             std::cout << " tile_row=" << bus.read(FaultTileRow) << " id_head=" << bus.read(FaultIdHead)
                       << " read_bytes=" << read64(L2+11*8) << " write_bytes=" << read64(L2+12*8);
+        if (one)
+            std::cout << " ctas=" << ctas << " releases=" << releases
+                      << " cta0=" << cta0 << " cta1=" << cta1;
         std::cout << std::endl;
         const unsigned required = err ? 0x30300 : 0x30303;
         check((drain & required) == required, "undrained launch");
-        check(!err && cycles && cycles < Watchdog, "device error or missing elapsed count");
-        check(!address && bus.read(Releases) == 2*ctas &&
+        check(!err && cycles && cycles <= watchdog(one), "device error or missing elapsed count");
+        check(!address && releases == 2*ctas &&
               (bus.read(Engines) & 0x1f1f) == 0x1f1f, "incomplete launch");
-        for (unsigned core : {0u, 1u})
-            check(bus.read(native(core)) == ctas, "per-core CTA count");
+        check(cta0 == ctas && cta1 == ctas, "per-core CTA count");
         if (folded)
             check(!bus.read(FaultTileRow) && !bus.read(FaultIdHead), "stale fault detail");
     }
@@ -223,12 +240,23 @@ public:
 
 // Patch only the bytes defined by the selected program. Full-image comparison
 // then checks inactive heads, map pages, guard bytes and untouched scratch.
-Bytes expected_ddr(const fs::path& dir, const Bytes& input, bool native_arm) {
+Bytes expected_ddr(const fs::path& dir, const Bytes& input, bool native_arm, bool joins = false) {
     constexpr unsigned rows = SUFFIX_ROWS, output = HEAD_BATCHES * 8192;
     constexpr unsigned elements = INDEX_KEYS(HISTORY);
     constexpr unsigned score_row = 4*elements, ids_row = 4*INDEX_TOPK;
     static_assert(rows == 4 && output <= ROW_STRIDE);
     check(input.size() == Aperture, "wrong input size");
+    // one_join uses one word per hart in disjoint cache lines. It restores
+    // both words to the input pattern, so the full readback checks them too.
+    if (joins) {
+        static_assert(INDEX_Q >= 640);
+        for (unsigned q = 0; q+1 < REQUEST_COUNT; ++q)
+            for (unsigned line : {512u, 576u}) {
+                const auto word = input.begin()+size_t(q)*REQUEST_BYTES+line;
+                check(std::all_of(word, word+4, [](uint8_t x) { return x == 0xa5; }),
+                      "stale request rendezvous word");
+            }
+    }
     Bytes expected = input;
     auto patch = [&](size_t offset, const uint8_t* bytes, size_t count) {
         check(offset+count <= input.size(), "invalid oracle range");
@@ -299,8 +327,10 @@ struct Launch {
     unsigned rows, ctas;
 };
 
-std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
-    check(mode == "native" || mode == "mixed" || (!Stream && mode == "serial"), "unknown mode");
+std::vector<Launch> images(const fs::path& dir, const std::string& mode, bool one = false) {
+    check(mode == "native" || mode == "mixed" || mode == "serial", "unknown mode");
+    check(one ? Stream : REQUEST_COUNT == 1 || REQUEST_COUNT == 2 || REQUEST_COUNT == 6,
+          "unsupported launch configuration");
     // Inspect both arms before opening a device. Keep the validated bytes
     // in memory so launch selection never reopens a potentially changed file.
     constexpr unsigned main_offset = 0x4004;  // The .done word precedes .attention.
@@ -313,7 +343,7 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
     const auto validate = [&](const std::string& name) {
         auto& code = programs[name];
         code = load(dir/name/"code.bin", Program);
-        if (name == "scanA" || name == "scanB") return;
+        if (name.rfind("scan",0) == 0) return;
         const auto start = code.begin()+main_offset;
         check(load(dir/name/"main.bin", size) == main &&
               std::equal(main.begin(), main.end(), start) &&
@@ -323,29 +353,43 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
     const auto mixed = [&](unsigned j) {
         return Stream ? "mixed"+label(j) : std::string("mixed");
     };
-    validate("scanA");
-    if (!Stream) {
-        validate("attendA");
-        validate("scanB");
-    }
-    for (unsigned j=0; j<REQUEST_COUNT; ++j) {
-        validate("native"+label(j));
-        validate(j+1 == REQUEST_COUNT ? "attend"+label(j) : mixed(j));
-    }
     std::vector<Launch> result;
     auto add = [&](const std::string& name, unsigned rows, unsigned ctas = 1) {
         result.push_back({name, std::move(programs.at(name)), rows, ctas});
     };
+    if (one) {
+        for (const auto name : {"one_native", "one_serial", "one_mixed"}) validate(name);
+        // The CSA R-B producer shares a CTA across both Native rows.
+#ifdef STREAM_RB
+        constexpr unsigned native_ctas = 1;
+#else
+        constexpr unsigned native_ctas = SUFFIX_ROWS/2;
+#endif
+        constexpr unsigned joins = REQUEST_COUNT-1;
+        if (mode == "native")
+            add("one_native", 0, native_ctas*REQUEST_COUNT + joins);
+        else if (mode == "serial")
+            add("one_serial", SUFFIX_ROWS*REQUEST_COUNT, 2*REQUEST_COUNT + joins);
+        else
+            add("one_mixed", SUFFIX_ROWS*REQUEST_COUNT, REQUEST_COUNT+1);
+        return result;
+    }
+    for (unsigned j=0; j<REQUEST_COUNT; ++j) {
+        validate("native"+label(j));
+        validate("scan"+label(j));
+        validate("attend"+label(j));
+        if (j+1 < REQUEST_COUNT) validate(mixed(j));
+    }
     if (mode == "native") {
         for (unsigned j=0; j<REQUEST_COUNT; ++j) add("native"+label(j), 0, SUFFIX_ROWS/2);
+    } else if (mode == "serial") {
+        for (unsigned j=0; j<REQUEST_COUNT; ++j) {
+            add("scan"+label(j), SUFFIX_ROWS);
+            add("attend"+label(j), 0);
+        }
     } else {
         add("scanA", SUFFIX_ROWS);
-        if (mode == "serial") {
-            add("attendA", 0);
-            add("scanB", SUFFIX_ROWS);
-        } else {
-            for (unsigned j=0; j+1<REQUEST_COUNT; ++j) add(mixed(j), SUFFIX_ROWS);
-        }
+        for (unsigned j=0; j+1<REQUEST_COUNT; ++j) add(mixed(j), SUFFIX_ROWS);
         add("attend"+label(REQUEST_COUNT-1), 0);
     }
     return result;
@@ -357,20 +401,25 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "Usage: board MODE INPUT {--check | NEW_OUTPUT_DIR BDF XCLBIN}\n"
-                      << "Modes: native, mixed" << (Stream ? "" : ", serial") << "\n";
+                      << "Modes: native, serial, mixed\n"
+                      << "Set OB4_ONE=1 for a single-command stream image.\n";
             return 0;
         }
         std::cout << std::setprecision(12);
         check(argc == 4 || argc == 6, "MODE INPUT --check | MODE INPUT NEW_OUTPUT BDF XCLBIN");
         const std::string mode = argv[1];
         const fs::path input = argv[2], output = argv[3];
-        const auto launches = images(input, mode);
+        const bool one = one_enabled();
+        const auto launches = images(input, mode, one);
         const auto arena = load(input/"input.bin", Aperture);
-        const auto expected = expected_ddr(input, arena, mode == "native");
+        const auto expected = expected_ddr(input, arena, mode == "native", one && mode != "mixed");
         std::cout << "CASE requests=" << REQUEST_COUNT << " history=" << HISTORY
                   << " heads=" << HEAD_BATCHES*8 << " index=" << INDEX_HEADS
                   << " k=" << INDEX_TOPK << " rows=" << SUFFIX_ROWS
-                  << " bytes=" << Aperture << " watchdog=" << Watchdog << std::endl;
+                  << " bytes=" << Aperture << " watchdog=" << watchdog(one) << std::endl;
+        if (one)
+            std::cout << "PLAN " << launches.front().name << " rows=" << launches.front().rows
+                      << " ctas=" << launches.front().ctas << std::endl;
         if (argc == 4) {
             check(output == "--check", "unknown check option");
             std::cout << "CHECK " << mode << " programs and DDR oracle" << std::endl;
@@ -379,7 +428,7 @@ int main(int argc, char** argv) {
         check(fs::create_directory(output), "output directory must be new");
         const auto setup = Clock::now();
         Transport bus(argv[4],argv[5]);
-        Driver<Transport> driver(bus,mode != "native");
+        Driver<Transport> driver(bus,mode != "native",one);
         std::cout << "SETUP seconds=" << since(setup) << std::endl;
         driver.init(arena);
         const auto before = Clock::now();

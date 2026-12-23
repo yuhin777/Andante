@@ -4,7 +4,7 @@
 
 ## Work and launch boundaries
 
-Take the independent requests, suffix length R, final length L and active Main head count from the [E12 protocol](folded/experiments.md). DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../workloads.md#ranking-and-output-format) and the full D512 computation for each active Main head. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
+Take the independent requests, suffix length R, final length L and active Main head count from the [E6 protocol](folded/experiments.md). DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../workloads.md#ranking-and-output-format) and the full D512 computation for each active Main head. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
 
 Assign Main row r to core `r mod 2`. Native consumes its own fenced ID list. With [Folded](folded/supported_instructions.md#request-completion), join the whole producer launch before reloading the list. A mixed launch may consume joined A while warp 2 submits B. Use disjoint request storage, page maps and descriptors. Wait for **both** jobs at the join before consuming B. A local barrier or cache fence cannot publish a request across cores.
 

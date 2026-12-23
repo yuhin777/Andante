@@ -130,7 +130,7 @@ def check_core(core, label, index, history, batches):
     vectors = (0, tiles, 0) if dots else (7*tiles, 8*tiles, 8*tiles)
     require((v["mulmax"], v["pack"], v["update"]) == vectors, f"{where} vector operations")
     require(h["fold_issue"] == padded*folded and h["fold_live"] == live*folded, f"{where} Folded live")
-    require(h["groups"] == keys(3)//16*folded and h["service"] == h["groups"]*2170,
+    require(h["groups"] == keys(3)//16*folded and h["service"] == h["groups"]*2104,
             f"{where} Folded groups")
     if folded:
         require(h["fold_last"]-h["fold_start"]+1 == h["fold_busy"], f"{where} Folded interval")
@@ -199,21 +199,24 @@ def check_folded_banks(core, banks, x):
                     for b in rows), f"core {core} {role} bank geometry or access")
         return rows
 
-    # A live D128 owns both pairs of Q reads, even when the high pair
-    # follows five clocks later. Native K64 beats do not read Q or metadata.
+    # A live even key accounts for a paired read, even if issued second.
+    # Archived single-key traces have no even-key counter.
+    paired = "fold_even_live" in x
     live, programmed = x["fold_score_live"], x["fold_q_scale"]
     require(live == x["fold_mul"] + x["fold_fma"] and
             programmed == x["fold_q_weight"] and 18*programmed == 16*x["fold_q_lines"],
             "Folded score or Q programming")
+    reads = x["fold_even_live"] if paired else live
+    require(reads <= live <= 2*reads, "Folded live key coverage")
     q = lanes("fold_q", 4, 128, 128)
     meta, = lanes("fold_meta", 1, 64, 32)
-    require(all(b["read"] == live and b["write"] == programmed for b in q) and
-            meta["read"] == live and meta["write"] == 2*programmed, "Folded Q or metadata access")
+    require(all(b["read"] == reads and b["write"] == programmed for b in q) and
+            meta["read"] == reads and meta["write"] == 2*programmed, "Folded Q or metadata access")
     keys = lanes("fold_k", 2, 512, 512)
     groups = x["fold_k_fill"]
     require(groups == x["fold_k_release"] and
             sum(b["write"] for b in keys) == 17*groups and
-            sum(b["read"] for b in keys) == 3*16*groups, "Folded K slot access")
+            sum(b["read"] for b in keys) == 3*(8 if paired else 16)*groups, "Folded K slot access")
 
     candidates = lanes("fold_candidate", 8, 51, 51)
     splits = x["fold_split"]
@@ -330,7 +333,10 @@ def check_activity(files, launches, total, active, enabled, full, rf=(8, 64), *,
             require(access(role, "mask_bytes") == expected, role+" byte mask")
     boundary = "smem_same_row" in events[0]
     require(boundary or not full, "missing cluster activity probes")
-    per_core = (80 if enabled else 53) + int(boundary)*(3 if enabled else 2)
+    paired = "fold_even_live" in events[0]
+    require(paired == ("fold_even_live" in events[1]) and (enabled or not paired),
+            "inconsistent Folded key counters")
+    per_core = (80 + int(paired) if enabled else 53) + int(boundary)*(3 if enabled else 2)
     require({k: len(v) for k, v in events.items()} == {-1: 31 if sync else 20, 0: per_core, 1: per_core},
             "event coverage")
     if boundary:

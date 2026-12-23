@@ -1,5 +1,7 @@
 # OpenBPU4 release archive
 
+Experiment IDs on this page belong to their tagged revisions. See the [archive ID map](../../experiments/archive-ids.md) for current entry points.
+
 Use main for current development. To reproduce an earlier comparison, restore the complete matching source tree and keep it separate from your active checkout. Each annotated tag records the original entry point. These paths refer to the tagged tree.
 
 | Tag | Commit | Purpose | Entry point |

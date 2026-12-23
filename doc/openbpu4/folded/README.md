@@ -1,6 +1,6 @@
 # Andante-OpenBPU4
 
-**Each core has two Digital SRAM-CIM blocks.** The [FP4 scorer](proposal.md#digital-sram-cim-fp4-scorer) reuses a streamed key across two queries. The [Top-K selector](proposal.md#digital-sram-cim-top-k-selector) keeps each row’s candidates in private SRAM and exports only the selected IDs. An ordered FP32 reduction connects the two blocks.
+**Each core has two Digital SRAM-CIM blocks.** The [FP4 scorer](proposal.md#digital-sram-cim-fp4-scorer) reuses each Q read across two adjacent keys and retains both keys for two rows. The [Top-K selector](proposal.md#digital-sram-cim-top-k-selector) keeps each row’s candidates in private SRAM and exports only the selected IDs. An ordered FP32 reduction connects the two blocks.
 
 ```mermaid
 flowchart LR
@@ -36,7 +36,7 @@ Use **one two-core implementation** for [ASIC PPA and FPGA validation](experimen
 
 The [seven profiles](../sparse-attention.md#jobs-and-causal-bounds) keep their original D128 vectors, head counts, budgets, causal rules and attention consumers. Compare native and offloaded execution at the **same** workload size. Smaller contexts change the fraction selected and cache behavior.
 
-- [E12](experiments.md) defines the workload for each stage. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [workload matrix](experiments.md#workload-matrix) separates full-head streams from historical index-only coverage.
+- [E6–E8](experiments.md) define the paired kernel, ASIC and board comparisons. The dots3 diagnostic adds BF16 token attention to [Fast Iteration](experiments.md#fast-iteration). The [workload matrix](experiments.md#workload-matrix) separates full-head streams from historical index-only coverage.
 - [Datapath](proposal.md) follows one tile through the folded scorer and selector.
 - [Programming model](supported_instructions.md) defines submission, ownership and recovery.
 - [Storage and service](analysis.md) derives 43.625 KiB per core and the service required to sustain the pipeline.
@@ -48,4 +48,4 @@ Both images use [the same V2 sources](../../../openbpu4/rtl/files.f) and [attent
 
 Use each run’s own revision for measured results. Changes to candidate word organization affect memory accesses, physical mapping and timing.
 
-Each D32 slice retains its K word and registers four-product sums before independent D16 reductions. Distinguish the architectural comparison with Native from a circuit comparison with equally optimized nearby digital logic.
+Each D32 slice retains a pair of K words and registers four-product sums before independent D16 reductions. Distinguish the architectural comparison with Native from a circuit comparison with equally optimized nearby digital logic.

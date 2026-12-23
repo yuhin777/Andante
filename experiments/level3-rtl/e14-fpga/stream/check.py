@@ -10,6 +10,8 @@ def example(mode):
     seq = [("native"+c, 0) for c in "ABCDEF"]
     if mode == "mixed":
         seq = [("scanA", 4)] + [("mixed"+c, 4) for c in "ABCDE"] + [("attendF", 0)]
+    if mode == "serial":
+        seq = [(kind+c, rows) for c in "ABCDEF" for kind, rows in (("scan", 4), ("attend", 0))]
     lines = ["CASE requests=6 history=131072 heads=64 index=64 k=512 rows=4 "
              "bytes=138412032 watchdog=2000000000",
              "TRANSPORT XRT device=slot shell=xilinx_u250_gen3x16_xdma_shell_4_1 "
@@ -31,6 +33,49 @@ def image(mode):
 
 
 class Checks(unittest.TestCase):
+    def test_one(self):
+        fixture = dict(profile="csa", history=131072, requests=6,
+                       request_bytes=23068672, input_sha256="fixture")
+        runs = {}
+        for mode, rows, ctas in (("native", 0, 17), ("serial", 24, 17), ("mixed", 24, 7)):
+            arm = "native" if mode == "native" else "mixed"
+            lines = example(arm)[:4]
+            lines[0] = lines[0].replace("2000000000", "24000000000")
+            lines += [f"PLAN one_{mode} rows={rows} ctas={ctas}",
+                      f"LAUNCH one_{mode} rows={rows} error=0 addr=0 drain=197379 cycles=100 "
+                      f"code_h2d_s=0.001 start_to_idle_s=0.5 completed_s=2 tile_row=0 id_head=0 "
+                      f"ctas={ctas} releases={2*ctas} cta0={ctas} cta1={ctas}",
+                      "D2H bytes=138412032 seconds=1", "WALL commands_s=1 data_to_data_s=3",
+                      f"PASS {mode} complete stream DDR image"]
+            runs[mode] = (lines, image(arm))
+        result = compare(fixture, runs)
+        self.assertNotIn("observed", result["speedup"])
+        self.assertNotIn("requests_per_s", result["mixed"])
+        self.assertEqual(result["mixed"]["device_cycles"], 100)
+        for field in ("cta1=7", "releases=14", "rows=24", "ctas=7", "watchdog=24000000000"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                measure([s.replace(field, field+"0") for s in lines], "csa", 40)
+        with self.assertRaises(ValueError):
+            compare(fixture, {k: v for k, v in runs.items() if k != "serial"})
+
+    def test_serial(self):
+        fixture = dict(profile="csa", history=131072, requests=6,
+                       request_bytes=23068672, input_sha256="fixture")
+        runs = {mode: (example(mode), image(mode)) for mode in ("native", "mixed")}
+        lines = [s.replace("image=serial", "image=mixed") for s in example("serial")]
+        runs["serial"] = (lines, image("mixed"))
+        result = compare(fixture, runs)
+        self.assertEqual(len(result["serial"]["launches"]), 12)
+        self.assertEqual(result["serial"]["device_cycles"], 1200)
+        ratios = result["speedup"]
+        self.assertAlmostEqual(ratios["hardware"]*ratios["scheduling"], ratios["commands_seconds"])
+        for old, new in [("scanB", "scanA"), ("attendD", "mixedD"), ("rows=4", "rows=0")]:
+            with self.assertRaises(ValueError):
+                measure([s.replace(old, new) for s in lines], "csa", 40)
+        runs["serial"] = (lines, dict(image("mixed"), sha256="other"))
+        with self.assertRaises(ValueError):
+            compare(fixture, runs)
+
     def test_interior(self):
         for mode in ("native", "mixed"):
             r = measure(example(mode), "csa", 40)
@@ -53,6 +98,14 @@ class Checks(unittest.TestCase):
                 self.assertIn(old, original)
                 with self.assertRaises(ValueError):
                     measure(original.replace(old, new, 1).splitlines(), "csa", 40)
+
+    def test_command_bounds(self):
+        lines = example("mixed")
+        for old, new in (("commands_s=26", "commands_s=19.49"),
+                         ("commands_s=26", "commands_s=27.5"),
+                         ("code_h2d_s=0.001", "code_h2d_s=1.51")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                measure([line.replace(old, new) for line in lines], "csa", 40)
 
     def test_initial_delay(self):
         lines = example("native")

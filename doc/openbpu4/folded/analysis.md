@@ -34,41 +34,41 @@ For W simultaneous products, two complete rows require `2 × 128H / W` compute e
 
 Use the smallest of these widths that matches the P=2 dot issue floor. Only the 128-product version is the [common hardware target](experiments.md#common-build). Test against a tuned native schedule as well as the simple row kernel.
 
-### One key
+### One phase
 
-Let the first K load be edge 0. Begin issuing 2H heads at step 4. The high key read overlaps the first issues. The load interval inside a group is `I = 4 + 2H`. The [four slices](proposal.md#one-d128-issue) use a one-clock Q read and two consecutive five-clock K64 operations. Nine more clocks align the high result with the original epilogue. These are registered RTL latencies checked by the [score bench](../../../openbpu4/test/folded/score/). Achievable clock frequency requires separate physical timing.
+A phase covers one row and two adjacent keys. Number its first Q issue as edge zero. The interval is `I = 2H`. The group has two setup edges before phase zero. Each new pair [replaces its predecessor](proposal.md#programming-q-and-streaming-k) as the outgoing dot consumes the old registers. The second row uses the same K pair. Each dot traverses one clock of Q read, two five-clock K64 operations and nine alignment clocks. The [score bench](../../../openbpu4/test/folded/score/) checks these latencies. Clock frequency requires separate physical timing.
 
-At batch j let `B = 4 + 16j + 1 + 2×5 + 9` be the first high result usable by the epilogue. For lane l and row r take `x = 2l + r`. Let `Z = B[last] = I + 4`. Use a dedicated MUL/FMA pipeline and a separate ADD pipeline. Both accept one operation per edge and supply a registered result for use eight edges later, as checked by the [epilogue tests](../../../openbpu4/test/folded/score/).
+In batch j, the first high result reaches the epilogue at `B = 16j + 20`. For lane l and key parity p define `x = 2l + (p XOR (l mod 2))`. Let `A = B[last] + 16 = I + 20` be the first lane ADD of the final batch. A dedicated MUL/FMA pipeline and a separate ADD pipeline each accept one operation per edge. Results are registered and usable eight edges later.
 
 | Event | Issue or transfer edge | Dependency |
 | --- | --- | --- |
 | Odd MUL | `B+x` | Odd dot and weight |
-| Even FMA | `B+8+x` | Matching even dot and odd product usable together |
+| Even FMA | `B+8+x` | Even dot and rounded odd product |
 | Lane ADD | `B+16+x` | FMA ready, same lane revisited after 16 clocks |
-| Lanes 0 + 1 | `Z+32+r` | Lane 1 usable at `Z+26+r` |
-| Lanes 2 + 3 | `Z+34+r` | Lane 3 usable at `Z+30+r` |
-| Final ADD | `Z+44+r` | Both saved sums usable by `Z+42+r` |
-| Rank slot | `Z+52+r` | One append or local masked completion per edge |
+| Lanes 0 + 1 | `A+10+(1−p)` | Read lane 0 and take returning lane 1 from `add_q` |
+| Lanes 2 + 3 | `A+14+(1−p)` | Read lane 2 and take returning lane 3 from `add_q` |
+| Final ADD | `A+24+p` | Read both sums from lanes 0 and 2 |
+| Rank slot | `A+32+p` | One append or local masked completion |
 
-The MUL/FMA pipeline alternates eight multiplies and eight fused operations. A single FP32 pipeline for all work would need 2H multiply or fused operations **plus H+6 additions** per key. Only four issue slots would remain for additions.
-
-At the key boundary the old key's lane ADDs end at `Z+23`. Its tree uses `Z+32..35`. The next key's first lane ADDs use `Z+36..43` and take +0. The old final ADDs at `Z+44..45` read saved partial sums while the next key's first lane results arrive. The new key's second batch of lane ADDs starts at `Z+52` on a different path from rank delivery. Retain each old result until its final read.
+The MUL/FMA pipeline alternates eight multiplies and eight fused operations. The ADD pipeline launches eight lane updates per batch, four pair sums and two finals per phase. The last batch issues its lane updates at A through A+7. The next phase starts its lane updates at A+16 through A+23 with +0. During this interval, the old pair sums write lanes 0 and 2 at A+18, A+19, A+22 and A+23. The next phase's first lane 0 updates write at A+24 and A+25, on the same edges that the old finals read those registers. This requires old-value register reads and a bypass from the registered ADD result. Forwarding a combinational adder output would change the dependency and timing.
 
 ### One group
 
-The last rank slot for key t is at `tI + Z + 53` relative to the first load of key zero. Both row slots occupy time even on a partial tile. The selector reserves capacity before issue. The next group decision uses both updated counts on the following edge.
+The rank slot for key 2a+p and row r is at `2 + (2a+r)I + A + 32 + p` from the first group load. All slots occupy time, including masked ones. The selector checks the updated counts on the following edge.
 
 ```text
-last rank of key 15 = 15I + Z + 53 = 16I + 57
-group clocks F      = 16I + 58
+last rank of key 15 = 2 + 15I + A + 33 = 16I + 55
+group clocks F      = 16I + 56
 ```
 
-| H | Native dot issue floor for two rows | Key interval I | Group service F | Mean clocks per key in a group |
+| H | Native dot issue floor for two rows | Phase interval I | Group service F | Mean clocks per key in a group |
 | ---: | ---: | ---: | ---: | ---: |
-| 32 | 1,024 | 68 | 1,146 | 71.625 |
-| 64 | 2,048 | 132 | 2,170 | 135.625 |
+| 32 | 1,024 | 64 | 1,080 | 67.5 |
+| 64 | 2,048 | 128 | 2,104 | 131.5 |
 
-The 58-clock tail is shorter than I. At most two keys are live in the scorer. It drains once per group, including a short last group. Score service for a tile is `G × F` before selection pauses, stalls, programming and retirement. Useful products per tile are `128H × sum(V)`. A latency or initiation interval change requires a new schedule and shared verification on both targets.
+The last rank follows the last dot issue by 54 clocks. At most two phases overlap. Score service is `G × F` for G groups before selection, stalls, programming and retirement. Useful products per tile are `128H × sum(V)`. Compared with four setup clocks per phase and the former 58-clock tail, each group saves 66 clocks. The isolated throughput ceiling over that schedule is 1.0611× at H32 or 1.0314× at H64, conditional on unchanged frequency and ready inputs.
+
+Chaining groups could save at most 56 more clocks per boundary. Even on a long stream, the additional scorer throughput is bounded by `F/(16I)`, or 1.0547× and 1.0273×. At the earliest scale read, the previous phase has retired, but the final phase still owes up to two ranks for row one. A safe reservation then requires `N + pending + 16 ≤ k+512` for **each** row, with pending bounds of zero and two. For row one, starting from k+495 records, two old and sixteen new hits would reach k+513. A chain would also require separate fault and issue ownership and an explicit handoff to a waiting Native K64 operation. Keeping the drained decision bounds the reservation, exposes one Native opportunity per group, and avoids an additional timing path through candidate counts and slot readiness.
 
 ## Group stops and merge service
 
@@ -96,11 +96,11 @@ Let a count real rows, u count rows with positive bounds and `G = ceil(max(V)/16
 
 Two nonempty rows read 72 or 144 Q lines and write 64 or 256 ID lines. Each Q block takes 64 value writes and 32 metadata writes, plus 18 capture edges and exposed read latency. A native row requests at least `17 × ceil(V[r]/16)` key lines for a full scan. Report L2 requests, coalescing, misses and actual DDR bytes separately.
 
-With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ F` on average. This allows up to 67.4 clocks per line at H32 or 127.6 at H64. A long stall can still miss a group deadline. In the [CPU service model](../../../openbpu4/test/folded/folded.py), each group occupies the reader for 17L clocks. Its first read waits for both reader availability and release of its slot on a previous edge. Load starts when the fill and all preceding selection work are complete. A group's last scheduled Q issue releases its slot at `start + 16I − 1`. Native reads, TMA and stores compete with both engines.
+With one outstanding read, let L be the mean clocks from one K read offer to the earliest next offer, including arbitration, response, commit and reuse. An uninterrupted steady refill needs `17L ≤ F` on average. This allows up to 63.53 clocks per line at H32 or 123.76 at H64. A long stall can still miss a group deadline. In the [CPU service model](../../../openbpu4/test/folded/folded.py), each group occupies the reader for 17L clocks. Its first read waits for both reader availability and release of its slot on a previous edge. Load starts when the fill and all preceding selection work are complete. The last high K capture releases the slot at `start + 14I + 7`. The fetcher may offer its first refill at `start + 14I + 8`. Native reads, TMA and stores compete with both engines.
 
 The [L2 controller](../rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) can admit one request per clock and resolve a previous one on the same edge. A fill occupies the resolution slot. If a fill installs as an empty slot admits a new request, the Tag port reads the admitted set and defers the installation write. Count the read once at admission and the masked write when the port performs it. The 512 × 196-bit directory contributes 100,352 logical bits once per cluster, outside the two engines. The write tracker supports multiple outstanding ID stores.
 
-Use the [E12 interval](experiments.md#paired-replay) from configuration with resident inputs through final visibility and status. Charge recurring preparation and report one-time history generation separately. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
+Use the [E6 interval](experiments.md#paired-replay) from configuration with resident inputs through final visibility and status. Charge recurring preparation and report one-time history generation separately. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
 
 ## Physical comparison
 

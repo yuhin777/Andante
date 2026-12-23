@@ -171,7 +171,7 @@ struct Test {
         rise();
         d.start_i = 0;
         std::fill_n(&d.desc_i[0], 16, 0xccccccccu);
-        const unsigned period = 4 + 2 * h, service = 16 * period + 58;
+        const unsigned period = 2 * h, service = 16 * period + 56;
         const unsigned lines = k * rows / 16;
         unsigned reads = 0, writes = 0, pending = 0, stalls = 0, completed = 0, merge = 0;
         unsigned issued = 0, live = 0, ranked[2] = {};
@@ -283,14 +283,17 @@ struct Test {
             if (d.merge) ++merge;
             if (group_start) {
                 const unsigned age = tick - group_start;
-                require(bool(d.issue) == (age < 16 * period && age % period >= 4), "issue cadence");
+                require(bool(d.issue) == (age >= 2 && age < 2 + 16 * period), "issue cadence");
                 if (d.issue) {
                     ++issued;
-                    const unsigned row = age % 2;
-                    require(bool(d.live) == (16 * completed + age / period < job.v[row]), "issue mask");
+                    const unsigned phase = (age - 2) / period;
+                    const unsigned slot = (age - 2) % period;
+                    const unsigned key = 16 * completed + 2 * (phase / 2) +
+                                         ((slot % 4 == 1 || slot % 4 == 2) ? 1 : 0);
+                    require(bool(d.live) == (key < job.v[phase % 2]), "issue mask");
                     live += d.live;
                 }
-                require(bool(d.release_key) == (age == 16 * period - 1), "slot release");
+                require(bool(d.release_key) == (age == 14 * period + 7), "slot release");
                 if (d.release_key) reuse[completed+2] = tick + 1;
                 if (d.rank_valid) {
                     const unsigned r = d.rank_row, id = d.rank_id;
@@ -364,7 +367,7 @@ int main(int argc, char **argv) {
     t.d.rst_n = 1;
     if (argc == 2 && !std::strcmp(argv[1], "--service")) {
         for (unsigned h : {32u, 64u}) {
-            for (unsigned spacing : {64u, 68u, 128u}) {
+            for (unsigned spacing : {63u, 64u, 68u, 123u, 124u, 128u}) {
                 t.rng.seed(0x4b17u);
                 t.run(h, 512, 512, 512, 2, Mode::Normal, spacing);
             }
