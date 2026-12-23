@@ -1,8 +1,8 @@
-# E4 · RTX 5090 CSA instruction and native checks
+# Internal check · RTX 5090 CSA instruction and native checks
 
 Use FlashGPU-Sim for short instruction replays and independent native runs
-to check the workload and its numerical outputs. The [E7 comparison](../../../e07-design-space/README.md#selected-512-ki-comparison)
-uses the measured E5 pipeline.
+to check the workload and its numerical outputs. The [E5 comparison](../../../e5-projection/README.md)
+uses the measured E4 pipeline.
 
 Use an absolute, new run directory under the main checkout's
 `experiments/level2-sm120/e04-validation/results/<run-id>/`. Preserve the

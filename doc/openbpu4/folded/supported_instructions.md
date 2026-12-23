@@ -4,7 +4,7 @@ This is the RV64 interface for the [folded implementation](../../../openbpu4/rtl
 
 ## Capability and instruction
 
-Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [E12 request shape](experiments.md#shared-request-shape). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
+Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [E6 request shape](experiments.md#shared-request-shape). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
 
 | Interface | Contract |
 | --- | --- |

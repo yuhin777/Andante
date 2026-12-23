@@ -1,0 +1,7 @@
+sha256	name	source
+114b67dedde6d774138e2e61fb5650e56bdd4a6b47b4112262c63c35fe9bb520	native.tgz	20261220-batch-final/capture-n/pair.tgz
+f77dcccd17a55e5c37937ee229c079c9cc348247c66497dc766b7db2babf2ad0	andante.tgz	20261220-batch-final/capture/pair.tgz
+a07ab17d88e983d6bfb665971751c0e714130d8d45df5f9109382bdf64b8d038	launch.sh	20261220-batch-final/capture/launch.sh
+05c4ff8b383a30a1f19e50bc99dfa34ba4b0790742cd27ea83db40285e8aaa00	physical.py	20261219-main91-actb/tools/source/physical.py
+00eb5d80e663f06927d77eaf19c5baeec61c2f09524859a4eac1d425821d15b3	banks.json	20261220-freeze-c2/map/banks.json
+d361da140e43d13ab5a58ab79be93aa14f89909684ef1b3c143a046b3d206cb8	VortexFPU.sv	20261220-freeze-c2/map/VortexFPU.sv

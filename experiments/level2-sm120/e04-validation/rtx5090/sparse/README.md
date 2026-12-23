@@ -26,7 +26,7 @@ If host link details change a rebuilt executable hash, use a copy of the registe
 
 ## Prepare seed 713
 
-Point `CAP` at the full archived capture. The E1 reference requires an RTX 5080 for regeneration. Use the pinned FlashInfer package and recorded environment (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, NumPy and pynvml). The capture and holdout generator use the [shared CSA kernels](../../../../../sm120/kernels/csa/) directly. Their preparation, device kernels and [timing helpers](../../../../level1-rtx5090/shared-baseline/run.py) match the original E1 fixture. The post-run packing oracle now uses an exact binary threshold instead of rounded log2. Capture retains the original RTX 5080 gate and manifest fields. Use revision `6502902` for the historical driver and oracle. Save fixture files, including the native timing outputs, under the main checkout's E4 results directory.
+Point `CAP` at the full archived capture. The E1 reference requires an RTX 5080 for regeneration. Use the pinned FlashInfer package and recorded environment (Python 3.12.3, PyTorch 2.11.0+cu130, Triton 3.6.0, NumPy and pynvml). The capture and holdout generator use the [shared CSA kernels](../../../../../sm120/kernels/csa/) directly. Their preparation, device kernels and [timing helpers](../../../../level1-rtx5090/shared-baseline/run.py) match the original E1 fixture. The post-run packing oracle now uses an exact binary threshold instead of rounded log2. Capture retains the original RTX 5080 gate and manifest fields. Use revision `6502902` for the historical driver and oracle. Save fixture files, including the native timing outputs, under the main checkout's calibration results directory.
 
 ```bash
 # Run only when generating a new capture. CAP must not exist yet.
@@ -45,7 +45,7 @@ For independent seeds, the [holdout generator](../rtx5090-holdout/) uses the sam
 
 ## Replay a freshly built launcher
 
-Set `BUILD` to the [publication runtime build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime), `APPS` to the launcher build above, and `RUN` to a fresh absolute E4 results directory. Use the full verified seed-713 fixture. Record all identities and run the first-query numerical check in a fresh simulator process.
+Set `BUILD` to the [publication runtime build](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime), `APPS` to the launcher build above, and `RUN` to a fresh absolute calibration results directory. Use the full verified seed-713 fixture. Record all identities and run the first-query numerical check in a fresh simulator process.
 
 ```bash
 SIM="$BUILD/simulator"

@@ -7,14 +7,14 @@ Use this toolchain for independent instruction and calibration probes. The
 
 Build `rtx5090-indexer` to add the [optional series](indexer.series) and
 [direct-fill generator](indexer/) after the ordinary `rtx5090` timing patches.
-Use the [E4 replay driver](../../../experiments/level2-sm120/e04-validation/rtx5090/indexer/) for the disabled control,
+Use the [instruction replay driver](../../../experiments/level2-sm120/e04-validation/rtx5090/indexer/) for the disabled control,
 isolated scan and concurrent attention cases. The ordinary publication build
 and all three staged profiles retain their original patch selections and clocks.
 
 ## CSA software instruction probes
 
 Use `bash tools/flashgpu-sim/build.sh rtx5090-csa "$BUILD"` in a fresh directory for the
-[E4 CSA instruction probes](../../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
+[internal CSA instruction probes](../../../experiments/level2-sm120/e04-validation/rtx5090/csa/).
 The target adds [CSA instruction support](csa.series) after the release
 patches and [MXF4NVF4 recognition](csa-timing.series) after the timing patches.
 It keeps the published `rtx5090` and `release-forward` patch sequences unchanged.
@@ -38,7 +38,7 @@ The build applies the [ordered compatibility patches](release.series) and writes
 | Directory under `BUILD` | Workload | Core / interconnect / L2 / DRAM clocks (MHz) |
 | --- | --- | --- |
 | `paper-e3` | Published E3 GEMM captures | 2580 / 2580 / 2580 / 14001 |
-| `paper-e5` | Published E5 prefill and decode captures | 1800 / 1800 / 1800 / 14001 |
+| `paper-e5` | Published FlashGPU-Sim E5 prefill and decode captures | 1800 / 1800 / 1800 / 14001 |
 | `sparse-5090` | Andante sparse-attention profile | 2895 / 2895 / 2317 / 13801 |
 
 The board entry applies the [functional series](release.series) and the [common timing series](timing.series) from [patches/](patches/), and activates the scalar shared-word service rule in all three clock profiles. Build the functional-only baseline with `bash tools/flashgpu-sim/build.sh release-forward "$BUILD"` in a fresh directory. It verifies the library through `runtime.sha256`. Keep the library and its native instruction schedule helper together. Run `sha256sum -c "$BUILD/runtime-tools.sha256"` from the simulator directory to verify the helper. All three profiles retain the release's 5,500-cycle launch latency. To stage another copy after the build, run `bash tools/flashgpu-sim/rtx5090/stage.sh paper-e3 NEW_DIRECTORY "$SIM"` with the desired profile. [Replay instructions and acceptance gates](../../../experiments/level2-sm120/e04-validation/rtx5090/rtx5090-joint/release-forward.md)

@@ -1,5 +1,8 @@
 # OpenBPU4 on Alveo U250
 
+Use [E8](../../experiments/level3-rtl/e8-fpga/README.md) for the paired U250 build and full-head board run.
+This reference describes the individual engineering steps.
+
 The [device build](u250/build.sh) produces two dual-core images from the
 [shared manifest](../rtl/files.f). The [XRT host](host/host.cpp) drives
 the [CSR interface](../README.md#u250-host-interface) with `xrt::ip`.
@@ -23,7 +26,7 @@ export OB4_BUILD="$PWD/build/device"
 openbpu4/fpga/u250/build.sh
 ```
 
-The default runs Native followed by Andante. Set `ENABLE_FOLD=0` or `1`
+The default runs Baseline followed by Andante. Set `ENABLE_FOLD=0` or `1`
 to build just that arm. Both use one `openbpu4_xrt_1` and DDR[0].
 Placement inside the compute unit is automatic. Keep the platform
 partition and PCIe pipeline constraints. There are no per-core, L2 or
@@ -31,7 +34,7 @@ execution-unit SLR assignments.
 
 | Arm | Placement | Physical optimization | Route |
 | --- | --- | --- | --- |
-| Native (G) | `AltSpreadLogic_high` | `RuntimeOptimized` | `AlternateCLBRouting` |
+| Baseline (G) | `AltSpreadLogic_high` | `RuntimeOptimized` | `AlternateCLBRouting` |
 | Andante (B) | `SSI_SpreadSLLs` | `RuntimeOptimized` | `AlternateCLBRouting` |
 
 For the [synchronous L2 Tag bank](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation),
@@ -117,7 +120,7 @@ with `FAMILY` set to `csa`, `token` or `fp8` and the generated `layout.h`
 in `INPUT`. This builds the same host and runs `--check` for both modes.
 The stream path accepts one, two or six requests within a single 4 GiB
 address window. It transfers bounded chunks and allows two billion
-cycles per launch. The [E14 procedure](../../experiments/level3-rtl/e14-fpga/stream/)
+cycles per launch. The [E8 procedure](../../experiments/level3-rtl/e8-fpga/README.md)
 defines the fixtures and matched measurement boundaries.
 
 ## Run on a reserved board
@@ -146,7 +149,7 @@ watchdog below apply to the paired diagnostic only.
 
 | Mode | Hardware | Ordered launches | CTAs per core |
 | --- | --- | --- | --- |
-| `native` | Native | nativeA, nativeB | 2 |
+| `native` | Baseline | nativeA, nativeB | 2 |
 | `mixed` | Folded | scanA, mixed, attendB | 1 |
 | `serial` | Folded | scanA, attendA, scanB, attendB | 1 |
 
@@ -167,7 +170,7 @@ may differ from the original input. Check process exit status and the
 final PASS line. A failing comparison also leaves a diagnostic dump.
 
 The board cannot expose the simulator's intermediate dots, register writes,
-SMEM-only Native IDs or execution traces. Use [simulation](../sim/README.md)
+SMEM-only Baseline IDs or execution traces. Use [simulation](../sim/README.md)
 for those checks. Host transfer time, polling time and device elapsed cycles
 are separate observations. Board DDR service differs from the controlled
 simulation service.

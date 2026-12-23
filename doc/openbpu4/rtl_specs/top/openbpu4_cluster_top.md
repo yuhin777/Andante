@@ -28,8 +28,8 @@ counters and the XRT AXI4-Lite/AXI4 boundary. See the
 | `cluster_done_o` | Output | `1` bit | `openbpu4_u250_wrapper` | Latched after [normal or failed drain](#u250-wrapper). Read `first_err_o` to distinguish the outcome. |
 | `scan_rows_i` | Input | 11 bits | Launch controller | Latched on launch clear. Zero disables submissions. Active only in the folded image. |
 | `first_err_o`, `err_core_id_o`, `err_addr_o` | Output | `4`, `clog2(NUM_CORES)`, `64` bits | `openbpu4_u250_wrapper` | Latched once per run under [fault priority and address rules](#u250-wrapper). |
-| `perf_counters_o` | Output | `core_perf_t` per core | `openbpu4_u250_wrapper` | Cumulative E14 counters for the current launch. |
-| `per_cta_snapshot_o` | Output | `core_perf_t` per core | `openbpu4_u250_wrapper` | E14 counters for the last CTA released on each core. |
+| `perf_counters_o` | Output | `core_perf_t` per core | `openbpu4_u250_wrapper` | Cumulative E8 counters for the current launch. |
+| `per_cta_snapshot_o` | Output | `core_perf_t` per core | `openbpu4_u250_wrapper` | E8 counters for the last CTA released on each core. |
 
 ```mermaid
 flowchart TB
@@ -152,7 +152,7 @@ clock checks separate.
    - At detection edge `e` reduce raw fault presence independently of the priority encoder. Assert `abort_run` and L2 `abort_i` on `e` and through failed drain. Block new core-to-L2 transfers, SIMT RF writes, SMEM writes, counter increments and CTA publication on `e`. Keep same-edge cancellation local to SMEM and the command router, including any enabled Folded engine. Raw numeric fault data and native K64 priority remain observable to fault selection.
    - Drive distributed `core_rst_n` from platform reset, launch control and the registered first error. On `e+1` reset the SIMT tag pool, pending FP requests and returns, multiply reservation, parked waits, writebacks, engines, fabrics and L1D. Any internal native update on `e` is discarded before the next launch. Retain first-error metadata and the counter prefix outside local reset. No synthetic `END_WARP`, CTA release or barrier arrival is needed.
    - Keep the L2 master and response paths live. Finish every accepted L2 transaction, including stalled requests and partially transferred `AW`/`W` pairs, through `R` or `B`. L2 discards core replies during abort. Its error detection is independent of `abort_i`. The host must treat output from a failed run as invalid because accepted writes can still reach DDR.
-3. **Synthesizable E14 performance counter ports**
+3. **Synthesizable E8 performance counter ports**
    - Each core counts events throughout a launch in `perf_counters_o`. The per-CTA bank counts from the first edge after a successful `START_WARP` allocation through the edge that samples `cta_clear`, including the drain and release events. On that edge, publish the completed bank in `per_cta_snapshot_o` before clearing the accumulator. Hold the snapshot until the next release or launch clear. A `FENCE.GMEM` accepted between CTAs increments only the run total. The cumulative MMA-to-store interval sums the intervals measured within CTAs.
    - Check [capability and scan rows](../../folded/supported_instructions.md#capability-and-instruction) before selecting a binary. `0x064[30]` selects Folded and bit 31 is reserved.
      - Per-core `cta_release_cnt[c]`, engine idle bits, and L1D/L2/AXI drain flags
@@ -168,7 +168,7 @@ clock checks separate.
 
 ### Reset, drain, and SVA rules
 
-- `!rst_n` clears wrapper control FSM, preload counters, fault latches, E14 counters, and distributes reset synchronously across all `NUM_CORES` cores and `openbpu4_l2_cache`.
+- `!rst_n` clears wrapper control FSM, preload counters, fault latches, E8 counters, and distributes reset synchronously across all `NUM_CORES` cores and `openbpu4_l2_cache`.
 - Assert that `launch_clear_i` requires a drained, inactive run and excludes `abort_i`. Check for no core requests during preload or abort, no normal CTA release on abort, stable first-fault metadata and no completion with pending AXI4 traffic. Check both `NUM_CORES` and `DOT_P` in `{2, 4}` and `mhartid == HART_ID`.
 
 ## Submodules

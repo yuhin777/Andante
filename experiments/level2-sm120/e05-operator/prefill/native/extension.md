@@ -1,6 +1,6 @@
 # Fixed-concurrency SM120 confirmations
 
-This extension keeps the [E5 operator and timing boundary](protocol.md) and
+This extension keeps the [E4 operator and timing boundary](protocol.md) and
 fixes the policies before measurement. Run A.X-K2 at 262144 tokens, then
 dots3-note-prev at 524288. Each uses B=1 for marked serial stages and B=8
 for the measured pipeline denominator. Preserve both native arms at both

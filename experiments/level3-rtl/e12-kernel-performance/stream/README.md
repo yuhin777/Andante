@@ -1,7 +1,7 @@
-# E12 continuous OpenBPU4 replay
+# E6 continuous OpenBPU4 replay
 
-This extends the [paired E12 protocol](../README.md) to a fixed supply of
-independent requests. The [workload contract](../../../../doc/openbpu4/workload-contract.md)
+Use the [E6 driver](../../e6-verilator/README.md) for the paired six-request comparison.
+This reference covers the stream generators, evidence and optional checks. The [workload contract](../../../../doc/openbpu4/workload-contract.md)
 and the [device families](../../../../doc/workloads.md) define the boundary.
 Each request uses one four-row causal suffix over a separate prepared history.
 All active heads use the same selected lists within each row. All Indexer heads
@@ -31,7 +31,10 @@ execute even when Main is restricted.
 
 ## Matched hardware
 
-Build both images from the same RTL revision. Both use the [synchronous L2](../../../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) with one Tag read per admission. The Andante image shares its two K64 lanes per core with the [FP4 scorer](../../../../doc/openbpu4/folded/proposal.md#digital-sram-cim-fp4-scorer) and filters complete 51-bit candidates in eight Top-K banks per core. Keep the historical `quad` key in the reducer for the enabled arm. Record the actual implementation and revision alongside each result. Compare live score issues with concurrent K16/K32 beats. Check native K64 traffic separately before drawing conclusions about contention.
+Build both images from the same RTL revision. Both use the [synchronous L2](../../../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) with one Tag read per admission. The Andante image shares its two K64 lanes per core with the [FP4 scorer](../../../../doc/openbpu4/folded/proposal.md#digital-sram-cim-fp4-scorer) and filters complete 51-bit candidates in eight Top-K banks per core. Record the actual implementation and revision alongside each result. Compare live score issues with concurrent K16/K32 beats. Check native K64 traffic separately before drawing conclusions about contention.
+
+<details>
+<summary>Engineering controls and manual replay commands</summary>
 
 ## Stage balance
 
@@ -46,8 +49,8 @@ The resulting rates belong only to the stated partial-head operator.
 Choose contexts using earlier measured index windows and measured Main
 windows to locate candidate crossings. Recheck each candidate on hardware
 simulation with both stages actually running. Report the ratio of the
-Quad engine envelope to the concurrent Main issue window, and separately
-the Native score and selection share. Near unity indicates a balanced
+Andante engine envelope to the concurrent Main issue window, and separately
+the Baseline score and selection share. Near unity indicates a balanced
 pair of stages. Busy-time balance and simultaneous useful issue measure
 different effects. The tested contexts need not maximize speedup over all
 possible schedules and lengths. Repeat the [second sweep](matrices/refine.txt)
@@ -60,7 +63,7 @@ simulation controls are separate from the [U250 protocol](../../e14-fpga/stream/
 ## Build and run
 
 Use Linux, GNU coreutils, Python 3.10+, C++17, GNU RV64 bare-metal tools,
-Verilator with assertions and the pinned Vortex preparation described in E12.
+Verilator with assertions and the pinned Vortex preparation described in E6.
 Use a fresh output tree outside tracked files. Run from the repository root.
 
 ```sh
@@ -116,7 +119,7 @@ picosecond, with 10,000 units per core tick and 15,000 units per
 Preserve all admission masks, response delays, edge ordering and
 backpressure. Keep the same calendar through the entire arm.
 
-Use the E13 R-B two-row K reuse producer at 24 Ki CSA. At 18 Ki,
+Use the E7 R-B two-row K reuse producer at 24 Ki CSA. At 18 Ki,
 the rows hold 4,608 entries each with a gap before the second plane.
 The K slots alternate without overlapping the score planes and the
 last packet skips prefetch. At 24 Ki the last packets share a K slot
@@ -130,6 +133,10 @@ selector handles histories beyond the resident limit. Qualify each
 schedule in its actual layout. A global optimality claim would require
 additional implementations and measurements.
 
+</details>
+
+## Interpreting the evidence
+
 The [host overlay](host.patch) applies only to a private copy of the
 simulator. Both arms read the same hashed input, generated before either
 submission. [Audit](audit.py) checks legal device encodings, launch counts
@@ -141,9 +148,7 @@ Every consumer and every active head must pass. The reducer checks measured
 K16/K32/K64 work, completion, vector retirement, writer strobes, local and
 DDR score placement and key trace hashes before computing timing.
 
-## Interpreting the evidence
-
-Native executes one complete launch per request. Quad runs scan A,
+Baseline executes one complete launch per request. Andante runs scan A,
 then Main A with scan B, Main B with scan C and so on, ending with
 Main alone. Both jobs in each mixed launch must join. There is one reset
 and configuration per arm. No host idle interval, queueing model or
@@ -152,18 +157,18 @@ interpolation is inserted. Index-only runs one publishing launch per request.
 * A launch runs from its request register programming through the observed
   status. The total includes the initial configuration. Each request runs
   from the start of its indexing launch to the status of its consuming launch.
-  Two Quad lifetimes may overlap. The sum of these latencies exceeds the
+  Two Andante lifetimes may overlap. The sum of these latencies exceeds the
   stream time in that case.
 * Let C[i] be the status tick completing request i, starting at i=1. The
-  first-completion interval is C[1], including the standalone scan on Quad.
-  The interior is C[N−1] − C[1] and drain is C[N] − C[N−1]. For Quad the
+  first-completion interval is C[1], including the standalone scan on Andante.
+  The interior is C[N−1] − C[1] and drain is C[N] − C[N−1]. For Andante the
   final scan is already part of the previous launch. Also retain the exact
-  standalone scan end tick. The symmetric exclusions on Native and Index-only
+  standalone scan end tick. The symmetric exclusions on Baseline and Index-only
   are measurement cuts. An isolated run and a two-request pair have no
   interior rate.
-* Divide N−2 by interior seconds. Speedup divides Quad throughput by Native
-  throughput. The finite speedup separately divides total Native ticks by
-  total Quad ticks. Record every interval, min, max, and rates for increasing
+* Divide N−2 by interior seconds. Speedup divides Andante throughput by Baseline
+  throughput. The finite speedup separately divides total Baseline ticks by
+  total Andante ticks. Record every interval, min, max, and rates for increasing
   measured prefixes. Compare separately generated runs at different N
   using matching request hashes. These tests change duration at fixed
   scheduling depth. They do not establish saturation for arbitrary queue depths.
@@ -171,7 +176,7 @@ interpolation is inserted. Index-only runs one publishing launch per request.
   without Main. Sum that hart's issue-PC windows, using csa_native to
   csa_selected, csa_attention to csa_attention_done, and selection, handoff
   or reload to Main entry. R-B counts its shared producer once through the
-  second selection. Quad index spans the first through last busy edge of
+  second selection. Andante index spans the first through last busy edge of
   either engine inclusive. These internal windows have different boundaries
   from isolated DDR publication. Mixed windows can overlap. Their sum
   cannot replace launch time.
@@ -184,7 +189,7 @@ interpolation is inserted. Index-only runs one publishing launch per request.
   strobe bytes identify payload. The clock is a simulated service condition,
   independent of synthesis and physical timing closure.
 
-The reducer writes `metrics.json` with all launch windows and `arms.csv`
+The standalone [reducer](reduce.py) writes `metrics.json` with all launch windows and `arms.csv`
 with one record per arm. The optional `--archives` argument expects
 `<directory>/<run suffix>/<case or pilot>.gz` for managed receipts under
 `ob4-stream-<run suffix>/artifacts/evidence`. Each [DDR archive](ddr.py)

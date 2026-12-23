@@ -1,10 +1,10 @@
 # Throughput, area and timing checks
 
-The [E7 experiment](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) joins an archived operator reference with an asynchronous indexer using SRAM-CIM in both scoring and selection. Only the native path runs on stock GPU hardware. The stage model charges every stop and uses an explicit local clock. The asynchronous speedup includes overlap and dedicated hardware. The comparison gives no timing credit for the location of a multiplier.
+The [E5 projection](../../experiments/level2-sm120/e5-projection/README.md) pairs direct [E4 Native measurements](../../experiments/level2-sm120/e4-operator/README.md) with an asynchronous indexer using SRAM-CIM in both scoring and selection. Only the native path runs on stock GPU hardware. The stage model charges every stop and uses an explicit local clock. The asynchronous speedup includes overlap and dedicated hardware. The comparison gives no timing credit for the location of a multiplier.
 
 ## Throughput ceiling
 
-The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E7](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
+The nominal projection assumes the indexer shares the RTX 5090 SM clock. [E5](../../experiments/level2-sm120/e07-design-space/README.md#scheduling-and-traffic-assumptions) uses one representative frequency from the native confirmation runs and keeps the calibrated memory delays in real time. Sustaining that frequency with both SRAM-CIM arrays active requires separate timing and power checks.
 
 ### Prepared sparse batch
 
@@ -42,6 +42,33 @@ provenance separately from the Native measurement. A marked interval
 beginning after only the first preparation can include the other requests'
 preparation. Neither that interval nor a steady throughput supplies the
 finite prepared Native time.
+
+### Calibration and scope
+
+Calibrate mapping plus attention and the adapter from independent B=1
+probes on the same GPU as the finite Native measurement. The core Native
+arm runs each request through indexing, mapping and attention on one
+stream. The dedicated Serial arm follows the same order. Their ratio
+includes differences in kernel implementation, layout and list handoff.
+Serial / Async holds the Andante configuration and workload fixed. It
+captures producer refill, overlap, resource contention and synchronization.
+For a separate competitiveness check take the lowest directly measured
+median over Native Serial, Pipeline, Barrier and Batched at each offset.
+The retired two-policy rule selected between Serial and Pipeline only.
+
+The model repeats a representative tile trace and consumer time across
+the batch. Five profiles through 512 Ki use the same eight-row score
+template for each offset of a shape. A.X, dots3 and all 1 Mi shapes use
+the archived continuous request-zero traces for each offset. Match the
+prepared operands and winners before reuse. The acquisition's legacy
+stop counters provide a regression check only. Equal winners alone do
+not imply equal stop timing. Request-specific stalls can differ.
+
+V7 preserves the 2,730 MHz assumption and 136 sector credits. Its
+[service accounting](grid-service.md) separates software orchestration,
+local issue, writer retirement and request release. V6 retains the old
+logical offers, single service clock and assumed 32 µs per request for
+historical reproduction. The old all-external cases are stress tests.
 
 ### Historical complete operator
 

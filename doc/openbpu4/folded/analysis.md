@@ -100,7 +100,7 @@ With one outstanding read, let L be the mean clocks from one K read offer to the
 
 The [L2 controller](../rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) can admit one request per clock and resolve a previous one on the same edge. A fill occupies the resolution slot. If a fill installs as an empty slot admits a new request, the Tag port reads the admitted set and defers the installation write. Count the read once at admission and the masked write when the port performs it. The 512 × 196-bit directory contributes 100,352 logical bits once per cluster, outside the two engines. The write tracker supports multiple outstanding ID stores.
 
-Use the [E12 interval](experiments.md#paired-replay) from configuration with resident inputs through final visibility and status. Charge recurring preparation and report one-time history generation separately. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
+Use the [E6 interval](experiments.md#paired-replay) from configuration with resident inputs through final visibility and status. Charge recurring preparation and report one-time history generation separately. Charge the slowest core's assigned tiles, issuer retries, skew, host submission, I-RAM preload, B responses, launch drain and relaunch. Count only observed overlap between independent requests.
 
 ## Physical comparison
 

@@ -58,7 +58,7 @@ loaded before overwriting any score with a retained ID. The write position
 cannot pass the read position. The next histogram starts above both
 candidate planes once compaction has consumed the raw scores.
 
-The oracle reuses the E12 CSA packed MXFP4 generator with index seed
+The oracle reuses the E6 CSA packed MXFP4 generator with index seed
 `0x56b362ed ^ (0x97531caf * j)` for request j. Bounded integer magnitudes and
 block scales give exactly representable K64 feedback values. Signed FP32
 weights exercise the ordered weighted-ReLU reduction. The checker verifies

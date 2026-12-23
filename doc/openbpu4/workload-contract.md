@@ -1,7 +1,7 @@
 # OpenBPU4 V2 attention build
 
 The [selected workloads](../workloads.md) define the arithmetic. The
-[E12 protocol](folded/experiments.md) distinguishes two-request diagnostics
+[E6 protocol](folded/experiments.md) distinguishes two-request diagnostics
 from independent request streams. Both arms use `ATTENTION_ONLY=1` with
 four physical warp contexts. The wider eight-warp configuration exercises
 the generic ISA in directed tests.
@@ -21,7 +21,7 @@ index heads. The attention head count is separate. The paired fixtures below use
 independent requests with R=4. No shortened list, supplied winner or
 precomputed physical address replaces charged work.
 
-| E12 case | H, bound, k | Main execution |
+| E6 case | H, bound, k | Main execution |
 | --- | --- | --- |
 | CSA 24 Ki | 64, floor(n/4), 512 | First 16 heads, or 32 for the cohort handoff. Two M8 batches share each gather |
 | CSA 88 Ki | 64, floor(n/4), 512 | All 64 heads in four cohorts. Retain the tiled selector, 128 KiB score stride and 32 MiB request arenas |
@@ -33,8 +33,8 @@ offers reference, exp8, map, overlap and combined schedules. The
 [dots3 build](../../openbpu4/kernels/dots3/assemble.sh)
 uses its own reference schedule.
 
-The [E12 stream drivers](../../experiments/level3-rtl/e12-kernel-performance/stream/)
-and [E14 board fixtures](../../experiments/level3-rtl/e14-fpga/stream/)
+The [E6 stream drivers](../../experiments/level3-rtl/e12-kernel-performance/stream/)
+and [E8 board fixtures](../../experiments/level3-rtl/e14-fpga/stream/)
 exercise seven prepared-input profiles. Each request keeps R=4 and
 all Indexer heads. Report the actual number of active Main heads separately.
 A partial-head replay covers only those outputs. The fixtures start after
@@ -194,7 +194,7 @@ instructions and the resulting execution time in both arms.
 - Preserve all 16 phase slots. The producer uses 0–2, 4–7 and 12. Main
   uses 8 for tile readiness, 9 and 10 for QK, 11 and 13 for packed
   operands, 3 and 15 for PV, and 14 for transfer bytes. In the
-  [split schedules](../../experiments/level3-rtl/e12-kernel-performance/README.md#experimental-csa-schedules)
+  [split schedules](../../experiments/level3-rtl/e12-kernel-performance/diagnostics.md#experimental-csa-schedules)
   warp 1 computes the second softmax and warp 0 issues PV0. Slot 8 flips
   three times per tile. Preserve startup polling on 12, old-parity
   observations, byte credits, commit snapshots and wake-before-response.

@@ -1,11 +1,11 @@
-# E4 · One CSA attention wave with concurrent index-key reads
+# Internal check · One CSA attention wave with concurrent index-key reads
 
 Replay FlashInfer attention with frozen seed-713 IDs while **another request**
 streams keys through 128 simulated producers. The optional client models the
 [direct-fill key ring](../../../../../doc/sm120/datapath.md#key-delivery)
 after query programming. It occupies no native warps, registers or CTA slots.
 It excludes score arithmetic, selection pauses, ID stores and request joins.
-See [E7](../../../e07-design-space/) for complete request projections.
+See [E5](../../../e5-projection/README.md) for complete request projections.
 
 ## Build and inputs
 
@@ -26,7 +26,7 @@ Otherwise it links the prefix launcher with the registered object. Both paths
 check the production PTX and CUBIN. Relinking can change the host executable
 hash. Keep a single sealed launcher throughout. [Replay](replay.py) pins the
 capture and timing manifest digests and checks the loader, library, timing
-helper and board. No live reference GPU or E7 archive is required.
+helper and board. No live reference GPU or projection archive is required.
 
 ```bash
 set -eo pipefail

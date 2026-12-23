@@ -1,5 +1,8 @@
 # Seven-profile v4 replay
 
+For the four-length study, use the [versioned E5 replay](../../e5-projection/README.md#replay-the-model).
+The commands below reproduce the 17-shape input set.
+
 [expanded.py](expanded.py) reproduces the original [five-profile sweep](../README.md#request-throughput)
 and adds two fixed-concurrency measurements at offsets 200000, 300000 and 400000.
 Both additions index one D128 MXFP4 key per visible token, including the current
@@ -12,13 +15,13 @@ row. They return 2,048 ordered IDs per row with no local window or pooling.
 
 ## Inputs
 
-Use the [E5 protocol](../../e05-operator/prefill/native/protocol.md) and
+Use the [E4 protocol](../../e05-operator/prefill/native/protocol.md) and
 [fixed-B auditor](../../e05-operator/prefill/native/extension.py). For each
 addition, retain the final audit containing the check, pilot and all three
 confirmations. Supply the six raw confirmation `run.json` files without changing
 their encoding. The driver checks each digest and device, verifies dispatch,
-recomputes both arms and the pipeline interval with the E5 evaluator, and
-compares the medians to the audit. Keep the full E5 archive, including raw
+recomputes both arms and the pipeline interval with the E4 evaluator, and
+compares the medians to the audit. Keep the full E4 archive, including raw
 ID arrays, for independent audit. The model needs no pilot timing, control
 workload timing or fitted adjustment for the second GPU.
 
@@ -48,7 +51,7 @@ fractions. The BF16 consumer performs four separate 32-head calls with layout
 copies included in the measured duration. The equivalent CTA grid preserves
 that aggregate duration and charges four logical KV passes. It approximates
 the wave boundaries and omits separate copy traffic. Report the all-external
-case alongside nominal performance. The pressure control uses the upper E5
+case alongside nominal performance. The pressure control uses the upper E4
 pipeline interval endpoint as its denominator.
 
 For every B=8 case the [contention study](../contention/) replays each pause
@@ -63,9 +66,9 @@ penalty for these consumers and no bound on the requested architecture.
 Run from the checkout root on the RTX 5080 host with Python 3.10+, Make
 and a C++17 compiler. Use a clean build directory for the host. Set `REF`
 to the original directory containing `services.json`, `scores.bin` and
-`schedule.csv`. Set `AX` and `DOTS` to the two E5 output directories, each
+`schedule.csv`. Set `AX` and `DOTS` to the two E4 output directories, each
 with a final `400000-audit.json` and `confirm/<offset>/<length>/<name>/run.json`.
-Set `H64` and `H32` to the [E4 scored pairs](../contention/README.md#reproduce).
+Set `H64` and `H32` to the [calibration scored pairs](../contention/README.md#reproduce).
 Set `RUN` to a new local result directory.
 
 ```bash
@@ -98,7 +101,7 @@ python3 -B "$e7/sram-cim/expanded.py" \
   native alignment error, projected rates in completed rows/s and speedups.
   Conversion appears only on the proposed path. `observed_sm_mhz` records
   telemetry while `sm_mhz` identifies the nominal model point.
-- `parameters.csv`, `service.csv` and `by-offset.csv` retain the E4 inputs,
+- `parameters.csv`, `service.csv` and `by-offset.csv` retain the calibration inputs,
   segmented schedules and paired contention comparisons for every B=8 shape.
   The segmented zero-penalty schedule must reproduce v4 before interpretation.
 - `medians.csv` reports all 17 shapes. It takes separate medians of rates

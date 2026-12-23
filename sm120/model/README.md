@@ -10,6 +10,13 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
+Use the [V7 scheduler](runtime/README.md#prepared-grid-v7) and
+[paired E5 protocol](../../experiments/level2-sm120/e5-projection/README.md#v7-replay)
+for the current comparison. Check the [service assumptions](../../doc/sm120/grid-service.md)
+before interpreting a predicted speedup.
+
+## Archived V6 replay
+
 The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)
 uses the frozen selector traces and fresh, matched B=1 service measurements. It directly schedules all score tiles from
 ready inputs, with zero preparation traffic. The [timing definition](../../doc/sm120/sram-cim-ppa.md#prepared-sparse-batch)
@@ -44,10 +51,15 @@ and conversion times from the older full-operator confirmations. The driver
 reports Serial and Async independently. Pair a measured Native duration only
 with the corresponding prepared-input case.
 
-Use the [finite batch](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
-for complete-operator timing. It selects continuous issue, models the
-whole interval through the final output and uses the archived finite
-Native graph as the comparator. The following throughput controls use v4.
+The [historical complete operator](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
+includes the preparation interval. Replay its archived Native graph and
+its own calibrated timing inputs together. The current [E5](../../experiments/level2-sm120/e5-projection/README.md)
+pairs prepared-input projections with [E4 measurements](../../experiments/level2-sm120/e4-operator/README.md).
+Use the measured single-stream request-serial time in the core ratios.
+Report the fastest of the four measured Native policies separately.
+Keep the original two-policy minimum with its own acquisition and retain
+the original single-request probes for the calibrated consumer.
+The following throughput controls use v4.
 
 The [selected comparison](../../experiments/level2-sm120/e07-design-space/README.md#selected-512-ki-comparison)
 runs nine nominal cases. The [full E7 study](../../experiments/level2-sm120/e07-design-space/README.md#request-throughput)

@@ -1,5 +1,7 @@
 # Run the release-forward experiment
 
+The E3 and E5 labels below identify external FlashGPU-Sim workloads. E4 refers to the historical calibration archive. See the [Andante ID map](../../../../archive-ids.md).
+
 Build the publication runtime and all three clock profiles through the repository entry on Linux. Set `BUILD` to a new directory and use the toolchain listed in the build guide. [Build prerequisites and archive identity](../../../../../tools/flashgpu-sim/rtx5090/#build-the-publication-runtime) · [RTX 5090 workload and clock protocol](../rtx5090-calibration/protocol.md)
 
 ```bash

@@ -4,13 +4,31 @@ The original five cached-prefill workloads share numerical and consumer rules ac
 
 [Andante-SM120](sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for the five shared workloads and two SM120 extensions. GLM and DeepSeek use Top-512. The other profiles use Top-2048.
 
-The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](openbpu4/folded/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 E12 protocol](openbpu4/folded/experiments.md) selects partial-head diagnostics and a separate full-head comparison. Its BF16 diagnostic reuses the dots3 numerical contract below. Only full-head runs can count completed rows.
+The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](openbpu4/folded/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 protocols](openbpu4/folded/experiments.md) distinguish the partial-head E6 and E7 workloads from full-head E8 runs. Its BF16 diagnostic reuses the dots3 numerical contract below. Only full-head runs can count completed rows.
 
 ## Cached prefill
 
-Each request appends C causal queries to its own resident prefix of `L − C` tokens. SM120 simulation uses C=1,024 at L=128, 256, 512 Ki and 1 Mi tokens. The [SM120 matrix](../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix) fixes B at 4, 8, 8 and 8 respectively. This is a fixed-concurrency comparison with no saturation claim. For OpenBPU4, C is the suffix length R in the RTL protocol. Keep its finite pair separate from the large-batch series. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. A separate saturation study requires a common active-request count at which all compared paths have reached their throughput plateau. Replenish completed requests. Each request owns its index and main KV history. Adjacent rows in the same request share that history up to their respective causal frontiers.
+Each request appends C causal queries to its own resident prefix of `L − C` tokens. Row `r` of the suffix, numbered from zero, sees `n = L − C + r + 1` tokens including itself. Each request owns its index and Main KV history. Adjacent rows share that history up to their respective causal frontiers.
 
-For each workload, measure one sparse-attention layer that computes fresh indices. Include recurring layout conversion, submission, index scoring, Top-K selection, publication, mapping, KV gathers and that layer's attention. Report one-time history preparation separately. Count each original query row once, when all its attention heads and any required log-sum-exp output are ready. At each context length and matched request count, speedup is the offloaded path's steady-state throughput in completed rows per second divided by the native path's throughput.
+[E4](../experiments/level2-sm120/e4-operator/README.md) and
+[E5](../experiments/level2-sm120/e5-projection/README.md) use C=1,024
+and B=4 at 128 Ki or B=8 at 256 Ki, 512 Ki and 1 Mi. B=1 is a separate
+control. OpenBPU4 uses C=4. Identify partial Main head sets explicitly.
+
+Use [Prepared-input Sparse Attention Batch Speedup](../experiments/README.md#prepared-input-sparse-attention-batch-speedup)
+on both platforms. Start with all queries and history ready, compute
+fresh indices and time through the final visible attention output and
+batch completion. Include recurring layout conversion, submission,
+scoring, Top-K selection, ID writeback, visibility, Mapping, KV Gather,
+Attention, synchronization, fill and drain. Exclude Preparation, cache
+updates and Output Projection. In the core comparison, Native uses the
+original units and Andante Serial uses dedicated indexing. Both finish
+indexing, mapping and attention for request 1 before starting request 2.
+Andante Async may overlap the next independent scan with the previous
+consumer. Compare Native / Serial, Serial / Async and Native / Async
+at matched work and batch size. Separately report the minimum eligible
+Native time divided by Async. Do not replenish the batch. The earlier fixed-concurrency series replenishes completed requests
+to estimate steady throughput separately.
 
 | Workload | Index Q/K and D128 heads | Selected unit and budget | Attention reads |
 | --- | --- | --- | --- |
@@ -22,14 +40,14 @@ For each workload, measure one sparse-attention layer that computes fresh indice
 
 ### Additional SM120 fixtures
 
-The [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and uses the common B for sustained throughput. The original two fixtures ran at B=8. The four-length sweep uses the same layer geometry throughout. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
+The earlier [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and uses the common B for sustained throughput. The original two fixtures ran at B=8. The four-length sweep uses the same layer geometry throughout. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
 
-| Workload | Original E5 length | Hidden width / Q rank | Main heads | Main KV and consumer |
+| Workload | Original extension length | Hidden width / Q rank | Main heads | Main KV and consumer |
 | --- | ---: | ---: | ---: | --- |
 | A.X-K2 | 256 Ki | 7,168 / 1,536 | 64 | FP8 latent records, one FlashInfer prefill call |
 | dots3-note-prev | 512 Ki | 5,120 / 1,024 | 128 | BF16 latent records, four SGLang passes of 32 heads with layout copies |
 
-The [A.X-K2 fixture](https://huggingface.co/skt/A.X-K2/blob/main/config.json) charges a fused Q and gate projection and uses the synthetic E5 rotary convention. The [dots3-note-prev fixture](https://huggingface.co/dots-studio/dots3-note-prev/blob/main/config.json) rescales Q and normalizes the rotary part of K. Its scope excludes sliding-window layers. Both use generated parameters and histories. Long synthetic contexts, including A.X-K2 beyond its default 256 Ki, test the operator and make no statement about supported checkpoint lengths. The fixtures support operator comparisons without establishing checkpoint equivalence.
+The historical preparation-inclusive [A.X-K2 fixture](https://huggingface.co/skt/A.X-K2/blob/main/config.json) charges a fused Q and gate projection and uses the synthetic E4 rotary convention. The [dots3-note-prev fixture](https://huggingface.co/dots-studio/dots3-note-prev/blob/main/config.json) rescales Q and normalizes the rotary part of K. Its scope excludes sliding-window layers. Both use generated parameters and histories. Long synthetic contexts, including A.X-K2 beyond its default 256 Ki, test the operator and make no statement about supported checkpoint lengths. The fixtures support operator comparisons without establishing checkpoint equivalence.
 
 ## Four-token groups
 

@@ -3,6 +3,7 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 OUT [csa24|csa24x32|csa88|dots3]"
     echo "       $0 OUT --stream {csa|token|fp8} INPUT"
+    echo "Set OB4_ONE=1 to validate a single-command stream bundle."
 }
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi
 here=$(cd "$(dirname "$0")" && pwd)

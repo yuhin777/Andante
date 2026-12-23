@@ -64,4 +64,4 @@ A request's total post-seed writes no longer determine selection time. A stop ca
 
 The exporter emits eight rows of k words, with a read and send per word. Hold the ID throughout output stalls and synthesize −1 beyond the valid count. Each blocked send adds one clock. The selector becomes locally idle after its last transfer. The SM still owes [store visibility and writer retirement](programming-model.md#output-and-completion). Reset inhibits array commands and invalidates pending results. Restart reinitializes counts and cutoffs. Accepted external traffic must still drain.
 
-Descending scores can avoid all post-seed writes. Nondecreasing scores, including all ties, admit every candidate. [E7](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) checks both cases, native score samples, slower group issue and scalar selection timing.
+Descending scores can avoid all post-seed writes. Nondecreasing scores, including all ties, admit every candidate. [E5](../../experiments/level2-sm120/e07-design-space/README.md#digital-sram-cim) checks both cases, native score samples, slower group issue and scalar selection timing.

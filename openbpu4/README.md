@@ -1,6 +1,6 @@
 # Andante on OpenBPU4
 
-Build Native and Andante from this directory tree. Run commands from the checkout root unless a component guide specifies a different working directory. The design and build inputs can travel together without the paper experiment tree.
+Build Baseline and Andante from this directory tree. Run commands from the checkout root unless a component guide specifies a different working directory. The design and build inputs can travel together without the paper experiment tree.
 
 | Task | Guide |
 | --- | --- |
@@ -50,7 +50,7 @@ See the [attention checks](test/README.md), [Folded contract](../doc/openbpu4/fo
 
 ## U250 host interface
 
-The [U250 build](fpga/u250/build.sh) produces Native and Andante by
+The [U250 build](fpga/u250/build.sh) produces Baseline and Andante by
 default. Both link one CU at 40 MHz to `DDR[0]`. The [FPGA guide](fpga/README.md)
 covers selection of one arm, placement, clock and platform checks,
 bitstream packaging and XRT launch. It separates the linked design from
