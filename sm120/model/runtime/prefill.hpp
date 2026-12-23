@@ -31,7 +31,7 @@ struct Event {
   double due;
   int slot;  // -1 reserves the full native device for one request's preparation.
   int generation;  // Request index for preparation, slot generation otherwise.
-  int count;  // Zero marks a scan completion. Positive counts retire native CTAs.
+  int count;  // -1 ends Q, zero ends K, positive counts retire native CTAs.
   bool operator>(const Event& other) const {
     return std::tie(due, slot, generation, count) >
            std::tie(other.due, other.slot, other.generation, other.count);
@@ -132,7 +132,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
                   >> consumer_spill >> pack >> preparation >> prepare_bytes >> producers
                   >> join_cycles));
   constexpr bool grid = std::is_same_v<Service, GridService>;
-  require((version == 7) == grid);
+  require((version == 7 || version == 8 || version == 9) == grid);
   const bool finite = version == 6 || grid;
   require((version == 4 || (finite && warm == 0)) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
@@ -147,7 +147,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
           pack == ntiles && producers == sms && join_cycles > 0);
   if constexpr (grid) {
     require(!preparation);
-    work.configure(in, ingress_cap, external_cap, sms);
+    work.configure(in, ingress_cap, external_cap, sms, version);
   }
   std::vector<Timeline> trace(batch);
   std::vector<Tile> tiles(ntiles);
@@ -205,9 +205,17 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       auto& s = slots[e.slot];
       require(s.request >= 0 && s.generation == e.generation);
       const auto& t = tiles[s.tile];
+      if constexpr (grid) {
+        if (e.count == -1) {
+          require(!s.published && scanning[s.producer]);
+          work.begin_keys(t, e, reads);
+          continue;
+        }
+      }
       if (e.count == 0) {
         require(!s.published && scanning[s.producer]);
-        reads -= t.ingress_bytes / t.body;
+        if constexpr (grid) reads -= work.key_rate(t);
+        else reads -= t.ingress_bytes / t.body;
         if (--active == 0) reads = 0;
         if constexpr (grid) work.publish(e, t.publication);
         publish.push({tw + t.publication, e.slot, s.generation, 0});
@@ -233,6 +241,11 @@ void run(std::istream& in, std::ostream& out, Service& work) {
           }
         }
       }
+    }
+    // An admitted tile can be launching or loading Q without a K offer.
+    // Remove accumulated floating residue as soon as the last K reader exits.
+    if constexpr (grid) {
+      if (active == work.pending + work.loading) reads = 0;
     }
     collect(publish, tw, events);
     for (const auto& e : events) {
@@ -304,8 +317,12 @@ void run(std::istream& in, std::ostream& out, Service& work) {
         if (cursor[r] == ntiles) requests.pop_front();
         scanning[sm] = true;
         const auto& t = tiles[s.tile];
-        work.push({t.body, id, s.generation, 0});
-        reads += t.ingress_bytes / t.body;
+        if constexpr (grid) {
+          work.begin(t, id, s.generation, reads);
+        } else {
+          work.push({t.body, id, s.generation, 0});
+          reads += t.ingress_bytes / t.body;
+        }
         ++active;
         ++admissions;
         high = std::max(high, ++live);
@@ -403,7 +420,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
 
 inline void run(std::istream& in, std::ostream& out) {
   in >> std::ws;
-  if (in.peek() == '7') {
+  if (in.peek() == '7' || in.peek() == '8' || in.peek() == '9') {
     GridService work;
     run(in, out, work);
   } else {

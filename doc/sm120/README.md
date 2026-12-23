@@ -76,6 +76,8 @@ Native and Andante Serial both finish the current request's indexing,
 mapping and attention before indexing another request. Only Andante
 Async overlaps independent requests in the core comparison. Report
 speedup against the fastest available Native policy separately.
+The [V8 contention study](contention.md) adds separate Q preloads, a source-count
+variant of max-min arbitration and a disjoint-SM validation protocol.
 The [full operator](../../experiments/level2-sm120/e07-design-space/sram-cim/finite_batch.py)
 includes preparation and has its own comparator. The
 [historical four-length matrix](../../experiments/level2-sm120/e07-design-space/sram-cim/expanded.md#full-matrix)

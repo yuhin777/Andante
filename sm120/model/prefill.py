@@ -155,13 +155,29 @@ class Grid:
 
     The caller supplies physical Main L2 bytes and scan *read* bytes per tile.
     External fractions in Delivery exclude the separately retired ID stores.
+    Nonzero query_bytes selects V8. The scan fraction then applies to K only.
+    The per_source switch weights aggregate L2 grants by active source counts.
+    private_ports gives each client its own links for an ideal overlap control.
+    extra_main_reads is a sensitivity in bytes per fully exposed Main grid.
+    Exposure starts with concurrent scan reads and can persist until grid exit.
     """
     id_bytes: int
     ack_cycles: int
     priority: int = 0
+    query_bytes: int = 0
+    per_source: bool = False
+    private_ports: bool = False
+    extra_main_reads: float = 0.
+    persist: bool = False
 
     def __post_init__(self) -> None:
-        if (any(type(v) is not int for v in vars(self).values())
+        if (any(type(v) is not int for v in (self.id_bytes, self.ack_cycles, self.priority, self.query_bytes))
+                or type(self.per_source) is not bool or self.query_bytes < 0 or self.query_bytes % 32
+                or type(self.private_ports) is not bool or type(self.persist) is not bool
+                or type(self.extra_main_reads) not in (int, float)
+                or not isfinite(self.extra_main_reads) or self.extra_main_reads < 0
+                or ((self.private_ports or self.priority) and self.extra_main_reads)
+                or ((self.per_source or self.private_ports or self.extra_main_reads) and not self.query_bytes)
                 or self.id_bytes <= 0 or self.id_bytes % 4 or self.ack_cycles < 1
                 or self.priority not in range(3)):
             raise ValueError("Invalid export or grid arbitration")
@@ -182,17 +198,24 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
     if grid and (not batch_barrier or delivery.prepare_us or consumer_scale != 1
                  or grid.id_bytes != profile.rows * profile.k * 4
                  or grid.ack_cycles != board.dram_cycles):
-        raise ValueError("V7 needs a prepared batch, exact ID export and an unscaled measured grid")
+        raise ValueError("Grid service needs a prepared batch, exact ID export and an unscaled measured grid")
     service_cycles = rest_us * mhz * consumer_scale
     if not grid:
         service_cycles /= service_waves(profile, board.sms)
-    version = 7 if grid else (6 if batch_barrier else 4)
+    version = (8 if grid.query_bytes else 7) if grid else (6 if batch_barrier else 4)
+    if grid and (grid.private_ports or grid.extra_main_reads):
+        version = 9  # Sensitivity record. Leave the V7 and V8 input streams intact.
     header = (version, board.sms, batch, ntiles, profile.rows, _parts(profile), int(overlap),
               warm, epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
               delivery.scan, delivery.gather, ntiles, delivery.prepare_us * mhz,
               delivery.prepare_bytes, board.sms, delivery.join_cycles)
     if grid:
         header += (grid.id_bytes, grid.ack_cycles, grid.priority)
+        if grid.query_bytes:
+            q = preload(grid.query_bytes // 32, board.dram_cycles, board.credits)
+            header += (board.launch, q, grid.query_bytes, int(grid.per_source))
+            if version == 9:
+                header += (int(grid.private_ports), grid.extra_main_reads, int(grid.persist))
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(engine), "prefill", *engine_args], input=data,
                           text=True, capture_output=True, timeout=120)
