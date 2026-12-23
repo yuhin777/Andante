@@ -15,6 +15,13 @@ Use the [V7 scheduler](runtime/README.md#prepared-grid-v7) and
 for the current comparison. Check the [service assumptions](../../doc/sm120/grid-service.md)
 before interpreting a predicted speedup.
 
+## Experimental shared heap
+
+The [opt-in heap model](heap.md) includes packed score evaluation, timed
+selection, single-buffer ordering and V10 request scheduling. Its entry
+points live in [heap.py](heap.py). Existing profiles and the default grid
+retain their original selection and publication policy.
+
 ## Archived V6 replay
 
 The [prepared sparse batch](../../experiments/level2-sm120/e07-design-space/sram-cim/prepared_batch.py)

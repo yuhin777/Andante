@@ -31,7 +31,8 @@ struct Event {
   double due;
   int slot;  // -1 reserves the full native device for one request's preparation.
   int generation;  // Request index for preparation, slot generation otherwise.
-  int count;  // -1 ends Q, zero ends K, positive counts retire native CTAs.
+  int count;  // -2 ends a clear wait, -1 ends Q, zero ends K, positive counts retire native CTAs.
+  double clear_due = 0;  // Wall-clock bound on a Q event carried by the virtual scan clock.
   bool operator>(const Event& other) const {
     return std::tie(due, slot, generation, count) >
            std::tie(other.due, other.slot, other.generation, other.count);
@@ -120,19 +121,22 @@ struct Timeline {
   double visible = 0, joined = 0, consume = 0, complete = 0;
 };
 
+inline bool grid_version(int version) { return version >= 7 && version <= 10; }
+
 // An experiment may supply another service policy. Admission, dependencies,
 // wall-clock events, the measurement window and the v4 record stay common.
 template <class Service>
-void run(std::istream& in, std::ostream& out, Service& work) {
-  int version, sms, batch, ntiles, rows, parts, overlap, warm, epochs;
+void run(std::istream& in, std::ostream& out, Service& work, int version) {
+  int sms, batch, ntiles, rows, parts, overlap, warm, epochs;
   int pack, producers, join_cycles;
   double consumer, ingress_cap, external_cap, spill, consumer_spill, preparation, prepare_bytes;
-  require(bool(in >> version >> sms >> batch >> ntiles >> rows >> parts >> overlap
+  require(bool(in >> sms >> batch >> ntiles >> rows >> parts >> overlap
                   >> warm >> epochs >> consumer >> ingress_cap >> external_cap >> spill
                   >> consumer_spill >> pack >> preparation >> prepare_bytes >> producers
                   >> join_cycles));
   constexpr bool grid = std::is_same_v<Service, GridService>;
-  require((version == 7 || version == 8 || version == 9) == grid);
+  require(grid_version(version) == grid);
+  if (version == 10) require(rows == 8 && ntiles == 128);
   const bool finite = version == 6 || grid;
   require((version == 4 || (finite && warm == 0)) && sms >= 1 && sms <= 256 && batch >= 1 && batch <= 64 &&
           ntiles >= 1 && ntiles <= 256 && (rows == 4 || rows == 8) &&
@@ -206,7 +210,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
       require(s.request >= 0 && s.generation == e.generation);
       const auto& t = tiles[s.tile];
       if constexpr (grid) {
-        if (e.count == -1) {
+        if (e.count < 0) {
           require(!s.published && scanning[s.producer]);
           work.begin_keys(t, e, reads);
           continue;
@@ -242,7 +246,7 @@ void run(std::istream& in, std::ostream& out, Service& work) {
         }
       }
     }
-    // An admitted tile can be launching or loading Q without a K offer.
+    // Launch, Q loading and waiting for heap clear have no K offer.
     // Remove accumulated floating residue as soon as the last K reader exits.
     if constexpr (grid) {
       if (active == work.pending + work.loading) reads = 0;
@@ -418,14 +422,25 @@ void run(std::istream& in, std::ostream& out, Service& work) {
   out << "}\n";
 }
 
+inline int read_version(std::istream& in) {
+  int version;
+  require(bool(in >> version));
+  return version;
+}
+
+template <class Service>
+void run(std::istream& in, std::ostream& out, Service& work) {
+  run(in, out, work, read_version(in));
+}
+
 inline void run(std::istream& in, std::ostream& out) {
-  in >> std::ws;
-  if (in.peek() == '7' || in.peek() == '8' || in.peek() == '9') {
+  const int version = read_version(in);
+  if (grid_version(version)) {
     GridService work;
-    run(in, out, work);
+    run(in, out, work, version);
   } else {
     CommonService work;
-    run(in, out, work);
+    run(in, out, work, version);
   }
 }
 
