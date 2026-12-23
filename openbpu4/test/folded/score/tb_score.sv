@@ -17,6 +17,8 @@ module tb_score (
   output logic [5:0] fault_head_o,
   output logic issue_o, live_o,
   output logic [6:0] addr,
+  output logic [3:0] q_rd,
+  output logic meta_rd,
   output logic partial_live, low_live, high_live, mf_live, add_live,
   output logic [7:0][15:0] partial,
   output logic [3:0] active,
@@ -26,6 +28,9 @@ module tb_score (
     .native_i(1'b0), .native_beat_i('0), .native_data_o(), .scan_i(1'b1), .*
   );
   assign addr = dut.issue_addr;
+  assign meta_rd = dut.meta_rd;
+  for (genvar s = 0; s < 4; s++)
+    assign q_rd[s] = dut.g_lane[s/2].unit.g_slice[s%2].slice.read_i;
   assign partial_live = dut.owner_q[7].live;
   assign active = dut.active;
   for (genvar i = 0; i < 8; i++)

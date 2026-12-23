@@ -43,7 +43,7 @@ flowchart TB
 
 Use the [two-core configuration](experiments.md#common-build) with two paired K16/K64 units per core. Keep eight-lane warps, SIMT FPU, TMEM, MMA commits, TMA and 16 local barriers. At `ENABLE_FOLD=1` and `DOT_P=2`, both native FP4 lanes use the [shared units](../../../openbpu4/rtl/folded/openbpu4_cim_k64.sv) inside the scorer. Other profiles retain the original native leaves. Native mode uses two independent rows of A, a common B, per-block scales and two C words. Keep the tag in the native dot array. A beat accepted at T returns both FP32 words at T+5.
 
-On group launch G, a final native beat may issue. The selector reserves the inputs from G+1 through the last rank slot D. The earliest live low S0 capture is at G+5, the last possible native return edge. Masked slots can delay the first live capture without changing the reservation. On D+1 a stalled native beat can issue even if that edge launches another group. Only native accepts allocate D credits and shift valid tags into the assembler. Scanning uses no phase slot. Native K16 and K32 traffic can overlap scoring. An older blocked native K64 command can delay later commands in the same issue queue.
+On group launch G, a final native beat may issue. The selector reserves the inputs from G+1 through the last rank slot D. The earliest live low S0 capture is at G+3. The native result at G+5 uses already registered operands. The first scan low result at G+8 supplies high S0 on that edge. Masked slots can delay the first live capture without changing the reservation. On D+1 a stalled native beat can issue even if that edge launches another group. Only native accepts allocate D credits and shift valid tags into the assembler. Scanning uses no phase slot. Native K16 and K32 traffic can overlap scoring. An older blocked native K64 command can delay later commands in the same issue queue.
 
 Extend the [router](../rtl_specs/top/openbpu4_cmd_router.md#router-types) for a nonblocking [two-row operation](supported_instructions.md#descriptor) through SMEM row 511. Share one [L2 request position](../rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup) between input reads and ID stores per core. Inputs drain before export. TMA, L1D and Indexer traffic share one arbiter, the 512 × 196-bit synchronous Tag SRAM, four data ways, 16 MSHRs, 16 write IDs and the DDR link. The arbiter selects one request before the Tag read. The controller saves its identity and resolves it no earlier than the following edge. A stalled lookup can delay either engine.
 
@@ -62,27 +62,27 @@ Each of the four 128 × 128-bit slices holds dimensions `32s..32s+31` of each re
 
 1. Allow **one outstanding 64 B read per core** from the indexer. Reserve the destination and hold the offer stable to grant. Keep tag zero and the line counter occupied through the final internal write, then reuse from the next edge. Require exactly one reply per accepted read during normal operation. On [abort](../rtl_specs/cache/openbpu4_l2_cache.md#launch-abort-and-drain) discard local reservations and allow L2 to drain external work without a core reply. Drain before restart.
 2. Fetch `G = ceil(max(V)/16)` blocks in order, each with 17 consecutive lines. Reserve slot `g mod 2` before the first read of group g. Each slot has a separate single-port 17 × 64 B memory. Commit a K line on receipt. A slot becomes readable the edge after line 16 commits. Fill one slot while the other serves the scorer. A pending fill may finish during selection.
-3. For key t within a block, read the low plane `t//2`, scale line 16 and high plane `8+t//2` at steps 0, 2 and 5. Each response arrives one clock later. Select half `t mod 2` of each value line and scale word t. Hold one 128-bit K word per slice. Capture high scales again with the high plane to avoid overwriting the previous key's scales too early.
-4. Release the slot on the last scheduled Q issue of key 15, even for a masked slot. The high Q reads still in flight use the retained K. At a key boundary the last issue at e consumes old K at e+1 and e+6. The next low and high halves load at e+2 and e+7. A released slot can be reserved at e+1. Prefetch never authorizes execution.
+3. For pair a, retain keys 2a and 2a+1 through two phases, one per row. Let B be its first Q issue for row zero. Request scale line 16 at B−2, low line a at B−1 and high line 8+a at B+4. Capture each response one clock later. The first pair has B=G+2. Later pairs fetch scales and low data during the final two issues of the previous row one. Keep the outgoing high scales until capturing high K at B+5.
+4. The final old issue at B−1 still uses the old scales. Its low and high S0 edges at B and B+5 consume the old K registers on the same edges as replacement. The Q read at B uses an independent SRAM port. No K slot performs a read and a write on one edge. Release the slot when the last high K is captured, even if masked. Refill can begin the next edge. Both phases finish with retained data. Prefetch never authorizes execution.
 
 Mask every absent row and every `16g+t >= V[r]` **before** checking numerical values or generating candidates. Reserve their scheduled time even if their reads and arithmetic are gated. Every fetched byte still needs a legal mapping. An entirely empty tile skips Q and K and exports padding.
 
 ## Digital SRAM-CIM FP4 Scorer
 
-Each [Scoring SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_d32.sv) owns one Q array, a retained K word and its D32 product and reduction logic. Two banks feed each [K64 lane](../../../openbpu4/rtl/folded/openbpu4_cim_k64.sv). In scan mode the low and high lanes cascade to sustain one D128 dot per issue clock. In native mode the same banks use the incoming MMA operands and the two lanes return independent FP32 results.
+Each [Scoring SRAM-CIM Bank](../../../openbpu4/rtl/folded/openbpu4_cim_d32.sv) owns one Q array, two retained K words and its D32 product and reduction logic. Two banks feed each [K64 lane](../../../openbpu4/rtl/folded/openbpu4_cim_k64.sv). In scan mode the low and high lanes cascade to sustain one D128 dot per issue clock. In native mode the same banks use the incoming MMA operands and the two lanes return independent FP32 results.
 
-Launch a 16-key group only when its K slot is complete, the previous group has drained, and the selector can dedicate its port and 16 free records per row to this group. Each key takes four setup edges and 2H dot issues. Start the next key immediately after the last issue. Arithmetic from the previous key keeps advancing during the loads. Carry the row, key ID, pair, live bit and faults with the data. Never infer the owner from the current issue counter.
+Launch a 16-key group only when its K slot is complete, the previous group has drained, and the selector can dedicate its port and 16 free records per row to this group. After two setup edges, a group issues 16 consecutive phases. Phase 2a+r scores row r against pair a in 2H dot issues. Begin the next phase immediately after the last issue while older arithmetic continues. Carry the row, key ID, pair, live bit and faults with the data. Never infer the owner from the current issue counter.
 
 ### One D128 issue
 
-Each [D32 slice](../../../openbpu4/rtl/folded/openbpu4_cim_d32.sv) places digital arithmetic beside a synchronous 128 × 128-bit single-port Q array. It selects the retained Q and K or the native operands before the same 32 E2M1 multipliers. The array reads a full word and requires no custom bitcell.
+Each [D32 slice](../../../openbpu4/rtl/folded/openbpu4_cim_d32.sv) places digital arithmetic beside a synchronous 128 × 128-bit single-port Q array. It selects the retained Q and K or the native operands before the same 32 E2M1 multipliers. A single read supplies two adjacent issues for the same head. Read on the first edge if either key is live. A causal prefix makes this equivalent to testing the even key, which can occupy the second slot. Each Q bank and the metadata bank therefore read `H × sum(ceil(V[r]/2))` words per tile. Each group reads 24 local K lines. L2 traffic is unchanged.
 
 | Sample edge | Action for one live issue |
 | --- | --- |
-| E | Read low Q and metadata. Delay the high address and scales by five clocks. |
+| E | On the first slot read low Q and metadata. On the second slot reuse them. Delay the high read enable and address by five clocks. |
 | E+1 | Low S0 captures eight signed sums of four products per bank, block activity, scale sums and C=+0. |
 | E+2 | S1 forms two D16 magnitudes and signs per bank. Select the largest active exponent in parallel. |
-| E+3 to E+5 | S2 aligns the four terms and C, S3 reduces them to 48 bits and S4 registers packed FP32. Read high Q at E+5. |
+| E+3 to E+5 | S2 aligns the four terms and C, S3 reduces them to 48 bits and S4 registers packed FP32. Read high Q at E+5 only for the first slot. |
 | E+6 | High S0 uses the registered low FP32 word as C. |
 | E+11 | High FP32 becomes available. Delay it nine clocks for the existing reducer. |
 | E+12 and E+20 | Check the delayed low exception bit and then the high result. Launch the weighted operation at E+20. |
@@ -93,18 +93,18 @@ Both lanes accept one operation per clock. The delayed high read avoids bufferin
 
 ### Eight heads per row
 
-Process eight consecutive heads of each row in a 16-edge batch. Issue the four odd heads across both rows, then the four matching even heads in the same order. For batch j, lane l and row r use the following offsets from the key's **first load**.
+Process eight heads of one row against both keys in a 16-edge batch. Visit the four odd heads first, then the matching even heads in the same order. Alternate the key order on adjacent lanes to hold the selected K across head boundaries. For batch j, lane l and key parity p use these offsets from the phase start.
 
 ```text
-j = 0..H/8−1      l = 0..3      r = 0..1
-p = 4*j + l       x = 2*l + r
-odd  head 2p+1    issue at 4 + 16*j + x
-even head 2p      issue at 4 + 16*j + 8 + x
+j = 0..H/8−1      l = 0..3      p = 0..1
+u = 4*j + l       x = 2*l + (p XOR (l mod 2))
+odd  head 2u+1    issue at 16*j + x
+even head 2u      issue at 16*j + 8 + x
 ```
 
-Apply ReLU after checking each live dot. Delay its signed weight to match. With the [eight-clock dependency spacing](analysis.md#one-key), the odd product is ready when the even dot reaches the same MUL/FMA pipeline. The separate ADD pipeline updates lane l while the next batch starts. Preserve binary32 round-to-nearest-even, subnormals and the [native per-lane order](../sparse-attention.md#bit-and-list-contract). Use +0 as the incoming sum on the first update of each lane for each key. Never clear the previous key's lanes at the next key load.
+Apply ReLU after checking each live dot. Shift the signed weight once per pair of issues, on offsets 1, 3, …, 19 from the first issue. The last register serves both operations at offsets 20 and 21. With the [eight-clock dependency spacing](analysis.md#one-phase), the odd product is ready when the even dot reaches the same MUL/FMA pipeline. The separate ADD pipeline updates lane l while the next batch starts. Preserve binary32 round-to-nearest-even, subnormals and the [native per-lane order](../sparse-attention.md#bit-and-list-contract). Use +0 as the incoming sum on the first update of each lane in each phase.
 
-Compute `(lane0+lane1)+(lane2+lane3)` in the ADD pipeline's unused slots. Keep the four running lanes and two partial tree sums per row in registers, 48 bytes across both rows. Stream weights from the Q metadata array. This lets the next key update its lanes while the old tree finishes. Normalize signed zeros before ranking. No mid-group stall is permitted. A masked slot completes locally without a candidate. The selector must accept each live rank on its scheduled edge, including both consecutive row slots. A fatal error cancels local valids and enters [failed drain](supported_instructions.md#faults-and-restart).
+Compute `(lane0+lane1)+(lane2+lane3)` in unused ADD slots. Use the registered ADD output as the right sibling. Save both sums in retired lanes 0 and 2, keeping 32 bytes across both key parities. Read the old lane 0 on the edge that installs its replacement. The first lane update of a phase always takes +0. Return even then odd key for the same row, in ascending ID order within each row. Normalize signed zeros before ranking. No mid-group stall is permitted. A masked slot completes locally without a candidate. The selector accepts each live rank on its scheduled edge, including consecutive appends to one row. A fatal error cancels local valids and enters [failed drain](supported_instructions.md#faults-and-restart).
 
 ## Digital SRAM-CIM Top-K Selector
 

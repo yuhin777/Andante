@@ -37,42 +37,57 @@ module openbpu4_fold_score (
   endfunction
 
   wire clear = !rst_n || clear_i;
-  logic running_q;
-  logic [7:0] step_q;
-  logic [3:0] key_q;
-  logic [31:0] key_scale_q;
-  wire [6:0] slot = step_q[6:0] - 7'd4;
+  logic prime_q, running_q;
+  logic [6:0] slot;
+  // A phase scores one row against a pair of adjacent keys. Keep the
+  // pair through both rows. Reverse every other two-slot visit so the
+  // key selection holds across head boundaries (0,1,1,0).
+  logic [3:0] phase_q;
+  logic [1:0][31:0] key_scale_q;
   wire [5:0] head = {slot[6:4],slot[2:1],~slot[3]};
-  wire [6:0] issue_addr = {slot[0],head};
-  wire last_issue = issue_o && step_q == (h64_i ? 8'd131 : 8'd67);
-  assign key_rd_o = start_i || (running_q &&
-                    (step_q == 8'd0 || step_q == 8'd2 || step_q == 8'd5));
-  assign key_line_o = start_i ? 5'd0 : step_q == 8'd2 ? 5'd16 :
-                      {1'b0,step_q[0],key_q[3:1]};
-  assign issue_o = running_q && step_q >= 8'd4;
-  assign live_o = issue_o && live(key_q,slot[0]);
-  assign release_o = last_issue && (&key_q);
+  wire [6:0] issue_addr = {phase_q[0],head};
+  wire [3:0] even_key = {phase_q[3:1],1'b0};
+  wire [3:0] issue_key = {phase_q[3:1],slot[0] ^ slot[1]};
+  // At the end of row 1, prefetch scales and low K for the next
+  // pair. Capture low K at slot 0, high K at slot 5, on the last S0
+  // edge using each old value. The first pair needs two setup edges.
+  wire end_phase = issue_o && slot == (h64_i ? 7'd127 : 7'd63);
+  wire next_pair = running_q && phase_q[0] && !(&phase_q);
+  wire [2:0] incoming = prime_q ? 3'd0 : phase_q[3:1] + 3'd1;
+  wire scale_rd = start_i || (next_pair && slot == (h64_i ? 7'd126 : 7'd62));
+  wire low_rd = prime_q || (next_pair && end_phase);
+  wire pair_phase = running_q && !phase_q[0];
+  wire high_rd = pair_phase && slot == 7'd4;
+  wire capture_low = pair_phase && slot == 7'd0;
+  wire capture_high = pair_phase && slot == 7'd5;
+  assign key_rd_o = scale_rd || low_rd || high_rd;
+  assign key_line_o = scale_rd ? 5'd16 : low_rd ? {2'b00,incoming} :
+                      {2'b01,phase_q[3:1]};
+  assign issue_o = running_q;
+  assign live_o = issue_o && live(issue_key,phase_q[0]);
+  // The last high return no longer needs the slot after this edge.
+  assign release_o = capture_high && (&phase_q[3:1]);
 
-  // Retain each half-plane once, on its return edge. A final issue at
-  // E consumes old K at E+1 and E+6. Load the next halves one edge
-  // later in each lane, so no second retained K or read port is needed.
-  wire [255:0] key_pair = key_q[0] ? key_data_i[511:256] : key_data_i[255:0];
-  wire key_return = running_q && !start_i && !clear;
+  // At an odd tail, the even key may occupy the second slot. The
+  // first edge still reads Q for it, even if the first dot is masked.
+  wire meta_rd = issue_o && !slot[0] && live(even_key,phase_q[0]);
+  logic [4:0] high_rd_q;
   always_ff @(posedge clk) begin
     if (clear) begin
+      prime_q <= 1'b0;
       running_q <= 1'b0;
-      step_q <= '0;
-      key_q <= '0;
-    end else if (start_i) begin
-      running_q <= 1'b1;
-      step_q <= 8'd1;
-      key_q <= '0;
-    end else if (running_q) begin
-      if (step_q == 8'd3) key_scale_q <= key_data_i[32*key_q+:32];
-      step_q <= last_issue ? 8'd0 : step_q + 8'd1;
-      if (last_issue) begin
-        key_q <= key_q + 4'd1;
-        running_q <= !release_o;
+      slot <= '0;
+      phase_q <= '0;
+    end else begin
+      prime_q <= start_i;
+      if (prime_q) running_q <= 1'b1;
+      if (low_rd) key_scale_q <= key_data_i[64*incoming+:64];
+      if (running_q) begin
+        slot <= end_phase ? 7'd0 : slot + 7'd1;
+        if (end_phase) begin
+          phase_q <= phase_q + 4'd1;
+          running_q <= !(&phase_q);
+        end
       end
     end
   end
@@ -81,26 +96,39 @@ module openbpu4_fold_score (
   // reset. Metadata writes address one half of a single logical word.
   localparam int LO = 11, HI = 19, F = 8, MF = HI+F;
   owner_t [MF:0] owner_q;
-  wire owner_t issue_owner = {issue_o,live_o,key_q,slot[0],head};
+  wire owner_t issue_owner = {issue_o,live_o,issue_key,phase_q[0],head};
   logic [63:0] metadata [0:127];
   logic [63:0] meta_q;
   logic [31:0] ks_q;
-  logic [HI:1][31:0] weight_q;
+  // Metadata arrives one edge after the first issue. Shift once per
+  // pair on edges 1,3,...,19. Both consumers see the word at 20 and 21.
+  localparam int WEIGHTS = (HI+1)/2;
+  logic [WEIGHTS-1:0][31:0] weight_q;
+  logic weight_tick_q;
   logic [4:0][15:0] high_qs_q;
-  logic [15:0] high_ks_q;
+  logic [1:0][15:0] high_ks_q;
   logic [3:0] bad_scale;
   always_ff @(posedge clk) begin
-    if (clear) owner_q <= '0;
-    else owner_q <= {owner_q[MF-1:0],issue_owner};
+    if (clear) begin
+      owner_q <= '0;
+      high_rd_q <= '0;
+    end else begin
+      owner_q <= {owner_q[MF-1:0],issue_owner};
+      high_rd_q <= {high_rd_q[3:0],meta_rd};
+    end
     if (scale_wr_i) metadata[q_addr_i][31:0] <= q_data_i[31:0];
     else if (weight_wr_i) metadata[q_addr_i][63:32] <= q_data_i[31:0];
-    else if (live_o) begin
-      meta_q <= metadata[issue_addr];
-      ks_q <= key_scale_q;
-    end
+    else if (meta_rd) meta_q <= metadata[issue_addr];
+    if (live_o) ks_q <= key_scale_q[issue_key[0]];
     high_qs_q <= {high_qs_q[3:0],meta_q[31:16]};
-    if (key_return && step_q == 8'd6) high_ks_q <= key_scale_q[31:16];
-    weight_q <= {weight_q[HI-1:1],meta_q[63:32]};
+    // The old high K remains in use through slot 5 of the next pair.
+    if (capture_high)
+      high_ks_q <= {key_scale_q[1][31:16],key_scale_q[0][31:16]};
+    if (clear) weight_tick_q <= 1'b0;
+    else if (start_i) weight_tick_q <= 1'b1;
+    else if (scan_i) weight_tick_q <= !weight_tick_q;
+    if (scan_i && weight_tick_q)
+      weight_q <= {weight_q[WEIGHTS-2:0],meta_q[63:32]};
   end
   for (genvar s = 0; s < 4; s++)
     assign bad_scale[s] = (&meta_q[8*s+:8]) || (&ks_q[8*s+:8]);
@@ -112,19 +140,21 @@ module openbpu4_fold_score (
   wire [1:0][1:0] activity;
   for (genvar p = 0; p < 2; p++) begin : g_lane
     localparam bit HIGH = p == 1;
-    wire owner_t rd = HIGH ? owner_q[4] : issue_owner;
-    wire capture = HIGH ? owner_q[5].live : owner_q[0].live;
+    wire rd = HIGH ? high_rd_q[4] : meta_rd;
+    wire [6:0] addr = HIGH ? {owner_q[4].row,owner_q[4].head} : issue_addr;
+    wire owner_t capture = HIGH ? owner_q[5] : owner_q[0];
     wire [31:0] scan_c = HIGH ? native_data_o[0] : 32'd0;
     openbpu4_cim_k64 unit (
-      .clk, .native_i, .scan_i, .live_i(capture),
+      .clk, .native_i, .scan_i, .live_i(capture.live),
       .a_i(native_beat_i.a[p]), .b_i(native_beat_i.b),
       .sa_i(native_beat_i.sa[p]), .sb_i(native_beat_i.sb),
       .c_i(scan_i ? scan_c : native_beat_i.c[p]),
       .qs_i(HIGH ? high_qs_q[4] : meta_q[15:0]),
-      .ks_i(HIGH ? high_ks_q : ks_q[15:0]),
+      .ks_i(HIGH ? high_ks_q[capture.key[0]] : ks_q[15:0]),
       .q_wr_i(q_wr_i && q_slice_i[1] == HIGH), .q_slice_i(q_slice_i[0]),
-      .q_addr_i, .q_data_i, .q_rd_i(rd.live), .read_addr_i({rd.row,rd.head}),
-      .load_key_i(key_return && step_q == (HIGH ? 8'd6 : 8'd1)), .key_i(key_pair),
+      .q_addr_i, .q_data_i, .q_rd_i(rd), .read_addr_i(addr),
+      .load_key_i(HIGH ? capture_high : capture_low),
+      .key_i(key_data_i[255:0]), .key_odd_i(key_data_i[511:256]), .key_sel_i(capture.key[0]),
       .dot_o(native_data_o[p]), .partial_o(terms[p]), .active_o(activity[p])
     );
   end
@@ -151,60 +181,60 @@ module openbpu4_fold_score (
     .clk, .reset(clear), .enable(1'b1), .mask(hi.live),
     .op_type(hi.head[0] ? VX_gpu_pkg::INST_FPU_MUL : VX_gpu_pkg::INST_FPU_MADD),
     .fmt(2'b00), .frm(VX_gpu_pkg::INST_FRM_RNE),
-    .dataa(high_dot[31] ? 32'd0 : high_dot), .datab(weight_q[HI]),
+    .dataa(high_dot[31] ? 32'd0 : high_dot), .datab(weight_q[WEIGHTS-1]),
     .datac(hi.head[0] ? 32'd0 : mf_q), .result(mf_result), .fflags()
   );
   always_ff @(posedge clk) mf_q <= mf_result;
 
-  // Launch the four partial tree sums 16..19 clocks after the first
-  // lane ADD of the last batch, then the two finals at +28 and +29.
-  // The tree drains before the next key needs this marker.
+  // From the first lane ADD of the final batch, form sibling pairs
+  // at +10,+11,+14,+15 using the registered returning lane 1 or 3.
+  // Pair sums replace lanes 0 and 2. At +24,+25 TOTAL reads the old
+  // lane 0 on the same edge as its replacement by the next phase.
+  // Each stream owns one key parity. Return even then odd for this row.
   typedef enum logic [1:0] {LANE, PAIR01, PAIR23, TOTAL} op_t;
   typedef struct packed {
     owner_t owner;
     op_t op;
   } add_tag_t;
-  logic [28:0] tree_q;
-  logic [3:0] tree_key_q;
+  logic [24:0] tree_q;
+  logic [3:0] tree_phase_q;
   wire lane_issue = mf.valid && !mf.head[0];
-  wire first_last = lane_issue && !mf.row && mf.head == (h64_i ? 6'd56 : 6'd24);
-  wire pair_issue = |tree_q[18:15];
-  wire final_issue = |tree_q[28:27];
-  wire tree_row = tree_q[16] || tree_q[18] || tree_q[28];
+  wire first_last = lane_issue && !mf.key[0] && mf.head == (h64_i ? 6'd56 : 6'd24);
+  wire pair23 = |tree_q[14:13];
+  wire pair_issue = pair23 || (|tree_q[10:9]);
+  wire final_issue = |tree_q[24:23];
+  wire tree_odd = tree_q[9] || tree_q[13] || tree_q[24];
+  wire [3:0] tree_key = {tree_phase_q[3:1],tree_odd};
+  wire tree_row = tree_phase_q[0];
   always_ff @(posedge clk) begin
     if (clear) tree_q <= '0;
-    else tree_q <= {tree_q[27:0],first_last};
-    if (first_last) tree_key_q <= mf.key;
+    else tree_q <= {tree_q[23:0],first_last};
+    if (first_last) tree_phase_q <= {mf.key[3:1],mf.row};
   end
 
   add_tag_t add_tag;
   add_tag_t [F-1:0] add_tag_q;
   wire add_tag_t wb = add_tag_q[F-1];
   logic [1:0][3:0][31:0] lanes_q;
-  logic [1:0][1:0][31:0] sums_q;
   logic [31:0] lhs, rhs, add_result, add_q;
   always_comb begin
     add_tag.owner = mf;
     add_tag.owner.valid = lane_issue;
     add_tag.owner.live = lane_issue && mf.live;
     add_tag.op = LANE;
-    lhs = mf.head[5:3] == 0 ? 32'd0 : lanes_q[mf.row][mf.head[2:1]];
+    lhs = mf.head[5:3] == 0 ? 32'd0 : lanes_q[mf.key[0]][mf.head[2:1]];
     rhs = mf_q;
     if (pair_issue || final_issue) begin
-      add_tag.owner = {1'b1,live(tree_key_q,tree_row),tree_key_q,tree_row,
+      add_tag.owner = {1'b1,live(tree_key,tree_row),tree_key,tree_row,
                        h64_i ? 6'd63 : 6'd31};
       if (final_issue) begin
         add_tag.op = TOTAL;
-        lhs = sums_q[tree_row][0];
-        rhs = sums_q[tree_row][1];
-      end else if (|tree_q[18:17]) begin
-        add_tag.op = PAIR23;
-        lhs = lanes_q[tree_row][2];
-        rhs = lanes_q[tree_row][3];
+        lhs = lanes_q[tree_odd][0];
+        rhs = lanes_q[tree_odd][2];
       end else begin
-        add_tag.op = PAIR01;
-        lhs = lanes_q[tree_row][0];
-        rhs = lanes_q[tree_row][1];
+        add_tag.op = pair23 ? PAIR23 : PAIR01;
+        lhs = lanes_q[tree_odd][{pair23,1'b0}];
+        rhs = add_q;
       end
     end
   end
@@ -223,18 +253,13 @@ module openbpu4_fold_score (
     .fmt(2'b00), .frm(VX_gpu_pkg::INST_FRM_RNE),
     .dataa(lhs), .datab(rhs), .datac(32'd0), .result(add_result), .fflags()
   );
+  wire [1:0] wb_lane = wb.op == LANE ? wb.owner.head[2:1] : {wb.op == PAIR23,1'b0};
   always_ff @(posedge clk) begin
     if (clear) add_tag_q <= '0;
     else add_tag_q <= {add_tag_q[F-2:0],add_tag};
     add_q <= add_result;
-    if (wb.owner.live) begin
-      case (wb.op)
-        LANE: lanes_q[wb.owner.row][wb.owner.head[2:1]] <= add_q;
-        PAIR01: sums_q[wb.owner.row][0] <= add_q;
-        PAIR23: sums_q[wb.owner.row][1] <= add_q;
-        default: ;
-      endcase
-    end
+    if (wb.owner.live && wb.op != TOTAL)
+      lanes_q[wb.owner.key[0]][wb_lane] <= add_q;
   end
 
   // Report the oldest failing live operation, before any abort gate.
@@ -282,7 +307,11 @@ module openbpu4_fold_score (
     end else begin
       assert (!(native_i && scan_i));
       assert (!active_q || scan_i);
-      assert (!(q_wr_i && owner_q[4].live));
+      assert (!(q_wr_i && high_rd_q[4]));
+      if (live_o && slot[0])
+        assert (high_rd_q[0] && {owner_q[0].row,owner_q[0].head} == issue_addr);
+      if (issue_o) assert (weight_tick_q == slot[0]);
+      if (issue_o && !slot[0]) assert (!live_o || meta_rd);
       assert ($onehot0({q_wr_i,scale_wr_i,weight_wr_i,issue_o}));
       assert ($onehot0({lane_issue,pair_issue,final_issue}));
       if (start_i) begin
@@ -290,7 +319,18 @@ module openbpu4_fold_score (
         active_q <= 1'b1;
         age_q <= 12'd1;
       end else if (active_q) age_q <= age_q + 12'd1;
-      if (release_o) assert (age_q == (h64_i ? 12'd2111 : 12'd1087));
+      if (release_o) assert (age_q == (h64_i ? 12'd1799 : 12'd903));
+      assert ($onehot0({scale_rd,low_rd,high_rd}));
+      if ((capture_low || capture_high) && |phase_q[3:1]) begin
+        assert (capture_low ? owner_q[0].valid : owner_q[5].valid);
+        assert (capture_low ? owner_q[0].row : owner_q[5].row);
+        assert ((capture_low ? owner_q[0].key : owner_q[5].key) == even_key - 4'd2);
+      end
+      if (pair_issue) begin
+        assert (wb.owner.valid && wb.op == LANE && wb.owner.live == add_tag.owner.live);
+        assert (wb.owner.row == tree_row && wb.owner.key == tree_key);
+        assert (wb.owner.head[2:0] == {pair23,2'b10});
+      end
       if (hi.valid && !hi.head[0]) begin
         assert (mf.valid && mf.head == hi.head + 6'd1 && mf.key == hi.key &&
                 mf.row == hi.row && mf.live == hi.live);
@@ -298,7 +338,7 @@ module openbpu4_fold_score (
       if (first_last) assert (!(|tree_q));
       if (rank_slot) assert (active_q && wb.owner.live == live(wb.owner.key,wb.owner.row));
       if (done_o) begin
-        assert (age_q == (h64_i ? 12'd2169 : 12'd1145));
+        assert (age_q == (h64_i ? 12'd2103 : 12'd1079));
         active_q <= 1'b0;
       end
     end

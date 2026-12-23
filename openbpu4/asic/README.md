@@ -1,5 +1,8 @@
 # OpenBPU4 ASIC screens
 
+Use [cluster replay](../../experiments/level3-rtl/e13-ppa/replay/cluster/README.md) for the two-core ASIC comparison.
+This reference describes the individual engineering steps.
+
 Run the staging commands at the repository root with Python 3.10 or newer.
 Each job uses a new absolute directory outside the source tree. Keep generated
 sources, device models, activity, logs and reports in the local run archive.
@@ -115,6 +118,33 @@ staged inputs together. Mapping uses Yosys/slang, the full hierarchy,
 with a branch limit of eight. Each pass verifies byte-exact source recovery.
 Both buffer populations contribute area. For a matched unbuffered control
 supply `--raw` at staging.
+
+### Size the paired K selector
+
+For the standalone `score andante` target, add `--tune-keys` to the
+[staging command](flow.py). Run `flow.py run` in the new job. The option
+requires both default buffer passes. The [selector pass](key_select.py)
+uses two inverters in place of two non-inverting stages on private K
+control branches. Each internal tap must feed only its listed children.
+The high K load driver also feeds the scale registers and uses a larger
+NOR3. The RTL, clock constraint and number of registers stay unchanged.
+
+Keep `work/buffered.v` and `reports/key_select.json` with the timing and
+power evidence. The latter records each changed cell and both netlist
+digests. The buffer area includes all added distribution stages, including
+inverters. Compare total lane energy across maps since power reports
+classify inverters as logic. Check transition, capacitance, pulse and
+timing reports after sizing. The standalone option has no effect on
+cluster mapping or the FPGA build.
+
+### Produce the final cluster netlists
+
+Use the same buffered map and closure procedure below on each arm. After
+closure follow the [paired cluster recipe](frozen/README.md) for both
+designs. It keeps the original Native graph unchanged and sizes the paired
+selector on the shared scorer. Both clusters use the same continuously
+running clock. Use the same netlist for timing, area and event replay.
+No dedicated clock-gating cells are inserted.
 
 ### Complete a buffered cluster screen
 

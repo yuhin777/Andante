@@ -175,8 +175,11 @@ def source_head(root):
         return None
 
 
-def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=None, root=ROOT):
+def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=None, root=ROOT, *,
+          tune_keys=False):
     release = profile(target, arm)
+    if tune_keys and (target != "score" or not buffered):
+        raise ValueError("K selection tuning requires a buffered score map")
     if release["banks"] and prices is None:
         raise ValueError("Run memory.py first and supply --banks")
     if period <= 0:
@@ -230,6 +233,9 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
     release.update(arm=arm, target=target, case=case, period_ps=period, buffered=buffered,
                    sources=sources, overlays=changed, filelist_sha256=digest(manifest),
                    head=source_head(root))
+    if tune_keys:
+        release["tune_keys"] = True
+        shutil.copyfile(HERE / "key_select.py", dest / "key_select.py")
     save(dest / "build.json", release)
     (dest / "map.ys").write_text(mapping(release))
     (dest / "files.f").write_text("+incdir+bound\n"+"\n".join(sources)+"\n")
@@ -311,6 +317,9 @@ def synthesize(d):
     if d["buffered"]:
         netlist.rename(WORK / "raw.v")
         repair(stats, tech, summary)
+        if d.get("tune_keys"):
+            from key_select import tune
+            tune(WORK, OUT, summary, tech["area_um2"])
     summary["combined_um2"] = summary["logic"]["area_um2"] + summary["bank_um2"] + summary["buffers_um2"]
     summary["netlist_sha256"] = digest(netlist)
     summary["inputs_sha256"] = digest(Path("inputs.json"))
@@ -336,6 +345,8 @@ def ddr_coverage(path):
 
 def analyze(d, args):
     summary = json.loads((OUT / "summary.json").read_text())
+    if d.get("tune_keys") and summary.get("key_select_sha256") != digest(OUT / "key_select.json"):
+        raise ValueError("Mismatched K selection report")
     if summary["inputs_sha256"] != digest(Path("inputs.json")):
         raise ValueError("Mismatched map and build")
     for name, expected in {**summary["views"], "work/netlist.v": summary["netlist_sha256"]}.items():
@@ -389,6 +400,7 @@ def main():
     a.add_argument("--banks", type=Path, help="Priced banks.json from memory.py")
     a.add_argument("--case", choices=("low", "nominal", "high"), default="nominal")
     a.add_argument("--period-ps", type=int, default=3333)
+    a.add_argument("--tune-keys", action="store_true", help="Size paired K select trees in score")
     a.add_argument("--raw", action="store_true", help="Omit both charged buffer passes")
     for name in ("verify", "map", "sta", "run", "physical"):
         cmd.add_parser(name)
@@ -404,7 +416,7 @@ def main():
     args = p.parse_args()
     if args.command == "stage":
         stage(args.dest.resolve(), args.target, args.arm, args.fpu, args.banks, args.case,
-              args.period_ps, not args.raw, args.fpu_sha256)
+              args.period_ps, not args.raw, args.fpu_sha256, tune_keys=args.tune_keys)
         return
     d = verify()
     if args.command == "verify":

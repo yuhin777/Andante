@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 case ${1:-all} in
-    bank|select|engine|service|all) ;;
-    *) echo "usage: $0 [bank|select|engine|service|all]" >&2; exit 2 ;;
+    bank|select|fetch|engine|service|all) ;;
+    *) echo "usage: $0 [bank|select|fetch|engine|service|all]" >&2; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../../.."
@@ -25,7 +25,12 @@ if [[ ${1:-all} == select || ${1:-all} == all ]]; then
         "${selector[@]}" "$here/select.cpp"
     "$OB4_BUILD/select/Vopenbpu4_fold_select"
 fi
-if [[ ${1:-all} != select && ${1:-all} != bank ]]; then
+if [[ ${1:-all} == fetch || ${1:-all} == all ]]; then
+    verilator "${common[@]}" --top-module openbpu4_fold_fetch --Mdir "$OB4_BUILD/fetch" \
+        openbpu4/rtl/core/openbpu4_pkg.sv "$rtl/openbpu4_fold_fetch.sv" "$here/fetch.cpp"
+    "$OB4_BUILD/fetch/Vopenbpu4_fold_fetch"
+fi
+if [[ ${1:-all} == engine || ${1:-all} == service || ${1:-all} == all ]]; then
     openbpu4/tools/prepare-fpu.sh --if-needed
     verilator "${common[@]}" --top-module tb_fold_engine --Mdir "$OB4_BUILD/engine" \
         "$OB4_BUILD/VortexFPU.sv" openbpu4/rtl/core/openbpu4_pkg.sv \

@@ -8,14 +8,17 @@ import sys
 sys.path.insert(0, "openbpu4/test/kernel")
 from kernel_contract import scan, MAIN
 
-def audit(root, requests, index):
+def audit(root, requests, index, serial=False):
     records = {}
     labels = string.ascii_uppercase[:requests]
     need = ["native"+c for c in labels]
     if index:
         need.extend("scan"+c for c in labels)
     else:
-        need.extend(["scanA", "attend"+labels[-1]])
+        if serial:
+            need.extend(kind+c for c in labels for kind in ("scan", "attend"))
+        else:
+            need.extend(["scanA", "attend"+labels[-1]])
         need.extend("mixed"+c for c in labels[:-1])
     main = None if index else (root / "nativeA/main.bin").read_bytes()
     for name in need:
@@ -30,4 +33,4 @@ def audit(root, requests, index):
                           if main else None), indent=2, sort_keys=True))
 
 if __name__ == "__main__":
-    audit(Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "index")
+    audit(Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "index", sys.argv[3] == "triple")

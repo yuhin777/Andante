@@ -5,7 +5,7 @@
 struct Expected {
     int line = -1, address = -1;
     int key = -1, row = -1;
-    bool live = false, partial = false, lo = false, hi = false;
+    bool read = false, live = false, partial = false, lo = false, hi = false;
     bool mf = false, add = false, rank = false;
     int sums[8] = {};
     unsigned active = 0;
@@ -17,8 +17,8 @@ struct Group {
     int group = 0;
     int bounds[2] = {16,16};
     Vector q[2][64], k[16];
-    int interval() const { return 4 + 2*heads; }
-    int length() const { return 16*interval() + 58; }
+    int interval() const { return 2*heads; }
+    int length() const { return 16*interval() + 56; }
     void fill(std::mt19937 &rng) {
         for (auto &row : q) for (auto &v : row) v.randomize(rng);
         for (auto &v : k) v.randomize(rng);
@@ -26,22 +26,31 @@ struct Group {
     std::vector<Expected> oracle() const {
         std::vector<Expected> events(length());
         for (int t = 0; t < 16; ++t) {
-            int base = t*interval();
-            events[base].line = t/2;
-            events[base+5].line = 8+t/2;
-            events[base+2].line = 16;
             for (int r = 0; r < 2; ++r) {
+                // One half-plane line holds two keys. The second row uses
+                // both retained halves and the same two scale words.
+                int base = (2*(t/2) + r)*interval();
+                if (!(t & 1) && r == 0) {
+                    events[base].line = 16;
+                    events[base+1].line = t/2;
+                    events[base+6].line = 8+t/2;
+                }
                 bool live = group*16 + t < bounds[r];
                 float lanes[4] = {};
                 for (int h = 0; h < heads; h += 2) {
                     int lane = h/2%4;
-                    int odd = base + 4 + 16*(h/8) + 2*lane + r;
+                    // Reverse adjacent key order on alternate lanes. Odd
+                    // and even heads for a key remain eight cycles apart.
+                    int odd = base + 2 + 16*(h/8) + 2*lane + ((lane ^ t) & 1);
                     float pair = 0;
                     for (int j = 1; j >= 0; --j) {
                         int edge = odd + 8*(1-j);
                         events[edge].address = r*64 + h+j;
                         events[edge].live = live;
                         if (!live) continue;
+                        // Any live consumer requires one read at the first
+                        // slot, even if that slot's own key is masked.
+                        events[edge & ~1].read = true;
                         auto &v = q[r][h+j];
                         Terms a(v,k[t]);
                         auto &p = events[edge+8];
@@ -65,11 +74,12 @@ struct Group {
                 }
                 if (!live) continue;
                 float a = lanes[0]+lanes[1], b = lanes[2]+lanes[3];
-                int z = base + interval() + 4 + r;
-                events[z+40].add = events[z+42].add = true;
-                events[z+40].sum = bits(a);
-                events[z+42].sum = bits(b);
-                auto &e = events[z+52];
+                int last = base + interval() + 22;  // First final-batch lane ADD
+                int sibling = last + 18 + (1 - (t & 1));
+                events[sibling].add = events[sibling+4].add = true;
+                events[sibling].sum = bits(a);
+                events[sibling+4].sum = bits(b);
+                auto &e = events[last+32+(t & 1)];
                 e.add = e.rank = true;
                 e.key = group*16 + t;
                 e.row = r;
@@ -133,12 +143,20 @@ struct Bench {
         dut.bounds_i = uint64_t(g.bounds[0]) | (uint64_t(g.bounds[1]) << 20);
         auto events = g.oracle();
         int line = -1;
+        int reads[4] = {}, meta_reads = 0, key_reads = 0;
         for (int edge = 0; edge < g.length(); ++edge) {
             auto &e = events[edge];
             dut.start_i = edge == 0;
             respond(g,line);
             dut.eval();
             check("fault",edge,dut.fault_o,edge == fault);
+            // The high pair of Q banks still owes reads after slot release.
+            const bool high_read = edge >= 5 && events[edge-5].read;
+            check("Q bank reads",edge,dut.q_rd,(e.read ? 3 : 0) | (high_read ? 12 : 0));
+            check("metadata read",edge,dut.meta_rd,e.read);
+            for (int s = 0; s < 4; ++s) reads[s] += (dut.q_rd >> s) & 1;
+            meta_reads += dut.meta_rd;
+            key_reads += dut.key_rd_o;
             if (edge == fault || edge == abort_edge) {
                 dut.clear_i = 1;
                 dut.eval();
@@ -152,6 +170,8 @@ struct Bench {
                 dut.clear_i = 0;
                 check("fault clear",edge,dut.fault_o,0);
                 check("no stale rank",edge,dut.rank_valid_o,0);
+                check("no stale Q reads",edge,dut.q_rd,0);
+                check("no stale metadata read",edge,dut.meta_rd,0);
                 return;
             }
             check("request",edge,dut.key_rd_o,e.line >= 0);
@@ -160,7 +180,7 @@ struct Bench {
             check("issue",edge,dut.issue_o,e.address >= 0);
             check("live",edge,dut.live_o,e.live);
             if (dut.issue_o) check("Q address",edge,dut.addr,e.address);
-            check("release",edge,dut.release_o,edge == 16*g.interval()-1);
+            check("release",edge,dut.release_o,edge == 14*g.interval()+7);
             check("done",edge,dut.done_o,edge == g.length()-1);
             check("partial valid",edge,dut.partial_live,e.partial);
             if (e.partial) {
@@ -185,6 +205,14 @@ struct Bench {
             }
             tick();
         }
+        int wanted = 0;
+        for (int bound : g.bounds) {
+            int count = std::clamp(bound - 16*g.group, 0, 16);
+            wanted += ((count + 1) / 2) * g.heads;
+        }
+        for (int s = 0; s < 4; ++s) check("Q reads per bank",s,reads[s],wanted);
+        check("metadata reads",g.group,meta_reads,wanted);
+        check("key line reads",g.group,key_reads,8*3);
         ++groups;
     }
 };
@@ -215,7 +243,7 @@ int main(int argc, char **argv) {
             for (auto &v : g.k) v.randomize(rng);
             b.run(g);
         }
-        std::printf("PASS H%d, exact %d edges/group, all tail lengths\n",h,16*(4+2*h)+58);
+        std::printf("PASS H%d, exact %d edges/group, all tail lengths\n",h,32*h+56);
     }
 
     Group fused;
@@ -225,8 +253,8 @@ int main(int argc, char **argv) {
     fused.k[0].x[0] = fused.k[1].x[0] = 3;
     fused.k[1].x[1] = 2;
     const auto events = fused.oracle();
-    check("fused 0",0,events[fused.interval()+56].sum,0x3fc00002);
-    check("fused 1",1,events[2*fused.interval()+56].sum,0x3fc00001);
+    check("fused 0",0,events[fused.interval()+54].sum,0x3fc00002);
+    check("fused 1",1,events[fused.interval()+55].sum,0x3fc00001);
     b.program(fused);
     b.run(fused);
 
@@ -236,48 +264,72 @@ int main(int argc, char **argv) {
     tiny.q[0][0].weight = fp32(1);
     tiny.q[0][1].weight = fp32(2);
     tiny.k[0].x[0] = tiny.k[0].x[1] = 2;
-    check("tiny",0,tiny.oracle()[tiny.interval()+56].sum,3);
+    check("tiny",0,tiny.oracle()[tiny.interval()+54].sum,3);
     b.program(tiny);
     b.run(tiny);
 
-    // Fault exactly on an old-key result while the next key is active.
+    // Distinct invalid operands in adjacent phases. First detection wins.
+    // A low overflow on the last issue of row 0 competes with the first
+    // nonfinite even weight on row 1. Head 2 ties the older low result
+    // with a younger metadata failure under continuous issue.
+    Group clash;
+    clash.heads = 32;
+    clash.q[0][30].x[0] = clash.k[0].x[0] = 2;
+    clash.q[0][30].scale[0] = clash.k[0].scale[0] = 254;
+    clash.q[1][0].weight = INFINITY;
+    b.program(clash);
+    b.run(clash,75,0,1);
+    clash.q[1][0].weight = 1.f;
+    clash.q[1][2].weight = INFINITY;
+    b.program(clash);
+    b.run(clash,77,30,0);
+
+    // Both members of a key pair can raise a scale fault.
     Group g;
     g.group = 7;
     g.bounds[0] = g.bounds[1] = 128;
     g.k[0].scale[0] = 255;
     b.program(g);
-    b.run(g,5,1);
+    b.run(g,3,1);
     g.k[0].scale[0] = 127;
+    g.k[1].scale[0] = 255;
+    b.program(g);
+    b.run(g,4,1,0,1);
+    g.k[1].scale[0] = 127;
     g.q[1][1].weight = INFINITY;
     b.program(g);
-    b.run(g,6,1,1);
+    b.run(g,g.interval()+3,1,1);
     g.q[1][1].weight = 0;
-    g.q[0][62].x[0] = 2;
+
+    // Row 1 issues head 62 for key 0 on the final slot before the
+    // next pair. Fault ownership must survive both K reloads.
+    const int next_pair = 2*g.interval()+2;
+    g.q[1][62].x[0] = 2;
     g.k[0].x[0] = 10;
-    g.q[0][62].scale[0] = g.k[0].scale[0] = 254;
+    g.q[1][62].scale[0] = g.k[0].scale[0] = 254;
     b.program(g);
-    b.run(g,g.interval()-2+12,62);
-    g.q[0][62].scale[0] = g.k[0].scale[0] = 127;
-    g.q[0][62].x[64] = 2;
+    b.run(g,next_pair-1+12,62,1);
+    g.q[1][62].scale[0] = g.k[0].scale[0] = 127;
+    g.q[1][62].x[64] = 2;
     g.k[0].x[64] = 10;
-    g.q[0][62].scale[2] = g.k[0].scale[2] = 254;
+    g.q[1][62].scale[2] = g.k[0].scale[2] = 254;
     b.program(g);
-    b.run(g,g.interval()-2+20,62);
-    g.q[0][62].x[64] = g.k[0].x[64] = 0;
-    g.q[0][62].scale[2] = g.k[0].scale[2] = 127;
-    g.q[0][62].weight = 0x1p127f;
+    b.run(g,next_pair-1+20,62,1);
+    g.q[1][62].x[64] = g.k[0].x[64] = 0;
+    g.q[1][62].scale[2] = g.k[0].scale[2] = 127;
+    g.q[1][62].weight = 0x1p127f;
     g.k[0].x[0] = 4;
     b.program(g);
-    b.run(g,g.interval()-2+28,62);
-    g.q[0][62].weight = 0x1p126f;
-    g.q[0][60].weight = 0x1p126f;
-    g.q[0][60].x[0] = 2;
+    b.run(g,next_pair-1+28,62,1);
+    g.q[1][62].weight = 0x1p126f;
+    g.q[1][60].weight = 0x1p126f;
+    g.q[1][60].x[0] = 2;
     b.program(g);
-    b.run(g,g.interval()+46,63);
-    g.q[0][60].x[0] = 0;
-    g.q[0][56] = g.q[0][62];
+    b.run(g,next_pair+43,63,1);
+    g.q[1][60].x[0] = 0;
+    g.q[1][56] = g.q[1][62];
     b.program(g);
-    b.run(g,g.interval()+56,63);
+    b.run(g,next_pair+52,63,1);
     b.run(fused,-1,0,0,0,2);
     b.program(fused);
     b.run(fused,-1,0,0,0,53);
@@ -285,5 +337,5 @@ int main(int argc, char **argv) {
     b.run(fused);
     b.dut.final();
     std::printf("PASS %d complete groups, %d low/high checks, %d score/rank checks, "
-                "fused ordering, seven live faults and reset/restart\n",b.groups,b.dots,b.ranks);
+                "paired reads, fused ordering, ten live faults and reset/restart\n",b.groups,b.dots,b.ranks);
 }

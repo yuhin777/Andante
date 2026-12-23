@@ -279,22 +279,23 @@ void native_dots(Trace& trace, unsigned r, const std::vector<Dot>& dots) {
 
 void folded_dots(Trace& trace, Trace& ranks, unsigned t, unsigned length,
                  const std::vector<Dot>* dots, const Scores* scores) {
-    for (unsigned i = 0; i < INDEX_KEYS(length); ++i) {
-        for (unsigned j = 0; j < heads; j += 8)
-            for (unsigned x = 0; x < 16; ++x) {
-                const unsigned r = t*2 + (x&1);
-                const unsigned h = j + (x&6) + (x < 8);
-                if (i < live_count(length, r))
-                    for (unsigned z = 0; z < 2; ++z)
-                        match(trace.word(), dots[r][i][h][z], r, i*128+h*2+z, "folded K64");
-            }
-        for (unsigned r = 2*t; r < 2*t+2; ++r)
-            if (i < live_count(length, r)) {
+    for (unsigned pair = 0; pair < INDEX_KEYS(length); pair += 2) {
+        for (unsigned r = 2*t; r < 2*t+2; ++r) {
+            for (unsigned j = 0; j < heads; j += 8)
+                for (unsigned x = 0; x < 16; ++x) {
+                    const unsigned i = pair + ((x ^ (x >> 1)) & 1);
+                    const unsigned h = j + (x&6) + (x < 8);
+                    if (i < live_count(length, r))
+                        for (unsigned z = 0; z < 2; ++z)
+                            match(trace.word(), dots[r][i][h][z], r, i*128+h*2+z, "folded K64");
+                }
+            for (unsigned i = pair; i < pair+2 && i < live_count(length, r); ++i) {
                 uint32_t raw = bits(scores[r][i]);
                 if (scores[r][i] == 0) raw = 0;
                 const unsigned rank = (raw >> 31) ? ~raw : raw ^ 0x80000000u;
                 match(ranks.word(), rank, r, i, "rank");
             }
+        }
     }
 }
 

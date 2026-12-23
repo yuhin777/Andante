@@ -111,7 +111,7 @@ def counters(stage, name, profile, length, heads, indexing, main, resident):
         require(u["idx_start"] == int(fold) and
                 u["fold_retire"] == j[f"fold{c}"] == (k//8)*fold, "writer ACKs")
         require(u["groups"] == groups and
-                u["service"] == u["groups"]*(2170 if h == 64 else 1146), "group timing")
+                u["service"] == u["groups"]*(2104 if h == 64 else 1080), "group timing")
         if fold:
             require(u["fold_last"]+1-u["fold_start"] == u["fold_busy"], "busy interval")
         else:
@@ -219,6 +219,9 @@ def arm(ev, mode, index, profile, length, n, heads):
     labels = list(ascii_uppercase[:n])
     names = ([("native" if native else "scan")+q for q in labels] if native or index else
              ["scanA"]+["mixed"+q for q in labels[:-1]]+["attend"+labels[-1]])
+    serial = mode == "serial"
+    if serial:
+        names = [kind+q for q in labels for kind in ("scan", "attend")]
     stages, marks, ticks, seconds = parse(ev/(mode+".log"), names, mode)
     require("PASS" in (ev/(mode+".check")).read_text(), mode+" oracle")
     end, events = 26, []
@@ -237,8 +240,8 @@ def arm(ev, mode, index, profile, length, n, heads):
         events.append(dict(label=label, start=j["start"], done=j["done"], status=end,
                            counters=cnt, windows=w))
     require(end == ticks, "truncated drain")
-    idx = events[:n]
-    completed = events[-n:]
+    idx = events[::2] if serial else events[:n]
+    completed = events[1::2] if serial else events[-n:]
     cuts = [s["status"] for s in completed]
     latency = [c["status"]-i["start"] for c,i in zip(completed,idx)]
     result = dict(ticks=ticks, wall_s=seconds, complete_ticks=cuts,
@@ -253,14 +256,14 @@ def arm(ev, mode, index, profile, length, n, heads):
     if n >= 3:
         spans = [b-a for a,b in zip(cuts,cuts[1:-1])]
         require(sum(spans) == result["interior"], "interior partition")
-        stats = rollup(completed[1:-1])
+        stats = rollup(events[2:-2] if serial else completed[1:-1])
         require(stats["ticks"] == result["interior"], "interior accounting")
         count = len(spans)
         prefix = sorted({1, count//2, count} | {2**i for i in range(count.bit_length())})
         rates = {k:k*RATE/sum(spans[:k]) for k in prefix if k}
         result.update(interior_stats=stats, intervals=spans, rate_by_count=rates,
                       interval_min_ticks=min(spans), interval_max_ticks=max(spans),
-                      interior_index_ticks=mean(x["windows"]["index"] for x in completed[1:-1]),
+                      interior_index_ticks=mean(x["windows"]["index"] for x in (idx[1:-1] if serial else completed[1:-1])),
                       interior_main_ticks=mean(x["windows"]["main"] for x in completed[1:-1]) if heads else None,
                       interior_transfer_ticks=mean(x["windows"]["transfer"] for x in completed[1:-1]) if heads else None,
                       interior_latency_ticks=mean(latency[1:-1]),
@@ -300,11 +303,16 @@ def analyze(ev, archives=None):
     require(sha256((ev/"layout.h").read_bytes()).hexdigest() == inputs["./layout.h"],"layout")
     images = json.loads((ev/"images.json").read_text())
     require(bool(images["main"]) == bool(heads), "Main scope")
+    triplet = (ev/"serial.log").is_file()
+    if triplet:
+        require(family == "csa" and heads and n >= 1, "invalid serial control")
     with tarfile.open(ev/"programs.tgz") as tar:
         labels = ascii_uppercase[:n]
         expected = {"native"+c for c in labels} | (
             {"scan"+c for c in labels} if index else
             {"scanA","attend"+labels[-1]} | {"mixed"+c for c in labels[:-1]})
+        if triplet:
+            expected.update(kind+c for c in labels for kind in ("scan", "attend"))
         require(set(images["images"]) == expected, "launch image manifest")
         for name, record in images["images"].items():
             code = tar.extractfile(name+"/code.bin").read()
@@ -324,6 +332,15 @@ def analyze(ev, archives=None):
         for c in range(2):
             file = f"{name}{c}.bin"
             require(raw[0][file] == raw[1][file], file+" mismatch")
+    extra = {}
+    if triplet:
+        serial = arm(ev, "serial", False, profile, length, n, heads)
+        for key in ("k16", "k32"):
+            require([s["counters"][key] for s in a["launches"]] ==
+                    [s["counters"][key] for s in serial["launches"][1::2]], "unequal serial Main work")
+        require(hashes(ev/"serial.sha256") == raw[1], "serial/async payload mismatch")
+        extra = dict(serial=serial, hardware_speedup=a["ticks"]/serial["ticks"],
+                     scheduling_speedup=serial["ticks"]/b["ticks"])
     if index and "scores0.bin" in raw[0]:
         require(raw[0]["output.bin"] == raw[1]["output.bin"], "DDR list mismatch")
     scope = "index" if index else "full" if heads == HEADS[profile] else "partial"
@@ -342,7 +359,7 @@ def analyze(ev, archives=None):
                 input_sha=inputs["./input.bin"], main_sha=images["main"],
                 native=a, quad=b, finite_speedup=a["ticks"]/b["ticks"],
                 interior_speedup=b["requests_per_s"]/a["requests_per_s"] if n>=3 else None,
-                evidence=str(ev))
+                evidence=str(ev), **extra)
 
 
 if __name__ == "__main__":
@@ -356,9 +373,11 @@ if __name__ == "__main__":
     (args.out/"metrics.json").write_text(json.dumps(results, indent=2, allow_nan=False)+"\n")
     rows = []
     for result in results:
-        for name in ["native","quad"]:
+        for name in ("native", "serial", "quad"):
+            if name not in result:
+                continue
             data = result[name]
-            fields_out = {k:v for k,v in result.items() if k not in ("native","quad","request_sha")}
+            fields_out = {k:v for k,v in result.items() if k not in ("native","serial","quad","request_sha")}
             fields_out["arm"] = name
             fields_out.update({k:v for k,v in data.items() if not isinstance(v,(dict,list))})
             for key in ("launch_stats","interior_stats"):

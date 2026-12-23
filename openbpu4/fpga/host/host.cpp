@@ -164,8 +164,9 @@ public:
         Bytes actual(Aperture);
         const auto start = Clock::now();
         bus.download(actual);
-        const double last_transfer_end = since(stream_begin);
-        std::cout << "D2H bytes=" << actual.size() << " seconds=" << since(start) << '\n';
+        const auto end = Clock::now();
+        const double last_transfer_end = std::chrono::duration<double>(end-stream_begin).count();
+        std::cout << "D2H bytes=" << actual.size() << " seconds=" << std::chrono::duration<double>(end-start).count() << '\n';
         if (!path.empty()) {
             std::ofstream file(path, std::ios::binary);
             file.write(reinterpret_cast<const char*>(actual.data()), actual.size());
@@ -211,7 +212,7 @@ public:
         std::cout << std::endl;
         const unsigned required = err ? 0x30300 : 0x30303;
         check((drain & required) == required, "undrained launch");
-        check(!err && cycles && cycles < Watchdog, "device error or missing elapsed count");
+        check(!err && cycles && cycles <= Watchdog, "device error or missing elapsed count");
         check(!address && bus.read(Releases) == 2*ctas &&
               (bus.read(Engines) & 0x1f1f) == 0x1f1f, "incomplete launch");
         for (unsigned core : {0u, 1u})
@@ -300,7 +301,7 @@ struct Launch {
 };
 
 std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
-    check(mode == "native" || mode == "mixed" || (!Stream && mode == "serial"), "unknown mode");
+    check(mode == "native" || mode == "mixed" || mode == "serial", "unknown mode");
     // Inspect both arms before opening a device. Keep the validated bytes
     // in memory so launch selection never reopens a potentially changed file.
     constexpr unsigned main_offset = 0x4004;  // The .done word precedes .attention.
@@ -313,7 +314,7 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
     const auto validate = [&](const std::string& name) {
         auto& code = programs[name];
         code = load(dir/name/"code.bin", Program);
-        if (name == "scanA" || name == "scanB") return;
+        if (name.rfind("scan",0) == 0) return;
         const auto start = code.begin()+main_offset;
         check(load(dir/name/"main.bin", size) == main &&
               std::equal(main.begin(), main.end(), start) &&
@@ -323,14 +324,11 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
     const auto mixed = [&](unsigned j) {
         return Stream ? "mixed"+label(j) : std::string("mixed");
     };
-    validate("scanA");
-    if (!Stream) {
-        validate("attendA");
-        validate("scanB");
-    }
     for (unsigned j=0; j<REQUEST_COUNT; ++j) {
         validate("native"+label(j));
-        validate(j+1 == REQUEST_COUNT ? "attend"+label(j) : mixed(j));
+        validate("scan"+label(j));
+        validate("attend"+label(j));
+        if (j+1 < REQUEST_COUNT) validate(mixed(j));
     }
     std::vector<Launch> result;
     auto add = [&](const std::string& name, unsigned rows, unsigned ctas = 1) {
@@ -338,14 +336,14 @@ std::vector<Launch> images(const fs::path& dir, const std::string& mode) {
     };
     if (mode == "native") {
         for (unsigned j=0; j<REQUEST_COUNT; ++j) add("native"+label(j), 0, SUFFIX_ROWS/2);
+    } else if (mode == "serial") {
+        for (unsigned j=0; j<REQUEST_COUNT; ++j) {
+            add("scan"+label(j), SUFFIX_ROWS);
+            add("attend"+label(j), 0);
+        }
     } else {
         add("scanA", SUFFIX_ROWS);
-        if (mode == "serial") {
-            add("attendA", 0);
-            add("scanB", SUFFIX_ROWS);
-        } else {
-            for (unsigned j=0; j+1<REQUEST_COUNT; ++j) add(mixed(j), SUFFIX_ROWS);
-        }
+        for (unsigned j=0; j+1<REQUEST_COUNT; ++j) add(mixed(j), SUFFIX_ROWS);
         add("attend"+label(REQUEST_COUNT-1), 0);
     }
     return result;
@@ -357,7 +355,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "Usage: board MODE INPUT {--check | NEW_OUTPUT_DIR BDF XCLBIN}\n"
-                      << "Modes: native, mixed" << (Stream ? "" : ", serial") << "\n";
+                      << "Modes: native, serial, mixed" << "\n";
             return 0;
         }
         std::cout << std::setprecision(12);

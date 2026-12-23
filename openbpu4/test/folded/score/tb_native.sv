@@ -15,7 +15,7 @@ module tb_native (
       .clk, .native_i(fire_i), .a_i(a_i[p]), .b_i, .sa_i(sa_i[p]), .sb_i, .c_i(c_i[p]),
       .scan_i(1'b0), .live_i(1'b0), .qs_i('0), .ks_i('0),
       .q_wr_i(1'b0), .q_slice_i(1'b0), .q_addr_i('0), .q_data_i('0),
-      .q_rd_i(1'b0), .read_addr_i('0), .load_key_i(1'b0), .key_i('0),
+      .q_rd_i(1'b0), .read_addr_i('0), .load_key_i(1'b0), .key_i('0), .key_odd_i('0), .key_sel_i(1'b0),
       .dot_o(shared_data[p]), .partial_o(), .active_o()
     );
   end

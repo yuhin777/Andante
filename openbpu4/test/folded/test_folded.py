@@ -25,7 +25,7 @@ class Workload(unittest.TestCase):
             elif profile == "ernie":
                 groups -= 8
             self.assertEqual((q, history, ids), (18 * h, 8 * groups * 17, k))
-            self.assertEqual(clocks, 4 * groups * (1146 if h == 32 else 2170))
+            self.assertEqual(clocks, 4 * groups * (1080 if h == 32 else 2104))
 
     def test_irregular_tiles(self):
         self.assertEqual([t.groups for t in folded.request("kimi", 8193, 3)], [512, 513])
@@ -86,8 +86,28 @@ class ScoreSchedule(unittest.TestCase):
                 for s in range(4):
                     self.assertEqual(programmed[s, 64 * r + h],
                                      (r, h // 16, 512 * (s // 2) + 32 * (h % 16) + 16 * (s % 2)))
-            interval = 4 + 2 * heads
-            self.assertEqual(used, {i for i in range(16 * interval) if i % interval >= 4})
+            interval = 2 * heads
+            self.assertEqual(used, set(range(2, 2 + 16 * interval)))
+
+    def test_query_pair_and_odd_tail(self):
+        for heads in (32, 64):
+            issues = list(folded.q_issues(heads))
+            for length in range(17):
+                reads = set()
+                dots = set()
+                for a, b in zip(issues[::2], issues[1::2], strict=True):
+                    t, key, row, h = a
+                    self.assertEqual(b, (t+1, key ^ 1, row, h))
+                    # Only the first slot activates SRAM, even for odd-first visits.
+                    first = min(key, key ^ 1)
+                    if first < length:
+                        reads.add((row, h, first))
+                    for k in (key, key ^ 1):
+                        if k < length:
+                            self.assertIn((row, h, k & ~1), reads)
+                            dots.add((row, h, k))
+                self.assertEqual(len(reads), 2 * heads * ((length+1)//2))
+                self.assertEqual(len(dots), 2 * heads * length)
 
     def test_group_dependencies_and_ports(self):
         for heads in (32, 64):
@@ -98,6 +118,7 @@ class ScoreSchedule(unittest.TestCase):
             lanes = [[None] * 4 for _ in range(2)]
             ranks = []
             for edge, key, row, op, pair in folded.fp_issues(heads):
+                stream = key % 2
                 port = "mul_fma" if op in ("mul", "fma") else "rank" if op == "rank" else "add"
                 self.assertNotIn((edge, port), occupied)
                 occupied.add((edge, port))
@@ -112,20 +133,23 @@ class ScoreSchedule(unittest.TestCase):
                     self.assertEqual(due.pop((edge, "fma")), (key, row, pair))
                     lane = pair % 4
                     if pair >= 4:
-                        self.assertEqual(lanes[row][lane], (key, pair - 4, edge - 8))
-                    lanes[row][lane] = (key, pair, edge + 8)
+                        self.assertEqual(lanes[stream][lane], (key, row, pair - 4, edge - 8))
+                    lanes[stream][lane] = (key, row, pair, edge + 8)
                 elif op in ("sum01", "sum23"):
                     start = 0 if op == "sum01" else 2
                     for j in (start, start + 1):
-                        owner, p, usable = lanes[row][j]
-                        self.assertEqual((owner, p), (key, heads // 2 - 4 + j))
-                        self.assertLessEqual(usable, edge)
-                    self.assertNotIn((row, op), due)
-                    due[row, op] = (key, edge + 8)
+                        owner, r, p, usable = lanes[stream][j]
+                        self.assertEqual((owner, r, p), (key, row, heads // 2 - 4 + j))
+                        if j == start + 1:
+                            self.assertEqual(usable, edge)  # Registered ADD result
+                        else:
+                            self.assertLess(usable, edge)  # Lane read after writeback
+                    self.assertNotIn((stream, op), due)
+                    due[stream, op] = (key, row, edge + 8)
                 elif op == "final":
                     for part in ("sum01", "sum23"):
-                        owner, usable = due.pop((row, part))
-                        self.assertEqual(owner, key)
+                        owner, r, usable = due.pop((stream, part))
+                        self.assertEqual((owner, r), (key, row))
                         self.assertLessEqual(usable, edge)
                     due[edge + 8, "final"] = (key, row)
                 else:
@@ -133,9 +157,9 @@ class ScoreSchedule(unittest.TestCase):
                     self.assertEqual(due.pop((edge, "final")), (key, row))
                     ranks.append((edge, key, row))
             self.assertFalse(dots or due)
-            interval = 4 + 2 * heads
-            self.assertEqual(ranks, [((t + 1) * interval + 56 + r, t, r)
-                                     for t in range(16) for r in range(2)])
+            interval = 2 * heads
+            self.assertEqual(ranks, [((base + r + 1) * interval + 54 + k, base + k, r)
+                                     for base in range(0, 16, 2) for r in range(2) for k in range(2)])
             self.assertEqual(ranks[-1][0] + 1, folded.group_clocks(heads))
         with self.assertRaises(ValueError):
             folded.group_clocks(16)
@@ -155,19 +179,19 @@ class ScoreSchedule(unittest.TestCase):
                 self.assertFalse(merges)
                 for r, n in enumerate(bounds):
                     self.assertEqual(ids[r], list(range(n)) + [-1] * (512 - n))
-                self.assertEqual(live, [(i, r) for i in range(max(bounds))
-                                        for r, n in enumerate(bounds) if i < n])
+                self.assertEqual(live, [(i, r) for base in range(0, max(bounds), 2)
+                                        for r, n in enumerate(bounds) for i in (base, base+1) if i < n])
 
 
 class GroupService(unittest.TestCase):
     def test_masked_release_and_late_refill(self):
-        for heads, limit in ((32, 67), (64, 127)):
+        for heads, limit in ((32, 63), (64, 123)):
             tile = folded.Tile(heads, 512, (33,))
             f = folded.group_clocks(heads)
             for latency in (1, limit, limit + 1):
                 first, second, last = folded.group_service(tile, [], latency)
                 self.assertEqual(first.start, 17 * latency)
-                self.assertEqual(first.release, first.start + 16 * (4 + 2 * heads) - 1)
+                self.assertEqual(first.release, first.start + 14 * (2 * heads) + 7)
                 self.assertEqual(second.start, first.start + max(f, 17 * latency))
                 self.assertEqual(last.offer, max(first.release + 1, 34 * latency))
                 self.assertEqual(last.end, last.start + f + 1)
@@ -176,7 +200,7 @@ class GroupService(unittest.TestCase):
     def test_two_merges_and_one_terminal_check(self):
         tile = folded.Tile(32, 512, (1025, 1025))
         _, merges = folded.select(tile, [[0.0] * 1025] * 2)
-        # At 68 clocks per line a refill normally exceeds score time by ten clocks.
+        # At 68 clocks per line a refill normally exceeds score time by 76 clocks.
         before, after = list(folded.group_service(tile, merges, 68))[-2:]
         self.assertEqual(after.start, before.decision + 1 + 2 * 6272)
         self.assertEqual(after.end, after.decision + 1 + 2 * folded.merge_clocks(513))

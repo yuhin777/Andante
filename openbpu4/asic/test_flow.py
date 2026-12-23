@@ -137,14 +137,15 @@ class Flow(unittest.TestCase):
                 changes[path.stem] = flow.overlay(path)
         self.assertEqual(set(changes), set(flow.SOURCES))
         score = changes["openbpu4_fold_score"]
-        self.assertIn(".re(!meta_wr && live_o)", score)
-        self.assertIn("ks_q <= key_scale_q;", score)
+        self.assertIn(".re(!meta_wr && meta_rd)", score)
+        self.assertIn("if (live_o) ks_q <= key_scale_q[issue_key[0]];", score)
         self.assertIn("high_qs_q <= {high_qs_q[3:0],meta_q[31:16]};", score)
-        self.assertIn("high_ks_q <= key_scale_q[31:16];", score)
+        self.assertIn("high_ks_q <= {key_scale_q[1][31:16],key_scale_q[0][31:16]};", score)
         self.assertNotIn("metadata[", score)
         cim = changes["openbpu4_cim_d32"]
         self.assertIn(".WORDS(128), .WIDTH(128)) query_ram", cim)
         self.assertIn("if (load_key_i) key_q <= key_i;", cim)
+        self.assertIn("if (load_key_i) key_odd_q <= key_odd_i;", cim)
         self.assertIn("quad_q[i] <=", cim)
         self.assertIn(".re(!write_i && read_i)", cim)
         self.assertNotIn("rows[addr_i]", cim)
