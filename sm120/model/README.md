@@ -10,10 +10,29 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
-Use the [V7 scheduler](runtime/README.md#prepared-grid-v7) and
-[paired E5 protocol](../../experiments/level2-sm120/e5-projection/README.md#v7-replay)
-for the current comparison. Check the [service assumptions](../../doc/sm120/grid-service.md)
-before interpreting a predicted speedup.
+## Choose a model
+
+For new shared-heap runs, use [V10 request scheduling](heap.md#request-scheduling).
+The tile generator returns both the records and the grid needed by the
+runtime. Pass them together to both schedules. Record the selector, traffic
+assumptions and input source with each run.
+
+| Protocol | Use |
+| --- | --- |
+| [V10 shared heap](heap.md) | Evaluate streaming selection, eight ordered exports and the per-source memory scheduler. |
+| [V9 cache sensitivity](../../doc/sm120/cache.md) | Test conditional changes in memory traffic during overlap. |
+| [V8 contention](../../doc/sm120/contention.md) | Replay the watermark selector with separate Q and K phases. Use `--per-source` for the nominal comparison. |
+| [V7 paired replay](../../experiments/level2-sm120/e5-projection/README.md#v7-replay) | Reproduce the frozen batch sweep and the original serving inputs under the [V7 service assumptions](../../doc/sm120/grid-service.md). |
+
+Historical drivers retain their original protocols. Changing the selector
+requires new timing records for both Andante arms.
+
+## Experimental shared heap
+
+The [opt-in heap model](heap.md) includes packed score evaluation, timed
+selection, single-buffer ordering and V10 request scheduling. Its entry
+points live in [heap.py](heap.py). Existing profiles and the default grid
+retain their original selection and publication policy.
 
 ## Archived V6 replay
 

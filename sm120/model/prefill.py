@@ -160,6 +160,7 @@ class Grid:
     private_ports gives each client its own links for an ideal overlap control.
     extra_main_reads is a sensitivity in bytes per fully exposed Main grid.
     Exposure starts with concurrent scan reads and can persist until grid exit.
+    A heap grid uses V10 with parallel clear and eight separate write windows.
     """
     id_bytes: int
     ack_cycles: int
@@ -169,6 +170,7 @@ class Grid:
     private_ports: bool = False
     extra_main_reads: float = 0.
     persist: bool = False
+    heap: bool = False
 
     def __post_init__(self) -> None:
         if (any(type(v) is not int for v in (self.id_bytes, self.ack_cycles, self.priority, self.query_bytes))
@@ -178,6 +180,7 @@ class Grid:
                 or not isfinite(self.extra_main_reads) or self.extra_main_reads < 0
                 or ((self.private_ports or self.priority) and self.extra_main_reads)
                 or ((self.per_source or self.private_ports or self.extra_main_reads) and not self.query_bytes)
+                or type(self.heap) is not bool or (self.heap and not self.query_bytes)
                 or self.id_bytes <= 0 or self.id_bytes % 4 or self.ack_cycles < 1
                 or self.priority not in range(3)):
             raise ValueError("Invalid export or grid arbitration")
@@ -188,7 +191,14 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
              delivery: Delivery, consumer_scale: float = 1,
              engine_args: tuple[str, ...] = (), batch_barrier: bool = False,
              grid: Grid | None = None) -> dict:
-    """V6 prepares the complete finite batch before any indexer starts."""
+    """V6 prepares the complete finite batch before any indexer starts.
+
+    With grid.heap enabled the V10 grid expects eight full rows per tile. The
+    frontend must check the causal bounds and charge all eight sorts in
+    publication. Only the ID export intervals reserve write bandwidth.
+    The tile body includes launch + max(Q preload, 2K clear) before K.
+    The header keeps Q service separate so clear advances during Q stalls.
+    """
     mhz = board.mhz
     ntiles = ROWS // profile.rows
     if batch_barrier and (warm != 0 or epochs != 1):
@@ -205,6 +215,12 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
     version = (8 if grid.query_bytes else 7) if grid else (6 if batch_barrier else 4)
     if grid and (grid.private_ports or grid.extra_main_reads):
         version = 9  # Sensitivity record. Leave the V7 and V8 input streams intact.
+    if grid and grid.heap:
+        if (profile.rows != 8 or profile.k not in (512, 2048)
+                or profile.heads not in (8, 16, 32, 64)
+                or grid.query_bytes != 8 * max(32, profile.heads) * 72):
+            raise ValueError("Heap publication needs an eight-row prepared grid with Q reads")
+        version = 10
     header = (version, board.sms, batch, ntiles, profile.rows, _parts(profile), int(overlap),
               warm, epochs, service_cycles, board.l2_gbps * 1000 / mhz, board.dram_gbps * 1000 / mhz,
               delivery.scan, delivery.gather, ntiles, delivery.prepare_us * mhz,
@@ -214,7 +230,7 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
         if grid.query_bytes:
             q = preload(grid.query_bytes // 32, board.dram_cycles, board.credits)
             header += (board.launch, q, grid.query_bytes, int(grid.per_source))
-            if version == 9:
+            if version >= 9:
                 header += (int(grid.private_ports), grid.extra_main_reads, int(grid.persist))
     data = "\n".join(" ".join(map(str, row)) for row in (header, *records)) + "\n"
     proc = subprocess.run([str(engine), "prefill", *engine_args], input=data,

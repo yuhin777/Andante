@@ -5,19 +5,25 @@ struct GridService {
   ServiceClock scan, main;
   Queue writers, launches;
   // V8 separates wall-clock launch, private Q preload and reusable K reads.
-  double launch = 0, preload = 0, query = 0;
+  double launch = 0, preload = 0, query = 0, clear = 0;
+  // Pending tiles are launching or waiting only for local heap clear.
   int pending = 0, loading = 0, per_source = 0;
+  double key_cycles(const Tile& t) const {
+    return t.body - launch - std::max(preload, clear);
+  }
   double key_rate(const Tile& t) const {
-    return (t.ingress_bytes - query) / (t.body - launch - preload);
+    return (t.ingress_bytes - query) / key_cycles(t);
   }
   std::vector<Event> scratch;
   double now = 0, id_bytes = 0, ack = 0;
   int writing = 0, priority = 0;
+  int windows = 1;
+  double row_gap = 0;
   double scan_scale = 1, main_scale = 1;
   double scan_l2 = 0, scan_dram = 0, main_l2 = 0, main_dram = 0, stores = 0;
   double peak_l2 = 0, peak_dram = 0, l2_busy = 0, dram_busy = 0;
   double scan_alone = 0, scan_joint = 0, main_alone = 0, main_joint = 0;
-  // Controls for sensitivity experiments. A grid may inherit pressure from
+  // Sensitivity controls. A grid may inherit pressure from
   // its own earlier overlap, never from a previous grid.
   bool private_ports = false, persist = false, exposed = false;
   double extra_reads = 0, extra_per_l2 = 0;
@@ -32,16 +38,26 @@ struct GridService {
       require(launch >= 1 && preload >= 1 && query >= 32 && std::fmod(query, 32.) == 0 &&
               (per_source == 0 || per_source == 1));
     }
-    if (version == 9) {
+    if (version >= 9) {
       require(bool(in >> private_ports >> extra_reads >> persist));
       // Exposure requires concurrent service. Under strict priority a positive
       // offer can receive a zero grant. Keep these counterfactuals separate.
       require(extra_reads >= 0 && !((private_ports || priority) && extra_reads));
     }
+    if (version == 10) {
+      windows = 8;
+      const double k = id_bytes / (4 * windows);
+      require(k == 512 || k == 2048);
+      clear = 2 * k;
+      // The first row spends 9K+130 clocks sorting. Later rows also
+      // have a one-clock handoff after the preceding final transfer.
+      row_gap = 9 * k + 131;
+    }
   }
   void setup(const std::vector<Tile>& tiles, int) {
+    const double sorting = windows == 1 ? 0 : windows * row_gap - 1;
     for (const auto& t : tiles)
-      require(t.publication >= ack + id_bytes / 2 && t.body > launch + preload &&
+      require(t.publication >= ack + id_bytes / 2 + sorting && key_cycles(t) > 0 &&
               t.ingress_bytes >= query);
     if (extra_reads) {
       double bytes = 0;
@@ -64,29 +80,48 @@ struct GridService {
     }
   }
   void begin_keys(const Tile& t, const Event& e, double& reads) {
-    require(e.count == -1 && loading > 0);
-    --loading;
-    scan.push({t.body - launch - preload, e.slot, e.generation, 0});
+    if (e.count == -1) {
+      require(loading > 0);
+      --loading;
+      // Only Q consumes bandwidth. If it finishes first, park this tile
+      // until clear completes on the wall clock, even if other scans slow.
+      if (now < e.clear_due) {
+        launches.push({e.clear_due, e.slot, e.generation, -2});
+        ++pending;
+        return;
+      }
+    } else {
+      require(e.count == -2);
+    }
+    scan.push({key_cycles(t), e.slot, e.generation, 0});
     reads += key_rate(t);
   }
   void publish(const Event& e, double duration) {
-    // One 32-bit ID every two edges, followed by an independent visibility wait.
-    const double first = now + (duration - (ack + id_bytes / 2));
-    const double last = first + id_bytes / 2;
-    writers.push({first, e.slot, e.generation, 1});
-    writers.push({last, e.slot, e.generation, -1});
+    // One 32-bit ID every two edges. The last row ends at the beginning
+    // of the visibility wait. No bandwidth is held during intervening sorts.
+    const double width = id_bytes / (2 * windows);
+    const double first = now + (duration - (ack + id_bytes / 2 + (windows - 1) * row_gap));
+    for (int row = 0; row < windows; ++row) {
+      const double start = first + row * (width + row_gap);
+      writers.push({start, e.slot, e.generation, 1});
+      writers.push({start + width, e.slot, e.generation, -1});
+    }
   }
   void retire(std::vector<Event>& events) {
     collect(writers, now, scratch);
     for (const auto& e : scratch) writing += e.count;
     require(writing >= 0);
+    scan.retire(events);
     collect(launches, now, scratch);
     for (const auto& e : scratch) {
       --pending;
-      ++loading;
-      scan.push({preload, e.slot, e.generation, -1});
+      if (e.count == -2) {
+        events.push_back(e);
+      } else {
+        ++loading;
+        scan.push({preload, e.slot, e.generation, -1, now + clear});
+      }
     }
-    scan.retire(events);
     main.retire(scratch);
     if (!scratch.empty()) exposed = false;
     events.insert(events.end(), scratch.begin(), scratch.end());

@@ -2,6 +2,12 @@
 
 **The model adds one asynchronous indexer per SM.** RTX 5090 measurements supply native service times. Use matched finite sparse measurements for Native speedups. The projected extension programs eight queries into a digital SRAM compute array once, then streams keys through them. Every MXFP4 score uses the resident query bits to form products and signed partial sums inside the array. Only those partials and a flag per 32 dimensions reach the alignment logic. Finish preparation for the entire batch first. During a scan the SM can execute native mapping and attention for another request. The [OpenBPU4 RTL](../openbpu4/folded/README.md) implements a separate two-row organization.
 
+The diagram below describes the watermark selector used by the frozen
+experiments. [V10](../../sm120/model/heap.md) replaces candidate partitioning
+with eight heaps and a shared update pipeline. Its grid accounts for clear,
+ordering and each ID export separately. See [model selection](../../sm120/model/README.md#choose-a-model)
+before comparing schedules.
+
 ```mermaid
 flowchart LR
     SW["All inputs and KV ready"] -->|"Direct packing or charged conversion"| C["Canonical queries and key suffix"]

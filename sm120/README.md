@@ -2,6 +2,10 @@
 
 The [DSA sources](kernels/dsa/) provide index operands and sparse MLA consumers. The [CSA kernels](kernels/csa/) cover operand preparation, packed scoring, slot mapping and sparse attention. The [SRAM-CIM prefill model](model/) combines prepared-input layout and attention service times, ordered score replay and a batch-wide readiness barrier. The dedicated indexer publishes ordered IDs to native mapping and attention. Its [C++17 scheduler](model/runtime/) models an indexer on every SM. See the [architecture](../doc/sm120/) and [workload contracts](../doc/workloads.md).
 
+For the latest shared-heap selector, start with [V10](model/heap.md#request-scheduling).
+The [model guide](model/README.md#choose-a-model) maps previous service
+protocols to their experiment drivers.
+
 ## Standalone checks
 
 From the checkout root, use Python 3.10+, Make and a C++17 compiler. The model and its [tests](test/) run on a CPU with only the `sm120/` tree.
@@ -9,6 +13,7 @@ From the checkout root, use Python 3.10+, Make and a C++17 compiler. The model a
 ```sh
 make -C sm120/model/runtime -j2 test
 python3 -B -m unittest discover -s sm120/test -t .
+python3 -B -m unittest discover -s sm120/model/tests
 ```
 
 ## Replaying experiments
