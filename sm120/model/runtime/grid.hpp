@@ -23,7 +23,7 @@ struct GridService {
   double scan_l2 = 0, scan_dram = 0, main_l2 = 0, main_dram = 0, stores = 0;
   double peak_l2 = 0, peak_dram = 0, l2_busy = 0, dram_busy = 0;
   double scan_alone = 0, scan_joint = 0, main_alone = 0, main_joint = 0;
-  // Controls for sensitivity experiments. A grid may inherit pressure from
+  // Sensitivity controls. A grid may inherit pressure from
   // its own earlier overlap, never from a previous grid.
   bool private_ports = false, persist = false, exposed = false;
   double extra_reads = 0, extra_per_l2 = 0;
