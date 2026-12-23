@@ -1,13 +1,15 @@
 """Generate pre-edge expectations without observing the DUT.
 
-Run from the repository root. Only DMA, issue and line assembly depend on
-the OpenBPU4 service contract. V10 owns arithmetic, rank, dispatch and sort.
+The OpenBPU4 schedule supplies all edge numbers. The unchanged V10 model
+supplies arithmetic and ranks and independently checks the selected IDs.
 """
 
+from collections import deque
+from heapq import heappush, heapreplace
 from random import Random
 from struct import pack, unpack
 
-from sm120.model.frontend.heap import Config, SharedHeap, publish
+from sm120.model.frontend.heap import Config
 from sm120.model.frontend.mxfp4 import score
 from sm120.model.frontend.prefill import _rank
 from sm120.model.heap import replay
@@ -49,6 +51,47 @@ class Dma:
         return response
 
 
+class Selector:
+    """Predict the shared iterative heap in FIFO order, including its last write."""
+
+    def __init__(self, k, rows):
+        self.k = k
+        self.clear_end = k // 2
+        self.service = 2 * (k.bit_length() - 1) + 2
+        self.next_pop = self.clear_end + 1
+        self.pending = deque()
+        self.accepted = 0
+        self.heaps = [[] for _ in range(rows)]
+
+    def offer(self, edge, row, token, rank):
+        # A pop still holds its FIFO slot on that edge. Loading a queued
+        # successor during a pop makes it available on the next edge.
+        while self.pending and self.pending[0] < edge:
+            self.pending.popleft()
+        assert edge > self.clear_end and len(self.pending) < 2
+        pop = max(edge + 2, self.next_pop)
+        self.pending.append(pop)
+        winners = self.heaps[row]
+        item = rank, token
+        if len(winners) < self.k:
+            heappush(winners, item)
+        elif item > winners[0]:
+            heapreplace(winners, item)
+        else:
+            self.next_pop = pop + 1
+            return pop, False
+        self.accepted += 1
+        self.next_pop = pop + self.service
+        return pop, True
+
+    def close(self, finish):
+        # next_pop - 1 is the clear end, last write or last rejected pop.
+        order = max(finish, self.next_pop - 1) + 2
+        ids = tuple(tuple(sorted(i for _, i in heap)) + (-1,) * (self.k - len(heap))
+                    for heap in self.heaps)
+        return order, ids
+
+
 def tile(heads, k, bounds, mode="random", gap=None):
     groups = (max(bounds) + 15) // 16
     rng = Random(17 * heads + k + sum(bounds))
@@ -61,6 +104,13 @@ def tile(heads, k, bounds, mode="random", gap=None):
     keys = [vector() if i < max(bounds) else bytes([255]) * 68 for i in range(groups * 16)]
     if mode == "ties":
         weights = [[-0.0] * heads for _ in bounds]
+    if mode == "reject":
+        # Seed both rows with positive scores. Then each even ID loses
+        # and the next odd ID wins its tie on the next pop edge.
+        unit = b"\x02" + ZERO[1:]
+        q = [[unit] + [ZERO] * (heads - 1) for _ in bounds]
+        weights = [[1.0] + [0.0] * (heads - 1) for _ in bounds]
+        keys = [unit if i < k or i % 2 else ZERO for i in range(len(keys))]
     if mode in ("carry", "high", "fault"):
         # Negative finite overflow on K64 low, then +2**128 in K64 high.
         # A separate positive high overflow must saturate before weighting.
@@ -118,10 +168,7 @@ def schedule(config, bounds, q, weights, keys, rng, mode="random", gap=None, ref
             ready = slot if ready <= slot else max(ready, slot + 56)
         starts.append(ready)
         print("group", ready)
-    # Translate to the V10 clock whose zero is the first clear edge.
-    # The two-row clear takes K/2 clocks instead of 2K. Preserve phase.
-    offset = config.clear - k // 2 - 1
-    heap = SharedHeap(config)
+    heap = Selector(k, len(bounds))
     ranks = {}
     for g, start in enumerate(starts):
         for phase in range(16):
@@ -153,40 +200,40 @@ def schedule(config, bounds, q, weights, keys, rng, mode="random", gap=None, ref
                 if reference is not None and rank != reference[row, token]:
                     raise ValueError(f"Rank mismatch at row {row}, token {token}")
                 ranks[row, token] = rank
-                dispatch = heap.push(edge + offset, row, token, rank)
-                print("rank", edge, row, token, rank, dispatch.pop - offset, int(dispatch.accepted))
+                pop, accepted = heap.offer(edge, row, token, rank)
+                if mode == "reject" and token >= k:
+                    assert accepted == bool(odd) and pop == edge + 2
+                print("rank", edge, row, token, rank, pop, int(accepted))
     assert mode not in ("bad", "tail", "fault", "cancel")
     finish = starts[-1] + period + 55 if groups else 0
-    order, ids = heap.close(finish + offset, len(bounds))
+    order, ids = heap.close(finish)
     # Replaying the same scores at the eight-row cadence must preserve
     # the selected IDs even though absolute times differ.
     board = Board(1, 1, 1, 1, 136, 1, 8, 1, 1)
-    assert replay(config, bounds, board, lambda r, i: ranks[r, i], ranks=True).ids == ids
+    reference_run = replay(config, bounds, board, lambda r, i: ranks[r, i], ranks=True)
+    assert reference_run.ids == ids and reference_run.accepted == heap.accepted
 
-    def hold(line):
-        return (line * 7 + 5) % 11
-
-    def wait(row, pos):
-        if pos and pos % 16 == 0:
-            return max(0, hold((row*k+pos)//16 - 1) - 1)
-        return 0
-
-    windows = publish(config, bounds, order, 1, wait).windows
-    for row, (first, end) in enumerate(windows):
-        print("order", order - offset)
-        send = first - offset + 1
-        for j, token in enumerate(ids[row]):
-            taken = send + wait(row, j)
+    grant = 0
+    for row, words in enumerate(ids):
+        print("order", order)
+        # Count K records with a synchronous return, then four 32-bin
+        # prefixes and read/scatter pairs over K, live, live, live IDs.
+        live = min(k, bounds[row])
+        send = order + k + 3
+        if live:
+            send += 4 * 32 + 2 * (k + 3 * live)
+        for j, token in enumerate(words):
+            # A full line may accept another word on its own grant edge.
+            taken = max(send, grant)
             print("word", send, taken, token & 0xffffffff, int(row+1 == len(bounds) and j+1 == k))
             if j % 16 == 15:
                 line = (row*k+j)//16
-                grant = taken + 1 + hold(line)
-                print("write", taken+1, grant, OUT + 64*line, *[v & 0xffffffff for v in ids[row][j-15:j+1]])
+                grant = taken + 1 + (line * 7 + 5) % 11
+                print("write", taken+1, grant, OUT + 64*line, *[v & 0xffffffff for v in words[j-15:j+1]])
                 if line >= 2:
                     print("retire", grant)
             send = taken + 2
-        assert send == end - offset + 1
-        order = end + 1
+        order = send
     # Retain B0 past the final line and retire younger B on store grants.
     print("retire", grant + 7)
     print("end", grant + 19)
@@ -204,6 +251,8 @@ if __name__ == "__main__":
     for gap in (-1, 0, 1, 56, 57):
         tile(32, 512, (0, 41), gap=gap)
     tile(64, 512, (589, 521))
+    tile(8, 512, (528, 528), "reject")
+    tile(8, 2048, (2064, 2064), "ties")
     tile(16, 512, (517, 496), "ties")
     tile(8, 2048, (2051, 35))
     tile(32, 512, (19,))

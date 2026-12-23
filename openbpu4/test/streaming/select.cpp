@@ -1,4 +1,4 @@
-// Differential check of the shared replace-min pipeline and ordered release.
+// Differential check of the iterative shared heap and ordered release.
 // An STL min-heap predicts admission only. A separate full sort checks IDs.
 #include "Vtb_select.h"
 #include "verilated.h"
@@ -16,8 +16,8 @@
 
 using Record = std::pair<uint32_t, unsigned>;
 using Heap = std::priority_queue<Record, std::vector<Record>, std::greater<Record>>;
-enum class Pattern { Ties, Increasing, Decreasing, Mixed };
-enum class Abort { None, Clearing, Queued, Update, Count, Scatter, Send };
+enum class Pattern { Ties, Increasing, Decreasing, Mixed, QueuedReject };
+enum class Abort { None, Clearing, Queued, Update, Commit, Count, Scatter, Handoff, Send };
 
 struct Dispatch {
     unsigned edge, row, id;
@@ -27,7 +27,7 @@ struct Dispatch {
 struct Test {
     Vtb_select dut;
     std::mt19937 rng{0xa1955u};
-    unsigned tile = 0, edge = 0, pushes = 0, rejects = 0, sends = 0;
+    unsigned tile = 0, edge = 0, pushes = 0, rejects = 0, sends = 0, immediate = 0;
 
     void check(bool ok, const char *what) const {
         if (!ok) {
@@ -62,71 +62,89 @@ struct Test {
         const unsigned clear_end = k / 2;
         const unsigned first = clear_end + 1 + tile % 2;
         const unsigned levels = k == 512 ? 9 : 11;
-        std::array<unsigned, 2> limit{a, b}, id{}, reuse{};
+        const unsigned service = 2 * levels + 2;
+        const bool stress = pattern == Pattern::QueuedReject;
+        const unsigned slots = 16 * ((std::max(a, b) + 15) / 16);
+        const unsigned singleton = first + k * spacing;
+        // The real scorer includes every masked slot up to the group end.
+        const unsigned finish = stress ? singleton + 4 :
+            (slots ? first + (slots - 1) * spacing + 1 : 0) + tail;
+        const std::array<unsigned, 2> limit{a, b};
         std::array<Heap, 2> heap;
         std::array<std::vector<Record>, 2> records;
         std::deque<Dispatch> queue;
         std::vector<unsigned> expected;
-        unsigned next_pop = clear_end + 1, busy_through = clear_end;
-        unsigned offer = first, row = a ? 0 : 1;
-        unsigned finish = a || b ? UINT32_MAX : tail;
+        unsigned next_pop = clear_end + 1, last_write = clear_end, last_pop = 0;
+        unsigned offer = first, slot = 0, odd = 0;
         unsigned order = UINT32_MAX, send = UINT32_MAX, output_row = 0, word = 0;
         bool holding = false, last_sent = false;
 
-        for (; edge < first + (a + b + 1) * spacing + 100000; rise()) {
+        for (; edge < finish + 100000; rise()) {
             dut.start_i = edge == 0;
             // Perturb both shape pins immediately after descriptor acceptance.
             dut.k2048_i = edge ? k != 2048 : k == 2048;
             dut.two_rows_i = edge ? rows != 2 : rows == 2;
-            dut.rank_valid_i = edge == offer && id[row] < limit[row];
+            const unsigned row = slot % 2;
+            const unsigned token = (slot & ~1u) + odd;
+            dut.rank_valid_i = edge == offer && edge <= finish && token < limit[row];
             if (dut.rank_valid_i) {
-                const unsigned token = id[row]++;
-                const uint32_t value = rank(pattern, token);
+                // The stress tile ends with a rejected first member of
+                // an adjacent pair followed by a winning tie.
+                const bool loser = stress && row && token == k;
+                const uint32_t value = stress ? (loser ? 0x7ffffffeu : 0x80000000u)
+                                              : rank(pattern, token);
                 dut.rank_row_i = row;
                 dut.rank_id_i = token;
                 dut.rank_i = value;
-                // Offset zero is the first clear edge, one after start.
-                unsigned pop = std::max({edge + 2, next_pop, reuse[row]}) | 1u;
-                next_pop = pop + 2;
+                check(queue.size() < 2, "FIFO capacity including a pop on this edge");
+                const unsigned pop = std::max(edge + 2, next_pop);
                 const Record record{value, token};
                 records[row].push_back(record);
                 const bool accept = heap[row].size() < k || record > heap[row].top();
                 if (accept) {
                     if (heap[row].size() == k) heap[row].pop();
                     heap[row].push(record);
-                    reuse[row] = pop + 4;
-                    busy_through = pop + 2 * levels;
+                    last_write = pop + service - 1;
                 } else ++rejects;
+                next_pop = pop + (accept ? service : 1);
+                if (stress && row && token >= k) {
+                    check(accept != loser && pop == singleton + 2 + service + token - k,
+                          "delayed reject and queued successor");
+                    if (!loser) check(queue.size() == 1, "successor actually queued");
+                }
+                last_pop = pop;
                 queue.push_back({pop, row, token, accept});
                 ++pushes;
-                if (id == limit) {
-                    finish = edge + tail;
-                } else if (spacing == 2) {
-                    // Issue alternating rows at the heap's maximum legal
-                    // rate, with a different owner on every issue edge.
-                    row = 1 - row;
-                    offer += 2;
-                } else if ((token & 1) == 0 && id[row] < limit[row]) {
-                    offer = edge + 1;
-                } else {
-                    offer = edge + spacing - (token & 1);
-                    if (id[1 - row] < limit[1 - row]) row = 1 - row;
-                }
+            }
+            if (edge == offer) {
+                // Alternate row pairs even for a masked or omitted row.
+                // Only the FIFO stress accelerates the final pair to p+3,p+4.
+                if (odd) ++slot;
+                odd ^= 1;
+                offer = stress && slot == k + 1 ? singleton + 3 + odd : first + slot * spacing + odd;
             }
             dut.finish_i = edge == finish;
-            if (dut.finish_i)
-                order = std::max({finish, busy_through, next_pop - 2}) + 2;
-            const bool final = output_row + 1 == rows && word + 1 == k;
-            dut.word_ready_i = rng() % 4 != 0 && !(final && !holding);
+            if (dut.finish_i) {
+                check(records[0].size() == a && records[1].size() == b, "masked scorer slots");
+                order = std::max({finish, last_write, last_pop}) + 2;
+            }
+            const bool end_row = word + 1 == k;
+            const bool final = output_row + 1 == rows && end_row;
+            dut.word_ready_i = pattern == Pattern::Increasing ||
+                               (rng() % 4 != 0 && (!end_row || holding));
             dut.eval();
 
             check(bool(dut.clearing_o) == (edge && edge <= clear_end), "parallel clear");
             const bool pop = !queue.empty() && queue.front().edge == edge;
-            check(bool(dut.pop) == pop, "issue phase and row guard");
+            check(bool(dut.pop) == pop, "iterative service and FIFO latency");
             check(bool(dut.accepted) == (pop && queue.front().accepted), "admission");
             if (pop) {
                 check(dut.pop_id == queue.front().id && dut.pop_row == queue.front().row,
                       "score FIFO ordering");
+                if (!dut.accepted && queue.size() == 2) {
+                    check(queue.back().edge == edge + 1, "one-edge reject");
+                    ++immediate;
+                }
                 queue.pop_front();
             }
             check(bool(dut.order_start) == (edge == order), "drain and handoff");
@@ -149,8 +167,10 @@ struct Test {
             const bool cancel = (abort == Abort::Clearing && edge == 29) ||
                                 (abort == Abort::Queued && edge == first + 1) ||
                                 (abort == Abort::Update && edge == first + 7) ||
+                                (abort == Abort::Commit && edge == first + 2 + service - 1) ||
                                 (abort == Abort::Count && edge == order + k && order != UINT32_MAX) ||
                                 (abort == Abort::Scatter && edge == order + k + 39 && order != UINT32_MAX) ||
+                                (abort == Abort::Handoff && output_row == 1 && edge + 1 == order) ||
                                 (abort == Abort::Send && edge == send && final);
             if (cancel) {
                 dut.clear_i = 1;
@@ -196,21 +216,22 @@ int main(int argc, char **argv) {
     test.dut.rst_n = 1;
     for (unsigned k : {512u, 2048u}) {
         // No idle cycle between cancellation, retirement and the next tile.
-        for (auto when : {Abort::Clearing, Abort::Queued, Abort::Update, Abort::Count,
-                          Abort::Scatter, Abort::Send})
-            test.run(k, 2, 39, 31, Pattern::Mixed, 8, 0, when);
+        for (auto when : {Abort::Clearing, Abort::Queued, Abort::Update, Abort::Commit,
+                          Abort::Count, Abort::Scatter, Abort::Handoff, Abort::Send})
+            test.run(k, 2, 39, 31, Pattern::Mixed, 64, 0, when);
         test.run(k, 1, 0, 0, Pattern::Mixed, 64, 0);
         test.run(k, 2, 0, 1, Pattern::Ties, 64, 8);
         test.run(k, 2, 0, 0, Pattern::Mixed, 64, 17);
         test.run(k, 1, k - 1, 0, Pattern::Mixed, 64, 0);
         test.run(k, 2, k, k + 1, Pattern::Ties, 128, 0);
-        test.run(k, 2, 2 * k, 2 * k, Pattern::Mixed, 2, 0);
-        test.run(k, 2, 2 * k + 1, 2 * k, Pattern::Decreasing, 8, 0);
-        test.run(k, 2, 2 * k, k + 49, Pattern::Increasing, 8, 0);
-        test.run(k, 2, 40001, 39999, Pattern::Mixed, 8, 64);
-        test.run(k, 1, k == 512 ? 131072 : 524288, 0, Pattern::Ties, 8, 0);
+        test.run(k, 2, 2 * k, 2 * k, Pattern::Increasing, 64, 0);
+        test.run(k, 2, 2 * k, 2 * k, Pattern::Decreasing, 64, 0);
+        test.run(k, 2, k + 1, k + 2, Pattern::QueuedReject, 64, 0);
+        test.run(k, 2, 40001, 39999, Pattern::Mixed, 64, 64);
+        test.run(k, 1, k == 512 ? 131072 : 524288, 0, Pattern::Ties, 64, 0);
     }
     test.run(512, 2, 13, 32, Pattern::Mixed, 64, 0);
-    std::printf("PASS shared heap tiles=%u offers=%u rejects=%u words=%u\n",
-                test.tile, test.pushes, test.rejects, test.sends);
+    test.check(test.immediate > 0, "no immediate successor after a rejection");
+    std::printf("PASS shared heap tiles=%u offers=%u rejects=%u immediate=%u words=%u\n",
+                test.tile, test.pushes, test.rejects, test.immediate, test.sends);
 }

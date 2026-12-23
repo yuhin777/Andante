@@ -149,7 +149,9 @@ struct Test {
                 check(d.rank_value == e.rank, "V10 rank");
                 ++scores;
             }
-            check(d.pop == e.pop && d.accepted == e.accepted, "heap dispatch");
+            // A synchronous abort suppresses even a previously scheduled pop.
+            check(d.pop == (e.pop && !e.cancel) && d.accepted == (e.accepted && !e.cancel),
+                  "heap dispatch");
             check(d.order_start == e.order && d.word_valid == e.valid, "sort or send timing");
             if (e.valid) check(d.word_ready == e.taken && d.word_last == e.last &&
                                 d.word_data == e.word, "ordered stream");
@@ -176,7 +178,7 @@ int main(int argc, char **argv) {
     std::string op;
     while (std::cin >> op && op == "tile") test.run();
     test.check(op == "done" && test.chains && test.stores && test.scores, "missing cases");
-    std::cout << "PASS V10 cycle comparison tiles=" << test.tile << " edges=" << test.cycles
+    std::cout << "PASS streaming cycle comparison tiles=" << test.tile << " edges=" << test.cycles
               << " scores=" << test.scores << " chained=" << test.chains
               << " lines=" << test.stores << '\n';
 }

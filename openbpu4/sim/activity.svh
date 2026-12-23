@@ -335,14 +335,12 @@
         `ACT_BANK(fold_k, c, s, 512, 0, key_re, key_we, 512)
       end
       `ACT_EVENT(fold_k_fill, c, |complete_slot)
-      for (genvar i = 1; i <= 11; ++i) begin : heap_level
-        `define LEVEL `ACT_SELECT.heap.g_level[i]
-        `ACT_BANK(fold_heap, c, i, i == 1 ? 51 : 102, 0, `LEVEL.rd, |`LEVEL.wr,
-                  51*$countones(`LEVEL.wr))
-        `undef LEVEL
+      for (genvar b = 0; b < 2; ++b) begin : heap_bank
+        `define HEAP_BANK `ACT_SELECT.heap.g_bank[b]
+        `ACT_BANK(fold_heap, c, b, 102, 0, `HEAP_BANK.read, |`HEAP_BANK.write,
+                  51*$countones(`HEAP_BANK.write))
+        `undef HEAP_BANK
       end
-      `ACT_BANK(fold_scratch, c, 0, 19, 0, `ACT_SELECT.order_ids.scratch_rd,
-                `ACT_SELECT.order_ids.scratch_wr, 19)
 `endif
       `ACT_EVENT(fold_start, c, `ACT_FOLD.start_i)
       `ACT_EVENT(fold_q_lines, c, `ACT_FOLD.rd_valid_o && `ACT_FOLD.rd_ready_i && `ACT_FOLD.fetch.query_q)

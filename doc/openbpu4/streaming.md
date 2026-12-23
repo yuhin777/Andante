@@ -14,7 +14,7 @@ measurements. This implementation has no frequency, area or energy claim.
 | Tile | Up to eight query rows per SM | Two rows on each of two cores, one optional last row |
 | Scoring | Broadcast K, resident D128 Q, 16 or 32 clocks per key | Two shared K64 lanes, two keys per Q read, one D128 issue per clock |
 | Supply | 136 credits, 32-byte sectors, eight half groups | Four L2 read tags, 64-byte lines, two complete groups |
-| Selection | Eight roots, 16-entry FIFO, one replace-min pipeline | Two roots, two FIFO entries, one replace-min pipeline |
+| Selection | Eight roots, 16-entry FIFO, one replace-min pipeline | Two roots, two FIFO entries, one iterative replace-min unit |
 | Publication | Four stable digit passes over 20-bit IDs | Four passes over zero-extended 19-bit IDs, 16 words per L2 write |
 | Visibility | Per-row service windows and a modeled final acknowledgement | All write responses retire before reuse, unified command completion |
 
@@ -82,36 +82,65 @@ datapaths. A stalled FP4 command can still block a shared issue queue.
 
 [The selector](../../openbpu4/rtl/streaming/openbpu4_stream_select.sv)
 accepts two consecutive ranks from one row at most once per 64 clocks.
-It pops at even offsets from the first clear edge, at least two clocks
-after push and two clocks after the previous pop. An accepted update
-reserves the same row for four clocks. The second rank therefore pops
-within seven clocks of burst start, including phase rounding. Two
-entries suffice even when pop credits remain reserved on their edge.
+At physical H32, consecutive phases start 64 clocks apart even across a
+chained group boundary. H64 doubles the interval. Masks and DMA gaps can
+only remove offers or delay a group. The two-entry FIFO makes a first
+rank available two clocks after arrival. A pop can promote the queued
+rank for the next edge. No credit is needed on the pop edge itself.
 
-[One shared heap pipeline](../../openbpu4/rtl/streaming/openbpu4_heap.sv)
-compares unsigned `{rank, ID}` records. Larger IDs win ties. A zero
-record is empty because every eligible rank is nonzero. A register
-root, a unary child and binary descendants hold exactly K records per
-row. Clear takes K/2 clocks across the two rows, with sibling halves
-written together. An update at `t` reads each visited level `i` at
-`t+2i−1`, starting at level one. A descent writes that level at
-`t+2i+2` or `t+2i` at the leaf. A replacement can settle early. Drain
-always reserves the full depth. The next same-row read follows the
-preceding commit. Rejections cost one issue slot. Scanning proceeds
-without candidate expansion or compaction.
+[The shared heap](../../openbpu4/rtl/streaming/openbpu4_heap.sv) compares
+unsigned `{rank, ID}` records. Larger IDs win ties. The zero record is
+empty because every eligible rank is nonzero. Each row has a register
+root and one synchronous 1RW bank of 1,024 × 102 bits. Each half has
+its own write enable. Clear writes both banks in parallel for K/2 edges.
+Slot 0 is reserved. Slot 1 is the root's only child. For a nonroot slot
+`i`, slots `2i` and `2i+1` share word `i`.
+
+A pop at `t` compares the candidate with the root. A rejection frees
+the unit at `t+1`. An acceptance reads word zero at `t+1` and writes
+the smaller of the candidate and slot 1 to the root at `t+2`. If the
+candidate was smaller, the update is complete. Otherwise slot
+1 becomes the hole. Each remaining level reads both children on an odd
+step and writes the smaller of the candidate and the minimum child to
+the hole on the next even step. Promoting a child moves the hole down.
+Once the candidate settles, subsequent accesses are disabled.
+
+| K | Final reserved write | Next pop | Last write for a pair offered at p and p+1 |
+| --- | --- | --- | --- |
+| 512 | `t+19` | `t+20` | `p+41` |
+| 2048 | `t+23` | `t+24` | `p+49` |
+
+The worst K2048 pops are at `p+2` and `p+26`. The unit and FIFO are
+both free at `p+50`, before the next pair at `p+64`. This bound holds
+for continuous full-depth replacements on one row. It depends on the
+specified issue cadence and fixed one-cycle memory reads. A faster
+producer would require a new service bound.
+
+### Ordered publication
 
 The first order command follows the latest of clear completion, scan
-finish, final pop and final accepted pop plus twice the tree depth by
-two clocks. [Ordering](../../openbpu4/rtl/streaming/openbpu4_order.sv)
-counts all digits in one scan. Four stable five-bit LSD passes alternate
-between the drained row and one shared 2,048 × 19-bit scratch. Only the
-first pass tests for empty records. ID zero remains legal. For `m` live
-winners, the first `READ_ID` slot follows the command by `3K+6m+130`
-clocks when nonempty or `K+2` otherwise. Each slot precedes its send by
-one edge. Padding disables the memory read. The sender holds a blocked
-word. The second row starts ordering two edges after the first row's
-last transfer. An omitted row skips ordering and stores. An empty
-requested row emits K padding words.
+finish, final pop and final reserved write by two clocks. During row
+zero's count scan, [the publisher](../../openbpu4/rtl/streaming/openbpu4_order.sv)
+packs **both** banks before any scattering starts. The register root
+substitutes for slot 0. Each pair of records becomes two 20-bit
+`{valid, ID}` entries. Row zero occupies the low half of bank A and row
+one the high half of bank B. Even an empty row zero packs its peer.
+
+Four stable five-bit LSD passes move row zero between the low halves
+of A and B, then row one between the high halves of B and A. Each
+scatter reads the destination pair and updates one entry on the next
+edge. The write preserves the peer half and the other ID in the pair.
+The next source read overlaps this write in the opposite bank. Two
+32-bin histograms alternate between current offsets and counts for the
+next digit. The last digit uses a zero high bit. Live ID zero is valid.
+
+For `m` live winners, a nonempty row needs `K+1` count clocks, four
+32-clock prefixes and `2K+6m` scatter clocks. The first `READ_ID` slot
+follows the command by `3K+6m+130` clocks or `K+2` for an empty row.
+Each slot precedes its send by one edge. Padding disables the memory
+read. A blocked word remains stable. The second row starts ordering
+two edges after the first row's last transfer. An omitted row skips
+ordering and stores. An empty requested row emits K padding words.
 
 IDs leave in ascending order with trailing `0xffffffff` padding. The
 writer holds each complete line until accepted. Its pending count covers

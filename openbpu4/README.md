@@ -29,7 +29,7 @@ SMEM, 64 KiB TMEM, barriers, TMA, commit tracker and MMA engine.
 | Production ASIC | `openbpu4_cluster_top` | 2 | 2 | 128 KiB |
 | Production simulation and U250 | `openbpu4_xrt` → `openbpu4_u250_wrapper` | 2 | 2 | 128 KiB |
 
-In the two-core profile, [L2](../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) selects one client before a 512 × 196-bit synchronous Tag read. Each Andante core shares two K64 lanes between native FP4 MMA and [streaming scoring](../doc/openbpu4/streaming.md). Four D32 query banks feed the lanes. A single heap pipeline updates two rows of 51-bit records and returns ascending IDs through L2. The characterized ASIC profiles retain the [C2 binding](asic/README.md).
+In the two-core profile, [L2](../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) selects one client before a 512 × 196-bit synchronous Tag read. Each Andante core shares two K64 lanes between native FP4 MMA and [streaming scoring](../doc/openbpu4/streaming.md). Four D32 query banks feed the lanes. One iterative heap unit updates two rows of 51-bit records. The same two banks hold the stable ID sort before publication through L2. The characterized ASIC profiles retain the [C2 binding](asic/README.md).
 
 ## Build and run
 
