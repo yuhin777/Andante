@@ -68,6 +68,19 @@ def measure(lines, profile, mhz):
                 [("scanA", 4)] + [("mixed"+c, 4) for c in labels[:-1]] + [("attend"+labels[-1], 0)])
     if mode == "serial":
         sequence = [(kind+c, rows) for c in labels for kind, rows in (("scan", 4), ("attend", 0))]
+    one = any(line.startswith("PLAN ") for line in lines)
+    if one:
+        # All E8 Native profiles use two row CTAs per hart. The shorter
+        # paired CSA simulation profile is outside this board matrix.
+        ctas = n+1 if mode == "mixed" else 3*n-1
+        rows = 0 if mode == "native" else 4*n
+        sequence = [("one_"+mode, rows)]
+        plan, = [line for line in lines if line.startswith("PLAN ")]
+        require(plan == f"PLAN one_{mode} rows={rows} ctas={ctas}" and
+                int(meta["watchdog"]) == 4000000000*n, "wrong batch plan or deadline")
+        cmd, = launches
+        require([int(cmd[k]) for k in ("ctas", "cta0", "cta1", "releases")] ==
+                [ctas, ctas, ctas, 2*ctas], "incomplete batch retirement")
     require([(r["name"], int(r["rows"])) for r in launches] == sequence, "wrong launch order")
     hz = mhz * 1_000_000
     cycles, times = [], []
@@ -114,7 +127,10 @@ def measure(lines, profile, mhz):
                d2h_seconds=float(down["seconds"]), commands_seconds=commands, data_seconds=data,
                code_upload_seconds=sum(float(r["code_h2d_s"]) for r in launches),
                launches=launches)
-    if n == 6:
+    if one:
+        # Only the final completion is visible on this interface.
+        row["single_command"] = True
+    elif n == 6:
         # Host timestamps are taken immediately after observing Done and Idle.
         # The offset before C1 includes the initial data transfer. Remove it only
         # for the command-relative fill and total, never from interior intervals.

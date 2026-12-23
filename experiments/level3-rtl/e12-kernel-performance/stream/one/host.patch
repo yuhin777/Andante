@@ -1,0 +1,117 @@
+--- a/sim.cpp
++++ b/sim.cpp
+@@ -12,6 +12,8 @@
+ #include <array>
+ #include <chrono>
+ #include <cstring>
++#include <iostream>
++#include "normalizer.h"
+ #include <cstdlib>
+ #include <deque>
+ #include <filesystem>
+@@ -95,6 +97,11 @@
+     fs::path input, output;
+     std::string launch_name;
+     bool native, index_only;
++    unsigned ctas = 0;
++    bool indexing[2]{};
++#ifndef LSE
++    Normalizer normalizer[2];
++#endif
+ #ifdef STREAM_RB
+     unsigned attention_entries[2]{}, handoffs[2]{};
+ #endif
+@@ -118,6 +125,9 @@
+ #ifdef LOCAL_SCORE_OFFSET
+             if (local_scores) scores[c].observe(d.sm_wr_o[c]);
+ #endif
++#ifndef LSE
++            normalizer[c].sample(d.sm_wr_o[c]);
++#endif
+             const unsigned event = d.events_o[c], dot = d.dot_o[c], copy = d.copy_o[c];
+             if (!c && sample.is_open() && sample_tiles < 4) {
+                 if ((event & 512) && symbols[(d.pc_o[c] >> 2) & 8191] == "csa_gather")
+@@ -179,6 +189,10 @@
+             }
+             if (dot & 256) t.lows.push_back(d.low_o[c]);
+             if (dot & 128) t.ranks.push_back(d.rank_o[c]);
++            if (bool(dot & 1) != indexing[c]) {
++                indexing[c] = dot & 1;
++                std::cout << "INDEX " << c << ' ' << tick << ' ' << indexing[c] << '\n';
++            }
+             if (dot & 1) {
+                 if (!h.busy++) h.start = tick;
+                 h.last = tick;
+@@ -201,6 +215,9 @@
+                 const auto& sym = symbols[(d.pc_o[c] >> 2) & 8191];
+                 ++h.warp[warp];
+                 if (sym.empty()) continue;
++#ifndef LSE
++                if (warp==0 && sym=="csa_output") normalizer[c].record(c,tick);
++#endif
+                 // Multi-tile issuers can retry for millions of clocks. Count
+                 // all instructions and use the admission event for progress.
+                 if (rows > 4 && sym == "submit") continue;
+@@ -341,16 +358,20 @@
+                 (sym.rfind("csa_",0) == 0 || sym == "submit") && sym != "csa_mma_block")
+                 symbols.at((address - 0x80000000)/4) = sym;
+         }
++        for (unsigned i=0; i<Program/4; ++i) {
++            uint32_t w = 0;
++            std::memcpy(&w, code.data()+4*i, 4);
++            if (w==0x00c0007b || w==0x00c2807b || w==0x00e0007b) {
++                if (symbols[i].empty()) symbols[i] = w==0x00e0007b ? "end_warp" : "start_warp";
++            }
++        }
+         const auto start = tick;
+         limit = tick + deadline + 50000;
+         counts = {};
+         axi.counts = {};
+         std::fill(std::begin(l2),std::end(l2),0);
+-#ifdef STREAM_RB
+-        write_reg(0x28,1);
+-#else
+-        write_reg(0x28,native ? this->rows/2 : 1);
+-#endif
++        write_reg(0x28,ctas);
++        std::cout << "COMMAND " << name << ' ' << ctas << ' ' << rows << '\n';
+         if (FOLDED && !native) write_reg(0x2c,rows);
+         write_reg(0,1);
+         while (!d.done_o) cycle();
+@@ -403,6 +424,9 @@
+         d.list_line_i = 0;
+         for (int i = 0; i < 4; ++i) cycle();
+         activity.bind(d);
++#ifndef LSE
++        for(unsigned i=0;i<2;i++) normalizer[i].bind(activity,i);
++#endif
+ #ifdef LOCAL_SCORE_OFFSET
+         if (local_scores)
+             for (unsigned c = 0; c < 2; ++c) scores[c].bind(activity, c);
+@@ -414,20 +438,12 @@
+         configure(0x18,AxiService::Data);
+         configure(0x20,Memory);
+         configure(0x30,deadline);
+-        const auto label = [](unsigned n) { return std::string(1, char('A'+n)); };
+-        if (native || index_only) {
+-            for (unsigned j=0; j<requests; ++j)
+-                launch((native ? "native" : "scan")+label(j),native ? 0 : rows);
+-        } else if (mode == "serial") {
+-            for (unsigned j=0; j<requests; ++j) {
+-                launch("scan"+label(j),rows);
+-                launch("attend"+label(j),0);
+-            }
+-        } else {
+-            launch("scanA",rows);
+-            for (unsigned j=0; j+1<requests; ++j) launch("mixed"+label(j),rows);
+-            launch("attend"+label(requests-1),0);
+-        }
++        require(!index_only, "Expected full prepared sparse path");
++        ctas = mode == "mixed" ? requests+1 : 3*requests-1;
++#ifdef STREAM_RB
++        if (native) ctas = 2*requests-1;
++#endif
++        launch("one_"+mode,native ? 0 : rows*requests);
+         const double seconds = std::chrono::duration<double>(Clock::now()-wall).count();
+         std::cout << "TOTAL " << mode << ' ' << tick << ' ' << seconds << '\n';
+ #ifdef STREAM_RB
