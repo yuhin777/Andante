@@ -160,7 +160,7 @@ struct Test {
         for (int bit = 4; bit < 32; ++bit) invalid(row, 7, row[7] | (1u<<bit));
         for (uint32_t count : {0u, 1u, 3u}) invalid(row, 7, 4*count);
         invalid(row, 6, 8);  // 129 keys require nine whole blocks.
-        invalid(row, 8, 131073);
+        invalid(row, 8, 262145);
         invalid(row, 9, 0x80000000u);
         submit(row, true);
         invalid(row, 9, 0xffffffffu);  // A reject preserves the previous owner.
@@ -170,7 +170,16 @@ struct Test {
         }
         for (unsigned valid : {1u, 2u}) for (unsigned h : {32u, 64u})
         for (unsigned k : {512u, 2048u}) {
-            auto max = k == 512 ? 131072u : 524288u;
+            const auto max = k == 512 ? 262144u : 1048576u;
+            // Check both sides of the old ceiling and the last raw
+            // group, including the carry into a 17-bit pool count.
+            for (auto bound : {max/2-1, max/2, max/2+1, max-15, max-1, max}) {
+                reset(2*Hart + valid);
+                auto probe = descriptor(valid, k, h, bound);
+                invalid(probe, 6, probe[6]-1);
+                invalid(probe, 8, bound | (1u<<21));
+                submit(probe, true);
+            }
             row = descriptor(valid, k, h, valid == 1 ? max : 0, valid == 1 ? 0 : max);
             uint64_t lengths[] = {72ull*h*valid, 1088ull*(max/16), 4ull*k*valid};
             for (int f = 0; f < 3; ++f) {
@@ -181,7 +190,10 @@ struct Test {
                 bad_base(row, f, 0ull - alignment);
                 bad_base(row, f, End - lengths[f] + alignment);
                 invalid(row, 6, max/16-1);
-                invalid(row, 8, max+1);
+                auto over = row;
+                ++over[6]; // Sufficient backing groups, invalid logical extent.
+                invalid(over, 8, max+1);
+                if (valid == 2) invalid(over, 9, max+1);
                 auto exact = row;
                 address(exact, f, End - lengths[f]);
                 submit(exact, true);
@@ -196,10 +208,10 @@ struct Test {
             submit(empty, true);
         }
         reset(2*Hart+2);
-        d.ddr_bytes_i = 16ull << 20;
-        row = descriptor(2, 2048, 64, 524288);
+        d.ddr_bytes_i = 64ull << 20;
+        row = descriptor(2, 2048, 64, 1048576);
         address(row, 2, Base+65536);
-        submit(row, false); // No truncation of the 35,651,584-byte K span.
+        submit(row, false); // The top bit of a 68 MiB K span must survive.
         d.final();
         std::printf("PASS ctrl C%u hart %u: %u accepted, %u rejected, %u aborted, %u cycles\n",
                     Cores, Hart, accepted, denied, aborted, edge);

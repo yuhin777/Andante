@@ -253,7 +253,7 @@ module tb_u250 #(parameter bit ENABLE_FOLD = 1'b0);
     if (value != 0) $fatal(1, "Launch retained old Folded fault information");
     for (int n = 0; n < 512; n++) preload(n, 0, 1);
     force dut.kernel.cluster.idx_error = 2'b01;
-    force dut.kernel.cluster.idx_detail = {57'd0, 22'd0, 9'h11a, 1'b1, 19'h51a2b, 6'd59};
+    force dut.kernel.cluster.idx_detail = {57'd0, 21'd0, 9'h11a, 1'b1, 20'hd1a2b, 6'd59};
     force dut.kernel.cluster.errors = same_hart ? 8'h04 : 8'h40;
     force dut.kernel.cluster.bad_addr = {64'd0, 64'h8000_0030};
     force dut.kernel.cluster.l2_axi_err_valid_o = 1'b1;
@@ -267,7 +267,7 @@ module tb_u250 #(parameter bit ENABLE_FOLD = 1'b0);
     csr_read(12'h068, value);
     if (value != (same_hart ? 32'd0 : {22'd0, 9'h11a, 1'b1})) $fatal(1, "Winning fault tile/row");
     csr_read(12'h06c, value);
-    if (value != (same_hart ? 32'd0 : {7'd0, 19'h51a2b, 6'd59}))
+    if (value != (same_hart ? 32'd0 : {6'd0, 20'hd1a2b, 6'd59}))
       $fatal(1, "Winning fault location");
   endtask
 

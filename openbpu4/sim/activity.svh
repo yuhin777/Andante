@@ -36,9 +36,9 @@
 // read counts explicit synchronous array enables. An asynchronous port
 // has no read grant. Its address transitions are recorded once per shared
 // bus below. write_bits is exact even on a non-byte-wide RAM. mask_bytes
-// counts enabled byte lanes on byte-addressable words and is zero for
-// whole-word tags and records whose width is not a multiple of eight.
-`define ACT_BANK(ROLE, CORE, BANK, WIDTH, ASYNC, RE, WE, WRITE_BITS) \
+// counts enabled byte lanes only when the word and write granule
+// are both byte aligned. The heap has a 104-bit word but 52-bit enables.
+`define ACT_BANK(ROLE, CORE, BANK, WIDTH, ASYNC, RE, WE, WRITE_BITS, GRANULE=8) \
   if (1) begin : activity_``ROLE \
     logic [63:0] reads, writes, bits_written, simultaneous; \
     always_ff @(posedge ap_clk) begin \
@@ -58,7 +58,7 @@
     end \
     final $display("ACTIVITY type=bank core=%0d role=%s bank=%0d word_bits=%0d async_ports=%0d read=%0d write=%0d write_bits=%0d mask_bytes=%0d simultaneous=%0d", \
                    CORE, `"ROLE`", BANK, WIDTH, ASYNC, reads, writes, bits_written, \
-                   ((WIDTH) % 8 == 0) ? bits_written >> 3 : 64'd0, simultaneous); \
+                   ((WIDTH) % 8 == 0 && (GRANULE) % 8 == 0) ? bits_written >> 3 : 64'd0, simultaneous); \
   end
 
 // Ungated asynchronous addresses are sampled even when no instruction or
@@ -311,6 +311,7 @@
       end
       wire meta_wr = `ACT_FOLD.scale_wr || `ACT_FOLD.weight_wr;
       `ACT_BANK(fold_meta, c, 0, 64, 0, `ACT_FOLD.scorer.meta_rd && !meta_wr, meta_wr, 32)
+`ifdef OB4_FROZEN_C2
       for (genvar s = 0; s < 2; ++s) begin : key_slot
         wire key_we = `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.fill_q[0] == 1'(s);
         wire key_re = `ACT_FOLD.key_rd && `ACT_FOLD.fetch.slot_i == 1'(s) && !key_we;
@@ -324,11 +325,27 @@
       `ACT_EVENT(fold_mask_same_row, c, `ACT_SELECT.split && `ACT_SELECT.split_valid_q[0] &&
                  `ACT_SELECT.split_q == `ACT_SELECT.split_addr_q)
       `ACT_BANK(fold_mask, c, 0, 16, 0, `ACT_SELECT.split, `ACT_SELECT.split_valid_q[0], 16)
+      `ACT_EVENT(fold_k_fill, c, `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.line_q == 5'd16)
+`else
+      wire [1:0] complete_slot;
+      for (genvar s = 0; s < 2; ++s) begin : key_slot
+        wire key_we = `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.k_slot == 1'(s);
+        wire key_re = `ACT_FOLD.key_rd && `ACT_FOLD.group_q[0] == 1'(s);
+        assign complete_slot[s] = key_we && `ACT_FOLD.fetch.g_key[s].received_q == 5'd16;
+        `ACT_BANK(fold_k, c, s, 512, 0, key_re, key_we, 512)
+      end
+      `ACT_EVENT(fold_k_fill, c, |complete_slot)
+      for (genvar b = 0; b < 2; ++b) begin : heap_bank
+        `define HEAP_BANK `ACT_SELECT.heap.g_bank[b]
+        `ACT_BANK(fold_heap, c, b, 104, 0, `HEAP_BANK.read, |`HEAP_BANK.write,
+                  52*$countones(`HEAP_BANK.write), 52)
+        `undef HEAP_BANK
+      end
+`endif
       `ACT_EVENT(fold_start, c, `ACT_FOLD.start_i)
       `ACT_EVENT(fold_q_lines, c, `ACT_FOLD.rd_valid_o && `ACT_FOLD.rd_ready_i && `ACT_FOLD.fetch.query_q)
       `ACT_EVENT(fold_q_scale, c, `ACT_FOLD.scale_wr)
       `ACT_EVENT(fold_q_weight, c, `ACT_FOLD.weight_wr)
-      `ACT_EVENT(fold_k_fill, c, `ACT_FOLD.fetch.k_commit && `ACT_FOLD.fetch.line_q == 5'd16)
       `ACT_EVENT(fold_k_release, c, `ACT_FOLD.release_key)
       `ACT_EVENT(fold_score_issue, c, `ACT_FOLD.issue)
       `ACT_EVENT(fold_score_live, c, `ACT_FOLD.live)
@@ -337,6 +354,7 @@
       `ACT_EVENT(fold_fma, c, `ACT_FOLD.scorer.hi.live && !`ACT_FOLD.scorer.hi.head[0])
       `ACT_EVENT(fold_add, c, `ACT_FOLD.scorer.add_tag.owner.live)
       `ACT_EVENT(fold_rank, c, `ACT_FOLD.rank_valid)
+`ifdef OB4_FROZEN_C2
       `ACT_EVENT(fold_append, c, `ACT_SELECT.append)
       `ACT_EVENT(fold_merge_start, c, `ACT_SELECT.begin_merge)
       `ACT_EVENT(fold_split, c, `ACT_SELECT.split)
@@ -347,6 +365,11 @@
       `ACT_EVENT(fold_copy_write, c, `ACT_SELECT.write_bank && !`ACT_SELECT.append)
       `ACT_EVENT(fold_export_live, c, `ACT_SELECT.export_issue && `ACT_SELECT.export_live)
       `ACT_EVENT(fold_export_pad, c, `ACT_SELECT.export_issue && !`ACT_SELECT.export_live)
+`else
+      `ACT_EVENT(fold_heap_pop, c, `ACT_SELECT.pop)
+      `ACT_EVENT(fold_heap_accepted, c, `ACT_SELECT.accepted)
+      `ACT_EVENT(fold_order_start, c, `ACT_SELECT.order_start)
+`endif
       `ACT_EVENT(fold_words, c, `ACT_FOLD.word_valid && `ACT_FOLD.word_ready)
       `ACT_EVENT(fold_writer_lines, c, `ACT_FOLD.wr_fire)
       `ACT_EVENT(fold_writer_retires, c, `ACT_FOLD.wr_retire_i)

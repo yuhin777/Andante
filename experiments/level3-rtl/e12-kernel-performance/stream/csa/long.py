@@ -3,9 +3,9 @@ from pathlib import Path
 import sys
 
 
-def regions(history):
-    if history % 256 or not 131072 <= history <= 524288:
-        raise ValueError("long CSA needs 128..512 Ki tokens, in multiples of 256")
+def regions(history, requests=1):
+    if history % 256 or not 131072 <= history <= 1048576:
+        raise ValueError("long CSA needs 128..1024 Ki tokens, in multiples of 256")
 
     def align(value, step=65536):
         return (value + step - 1) // step * step
@@ -27,6 +27,8 @@ def regions(history):
     output = query + 4 * 65536
     lse = output + 4 * 65536
     arena = align(lse + 4 * 256, 1 << 20)
+    if not 1 <= requests <= 26 or requests * arena > 1 << 32:
+        raise ValueError("need 1..26 independent CSA requests within the 4 GiB DDR aperture")
     return dict(REQUEST_BYTES=arena, SCORES=scores, SCORE_LOG2=shift, INDEX_IDS=ids,
                 LOCAL_MAP=local_map, GLOBAL_MAP=global_map, SINK=sink, LOCAL_KV=local_kv,
                 GLOBAL_KV=global_kv, GLOBAL_PAGES=pages, QUERY=query, OUTPUT=output, LSE=lse)
@@ -34,9 +36,7 @@ def regions(history):
 
 if __name__ == "__main__":
     header, length, count = sys.argv[1:]
-    layout = regions(int(length))
-    if int(count) * layout["REQUEST_BYTES"] > 1 << 32:
-        raise ValueError("independent CSA arenas exceed the XRT DDR aperture")
+    layout = regions(int(length), int(count))
     source = Path(header).read_text()
     prefix, profiles = source.split("#if HISTORY == 24576\n")
     _, suffix = profiles.split("#error Unsupported CSA history\n#endif\n")

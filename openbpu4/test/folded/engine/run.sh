@@ -32,7 +32,7 @@ if [[ ${1:-all} == fetch || ${1:-all} == all ]]; then
 fi
 if [[ ${1:-all} == engine || ${1:-all} == service || ${1:-all} == all ]]; then
     openbpu4/tools/prepare-fpu.sh --if-needed
-    verilator "${common[@]}" --top-module tb_fold_engine --Mdir "$OB4_BUILD/engine" \
+    verilator "${common[@]}" -DOB4_FROZEN_C2 --top-module tb_fold_engine --Mdir "$OB4_BUILD/engine" \
         "$OB4_BUILD/VortexFPU.sv" openbpu4/rtl/core/openbpu4_pkg.sv \
         openbpu4/rtl/allegro/dot/blackwell_dot_{signed_reduce_tree,fp32_pack}.sv \
         "$rtl"/openbpu4_cim_{d32,k64}.sv "${selector[@]}" \

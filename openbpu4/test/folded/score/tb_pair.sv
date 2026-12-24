@@ -30,7 +30,7 @@ module tb_pair;
       frozen_fold_score dut (.*);
     end else begin : selected
       openbpu4_fold_score dut (
-        .native_i(1'b0), .native_beat_i('0), .scan_i(1'b1), .native_data_o(), .*
+        .native_i(1'b0), .native_beat_i('0), .scan_i(1'b1), .native_data_o(), .chain_o(), .*
       );
       // Compare both halves to the issue's full key from the Python oracle.
       // The delayed high half must still match after the next phase starts.

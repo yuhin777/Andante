@@ -205,11 +205,17 @@ package openbpu4_pkg;
     logic [2:0] wid;
     logic [4:0] rd;
   } idx_probe_ctx_t;
+  // C2 keeps its original banks and descriptor limits.
+`ifdef OB4_FROZEN_C2
+  localparam int IdxIdBits = 19;
+`else
+  localparam int IdxIdBits = 20;
+`endif
   typedef struct packed {
-    logic [21:0] reserved;
+    logic [20:0] reserved;
     logic [8:0] tile;
     logic row;
-    logic [18:0] key_id;
+    logic [19:0] key_id;
     logic [5:0] head;
   } idx_fault_info_t;
 

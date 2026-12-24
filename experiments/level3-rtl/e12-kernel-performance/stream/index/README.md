@@ -33,7 +33,8 @@ python3 -B "$stream/index/check.py" "$OUT/input"
 
 The arguments after the case directory are family, profile, original tokens,
 request count (1–26) and active Main heads (zero). Use at least 131 tokens.
-The maximum eligible bound is 131,072 compressed keys or 524,288 tokens.
+The maximum history is 1,048,576 tokens. The largest eligible bound is
+262,144 compressed keys or 1,048,576 token IDs before any local exclusion.
 Large shapes require independent qualification and ample memory for all
 raw K64 words. The descriptor limits do not imply replay coverage.
 

@@ -5,6 +5,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 build=$(realpath "$1")
 out=$(realpath -m "$2")
 family=$3 profile=$4 length=$5 requests=$6 heads=$7
+deadline=80000000
+if ((length > 524288)); then deadline=2000000000; fi
 scope=full
 mkdir -p "$out"
 input=$out/input
@@ -51,7 +53,7 @@ link() {
 replay() {
     local arm=$1 mode=$2 raw=$out/$2
     echo "START $mode $(date -u +%FT%TZ)"
-    "$out/host$arm" "$input" "$raw" "$mode" "$scope" 80000000 > "$ev/$mode.log" 2> "$ev/$mode.err"
+    "$out/host$arm" "$input" "$raw" "$mode" "$scope" "$deadline" > "$ev/$mode.log" 2> "$ev/$mode.err"
     (cd "$raw"; sha256sum *.bin > "$ev/$mode.sha256")
     "$input/fixture" check "$input" "$raw" "$mode" > "$ev/$mode.check" 2>&1
     tail -2 "$ev/$mode.check"

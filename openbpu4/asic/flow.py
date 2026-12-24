@@ -24,7 +24,8 @@ OUT, WORK = Path("reports"), Path("work")
 def mapping(d):
     top = d["top"]
     flags = [f"-G {k}={n}" for k, n in d["parameters"].items()]
-    flags.extend(("-DSYNTHESIS", "-Ibound"))
+    # The characterized candidate and mask macros belong to C2 only.
+    flags.extend(("-DSYNTHESIS", "-DOB4_FROZEN_C2", "-Ibound"))
     sources = " ".join(d["sources"])
     options = " ".join(f"-liberty work/{kind}.lib" for kind in LIBRARIES)
     views = "\n".join(f"read_liberty -lib -ignore_miss_func work/{k}.lib" for k in LIBRARIES)
@@ -230,7 +231,7 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
         save(bound / "banks.json", model)
         delays = {name: rows[case]["read_ps"] for name, rows in model["costs"].items()}
         (bound / "interface.lib").write_text("\n".join(view(delays, 50, 1, 20)) + "\n")
-    release.update(arm=arm, target=target, case=case, period_ps=period, buffered=buffered,
+    release.update(selector="frozen-c2", arm=arm, target=target, case=case, period_ps=period, buffered=buffered,
                    sources=sources, overlays=changed, filelist_sha256=digest(manifest),
                    head=source_head(root))
     if tune_keys:
@@ -238,7 +239,7 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
         shutil.copyfile(HERE / "key_select.py", dest / "key_select.py")
     save(dest / "build.json", release)
     (dest / "map.ys").write_text(mapping(release))
-    (dest / "files.f").write_text("+incdir+bound\n"+"\n".join(sources)+"\n")
+    (dest / "files.f").write_text("+define+OB4_FROZEN_C2\n+incdir+bound\n"+"\n".join(sources)+"\n")
     for name in ("flow.py", "memory.py", "bind.py", "interface.py", "technology.py", "graph.py",
                  "receivers.py", "repair.py", "repair_graph.py", "repair_checks.py",
                  "read.tcl", "timing.tcl", "constraints.tcl", "physical.tcl", "power.tcl"):

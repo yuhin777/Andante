@@ -50,8 +50,8 @@ def regions(history, requests):
 
 def setup(out, profile, history, requests, heads, scores='auto'):
     hidden, rank, nope, index, total, window = SHAPES[profile]
-    if not (2048 + window < history <= 524288 and history % 64 == 0):
-        raise ValueError('Expected a multiple of 64 with a genuine Top-2048 cutoff, at most 512 Ki')
+    if not (2048 + window < history <= 1048576 and history % 64 == 0):
+        raise ValueError('Expected a multiple of 64 with a genuine Top-2048 cutoff, at most 1 Mi')
     board = environ.get('OB4_BOARD', '0')
     if board not in ('0', '1'):
         raise ValueError('OB4_BOARD must be 0 or 1')

@@ -20,7 +20,10 @@ fi
 set -C
 trap 'echo "$?" >"$ev/$mode.exit"' EXIT
 date -u >"$ev/$mode.time"
-"$out/host$arm" "$out/input" "$raw" "$mode" full 500000000 >"$ev/$mode.log" 2>"$ev/$mode.err"
+read -r family model history batch heads <"$out/shape"
+deadline=500000000
+if ((history > 524288)); then deadline=$((4000000000 * batch)); fi
+"$out/host$arm" "$out/input" "$raw" "$mode" full "$deadline" >"$ev/$mode.log" 2>"$ev/$mode.err"
 date -u >>"$ev/$mode.time"
 (cd "$raw";sha256sum *.bin >"$ev/$mode.sha256")
 "$ref/fixture" check "$ref" "$raw" "$mode" >"$ev/$mode.check" 2>&1

@@ -1,7 +1,10 @@
 # OpenBPU4 ASIC screens
 
 Use [E7](../../experiments/level3-rtl/e7-asic/README.md) for the two-core ASIC comparison.
-This reference describes the individual engineering steps.
+The characterized candidate and mask memories apply only to C2.
+Staging defines `OB4_FROZEN_C2` for mapping and simulation and records
+`selector: frozen-c2` in `build.json`. The [streaming Indexer](../../doc/openbpu4/streaming.md)
+needs its own memory characterization and bindings before any PPA study.
 
 Run the staging commands at the repository root with Python 3.10 or newer.
 Each job uses a new absolute directory outside the source tree. Keep generated

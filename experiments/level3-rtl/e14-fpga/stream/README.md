@@ -23,6 +23,26 @@ are generated at the prepared operand boundary of a single sparse attention
 layer. In particular the FP8-KV paths follow the [OpenBPU4 arithmetic](../../e12-kernel-performance/stream/fp8/).
 These tests do not run full language models.
 
+## Additional four-row preflight at 1,048,576 tokens
+
+The fixture checker also accepts full-head streaming inputs at this
+length. The table gives the storage required by the generated layouts
+and the count that fits in one 4 GiB DDR aperture. These are capacity
+limits. The E8 matrix and its archived measurements remain unchanged.
+
+| Profile | MiB per request | Maximum requests by capacity |
+| --- | ---: | ---: |
+| CSA | 169 | 24 |
+| GLM | 555 | 7 |
+| Mistral, A.X-K2 | 746 | 5 |
+| ERNIE, Kimi, dots3 | 1,242 | 3 |
+
+Two requests fit all seven profiles. The multi-command host accepts
+batches of 1, 2 or 6 within the aperture. Other batch sizes require
+the [single-command path](../../e12-kernel-performance/stream/one/)
+and its own linked program and CTA checks. Keep a different batch
+separate from six-request rate measurements.
+
 <details>
 <summary>Manual fixture generation and board checks</summary>
 

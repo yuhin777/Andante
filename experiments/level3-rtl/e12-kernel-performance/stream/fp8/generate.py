@@ -62,6 +62,8 @@ static void check(bool ok, const char* reason) {
 #include "prep.inc"
 #include "prepare.h"''')
     src = edit(src, "n = HISTORY", "n = INDEX_KEYS(HISTORY)")
+    src = edit(src, "constexpr unsigned mem_bytes = requests * REQUEST_BYTES;",
+               "constexpr size_t mem_bytes = size_t(requests) * REQUEST_BYTES;")
     src = src[:src.index("static_assert(rows == 4")] + src[src.index("static_assert(rows/2"):]
     src = edit(src, "GLOBAL_MAP + 4*n", "GLOBAL_MAP + 4*HISTORY")
     src = src[:src.index("static_assert(0x4800")] + src[src.index("void require"):]
@@ -117,7 +119,7 @@ def extended_layout(profile, length, requests):
     end = kv + length * (528 if profile == "glm" else 656)
     mib = 1 << 20
     arena = ((end + mib - 1) // mib + 1) * mib
-    if requests * arena >= 1 << 32:
+    if requests * arena > 1 << 32:
         raise ValueError("independent request images exceed the DDR aperture")
     return dict(FP8_EXTENDED_LAYOUT=1, SCORES=hex(scores), SCORE_LOG2=shift,
                 INDEX_IDS=hex(ids), GLOBAL_MAP=hex(token_map), GLOBAL_KV=hex(kv),
@@ -132,7 +134,7 @@ if __name__ == "__main__":
         raise ValueError("unknown FP8 profile")
     if not (1 <= requests <= 26 and 8 <= active <= 64 and active % 8 == 0):
         raise ValueError("need 1..26 requests and 1..8 M8 batches")
-    limit = 524288
+    limit = 1048576
     if not (2304 <= length <= limit and length % 256 == 0):
         raise ValueError(f"need 2304..{limit} tokens, multiple of 256")
     scaled = 1 / math.sqrt(dict(glm=256, mistral=128, axk2=192)[profile])

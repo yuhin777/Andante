@@ -3,7 +3,9 @@
 Use the [E6 driver](../../e6-verilator/README.md) for the paired six-request comparison.
 This reference covers the stream generators, evidence and optional checks. The [workload contract](../../../../doc/openbpu4/workload-contract.md)
 and the [device families](../../../../doc/workloads.md) define the boundary.
-Each request uses one four-row causal suffix over a separate prepared history.
+The E6 workload uses one four-row causal suffix over a separate prepared
+history per request. For a single request with 1,024 query rows sharing
+one history, use the [Q1024 driver](q1k/README.md).
 All active heads use the same selected lists within each row. All Indexer heads
 execute even when Main is restricted.
 
@@ -29,9 +31,28 @@ execute even when Main is restricted.
   model or checkpoint inference is inferred. The FP8 profiles document
   the paired OpenBPU4 arithmetic, including its differences from GPU kernels.
 
+## Four-row histories through 1 Mi tokens
+
+With [streaming RTL](../../../../doc/openbpu4/streaming.md) the generators
+accept up to 1,048,576 original tokens. CSA and GLM expose up to 262,144
+compressed keys. ERNIE excludes the last 128 tokens from the remote index.
+The [U250 preflight](../../e14-fpga/stream/) lists the per-request storage
+and batch limits. Keep request counts equal across arms and use the actual
+batch in rate calculations. These bounds do not extend any frozen matrix.
+
+Above 512 Ki tokens the replay watchdog allows two billion ticks per launch
+or four billion ticks per request in a [single command](one/). Replays
+through 512 Ki retain their original limits. Both reducers check exact per-hart
+work. A row with `v` live keys issues `2 × ceil(v/2) × H` score beats. Each
+group contributes another 56 ticks to summed service even when it overlaps
+the next group. Through 512 Ki tokens the checkers also recognize the
+frozen schedule with 32 × H beats per group across the two rows.
+Run `python3 -B experiments/level3-rtl/e12-kernel-performance/stream/check_reducer.py`
+to test this accounting without a capture.
+
 ## Matched hardware
 
-Build both images from the same RTL revision. Both use the [synchronous L2](../../../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) with one Tag read per admission. The Andante image shares its two K64 lanes per core with the [FP4 scorer](../../../../doc/openbpu4/folded/proposal.md#digital-sram-cim-fp4-scorer) and filters complete 51-bit candidates in eight Top-K banks per core. Record the actual implementation and revision alongside each result. Compare live score issues with concurrent K16/K32 beats. Check native K64 traffic separately before drawing conclusions about contention.
+Build both images from the same RTL revision. Both use the [synchronous L2](../../../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) with one Tag read per admission. The Andante image shares its two K64 lanes per core with the [FP4 scorer](../../../../doc/openbpu4/folded/proposal.md#digital-sram-cim-fp4-scorer). Frozen C2 captures use eight banks of 51-bit candidates per core. The streaming selector uses two banks of paired 52-bit candidates per core. Record the actual implementation and revision alongside each result. Compare live score issues with concurrent K16/K32 beats. Check native K64 traffic separately before drawing conclusions about contention.
 
 <details>
 <summary>Engineering controls and manual replay commands</summary>

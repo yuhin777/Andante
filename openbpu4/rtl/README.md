@@ -13,10 +13,11 @@ K16, K32 and K64 datapaths, Direct Fetch, Vector and SIMT arithmetic.
 Only Andante may instantiate the per-core Folded engines. Instance counts
 check elaboration before synthesis or technology mapping.
 
-Both two-core images use the [single-port Tag pipeline](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md). The Andante XRT hierarchy contains four shared K64 lanes, eight D32 banks and sixteen Top-K banks across the two cores. Native instantiates four original FP4 dots. Check the [ASIC binding](../asic/README.md) separately for macro count and port shape.
+Both two-core images use the [single-port Tag pipeline](../../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md). The Andante XRT hierarchy contains four shared K64 lanes, eight D32 banks and two iterative heap units across the two cores. Native instantiates four original FP4 dots. Check the [ASIC binding](../asic/README.md) separately for macro count and port shape.
 
 - [core](core/) contains the SIMT datapath, memory hierarchy, command and barrier logic, cluster and XRT wrapper.
-- [tensor](tensor/) contains K32, Direct Fetch and Vector hardware. [folded](folded/) contains the per-core Indexer selected by `ENABLE_FOLD`. Its [Scoring SRAM-CIM Banks](folded/openbpu4_cim_d32.sv) and [Top-K SRAM-CIM Banks](folded/openbpu4_cim_topk_bank.sv) implement the two [digital near-memory datapaths](../../doc/openbpu4/folded/proposal.md).
+- [tensor](tensor/) contains K32, Direct Fetch and Vector hardware. [folded](folded/) contains the per-core Indexer selected by `ENABLE_FOLD`. Its [query banks](folded/openbpu4_cim_d32.sv) feed both K64 lanes.
+- [streaming](streaming/) supplies the [four-tag reader, shared heap and ordered ID writer](../../doc/openbpu4/streaming.md). The legacy reader, candidate banks and merge selector in `folded/` are selected only with `OB4_FROZEN_C2`.
 - [allegro](allegro/) supplies shared arithmetic and memory components. [vortex_blackwell](vortex_blackwell/) is a separately tested Vortex interface for the component suite. Its wrapper is outside the processor manifest.
 
 The standalone component file lists in those two directories resolve paths from `openbpu4/`. See [component validation](../test/components.md). Platform-specific memory binding and packaging belong in [ASIC](../asic/README.md) and [FPGA](../fpga/README.md).

@@ -240,7 +240,7 @@ module openbpu4_u250_wrapper
             read_data = {21'd0,scan_rows_q};
           end else if (s_axi_control_araddr == 12'h068 || s_axi_control_araddr == 12'h06c) begin
             read_ok = 1'b1;
-            read_data = s_axi_control_araddr[2] ? {7'd0, idx_fault.key_id, idx_fault.head} :
+            read_data = s_axi_control_araddr[2] ? {6'd0, idx_fault.key_id, idx_fault.head} :
                                                 {22'd0, idx_fault.tile, idx_fault.row};
           end else if (s_axi_control_araddr[11:7] == 5'h10 && idx_field < 4'd13) begin
             read_ok = 1'b1;

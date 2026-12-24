@@ -10,6 +10,8 @@ def verify(root):
     h = dict(re.findall(r"^#define (\w+) (\S+)$", (root/"layout.h").read_text(), re.M))
     profile = h["PROFILE"].strip('"')
     length, requests, stride = (int(h[key], 0) for key in ("HISTORY", "REQUEST_COUNT", "REQUEST_BYTES"))
+    if not 131 <= length <= 1048576 or not 1 <= requests <= 26:
+        raise ValueError("invalid four-row history or request count")
     pooled = profile in ("csa", "glm")
     budget = 512 if pooled else 2048
     heads = 32 if profile in ("glm", "kimi", "mistral") else 64

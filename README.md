@@ -4,10 +4,10 @@ Andante studies sparse-attention indexing on a programmable processor and a GPU.
 
 | Platform | Engineering entry points | Architecture |
 | --- | --- | --- |
-| [OpenBPU4](openbpu4/README.md) | [RTL](openbpu4/rtl/README.md) · [RV64 kernels](openbpu4/kernels/README.md) · [Simulation](openbpu4/sim/README.md) · [ASIC](openbpu4/asic/README.md) · [FPGA](openbpu4/fpga/README.md) · [Tests](openbpu4/test/README.md) | [Processor](doc/openbpu4/README.md) · [Folded Indexer](doc/openbpu4/folded/README.md) |
+| [OpenBPU4](openbpu4/README.md) | [RTL](openbpu4/rtl/README.md) · [RV64 kernels](openbpu4/kernels/README.md) · [Simulation](openbpu4/sim/README.md) · [ASIC](openbpu4/asic/README.md) · [FPGA](openbpu4/fpga/README.md) · [Tests](openbpu4/test/README.md) | [Processor](doc/openbpu4/README.md) · [Streaming Indexer](doc/openbpu4/streaming.md) |
 | [SM120](sm120/README.md) | [V10 shared heap](sm120/model/heap.md#request-scheduling) · [Model versions](sm120/model/README.md) · [CUDA kernels](sm120/kernels/csa/README.md) · [Tests](sm120/test/) | [Model and programming interface](doc/sm120/README.md) |
 
-[Baseline and Andante](experiments/README.md#hardware-configuration) share a two-core OpenBPU4 processor, synchronous L2, peak FP4 capacity and Main Attention code. Baseline computes the index in software. Andante adds a two-row [Digital SRAM-CIM Indexer](doc/openbpu4/folded/README.md) per core. It shares the two K64 lanes, reuses a query read for two adjacent keys and streams scores into exact Top-K selection. Each kernel schedules the work for its own architecture.
+[Baseline and Andante](experiments/README.md#hardware-configuration) share a two-core OpenBPU4 processor, synchronous L2, peak FP4 capacity and Main Attention code. Baseline computes the index in software. Andante adds a two-row [Digital SRAM-CIM Indexer](doc/openbpu4/streaming.md) per core. It shares the two K64 lanes, reuses a query read for two adjacent keys and streams scores into exact Top-K selection. Each kernel schedules the work for its own architecture.
 
 ## Reproduce a comparison
 
