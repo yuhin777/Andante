@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <numeric>
 #include <queue>
 #include <random>
 #include <utility>
@@ -17,7 +18,7 @@
 using Record = std::pair<uint32_t, unsigned>;
 using Heap = std::priority_queue<Record, std::vector<Record>, std::greater<Record>>;
 enum class Pattern { Ties, Increasing, Decreasing, Mixed, QueuedReject, RootPair, RootReject, ChildPair };
-enum class Abort { None, Clearing, Queued, Update, Commit, Settle, Reuse, Count, Scatter, Handoff, Send };
+enum class Abort { None, Clearing, Queued, Update, Commit, Settle, Reuse, Count, Scatter, Prime, Handoff, Send };
 
 struct Dispatch {
     unsigned edge, row, id, clocks;
@@ -42,16 +43,80 @@ unsigned sift(std::vector<Record> &slots, Record item) {
     return clocks + 1;
 }
 
+// Predict every enabled physical access. In particular, reading both IDs
+// of a source pair separately would preserve the output but fail this test.
+struct Ports {
+    unsigned reads = 0, writes = 0;
+    std::array<unsigned, 2> addr{};
+    void read(unsigned bank, unsigned index) {
+        reads |= 1u << bank;
+        addr[bank] = index;
+    }
+    void write(unsigned bank, unsigned index, unsigned halves) {
+        writes |= halves << (2 * bank);
+        addr[bank] = index;
+    }
+};
+
 struct Test {
     Vtb_select dut;
     std::mt19937 rng{0xa1955u};
     unsigned tile = 0, edge = 0, pushes = 0, rejects = 0, sends = 0, immediate = 0;
+    unsigned bypassed = 0, stalls = 0;
 
     void check(bool ok, const char *what) const {
         if (!ok) {
             std::fprintf(stderr, "FAIL tile %u edge %u %s\n", tile, edge, what);
             std::exit(1);
         }
+    }
+
+    void check_ports(const Ports &ports) const {
+        check(dut.bank_reads == ports.reads, "SRAM read enables");
+        check(dut.bank_writes == ports.writes, "SRAM half writes");
+        for (unsigned b = 0; b < 2; ++b)
+            if ((ports.reads & (1u << b)) || (ports.writes & (3u << (2 * b))))
+                check(((dut.bank_addr >> (10 * b)) & 1023) == ports.addr[b], "SRAM address");
+    }
+
+    // Index by clocks since the row command, excluding the first valid
+    // word. A stable sort of source positions gives exact scatter targets
+    // independently of the hardware histograms and read-modify-writes.
+    std::vector<Ports> publication(const std::vector<Record> &tree,
+                                   const std::vector<unsigned> &expected,
+                                   unsigned row, unsigned sort_mask, unsigned passes) const {
+        if (!passes) return std::vector<Ports>(1);
+        const unsigned k = tree.size();
+        std::vector<Ports> plan((2 * passes + 1) * k + 32 * passes + 3);
+        for (unsigned b = row; b < 2; ++b) {
+            if (!(sort_mask & (1u << b))) continue;
+            for (unsigned i = 0; i < k / 2; ++i) {
+                plan[1 + 2 * i].read(b, i);
+                if (!row || !(sort_mask & 1)) plan[2 + 2 * i].write(b, i, 1u << b);
+            }
+        }
+        std::vector<unsigned> ids, positions(k), next(k);
+        for (auto item : tree) ids.push_back(item.second);
+        for (unsigned p = 0; p < passes; ++p) {
+            const unsigned src = row ^ (p & 1), dst = src ^ 1;
+            const unsigned prime = k + 33 + p * (2 * k + 32);
+            plan[prime].read(src, 0);
+            std::iota(positions.begin(), positions.end(), 0);
+            auto digit = [&](unsigned i) { return (ids[i] >> (5 * p)) & 31; };
+            std::stable_sort(positions.begin(), positions.end(),
+                             [&](unsigned i, unsigned j) { return digit(i) < digit(j); });
+            for (unsigned dest = 0; dest < k; ++dest) {
+                const unsigned i = positions[dest], fetch = prime + 1 + 2 * i;
+                plan[fetch].read(dst, dest / 2);
+                plan[fetch + 1].write(dst, dest / 2, 1u << row);
+                if ((i & 1) && i + 1 < k) plan[fetch + 1].read(src, (i + 1) / 2);
+                next[dest] = ids[i];
+            }
+            ids.swap(next);
+        }
+        check(ids == expected, "heap and stable passes vs full sort");
+        plan.back().read(row ^ (passes & 1), 0);
+        return plan;
     }
 
     void rise() {
@@ -87,14 +152,17 @@ struct Test {
              unsigned spacing, unsigned tail, Abort abort = Abort::None) {
         ++tile;
         edge = 0;
-        const unsigned clear_end = k / 2;
+        const unsigned sort_mask = (a > k) | ((b > k) << 1);
+        const unsigned clear_end = sort_mask ? k / 2 : 0;
+        dut.bounds_i = uint64_t(a) | (uint64_t(b) << 20);
         const unsigned first = clear_end + 1 + tile % 2;
         const unsigned levels = k == 512 ? 9 : 11;
         const unsigned max_service = 2 * levels + 2;
         const bool stress = pattern == Pattern::QueuedReject;
         const unsigned slots = 16 * ((std::max(a, b) + 15) / 16);
         const unsigned singleton = first + k * spacing;
-        // The real scorer includes every masked slot up to the group end.
+        // Deliberately leave gaps for absent phases here. The engine
+        // scoreboard also checks the compacted single-row cadence.
         const unsigned finish = stress ? singleton + 4 :
             (slots ? first + (slots - 1) * spacing + 1 : 0) + tail;
         const std::array<unsigned, 2> limit{a, b};
@@ -107,16 +175,21 @@ struct Test {
         unsigned ready = clear_end + 1;
         unsigned offer = first, slot = 0, odd = 0;
         unsigned order = UINT32_MAX, send = UINT32_MAX, output_row = 0, word = 0;
-        bool holding = false, last_sent = false;
+        std::vector<Ports> plan;
+        unsigned passes = 0, held = 0;
+        bool pushed = false, last_sent = false;
 
         for (; edge < finish + 100000; rise()) {
             dut.start_i = edge == 0;
-            // Perturb both shape pins immediately after descriptor acceptance.
+            // Only K and row count are sampled at start. Bounds remain live.
             dut.k2048_i = edge ? k != 2048 : k == 2048;
             dut.two_rows_i = edge ? rows != 2 : rows == 2;
             const unsigned row = slot % 2;
             const unsigned token = (slot & ~1u) + odd;
             dut.rank_valid_i = edge == offer && edge <= finish && token < limit[row];
+            const bool queued = pushed || queue.size() == 2;
+            const bool present = queue.size() > unsigned(queued);
+            pushed = dut.rank_valid_i && limit[row] > k;
             if (dut.rank_valid_i) {
                 // The stress tile ends with a rejected first member of
                 // an adjacent pair followed by a winning tie.
@@ -126,10 +199,13 @@ struct Test {
                 dut.rank_row_i = row;
                 dut.rank_id_i = token;
                 dut.rank_i = value;
+                records[row].emplace_back(value, token);
+                if (!pushed) ++bypassed;
+            }
+            if (pushed) {
                 check(queue.size() < 2, "FIFO capacity including a pop on this edge");
                 const unsigned pop = std::max(edge + 2, next_pop);
-                const Record record{value, token};
-                records[row].push_back(record);
+                const Record record = records[row].back();
                 const bool accept = heap[row].size() < k || record > heap[row].top();
                 check(accept == (record > tree[row][0]), "tree and priority queue admission");
                 const unsigned clocks = accept ? sift(tree[row], record) : 1;
@@ -143,9 +219,9 @@ struct Test {
                 if (pattern == Pattern::Ties || pattern == Pattern::Increasing)
                     check(clocks == max_service, "continuous full descent");
                 if (stress && row && token >= k) {
-                    check(accept != loser && pop == singleton + 2 + max_service + token - k,
+                    check(accept == (token != k) && pop == singleton + 2 + max_service + token - k,
                           "delayed reject and queued successor");
-                    if (!loser) check(queue.size() == 1, "successor actually queued");
+                    if (accept) check(queue.size() == 1, "successor actually queued");
                 }
                 last_pop = pop;
                 queue.push_back({pop, row, token, clocks, accept});
@@ -168,12 +244,15 @@ struct Test {
             }
             const bool end_row = word + 1 == k;
             const bool final = output_row + 1 == rows && end_row;
+            // Stall both parities, line boundaries, padding and the final word.
+            const bool block = word < 2 || word == 31 || word == limit[output_row] || end_row;
             dut.word_ready_i = pattern == Pattern::Increasing ||
-                               (rng() % 4 != 0 && (!end_row || holding));
+                               (edge == send && (!block || held >= 2) && rng() % 4 != 0);
             dut.eval();
 
             check(bool(dut.clearing_o) == (edge && edge <= clear_end), "parallel clear");
             check(bool(dut.available) == (edge >= ready), "first legal reuse edge");
+            check(bool(dut.queued) == queued && bool(dut.present) == present, "FIFO occupancy");
             const bool pop = !queue.empty() && queue.front().edge == edge;
             check(bool(dut.pop) == pop, "iterative service and FIFO latency");
             check(bool(dut.accepted) == (pop && queue.front().accepted), "admission");
@@ -197,7 +276,30 @@ struct Test {
                 for (unsigned j = 0; j < live; ++j) expected.push_back(all[j].second);
                 std::sort(expected.begin(), expected.end());
                 expected.resize(k, UINT32_MAX);
-                send = edge + (live ? 3 * k + 6 * live + 130 : k + 2) + 1;
+                const unsigned v = limit[output_row];
+                passes = v <= k ? 0 : v <= 1024 ? 2 : v <= 32768 ? 3 : 4;
+                plan = publication(tree[output_row], expected, output_row, sort_mask, passes);
+                send = edge + plan.size();
+            }
+            if (edge >= order) {
+                const unsigned age = edge - order;
+                Ports ports = age < plan.size() ? plan[age] : Ports{};
+                if (passes && edge == send && dut.word_ready_i && (word & 1) && !end_row)
+                    ports.read(output_row ^ (passes & 1), (word + 1) / 2);
+                check(dut.order_reads == ports.reads, "publication read schedule");
+                check_ports(ports);
+            } else {
+                check(!dut.order_reads, "early order read");
+                if (edge && edge <= clear_end) {
+                    Ports clear;
+                    for (unsigned bank = 0; bank < 2; ++bank)
+                        if (sort_mask & (1u << bank)) clear.write(bank, edge - 1, 3);
+                    check_ports(clear);
+                } else {
+                    const unsigned enabled = (sort_mask & 1 ? 3 : 0) | (sort_mask & 2 ? 12 : 0);
+                    check(!(dut.bank_reads & ~sort_mask) && !(dut.bank_writes & ~enabled),
+                          "heap traffic on bypassed row");
+                }
             }
             check(bool(dut.word_valid_o) == (edge == send), "output cadence");
             check(bool(dut.word_last_o) == (edge == send && final), "final marker");
@@ -211,9 +313,10 @@ struct Test {
                                 (abort == Abort::Settle && edge == finish + 3) ||
                                 (abort == Abort::Reuse && edge == finish + 4) ||
                                 (abort == Abort::Count && edge == order + k && order != UINT32_MAX) ||
-                                (abort == Abort::Scatter && edge == order + k + 39 && order != UINT32_MAX) ||
+                                (abort == Abort::Scatter && edge == order + k + 37 && order != UINT32_MAX) ||
+                                (abort == Abort::Prime && edge + 1 == send) ||
                                 (abort == Abort::Handoff && output_row == 1 && edge + 1 == order) ||
-                                (abort == Abort::Send && edge == send && final);
+                                (abort == Abort::Send && edge == send && final && held == 1);
             if (cancel) {
                 if (abort == Abort::Reuse) check(dut.accepted, "queued winner ready before cancel");
                 dut.clear_i = 1;
@@ -224,9 +327,12 @@ struct Test {
                 return;
             }
             if (edge == send) {
-                holding = !dut.word_ready_i;
-                if (holding) ++send;
-                else {
+                ++send;
+                if (!dut.word_ready_i) {
+                    ++held;
+                    ++stalls;
+                } else {
+                    held = 0;
                     ++sends;
                     if (++word == k) {
                         if (++output_row == rows) last_sent = true;
@@ -235,7 +341,7 @@ struct Test {
                             order = edge + 2;
                             send = UINT32_MAX;
                         }
-                    } else send = edge + 2;
+                    }
                 }
             }
             if (last_sent) {
@@ -262,13 +368,22 @@ int main(int argc, char **argv) {
     for (unsigned k : {512u, 2048u}) {
         // No idle cycle between cancellation, retirement and the next tile.
         for (auto when : {Abort::Clearing, Abort::Queued, Abort::Update, Abort::Commit,
-                          Abort::Count, Abort::Scatter, Abort::Handoff, Abort::Send})
-            test.run(k, 2, 39, 31, Pattern::Mixed, 64, 0, when);
+                          Abort::Count, Abort::Scatter, Abort::Prime, Abort::Handoff, Abort::Send})
+            test.run(k, 2, k + 39, k + 31, Pattern::Mixed, 64, 0, when);
+        test.run(k, 2, 3, 1, Pattern::Ties, 64, 0, Abort::Send);
         test.run(k, 1, 0, 0, Pattern::Mixed, 64, 0);
         test.run(k, 2, 0, 1, Pattern::Ties, 64, 8);
         test.run(k, 2, 0, 0, Pattern::Mixed, 64, 17);
         test.run(k, 1, k - 1, 0, Pattern::Mixed, 64, 0);
+        test.run(k, 2, k, k - 1, Pattern::Increasing, 64, 0);
         test.run(k, 2, k, k + 1, Pattern::Ties, 128, 0);
+        test.run(k, 2, k + 1, k, Pattern::Decreasing, 64, 0);
+        // Exercise pass thresholds on both sides, with the highest valid
+        // ID selected, including odd-pass results followed by another row.
+        test.run(k, 2, 1023, 1024, Pattern::Ties, 64, 0);
+        test.run(k, 2, 1025, 1024, Pattern::Increasing, 64, 0);
+        test.run(k, 2, 32767, 32768, Pattern::Mixed, 64, 0);
+        test.run(k, 2, 32768, 32769, Pattern::Ties, 64, 0);
         test.run(k, 2, 2 * k, 2 * k, Pattern::Increasing, 64, 0);
         test.run(k, 2, 2 * k, 2 * k, Pattern::Decreasing, 64, 0);
         test.run(k, 2, k + 1, k + 2, Pattern::QueuedReject, 64, 0);
@@ -282,6 +397,7 @@ int main(int argc, char **argv) {
     }
     test.run(512, 2, 13, 32, Pattern::Mixed, 64, 0);
     test.check(test.immediate > 0, "no immediate successor after a rejection");
-    std::printf("PASS shared heap tiles=%u offers=%u rejects=%u immediate=%u words=%u\n",
-                test.tile, test.pushes, test.rejects, test.immediate, test.sends);
+    test.check(test.bypassed && test.stalls, "missing bypass or backpressure");
+    std::printf("PASS shared heap tiles=%u pushes=%u bypassed=%u rejects=%u immediate=%u words=%u stalls=%u\n",
+                test.tile, test.pushes, test.bypassed, test.rejects, test.immediate, test.sends, test.stalls);
 }

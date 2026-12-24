@@ -53,7 +53,8 @@ module openbpu4_fold_score #(
   endfunction
 
   wire clear = !rst_n || clear_i;
-  logic prime_q, running_q;
+  logic prime_q, running_q, tail_q;
+  logic [1:0] rows_q;
   logic [6:0] slot;
   // A phase scores one row against a pair of adjacent keys. Keep the
   // pair through both rows. Reverse every other two-slot visit so the
@@ -64,19 +65,25 @@ module openbpu4_fold_score #(
   wire [6:0] issue_addr = {phase_q[0],head};
   wire [3:0] even_key = {phase_q[3:1],1'b0};
   wire [3:0] issue_key = {phase_q[3:1],slot[0] ^ slot[1]};
-  // At the end of row 1, prefetch scales and low K for the next
-  // pair. Capture low K at slot 0, high K at slot 5, on the last S0
-  // edge using each old value. The first pair needs two setup edges.
+  // A prefix visits a pair iff its even key is live. Latch the row
+  // mask on the low read, including when row 1 is the only consumer.
+  // Keep both slots per head so masked odd tails retain the FMA phase.
   wire end_phase = issue_o && slot == (h64_i ? 7'd127 : 7'd63);
-  // Use the same two read slots as an ordinary pair transition. Missing
-  // the scale slot requires a fresh launch after the reduction drains.
-  assign chain_o = STREAMING && running_q && (&phase_q) &&
-                   slot == (h64_i ? 7'd126 : 7'd62);
-  wire next_pair = running_q && phase_q[0] && !(&phase_q);
+  wire scale_slot = slot == (h64_i ? 7'd126 : 7'd62);
   wire [2:0] incoming = prime_q ? 3'd0 : phase_q[3:1] + 3'd1;
-  wire scale_rd = start_i || (next_pair && slot == (h64_i ? 7'd126 : 7'd62));
+  wire [19:0] first_id = {1'b0,(prime_q ? group_i : group_of(bank_q)),incoming,1'b0};
+  wire [1:0] incoming_rows = STREAMING ? {first_id < bounds_i[1],first_id < bounds_i[0]} : 2'b11;
+  wire first_row = !phase_q[0] || !rows_q[0];
+  wire last_row = phase_q[0] || !rows_q[1];
+  wire last_pair = (&phase_q[3:1]) || !(|incoming_rows);
+  wire last_phase = last_row && last_pair;
+  wire end_group = end_phase && last_phase;
+  // Read scales and low K in the last visited row. Capture low and
+  // high on slots 0 and 5 of the first visited row of the next pair.
+  wire next_pair = running_q && last_row && !last_pair;
+  wire scale_rd = start_i || (next_pair && scale_slot);
   wire low_rd = prime_q || (next_pair && end_phase);
-  wire pair_phase = running_q && !phase_q[0];
+  wire pair_phase = running_q && first_row;
   wire high_rd = pair_phase && slot == 7'd4;
   wire capture_low = pair_phase && slot == 7'd0;
   wire capture_high = pair_phase && slot == 7'd5;
@@ -86,7 +93,7 @@ module openbpu4_fold_score #(
   assign issue_o = running_q;
   assign live_o = issue_o && live(bank_q,issue_key,phase_q[0]);
   // The last high return no longer needs the slot after this edge.
-  assign release_o = capture_high && (&phase_q[3:1]);
+  assign release_o = capture_high && last_pair;
 
   // At an odd tail, the even key may occupy the second slot. The
   // first edge still reads Q for it, even if the first dot is masked.
@@ -96,6 +103,7 @@ module openbpu4_fold_score #(
     if (clear) begin
       prime_q <= 1'b0;
       running_q <= 1'b0;
+      tail_q <= 1'b0;
       slot <= '0;
       phase_q <= '0;
     end else begin
@@ -104,12 +112,17 @@ module openbpu4_fold_score #(
         bank_q <= group_i[0];
         groups_q[group_i[0]] <= group_i;
         running_q <= 1'b1;
-      end else if (end_phase && (&phase_q)) running_q <= 1'b0;
-      if (low_rd) key_scale_q <= key_data_i[64*incoming+:64];
-      if (running_q) begin
-        slot <= end_phase ? 7'd0 : slot + 7'd1;
-        if (end_phase) phase_q <= phase_q + 4'd1;
-      end
+      end else if (end_group) running_q <= 1'b0;
+      if (low_rd) begin
+        key_scale_q <= key_data_i[64*incoming+:64];
+        rows_q <= incoming_rows;
+        phase_q <= {incoming,!incoming_rows[0]};
+      end else if (end_phase && !last_row) phase_q[0] <= 1'b1;
+      if (running_q) slot <= end_phase ? 7'd0 : slot + 7'd1;
+      // A phase lasts at least 64 clocks. Only its own two TOTALs
+      // can retire in the 54 clocks after its last issue.
+      if (end_group) tail_q <= 1'b1;
+      else if (done_o) tail_q <= 1'b0;
     end
   end
 
@@ -126,6 +139,11 @@ module openbpu4_fold_score #(
   localparam int WEIGHTS = (HI+1)/2;
   logic [WEIGHTS-1:0][31:0] weight_q;
   logic weight_tick_q;
+  // If scale slot S is missed, the old TOTALs at S+46/+47 conflict
+  // with new lane ADDs at start+38..45 for slips 1..9. Owner 7
+  // clears at S+10. Use even slips to preserve the weight shift.
+  wire late_slot = tail_q && !running_q && !prime_q && !owner_q[7].valid && !weight_tick_q;
+  assign chain_o = STREAMING && ((running_q && last_phase && scale_slot) || late_slot);
   logic [4:0][15:0] high_qs_q;
   logic [1:0][15:0] high_ks_q;
   logic [3:0] bad_scale;
@@ -301,7 +319,8 @@ module openbpu4_fold_score #(
   assign fault_head_o = fault_owner.head;
 
   wire rank_slot = wb.owner.valid && wb.op == TOTAL;
-  assign done_o = rank_slot && (&wb.owner.key) && wb.owner.row;
+  assign done_o = rank_slot && wb.owner.key[0] &&
+                  (STREAMING ? tail_q : (&wb.owner.key[3:1]) && wb.owner.row);
   assign rank_valid_o = rank_slot && wb.owner.live;
   assign rank_row_o = wb.owner.row;
   assign rank_id_o = {group_of(wb.owner.bank),wb.owner.key};
@@ -323,12 +342,20 @@ module openbpu4_fold_score #(
 
   logic active_q, overlap_q;
   logic [11:0] age_q;
+  logic [53:0] retire_q;
+  wire owner_t previous = capture_low ? owner_q[0] : owner_q[5];
   always_ff @(posedge clk) begin
     if (clear) begin
       active_q <= 1'b0;
       overlap_q <= 1'b0;
       age_q <= '0;
+      retire_q <= '0;
     end else begin
+      retire_q <= {retire_q[52:0],end_group};
+      assert (done_o == retire_q[53]);
+      assert (!(done_o && (start_i || end_group)));
+      if (low_rd) assert (|incoming_rows);
+      if (STREAMING && issue_o) assert (live(bank_q,even_key,phase_q[0]));
       assert (!(native_i && scan_i));
       assert (!active_q || scan_i);
       assert (!(q_wr_i && high_rd_q[4]));
@@ -340,18 +367,20 @@ module openbpu4_fold_score #(
       assert ($onehot0({lane_issue,pair_issue,final_issue}));
       if (start_i) begin
         assert (!active_q || (chain_o && !overlap_q));
-        if (active_q) assert (age_q == (h64_i ? 12'd2048 : 12'd1024));
+        if (active_q) begin
+          assert (!age_q[0]);
+          assert (running_q || (|retire_q[52:8]));
+        end
         overlap_q <= active_q;
         active_q <= 1'b1;
         age_q <= 12'd1;
       end else if (active_q) age_q <= age_q + 12'd1;
-      if (release_o) assert (age_q == (h64_i ? 12'd1799 : 12'd903));
+      if (!STREAMING && release_o) assert (age_q == (h64_i ? 12'd1799 : 12'd903));
       assert ($onehot0({scale_rd,low_rd,high_rd}));
       if (prime_q && overlap_q) assert (group_i == groups_q[bank_q] + 15'd1);
       if ((capture_low || capture_high) && |phase_q[3:1]) begin
-        assert (capture_low ? owner_q[0].valid : owner_q[5].valid);
-        assert (capture_low ? owner_q[0].row : owner_q[5].row);
-        assert ((capture_low ? owner_q[0].key : owner_q[5].key) == even_key - 4'd2);
+        assert (previous.valid && previous.key == even_key - 4'd2);
+        assert (previous.row || (STREAMING && !live(previous.bank,previous.key,1'b1)));
       end
       if (pair_issue) begin
         assert (wb.owner.valid && wb.op == LANE && wb.owner.live == add_tag.owner.live);
@@ -365,7 +394,7 @@ module openbpu4_fold_score #(
       if (first_last) assert (!(|tree_q));
       if (rank_slot) assert (active_q && wb.owner.live == live(wb.owner.bank,wb.owner.key,wb.owner.row));
       if (done_o) begin
-        assert (age_q == (overlap_q ? 12'd55 : h64_i ? 12'd2103 : 12'd1079));
+        if (!STREAMING) assert (age_q == (h64_i ? 12'd2103 : 12'd1079));
         active_q <= overlap_q;
         overlap_q <= 1'b0;
       end

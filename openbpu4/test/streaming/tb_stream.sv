@@ -12,8 +12,13 @@ module tb_stream import openbpu4_pkg::*; (
   output logic fault_o, fault_row_o,
   output logic [18:0] fault_id_o,
   output logic [5:0] fault_head_o,
+  output logic [2:0] query_write,
+  output logic [6:0] query_addr,
+  output logic [1:0] query_slice,
+  output logic [127:0] query_data,
   output logic group_start, group_done, release_key, issue, live,
-  output logic rank_valid, rank_row, pop, accepted, order_start, clearing,
+  output logic rank_valid, rank_row, queued, present, pop, accepted, order_start, clearing,
+  output logic [4:0] pending_writes,
   output logic [18:0] rank_id,
   output logic [31:0] rank_value, word_data,
   output logic word_valid, word_ready, word_last
@@ -50,6 +55,10 @@ module tb_stream import openbpu4_pkg::*; (
   );
   assign rd_addr = {rd.line_addr,6'b0};
   assign rd_tag = rd.burst_tag;
+  assign query_write = {dut.weight_wr,dut.scale_wr,dut.q_wr};
+  assign query_addr = dut.q_addr;
+  assign query_slice = dut.q_slice;
+  assign query_data = dut.q_data;
   assign group_start = dut.group_start;
   assign group_done = dut.group_done;
   assign release_key = dut.release_key;
@@ -59,6 +68,8 @@ module tb_stream import openbpu4_pkg::*; (
   assign rank_row = dut.rank_row;
   assign rank_id = dut.rank_id;
   assign rank_value = dut.rank;
+  assign queued = dut.selector.queued_q;
+  assign present = dut.selector.present_q;
   assign pop = dut.selector.pop;
   assign accepted = dut.selector.accepted;
   assign order_start = dut.selector.order_start;
@@ -67,4 +78,5 @@ module tb_stream import openbpu4_pkg::*; (
   assign word_ready = dut.word_ready;
   assign word_data = dut.word_data;
   assign word_last = dut.word_last;
+  assign pending_writes = dut.wr_pending_q;
 endmodule

@@ -3,6 +3,7 @@
 // The final handshake transfers ownership of the last ID to the writer.
 module openbpu4_stream_select (
   input  logic clk, rst_n, clear_i, start_i, k2048_i, two_rows_i, finish_i,
+  input  logic [1:0][19:0] bounds_i,
   input  logic rank_valid_i, rank_row_i,
   input  logic [18:0] rank_id_i,
   input  logic [31:0] rank_i,
@@ -14,6 +15,12 @@ module openbpu4_stream_select (
   state_t state_q;
   logic closing_q, two_rows_q, k2048_q, row_q;
   wire reset = !rst_n || clear_i;
+
+  // The engine holds the exclusive bounds through retirement. Short
+  // prefixes still run the scorer for faults but all their IDs win.
+  wire [19:0] budget = (start_i ? k2048_i : k2048_q) ? 20'd2048 : 20'd512;
+  wire [1:0] sort = {bounds_i[1] > budget, bounds_i[0] > budget};
+  wire enqueue = rank_valid_i && sort[rank_row_i];
 
   // The densest scorer offers a pair at p,p+1 every 64 clocks. At K2048
   // the two worst-case pops are p+2,p+26 with the final write at p+49.
@@ -28,9 +35,9 @@ module openbpu4_stream_select (
       queued_q <= 1'b0;
       present_q <= 1'b0;
     end else begin
-      queued_q <= rank_valid_i || (queued_q && !load);
+      queued_q <= enqueue || (queued_q && !load);
       present_q <= load || (present_q && !pop);
-      if (rank_valid_i) buffer_q <= {rank_row_i,rank_i,rank_id_i};
+      if (enqueue) buffer_q <= {rank_row_i,rank_i,rank_id_i};
       if (load) head_q <= buffer_q;
     end
   end
@@ -44,7 +51,7 @@ module openbpu4_stream_select (
   wire order_start = state_q == LAUNCH;
   assign word_last_o = row_last && (row_q || !two_rows_q);
   openbpu4_heap heap (
-    .clk, .reset_i(reset), .start_i, .k2048_i(k2048_q),
+    .clk, .reset_i(reset), .start_i, .k2048_i(k2048_q), .enable_i(sort),
     .valid_i(present_q), .row_i(head_q[51]), .item_i(head_q[50:0]),
     .ready_o(available), .accepted_o(unused_accepted), .clearing_o,
     .read_i(read_heap), .write_i(write_heap), .addr_i(addr), .data_i(packed_ids),
@@ -52,6 +59,7 @@ module openbpu4_stream_select (
   );
   openbpu4_order order_ids (
     .clk, .reset_i(reset), .start_i(order_start), .k2048_i(k2048_q),
+    .sort_i(sort), .bound_i(bounds_i[row_q]),
     .row_i(row_q), .roots_i(roots), .data_i(records),
     .read_o(read_heap), .write_o(write_heap), .addr_o(addr), .data_o(packed_ids),
     .word_valid_o, .row_last_o(row_last), .word_o, .word_ready_i
@@ -86,6 +94,7 @@ module openbpu4_stream_select (
     if (start_i) assert (state_q == IDLE);
     if (rank_valid_i) begin
       assert (state_q == SCAN && !closing_q && !clearing_o);
+      assert ({1'b0,rank_id_i} < bounds_i[rank_row_i]);
       assert (!(queued_q && present_q) && (!rank_row_i || two_rows_q));
     end
     if (accepted) assert (pop);

@@ -2,6 +2,7 @@
 // sample the offer before the edge that consumes a request or reply.
 #include "Vopenbpu4_stream_fetch.h"
 #include "verilated.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -9,7 +10,7 @@
 #include <random>
 #include <vector>
 
-enum class Mode { Directed, Random, Abort, Reset };
+enum class Mode { Directed, Random, Abort, Reset, CancelQuery };
 
 struct Request {
     unsigned line = 0;
@@ -71,9 +72,10 @@ struct Check {
         std::array<Request, 4> requests{};
         std::vector<unsigned> returned(groups);
         unsigned issued = 0, consumed = 0, step = 0;
-        unsigned held = 4, last_read = 0;
+        unsigned held = 4, last_read = 0, unpack_line = 0;
         bool have_read = false, saw_future = false, saw_lower = false;
-        uint64_t earliest = edge;
+        bool held_query = false, simultaneous = false;
+        uint64_t earliest = edge, unpack_start = 0, unpack_end = 0;
         const uint64_t deadline = edge + 4096 + 512 * groups;
         while (consumed < groups) {
             require(edge < deadline, "timeout");
@@ -101,7 +103,24 @@ struct Check {
             d.key_line_i = step%3 == 0 ? 16 : step/3 + (step%3 == 2 ? 8 : 0);
             d.release_i = d.key_rd_i && step == 23;
             d.eval();
-            require(d.rsp_ready_o && d.rd_valid_o == offer, "tag or slot availability");
+            require(d.rsp_ready_o == (edge >= unpack_end), "query response capture edge");
+            require(d.rd_valid_o == offer, "tag or slot availability");
+            const bool unpack = edge <= unpack_end;
+            const unsigned line = unpack_line % 18;
+            require(d.q_wr_o == (unpack && line < 16) &&
+                    d.scale_wr_o == (unpack && line == 16) &&
+                    d.weight_wr_o == (unpack && line == 17), "query programming enable");
+            if (unpack) {
+                const unsigned part = edge - unpack_start;
+                const unsigned base = (directed ? 0 : 64) + (unpack_line / 18)*16;
+                require(d.q_addr_o == base + (line < 16 ? (line % 8)*2 + part/2 : part),
+                        "query programming address");
+                if (line < 16)
+                    require(d.q_slice_o == (line/8)*2 + part%2, "query slice");
+                const unsigned width = line < 16 ? 4 : 1;
+                for (unsigned i = 0; i < width; ++i)
+                    require(d.q_data_o[i] == word(unpack_line, part*width+i), "query payload");
+            }
             require(d.slot_ready_o == ready, "bank ownership or last reply");
             if (have_read) {
                 for (unsigned i = 0; i < 16; ++i)
@@ -117,14 +136,33 @@ struct Check {
                     if (!query && ((directed && index == 0) || cancel)) latency = 100;
                     const auto due = edge + latency;
                     requests[tag] = {issued++, due};
-                    if (query) earliest = due + 1 + (index%18 < 16 ? 4 : 16);
+                    if (query) {
+                        earliest = std::max(due, unpack_end) + 1;
+                        if (issued == q_lines) earliest += 16; // Final weight line.
+                    }
                     ++reads;
                 }
             }
-            if (d.rsp_valid_i) {
-                const unsigned line = requests[rsp].line;
-                if (line >= q_lines) {
-                    const unsigned group = (line - q_lines) / 17;
+            if (d.rsp_valid_i && !d.rsp_ready_o) {
+                held_query = true;
+                if (mode == Mode::CancelQuery) {
+                    d.clear_i = 1;
+                    rise();
+                    d.clear_i = d.rsp_valid_i = 0;
+                    d.eval();
+                    require(!d.rd_valid_o && !d.q_wr_o && d.rsp_ready_o, "cancel during unpack");
+                    return;
+                }
+            }
+            if (d.rsp_valid_i && d.rsp_ready_o) {
+                const unsigned response = requests[rsp].line;
+                if (response < q_lines) {
+                    simultaneous |= unpack;
+                    unpack_line = response;
+                    unpack_start = edge + 1;
+                    unpack_end = edge + (response%18 < 16 ? 4 : 16);
+                } else {
+                    const unsigned group = (response - q_lines) / 17;
                     if (++returned[group] == 17 && group == 1 && returned[0] < 17)
                         saw_future = true;
                 }
@@ -155,8 +193,9 @@ struct Check {
                 return;
             }
         }
-        require(!cancel && issued == q_lines + 17 * groups, "incomplete tile");
-        if (directed) require(saw_future && saw_lower, "missing adversarial service");
+        require(!cancel && mode != Mode::CancelQuery && issued == q_lines + 17 * groups, "incomplete tile");
+        if (directed) require(saw_future && saw_lower && held_query && simultaneous,
+                              "missing adversarial service");
         d.key_rd_i = d.release_i = d.rsp_valid_i = 0;
         d.group_i = groups;
         d.eval();
@@ -172,6 +211,7 @@ int main(int argc, char **argv) {
     c.d.rst_n = 0;
     c.rise();
     c.d.rst_n = 1;
+    c.run(1, Mode::CancelQuery);
     c.run(2, Mode::Abort);
     c.run(4, Mode::Directed);
     c.run(2, Mode::Reset);

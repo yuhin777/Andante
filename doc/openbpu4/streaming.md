@@ -15,7 +15,7 @@ measurements. This implementation has no frequency, area or energy claim.
 | Scoring | Broadcast K, resident D128 Q, 16 or 32 clocks per key | Two shared K64 lanes, two keys per Q read, one D128 issue per clock |
 | Supply | 136 credits, 32-byte sectors, eight half groups | Four L2 read tags, 64-byte lines, two complete groups |
 | Selection | Eight roots, 16-entry FIFO, one replace-min pipeline | Two roots, two FIFO entries, one iterative replace-min unit |
-| Publication | Four stable digit passes over 20-bit IDs | Four passes over zero-extended 19-bit IDs, 16 words per L2 write |
+| Publication | Four stable digit passes over 20-bit IDs | Direct prefixes or two to four stable passes over 19-bit IDs, 16 words per L2 write |
 | Visibility | Per-row service windows and a modeled final acknowledgement | All write responses retire before reuse, unified command completion |
 
 The [controller](../../openbpu4/rtl/folded/openbpu4_fold_ctrl.sv) retains
@@ -31,8 +31,14 @@ with zero vectors, legal scales and zero weights. H64 uses all heads.
 programming nonempty Q rows during heap clear. Each 16-head block uses
 16 half-plane lines, one scale line and one weight line. One outstanding
 query read feeds the existing 128-bit data and 32-bit metadata ports.
-A response at edge `r` permits the next offer at `r+5` or `r+17`,
-respectively. The first K offer also waits until the edge after clear.
+After accepting a response at edge `r`, fetch can offer the next Q
+line at `r+1`. The current line occupies the unpack register through
+`r+4` for data or `r+16` for metadata. L2 holds an early response until
+the last slice writes. That same edge can refill the register. A grant
+advances the address and a final slice advances the write coordinates.
+K prefetch can start one edge after the last Q write, even during heap
+clear. The first scale read waits for both a complete K group and the
+end of clear. An empty tile issues no reads.
 
 Each 16-key group takes 17 lines. A granted read owns its tag and a
 specific bank and line until the matching response. A stalled offer
@@ -48,51 +54,75 @@ result feeds the high half. Each step truncates toward zero. The V10
 scan clamps finite overflow to signed maximum finite FP32 before
 feedback or ReLU. Native results and the C2 fault policy stay unchanged.
 A live reserved scale, nonfinite weight or nonfinite epilogue raises
-a fault. Masked slots consume issue time without offering a rank.
+a fault. Every live score runs these checks, including short rows whose
+IDs are known before scoring.
 
 The reducer multiplies the odd head first, fuses the even head product
 with it, accumulates consecutive pairs in four ordered lanes and adds
 `(lane0 + lane1) + (lane2 + lane3)`. Each epilogue operation rounds
 to nearest with ties to even. Both signed zeros map to rank `0x80000000`.
 
-Let `G` be the accepted first scale read and `H` the physical head count.
-Each phase `p` in 0 through 15 visits row `p mod 2` of key pair
-`floor(p/2)`. Edges label the values consumed at a rising edge.
+Let `G` be the first scale read and `H` the physical head count. Visit
+adjacent key pairs in order, row zero then row one. A row gets a phase
+only if its even ID is below its exclusive bound. Each visited phase
+keeps both slots per head, including a masked odd tail. This preserves
+the eight-clock multiply-to-FMA distance and the order of live owners.
+The first visited row captures each pair. The last visited row
+prefetches the next pair.
+
+Number the `m` visited phases from zero. Let `j` be the first phase
+of the last pair and `S = G + 2Hm`. A full two-row group has `m = 16`
+and `j = 14`. Edges label the values consumed at a rising edge.
 
 | Event | Edge |
 | --- | --- |
-| First and last D128 issue | `G+2` through `G+32H+1` |
-| Capture the last high K return and release its bank | `G+28H+7` |
+| First and last D128 issue | `G+2` through `S+1` |
+| Capture the last high K return and release its bank | `G+2Hj+7` |
 | Offer even and odd IDs of phase p if eligible | `G+(p+1)·2H+54` and the following edge |
-| Read the next group's scales if ready | `G+32H` |
-| Retire the last rank slot, including a masked one | `G+32H+55` |
+| Read the next group's scales if ready | `S` |
+| Retire the last rank slot, including a masked one | `S+55` |
 
 [The engine](../../openbpu4/rtl/folded/openbpu4_fold_engine.sv) starts
 a ready successor on the penultimate issue. The next low read shares
 the last issue edge. Both groups retain separate ID contexts, selected
 by a parity bit in every owner tag. The old reduction can still report a
-fault or rank while the new group issues. A missed scale slot falls back
-to a fresh start at or after `G+32H+56`. This keeps every weight and
-adder dependency at its normal phase. Native FP4 can issue on a fresh
-start edge and on the first edge after the last unchained retirement.
+fault or rank while the new group issues. Even a one-phase successor
+may release its bank before the previous group retires. The engine
+waits for the successor's own final rank slot before closing the scan.
+
+If K misses `S`, the next scale read can use any even offset from
+`S+10` through `S+54`. New lane additions at offsets 38 through 45
+from their start would collide with the old totals at `S+46` and
+`S+47` for slips of 1 through 9. The existing owner pipeline marks
+the end of this hazard. Even slips preserve the weight shift phase.
+After retirement, any edge from `S+56` can start a fresh group.
+Native FP4 can issue on a fresh start edge and on the first edge
+after the last unchained retirement.
 The engine holds FP4 throughout a chain. K16 and K32 have their own
 datapaths. A stalled FP4 command can still block a shared issue queue.
 
 ## Exact selection and release
 
 [The selector](../../openbpu4/rtl/streaming/openbpu4_stream_select.sv)
-accepts two consecutive ranks from one row at most once per 64 clocks.
-At physical H32, consecutive phases start 64 clocks apart even across a
-chained group boundary. H64 doubles the interval. Masks and DMA gaps can
-only remove offers or delay a group. The two-entry FIFO makes a first
+receives at most two consecutive ranks from one row per 64 clocks.
+At physical H32, consecutive phases start at least 64 clocks apart even
+across a chained group boundary. H64 doubles the minimum. Masks and DMA
+gaps can only remove offers or delay a group. The two-entry FIFO makes a first
 rank available two clocks after arrival. A pop can promote the queued
-rank for the next edge. No credit is needed on the pop edge itself.
+rank for the next edge. The scoreboard counts a pop against occupancy
+through that edge.
+
+For a row with exclusive bound `V ≤ K`, every eligible ID wins. This
+row skips heap clear, FIFO admission and sorting. Its live arithmetic
+can still abort the entire tile. The remaining rows each have exactly
+K valid records after drain, including during mixed direct/sorted tiles.
 
 [The shared heap](../../openbpu4/rtl/streaming/openbpu4_heap.sv) compares
 unsigned `{rank, ID}` records. Larger IDs win ties. The zero record is
 empty because every eligible rank is nonzero. Each row has a register
 root and one synchronous 1RW bank of 1,024 × 102 bits. Each half has
-its own write enable. Clear writes both banks in parallel for K/2 edges.
+its own write enable. Comparisons and bucket updates run in logic
+outside the SRAM. Clear writes enabled banks in parallel for K/2 edges.
 Slot 0 is reserved. Slot 1 is the root's only child. For a nonroot slot
 `i`, slots `2i` and `2i+1` share word `i`.
 
@@ -126,28 +156,38 @@ producer would require a new service bound.
 The first order command follows the latest of clear completion, scan
 finish, final pop and final heap write by two clocks. If the final
 pair settles at the root and the scan finishes at `p+1`, the pops
-occur at `p+2` and `p+5`, and ordering starts at `p+9`. During row
-zero's count scan, [the publisher](../../openbpu4/rtl/streaming/openbpu4_order.sv)
-packs **both** banks before any scattering starts. The register root
-substitutes for slot 0. Each pair of records becomes two 20-bit
-`{valid, ID}` entries. Row zero occupies the low half of bank A and row
-one the high half of bank B. Even an empty row zero packs its peer.
+occur at `p+2` and `p+5`, and ordering starts at `p+9`.
 
-Four stable five-bit LSD passes move row zero between the low halves
-of A and B, then row one between the high halves of B and A. Each
-scatter reads the destination pair and updates one entry on the next
-edge. The write preserves the peer half and the other ID in the pair.
-The next source read overlaps this write in the opposite bank. Two
-32-bin histograms alternate between current offsets and counts for the
-next digit. The last digit uses a zero high bit. Live ID zero is valid.
+[The publisher](../../openbpu4/rtl/streaming/openbpu4_order.sv) offers
+the first word of a direct row one clock after the row command. A
+counter emits IDs from zero through `V−1`, then padding through K words.
+It never reads or writes either bank. An omitted row skips publication
+entirely. An empty requested row emits K padding words.
 
-For `m` live winners, a nonempty row needs `K+1` count clocks, four
-32-clock prefixes and `2K+6m` scatter clocks. The first `READ_ID` slot
-follows the command by `3K+6m+130` clocks or `K+2` for an empty row.
-Each slot precedes its send by one edge. Padding disables the memory
-read. A blocked word remains stable. The second row starts ordering
-two edges after the first row's last transfer. An omitted row skips
-ordering and stores. An empty requested row emits K padding words.
+During the first sorted row's count scan, pack all required heaps
+before any scatter. If row zero was direct, row one still has its raw
+heap. The register root substitutes for slot 0. Two zero-extended IDs
+fit in one 51-bit half, with ID zero treated as data. Row zero uses the
+low halves of A and B starting in A. Row one uses the high halves
+starting in B.
+
+Only digits that can vary below the exclusive bound need a stable
+five-bit LSD pass. For a sorted row, the pass count `d` is 2 through
+`V = 1024`, 3 through `V = 32768` and 4 above that. The fourth digit
+uses bits 18 through 15 with a leading zero. Odd pass counts leave the
+result in the opposite bank. The current pass uses one 32-bin offset
+table while scatter counts the next digit in the other.
+
+One synchronous source read supplies two consecutive IDs. Each ID
+still needs a destination read and a half write to preserve its
+neighbor and the other row. Scattering the second ID can read the next
+pair from the source on the same edge as its destination write. After
+`K+1` count clocks, `d` passes of `32+2K` clocks and one initial
+output read, the first word is offered `(2d+1)K + 32d + 3` clocks
+after the row command. Both paths then offer one word per clock.
+Accepting the second ID of a pair prefetches the next pair, if any.
+A blocked word retains its data and last flag. The second row starts ordering
+two edges after the first row's last transfer.
 
 IDs leave in ascending order with trailing `0xffffffff` padding. The
 writer holds each complete line until accepted. Its pending count covers

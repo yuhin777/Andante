@@ -71,7 +71,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .clk, .rst_n, .clear_i, .start_i,
     .q_base_i(desc_i[63:6]), .k_base_i(desc_i[127:70]),
     .q_live_i(start_i ? {|bounds[1], |bounds[0]} : {|bounds_q[1], |bounds_q[0]}),
-    .h64_i(start_i ? desc_i[225] : h64_q), .groups_i(clearing ? 16'd0 : groups_q),
+    .h64_i(start_i ? desc_i[225] : h64_q), .groups_i(groups_q),
     .rd_valid_o, .rd_ready_i, .rd_o, .rsp_valid_i, .rsp_ready_o, .rsp_i,
     .q_wr_o(q_wr), .scale_wr_o(scale_wr), .weight_wr_o(weight_wr),
     .q_addr_o(q_addr), .q_slice_o(q_slice), .q_data_o(q_data),
@@ -101,11 +101,10 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .group_start_o(group_start), .input_wait_o(input_wait), .merge_o(select_merge),
     .group_done_i(group_done),
 `else
-  // After the last K capture group_q points at the next bank. Consume
-  // it in the last pair's ordinary scale slot, or restart after drain.
-  // At most one previous reduction can still own a rank slot.
+  // K prefetch is independent of heap clear. Wait at the consumer.
+  // After release the next bank may start in any safe scale slot.
   logic overlap_q;
-  wire opportunity = group_q < groups_q && (!fp4_owned_o || chain);
+  wire opportunity = group_q < groups_q && !clearing && (!fp4_owned_o || chain);
   wire finish = start_i ? max_bound == 0 : group_done && !overlap_q && group_q == groups_q;
   assign group_start = opportunity && slot_ready;
   assign input_wait = opportunity && !slot_ready;
@@ -126,6 +125,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   openbpu4_stream_select selector (
     .clk, .rst_n, .clear_i, .start_i,
     .k2048_i(desc_i[224]), .two_rows_i(desc_i[227]),
+    .bounds_i(start_i ? bounds : bounds_q),
     .finish_i(finish), .clearing_o(clearing),
 `endif
     .rank_valid_i(rank_valid), .rank_row_i(rank_row),

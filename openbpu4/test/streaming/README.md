@@ -17,10 +17,12 @@ The first command also accepts individual test names.
   admission with an STL priority queue and publication with a full sort.
   The last pair exercises consecutive root updates, rejection against
   the new root and consecutive writes to slot 1 in the same row.
-  It drives adjacent ranks for one row every 64 or 128 clocks, alternating
-  rows and preserving masked slots through the last group. It covers both
-  budgets, continuous replacement, maximum IDs, ties, empty and omitted rows,
-  blocked output and cancellation from clear through the final send.
+  It alternates row pairs with deliberate gaps and checks each bank read,
+  half write and output handshake against a separate publication plan.
+  Coverage includes both budgets, continuous replacement, maximum IDs,
+  ties, direct rows on either side, empty and omitted rows, blocked output
+  and cancellation from clear through the final send. Cases straddle
+  the exclusive bounds 1,024 and 32,768 and exercise odd-pass bank swaps.
   One FIFO-only stress case offers a singleton at `p` and a pair at
   `p+3,p+4`. The waiting first member loses and its queued successor must
   pop on the very next clock. This case exceeds the scorer's burst rate
@@ -29,13 +31,19 @@ The first command also accepts individual test names.
   One bank can finish before the preceding bank. Tests include a lower
   tag returning during a stall, the maximum group count, cancellation
   with all credits occupied and immediate restart after the link flush.
+  The scoreboard checks every Q data and metadata slice, held responses
+  and simultaneous last-slice consumption and refill.
 * `engine` drives the real Q and K ports, scorer, heap, ordering and line
   writer. Native FP4 uses every unowned edge. Directed cases place the
   last response on both sides of the chaining and restart boundaries.
-  Other cases cover masks, K64 saturation, an older fault during new issue,
-  invalid scales, a cancelled chain and a delayed oldest B. Dense tiles
-  force all K2048 replacements on ties, K512 rejections immediately
-  followed by winning ties and root-only updates through the final rank.
+  Checks cover H32 and H64, skipped phases, masked odd tails, K64
+  saturation, an older fault during new issue, an older rank beside a
+  new fault, bad scales on direct and sorted rows, a held reply flushed
+  on abort, a cancelled chain, stalled writes and a delayed oldest B.
+  A single row of 4,096 tied scores forces full-depth K2048 updates
+  every pair with no intervening row. Other tiles force K512 rejections
+  immediately followed by winning ties and root-only updates through
+  the final rank.
 
 [model.py](model.py) generates an input and expected event stream before
 RTL runs. [engine.cpp](engine.cpp) expands those events and compares
@@ -44,9 +52,17 @@ determines supply and score issue. Unmodified V10 `score` and `_rank`
 provide the arithmetic reference. A local Python min-heap selects by
 unsigned rank, then larger logical ID. It models the unary root and
 empty slots to predict the final insertion depth. The V10 eight-row
-`replay` must agree on both the acceptance count and ordered IDs.
+`replay` must agree on the ordered IDs and the sum of accepted heap
+updates and direct winners.
 
-With descriptor acceptance at zero, clear occupies edges 1 through K/2.
+With descriptor acceptance at zero, only rows longer than K clear on
+edges 1 through K/2. K line requests can overlap those edges. A scale
+read waits for a complete group and a cleared heap. For each group,
+count one phase per row and pair whose even ID is live. The first two
+setup clocks precede `2H` issues per visited phase and a 54-clock tail.
+If the next bank misses the penultimate issue, restart on an even slip
+from 10 through 54 or on any slip of at least 56 clocks.
+
 An offer at `p` can pop from `p+2` onward. A rejection at `t` frees the
 heap at `t+1`. A root or slot 1 insertion frees it at `t+3` or `t+5`
 respectively. Full descent frees it at `t+20` for K512 or `t+24` for
@@ -55,12 +71,13 @@ K2048. At K2048 a pair of full-depth replacements offered at
 earliest next pair at `p+64`.
 
 Ordering starts two edges after the latest of clear, scan finish, last
-pop and final heap write. Row zero packs both banks as it counts.
-Row one counts its preserved entries after row zero transfers. For
-`n = min(K, live)`, the first word appears `3K + 6n + 131` clocks after
-the row command, or `K + 3` for an empty row. Each transfer precedes
-the next offer or the next row command by two edges. A blocked line
-can accept the next word on the grant edge.
+pop and final heap write. A direct row offers its first ID or padding
+one clock after the row command. The first sorted row packs all required
+heaps during count. With `d` significant five-bit digits, the first
+sorted ID appears `(2d + 1)K + 32d + 3` clocks after its command.
+Each transfer precedes the next offer by one clock or the next row
+command by two clocks. A blocked line can accept the next word on the
+grant edge. Successful retirement requires the final B response.
 
 ## Optional captured operands
 

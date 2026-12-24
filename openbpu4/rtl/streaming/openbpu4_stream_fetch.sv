@@ -1,4 +1,4 @@
-// Serialized query programming followed by a four-credit K stream.
+// Overlap one query read with unpacking, then stream K with four credits.
 // Each in-order group of sixteen keys occupies one complete 1RW bank.
 // The L2 response tag identifies its destination even across group boundaries.
 module openbpu4_stream_fetch import openbpu4_pkg::*; (
@@ -37,7 +37,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
   logic [1:0] held_tag_q, free_tag, tag;
   logic k_slot;
   logic [4:0] k_line;
-  logic q_commit, k_issue, k_commit;
+  logic q_issue, q_commit, k_issue, k_commit;
 
   // The engine increments group_i on release. Only that group and its
   // successor may own a bank. Q programming precedes the first K offer.
@@ -48,10 +48,13 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
       if (!live_q[t]) free_tag = 2'(t);
   end
   assign tag = query_q ? 2'd0 : held_q ? held_tag_q : free_tag;
-  assign rd_valid_o = (query_q && !pending_q) ||
+  wire last_q_line = line_q == 5'd17 && block_q == (h64_i ? 2'd3 : 2'd1) &&
+                     (row_q || !q_live_i[1]);
+  assign rd_valid_o = (query_q && !pending_q && !(unpack_q && last_q_line)) ||
                       (keys_q && !(&live_q) && fill_q < groups_i && fill_q < group_i + 16'd2);
   assign rd_o = '{line_addr:addr_q, burst_tag:{1'b0,tag}};
-  assign rsp_ready_o = 1'b1;
+  assign rsp_ready_o = !unpack_q || q_commit;
+  assign q_issue = rd_valid_o && rd_ready_i && query_q;
   assign k_issue = rd_valid_o && rd_ready_i && keys_q;
   assign k_commit = rsp_valid_i && keys_q;
   assign {k_slot,k_line} = dest_q[rsp_i.burst_tag[1:0]];
@@ -73,8 +76,9 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
     end
   end
 
-  // Q keeps tag zero through unpack. Each line is four 128-bit slices
-  // or sixteen 32-bit metadata words in the prepared OpenBPU4 layout.
+  // The grant advances the Q address. Only the final slice advances
+  // the unpack coordinates. L2 holds an early reply until this edge,
+  // when the old line is consumed and the next line can replace it.
   assign q_wr_o = unpack_q && !line_q[4];
   assign scale_wr_o = unpack_q && line_q == 5'd16;
   assign weight_wr_o = unpack_q && line_q == 5'd17;
@@ -100,8 +104,12 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
       line_q <= '0;
       fill_q <= '0;
     end else begin
-      if (rd_valid_o && rd_ready_i && query_q) pending_q <= 1'b1;
-      if (rsp_valid_i && query_q) begin
+      if (q_issue) begin
+        pending_q <= 1'b1;
+        addr_q <= addr_q + 58'd1;
+      end
+      if (rsp_valid_i && rsp_ready_o && query_q) begin
+        pending_q <= 1'b0;
         unpack_q <= 1'b1;
         reply_q <= rsp_i.data;
         word_q <= '0;
@@ -111,11 +119,9 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
         if (q_commit) unpack_q <= 1'b0;
       end
 
-      if (q_commit || k_issue) begin
-        pending_q <= 1'b0;
+      if (q_commit) begin
         line_q <= line_q + 5'd1;
-        addr_q <= addr_q + 58'd1;
-        if (q_commit && line_q == 5'd17) begin
+        if (line_q == 5'd17) begin
           line_q <= '0;
           block_q <= block_q + 2'd1;
           if (block_q == (h64_i ? 2'd3 : 2'd1)) begin
@@ -127,10 +133,11 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
               addr_q <= first_key_q;
             end
           end
-        end else if (k_issue && line_q == 5'd16) begin
-          line_q <= '0;
-          fill_q <= fill_q + 16'd1;
         end
+      end else if (k_issue) begin
+        addr_q <= addr_q + 58'd1;
+        line_q <= line_q == 5'd16 ? 5'd0 : line_q + 5'd1;
+        if (line_q == 5'd16) fill_q <= fill_q + 16'd1;
       end
     end
   end
@@ -166,7 +173,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
     if (rsp_valid_i) begin
       assert (!rsp_i.err && !rsp_i.burst_tag[2]);
       if (query_q) begin
-        assert (pending_q && !unpack_q && rsp_i.burst_tag == 0);
+        assert (pending_q && rsp_i.burst_tag == 0);
       end else begin
         assert (keys_q && live_q[rsp_i.burst_tag[1:0]]);
         assert (!full_q[k_slot] && k_line < 5'd17);
@@ -175,7 +182,8 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
     if (key_rd_i || release_i) assert (slot_ready_o);
     if (key_rd_i) assert (key_line_i < 5'd17 && !(k_commit && k_slot == group_i[0]));
     if (k_issue) assert (!live_q[tag] && line_q < 5'd17);
-    if (unpack_q) assert (query_q && pending_q && !rd_valid_o);
+    if (unpack_q) assert (query_q);
+    if (q_commit && last_q_line) assert (!pending_q && !rd_valid_o);
     if (!start_i) assert (group_i <= fill_q && fill_q <= group_i + 16'd2);
   end
 `endif

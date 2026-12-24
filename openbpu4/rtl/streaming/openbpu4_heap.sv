@@ -3,6 +3,7 @@
 // 2*i and 2*i+1 are siblings. Zero is below every canonical FP32 rank.
 module openbpu4_heap (
   input  logic clk, reset_i, start_i, k2048_i,
+  input  logic [1:0] enable_i,
   input  logic valid_i, row_i,
   input  logic [50:0] item_i,
   output logic ready_o, accepted_o, clearing_o,
@@ -38,7 +39,7 @@ module openbpu4_heap (
 
   always_ff @(posedge clk) begin
     if (reset_i || start_i) begin
-      clearing_o <= !reset_i && start_i;
+      clearing_o <= !reset_i && start_i && (|enable_i);
       clear_addr_q <= '0;
       step_q <= '0;
       roots_o <= '0;
@@ -71,7 +72,7 @@ module openbpu4_heap (
       data = {11'd0,data_i[b]};
       if (clearing_o) begin
         read = 1'b0;
-        write = 2'b11;
+        write = {2{enable_i[b]}};
         addr = clear_addr_q;
         data = '0;
       end else if (busy && owner_q == 1'(b)) begin

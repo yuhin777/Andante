@@ -77,7 +77,8 @@ struct Trace {
 };
 struct Counters {
     Tick start = 0, last = 0, busy = 0, issue = 0, useful = 0, wait = 0, merge = 0;
-    std::deque<Tick> starts;
+    struct Group { Tick start, issues; };
+    std::deque<Group> inflight;
     Tick groups = 0, service = 0, simultaneous = 0, concurrent = 0;
     Tick event[32]{}, state[12]{}, warp[8]{}, v2[32]{}, bytes[5]{};
     Tick banks[5][32]{};
@@ -182,15 +183,27 @@ class Host {
             h.issue += (dot >> 5) & 1;
             h.merge += (dot >> 4) & 1;
             h.wait += (dot >> 3) & 1;
-            if (dot & 4) h.starts.push_back(tick);
+            if (dot & 4) h.inflight.push_back({tick, 0});
+            if (dot & 32) {
+                require(!h.inflight.empty(), "Issue without group");
+                // The two setup edges of an on-time chain still issue
+                // the previous group. A late chain has no such overlap.
+                auto& group = tick < h.inflight.back().start + 2 ?
+                              h.inflight.front() : h.inflight.back();
+                require(tick == group.start + 2 + group.issues, "Noncontiguous group issue");
+                ++group.issues;
+            }
             if (dot & 2) {
-                require(!h.starts.empty(), "Missing group start");
-                Tick latency = tick + 1 - h.starts.front();
-                require(latency == 2104 || latency == 1080, "Group timing");
+                require(!h.inflight.empty(), "Missing group start");
+                const auto& group = h.inflight.front();
+                const Tick latency = tick + 1 - group.start;
+                constexpr unsigned phase = 2 * INDEX_HEADS;
+                require(group.issues && group.issues <= 16 * phase && group.issues % phase == 0 &&
+                        latency == group.issues + 56, "Group timing");
                 // Preserve the HART field as a sum of latencies. Chained
                 // groups overlap, so this can exceed elapsed busy time.
                 h.service += latency;
-                h.starts.pop_front();
+                h.inflight.pop_front();
                 ++h.groups;
             }
             if ((event >> 9) & 1) {

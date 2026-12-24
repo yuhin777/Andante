@@ -55,9 +55,12 @@ Without one, `HISTORY`, `HEAD_BATCHES` and `DOTS3` select it and default to
 the 24 Ki H16 CSA diagnostic.
 
 The [streaming Indexer](../../doc/openbpu4/streaming.md) can start a
-group before its predecessor retires. The `HART` service field sums
-individual group latencies and can exceed elapsed busy time. Merge stays
-zero. Activity counts both heap banks during selection and ordering. Each write enables one or both 51-bit halves.
+group before its predecessor retires. The host checks consecutive
+issues in complete row-pair phases, with two setup and 54 tail clocks
+per group. The `HART` service field sums individual group latencies and
+can exceed elapsed busy time. Merge stays zero. Activity counts bank
+accesses during selection and ordering. Each write enables one or both
+51-bit halves. Direct rows need no bank access for publication.
 Replay historical C2 activity with the source revision of the run.
 
 ## CPU checks
