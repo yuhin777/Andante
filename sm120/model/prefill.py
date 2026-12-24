@@ -160,7 +160,7 @@ class Grid:
     private_ports gives each client its own links for an ideal overlap control.
     extra_main_reads is a sensitivity in bytes per fully exposed Main grid.
     Exposure starts with concurrent scan reads and can persist until grid exit.
-    A heap grid uses V10 with parallel clear and eight separate write windows.
+    The heap record uses wire version 10 with parallel clear and eight write windows.
     """
     id_bytes: int
     ack_cycles: int
@@ -193,7 +193,7 @@ def simulate(engine: Path, board: Board, profile: Profile, records: list[tuple],
              grid: Grid | None = None) -> dict:
     """V6 prepares the complete finite batch before any indexer starts.
 
-    With grid.heap enabled the V10 grid expects eight full rows per tile. The
+    With grid.heap enabled the scheduler expects eight full rows per tile. The
     frontend must check the causal bounds and charge all eight sorts in
     publication. Only the ID export intervals reserve write bandwidth.
     The tile body includes launch + max(Q preload, 2K clear) before K.

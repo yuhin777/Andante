@@ -1,13 +1,12 @@
-"""Opt-in shared-heap service for prepared SM120 prefill.
+"""Shared-heap service for prepared SM120 prefill.
 
 Use replay_packed for numerical checks, replay to feed score/rank streams,
-and tiles to price an entire request without materializing the score matrix.
+and trace_tiles to schedule an entire request without materializing the score matrix.
 All per-tile timestamps include launch. A duration ends at the first free edge.
 """
 
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from math import isfinite
 
 from .frontend._common import require_nonneg_int
 from .frontend.heap import ROWS, Config, IssueQueue, Publication, SharedHeap, publish
@@ -170,38 +169,22 @@ def estimate(config: Config, bounds: Sequence[int], board: Board) -> Timing:
     return _timing(config, bounds, board, scan, order)
 
 
-def tiles(profile: Profile, length: int, board: Board, main_l2_bytes: float,
-          *, logical_heads: int | None = None) -> tuple[list[tuple], Grid]:
-    """Build V10 full-row records with physical Main bytes for the whole request."""
-    if (type(length) is not int or length not in LENGTHS or not profile.continuous
-            or type(main_l2_bytes) not in (int, float)
-            or not isfinite(main_l2_bytes) or main_l2_bytes <= 0):
-        raise ValueError("Expected a continuous prepared request and positive Main bytes")
-    return _records(profile, length, board, main_l2_bytes, logical_heads)
-
-
-def trace_tiles(profile: Profile, length: int, board: Board) -> tuple[list[tuple], Grid]:
-    """Build heap inputs for V11. The trace supplies Main bytes at setup."""
+def trace_tiles(profile: Profile, length: int, board: Board, *,
+                logical_heads: int | None = None) -> tuple[list[tuple], Grid]:
+    """Build heap inputs. Trace replay supplies Main traffic at setup."""
     if type(length) is not int or length not in LENGTHS or not profile.continuous:
         raise ValueError("Expected a continuous prepared request")
-    return _records(profile, length, board, 0, None)
-
-
-def _records(profile: Profile, length: int, board: Board, main_l2_bytes: float,
-             logical_heads: int | None) -> tuple[list[tuple], Grid]:
     config = Config(profile.heads if logical_heads is None else logical_heads, profile.k)
     if 2 * config.period != profile.heads:
         raise ValueError("The profile must charge the padded physical head count")
-    count = REQUEST_ROWS // ROWS
     records = []
     for n in range(length - REQUEST_ROWS + 1, length + 1, ROWS):
         bounds = [visible(profile, x, x // 4 if profile.name == "csa" else None)
                   for x in range(n, n + ROWS)]
         if min(bounds) < config.k:
-            raise ValueError("V10 requires eight full shortlists")
+            raise ValueError("The shared heap requires eight full shortlists")
         t = estimate(config, bounds, board)
-        records.append((t.scan.body, t.retirement, t.scan.query_bytes + t.scan.key_bytes,
-                        main_l2_bytes / count))
+        records.append((t.scan.body, t.retirement, t.scan.query_bytes + t.scan.key_bytes, 0))
     grid = Grid(4 * ROWS * profile.k, board.dram_cycles, query_bytes=ROWS * profile.heads * 72,
                 per_source=True, heap=True)
     return records, grid

@@ -37,10 +37,8 @@ struct Feedback {
 
 struct TileState { double qwall=0,kwork=0,write=0,rate=0; u64 bytes=0; };
 struct GridState { double start=0,cycles=0; };
-enum class Model { Base, Ports };
 
 struct Coupled : pf::GridService {
-  const Model model;
   const MainTemplate &mapping;
   const double main_bytes;
   double mixed_cycles = 0;
@@ -51,8 +49,8 @@ struct Coupled : pf::GridService {
   Clocks scan_clock,main_clock;
   int current=0;
   double demand=0,full=0,overlap=0;
-  Coupled(const Feedback &p, const MainTemplate &m, Footprint aux, Model mode = Model::Base)
-      : model(mode), mapping(m), main_bytes(aux.total(m)), prev(p),events(p.key.size()),grids(events.size()/tiles) {
+  Coupled(const Feedback &p, const MainTemplate &m, Footprint aux)
+      : mapping(m), main_bytes(aux.total(m)), prev(p),events(p.key.size()),grids(events.size()/tiles) {
     for (int b=0;b<bins;b++)
       rate[b]=(m.bytes[b]*bins+aux.read+aux.write+m.ids)/aux.total(m);
   }
@@ -60,8 +58,6 @@ struct Coupled : pf::GridService {
     check(!priority && !private_ports && !extra_reads && !persist,
           "V11 requires the shared, non-priority grid without V9 sensitivity flags");
     check(records.size() == tiles && batch * tiles == int(events.size()), "V11 grid shape");
-    // The legacy positional interface precomputed exactly these bytes.
-    // A new trace record leaves this field empty instead of using a counter.
     check(mapping.ids == tiles * id_bytes && (query == 8*32*72 || query == 8*64*72) &&
           (!mapping.index_heads || query == 8*mapping.index_heads*72), "mapping and heap geometry");
     unsigned bound = mapping.context - 1024 - mapping.window;
@@ -69,9 +65,7 @@ struct Coupled : pf::GridService {
       bound += 8;
       const unsigned keys = mapping.ids == 1024*512*4 ? bound / 4 : bound;
       check(tile.ingress_bytes == query + 1088*((keys + 15) / 16), "mapping and scan length");
-      check(tile.consumer_bytes == 0 ||
-            std::abs(tile.consumer_bytes * tiles / main_bytes - 1) < 1e-8,
-            "Main traffic disagrees with the supplied map");
+      check(tile.consumer_bytes == 0, "trace replay supplies Main traffic");
       tile.consumer_bytes = main_bytes / tiles;
     }
     GridService::setup(records, batch);
@@ -114,7 +108,7 @@ struct Coupled : pf::GridService {
       load.consumer_spill=prev.attention[current*bins+bin];
       load.gathers*=rate[bin];
     }
-    auto s = GridService::step(load, to_ack, budget, model == Model::Ports ? ports : nullptr);
+    auto s = GridService::step(load, to_ack, budget, ports);
     if ((load.reads > 0 || loading) && load.gathers > 0) mixed_cycles += s.dt;
     if (s.dt>0) {
       if (load.computing && load.reads>0) {
@@ -147,18 +141,16 @@ inline void accumulate(Stats &a,Stats b) {
 // One cache lasts through drain. A new pass starts cold at the SAME batch
 // boundary. Equal-time K cohorts are stored once, then expanded at tag lookup.
 inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
-                     Footprint aux,Feedback &next,bool separate,bool split) {
+                     Footprint aux,Feedback &next) {
   Trace tr(w.now);
   int reply=int(w.ack),period=int(w.query/8/72/2);
   check(period==16 || period==32,"heap step");
-  std::map<std::tuple<int,double,int>,std::vector<int>> groups;
+  std::map<std::pair<int,double>,std::vector<int>> groups;
   for (int slot=0;slot<int(w.events.size());slot++) {
     auto s=w.events[slot];
     int r=slot/tiles,tile=slot%tiles;
     u64 base=arena*r;
-    // Optional four independent issue cohorts test the impact of imperfect
-    // synchronization. A relative shift applies only inside the K issue train.
-    groups[{r,s.kwork,split?tile%4:0}].push_back(slot);
+    groups[{r,s.kwork}].push_back(slot);
     double q=w.scan_clock.lookup<true>(s.qwall);
     u64 addr=base+Q+tile*u64(w.query);
     map.span(addr,w.query,[&](u64 line,u32 mask) {
@@ -180,7 +172,8 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
   std::vector<Stats> key(groups.size()),kv(next.attention.size()),ids(w.grids.size());
   int group=0;
   for (const auto &[spec,members]:groups) {
-    int r=std::get<0>(spec),phase=std::get<2>(spec); double begin=std::get<1>(spec);
+    const int r = spec.first;
+    const double begin = spec.second;
     std::vector<u64> counts;
     for (int s:members) counts.push_back(w.events[s].bytes/32);
     std::sort(counts.begin(),counts.end());
@@ -189,7 +182,7 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
       for (int j=0;j<4;j++) if (mask&(1<<j)) {
         auto sector=4*line+j-base/32;
         int count=counts.end()-std::upper_bound(counts.begin(),counts.end(),sector);
-        double t=begin+issue(sector,period,reply)+phase*period;
+        double t=begin+issue(sector,period,reply);
         tr.add(w.scan_clock.lookup(t),line,1u<<j,Key,group,count);
       }
     });
@@ -199,11 +192,10 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
     double start=w.grids[r].start,duration=w.grids[r].cycles;
     emit_main(map,m,tr,r,aux,[&](double f){return w.main_clock.lookup(start+f*duration);});
   }
-  Cache shared(map.c),other(map.c);
+  Cache cache(map.c);
   Stats background;
   Result result;
   tr.replay([&](Access e){
-    Cache &cache=separate && e.kind>=Kv?other:shared;
     Stats *s=&background;
     if (e.kind==Key) s=&key[e.owner];
     if (e.kind==Index) s=&ids[e.owner];
@@ -212,7 +204,7 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
       cache.access(e.time,e.line,e.mask,e.kind==Publish || e.kind==Write,*s);
     result.touched+=e.copies;
   });
-  result.blocked=shared.blocked+other.blocked;
+  result.blocked=cache.blocked;
   group=0;
   for (const auto &g:groups) {
     auto s=key[group++];

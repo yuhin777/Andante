@@ -130,9 +130,9 @@ def inputs(data, board, tag):
         repeats = 21
         times = durations(data.csv(solo), ("I", "A"), repeats)
     frozen = {(r["case"], r["mode"], r["variant"]): r for r in data.csv(pred)
-              if r["mode"] in MODES and r["variant"] in ("dual", "M5")}
+              if r["mode"] in MODES and r["variant"] == "dual"}
     check(len(plan) == SIZE[tag] and len(times) == 2*len(plan)
-          and len(frozen) == 6*len(plan), (board, tag))
+          and len(frozen) == len(MODES)*len(plan), (board, tag))
     for r in plan:
         case = r["case"]
         ti, ta = times[case, "I"][0], times[case, "A"][1]
@@ -174,24 +174,18 @@ def inputs(data, board, tag):
             offer = dict(board=board, test=tag, case=case, mode=mode,
                          subset=r.get("kind", "all"), lag=lag, wait=hold, duty=duty,
                          ni=ni, na=na, x=x, y=y, a=a, b=b, ti=ti, ta=ta, di=di, da=da)
-            yield offer, ref, frozen[case, mode, "M5"], pairs, repeats
+            yield offer, ref, pairs, repeats
 
 
-def grants(data, jobs, scratch):
-    # The two functions receive identical hard grants from the current grid.
-    original = data.model.parent/"20261224-v11-contention/build/sm120/model/runtime/coincidence.hpp"
-    sha = digest(original)
-    check(sha == "86578fdba97aa687285d9f368058804afa2717941e05558ce952342076278bc9", original)
-    data.used[original] = sha
+def grants(jobs, scratch):
     program = scratch/"ports"
-    subprocess.run(["make", "-C", HEADER.parent, "compare-ports", f"OUT={scratch.resolve()}",
-                    f"STAGED={original.parent.resolve()}"], check=True)
+    subprocess.run(["make", "-C", HEADER.parent, "compare-ports", f"OUT={scratch.resolve()}"],
+                   check=True)
     stream = "".join(" ".join(str(o[k]) for k in ("x", "y", "a", "b", "ni", "na"))+"\n"
                      for o, *_ in jobs)
     text = subprocess.check_output([program], input=stream, text=True)
     for line in text.splitlines():
-        f, g, oi, oa, i, a = map(float, line.split())
-        check((oi, oa) == (i, a), "correction differs from the archived header")
+        f, g, i, a = map(float, line.split())
         check(0 <= i <= f <= 1 and 0 <= a <= g <= 1 and i+a > 0, "invalid grants")
         yield f, g, i, a
 
@@ -217,19 +211,29 @@ def difference(pred, ref, native):
 def replay(data, scratch):
     jobs = [row for board in ("5080", "5090") for tag in SIZE for row in inputs(data, board, tag)]
     rows = []
-    for job, (f, g, i, a) in zip(jobs, grants(data, jobs, scratch), strict=True):
-        o, dual, hard, _, _ = job
+    for job, (f, g, i, a) in zip(jobs, grants(jobs, scratch), strict=True):
+        o, dual, _, _ = job
         native = o["test"] == "native"
-        # The native M5 baseline also changes admission, placement and traffic.
-        m5 = None if native else difference(finish(o, f, g), hard, False)
         pred = finish(o, i, a)
         delta = difference(pred, dual, native)
         rows.append(dict(**o, hard_i=f, hard_a=g, ports_i=i, ports_a=a,
-                         m5_delta_ns=m5, dual_delta_ns=delta, i_pred=pred[0],
+                         dual_delta_ns=delta, i_pred=pred[0],
                          a_pred=pred[1], wall_pred=pred[2]))
-    # No measured paired event file has been opened until this point.
+    # Compare to frozen outputs only after issuing every prediction.
+    original = data.model.parent/"20261224-v11-integration/device-final/conditions.csv"
+    sha = digest(original)
+    check(sha == "e0bd1eb2d2c267f904212ff17790e1f90d4c7646f95a558c4fe947cf4b9acb55", original)
+    data.used[original] = sha
+    with original.open() as stream:
+        for row, ref in zip(rows, csv.DictReader(stream), strict=True):
+            for field in ("board", "test", "case", "mode"):
+                check(row[field] == ref[field], (field, row["case"]))
+            for field in ("hard_i", "hard_a", "ports_i", "ports_a"):
+                check(math.isclose(row[field], float(ref[field]), rel_tol=1e-12, abs_tol=1e-14),
+                      (field, row["case"]))
+
     events = {}
-    for (_, _, _, path, n), r in zip(jobs, rows):
+    for (_, _, path, n), r in zip(jobs, rows):
         if path not in events:
             events[path] = durations(data.csv(path), MODES, n)
         i, a, wall, lag = events[path][r["case"], r["mode"]]
@@ -294,7 +298,7 @@ def main():
             print(digest(path), path, sep="  ", file=out)
         for path, sha in sorted(data.used.items()):
             print(sha, path.relative_to(data.root), sep="  ", file=out)
-    print(len(rows), "equal grant pairs,", len(summary), "verified score rows")
+    print(len(rows), "verified grant pairs,", len(summary), "verified score rows")
     print("Largest timing difference in ns", max(r["dual_delta_ns"] for r in rows))
 
 

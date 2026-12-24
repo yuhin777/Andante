@@ -1,4 +1,4 @@
-"""Offline replay of the frozen 170-SM, 170-Indexer, prepared B=8 study."""
+"""V11 Ports replay for prepared B=8 with 170 SMs and 170 Indexers."""
 
 import argparse
 import csv
@@ -9,11 +9,11 @@ from pathlib import Path
 from statistics import geometric_mean, median
 
 from .frontend.prefill import CONTINUOUS_PROFILES
-from .heap import tiles, trace_tiles
+from .heap import trace_tiles
 from .prefill import Board, Delivery, simulate
 
 ENGINE = Path(__file__).resolve().parent / "v11/build/main"
-MODELS = ("v10", "v11-base", "v11-ports")
+MODEL = "v11-ports"
 MHZ = 2730
 BATCH = 8
 AUX = ("read", "write", "writeback", "cold_read")
@@ -46,7 +46,7 @@ def label(case: Key) -> str:
 class Study:
     """Read only the nominal input fields. No concurrent observations enter service."""
 
-    def __init__(self, archive: Path, *, traces: bool = True):
+    def __init__(self, archive: Path):
         self.root = archive.resolve() / "e07-design-space/results"
         batches = checked(self.root / "20261221-model-audit/study/batches.csv",
                           "4478140cba3afce3ae543e1fea3d53bd4af35bc7b38921bc7c5efc08827d55ea")
@@ -58,45 +58,33 @@ class Study:
                        if r["scenario"] == "nominal" and int(r["batch"]) == BATCH}
         if len(self.native) != 84:
             raise ValueError("Expected seven workloads, four lengths and three offsets")
-        if traces:
-            study = self.root / "20261224-v11"
-            calibration = checked(study / "frozen/calibration.csv",
-                                  "725a2c0032f19b89cf60651d74bf66d823e231391969641fc14809ab0c6289ce")
-            self.aux = {r["profile"]: tuple(r[k] for k in AUX) for r in read(calibration)}
-            self.maps = study / "maps"
-            manifest = checked(self.maps / "SHA256SUMS",
-                               "ab2112f92eea638cc2d004b0504d3ed224d54987d0f31bcfc3a442efe7fe254e")
-            self.hashes = {name: sha for sha, name in
-                           (line.split() for line in manifest.read_text().splitlines())}
+
+        study = self.root / "20261224-v11"
+        calibration = checked(study / "frozen/calibration.csv",
+                              "725a2c0032f19b89cf60651d74bf66d823e231391969641fc14809ab0c6289ce")
+        self.aux = {r["profile"]: tuple(r[k] for k in AUX) for r in read(calibration)}
+        self.maps = study / "maps"
+        manifest = checked(self.maps / "SHA256SUMS",
+                           "ab2112f92eea638cc2d004b0504d3ed224d54987d0f31bcfc3a442efe7fe254e")
+        self.hashes = {name: sha for sha, name in
+                       (line.split() for line in manifest.read_text().splitlines())}
 
     def trace_args(self, case: Key) -> tuple[str, ...]:
         filename = label(case) + ".bin"
         path = checked(self.maps / filename, self.hashes[filename])
         return str(path), *self.aux[case[0]]
 
-    def run(self, case: Key, model: str = "v10", *, overlap: bool = True,
-            engine: Path = ENGINE) -> dict:
-        if model not in MODELS:
-            raise ValueError(model)
+    def run(self, case: Key, *, overlap: bool = True, engine: Path = ENGINE) -> dict:
         name, length, _ = case
         profile = CONTINUOUS_PROFILES[name]
         one = self.inputs[case, 1]
         board = Board(170, MHZ, 118, 1071, 136, 325, int(one["visibility_cycles_per_tile"]),
                       float(one["l2_gbps"]), float(one["dram_gbps"]))
-        flags = ("--model", model)
-        if model == "v10":
-            main = float(one["proxy_l2_bytes"])
-            records, grid = tiles(profile, length, board, main)
-            scan = float(one["key_external_share"])
-            gather = float(one["proxy_dram_bytes"]) / main
-        else:
-            records, grid = trace_tiles(profile, length, board)
-            flags += self.trace_args(case)
-            scan = gather = 0  # V11 takes both fractions from replay.
+        records, grid = trace_tiles(profile, length, board)
         return simulate(engine, board, profile, records, float(one["main_floor_us"]),
                         batch=BATCH, overlap=overlap, warm=0, epochs=1, grid=grid,
-                        delivery=Delivery(scan, gather, int(one["join_cycles"])),
-                        engine_args=flags, batch_barrier=True)
+                        delivery=Delivery(0, 0, int(one["join_cycles"])),
+                        engine_args=self.trace_args(case), batch_barrier=True)
 
     def summary(self, case: Key, result: dict) -> dict:
         dispatch = float(self.inputs[case, BATCH]["dispatch_us"])
@@ -134,7 +122,6 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", required=True, type=Path, help="local level2-sm120 root")
-    parser.add_argument("--model", choices=MODELS, default="v10")
     parser.add_argument("--out", required=True, type=Path, help="new output directory")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--schedule", choices=("async", "serial"), default="async")
@@ -142,7 +129,7 @@ def main():
     parser.add_argument("--length", type=int)
     parser.add_argument("--offset", type=int)
     args = parser.parse_args()
-    study = Study(args.archive, traces=args.model != "v10")
+    study = Study(args.archive)
     select = (args.profile, args.length, args.offset)
     cases = [k for k in sorted(study.native) if all(v is None or k[i] == v
                                                   for i, v in enumerate(select))]
@@ -151,15 +138,15 @@ def main():
     args.out.mkdir(parents=True)
 
     def do(case):
-        result = study.run(case, args.model, overlap=args.schedule == "async")
+        result = study.run(case, overlap=args.schedule == "async")
         (args.out / (label(case) + ".json")).write_text(json.dumps(result, allow_nan=False) + "\n")
-        return dict(profile=case[0], length=case[1], offset=case[2], model=args.model,
+        return dict(profile=case[0], length=case[1], offset=case[2], model=MODEL,
                     schedule=args.schedule, **study.summary(case, result))
 
     with ThreadPoolExecutor(args.workers) as pool:
         rows = list(pool.map(do, cases))
     write_csv(args.out / "cases.csv", rows)
-    print(f"{args.model} {args.schedule}, {len(rows)} offsets: {aggregate(rows):.10f}x")
+    print(f"{MODEL} {args.schedule}, {len(rows)} offsets: {aggregate(rows):.10f}x")
 
 
 if __name__ == "__main__":

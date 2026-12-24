@@ -2,10 +2,10 @@
 
 The [DSA sources](kernels/dsa/) provide index operands and sparse MLA consumers. The [CSA kernels](kernels/csa/) cover operand preparation, packed scoring, slot mapping and sparse attention. The [SRAM-CIM prefill model](model/) combines prepared-input layout and attention service times, ordered score replay and a batch-wide readiness barrier. The dedicated indexer publishes ordered IDs to native mapping and attention. Its [C++17 scheduler](model/runtime/) models an indexer on every SM. See the [architecture](../doc/sm120/) and [workload contracts](../doc/workloads.md).
 
-The [V10 heap scheduler](model/heap.md#request-scheduling) remains the default.
-Use [V11 Ports](model/v11/README.md) for shared L2 replay and joint link pressure.
-The [model guide](model/README.md#choose-a-model) maps previous service
-protocols to their experiment drivers.
+The [V11 Ports model](model/README.md#run-the-model) combines the
+[shared-heap scheduler](model/heap.md#request-scheduling) with sector
+replay and concurrent L2 and DRAM pressure. See the [historical
+drivers](model/README.md#historical-reproduction) for earlier studies.
 
 ## Standalone checks
 

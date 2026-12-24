@@ -1,8 +1,8 @@
-# Experimental shared heap for prepared prefill
+# Shared heap for prepared prefill
 
-V10 models a query-resident D128 scorer and eight logical heaps
+The shared-heap frontend models a query-resident D128 scorer and eight logical heaps
 served by one replace-min pipeline. The APIs in [heap.py](heap.py) are
-independent of the default watermark selector. All tile costs use cycles.
+used by [V11 Ports](v11/README.md). All tile costs use cycles.
 The model assumes prepared operands, fixed scorer issue capacity and the
 specified memory service. It makes no physical implementation claim.
 
@@ -13,7 +13,7 @@ specified memory service. It makes no physical implementation claim.
 | `replay_packed` | Packed queries, signed weights and broadcast keys | Compute eligible scores and replay one tile |
 | `replay` | Callback returning an FP32 score or a canonical rank | Select and order IDs with per-offer timing |
 | `estimate` | Logical head count, K and row bounds | Fixed delivery, all eligible updates admitted for the final drain |
-| `tiles` | Continuous workload profile, context length, board and total Main L2 bytes | Build an entire request with the `Grid.heap` policy enabled |
+| `trace_tiles` | Continuous workload profile, context length and board | Build Indexer timing and leave Main traffic to the trace engine |
 
 `Config(heads, k)` accepts 8, 16, 32 or 64 logical heads and K of 512 or
 2048. Each tile supplies one to eight exclusive prefix bounds. Key IDs are
@@ -117,26 +117,13 @@ registers, control and wiring. It is a logical payload budget.
 
 ## Request scheduling
 
-`tiles` takes the total physical Main L2 bytes including Main's ID reads.
-The caller supplies a continuous profile with the physical head count.
+`trace_tiles` takes a continuous profile with the physical head count.
 Use `logical_heads=8` or `logical_heads=16` only with a 32-head profile.
-All 128 tiles must have eight full rows. The returned grid selects V10
-automatically. Use `dataclasses.replace` on this grid to adjust existing
-arbitration or interference controls while retaining its policy.
+All 128 tiles must have eight full rows. The [replay driver](replay.py)
+pairs the returned heap grid with an authenticated request map.
+Both schedules use [V11 Ports](v11/README.md) to determine Main traffic
+and shared-link grants.
 
-```python
-from sm120.model.heap import tiles
-from sm120.model.prefill import simulate
-from sm120.model.predict import ensure_engine_binary
-
-records, grid = tiles(profile, length, board, main_l2_bytes)
-result = simulate(ensure_engine_binary(), board, profile, records, rest_us,
-                  batch=batch, overlap=True, warm=0, epochs=1,
-                  delivery=delivery, batch_barrier=True, grid=grid)
-```
-
-The scheduler retains the existing board and native service arguments.
-V10 uses the V9 header layout and the same shared-link arbitration.
 Q can stretch under contention while the local clear advances in wall
 cycles. Idle clear waiters receive no bandwidth share. The K body uses
 aggregate grants. Per-sector jitter is available only in tile replay.
