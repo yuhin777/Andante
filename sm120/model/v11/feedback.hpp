@@ -1,6 +1,7 @@
 #pragma once
 #include "../runtime/prefill.hpp"
 #include "trace.hpp"
+#include "ports.hpp"
 #include <map>
 
 namespace andante::v11 {
@@ -36,7 +37,13 @@ struct Feedback {
 
 struct TileState { double qwall=0,kwork=0,write=0,rate=0; u64 bytes=0; };
 struct GridState { double start=0,cycles=0; };
+enum class Model { Base, Ports };
+
 struct Coupled : pf::GridService {
+  const Model model;
+  const MainTemplate &mapping;
+  const double main_bytes;
+  double mixed_cycles = 0;
   const Feedback &prev;
   std::array<double,bins> rate{};
   std::vector<TileState> events;
@@ -44,10 +51,30 @@ struct Coupled : pf::GridService {
   Clocks scan_clock,main_clock;
   int current=0;
   double demand=0,full=0,overlap=0;
-  Coupled(const Feedback &p,const MainTemplate &m,Footprint aux)
-      : prev(p),events(p.key.size()),grids(events.size()/tiles) {
+  Coupled(const Feedback &p, const MainTemplate &m, Footprint aux, Model mode = Model::Base)
+      : model(mode), mapping(m), main_bytes(aux.total(m)), prev(p),events(p.key.size()),grids(events.size()/tiles) {
     for (int b=0;b<bins;b++)
       rate[b]=(m.bytes[b]*bins+aux.read+aux.write+m.ids)/aux.total(m);
+  }
+  void setup(std::vector<pf::Tile> &records, int batch) {
+    check(!priority && !private_ports && !extra_reads && !persist,
+          "V11 requires the shared, non-priority grid without V9 sensitivity flags");
+    check(records.size() == tiles && batch * tiles == int(events.size()), "V11 grid shape");
+    // The legacy positional interface precomputed exactly these bytes.
+    // A new trace record leaves this field empty instead of using a counter.
+    check(mapping.ids == tiles * id_bytes && (query == 8*32*72 || query == 8*64*72) &&
+          (!mapping.index_heads || query == 8*mapping.index_heads*72), "mapping and heap geometry");
+    unsigned bound = mapping.context - 1024 - mapping.window;
+    for (auto &tile : records) {
+      bound += 8;
+      const unsigned keys = mapping.ids == 1024*512*4 ? bound / 4 : bound;
+      check(tile.ingress_bytes == query + 1088*((keys + 15) / 16), "mapping and scan length");
+      check(tile.consumer_bytes == 0 ||
+            std::abs(tile.consumer_bytes * tiles / main_bytes - 1) < 1e-8,
+            "Main traffic disagrees with the supplied map");
+      tile.consumer_bytes = main_bytes / tiles;
+    }
+    GridService::setup(records, batch);
   }
   void begin(const pf::Tile &t,int slot,int generation,double &reads) {
     events[slot].qwall=now+launch;
@@ -87,7 +114,8 @@ struct Coupled : pf::GridService {
       load.consumer_spill=prev.attention[current*bins+bin];
       load.gathers*=rate[bin];
     }
-    auto s=GridService::step(load,to_ack,budget);
+    auto s = GridService::step(load, to_ack, budget, model == Model::Ports ? ports : nullptr);
+    if ((load.reads > 0 || loading) && load.gathers > 0) mixed_cycles += s.dt;
     if (s.dt>0) {
       if (load.computing && load.reads>0) {
         overlap+=s.dt;
@@ -100,13 +128,14 @@ struct Coupled : pf::GridService {
   }
   void report(std::ostream &out) const {
     GridService::report(out);
-    out<<",\"full\":"<<full<<",\"overlap\":"<<overlap;
+    out<<",\"full\":"<<full<<",\"overlap\":"<<overlap
+       <<",\"mixed_cycles\":"<<mixed_cycles;
   }
 };
 
 struct Result {
   Stats key,kv,id;
-  u64 blocked=0,dirty=0,touched=0;
+  u64 blocked=0,dirty=0,evicted=0,touched=0;
   double residual=0,expected_scan=0,expected_main=0,kv_dram=0;
 };
 
@@ -208,7 +237,9 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
       accumulate(result.kv,s);
     }
   }
+  result.evicted=background.evicted+result.key.evicted+result.kv.evicted+result.id.evicted;
   result.dirty=background.dirty+result.key.dirty+result.kv.dirty+result.id.dirty;
+  check(result.dirty <= result.evicted, "dirty eviction accounting");
   for (size_t j=0;j<next.key.size();++j)
     result.residual=std::max(result.residual,std::abs(w.prev.key[j]-next.key[j]));
   for (size_t j=0;j<next.attention.size();++j)

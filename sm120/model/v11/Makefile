@@ -6,11 +6,11 @@ ifeq ($(shell printf '\043include <array>\n' | $(CXX) $(FLAGS) -x c++ -fsyntax-o
 FLAGS += -nostdinc++ -isystem $(shell xcrun --show-sdk-path)/usr/include/c++/v1
 endif
 endif
-HEADERS := cache.hpp feedback.hpp trace.hpp ../runtime/grid.hpp ../runtime/prefill.hpp
+HEADERS := cache.hpp ports.hpp feedback.hpp trace.hpp ../runtime/grid.hpp ../runtime/prefill.hpp
 OUT ?= build
 .PHONY: all test
 
-all: $(OUT)/main $(OUT)/probe
+all: $(OUT)/main
 
 $(OUT):
 	mkdir -p $@
@@ -20,3 +20,11 @@ $(OUT)/%: %.cpp $(HEADERS) Makefile | $(OUT)
 
 test: all $(OUT)/test
 	$(OUT)/test
+
+# Test-only oracle. The caller checks all archived source hashes first.
+.PHONY: archived-ports compare-ports
+archived-ports: | $(OUT)
+	$(CXX) $(FLAGS) -I"$(STAGED)" ../tests/archived_ports.cpp -o "$(OUT)/oracle"
+
+compare-ports: | $(OUT)
+	$(CXX) $(FLAGS) -I../../.. -I"$(STAGED)" ../tests/compare_ports.cpp -o "$(OUT)/ports"

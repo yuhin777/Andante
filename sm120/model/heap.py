@@ -177,6 +177,18 @@ def tiles(profile: Profile, length: int, board: Board, main_l2_bytes: float,
             or type(main_l2_bytes) not in (int, float)
             or not isfinite(main_l2_bytes) or main_l2_bytes <= 0):
         raise ValueError("Expected a continuous prepared request and positive Main bytes")
+    return _records(profile, length, board, main_l2_bytes, logical_heads)
+
+
+def trace_tiles(profile: Profile, length: int, board: Board) -> tuple[list[tuple], Grid]:
+    """Build heap inputs for V11. The trace supplies Main bytes at setup."""
+    if type(length) is not int or length not in LENGTHS or not profile.continuous:
+        raise ValueError("Expected a continuous prepared request")
+    return _records(profile, length, board, 0, None)
+
+
+def _records(profile: Profile, length: int, board: Board, main_l2_bytes: float,
+             logical_heads: int | None) -> tuple[list[tuple], Grid]:
     config = Config(profile.heads if logical_heads is None else logical_heads, profile.k)
     if 2 * config.period != profile.heads:
         raise ValueError("The profile must charge the padded physical head count")

@@ -9,7 +9,12 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    if exc.name != "numpy" or os.environ.get("ANDANTE_EXPERIMENTS"):
+        raise
+    raise unittest.SkipTest("install NumPy to test AM11 map generation") from exc
 
 from sm120.model.v11 import main_trace as trace
 

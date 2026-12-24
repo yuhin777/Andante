@@ -4,7 +4,7 @@ The question is whether modeling finite residency, competing readers
 and pending misses predicts *where reuse breaks down* and *how execution
 changes*. A low average byte error can also result from scanning a shared
 prefix that fits in cache. This note connects the tests to published
-methods. The [validation protocol](../../experiments/level2-sm120/e5-projection/v11-validation/protocol.md)
+methods. The [validation protocol](https://github.com/yuhin777/Andante/blob/2773c1191fd21ef7e71d3d7df07e2d946e7da142/experiments/level2-sm120/e5-projection/v11-validation/protocol.md)
 defines the actual comparisons and thresholds. The sources below motivate
 experiments. No cache parameter, error target or acceptance threshold for
 the RTX 5080 is inferred from another processor.
@@ -46,7 +46,7 @@ retry counter alone gives no validation of queue-induced slowdown.
 
 ## Make a simpler model disagree before testing
 
-For the [scanner design](../../experiments/level2-sm120/e4-operator/v11-validation/scan/design.py)
+For the [scanner design](https://github.com/yuhin777/Andante/blob/2773c1191fd21ef7e71d3d7df07e2d946e7da142/experiments/level2-sm120/e4-operator/v11-validation/scan/design.py)
 define `U` as distinct input and `L` as total offered bytes. The one-read
 control M0 predicts U, even if L is much larger. If M5 also predicts U,
 an accurate result checks a cold footprint and generator consistency. It
@@ -110,12 +110,12 @@ show that a lightweight colocated kernel can obstruct admission. Their
 disjoint-SM experiments vary the working set to study pollution and
 vary pressure to study bandwidth. These mechanisms can coexist.
 
-The [native experiment](../../experiments/level2-sm120/e4-operator/v11-validation/real/design.py)
+The [native experiment](https://github.com/yuhin777/Andante/blob/2773c1191fd21ef7e71d3d7df07e2d946e7da142/experiments/level2-sm120/e4-operator/v11-validation/real/design.py)
 uses a CUDA scanner as a proxy for proposed hardware. It occupies SM
 resources on the same board as the native consumer. A scheduled launch
 in another stream does not guarantee concurrent service. Use matched
 solo, both serial orders, joint and staggered releases, and a control with
-the same scanner kernel launch footprint. The [control branch](../../experiments/level2-sm120/e4-operator/v11-validation/real/proxy.cu)
+the same scanner kernel launch footprint. The [control branch](https://github.com/yuhin777/Andante/blob/2773c1191fd21ef7e71d3d7df07e2d946e7da142/experiments/level2-sm120/e4-operator/v11-validation/real/proxy.cu)
 executes arithmetic for a target duration. It retains static reservations
 and can introduce its own scheduler and execution pressure. A control
 slowdown reveals a possible confound. Subtracting it from the scanner

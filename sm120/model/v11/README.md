@@ -1,24 +1,26 @@
-# V11 shared-memory prediction for the SM120 study
+# V11 shared L2 and DRAM service
 
-This research model estimates prepared sparse prefill on a hypothetical
+The model projects prepared sparse prefill on a hypothetical
 170-SM GPU with one additional Indexer per SM. The operator, input format
 and completion boundary come from [V10](../heap.md). A V10-format record
 contains enough information to replay heap timing. V11 additionally needs
-a KV map, a traffic calibration and a cache configuration. With only
-`prefill` on the command line the binary executes V10.
+a KV map, a traffic calibration and a cache configuration. Use **V11 Ports** for the contention estimate and **V11 Base** for the
+shared-cache ablation. The default dispatch preserves the existing
+versioned input protocol, including V10.
 
-* [Literature and source audit](../../../doc/sm120/v11-sources.md)
-* [Mapping and kernel evidence](../../../experiments/level2-sm120/e5-projection/v11/mapping.md)
-* [Experiments, inputs and reproduction](../../../experiments/level2-sm120/e5-projection/v11/README.md)
+* [Mode selection and quick start](../README.md#choose-a-model)
+* [Mapping and kernel evidence](mapping.md)
+* [Modeling sources](../../../doc/sm120/v11-sources.md) and [validation methods](../../../doc/sm120/v11-validation-sources.md)
 
 ## From a tile to a sector request
 
-`heap.tiles` still computes 128 eight-row tiles. The V10 event loop owns
-producer admission, the shared 8-row heap, launch, clear, sort, visibility,
-the last-writer join and native grid retirement. The only hooks needed in
-the old engine are inheritance of its grid interface and an optional
-deadline on the native work clock. The default deadline is infinite.
-The service remains nonpreemptive at the original task boundaries.
+[`heap.trace_tiles`](../heap.py) and V10's `heap.tiles` share the same
+128 eight-row tile generator. V11 leaves the native traffic field empty
+until the engine expands the requested map. The [scheduler](../runtime/prefill.hpp)
+owns producer admission, heap timing, launch, clear, sort, visibility, the
+last-writer join and native grid retirement. V11 supplies a phase deadline
+and an optional joint grant limit to the [same service loop](../runtime/grid.hpp).
+Both are inactive in V10. Service remains nonpreemptive at task boundaries.
 
 [feedback.hpp](feedback.hpp) records launch edges, K-ready times, native grid
 starts and eight noncontiguous ID publication windows. The Indexer preload
@@ -49,8 +51,8 @@ residual covers other reads, writes and writebacks. An ID read aliases the
 producer's written ID range. The auxiliary scratch streams use disjoint,
 cyclic address ranges to approximate pollution.
 
-The 24 GiB stride between disjoint request arenas is a tag namespace,
-not an allocation size. Pool offsets are real. Allocation bases, cache
+The 24 GiB stride between disjoint request arenas separates modeled tags.
+Only the pool-relative offsets come from the fixture. Allocation bases, cache
 slice hash and inter-warp ordering are assumptions. Batches use translations
 of request zero because the archive includes only hashes for the other
 candidate streams. Both the phase and the selected-set translation are
@@ -73,7 +75,9 @@ after fill. It increments the retry count with zero additional transfer.
 A full global miss table or a set with all ways reserved defers tag service
 until the earliest completion. Pending capacity scales with sampled sets.
 Only resident lines can be evicted. Whole-sector writes allocate without
-read-for-ownership. Track dirty victims separately. The schedule already
+read-for-ownership. Track dirty victims separately. The legacy `evicted` counts
+victim sectors displaced by K and KV accesses. Use `evicted_all` with
+`dirty` for totals across all streams. The schedule already
 charges ID stores at export and the fitted background writes at the native
 range boundary. Adding dirty victims again would charge those writes twice.
 
@@ -112,39 +116,190 @@ f × scan_DRAM + g × Main_DRAM ≤ available_DRAM
 0 < f, g ≤ 1
 ```
 
-Advance each work clock by its own grant times elapsed wall cycles.
-When neither link binds, native progress is one. The measured grid floor
-already includes memory and dispatch is charged once outside the batch.
-The nominal replay runs three feedback passes and one final schedule.
-`wall_cycles` includes the all-cold bootstrap. `relative_change` measures
-the last two schedules. `max_bin_residual` measures the largest fraction
-change including K cohorts. Neither is a hardware error bar.
+### Hard grants and the Ports correction
 
-The sampled `kv_fraction` is a diagnostic. Use `effective_kv_fraction`
-for accounting, as it weights bins by their exact bytes. `full` counts
-170 active K producers during a native grid, including its tail. The separate
-[inspection tool](inspect.cpp) intersects these intervals with the modeled
-full CTA waves. Even that intersection is an occupancy assumption.
+Each active ID writer reserves 2 B per wall cycle on both links. Let
+`(x,y)` be the Indexer L2/DRAM offers divided by the respective remaining
+capacities. Define `(a,b)` likewise for Main. Each client has one progress
+rate shared by its two links. With spare capacity both hard grants are
+one. Otherwise the nominal policy raises the two L2 allocations in
+proportion to active Indexer sources and native SMs. Stop at the first
+link limit. If a client reaches its demand earlier, assign the remaining
+capacity to the other. This yields `(hI,hA)` in `GridService::grants`.
 
-## Supported scope and tests
+V11 Base uses these grants directly. For overlapping requests only,
+[ports.hpp](ports.hpp) bounds them by a second constraint.
 
-Use the prepared 170-SM V10 grid, no strict priority, B from 1 to 16, and
-positive bandwidth. Strict priority can stop one work clock and is outside
-this implementation's interpolation contract. Trace replay does not model
-cache compression, partition hashing, writeback scheduling, exact physical
-addresses, policy hints, dynamic warp scheduling, or complete device timing.
-It measures neither physical Andante performance nor model quality.
-
-```sh
-make -C sm120/model/runtime test
-make -C sm120/model/v11 test build/inspect build/scan
-ANDANTE_EXPERIMENTS=/absolute/path/to/Andante/experiments \
-  python3 -B -m unittest discover -s sm120/model/tests -v
+```text
+u = 1 / max(1, x, y)                  v = 1 / max(1, a, b)
+C = max((x u)(a v), (y u)(b v))       s = 1 + 0.5 C
+f = min(hI, u / s)                    g = min(hA, v / s)
 ```
 
-The C++ tests independently enumerate DMA sector order and credit timing,
-sector masks, capacity retries, pinning, replacement, dirty eviction, sampled
-set translation, clock inversion and an explicit LRU stack. The Python tests
-check the original scheduler, numerical frontend, request-zero digests and
-hot-path address transformations. Set the archive variable to include the
-cross-checks against the original 84 batches.
+The [frozen protocol](https://github.com/yuhin777/Andante/blob/2773c1191fd21ef7e71d3d7df07e2d946e7da142/experiments/level2-sm120/e5-projection/v11-contention/protocol.md)
+assumes independent busy slots at each client's feasible solo rate.
+It charges half a service quantum per collision under symmetric ties
+at the more exposed link. The 0.5 is a prespecified modeling assumption.
+No fit used concurrent observations or final speedups. The cap can bind
+below saturation. For example, L2 offers 0.4 and 0.5 with no DRAM pressure
+give `C = 0.2` and `f = g = 1/1.1`. If both clients offer a full link with
+equal weights, the hard 0.5 shares still win. A lone client pays no
+collision charge. Both grants can only decrease, preserving both budgets.
+
+The next event includes the next Main bin edge in **work cycles**.
+Advance each clock by its grant times elapsed wall cycles. Recompute
+future wall issue times and cache residency. The measured Main grid
+floor already contains isolated memory service. The scheduler charges
+only the extra time to deliver the same work. For a grant `f` and solo
+reference `r` it records `dt f (1/r − 1)` as solo pressure and
+`dt (1 − f/r)` as joint pressure. For this split, Indexer owns its ID
+writes and Main's solo reference has the full links. The Ports cap above
+uses residual capacity for both. Client delays can overlap and must not
+be added to batch latency a second time.
+
+Three feedback updates give four schedules including the cold bootstrap.
+`wall_cycles` records all four. `relative_change` compares the last two
+schedules and `max_bin_residual` tracks changes in predicted fractions.
+Neither measures hardware error. `kv_fraction` counts sampled sectors.
+`effective_kv_fraction` weights fills by exact bin bytes. `mixed_cycles`
+includes Q or K alongside Main traffic. `overlap` counts K during Main
+execution and `full` additionally requires all 170 K producers. Those
+intervals do not establish physical CTA occupancy.
+
+## Calibration and paper configuration
+
+The historical 5080 fit used **two** isolated requests per profile at
+offset 200000, lengths 128 Ki and 256 Ki. The per-profile mean of measured
+L2 reads minus rounded KV and one ID sweep, floored at zero, gives `READ`.
+Mean L2 writes give `WRITE`. Mean external writes capped at `WRITE` give
+`WB`. Replay KV with that workspace, subtract modeled KV fills and cold IDs
+from observed DRAM reads and clip the mean remainder to `[0, READ]` for
+`COLD`. The 70 remaining known offsets are diagnostic. The archived
+`frozen/calibration.csv` supplies these four byte counts without refitting.
+
+The [driver](../replay.py) binds SHA-256 digests for the archived nominal
+service table, Native comparator, fit and AM11 map manifest. It also checks
+the selected map bytes. Under `e07-design-space/results` the inputs are
+`20261221-model-audit/study/batches.csv` (B=1 service and B=8 dispatch),
+`20261221-serial-sweep/tables/by-offset.csv` (B=8 Native only) and
+`20261224-v11/{maps,frozen}` (V11). Historical V10 proxy bytes and K share
+enter V10 only. Neither V11 mode takes measured joint traffic or time.
+
+Use 170 SMs and 170 dedicated Indexers at 2730 MHz with 6241.524 and
+1669.707 GB/s L2 and DRAM service, using the unrounded table values.
+The target prior is 96 MiB, 16 ways, LRU, 1/256 sets, seed 13, 16384
+pooled pending sectors, 32 waiter positions, 852-cycle fills and one
+resident CTA per SM. The separate 5080 Main validation used 64 MiB,
+84 CTA slots and 1/64 sets. Neither configuration identifies the real
+slice hash, replacement policy, compression, warp issue order or miss
+queue latency.
+
+The [paper commands](../README.md#choose-a-model) use eight prepared
+requests of 1024 rows, one finite epoch, no warmup or conversion, ID
+visibility, join and drain through the last native reader. Add dispatch
+once outside the batch. `index_us` is the per-request mean from first scan
+to visibility. `attention_us` averages consume through completion including
+mapping and gather. The two `*_joint_us` fields are integrated delays on
+the batch clocks. `l2` and `dram` include ID stores once per link. The
+dispatch-inclusive ratio is request-serial Native / simulated Andante.
+The archived shape means are **1.6502×** for V10, **1.7385×** for Base
+and **1.7197×** for Ports. A hypothetical 15% loss of mixed progress gave
+1.6271× in the sensitivity sweep. It can reverse the ordering against V10.
+The 15% is a stress assumption with fixed comparators, never an observed
+model error or a confidence bound.
+
+### Engine API
+
+Run `make -C sm120/model/v11`. From the repository root, send one prepared
+heap protocol record on stdin to `sm120/model/v11/build/main`.
+
+```text
+prefill
+prefill --model v10
+prefill --model v11-base  MAP READ WRITE WB COLD
+prefill --model v11-ports MAP READ WRITE WB COLD
+```
+
+Bare `prefill` retains protocol dispatch. Named V10 requires positive
+Main bytes. Named V11 uses the frozen settings above and accepts B=1–16,
+170 SMs and a shared, non-priority grid. V9 exposure flags are rejected.
+The [AM11 map](mapping.md) supplies request-zero physical offsets. The
+engine checks tile geometry and scan length. A raw header cannot establish
+fixture identity, especially for AX and Mistral. Use the Python driver
+to bind offset, workload and digest. The original positional Base and
+`solo` commands remain available for archived probes.
+
+## Validation boundaries
+
+These are historical GPU measurements and model errors on proxy tasks.
+The dedicated 170+170 architecture has **no direct hardware validation**.
+
+* On the 5080, seven new isolated Main ranges at 512 Ki and offset 500000
+  gave total L2/DRAM byte MAPE of 0.238%/6.582%. DRAM reads were low in
+  all seven. Controlled scanner panels gave 2.93% and 3.33% DRAM read
+  MAPE. A fully separated 68 MiB case was 28.40% high. Low K fill ratios
+  depend on cohort timing, reuse distance and other clients' pollution.
+* The 5080 disjoint-SM CUDA test separated resource placement from link
+  pressure. Over 126 pairs the extra cap reduced wall MAPE from 1.70%
+  to 1.13%. CUDA admission and SM occupancy can dominate a shared-SM
+  experiment. Neither effect is imported into dedicated Indexer service.
+* The transfer study uses device-local solos and three relative starts.
+  Its primary 168 native timing conditions gave wall MAPE of 2.51% on
+  5080 and 2.59% on 5090. No primary 5090 condition met the strong
+  threshold. The separate 5090 reader pressure panel gave 2.15% over 63
+  trace conditions, 3.20% over 12 strong trace conditions and **17.31%**
+  over 24 uncapped challenges. These pressure readers substitute for
+  Attention. The 5090 supplied timings only.
+* In the supplementary 24 matched high-pressure native conditions per
+  board, wall MAPE was 3.97%/4.33% and Attention MAPE was 6.72%/6.20%
+  on 5080/5090. The prediction underestimated Attention in all 24 on
+  each device. On 5090 the mean slowdown shortfall was **7.01 percentage
+  points**. These conditional timings provide no per-client attribution
+  of concurrent DRAM bytes.
+
+## Regression and provenance
+
+The CPU workflow runs the C++ suites and Python discovery on synthetic
+inputs. Python 3.11+ with NumPy is recommended for map generation and
+the additional archive checks. Use the full local experiment archive
+for the following offline checks. Each output path must be new.
+
+```sh
+export ANDANTE_EXPERIMENTS="$PWD/experiments"
+ARCHIVE="$ANDANTE_EXPERIMENTS/level2-sm120"
+OUT=$(mktemp -d)
+make -C sm120/model/runtime -j2 test
+make -C sm120/model/v11 -j2 test
+python3 -B -m unittest discover -s sm120/test -t .
+python3 -B -m unittest discover -s sm120/model/tests
+python3 -B -m sm120.model.tests.regression "$ARCHIVE" "$OUT/matrix" --workers 4
+python3 -B sm120/model/tests/ports_replay.py "$ARCHIVE" "$OUT/device"
+```
+
+[Matrix regression](../tests/regression.py) verifies original manifests,
+checks per-request events and link ledgers against the V10 and Base JSON
+records, and checks both V11 modes against the original projection CSV.
+For the omitted Ports timelines, a [test adapter](../tests/archived_ports.cpp)
+links against the original checksum-verified staged headers in a temporary
+build. The production binary has no dependency on those headers.
+`cases.csv` and `comparisons.csv` retain every comparison. Counts are exact.
+Use the larger of a relative tolerance of 1e−12 and an absolute tolerance
+of 1e−6 µs for times, 0.001 B for link bytes or 1e−10 for other scalars
+including raw cycles. This accommodates platform rounding well below one
+cycle or sector. Host CPU simulation cost is excluded.
+
+[Device regression](../tests/ports_replay.py) checks 642 archived final
+grant pairs and reconstructs 36 score rows from paired event timestamps.
+It reuses frozen traffic predictions and solo service, without rerunning
+GPU captures or claiming a new holdout. The optional Python archive
+suite also replays the seven 5080 isolated Main maps and compares each
+predicted direction to its locked prediction and both observed repeats.
+
+Original studies live in the local `20261224-v11`, `-validation`,
+`-contention` and `-transfer` run records under E05 and E07. The
+[historical source tree](https://github.com/yuhin777/Andante/tree/2773c1191fd21ef7e71d3d7df07e2d946e7da142)
+preserves those exact protocols, probes and staging scripts. To recover
+them without changing an existing checkout, use
+`git worktree add --detach ../sm120-v11-original 2773c1191fd21ef7e71d3d7df07e2d946e7da142`
+in a clone with the research history. The standalone model and its
+regressions never patch source text.
