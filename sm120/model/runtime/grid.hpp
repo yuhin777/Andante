@@ -156,7 +156,7 @@ struct GridService {
     return {cap / di, cap / dm};
   }
 
-  Step step(const Load& load, double to_ack) {
+  Step step(const Load& load, double to_ack, double main_budget = INFINITY) {
     require(!load.preparing && writing + load.active <= load.sms);
     const double w = 2. * writing;
     require(pending >= 0 && loading >= 0 && pending + loading <= load.active);
@@ -179,7 +179,8 @@ struct GridService {
     const double next = writers.empty() ? INFINITY : writers.top().due;
     const double issued = launches.empty() ? INFINITY : launches.top().due;
     const double dt = std::min({to_ack, next - now, issued - now,
-                               scan.remaining(scan_scale), main.remaining(main_scale)});
+                               scan.remaining(scan_scale), main.remaining(main_scale),
+                               main_budget * main_scale});
     require(std::isfinite(dt) && dt >= 0);
     // M0 has two independent copies of each link. Report the busier copy.
     const double l = (private_ports ? std::max(w + x * f, a * g) : w + x * f + a * g) / load.l2;
