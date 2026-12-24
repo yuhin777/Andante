@@ -10,7 +10,7 @@
 #include <random>
 #include <vector>
 
-enum class Mode { Directed, Random, Abort, Reset, CancelQuery };
+enum class Mode { Directed, Random, Abort, Reset, CancelQuery, CancelTail };
 
 struct Request {
     unsigned line = 0;
@@ -51,7 +51,9 @@ struct Check {
         ++cases;
         const bool random = mode == Mode::Random;
         const bool directed = mode == Mode::Directed;
-        const bool cancel = mode == Mode::Abort || mode == Mode::Reset;
+        const bool tail_cancel = mode == Mode::CancelTail;
+        const bool cancel = mode == Mode::Abort || mode == Mode::Reset || tail_cancel;
+        const bool max_tile = groups == 65536 && !cancel;
         constexpr uint64_t q = 0x4000002, k = 0x5000001;
         // H32 row 1 only, or H64 with both rows.
         const unsigned q_lines = directed ? 144 : 36;
@@ -68,11 +70,15 @@ struct Check {
         rise();
         d.start_i = 0;
         d.groups_i = groups;
+        require(d.groups_i == groups, "truncated group count");
 
         std::array<Request, 4> requests{};
         std::vector<unsigned> returned(groups);
         unsigned issued = 0, consumed = 0, step = 0;
         unsigned held = 4, last_read = 0, unpack_line = 0;
+        unsigned final_tag = 4, issue_stalls = 0, release_stalls = 0;
+        const unsigned total = q_lines + 17 * groups;
+        const unsigned cancel_after = tail_cancel ? total : q_lines + 4;
         bool have_read = false, saw_future = false, saw_lower = false;
         bool held_query = false, simultaneous = false;
         uint64_t earliest = edge, unpack_start = 0, unpack_end = 0;
@@ -95,11 +101,21 @@ struct Check {
             // Stall the third K request across tag 1's return.
             d.rd_ready_i = random ? rng()%3 != 0 :
                 !(directed && !query && index == 2 && held == 4);
+            // Keep the last request stable across backpressure before the
+            // final issue advances fill to the exclusive group count.
+            if (max_tile && offer && issued + 1 == total && issue_stalls < 4) {
+                d.rd_ready_i = 0;
+                ++issue_stalls;
+            }
             d.rsp_valid_i = rsp != 4;
             if (d.rsp_valid_i) reply(rsp, requests[rsp].line);
             d.group_i = consumed;
             const bool ready = returned[consumed] == 17;
             d.key_rd_i = ready && (!random || rng()%4 != 0);
+            if (max_tile && ready && consumed + 1 == groups && step == 23 && release_stalls < 4) {
+                d.key_rd_i = 0;
+                ++release_stalls;
+            }
             d.key_line_i = step%3 == 0 ? 16 : step/3 + (step%3 == 2 ? 8 : 0);
             d.release_i = d.key_rd_i && step == 23;
             d.eval();
@@ -133,7 +149,12 @@ struct Check {
                 if (d.rd_ready_i) {
                     // Delay group zero's first line until all of group one has returned.
                     unsigned latency = random ? 1 + rng()%19 : 1;
-                    if (!query && ((directed && index == 0) || cancel)) latency = 100;
+                    if (!query && ((directed && index == 0) ||
+                                   (cancel && issued + 4 >= cancel_after))) latency = 100;
+                    if (max_tile && issued + 1 == total) {
+                        final_tag = tag;
+                        latency = 40; // All earlier random replies arrive within 19 clocks.
+                    }
                     const auto due = edge + latency;
                     requests[tag] = {issued++, due};
                     if (query) {
@@ -163,6 +184,9 @@ struct Check {
                     unpack_end = edge + (response%18 < 16 ? 4 : 16);
                 } else {
                     const unsigned group = (response - q_lines) / 17;
+                    if (max_tile && response + 1 == total)
+                        require(rsp == final_tag && group == 65535 && consumed == group &&
+                                returned[group] == 16 && !d.slot_ready_o, "final tag or early bank release");
                     if (++returned[group] == 17 && group == 1 && returned[0] < 17)
                         saw_future = true;
                 }
@@ -179,9 +203,13 @@ struct Check {
                 step = 0;
             }
             rise();
-            if (cancel && issued == q_lines + 4) {
+            if (cancel && issued == cancel_after) {
                 // Cancel all four outstanding reads and flush the old L2 before reuse.
-                d.clear_i = mode == Mode::Abort;
+                for (const auto &request : requests)
+                    require(request.due > edge && request.line + 4 >= issued, "cancelled credit set");
+                d.group_i = consumed;
+                d.key_rd_i = d.release_i = d.rsp_valid_i = 0;
+                d.clear_i = mode != Mode::Reset;
                 d.rst_n = mode != Mode::Reset;
                 d.eval();
                 require(!d.rd_valid_o, "overcommitted four tags");
@@ -193,15 +221,23 @@ struct Check {
                 return;
             }
         }
-        require(!cancel && mode != Mode::CancelQuery && issued == q_lines + 17 * groups, "incomplete tile");
+        require(!cancel && mode != Mode::CancelQuery && issued == total, "incomplete tile");
+        for (const auto &request : requests) require(!request.due, "credit leaked past last release");
+        if (max_tile) require(final_tag < 4 && issue_stalls == 4 && release_stalls == 4,
+                              "missing last-group backpressure");
         if (directed) require(saw_future && saw_lower && held_query && simultaneous,
                               "missing adversarial service");
         d.key_rd_i = d.release_i = d.rsp_valid_i = 0;
         d.group_i = groups;
-        d.eval();
-        require(!d.rd_valid_o && !d.slot_ready_o, "refill after last group");
-        for (unsigned i = 0; i < 16; ++i)
-            require(d.key_data_o[i] == word(last_read, i), "final read lost on release");
+        require(d.group_i == groups, "wrapped group after last release");
+        // Clock the terminal value through the group-increment assertion.
+        for (unsigned idle = 0; idle < 4; ++idle) {
+            d.eval();
+            require(!d.rd_valid_o && !d.slot_ready_o, "refill after last group");
+            for (unsigned i = 0; i < 16; ++i)
+                require(d.key_data_o[i] == word(last_read, i), "final read lost on release");
+            rise();
+        }
     }
 };
 
@@ -217,6 +253,9 @@ int main(int argc, char **argv) {
     c.run(2, Mode::Reset);
     c.run(1, Mode::Random);
     c.run(32768, Mode::Random);
+    c.run(32769, Mode::Random);
+    c.run(65536, Mode::CancelTail);
+    c.run(65536, Mode::Random);
     std::printf("PASS fetch cases=%u reads=%u releases=%u cycles=%llu\n",
                 c.cases, c.reads, c.releases, (unsigned long long)c.edge);
 }

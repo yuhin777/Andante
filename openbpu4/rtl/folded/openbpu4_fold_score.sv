@@ -3,7 +3,9 @@
 // masked) rank slot. A streaming successor may start on chain_o.
 // The original single-group interface holds group_i through done_o.
 module openbpu4_fold_score #(
-  parameter bit STREAMING = 1'b0
+  parameter bit STREAMING = 1'b0,
+  localparam int IdBits = STREAMING ? 20 : 19,
+  localparam int GroupBits = IdBits - 4
 ) (
   input  logic clk, rst_n, clear_i,
   input  logic native_i, scan_i,
@@ -15,16 +17,16 @@ module openbpu4_fold_score #(
   input  logic [127:0] q_data_i,
   input  logic scale_wr_i, weight_wr_i,
   input  logic start_i, h64_i,
-  input  logic [14:0] group_i,
-  input  logic [1:0][19:0] bounds_i,
+  input  logic [GroupBits-1:0] group_i,
+  input  logic [1:0][IdBits:0] bounds_i,
   input  logic [511:0] key_data_i,
   output logic key_rd_o,
   output logic [4:0] key_line_o,
   output logic release_o, rank_valid_o, rank_row_o,
-  output logic [18:0] rank_id_o,
+  output logic [IdBits-1:0] rank_id_o,
   output logic [31:0] rank_o,
   output logic done_o, fault_o, fault_row_o,
-  output logic [18:0] fault_id_o,
+  output logic [IdBits-1:0] fault_id_o,
   output logic [5:0] fault_head_o,
   output logic issue_o, live_o, chain_o
 );
@@ -37,9 +39,9 @@ module openbpu4_fold_score #(
 
   // The final reduction can overlap the next group. A single parity bit
   // follows each owner. Neither context can be reused within the tail.
-  logic [1:0][14:0] groups_q;
+  logic [1:0][GroupBits-1:0] groups_q;
   logic bank_q;
-  function automatic logic [14:0] group_of(input logic bank);
+  function automatic logic [GroupBits-1:0] group_of(input logic bank);
     return STREAMING ? groups_q[bank] : group_i;
   endfunction
   function automatic logic live(input logic bank, input logic [3:0] key, input logic row);
@@ -71,7 +73,7 @@ module openbpu4_fold_score #(
   wire end_phase = issue_o && slot == (h64_i ? 7'd127 : 7'd63);
   wire scale_slot = slot == (h64_i ? 7'd126 : 7'd62);
   wire [2:0] incoming = prime_q ? 3'd0 : phase_q[3:1] + 3'd1;
-  wire [19:0] first_id = {1'b0,(prime_q ? group_i : group_of(bank_q)),incoming,1'b0};
+  wire [IdBits:0] first_id = {1'b0,(prime_q ? group_i : group_of(bank_q)),incoming,1'b0};
   wire [1:0] incoming_rows = STREAMING ? {first_id < bounds_i[1],first_id < bounds_i[0]} : 2'b11;
   wire first_row = !phase_q[0] || !rows_q[0];
   wire last_row = phase_q[0] || !rows_q[1];
@@ -377,7 +379,7 @@ module openbpu4_fold_score #(
       end else if (active_q) age_q <= age_q + 12'd1;
       if (!STREAMING && release_o) assert (age_q == (h64_i ? 12'd1799 : 12'd903));
       assert ($onehot0({scale_rd,low_rd,high_rd}));
-      if (prime_q && overlap_q) assert (group_i == groups_q[bank_q] + 15'd1);
+      if (prime_q && overlap_q) assert (group_i == groups_q[bank_q] + GroupBits'(1));
       if ((capture_low || capture_high) && |phase_q[3:1]) begin
         assert (previous.valid && previous.key == even_key - 4'd2);
         assert (previous.row || (STREAMING && !live(previous.bank,previous.key,1'b1)));

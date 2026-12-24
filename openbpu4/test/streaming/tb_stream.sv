@@ -10,7 +10,7 @@ module tb_stream import openbpu4_pkg::*; (
   output logic [2:0] rd_tag,
   output logic [511:0] wr_data_o,
   output logic fault_o, fault_row_o,
-  output logic [18:0] fault_id_o,
+  output logic [19:0] fault_id_o,
   output logic [5:0] fault_head_o,
   output logic [2:0] query_write,
   output logic [6:0] query_addr,
@@ -19,7 +19,7 @@ module tb_stream import openbpu4_pkg::*; (
   output logic group_start, group_done, release_key, issue, live,
   output logic rank_valid, rank_row, queued, present, pop, accepted, order_start, clearing,
   output logic [4:0] pending_writes,
-  output logic [18:0] rank_id,
+  output logic [19:0] rank_id,
   output logic [31:0] rank_value, word_data,
   output logic word_valid, word_ready, word_last
 );

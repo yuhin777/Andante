@@ -15,15 +15,34 @@ measurements. This implementation has no frequency, area or energy claim.
 | Scoring | Broadcast K, resident D128 Q, 16 or 32 clocks per key | Two shared K64 lanes, two keys per Q read, one D128 issue per clock |
 | Supply | 136 credits, 32-byte sectors, eight half groups | Four L2 read tags, 64-byte lines, two complete groups |
 | Selection | Eight roots, 16-entry FIFO, one replace-min pipeline | Two roots, two FIFO entries, one iterative replace-min unit |
-| Publication | Four stable digit passes over 20-bit IDs | Direct prefixes or two to four stable passes over 19-bit IDs, 16 words per L2 write |
+| Publication | Four stable digit passes over 20-bit IDs | Direct prefixes or two to four stable passes over 20-bit IDs, 16 words per L2 write |
 | Visibility | Per-row service windows and a modeled final acknowledgement | All write responses retire before reuse, unified command completion |
 
-The [controller](../../openbpu4/rtl/folded/openbpu4_fold_ctrl.sv) retains
-the [descriptor and instruction contract](folded/supported_instructions.md).
-Bounds are exclusive prefixes. The largest bound is 131,072 at K512
-or 524,288 at K2048. The group count can reach 32,768, so the end
-sentinel requires 16 bits. H8 and H16 use software padding through H32
-with zero vectors, legal scales and zero weights. H64 uses all heads.
+## Context and descriptor limits
+
+The [controller](../../openbpu4/rtl/folded/openbpu4_fold_ctrl.sv) keeps
+the [descriptor layout and instructions](folded/supported_instructions.md).
+The streaming image extends the context limit to 1,048,576 tokens.
+The C2 build (`OB4_FROZEN_C2`) retains the previous limits. Both images
+accept up to 1,024 query rows. H8 and H16 use software padding through
+H32 with zero vectors, legal scales and zero weights. H64 uses all heads.
+
+For one causal request, length `L` includes the query suffix of length
+`Q`. Row `r` sees `s = L − Q + r + 1` tokens. CSA and GLM index
+`floor(s / 4)` candidates at K512. ERNIE excludes its trailing window
+of 128 tokens. Mistral, AXK2, Kimi and dots3 index all `s` tokens.
+These five profiles use K2048. The [Q1024 generator](../../experiments/level3-rtl/e12-kernel-performance/stream/q1k/README.md)
+shares K and the maps across all rows and preserves the layout through 512 Ki.
+
+Check the original 32-bit exclusive bounds before narrowing. K512
+allows up to 262,144 candidates and K2048 up to 1,048,576. The latter
+uses 20-bit IDs, 21-bit bounds and 16-bit group indices. Counts and the
+end sentinel need 17 bits to represent 65,536 groups. The K span needs
+27 bits for up to `65,536 × 1,088 = 71,303,168` bytes (68 MiB).
+The controller checks the pool size and the exclusive DDR end with
+carry. On a numerical fault, U250 register `0x068` still reports tile
+and row. Register `0x06c` reports the ID in bits 25 through 6 and the
+head in bits 5 through 0.
 
 ## Data supply and issue
 
@@ -120,8 +139,10 @@ K valid records after drain, including during mixed direct/sorted tiles.
 [The shared heap](../../openbpu4/rtl/streaming/openbpu4_heap.sv) compares
 unsigned `{rank, ID}` records. Larger IDs win ties. The zero record is
 empty because every eligible rank is nonzero. Each row has a register
-root and one synchronous 1RW bank of 1,024 × 102 bits. Each half has
-its own write enable. Comparisons and bucket updates run in logic
+root and one synchronous 1RW bank of 1,024 × 104 bits. Each 52-bit
+half has its own write enable. Compared with the 19-bit IDs at
+`116fd791`, the two banks together add 4,096 bits per engine.
+Comparisons and bucket updates run in logic
 outside the SRAM. Clear writes enabled banks in parallel for K/2 edges.
 Slot 0 is reserved. Slot 1 is the root's only child. For a nonroot slot
 `i`, slots `2i` and `2i+1` share word `i`.
@@ -166,15 +187,15 @@ entirely. An empty requested row emits K padding words.
 
 During the first sorted row's count scan, pack all required heaps
 before any scatter. If row zero was direct, row one still has its raw
-heap. The register root substitutes for slot 0. Two zero-extended IDs
-fit in one 51-bit half, with ID zero treated as data. Row zero uses the
+heap. The register root substitutes for slot 0. Two 20-bit IDs
+fit in one 52-bit half, with ID zero treated as data. Row zero uses the
 low halves of A and B starting in A. Row one uses the high halves
 starting in B.
 
 Only digits that can vary below the exclusive bound need a stable
 five-bit LSD pass. For a sorted row, the pass count `d` is 2 through
 `V = 1024`, 3 through `V = 32768` and 4 above that. The fourth digit
-uses bits 18 through 15 with a leading zero. Odd pass counts leave the
+uses bits 19 through 15. Odd pass counts leave the
 result in the opposite bank. The current pass uses one 32-bin offset
 table while scatter counts the next digit in the other.
 

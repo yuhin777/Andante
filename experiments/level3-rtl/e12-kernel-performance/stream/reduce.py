@@ -14,12 +14,13 @@ import tarfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from report import AXI, HART, JOIN, STATES, V2, fields, hashes, require
 from ddr import inspect
+from one.trace import check_folded_work, keys
 
 HEADS = dict(csa=64, glm=64, ernie=64, kimi=96, mistral=64, dots3=128, axk2=64)
 RATE = 300_000_000
 
 
-def parse(log, names, mode):
+def parse(log, names, mode, deadline=80000000):
     markers = defaultdict(lambda: defaultdict(list))
     stages, total, service = {}, None, []
     with log.open() as stream:
@@ -53,7 +54,7 @@ def parse(log, names, mode):
             else:
                 raise ValueError(line)
     require(service == [[mode, "core_thirds_ps=10000", "slot_thirds_ps=15000",
-                         "deadline_ticks=80000000"]], "wrong service")
+                         f"deadline_ticks={deadline}"]], "wrong service")
     require(list(stages) == names and total and wall > 0, "incomplete stream")
     return stages, markers, total, wall
 
@@ -83,10 +84,8 @@ def counters(stage, name, profile, length, heads, indexing, main, resident):
     fold = indexing and not native
     h = 32 if profile in ("glm", "kimi", "mistral") else 64
     k = 512 if profile in ("glm", "csa") else 2048
-    def keys(r):
-        visible = length-3+r
-        return visible//4 if k == 512 else visible-128*(profile == "ernie")
-    padded = (keys(3)+63)//64*64
+    padded = (keys(profile, length)+63)//64*64
+    check_folded_work(profile, length, int(fold), [core["HART"] for core in stage["cores"]])
     k16, k32, accepted, commits, *vec = expected_main(profile, heads if main else 0)
     out = defaultdict(int)
     for c, core in enumerate(stage["cores"]):
@@ -105,13 +104,8 @@ def counters(stage, name, profile, length, heads, indexing, main, resident):
         require(v["pop"] == v["end_slice"] == v["slice_return"] and
                 v["pop"]*16 == beats+v["k64"] and v["pop"]*8 == v["d_ack"] == core["d"],
                 "dot/slice conservation")
-        groups = (keys(2*c+1)+15)//16*fold
-        require(u["fold_issue"] == 32*groups*h and
-                u["fold_live"] == sum(keys(2*c+i)*h for i in range(2))*fold, "Folded work")
         require(u["idx_start"] == int(fold) and
                 u["fold_retire"] == j[f"fold{c}"] == (k//8)*fold, "writer ACKs")
-        require(u["groups"] == groups and
-                u["service"] == u["groups"]*(2104 if h == 64 else 1080), "group timing")
         if fold:
             require(u["fold_last"]+1-u["fold_start"] == u["fold_busy"], "busy interval")
         else:
@@ -222,7 +216,8 @@ def arm(ev, mode, index, profile, length, n, heads):
     serial = mode == "serial"
     if serial:
         names = [kind+q for q in labels for kind in ("scan", "attend")]
-    stages, marks, ticks, seconds = parse(ev/(mode+".log"), names, mode)
+    deadline = 2000000000 if length > 524288 else 80000000
+    stages, marks, ticks, seconds = parse(ev/(mode+".log"), names, mode, deadline)
     require("PASS" in (ev/(mode+".check")).read_text(), mode+" oracle")
     end, events = 26, []
     for label, stage in stages.items():

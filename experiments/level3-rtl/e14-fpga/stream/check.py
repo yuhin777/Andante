@@ -2,6 +2,7 @@
 import unittest
 
 from compare import compare
+from fixtures import check_shape
 from reduce import measure, timeline
 
 
@@ -33,6 +34,34 @@ def image(mode):
 
 
 class Checks(unittest.TestCase):
+    def test_long_layouts(self):
+        for profile, mib, cap in (("csa", 169, 24), ("glm", 555, 7),
+                                  ("mistral", 746, 5), ("axk2", 746, 5),
+                                  ("ernie", 1242, 3), ("kimi", 1242, 3), ("dots3", 1242, 3)):
+            with self.subTest(profile=profile):
+                for count in (1, 2, cap):
+                    check_shape(profile, 1048576, count, count*mib << 20)
+                for n, b, size in ((1048576, cap+1, (cap+1)*mib << 20),
+                                   (1048576, cap, (cap*mib << 20)-64*cap),
+                                   (1048577, 2, 2*mib << 20), (524288, 2, 2*mib << 20)):
+                    with self.assertRaises(ValueError):
+                        check_shape(profile, n, b, size)
+
+    def test_long_launch(self):
+        size = 3 * (1242 << 20)
+        lines = ["CASE requests=3 history=1048576 heads=128 index=64 k=2048 rows=4 "
+                 f"bytes={size} watchdog=12000000000", *example("mixed")[1:3],
+                 f"H2D bytes={size} seconds=1", "PLAN one_mixed rows=12 ctas=4",
+                 "LAUNCH one_mixed rows=12 error=0 addr=0 drain=197379 cycles=100 "
+                 "code_h2d_s=0.001 start_to_idle_s=0.5 completed_s=2 tile_row=0 id_head=0 "
+                 "ctas=4 releases=8 cta0=4 cta1=4",
+                 f"D2H bytes={size} seconds=1", "WALL commands_s=1 data_to_data_s=3",
+                 "PASS mixed complete stream DDR image"]
+        self.assertEqual(measure(lines, "dots3", 40)["requests"], 3)
+        with self.assertRaisesRegex(ValueError, "multi-command"):
+            measure([s.replace("12000000000", "2000000000") for s in lines
+                     if not s.startswith("PLAN ")], "dots3", 40)
+
     def test_one(self):
         fixture = dict(profile="csa", history=131072, requests=6,
                        request_bytes=23068672, input_sha256="fixture")

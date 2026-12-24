@@ -4,9 +4,9 @@
 module openbpu4_order (
   input  logic clk, reset_i, start_i, k2048_i, row_i,
   input  logic [1:0] sort_i,
-  input  logic [19:0] bound_i,
-  input  logic [1:0][50:0] roots_i,
-  input  logic [1:0][101:0] data_i,
+  input  logic [20:0] bound_i,
+  input  logic [1:0][51:0] roots_i,
+  input  logic [1:0][103:0] data_i,
   output logic [1:0] read_o,
   output logic [1:0][1:0] write_o,
   output logic [1:0][9:0] addr_o,
@@ -25,8 +25,8 @@ module openbpu4_order (
   wire direct = !sort_i[row_i];
   // The largest possible ID is bound-1. The pass counter advances
   // after the last scatter too, selecting its destination for SEND.
-  wire [1:0] last_pass = bound_i <= 20'd1024 ? 2'd1 :
-                         bound_i <= 20'd32768 ? 2'd2 : 2'd3;
+  wire [1:0] last_pass = bound_i <= 21'd1024 ? 2'd1 :
+                         bound_i <= 21'd32768 ? 2'd2 : 2'd3;
   wire src = row_i ^ pass_q[0];
   wire dst = !src;
 
@@ -35,9 +35,9 @@ module openbpu4_order (
   wire packed_already = row_i && sort_i[0];
   logic [1:0][39:0] packed_pair, active_pair;
   for (genvar b = 0; b < 2; b++) begin : g_pair
-    wire [18:0] first = index_q == 12'd1 ? roots_i[b][18:0] : data_i[b][18:0];
-    assign packed_pair[b] = {1'b0,data_i[b][69:51],1'b0,first};
-    assign active_pair[b] = row_i ? data_i[b][90:51] : data_i[b][39:0];
+    wire [19:0] first = index_q == 12'd1 ? roots_i[b][19:0] : data_i[b][19:0];
+    assign packed_pair[b] = {data_i[b][71:52],first};
+    assign active_pair[b] = row_i ? data_i[b][91:52] : data_i[b][39:0];
   end
 
   // Count the first digit on the pack edge and the second on the next
@@ -45,9 +45,9 @@ module openbpu4_order (
   wire [4:0] first_bin = packed_already ? active_pair[1][4:0] : packed_pair[row_i][4:0];
   wire [4:0] second_bin = packed_already ? active_pair[1][24:20] : packed_pair[row_i][24:20];
   logic [4:0] second_q;
-  wire [18:0] entry = index_q[0] ? active_pair[src][38:20] : active_pair[src][18:0];
-  wire [39:0] updated = dest_q[0] ? {1'b0,entry,active_pair[dst][19:0]} :
-                                     {active_pair[dst][39:20],1'b0,entry};
+  wire [19:0] entry = index_q[0] ? active_pair[src][39:20] : active_pair[src][19:0];
+  wire [39:0] updated = dest_q[0] ? {entry,active_pair[dst][19:0]} :
+                                     {active_pair[dst][39:20],entry};
   wire last_bin = index_q[4:0] == 5'd31;
 
   // FETCH increments the current destination offset. SCATTER counts the
@@ -61,7 +61,7 @@ module openbpu4_order (
       2'd0: bin = entry[4:0];
       2'd1: bin = entry[9:5];
       2'd2: bin = entry[14:10];
-      default: bin = {1'b0,entry[18:15]};
+      default: bin = entry[19:15];
     endcase
     if (state_q == COUNT) bin = index_q[0] ? first_bin : second_q;
     if (state_q == PREFIX) bin = index_q[4:0];
@@ -120,7 +120,7 @@ module openbpu4_order (
 
   assign word_valid_o = state_q == SEND;
   assign row_last_o = word_valid_o && next_index == limit;
-  assign word_o = !direct ? {13'd0,entry} :
+  assign word_o = !direct ? {12'd0,entry} :
                   index_q < bound_i[11:0] ? {20'd0,index_q} : 32'hffff_ffff;
 
   always_ff @(posedge clk) begin
@@ -174,8 +174,8 @@ module openbpu4_order (
     for (int b = 0; b < 2; b++) begin
       assert (!(read_o[b] && |write_o[b]));
       if (state_q == COUNT && |write_o[b]) begin
-        assert (index_q == 1 ? |roots_i[b] : |data_i[b][50:0]);
-        assert (|data_i[b][101:51]);
+        assert (index_q == 1 ? |roots_i[b] : |data_i[b][51:0]);
+        assert (|data_i[b][103:52]);
       end
     end
     if (state_q == PREFIX && last_bin) assert (sum == limit);

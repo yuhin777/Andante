@@ -3,9 +3,9 @@
 // The final handshake transfers ownership of the last ID to the writer.
 module openbpu4_stream_select (
   input  logic clk, rst_n, clear_i, start_i, k2048_i, two_rows_i, finish_i,
-  input  logic [1:0][19:0] bounds_i,
+  input  logic [1:0][20:0] bounds_i,
   input  logic rank_valid_i, rank_row_i,
-  input  logic [18:0] rank_id_i,
+  input  logic [19:0] rank_id_i,
   input  logic [31:0] rank_i,
   output logic clearing_o, word_valid_o, word_last_o,
   output logic [31:0] word_o,
@@ -18,7 +18,7 @@ module openbpu4_stream_select (
 
   // The engine holds the exclusive bounds through retirement. Short
   // prefixes still run the scorer for faults but all their IDs win.
-  wire [19:0] budget = (start_i ? k2048_i : k2048_q) ? 20'd2048 : 20'd512;
+  wire [20:0] budget = (start_i ? k2048_i : k2048_q) ? 21'd2048 : 21'd512;
   wire [1:0] sort = {bounds_i[1] > budget, bounds_i[0] > budget};
   wire enqueue = rank_valid_i && sort[rank_row_i];
 
@@ -26,7 +26,7 @@ module openbpu4_stream_select (
   // the two worst-case pops are p+2,p+26 with the final write at p+49.
   // Short sifts, masks, rejections and supply gaps only increase slack.
   logic queued_q, present_q;
-  logic [51:0] buffer_q, head_q;
+  logic [52:0] buffer_q, head_q;
   logic available, unused_accepted, row_last;
   wire pop = present_q && available;
   wire load = queued_q && (!present_q || pop);
@@ -46,13 +46,13 @@ module openbpu4_stream_select (
   logic [1:0][1:0] write_heap;
   logic [1:0][9:0] addr;
   logic [1:0][39:0] packed_ids;
-  logic [1:0][50:0] roots;
-  logic [1:0][101:0] records;
+  logic [1:0][51:0] roots;
+  logic [1:0][103:0] records;
   wire order_start = state_q == LAUNCH;
   assign word_last_o = row_last && (row_q || !two_rows_q);
   openbpu4_heap heap (
     .clk, .reset_i(reset), .start_i, .k2048_i(k2048_q), .enable_i(sort),
-    .valid_i(present_q), .row_i(head_q[51]), .item_i(head_q[50:0]),
+    .valid_i(present_q), .row_i(head_q[52]), .item_i(head_q[51:0]),
     .ready_o(available), .accepted_o(unused_accepted), .clearing_o,
     .read_i(read_heap), .write_i(write_heap), .addr_i(addr), .data_i(packed_ids),
     .roots_o(roots), .data_o(records)

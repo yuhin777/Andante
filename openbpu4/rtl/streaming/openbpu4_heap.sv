@@ -5,21 +5,21 @@ module openbpu4_heap (
   input  logic clk, reset_i, start_i, k2048_i,
   input  logic [1:0] enable_i,
   input  logic valid_i, row_i,
-  input  logic [50:0] item_i,
+  input  logic [51:0] item_i,
   output logic ready_o, accepted_o, clearing_o,
   // After drain the publisher owns both banks, including spare slot 0.
   input  logic [1:0] read_i,
   input  logic [1:0][1:0] write_i,
   input  logic [1:0][9:0] addr_i,
   input  logic [1:0][39:0] data_i,
-  output logic [1:0][50:0] roots_o,
-  output logic [1:0][101:0] data_o
+  output logic [1:0][51:0] roots_o,
+  output logic [1:0][103:0] data_o
 );
   logic [9:0] clear_addr_q;
   logic [4:0] step_q;
   logic owner_q;
   logic [10:0] hole_q;
-  logic [50:0] item_q;
+  logic [51:0] item_q;
 
   // Accept at t. Odd steps read a pair, even steps fill the parent
   // hole. A settling write frees the unit on the next edge. Only a
@@ -28,12 +28,12 @@ module openbpu4_heap (
   wire leaf = step_q == (k2048_i ? 5'd23 : 5'd19);
   wire visit = busy && !leaf;
   wire unary = step_q == 5'd2;
-  wire [50:0] left = data_o[owner_q][50:0];
-  wire [50:0] right = data_o[owner_q][101:51];
+  wire [51:0] left = data_o[owner_q][51:0];
+  wire [51:0] right = data_o[owner_q][103:52];
   wire side = unary || right < left;
-  wire [50:0] child = side ? right : left;
+  wire [51:0] child = side ? right : left;
   wire descend = item_q > child;
-  wire [50:0] fill = descend && !leaf ? child : item_q;
+  wire [51:0] fill = descend && !leaf ? child : item_q;
   assign ready_o = !reset_i && !start_i && !clearing_o && !busy;
   assign accepted_o = ready_o && valid_i && item_i > roots_o[row_i];
 
@@ -64,12 +64,12 @@ module openbpu4_heap (
     logic read;
     logic [1:0] write;
     logic [9:0] addr;
-    logic [50:0] data;
+    logic [51:0] data;
     always_comb begin
       read = read_i[b];
       write = write_i[b];
       addr = addr_i[b];
-      data = {11'd0,data_i[b]};
+      data = {12'd0,data_i[b]};
       if (clearing_o) begin
         read = 1'b0;
         write = {2{enable_i[b]}};
@@ -85,11 +85,11 @@ module openbpu4_heap (
       end
     end
 
-    logic [101:0] mem [1024];
+    logic [103:0] mem [1024];
     always_ff @(posedge clk) begin
       if (read) data_o[b] <= mem[addr];
-      if (write[0]) mem[addr][50:0] <= data;
-      if (write[1]) mem[addr][101:51] <= data;
+      if (write[0]) mem[addr][51:0] <= data;
+      if (write[1]) mem[addr][103:52] <= data;
     end
   end
 

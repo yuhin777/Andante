@@ -19,13 +19,16 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   output logic [63:0] wr_addr_o,
   output logic [511:0] wr_data_o,
   output logic fault_o, fault_row_o,
-  output logic [18:0] fault_id_o,
+  output logic [IdxIdBits-1:0] fault_id_o,
   output logic [5:0] fault_head_o
 );
-  logic [1:0][19:0] bounds, bounds_q;
-  logic [19:0] max_bound;
+  logic [1:0][IdxIdBits:0] bounds, bounds_q;
+  logic [IdxIdBits:0] max_bound;
   logic h64_q;
-  logic [15:0] group_q, groups_q;
+  // A live group needs IdxIdBits-4 bits. Keep one extra bit for
+  // ceil(V/16) and the one-past-last group after release.
+  localparam int GroupCountBits = IdxIdBits - 3;
+  logic [GroupCountBits-1:0] group_q, groups_q;
   logic q_wr, scale_wr, weight_wr, key_rd, release_key, slot_ready;
   logic [6:0] q_addr;
   logic [1:0] q_slice;
@@ -36,11 +39,11 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   logic chain, clearing, advance;
   logic word_valid, word_last, word_ready;
   logic [31:0] word_data;
-  logic [18:0] rank_id;
+  logic [IdxIdBits-1:0] rank_id;
   logic [31:0] rank;
   // Passive E12 probes. Hardware does not depend on the observation path.
   logic issue, live, input_wait, select_merge;
-  assign bounds = {desc_i[307:288], desc_i[275:256]};
+  assign bounds = {desc_i[288+:IdxIdBits+1],desc_i[256+:IdxIdBits+1]};
   assign max_bound = bounds[0] > bounds[1] ? bounds[0] : bounds[1];
 
   always_ff @(posedge clk) begin
@@ -50,9 +53,9 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     end else if (start_i) begin
       bounds_q <= bounds;
       h64_q <= desc_i[225];
-      groups_q <= max_bound[19:4] + 16'(|max_bound[3:0]);
+      groups_q <= max_bound[IdxIdBits:4] + GroupCountBits'(|max_bound[3:0]);
       group_q <= '0;
-    end else if (advance) group_q <= group_q + 16'd1;
+    end else if (advance) group_q <= group_q + GroupCountBits'(1);
   end
 
 `ifdef OB4_FROZEN_C2
@@ -84,7 +87,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .clk, .rst_n, .clear_i,
     .q_wr_i(q_wr), .q_addr_i(q_addr), .q_slice_i(q_slice), .q_data_i(q_data),
     .scale_wr_i(scale_wr), .weight_wr_i(weight_wr),
-    .start_i(group_start), .h64_i(h64_q), .group_i(group_q[14:0]), .bounds_i(bounds_q),
+    .start_i(group_start), .h64_i(h64_q), .group_i(group_q[GroupCountBits-2:0]), .bounds_i(bounds_q),
     .key_rd_o(key_rd), .key_line_o(key_line), .key_data_i(key_data),
     .release_o(release_key), .rank_valid_o(rank_valid), .rank_row_o(rank_row),
     .rank_id_o(rank_id), .rank_o(rank), .done_o(group_done),

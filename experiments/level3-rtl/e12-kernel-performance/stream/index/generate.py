@@ -10,14 +10,12 @@ PROFILES = {
 
 
 def layout(profile, length, requests, scores, ties=False):
-    if not 1 <= requests <= 26 or length < 131:
-        raise ValueError("need 1..26 requests and at least 131 original tokens")
+    if not 1 <= requests <= 26 or not 131 <= length <= 1048576:
+        raise ValueError("need 1..26 requests and 131..1048576 original tokens")
     heads, k = PROFILES[profile]
     remote = profile == "ernie"
     live = length // 4 if k == 512 else length - 128 * remote
     keys = (live + 63) // 64 * 64
-    if live > (131072 if k == 512 else 524288):
-        raise ValueError("live bound exceeds the Folded descriptor limit")
     if scores == "auto":
         scores = "unroll4" if keys <= 8192 else "ddr"
     local = scores != "ddr"
@@ -73,6 +71,7 @@ def oracle():
               consumer[consumer.index("unsigned score_passes("):consumer.index("void check_addresses(")]]
     text = "\n".join(chunks)
     for old, new in [
+        ("size = REQUEST_COUNT * REQUEST_BYTES", "size = size_t(REQUEST_COUNT) * REQUEST_BYTES"),
         ("return INDEX_KEYS(length - rows + row + 1)", "return INDEX_LIVE(length - rows + row + 1)"),
         ("ids.resize(k);", "ids.resize(k, UINT32_MAX);"),
         ("if (live <= 12288) return 1;", """if (CSA_SMEM_SCORES || live <= k) return 0;

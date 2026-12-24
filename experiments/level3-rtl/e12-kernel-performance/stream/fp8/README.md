@@ -15,7 +15,7 @@ transformer and checkpoint equivalence are outside that boundary.
 
 Run from the repository root with a new output directory. The arguments
 are output directory, profile, context length, number of requests and
-active Main heads. Lengths range from 2,304 to 524,288 original tokens
+active Main heads. Lengths range from 2,304 to 1,048,576 original tokens
 in steps of 256. Use 1 through 26 requests within the 4 GiB DDR window
 and 8 through 64 active heads in steps of eight.
 All four suffix rows have more candidates than the selection budget.
@@ -59,7 +59,7 @@ request's base at `j * REQUEST_BYTES`.
 * Folded writes `INDEX_TOPK` ordered IDs per row from `expected/ids.bin`
   at `INDEX_IDS + r * INDEX_TOPK * 4`.
 
-Compare the entire image including guards. Use unsigned or 64-bit byte
+Compare the entire image including guards. Use 64-bit byte
 counts for the combined image and 64-bit device addresses. Board checks
 do not observe internal traces.
 
@@ -76,7 +76,7 @@ GLM uses 72 MiB from 33,024 through 131,072 tokens and 88 MiB through
 ranges, [the generator](generate.py) places four power-of-two score
 rows after packed index K, followed by ID space, the full token map
 and compact KV. It rounds the resulting span up to a MiB, adds a MiB
-for Main queries and output, and rejects combined images at or above
+for Main queries and output, and rejects combined images above
 4 GiB. These offsets are shared by both arms through the generated
 `layout.h`.
 The Mistral profile normalizes the input for

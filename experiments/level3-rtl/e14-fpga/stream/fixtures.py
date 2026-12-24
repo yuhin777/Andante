@@ -23,10 +23,27 @@ PROFILES = {
     "axk2": (64, 64, 2048, 656),
 }
 
+# Independent extents of the four-row layouts at exactly 2^20 original
+# tokens. Check the count before opening the image or reading any records.
+ARENA_MIB_1M = dict(csa=169, glm=555, mistral=746, axk2=746,
+                    ernie=1242, kimi=1242, dots3=1242)
+
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def check_shape(profile, length, count, size):
+    require(1 <= count <= 26 and (1 << 24) <= size <= (1 << 32) and size % (64*count) == 0,
+            "invalid DDR aperture or request count")
+    if length == 1048576:
+        require(size == count * (ARENA_MIB_1M[profile] << 20), "wrong 1 Mi-token request size")
+        return
+    require((count == 6 and length in (131072, 262144, 524288)) or
+            (count == 2 and length == 90112 and profile == "csa") or
+            (count == 1 and length == 8192 and profile in ("kimi", "dots3")),
+            "expected a full-head stream or board correctness case")
 
 
 def layout(root):
@@ -146,18 +163,14 @@ def verify(root, profile):
     h = layout(root)
     main, heads, k, stride = PROFILES[profile]
     length, count, arena = h["HISTORY"], h["REQUEST_COUNT"], h["REQUEST_BYTES"]
-    require((count == 6 and length in (131072, 262144, 524288)) or
-            (count == 2 and length == 90112 and profile == "csa") or
-            (count == 1 and length == 8192 and profile in ("kimi", "dots3")),
-            "expected an approved full-head stream or board correctness case")
+    check_shape(profile, length, count, count*arena)
     require(h["DDR_BASE"] == 1 << 32 and h["SUFFIX_ROWS"] == 4 and h["HEAD_BATCHES"]*8 == main
             and h.get("MAIN_HEADS", 64) == main and h["INDEX_HEADS"] == heads and
             h["INDEX_TOPK"] == k and h["KV_STRIDE"] == stride and
             h.get("WINDOW", 0) == (128 if profile == "ernie" else 0), "profile or head mismatch")
     records = []
     with (root/"input.bin").open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
-        require(1 << 24 <= len(image) == count*arena <= 1 << 32 and arena % 64 == 0,
-                "invalid DDR aperture")
+        require(len(image) == count*arena, "input size disagrees with layout")
         for j in range(count):
             with memoryview(image)[j*arena:(j+1)*arena] as mem:
                 records.append(request(root, profile, h, mem, j))

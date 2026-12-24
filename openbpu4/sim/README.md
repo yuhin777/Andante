@@ -60,7 +60,7 @@ issues in complete row-pair phases, with two setup and 54 tail clocks
 per group. The `HART` service field sums individual group latencies and
 can exceed elapsed busy time. Merge stays zero. Activity counts bank
 accesses during selection and ordering. Each write enables one or both
-51-bit halves. Direct rows need no bank access for publication.
+52-bit halves. Direct rows need no bank access for publication.
 Replay historical C2 activity with the source revision of the run.
 
 ## CPU checks

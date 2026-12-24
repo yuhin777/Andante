@@ -51,9 +51,9 @@ class Marker(NamedTuple):
     issued: int
 
 
-def read_trace(lines, mode, ctas, scan_rows):
+def read_trace(lines, mode, ctas, scan_rows, deadline=500000000):
     name = "one_" + mode
-    service = f"SERVICE {mode} core_thirds_ps=10000 slot_thirds_ps=15000 deadline_ticks=500000000"
+    service = f"SERVICE {mode} core_thirds_ps=10000 slot_thirds_ps=15000 deadline_ticks={deadline}"
     require(next(lines, "").strip() == service, "Unexpected RTL service")
     require(next(lines, "").strip() == f"COMMAND {name} {ctas} {scan_rows}", "Wrong command or launch bounds")
     groups, edges = [[], []], [[], []]
@@ -285,20 +285,34 @@ def keys(model, length):
     return length//4 if model in ("glm", "csa") else length-128*(model == "ernie")
 
 
+def check_folded_work(model, n, scans, harts):
+    # STREAMING issues both members of every nonempty key pair per row. The
+    # frozen full-phase schedule issued all 16 phases in each group.
+    # Match a complete two-hart schedule, including the 56-edge tail
+    # per group even when that tail overlaps the next group's issues.
+    require(131 <= n <= 1048576 and len(harts) == 2, "Invalid four-row scan shape")
+    width = 32 if model in ("glm", "mistral", "kimi") else 64
+    streaming, frozen, observed = [], [], []
+    for c, h in enumerate(harts):
+        visible = [keys(model, n-3+2*c+r) for r in (0, 1)]
+        groups = scans*((visible[1]+15)//16)
+        live = scans*sum(visible)*width
+        issue = scans*2*width*sum((v+1)//2 for v in visible)
+        streaming.append((groups, live, issue, issue+56*groups))
+        frozen.append((groups, live, 32*groups*width, (32*width+56)*groups))
+        observed.append((h["groups"], h["fold_live"], h["fold_issue"], h["service"]))
+    require(observed == streaming or (n <= 524288 and observed == frozen),
+            f"Folded workload mismatch at {n} tokens: {observed}")
+
+
 def check_work(cfg, model, mode, harts):
-    # Apply the original stream/reduce.py Indexer work checks over all B
-    # requests. Invalid or masked key positions consume padded issues.
     b, n = cfg["batch"], cfg["history"]
+    scans = b if mode != "native" else 0
+    check_folded_work(model, n, scans, harts)
     width = 32 if model in ("glm", "mistral", "kimi") else 64
     padded = (keys(model, n)+63)//64*64
     for c, h in enumerate(harts):
-        visible = [keys(model, n-3+2*c+r) for r in (0, 1)]
-        scans = b if mode != "native" else 0
-        groups = scans*((visible[1]+15)//16)
-        require(h["k64"] == (b-scans)*2*width*padded and h["groups"] == groups
-                and h["fold_issue"] == 32*groups*width and h["fold_live"] == scans*sum(visible)*width
-                and h["service"] == groups*(2104 if width == 64 else 1080),
-                f"{mode} hart {c} Indexer workload mismatch")
+        require(h["k64"] == (b-scans)*2*width*padded, f"{mode} hart {c} Native score beats")
 
 
 def publication(cfg, model, mode):
@@ -334,8 +348,9 @@ def replay(case, mode, cfg, model):
     require(re.search(rf"^PASS\b.*\b{alias}\b", check, re.M) and not re.search(r"\bFAIL(?:ED)?\b", check),
             mode+" missing oracle receipt")
     path = ev / (mode+".log")
+    deadline = 4000000000*cfg["batch"] if cfg["history"] > 524288 else 500000000
     with path.open() as lines:
-        join, axi, harts, groups, edges = read_trace(lines, mode, len(plan), image["scan_rows"])
+        join, axi, harts, groups, edges = read_trace(lines, mode, len(plan), image["scan_rows"], deadline)
     cores = [inspect_hart(c, mode, cfg, plan, groups[c], edges[c], harts[c], join) for c in (0, 1)]
     check_work(cfg, model, mode, harts)
     boundary = boundaries(mode, cores, cfg["batch"])

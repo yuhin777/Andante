@@ -1,11 +1,11 @@
 #pragma once
 // Folded groups, visible keys and Native TMA issue coordinates. Layout
 // disjointness (including map and score row strides) is checked in fixture.cpp.
-static_assert(n % 64 == 0 && n/16 <= 32768 && n <= (k == 512 ? 131072 : 524288));
+static_assert(n % 64 == 0 && n/16 <= 65536 && n <= (k == 512 ? 262144 : 1048576));
 static_assert(uint64_t(n/16) * 17 <= 0xffffffffu && INDEX_KEYS(HISTORY-rows+1) > k);
 static_assert(INDEX_Q % 128 == 0 && INDEX_K % 64 == 0 && INDEX_IDS % 128 == 0);
 static_assert(QUERY % 64 == 0 && QUERY_WIDTH/8 <= 512 && k/32 <= 512);
-static_assert(uint64_t(requests) * REQUEST_BYTES < (1ULL << 32));
+static_assert(uint64_t(requests) * REQUEST_BYTES <= (1ULL << 32));
 static_assert(LIST + 4*k <= 0x08010000 && LIVE_LIST + 4*k <= 0x08010000);
 
 // Host-only, from packed DDR bytes. The ordered and dense passes share

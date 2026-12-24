@@ -1,4 +1,4 @@
-"""Run against a verified multi-request consumer capture without modifying it."""
+"""Test index timing offline and optionally check a verified consumer capture."""
 import argparse
 from pathlib import Path
 import re
@@ -6,6 +6,43 @@ from shutil import copytree
 from tempfile import TemporaryDirectory
 
 from reduce import analyze, RATE, require, V2
+from one.trace import check_work
+
+
+def check_workloads():
+    # At a full token boundary hart 0 skips the last pair in both rows.
+    # Hart 1 still issues two complete phases against the last pair.
+    for n in (524288, 1048576):
+        cfg = dict(batch=3, history=n)
+        groups = 3*n//16
+        full = 3*2*64*n
+        rows = [dict(k64=0, groups=groups, fold_live=full-3*64*missing,
+                     fold_issue=full, service=full+56*groups) for missing in (5, 1)]
+
+        def reject():
+            try:
+                check_work(cfg, "dots3", "mixed", rows)
+            except ValueError:
+                return
+            raise AssertionError("accepted inconsistent scan counters")
+
+        if n == 524288:
+            check_work(cfg, "dots3", "mixed", rows)
+        else:
+            reject()
+        rows[0]["fold_issue"] -= 3*4*64
+        reject()
+        rows[0]["service"] -= 3*4*64
+        check_work(cfg, "dots3", "mixed", rows)
+        rows[1]["fold_live"] += 64
+        reject()
+    # At N/4, the last key remains paired with a live neighbor in all
+    # four rows. The causal mask changes live beats but skips no phases.
+    full = 2*32*262144
+    rows = [dict(k64=0, groups=16384, fold_live=full-32*missing, fold_issue=full,
+                 service=full+56*16384) for missing in (2, 1)]
+    check_work(dict(batch=1, history=1048576), "glm", "serial", rows)
+    print("PASS exact four-row scan counters for full and compressed schedules")
 
 
 def check(directory):
@@ -67,5 +104,8 @@ def check(directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("evidence",type=Path)
-    check(parser.parse_args().evidence)
+    parser.add_argument("evidence", type=Path, nargs="?")
+    args = parser.parse_args()
+    check_workloads()
+    if args.evidence is not None:
+        check(args.evidence)

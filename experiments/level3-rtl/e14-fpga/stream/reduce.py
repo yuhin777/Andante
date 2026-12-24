@@ -5,6 +5,8 @@ import math
 import statistics
 from pathlib import Path
 
+from fixtures import check_shape
+
 
 PROFILES = {
     # Main heads, Indexer heads, selected IDs per row.
@@ -49,11 +51,11 @@ def measure(lines, profile, mhz):
     n, length, size = (int(meta[k]) for k in ("requests", "history", "bytes"))
     require(tuple(int(meta[k]) for k in ("heads", "index", "k")) == PROFILES[profile],
             "full-head configuration required")
-    require(n in (1, 2, 6) and int(meta["rows"]) == 4 and (1 << 24) <= size <= (1 << 32) and size % (64*n) == 0,
-            "R4 or DDR aperture mismatch")
-    require((n == 6 and length in (128*1024, 256*1024, 512*1024)) or
-            (n == 2 and (profile, length) == ("csa", 90112)) or
-            (n == 1 and profile in ("kimi", "dots3") and length == 8192), "unexpected case")
+    check_shape(profile, length, n, size)
+    require(int(meta["rows"]) == 4, "expected four suffix rows")
+    one = any(line.startswith("PLAN ") for line in lines)
+    require(one or (n in (1, 2, 6) and int(meta["watchdog"]) == 2000000000),
+            "unsupported multi-command batch or deadline")
     host = single("TRANSPORT")
     require(host["bank"] == "0" and host["shell"] == "xilinx_u250_gen3x16_xdma_shell_4_1",
             "unexpected platform or memory")
@@ -68,7 +70,6 @@ def measure(lines, profile, mhz):
                 [("scanA", 4)] + [("mixed"+c, 4) for c in labels[:-1]] + [("attend"+labels[-1], 0)])
     if mode == "serial":
         sequence = [(kind+c, rows) for c in labels for kind, rows in (("scan", 4), ("attend", 0))]
-    one = any(line.startswith("PLAN ") for line in lines)
     if one:
         # All E8 Native profiles use two row CTAs per hart. The shorter
         # paired CSA simulation profile is outside this board matrix.

@@ -17,12 +17,12 @@ done
 
 Length counts original tokens visible to the last of four causal suffix
 rows. Row `r` ranks the first `floor((length-3+r)/4)` compressed keys.
-At 512 Ki the last row reaches the hardware Top-512 limit of 131,072
+At 1 Mi the last row reaches the streaming Top-512 limit of 262,144
 keys. Each row gathers 128 local tokens followed by 512 selected global
 entries. All requests use separate DDR arenas and share one linked Main
 section across both arms for a given shape.
 
-The 88 Ki case retains the production offsets. For 128–512 Ki, `long.py`
+The 88 Ki case retains the production offsets. For 128–1,024 Ki, `long.py`
 synthesizes a request layout with disjoint payloads, score rows, ID lists,
 page tables and outputs. The C++ oracle checks these bounds at compile
 time. The global page pool has power-of-two size for the per-request XOR

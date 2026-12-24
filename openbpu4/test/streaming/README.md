@@ -22,14 +22,16 @@ The first command also accepts individual test names.
   Coverage includes both budgets, continuous replacement, maximum IDs,
   ties, direct rows on either side, empty and omitted rows, blocked output
   and cancellation from clear through the final send. Cases straddle
-  the exclusive bounds 1,024 and 32,768 and exercise odd-pass bank swaps.
+  the exclusive bounds 1,024, 32,768 and 524,288 and exercise odd-pass
+  bank swaps. The 1,048,576 boundary includes equal ranks and IDs
+  distinguished only by bit 19.
   One FIFO-only stress case offers a singleton at `p` and a pair at
   `p+3,p+4`. The waiting first member loses and its queued successor must
   pop on the very next clock. This case exceeds the scorer's burst rate
   while respecting the two-entry limit.
 * `fetch` checks all line addresses, tags, slot reads and release edges.
   One bank can finish before the preceding bank. Tests include a lower
-  tag returning during a stall, the maximum group count, cancellation
+  tag returning during a stall, all 65,536 groups, cancellation
   with all credits occupied and immediate restart after the link flush.
   The scoreboard checks every Q data and metadata slice, held responses
   and simultaneous last-slice consumption and refill.
@@ -78,6 +80,30 @@ sorted ID appears `(2d + 1)K + 32d + 3` clocks after its command.
 Each transfer precedes the next offer by one clock or the next row
 command by two clocks. A blocked line can accept the next word on the
 grant edge. Successful retirement requires the final B response.
+
+## Long contexts
+
+The optional `context` driver keeps a bounded transaction queue and
+predicts events online. Run the maximum-length tie case or use a
+[Q1024 pair export](../../../experiments/level3-rtl/e12-kernel-performance/stream/q1k/README.md)
+from any of the seven profiles. Use an absolute path for the capture.
+
+```sh
+openbpu4/test/streaming/run.sh context ties
+"$OB4_BUILD/stream-context/Vtb_stream" "$CASE/case.tile"
+"$OB4_BUILD/stream-context/Vtb_stream" "$CASE/case.tile" fault
+```
+
+The tie case uses H32 and K2048 with a full index and one masked tail
+key. Exported cases retain the last two query rows, the entire shared
+index plane and the original descriptor addresses. The C++ fixture
+provides all live ranks and the ordered winners. With no request stalls
+and eight clocks to a response, the driver checks read addresses and
+tags, issue continuity, group release, rank values and edges, update
+counts, publication timing, store contents and final drain. The `fault`
+variant injects a reserved scale at the last key and checks the live
+row, key, head, fault edge and cancellation. This test exercises the
+two-row engine. It excludes Main, cache arbitration and other query rows.
 
 ## Optional captured operands
 

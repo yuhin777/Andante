@@ -14,7 +14,7 @@ bash "$token/build.sh" "$OUT" ernie 2304 2 8
 
 The arguments are output directory, profile, final context length, request
 count and active Main heads. Use 1–26 requests, multiples of eight heads up
-to the total below, and lengths divisible by 64 up to 512 Ki, subject to
+to the total below, and lengths divisible by 64 up to 1 Mi, subject to
 the combined 4 GiB limit for all requests. The shortest
 admitted length is 2,112 for dots3 and Kimi or 2,240 for ERNIE. Each of
 the four suffix rows has more than 2,048 eligible candidates. This bound

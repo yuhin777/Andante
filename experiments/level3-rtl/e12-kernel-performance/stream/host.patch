@@ -21,7 +21,7 @@
  namespace fs = std::filesystem;
  using ob4::AxiService;
 -constexpr unsigned Memory = REQUEST_COUNT * REQUEST_BYTES, Program = 32768;
-+constexpr unsigned Memory = uint64_t(REQUEST_COUNT) * REQUEST_BYTES, Program = 32768;
++constexpr size_t Memory = size_t(REQUEST_COUNT) * REQUEST_BYTES, Program = 32768;
  void require(bool ok, const char* message) {
      if (!ok) throw std::runtime_error(message);
  }

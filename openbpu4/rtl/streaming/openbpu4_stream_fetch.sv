@@ -6,7 +6,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
   input  logic [57:0] q_base_i, k_base_i,
   input  logic [1:0] q_live_i,
   input  logic h64_i,
-  input  logic [15:0] groups_i,
+  input  logic [16:0] groups_i,
   output logic rd_valid_o,
   input  logic rd_ready_i,
   output idx_l2_rd_req_t rd_o,
@@ -17,7 +17,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
   output logic [6:0] q_addr_o,
   output logic [1:0] q_slice_o,
   output logic [127:0] q_data_o,
-  input  logic [15:0] group_i,
+  input  logic [16:0] group_i,
   input  logic key_rd_i, release_i,
   input  logic [4:0] key_line_i,
   output logic [511:0] key_data_o,
@@ -29,7 +29,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
   logic [1:0] block_q;
   logic [3:0] word_q;
   logic [511:0] reply_q;
-  logic [15:0] fill_q;
+  logic [16:0] fill_q;
   logic [1:0] full_q;
   logic [3:0] live_q;
   logic [3:0][5:0] dest_q;
@@ -51,7 +51,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
   wire last_q_line = line_q == 5'd17 && block_q == (h64_i ? 2'd3 : 2'd1) &&
                      (row_q || !q_live_i[1]);
   assign rd_valid_o = (query_q && !pending_q && !(unpack_q && last_q_line)) ||
-                      (keys_q && !(&live_q) && fill_q < groups_i && fill_q < group_i + 16'd2);
+                      (keys_q && !(&live_q) && fill_q < groups_i && fill_q < group_i + 17'd2);
   assign rd_o = '{line_addr:addr_q, burst_tag:{1'b0,tag}};
   assign rsp_ready_o = !unpack_q || q_commit;
   assign q_issue = rd_valid_o && rd_ready_i && query_q;
@@ -137,7 +137,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
       end else if (k_issue) begin
         addr_q <= addr_q + 58'd1;
         line_q <= line_q == 5'd16 ? 5'd0 : line_q + 5'd1;
-        if (line_q == 5'd16) fill_q <= fill_q + 16'd1;
+        if (line_q == 5'd16) fill_q <= fill_q + 17'd1;
       end
     end
   end
@@ -166,7 +166,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
 
 `ifndef SYNTHESIS
   assert property (@(posedge clk) disable iff (!rst_n || clear_i || start_i)
-                   1'b1 |=> group_i == $past(group_i) + 16'($past(release_i)));
+                   1'b1 |=> group_i == $past(group_i) + 17'($past(release_i)));
 
   // L2 suppresses replies during fault drain and owns stale transactions.
   always_ff @(posedge clk) if (rst_n && !clear_i) begin
@@ -184,7 +184,7 @@ module openbpu4_stream_fetch import openbpu4_pkg::*; (
     if (k_issue) assert (!live_q[tag] && line_q < 5'd17);
     if (unpack_q) assert (query_q);
     if (q_commit && last_q_line) assert (!pending_q && !rd_valid_o);
-    if (!start_i) assert (group_i <= fill_q && fill_q <= group_i + 16'd2);
+    if (!start_i) assert (group_i <= fill_q && fill_q <= group_i + 17'd2);
   end
 `endif
 endmodule

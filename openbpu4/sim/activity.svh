@@ -36,9 +36,9 @@
 // read counts explicit synchronous array enables. An asynchronous port
 // has no read grant. Its address transitions are recorded once per shared
 // bus below. write_bits is exact even on a non-byte-wide RAM. mask_bytes
-// counts enabled byte lanes on byte-addressable words and is zero for
-// whole-word tags and records whose width is not a multiple of eight.
-`define ACT_BANK(ROLE, CORE, BANK, WIDTH, ASYNC, RE, WE, WRITE_BITS) \
+// counts enabled byte lanes only when the word and write granule
+// are both byte aligned. The heap has a 104-bit word but 52-bit enables.
+`define ACT_BANK(ROLE, CORE, BANK, WIDTH, ASYNC, RE, WE, WRITE_BITS, GRANULE=8) \
   if (1) begin : activity_``ROLE \
     logic [63:0] reads, writes, bits_written, simultaneous; \
     always_ff @(posedge ap_clk) begin \
@@ -58,7 +58,7 @@
     end \
     final $display("ACTIVITY type=bank core=%0d role=%s bank=%0d word_bits=%0d async_ports=%0d read=%0d write=%0d write_bits=%0d mask_bytes=%0d simultaneous=%0d", \
                    CORE, `"ROLE`", BANK, WIDTH, ASYNC, reads, writes, bits_written, \
-                   ((WIDTH) % 8 == 0) ? bits_written >> 3 : 64'd0, simultaneous); \
+                   ((WIDTH) % 8 == 0 && (GRANULE) % 8 == 0) ? bits_written >> 3 : 64'd0, simultaneous); \
   end
 
 // Ungated asynchronous addresses are sampled even when no instruction or
@@ -337,8 +337,8 @@
       `ACT_EVENT(fold_k_fill, c, |complete_slot)
       for (genvar b = 0; b < 2; ++b) begin : heap_bank
         `define HEAP_BANK `ACT_SELECT.heap.g_bank[b]
-        `ACT_BANK(fold_heap, c, b, 102, 0, `HEAP_BANK.read, |`HEAP_BANK.write,
-                  51*$countones(`HEAP_BANK.write))
+        `ACT_BANK(fold_heap, c, b, 104, 0, `HEAP_BANK.read, |`HEAP_BANK.write,
+                  52*$countones(`HEAP_BANK.write), 52)
         `undef HEAP_BANK
       end
 `endif

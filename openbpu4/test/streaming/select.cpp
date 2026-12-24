@@ -1,6 +1,7 @@
 // Differential check of the iterative shared heap and ordered release.
 // An STL min-heap predicts admission only. A separate full sort checks IDs.
 #include "Vtb_select.h"
+#include "sift.h"
 #include "verilated.h"
 #include <algorithm>
 #include <array>
@@ -15,33 +16,15 @@
 #include <utility>
 #include <vector>
 
-using Record = std::pair<uint32_t, unsigned>;
 using Heap = std::priority_queue<Record, std::vector<Record>, std::greater<Record>>;
-enum class Pattern { Ties, Increasing, Decreasing, Mixed, QueuedReject, RootPair, RootReject, ChildPair };
-enum class Abort { None, Clearing, Queued, Update, Commit, Settle, Reuse, Count, Scatter, Prime, Handoff, Send };
+enum class Pattern { Ties, Increasing, Decreasing, Mixed, Wide, QueuedReject, RootPair, RootReject, ChildPair };
+enum class Abort { None, Clearing, Queued, Update, Commit, Settle, Reuse, Count, Scatter, Prime, Handoff, Send, HighId };
 
 struct Dispatch {
     unsigned edge, row, id, clocks;
+    uint32_t rank;
     bool accepted;
 };
-
-// Predict service from the path in the cleared, fixed-size tree. The STL
-// queue independently decides admission, including while the tree fills.
-unsigned sift(std::vector<Record> &slots, Record item) {
-    unsigned hole = 0, clocks = 1;
-    for (unsigned child = 1; child < slots.size(); child = 2 * hole) {
-        clocks += 2;
-        if (child != 1 && slots[child + 1] < slots[child]) ++child;
-        if (item <= slots[child]) {
-            slots[hole] = item;
-            return clocks;
-        }
-        slots[hole] = slots[child];
-        hole = child;
-    }
-    slots[hole] = item;
-    return clocks + 1;
-}
 
 // Predict every enabled physical access. In particular, reading both IDs
 // of a source pair separately would preserve the output but fail this test.
@@ -126,8 +109,11 @@ struct Test {
         ++edge;
     }
 
-    uint32_t rank(Pattern p, unsigned id, unsigned k) {
-        if (p == Pattern::Ties) return 0x80000000u;
+    uint32_t rank(Pattern p, unsigned row, unsigned id, unsigned k) {
+        // For V=2^20, select every 512th ID in row 0. All 32 final
+        // buckets occur and each low ID has a partner differing in bit 19.
+        if (p == Pattern::Wide && !row) return id % 512 ? 0x7ffffffeu : 0x80000000u;
+        if (p == Pattern::Ties || p == Pattern::Wide) return 0x80000000u;
         if (p == Pattern::Increasing) return 0x00800000u + id;
         if (p == Pattern::Decreasing) return 0xff7fffffu - id;
         if (p == Pattern::RootPair || p == Pattern::RootReject || p == Pattern::ChildPair) {
@@ -154,7 +140,7 @@ struct Test {
         edge = 0;
         const unsigned sort_mask = (a > k) | ((b > k) << 1);
         const unsigned clear_end = sort_mask ? k / 2 : 0;
-        dut.bounds_i = uint64_t(a) | (uint64_t(b) << 20);
+        dut.bounds_i = uint64_t(a) | (uint64_t(b) << 21);
         const unsigned first = clear_end + 1 + tile % 2;
         const unsigned levels = k == 512 ? 9 : 11;
         const unsigned max_service = 2 * levels + 2;
@@ -195,7 +181,7 @@ struct Test {
                 // an adjacent pair followed by a winning tie.
                 const bool loser = stress && row && token == k;
                 const uint32_t value = stress ? (loser ? 0x7ffffffeu : 0x80000000u)
-                                              : rank(pattern, token, k);
+                                              : rank(pattern, row, token, k);
                 dut.rank_row_i = row;
                 dut.rank_id_i = token;
                 dut.rank_i = value;
@@ -216,7 +202,8 @@ struct Test {
                 } else ++rejects;
                 next_pop = pop + clocks;
                 check(clocks <= max_service, "worst-case service bound");
-                if (pattern == Pattern::Ties || pattern == Pattern::Increasing)
+                if (pattern == Pattern::Ties || pattern == Pattern::Increasing ||
+                    (pattern == Pattern::Wide && row))
                     check(clocks == max_service, "continuous full descent");
                 if (stress && row && token >= k) {
                     check(accept == (token != k) && pop == singleton + 2 + max_service + token - k,
@@ -224,7 +211,7 @@ struct Test {
                     if (accept) check(queue.size() == 1, "successor actually queued");
                 }
                 last_pop = pop;
-                queue.push_back({pop, row, token, clocks, accept});
+                queue.push_back({pop, row, token, clocks, record.first, accept});
                 ++pushes;
             }
             if (edge == offer) {
@@ -245,7 +232,8 @@ struct Test {
             const bool end_row = word + 1 == k;
             const bool final = output_row + 1 == rows && end_row;
             // Stall both parities, line boundaries, padding and the final word.
-            const bool block = word < 2 || word == 31 || word == limit[output_row] || end_row;
+            const bool block = word < 2 || word == 31 || word == limit[output_row] || end_row ||
+                               (pattern == Pattern::Wide && (word + 1 == k / 2 || word == k / 2));
             dut.word_ready_i = pattern == Pattern::Increasing ||
                                (edge == send && (!block || held >= 2) && rng() % 4 != 0);
             dut.eval();
@@ -258,8 +246,8 @@ struct Test {
             check(bool(dut.accepted) == (pop && queue.front().accepted), "admission");
             if (pop) {
                 ready = edge + queue.front().clocks;
-                check(dut.pop_id == queue.front().id && dut.pop_row == queue.front().row,
-                      "score FIFO ordering");
+                check(dut.pop_id == queue.front().id && dut.pop_row == queue.front().row &&
+                      dut.pop_rank == queue.front().rank, "score FIFO payload and ordering");
                 if (!dut.accepted && queue.size() == 2) {
                     check(queue.back().edge == edge + 1, "one-edge reject");
                     ++immediate;
@@ -277,6 +265,9 @@ struct Test {
                 std::sort(expected.begin(), expected.end());
                 expected.resize(k, UINT32_MAX);
                 const unsigned v = limit[output_row];
+                if (pattern == Pattern::Wide)
+                    for (unsigned j = 0; j < k; ++j)
+                        check(expected[j] == (output_row ? v - k + j : 512 * j), "wide row oracle");
                 passes = v <= k ? 0 : v <= 1024 ? 2 : v <= 32768 ? 3 : 4;
                 plan = publication(tree[output_row], expected, output_row, sort_mask, passes);
                 send = edge + plan.size();
@@ -316,9 +307,11 @@ struct Test {
                                 (abort == Abort::Scatter && edge == order + k + 37 && order != UINT32_MAX) ||
                                 (abort == Abort::Prime && edge + 1 == send) ||
                                 (abort == Abort::Handoff && output_row == 1 && edge + 1 == order) ||
-                                (abort == Abort::Send && edge == send && final && held == 1);
+                                (abort == Abort::Send && edge == send && final && held == 1) ||
+                                (abort == Abort::HighId && pop && dut.pop_id == (1u << 19));
             if (cancel) {
-                if (abort == Abort::Reuse) check(dut.accepted, "queued winner ready before cancel");
+                if (abort == Abort::Reuse || abort == Abort::HighId)
+                    check(dut.accepted, "queued winner ready before cancel");
                 dut.clear_i = 1;
                 dut.eval();
                 check(!dut.pop && !dut.accepted, "cancel suppresses dispatch");
@@ -396,6 +389,13 @@ int main(int argc, char **argv) {
         test.run(k, 1, k == 512 ? 131072 : 524288, 0, Pattern::Ties, 64, 0);
     }
     test.run(512, 2, 13, 32, Pattern::Mixed, 64, 0);
+    test.run(512, 2, 262144, 262143, Pattern::Ties, 64, 0);
+    // The V=524288 case above ends at 0x7ffff. Cross that
+    // boundary by one on either side and hold the final ID under stall.
+    test.run(2048, 2, 524287, 524289, Pattern::Ties, 64, 0);
+    // A masked second row makes spacing 32 one live pair every 64 clocks.
+    test.run(2048, 1, 524289, 0, Pattern::Ties, 32, 0, Abort::HighId);
+    test.run(2048, 2, 1048576, 1048576, Pattern::Wide, 64, 0);
     test.check(test.immediate > 0, "no immediate successor after a rejection");
     test.check(test.bypassed && test.stalls, "missing bypass or backpressure");
     std::printf("PASS shared heap tiles=%u pushes=%u bypassed=%u rejects=%u immediate=%u words=%u stalls=%u\n",
