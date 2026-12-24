@@ -3,7 +3,6 @@
 #include <iostream>
 #include <sstream>
 #include <chrono>
-#include <charconv>
 using namespace andante::v11;
 
 static double number(const std::string &text) {
@@ -13,74 +12,27 @@ static double number(const std::string &text) {
   return value;
 }
 
-static unsigned integer(const std::string &text) {
-  unsigned value = 0;
-  auto end = text.data() + text.size();
-  auto result = std::from_chars(text.data(), end, value);
-  check(result.ec == std::errc{} && result.ptr == end && value <= 0x7fffffff, "expected integer");
-  return value;
-}
-
-// Only the named V10 entry point rejects empty V11 template records.
-// Keep the original protocol dispatcher unchanged for historical tools.
-struct V10Grid : pf::GridService {
-  void setup(const std::vector<pf::Tile> &records, int batch) {
-    for (const auto &tile : records)
-      check(tile.consumer_bytes > 0, "V10 requires Main traffic in every tile");
-    GridService::setup(records, batch);
-  }
-};
-
 static int execute(int argc, char **argv) {
   std::cout << std::setprecision(16);
   const auto start = std::chrono::steady_clock::now();
   const std::string cmd = argc > 1 ? argv[1] : "";
-  const bool named = argc >= 3 && std::string(argv[2]) == "--model";
-  if (cmd == "prefill" && argc == 2) {
-    pf::run(std::cin, std::cout);  // Unchanged runtime protocol dispatch.
-    return 0;
-  }
-  if (cmd == "prefill" && named && argc == 4 && std::string(argv[3]) == "v10") {
-    check(pf::read_version(std::cin) == 10, "expected a V10 heap grid");
-    V10Grid grid;
-    pf::run(std::cin, std::cout, grid, 10);
-    return 0;
-  }
-
+  check(argc == 7 && (cmd == "prefill" || cmd == "solo"),
+        "prefill|solo MAP READ WRITE WB COLD");
+  // The isolated 5080 counter check and the target projection share the
+  // same trace model. Only their physical geometry and sampling differ.
+  const bool solo = cmd == "solo";
   Config c;
-  Model model = Model::Base;
-  int lanes = 170, passes = 3;
-  std::string variant = "base";
-  if (named) {
-    check(cmd == "prefill" && argc == 9,
-          "prefill --model v10 | --model v11-base|v11-ports MAP READ WRITE WB COLD");
-    const std::string choice = argv[3];
-    check(choice == "v11-base" || choice == "v11-ports", "unknown memory model");
-    model = choice == "v11-ports" ? Model::Ports : Model::Base;
-    c.stride = 256;  // Frozen paper sample, independent of the probe default.
-  } else {
-    // Keep the original positional replay and single-client probe ABI.
-    check((cmd == "solo" || cmd == "prefill") && argc == 18,
-          "solo|prefill map policy MiB ways stride seed merge slots fill_cycles lanes variant passes read write wb cold");
-    c.policy=argv[3]; c.mib=integer(argv[4]); c.ways=integer(argv[5]);
-    c.stride=integer(argv[6]); c.seed=integer(argv[7]); c.merge=integer(argv[8]);
-    c.mshrs=integer(argv[9]); c.latency=number(argv[10]);
-    lanes=integer(argv[11]);
-    variant=argv[12];
-    passes=integer(argv[13]);
-  }
-  Footprint aux{number(argv[argc-4]), number(argv[argc-3]),
-                number(argv[argc-2]), number(argv[argc-1])};
-  check(lanes>=1 && lanes<=512 && passes>0 && passes<=20 &&
-        aux.read>=aux.cold && aux.cold>=0 && aux.write>=aux.external && aux.external>=0 &&
-        aux.read<4*(1ull<<30) && aux.write<4*(1ull<<30),"simulation config");
-  check(variant=="base" || variant=="private" || variant=="sequential" || variant=="skew",
-        "unknown replay");
+  c.mib = solo ? 64 : 96;
+  c.stride = solo ? 64 : 256;
+  constexpr int passes = 3;
+  Footprint aux{number(argv[3]), number(argv[4]), number(argv[5]), number(argv[6])};
+  check(aux.read >= aux.cold && aux.cold >= 0 && aux.write >= aux.external &&
+        aux.external >= 0 && aux.read < 4*(1ull<<30) && aux.write < 4*(1ull<<30),
+        "invalid auxiliary traffic");
   Layout layout(c);
-  check(5632%c.stride==0 && uint64_t(arena)%(layout.sets*128)==0,"sampling geometry");
-  MainTemplate m(layout,argv[named ? 4 : 2],lanes,variant=="sequential");
+  MainTemplate m(layout, argv[2], solo ? 84 : 170);
   Stats kv;
-  if (cmd=="solo") {
+  if (solo) {
     // Only the timing of arrivals at the pending table uses this duration.
     // Tag reuse and the DRAM byte target are never taken from a counter.
     double duration=0;
@@ -99,13 +51,13 @@ static int execute(int argc, char **argv) {
     std::istringstream header(data.str());
     int sms=0,batch=0;
     check(pf::read_version(header)==10 && bool(header>>sms>>batch) && sms==170 &&
-          batch>=1 && batch<=16,"V10 scheduler shape");
+          batch>=1 && batch<=16,"heap scheduler shape");
     Feedback feedback(batch);
     Result stats;
     double last=0;
     std::ostringstream history;
     for (int pass=0;pass<=passes;pass++) {
-      Coupled w(feedback,m,aux,model);
+      Coupled w(feedback,m,aux);
       std::istringstream in(data.str());
       std::ostringstream out;
       pf::run(in,out,w);
@@ -137,7 +89,7 @@ static int execute(int argc, char **argv) {
       }
       last=w.now;
       Feedback next(batch);
-      stats=replay(w,layout,m,aux,next,variant=="private",variant=="skew");
+      stats=replay(w,layout,m,aux,next);
       feedback=std::move(next);
     }
   }

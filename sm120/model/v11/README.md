@@ -1,26 +1,24 @@
-# V11 shared L2 and DRAM service
+# V11 Ports shared L2 and DRAM service
 
-The model projects prepared sparse prefill on a hypothetical
-170-SM GPU with one additional Indexer per SM. The operator, input format
-and completion boundary come from [V10](../heap.md). A V10-format record
-contains enough information to replay heap timing. V11 additionally needs
-a KV map, a traffic calibration and a cache configuration. Use **V11 Ports** for the contention estimate and **V11 Base** for the
-shared-cache ablation. The default dispatch preserves the existing
-versioned input protocol, including V10.
+V11 Ports projects prepared sparse prefill on a hypothetical 170-SM
+GPU with one dedicated Indexer per SM. The [shared heap](../heap.md)
+supplies computation and publication timing. The only memory path uses
+a KV map, frozen auxiliary traffic, shared cache replay and a joint
+progress limit.
 
-* [Mode selection and quick start](../README.md#choose-a-model)
+* [Quick start](../README.md#run-the-model)
 * [Mapping and kernel evidence](mapping.md)
 * [Modeling sources](../../../doc/sm120/v11-sources.md) and [validation methods](../../../doc/sm120/v11-validation-sources.md)
 
 ## From a tile to a sector request
 
-[`heap.trace_tiles`](../heap.py) and V10's `heap.tiles` share the same
-128 eight-row tile generator. V11 leaves the native traffic field empty
-until the engine expands the requested map. The [scheduler](../runtime/prefill.hpp)
+[`heap.trace_tiles`](../heap.py) generates 128 eight-row tiles and
+leaves the native traffic field empty until the engine expands the
+requested map. The [scheduler](../runtime/prefill.hpp)
 owns producer admission, heap timing, launch, clear, sort, visibility, the
 last-writer join and native grid retirement. V11 supplies a phase deadline
-and an optional joint grant limit to the [same service loop](../runtime/grid.hpp).
-Both are inactive in V10. Service remains nonpreemptive at task boundaries.
+and the joint grant limit to the [same service loop](../runtime/grid.hpp).
+Service remains nonpreemptive at task boundaries.
 
 [feedback.hpp](feedback.hpp) records launch edges, K-ready times, native grid
 starts and eight noncontiguous ID publication windows. The Indexer preload
@@ -127,7 +125,7 @@ proportion to active Indexer sources and native SMs. Stop at the first
 link limit. If a client reaches its demand earlier, assign the remaining
 capacity to the other. This yields `(hI,hA)` in `GridService::grants`.
 
-V11 Base uses these grants directly. For overlapping requests only,
+For simultaneous requests,
 [ports.hpp](ports.hpp) bounds them by a second constraint.
 
 ```text
@@ -182,8 +180,8 @@ service table, Native comparator, fit and AM11 map manifest. It also checks
 the selected map bytes. Under `e07-design-space/results` the inputs are
 `20261221-model-audit/study/batches.csv` (B=1 service and B=8 dispatch),
 `20261221-serial-sweep/tables/by-offset.csv` (B=8 Native only) and
-`20261224-v11/{maps,frozen}` (V11). Historical V10 proxy bytes and K share
-enter V10 only. Neither V11 mode takes measured joint traffic or time.
+`20261224-v11/{maps,frozen}` (V11). The driver ignores the historical proxy bytes
+and K share. It never uses measured joint traffic or time.
 
 Use 170 SMs and 170 dedicated Indexers at 2730 MHz with 6241.524 and
 1669.707 GB/s L2 and DRAM service, using the unrounded table values.
@@ -194,7 +192,7 @@ resident CTA per SM. The separate 5080 Main validation used 64 MiB,
 slice hash, replacement policy, compression, warp issue order or miss
 queue latency.
 
-The [paper commands](../README.md#choose-a-model) use eight prepared
+The [paper commands](../README.md#run-the-model) use eight prepared
 requests of 1024 rows, one finite epoch, no warmup or conversion, ID
 visibility, join and drain through the last native reader. Add dispatch
 once outside the batch. `index_us` is the per-request mean from first scan
@@ -202,32 +200,31 @@ to visibility. `attention_us` averages consume through completion including
 mapping and gather. The two `*_joint_us` fields are integrated delays on
 the batch clocks. `l2` and `dram` include ID stores once per link. The
 dispatch-inclusive ratio is request-serial Native / simulated Andante.
-The archived shape means are **1.6502×** for V10, **1.7385×** for Base
-and **1.7197×** for Ports. A hypothetical 15% loss of mixed progress gave
+The archived Ports shape mean is **1.7197×**. See the [historical
+comparison](../README.md#historical-reproduction) for prior models. A hypothetical 15% loss of mixed progress gave
 1.6271× in the sensitivity sweep. It can reverse the ordering against V10.
 The 15% is a stress assumption with fixed comparators, never an observed
 model error or a confidence bound.
 
 ### Engine API
 
-Run `make -C sm120/model/v11`. From the repository root, send one prepared
-heap protocol record on stdin to `sm120/model/v11/build/main`.
+Build with `make -C sm120/model/v11`. The target driver invokes
+`sm120/model/v11/build/main` with one command and five inputs.
 
 ```text
-prefill
-prefill --model v10
-prefill --model v11-base  MAP READ WRITE WB COLD
-prefill --model v11-ports MAP READ WRITE WB COLD
+prefill MAP READ WRITE WB COLD
+solo MAP READ WRITE WB COLD
 ```
 
-Bare `prefill` retains protocol dispatch. Named V10 requires positive
-Main bytes. Named V11 uses the frozen settings above and accepts B=1–16,
-170 SMs and a shared, non-priority grid. V9 exposure flags are rejected.
-The [AM11 map](mapping.md) supplies request-zero physical offsets. The
-engine checks tile geometry and scan length. A raw header cannot establish
-fixture identity, especially for AX and Mistral. Use the Python driver
-to bind offset, workload and digest. The original positional Base and
-`solo` commands remain available for archived probes.
+`prefill` reads a prepared heap record on stdin. The scheduler's wire
+version 10 describes the tile layout. It does not select a memory model.
+Use B=1–16, 170 SMs and the shared, non-priority grid. Each tile must
+leave the Main traffic field at zero for the engine to fill from the map.
+The engine rejects V9 exposure flags, mismatched scan lengths and
+incompatible geometry. Use the [driver](../replay.py) to verify the map
+digest because AX and Mistral share the same AM11 header geometry.
+`solo` reads a duration in cycles and runs only the 5080 isolated Main
+counter check. It uses the same trace and tag implementation.
 
 ## Validation boundaries
 
@@ -276,12 +273,12 @@ python3 -B -m sm120.model.tests.regression "$ARCHIVE" "$OUT/matrix" --workers 4
 python3 -B sm120/model/tests/ports_replay.py "$ARCHIVE" "$OUT/device"
 ```
 
-[Matrix regression](../tests/regression.py) verifies original manifests,
-checks per-request events and link ledgers against the V10 and Base JSON
-records, and checks both V11 modes against the original projection CSV.
-For the omitted Ports timelines, a [test adapter](../tests/archived_ports.cpp)
-links against the original checksum-verified staged headers in a temporary
-build. The production binary has no dependency on those headers.
+[Matrix regression](../tests/regression.py) compares 84 asynchronous
+and 84 serial schedules against the signed-off Ports outputs under
+`20261224-v11-integration/{validated,serial}/v11-ports`. It verifies
+the original SHA-256 manifest, raw JSON events, byte ledgers and CSV
+summaries. The reference supplies expected outputs only. Neither this
+test nor the device check builds an older simulator.
 `cases.csv` and `comparisons.csv` retain every comparison. Counts are exact.
 Use the larger of a relative tolerance of 1e−12 and an absolute tolerance
 of 1e−6 µs for times, 0.001 B for link bytes or 1e−10 for other scalars
@@ -289,7 +286,8 @@ including raw cycles. This accommodates platform rounding well below one
 cycle or sector. Host CPU simulation cost is excluded.
 
 [Device regression](../tests/ports_replay.py) checks 642 archived final
-grant pairs and reconstructs 36 score rows from paired event timestamps.
+grant pairs against `20261224-v11-integration/device-final/conditions.csv`
+and reconstructs 36 score rows from paired event timestamps.
 It reuses frozen traffic predictions and solo service, without rerunning
 GPU captures or claiming a new holdout. The optional Python archive
 suite also replays the seven 5080 isolated Main maps and compares each

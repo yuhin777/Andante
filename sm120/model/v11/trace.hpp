@@ -43,7 +43,7 @@ struct MainTemplate {
   // One CTA per SM by default. Consume a 32/64-ID tile on each resident
   // CTA before advancing to its next tile. CTA arrivals within a wave are a
   // prior, not a measured warp schedule. SGLang passes are separate launches.
-  MainTemplate(const Layout &map,const char *path,u32 lanes,bool serial_rows) {
+  MainTemplate(const Layout &map,const char *path,u32 lanes) {
     std::ifstream file(path,std::ios::binary);
     u32 header[8]{};
     file.read(reinterpret_cast<char*>(header),sizeof(header));
@@ -64,7 +64,6 @@ struct MainTemplate {
     ids = rows*(csa || width==528?512:2048)*4;
     u32 chunk=width==1152?32:64;
     check(cols%chunk==0,"CTA width");
-    if (serial_rows) lanes=1;
     u32 grid=rows*(csa?passes:1), waves=(grid+lanes-1)/lanes;
     auto span=[&](double time,u64 addr,u32 bytes){
       u64 amount=32*((addr%32+bytes+31)/32);

@@ -21,10 +21,6 @@ $(OUT)/%: %.cpp $(HEADERS) Makefile | $(OUT)
 test: all $(OUT)/test
 	$(OUT)/test
 
-# Test-only oracle. The caller checks all archived source hashes first.
-.PHONY: archived-ports compare-ports
-archived-ports: | $(OUT)
-	$(CXX) $(FLAGS) -I"$(STAGED)" ../tests/archived_ports.cpp -o "$(OUT)/oracle"
-
+.PHONY: compare-ports
 compare-ports: | $(OUT)
-	$(CXX) $(FLAGS) -I../../.. -I"$(STAGED)" ../tests/compare_ports.cpp -o "$(OUT)/ports"
+	$(CXX) $(FLAGS) -I../../.. ../tests/compare_ports.cpp -o "$(OUT)/ports"

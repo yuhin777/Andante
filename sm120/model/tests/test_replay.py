@@ -1,4 +1,4 @@
-"""Exercise all production modes without GPU captures or NumPy."""
+"""Check the Ports path on synthetic inputs and optional archived traffic."""
 
 from dataclasses import replace
 import json
@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from sm120.model.frontend.prefill import CONTINUOUS_PROFILES
-from sm120.model.heap import tiles, trace_tiles
+from sm120.model.heap import trace_tiles
 from sm120.model.prefill import Board, Delivery, simulate
 from sm120.model.replay import ENGINE, Study, aggregate, checked, key, read
 
@@ -24,7 +24,6 @@ class Replay(unittest.TestCase):
         cls.mapping = Path(work.name) / "fixture.bin"
         cls.profile = CONTINUOUS_PROFILES["ax"]
         cls.board = Board(170, 2730, 118, 1071, 136, 325, 852, 6241., 1669.)
-        cls.legacy = tiles(cls.profile, 131072, cls.board, 2e9)
         cls.trace = trace_tiles(cls.profile, 131072, cls.board)
 
     def setUp(self):
@@ -34,44 +33,41 @@ class Replay(unittest.TestCase):
         self.mapping.write_bytes(struct.pack("<8I", *self.header) + row * 1024)
         self.args = (str(self.mapping), "1024", "2048", "512", "256")
 
-    def simulate(self, flags, records=None, **changes):
+    def simulate(self, flags, records=None, *, batch=1, overlap=True, **changes):
         records, grid = self.trace if records is None else records
-        return simulate(ENGINE, self.board, self.profile, records, 800, batch=1,
-                        overlap=True, epochs=1, warm=0, batch_barrier=True,
-                        grid=replace(grid, **changes), delivery=Delivery(.5, .3, 853),
+        return simulate(ENGINE, self.board, self.profile, records, 800, batch=batch,
+                        overlap=overlap, epochs=1, warm=0, batch_barrier=True,
+                        grid=replace(grid, **changes), delivery=Delivery(0, 0, 853),
                         engine_args=flags)
 
-    def test_default_and_explicit_v10(self):
-        default = self.simulate((), self.legacy)
-        self.assertEqual(default, self.simulate(("--model", "v10"), self.legacy))
-        with self.assertRaisesRegex(RuntimeError, "Main traffic"):
-            self.simulate(("--model", "v10"))
+    def test_ports_on_overlap(self):
+        joint = self.simulate(self.args, batch=2)
+        self.assertGreater(joint["mixed_cycles"], 0)
+        self.assertGreater(joint["scan_joint"], 0)
+        self.assertGreater(joint["main_joint"], 0)
+        self.assertEqual(len(joint["wall_cycles"]), 4)
+        self.assertLessEqual(joint["peak_l2"], 1 + 1e-10)
+        self.assertLessEqual(joint["peak_dram"], 1 + 1e-10)
 
-    def test_no_overlap_preserves_base_and_positional_interface(self):
-        flags = (self.args[0], "lru", "96", "16", "256", "13", "32", "16384",
-                 "852", "170", "base", "3", *self.args[1:])
-        baseline = self.simulate(flags)
-        baseline.pop("seconds")
-        self.assertEqual(baseline["mixed_cycles"], 0)
-        self.assertEqual(baseline["scan_joint"], 0)
-        self.assertEqual(baseline["main_joint"], 0)
-        self.assertEqual(len(baseline["wall_cycles"]), 4)
-        for model in ("v11-base", "v11-ports"):
-            output = self.simulate(("--model", model, *self.args))
-            output.pop("seconds")
-            self.assertEqual(output, baseline)
+    def test_no_overlap(self):
+        for batch in (1, 2):
+            output = self.simulate(self.args, batch=batch, overlap=False)
+            self.assertEqual(output["mixed_cycles"], 0)
+            self.assertEqual(output["scan_joint"], 0)
+            self.assertEqual(output["main_joint"], 0)
 
     def test_reject_mismatched_inputs(self):
-        flags = ("--model", "v11-ports", *self.args)
-        for bad in (("--model", "unknown", *self.args), flags[:-1],
-                    (*flags[:-1], "nan"), (*flags[:-1], "12x")):
+        flags = self.args
+        for bad in ((), ("--model", "v10"), ("--model", "v11-base", *flags),
+                    flags[:-1], (*flags[:-1], "nan"), (*flags[:-1], "12x")):
             with self.assertRaises(RuntimeError):
                 self.simulate(bad)
         for options in (dict(priority=1), dict(private_ports=True), dict(persist=True)):
             with self.assertRaises(RuntimeError):
                 self.simulate(flags, **options)
         with self.assertRaisesRegex(RuntimeError, "Main traffic"):
-            self.simulate(flags, self.legacy)
+            records, grid = self.trace
+            self.simulate(flags, ([(*r[:3], 1.) for r in records], grid))
         with self.mapping.open("r+b") as stream:
             stream.seek(24)
             stream.write(struct.pack("<I", 1048576))
@@ -105,8 +101,7 @@ class MainCounters(unittest.TestCase):
                 # Keep the frozen arrival prior independent of measured times and counters.
                 duration = rows * slots * width * passes * 2.73 / 911.4752071876343
                 aux = study.aux[row["profile"]]
-                args = [ENGINE, "solo", path, "lru", "64", "16", "64", "13", "32",
-                        "16384", "852", "84", "base", "3", *aux]
+                args = [ENGINE, "solo", path, *aux]
                 out = json.loads(subprocess.check_output(args, input=str(duration), text=True))
                 ref = expected.pop(key(row))
                 for field, value in out.items():
