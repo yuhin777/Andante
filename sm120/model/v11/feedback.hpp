@@ -140,8 +140,9 @@ inline void accumulate(Stats &a,Stats b) {
 
 // One cache lasts through drain. A new pass starts cold at the SAME batch
 // boundary. Equal-time K cohorts are stored once, then expanded at tag lookup.
-inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
+inline Result replay(Coupled &w, const Layout &map, const std::vector<MainTemplate> &maps,
                      Footprint aux,Feedback &next) {
+  const auto &m = maps.front();
   Trace tr(w.now);
   int reply=int(w.ack),period=int(w.query/8/72/2);
   check(period==16 || period==32,"heap step");
@@ -190,7 +191,8 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
   }
   for (int r=0;r<int(w.grids.size());r++) {
     double start=w.grids[r].start,duration=w.grids[r].cycles;
-    emit_main(map,m,tr,r,aux,[&](double f){return w.main_clock.lookup(start+f*duration);});
+    const auto &request = maps.size() == 1 ? m : maps.at(r);
+    emit_main(map,request,tr,r,aux,[&](double f){return w.main_clock.lookup(start+f*duration);});
   }
   Cache cache(map.c);
   Stats background;

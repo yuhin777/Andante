@@ -9,9 +9,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from sm120.model.frontend.prefill import CONTINUOUS_PROFILES
+from sm120.model.frontend.dma import cim_frame_ends
+from sm120.model.frontend.prefill import CONTINUOUS_PROFILES, GroupTrace
 from sm120.model.heap import trace_tiles
-from sm120.model.prefill import Board, Delivery, simulate
+from sm120.model.prefill import LENGTHS, Board, Delivery, simulate, tiles
 from sm120.model.replay import ENGINE, Study, aggregate, checked, key, read
 
 
@@ -55,6 +56,58 @@ class Replay(unittest.TestCase):
             self.assertEqual(output["mixed_cycles"], 0)
             self.assertEqual(output["scan_joint"], 0)
             self.assertEqual(output["main_joint"], 0)
+
+    def test_lite_lengths(self):
+        profile = CONTINUOUS_PROFILES["mistral"]
+        traces = [GroupTrace(0, (), (0,) * 8)] * 128
+        for length in (32768, 65536, 131072):
+            ends = cim_frame_ends(profile, length // 16, self.board.dram_cycles, self.board.credits)
+            _, counts = tiles(profile, length, [8 * 2048] * 128, self.board, ends, traces=traces)
+            records, grid = trace_tiles(profile, length, self.board, logical_heads=8)
+            self.assertEqual(grid.query_bytes, 8 * 32 * 72)
+            self.assertEqual(sum(tile[2] for tile in records), 128 * grid.query_bytes + counts["key_bytes"])
+        self.assertEqual(LENGTHS, (131072, 262144, 524288, 1048576))
+        for p, n in ((self.profile, 32768), (profile, 16384), (profile, 65536.0)):
+            with self.assertRaisesRegex(ValueError, "Unsupported prefill length"):
+                trace_tiles(p, n, self.board)
+            with self.assertRaisesRegex(ValueError, "Unsupported prefill length"):
+                tiles(p, n, [], self.board, (), traces=[])
+
+    def test_request_maps(self):
+        self.profile = CONTINUOUS_PROFILES["mistral"]
+        self.trace = trace_tiles(self.profile, 32768, self.board, logical_heads=8)
+        header = struct.pack("<8I", 0x31314D41, 1024, 2048, 1152, 1, 16, 32768, 1)
+        rows = [struct.pack("<2048I", *(1152 * (i + j * 2048) for i in range(2048)))
+                for j in range(8)]
+        self.mapping.write_bytes(header + rows[0] * 1024)
+        other = self.mapping.with_name("second.bin")
+        other.write_bytes(header + b"".join(rows) * 128)
+        broadcast = self.simulate(self.args, batch=2)
+        duplicate = self.simulate((*self.args, str(self.mapping)), batch=2)
+        for result in (broadcast, duplicate):
+            del result["seconds"]
+        self.assertEqual(broadcast, duplicate)
+        varied = self.simulate((*self.args, str(other)), batch=2)
+        self.assertNotEqual(varied["kv_fills"], broadcast["kv_fills"])
+        self.assertEqual(varied["kv_logical"], 1024 * 2048 * 1152)
+        self.assertAlmostEqual(varied["main_l2"], broadcast["main_l2"], delta=.01)
+
+    def test_reject_mismatched_maps(self):
+        with self.assertRaisesRegex(RuntimeError, "one map per request"):
+            self.simulate((*self.args, str(self.mapping)), batch=3)
+        other = self.mapping.with_name("second.bin")
+        data = bytearray(self.mapping.read_bytes())
+        struct.pack_into("<I", data, 20, 96)  # Different Main head count, identical traffic.
+        other.write_bytes(data)
+        with self.assertRaisesRegex(RuntimeError, "incompatible request maps"):
+            self.simulate((*self.args, str(other)), batch=2)
+        # Same visit count and total byte count with padding in different bins.
+        data = self.mapping.read_bytes()
+        pad = struct.pack("<I", 0xffffffff)
+        self.mapping.write_bytes(data[:32] + pad + data[36:])
+        other.write_bytes(data[:-4] + pad)
+        with self.assertRaisesRegex(RuntimeError, "incompatible request maps"):
+            self.simulate((*self.args, str(other)), batch=2)
 
     def test_reject_mismatched_inputs(self):
         flags = self.args

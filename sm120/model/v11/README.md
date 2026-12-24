@@ -41,7 +41,7 @@ cycles. Cache allocation occurs at the final ID of a 32 B sector.
 Each KV template is the mapped byte-offset stream of one request. Count
 all 32 B sectors touched by each load envelope. A 656 B visit touches
 672 B. A CSA visit has a 576 B part and a separate 8 B scale access.
-The CTAs advance through 32- or 64-ID chunks in waves. CSA interleaves
+The CTAs advance through 16-, 32- or 64-ID chunks in waves. CSA interleaves
 two CTAs per row. SGLang splits heads across distinct launches. Eight equal
 fractions of *grid time* receive their own exact KV byte counts, including
 the partial last wave. These counts set L2 offers. A separate calibrated
@@ -51,10 +51,10 @@ cyclic address ranges to approximate pollution.
 
 The 24 GiB stride between disjoint request arenas separates modeled tags.
 Only the pool-relative offsets come from the fixture. Allocation bases, cache
-slice hash and inter-warp ordering are assumptions. Batches use translations
-of request zero because the archive includes only hashes for the other
-candidate streams. Both the phase and the selected-set translation are
-deterministic. Changing the sample seed also changes the abstract set hash.
+slice hash and inter-warp ordering are assumptions. The historical sweep
+translates the first request's map because its archive retains only hashes
+for the other candidate streams. Per-request maps use the same disjoint
+arenas. Changing the sample seed also changes the abstract set hash.
 
 ## Which read reaches memory?
 
@@ -209,10 +209,10 @@ model error or a confidence bound.
 ### Engine API
 
 Build with `make -C sm120/model/v11`. The target driver invokes
-`sm120/model/v11/build/main` with one command and five inputs.
+`sm120/model/v11/build/main` with one of these argument lists.
 
 ```text
-prefill MAP READ WRITE WB COLD
+prefill MAP READ WRITE WB COLD [MAP1 ...]
 solo MAP READ WRITE WB COLD
 ```
 
@@ -223,6 +223,13 @@ leave the Main traffic field at zero for the engine to fill from the map.
 The engine rejects V9 exposure flags, mismatched scan lengths and
 incompatible geometry. Use the [driver](../replay.py) to verify the map
 digest because AX and Mistral share the same AM11 header geometry.
+
+Supply one AM11 file to broadcast it across the batch or append the
+remaining B−1 map paths in request order. All maps must agree on shape,
+context, visit count and rounded bytes in every time bin. Only the KV
+address stream varies. The scheduler still uses one isolated service
+duration and one set of auxiliary byte counts for all requests.
+
 `solo` reads a duration in cycles and runs only the 5080 isolated Main
 counter check. It uses the same trace and tag implementation.
 

@@ -36,11 +36,12 @@ struct Trace {
 
 constexpr int bins=8;
 struct MainTemplate {
+  std::array<u32,6> geometry{};
   std::array<u64,bins> bytes{};
   std::vector<Access> kv;
   u64 rounded=0,logical=0,ids=0,visits=0;
   u32 context = 0, window = 0, index_heads = 0;
-  // One CTA per SM by default. Consume a 32/64-ID tile on each resident
+  // One CTA per SM by default. Consume a 16/32/64-ID tile on each resident
   // CTA before advancing to its next tile. CTA arrivals within a wave are a
   // prior, not a measured warp schedule. SGLang passes are separate launches.
   MainTemplate(const Layout &map,const char *path,u32 lanes) {
@@ -51,18 +52,21 @@ struct MainTemplate {
     check(file && magic==0x31314d41 && rows==1024 && cols>=512 && cols<=2176 && passes>0 &&
           passes<=4 && (width==584 || width==1152 || width==528 || width==656) &&
           heads>0 && length && offset && lanes,"mapping header");
+    geometry = {rows, cols, width, passes, heads, length};
+    const bool lite = heads == 16;
+    check(!lite || (width == 1152 && cols == 2048 && passes == 1), "Lite mapping geometry");
     // The two 656-byte layouts share a header but have different Indexer
     // head counts. The study driver also verifies the file digest per case.
     context = length;
     window = width == 1152 && cols == 2176 ? 128 : 0;
-    index_heads = width == 656 ? 0 : (width == 528 || heads == 96 ? 32 : 64);
+    index_heads = width == 656 ? 0 : (lite || width == 528 || heads == 96 ? 32 : 64);
     check(context >= 1024 + window && context <= 1048576, "mapping context");
     std::vector<u32> data(rows*cols);
     file.read(reinterpret_cast<char*>(data.data()),data.size()*4);
     check(file && file.peek()==EOF,"mapping body");
     bool csa=width==584;
     ids = rows*(csa || width==528?512:2048)*4;
-    u32 chunk=width==1152?32:64;
+    u32 chunk = lite ? 16 : (width == 1152 ? 32 : 64);
     check(cols%chunk==0,"CTA width");
     u32 grid=rows*(csa?passes:1), waves=(grid+lanes-1)/lanes;
     auto span=[&](double time,u64 addr,u32 bytes){

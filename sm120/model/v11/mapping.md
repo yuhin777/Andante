@@ -4,9 +4,10 @@
 per-request KV addresses used by [trace.hpp](trace.hpp).
 The historical grid covers seven profiles, four power-of-two lengths from
 131072 to 1048576 and offsets 200000, 300000 and 400000. Every template
-is **request zero**. The finite-batch projection can place copies into
-disjoint address ranges. That reuses the pattern of the first request.
-Variation between requests 1–7 remains unmeasured by this template.
+in that sweep is **request zero**. The finite-batch projection can place
+copies into disjoint address ranges. The [engine](README.md#engine-api)
+also accepts independent maps for cached prefill. These maps preserve
+request order and the same disjoint arena placement.
 
 ## Reproduction
 
@@ -74,6 +75,12 @@ hashing, CTA admission and instruction issue times remain unknown.
 | ernie | 2176 | 1152 | 64 | 4 | One Triton grid with query on x, head tile on y, 32 IDs per tile |
 | kimi | 2048 | 1152 | 96 | 3 | Three sequential SGLang calls of 32 heads, 32 IDs per tile |
 | dots_bf | 2048 | 1152 | 128 | 4 | Four sequential SGLang calls of 32 heads, 32 IDs per tile |
+| Lite-DSA | 2048 | 1152 | 16 | 1 | One Triton grid, 16 IDs per tile |
+
+Lite-DSA uses a separate collector and identity slots. Its eight logical
+Indexer heads occupy the same 32-head scan as the continuous Mistral
+profile. Its Main kernel uses the 16-head geometry above. The 32K and 64K
+lengths are available for this scan without extending the historical sweep.
 
 For row `r` beginning at zero, the visible length is
 `v = length - 1024 + r + 1`. The source IDs are signed 32-bit,
