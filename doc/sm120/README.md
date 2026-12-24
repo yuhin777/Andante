@@ -5,7 +5,9 @@
 The diagram below describes the watermark selector used by the frozen
 experiments. [V10](../../sm120/model/heap.md) replaces candidate partitioning
 with eight heaps and a shared update pipeline. Its grid accounts for clear,
-ordering and each ID export separately. See [model selection](../../sm120/model/README.md#choose-a-model)
+ordering and each ID export separately. [V11 Ports](../../sm120/model/v11/README.md)
+keeps that selector and replays the shared L2 and DRAM service on the
+same timeline. See [model selection](../../sm120/model/README.md#choose-a-model)
 before comparing schedules.
 
 ```mermaid

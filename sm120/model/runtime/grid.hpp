@@ -156,7 +156,11 @@ struct GridService {
     return {cap / di, cap / dm};
   }
 
-  Step step(const Load& load, double to_ack) {
+  using Grant = std::pair<double, double>;
+  using JointLimit = Grant (*)(Grant, double, double, double, double);
+
+  Step step(const Load& load, double to_ack, double main_budget = INFINITY,
+            JointLimit limit = nullptr) {
     require(!load.preparing && writing + load.active <= load.sms);
     const double w = 2. * writing;
     require(pending >= 0 && loading >= 0 && pending + loading <= load.active);
@@ -170,16 +174,23 @@ struct GridService {
     const double solo = 1 / std::max({1., x / (load.l2 - w), y / (load.dram - w)});
     // Interference-induced reads count as joint delay, even on a persistent tail.
     const double alone = 1 / std::max({1., a / load.l2, base / load.dram});
-    const auto [f, g] = private_ports ? std::make_pair(solo, alone) :
-        grants(x / (load.l2 - w), y / (load.dram - w), a / (load.l2 - w), b / (load.dram - w),
-               priority, per_source ? load.active - pending : 0, load.sms);
+    const double ix = x / (load.l2 - w), iy = y / (load.dram - w);
+    const double ax = a / (load.l2 - w), ay = b / (load.dram - w);
+    const auto hard = private_ports ? std::make_pair(solo, alone) :
+        grants(ix, iy, ax, ay, priority, per_source ? load.active - pending : 0, load.sms);
+    // The optional policy only tightens a shared, simultaneous grant. Apply
+    // it before computing event times, bandwidth use and both work clocks.
+    const auto [f, g] = limit && overlap && !private_ports ?
+        limit(hard, ix, iy, ax, ay) : hard;
+    require(f <= hard.first && g <= hard.second);
     require(f >= 0 && g >= 0 && f <= 1 && g <= 1);
     scan_scale = f ? 1 / f : INFINITY;
     main_scale = g ? 1 / g : INFINITY;
     const double next = writers.empty() ? INFINITY : writers.top().due;
     const double issued = launches.empty() ? INFINITY : launches.top().due;
     const double dt = std::min({to_ack, next - now, issued - now,
-                               scan.remaining(scan_scale), main.remaining(main_scale)});
+                               scan.remaining(scan_scale), main.remaining(main_scale),
+                               main_budget * main_scale});
     require(std::isfinite(dt) && dt >= 0);
     // M0 has two independent copies of each link. Report the busier copy.
     const double l = (private_ports ? std::max(w + x * f, a * g) : w + x * f + a * g) / load.l2;

@@ -8,14 +8,53 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Direct fill and completion](frontend/dma.py) | Model sector delivery and slot reuse. Check writer retirement, visibility, cancellation and failure. |
 | [Request service](prefill.py) | Charge tile bodies and retirement, compute traffic and compare the three-stage native estimate and simulated rate with measured throughput. |
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
+| [B=8 replay](replay.py) | Bind archived inputs to one of three memory models and pair each schedule with its Native baseline. |
+| [V11](v11/README.md) | Build sector requests, replay shared L2 tags, feed DRAM offers back into both clocks and optionally bound joint progress. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
 ## Choose a model
 
-For new shared-heap runs, use [V10 request scheduling](heap.md#request-scheduling).
-The tile generator returns both the records and the grid needed by the
-runtime. Pass them together to both schedules. Record the selector, traffic
-assumptions and input source with each run.
+Use **V11 Ports** for the updated shared-cache estimate. The default
+remains **V10** for compatibility. All three modes use the same shared
+heap, prepared request boundary, nominal 170-SM board and native floor.
+Only the memory service changes. L2 is shared by the clients across the
+GPU. This model does not simulate CUDA block-local shared memory.
+
+| Option | Traffic | Contention |
+| --- | --- | --- |
+| `v10` (default) | Historical K external fraction near one half, cold Q and measured Main proxy bytes | Reserve ID exports and share the remaining L2 and DRAM rates by source |
+| `v11-base` | Issue Q, K, ID, mapped KV and workspace requests on one timeline, replay sector tags and pending fills | Same hard link budgets, recomputed at each phase and event |
+| `v11-ports` (recommended V11) | Same replay with the resulting changes to issue time and reuse | Additionally cap simultaneous progress using the frozen 0.5 collision cost |
+
+From the repository root, use Python 3.10+, Make and C++17. Set `ARCHIVE`
+to the local `experiments/level2-sm120` containing the original results.
+The examples use a new output directory for each run.
+
+```sh
+make -C sm120/model/v11 -j2 test
+ARCHIVE="$PWD/experiments/level2-sm120"
+OUT=$(mktemp -d)
+for model in v10 v11-base v11-ports; do
+  python3 -B -m sm120.model.replay --archive "$ARCHIVE" --model "$model" \
+    --workers 4 --out "$OUT/$model"
+done
+```
+
+This runs the paper's 84 prepared asynchronous B=8 configurations per
+mode. To select one, add `--profile csa --length 131072 --offset 200000`.
+Add `--schedule serial` for the serialized Andante control. Every output
+contains raw request timestamps and a `cases.csv`. The Native comparator
+uses one request at a time. Compute speedup within each offset, take the
+median of three offsets and then the geometric mean of 28 shapes.
+
+See the [model equations and validation](v11/README.md), [input maps](v11/mapping.md)
+and [offline regression commands](v11/README.md#regression-and-provenance).
+The 5080 supplies traffic evidence and the 5090 supplies timing evidence.
+The dedicated units and their end-to-end speedups are simulated. The
+matched high-pressure test still underpredicts Attention slowdown.
+A 15% stress case is a sensitivity assumption.
+
+### Earlier protocols
 
 | Protocol | Use |
 | --- | --- |
@@ -27,7 +66,7 @@ assumptions and input source with each run.
 Historical drivers retain their original protocols. Changing the selector
 requires new timing records for both Andante arms.
 
-## Experimental shared heap
+## Shared heap
 
 The [opt-in heap model](heap.md) includes packed score evaluation, timed
 selection, single-buffer ordering and V10 request scheduling. Its entry

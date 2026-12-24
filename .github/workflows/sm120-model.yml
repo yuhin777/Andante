@@ -1,0 +1,37 @@
+name: SM120 model
+
+on:
+  pull_request:
+    paths:
+      - 'sm120/model/**'
+      - 'sm120/test/**'
+      - '.github/workflows/sm120-model.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'sm120/model/**'
+      - 'sm120/test/**'
+      - '.github/workflows/sm120-model.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test both C++17 engines
+        run: |
+          make -C sm120/model/runtime -j2 test
+          make -C sm120/model/v11 -j2 test
+      - name: Test the frontend, shared heap and synthetic V11 replay
+        run: |
+          python3 -m venv "$RUNNER_TEMP/model"
+          source "$RUNNER_TEMP/model/bin/activate"
+          python -m pip install 'numpy>=1.26,<3'
+          python -B -m unittest discover -s sm120/test -t .
+          python -B -m unittest discover -s sm120/model/tests
