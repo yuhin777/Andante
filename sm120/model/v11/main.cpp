@@ -16,8 +16,9 @@ static int execute(int argc, char **argv) {
   std::cout << std::setprecision(16);
   const auto start = std::chrono::steady_clock::now();
   const std::string cmd = argc > 1 ? argv[1] : "";
-  check(argc == 7 && (cmd == "prefill" || cmd == "solo"),
-        "prefill|solo MAP READ WRITE WB COLD");
+  const int map_count = argc - 6;
+  check((cmd == "prefill" && map_count >= 1 && map_count <= 16) || (cmd == "solo" && map_count == 1),
+        "prefill MAP READ WRITE WB COLD [MAP1 ...] or solo MAP READ WRITE WB COLD");
   // The isolated 5080 counter check and the target projection share the
   // same trace model. Only their physical geometry and sampling differ.
   const bool solo = cmd == "solo";
@@ -30,7 +31,10 @@ static int execute(int argc, char **argv) {
         aux.external >= 0 && aux.read < 4*(1ull<<30) && aux.write < 4*(1ull<<30),
         "invalid auxiliary traffic");
   Layout layout(c);
-  MainTemplate m(layout, argv[2], solo ? 84 : 170);
+  std::vector<MainTemplate> maps;
+  maps.reserve(map_count);
+  maps.emplace_back(layout, argv[2], solo ? 84 : 170);
+  const auto &m = maps.front();
   Stats kv;
   if (solo) {
     // Only the timing of arrivals at the pending table uses this duration.
@@ -52,6 +56,14 @@ static int execute(int argc, char **argv) {
     int sms=0,batch=0;
     check(pf::read_version(header)==10 && bool(header>>sms>>batch) && sms==170 &&
           batch>=1 && batch<=16,"heap scheduler shape");
+    check(map_count == 1 || map_count == batch, "expected one map or one map per request");
+    for (int i = 7; i < argc; ++i) {
+      maps.emplace_back(layout, argv[i], 170);
+      const auto &other = maps.back();
+      // The grid service uses a single set of per-bin offers for the batch.
+      check(other.geometry == m.geometry && other.visits == m.visits && other.bytes == m.bytes,
+            "incompatible request maps");
+    }
     Feedback feedback(batch);
     Result stats;
     double last=0;
@@ -89,7 +101,7 @@ static int execute(int argc, char **argv) {
       }
       last=w.now;
       Feedback next(batch);
-      stats=replay(w,layout,m,aux,next);
+      stats=replay(w,layout,maps,aux,next);
       feedback=std::move(next);
     }
   }

@@ -15,6 +15,15 @@ ROWS = 1024
 LENGTHS = (131072, 262144, 524288, MAX_PREFIX)
 
 
+def check_length(profile: Profile, length: int) -> None:
+    """Lite reuses the continuous H32 scan at two lengths outside the historical sweep."""
+    lengths = LENGTHS
+    if profile.continuous and profile.name == "mistral":
+        lengths = (32768, 65536, *lengths)
+    if type(length) is not int or length not in lengths:
+        raise ValueError(f"Unsupported prefill length {length!r}")
+
+
 def compare_throughput(*, prepare_us: float, index_us: float, consumer_us: float,
                        native_rows_s: float, estimated_us: float) -> dict[str, float]:
     """Compare one simulated request with the measured native completion rate.
@@ -72,8 +81,7 @@ def tiles(profile: Profile, length: int, visits: list[int], board: Board,
           split_ii: int | None = 1) -> tuple[list[tuple], dict]:
     """Charge each tile through writer retirement. The scheduler joins the request once."""
     r = profile.rows
-    if type(length) is not int or length not in LENGTHS:
-        raise ValueError(f"Unsupported prefill length {length!r}")
+    check_length(profile, length)
     if len(visits) != ROWS // r or len(traces) != len(visits):
         raise ValueError("Expected one visit count and group trace for every tile")
     if board.credits != 136:

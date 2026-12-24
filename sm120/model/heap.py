@@ -13,7 +13,7 @@ from .frontend.heap import ROWS, Config, IssueQueue, Publication, SharedHeap, pu
 from .frontend.heap_dma import Service, Supply, fixed, irregular
 from .frontend.mxfp4 import score
 from .frontend.prefill import MAX_PREFIX, Profile, _rank, visible
-from .prefill import LENGTHS, ROWS as REQUEST_ROWS, Board, Grid, preload
+from .prefill import ROWS as REQUEST_ROWS, Board, Grid, check_length, preload
 
 
 @dataclass(frozen=True)
@@ -172,7 +172,8 @@ def estimate(config: Config, bounds: Sequence[int], board: Board) -> Timing:
 def trace_tiles(profile: Profile, length: int, board: Board, *,
                 logical_heads: int | None = None) -> tuple[list[tuple], Grid]:
     """Build heap inputs. Trace replay supplies Main traffic at setup."""
-    if type(length) is not int or length not in LENGTHS or not profile.continuous:
+    check_length(profile, length)
+    if not profile.continuous:
         raise ValueError("Expected a continuous prepared request")
     config = Config(profile.heads if logical_heads is None else logical_heads, profile.k)
     if 2 * config.period != profile.heads:
