@@ -7,10 +7,11 @@ module tb_select (
   output logic clearing_o, word_valid_o, word_last_o,
   output logic [31:0] word_o,
   input  logic word_ready_i,
-  output logic pop, pop_row, accepted, order_start, order_row,
+  output logic available, pop, pop_row, accepted, order_start, order_row,
   output logic [18:0] pop_id
 );
   openbpu4_stream_select dut (.*);
+  assign available = dut.available;
   assign pop = dut.pop;
   assign accepted = dut.accepted;
   assign pop_row = dut.head_q[51];

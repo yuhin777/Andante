@@ -16,13 +16,31 @@
 
 using Record = std::pair<uint32_t, unsigned>;
 using Heap = std::priority_queue<Record, std::vector<Record>, std::greater<Record>>;
-enum class Pattern { Ties, Increasing, Decreasing, Mixed, QueuedReject };
-enum class Abort { None, Clearing, Queued, Update, Commit, Count, Scatter, Handoff, Send };
+enum class Pattern { Ties, Increasing, Decreasing, Mixed, QueuedReject, RootPair, RootReject, ChildPair };
+enum class Abort { None, Clearing, Queued, Update, Commit, Settle, Reuse, Count, Scatter, Handoff, Send };
 
 struct Dispatch {
-    unsigned edge, row, id;
+    unsigned edge, row, id, clocks;
     bool accepted;
 };
+
+// Predict service from the path in the cleared, fixed-size tree. The STL
+// queue independently decides admission, including while the tree fills.
+unsigned sift(std::vector<Record> &slots, Record item) {
+    unsigned hole = 0, clocks = 1;
+    for (unsigned child = 1; child < slots.size(); child = 2 * hole) {
+        clocks += 2;
+        if (child != 1 && slots[child + 1] < slots[child]) ++child;
+        if (item <= slots[child]) {
+            slots[hole] = item;
+            return clocks;
+        }
+        slots[hole] = slots[child];
+        hole = child;
+    }
+    slots[hole] = item;
+    return clocks + 1;
+}
 
 struct Test {
     Vtb_select dut;
@@ -43,10 +61,20 @@ struct Test {
         ++edge;
     }
 
-    uint32_t rank(Pattern p, unsigned id) {
+    uint32_t rank(Pattern p, unsigned id, unsigned k) {
         if (p == Pattern::Ties) return 0x80000000u;
         if (p == Pattern::Increasing) return 0x00800000u + id;
         if (p == Pattern::Decreasing) return 0xff7fffffu - id;
+        if (p == Pattern::RootPair || p == Pattern::RootReject || p == Pattern::ChildPair) {
+            // The smallest three scores after fill are base + {0,4,8}.
+            // Reject until the last pair so the drain exposes both updates.
+            constexpr uint32_t base = 0x80000000u;
+            if (id < k) return base + 4 * id;
+            if (id < k + 14) return base - 2;
+            if (p == Pattern::ChildPair) return base + 5 + (id & 1);
+            if (p == Pattern::RootReject) return base + 2 - (id & 1);
+            return base + 1 + (id & 1);
+        }
         // Exercise both parities of rank bit 0 and repeated ranks.
         static constexpr uint32_t bins[] = {
             0x00800000u, 0x7ffffffeu, 0x80000000u, 0x80000001u,
@@ -62,7 +90,7 @@ struct Test {
         const unsigned clear_end = k / 2;
         const unsigned first = clear_end + 1 + tile % 2;
         const unsigned levels = k == 512 ? 9 : 11;
-        const unsigned service = 2 * levels + 2;
+        const unsigned max_service = 2 * levels + 2;
         const bool stress = pattern == Pattern::QueuedReject;
         const unsigned slots = 16 * ((std::max(a, b) + 15) / 16);
         const unsigned singleton = first + k * spacing;
@@ -71,10 +99,12 @@ struct Test {
             (slots ? first + (slots - 1) * spacing + 1 : 0) + tail;
         const std::array<unsigned, 2> limit{a, b};
         std::array<Heap, 2> heap;
+        std::vector<std::vector<Record>> tree(rows, std::vector<Record>(k));
         std::array<std::vector<Record>, 2> records;
         std::deque<Dispatch> queue;
         std::vector<unsigned> expected;
         unsigned next_pop = clear_end + 1, last_write = clear_end, last_pop = 0;
+        unsigned ready = clear_end + 1;
         unsigned offer = first, slot = 0, odd = 0;
         unsigned order = UINT32_MAX, send = UINT32_MAX, output_row = 0, word = 0;
         bool holding = false, last_sent = false;
@@ -92,7 +122,7 @@ struct Test {
                 // an adjacent pair followed by a winning tie.
                 const bool loser = stress && row && token == k;
                 const uint32_t value = stress ? (loser ? 0x7ffffffeu : 0x80000000u)
-                                              : rank(pattern, token);
+                                              : rank(pattern, token, k);
                 dut.rank_row_i = row;
                 dut.rank_id_i = token;
                 dut.rank_i = value;
@@ -101,19 +131,24 @@ struct Test {
                 const Record record{value, token};
                 records[row].push_back(record);
                 const bool accept = heap[row].size() < k || record > heap[row].top();
+                check(accept == (record > tree[row][0]), "tree and priority queue admission");
+                const unsigned clocks = accept ? sift(tree[row], record) : 1;
                 if (accept) {
                     if (heap[row].size() == k) heap[row].pop();
                     heap[row].push(record);
-                    last_write = pop + service - 1;
+                    last_write = pop + clocks - 1;
                 } else ++rejects;
-                next_pop = pop + (accept ? service : 1);
+                next_pop = pop + clocks;
+                check(clocks <= max_service, "worst-case service bound");
+                if (pattern == Pattern::Ties || pattern == Pattern::Increasing)
+                    check(clocks == max_service, "continuous full descent");
                 if (stress && row && token >= k) {
-                    check(accept != loser && pop == singleton + 2 + service + token - k,
+                    check(accept != loser && pop == singleton + 2 + max_service + token - k,
                           "delayed reject and queued successor");
                     if (!loser) check(queue.size() == 1, "successor actually queued");
                 }
                 last_pop = pop;
-                queue.push_back({pop, row, token, accept});
+                queue.push_back({pop, row, token, clocks, accept});
                 ++pushes;
             }
             if (edge == offer) {
@@ -127,6 +162,9 @@ struct Test {
             if (dut.finish_i) {
                 check(records[0].size() == a && records[1].size() == b, "masked scorer slots");
                 order = std::max({finish, last_write, last_pop}) + 2;
+                if (pattern == Pattern::RootPair) check(order == finish + 8, "two root updates");
+                if (pattern == Pattern::RootReject) check(order == finish + 6, "new root rejects");
+                if (pattern == Pattern::ChildPair) check(order == finish + 12, "two slot 1 updates");
             }
             const bool end_row = word + 1 == k;
             const bool final = output_row + 1 == rows && end_row;
@@ -135,10 +173,12 @@ struct Test {
             dut.eval();
 
             check(bool(dut.clearing_o) == (edge && edge <= clear_end), "parallel clear");
+            check(bool(dut.available) == (edge >= ready), "first legal reuse edge");
             const bool pop = !queue.empty() && queue.front().edge == edge;
             check(bool(dut.pop) == pop, "iterative service and FIFO latency");
             check(bool(dut.accepted) == (pop && queue.front().accepted), "admission");
             if (pop) {
+                ready = edge + queue.front().clocks;
                 check(dut.pop_id == queue.front().id && dut.pop_row == queue.front().row,
                       "score FIFO ordering");
                 if (!dut.accepted && queue.size() == 2) {
@@ -167,13 +207,18 @@ struct Test {
             const bool cancel = (abort == Abort::Clearing && edge == 29) ||
                                 (abort == Abort::Queued && edge == first + 1) ||
                                 (abort == Abort::Update && edge == first + 7) ||
-                                (abort == Abort::Commit && edge == first + 2 + service - 1) ||
+                                (abort == Abort::Commit && edge == first + 2 + max_service - 1) ||
+                                (abort == Abort::Settle && edge == finish + 3) ||
+                                (abort == Abort::Reuse && edge == finish + 4) ||
                                 (abort == Abort::Count && edge == order + k && order != UINT32_MAX) ||
                                 (abort == Abort::Scatter && edge == order + k + 39 && order != UINT32_MAX) ||
                                 (abort == Abort::Handoff && output_row == 1 && edge + 1 == order) ||
                                 (abort == Abort::Send && edge == send && final);
             if (cancel) {
+                if (abort == Abort::Reuse) check(dut.accepted, "queued winner ready before cancel");
                 dut.clear_i = 1;
+                dut.eval();
+                check(!dut.pop && !dut.accepted, "cancel suppresses dispatch");
                 rise();
                 dut.clear_i = 0;
                 return;
@@ -227,6 +272,11 @@ int main(int argc, char **argv) {
         test.run(k, 2, 2 * k, 2 * k, Pattern::Increasing, 64, 0);
         test.run(k, 2, 2 * k, 2 * k, Pattern::Decreasing, 64, 0);
         test.run(k, 2, k + 1, k + 2, Pattern::QueuedReject, 64, 0);
+        // Cancel on the first root write of the last pair and on its next pop.
+        for (auto when : {Abort::Settle, Abort::Reuse})
+            test.run(k, 2, 0, k + 16, Pattern::RootPair, 64, 0, when);
+        for (auto p : {Pattern::RootPair, Pattern::RootReject, Pattern::ChildPair})
+            test.run(k, 2, 0, k + 16, p, 64, 0);
         test.run(k, 2, 40001, 39999, Pattern::Mixed, 64, 64);
         test.run(k, 1, k == 512 ? 131072 : 524288, 0, Pattern::Ties, 64, 0);
     }

@@ -98,14 +98,19 @@ Slot 0 is reserved. Slot 1 is the root's only child. For a nonroot slot
 
 A pop at `t` compares the candidate with the root. A rejection frees
 the unit at `t+1`. An acceptance reads word zero at `t+1` and writes
-the smaller of the candidate and slot 1 to the root at `t+2`. If the
-candidate was smaller, the update is complete. Otherwise slot
-1 becomes the hole. Each remaining level reads both children on an odd
-step and writes the smaller of the candidate and the minimum child to
-the hole on the next even step. Promoting a child moves the hole down.
-Once the candidate settles, subsequent accesses are disabled.
+the smaller of the candidate and slot 1 to the root at `t+2`. When the
+candidate settles there, the next pop can compare against the new root
+at `t+3`. Otherwise slot 1 becomes the hole. Each remaining level reads
+both children on an odd step and fills the hole on the next even step.
+Promote the smaller child only if it is strictly below the candidate.
+Equal children choose the left slot, including during initial fill.
 
-| K | Final reserved write | Next pop | Last write for a pair offered at p and p+1 |
+The heap is free one edge after the settling write. At internal depth
+`d` (root depth zero), the next pop can occur at `t+2d+3`. A leaf
+needs just a write after the last promotion. The following bounds
+assume full descent for each candidate.
+
+| K | Leaf write | Next pop | Last write for a pair offered at p and p+1 |
 | --- | --- | --- | --- |
 | 512 | `t+19` | `t+20` | `p+41` |
 | 2048 | `t+23` | `t+24` | `p+49` |
@@ -119,7 +124,9 @@ producer would require a new service bound.
 ### Ordered publication
 
 The first order command follows the latest of clear completion, scan
-finish, final pop and final reserved write by two clocks. During row
+finish, final pop and final heap write by two clocks. If the final
+pair settles at the root and the scan finishes at `p+1`, the pops
+occur at `p+2` and `p+5`, and ordering starts at `p+9`. During row
 zero's count scan, [the publisher](../../openbpu4/rtl/streaming/openbpu4_order.sv)
 packs **both** banks before any scattering starts. The register root
 substitutes for slot 0. Each pair of records becomes two 20-bit

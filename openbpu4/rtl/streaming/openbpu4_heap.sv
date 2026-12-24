@@ -16,16 +16,16 @@ module openbpu4_heap (
 );
   logic [9:0] clear_addr_q;
   logic [4:0] step_q;
-  logic owner_q, moving_q;
+  logic owner_q;
   logic [10:0] hole_q;
   logic [50:0] item_q;
 
   // Accept at t. Odd steps read a pair, even steps fill the parent
-  // hole. The last odd step commits the carried item to a leaf. Keep
-  // the reservation if it settled early, suppressing unused accesses.
+  // hole. A settling write frees the unit on the next edge. Only a
+  // full descent needs the last odd step to write a leaf.
   wire busy = step_q != 0;
   wire leaf = step_q == (k2048_i ? 5'd23 : 5'd19);
-  wire visit = busy && moving_q && !leaf;
+  wire visit = busy && !leaf;
   wire unary = step_q == 5'd2;
   wire [50:0] left = data_o[owner_q][50:0];
   wire [50:0] right = data_o[owner_q][101:51];
@@ -49,13 +49,11 @@ module openbpu4_heap (
       owner_q <= row_i;
       item_q <= item_i;
       hole_q <= '0;
-      moving_q <= 1'b1;
       step_q <= 5'd1;
     end else if (busy) begin
-      step_q <= leaf ? '0 : step_q + 5'd1;
-      if (moving_q && !step_q[0]) begin
+      step_q <= leaf || (!step_q[0] && !descend) ? '0 : step_q + 5'd1;
+      if (!step_q[0]) begin
         if (unary) roots_o[owner_q] <= fill;
-        moving_q <= descend;
         hole_q <= {hole_q[9:0],side};
       end
     end
@@ -79,7 +77,7 @@ module openbpu4_heap (
       end else if (busy && owner_q == 1'(b)) begin
         read = visit && step_q[0];
         write = '0;
-        if (moving_q && !unary && (!step_q[0] || leaf))
+        if (!unary && (!step_q[0] || leaf))
           write = hole_q[0] ? 2'b10 : 2'b01;
         addr = read ? hole_q[9:0] : hole_q[10:1];
         data = fill;
@@ -98,7 +96,7 @@ module openbpu4_heap (
   always_ff @(posedge clk) if (!reset_i && !start_i) begin
     if (accepted_o) assert (item_i != '0);
     if (visit && step_q[0]) assert (hole_q < (k2048_i ? 11'd1024 : 11'd256));
-    if (leaf && moving_q) assert (hole_q >= (k2048_i ? 11'd1024 : 11'd256));
+    if (leaf) assert (hole_q >= (k2048_i ? 11'd1024 : 11'd256));
     if (|read_i || |write_i) assert (!busy && !clearing_o && !valid_i);
     for (int b = 0; b < 2; b++) assert (!(read_i[b] && |write_i[b]));
   end

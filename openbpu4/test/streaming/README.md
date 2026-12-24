@@ -13,8 +13,10 @@ openbpu4/test/folded/system/run.sh
 
 The first command also accepts individual test names.
 
-* `select` checks FIFO order, pop edges and heap admission against an STL
-  priority queue, then every published word against a separate full sort.
+* `select` checks the first legal reuse edge with a fixed-size tree,
+  admission with an STL priority queue and publication with a full sort.
+  The last pair exercises consecutive root updates, rejection against
+  the new root and consecutive writes to slot 1 in the same row.
   It drives adjacent ranks for one row every 64 or 128 clocks, alternating
   rows and preserving masked slots through the last group. It covers both
   budgets, continuous replacement, maximum IDs, ties, empty and omitted rows,
@@ -32,26 +34,28 @@ The first command also accepts individual test names.
   last response on both sides of the chaining and restart boundaries.
   Other cases cover masks, K64 saturation, an older fault during new issue,
   invalid scales, a cancelled chain and a delayed oldest B. Dense tiles
-  force all K2048 replacements on ties and K512 rejections immediately
-  followed by winning ties.
+  force all K2048 replacements on ties, K512 rejections immediately
+  followed by winning ties and root-only updates through the final rank.
 
 [model.py](model.py) generates an input and expected event stream before
 RTL runs. [engine.cpp](engine.cpp) expands those events and compares
 timing and payloads at each rising edge. The [two-row schedule](../../../doc/openbpu4/streaming.md)
 determines supply and score issue. Unmodified V10 `score` and `_rank`
 provide the arithmetic reference. A local Python min-heap selects by
-unsigned rank, then larger logical ID. The independent V10 eight-row
+unsigned rank, then larger logical ID. It models the unary root and
+empty slots to predict the final insertion depth. The V10 eight-row
 `replay` must agree on both the acceptance count and ordered IDs.
 
 With descriptor acceptance at zero, clear occupies edges 1 through K/2.
 An offer at `p` can pop from `p+2` onward. A rejection at `t` frees the
-heap at `t+1`. An acceptance reserves it until `t+20` for K512 or `t+24`
-for K2048, even for a short sift. At K2048 a fully accepted pair at
+heap at `t+1`. A root or slot 1 insertion frees it at `t+3` or `t+5`
+respectively. Full descent frees it at `t+20` for K512 or `t+24` for
+K2048. At K2048 a pair of full-depth replacements offered at
 `p,p+1` pops at `p+2,p+26` and can write through `p+49`, before the
 earliest next pair at `p+64`.
 
 Ordering starts two edges after the latest of clear, scan finish, last
-pop and final reserved write. Row zero packs both banks as it counts.
+pop and final heap write. Row zero packs both banks as it counts.
 Row one counts its preserved entries after row zero transfers. For
 `n = min(K, live)`, the first word appears `3K + 6n + 131` clocks after
 the row command, or `K + 3` for an empty row. Each transfer precedes

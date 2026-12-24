@@ -5,7 +5,6 @@ supplies arithmetic and ranks and independently checks the selected IDs.
 """
 
 from collections import deque
-from heapq import heappush, heapreplace
 from random import Random
 from struct import pack, unpack
 
@@ -57,11 +56,11 @@ class Selector:
     def __init__(self, k, rows):
         self.k = k
         self.clear_end = k // 2
-        self.service = 2 * (k.bit_length() - 1) + 2
         self.next_pop = self.clear_end + 1
         self.pending = deque()
         self.accepted = 0
-        self.heaps = [[] for _ in range(rows)]
+        # Keep the physical shape even while filling. Empty children tie left.
+        self.heaps = [[(0, 0)] * k for _ in range(rows)]
 
     def offer(self, edge, row, token, rank):
         # A pop still holds its FIFO slot on that edge. Loading a queued
@@ -73,21 +72,29 @@ class Selector:
         self.pending.append(pop)
         winners = self.heaps[row]
         item = rank, token
-        if len(winners) < self.k:
-            heappush(winners, item)
-        elif item > winners[0]:
-            heapreplace(winners, item)
-        else:
+        if item <= winners[0]:
             self.next_pop = pop + 1
             return pop, False
         self.accepted += 1
-        self.next_pop = pop + self.service
+        hole = 0
+        while hole < self.k // 2:
+            child = 2 * hole
+            if hole == 0 or winners[child + 1] < winners[child]:
+                child += 1
+            if item <= winners[child]:
+                break
+            winners[hole] = winners[child]
+            hole = child
+        winners[hole] = item
+        # Each promotion takes two edges. Internal holes need a final
+        # read/compare pair, whereas a leaf needs just its write.
+        self.next_pop = pop + 2 * hole.bit_length() + (3 if hole < self.k // 2 else 2)
         return pop, True
 
     def close(self, finish):
         # next_pop - 1 is the clear end, last write or last rejected pop.
         order = max(finish, self.next_pop - 1) + 2
-        ids = tuple(tuple(sorted(i for _, i in heap)) + (-1,) * (self.k - len(heap))
+        ids = tuple(tuple(sorted(i for rank, i in heap if rank)) + (-1,) * heap.count((0, 0))
                     for heap in self.heaps)
         return order, ids
 
@@ -104,13 +111,17 @@ def tile(heads, k, bounds, mode="random", gap=None):
     keys = [vector() if i < max(bounds) else bytes([255]) * 68 for i in range(groups * 16)]
     if mode == "ties":
         weights = [[-0.0] * heads for _ in bounds]
-    if mode == "reject":
-        # Seed both rows with positive scores. Then each even ID loses
-        # and the next odd ID wins its tie on the next pop edge.
+    if mode in ("reject", "root"):
         unit = b"\x02" + ZERO[1:]
         q = [[unit] + [ZERO] * (heads - 1) for _ in bounds]
         weights = [[1.0] + [0.0] * (heads - 1) for _ in bounds]
-        keys = [unit if i < k or i % 2 else ZERO for i in range(len(keys))]
+        if mode == "reject":
+            # Each even ID after fill loses, then the odd ID wins its tie.
+            keys = [unit if i < k or i % 2 else ZERO for i in range(len(keys))]
+        else:
+            # Keep one zero score below all positive children. Every new
+            # zero wins on ID and must settle at the root, even at finish.
+            keys = [unit if 0 < i < k else ZERO for i in range(len(keys))]
     if mode in ("carry", "high", "fault"):
         # Negative finite overflow on K64 low, then +2**128 in K64 high.
         # A separate positive high overflow must saturate before weighting.
@@ -203,10 +214,14 @@ def schedule(config, bounds, q, weights, keys, rng, mode="random", gap=None, ref
                 pop, accepted = heap.offer(edge, row, token, rank)
                 if mode == "reject" and token >= k:
                     assert accepted == bool(odd) and pop == edge + 2
+                if mode == "root" and token >= k:
+                    assert accepted and pop == edge + 2 + 2 * odd and heap.next_pop == pop + 3
                 print("rank", edge, row, token, rank, pop, int(accepted))
     assert mode not in ("bad", "tail", "fault", "cancel")
     finish = starts[-1] + period + 55 if groups else 0
     order, ids = heap.close(finish)
+    if mode == "root":
+        assert order == finish + 8
     # Replaying the same scores at the eight-row cadence must preserve
     # the selected IDs even though absolute times differ.
     board = Board(1, 1, 1, 1, 136, 1, 8, 1, 1)
@@ -252,6 +267,7 @@ if __name__ == "__main__":
         tile(32, 512, (0, 41), gap=gap)
     tile(64, 512, (589, 521))
     tile(8, 512, (528, 528), "reject")
+    tile(8, 512, (528, 528), "root")
     tile(8, 2048, (2064, 2064), "ties")
     tile(16, 512, (517, 496), "ties")
     tile(8, 2048, (2051, 35))

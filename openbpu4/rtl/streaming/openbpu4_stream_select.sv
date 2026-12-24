@@ -17,7 +17,7 @@ module openbpu4_stream_select (
 
   // The densest scorer offers a pair at p,p+1 every 64 clocks. At K2048
   // the two worst-case pops are p+2,p+26 with the final write at p+49.
-  // Masked ranks, rejected updates and supply gaps only increase slack.
+  // Short sifts, masks, rejections and supply gaps only increase slack.
   logic queued_q, present_q;
   logic [51:0] buffer_q, head_q;
   logic available, unused_accepted, row_last;
