@@ -189,9 +189,9 @@ def _fixture(archive, profile, length, offset, ref):
 
 
 def build(archive: Path, profile: str, length: int, offset: int) -> bytes:
-    """Return one verified template. The archive root ends in Andante/experiments."""
+    """Return one verified template. Pass the top-level archive directory."""
     key = profile, length, offset
-    _check(key in GRID, f"Unknown V10 case {key}")
+    _check(key in GRID, f"Unknown projection case {key}")
     ref = _table(archive / COUNTERS, COUNTERS_SHA)[key]
     data = _fixture(archive, *key, ref)
     # Verify the serialized offsets against archived set cardinalities.
@@ -245,7 +245,7 @@ def export(archive, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, required=True, help="Main checkout experiments/")
+    parser.add_argument("--archive", type=Path, required=True, help="Main checkout archive directory")
     parser.add_argument("--out", type=Path, required=True, help="Run-specific maps/ directory")
     args = parser.parse_args()
     export(args.archive, args.out)

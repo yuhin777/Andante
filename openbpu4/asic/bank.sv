@@ -2,7 +2,8 @@
 module ob4_logical_bank #(
   parameter int WORDS = 256, WIDTH = 64,
   localparam int AW = $clog2(WORDS),
-  localparam int GRAIN = WORDS == 512 && WIDTH == 196 ? 49 : 8,
+  localparam int GRAIN = WORDS == 512 && WIDTH == 196 ? 49 :
+                         WORDS == 1024 && WIDTH == 104 ? 52 : 8,
   localparam int ENABLES = (WIDTH + GRAIN - 1) / GRAIN
 ) (
   input logic clk, re, we,

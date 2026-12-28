@@ -46,8 +46,7 @@ ENGINE = {
     "query": Bank(128, 128, 128, (128,), role="query", count=4),
     "metadata": Bank(128, 64, 128, (64,), mask=32, role="metadata"),
     "key": Bank(17, 512, 32, (128,)*4, count=2),
-    "candidate": Bank(640, 51, 128, (51,), role="candidate", count=8),
-    "masks": Bank(320, 16, 64, (16,), dual=True),
+    "heap": Bank(1024, 104, 256, (104,), mask=52, count=2),
 }
 
 
@@ -96,8 +95,7 @@ def bank_cost(circuit, bank, case):
     mask = (2*masked + cols)*depth if masked else 0
     # Shared input captures, internal read-hold latches, estimated as DFFs.
     captures = ports*addr + 2 + masked + 2*bank.width
-    gates = {"address_control": decode*ports, "depth_mux": mux, "write_mask": mask,
-             "rank_enables": 0, "slot_enable": 0}
+    gates = {"address_control": decode*ports, "depth_mux": mux, "write_mask": mask}
     area, leak = {}, {}
     for item in ("cell", "decoder", "precharge", "sense", "driver"):
         area[item] = depth*sum(a[item + "_m2"] for a in mats)
@@ -151,8 +149,6 @@ def bank_cost(circuit, bank, case):
         else:
             e["depth_mux"] = mux*nand_j
         e["address_control"] = decode*nand_j
-        e["rank_enables"] = 0.0
-        e["slot_enable"] = 0.0
         e["captures"] = (addr + 1 + (masked if write else 0)
                          + bank.width)*m["dff_j"]
         e["address_wire"] = (addr + 1 + masked*write)*route_um*wire_j
@@ -196,8 +192,8 @@ def bank_cost(circuit, bank, case):
     for metric in ("area", "leakage"):
         unit = "um2" if metric == "area" else "uw"
         result[f"{metric}_{unit}"] = sum(result[f"{metric}_components_{unit}"].values())
-    # Preserve the price schema. All reads sense the full physical word.
-    for name in ("read", "write", "split_read", "export_read"):
+    # Both selection and publication read the full physical word.
+    for name in ("read", "write"):
         ev = result["events"][name] = event(name)
         result[name + "_ps"] = sum(ev["path_ps"].values())
         result[name + "_pj"] = sum(ev["components_pj"].values())

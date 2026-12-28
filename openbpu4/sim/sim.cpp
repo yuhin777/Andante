@@ -76,7 +76,7 @@ struct Trace {
     }
 };
 struct Counters {
-    Tick start = 0, last = 0, busy = 0, issue = 0, useful = 0, wait = 0, merge = 0;
+    Tick start = 0, last = 0, busy = 0, issue = 0, useful = 0, wait = 0, fold_clear = 0;
     struct Group { Tick start, issues; };
     std::deque<Group> inflight;
     Tick groups = 0, service = 0, simultaneous = 0, concurrent = 0;
@@ -181,7 +181,7 @@ class Host {
             h.concurrent += (dot & 64) && (d.v2_o[c] & 3);
             h.useful += (dot >> 6) & 1;
             h.issue += (dot >> 5) & 1;
-            h.merge += (dot >> 4) & 1;
+            h.fold_clear += (dot >> 4) & 1;
             h.wait += (dot >> 3) & 1;
             if (dot & 4) h.inflight.push_back({tick, 0});
             if (dot & 32) {
@@ -294,7 +294,7 @@ class Host {
             auto& h = counts[c];
             std::cout << "HART " << launch_name << ' ' << c << ' ' << h.start << ' ' << h.last
                       << ' ' << h.busy << ' ' << h.issue << ' ' << h.useful << ' ' << h.wait
-                      << ' ' << h.merge << ' ' << h.groups << ' ' << h.service << ' ' << h.simultaneous;
+                      << ' ' << h.fold_clear << ' ' << h.groups << ' ' << h.service << ' ' << h.simultaneous;
             for (int i = 9; i < 32; ++i) std::cout << ' ' << h.event[i];
             std::cout << "\nSTATE " << launch_name << ' ' << c;
             for (auto n : h.state) std::cout << ' ' << n;

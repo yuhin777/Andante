@@ -1,4 +1,4 @@
-"""CPU checks for grouped MXFP4 scoring and the earlier row examples."""
+"""CPU checks for grouped MXFP4 scoring and ordered streaming selection."""
 
 import random
 import struct
@@ -13,44 +13,22 @@ def block(query=False):
 
 class Contract(unittest.TestCase):
     def test_prefill(self):
-        for length in (131072, 262144, 524288):
+        for length in (131072, 262144, 524288, 1048576):
             for profile in ref.PROFILES:
                 for r in range(1024):
                     n = length - 1023 + r
                     job = ref.row(profile, n, length // 4)
-                    data = ref.descriptor(job, ref.DDR, ref.DDR + 8192)
-                    self.assertEqual(ref.validate(data), job)
-                    self.assertLessEqual((job.bound + 15) // 16, 32768)
+                    self.assertLessEqual((job.bound + 15) // 16, 65536)
                 self.assertEqual(job.bound, {
+                    "axk2": length, "dots3": length,
                     "glm": length // 4, "ernie": length - 128,
                     "kimi": length, "mistral": length, "csa": length // 4,
                 }[profile])
 
-    def test_spans(self):
-        job = ref.row("kimi", 524288)
-        end = ref.DDR * 2
-        k = end - 32768 * 1088
-        valid = ref.descriptor(job, ref.DDR, k, 0xcafef00d)
-        self.assertEqual(ref.validate(valid), job)
-        self.assertEqual(len(valid), 128)
-        self.assertEqual(struct.unpack_from("<4I", valid), (0x00010002, 524288, 0, 0xcafef00d))
-        for address in (k + 64, k + 1, (1 << 64) - 64, 0):
-            with self.assertRaises(ValueError):
-                ref.validate(ref.descriptor(job, ref.DDR, address))
-        for offset in (0, 3, 7, 8, 32, 127):
-            bad = bytearray(valid)
-            bad[offset] ^= 1
-            with self.assertRaises(ValueError):
-                ref.validate(bad)
-        empty = ref.row("ernie", 128)
-        self.assertEqual(ref.validate(ref.descriptor(empty, 0, 0)), empty)
-        with self.assertRaises(ValueError):
-            ref.validate(ref.descriptor(empty, ref.DDR, 0))
-
     def test_mapping(self):
         def mapped(name, n, prepared=131072):
             job = ref.row(name, n, prepared)
-            ids = ref.select([0.0] * job.bound, job.k, 4)
+            ids = ref.select([0.0] * job.bound, job.k)
             return list(ref.visits(name, n, ids))
 
         self.assertEqual(mapped("glm", 2051), [("token", i) for i in range(2051)])
@@ -58,7 +36,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(mapped("ernie", 128), [("local", i) for i in range(128)])
         self.assertEqual(mapped("ernie", 129)[0], ("token", 0))
         self.assertEqual(len(mapped("ernie", 2300)), 2176)
-        for name in ("kimi", "mistral"):
+        for name in ("kimi", "mistral", "axk2", "dots3"):
             self.assertEqual(mapped(name, 2049), [("token", i) for i in range(1, 2049)])
         self.assertEqual(mapped("csa", 4, 0), [("local", i) for i in range(4)])
         self.assertEqual(mapped("csa", 8, 1), [("local", i) for i in range(8)] +
@@ -96,23 +74,21 @@ class Contract(unittest.TestCase):
                     self.assertEqual(scale, 2 * i + z)
 
     def test_scan_partial_group(self):
-        # All five cases expose 17 keys. Only key 16 uses the second block.
+        # Each case expose 17 keys. Only key 16 uses the second block.
         last = block()
         last[64 * 1] = 2
         last[1024 + 4] = 255
         keys = [ref.half_planes(block()), ref.half_planes(last)]
         for profile, n in (("glm", 71), ("ernie", 145), ("kimi", 17),
-                           ("mistral", 17), ("csa", 72)):
+                           ("mistral", 17), ("csa", 72), ("axk2", 17), ("dots3", 17)):
             job = ref.row(profile, n, prepared=17)
             self.assertEqual(job.bound, 17)
             queries = [ref.half_planes(block(True))] * (job.heads // 16)
-            for width in (4, 8):
-                self.assertEqual(ref.scan(job, queries, keys, width),
-                                 list(range(17)) + [-1] * (job.k - 17))
-                with self.assertRaises(ValueError):
-                    ref.scan(job._replace(bound=18), queries, keys, width)
-                self.assertEqual(ref.scan(job._replace(bound=0), None, None, width),
-                                 [-1] * job.k)
+            self.assertEqual(ref.scan(job, queries, keys),
+                             list(range(17)) + [-1] * (job.k - 17))
+            with self.assertRaises(ValueError):
+                ref.scan(job._replace(bound=18), queries, keys)
+            self.assertEqual(ref.scan(job._replace(bound=0), None, None), [-1] * job.k)
 
     def test_cancellation(self):
         q, k = block(True), block()
@@ -122,11 +98,10 @@ class Contract(unittest.TestCase):
         k[1025] = 103
         q, k = map(ref.half_planes, (q, k))
         self.assertEqual(ref.dot_halves(q, 0, k, 0), (0x3f800000, 0))
-        self.assertEqual(ref.dot_halves(q, 0, k, 0, legacy=True), (0x3f800000, 0))
         for budget in (512, 2048):
-            self.assertEqual(ref.select([0] * (budget + 1), budget, 4),
+            self.assertEqual(ref.select([0] * (budget + 1), budget),
                              list(range(1, budget + 1)))
-            self.assertEqual(ref.select([2**-23] + [0] * budget, budget, 4),
+            self.assertEqual(ref.select([2**-23] + [0] * budget, budget),
                              [0] + list(range(2, budget + 1)))
 
     def test_cancelled_and_disjoint_blocks(self):
@@ -140,11 +115,10 @@ class Contract(unittest.TestCase):
             k[16], k[1025] = 2, 79
             k = ref.half_planes(k)
             self.assertEqual(ref.dot_halves(q, 0, k, 0), (expected, expected))
-            self.assertEqual(ref.dot_halves(q, 0, k, 0, legacy=True), (0x27800000,) * 2)
             score = ref.score([q, block(True)], k, 0)
             self.assertEqual(ref.bits(score), expected)
             for budget in (512, 2048):
-                winners = ref.select([score] + [0] * budget, budget, 8)
+                winners = ref.select([score] + [0] * budget, budget)
                 self.assertEqual(winners, [0 if expected else 1] + list(range(2, budget + 1)))
 
     def test_zero_scale_alignment_and_feedback(self):
@@ -154,7 +128,6 @@ class Contract(unittest.TestCase):
         q[1026], k[1026], k[1027] = 0, 254, 92
         q, k = map(ref.half_planes, (q, k))
         self.assertEqual(ref.dot_halves(q, 0, k, 0), (0xbf800000, 0x2e000000))
-        self.assertEqual(ref.dot_halves(q, 0, k, 0, legacy=True), (0xbf800000, 0))
 
     def test_separate_group_truncation(self):
         # An active cancellation sets E=0. Truncate the two 2^-36 terms
@@ -179,13 +152,14 @@ class Contract(unittest.TestCase):
         q, k = map(ref.half_planes, (q, k))
         self.assertEqual(ref.dot_halves(q, 0, k, 0), (1, 1))
 
-    def test_nonfinite_low_or_high_before_relu(self):
+    def test_scan_saturation_before_feedback_and_relu(self):
         for z in range(2):
             q, k = block(True), block()
             q[32*z], k[32*z] = 2, 10
             q[1024 + 2*z] = k[1024 + 2*z] = 254
-            with self.assertRaises(ValueError):
-                ref.score([ref.half_planes(q), block(True)], ref.half_planes(k), 0)
+            lo, hi = ref.dot_halves(ref.half_planes(q), 0, ref.half_planes(k), 0)
+            self.assertEqual((lo, hi), (0 if z else 0xff7fffff, 0xff7fffff))
+            self.assertEqual(ref.score([ref.half_planes(q), block(True)], ref.half_planes(k), 0), 0.0)
             q[32*z] = k[32*z] = 0
             q[1024 + 2*z] = 255
             with self.assertRaises(ValueError):
@@ -203,7 +177,7 @@ class Contract(unittest.TestCase):
             queries = [ref.half_planes(q)] + [bytes(block(True))] * (heads // 16 - 1)
             good, lower = [ref.score(queries, k, t) for t in (0, 1)]
             self.assertEqual((ref.bits(good), ref.bits(lower)), (0x3fc00002, 0x3fc00001))
-            self.assertEqual(ref.select([good] * 512 + [lower], 512, 4), list(range(512)))
+            self.assertEqual(ref.select([good] * 512 + [lower], 512), list(range(512)))
             with self.assertRaises(ValueError):
                 ref.score(queries, k, 2)
             last = block(True)
@@ -235,35 +209,13 @@ class Contract(unittest.TestCase):
                       2047, 2048, 2049, 4095, 4096, 4097, 8193):
                 values = [rng.choice((-3, -0.0, 0.0, 2**-149, 1, 2, 5)) for _ in range(n)]
                 expected = sorted(range(n), key=lambda i: (values[i], i), reverse=True)[:k]
-                for width in (4, 8):
-                    self.assertEqual(ref.select(values, k, width),
-                                     sorted(expected) + [-1] * max(0, k - n))
-            self.assertEqual(ref.select([0] * 4096, k, 4), list(range(4096 - k, 4096)))
-            self.assertEqual(ref.select([1] * k + [0] * (4096 - k), k, 4), list(range(k)))
-        self.assertEqual(ref.select((0 for _ in range(524288)), 2048, 4),
-                         list(range(522240, 524288)))
+                self.assertEqual(ref.select(values, k), sorted(expected) + [-1] * max(0, k - n))
+            self.assertEqual(ref.select([0] * 4096, k), list(range(4096 - k, 4096)))
+            self.assertEqual(ref.select([1] * k + [0] * (4096 - k), k), list(range(k)))
+        self.assertEqual(ref.select((0 for _ in range(1048576)), 2048),
+                         list(range(1046528, 1048576)))
         with self.assertRaises(ValueError):
-            ref.select([float("nan")], 512, 4)
-
-    def test_storage_and_service(self):
-        self.assertEqual(5 * 8192 + 24448 + 128, 65536)
-        self.assertEqual((72 + 17 * 2) * 64, 6784)
-        self.assertEqual((4096).bit_length(), 13)
-        for h, p, f in ((32, 4, 392), (32, 2, 648), (64, 4, 648), (64, 2, 1160)):
-            last_fire = 11 + 32 * (h // p) - 1
-            self.assertEqual(last_fire + 5 + 1 + 119 + 1, f)
-        for lines in (32, 53, 64):
-            src = 64 + lines
-            hist = 8 * (src * (4 + 32 + 2) + 16 + 4)
-            pack = src * 32 + (src + 64 + 128) * 4 + src * 4 + 64 * 2 + 32
-            total = hist + pack + 4 * lines
-            self.assertEqual(total, 23104 + 348 * lines)
-            self.assertEqual(total < lines * 2 * 392, lines >= 53)
-        self.assertEqual(total, 45376)
-        transactions = 8 * src + src + 64 + 128 + lines
-        self.assertEqual(transactions, 1408)
-        self.assertLess(total + 3 * transactions, 128 * 392)
-        self.assertGreater(total + 4 * transactions, 128 * 392)
+            ref.select([float("nan")], 512)
 
 
 if __name__ == "__main__":

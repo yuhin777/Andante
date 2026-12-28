@@ -1,12 +1,12 @@
 # Sparse attention on OpenBPU4
 
-[Workload contracts](../workloads.md) · [Baseline ISA](supported_instructions.md) · [Andante offload](folded/proposal.md) · [Acceptance](folded/verification.md)
+[Workload contracts](../workloads.md) · [Baseline ISA](supported_instructions.md) · [Andante offload](streaming.md) · [Acceptance](folded/verification.md)
 
 [Native](proposal.md) computes scores on grouped K64 lanes and selects exact IDs in software. [Andante](folded/README.md) computes the same ordered list in the two-row engine. Both execute the same Main for each profile.
 
 ## Jobs and causal bounds
 
-Take R, final length L and the active profile from the [RTL performance protocol](folded/experiments.md). The [seven stream profiles](workload-contract.md#work-and-coverage) use the bounds below. The [BF16 token diagnostic](#bf16-token-consumer) uses the same interface. Suffix row `r` sees `n = L − R + r + 1` original tokens. Use absolute positions from zero. `H` counts index heads, `k` counts **logical** winners and `V` is an exclusive prefix bound. All key vectors are shared across the row's H index heads. Every head has dimension 128. The host chooses the profile, layer and numerical implementation. The scan needs H, k and one V per row, independent of model identity.
+Take R, final length L and the active profile from the [E6 protocol](../../experiments/level3-rtl/e6-verilator/README.md). The [seven stream profiles](workload-contract.md#work-and-coverage) use the bounds below. The [BF16 token consumer](#bf16-token-consumer) uses the same interface. Suffix row `r` sees `n = L − R + r + 1` original tokens. Use absolute positions from zero. `H` counts index heads, `k` counts **logical** winners and `V` is an exclusive prefix bound. All key vectors are shared across the row's H index heads. Every head has dimension 128. The host chooses the profile, layer and numerical implementation. The scan needs H, k and one V per row, independent of model identity.
 
 | Row | H | k | V | Ordered main KV visits after selection | Maximum visits |
 | --- | ---: | ---: | --- | --- | ---: |
@@ -38,11 +38,11 @@ scale   = base + 1024 + 4*i + d//32
 weight  = base + 1088 + 4*i                    # Q only
 ```
 
-Source dimension `d` in SM120's value layout is at `64*i + d//2`. Copy each 32 B half intact to the new offset. For example, vector 1's high half moves from 96 to 544. An address reinterpretation would pair the wrong halves. Grouping by half gives both aligned M8 operands and two heads or keys per 64 B [indexer line](folded/proposal.md#programming-q-and-streaming-k). Store one UE8M0 byte per 32 consecutive E2M1 coordinates, in order. Codes 0 through 254 denote `2^(code−127)`. Back the whole final block even for one visible key. Charge unpacking, page flattening, duplicate updates and swizzling whenever they recur. Keep one-time history creation separate.
+Source dimension `d` in SM120's value layout is at `64*i + d//2`. Copy each 32 B half intact to the new offset. For example, vector 1's high half moves from 96 to 544. An address reinterpretation would pair the wrong halves. Grouping by half gives both aligned M8 operands and two heads or keys per 64 B [indexer line](streaming.md#data-supply-and-issue). Store one UE8M0 byte per 32 consecutive E2M1 coordinates, in order. Codes 0 through 254 denote `2^(code−127)`. Back the whole final block even for one visible key. Charge unpacking, page flattening, duplicate updates and swizzling whenever they recur. Keep one-time history creation separate.
 
 ## Bit and list contract
 
-The [SM120 scorer](../sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue) defines the target for each eligible (ID, head). Feed the **FP32 bits** from the low K64 with C=+0 to the high K64 as C. Observe both low and high results. Fail the request on an invalid scale, nonfinite weight or nonfinite live dot before ReLU. In particular, a maximum instruction can hide a NaN. Check every subsequent live FP result. Suppress invalid lanes before checking or reducing. An all-qualifying row still needs these checks.
+The [SM120 scorer](../sm120/datapath.md#tandem-fp4-dot-and-ordered-epilogue) defines the target for each eligible (ID, head). Feed the **FP32 bits** from the low K64 with C=+0 to the high K64 as C. Observe both low and high results. The scanner clamps each finite overflow to the signed FP32 maximum before feedback or ReLU. Fail the request on an invalid scale, nonfinite weight or any remaining nonfinite live dot before ReLU. In particular, a maximum instruction can hide a NaN. Check every subsequent live FP result. Suppress invalid lanes before checking or reducing. An all-qualifying row still needs these checks.
 
 ```text
 s[0..3] = +0
@@ -59,11 +59,11 @@ Use binary32 nearest-even with gradual underflow at each indicated operation. No
 
 The shared [native array](../../openbpu4/rtl/core/openbpu4_tc_dot_array.sv) selects `MX_GROUPED=1` for both E6 hardware configurations. Each active 32-term group contributes its exponent even when nonzero products cancel. Align and truncate each signed 16-term partial separately. Include zero C at its specified exponent and interpret scale code zero as −127. The [legacy Allegro mode](allegro/rtl_specs/dot/blackwell_fp4_dot.md) uses a different activity test. See the [cutoff witnesses](folded/verification.md#arithmetic) and the [grouped reference](../../openbpu4/test/folded/mxfp4_contract.py).
 
-For a matched run qualify each implementation independently against both K64 boundaries and the ordered score. Use a qualified native leaf in **both** builds or charge a validated software implementation of any missing native arithmetic. The SRAM-CIM scorer must implement the reference directly. Keep current local-only results separate from matched comparisons.
+For a matched run qualify each implementation independently against both K64 boundaries and the ordered score. The shared native K64 output can overflow to infinity. Exercise that difference separately and check the input range for matched runs. Use a qualified native leaf in **both** builds or charge a validated software implementation of any missing native arithmetic. The SRAM-CIM scorer must implement the reference directly. Keep current local-only results separate from matched comparisons.
 
 ## Native row kernel
 
-See the [V2 schedule](csa.md) for the active producer and consumer.
+See the [CSA schedule](csa.md) for the active producer and consumer.
 
 Use one owner warp as the minimal schedule. Branch uniformly. Compute lane predicates as data, mask stores as needed and restore `SIMTMASK=0xff` before commands. Check all command statuses. Abort a failed job without parking on any unsatisfied expectation. A multi-warp variant must preserve the same bytes, arithmetic and reader release. All addresses below are core-local SMEM offsets. Add `0x08000000` only for LSU accesses.
 
@@ -94,7 +94,7 @@ Visit old winners followed by the batch. Append if they fit. Otherwise find the 
 
 ## Common attention
 
-The [bounded software selector](#bounded-software-selection) places its list at offset zero. Use the consumer-specific offset for [V2 CSA](csa.md#local-storage) and the [BF16 token port](#bf16-token-consumer). The native owner reads the fenced local list. After [successful request completion](folded/supported_instructions.md#request-completion), an offloaded row's consumer copies `4 × k` bytes from `request_ids + 4 × k × r` for suffix row r to the same consumer-specific location with TMA. This takes 16 or 64 SMEM lines. Issue the copy without a barrier binding. Check its status and join `WAIT_TMA` before using the list. In both cases retain it through all head batches and the last reader. Pass the saved `min(k,V)`, pool mappings and row metadata to the same routine.
+The [bounded software selector](#bounded-software-selection) places its list at offset zero. Use the consumer-specific offset for [CSA](csa.md#local-storage) and the [BF16 token port](#bf16-token-consumer). The native owner reads the fenced local list. After [successful request completion](folded/supported_instructions.md#request-completion), an offloaded row's consumer copies `4 × k` bytes from `request_ids + 4 × k × r` for suffix row r to the same consumer-specific location with TMA. This takes 16 or 64 SMEM lines. Issue the copy without a barrier binding. Check its status and join `WAIT_TMA` before using the list. In both cases retain it through all head batches and the last reader. Pass the saved `min(k,V)`, pool mappings and row metadata to the same routine.
 
 Keep the same layer, scaled logits, masks, active head count, cache bytes, quantization, reduction order, normalization and output layout in both paths. Pin these with the input fixture. Use separate binaries per profile if necessary. The 32 KiB instruction store has no LSU port. Account for constants, spills, stacks and code size.
 
@@ -113,7 +113,7 @@ For CSA follow the [shared page layout](../workloads.md#csa-page-layout) and [co
 Use native E4M3 K32 and direct fetch for the [paged CSA consumer](csa.md). Preserve the byte layout, scales, narrowing and FP32 accumulation order.
 ### BF16 token consumer
 
-For the [dots3 diagnostic](folded/experiments.md#bf16-diagnostic), use `H=64`, `k=2048` and `V=n`. Keep the [fixture's preparation](../workloads.md#additional-sm120-fixtures) and per-request token mapping. Charge any layout conversion. One 1,152 B record contains 576 BF16 values. V aliases the first 512. A 32-token slab fits the [V2 direct layouts](isa.md#direct-b) with pitch nine, layout 2 for QK and layout 4 for PV. Retain the 32-token numerical boundary even if transfers are split.
+For the [dots3 profile](workload-contract.md#work-and-coverage), use `H=64`, `k=2048` and `V=n`. Keep the [fixture's preparation](../workloads.md#additional-sm120-fixtures) and per-request token mapping. Charge any layout conversion. One 1,152 B record contains 576 BF16 values. V aliases the first 512. A 32-token slab fits the [direct layouts](isa.md#direct-b) with pitch nine, layout 2 for QK and layout 4 for PV. Retain the 32-token numerical boundary even if transfers are split.
 
 One possible SMEM map after selector drain reserves `[0000,4800)` for queries, `[4800,d800)` for the 36 KiB slab, `[d800,f800)` for IDs and `[f800,10000)` for offsets, state and control, including the reserved submission row at `ff80`. The historical Native selector writes `[e000,10000)`. If retaining that destination, save the row outside SMEM, finish and fence selection, copy the overlapping list downward in ascending address order, fence, then restore control. Folded reloads directly into the new list. Wait for all ID transfers before reading them.
 
@@ -123,4 +123,10 @@ With one M8, keep logits and packed A, the running numerator and the independent
 
 Preflight each physical image with widened byte arithmetic. Include index blocks, each live `4 × R × k` byte ID array, the main pools and page tables, live Q and output heads, required LSE, metadata and lane-private spills. The U250 aperture is at most 4 GiB. Even CSA Q and BF16 output alone for 32 requests × 1,024 rows × 64 heads × 512 components consume 4 GiB. Stream suffix chunks, reclaim pages only after the last reader and retain isolated request histories. If the resident set still exceeds the aperture, run smaller functional cases or charge host transfers and launches explicitly. A capacity-limited sample cannot establish plateau throughput.
 
-For [full evaluation](folded/experiments.md#full-architecture-evaluation) use the [finite pair](folded/experiments.md#paired-replay). Include recurring preparation through final visibility of all heads and any required LSE for **one fresh-index layer**. Count each original row once. Charge the offloaded path for ID writes, the request join, relaunch and ID reads. Retain native local consumption as the baseline. A separate native control can write and reload the same DDR array to isolate handoff costs. Report pair latency with identical inputs and a common consumer within each version. For a later sustained-throughput comparison replenish requests at the same active count and demonstrate a plateau on every path before reporting a throughput ratio. Keep isolated scan cycles, overlap counters, cold starts, one-time history construction, and reduced FPGA diagnostics separate.
+Use the [prepared-input boundary](batch.md) through visibility of all
+heads and any required LSE. Count each original row once. Charge Andante
+for ID writes, handoff, any relaunch and ID reads. Native consumes local
+lists. Report finite batch latency with identical inputs and a common
+consumer. Account for initial preparation and host transfers separately.
+An isolated scan, reduced-head replay or interior throughput window
+cannot establish full-head batch latency.

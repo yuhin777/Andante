@@ -206,7 +206,7 @@ struct Test {
             check(d.rank_valid == bool(e.rank), "offer edge");
             if (e.rank) {
                 check(d.rank_row == e.row && d.rank_id == e.id, "rank owner");
-                check(d.rank_value == e.rank, "V10 rank");
+                check(d.rank_value == e.rank, "SM120 rank");
                 ++scores;
                 bypass += bound[e.row] <= k;
             }

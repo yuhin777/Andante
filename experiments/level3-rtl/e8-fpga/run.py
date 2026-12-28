@@ -9,8 +9,8 @@ import shutil
 import sys
 
 HERE = Path(__file__).resolve().parent
-STREAM = HERE.parent / "e14-fpga/stream"
-GEN = HERE.parent / "e12-kernel-performance/stream"
+STREAM = HERE / "stream"
+GEN = HERE.parent / "e6-verilator/stream"
 sys.path[:0] = [str(HERE.parent), str(STREAM)]
 from paired import ARMS, ROOT, digest, fresh, load, provenance, require, rtl_hashes, run, save, table, tools
 from compare import collect

@@ -32,7 +32,7 @@ and Main launches. Andante Async overlaps Main with indexing the next
 request. The three schedules take six, twelve and seven launches,
 respectively.
 
-The [stream checks](../e12-kernel-performance/stream/README.md#interpreting-the-evidence) validate
+The [stream checks](stream/README.md#interpreting-the-evidence) validate
 launch order, ID publication, arithmetic and outputs. The driver also
 reconstructs both final DDR images from the captured page changes.
 
@@ -51,16 +51,12 @@ Exclude Preparation, Output Projection and simulator wall time.
 batch time. The Andante Serial row gives `native_over_serial` for the
 dedicated path. The Async row gives
 `serial_over_async` for scheduling on the same hardware and
-`native_over_async` for the overall gain. Historical pairs leave the
-Serial comparisons empty. Preserve first completion and interior rates in
+`native_over_async` for the overall gain. Preserve first completion and interior rates in
 `metrics.json` as diagnostics. Use the full six-request interval for all ratios.
 
 For **Fastest Native / Andante Async**, the same `native_over_async`
 applies here. The driver requires R-B and runs one Native schedule.
-The [alternative U kernel](../e12-kernel-performance/stream/README.md#physical-and-software-controls)
-and [24 Ki controls](../e12-kernel-performance/diagnostics.md#native-controls-for-24-ki-csa)
-test software choices. They supply no additional Native timing in this
-18 Ki comparison.
+The [alternative U kernel](stream/README.md#physical-and-software-controls) is a separate software control.
 
 Check the same linked Main and numerical oracle for all schedules.
 Compare the two Andante readbacks byte for byte. Native scratch differs,
@@ -76,8 +72,3 @@ python3 -B "$e6/run.py" report "$out/case/evidence" "$out/rechecked" --pages "$o
 
 For an archive with just the logs, linked images and hashes, omit
 `--pages`. This checks the evidence without reconstructing DDR.
-
-<a id="experimental-csa-schedules"></a>
-
-[Finite diagnostics and earlier schedules](../e12-kernel-performance/README.md) use the original
-`run.sh` and retain their own clocks, launch boundaries and kernel options.

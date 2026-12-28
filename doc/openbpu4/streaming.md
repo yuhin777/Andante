@@ -1,15 +1,15 @@
 # Two-row streaming Indexer
 
-The default Andante image (`ENABLE_FOLD=1`) implements the [SM120 V10
-shared heap](../../sm120/model/heap.md) from `f081b773` on the existing
-OpenBPU4 interface. The [C2 architecture](folded/proposal.md) and
-[batch schedules](batch.md) describe the earlier evaluation. Use
-`d77c36ce` for the pre-change tree and each recorded revision for its
-measurements. This implementation has no frequency, area or energy claim.
+The Andante build (`ENABLE_FOLD=1`) uses the [SM120 shared
+heap](../../sm120/model/heap.md) algorithm on the OpenBPU4 interface.
+Native (`ENABLE_FOLD=0`) runs the software Indexer on the same two-core
+profile. Use [the batch schedules](batch.md) for the comparison and
+[the release archive](releases.md) for earlier designs. This description
+makes no frequency, area or energy claim.
 
 ## Architecture choices
 
-| Boundary | SM120 V10 | OpenBPU4 |
+| Boundary | SM120 model | OpenBPU4 |
 | --- | --- | --- |
 | Tile | Up to eight query rows per SM | Two rows on each of two cores, one optional last row |
 | Scoring | Broadcast K, resident D128 Q, 16 or 32 clocks per key | Two shared K64 lanes, two keys per Q read, one D128 issue per clock |
@@ -22,17 +22,15 @@ measurements. This implementation has no frequency, area or energy claim.
 
 The [controller](../../openbpu4/rtl/folded/openbpu4_fold_ctrl.sv) keeps
 the [descriptor layout and instructions](folded/supported_instructions.md).
-The streaming image extends the context limit to 1,048,576 tokens.
-The C2 build (`OB4_FROZEN_C2`) retains the previous limits. Both images
-accept up to 1,024 query rows. H8 and H16 use software padding through
+It accepts up to 1,048,576 context tokens and 1,024 query rows. H8 and H16 use software padding through
 H32 with zero vectors, legal scales and zero weights. H64 uses all heads.
 
 For one causal request, length `L` includes the query suffix of length
 `Q`. Row `r` sees `s = L − Q + r + 1` tokens. CSA and GLM index
 `floor(s / 4)` candidates at K512. ERNIE excludes its trailing window
 of 128 tokens. Mistral, AXK2, Kimi and dots3 index all `s` tokens.
-These five profiles use K2048. The [Q1024 generator](../../experiments/level3-rtl/e12-kernel-performance/stream/q1k/README.md)
-shares K and the maps across all rows and preserves the layout through 512 Ki.
+These five profiles use K2048. The [Q1024 generator](../../experiments/level3-rtl/e6-verilator/stream/q1k/README.md)
+shares K and the maps across all rows and preserves the layout across context lengths.
 
 Check the original 32-bit exclusive bounds before narrowing. K512
 allows up to 262,144 candidates and K2048 up to 1,048,576. The latter
@@ -43,6 +41,22 @@ The controller checks the pool size and the exclusive DDR end with
 carry. On a numerical fault, U250 register `0x068` still reports tile
 and row. Register `0x06c` reports the ID in bits 25 through 6 and the
 head in bits 5 through 0.
+
+## Private storage
+
+Each enabled engine adds nine synchronous memories.
+
+| Contents | Banks | Words per bank | Bits per word | Total bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Query slices | 4 | 128 | 128 | 8,192 |
+| Query scales and weights | 1 | 128 | 64 | 1,024 |
+| Key slots | 2 | 17 | 512 | 2,176 |
+| Heap and ordered IDs | 2 | 1,024 | 104 | 26,624 |
+
+The 38,016 bytes per engine count logical array capacity. Register
+roots, FIFO entries, digit counters, control, wire and peripheral costs
+are separate. The [ASIC bindings](../../openbpu4/asic/README.md) describe
+port shapes and the required memory catalog.
 
 ## Data supply and issue
 
@@ -69,9 +83,9 @@ selection so the return survives a consumer advance.
 
 [Scoring](../../openbpu4/rtl/folded/openbpu4_fold_score.sv) keeps the
 FP4 query banks and the native two-lane datapath. A registered low K64
-result feeds the high half. Each step truncates toward zero. The V10
-scan clamps finite overflow to signed maximum finite FP32 before
-feedback or ReLU. Native results and the C2 fault policy stay unchanged.
+result feeds the high half. Each step truncates toward zero. The scanner
+clamps finite overflow to signed maximum finite FP32 before
+feedback or ReLU. Native K64 retains its own overflow behavior.
 A live reserved scale, nonfinite weight or nonfinite epilogue raises
 a fault. Every live score runs these checks, including short rows whose
 IDs are known before scoring.
@@ -140,8 +154,7 @@ K valid records after drain, including during mixed direct/sorted tiles.
 unsigned `{rank, ID}` records. Larger IDs win ties. The zero record is
 empty because every eligible rank is nonzero. Each row has a register
 root and one synchronous 1RW bank of 1,024 × 104 bits. Each 52-bit
-half has its own write enable. Compared with the 19-bit IDs at
-`116fd791`, the two banks together add 4,096 bits per engine.
+half has its own write enable.
 Comparisons and bucket updates run in logic
 outside the SRAM. Clear writes enabled banks in parallel for K/2 edges.
 Slot 0 is reserved. Slot 1 is the root's only child. For a nonroot slot

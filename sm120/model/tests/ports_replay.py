@@ -1,4 +1,4 @@
-"""Replay the last service step of the frozen 5080 and 5090 transfer experiments.
+"""Replay the last service step of the frozen 5080 and 5090 transfer studies.
 
 Run from the repository root with the historical level2-sm120 archive and a new
 output directory. No CUDA runtime, counter measurements, or cache rerun required.

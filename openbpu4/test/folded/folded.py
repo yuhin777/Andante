@@ -7,13 +7,11 @@ from typing import NamedTuple
 
 import mxfp4_contract as ref
 
-# Fixed timing of the proposed common ASIC and FPGA build.
+# Arithmetic pipeline offsets for one full group.
 Q_READ = 1
 K64 = 5
 HIGH_DELAY = 9
 FP = 8
-RESERVE = 512
-BANK_STRIDE = (2048 + RESERVE) // 8
 
 
 class Tile(NamedTuple):
@@ -66,7 +64,7 @@ def validate(data, rows, t, ddr_bytes=ref.DDR):
         raise ValueError("control or unused bound")
     h, k = 64 if control & 2 else 32, 2048 if control & 1 else 512
     tile = Tile(h, k, (v0, v1)[:a])
-    limit = 131072 if k == 512 else 524288
+    limit = 262144 if k == 512 else 1048576
     if max(tile.bounds) > limit or blocks < tile.groups:
         raise ValueError("bound or short pool")
     if ddr_bytes % 64 or not 16 * 1024**2 <= ddr_bytes <= ref.DDR:
@@ -130,119 +128,22 @@ def fp_issues(heads):
 
 
 def group_clocks(heads):
-    """First load to first legal group decision, with one drain for all 16 keys."""
+    """First load through retirement of a complete isolated two-row group."""
     return 16 * phase_interval(heads) + 56
 
 
-def record_location(row, index):
-    return index % 8, BANK_STRIDE * row + index // 8
-
-
-def merge_clocks(count):
-    return 32 * ((count + 7) // 8 + 4) + 2 * count
-
-
-class Group(NamedTuple):
-    offer: int
-    start: int
-    release: int
-    decision: int
-    end: int
-
-
-def group_service(tile, merges, line_clocks):
-    """From the first K offer through the end check and merges. Excludes Q and export."""
-    if line_clocks < 1:
-        raise ValueError("line service")
-    pauses = [0] * tile.groups
-    for g, _, count, _ in merges:
-        pauses[g] += merge_clocks(count)
-    reader_free = engine_free = 0
-    slot_free = [0, 0]
-    for g, merge in enumerate(pauses):
-        slot = g % 2
-        offer = max(reader_free, slot_free[slot])
-        reader_free = offer + 17 * line_clocks
-        start = max(engine_free, reader_free)
-        slot_free[slot] = start + 14 * phase_interval(tile.heads) + 8
-        decision = start + group_clocks(tile.heads)
-        check = int(bool(merge) or g + 1 == tile.groups)
-        engine_free = decision + check + merge
-        yield Group(offer, start, slot_free[slot] - 1, decision, engine_free)
-
-
-def _merge(records, k):
-    """Eight-bank bit splits, followed by stable scalar compaction in place."""
-    need, skip, cutoff = k, len(records) - k, 0
-    masks = [(1 << min(8, len(records) - start)) - 1 for start in range(0, len(records), 8)]
-    for bit in reversed(range(32)):
-        high = []
-        for group, mask in enumerate(masks):
-            ones = 0
-            for lane in range(8):
-                if mask >> lane & 1 and records[8 * group + lane][0] >> bit & 1:
-                    ones |= 1 << lane
-            high.append(ones)
-        count = sum(branch.bit_count() for branch in high)
-        if count >= need:
-            cutoff |= 1 << bit
-            skip = count - need
-            masks = high
-        else:
-            need -= count
-            masks = [mask ^ branch for mask, branch in zip(masks, high)]
-    dst = 0
-    for rank, key in records:
-        if rank == cutoff and skip:
-            skip -= 1
-        elif rank >= cutoff:
-            records[dst] = (rank, key)
-            dst += 1
-    assert dst == k and not skip
-    del records[dst:]
-    return cutoff
-
-
-def select(tile, scores):
-    """Consume live binary32 scores. Return padded ID rows and (group,row,N,final) merges."""
-    if len(scores) != len(tile.bounds) or any(len(s) < v for s, v in zip(scores, tile.bounds)):
-        raise ValueError("score rows")
-    records = [[] for _ in tile.bounds]
-    cutoffs = [0] * len(records)
-    merges = []
-    for g in range(tile.groups):
-        # A group reserves the append port and room for 16 records on both rows.
-        assert all(len(row) <= tile.k + RESERVE - 16 for row in records)
-        for key in range(16 * g, 16 * (g + 1)):
-            for r, bound in enumerate(tile.bounds):
-                if key >= bound:
-                    continue
-                value = ref.rank(scores[r][key])
-                if value >= cutoffs[r]:
-                    records[r].append((value, key))
-                    if len(records[r]) == tile.k:
-                        cutoffs[r] = min(records[r])[0]
-        final = g + 1 == tile.groups
-        for r, row in enumerate(records):
-            assert len(row) <= tile.k + RESERVE
-            if len(row) > tile.k + (0 if final else RESERVE - 16):
-                merges.append((g, r, len(row), final))
-                cutoffs[r] = _merge(row, tile.k)
-    return [[key for _, key in row] + [-1] * (tile.k - len(row)) for row in records], merges
-
-
 def matrix():
-    """Per-request traffic and the larger of the two cores' unstalled score budgets."""
+    """Per-request traffic and the larger per-core D128 issue count."""
     for length in (8192, 16384, 32768):
         for profile in ref.PROFILES:
             tiles = request(profile, length)
             lines = [sum(values) for values in zip(*(tile.lines() for tile in tiles))]
-            groups = max(sum(t.groups for t in tiles[c::2]) for c in range(2))
-            yield profile, length, len(tiles), *lines, groups * group_clocks(tiles[0].heads)
+            phases = max(sum((v + 1) // 2 for t in tiles[c::2] for v in t.bounds) for c in range(2))
+            yield profile, length, len(tiles), *lines, phases * phase_interval(tiles[0].heads)
 
 
 if __name__ == "__main__":
     writer = csv.writer(sys.stdout)
     writer.writerow(("profile", "tokens", "tiles", "q_lines", "k_lines", "id_lines",
-                     "max_core_score_clocks"))
+                     "max_core_score_issues"))
     writer.writerows(matrix())

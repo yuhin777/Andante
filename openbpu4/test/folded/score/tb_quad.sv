@@ -22,8 +22,8 @@ module tb_quad;
     .active_o(active), .sign_mag_o(sign_mag)
   );
 
-  // Keep the frozen observation edge. S0 receives the held Q word one
-  // edge after the read. S1 emits sign and magnitude one edge later.
+  // S0 receives the held Q word one edge after the read.
+  // S1 emits sign and magnitude one edge later.
   function automatic logic [12:0] signed_sum(input logic [12:0] x);
     return x[12] ? -{1'b0,x[11:0]} : {1'b0,x[11:0]};
   endfunction

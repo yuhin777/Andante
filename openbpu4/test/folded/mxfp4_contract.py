@@ -1,10 +1,7 @@
-"""CPU reference for OpenBPU4 grouped MXFP4 scoring through KV visits.
-
-The version 2 descriptor and selection examples remain for historical tests.
-Use folded.py for the two-row descriptor, selection and group schedule.
-"""
+"""CPU reference for grouped scan arithmetic, heap ordering and KV visits."""
 
 import ctypes
+import heapq
 import importlib.util
 import math
 import struct
@@ -30,6 +27,8 @@ PROFILES = {
     "kimi": (32, 2048),
     "mistral": (32, 2048),
     "csa": (64, 512),
+    "dots3": (64, 2048),
+    "axk2": (64, 2048),
 }
 
 
@@ -41,7 +40,7 @@ class Row(NamedTuple):
 
 def row(profile, n, prepared=None):
     """n counts visible original tokens, including the current query."""
-    if not 0 <= n <= 524288:
+    if not 0 <= n <= 1048576:
         raise ValueError("original length")
     bound = n
     if profile == "glm":
@@ -74,32 +73,6 @@ def visits(profile, n, ids):
     elif profile == "ernie":
         for token in range(max(0, n - 128), n):
             yield "local", token
-
-
-def descriptor(job, q_base, k_base, cookie=0):
-    flags = (job.k == 2048) | ((job.heads == 64) << 1)
-    if (job.heads, job.k) not in PROFILES.values():
-        raise ValueError("shape")
-    return struct.pack("<HHIIIQQ96x", 2, flags, job.bound, 0, cookie, q_base, k_base)
-
-
-def validate(data, ddr_bytes=DDR):
-    if ddr_bytes % 64 or not 16 * 1024**2 <= ddr_bytes <= DDR:
-        raise ValueError("DDR aperture")
-    if len(data) != 128 or any(data[32:]):
-        raise ValueError("descriptor size or reserved tail")
-    version, flags, bound, reserved, _, q, k = struct.unpack_from("<HHIIIQQ", data)
-    if version != 2 or flags > 3 or bound > 524288 or reserved:
-        raise ValueError("descriptor header")
-    job = Row(64 if flags & 2 else 32, 2048 if flags & 1 else 512, bound)
-    if not bound:
-        if q or k:
-            raise ValueError("empty operand bases")
-        return job
-    for base, size in ((q, 72 * job.heads), (k, 1088 * ((bound + 15) // 16))):
-        if base % 64 or base < DDR or base + size > DDR + ddr_bytes:
-            raise ValueError("DDR span")
-    return job
 
 
 def half_planes(block):
@@ -160,8 +133,8 @@ def _grouped_k64(a, b, sa, sb, c):
     return _dot.pack_fp32(total, common - 35, canonical_zero=False)
 
 
-def dot_halves(q, h, k, t, *, legacy=False):
-    """Return low and high K64 bits. Set legacy for the original Allegro leaf."""
+def dot_halves(q, h, k, t):
+    """Saturate each scanner dot before feedback or ReLU."""
     partial = 0
     result = []
     for z in range(2):
@@ -169,12 +142,9 @@ def dot_halves(q, h, k, t, *, legacy=False):
         b = struct.unpack_from("<8I", q, 512 * z + 32 * h)
         sa = struct.unpack_from("<H", k, 1024 + 4 * t + 2 * z)[0]
         sb = struct.unpack_from("<H", q, 1024 + 4 * h + 2 * z)[0]
-        if legacy:
-            partial = _dot.mxfp4_dot64_fp32(a, b, sa, sb, partial, z == 1)
-        else:
-            partial = _grouped_k64(a, b, sa, sb, partial)
-        if ((partial >> 23) & 255) == 255:
-            raise ValueError("illegal scale or nonfinite dot")
+        partial = _grouped_k64(a, b, sa, sb, partial)
+        if partial & 0x7fffffff == 0x7f800000:
+            partial -= 1
         result.append(partial)
     return tuple(result)
 
@@ -205,48 +175,15 @@ def rank(value):
     return x ^ (0xffffffff if x >> 31 else 0x80000000)
 
 
-def _merge(entries, k, width):
-    if len(entries) <= k:
-        return entries
-    need = k
-    cutoff = 0
-    for shift in range(32 - width, -1, -width):
-        bins = [0] * (1 << width)
-        for value, _ in entries:
-            if value >> (shift + width) == cutoff:
-                bins[(value >> shift) % len(bins)] += 1
-        for digit in reversed(range(len(bins))):
-            if bins[digit] >= need:
-                cutoff = (cutoff << width) | digit
-                break
-            need -= bins[digit]
-    skip = bins[digit] - need
-    kept = []
-    for value, key in entries:
-        if value == cutoff and skip:
-            skip -= 1
-        elif value >= cutoff:
-            kept.append((value, key))
-    assert not skip and len(kept) == k
-    return kept
-
-
-def select(scores, k, width):
-    """Use width 8 for native, 4 for offload. Retain one prefix and one run."""
-    if width not in (4, 8) or k not in (512, 2048):
+def select(scores, k):
+    """Check every live score and keep the greatest (rank, ID) records."""
+    if k not in (512, 2048):
         raise ValueError("selection mode")
-    winners = []
-    run = []
-    for key, value in enumerate(scores):
-        run.append((rank(value), key))
-        if len(run) == 2048:
-            winners = _merge(winners + run, k, width)
-            run = []
-    winners = _merge(winners + run, k, width)
-    return [key for _, key in winners] + [-1] * (k - len(winners))
+    winners = heapq.nlargest(k, ((rank(value), key) for key, value in enumerate(scores)))
+    return sorted(key for _, key in winners) + [-1] * (k - len(winners))
 
 
-def scan(job, q_blocks, k_blocks, width):
+def scan(job, q_blocks, k_blocks):
     """Read the prepared half planes through V only, even on a partial block."""
     if not job.bound:
         return [-1] * job.k
@@ -259,4 +196,4 @@ def scan(job, q_blocks, k_blocks, width):
             for t in range(min(16, job.bound - 16 * group)):
                 yield score(q_blocks, keys, t)
 
-    return select(scores(), job.k, width)
+    return select(scores(), job.k)

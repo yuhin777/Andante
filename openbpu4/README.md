@@ -14,7 +14,7 @@ Build Baseline and Andante from this directory tree. Run commands from the check
 
 ## Hardware profiles
 
-[Shared RTL](rtl/core/) · [Folded RTL](rtl/folded/) · [ISA](../doc/openbpu4/supported_instructions.md) · [Module contracts](../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](test/core/run.sh)
+[Shared RTL](rtl/core/) · [Control and scoring](rtl/folded/) · [Fetch and selection](rtl/streaming/) · [ISA](../doc/openbpu4/supported_instructions.md) · [Module contracts](../doc/openbpu4/rtl_specs/top/openbpu4_cluster_top.md) · [Regression](test/core/run.sh)
 
 The same `openbpu4_core_top` implements every core. Set `HART_ID` to its
 cluster index and `DOT_P` to the number of paired wide and FP4 dot units.
@@ -29,7 +29,7 @@ SMEM, 64 KiB TMEM, barriers, TMA, commit tracker and MMA engine.
 | Production ASIC | `openbpu4_cluster_top` | 2 | 2 | 128 KiB |
 | Production simulation and U250 | `openbpu4_xrt` → `openbpu4_u250_wrapper` | 2 | 2 | 128 KiB |
 
-In the two-core profile, [L2](../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) selects one client before a 512 × 196-bit synchronous Tag read. Each Andante core shares two K64 lanes between native FP4 MMA and [streaming scoring](../doc/openbpu4/streaming.md). Four D32 query banks feed the lanes. One iterative heap unit updates two rows of 52-bit records. The 20-bit IDs support contexts up to 1,048,576 tokens. The same two banks hold the stable ID sort before publication through L2. The characterized ASIC profiles retain the [C2 binding](asic/README.md).
+In the two-core profile, [L2](../doc/openbpu4/rtl_specs/cache/openbpu4_l2_cache.md) selects one client before a 512 × 196-bit synchronous Tag read. Each Andante core shares two K64 lanes between native FP4 MMA and [streaming scoring](../doc/openbpu4/streaming.md). Four D32 query banks feed the lanes. One iterative heap unit updates two rows of 52-bit records. The 20-bit IDs support contexts up to 1,048,576 tokens. The same two banks hold the stable ID sort before publication through L2. The [ASIC flow](asic/README.md) binds these banks with a newly generated memory catalog.
 
 ## Build and run
 
@@ -42,13 +42,12 @@ export OB4_BUILD="$PWD/build/check" JOBS=4
 openbpu4/tools/prepare-fpu.sh
 openbpu4/test/folded/system/run.sh hierarchy
 openbpu4/test/folded/score/run.sh
-openbpu4/test/folded/engine/run.sh
 openbpu4/test/isa/run.sh all
 ```
 
 From a full checkout, run [the streaming suite](test/streaming/README.md)
-with `openbpu4/test/streaming/run.sh`. Its engine oracle imports the V10
-Python model. The folded engine command above exercises C2 compatibility.
+with `openbpu4/test/streaming/run.sh`. Its engine oracle imports the
+[SM120 model](../sm120/model/README.md).
 
 See the [attention checks](test/README.md), [Folded contract](../doc/openbpu4/folded/supported_instructions.md) and [pipeline](../doc/openbpu4/pipeline.md). The optional full smoke suite requires a RISC-V compiler. For historical baselines use [the releases](../doc/openbpu4/releases.md).
 

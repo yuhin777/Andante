@@ -1,8 +1,7 @@
-# OpenBPU4 V2 attention build
+# OpenBPU4 attention build
 
 The [selected workloads](../workloads.md) define the arithmetic. The
-[E6 protocol](folded/experiments.md) distinguishes two-request diagnostics
-from independent request streams. Both arms use `ATTENTION_ONLY=1` with
+[E6 protocol](../../experiments/level3-rtl/e6-verilator/README.md) defines the Verilator workloads. Both arms use `ATTENTION_ONLY=1` with
 four physical warp contexts. The wider eight-warp configuration exercises
 the generic ISA in directed tests.
 
@@ -12,35 +11,23 @@ shared L2. Enable K32, Direct Fetch and Vector together and enable Folded only f
 across the consumer images within a case and schedule. Keep both kernels
 on the same instruction, memory and timing interfaces.
 
-Use [one synchronous L2 directory](rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) in both arms. In Andante, native FP4 and the [scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) share K64. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) exports the same ordered IDs. The access schedule can change completion times without changing the operand or output formats.
+Use [one synchronous L2 directory](rtl_specs/cache/openbpu4_l2_cache.md#tag-port-and-installation) in both arms. In Andante, native FP4 and the [scorer](streaming.md#data-supply-and-issue) share K64. The [Top-K selector](streaming.md#exact-selection-and-release) exports the same ordered IDs. The access schedule can change completion times without changing the operand or output formats.
 
 ## Work and coverage
 
 For suffix row r of R, let n = L − R + r + 1. H is the number of D128
-index heads. The attention head count is separate. The paired fixtures below use two
-independent requests with R=4. No shortened list, supplied winner or
-precomputed physical address replaces charged work.
+index heads. The attention head count is separate. Use the full index for each
+request. A shortened list, supplied winner or precomputed physical
+address changes the work.
 
-| E6 case | H, bound, k | Main execution |
-| --- | --- | --- |
-| CSA 24 Ki | 64, floor(n/4), 512 | First 16 heads, or 32 for the cohort handoff. Two M8 batches share each gather |
-| CSA 88 Ki | 64, floor(n/4), 512 | All 64 heads in four cohorts. Retain the tiled selector, 128 KiB score stride and 32 MiB request arenas |
-| dots3 14 Ki | 64, n, 2,048 | First eight of 128 heads. Tiled selection and a full 8 KiB ID list per row |
-
-Use all index heads on partial Main runs. Only a complete head set qualifies
-for completed rows. The [CSA build](../../openbpu4/kernels/csa/assemble.sh)
-offers reference, exp8, map, overlap and combined schedules. The
-[dots3 build](../../openbpu4/kernels/dots3/assemble.sh)
-uses its own reference schedule.
-
-The [E6 stream drivers](../../experiments/level3-rtl/e12-kernel-performance/stream/)
-and [E8 board fixtures](../../experiments/level3-rtl/e14-fpga/stream/)
-exercise seven prepared-input profiles. Each request keeps R=4 and
-all Indexer heads. Report the actual number of active Main heads separately.
+The [E6 stream drivers](../../experiments/level3-rtl/e6-verilator/stream/)
+and [E8 board fixtures](../../experiments/level3-rtl/e8-fpga/stream/)
+exercise seven prepared-input profiles. The standard case uses R=4 and
+all Indexer heads. The [long-context generator](../../experiments/level3-rtl/e6-verilator/stream/q1k/README.md) uses R=1,024. Report the actual number of active Main heads separately.
 A partial-head replay covers only those outputs. The fixtures start after
 projection and input preparation. Use the family-specific arithmetic for
-[FP8](../../experiments/level3-rtl/e12-kernel-performance/stream/fp8/) and
-[BF16](../../experiments/level3-rtl/e12-kernel-performance/stream/token/).
+[FP8](../../experiments/level3-rtl/e6-verilator/stream/fp8/) and
+[BF16](../../experiments/level3-rtl/e6-verilator/stream/token/).
 
 | Profile | Index H | Full Main heads | k | Valid prefix V | Consumer |
 | --- | ---: | ---: | ---: | --- | --- |
@@ -55,9 +42,8 @@ projection and input preparation. Use the family-specific arithmetic for
 Do not hardwire one head count, k, page permutation, input range or tile
 count into the shared scorer. Preserve the [Folded interface](folded/supported_instructions.md)
 including one to 1,024 rows, odd last tiles and zero bounds. A live V can
-reach 131,072 for k=512 or 524,288 for k=2,048. Preserve partial groups and
-aligned, padded storage. The paired CSA and dots3 diagnostics consume complete tiles.
-A wider domain with partial tiles must skip invalid visits before mapping,
+reach 262,144 for k=512 or 1,048,576 for k=2,048. Preserve partial groups and
+aligned, padded storage. For partial tiles, skip invalid visits before mapping,
 zero invalid masses and bind only actual transfer bytes as specified in
 [CSA](csa.md). Full-tile instructions alone cannot establish this behavior.
 
@@ -66,7 +52,7 @@ zero invalid masses and bind only actual transfer bytes as specified in
 The following is the instruction set required by the current source
 families, including cold branches, compiler expansion and alternative
 schedules. A hardware build can implement a superset. Refer to the
-[base encodings](supported_instructions.md) and [V2 extensions](isa.md)
+[base encodings](supported_instructions.md) and [attention extensions](isa.md)
 for operand fields, failure modes, alignment and status.
 
 | Resource | Minimum operations and dependencies |
@@ -141,7 +127,7 @@ instructions and the resulting execution time in both arms.
 
 1. Keep the [ordered index calculation](sparse-attention.md#bit-and-list-contract).
    Each MXFP4 dot executes two dependent grouped K64 operations with
-   FP32 feedback. Preserve the four signed weighted-ReLU chains, the
+   FP32 feedback. The Indexer clamps overflow to maximum finite with the original sign before feedback and ReLU. Preserve the four signed weighted-ReLU chains, the
    odd multiply before the even fused operation and the final pairwise
    reduction. Check live nonfinite inputs and results before masking
    with a maximum. Normalize signed rank zero, break cutoff ties by
@@ -161,7 +147,7 @@ instructions and the resulting execution time in both arms.
    sink once, the all-underflow case, BF16 outputs and FP32 base-2 LSE.
    Preserve the documented limits on exceptional footers and test them
    separately before extending numerical qualification.
-4. [dots3](../../experiments/level3-rtl/e12-kernel-performance/dots3/README.md)
+4. [dots3](../../openbpu4/kernels/dots3/)
    processes 32 tokens per tile. Use 36 ordered BF16 K16 QK updates,
    scaling by 1/√192, FP32 masses for the denominator and rounded BF16
    masses for PV. Begin PV from +0, apply two K16 steps, round the old
@@ -174,10 +160,9 @@ instructions and the resulting execution time in both arms.
   Top-512 or tiled Top-512/2,048 selection, then fences the local list.
   In dots3 move the overlapping list from offset 0xe000 to 0xd800
   in ascending address order. Folded writes the full list to DDR and
-  Main reloads it after a successful launch join. Keep disjoint request
+  Main reloads it after the [required handoff](batch.md) for the selected schedule. Keep disjoint request
   arenas, cache-cold launch behavior, every preload, output and guard.
-  Core c indexes rows 2c and 2c+1 in each R=4 Folded scan. Native and
-  Main own c and c+2. A local fence cannot publish to another core.
+  For multi-command runs, core c indexes rows 2c and 2c+1 in each R=4 Folded scan. Native and Main own c and c+2. A local fence cannot publish to another core.
 - Retain a 128-byte descriptor at SMEM offset 0xff80. Payload, page
   tables, scale footers and row metadata remain caller-owned through
   their last readers. CSA uses distinct pools, 37,376-byte pages,
@@ -194,7 +179,7 @@ instructions and the resulting execution time in both arms.
 - Preserve all 16 phase slots. The producer uses 0–2, 4–7 and 12. Main
   uses 8 for tile readiness, 9 and 10 for QK, 11 and 13 for packed
   operands, 3 and 15 for PV, and 14 for transfer bytes. In the
-  [split schedules](../../experiments/level3-rtl/e12-kernel-performance/diagnostics.md#experimental-csa-schedules)
+  [split CSA schedules](../../openbpu4/kernels/csa/)
   warp 1 computes the second softmax and warp 0 issues PV0. Slot 8 flips
   three times per tile. Preserve startup polling on 12, old-parity
   observations, byte credits, commit snapshots and wake-before-response.
@@ -217,7 +202,7 @@ instructions and the resulting execution time in both arms.
 | Preserve first-use interlocks and separate X and F arbitration | Software cannot predict asynchronous completion under backpressure. Test simultaneous wake, reply, WB denial and cancellation, plus a divide or masked store crossing a warp switch |
 
 The [kernel inventory](../../openbpu4/test/kernel/kernel_contract.py)
-accepts a linked directory, `programs.tgz` or a complete evidence folder.
+accepts a linked directory or the [simulation output tree](../../openbpu4/sim/README.md#build-and-run).
 It checks every aligned nonzero word against the source-family instruction
 list, distinguishes immediates from register operands and includes implicit
 Window use. Zero words include linker fill and intentional fault traps.
@@ -225,13 +210,12 @@ It checks the immediate before each START, identical linked Main images
 and Folded binding. Trace mode also checks full-run warp instruction totals,
 named PC markers and any available core-0 schedule samples. The optional
 samples cover only part of Main. The built-in list is stricter than the
-hardware. Review any new encoding before admitting it. The C3 inventory
-rejects integer MUL. Use the inventory from the corresponding earlier
-revision when reading pre-C3 trace archives.
+hardware. Review any new encoding before admitting it. The inventory rejects integer MUL.
+Use the corresponding revision when reading earlier trace archives.
 
 ```sh
 python3 -B openbpu4/test/kernel/kernel_contract.py "$linked"
-python3 -B openbpu4/test/kernel/kernel_contract.py --trace "$evidence"
+python3 -B openbpu4/test/kernel/kernel_contract.py --trace "$out"
 ```
 
 Repeat after changes to assembly, compiler, profile, operation ownership

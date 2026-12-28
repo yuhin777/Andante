@@ -9,7 +9,7 @@ python3.11 -B openbpu4/test/folded/score/quad.py "$(mktemp -d)/quad"
 
 ## Processor checks
 
-These tests exercise the [V2 contract](../../doc/openbpu4/README.md).
+These tests exercise the [OpenBPU4 contract](../../doc/openbpu4/README.md).
 Run from the checkout root on a little-endian Linux host with Python 3.11,
 Verilator, a C++17 compiler and Make. Tests that need the [Vortex FPU](../tools/README.md)
 prepare it on demand. The processor tests share `build/openbpu4` by default.
@@ -42,16 +42,16 @@ underflow and cancellation across the K16 boundary.
 To align against the full CSA operand distribution, run
 `openbpu4/test/k32/align.sh` on the designated SM120 host with a fresh
 `OB4_BUILD`. This runs the public vectors first, then regenerates the 88 Ki
-CPU fixture. Check the printed input, map, ID, mass and Main hashes against
-E6. [check_csa.py](k32/check_csa.py) reads the frozen token addresses,
-scale bytes and masses. For every head pair, tile and scale group it rotates
-the sampled value column and compares both K32 steps with the E6 feedback
-stream. The C++ verifier and CUDA kernel consume those same transactions.
+CPU fixture. Keep the input, map, ID, mass and Main hashes with the
+check. [check_csa.py](k32/check_csa.py) reads the token addresses, scale
+bytes and masses. For every head pair, tile and scale group it rotates
+the sampled value column and compares both K32 steps with the fixture's
+reference feedback. The C++ verifier and CUDA kernel consume those same transactions.
 The register count includes lane replicas. No RTL build is required here.
 
 ### Shared L2 and FP4 regressions
 
-Run the following from the checkout root. The two core suites exercise the lookup slot and cache forwarding with the Indexer disabled and enabled. The separate client test covers saved ownership, write retirement and abort. The [streaming suite](streaming/README.md) checks the active Indexer against the V10 model in the same checkout. The folded engine suite retains the C2 regression and its candidate SRAM checks.
+Run the following from the checkout root. The two core suites exercise the lookup slot and cache forwarding with the Indexer disabled and enabled. The separate client test covers saved ownership, write retirement and abort. The [streaming suite](streaming/README.md) checks the active Indexer against the SM120 model in the same checkout.
 
 ```sh
 for fold in 0 1; do
@@ -61,7 +61,6 @@ done
 openbpu4/test/folded/control/run.sh all
 openbpu4/test/folded/score/run.sh
 openbpu4/test/streaming/run.sh all
-openbpu4/test/folded/engine/run.sh all
 openbpu4/test/folded/system/run.sh hierarchy
 ```
 
@@ -123,7 +122,7 @@ unissued waiters as accepted requests drain during a pause. GMEM uses a
 port model. The SMEM case uses the fabric and banked RAM.
 
 For paired runs also check the [linked image inventory](../../doc/openbpu4/workload-contract.md)
-and [absolute external service](../../experiments/level3-rtl/e12-kernel-performance/absolute-service.md).
+and [absolute external service](../sim/absolute_service.h).
 A static audit cannot replace an RTL workload replay.
 
 Use `bash openbpu4/test/isa/run.sh compact` for the compact status encoder

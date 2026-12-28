@@ -1,10 +1,10 @@
 # OpenBPU4 Blackwell-style baseline microarchitecture
 
-Use the [V2 core and instruction contracts](README.md) for the current paired design and the [pipeline specification](pipeline.md) for ownership and latency. The common building blocks below also serve wider verification configurations. They share one RTL source list. The evaluation uses the two-core attention profile with four active warps per core and a 128 KiB L2.
+Use the [core and instruction contracts](README.md) for the current paired design and the [pipeline specification](pipeline.md) for ownership and latency. The common building blocks below also serve wider verification configurations. They share one RTL source list. The evaluation uses the two-core attention profile with four active warps per core and a 128 KiB L2.
 
 ## Native sparse attention
 
-For all [seven stream profiles](workload-contract.md#work-and-coverage), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](folded/experiments.md#common-build).
+For all [seven stream profiles](workload-contract.md#work-and-coverage), software owns scoring, selection and attention. In the [native row kernel](sparse-attention.md#native-row-kernel), the M dimension covers eight **keys** of one query. Each register window supplies 16 head results per key lane. In the extension, two **queries** share each streamed key on the [common two-core hardware target](workload-contract.md).
 
 ```mermaid
 flowchart TB
@@ -17,15 +17,15 @@ flowchart TB
     SEL -->|"Ordered logical IDs"| MAP["Native KV mapping and attention"]
 ```
 
-| Stage | OpenBPU4 baseline | [Andante-OpenBPU4](folded/proposal.md) |
+| Stage | OpenBPU4 baseline | [Andante-OpenBPU4](streaming.md) |
 | --- | --- | --- |
-| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | [Digital SRAM-CIM FP4 Scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) with resident Q and two shared K64 lanes |
+| D128 scoring | Two dependent M8N16K64 commands with FP32 feedback through TMEM | [Digital SRAM-CIM FP4 Scorer](streaming.md#data-supply-and-issue) with resident Q and two shared K64 lanes |
 | Head reduction | Warp FP32 multiply, FMA and four interleaved sums | Same order on dedicated MUL/FMA and ADD pipelines shared by two rows |
-| Exact Top-k | Software byte histograms and stable compaction in SMEM | [Digital SRAM-CIM Top-K Selector](folded/proposal.md#digital-sram-cim-top-k-selector) with eight banks of 51-bit records and stable compaction |
+| Exact Top-k | Software byte histograms and stable compaction in SMEM | [Digital SRAM-CIM Top-K Selector](streaming.md#exact-selection-and-release) with one iterative unit and two banks of 52-bit heap records |
 | ID visibility | Owner finishes and fences one local list | All DDR writers retire before one request join |
 | Mapping and attention | Native K16 or K32, SIMT, Vector, LSU and TMA | Identical consumer after loading a joined row |
 
-Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. See the [current Folded datapath](folded/README.md#what-runs-today) for local four-product reduction.
+Keep native formats, queues, arithmetic widths and memory service fixed in the comparison. Qualify the [K64 arithmetic](sparse-attention.md#bit-and-list-contract) and charge [software FP8 support](sparse-attention.md#mixed-precision) on both paths. See the [current Folded datapath](folded/README.md) for local four-product reduction.
 
 ## 1. Two-core and four-core clusters
 
@@ -92,7 +92,7 @@ cover the FMA stream even though its arithmetic alone has twelve stages.
 The paired FMA issue limit is four active lane FMAs or eight FLOPs per clock
 per core at full mask. Division, dependencies, return contention and
 non-FP instructions can lower it. The [sizing comparison](rtl_specs/simt/openbpu4_simt_fpu.md#latency-and-sizing)
-and [scan service calculation](folded/analysis.md#score-production)
+and [scan service calculation](streaming.md#data-supply-and-issue)
 separate these limits from predictions for complete schedules.
 
 For [U250](rtl_specs/simt/openbpu4_simt_fpu.md#physical-lanes-on-u250)
@@ -102,7 +102,7 @@ clocks. Its unstalled writeback moves to 42, and an isolated dependent
 chain on a two-clock issue grid can retry at 44. Both arms use the same [tag and buffer
 budget](rtl_specs/simt/openbpu4_simt_fpu.md#predicted-cost-and-verification). The register files retain two X and three F instruction reads per
 lane, a separate synchronous low-word F window read and one write per file.
-The [SRAM-CIM epilogue](folded/analysis.md#score-production) has its own arithmetic and does not consume these FP tags.
+The [SRAM-CIM epilogue](streaming.md#data-supply-and-issue) has its own arithmetic and does not consume these FP tags.
 
 ### Paired dot units and M8 MMA shapes
 
@@ -219,7 +219,7 @@ flowchart TB
     subgraph IDX["Optional Folded Indexer per core"]
       FE["Q and K fetch"] --> SC["Digital SRAM-CIM FP4 Scorer · four D32 banks"]
       SC --> FP["Ordered FP32 reduction"]
-      FP --> TK["Digital SRAM-CIM Top-K Selector · eight 51-bit banks"]
+      FP --> TK["Shared heap unit · two 104-bit banks"]
       TK --> PUB["ID writer"]
     end
     EXU -->|"Submit"| DESC["Read and check descriptor"]

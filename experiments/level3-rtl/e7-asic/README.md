@@ -1,124 +1,70 @@
-# E7. ASIC Power, Performance and Area
+# E7. Two-core ASIC area, timing and power
 
-Compare the complete [Baseline and Andante clusters](../README.md#hardware-configuration).
-Both run two CSA requests at 24 Ki with four causal rows each, 64 index heads,
-exact Top-512 and 16 of 64 Main heads. Native completes request A before
-starting B on Baseline. The R-B kernel reuses K across two rows of a
-single request. Andante Async overlaps indexing the second request with
-Main on the first. Both link the same Main binary and use a 3333 ps
-core period and 5000 ps memory slots.
+Compare the [current Native and Andante profiles](../README.md#hardware-configuration)
+at the same nominal 3,333 ps period. Generate the SRAM catalog from the
+[active bindings](../../../openbpu4/asic/README.md). Native has 111 macros.
+Andante adds nine per core, including two synchronous 1,024 × 104-bit
+heap banks with independent 52-bit writes. The same two K64 lanes serve
+scoring and Native arithmetic in each Andante core.
 
-The [Prepared-input Sparse Attention Batch Speedup](../../../doc/openbpu4/batch.md)
-here is Native pair time divided by Andante Async pair time. Price the
-same two complete intervals, including runtime transfers, conversions and
-ID visibility waits. Preparation and Output Projection are outside both.
+## Check the build inputs
 
-The [capture windows](../e13-ppa/replay/cluster/windows.py) require
-`nativeA`, `nativeB` on Baseline and `scanA`, `mixed`, `attendB` on Andante.
-The capture label `U` and host mode `resident` identify the same R-B run.
-Use the complete measured pair in the activity ledger. The input capsule
-also retains timing fields from an earlier reference run.
+From the repository root use Python 3.11+, a C++17 compiler, the
+[pinned NeuroSim sources](../../../openbpu4/asic/neurosim/) and the
+[FPU recipe](../../../openbpu4/tools/README.md). Choose new directories
+outside the archived runs. The fixture tests exercise staging, changed
+inputs and incompatible catalogs. They do not measure hardware.
 
-**Fastest Native / Andante Async** equals the primary pair ratio because
-E7 has one eligible Native run. The [24 Ki software controls](../e12-kernel-performance/diagnostics.md#native-controls-for-24-ki-csa)
-have no separate price here. E7 has no Andante Serial activity capture.
-Do not infer its energy from E6 timings, the idle reference or the mixed
-stage. Keep the 3333 ps period for E7 pricing. Use only the versioned
-capsules below with this RTL.
-
-## Prepare the inputs
-
-Use Python 3.11+ with assertions enabled. The [driver](run.py) takes one
-portable input directory. It contains the pinned workload and reference
-checks, FPU, SRAM model and activity accounting tools. It contains no
-previous cluster measurements to use in the comparison. The binary inputs
-are local archive dependencies and are excluded from Git.
-
-If the input directory is already available, skip packing. Otherwise run
-the following from the repository root with `MAIN` pointing to the main
-Andante checkout that holds the local archives. The [input list](inputs.tsv)
-pins every required file. The [archive path](../README.md)
-still uses `e13-ppa`. Packing reads only those files.
-
-```bash
-set -euo pipefail
+```sh
 e7=experiments/level3-rtl/e7-asic
-python3 -B "$e7/run.py" pack "${MAIN:?Set MAIN}/experiments/level3-rtl/e13-ppa/results" "$PWD/build/e7-inputs"
+python3 -B "$e7/test_pair.py"
+python3 -B openbpu4/asic/memory.py "$OUT/models" --source "$NEUROSIM"
+python3 -B "$e7/run.py" stage "$OUT/check" --banks "$OUT/models/banks.json"
+python3 -B "$e7/run.py" check "$OUT/check"
 ```
 
-## Run the comparison
+The [driver](run.py) uses one FPU for both arms. To supply a trusted
+build, add `--fpu FILE --fpu-sha256 SHA256` to stage or run. Each job
+records its RTL manifest, bound SRAM sources and scenario. Check the
+input hashes against the checkout and preserve both jobs with the run.
 
-Use the same checkout and a copy of the input directory on a reserved
-64-bit Linux ASIC host. Use Bash, GNU coreutils, tar, gzip, Make, G++ with
-C++17, Verilator 5 and the [pinned ORFS tools and ASAP7 libraries](../../../openbpu4/asic/technology.py).
-Set `OB4_ORFS` to the absolute installation root if it differs from
-`/OpenROAD-flow-scripts`. Use a new output path without spaces. Run from
-the repository root.
+## Synthesize and screen timing
 
-```bash
-set -euo pipefail
-e7=experiments/level3-rtl/e7-asic
-kit="$PWD/build/e7-inputs"
-out="$PWD/build/e7"
-python3 -B "$e7/run.py" check "$kit"
-python3 -B "$e7/run.py" run "$kit" "$out" --jobs 1
-cat "$out/summary.csv"
+Use a reserved Linux ASIC host and the [pinned tools and libraries](../../../openbpu4/asic/technology.py).
+Run the command below from the same revision. It stages a fresh pair,
+maps each full cluster, runs STA, applies the common repair flow and
+repeats STA. Keep the initial and repaired reports, including every
+failed screen. A successful pair writes `summary.csv` with each final
+netlist hash, area, macro inventory, setup slack and hold slack. These
+are nominal pre-layout estimates.
+
+```sh
+python3 -B "$e7/run.py" run "$OUT/pair" --banks "$OUT/models/banks.json"
 ```
 
-`check` compares the actual RTL files, Main binaries, input hashes and
-memory service. To prepare both map configurations and the replay
-sources offline, run the following command. It starts no simulation,
-synthesis or STA.
+## Power and activity
 
-```bash
-python3 -B "$e7/run.py" stage "$kit" "$PWD/build/e7-check"
+Supply a separate gate-level SAIF with the generating netlist hash and
+scope for each final graph. For example, after generating Native activity
+on the exact closed graph, run
+
+```sh
+(cd "$OUT/pair/native/closed" && python3 -B flow.py power "$NATIVE_SAIF" "$SCOPE" "$NETLIST_SHA256")
 ```
 
-The complete run captures both programs, checks their outputs, builds and
-repairs each cluster, checks timing, then replays the matching activity.
-It checks SRAM accesses against RTL. Each arm uses a single `replay.v.gz`
-for area, timing and gate activity. Both arms use the same generic repair
-sequence. The mapper keeps the original Native implementation and sizes
-the private C2 K selector. Both retain a continuously running common clock
-without dedicated clock gates. Charge every flip-flop clock edge, even
-when a register holds its value. Count the shared FP4 units once.
+Archive each activity report before pricing another window. Check the
+annotated pins, clock period and lifetime. The logic report excludes
+SRAM. Use [memory.energy_pj](../../../openbpu4/asic/memory.py) for each
+physical bank's reads, writes, enabled bits, concurrent accesses and
+standby. Count only enabled halves of the heap. Account separately for
+scorer distribution wires and any unmodeled clock or interconnect cost.
 
-## Read the results
-
-Use the full pair from the first post-reset host tick through the last
-status read. Include setup, program loads, waits, synchronization and
-drain. Preserve Total Power and Total Energy for that interval. For each
-arm, park the same cluster after the pair with the clock and memory service
-running. Skip 1,024 warm-up cycles and price one 175,000-cycle block after
-checking stability across three successive blocks.
-
-Follow the [Virgo active-power convention](https://people.eecs.berkeley.edu/~ysshao/assets/papers/virgo-asplos2025.pdf#page=11)
-separately for each design. With power in mW and pair time in ms,
-
-- Active Power = Total Power − Idle Power.
-- Active Energy per request = Active Power × pair time / 2.
-- Total Energy per request = Total Power × pair time / 2.
-
-`summary.csv` gives all three powers, both energy measures in µJ, pair
-cycles, netlist hashes, area in mm² and pre-layout timing in ps. The
-model uses ASAP7 RVT TT logic and a Modified NeuroSim SRAM estimate.
-It excludes routed parasitics, a complete clock tree and off-chip energy.
-The stage window overlaps the pair and supports attribution only.
-
-To regenerate the tables, point `out` at an existing evidence tree. For
-each of `native/` and `andante/` the report reads `physical/summary.json`,
-`physical/propagated/sta.json` and `evidence/physical.json`. Check the
-archive hashes before reporting. Rebuilding the tables skips simulation,
-STA and activity replay.
-
-```bash
-python3 -B "$e7/run.py" report "$out" "$PWD/build/e7-report"
-```
-
-Keep `source.json`, `inputs.tsv`, both arm directories, `analysis/` and
-the [run record](../../run-record.md). Preserve failed checks and use a
-new output path for a repeat.
-
-<a id="reproduce-historical-experiments"></a>
-
-[ASIC flow](../../../openbpu4/asic/README.md) · [Activity windows](../e13-ppa/replay/cluster/actb.md#window-definitions) · [Engineering checks and archived recipes](../e13-ppa/README.md)
+For the representative energy window, use two CSA requests at 24 Ki with
+four rows, Top-512 and 16 of 64 Main heads. Match input, service and
+Main binary. Include both complete requests, synchronization and drain.
+Retain Total Energy and the clock-running idle baseline for each arm.
+Subtract that arm's idle power times its own pair duration before dividing
+by two for active energy per request. Report total cluster energy only
+with matching logic, memory and wire evidence. Staging and STA cannot
+supply activity. Use [the original checkout](../../archive-ids.md) for
+the old sealed C2 captures and their gate-level replay.

@@ -17,7 +17,7 @@ Both two-core images use the [single-port Tag pipeline](../../doc/openbpu4/rtl_s
 
 - [core](core/) contains the SIMT datapath, memory hierarchy, command and barrier logic, cluster and XRT wrapper.
 - [tensor](tensor/) contains K32, Direct Fetch and Vector hardware. [folded](folded/) contains the per-core Indexer selected by `ENABLE_FOLD`. Its [query banks](folded/openbpu4_cim_d32.sv) feed both K64 lanes.
-- [streaming](streaming/) supplies the [four-tag reader, shared heap and ordered ID writer](../../doc/openbpu4/streaming.md). The legacy reader, candidate banks and merge selector in `folded/` are selected only with `OB4_FROZEN_C2`.
+- [streaming](streaming/) supplies the [four-tag reader, shared heap and ordered ID writer](../../doc/openbpu4/streaming.md).
 - [allegro](allegro/) supplies shared arithmetic and memory components. [vortex_blackwell](vortex_blackwell/) is a separately tested Vortex interface for the component suite. Its wrapper is outside the processor manifest.
 
 The standalone component file lists in those two directories resolve paths from `openbpu4/`. See [component validation](../test/components.md). Platform-specific memory binding and packaging belong in [ASIC](../asic/README.md) and [FPGA](../fpga/README.md).

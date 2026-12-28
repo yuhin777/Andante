@@ -1,4 +1,4 @@
-// Standalone pin-level test for the E12 AXI slave. No Verilator dependencies.
+// Standalone pin-level test for the OpenBPU4 AXI slave. No Verilator dependencies.
 #include "../../sim/absolute_service.h"
 #include <iostream>
 #include <optional>

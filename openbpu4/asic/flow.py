@@ -24,8 +24,7 @@ OUT, WORK = Path("reports"), Path("work")
 def mapping(d):
     top = d["top"]
     flags = [f"-G {k}={n}" for k, n in d["parameters"].items()]
-    # The characterized candidate and mask macros belong to C2 only.
-    flags.extend(("-DSYNTHESIS", "-DOB4_FROZEN_C2", "-Ibound"))
+    flags.extend(("-DSYNTHESIS", "-Ibound"))
     sources = " ".join(d["sources"])
     options = " ".join(f"-liberty work/{kind}.lib" for kind in LIBRARIES)
     views = "\n".join(f"read_liberty -lib -ignore_miss_func work/{k}.lib" for k in LIBRARIES)
@@ -103,7 +102,7 @@ def run(cmd, log, env=None):
 ARMS = {"native": 0, "andante": 1}
 COMMON = dict(ENABLE_K32=1, ENABLE_DIRECT=1, ENABLE_VEC=1)
 CACHE = dict(NUM_CORES=2, L2_BYTES=131072)
-PRIVATE = dict(query=4, metadata=1, key=2, candidate=8, masks=1)
+PRIVATE = dict(query=4, metadata=1, key=2, heap=2)
 # Only expose parameters actually owned by each top. The shared units
 # use one identical measurement for both arms.
 TARGETS = {
@@ -231,7 +230,7 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
         save(bound / "banks.json", model)
         delays = {name: rows[case]["read_ps"] for name, rows in model["costs"].items()}
         (bound / "interface.lib").write_text("\n".join(view(delays, 50, 1, 20)) + "\n")
-    release.update(selector="frozen-c2", arm=arm, target=target, case=case, period_ps=period, buffered=buffered,
+    release.update(arm=arm, target=target, case=case, period_ps=period, buffered=buffered,
                    sources=sources, overlays=changed, filelist_sha256=digest(manifest),
                    head=source_head(root))
     if tune_keys:
@@ -239,7 +238,7 @@ def stage(dest, target, arm, fpu, prices, case, period, buffered, fpu_sha256=Non
         shutil.copyfile(HERE / "key_select.py", dest / "key_select.py")
     save(dest / "build.json", release)
     (dest / "map.ys").write_text(mapping(release))
-    (dest / "files.f").write_text("+define+OB4_FROZEN_C2\n+incdir+bound\n"+"\n".join(sources)+"\n")
+    (dest / "files.f").write_text("+incdir+bound\n"+"\n".join(sources)+"\n")
     for name in ("flow.py", "memory.py", "bind.py", "interface.py", "technology.py", "graph.py",
                  "receivers.py", "repair.py", "repair_graph.py", "repair_checks.py",
                  "read.tcl", "timing.tcl", "constraints.tcl", "physical.tcl", "power.tcl"):
@@ -257,6 +256,8 @@ def verify():
     d = json.loads(Path("build.json").read_text())
     if any(d[k] != v for k, v in profile(d["target"], d["arm"]).items()):
         raise ValueError("Inconsistent target or arm")
+    if d["banks"]:
+        validate(json.loads(Path("bound/banks.json").read_text()))
     if digest(Path("VortexFPU.sv")) != d["fpu"]["sha256"]:
         raise ValueError("FPU provenance differs from build")
     if mapping(d) != Path("map.ys").read_text():
@@ -408,7 +409,6 @@ def main():
     a = cmd.add_parser("close", help="Repair a buffered cluster in a new directory and repeat STA")
     a.add_argument("dest", type=Path)
     a.add_argument("--prepare-only", action="store_true", help="Defer STA to check-closure")
-    a.add_argument("--receipt-sha256", help="Trusted digest for a pre-receipt STA archive")
     cmd.add_parser("check-closure", help="Run STA and qualify the prepared graph")
     a = cmd.add_parser("power")
     a.add_argument("saif", type=Path)
@@ -426,7 +426,7 @@ def main():
     if args.command in ("close", "check-closure"):
         from repair import prepare, qualify
         if args.command == "close":
-            prepare(d, args.dest, args.receipt_sha256)
+            prepare(d, args.dest)
             if args.prepare_only:
                 return
             os.chdir(args.dest)

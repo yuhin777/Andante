@@ -1,8 +1,8 @@
 # OpenBPU4 simulation host
 
 Use [E6](../../experiments/level3-rtl/e6-verilator/README.md)
-for the six-request Baseline and Andante comparison. This reference covers
-the simulation host and finite diagnostics.
+for the prepared-input batch comparison. The local fixtures below
+exercise the simulation host and individual kernel paths.
 
 Run from the repository root. Input generation needs Bash, Python 3,
 GNU coreutils, a little-endian C++17 host and the
@@ -31,11 +31,16 @@ export CSA_SCHEDULE=combined OB4_CORE_PS=3333
 "$sim/build-inputs.sh" "$out/input" csa24
 "$sim/sim.sh" "$out/build" 0 csa24
 "$sim/sim.sh" "$out/build" 1 csa24
-"$out/build/obj0/Vtb_v2" "$out/input" "$out/native" native full
-"$out/build/obj1/Vtb_v2" "$out/input" "$out/mixed" mixed full
+"$out/build/obj0/Vtb_v2" "$out/input" "$out/native" native full > "$out/native.log"
+"$out/build/obj1/Vtb_v2" "$out/input" "$out/mixed" mixed full > "$out/mixed.log"
 "$out/input/fixture" check "$out/native" 24576 native
 "$out/input/fixture" check "$out/mixed" 24576 mixed
+python3 -B openbpu4/test/kernel/kernel_contract.py --trace "$out"
 ```
+
+Set `OB4_SCHEDULE_TRACE=1` before simulation to include optional core-0
+cycle samples. The inventory checker reads the linked images in `input/`,
+the two logs and any `schedule.txt` samples from the output directories.
 
 For `csa88`, replace the checker history with 90112. For `dots3`,
 unset `CSA_SCHEDULE` and run the checker with the frozen input directory
@@ -58,7 +63,8 @@ The [streaming Indexer](../../doc/openbpu4/streaming.md) can start a
 group before its predecessor retires. The host checks consecutive
 issues in complete row-pair phases, with two setup and 54 tail clocks
 per group. The `HART` service field sums individual group latencies and
-can exceed elapsed busy time. Merge stays zero. Activity counts bank
+can exceed elapsed busy time. The `fold_clear` field counts clocks spent
+clearing the heap, including any that overlap K prefetch. Activity counts bank
 accesses during selection and ordering. Each write enables one or both
 52-bit halves. Direct rows need no bank access for publication.
 Replay historical C2 activity with the source revision of the run.

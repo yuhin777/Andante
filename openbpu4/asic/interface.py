@@ -16,7 +16,8 @@ def ports(words, width, dual):
     if dual:
         yield "wa", aw
     yield "wd", width
-    yield "mask", 4 if (words, width) == (512, 196) else (width + 7) // 8
+    grain = {(512, 196): 49, (1024, 104): 52}.get((words, width), 8)
+    yield "mask", (width + grain - 1) // grain
     yield "rd", width
 
 

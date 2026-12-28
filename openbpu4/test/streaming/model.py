@@ -1,6 +1,6 @@
 """Generate pre-edge expectations without observing the DUT.
 
-The OpenBPU4 schedule supplies all edge numbers. The unchanged V10 model
+The OpenBPU4 schedule supplies all edge numbers. The SM120 model
 supplies arithmetic and ranks and independently checks the selected IDs.
 """
 

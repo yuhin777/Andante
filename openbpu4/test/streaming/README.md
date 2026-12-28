@@ -2,7 +2,7 @@
 
 Run from the checkout root with Bash, Verilator, a C++17 compiler, Make,
 Python and the [pinned FPU source](../../tools/README.md). The integrated
-test imports the repository's [V10 model](../../../sm120/model/heap.md).
+test imports the repository's [SM120 model](../../../sm120/model/heap.md).
 The standalone tests need only the OpenBPU4 tree.
 
 ```sh
@@ -50,10 +50,10 @@ The first command also accepts individual test names.
 [model.py](model.py) generates an input and expected event stream before
 RTL runs. [engine.cpp](engine.cpp) expands those events and compares
 timing and payloads at each rising edge. The [two-row schedule](../../../doc/openbpu4/streaming.md)
-determines supply and score issue. Unmodified V10 `score` and `_rank`
+determines supply and score issue. The SM120 functions `score` and `_rank`
 provide the arithmetic reference. A local Python min-heap selects by
 unsigned rank, then larger logical ID. It models the unary root and
-empty slots to predict the final insertion depth. The V10 eight-row
+empty slots to predict the final insertion depth. The SM120 eight-row
 `replay` must agree on the ordered IDs and the sum of accepted heap
 updates and direct winners.
 
@@ -85,7 +85,7 @@ grant edge. Successful retirement requires the final B response.
 
 The optional `context` driver keeps a bounded transaction queue and
 predicts events online. Run the maximum-length tie case or use a
-[Q1024 pair export](../../../experiments/level3-rtl/e12-kernel-performance/stream/q1k/README.md)
+[Q1024 pair export](../../../experiments/level3-rtl/e6-verilator/stream/q1k/README.md)
 from any of the seven profiles. Use an absolute path for the capture.
 
 ```sh
@@ -123,6 +123,5 @@ before issuing local IDs from zero. The expected IDs are the winners
 of this slice. Full-context output equivalence requires the entire
 input. Keep generated streams and logs outside the source tree.
 
-Use the [C2 suite](../folded/engine/README.md) to check the historical
-selector independently. The [simulation host](../../sim/README.md)
+The [simulation host](../../sim/README.md)
 covers command launch, shared L2 arbitration, DDR handoff and attention.

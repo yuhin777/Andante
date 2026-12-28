@@ -1,6 +1,6 @@
 # Prepared-input Sparse Attention Batch Speedup
 
-[Cluster drain](rtl_specs/top/openbpu4_cluster_top.md) · [C2 pipeline](folded/proposal.md) · [Submission](folded/supported_instructions.md)
+[Cluster drain](rtl_specs/top/openbpu4_cluster_top.md) · [Streaming Indexer](streaming.md) · [Submission](folded/supported_instructions.md)
 
 Time a finite batch of independent requests for one sparse attention layer.
 All query and KV operands, descriptors and page tables are resident when
@@ -39,12 +39,12 @@ programs use a two-core rendezvous between requests. Async fills, overlaps
 the next scan with Main and drains within one program. Each Andante core
 publishes its own ordered lists to DDR and reloads them after the scan CTA
 retires its writes. Native keeps IDs local. See [CTA ownership and
-visibility](../../experiments/level3-rtl/e12-kernel-performance/stream/one/README.md).
+visibility](../../experiments/level3-rtl/e6-verilator/stream/one/README.md).
 The final status gives no per-request host timestamps.
 
 ### Multi-command control
 
-E6 and the original board software use these launch sequences.
+For the E6 multi-command control, use these launch sequences.
 
 | Schedule | Execution | Launches for B requests |
 | --- | --- | ---: |
@@ -100,7 +100,7 @@ identical final DDR contents across both Andante schedules.
 | Native / Andante Async | Overall Prepared-input Sparse Attention Batch Speedup. |
 
 The first two ratios multiply to the third for the same batch. E6 and E8
-cover all three schedules. E7 prices only Native and Andante Async.
+cover all three schedules. E7 compares the Native and Andante hardware. A power estimate also needs the exact schedule and activity window.
 
 Report **Fastest Native / Andante Async** separately. Take the shortest
 verified Native batch time for the same work, implementation revision,
@@ -109,9 +109,7 @@ includes one eligible Native schedule, so this ratio equals the primary
 Native / Andante Async ratio. That equality describes the available
 controls and does not establish a global optimum.
 
-The [24 Ki CSA controls](../../experiments/level3-rtl/e12-kernel-performance/diagnostics.md#native-controls-for-24-ki-csa)
-vary score placement and histogram code within the same request order.
-The [stream kernels](../../experiments/level3-rtl/e12-kernel-performance/stream/README.md#physical-and-software-controls)
+The [stream kernels](../../experiments/level3-rtl/e6-verilator/stream/README.md#physical-and-software-controls)
 also support alternative key reuse. Native Pipeline, Native Barrier and
 Native Batched are supplementary SM120 schedules only. Keep earlier
 first-completion and interior throughput results as diagnostics. Their

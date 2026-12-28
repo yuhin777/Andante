@@ -2,11 +2,11 @@
 
 ## Description
 
-The [native dot array](../../../../openbpu4/rtl/core/openbpu4_tc_dot_array.sv) accepts K16, K32 and K64 traffic from the MMA engine. The two-core profile has two output lanes per core. The [Folded scorer](../../folded/proposal.md) shares the K64 datapath and keeps a separate issue schedule and reducer. See the [K32 execution rules](../../execution.md) for the shared return slot and long-to-short issue guard.
+The [native dot array](../../../../openbpu4/rtl/core/openbpu4_tc_dot_array.sv) accepts K16, K32 and K64 traffic from the MMA engine. The two-core profile has two output lanes per core. The [Folded scorer](../../streaming.md) shares the K64 datapath and keeps a separate issue schedule and reducer. See the [K32 execution rules](../../execution.md) for the shared return slot and long-to-short issue guard.
 
 ## Shared K64 return
 
-When `ENABLE_FOLD=1` and `DOT_P=2`, the tensor sends the 880 operand bits below the tag to the [two shared K64 lanes](../../folded/proposal.md#one-d128-issue). With `SHARE_FP4=1` the array takes both FP32 results from `cim_data_i`. The existing five-stage tag and valid history qualifies the return. Scan results have no native tag and consume no D credits. Other configurations instantiate the original FP4 leaves.
+When `ENABLE_FOLD=1` and `DOT_P=2`, the tensor sends the 880 operand bits below the tag to the [two shared K64 lanes](../../streaming.md#data-supply-and-issue). With `SHARE_FP4=1` the array takes both FP32 results from `cim_data_i`. The existing five-stage tag and valid history qualifies the return. Scan results have no native tag and consume no D credits. Other configurations instantiate the original FP4 leaves.
 
 ## Functionality
 

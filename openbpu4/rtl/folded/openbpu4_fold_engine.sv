@@ -36,13 +36,13 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   logic [4:0] key_line;
   logic [511:0] key_data;
   logic group_start, group_done, rank_valid, rank_row;
-  logic chain, clearing, advance;
+  logic chain, clearing;
   logic word_valid, word_last, word_ready;
   logic [31:0] word_data;
   logic [IdxIdBits-1:0] rank_id;
   logic [31:0] rank;
-  // Passive E12 probes. Hardware does not depend on the observation path.
-  logic issue, live, input_wait, select_merge;
+  // Passive simulation probes. Hardware does not depend on the observation path.
+  logic issue, live, input_wait;
   assign bounds = {desc_i[288+:IdxIdBits+1],desc_i[256+:IdxIdBits+1]};
   assign max_bound = bounds[0] > bounds[1] ? bounds[0] : bounds[1];
 
@@ -55,22 +55,11 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
       h64_q <= desc_i[225];
       groups_q <= max_bound[IdxIdBits:4] + GroupCountBits'(|max_bound[3:0]);
       group_q <= '0;
-    end else if (advance) group_q <= group_q + GroupCountBits'(1);
+    end else if (release_key) group_q <= group_q + GroupCountBits'(1);
   end
 
-`ifdef OB4_FROZEN_C2
-  // The legacy test and ASIC overlays price only the original selector.
-  localparam bit Streaming = 1'b0;
-  assign advance = group_done;
-  assign clearing = 1'b0;
-  openbpu4_fold_fetch fetch (
-    .slot_i(group_q[0]),
-`else
-  localparam bit Streaming = 1'b1;
-  assign advance = release_key;
   openbpu4_stream_fetch fetch (
     .group_i(group_q),
-`endif
     .clk, .rst_n, .clear_i, .start_i,
     .q_base_i(desc_i[63:6]), .k_base_i(desc_i[127:70]),
     .q_live_i(start_i ? {|bounds[1], |bounds[0]} : {|bounds_q[1], |bounds_q[0]}),
@@ -82,7 +71,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .key_data_o(key_data), .slot_ready_o(slot_ready), .release_i(release_key)
   );
 
-  openbpu4_fold_score #(.STREAMING(Streaming)) scorer (
+  openbpu4_fold_score scorer (
     .native_i, .native_beat_i, .native_data_o, .scan_i(fp4_owned_o),
     .clk, .rst_n, .clear_i,
     .q_wr_i(q_wr), .q_addr_i(q_addr), .q_slice_i(q_slice), .q_data_i(q_data),
@@ -95,15 +84,6 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .issue_o(issue), .live_o(live), .chain_o(chain)
   );
 
-`ifdef OB4_FROZEN_C2
-  openbpu4_fold_select selector (
-    .fp4_owned_o,
-    .clk, .rst_n, .clear_i, .start_i,
-    .k2048_i(desc_i[224]), .two_rows_i(desc_i[227]), .empty_i(max_bound == 0),
-    .more_i(group_q < groups_q), .slot_ready_i(slot_ready),
-    .group_start_o(group_start), .input_wait_o(input_wait), .merge_o(select_merge),
-    .group_done_i(group_done),
-`else
   // K prefetch is independent of heap clear. Wait at the consumer.
   // After release the next bank may start in any safe scale slot.
   logic overlap_q;
@@ -111,7 +91,6 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
   wire finish = start_i ? max_bound == 0 : group_done && !overlap_q && group_q == groups_q;
   assign group_start = opportunity && slot_ready;
   assign input_wait = opportunity && !slot_ready;
-  assign select_merge = 1'b0;
   always_ff @(posedge clk) begin
     if (!rst_n || clear_i || start_i) begin
       fp4_owned_o <= 1'b0;
@@ -130,7 +109,6 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     .k2048_i(desc_i[224]), .two_rows_i(desc_i[227]),
     .bounds_i(start_i ? bounds : bounds_q),
     .finish_i(finish), .clearing_o(clearing),
-`endif
     .rank_valid_i(rank_valid), .rank_row_i(rank_row),
     .rank_id_i(rank_id), .rank_i(rank), .word_valid_o(word_valid),
     .word_last_o(word_last), .word_o(word_data), .word_ready_i(word_ready)
@@ -190,7 +168,7 @@ module openbpu4_fold_engine import openbpu4_pkg::*; (
     if (rank_valid) assert (fp4_owned_o && {1'b0,rank_id} < bounds_q[rank_row]);
     if (group_done || release_key) assert (fp4_owned_o);
     if (group_start && fp4_owned_o) assert (chain);
-    if (advance) assert (group_q < groups_q);
+    if (release_key) assert (group_q < groups_q);
     assert (wr_pending_q <= 5'd16);
   end
 `endif

@@ -4,8 +4,8 @@ Use one [Baseline and Andante](../README.md#hardware-configuration) image
 pair on the same U250. Both use two cores, a 40 MHz compute unit, one AXI
 port and DDR bank 0. Each profile uses all index and Main heads.
 
-For the three-way comparison, use the [single-command experiment](../e12-kernel-performance/stream/one/README.md)
-uses the same two hardware images and a separate software preparation and
+For the three-way comparison, use the [single-command experiment](../e6-verilator/stream/one/README.md)
+with the same two hardware images and a separate software preparation and
 report. It exposes a single final completion for each of the three arms.
 Native and Andante Serial synchronize the two cores between requests.
 Andante Async overlaps the next scan with Main on each core. Native
@@ -54,7 +54,7 @@ python3 -B "$e8/one.py" "$inputs" "$one" --jobs 1
 ```
 
 The [driver](run.py) prepares three short correctness cases, then seven
-[profiles](../e14-fpga/stream/README.md) at 128, 256 and 512 Ki with six independent
+[profiles](../e8-fpga/stream/README.md) at 128, 256 and 512 Ki with six independent
 requests each. It builds one checked input and XRT host per case for both
 images. Allow at least 24 GiB of host RAM for large cases and space for
 the fixtures, three full readbacks per case and build products. To prepare
@@ -110,7 +110,7 @@ the launch policies separate when comparing the three arms.
   as separate diagnostics. One external completion provides no
   per-request rate. Historical interior rates omit fill and drain.
 - Keep all three logs, readbacks, manifests and `comparison.json` with the
-  [run record](../../run-record.md). Use the [offline checks](../e14-fpga/stream/README.md#compare)
+  [run record](../../run-record.md). Use the [offline checks](../e8-fpga/stream/README.md#compare)
   to recheck each case. Validate each complete readback against its oracle.
   Serial and Async must agree byte for byte. Native uses different scratch.
 

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from neurosim import banks, build
 from technology import save
 
-ADAPTER = "70c3d2ff65acef420821e9b2a3a1ef569c3bb5b4"
+ADAPTER = build.adapter_sha256()
 MODEL = "38eedf926fc1a712df3627f36bb82b097ba6b9cb"
 
 
@@ -64,9 +64,16 @@ def scorer_pj(model):
     return {k: terms[k] for k in SCORER_WIRES}
 
 
+def check_geometry(spec, price):
+    if (price["words"], price["width"], price["mask_grain"], price["dual"]) != (
+            spec["words"], spec["width"], spec["mask_bits"], spec["ports"] == "1R1W"):
+        raise ValueError(f"Price geometry does not match {spec['role']}")
+
+
 def energy_pj(spec, model, events, cycles, period_ps):
     """One bank. Event prices include internal capture clock and local wiring."""
     check(spec)
+    check_geometry(spec, model)
     r, w, bits = (events[key] for key in ("reads", "writes", "written_bits"))
     if any(type(x) is not int or x < 0 for x in (r, w, bits)) or max(r, w) > cycles:
         raise ValueError("Invalid access count")
@@ -94,21 +101,19 @@ def energy_pj(spec, model, events, cycles, period_ps):
                 standby=model["leakage_uw"] * cycles * period_ps / 1e6)
 
 
-def validate(model, *, allow_legacy=False):
+def validate(model):
     expected = specs()
-    # A replay of a register-based Tag design uses the original bank catalog.
-    if allow_legacy and "l2tag" not in model["specs"]:
-        del expected["l2tag"]
     if (model["mode"] != "bank-model" or model["commit"] != MODEL or model["adapter"] != ADAPTER
             or model["specs"] != expected or set(model["costs"]) != set(expected)
             or set(model["cases"]) != {"low", "nominal", "high"}):
-        raise ValueError("Unexpected model, geometry or price coverage")
+        raise ValueError("Expected current synchronous Tag and 1024 x 104 heap prices. Regenerate banks.json with memory.py.")
     for role, rows in model["costs"].items():
         spec = model["specs"][role]
         if set(rows) != set(model["cases"]):
             raise ValueError(f"Incomplete scenarios for {role}")
         for price in rows.values():
             bits = math.ceil(spec["words"] / spec["mat_rows"]) * spec["mat_rows"] * spec["width"]
+            check_geometry(spec, price)
             if price["installed_bits"] != bits or not all(
                     math.isfinite(price[k]) and price[k] > 0 for k in
                     ("read_ps", "write_ps", "read_pj", "write_pj", "area_um2", "leakage_uw")):

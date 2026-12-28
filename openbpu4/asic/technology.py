@@ -1,4 +1,4 @@
-"""Pin and check the V2 ASAP7 library and tools before opening a design."""
+"""Pin and check the ASAP7 library and tools before opening a design."""
 import argparse
 import gzip
 import hashlib

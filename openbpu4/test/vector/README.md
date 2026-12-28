@@ -1,4 +1,4 @@
-# V2 TMEM vector checks
+# TMEM vector checks
 
 From the checkout root, run the integer oracle witnesses or the standalone
 eight-lane RTL driver. The optional sweep adds synthetic TMEM contention.

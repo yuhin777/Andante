@@ -1,8 +1,8 @@
-# V2 instruction encoding and arithmetic
+# Instruction encoding and arithmetic
 
 [Architecture](README.md) · [Execution](execution.md) · [CSA use](csa.md)
 
-The V2 build extends the [shared instruction interface](supported_instructions.md). Bind the binary to an image advertising its native capabilities through the build configuration. The full V2 profile requires K32, direct B layouts and vector commands on **both** builds. The three capabilities can be tested independently. They do not consume the [Indexer revision bits](folded/supported_instructions.md#capability-and-instruction). No new discovery CSR is required.
+The attention build extends the [shared instruction interface](supported_instructions.md). Bind the binary to an image advertising its native capabilities through the build configuration. The full profile requires K32, direct B layouts and vector commands on **both** builds. The three capabilities can be tested independently. They do not consume the [Indexer revision bits](folded/supported_instructions.md#capability-and-instruction). No new discovery CSR is required.
 
 ## Decode and status
 
@@ -11,7 +11,8 @@ Use CUSTOM-2, opcode `0x5b`. The table lists `funct7` first. Assembly uses `.ins
 | funct7 | funct3 | Operation | Success visible to issuing warp |
 | --- | --- | --- | --- |
 | 0 | 0 | `MMA`, including `MMA.L` below | Zero on record admission. Use the existing commit and wait protocol for completion |
-| 3 | 0 or 1 | Reserved to the respective legacy and Folded Indexer interfaces | Unchanged, independently gated |
+| 3 | 0 | Reserved | Illegal instruction |
+| 3 | 1 | [`AIDX_TRY_SUBMIT`](folded/supported_instructions.md#capability-and-instruction) with `ENABLE_FOLD=1` | Return submission status |
 | 3 | 2 | `MULMAX` | Zero after weighted data and row maxima publish |
 | 3 | 3 | `PACK` | Zero after packed A and any retained coefficients publish |
 | 3 | 4 | `UPDATE` | Zero after the final numerator acknowledgement and any coefficient release |

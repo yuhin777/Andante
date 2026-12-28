@@ -1,10 +1,10 @@
 # OpenBPU4 ASIC screens
 
 Use [E7](../../experiments/level3-rtl/e7-asic/README.md) for the two-core ASIC comparison.
-The characterized candidate and mask memories apply only to C2.
-Staging defines `OB4_FROZEN_C2` for mapping and simulation and records
-`selector: frozen-c2` in `build.json`. The [streaming Indexer](../../doc/openbpu4/streaming.md)
-needs its own memory characterization and bindings before any PPA study.
+Generate a fresh memory catalog for the [streaming Indexer](../../doc/openbpu4/streaming.md).
+The flow checks the pricing source hashes, bank geometry, masks and
+port contracts before using the catalog. Legacy candidate and mask prices cannot represent a heap bank.
+Staging and verification alone give no frequency, area or energy result.
 
 Run the staging commands at the repository root with Python 3.10 or newer.
 Each job uses a new absolute directory outside the source tree. Keep generated
@@ -69,7 +69,7 @@ and retains the independent K load, four-product registers, D16 sums and
 activity logic. Use `cluster` for the complete cost and cross-module paths.
 
 Both arms have 110 shared payload banks and one L2 Tag bank. Native uses
-111 banks. Andante adds 16 per core for a cluster total of 143. L1D tags,
+111 banks. Andante adds nine per core for a cluster total of 129. L1D tags,
 valid bits, replacement state, SIMT register files and all unbound storage
 remain mapped logic.
 
@@ -82,19 +82,20 @@ while a request waits for a response slot or a free MSHR. Verify this
 before substituting a macro. Regenerate the bank model with the `l2tag`
 entry for current cluster and L2 jobs.
 
-Each engine has four Q banks, one metadata bank,
-two K slots, eight 640 × 51-bit candidate banks and one 320 × 16-bit mask
-bank. Each 1RW candidate bank stores the 32-bit rank and 19-bit ID in a
-single word. A split reads all eight banks. Copy and live export read the
-selected bank. Charge the full 51-bit access in each case. The 1R1W mask
-bank reads group j while updating group j−1. Query rows merge serially.
+Each engine has four Q banks, one metadata bank, two 17 × 512-bit key
+slots and two 1,024 × 104-bit heap banks. See [private storage](../../doc/openbpu4/streaming.md#private-storage)
+for the logical capacity. A key reply writes the slot and line reserved
+by its read tag. Each 1RW key slot and heap bank holds its last read
+through idle cycles and writes. Array payloads have no reset.
 
-The [Top-K bank](../rtl/folded/openbpu4_cim_topk_bank.sv) keeps the same
-compute interface in both ASIC views. The binding replaces only the array
-and its synchronous read register. Synthesis uses one `OB4RAM_candidate`
-macro per instance and maps the local rank-bit selection and branch masks
-to standard cells. The selector owns the mask SRAM. Use the generated
-`reports/banks.tcl` for macro paths through the bank instances.
+The [shared heap](../rtl/streaming/openbpu4_heap.sv) compares 52-bit
+records outside the two banks. A read returns the entire word. Each
+write activates one 52-bit half or both. The same physical banks store
+packed IDs during ordering. Include clear, replacement and publication
+in the access counts. Preserve both write enables on each macro.
+The memory estimate tiles each heap over four 256-row mats. Register
+roots, comparators, bucket counters and the FIFO remain mapped logic.
+Use the generated `reports/banks.tcl` for macro paths.
 
 The functional bank model checks port collisions. The synthesis view emits
 the corresponding macro pins. To lint the staged functional view, use
@@ -140,14 +141,8 @@ classify inverters as logic. Check transition, capacitance, pulse and
 timing reports after sizing. The standalone option has no effect on
 cluster mapping or the FPGA build.
 
-### Produce the final cluster netlists
-
-Use the same buffered map and closure procedure below on each arm. After
-closure follow the [paired cluster recipe](frozen/README.md) for both
-designs. It keeps the original Native graph unchanged and sizes the paired
-selector on the shared scorer. Both clusters use the same continuously
-running clock. Use the same netlist for timing, area and event replay.
-No dedicated clock-gating cells are inserted.
+Use the same buffering and closure procedure on both clusters. Timing,
+area and activity for an arm must identify the same final netlist.
 
 ### Complete a buffered cluster screen
 
@@ -200,16 +195,9 @@ python3 -B flow.py close "$PWD-closed" --prepare-only
   direct replay before reusing activity. Account for the inverted high time,
   the extra input pins, and changes in slew, loads, internal and static power.
 
-For an existing pre-receipt archive, restore the exact build, unmodified
-mapping and original STA reports in a scratch directory. Independently
-verify the mapping archive hash against the STA job inputs and check all
-report hashes against the trusted run manifests. Use the **current**
-`flow.py` by absolute path for both commands. Supply `--receipt-sha256`
-to `close` only for this case. Its value is SHA-256 of UTF-8
-`json.dumps(repair.receipt(reports), sort_keys=True)` from the independently
-verified report set, including the mapping summary. If provenance is
-incomplete, repeat `sta` on the verified baseline map instead. Successful
-preparation alone establishes no timing or power result.
+For an archived screen, restore the exact source revision and the
+original local reports with their trusted digests. Follow the
+[archive guide](../../doc/openbpu4/releases.md).
 
 OpenSTA uses picoseconds and femtofarads. Check [constraints.tcl](constraints.tcl)
 for the 100/0 ps max/min I/O delays, 20 ps non-clock input transition,

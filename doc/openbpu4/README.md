@@ -17,11 +17,11 @@ The [Allegro subsystem](allegro/proposals/microarch_brief.md) describes the sing
 
 The shared core decouples matrix multiply-accumulate (MMA), bulk transfers and SIMT execution. Direct operand fetch converts and transposes data. A programmable TMEM vector unit handles scaling and correction. A warp can submit the next ready panel while the previous panel writes its result. Software selects the operation, addresses, dependencies, softmax and output format.
 
-Both builds use the same compute core and Main Attention binary. The optional [Folded Indexer](folded/proposal.md) changes who produces the logical IDs and how a request publishes them. It gets no private attention engine, extra operand copy or preferential memory service.
+Both builds use the same compute core and Main Attention binary. The optional [streaming Indexer](streaming.md) changes who produces the logical IDs and how a request publishes them. It gets no private attention engine, extra operand copy or preferential memory service.
 
 Both images use the same [L2 pipeline](rtl_specs/cache/openbpu4_l2_cache.md#admission-and-synchronous-lookup). The arbiter admits one client and reads all four tags for its set. An uncontended hit resolves on the next edge and supplies data two edges after admission. A blocked lookup holds its slot and can delay unrelated clients.
 
-Andante uses **Digital SRAM-CIM** in the broad sense of bank-local digital near-memory computing. The [FP4 scorer](folded/proposal.md#digital-sram-cim-fp4-scorer) shares the two native K64 lanes and reuses each SRAM query read across two adjacent keys. A separate FP32 reducer produces ranks. The [Top-K selector](folded/proposal.md#digital-sram-cim-top-k-selector) keeps candidates in SRAM and filters eight records per radix step. Both use synchronous full-word reads and digital logic at the bank outputs. The bitcells and bitlines perform ordinary storage operations.
+Andante uses **Digital SRAM-CIM** in the broad sense of bank-local digital near-memory computing. The [FP4 scorer](streaming.md#data-supply-and-issue) shares the two native K64 lanes and reuses each SRAM query read across two adjacent keys. A separate FP32 reducer produces ranks. The [Top-K selector](streaming.md#exact-selection-and-release) updates the two row heaps with one iterative unit. Stable digit passes reuse those banks to put winning IDs in ascending order. Both use synchronous full-word reads and digital logic at the bank outputs. The bitcells and bitlines perform ordinary storage operations.
 
 ```mermaid
 flowchart LR
@@ -52,7 +52,7 @@ flowchart LR
     W1 <--> H
     subgraph Indexer["Optional Folded Indexer"]
       Q["Digital SRAM-CIM FP4 Scorer · 4 D32 banks"] --> E["Ordered FP32 reduction"]
-      E -->|Rank and ID| K["Digital SRAM-CIM Top-K Selector · 8 banks"]
+      E -->|Rank and ID| K["Shared replace-min unit · 2 heap banks"]
       K -->|Ordered IDs| O["ID writer"]
     end
     M <-->|Shared K64 lanes| Q
@@ -77,12 +77,12 @@ flowchart LR
 | SIMT and memory | Eight RV64 lanes, four physical warp contexts in the paired profile, one CTA, tagged fetch and in-order issue, 64 KiB each of SMEM and TMEM, shared 128 KiB cluster L2 |
 | Asynchronous execution | Four MMA records, eight commits, eight TMA FIFO entries, four active transfers, sixteen barriers. Use 1D TMA, phase waits and memory fences |
 | Tensor Core | `DOT_P=2`. BF16/FP16 K16 and MXFP4 K64 plus two [Allegro low-precision dots](allegro/rtl_specs/dot/blackwell_f4f6f8_dot.md) for unscaled E4M3 K32. Share issue, operand slots and D assembly |
-| Folded Indexer | Four Scoring SRAM-CIM Banks share the FP4 lanes. Eight Top-K SRAM-CIM Banks hold 640 × 51-bit records each. One 320 × 16-bit mask SRAM serves both rows |
+| Folded Indexer | Four query banks share the FP4 lanes. Two 1,024 × 104-bit banks hold row heaps and ordered IDs. See [private storage](streaming.md#private-storage) |
 | Operand supply | Two 32 × 16 B stripe buffers, one row selection path, eight BF16 conversion lanes, one 128 B copy to a B slot per clock |
 | Vector execution | Eight FP32 lanes with one operation per lane per clock at peak, two retained scale vectors, one live vector command. Reuse the window port and SIMT divider |
 | Kernel | Two active consumer warps. Share one raw tile between two groups of eight heads. A third warp may submit the next independent request in the mixed launch |
 
-Peak products per core per active clock are 32 for K16, 64 for K32 or 128 for K64. Only one native format issues on an edge. With `ENABLE_FOLD=1` the [indexer](folded/proposal.md) shares both K64 lanes at `DOT_P=2`. Native K16 and K32 remain available during scoring. Widening K to 32 at one byte per element preserves the 256-bit operand width. Dedicated K32 leaves add area but keep the K16 and K64 pipelines intact. Additional warps still compete for one SIMT issue path.
+Peak products per core per active clock are 32 for K16, 64 for K32 or 128 for K64. Only one native format issues on an edge. With `ENABLE_FOLD=1` the [indexer](streaming.md) shares both K64 lanes at `DOT_P=2`. Native K16 and K32 remain available during scoring. Widening K to 32 at one byte per element preserves the 256-bit operand width. Dedicated K32 leaves add area but keep the K16 and K64 pipelines intact. Additional warps still compete for one SIMT issue path.
 
 ## Implementation and acceptance
 
@@ -92,6 +92,6 @@ Use the [test guide](../../openbpu4/test/README.md) to choose checks for the aff
 2. **Data supply.** Compare each direct layout to an explicitly packed tile. Exhaust all E4M3 and scale byte combinations. Randomize grants, queue wrap, stale responses and mixed-format returns. Assert conservation of accepted beats, D credits and acknowledgements. Verify the first safe reuse edge for each resource.
 3. **Vector unit.** Compare each operation, intermediate rounding and accrued flags to an independent scalar implementation. Cover partial bank grants, 64 consecutive clocks of write denial, disjoint writes on the same edge, aliased ranges, stale validity, both scale slots and a divide completing while its warp is parked. Test reset, faults, progress under fair service and final drain.
 4. **Paired kernel.** Match scores and sorted IDs before checking physical addresses, per-tile logits, masses, both K32 feedback values, rotary updates, BF16 output and FP32 LSE. Check against an independent dense reference as well. Preserve the [ranking and sink witnesses](../workloads.md#numerical-checks). Qualify each additional workload separately.
-5. **Comparison.** Use [Fast Iteration](folded/experiments.md#fast-iteration) to check affected paths. Distinguish the [finite pair](folded/experiments.md#paired-replay) from [continuous requests](folded/experiments.md#extended-evaluation). Match precision, inputs, external service in absolute time and end-to-end boundaries. Use the validated Baseline kernel for each workload. Charge preprocessing, spills, copies, joins, reloads and interference. Separate model estimates, RTL counters and physical estimates. Include new registers, arithmetic, wiring and gating in matched ASAP7 logic and Modified NeuroSim memory estimates. Report clock qualification and power coverage before claiming time, throughput per area or throughput per watt.
+5. **Comparison.** Use the [prepared-input schedules](batch.md) with identical input bytes, precision, Main work and service in absolute time. Include spills, copies, joins, reloads and interference. Record preparation and host transfers outside the prepared-input interval. Keep RTL cycles, physical measurements and model estimates separate. Reprice all logic, memories and wires together on the current design before reporting throughput per area or energy.
 
 Count useful accepted dot positions by format, queue pressure, blocked A/B/C, conversion and bank stalls, D acknowledgements, warp issues, waits and bytes at each memory boundary. Report PV utilization over the complete phase including first preparation and last correction. Attribute overlapped intervals once in elapsed time. Compare identical work even when the two arms overlap different requests.
