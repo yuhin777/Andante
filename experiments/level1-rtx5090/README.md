@@ -12,7 +12,7 @@ The [shared drivers](shared-baseline/) use the [SM120 CSA kernels](../../sm120/k
 
 ## Reproduce the four fixtures
 
-Use one reserved RTX 5090 and the [pinned Linux environment](../level2-sm120/e05-operator/prefill/native/README.md#gpu-environment).
+Use one reserved RTX 5090 and the [pinned Linux environment](../level2-sm120/e4-operator/native/README.md#gpu-environment).
 Activate it, install Matplotlib for plots and make Nsight Systems available for E3.
 Run Bash from the repository root with `RUN` set to an absolute scratch directory.
 Set `FLASHINFER_SRC` to the same FlashInfer checkout used by the Python package.

@@ -11,7 +11,7 @@ import sys
 from confirmed import (BATCHES, CASES, KEYS, PREPARED, SOURCES, check, digest,
                        native_reference, records, require)
 
-NATIVE = Path(__file__).resolve().parents[1] / "e05-operator/prefill/native"
+NATIVE = Path(__file__).resolve().parent / "native"
 sys.path.insert(0, str(NATIVE))
 from dispatch import dispatch
 

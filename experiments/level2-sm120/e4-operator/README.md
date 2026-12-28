@@ -4,9 +4,9 @@ Measure the Native elapsed time for **Prepared-input Sparse Attention
 Batch Speedup** on a 170-SM RTX 5090. Each synthetic cached-prefill
 request has 1,024 causal rows, its own history and all heads under the
 [workload contracts](../../../doc/workloads.md). Use seven profiles at
-128 Ki, 256 Ki, 512 Ki and 1 Mi. The primary batch contains four
-requests at 128 Ki and eight at the longer contexts. B=1 uses the first
-request of the same batch as a control.
+128 Ki, 256 Ki, 512 Ki and 1 Mi. The four-policy anchors use B=4 at 128 Ki and B=8 at longer contexts.
+B=1 uses the first request. The V11 Ports replay uses measured Serial
+B=8 throughout, including the supplemental 128 Ki measurements.
 
 ## Scope and primary schedule
 
@@ -39,20 +39,20 @@ four measured schedules. It does not establish optimality across kernels.
 
 ## Acquire and verify
 
-Use the [four-schedule acquisition procedure](../e05-operator/prefill/native/batched.md)
+Use the [four-schedule acquisition procedure](native/batched.md)
 on one reserved RTX 5090. Keep the source bundle, environment, raw cases
 and [run record](../../run-record.md) in the main checkout. The reader uses
 two archives under `e05-operator/results/`.
 
 - `20261221-native-batched` supplies the new four-arm measurements in
   `fetch-matrixa/artifacts/confirmed`, the fetch receipt and the pinned
-  `frozen` bundle. The [four-arm audit](../e05-operator/prefill/native/batched_report.py)
+  `frozen` bundle. The [four-arm audit](native/batched_report.py)
   checks the sample order, kernel launch multiplicities, score bits and
   private request identities at B=1 and the target B. The reader also
   pins the digest of all 84 confirmed run records independently of
   the transfer receipt. A fresh measurement needs its own run ID and
   a separately reviewed digest before it can replace this reference.
-- `20261221-prepared-batch` supplies the earlier [two-arm measurements](../e05-operator/prefill/native/prepared.md)
+- `20261221-prepared-batch` supplies the earlier [two-arm measurements](native/prepared.py)
   under `confirmed`, their pinned `ready/bundle` and the B=1 Main and adapter
   timings used by the frozen Andante model. The [original checks](measure.py)
   verify the historical traces and source, result and timing digests.
@@ -86,17 +86,3 @@ cat "$PWD/build/e4/summary.csv"
   probes describe the segmented graph. The E4 table uses the earlier
   B=1 Serial `map_attention_us` and `conversion_us` to replay the existing
   projections without changing the model.
-
-To reproduce the original paired E4 tables, run the same reader with a
-fresh destination and `--legacy-paired`. This mode uses the lower of the
-earlier Serial and Pipeline medians, choosing Serial on ties. Pass the
-same option to E5.
-
-## Earlier measurements
-
-The [full-operator reader at 712e0cc](https://github.com/yuhin777/Andante/tree/712e0ccbd2d4483645c2a48622c86205eebeda65/experiments/level2-sm120/e4-operator)
-retains the complete window including Preparation. Later requests can
-prepare during earlier attention in those runs. Subtracting Preparation
-or starting at the first request's index event cannot recover this
-prepared-batch interval. See [E5](../e5-projection/README.md#earlier-studies)
-for historical steady-state readers.

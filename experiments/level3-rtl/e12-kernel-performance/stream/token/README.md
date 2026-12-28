@@ -26,7 +26,7 @@ keeps every selected ID valid. The index-only driver covers shorter lists.
 | kimi | 32 | 96 | 1 / √192 | 2,048 selected visible positions |
 | ernie | 64 | 64 | 1 / 16 | 2,048 selected remote positions followed by the most recent 128 positions |
 
-The [E4 synthetic shapes](../../../../level2-sm120/e05-operator/prefill/native/operator_input.md)
+The [E4 synthetic shapes](../../../../level2-sm120/e4-operator/native/operator_input.py)
 and [E6 dots3 ordered arithmetic](../../dots3/README.md) define the CPU
 preparation and the timed operator. Synthetic hidden states and histories
 are private per request. All requests share generated weights. Kimi skips

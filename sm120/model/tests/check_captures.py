@@ -1,4 +1,4 @@
-"""Read-only paired model validation on prepared rows and the held-out rows."""
+"""Read-only heap validation on prepared rows and the held-out rows."""
 
 from argparse import ArgumentParser
 from array import array
@@ -8,11 +8,9 @@ import json
 from pathlib import Path
 import sys
 
-from sm120.model.frontend.dma import cim_frame_ends
 from sm120.model.frontend.heap import SharedHeap, publish
-from sm120.model.frontend.prefill import CONTINUOUS_PROFILES, group_traces, service
 from sm120.model.heap import Config, estimate, replay
-from sm120.model.prefill import Board, preload
+from sm120.model.prefill import Board
 
 # Use the same 136 credits and fixed issue latency on both sides. The board's
 # conversion fields are unused here. No grid demand or time conversion applies.
@@ -27,24 +25,6 @@ def load(path, record, suffix):
     if sys.byteorder == "big":
         values.byteswap()
     return values
-
-
-def control(config, bounds, values, width):
-    """Run the existing continuous selector on the same physical shape and scores."""
-    shape = (2 * config.period, config.k)
-    p = next(x for x in CONTINUOUS_PROFILES.values() if (x.heads, x.k) == shape)
-    scores = []
-    for row, end in enumerate(bounds):
-        bits = array("I", (x ^ (0x80000000 if x >> 31 else 0xffffffff)
-                           for x in values[row * width:row * width + end]))
-        scores.append(array("f", bits.tobytes()))
-    trace, = group_traces(p, scores, [bounds])
-    s = service(p, bounds, trace=trace)
-    latency = BOARD.dram_cycles
-    ends = cim_frame_ends(p, s.groups, latency, BOARD.credits)
-    body = BOARD.launch + preload(s.query_bytes // 32, latency, BOARD.credits) + ends[-1] + 1
-    retirement = p.tail_cycles + 1 + p.rows + 2 * p.rows * p.k + s.drain_cycles + latency
-    return body + s.stall_cycles + retirement, s.stall_cycles
 
 
 def check(path, record):
@@ -66,12 +46,10 @@ def check(path, record):
     if (t.scan != worst.scan or t.drain > worst.drain or t.scan.supply_wait
             or tile.candidates != sum(bounds)):
         raise AssertionError(f"Invalid cycle bound for {path}")
-    base, stops = control(config, bounds, values, width)
     return dict(name=record["name"], candidates=tile.candidates, ids=len(ids),
                 accepts=tile.accepted, peak=tile.fifo_peak, credits=tile.fifo_credits,
                 body=t.scan.body, drain=t.drain, retirement=t.retirement,
-                cycles=t.publication.reusable, budget=worst.publication.reusable,
-                control=base, control_stops=stops)
+                cycles=t.publication.reusable, budget=worst.publication.reusable)
 
 
 def check_site(root: Path, site: Path):

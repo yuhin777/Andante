@@ -10,7 +10,7 @@ from statistics import geometric_mean, median
 
 from .frontend.prefill import CONTINUOUS_PROFILES
 from .heap import trace_tiles
-from .prefill import Board, Delivery, simulate
+from .prefill import Board, simulate
 
 ENGINE = Path(__file__).resolve().parent / "v11/build/main"
 MODEL = "v11-ports"
@@ -82,9 +82,9 @@ class Study:
                       float(one["l2_gbps"]), float(one["dram_gbps"]))
         records, grid = trace_tiles(profile, length, board)
         return simulate(engine, board, profile, records, float(one["main_floor_us"]),
-                        batch=BATCH, overlap=overlap, warm=0, epochs=1, grid=grid,
-                        delivery=Delivery(0, 0, int(one["join_cycles"])),
-                        engine_args=self.trace_args(case), batch_barrier=True)
+                        batch=BATCH, overlap=overlap, grid=grid,
+                        join_cycles=int(one["join_cycles"]),
+                        engine_args=self.trace_args(case))
 
     def summary(self, case: Key, result: dict) -> dict:
         dispatch = float(self.inputs[case, BATCH]["dispatch_us"])

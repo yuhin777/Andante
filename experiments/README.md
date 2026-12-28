@@ -2,7 +2,7 @@
 
 [Experiment inventory](#experiment-inventory) · [Workloads](../doc/workloads.md) · [Run record](run-record.md) · [Archive IDs](archive-ids.md)
 
-![Four levels of evidence from workload measurements to serving sensitivity.](evaluation-framework.svg)
+![Four levels of evidence from workload measurements to cached prefill latency.](evaluation-framework.svg)
 
 Use experiment IDs to find a method and the run record to identify its
 revision, inputs and measurement boundary. The [archive ID map](archive-ids.md)
@@ -40,8 +40,7 @@ Input projections, normalization, RoPE, compression, quantization and
 preparing and writing new KV entries precede the timer. Only independent
 requests may overlap. No arm overlaps Preparation with timed work.
 
-Use the same three schedules for the device studies and the eligible
-sparse window in the serving projection. Here I includes exact selection
+Use the following schedules for the E5, E6 and E8 device comparisons. Here I includes exact selection
 and ID visibility. A includes mapping, gathering and attention. Both
 serial arms follow I1, A1, I2, A2 through the last request. Only the
 Indexer implementation and its required handoff change. Within-request
@@ -73,23 +72,13 @@ on time to the last attention output.
 
 ## Level 2. How does projected Andante performance compare with RTX 5090?
 
-[E4](level2-sm120/e4-operator/README.md) measures request-serial Native
-directly. Retain Native Pipeline (two streams), Native Barrier (all
-single-request producers before all consumers) and Native Batched
-(segmented cross-request kernels) as additional controls. Take the
-minimum of the four unmarked medians at each matched anchor for the
-competitive comparison. Preserve the earlier two-policy minimum with
-its original run. [E5](level2-sm120/e5-projection/README.md) uses separate
-consumer and layout probes on the same card to project Andante Serial
-and Andante Async. Pair seven profiles at 128, 256 and 512 Ki and 1 Mi.
-Use only nominal traffic in the [V7 replay](level2-sm120/e5-projection/README.md#v7-replay). Preserve slowdowns,
-the assumed clock and bandwidth limits, and the trace origin.
-The [E5 batch-size sweep](level2-sm120/e5-projection/measured-sweep.md)
-pairs measured Native Serial with the two V7 predictions separately
-for every profile, length and batch size from 1 to 16. Preserve missing
-offsets, preparation and execution memory failures, and the prior
-interpolation and extrapolation records. Restrict the four-policy
-minimum to the original paired sizes.
+[E4](level2-sm120/e4-operator/README.md) measures the Native single-stream
+request graph. Pipeline, Barrier and Batched are additional controls at
+matched anchors. [E5](level2-sm120/e5-projection/README.md) uses V11 Ports
+for both Andante schedules. Pair all seven profiles at 128, 256 and 512 Ki
+and 1 Mi with B=8. Use the supplemental Serial acquisition for 128 Ki.
+The fastest four-policy time is comparable only at a matching batch size.
+Retain all slowdowns and report memory and scheduling assumptions.
 
 ## Level 3. How do Baseline and Andante compare on OpenBPU4?
 
@@ -162,14 +151,14 @@ windows separate from full-head measurements. Tie each result to its
 actual RTL, kernel and image. Report FPGA power only with matching
 board measurements.
 
-## Level 4. How sensitive is serving latency to prefill speed?
+## Level 4. How long does a cached prefill take?
 
-[E9](level4-serving/e9-serving/README.md) applies the matched schedules
-to fresh sparse work for compatible local batches. Keep the original
-system service model and hypothetical factor sweep as separate controls.
-Include queueing and the remaining layer and communication costs in time
-to first token. Report time per output token only for runs with decode.
-These are conditional projections.
+[E9](level4-serving/e9-serving/README.md) combines measured GPU components
+with V11 Ports for Lite-DSA and A.X-K2. The interval runs from embedding
+to the last on-device first-token decision. Select the Native schedule
+across the whole stack. Keep trained and synthetic inputs, resident
+graph validation and projected placements distinct. Queueing and decode
+are outside this interval.
 
 ## Experiment inventory
 
@@ -183,7 +172,7 @@ These are conditional projections.
 | [E6](level3-rtl/e6-verilator/README.md) | Verilator Kernel Performance | OpenBPU4 |
 | [E7](level3-rtl/e7-asic/README.md) | ASIC Power, Performance and Area | Two-core OpenBPU4 cluster |
 | [E8](level3-rtl/e8-fpga/README.md) | FPGA Implementation and Performance | Alveo U250 |
-| [E9](level4-serving/e9-serving/README.md) | Serving Latency Sensitivity | LLMServingSim 2.0 |
+| [E9](level4-serving/e9-serving/README.md) | Cached Prefill Latency | RTX 5090 components and V11 Ports |
 
 ## Repository layout
 
@@ -192,5 +181,5 @@ live under [SM120](../sm120/README.md) and [OpenBPU4](../openbpu4/README.md).
 Keep each local archive at `<level>/<experiment-id>/results/<run-id>/` in
 the main checkout, including its [run record](run-record.md), input hashes,
 commands and raw outputs. Use the [archive ID map](archive-ids.md) and the recorded revision for older runs.
-[Engineering checks](../doc/openbpu4/folded/verification.md) and
-[archived GPU controls](level1-rtx5080/) retain their original paths.
+[Engineering checks](../doc/openbpu4/folded/verification.md) are separate
+from the nine experiments. Keep untracked archives at their original paths.

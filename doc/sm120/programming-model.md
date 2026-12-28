@@ -2,7 +2,7 @@
 
 The runtime submits a whole-prefix scan on any SM for one tile of adjacent queries. The SM scores the union of their histories once per group of 16 keys, applies each row's causal mask and returns ascending logical IDs. A native attention CTA on any SM can consume the result. Pooling, compression, local windows and attention heads are software concerns.
 
-The interface covers [the DSA and CSA workloads](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions. The [RTX 5090 CSA simulator](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/rtx5090.md) retains its separate `idx.submit` and `idx.wave.sync` [wave protocol](https://github.com/yuhin777/Andante/blob/567de5f2795287917ef709647cd56ebff4e745a7/doc/andante-sm120/supported_ptx.md).
+The interface covers [the DSA and CSA workloads](README.md#workload-boundary). It has one operation, `aidx.try_submit`, outside NVIDIA PTX. The [datapath](datapath.md) defines the hardware service conditions.
 
 ## Tile descriptor and operation contract
 
@@ -17,7 +17,7 @@ A submitting warp passes one 64 B descriptor by value. One elected lane observes
 | 28 | u32 | `control` | Bit 0 selects k=2,048. Bit 1 selects H=64. Bits 5:2 give `valid_rows`. Bits 31:6 must be zero. |
 | 32 | u32[8] | `V` | Exclusive bound per row, up to 262,144 for Top-512 or 1,048,576 for Top-2048. Unused entries zero. |
 
-The launch identifies one request. Each tile writes a distinct output slice. The runtime must repack [earlier 96 B descriptors](https://github.com/yuhin777/Andante/blob/0f5c6577b4da86de5f9c7dba948d63d2b246acff/doc/andante-sm120/programming-model.md) for this interface. It has no per-tile status pointer, generation or map pointer.
+The launch identifies one request. Each tile writes a distinct output slice. The descriptor has no per-tile status pointer, generation or map pointer.
 
 Fix R=8 for both budgets. Clearing bits 0 and 1 selects k=512 and H=32 respectively. Require `1 ≤ valid_rows ≤ R`. For row `r` the eligible range is `[0,V[r])`. Scan `G = ceil(max_r V[r] / 16)` blocks. At 1 Mi the maximum valid ID is 1,048,575 and the final group index is 65,535. Use 20-bit IDs and 16-bit group tags. Use 21-bit exclusive bounds and 17-bit group counts to represent 1,048,576 and 65,536 respectively. The known result count is `min(k,V[r])`. The operation exports only IDs. Split ranges, score export, decode-specific scheduling and alternative arithmetic profiles stay on the native path.
 
@@ -64,7 +64,7 @@ Give each request one asynchronous launch and one completion event. The submitti
 3. Join the launch once. Success requires closed admission, all tiles submitted, all accepted writers retired and no failure. Commit one device-scope release event with the request outcome. The event service must order all writer stores before an acquire by the consumer. A matching successful acquire allows the consumer to use all ID slices. Other outcomes forbid reading any slice.
 4. Hold the request's ID storage and completion object through all readers and waiters. Retain KV and consumer metadata through the last consumer. Reuse the request only after both retirement and last use. Keep other requests independent, including during a join.
 
-The [functional launch reference](../../sm120/model/frontend/dma.py) checks admission, duplicate returns, data visibility and aborts. Its set of pending tile IDs is a software assertion aid. The [timing model](../../sm120/model/runtime/prefill.hpp) uses successful launches and charges one event delay per request. Internal simulator generations detect stale events. No tile writes or polls a separate completion word. This design requires a launch service that can track asynchronous writers, order stores and propagate failures.
+The [functional launch reference](../../sm120/model/frontend/dma.py) checks admission, duplicate returns, data visibility and aborts. Its set of pending tile IDs is a software assertion aid. The [timing model](../../sm120/model/v11/schedule.hpp) uses successful launches and charges one event delay per request. A private output slice lasts through the entire finite batch. No tile writes or polls a separate completion word. This design requires a launch service that can track asynchronous writers, order stores and propagate failures.
 
 ### Faults and abort
 
@@ -95,13 +95,13 @@ Let n be the visible original-token count from the [workload definition](../work
 | A.X-K2 | 64 | 2,048 | `n` | Share IDs across 64 main heads using FP8 KV. |
 | dots3-note-prev | 64 | 2,048 | `n` | Use the same IDs for all four BF16 passes and wait for every output copy. |
 
-Skip padding before any lookup. For ERNIE, place the four 16-head CTAs of a row next to each other in issue order. For Kimi, group its three 32-head CTAs in the same way. They may reuse recent KV lines. Preserve arithmetic, output order and strides. Apply consumer changes to both execution paths and keep the previous native dispatch as a control.
+Skip padding before any lookup. The [KV template](../../sm120/model/v11/mapping.md) preserves the recorded consumer grouping and physical layout. Preserve arithmetic, output order and strides.
 
 Native FP4 K64 work and indexing serialize on the same SM. A runtime can choose native execution when service is unfavorable. The offload study always schedules all profiles through the indexer, including cases where that choice loses.
 
 ## Finite batch dispatch
 
-The [batch scheduler](../../sm120/model/runtime/README.md#prepared-grid-v7)
+The [batch scheduler](../../sm120/model/v11/schedule.hpp)
 uses the existing launch event as an internal dependency. A separate
 per-request host completion path would add ownership and fault handling
 without advancing the final output. The host waits for one batch outcome.
