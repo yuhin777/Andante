@@ -112,13 +112,12 @@ class Repair(unittest.TestCase):
         for name in timing_files(self.path):
             (self.path / name).touch()
         save(self.path / "sta.json", receipt(self.path))
-        token = baseline(self.path, None)
+        token = baseline(self.path)
         (self.path / "power.rpt").write_text("unrelated")
-        self.assertEqual(token, baseline(self.path, token))
+        self.assertEqual(token, baseline(self.path))
         (self.path / "ddr_rise_max.rpt").write_text("changed")
-        for expected in (None, token):
-            with self.assertRaises(ValueError):
-                baseline(self.path, expected)
+        with self.assertRaisesRegex(ValueError, "Stale STA receipt"):
+            baseline(self.path)
 
 
 if __name__ == "__main__":

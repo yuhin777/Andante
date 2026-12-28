@@ -1,4 +1,4 @@
-"""Generate passive, fixed-width packed probes for the E12 observation window."""
+"""Generate passive, fixed-width packed probes for the simulation window."""
 from pathlib import Path
 import sys
 

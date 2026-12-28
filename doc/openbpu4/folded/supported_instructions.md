@@ -1,10 +1,10 @@
 # Andante-OpenBPU4 programming model
 
-This is the RV64 interface for the [folded implementation](../../../openbpu4/rtl/folded/). The [native ISA](../supported_instructions.md) is shared.
+This is the RV64 interface for the [streaming Indexer](../streaming.md). The [native ISA](../supported_instructions.md) is shared.
 
 ## Capability and instruction
 
-Use one cluster launch to index one prepared request. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [E6 request shape](experiments.md#shared-request-shape). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
+For the multi-command schedule, use one cluster launch to index one prepared request. The [one-command batch](../batch.md#one-command-per-batch) instead counts all scan rows in the launch and keeps each list with its owning core. Let R be its number of original query rows, T = ceil(R/2) and C the number of cores. Take R for performance runs from the [workload contract](../workload-contract.md#work-and-coverage). Support 1..1,024 rows including an odd final row. Supply the same launch parameters to simulation and hardware.
 
 | Interface | Contract |
 | --- | --- |
@@ -26,7 +26,7 @@ Assign tile `t = mhartid + C × j` to local submission ordinal j starting at zer
 
 ## Descriptor
 
-The low half keeps the base offsets of the [SM120 descriptor](../../sm120/programming-model.md#tile-descriptor-and-operation-contract). Narrow the row count and carry only two bounds. Never submit an eight-row descriptor to this image. Use little-endian fields and physical DDR addresses. Payloads use the [OpenBPU4 packing](../sparse-attention.md#prepared-index-data).
+The descriptor carries two row bounds. Never submit an eight-row SM120 descriptor to this image. Use little-endian fields and physical DDR addresses. Payloads use the [OpenBPU4 packing](../sparse-attention.md#prepared-index-data).
 
 | Byte | Type | Field and validity |
 | ---: | --- | --- |
@@ -35,10 +35,10 @@ The low half keeps the base offsets of the [SM120 descriptor](../../sm120/progra
 | 16 | u64 | `output_base` of this tile, 128 B aligned |
 | 24 | u32 | `pool_blocks` available from `K_base`, in blocks of 16 keys |
 | 28 | u32 | `control`. Bit 0 selects k=2,048 over 512. Bit 1 selects H=64 over 32. Bits 3:2 hold `valid_rows = min(2,R−2t)`. Upper bits zero. |
-| 32 | u32[2] | `V`. Each live row has an exclusive bound up to 131,072 for k=512 or 524,288 for k=2,048. An unused entry is zero. |
+| 32 | u32[2] | `V`. Each live row has an exclusive bound up to 262,144 for k=512 or 1,048,576 for k=2,048. An unused entry is zero. |
 | 40 | 24 B | Reserved, all zero. The high 64 B of SMEM row 511 must also be zero. |
 
-For `a = valid_rows` require `1 ≤ a ≤ 2`. Use 20-bit bounds and a 16-bit count for `G = ceil(max(V)/16) ≤ pool_blocks`. The largest ID fits 19 bits. A tile reads Q row r at `Q_base + 72 × H × r` and group g at `K_base + 1088 × g`. The live output occupies `4 × k × a` bytes at `output_base = request_ids + 4 × k × 2 × t`. Row r starts at `output_base + 4 × k × r`.
+For `a = valid_rows` require `1 ≤ a ≤ 2`. Check the original 32-bit fields before using 21-bit bounds and a 17-bit count for `G = ceil(max(V)/16) ≤ pool_blocks`. The largest ID fits 20 bits. A tile reads Q row r at `Q_base + 72 × H × r` and group g at `K_base + 1088 × g`. The live output occupies `4 × k × a` bytes at `output_base = request_ids + 4 × k × 2 × t`. Row r starts at `output_base + 4 × k × r`.
 
 Check control, reserved bytes, alignment and every required span before acceptance. For G positive check `72 × H × a` Q bytes and `1088 × G` K bytes, including the entire last block. For G zero allow null operands, skip all Q and K reads and export all −1. Output is mandatory in both cases. Compute products and exclusive ends without wrap, using 65-bit end checks against the [DDR aperture](../rtl_specs/top/openbpu4_cluster_top.md#memory-map). An exact end is legal.
 
@@ -54,7 +54,7 @@ Retire a successful tile only after all inputs and internal work drain, the last
 
 ## Request completion
 
-At C=2 each core accepts one tile for R=4, four for R=16 and 256 for R=1,024. With R=1 only core 0 submits. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
+For a launch that scans one request at C=2, each core accepts one tile for R=4, four for R=16 and 256 for R=1,024. With R=1 only core 0 submits. Use one CTA per core, including cores without a tile in a short run. Set `expected_ctas_per_core=1` for this schedule. This is a CTA count, independent of the tile count. An issuer can submit its next tile as soon as its writer retires. It never waits for a peer tile. Use the [cluster completion gate](../rtl_specs/top/openbpu4_cluster_top.md#u250-wrapper) once for the request.
 
 ```text
 for t in range(mhartid, T, C):
@@ -77,6 +77,6 @@ To overlap requests, give one warp the submissions for prepared request B while 
 
 Handle unsupported inputs before launch where possible. On a rejected descriptor, stop submitting on that core and exit cleanly so the missing ordinal fails the join. A numeric error on a live operand or result, an access error or a timeout follows the cluster first-error path. Capture raw faults before cancellation. Preserve core, tile, row and offending position for diagnosis. A masked numeric value has no effect. A fault on a fetched line still fails the launch.
 
-Read `0x038[3:0]` and hart bit 8 after done and idle. Code 8 records a live numerical error. Read `0x068` as `(tile << 1) | row_in_tile` and `0x06c` as `(logical_key << 6) | head`. Code 9 denotes a missing submission at drained exit. Both use `0x0800ff80` in the error address register. A shared L2 R/B failure uses code 5/6, hart field zero and the original DDR address before buffer translation. Preserve the baseline priority for a simultaneous SIMT fault. The Folded image exposes the L2 counter bank at `0x800`.
+Read `0x038[3:0]` and hart bit 8 after done and idle. Code 8 records a live numerical error. Read `0x068` as `(tile << 1) | row_in_tile` and `0x06c` as `(logical_key << 6) | head` with a 20-bit key in bits 25 through 6. Code 9 denotes a missing submission at drained exit. Both use `0x0800ff80` in the error address register. A shared L2 R/B failure uses code 5/6, hart field zero and the original DDR address before buffer translation. Preserve the baseline priority for a simultaneous SIMT fault. The Folded image exposes the L2 counter bank at `0x800`.
 
 Suppress new commitments and success on the detecting edge. Cancel local work and wake or reset blocked warps. Drain all accepted external work, including stalled AR and partially transferred AW/W pairs, through R or B exactly once. Hold the address space through drain. Failure invalidates every output of that launch, including any concurrent native output. Never wait for unsubmitted tiles. Retry or fall back only in a fresh launch after quiescence.

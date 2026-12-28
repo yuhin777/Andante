@@ -184,7 +184,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
     logic [63:0] wr_addr;
     logic [511:0] wr_data;
     logic fault_row;
-    logic [18:0] fault_id;
+    logic [IdxIdBits-1:0] fault_id;
     logic [5:0] fault_head;
 
     openbpu4_fold_ctrl #(.NUM_CORES(NUM_CORES), .HART_ID(HART_ID)) ctrl (
@@ -209,7 +209,7 @@ module openbpu4_async_subsystem_top import openbpu4_pkg::*; #(
       .fault_id_o(fault_id), .fault_head_o(fault_head)
     );
     assign fold_wr_req = {wr_addr[63:6],wr_data,64'hffff_ffff_ffff_ffff};
-    assign idx_fault_info_o = {22'd0,active_tile,fault_row,fault_id,fault_head};
+    assign idx_fault_info_o = {21'd0,active_tile,fault_row,20'(fault_id),fault_head};
     assign idx_drained = !idx_busy;
     assign idx_smem_rd_req = 9'd511;
     for (genvar w = 0; w < 8; w++)

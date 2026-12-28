@@ -1,4 +1,4 @@
-// E13 component adapter for NeuroSim DCIM V1.0. See source.json and ../README.md.
+// Component adapter for NeuroSim DCIM V1.0. See source.json and ../README.md.
 // Units at this boundary are SI. Each invocation describes one activated mat.
 #include <algorithm>
 #include <cmath>

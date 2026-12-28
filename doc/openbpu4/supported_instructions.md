@@ -2,7 +2,7 @@
 
 [Native sparse attention](sparse-attention.md) · [Baseline datapath](proposal.md) · [Optional SRAM-CIM submission](folded/supported_instructions.md)
 
-The [attention profile](workload-contract.md) uses four warp contexts and eight lanes. Use the tables below for shared fields and general diagnostic builds. The [V2 instructions](isa.md) define the additional K32 format, direct layouts and vector commands. Their format and validity rules take precedence.
+The [attention profile](workload-contract.md) uses four warp contexts and eight lanes. Use the tables below for shared fields and general diagnostic builds. The [attention instructions](isa.md) define the additional K32 format, direct layouts and vector commands. Their format and validity rules take precedence.
 
 Native scoring uses two grouped K64 steps with the same D address, first with `accum=0` and then with `accum=1`. The [Folded submission](folded/supported_instructions.md) is available only in the Andante configuration.
 
@@ -96,7 +96,7 @@ All 20 Blackwell-style baseline instructions use `CUSTOM-2` (`opcode = 0x5b`) R-
 | 2 | 2 | `SHFL.BFLY` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = i ^ b` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 | 2 | 3 | `SHFL.IDX` | Lane word `rs1[31:0]` | `{mask[14:12], c[8:6], b[2:0]}` | `rs1[s]` for `s = lo OR (b AND ~mask)` if `s <= hi` and `SIMTMASK[s] == 1`, else `rs1[i]`. |
 
-Use `funct7=3` for [V2 vector operations](isa.md) and [Folded submission](folded/supported_instructions.md) where enabled. Reject the unavailable `funct3=0` submission.
+Use `funct7=3` for [vector operations](isa.md) and [Folded submission](folded/supported_instructions.md) where enabled. Reject the unavailable `funct3=0` submission.
 
 **Warp-command rules (`funct7 = 0, 1`):**
 Every instruction with `funct7 = 0` or `funct7 = 1` requires `SIMTMASK == 0xff` and uniform 64-bit `rs1` and `rs2` across all lanes `0..7` (instructions taking `x0` require `0` across all lanes). Return values are 32-bit unsigned integers zero-extended into RV64 `rd`. On any rejection (`SIMTMASK != 0xff` including `0x00`, non-uniform operands, nonzero reserved bits, illegal encodings, out-of-range offsets, disjointness failure, or invalid state), hardware writes `UINT32_MAX` (`0x0000_0000_ffff_ffff`) into `rd` across all 8 lanes with **zero architectural state mutation**.

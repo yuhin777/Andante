@@ -40,12 +40,13 @@ openbpu4/rtl/tensor/openbpu4_vec_lane.sv
 openbpu4/rtl/tensor/openbpu4_vec.sv
 openbpu4/rtl/core/openbpu4_tensor.sv
 openbpu4/rtl/folded/openbpu4_fold_ctrl.sv
-openbpu4/rtl/folded/openbpu4_fold_fetch.sv
-openbpu4/rtl/folded/openbpu4_cim_topk_bank.sv
-openbpu4/rtl/folded/openbpu4_fold_select.sv
 openbpu4/rtl/folded/openbpu4_cim_d32.sv
 openbpu4/rtl/folded/openbpu4_cim_k64.sv
 openbpu4/rtl/folded/openbpu4_fold_score.sv
+openbpu4/rtl/streaming/openbpu4_stream_fetch.sv
+openbpu4/rtl/streaming/openbpu4_heap.sv
+openbpu4/rtl/streaming/openbpu4_order.sv
+openbpu4/rtl/streaming/openbpu4_stream_select.sv
 openbpu4/rtl/folded/openbpu4_fold_engine.sv
 openbpu4/rtl/core/openbpu4_async_subsystem_top.sv
 openbpu4/rtl/core/openbpu4_l1d_cache.sv

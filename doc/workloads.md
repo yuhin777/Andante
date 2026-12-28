@@ -4,7 +4,7 @@ The original five cached-prefill workloads share numerical and consumer rules ac
 
 [Andante-SM120](sm120/README.md#workload-boundary) uses one asynchronous SRAM-CIM indexer per SM for the five shared workloads and two SM120 extensions. GLM and DeepSeek use Top-512. The other profiles use Top-2048.
 
-The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](openbpu4/folded/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 protocols](openbpu4/folded/experiments.md) distinguish the partial-head E6 and E7 workloads from full-head E8 runs. Its BF16 diagnostic reuses the dots3 numerical contract below. Only full-head runs can count completed rows.
+The [OpenBPU4 baseline schedule](openbpu4/sparse-attention.md) assigns the scan to native software. The [Andante-OpenBPU4 target](openbpu4/folded/README.md) adapts the SM120 algorithm to two query rows per tile. The [OpenBPU4 protocols](openbpu4/workload-contract.md) separate E6 partial-head cases, E7 hardware costs and E8 full-head runs. Its BF16 diagnostic reuses the dots3 numerical contract below. Only full-head runs can count completed rows.
 
 ## Cached prefill
 

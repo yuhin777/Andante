@@ -91,7 +91,7 @@ module tb_v2 #(parameter bit ENABLE_FOLD = 0) (
     logic [9:0] folded;
     if (ENABLE_FOLD) begin : enabled
       assign folded = {`ENG.scorer.owner_q[19].live, `ENG.scorer.owner_q[11].live,
-                       `ENG.rank_valid, `ENG.live, `ENG.issue, `ENG.select_merge,
+                       `ENG.rank_valid, `ENG.live, `ENG.issue, `ENG.clearing,
                        `ENG.input_wait, `ENG.group_start, `ENG.group_done, `ENG.busy_o};
       assign low_o[c] = `ENG.scorer.low_dot;
       assign high_o[c] = `ENG.scorer.high_dot;

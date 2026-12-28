@@ -1,4 +1,4 @@
-# OpenBPU4 V2 command tests
+# OpenBPU4 command tests
 
 Run `JOBS=4 openbpu4/test/isa/run.sh all` from the checkout with Verilator
 and Make. Set `OB4_BUILD` to separate build directories. For the SIMT cases

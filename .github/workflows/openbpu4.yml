@@ -1,0 +1,42 @@
+name: OpenBPU4
+
+on:
+  pull_request:
+    paths:
+      - 'openbpu4/**'
+      - 'sm120/model/**'
+      - 'experiments/level3-rtl/**'
+      - 'doc/**'
+      - 'tools/check-layout.py'
+      - '.github/workflows/openbpu4.yml'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check manifests and E6 through E8 entry points
+        run: |
+          python3 -B tools/check-layout.py
+          test -z "$(git ls-files 'experiments/*/*/results/*' 'experiments/level3-rtl/e[0-9][0-9]-*')"
+          python3 -m compileall -q experiments/level3-rtl
+          python3 -B -m unittest discover -s openbpu4/test/folded
+          python3 -B -m unittest discover -s openbpu4/asic
+          python3 -B experiments/level3-rtl/e6-verilator/stream/check_reducer.py
+          python3 -B experiments/level3-rtl/e7-asic/test_pair.py
+          python3 -B experiments/level3-rtl/e8-fpga/stream/check.py
+      - name: Exercise the streaming selector and fetch controller
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator
+          export OB4_BUILD="$RUNNER_TEMP/ob4" JOBS=2
+          openbpu4/test/streaming/run.sh select
+          openbpu4/test/streaming/run.sh fetch

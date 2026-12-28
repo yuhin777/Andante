@@ -26,6 +26,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def adapter_sha256():
+    """Bind a catalog to the local driver and pricing sources even in a Git-free export."""
+    return {name: digest((ROOT.parent / name).read_bytes()) for name in (
+        "memory.py", "neurosim/banks.py", "neurosim/build.py",
+        "neurosim/circuit.cpp", "neurosim/source.json")}
+
+
 def prepare(work, source):
     """Keep the downloaded source and all CC BY-NC notices out of the repository."""
     patched = {}
@@ -55,8 +62,7 @@ def compile_model(work, source, out):
     provenance = {
         "source": LOCK, "changes": PATCHES, "patched_sha256": patched, "compile": cmd,
         "compiler": subprocess.check_output([cxx, "--version"], text=True).splitlines()[0],
-        "adapter_sha256": {f.name: digest(f.read_bytes()) for f in sorted(ROOT.iterdir())
-                           if f.suffix in (".py", ".cpp", ".json")},
+        "adapter_sha256": adapter_sha256(),
     }
     (out / "build.json").write_text(json.dumps(provenance, indent=2) + "\n")
     with (out / "compile.log").open("w") as log:

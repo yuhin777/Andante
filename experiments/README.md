@@ -105,8 +105,8 @@ clock and memory service. Both kernels link the same Main Attention binary.
 | Digital SRAM-CIM Indexer per core | — | 1 two-row engine sharing both K64 lanes |
 | Query banks per core | — | 4 × 128 × 128 bits |
 | Metadata / key slots per core | — | 1 KiB / 2 × 17 × 64 B |
-| Top-K banks / mask storage per core | — | 8 × 640 × 51 bits / 640 B |
-| [Additional logical storage per core](../doc/openbpu4/folded/analysis.md#private-storage) | — | 43.625 KiB |
+| Shared Top-K heap per core | — | 2 × 1,024 × 104 bits |
+| [Additional logical storage per core](../doc/openbpu4/streaming.md#private-storage) | — | 37.125 KiB |
 
 ### Kernel implementations
 
@@ -118,14 +118,15 @@ clock and memory service. Both kernels link the same Main Attention binary.
   scores into exact Top-K selection. Main waits for its own IDs to reach
   memory. It can then run while the Indexer scans the next independent request.
 
-For E6 and E7, both [CSA kernels](../doc/openbpu4/csa.md) process four causal rows per request
+For E6 and the E7 activity protocol, both [CSA kernels](../doc/openbpu4/csa.md) process four causal rows per request
 with 64 D128 MXFP4 index heads, signed FP32 weights, exact Top-512 selection
 and a 128-token local window. They use the same BF16 queries and FP8/BF16
 KV layout for Main. Check ordered IDs, BF16 outputs and FP32 log-sum-exp
 values against the reference. Include launch costs, transfers, waits and
 drain. Count overlapping work once.
 
-Both E7 maps use a continuously running clock without dedicated gates.
+Use a continuously running clock for both E7 maps. Require matching
+activity before estimating power.
 For each cluster subtract its own clock-running Idle Power from Total Power
 and multiply by its pair duration to obtain Active Energy. Keep both
 the raw and idle-subtracted pair energies and divide each by two for
@@ -136,7 +137,7 @@ per-request reporting.
 | Experiment | Matched workload | Report |
 | --- | --- | --- |
 | [E6 · Kernel performance](level3-rtl/e6-verilator/README.md) | CSA, 18 Ki, 6 requests, 16 of 64 Main heads | Verilator cycles and complete sparse batch speedup |
-| [E7 · ASIC PPA](level3-rtl/e7-asic/README.md) | CSA, 24 Ki, 2 requests, 16 of 64 Main heads | Two-core cluster area, pre-layout timing, active and total energy per request, active, idle and total power |
+| [E7 · ASIC PPA](level3-rtl/e7-asic/README.md) | Two-core Native and streaming clusters | Area and pre-layout timing. Power requires new netlist-specific activity |
 | [E8 · FPGA evaluation](level3-rtl/e8-fpga/README.md) | 7 profiles, 128/256/512 Ki, 6 requests, all heads | U250 resources, routed timing and observed board performance |
 
 E6 and E8 compare Native, Andante Serial and Andante Async using

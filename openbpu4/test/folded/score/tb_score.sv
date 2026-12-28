@@ -4,16 +4,16 @@ module tb_score (
   input logic [6:0] q_addr_i,
   input logic [1:0] q_slice_i,
   input logic [127:0] q_data_i,
-  input logic [14:0] group_i,
-  input logic [1:0][19:0] bounds_i,
+  input logic [15:0] group_i,
+  input logic [1:0][20:0] bounds_i,
   input logic [511:0] key_data_i,
   output logic key_rd_o,
   output logic [4:0] key_line_o,
   output logic release_o, rank_valid_o, rank_row_o,
-  output logic [18:0] rank_id_o,
+  output logic [19:0] rank_id_o,
   output logic [31:0] rank_o,
   output logic done_o, fault_o, fault_row_o,
-  output logic [18:0] fault_id_o,
+  output logic [19:0] fault_id_o,
   output logic [5:0] fault_head_o,
   output logic issue_o, live_o,
   output logic [6:0] addr,
@@ -25,7 +25,7 @@ module tb_score (
   output logic [31:0] low_dot, high_dot, mf, add
 );
   openbpu4_fold_score dut (
-    .native_i(1'b0), .native_beat_i('0), .native_data_o(), .scan_i(1'b1), .*
+    .native_i(1'b0), .native_beat_i('0), .native_data_o(), .chain_o(), .scan_i(1'b1), .*
   );
   assign addr = dut.issue_addr;
   assign meta_rd = dut.meta_rd;

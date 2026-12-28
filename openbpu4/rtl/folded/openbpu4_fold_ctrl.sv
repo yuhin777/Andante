@@ -27,8 +27,8 @@ module openbpu4_fold_ctrl import openbpu4_pkg::*; #(
   logic reserved_ok_q;
   logic [63:0] q_base, k_base, out_base;
   logic [31:0] pool, control, v0, v1, vmax;
-  logic [15:0] groups;
-  logic [25:0] q_bytes, k_bytes, out_bytes;
+  logic [16:0] groups;
+  logic [26:0] q_bytes, k_bytes, out_bytes;
   logic legal;
 
   assign tiles = (rows_i + 11'd1) >> 1;
@@ -44,21 +44,23 @@ module openbpu4_fold_ctrl import openbpu4_pkg::*; #(
   assign desc_o = {192'd0,snapshot_q};
   assign {v1,v0,control,pool,out_base,k_base,q_base} = snapshot_q;
 
-  function automatic logic in_range(input logic [63:0] base, input logic [25:0] size);
+  function automatic logic in_range(input logic [63:0] base, input logic [26:0] size);
     return base >= DdrBase &&
            {1'b0,base} + 65'(size) <= {1'b0,DdrBase} + {1'b0,ddr_bytes_i};
   endfunction
 
-  // Check full-width bounds before using the reduced group count. G=32768
-  // needs 16 bits and 1088*G needs 26. Check exclusive aperture ends.
+  // Compare the original 32-bit bounds before trusting a narrowed
+  // count. A full 1 Mi-token index has 65,536 groups and a 68 MiB
+  // K span. K512 profiles index one candidate per four tokens.
+  localparam logic [31:0] MaxKeys = 32'd1 << IdxIdBits;
   assign vmax = v1 > v0 ? v1 : v0;
-  assign groups = 16'((vmax[19:0] + 20'd15) >> 4);
-  assign q_bytes = (control[1] ? 26'd4608 : 26'd2304) << required_rows[1];
+  assign groups = vmax[20:4] + 17'(|vmax[3:0]);
+  assign q_bytes = (control[1] ? 27'd4608 : 27'd2304) << required_rows[1];
   assign k_bytes = {groups,10'b0} + {4'd0,groups,6'b0};
-  assign out_bytes = (control[0] ? 26'd8192 : 26'd2048) << required_rows[1];
+  assign out_bytes = (control[0] ? 27'd8192 : 27'd2048) << required_rows[1];
   assign legal = reserved_ok_q && control[31:4] == 0 && control[3:2] == required_rows &&
                  (required_rows == 2 || v1 == 0) &&
-                 vmax <= (control[0] ? 32'd524288 : 32'd131072) &&
+                 vmax <= (control[0] ? MaxKeys : (MaxKeys >> 2)) &&
                  q_base[6:0] == 0 && k_base[5:0] == 0 && out_base[6:0] == 0 &&
                  in_range(out_base,out_bytes) &&
                  (vmax == 0 || (32'(groups) <= pool && in_range(q_base,q_bytes) &&

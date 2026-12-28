@@ -18,7 +18,13 @@ struct Group {
     int bounds[2] = {16,16};
     Vector q[2][64], k[16];
     int interval() const { return 2*heads; }
-    int length() const { return 16*interval() + 56; }
+    int pairs(int row) const { return (std::clamp(bounds[row] - group*16, 0, 16) + 1)/2; }
+    int phases() const { return pairs(0) + pairs(1); }
+    int length() const { return phases()*interval() + 56; }
+    int release() const {
+        const int last_rows = pairs(0) == pairs(1) ? 2 : 1;
+        return (phases() - last_rows)*interval() + 7;
+    }
     void fill(std::mt19937 &rng) {
         for (auto &row : q) for (auto &v : row) v.randomize(rng);
         for (auto &v : k) v.randomize(rng);
@@ -29,8 +35,12 @@ struct Group {
             for (int r = 0; r < 2; ++r) {
                 // One half-plane line holds two keys. The second row uses
                 // both retained halves and the same two scale words.
-                int base = (2*(t/2) + r)*interval();
-                if (!(t & 1) && r == 0) {
+                int pair_index = t / 2;
+                if (pair_index >= pairs(r)) continue;
+                bool first = r == 0 || pair_index >= pairs(0);
+                int phase = std::min(pairs(0), pair_index) + std::min(pairs(1), pair_index);
+                int base = (phase + !first)*interval();
+                if (!(t & 1) && first) {
                     events[base].line = 16;
                     events[base+1].line = t/2;
                     events[base+6].line = 8+t/2;
@@ -57,7 +67,9 @@ struct Group {
                         p.partial = true;
                         for (int i = 0; i < 8; ++i) p.sums[i] = a.sum[i];
                         for (int i = 0; i < 4; ++i) p.active |= int(a.active[i]) << i;
-                        uint32_t low = a.half(0,0), high = a.half(1,low);
+                        // The scanner saturates finite overflow before feedback and ReLU.
+                        auto saturate = [](uint32_t x) { return (x & 0x7fffffff) == 0x7f800000 ? x-1 : x; };
+                        uint32_t low = saturate(a.half(0,0)), high = saturate(a.half(1,low));
                         events[edge+12].lo = events[edge+20].hi = true;
                         events[edge+12].low = low;
                         events[edge+20].high = high;
@@ -140,7 +152,7 @@ struct Bench {
              int key = 0, int abort_edge = -1) {
         dut.group_i = g.group;
         dut.h64_i = g.heads == 64;
-        dut.bounds_i = uint64_t(g.bounds[0]) | (uint64_t(g.bounds[1]) << 20);
+        dut.bounds_i = uint64_t(g.bounds[0]) | (uint64_t(g.bounds[1]) << 21);
         auto events = g.oracle();
         int line = -1;
         int reads[4] = {}, meta_reads = 0, key_reads = 0;
@@ -180,7 +192,7 @@ struct Bench {
             check("issue",edge,dut.issue_o,e.address >= 0);
             check("live",edge,dut.live_o,e.live);
             if (dut.issue_o) check("Q address",edge,dut.addr,e.address);
-            check("release",edge,dut.release_o,edge == 14*g.interval()+7);
+            check("release",edge,dut.release_o,edge == g.release());
             check("done",edge,dut.done_o,edge == g.length()-1);
             check("partial valid",edge,dut.partial_live,e.partial);
             if (e.partial) {
@@ -212,7 +224,7 @@ struct Bench {
         }
         for (int s = 0; s < 4; ++s) check("Q reads per bank",s,reads[s],wanted);
         check("metadata reads",g.group,meta_reads,wanted);
-        check("key line reads",g.group,key_reads,8*3);
+        check("key line reads",g.group,key_reads,3*std::max(g.pairs(0),g.pairs(1)));
         ++groups;
     }
 };
@@ -225,7 +237,7 @@ int main(int argc, char **argv) {
         for (int n = 1; n <= 16; ++n) {
             Group g;
             g.heads = h;
-            g.group = n == 16 ? 32767 : 2*n;
+            g.group = n == 16 ? 65535 : 2*n;
             g.bounds[0] = g.group*16 + n;
             g.bounds[1] = n == 16 ? 0 : g.group*16 + 16-n;
             g.fill(rng);
@@ -238,12 +250,18 @@ int main(int argc, char **argv) {
             b.run(g);
             // Start a following group on the first legal decision edge.
             g.group = 0;
-            g.bounds[0] = 16;
-            g.bounds[1] = n == 16 ? 0 : 16;
+            // Cover every phase count, including row 1 as the only
+            // live row. The n=16 group keeps a poisoned second row.
+            g.bounds[0] = n == 1 ? 0 : 2*std::min(n, 8);
+            g.bounds[1] = n == 1 ? 2 : n == 16 ? 0 : 2*std::max(0, n-8);
             for (auto &v : g.k) v.randomize(rng);
             b.run(g);
+            if (n == 15) {
+                g.bounds[1] = 16;
+                b.run(g);
+            }
         }
-        std::printf("PASS H%d, exact %d edges/group, all tail lengths\n",h,32*h+56);
+        std::printf("PASS H%d, all tail lengths and active phase counts\n",h);
     }
 
     Group fused;
@@ -268,10 +286,8 @@ int main(int argc, char **argv) {
     b.program(tiny);
     b.run(tiny);
 
-    // Distinct invalid operands in adjacent phases. First detection wins.
-    // A low overflow on the last issue of row 0 competes with the first
-    // nonfinite even weight on row 1. Head 2 ties the older low result
-    // with a younger metadata failure under continuous issue.
+    // A saturated finite dot at the end of row 0 must not displace a
+    // nonfinite weight on row 1, even if their check edges coincide.
     Group clash;
     clash.heads = 32;
     clash.q[0][30].x[0] = clash.k[0].x[0] = 2;
@@ -282,7 +298,8 @@ int main(int argc, char **argv) {
     clash.q[1][0].weight = 1.f;
     clash.q[1][2].weight = INFINITY;
     b.program(clash);
-    b.run(clash,77,30,0);
+    // Lane 1 issues key 1 first.
+    b.run(clash,77,2,1,1);
 
     // Both members of a key pair can raise a scale fault.
     Group g;
@@ -301,20 +318,20 @@ int main(int argc, char **argv) {
     b.run(g,g.interval()+3,1,1);
     g.q[1][1].weight = 0;
 
-    // Row 1 issues head 62 for key 0 on the final slot before the
-    // next pair. Fault ownership must survive both K reloads.
+    // Negative low and high overflow both saturate before ReLU.
+    // A later multiplication overflow must survive both K reloads.
     const int next_pair = 2*g.interval()+2;
     g.q[1][62].x[0] = 2;
     g.k[0].x[0] = 10;
     g.q[1][62].scale[0] = g.k[0].scale[0] = 254;
     b.program(g);
-    b.run(g,next_pair-1+12,62,1);
+    b.run(g);
     g.q[1][62].scale[0] = g.k[0].scale[0] = 127;
     g.q[1][62].x[64] = 2;
     g.k[0].x[64] = 10;
     g.q[1][62].scale[2] = g.k[0].scale[2] = 254;
     b.program(g);
-    b.run(g,next_pair-1+20,62,1);
+    b.run(g);
     g.q[1][62].x[64] = g.k[0].x[64] = 0;
     g.q[1][62].scale[2] = g.k[0].scale[2] = 127;
     g.q[1][62].weight = 0x1p127f;
@@ -337,5 +354,5 @@ int main(int argc, char **argv) {
     b.run(fused);
     b.dut.final();
     std::printf("PASS %d complete groups, %d low/high checks, %d score/rank checks, "
-                "paired reads, fused ordering, ten live faults and reset/restart\n",b.groups,b.dots,b.ranks);
+                "paired reads, fused ordering, eight live faults and reset/restart\n",b.groups,b.dots,b.ranks);
 }

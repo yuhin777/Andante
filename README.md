@@ -4,10 +4,10 @@ Andante studies sparse-attention indexing on a programmable processor and a GPU.
 
 | Platform | Engineering entry points | Architecture |
 | --- | --- | --- |
-| [OpenBPU4](openbpu4/README.md) | [RTL](openbpu4/rtl/README.md) · [RV64 kernels](openbpu4/kernels/README.md) · [Simulation](openbpu4/sim/README.md) · [ASIC](openbpu4/asic/README.md) · [FPGA](openbpu4/fpga/README.md) · [Tests](openbpu4/test/README.md) | [Processor](doc/openbpu4/README.md) · [Folded Indexer](doc/openbpu4/folded/README.md) |
+| [OpenBPU4](openbpu4/README.md) | [RTL](openbpu4/rtl/README.md) · [RV64 kernels](openbpu4/kernels/README.md) · [Simulation](openbpu4/sim/README.md) · [ASIC](openbpu4/asic/README.md) · [FPGA](openbpu4/fpga/README.md) · [Tests](openbpu4/test/README.md) | [Processor](doc/openbpu4/README.md) · [Streaming Indexer](doc/openbpu4/streaming.md) |
 | [SM120](sm120/README.md) | [V11 Ports](sm120/model/README.md#run-the-model) · [Shared heap](sm120/model/heap.md#request-scheduling) · [CUDA kernels](sm120/kernels/csa/README.md) · [Tests](sm120/test/) | [Model and programming interface](doc/sm120/README.md) |
 
-[Baseline and Andante](experiments/README.md#hardware-configuration) share a two-core OpenBPU4 processor, synchronous L2, peak FP4 capacity and Main Attention code. Baseline computes the index in software. Andante adds a two-row [Digital SRAM-CIM Indexer](doc/openbpu4/folded/README.md) per core. It shares the two K64 lanes, reuses a query read for two adjacent keys and streams scores into exact Top-K selection. Each kernel schedules the work for its own architecture.
+[Baseline and Andante](experiments/README.md#hardware-configuration) share a two-core OpenBPU4 processor, synchronous L2, peak FP4 capacity and Main Attention code. Baseline computes the index in software. Andante adds a two-row [Digital SRAM-CIM Indexer](doc/openbpu4/streaming.md) per core. It shares the two K64 lanes, reuses a query read for two adjacent keys and streams scores into exact Top-K selection. Each kernel schedules the work for its own architecture.
 
 ## Reproduce a comparison
 
@@ -23,7 +23,7 @@ preparation-inclusive deployment and steady-state experiments separate.
 | Where does indexing time go? | [E1–E3 · RTX 5090](experiments/level1-rtx5090/README.md) | Measure scoring, exact selection and asynchronous query groups. |
 | How does SM120 compare? | [E4 · RTX 5090](experiments/level2-sm120/e4-operator/README.md) and [E5 · SM120](experiments/level2-sm120/e5-projection/README.md) | Distinguish measured GPU service from projections. |
 | How fast is the sparse attention kernel? | [E6 · Verilator](experiments/level3-rtl/e6-verilator/README.md) | Compare finite batch cycles at matched memory service. Diagnose interior throughput separately. |
-| What does the hardware cost? | [E7 · ASIC PPA](experiments/level3-rtl/e7-asic/README.md) | Estimate two-core cluster area, timing, power and energy per request. |
+| What does the hardware cost? | [E7 · ASIC PPA](experiments/level3-rtl/e7-asic/README.md) | Check cluster area and timing. Estimate power with matching gate activity. |
 | How does it run on U250? | [E8 · FPGA](experiments/level3-rtl/e8-fpga/README.md) | Check routed resources and timing, then measure the same images on a reserved card. |
 | How long does cached prefill take? | [E9 · Serving](experiments/level4-serving/e9-serving/README.md) | Combine measured GPU components with per-request V11 Ports replay. |
 
@@ -40,6 +40,8 @@ python3.11 -B -m unittest discover -s sm120/model/tests
 python3.11 -B -m unittest discover -s openbpu4/test/folded
 python3.11 -B openbpu4/test/folded/score/quad.py build/quad
 ```
+
+Use the [streaming tests](openbpu4/test/streaming/README.md) for the shared heap, fetch and complete engine.
 
 Next, [assemble the RV64 programs](openbpu4/kernels/README.md) and [build the Verilator pair](openbpu4/sim/README.md), or [prepare the SM120 kernels](sm120/kernels/csa/README.md). Each platform guide lists its toolchain and external inputs. Neither platform needs a paper experiment checkout for these builds.
 

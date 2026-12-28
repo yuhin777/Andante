@@ -2,7 +2,17 @@
 
 Experiment IDs on this page belong to their tagged revisions. See the [archive ID map](../../experiments/archive-ids.md) for current entry points.
 
-Use main for current development. To reproduce an earlier comparison, restore the complete matching source tree and keep it separate from your active checkout. Each annotated tag records the original entry point. These paths refer to the tagged tree.
+Use main for current development. For the two most recent transitions,
+restore the complete tree at the relevant commit.
+
+- [`d08a910e`](https://github.com/yuhin777/Andante/tree/d08a910e6520105e245ec6c4ea09d181f8707a3c) contains the C2 hardware, tests and ASIC recipe.
+- [`3f8c5f9d`](https://github.com/yuhin777/Andante/tree/3f8c5f9d0182f2d4e4dd6c2d378a66eb03c92fdd) contains the streaming RTL alongside the historical build before cleanup.
+
+For a measured result use the revision, scripts, inputs and digests in
+its local run archive. Keep the archived paths intact. Earlier timing,
+area and power records apply only to the graphs they identify.
+
+Each annotated tag records the original entry point. These paths refer to the tagged tree.
 
 | Tag | Commit | Purpose | Entry point |
 | --- | --- | --- | --- |

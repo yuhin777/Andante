@@ -1,18 +1,18 @@
-# V2 paged CSA kernel contract
+# Paged CSA kernel contract
 
 [Architecture](README.md) · [Instructions](isa.md) · [Core execution](execution.md) · [Workload](../workloads.md#compressed-kv)
 
 ## Work and launch boundaries
 
-Take the independent requests, suffix length R, final length L and active Main head count from the [E6 protocol](folded/experiments.md). DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../workloads.md#ranking-and-output-format) and the full D512 computation for each active Main head. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
+Take the independent requests, suffix length R, final length L and active Main head count from the [E6 protocol](../../experiments/level3-rtl/e6-verilator/README.md). DeepSeek-V4-Flash CSA row r sees `n=L−R+r+1` original tokens. Rank `min(prepared_entries,floor(n/4))` compressed keys with 64 D128 Indexer heads. Preserve both MXFP4 K64 boundaries, the [ordered score, cutoff and ID order](../workloads.md#ranking-and-output-format) and the full D512 computation for each active Main head. Each head consumes 128 local visits followed by 512 compressed visits in ten 64-entry tiles. Keep one running softmax per head across both pools.
 
-Assign Main row r to core `r mod 2`. Native consumes its own fenced ID list. With [Folded](folded/supported_instructions.md#request-completion), join the whole producer launch before reloading the list. A mixed launch may consume joined A while warp 2 submits B. Use disjoint request storage, page maps and descriptors. Wait for **both** jobs at the join before consuming B. A local barrier or cache fence cannot publish a request across cores.
+In the [multi-command schedule](batch.md#multi-command-control), assign Main row r to core `r mod 2`. Native consumes its own fenced ID list. With [Folded](folded/supported_instructions.md#request-completion), join the whole producer launch before reloading the list. A mixed launch may consume joined A while warp 2 submits B. Use disjoint request storage, page maps and descriptors. Wait for **both** jobs at the join before consuming B. A local barrier or cache fence cannot publish a request across cores.
 
-Run P complete cohorts per row, where P is the active Main head count divided by 16. The [diagnostic](folded/experiments.md#csa-diagnostic) runs the first cohort. [Full evaluation](folded/experiments.md#full-architecture-evaluation) runs all four. Cohort c processes batches b=0 and 1 with heads `16*c+8*b+lane`. The two M8 query panels and both numerator arrays stay resident across the ten tiles. For each tile gather once, execute both QK batches, then execute both PV batches before replacing any raw row. This yields `10*P` gathers and `20*P` M8 tile computations per row. Keep the original full-row strides even when only the first cohort runs. Preserve the common consumer code on both arms. Producer setup, list reload and independent submission belong outside that body.
+Run P complete cohorts per row, where P is the active Main head count divided by 16. Full evaluation runs all four cohorts. Identify any partial-head check separately. Cohort c processes batches b=0 and 1 with heads `16*c+8*b+lane`. The two M8 query panels and both numerator arrays stay resident across the ten tiles. For each tile gather once, execute both QK batches, then execute both PV batches before replacing any raw row. This yields `10*P` gathers and `20*P` M8 tile computations per row. Keep the original full-row strides even when only the first cohort runs. Preserve the common consumer code on both arms. Producer setup, list reload and independent submission belong outside that body.
 
 ## Local storage
 
-All intervals are half-open. SMEM locations below are hexadecimal byte offsets. MMA, vector and TMA descriptors use offsets. LSU pointers add `0x08000000`. Folded submission takes the full address `0x0800ff80`. This map starts after producer scratch drains. It assumes a 512-entry list and excludes simultaneous legacy Indexer use.
+All intervals are half-open. SMEM locations below are hexadecimal byte offsets. MMA, vector and TMA descriptors use offsets. LSU pointers add `0x08000000`. Folded submission takes the full address `0x0800ff80`. This map starts after producer scratch drains. It assumes a 512-entry list.
 
 | SMEM | Contents |
 | --- | --- |
@@ -102,7 +102,7 @@ Keep expected parity per slot starting at zero. For a software signal, check tha
 
 ## Ordered arithmetic
 
-Use [V2 arithmetic](isa.md#arithmetic-contract), binary32 RNE with gradual underflow for scalar operations, and explicit fused operations only where specified. Keep finite inputs, finite intermediates and footer codes 1–254 for the initial matched CSA qualification. Test code 0 and 255 separately against the target consumer before extending this claim. In particular, constructing a scale by shifting a byte into the FP32 exponent field gives zero at code 0, whereas the V2 UE8M0 rule gives `2^−127`.
+Use [the arithmetic contract](isa.md#arithmetic-contract), binary32 RNE with gradual underflow for scalar operations, and explicit fused operations only where specified. Keep finite inputs, finite intermediates and footer codes 1–254 for the initial matched CSA qualification. Test code 0 and 255 separately against the target consumer before extending this claim. In particular, constructing a scale by shifting a byte into the FP32 exponent field gives zero at code 0, whereas the V2 UE8M0 rule gives `2^−127`.
 
 - **QK.** Use scaled BF16 keys for the first 448 features and stored BF16 for the last 64. Retain all 32 ordered K16 feedback boundaries. Scale the final dot by the rounded product of `1/sqrt(512)` and `log2(e)`, each rounded to binary32 first.
 - **Softmax.** Initialize the running maximum to `−1e30` and eight partial sums per head to zero. Update the maximum across valid logits and the old maximum. Form `alpha=exp2(old_max−new_max)` and `mass[i]=exp2(logit[i]−new_max)`. For each consecutive eight masses sum adjacent pairs, then adjacent pairs of sums, then the last pair. Add this to the separately rounded product of the matching old partial and alpha.

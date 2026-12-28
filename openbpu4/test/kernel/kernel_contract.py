@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
-"""Check the selected E12 binaries against the compact SIMT instruction contract.
+"""Check linked images against the compact SIMT instruction contract.
 
-Scan all aligned IRAM words including cold paths. Optionally relate E12 issue
-markers and core-0 schedule samples to the same image. This is an ISA inventory,
-not a proof of control flow, descriptor contents or dynamic coverage.
+Scan all aligned IRAM words including cold paths. Optionally relate issue
+markers and core-0 schedule samples to the same image. Dynamic coverage,
+control flow and descriptor contents require separate checks.
 """
 import argparse
 from collections import Counter
 from functools import lru_cache
-import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
 from struct import unpack
-import tarfile
 
 BASE = 0x80000000
 MAIN = 0x4004
-V2 = dict(nativeA=3, nativeB=3, attendA=2, attendB=2, mixed=3, scanA=1, scanB=1)
+PROGRAM_WARPS = dict(nativeA=3, nativeB=3, attendA=2, attendB=2, mixed=3, scanA=1, scanB=1)
 CUSTOM = (
     ('MMA', 'MMA_COMMIT', 'WAIT_MMA', 'READ', 'TMA_DESC', 'TMA_ISSUE_1D', 'LD16', 'ST16'),
     ('BAR_INIT', None, 'ARRIVE_EXPECT_TX', 'PHASE_TEST', 'PHASE_WAIT', 'WAIT_TMA',
@@ -134,27 +132,8 @@ def scan(label, code, expected_warps):
                 zero_words=words.count(0), **{k: sorted(v) for k, v in regs.items()}), pcs
 
 
-def programs(path):
-    keys = [label + '/code.bin' for label in V2]
-    keys.extend(label + '/main.bin' for label in V2 if not label.startswith('scan'))
-    if path.is_dir() and not (path / 'programs.tgz').exists():
-        return {k: (path / k).read_bytes() for k in keys}
-    data = {}
-    with tarfile.open(path / 'programs.tgz' if path.is_dir() else path) as tar:
-        for member in tar:
-            key = str(Path(member.name))
-            if key in keys:
-                require(member.isfile() and key not in data and 0 < member.size <= 32768, key)
-                data[key] = tar.extractfile(member).read()
-    # Early dots3 archives retained code.bin but no standalone .attention.
-    if not any(k.endswith('/main.bin') for k in data):
-        keys = [k for k in keys if k.endswith('/code.bin')]
-    require(data.keys() == set(keys), f'{path} missing {set(keys) - data.keys()}')
-    return data
-
-
 def traces(path, pcs):
-    # PC events in *.log are named markers only. The optional *.txt.gz files
+    # PC events in *.log are named markers only. The optional schedule files
     # sample all cycles of a bounded core-0 interval, including non-issue cycles.
     result = {}
     for arm, launches in (('native', ('nativeA', 'nativeB')), ('mixed', ('scanA', 'mixed', 'attendB'))):
@@ -172,7 +151,7 @@ def traces(path, pcs):
                     else:
                         require(len(fields) == 48 and key not in by_warp, line)
                         counts = list(map(int, fields[-8:]))
-                        n = V2[fields[1]]
+                        n = PROGRAM_WARPS[fields[1]]
                         require(min(counts[:n]) > 0 and not any(counts[n:]), line)
                         by_warp[key] = counts
                     continue
@@ -181,44 +160,39 @@ def traces(path, pcs):
                 fields = line.split()
                 require(len(fields) == 14, line)
                 launch, core, warp = fields[1], int(fields[2]), int(fields[12])
-                require(launch in launches and core in (0, 1) and 0 <= warp < V2[launch], line)
+                require(launch in launches and core in (0, 1) and 0 <= warp < PROGRAM_WARPS[launch], line)
                 markers[f'{launch}.c{core}.w{warp}'] += 1
         require(markers, f'{path} missing {arm} markers')
         require(keys == totals.keys() == by_warp.keys() and
                 all(sum(by_warp[k]) == totals[k] for k in keys), f'{path} incomplete warp accounting')
-        sample = path / f'{arm}.txt.gz'
+        sample = path / arm / 'schedule.txt'
         if sample.exists():
-            with gzip.open(sample, 'rt') as stream:
+            with sample.open() as stream:
                 for line in stream:
                     fields = line.split()
                     require(len(fields) == 11, line)
                     launch, pc, events = fields[0], int(fields[2]), int(fields[3])
                     if events & 512:
                         warp = events >> 6 & 7
-                        require(launch in launches and 0 <= warp < V2[launch] and pc in pcs[launch], line)
+                        require(launch in launches and 0 <= warp < PROGRAM_WARPS[launch] and pc in pcs[launch], line)
                         issued[f'{launch}.w{warp}.{pcs[launch][pc]}'] += 1
         result[arm] = dict(marker_counts=markers, warp_instructions=by_warp, sampled_issues=issued)
     return result
 
 
 def audit(path, dynamic):
-    data = programs(path)
+    linked = path / 'input' if dynamic else path
     images, pcs = {}, {}
-    main = data.get('nativeA/main.bin')
-    for label, warps in V2.items():
-        code = data[label + '/code.bin']
+    main = (linked / 'nativeA/main.bin').read_bytes()
+    require(main, 'empty Main section')
+    for label, warps in PROGRAM_WARPS.items():
+        code = (linked / label / 'code.bin').read_bytes()
         images[label], pcs[label] = scan(label, code, warps)
         if not label.startswith('scan'):
-            suffix = code[MAIN:]
-            require(any(suffix) and data['nativeA/code.bin'][MAIN:] == suffix,
-                    f'{label} diverging Main image')
-            if main is not None:
-                require(main and data[label + '/main.bin'] == main and suffix.startswith(main)
-                        and not any(suffix[len(main):]), f'{label} diverging Main section')
-    result = dict(images=images)
-    result['main_with_padding_sha256'] = sha256(data['nativeA/code.bin'][MAIN:]).hexdigest()
-    if main is not None:
-        result['main_sha256'] = sha256(main).hexdigest()
+            require((linked / label / 'main.bin').read_bytes() == main
+                    and code[MAIN:] == main.ljust(len(code) - MAIN, b'\0'),
+                    f'{label} diverging Main section')
+    result = dict(images=images, main_sha256=sha256(main).hexdigest())
     if dynamic:
         result['trace'] = traces(path, pcs)
     return result
@@ -226,11 +200,11 @@ def audit(path, dynamic):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('inputs', type=Path, nargs='+', help='link directory, programs.tgz or E12 evidence')
-    parser.add_argument('--trace', action='store_true', help='read PC logs and optional E12 cycle samples')
+    parser.add_argument('inputs', type=Path, nargs='+', help='linked images or simulation output directory')
+    parser.add_argument('--trace', action='store_true', help='read input images, PC logs and optional cycle samples')
     args = parser.parse_args()
     if args.trace and any(not p.is_dir() for p in args.inputs):
-        parser.error('--trace requires V2 evidence directories')
+        parser.error('--trace requires simulation output directories')
     runs = {str(p): audit(p, args.trace) for p in args.inputs}
     images = [image for run in runs.values() for image in run['images'].values()]
     ops = sum((Counter(image['static']) for image in images), Counter())

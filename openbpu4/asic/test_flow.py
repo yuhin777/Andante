@@ -34,6 +34,7 @@ class Flow(unittest.TestCase):
         build = json.loads((dest / "build.json").read_text())
         inputs = json.loads((dest / "inputs.json").read_text())
         self.assertIsNone(build["head"])
+        self.assertEqual((dest / "files.f").read_text().splitlines(), ["+incdir+bound", *build["sources"]])
         manifest = root / "openbpu4/rtl/files.f"
         self.assertEqual(build["filelist_sha256"], digest(manifest))
         for name in manifest.read_text().splitlines():
@@ -53,7 +54,7 @@ class Flow(unittest.TestCase):
     def test_profiles(self):
         native, folded = [flow.profile("cluster", a) for a in flow.ARMS]
         self.assertEqual(sum(native["banks"].values()), 111)
-        self.assertEqual(sum(folded["banks"].values()), 143)
+        self.assertEqual(sum(folded["banks"].values()), 129)
         for build in (native, folded):
             self.assertEqual(build["banks"]["l2tag"], 1)
             self.assertEqual(build["banks"]["l2"], 4)
@@ -86,15 +87,14 @@ class Flow(unittest.TestCase):
     def test_private_banks(self):
         banks = flow.profile("engine", "andante")["banks"]
         specs = memory.specs()
-        self.assertEqual(sum(banks.values()), 16)
-        self.assertEqual(specs["masks"]["ports"], "1R1W")
-        self.assertEqual(banks["candidate"], 8)
-        spec = specs["candidate"]
+        self.assertEqual(sum(banks.values()), 9)
+        self.assertEqual(banks["heap"], 2)
+        spec = specs["heap"]
         self.assertEqual((spec["words"], spec["width"], spec["ports"], spec["mask_bits"]),
-                         (640, 51, "1RW", 0))
-        self.assertEqual((spec["mat_rows"], spec["mat_cols"]), (128, 51))
+                         (1024, 104, "1RW", 52))
+        self.assertEqual((spec["mat_rows"], spec["mat_cols"]), (256, 104))
         bits = sum(n * specs[k]["words"] * specs[k]["width"] for k, n in banks.items())
-        self.assertEqual(bits, 44672 * 8)
+        self.assertEqual(bits, 38016 * 8)
 
     def test_constraints(self):
         lines = (flow.HERE / "constraints.tcl").read_text().splitlines()
@@ -149,20 +149,16 @@ class Flow(unittest.TestCase):
         self.assertIn("quad_q[i] <=", cim)
         self.assertIn(".re(!write_i && read_i)", cim)
         self.assertNotIn("rows[addr_i]", cim)
-        selector = changes["openbpu4_fold_select"]
-        self.assertIn("assign fp4_owned_o = state_q == APPEND;", selector)
-        self.assertIn("openbpu4_cim_topk_bank unit", selector)
-        self.assertNotIn(".WORDS(640)", selector)
-        self.assertIn(".we(split_valid_q[0]), .wa(split_addr_q), .wd({high, low})", selector)
-        self.assertNotIn("masks[split_addr_q]", selector)
-        topk = changes["openbpu4_cim_topk_bank"]
-        self.assertIn(".WORDS(640), .WIDTH(51)) ram", topk)
-        self.assertIn(".re(!write_i && read_i), .ra(addr_i), .rd(data_o)", topk)
-        self.assertIn(".we(write_i), .wa(addr_i), .wd(data_i)", topk)
-        self.assertNotIn("records[addr_i]", topk)
-        self.assertIn("rank = data_o[50:19]", topk)
-        self.assertIn("high_o = active && rank[bit_i]", topk)
-        self.assertIn("low_o = active && !rank[bit_i]", topk)
+        fetch = changes["openbpu4_stream_fetch"]
+        self.assertIn("wire wr = k_commit && k_slot == s;", fetch)
+        self.assertIn(".re(!wr && key_rd_i && group_i[0] == s), .ra(key_line_i), .rd(read_q[s])", fetch)
+        self.assertIn(".we(wr), .wa(k_line), .wd(rsp_i.data)", fetch)
+        self.assertNotIn("lines[", fetch)
+        heap = changes["openbpu4_heap"]
+        self.assertIn(".WORDS(1024), .WIDTH(104)) ram", heap)
+        self.assertIn(".re(read), .ra(addr), .rd(data_o[b])", heap)
+        self.assertIn(".we(|write), .wa(addr), .wd({2{data}}), .mask(write)", heap)
+        self.assertNotIn("mem[", heap)
         for level in ("l1d", "l2"):
             bank = changes[f"openbpu4_{level}_cache"]
             self.assertIn(".ra(data_addr)", bank)
@@ -177,10 +173,10 @@ class Flow(unittest.TestCase):
         modified.write_text(original.read_text().replace("if (tag_mask[w])", "if (!tag_mask[w])"))
         with self.assertRaisesRegex(ValueError, "Changed synchronous Tag contract"):
             flow.overlay(modified)
-        for name, before, after in (("cim_d32", "if (write_i) rows", "if (!write_i) rows"),
-                                    ("cim_topk_bank", "if (read_i) data_o", "if (!read_i) data_o"),
-                                    ("fold_select", "{high, low}", "{low, high}")):
-            original = folder / f"folded/openbpu4_{name}.sv"
+        for name, before, after in (("folded/openbpu4_cim_d32", "if (write_i) rows", "if (!write_i) rows"),
+                                    ("streaming/openbpu4_stream_fetch", "lines[k_line]", "lines[line_q]"),
+                                    ("streaming/openbpu4_heap", "if (write[0])", "if (write[1])")):
+            original = folder / f"{name}.sv"
             modified = self.folder / original.name
             modified.write_text(original.read_text().replace(before, after))
             with self.assertRaisesRegex(ValueError, "SRAM contract"):
@@ -192,22 +188,22 @@ class Flow(unittest.TestCase):
         def location(role, i):
             if role == "l2tag":
                 return "u_l2_cache", "tags"
-            if role in ("candidate", "query"):
-                core = i // (8 if role == "candidate" else 4)
+            if role in ("heap", "query"):
+                core = i // (2 if role == "heap" else 4)
                 engine = (f"gen_core[{core}].core", "u_async_subsystem_top", "gen_fold.engine")
-                if role == "candidate":
-                    return (*engine, "selector", f"g_bank[{i%8}].unit", "ram")
+                if role == "heap":
+                    return (*engine, "selector", "heap", f"g_bank[{i%2}].ram")
                 return (*engine, "scorer", f"g_lane[{i//2%2}].unit", f"g_slice[{i%2}].slice", "query_ram")
             return (f"{role}_{i}",)
 
         model = self.catalog()
-        for role, weight in (("l2tag", 2), ("query", 3), ("candidate", 5)):
+        for role, weight in (("l2tag", 2), ("query", 3), ("heap", 5)):
             model["costs"][role]["nominal"]["area_um2"] = weight
-        for arm, bits in (("native", 4032512), ("andante", 4747264)):
+        for arm, bits in (("native", 4032512), ("andante", 4640768)):
             profile = dict(flow.profile("cluster", arm), case="nominal", period_ps=3333)
             counts = dict(iram=2, smem=64, tmem=32, l1d=8, l2=4, l2tag=1)
             if arm == "andante":
-                counts.update(query=8, metadata=2, key=4, candidate=16, masks=2)
+                counts.update(query=8, metadata=2, key=4, heap=4)
             top = profile["top"]
             modules = {top: dict(area=1, num_cells_by_type={"DFF": 1})}
             leaves = {"DFF": 1}
@@ -233,7 +229,7 @@ class Flow(unittest.TestCase):
                 result = flow.summarize(dict(design=design, modules=modules), {"area_um2": {"DFF": 1}}, profile)
             self.assertEqual(result["banks"], counts)
             self.assertEqual(result["logical_bits"], bits)
-            self.assertEqual(result["bank_um2"], 110 + 2 + (8*3 + 16*5 + 8 if arm == "andante" else 0))
+            self.assertEqual(result["bank_um2"], 110 + 2 + (8*3 + 4*5 + 6 if arm == "andante" else 0))
             self.assertEqual(result["bank_leakage_uw"], sum(counts.values()))
             paths = (self.folder / "banks.tcl").read_text()
             self.assertEqual(paths.count(".u_mem}"), len(expected))
@@ -255,15 +251,16 @@ class Flow(unittest.TestCase):
         self.assertEqual(dict(flow.ports(512, 196, False)),
                          dict(clk=1, re=1, we=1, addr=9, wd=196, mask=4, rd=196))
         self.assertIn("WORDS == 128 && WIDTH == 128) begin : g_query", ports)
-        self.assertEqual(ports.count("WORDS == 640"), 1)
-        self.assertIn("WORDS == 640 && WIDTH == 51) begin : g_candidate", ports)
+        self.assertIn("WORDS == 1024 && WIDTH == 104) begin : g_heap", ports)
+        self.assertEqual(dict(flow.ports(1024, 104, False)),
+                         dict(clk=1, re=1, we=1, addr=10, wd=104, mask=2, rd=104))
         self.assertEqual(view.count("hold_rising"), view.count("setup_rising"))
 
     def test_bank_energy(self):
         accesses = dict(reads=1, writes=1, concurrent_rw=0, written_bits=32, same_row_rw=0,
                         max_reads_per_tick=1, max_writes_per_tick=1)
-        price = dict(role="metadata", read_pj=4, write_fixed_pj=1, write_per_bit_pj=0.25,
-                     leakage_uw=5)
+        price = dict(self.catalog()["costs"]["metadata"]["nominal"],
+                     read_pj=4, write_fixed_pj=1, write_per_bit_pj=0.25, leakage_uw=5)
         m = memory.specs()["metadata"]
         self.assertEqual(memory.energy_pj(m, price, accesses, 2, 2000),
                          dict(read=4, write=9, standby=0.02))
@@ -276,7 +273,8 @@ class Flow(unittest.TestCase):
         spec = memory.specs()["l2tag"]
         self.assertEqual((spec["words"], spec["width"], spec["mask_bits"], spec["ports"]),
                          (512, 196, 49, "1RW"))
-        price = dict(role="l2tag", read_pj=2, write_fixed_pj=1, write_per_bit_pj=0.25, leakage_uw=5)
+        price = dict(self.catalog()["costs"]["l2tag"]["nominal"],
+                     read_pj=2, write_fixed_pj=1, write_per_bit_pj=0.25, leakage_uw=5)
         events = dict(reads=1, writes=1, concurrent_rw=0, written_bits=49, same_row_rw=0,
                       max_reads_per_tick=1, max_writes_per_tick=1)
         self.assertEqual(memory.energy_pj(spec, price, events, 2, 2000), dict(read=2, write=13.25, standby=0.02))
@@ -293,25 +291,39 @@ class Flow(unittest.TestCase):
             rows = s["mat_rows"]
             installed = (s["words"] + rows - 1) // rows * rows * s["width"]
             prices[name] = {case: dict(words=s["words"], width=s["width"], installed_bits=installed,
+                                       mask_grain=s["mask_bits"], dual=s["ports"] == "1R1W",
                                        read_ps=2, write_ps=3, read_pj=1,
                                        write_pj=1, area_um2=1, leakage_uw=1) for case in cases}
         return dict(mode="bank-model", commit=memory.MODEL, adapter=memory.ADAPTER,
                     specs=specs, costs=prices, cases=cases)
 
-    def test_catalog_compatibility(self):
+    def test_catalog_geometry(self):
         model = self.catalog()
-        specs, prices = model["specs"], model["costs"]
         memory.validate(model)
-        del prices["l2tag"]
-        with self.assertRaises(ValueError):
-            memory.validate(model, allow_legacy=True)
-        del specs["l2tag"]
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Regenerate"):
+            memory.validate(dict(model, adapter={}))
+        for role in ("l2tag", "heap"):
+            broken = self.catalog()
+            del broken["specs"][role], broken["costs"][role]
+            with self.assertRaisesRegex(ValueError, "Regenerate"):
+                memory.validate(broken)
+        model["costs"]["heap"]["nominal"]["mask_grain"] = 8
+        with self.assertRaisesRegex(ValueError, "Price geometry"):
             memory.validate(model)
-        memory.validate(model, allow_legacy=True)
-        del prices["l2"], specs["l2"]
-        with self.assertRaises(ValueError):
-            memory.validate(model, allow_legacy=True)
+
+    def test_heap_energy(self):
+        events = dict(reads=1, writes=2, concurrent_rw=0, written_bits=156, same_row_rw=0,
+                      max_reads_per_tick=1, max_writes_per_tick=1)
+        price = dict(self.catalog()["costs"]["heap"]["nominal"],
+                     read_pj=2, write_fixed_pj=1, write_per_bit_pj=0.25, leakage_uw=5)
+        spec = memory.specs()["heap"]
+        self.assertEqual(memory.energy_pj(spec, price, events, 3, 2000),
+                         dict(read=2, write=41, standby=0.03))
+        with self.assertRaisesRegex(ValueError, "Price geometry"):
+            memory.energy_pj(spec, dict(price, width=102), events, 3, 2000)
+        for bits in (52, 128, 155, 260):
+            with self.assertRaises(ValueError):
+                memory.energy_pj(spec, price, dict(events, written_bits=bits), 3, 2000)
 
     def test_buffer_recovery(self):
         cell = graph.CELL.decode()

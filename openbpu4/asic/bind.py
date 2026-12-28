@@ -8,11 +8,10 @@ SOURCES = {
     "openbpu4_iram": "8bb271da4bd873aac5c936af4fa2d0cd6fde65300a4f010447c49b5ec8e4fb45",
     "openbpu4_l1d_cache": "d8a0c51327805b8575825e84e25439817a96d86ab692106656736857657e7507",
     "openbpu4_l2_cache": "23900fab267f84ad670a31e325be62fa927e6cff498389b357dfbec0f59569af",
-    "openbpu4_fold_fetch": "da1f6aef31437995d23f1649d428d2e0d55b7906b00c2b3985cb39ba293c58ea",
+    "openbpu4_stream_fetch": "b037e03d7fe02cd3c2113a0979f0dc0c99b6f2e8f560c9d21aeecd62c794103a",
     "openbpu4_fold_score": "3708b9d63e98d1ea6b5bcf732b54b7e206c44746f5169576ffed55b13758adf8",
     "openbpu4_cim_d32": "6abfa5b155c33c2d05892eed843d3d72784e51961ee2ac5f11b0e2c6baa22a9b",
-    "openbpu4_cim_topk_bank": "9e2d623356a0caa123db4de2c43de31a176cbc9e1bd0b05b248ced460976171f",
-    "openbpu4_fold_select": "e6153b0ae0b3d43612d396fcdc459e4a143355de42f8248f932166f58a8cfe64",
+    "openbpu4_heap": "ae9c9db294e9e8354f39626f6e5da4dbeeec726488b0278f4feda36a304c2553",
 }
 
 
@@ -54,11 +53,11 @@ def overlay(path):
       .we(data_we), .wa(data_addr), .wd(data_wdata), .mask(data_wstrb)
     );
 """)
-    elif name == "openbpu4_fold_fetch":
-        replace("    logic [511:0] lines", "    always_ff @(posedge clk) begin\n      if (!rst_n", """    wire wr = k_commit && fill_q[0] == s;
+    elif name == "openbpu4_stream_fetch":
+        replace("    logic [511:0] lines", "    always_ff @(posedge clk) begin\n      if (!rst_n", """    wire wr = k_commit && k_slot == s;
     ob4_logical_bank #(.WORDS(17), .WIDTH(512)) ram (
-      .clk, .re(!wr && key_rd_i && slot_i == s), .ra(key_line_i), .rd(read_q[s]),
-      .we(wr), .wa(line_q), .wd(rsp_i.data), .mask('1)
+      .clk, .re(!wr && key_rd_i && group_i[0] == s), .ra(key_line_i), .rd(read_q[s]),
+      .we(wr), .wa(k_line), .wd(rsp_i.data), .mask('1)
     );
 """)
     elif name == "openbpu4_fold_score":
@@ -80,22 +79,13 @@ def overlay(path):
 """)
         # Keep the independent key load and both quad stages on their original edges.
         replace("    // E. Retain the full Q", "    if (load_key_i) key_q <=", "")
-    elif name == "openbpu4_cim_topk_bank":
-        # Keep the local rank and mask logic on the registered read output.
-        replace('  (* ram_style = "block" *) logic [50:0] records', "\n\n", """  ob4_logical_bank #(.WORDS(640), .WIDTH(51)) ram (
-    .clk, .re(!write_i && read_i), .ra(addr_i), .rd(data_o),
-    .we(write_i), .wa(addr_i), .wd(data_i), .mask('1)
-  );""")
-    elif name == "openbpu4_fold_select":
-        replace("  logic [15:0] masks [320];", "  for (genvar lane", """  logic [15:0] masks_q;
-  logic [7:0] high, low, high_q;
-  ob4_logical_bank #(.WORDS(320), .WIDTH(16)) mask_ram (
-    .clk, .re(split), .ra(split_q), .rd(masks_q),
-    .we(split_valid_q[0]), .wa(split_addr_q), .wd({high, low}), .mask('1)
-  );
+    elif name == "openbpu4_heap":
+        # Replicate the data input. Each write enable controls exactly one sibling.
+        replace("    logic [103:0] mem [1024];", "  end\n\n`ifndef SYNTHESIS", """    ob4_logical_bank #(.WORDS(1024), .WIDTH(104)) ram (
+      .clk, .re(read), .ra(addr), .rd(data_o[b]),
+      .we(|write), .wa(addr), .wd({2{data}}), .mask(write)
+    );
 """)
-        replace("      masks_q <= masks[split_q];", "      split_addr_q <=", "")
-        replace("      masks[split_addr_q] <=", "      high_q <=", "")
     if signature.hexdigest() != SOURCES[name]:
         raise ValueError(f"Changed {name} SRAM contract: review {signature.hexdigest()}")
     if name == "openbpu4_l2_cache":

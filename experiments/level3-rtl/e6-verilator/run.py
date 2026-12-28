@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-STREAM = HERE.parent / "e12-kernel-performance/stream"
+STREAM = HERE / "stream"
 sys.path[:0] = [str(HERE.parent), str(STREAM)]
 from paired import ROOT, fresh, provenance, require, run, save, table, tools
 from ddr import MODES, capture, inspect
@@ -30,13 +30,10 @@ def report(evidence, out, pages=None):
                 "DDR pages do not match the six independent requests and both outputs")
         result["request_sha"] = requests
         save(out / "ddr.json", meta)
-    # Keep the reducer's on-disk identifiers for archive compatibility.
+    require("serial" in result, "Expected all three schedules")
     save(out / "metrics.json", result)
     rows = []
-    arms = [("Native", "native")]
-    if "serial" in result:
-        arms.append(("Andante Serial", "serial"))
-    arms.append(("Andante Async", "quad"))
+    arms = [("Native", "native"), ("Andante Serial", "serial"), ("Andante Async", "quad")]
     for name, key in arms:
         arm = result[key]
         rows.append(dict(architecture=name, batch_cycles=arm["ticks"],

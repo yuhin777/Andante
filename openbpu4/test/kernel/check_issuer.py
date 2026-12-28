@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the assembled warp-1 control flow against the V2 CSA descriptor contract.
+"""Check the assembled warp-1 control flow against the CSA descriptor contract.
 
 Run after openbpu4/kernels/csa/assemble.sh, e.g. python3 check_issuer.py OUT 2. The interpreter
 starts at the wrapper's tile-count load. It supplies successful phase waits

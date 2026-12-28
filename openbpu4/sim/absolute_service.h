@@ -1,4 +1,4 @@
-// The E12 host owns the AXI slave pins. Service slots use absolute time.
+// The simulation host owns the AXI slave pins. Service slots use absolute time.
 // See absolute-service.md for the definition of the phase and sampled edges.
 #pragma once
 

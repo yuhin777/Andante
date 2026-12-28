@@ -165,14 +165,10 @@ def receipt(reports):
     return {name: digest(reports / name) for name in timing_files(reports)}
 
 
-def baseline(reports, expected):
+def baseline(reports):
     actual = receipt(reports)
-    token = hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest()
-    if expected is None:
-        require(json.loads((reports / "sta.json").read_text()) == actual, "Stale STA receipt")
-    else:
-        require(token == expected, "Archived timing receipt mismatch")
-    return token
+    require(json.loads((reports / "sta.json").read_text()) == actual, "Stale STA receipt")
+    return hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest()
 
 
 def screen(reports, period, axes):
@@ -243,11 +239,11 @@ def check_project(build):
                 "STA contract changed: " + script)
 
 
-def prepare(build, dest, expected):
+def prepare(build, dest):
     """Copy only authenticated inputs, never stale power, physical or timing outputs."""
     check_project(build)
     reports, work = Path("reports"), Path("work")
-    token = baseline(reports, expected)
+    token = baseline(reports)
     summary = json.loads((reports / "summary.json").read_text())
     require("repair_cells" not in summary, "Already repaired")
     require(summary["inputs_sha256"] == digest(Path("inputs.json")) and
@@ -309,7 +305,7 @@ def qualify(build):
     result = dict(before=plan["before"], after=after, area_delta_um2=summary["repair_um2"],
                   bank_service_over_period=summary["bank_service_over_period"],
                   parent_sha256=summary["parent_sha256"], netlist_sha256=summary["netlist_sha256"],
-                  sta_sha256=baseline(reports, None))
+                  sta_sha256=baseline(reports))
     save(reports / "closure.json", result)
     print(json.dumps(result, indent=2))
     require(after["passed"], "Residual timing or electrical failure. See reports/closure.json.")

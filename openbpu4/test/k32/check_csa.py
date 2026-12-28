@@ -1,4 +1,4 @@
-"""Rebuild sampled ordinary-PV rows from the immutable 88 Ki E12 fixture."""
+"""Rebuild sampled ordinary-PV rows from the 88 Ki CSA fixture."""
 import argparse
 from bisect import bisect_left
 from pathlib import Path
@@ -89,7 +89,7 @@ def main():
                                 count += 1
     if count != 35840:
         raise ValueError("incomplete feedback sample")
-    print(f"PASS sampled E12 ordinary PV, {count} pairs, both requests and all 64 heads")
+    print(f"PASS sampled CSA ordinary PV, {count} pairs, both requests and all 64 heads")
 
 
 if __name__ == "__main__":
