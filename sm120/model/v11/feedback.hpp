@@ -1,11 +1,9 @@
 #pragma once
-#include "../runtime/prefill.hpp"
+#include "grid.hpp"
 #include "trace.hpp"
-#include "ports.hpp"
 #include <map>
 
 namespace andante::v11 {
-namespace pf = andante::sm120::prefill;
 constexpr int tiles=128;
 struct Clocks {
   struct Point { double work,edge; };
@@ -54,25 +52,21 @@ struct Coupled : pf::GridService {
     for (int b=0;b<bins;b++)
       rate[b]=(m.bytes[b]*bins+aux.read+aux.write+m.ids)/aux.total(m);
   }
-  void setup(std::vector<pf::Tile> &records, int batch) {
-    check(!priority && !private_ports && !extra_reads && !persist,
-          "V11 requires the shared, non-priority grid without V9 sensitivity flags");
+  void setup(const std::vector<pf::Tile> &records, int batch) const {
     check(records.size() == tiles && batch * tiles == int(events.size()), "V11 grid shape");
     check(mapping.ids == tiles * id_bytes && (query == 8*32*72 || query == 8*64*72) &&
           (!mapping.index_heads || query == 8*mapping.index_heads*72), "mapping and heap geometry");
     unsigned bound = mapping.context - 1024 - mapping.window;
-    for (auto &tile : records) {
+    for (const auto &tile : records) {
       bound += 8;
       const unsigned keys = mapping.ids == 1024*512*4 ? bound / 4 : bound;
       check(tile.ingress_bytes == query + 1088*((keys + 15) / 16), "mapping and scan length");
-      check(tile.consumer_bytes == 0, "trace replay supplies Main traffic");
-      tile.consumer_bytes = main_bytes / tiles;
     }
-    GridService::setup(records, batch);
+    GridService::setup(records);
   }
-  void begin(const pf::Tile &t,int slot,int generation,double &reads) {
+  void begin(int slot) {
     events[slot].qwall=now+launch;
-    GridService::begin(t,slot,generation,reads);
+    GridService::begin(slot);
   }
   void begin_keys(const pf::Tile &t,const pf::Event &e,double &reads) {
     auto count=scan.tasks.size();
@@ -91,16 +85,16 @@ struct Coupled : pf::GridService {
     s.write=now+duration-(ack+id_bytes/2+(windows-1)*row_gap);
     GridService::publish(e,duration);
   }
-  void push(pf::Event e) {
-    check(e.count>0 && e.slot>=0,"unexpected preparation");
-    current=e.slot/tiles;
-    grids[current]={main.now,e.due};
-    GridService::push(e);
+  void consume(int request, double duration) {
+    check(main.empty(), "overlapping Main grids");
+    current=request;
+    grids[current]={main.now,duration};
+    main.push({duration,request*tiles,1});
   }
   pf::Step step(pf::Load load,double to_ack) {
     load.spill=load.reads>0?std::clamp(demand/load.reads,0.,1.):0.;
     double budget=INFINITY;
-    if (load.computing) {
+    if (load.gathers>0) {
       auto [start,duration]=grids[current];
       double phase=(main.now-start)*bins/duration;
       int bin=std::clamp(int(phase+1.e-8),0,bins-1);
@@ -108,10 +102,10 @@ struct Coupled : pf::GridService {
       load.consumer_spill=prev.attention[current*bins+bin];
       load.gathers*=rate[bin];
     }
-    auto s = GridService::step(load, to_ack, budget, ports);
+    auto s = GridService::step(load, to_ack, budget);
     if ((load.reads > 0 || loading) && load.gathers > 0) mixed_cycles += s.dt;
     if (s.dt>0) {
-      if (load.computing && load.reads>0) {
+      if (load.gathers>0 && load.reads>0) {
         overlap+=s.dt;
         if (load.active-pending-loading==load.sms) full+=s.dt;
       }
@@ -140,8 +134,9 @@ inline void accumulate(Stats &a,Stats b) {
 
 // One cache lasts through drain. A new pass starts cold at the SAME batch
 // boundary. Equal-time K cohorts are stored once, then expanded at tag lookup.
-inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
+inline Result replay(Coupled &w, const Layout &map, const std::vector<MainTemplate> &maps,
                      Footprint aux,Feedback &next) {
+  const auto &m = maps.front();
   Trace tr(w.now);
   int reply=int(w.ack),period=int(w.query/8/72/2);
   check(period==16 || period==32,"heap step");
@@ -190,7 +185,8 @@ inline Result replay(Coupled &w, const Layout &map, const MainTemplate &m,
   }
   for (int r=0;r<int(w.grids.size());r++) {
     double start=w.grids[r].start,duration=w.grids[r].cycles;
-    emit_main(map,m,tr,r,aux,[&](double f){return w.main_clock.lookup(start+f*duration);});
+    const auto &request = maps.size() == 1 ? m : maps.at(r);
+    emit_main(map,request,tr,r,aux,[&](double f){return w.main_clock.lookup(start+f*duration);});
   }
   Cache cache(map.c);
   Stats background;

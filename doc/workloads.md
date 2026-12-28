@@ -12,8 +12,9 @@ Each request appends C causal queries to its own resident prefix of `L − C` to
 
 [E4](../experiments/level2-sm120/e4-operator/README.md) and
 [E5](../experiments/level2-sm120/e5-projection/README.md) use C=1,024
-and B=4 at 128 Ki or B=8 at 256 Ki, 512 Ki and 1 Mi. B=1 is a separate
-control. OpenBPU4 uses C=4. Identify partial Main head sets explicitly.
+at 128 Ki, 256 Ki, 512 Ki and 1 Mi. E5 uses B=8 at every length. E4
+includes B=1 and four-policy anchors at B=4 for 128 Ki or B=8 otherwise.
+The four-row OpenBPU4 comparison uses C=4. Identify partial Main head sets explicitly.
 
 Use [Prepared-input Sparse Attention Batch Speedup](../experiments/README.md#prepared-input-sparse-attention-batch-speedup)
 on both platforms. Start with all queries and history ready, compute
@@ -40,7 +41,7 @@ to estimate steady throughput separately.
 
 ### Additional SM120 fixtures
 
-The earlier [fixed-concurrency extension](../experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and uses the common B for sustained throughput. The original two fixtures ran at B=8. The four-length sweep uses the same layer geometry throughout. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
+The earlier [fixed-concurrency extension](https://github.com/yuhin777/Andante/blob/d08a910e6520105e245ec6c4ea09d181f8707a3c/experiments/level2-sm120/e05-operator/prefill/native/extension.md) measures stages at B=1 and uses the common B for sustained throughput. The original two fixtures ran at B=8. The four-length sweep uses the same layer geometry throughout. Both layers rank all n visible tokens, including the current one, with 64 D128 MXFP4 index heads and signed FP32 weights. They share a single ordered Top-2048 token list across all main heads. Both use a 512-component latent value and 64 rotary channels. These synthetic fixtures model fresh indexing in a single layer. The shared OpenBPU4 workload matrix stays unchanged.
 
 | Workload | Original extension length | Hidden width / Q rank | Main heads | Main KV and consumer |
 | --- | ---: | ---: | ---: | --- |

@@ -1,4 +1,4 @@
-"""Ordered streaming selector for the experimental SM120 model.
+"""Ordered streaming selector for the SM120 shared heap.
 
 All times label rising edges. A FIFO entry still occupies its credit on its
 pop edge. A reset immediately before edge zero starts the parallel clear.

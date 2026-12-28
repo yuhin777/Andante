@@ -66,7 +66,7 @@ do not observe internal traces.
 ## Inputs and device mapping
 
 [CPU preparation](prepare.h) follows the
-[E4 synthetic dimensions and preprocessing](../../../../level2-sm120/e05-operator/prefill/native/operator_input.py)
+[E4 synthetic dimensions and preprocessing](../../../../level2-sm120/e4-operator/native/operator_input.py)
 and the E6 host rounding convention. The CPU random-number implementation
 depends on the C++ standard library. Retain the toolchain and input hashes
 with each pair. The model seed is 1000713. Request j uses seed 713 + 97j

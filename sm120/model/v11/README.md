@@ -12,12 +12,12 @@ progress limit.
 
 ## From a tile to a sector request
 
-[`heap.trace_tiles`](../heap.py) generates 128 eight-row tiles and
-leaves the native traffic field empty until the engine expands the
-requested map. The [scheduler](../runtime/prefill.hpp)
+[`heap.trace_tiles`](../heap.py) generates 128 eight-row tiles. The
+engine obtains native traffic from the requested map. The
+[scheduler](schedule.hpp)
 owns producer admission, heap timing, launch, clear, sort, visibility, the
 last-writer join and native grid retirement. V11 supplies a phase deadline
-and the joint grant limit to the [same service loop](../runtime/grid.hpp).
+and the joint grant limit to the [service loop](grid.hpp).
 Service remains nonpreemptive at task boundaries.
 
 [feedback.hpp](feedback.hpp) records launch edges, K-ready times, native grid
@@ -41,7 +41,7 @@ cycles. Cache allocation occurs at the final ID of a 32 B sector.
 Each KV template is the mapped byte-offset stream of one request. Count
 all 32 B sectors touched by each load envelope. A 656 B visit touches
 672 B. A CSA visit has a 576 B part and a separate 8 B scale access.
-The CTAs advance through 32- or 64-ID chunks in waves. CSA interleaves
+The CTAs advance through 16-, 32- or 64-ID chunks in waves. CSA interleaves
 two CTAs per row. SGLang splits heads across distinct launches. Eight equal
 fractions of *grid time* receive their own exact KV byte counts, including
 the partial last wave. These counts set L2 offers. A separate calibrated
@@ -51,10 +51,10 @@ cyclic address ranges to approximate pollution.
 
 The 24 GiB stride between disjoint request arenas separates modeled tags.
 Only the pool-relative offsets come from the fixture. Allocation bases, cache
-slice hash and inter-warp ordering are assumptions. Batches use translations
-of request zero because the archive includes only hashes for the other
-candidate streams. Both the phase and the selected-set translation are
-deterministic. Changing the sample seed also changes the abstract set hash.
+slice hash and inter-warp ordering are assumptions. The historical sweep
+translates the first request's map because its archive retains only hashes
+for the other candidate streams. Per-request maps use the same disjoint
+arenas. Changing the sample seed also changes the abstract set hash.
 
 ## Which read reaches memory?
 
@@ -82,15 +82,8 @@ range boundary. Adding dirty victims again would charge those writes twice.
 The service clock does not receive a second stall term from waiters, tag
 retries or the sampled blocking queue. This approximation captures changes
 to reuse and link traffic. It does not identify warp-level waiting time,
-partition queues, bank contention or the latency of a retry. The disabled
-merge control can produce unstable feedback. Inspect the residuals.
-
-The alternative `rd` counts distinct intervening sectors with a Fenwick
-tree and applies a fully associative LRU threshold at sampled capacity.
-It has no pending table. `fifo` changes victim choice with sector and
-pending state intact. These controls test different simplifications.
-They are local implementations, independent of the code in the cited
-projects.
+partition queues, bank contention or the latency of a retry. Inspect the feedback
+residuals to check the stability of the assumed arrival model.
 
 ## Progress and wall time
 
@@ -105,7 +98,7 @@ calculation with KV fill fractions, fitted residual reads, estimated ID
 misses and writebacks sets the DRAM offer. Both clocks map virtual issue
 times onto the wall timeline via the previous interval grants.
 
-For each interval, reserve live writer bytes on both ports. The V10
+For each interval, reserve live writer bytes on both ports. The
 per-source grant allocates the remaining capacities subject to
 
 ```text
@@ -200,63 +193,64 @@ to visibility. `attention_us` averages consume through completion including
 mapping and gather. The two `*_joint_us` fields are integrated delays on
 the batch clocks. `l2` and `dram` include ID stores once per link. The
 dispatch-inclusive ratio is request-serial Native / simulated Andante.
-The archived Ports shape mean is **1.7197×**. See the [historical
-comparison](../README.md#historical-reproduction) for prior models. A hypothetical 15% loss of mixed progress gave
-1.6271× in the sensitivity sweep. It can reverse the ordering against V10.
-The 15% is a stress assumption with fixed comparators, never an observed
-model error or a confidence bound.
+The [historical comparisons](../README.md#historical-reproduction)
+retain their own inputs and measurements. Interpret a fixed loss of
+mixed progress as a stress assumption. It supplies no confidence bound.
 
 ### Engine API
 
 Build with `make -C sm120/model/v11`. The target driver invokes
-`sm120/model/v11/build/main` with one command and five inputs.
+`sm120/model/v11/build/main` with one of these argument lists.
 
 ```text
-prefill MAP READ WRITE WB COLD
+prefill MAP READ WRITE WB COLD [MAP1 ...]
 solo MAP READ WRITE WB COLD
 ```
 
-`prefill` reads a prepared heap record on stdin. The scheduler's wire
-version 10 describes the tile layout. It does not select a memory model.
-Use B=1–16, 170 SMs and the shared, non-priority grid. Each tile must
-leave the Main traffic field at zero for the engine to fill from the map.
-The engine rejects V9 exposure flags, mismatched scan lengths and
-incompatible geometry. Use the [driver](../replay.py) to verify the map
-digest because AX and Mistral share the same AM11 header geometry.
+`prefill` reads one prepared batch on stdin. The
+[Python wrapper](../prefill.py) writes a whitespace-separated header
+followed by 128 tile records in row order. All cycle counts are at the
+model clock. The two link rates are bytes per cycle. Each record's
+ingress includes query and key bytes. Native traffic comes from the maps.
+
+```text
+batch overlap main_cycles l2_rate dram_rate join_cycles id_bytes ack_cycles launch_cycles preload_cycles query_bytes
+body_cycles publication_cycles ingress_bytes
+```
+
+Use B=1–16 with 170 SMs and 128 tiles of eight rows per request.
+Set `overlap` to 0 for Serial or 1 for Async. The engine rejects
+mismatched scan lengths and incompatible geometry. Use the
+[driver](../replay.py) to verify the map digest because A.X-K2 and
+Mistral share the same AM11 header geometry.
+
+Supply one AM11 file to broadcast it across the batch or append the
+remaining B−1 map paths in request order. All maps must agree on shape,
+context, visit count and rounded bytes in every time bin. Only the KV
+address stream varies. The scheduler still uses one isolated service
+duration and one set of auxiliary byte counts for all requests.
+
 `solo` reads a duration in cycles and runs only the 5080 isolated Main
 counter check. It uses the same trace and tag implementation.
 
 ## Validation boundaries
 
-These are historical GPU measurements and model errors on proxy tasks.
-The dedicated 170+170 architecture has **no direct hardware validation**.
+The 170+170 architecture is simulated. The [supporting
+studies](../../../doc/sm120/v11-validation-sources.md) use isolated GPU
+traffic counters, disjoint-SM readers and concurrent kernels. A replay
+can check the same traffic model or compare against measured timing
+under those proxy conditions. The proxies do not validate physical
+placement, clock, area or power for dedicated Indexers.
 
-* On the 5080, seven new isolated Main ranges at 512 Ki and offset 500000
-  gave total L2/DRAM byte MAPE of 0.238%/6.582%. DRAM reads were low in
-  all seven. Controlled scanner panels gave 2.93% and 3.33% DRAM read
-  MAPE. A fully separated 68 MiB case was 28.40% high. Low K fill ratios
-  depend on cohort timing, reuse distance and other clients' pollution.
-* The 5080 disjoint-SM CUDA test separated resource placement from link
-  pressure. Over 126 pairs the extra cap reduced wall MAPE from 1.70%
-  to 1.13%. CUDA admission and SM occupancy can dominate a shared-SM
-  experiment. Neither effect is imported into dedicated Indexer service.
-* The transfer study uses device-local solos and three relative starts.
-  Its primary 168 native timing conditions gave wall MAPE of 2.51% on
-  5080 and 2.59% on 5090. No primary 5090 condition met the strong
-  threshold. The separate 5090 reader pressure panel gave 2.15% over 63
-  trace conditions, 3.20% over 12 strong trace conditions and **17.31%**
-  over 24 uncapped challenges. These pressure readers substitute for
-  Attention. The 5090 supplied timings only.
-* In the supplementary 24 matched high-pressure native conditions per
-  board, wall MAPE was 3.97%/4.33% and Attention MAPE was 6.72%/6.20%
-  on 5080/5090. The prediction underestimated Attention in all 24 on
-  each device. On 5090 the mean slowdown shortfall was **7.01 percentage
-  points**. These conditional timings provide no per-client attribution
-  of concurrent DRAM bytes.
+The RTX 5080 provided counter and timing evidence. The RTX 5090 provided
+timing evidence only. The matched high-pressure panels still underestimate
+Attention slowdown. Report that limitation with any extrapolation to
+overlapped service. Refer to the local run records for the measured
+errors, conditions and failed controls.
 
 ## Regression and provenance
 
-The CPU workflow runs the C++ suites and Python discovery on synthetic
+The CPU workflow runs the C++ suite and Python discovery on synthetic
 inputs. Python 3.11+ with NumPy is recommended for map generation and
 the additional archive checks. Use the full local experiment archive
 for the following offline checks. Each output path must be new.
@@ -265,7 +259,6 @@ for the following offline checks. Each output path must be new.
 export ANDANTE_EXPERIMENTS="$PWD/experiments"
 ARCHIVE="$ANDANTE_EXPERIMENTS/level2-sm120"
 OUT=$(mktemp -d)
-make -C sm120/model/runtime -j2 test
 make -C sm120/model/v11 -j2 test
 python3 -B -m unittest discover -s sm120/test -t .
 python3 -B -m unittest discover -s sm120/model/tests

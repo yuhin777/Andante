@@ -88,7 +88,7 @@ def main():
     for path in (HW / "rtl/files.f", HW / "sim/sim.sh", HW / "fpga/u250/build.sh",
                  HW / "fpga/host/run.sh", HW / "fpga/host/build.sh", HW / "asic/flow.py",
                  HW / "kernels/common/build-images.sh", HW / "kernels/csa/assemble.sh",
-                 HW / "kernels/dots3/assemble.sh", GPU / "model/runtime/Makefile",
+                 HW / "kernels/dots3/assemble.sh", GPU / "model/v11/Makefile",
                  GPU / "kernels/csa/build.sh", GPU / "kernels/csa/index.cu",
                  GPU / "kernels/dsa/dsa.py", GPU / "test/test_prefill.py"):
         if not path.is_file():

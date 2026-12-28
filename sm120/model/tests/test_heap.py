@@ -1,6 +1,5 @@
-"""Functional and timing checks for the opt-in shared heap model."""
+"""Functional and timing checks for the shared heap model."""
 
-from array import array
 from dataclasses import replace
 from random import Random
 import unittest
@@ -10,9 +9,7 @@ from sm120.model.frontend.heap import Config, IssueQueue, SharedHeap, _order, pu
 from sm120.model.frontend.heap_dma import fixed, irregular
 from sm120.model.frontend.prefill import CONTINUOUS_PROFILES
 from sm120.model.heap import estimate, replay, replay_packed, trace_tiles
-from sm120.model.predict import ensure_engine_binary
-from sm120.model.prefill import Board, Delivery, simulate
-from sm120.model.tests.check_captures import control
+from sm120.model.prefill import Board
 
 
 BOARD = Board(128, 1000, 118, 1071, 136, 325, 852, 1024, 1024)
@@ -69,11 +66,9 @@ class Heap(unittest.TestCase):
         cfg = Config(32, 2048)
         n = cfg.k
         bounds = [n] * 8
-        old, stops = control(cfg, bounds, array("I", [0x80000000]) * (8 * n), n)
         t = replay(cfg, bounds, BOARD, lambda *_: 0).timing
-        self.assertEqual(stops, 0)
-        self.assertEqual(t.publication.reusable - old, t.drain + t.publication.order + 7 - 9)
-        self.assertGreater(t.publication.reusable, old)
+        self.assertEqual(t.publication.order, 8 * (9 * n + 130))
+        self.assertEqual(t.retirement, t.scan.tail + t.drain + t.publication.order + 7 + 16 * n + 852)
 
     def test_mask_and_writer(self):
         cfg = Config(32, 512)
@@ -219,22 +214,17 @@ class Supply(unittest.TestCase):
                                                dma=lambda *_: (0, lag)).timing)
 
     def test_grid_records(self):
-        engine = ensure_engine_binary()
         b = replace(BOARD, dram_cycles=325, dram_gbps=10000, l2_gbps=10000)
         for p in CONTINUOUS_PROFILES.values():
             logical = 8 if p.heads == 32 else 64
             records, grid = trace_tiles(p, 1048576, b, logical_heads=logical)
-            self.assertTrue(grid.heap)
             self.assertEqual(len(records), 128)
-            self.assertTrue(all(t[3] == 0 for t in records))
-            # Give the scheduler unit test a known uniform load without a KV map.
-            records = [(*t[:3], 1 << 17) for t in records]
-            result = simulate(engine, b, p, records, 600, batch=1, overlap=True, warm=0, epochs=1,
-                              delivery=Delivery(.25, .25, 50), grid=grid, batch_barrier=True)
-            self.assertAlmostEqual(result["timeline"][0]["visible"], max(x + y for x, y, *_ in records))
-            self.assertAlmostEqual(result["stores"], 128 * grid.id_bytes)
-            self.assertAlmostEqual(result["scan_l2"], sum(t[2] for t in records), delta=.01)
-            self.assertAlmostEqual(result["main_l2"], 1 << 24, delta=.01)
+            self.assertEqual(grid.id_bytes, 8 * p.k * 4)
+            self.assertEqual(grid.query_bytes, 8 * p.heads * 72)
+            self.assertTrue(all(body > 0 and publication > 0 and reads > grid.query_bytes
+                                for body, publication, reads in records))
+            if p.k == 2048:
+                self.assertGreater(sum(t[2] - grid.query_bytes for t in records), 1 << 33)
 
 
 if __name__ == "__main__":

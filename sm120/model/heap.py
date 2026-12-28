@@ -13,7 +13,7 @@ from .frontend.heap import ROWS, Config, IssueQueue, Publication, SharedHeap, pu
 from .frontend.heap_dma import Service, Supply, fixed, irregular
 from .frontend.mxfp4 import score
 from .frontend.prefill import MAX_PREFIX, Profile, _rank, visible
-from .prefill import LENGTHS, ROWS as REQUEST_ROWS, Board, Grid, preload
+from .prefill import ROWS as REQUEST_ROWS, Board, Grid, check_length, preload
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ def _scan(config: Config, bounds: Sequence[int], board: Board,
     if slots:
         startup = 1 + supply.first  # One command edge before K issue.
         wait = supply.low(slots - 1) - supply.first - (slots - 1) * step
-        tail = Profile("heap", 2 * step, config.k, continuous=True).tail_cycles
+        tail = Profile("heap", 2 * step, config.k).tail_cycles
     return Scan(groups, size, board.launch, config.clear, q, startup, wait,
                 slots * step, tail, supply.retries), supply
 
@@ -92,7 +92,7 @@ def _scan(config: Config, bounds: Sequence[int], board: Board,
 def _offers(config: Config, bounds: Sequence[int], scan: Scan, supply: Supply,
             first: int = 0) -> Iterator[tuple[int, int, int]]:
     """Times relative to the start of clear, with the original row bubbles."""
-    p = Profile("heap", 2 * config.period, config.k, continuous=True)
+    p = Profile("heap", 2 * config.period, config.k)
     start = max(scan.preload, scan.clear) + 1
     slots = scan.groups * 16
     for key in range(first, slots):
@@ -172,8 +172,7 @@ def estimate(config: Config, bounds: Sequence[int], board: Board) -> Timing:
 def trace_tiles(profile: Profile, length: int, board: Board, *,
                 logical_heads: int | None = None) -> tuple[list[tuple], Grid]:
     """Build heap inputs. Trace replay supplies Main traffic at setup."""
-    if type(length) is not int or length not in LENGTHS or not profile.continuous:
-        raise ValueError("Expected a continuous prepared request")
+    check_length(profile, length)
     config = Config(profile.heads if logical_heads is None else logical_heads, profile.k)
     if 2 * config.period != profile.heads:
         raise ValueError("The profile must charge the padded physical head count")
@@ -184,7 +183,6 @@ def trace_tiles(profile: Profile, length: int, board: Board, *,
         if min(bounds) < config.k:
             raise ValueError("The shared heap requires eight full shortlists")
         t = estimate(config, bounds, board)
-        records.append((t.scan.body, t.retirement, t.scan.query_bytes + t.scan.key_bytes, 0))
-    grid = Grid(4 * ROWS * profile.k, board.dram_cycles, query_bytes=ROWS * profile.heads * 72,
-                per_source=True, heap=True)
+        records.append((t.scan.body, t.retirement, t.scan.query_bytes + t.scan.key_bytes))
+    grid = Grid(4 * ROWS * profile.k, board.dram_cycles, query_bytes=ROWS * profile.heads * 72)
     return records, grid

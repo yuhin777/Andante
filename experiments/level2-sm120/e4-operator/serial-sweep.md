@@ -9,9 +9,9 @@ barrier schedule or Andante prediction enters this acquisition.
 ## Admission and coverage
 
 Use the original board UUID, CUDA stack, library revisions, [frozen
-prepared graph](../e05-operator/prefill/native/prepared.py) and the
+prepared graph](native/prepared.py) and the
 timed request order of the Serial arm. Pass a verified staged bundle to
-[serial_sweep.py](../e05-operator/prefill/native/serial_sweep.py).
+[serial_sweep.py](native/serial_sweep.py).
 Each process handles one profile, final length and seed offset. Generate
 the same 1,024-row request i with seed base + offset + 97i. The base is
 713 for CSA and 20261210 otherwise. Offsets are 200000, 300000 and 400000.
@@ -84,9 +84,8 @@ The single-arm timing does not alternate policies as the historical
 paired control does. Warm-up history, cache residency, temperatures
 and boost conditions may therefore differ. This changes neither the
 interval nor the input definition. Report the four-policy minimum
-only for the original paired anchors. Preserve their separate use by
-E9. A fixed-schedule transfer to H200 requires both a measured Native
-anchor and the corresponding V7 projection.
+only for the original paired anchors. Use the measured Serial B=8
+times for the [E5 comparison](../e5-projection/README.md).
 
 ## Reproduce
 
@@ -96,8 +95,8 @@ sequence on an already staged bundle.
 
 ```bash
 set -euo pipefail
-native=experiments/level2-sm120/e05-operator/prefill/native
-python3 -Bu "$native/serial_sweep.py" "$BUNDLE" "$OUT/200000/131072/mistral" \
+native=experiments/level2-sm120/e4-operator/native
+python3 -Bu "$native/serial_sweep.py" "$BUNDLE" --manifest-sha256 "${BUNDLE_SHA:?Record the staging digest}" "$OUT/200000/131072/mistral" \
   --workload mistral --context 131072 --offset 200000 --uuid "$EXPECTED_UUID" \
   --pool-size 16 --workers 4 --batches 2 3 5 6 7 8 9 10 11 12 13 14 15 16
 ```
@@ -112,4 +111,4 @@ receipts. Each matrix row begins with profile, length and offset followed
 by the exact batch arguments. The [reader](supplemental.py) accepts
 `fetch-capacity` and `fetch-fill*`. It excludes diagnostic timing runs.
 Use `--partial` only to inspect gaps. For publication use the [strict
-E5 join and plot commands](../e5-projection/measured-sweep.md).
+E5 replay and pairing checks](../e5-projection/README.md).

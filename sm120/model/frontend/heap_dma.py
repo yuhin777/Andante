@@ -26,7 +26,7 @@ class Supply:
 
 
 def fixed(step: int, latency: int) -> Supply:
-    """Closed form of continuous_halves with no selector pauses.
+    """Closed form of the reference half-burst schedule.
 
     The eighth subsequent burst can reuse a slot at low + 7P + 1.
     Charge the uncovered part of this wait once per eight half bursts.

@@ -291,8 +291,7 @@ def main():
     write(args.output/"conditions.csv", rows)
     write(args.output/"scores.csv", summary)
     paths = sorted([Path(__file__).resolve().relative_to(Path.cwd()),
-                    Path("sm120/model/tests/compare_ports.cpp"), HEADER, Path("sm120/model/runtime/grid.hpp"),
-                    Path("sm120/model/runtime/prefill.hpp")])
+                    Path("sm120/model/tests/compare_ports.cpp"), HEADER, Path("sm120/model/v11/grid.hpp")])
     with (args.output/"inputs.sha256").open("x") as out:
         for path in paths:
             print(digest(path), path, sep="  ", file=out)
