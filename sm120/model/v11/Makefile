@@ -6,7 +6,7 @@ ifeq ($(shell printf '\043include <array>\n' | $(CXX) $(FLAGS) -x c++ -fsyntax-o
 FLAGS += -nostdinc++ -isystem $(shell xcrun --show-sdk-path)/usr/include/c++/v1
 endif
 endif
-HEADERS := cache.hpp ports.hpp feedback.hpp trace.hpp ../runtime/grid.hpp ../runtime/prefill.hpp
+HEADERS := cache.hpp ports.hpp feedback.hpp trace.hpp grid.hpp schedule.hpp
 OUT ?= build
 .PHONY: all test
 

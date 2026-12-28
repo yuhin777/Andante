@@ -1,26 +1,47 @@
-# Archive IDs and current experiments
+# Reproduce an archived run
 
-Use the [current inventory](README.md#experiment-inventory) for new runs.
-An archive ID identifies the numbering in the original checkout. Cite it with
-the run ID, source revision and original path. Keep existing files, commands,
-digests and result directories in place.
+Start a new study through the [E1–E9 inventory](README.md#experiment-inventory).
+Keep local results under `experiments/<level>/<experiment-id>/results/<run-id>/`.
+Historical IDs belong to the original files. Never move, relabel or regenerate
+a signed input in place. An archived result remains attributable to the
+revision, image, workload and measurement window in its run record.
 
-| Current experiment | Archive IDs and original locations | Role today |
-| --- | --- | --- |
-| E1–E3 | [RTX 5090 E1–E3](level1-rtx5090/README.md) | Same IDs. The older [RTX 5080 controls](level1-rtx5080/) have separate evidence. |
-| [E4](level2-sm120/e4-operator/README.md) | [E5 operator](level2-sm120/e05-operator/) and [E4 inputs](level2-sm120/e04-validation/) | Operator measurements and their calibration inputs. Hardware probes and instruction validation support reproduction. |
-| [E5](level2-sm120/e5-projection/README.md) | [E7 projection](level2-sm120/e07-design-space/), [E4 model validation](level2-sm120/e04-validation/), [E6 controls](level2-sm120/e06-ablations/) and [E8 sensitivity](level2-sm120/e08-sensitivity/) | One projection replay supplies the native error, overlap and traffic controls. The old E6 and E8 directories contain protocols only. |
-| [E6](level3-rtl/e6-verilator/README.md) | [E12](level3-rtl/e12-kernel-performance/) | Verilator kernel streams |
-| [E7](level3-rtl/e7-asic/README.md) | [E13](level3-rtl/e13-ppa/) | Whole-cluster ASIC PPA |
-| [E8](level3-rtl/e8-fpga/README.md) | [E14](level3-rtl/e14-fpga/) | U250 images and board runs |
-| [E9](level4-serving/e9-serving/README.md) | [E15](level4-serving/e15-prefill-sensitivity/) | Serving latency sensitivity |
+| Current experiment | Earlier locations under the local experiments root |
+| --- | --- |
+| E1–E3 | `level1-rtx5090` and the separate `level1-rtx5080` controls |
+| E4 | `level2-sm120/e04-validation` and `e05-operator` |
+| E5 | `level2-sm120/e07-design-space` with E04, E06 and E08 controls |
+| E6 | `level3-rtl/e12-kernel-performance` |
+| E7 | `level3-rtl/e13-ppa` |
+| E8 | `level3-rtl/e14-fpga` |
+| E9 | `level4-serving/e15-prefill-sensitivity` |
 
-[Integration](level3-rtl/e09-integration/), [functional verification](level3-rtl/e10-verification/)
-and [subsystem timing](level3-rtl/e11-subsystem-timing/) retain archive IDs
-E9–E11 under [engineering checks](../doc/openbpu4/folded/verification.md#internal-implementation-checks).
-Current E9 always denotes serving latency.
+The former E09–E11 IDs refer to OpenBPU4 integration, verification and
+subsystem timing. The [verification guide](../doc/openbpu4/folded/verification.md)
+lists the corresponding engineering checks.
 
-Original commands and job names can contain their old file prefixes and
-environment variables. Interpret those within the recorded revision.
-Never rename a signed input, substitute an old U250 image for a later RTL
-build or transfer a PPA result between netlists.
+## Source checkpoints
+
+| Purpose | Source |
+| --- | --- |
+| C2, V7 sweeps, fixed-stage serving transfer, E7 sealed input replay and FlashGPU-Sim controls | [d08a910e](https://github.com/yuhin777/Andante/tree/d08a910e6520105e245ec6c4ea09d181f8707a3c) |
+| V10 and V11 Base comparisons | [e67099af](https://github.com/yuhin777/Andante/tree/e67099afeaf4cb802dd20d6f03985b44e3d2f3d6) |
+| Streaming and C2 compatibility checks before consolidation | [3f8c5f9d](https://github.com/yuhin777/Andante/tree/3f8c5f9d0182f2d4e4dd6c2d378a66eb03c92fdd) |
+| Cached prefill with the matched V7 and fixed-traffic controls | [3adb7839](https://github.com/yuhin777/Andante/tree/3adb7839f22a603f9fc3f76bda956cca77f7fcfc) |
+
+These are source entry points. For a particular measurement, first read
+its local record and select the exact recorded commit. Run from the
+repository root with a new working directory outside the results archive.
+
+```sh
+export MAIN="$PWD"
+git cat-file -e "${REVISION:?Use the recorded commit}^{commit}"
+git worktree add --detach "${REPLAY:?Choose a new worktree}" "$REVISION"
+cd "$REPLAY"
+```
+
+Use that revision's instructions and pass the original archive under
+`$MAIN/experiments` as input. Write new outputs to a fresh directory.
+Verify the source and input manifests before comparing results. For
+a changed netlist, regenerate the memory catalog, mapped graph and
+activity. For a changed FPGA design, build and identify a new image.

@@ -28,7 +28,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export OMP_NUM_THREADS=1
 export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH="$here/../ax:$root/sm120/kernels/dsa:$root/experiments/level2-sm120/e05-operator/prefill/native${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$here/../ax:$root/sm120/kernels/dsa${PYTHONPATH:+:$PYTHONPATH}"
 export LITE_LIBRARY="$tmp/lite.so"
 nvcc -std=c++17 -O3 -gencode=arch=compute_120a,code=sm_120a --shared -Xcompiler -fPIC "$here/lite.cu" -o "$LITE_LIBRARY"
 python3 -u "$here/collect.py" "$input" "$raw/lite/out"

@@ -1,51 +1,73 @@
-"""Compare prepared sparse batches or report only the two Andante schedules."""
+"""Replay both V11 Ports schedules against the same measured Serial requests."""
 
 import argparse
 from pathlib import Path
+from statistics import median
+import subprocess
 import sys
 
-LEVEL = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(LEVEL), str(LEVEL / "e4-operator")]
-from confirmed import check
-from finite import CURRENT, HISTORICAL, launch, report, stage, verify
-from measure import validate_table
-from matched import validate
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path[:0] = [str(ROOT), str(HERE.parent)]
+from confirmed import KEYS, OFFSETS, SHAPES, require
+from sm120.model.replay import BATCH, ENGINE, MODEL, Study, key, read, write_csv
+
+RATIOS = ("native_over_serial", "serial_over_async", "native_over_async")
+
+
+def pair(rows, native):
+    """Join on request identity and check coverage before computing any ratios."""
+    times = {}
+    for row in rows:
+        case = key(row)
+        arm = row["schedule"]
+        require(row["model"] == MODEL and arm in ("serial", "async"), "Unexpected model or schedule")
+        require(case in native and float(row["native_us"]) == native[case], f"Wrong Native case {case}")
+        us = float(row["predicted_us"])
+        require(0 < us < float("inf") and 0 < native[case] < float("inf"), "Invalid latency")
+        require((case, arm) not in times, f"Duplicate {arm} for {case}")
+        times[case, arm] = us
+    require(set(native) == set(KEYS) and len(times) == 2 * len(KEYS), "Incomplete schedule pair")
+    results = []
+    for case in KEYS:
+        serial, asynchronous = times[case, "serial"], times[case, "async"]
+        results.append(dict(profile=case[0], length=case[1], offset=case[2], batch=BATCH,
+                            model=MODEL, native_us=native[case], serial_us=serial, async_us=asynchronous,
+                            native_over_serial=native[case] / serial,
+                            serial_over_async=serial / asynchronous,
+                            native_over_async=native[case] / asynchronous))
+    return results
+
+
+def summarize(rows):
+    by_key = {key(row): row for row in rows}
+    return [dict(profile=p, length=n, batch=BATCH, model=MODEL,
+                 **{k: median(by_key[p, n, o][k] for o in OFFSETS) for k in RATIOS})
+            for p, n in SHAPES]
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("archive", type=Path, help="Main checkout's experiments/level2-sm120 directory")
-    p.add_argument("operator", nargs="?", type=Path, help="Verified E4 output, omit for model only")
-    p.add_argument("output", type=Path, help="New output directory")
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--replay", action="store_true", help="Recompute the projection on a CPU")
-    mode.add_argument("--stage-only", action="store_true", help="Stage the replay for a separate CPU host")
-    p.add_argument("--jobs", type=int, help="Replay workers (default one)")
-    p.add_argument("--legacy-paired", action="store_true",
-                   help="Use the earlier prepared two-arm E4 table and selection")
-    args = p.parse_args()
-    if args.legacy_paired and args.operator is None:
-        p.error("--legacy-paired requires the earlier E4 table")
-    if args.jobs is not None and (args.jobs < 1 or not args.replay):
-        p.error("--jobs requires --replay and a positive worker count")
-    if args.operator is None:
-        print("Model only. Prepared Native measurements pending. Native ratios will be blank.")
-    else:
-        (validate_table if args.legacy_paired else validate)(args.archive, args.operator)
-    model = CURRENT if args.operator else HISTORICAL
-    base = args.archive / model["directory"]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path, help="Local level2-sm120 archive")
+    parser.add_argument("output", type=Path, help="Fresh output directory")
+    parser.add_argument("--workers", type=int, default=1)
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("Use at least one worker")
+    study = Study(args.archive)
     out = args.output.resolve()
-    if args.replay or args.stage_only:
-        stage(args.archive, args.operator, out)
-        if args.replay:
-            launch(out, args.jobs or 1)
-    else:
-        services, native = verify(base / "input", args.operator)
-        study = base / "jobs/prepared/fetched/artifacts/study"
-        for name in ("batches", "timelines"):
-            check(study / f"{name}.csv", model[name])
-        out.mkdir(parents=True)
-        report(study, services, native, out)
+    out.mkdir(parents=True)
+    subprocess.run(["make", "-C", ENGINE.parent.parent, "all"], check=True)
+    rows = []
+    for schedule in ("serial", "async"):
+        target = out / schedule
+        subprocess.run([sys.executable, "-B", "-m", "sm120.model.replay", "--archive",
+                        args.archive.resolve(), "--workers", str(args.workers), "--schedule",
+                        schedule, "--out", target], cwd=ROOT, check=True)
+        rows.extend(read(target / "cases.csv"))
+    paired = pair(rows, study.native)
+    write_csv(out / "by-offset.csv", paired)
+    write_csv(out / "summary.csv", summarize(paired))
 
 
 if __name__ == "__main__":

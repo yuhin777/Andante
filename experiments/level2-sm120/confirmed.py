@@ -5,17 +5,14 @@ import hashlib
 import math
 from pathlib import Path
 
-REVISION = "9ac480bb1e986eeb2ea243186012bb54b1e4faa3"
 PROFILES = ("csa", "glm", "ernie", "kimi", "mistral", "ax", "dots_bf")
 BATCHES = {131072: 4, 262144: 8, 524288: 8, 1048576: 8}
 OFFSETS = (200000, 300000, 400000)
 SHAPES = [(profile, length) for profile in PROFILES for length in BATCHES]
 KEYS = [(*shape, offset) for shape in SHAPES for offset in OFFSETS]
-STUDY = Path("e07-design-space/results/20261219-sm120-1mi-5090")
 MATRIX = Path("e05-operator/results/20261219-sm120-1mi-5090")
 PRIOR = Path("e07-design-space/results/20261214-sm120-expanded")
 PREPARED = MATRIX.parent / "20261221-prepared-batch"
-MODEL_STUDY = STUDY.parent / "20261221-prepared-batch/model"
 CASES = [(*key, b) for key in KEYS for b in (1, BATCHES[key[1]])]
 GROUPS = [(*shape, b) for shape in SHAPES for b in (1, BATCHES[shape[1]])]
 
@@ -56,14 +53,12 @@ def identity(row):
     return row["profile"], int(row["length"]), int(row["offset"]), int(row["batch"])
 
 
-def records(path, scenarios=False):
+def records(path):
     rows = {}
     with path.open(newline="") as stream:
         for row in csv.DictReader(stream):
             key = identity(row)
             require(key in CASES, f"Unexpected case {key}")
-            if scenarios:
-                key += (row["scenario"],)
             require(key not in rows, f"Duplicate {key} in {path}")
             rows[key] = row
     return rows

@@ -1,5 +1,4 @@
-// Reuse the V10 input format, heap frontend, dependency scheduler and grants.
-#include "feedback.hpp"
+#include "schedule.hpp"
 #include <iostream>
 #include <sstream>
 #include <chrono>
@@ -53,9 +52,8 @@ static int execute(int argc, char **argv) {
     std::ostringstream data;
     data<<std::cin.rdbuf();
     std::istringstream header(data.str());
-    int sms=0,batch=0;
-    check(pf::read_version(header)==10 && bool(header>>sms>>batch) && sms==170 &&
-          batch>=1 && batch<=16,"heap scheduler shape");
+    int batch=0;
+    check(bool(header>>batch) && batch>=1 && batch<=16,"heap scheduler shape");
     check(map_count == 1 || map_count == batch, "expected one map or one map per request");
     for (int i = 7; i < argc; ++i) {
       maps.emplace_back(layout, argv[i], 170);

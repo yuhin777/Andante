@@ -9,10 +9,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from sm120.model.frontend.dma import cim_frame_ends
-from sm120.model.frontend.prefill import CONTINUOUS_PROFILES, GroupTrace
+from sm120.model.frontend.prefill import CONTINUOUS_PROFILES
 from sm120.model.heap import trace_tiles
-from sm120.model.prefill import LENGTHS, Board, Delivery, simulate, tiles
+from sm120.model.prefill import LENGTHS, Board, simulate
 from sm120.model.replay import ENGINE, Study, aggregate, checked, key, read
 
 
@@ -37,8 +36,7 @@ class Replay(unittest.TestCase):
     def simulate(self, flags, records=None, *, batch=1, overlap=True, **changes):
         records, grid = self.trace if records is None else records
         return simulate(ENGINE, self.board, self.profile, records, 800, batch=batch,
-                        overlap=overlap, epochs=1, warm=0, batch_barrier=True,
-                        grid=replace(grid, **changes), delivery=Delivery(0, 0, 853),
+                        overlap=overlap, grid=replace(grid, **changes), join_cycles=853,
                         engine_args=flags)
 
     def test_ports_on_overlap(self):
@@ -59,19 +57,15 @@ class Replay(unittest.TestCase):
 
     def test_lite_lengths(self):
         profile = CONTINUOUS_PROFILES["mistral"]
-        traces = [GroupTrace(0, (), (0,) * 8)] * 128
         for length in (32768, 65536, 131072):
-            ends = cim_frame_ends(profile, length // 16, self.board.dram_cycles, self.board.credits)
-            _, counts = tiles(profile, length, [8 * 2048] * 128, self.board, ends, traces=traces)
+            groups = sum((n + 15) // 16 for n in range(length - 1016, length + 1, 8))
             records, grid = trace_tiles(profile, length, self.board, logical_heads=8)
             self.assertEqual(grid.query_bytes, 8 * 32 * 72)
-            self.assertEqual(sum(tile[2] for tile in records), 128 * grid.query_bytes + counts["key_bytes"])
+            self.assertEqual(sum(tile[2] for tile in records), 128 * grid.query_bytes + 1088 * groups)
         self.assertEqual(LENGTHS, (131072, 262144, 524288, 1048576))
         for p, n in ((self.profile, 32768), (profile, 16384), (profile, 65536.0)):
             with self.assertRaisesRegex(ValueError, "Unsupported prefill length"):
                 trace_tiles(p, n, self.board)
-            with self.assertRaisesRegex(ValueError, "Unsupported prefill length"):
-                tiles(p, n, [], self.board, (), traces=[])
 
     def test_request_maps(self):
         self.profile = CONTINUOUS_PROFILES["mistral"]
@@ -115,17 +109,45 @@ class Replay(unittest.TestCase):
                     flags[:-1], (*flags[:-1], "nan"), (*flags[:-1], "12x")):
             with self.assertRaises(RuntimeError):
                 self.simulate(bad)
-        for options in (dict(priority=1), dict(private_ports=True), dict(persist=True)):
-            with self.assertRaises(RuntimeError):
+        for options in (dict(query_bytes=32), dict(id_bytes=4096), dict(ack_cycles=1)):
+            with self.assertRaises(ValueError):
                 self.simulate(flags, **options)
-        with self.assertRaisesRegex(RuntimeError, "Main traffic"):
-            records, grid = self.trace
-            self.simulate(flags, ([(*r[:3], 1.) for r in records], grid))
+        records, grid = self.trace
+        with self.assertRaises(ValueError):
+            self.simulate(flags, ([(*r, 1.) for r in records], grid))
+        with self.assertRaises(ValueError):
+            self.simulate(flags, (records[:-1], grid))
         with self.mapping.open("r+b") as stream:
             stream.seek(24)
             stream.write(struct.pack("<I", 1048576))
         with self.assertRaisesRegex(RuntimeError, "scan length"):
             self.simulate(flags)
+
+    def test_serial_and_async_handoffs(self):
+        records, grid = self.trace
+        for overlap in (True, False):
+            result = self.simulate(self.args, batch=2, overlap=overlap)
+            first, second = result["timeline"]
+            self.assertEqual(result["peak_scans"], 170 if overlap else 128)
+            self.assertAlmostEqual(result["scan_l2"], 2 * sum(t[2] for t in records), delta=.01)
+            self.assertAlmostEqual(result["stores"], 256 * grid.id_bytes)
+            self.assertEqual((result["joins"], result["admissions"]), (2, 256))
+            for row in (first, second):
+                self.assertAlmostEqual(row["joined"] - row["visible"], 853)
+                self.assertLessEqual(row["joined"], row["consume"])
+            self.assertEqual(first["scan"], 0)
+            self.assertEqual(second["scan"], 0 if overlap else first["complete"])
+            self.assertLessEqual(first["complete"], second["consume"])
+            self.assertEqual(second["complete"], result["cycles"])
+
+    def test_writer_and_key_boundaries(self):
+        records, grid = self.trace
+        body, retirement, ingress = records[-1]
+        minimum = grid.ack_cycles + 8 * (11 * self.profile.k + 131) - 1
+        self.simulate(self.args, (records[:-1] + [(body, minimum, ingress)], grid))
+        for row in ((body, minimum - 1, ingress), (self.board.launch + 4096, retirement, ingress)):
+            with self.assertRaisesRegex(RuntimeError, "invalid prefill"):
+                self.simulate(self.args, (records[:-1] + [row], grid))
 
     def test_ratio_aggregation(self):
         rows = [dict(profile="ax", length=n, speedup=x)

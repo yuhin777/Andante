@@ -1,5 +1,10 @@
-# Repository tools
+# Repository checks
 
-Run `python3.11 -B tools/check-layout.py` from a clean source checkout to check local documentation paths and section anchors, HDL manifests, platform boundaries and literal user-home paths in engineering sources. The check uses only the Python standard library.
+Run `python3.11 -B tools/check-layout.py` from a source checkout. It checks
+local documentation links, section anchors, HDL manifests, platform source
+boundaries and machine-local paths. It skips build products and local results.
 
-[FlashGPU-Sim](flashgpu-sim/README.md) is a separate validation and calibration toolchain. It has its own runtime and build procedure. The [SM120 performance model](../sm120/README.md) runs independently. The pinned Vortex arithmetic adapter belongs to [OpenBPU4](../openbpu4/tools/README.md).
+Use the [SM120 guide](../sm120/README.md) for V11 Ports and
+[OpenBPU4 tools](../openbpu4/tools/README.md) for the pinned arithmetic
+adapter. Historical simulator patches and their source manifests remain
+available through the [source checkpoints](../experiments/archive-ids.md#source-checkpoints).

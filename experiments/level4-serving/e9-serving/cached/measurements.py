@@ -21,8 +21,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "level2-sm120"))
 from confirmed import OFFSETS, close, require
 from sm120.model.replay import checked
 
-ROOT = Path(__file__).resolve().parents[4]
-
 BATCHES = (1, 2, 4, 8)
 LITE = (32768, 65536, 131072)
 AX = (131072, 262144)

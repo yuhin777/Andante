@@ -25,7 +25,7 @@ preparation-inclusive deployment and steady-state experiments separate.
 | How fast is the sparse attention kernel? | [E6 · Verilator](experiments/level3-rtl/e6-verilator/README.md) | Compare finite batch cycles at matched memory service. Diagnose interior throughput separately. |
 | What does the hardware cost? | [E7 · ASIC PPA](experiments/level3-rtl/e7-asic/README.md) | Estimate two-core cluster area, timing, power and energy per request. |
 | How does it run on U250? | [E8 · FPGA](experiments/level3-rtl/e8-fpga/README.md) | Check routed resources and timing, then measure the same images on a reserved card. |
-| How sensitive is serving latency? | [E9 · Serving](experiments/level4-serving/e9-serving/README.md) | Replay matched sparse schedules under fixed placement. Keep the earlier multiplier sensitivity separate. |
+| How long does cached prefill take? | [E9 · Serving](experiments/level4-serving/e9-serving/README.md) | Combine measured GPU components with per-request V11 Ports replay. |
 
 ## First CPU checks
 
@@ -35,7 +35,7 @@ Run from the checkout root with Python 3.11, Make and a C++17 compiler. The last
 python3.11 -B tools/check-layout.py
 python3.11 -B -m unittest discover -s openbpu4/asic
 python3.11 -B -m unittest discover -s sm120/test -t .
-make -C sm120/model/runtime -j2 test
+make -C sm120/model/v11 -j2 test
 python3.11 -B -m unittest discover -s sm120/model/tests
 python3.11 -B -m unittest discover -s openbpu4/test/folded
 python3.11 -B openbpu4/test/folded/score/quad.py build/quad
@@ -45,6 +45,6 @@ Next, [assemble the RV64 programs](openbpu4/kernels/README.md) and [build the Ve
 
 ## Experiments and source history
 
-The [experiment index](experiments/README.md) covers workload measurements, throughput projections, hardware comparisons and serving sensitivity. Use the [run record](experiments/run-record.md) to record inputs and service conditions. Preserve local results under `experiments/<level>/<experiment-id>/results/<run-id>/`. See [tools](tools/README.md) for independent checks and calibration utilities.
+The [experiment index](experiments/README.md) covers workload measurements, throughput projections, hardware comparisons and cached-prefill latency. Use the [run record](experiments/run-record.md) to record inputs and service conditions. Preserve local results under `experiments/<level>/<experiment-id>/results/<run-id>/`. Use the [repository checks](tools/README.md) to verify paths and source boundaries.
 
 Use `main` for the current implementation. The [release index](doc/openbpu4/releases.md) identifies annotated tags, exact commits and reproduction procedures for older source trees. Follow paths in the matching checkout when replaying an archived run. The [archive ID map](experiments/archive-ids.md) connects current experiments to earlier runs. A run record establishes which workload, binary and measurement window support a claim.

@@ -141,7 +141,7 @@ compiler. The final two commands take read-only historical inputs.
 checkout's `experiments` directory.
 
 ```sh
-make -C sm120/model/runtime test
+make -C sm120/model/v11 test
 python3 -B -m unittest discover -s sm120/model/tests
 python3 -B -m unittest discover -s sm120/test
 python3 -B -m sm120.model.tests.check_captures \
@@ -151,8 +151,8 @@ python3 -B -m sm120.model.tests.check_packed "$ARCHIVE" --heap
 ```
 
 `check_captures` checks manifest digests, replays full eligible rank
-streams, compares every ordered output word and prices the original
-continuous selector on the same bounds and scores. The optional site
+streams, compares every ordered output word and checks the worst-case
+drain estimate against the actual admitted candidates. The optional site
 check uses the historical selector's finish edge and adds its recorded
 output holds. It compares forward schedules with periods of 16 or 32.
 `check_packed` recomputes sampled scores on both paths. Its optional

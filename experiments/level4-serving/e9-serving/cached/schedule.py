@@ -1,4 +1,4 @@
-"""Replay a finite sparse batch at the same GPU service time in all three models."""
+"""Replay each finite sparse batch with V11 Ports under Serial and Async schedules."""
 
 import hashlib
 import struct
@@ -8,16 +8,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
-from measurements import AX, BATCHES, OFFSETS, ROOT, close, require
-from sm120.model.frontend.dma import cim_frame_ends
-from sm120.model.frontend.prefill import CONTINUOUS_PROFILES, GroupTrace
+from measurements import AX, BATCHES, OFFSETS, close, require
+from sm120.model.frontend.prefill import CONTINUOUS_PROFILES
 from sm120.model.heap import trace_tiles
-from sm120.model.prefill import Board, Delivery, Grid, simulate, tiles
+from sm120.model.prefill import Board, simulate
 from sm120.model.replay import ENGINE, MHZ, Study, checked, read
 
 
-GRID = ROOT / "sm120/model/runtime/build/sm120-engine"
-TILE_SHA = "0811e068eef00a9f4cf210d39ae74534202749def6172b4b178090b2d9bc9ffa"
 FIT_SHA = "2799ee2cf5ee8ea74e95a7f98611b792d3aa156c5ff8916c9a1836987ade41c6"
 
 
@@ -100,8 +97,7 @@ def frontend(model, n, board):
     # follows the measured Lite timing and H16 AM11 map.
     profile = CONTINUOUS_PROFILES["mistral" if model == "lite" else "ax"]
     heap, grid = trace_tiles(profile, n, board, logical_heads=8 if model == "lite" else None)
-    ends = cim_frame_ends(profile, n // 16, board.dram_cycles, board.credits) if model == "lite" else ()
-    return profile, heap, grid, ends
+    return profile, heap, grid
 
 
 class Scheduler:
@@ -122,21 +118,11 @@ class Scheduler:
         )
         self.join = int(one["join_cycles"])
         self.dispatch = {b: float(study.inputs[anchor, b]["dispatch_us"]) for b in BATCHES}
-        self.key_share = float(one["key_external_share"])
         self.ax = {}
-        source = study.root / "20261221-model-audit/study/tiles.csv"
-        archived = read(checked(source, TILE_SHA))
         for n in AX:
             for offset in OFFSETS:
                 case = ("ax", n, offset)
-                selected = [
-                    r
-                    for r in archived
-                    if r["workload"] == "ax" and int(r["context"]) == n and int(r["offset"]) == offset
-                ]
-                require([int(r["tile"]) for r in selected] == list(range(128)), "Incomplete AX selector")
-                old = [(int(r["body"]), int(r["retirement"]), int(r["read_bytes"])) for r in selected]
-                self.ax[n, offset] = old, study.inputs[case, 1], study.hashes[f"ax-{n}-{offset}.bin"]
+                self.ax[n, offset] = study.hashes[f"ax-{n}-{offset}.bin"]
                 for b in BATCHES:
                     row = study.inputs[case, b]
                     close(row["join_cycles"], b * self.join, "request join")
@@ -150,65 +136,31 @@ class Scheduler:
             lite=tuple(primary[k] for k in ("read", "write", "wb", "cold")), ax=study.aux["ax"]
         )
 
-    def legacy(self, p, profile, ends):
-        """V7 and the fixed-traffic heap control share the same byte offers."""
-        board = self.board
-        l2 = board.l2_gbps * 1000 * p.main
-        dram = board.dram_gbps * 1000 * p.main
-        if p.model == "lite":
-            traces = [GroupTrace(q, tuple(m), tuple(t)) for q, m, t in p.trace["traces"]]
-            raw, _ = tiles(profile, p.n, [8 * 2048] * 128, board, ends, traces=traces)
-            old = [(body, pub, ingress - 8 * 2048 * 4) for body, pub, ingress, _ in raw]
-            l2, dram = l2 / 2, dram / 2
-            share = self.key_share
-        else:
-            old, one, _ = self.ax[p.n, p.offset]
-            l2 = min(l2, float(one["proxy_l2_bytes"]))
-            dram = min(dram, float(one["proxy_dram_bytes"]))
-            share = float(one["key_external_share"])
-        return old, l2, dram, share
-
     def __call__(self, p):
-        board = self.board
-        profile, heap, grid, ends = frontend(p.model, p.n, board)
-        old, l2, dram, share = self.legacy(p, profile, ends)
-        reads = sum(t[2] for t in old)
-        close(reads, sum(t[2] for t in heap), "selector read volume")
-        query = grid.query_bytes * 128
-        delivery = Delivery((query + (reads - query) * share) / reads, dram / l2, self.join)
+        profile, heap, grid = frontend(p.model, p.n, self.board)
         rows = []
         with TemporaryDirectory() as work:
             paths = write_maps(p, Path(work))
             if p.model == "ax":
-                checked(Path(paths[0]), self.ax[p.n, p.offset][2])
+                checked(Path(paths[0]), self.ax[p.n, p.offset])
             args = (paths[0], *self.aux[p.model], *paths[1:])
 
-            def execute(exe, records, geometry, link, overlap, extra=(), main=p.main):
+            def execute(overlap, maps=args, main=p.main):
                 return simulate(
-                    exe,
-                    board,
+                    ENGINE,
+                    self.board,
                     profile,
-                    records,
+                    heap,
                     main,
                     batch=p.b,
                     overlap=overlap,
-                    warm=0,
-                    epochs=1,
-                    batch_barrier=True,
-                    grid=geometry,
-                    delivery=link,
-                    engine_args=extra,
+                    grid=grid,
+                    join_cycles=self.join,
+                    engine_args=maps,
                 )
 
-            def fixed(records, geometry, traffic, overlap):
-                offered = [(*t[:3], l2 / 128) for t in records]
-                return execute(GRID, offered, geometry, traffic, overlap)["cycles"] / MHZ
-
-            ports_link = Delivery(0, 0, self.join)
             for overlap in (False, True):
-                v7 = fixed(old, Grid(grid.id_bytes, board.dram_cycles), delivery, overlap)
-                control = fixed(heap, grid, Delivery(share, dram / l2, self.join), overlap)
-                ports = execute(ENGINE, heap, grid, ports_link, overlap, args)
+                ports = execute(overlap)
                 rows.append(
                     dict(
                         model=p.model,
@@ -220,8 +172,6 @@ class Scheduler:
                         layout=p.layout,
                         dispatch=self.dispatch[p.b],
                         main=p.main,
-                        v7=v7,
-                        fixed=control,
                         v11=ports["cycles"] / MHZ,
                         repeat0=None,
                         displaced=None,
@@ -229,12 +179,11 @@ class Scheduler:
                     )
                 )
             # Diagnostic variants keep Native and the nominal service inputs intact.
-            repeated = execute(ENGINE, heap, grid, ports_link, True, args[:5]) if p.b > 1 else ports
+            repeated = execute(True, maps=args[:5]) if p.b > 1 else ports
             rows[1]["repeat0"] = repeated["cycles"] / MHZ
             if p.model == "lite":
-                displaced = execute(ENGINE, heap, grid, ports_link, True, args, p.trace["displaced_us"])
+                displaced = execute(True, main=p.trace["displaced_us"])
                 rows[1]["displaced"] = displaced["cycles"] / MHZ
         if p.b == 1:
-            for key in ("v7", "fixed", "v11"):
-                close(rows[0][key], rows[1][key], "single request")
+            close(rows[0]["v11"], rows[1]["v11"], "single request")
         return rows

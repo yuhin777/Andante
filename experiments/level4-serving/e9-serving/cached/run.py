@@ -46,9 +46,6 @@ def compose(batch, rows):
         native = base + native_sparse
         predicted = base + sparse
         blocking = base + extra + total("v11", serial)
-        old = base + extra + total("v7")
-        old_serial = base + extra + total("v7", serial)
-        fixed = base + extra + total("fixed")
         close(
             predicted,
             base + extra + total("first") + total("gaps") + total("service"),
@@ -75,18 +72,9 @@ def compose(batch, rows):
             native_ms=native,
             serial_ms=blocking,
             async_ms=predicted,
-            v7_ms=old,
-            v7_serial_ms=old_serial,
             serial_x=native / blocking,
             speedup=native / predicted,
-            v7_x=native / old,
-            v7_serial_x=native / old_serial,
             serial_over_async=blocking / predicted,
-            frontend_ms=old - fixed,
-            memory_ms=fixed - predicted,
-            total_change_ms=old - predicted,
-            serial_saving_ms=old_serial - blocking,
-            overlap_change_ms=blocking - predicted - (old_serial - old),
             mixed_ms=total("mixed"),
             mixed15_x=stress(native, predicted, total("mixed")),
             sparse15_x=stress(native, predicted, sparse),
@@ -181,7 +169,7 @@ def replay(args):
             model,
             {
                 field: geometric_mean(r[field] for r in group)
-                for field in ("v7_x", "serial_x", "speedup", "mixed15_x", "sparse15_x", "whole15_x")
+                for field in ("serial_x", "speedup", "mixed15_x", "sparse15_x", "whole15_x")
             },
         )
 

@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-NATIVE = HERE.parents[3] / "level2-sm120/e05-operator/prefill/native"
+NATIVE = HERE.parents[3] / "level2-sm120/e4-operator/native"
 
 
 def references(operators, destination):
@@ -50,7 +50,7 @@ def stage(sglang, operators, output):
     references(operators, output / "refs")
     subprocess.run([sys.executable, "-B", NATIVE / "batched.py", "stage", sglang, output / "bundle"],
                    check=True)
-    for name in ("ax_common.py", "ax_fp8.py", "worker.py", "run.sh"):
+    for name in ("ax_common.py", "ax_fp8.py", "convert.py", "worker.py", "run.sh"):
         shutil.copy2(HERE / name, output / name)
     files = sorted(p for p in output.rglob("*") if p.is_file())
     with (output / "inputs.sha256").open("x") as manifest:
@@ -61,7 +61,7 @@ def stage(sglang, operators, output):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--sglang", type=Path, required=True, help="Pinned upstream source for Native staging")
-    cli.add_argument("--operators", type=Path, required=True, help="E4 e05-operator/results directory")
+    cli.add_argument("--operators", type=Path, required=True, help="Archived E4 operator results directory")
     cli.add_argument("--output", type=Path, required=True, help="Unused directory for the GPU kit")
     args = cli.parse_args()
     stage(args.sglang, args.operators, args.output)

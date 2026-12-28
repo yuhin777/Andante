@@ -8,6 +8,7 @@ import unittest
 
 import numpy as np
 
+from lite.shortlist import check_topk, save_ids
 from measurements import OFFSETS, SEEDS, Batch, Probe, ax_times, full_times, timing, verify_inputs
 from run import aggregate, compose, links, stress, validate
 from schedule import MHZ, decode, intervals
@@ -42,6 +43,33 @@ class Inputs(unittest.TestCase):
         delta[4, 0] = delta[17, 2] = 0
         with self.assertRaisesRegex(ValueError, "duplicate"):
             decode(delta, 32768)
+
+    def test_selector_score_order_and_id_ties(self):
+        # The large future score cannot win the first row. Higher IDs win ties.
+        scores = np.array([[1, 1, 1, 1, 10], [1, 0, 2, 1, -1]], dtype="<f4")
+        winners = np.array([[2, 3], [2, 3]], dtype="<i4")
+        check_topk(scores, winners)
+        for malformed in (winners[:, 0], winners[:, :0], winners[:1]):
+            with self.assertRaises(ValueError):
+                check_topk(scores, malformed)
+        with self.assertRaisesRegex(ValueError, "Wrong Top-K"):
+            check_topk(scores, np.array([[1, 3], [2, 3]], dtype="<i4"))
+        with self.assertRaisesRegex(ValueError, "Wrong Top-K"):
+            check_topk(scores, np.array([[2, 3], [0, 3]], dtype="<i4"))
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            check_topk(scores, np.array([[2, 4], [2, 3]], dtype="<i4"))
+        scores[1, 0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            check_topk(scores, winners)
+
+    def test_large_first_id_round_trip(self):
+        with TemporaryDirectory() as temp:
+            out = Path(temp) / "ids.npz"
+            ids = np.tile(np.arange(65536, 65536 + 2048, dtype="<i4"), (1024, 1))
+            record = save_ids(out, ids)
+            self.assertEqual(record["dtype"], "<u4")
+            with np.load(out, allow_pickle=False) as source:
+                np.testing.assert_array_equal(decode(source["delta"], 131072), ids)
 
     def test_verified_timings(self):
         for samples in ([2] * 8, [3] * 9, [0] + [2] * 8, [2] * 8 + [float("nan")]):
@@ -92,8 +120,6 @@ class Accounting(unittest.TestCase):
         layer = dict(
             layout=2,
             dispatch=1,
-            v7=12,
-            fixed=10,
             v11=9,
             first=1,
             gaps=3,
@@ -108,7 +134,7 @@ class Accounting(unittest.TestCase):
         self.assertAlmostEqual(pair["native_ms"], 0.4)
         self.assertAlmostEqual(pair["async_ms"], (100 + 27 * (2 + 1 + 9)) / 1000)
         self.assertAlmostEqual(pair["serial_ms"], (100 + 27 * (2 + 1 + 12)) / 1000)
-        self.assertAlmostEqual(pair["frontend_ms"] + pair["memory_ms"], pair["total_change_ms"])
+        self.assertAlmostEqual(pair["serial_x"] * pair["serial_over_async"], pair["speedup"])
         self.assertAlmostEqual(pair["speedup"], 0.4 / pair["async_ms"])
         graph = validate(batch, pair)
         self.assertEqual((graph["replay_policy"], graph["gpu_policy"]), ("a", "b"))

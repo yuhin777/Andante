@@ -92,7 +92,7 @@ checks from that backend follow.
 
 ## Applying these controls to the shared heap
 
-Use the [V10 tile schedule](../../sm120/model/heap.md#request-scheduling)
+Use the [shared-heap tile schedule](../../sm120/model/heap.md#request-scheduling)
 and the [physical layout](programming-model.md#prepared-inputs) to generate
 ordered DMA accesses. Give each private request a separate history
 identity. For Main, an ordered ID list supplies addresses only after the
@@ -104,14 +104,13 @@ Keep cache state between windows. Advance each trace cursor according
 to the service actually delivered. A read admitted speculatively beyond
 a window can evict another client's line too early. Halving the window
 and swapping the order of simultaneous requests test this approximation.
-Preserve [V10's single charge for isolated service](grid-service.md#independent-calibration).
+Preserve [one charge for isolated service](../../sm120/model/v11/README.md#progress-and-wall-time).
 On an unchanged isolated workload with feasible port demand, additional
 contention delay should vanish. If the predicted bytes violate a port
 floor, expose that discrepancy separately.
 
-Retain fixed external traffic as a reference, immediate-fill LRU as a
-locality control and delayed, mergeable fills as a timing hypothesis.
-Rank them by held-out traffic, speed and cost separately. Include both
+The historical studies compared fixed external traffic, immediate-fill
+LRU and delayed, mergeable fills. V11 Ports uses delayed, mergeable fills. Include both
 serial orders before attributing a change to overlap. Joint counters
 identify only the total traffic of the measured range. Separate per-client
 slowdowns and elapsed time remain necessary when one client finishes

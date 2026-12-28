@@ -1,4 +1,4 @@
-"""Render the four cached-prefill panels using only the CSVs from run.py."""
+"""Render the cached-prefill panels using only the CSVs from run.py."""
 
 import argparse
 import csv
@@ -78,7 +78,6 @@ def speedup(out, data):
     fig, axes = plt.subplots(1, 5, figsize=(7.12, 2.41), sharey=True)
     fig.subplots_adjust(left=0.09, bottom=0.175, right=0.994, top=0.745, wspace=0.16)
     series = [
-        ("v7_x", "V7 Async", GRAY, "^", "--"),
         ("serial_x", "V11 Serial", AMBER, "s", "-"),
         ("sparse15_x", "V11 Async, sparse time ÷ 0.85", BLUE, "v", ":"),
         ("speedup", "V11 Async", TEAL, "o", "-"),
@@ -130,10 +129,10 @@ def speedup(out, data):
             )
         )
     h, t = axes[0].get_legend_handles_labels()
-    order = [3, 1, 0, 2]
+    order = [2, 0, 1]
     fig.legend(
-        [h[j] for j in order],
-        [t[j] for j in order],
+        [h[j] for j in order] + [Patch(facecolor="#EBF2F6", edgecolor=GRID)],
+        [t[j] for j in order] + ["Lite PP2"],
         loc="lower center",
         bbox_to_anchor=(0.534, 0.948),
         ncol=4,
@@ -192,33 +191,6 @@ def verification(out, data):
             z.axhline(boundary, color=GRID, lw=0.65)
     b.spines["left"].set_visible(False)
     export(out, fig, "validation")
-
-
-def changes(out, data):
-    fig, axes = plt.subplots(1, 2, figsize=(7.12, 2.39))
-    fig.subplots_adjust(left=0.122, right=0.964, wspace=0.43, bottom=0.2, top=0.79)
-    for ax, m, title in zip(axes, ["lite", "ax"], ["Lite-DSA", "A.X-K2"]):
-        points = [r for r in data if r["model"] == m and int(r["b"]) in (4, 8)]
-        names = [f"{int(r['n']) // 1024}K   B{r['b']}" for r in points]
-        y = np.arange(len(points))
-        x = np.array([float(q["frontend_ms"]) for q in points])
-        d = np.array([float(q["memory_ms"]) for q in points])
-        ax.axvline(0, color=GRAY, lw=0.75)
-        ax.barh(y - 0.16, x, height=0.29, color=TEAL, label="Shared heap and scheduler")
-        ax.barh(y + 0.16, d, height=0.29, color=AMBER, label="V11 memory model")
-        ax.set_yticks(y, names)
-        ax.invert_yaxis()
-        ax.grid(axis="x", color=GRID, lw=0.5)
-        ax.set_xlabel("Batch time saved (ms)")
-        ax.set_title(title, fontsize=8.5, pad=4, weight="bold")
-        ax.tick_params(axis="y", length=0)
-        ax.spines["left"].set_visible(False)
-        for j in range(1, len(points), 2):
-            ax.axhline(j - 0.5, color=GRID, lw=0.5)
-    fig.legend(
-        *axes[0].get_legend_handles_labels(), loc="lower center", bbox_to_anchor=(0.53, 0.895), ncol=2
-    )
-    export(out, fig, "ablation")
 
 
 def parts(pairs, schedules):
@@ -330,7 +302,6 @@ if __name__ == "__main__":
     args.output.mkdir(parents=True)
     speedup(args.output, matrix)
     verification(args.output, read(args.tables / "validation.csv"))
-    changes(args.output, matrix)
     breakdown(
         args.output, list(parts(read(args.tables / "pairs.csv"), read(args.tables / "schedules-us.csv")))
     )

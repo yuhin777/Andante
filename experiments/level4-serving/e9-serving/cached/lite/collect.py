@@ -6,20 +6,18 @@ import gzip
 import hashlib
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
-from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 import torch
-from selector_trace import reduce_tile, reducer
 
 import lite_ops as ops
 from layer import BATCHES, SHAPES, Layer, digest, policies, timer
 from lite_model import Q
 from lite_ops import U8, bf, gpu
+from shortlist import check_topk, save_ids
 from tokens import FULL_BANK, INDEX, REVISION, sha
 
 # SHA-256 LFS object IDs for the pinned checkpoint. Only tensors are loaded.
@@ -72,17 +70,6 @@ def advance(m, x, end):
             flat.copy_(m.ffn(m.project(flat, pack[-1])))
 
 
-def save_ids(file, data):
-    # Deltas can exceed 65535 at 128 Ki. Avoid any narrowing there.
-    delta = np.diff(data, axis=1, prepend=np.zeros((Q, 1), dtype=np.int32))
-    assert delta.min() >= 0
-    delta = delta.astype("<u4" if delta.max() > 65535 else "<u2")
-    assert np.array_equal(delta.cumsum(axis=1, dtype=np.int32), data)
-    with ZipFile(file, "x", compression=ZIP_DEFLATED, compresslevel=1) as z, z.open("delta.npy", "w") as f:
-        np.save(f, delta, allow_pickle=False)
-    return {"file": file.name, "sha256": sha(file), "dtype": delta.dtype.str}
-
-
 def displacement(m, fn, reps):
     g = ops.capture(fn)
     pairs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(reps)]
@@ -102,7 +89,7 @@ def emit(stream, row):
     print(json.dumps(row, separators=(",", ":"), allow_nan=False), file=stream, flush=True)
 
 
-def benchmark(a, m, x, n, b, files, pool):
+def benchmark(a, m, x, n, b, files):
     # One shape allocates dozens of private graph pools. Retire the prior
     # shape before the next capture, outside any timed region.
     gc.collect()
@@ -130,14 +117,8 @@ def benchmark(a, m, x, n, b, files, pool):
         name = f"ids-{n}-{b}-{j}-{req}.npz"
         rec.update(save_ids(a.output / name, tokens))
         maps.append(rec)
-    # Request zero also supplies the V7 selector replay and score-order check.
-    scores = m.scr[: Q * n].view(Q, n).cpu().numpy()
-    pending = [
-        pool.submit(
-            reduce_tile, scores[i : i + 8], data[0, i : i + 8], n - Q + i + 8, heads=32, continuous=True
-        )
-        for i in range(0, Q, 8)
-    ]
+    # Check every row of request zero outside the timed graphs.
+    check_topk(m.scr[: Q * n].view(Q, n).cpu().numpy(), data[0])
 
     def bench(fn):
         return timer(fn, a.reps, a.warm)
@@ -178,7 +159,7 @@ def benchmark(a, m, x, n, b, files, pool):
     residual = m.project(x, y)
     nxt = m.ffn(residual)
     assert nxt.isfinite().all()
-    fixed = {
+    shared = {
         "prepare": bench(lambda: m.prepare(0, x, b, n)),
         "finish": bench(lambda: m.project(x, y)),
         "ffn": bench(lambda: m.ffn(residual)),
@@ -202,7 +183,7 @@ def benchmark(a, m, x, n, b, files, pool):
         files["components"],
         dict(
             **meta,
-            **fixed,
+            **shared,
             **control,
             split=split,
             candidates=native,
@@ -210,7 +191,6 @@ def benchmark(a, m, x, n, b, files, pool):
             output_sha256=digest(nxt),
         ),
     )
-    # For legacy readers, the sparse alias names the pinned batch policy.
     # Select one policy over the 27-layer sum offline using all raw candidates.
     emit(
         files["traces"],
@@ -218,9 +198,6 @@ def benchmark(a, m, x, n, b, files, pool):
             **meta,
             attn_us=attention["us"],
             pad_us=padding["us"],
-            native_us=native[default]["us"],
-            policy=default,
-            sparse=native[default],
             candidates=native,
             isolated=attention,
             layout=padding,
@@ -229,7 +206,6 @@ def benchmark(a, m, x, n, b, files, pool):
             checks=checks,
             ids_sha256=expected,
             requests=maps,
-            traces=[f.result()[0] for f in pending],
         ),
     )
     return nxt
@@ -239,7 +215,6 @@ def run(a):
     a.output.mkdir()
     device = ops.device()
     source = inputs(a)
-    reducer()
     bmax = max(a.batch)
     nmax = max(a.length)
     config = {
@@ -275,7 +250,6 @@ def run(a):
             }
     started = time.monotonic()
     with (
-        ThreadPoolExecutor(a.workers) as pool,
         (a.output / "components.jsonl").open("x") as common,
         gzip.open(a.output / "traces.jsonl.gz", "xt", compresslevel=2) as traces,
     ):
@@ -285,7 +259,7 @@ def run(a):
             for end in range(Q, nmax + 1, Q):
                 if end in a.length:
                     for b in a.batch:
-                        active[end, b] = benchmark(a, m, active[end, b], end, b, files, pool)
+                        active[end, b] = benchmark(a, m, active[end, b], end, b, files)
                 if end < nmax:
                     advance(m, states[end // Q - 1], end)
             torch.cuda.synchronize()
@@ -334,13 +308,11 @@ def main():
     p.set_defaults(
         length=SHAPES,
         batch=BATCHES,
-        workers=5,
         seed=1204,
         reps=9,
         warm=3,
         layers=27,
         all_ids=True,
-        no_v7=False,
         fake=False,
     )
     args = p.parse_args()
