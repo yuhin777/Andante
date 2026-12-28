@@ -8,31 +8,64 @@ The model follows the [Andante-SM120 architecture](../../doc/sm120/) and the [ca
 | [Direct fill and completion](frontend/dma.py) | Model sector delivery and slot reuse. Check writer retirement, visibility, cancellation and failure. |
 | [Request service](prefill.py) | Charge tile bodies and retirement, compute traffic and compare the three-stage native estimate and simulated rate with measured throughput. |
 | [Batch scheduler](runtime/) | Finish all preparation before scanning. Overlap indexing and native mapping plus attention and account for shared bandwidth, writer visibility and the last reader. |
+| [B=8 replay](replay.py) | Bind the maps and calibration to each request and pair each schedule with its Native baseline. |
+| [V11](v11/README.md) | Build sector requests, replay shared L2 tags, feed DRAM offers back into both clocks and bound joint progress. |
 | [Build helper](predict.py) | Ask Make to update the C++17 scheduler before replay. |
 
-## Choose a model
+## Run the model
 
-For new shared-heap runs, use [V10 request scheduling](heap.md#request-scheduling).
-The tile generator returns both the records and the grid needed by the
-runtime. Pass them together to both schedules. Record the selector, traffic
-assumptions and input source with each run.
+**V11 Ports** is the only maintained memory model for the prepared
+shared-heap projection. The [heap frontend](heap.md) produces the Indexer
+schedule. The [trace engine](v11/README.md) replays mapped requests in
+shared L2 and charges concurrent pressure on L2 and DRAM. Both the
+asynchronous projection and its serial control use the same frozen
+coefficients and timing boundary.
+
+From the repository root, use Python 3.10+, Make and C++17. Set `ARCHIVE`
+to the local `experiments/level2-sm120` containing the original results.
+The examples use a new output directory for each run.
+
+```sh
+make -C sm120/model/v11 -j2 test
+ARCHIVE="$PWD/experiments/level2-sm120"
+OUT=$(mktemp -d)
+python3 -B -m sm120.model.replay --archive "$ARCHIVE" \
+  --workers 4 --out "$OUT/async"
+```
+
+This runs all 84 prepared asynchronous B=8 configurations. To select
+one, add `--profile csa --length 131072 --offset 200000`.
+For the serial control use `--schedule serial --out "$OUT/serial"` in place
+of the output option. Every output
+contains raw request timestamps and a `cases.csv`. The Native comparator
+uses one request at a time. Compute speedup within each offset, take the
+median of three offsets and then the geometric mean of 28 shapes.
+
+See the [model equations and validation](v11/README.md), [input maps](v11/mapping.md)
+and [offline regression commands](v11/README.md#regression-and-provenance).
+The 5080 supplies traffic evidence and the 5090 supplies timing evidence.
+The dedicated units and their end-to-end speedups are simulated. The
+matched high-pressure test still underpredicts Attention slowdown.
+A 15% stress case is a sensitivity assumption.
+
+## Historical reproduction
+
+The current CLI takes no `--model` argument. V10 and V11 Base
+comparisons remain available at the [PR 101 revision](https://github.com/yuhin777/Andante/tree/e67099afeaf4cb802dd20d6f03985b44e3d2f3d6/sm120/model).
+For those commands use a detached checkout and the original archive.
+
+```sh
+git worktree add --detach ../sm120-pr101 e67099afeaf4cb802dd20d6f03985b44e3d2f3d6
+```
 
 | Protocol | Use |
 | --- | --- |
-| [V10 shared heap](heap.md) | Evaluate streaming selection, eight ordered exports and the per-source memory scheduler. |
 | [V9 cache sensitivity](../../doc/sm120/cache.md) | Test conditional changes in memory traffic during overlap. |
 | [V8 contention](../../doc/sm120/contention.md) | Replay the watermark selector with separate Q and K phases. Use `--per-source` for the nominal comparison. |
 | [V7 paired replay](../../experiments/level2-sm120/e5-projection/README.md#v7-replay) | Reproduce the frozen batch sweep and the original serving inputs under the [V7 service assumptions](../../doc/sm120/grid-service.md). |
 
 Historical drivers retain their original protocols. Changing the selector
 requires new timing records for both Andante arms.
-
-## Experimental shared heap
-
-The [opt-in heap model](heap.md) includes packed score evaluation, timed
-selection, single-buffer ordering and V10 request scheduling. Its entry
-points live in [heap.py](heap.py). Existing profiles and the default grid
-retain their original selection and publication policy.
 
 ## Archived V6 replay
 

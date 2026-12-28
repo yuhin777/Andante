@@ -34,9 +34,10 @@ independent `prior_native_serial_us`, `prior_native_pipeline_us` and
 
 ## Model selection
 
-For the [V10 shared heap](../../../sm120/model/heap.md#request-scheduling)
-generate a fresh tile set with `heap.tiles` and use its returned grid for
-both schedules. For the separate [V8 memory replay](../../../doc/sm120/contention.md)
+For current shared-heap projections run [V11 Ports](../../../sm120/model/README.md#run-the-model).
+The [archived revision](../../../sm120/model/README.md#historical-reproduction)
+preserves the V10 and V11 Base comparisons.
+For the separate [V8 memory replay](../../../doc/sm120/contention.md)
 run [contention_sweep.py](contention_sweep.py) with `--per-source` and
 select `scenario=nominal` for the primary rows. The [cache study](../../../doc/sm120/cache.md)
 varies overlap traffic. Keep those scenarios separate from the frozen V7

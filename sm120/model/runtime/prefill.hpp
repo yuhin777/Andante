@@ -134,7 +134,7 @@ void run(std::istream& in, std::ostream& out, Service& work, int version) {
                   >> warm >> epochs >> consumer >> ingress_cap >> external_cap >> spill
                   >> consumer_spill >> pack >> preparation >> prepare_bytes >> producers
                   >> join_cycles));
-  constexpr bool grid = std::is_same_v<Service, GridService>;
+  constexpr bool grid = std::is_base_of_v<GridService, Service>;
   require(grid_version(version) == grid);
   if (version == 10) require(rows == 8 && ntiles == 128);
   const bool finite = version == 6 || grid;

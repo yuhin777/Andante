@@ -9,7 +9,7 @@ from sm120.model.frontend.dma import continuous_halves
 from sm120.model.frontend.heap import Config, IssueQueue, SharedHeap, _order, publish
 from sm120.model.frontend.heap_dma import fixed, irregular
 from sm120.model.frontend.prefill import CONTINUOUS_PROFILES
-from sm120.model.heap import estimate, replay, replay_packed, tiles
+from sm120.model.heap import estimate, replay, replay_packed, trace_tiles
 from sm120.model.predict import ensure_engine_binary
 from sm120.model.prefill import Board, Delivery, simulate
 from sm120.model.tests.check_captures import control
@@ -223,9 +223,12 @@ class Supply(unittest.TestCase):
         b = replace(BOARD, dram_cycles=325, dram_gbps=10000, l2_gbps=10000)
         for p in CONTINUOUS_PROFILES.values():
             logical = 8 if p.heads == 32 else 64
-            records, grid = tiles(p, 1048576, b, 1 << 24, logical_heads=logical)
+            records, grid = trace_tiles(p, 1048576, b, logical_heads=logical)
             self.assertTrue(grid.heap)
             self.assertEqual(len(records), 128)
+            self.assertTrue(all(t[3] == 0 for t in records))
+            # Give the scheduler unit test a known uniform load without a KV map.
+            records = [(*t[:3], 1 << 17) for t in records]
             result = simulate(engine, b, p, records, 600, batch=1, overlap=True, warm=0, epochs=1,
                               delivery=Delivery(.25, .25, 50), grid=grid, batch_barrier=True)
             self.assertAlmostEqual(result["timeline"][0]["visible"], max(x + y for x, y, *_ in records))
